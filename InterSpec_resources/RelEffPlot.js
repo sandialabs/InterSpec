@@ -1,3 +1,13 @@
+/* Relative-efficiency chart.
+
+ Shared by BOTH relative-activity tools - "Isotopics from peaks" (RelActManualGui) and
+ "Isotopics by nuclides" (RelActAutoGui) - via RelEffChart, and it is also inlined into the HTML
+ reports RelActAutoReport exports.  A change here therefore lands in all four places at once.
+
+ Uncertainty convention: the shaded band around a fitted curve and the data-point error bars are
+ both +-1 sigma (the band from the fitted curve's covariance, the bars statistical only).  Both
+ tools' help files state this; keep them in step if it ever changes.
+*/
 RelEffPlot = function (elem,options) {
   this.chart = typeof elem === "string" ? document.getElementById(elem) : elem;
 
@@ -22,11 +32,14 @@ RelEffPlot = function (elem,options) {
   // Initialize custom colors with defaults
   this.customColors = ["#cfced2", "#a9ebdd", "#fd8273"];
       
-  // Set the dimensions of the canvas / graph
+  // Set the dimensions of the canvas / graph.
+  // The container may not yet have been laid out (zero or sub-margin size) when the
+  //  constructor runs - clamp so we never feed negative values to SVG attributes.
+  //  A subsequent handleResize / setRelEffData call will set the real geometry.
   const parentWidth = this.chart.clientWidth;
   const parentHeight = this.chart.clientHeight;
-  const chartAreaWidth = parentWidth - this.options.margins.left - this.options.margins.right;
-  const chartAreaHeight = parentHeight - this.options.margins.top - this.options.margins.bottom;
+  const chartAreaWidth = Math.max( 0, parentWidth - this.options.margins.left - this.options.margins.right );
+  const chartAreaHeight = Math.max( 0, parentHeight - this.options.margins.top - this.options.margins.bottom );
 
   // Setup the tooltip
   this.tooltip = d3.select(this.chart).append("div")
@@ -45,18 +58,11 @@ RelEffPlot = function (elem,options) {
     .tickFormat( x => `${x.toFixed(0)}` )
     .ticks(5);
 
+  const self = this;
   this.yAxis = d3.svg
     .axis()
     .scale(this.yScale)
-    .tickFormat( function(x){
-      if( x == 0 )
-        return "0";
-      if( x <= 1.0 )
-        return x.toFixed(2);
-      if( x <= 10.0 )
-        return x.toFixed(1);
-      return x.toFixed(0);
-    } )
+    .tickFormat( function(x){ return self.yTickLabel(x); } )
     .orient("left")
     .ticks(5);
 
@@ -122,24 +128,75 @@ RelEffPlot = function (elem,options) {
 
   // Initialize mouse interaction variables for zoom
   this.leftMouseDown = null;
+  this.zoomAxis = null;  // 'x' or 'y' while a drag-zoom is in progress
   this.zooming = false;
 }//RelEffPlot constructor
 
 
+/* The y-axis tick label for value `x`.  Uses fixed notation with just enough decimals to tell adjacent ticks
+   apart, unless compact scientific notation (written like the spectrum chart, e.g. "4e-5", "1e+4") makes the
+   widest label on the axis shorter - the whole axis uses the same notation.  (We dont use d3's
+   scale.tickFormat(), as it adds thousands separators.)
+ */
+RelEffPlot.prototype.yTickLabel = function( x ) {
+  if( x == 0 )
+    return "0";
+
+  // d3 tick steps are 1, 2, or 5 x 10^n; the +0.01 guards against log10(1000) = 2.9999...
+  const ticks = this.yScale.ticks( 5 );
+  const step = (ticks.length > 1) ? Math.abs( ticks[1] - ticks[0] ) : Math.abs( x );
+  if( !(step > 0) || !isFinite(step) )
+    return x.toFixed( 2 );
+  const stepExp = Math.floor( Math.log10(step) + 0.01 );
+
+  const fixed = function( v ){
+    return (v == 0) ? "0" : v.toFixed( Math.min( 12, Math.max( 0, -stepExp ) ) );
+  };
+
+  // Mantissa digits down to the decade of the tick step
+  const sci = function( v ){
+    if( v == 0 )
+      return "0";
+    const ndec = Math.floor( Math.log10( Math.abs(v) ) + 1.0E-9 ) - stepExp;
+    return v.toExponential( Math.min( 12, Math.max( 0, ndec ) ) );
+  };
+
+  const widest = function( fmt ){
+    return d3.max( ticks, function(t){ return fmt(t).length; } );
+  };
+
+  return (widest(sci) < widest(fixed)) ? sci(x) : fixed(x);
+};//RelEffPlot.prototype.yTickLabel
+
+
 RelEffPlot.prototype.setupMouseInteractions = function() {
   const self = this;
-  
-  // Add mouse interaction rect to the chart area - will be positioned later in setRelEffData
+
+  // Add mouse interaction rect to the chart area - will be positioned later in layoutAndDraw
   this.mouseCapture = this.chartArea.append("rect")
     .attr("class", "mouse-capture")
     .style("fill", "none")
     .style("pointer-events", "all")
     .on("mousedown", function() {
+      // Only a plain left-button drag starts a zoom; right/middle clicks (and ctrl-click on macOS,
+      //  which opens a context menu whose mouseup we never see) would otherwise leave the zoom
+      //  state machine stuck half-started.
+      if (d3.event.button !== 0)
+        return;
+
+      // Remove any zoom box orphaned by a mouseup we never received (released outside the
+      //  webview, context menu, etc.) - it sits above the data points and swallows events.
+      self.chartArea.selectAll(".zoom-box, .zoom-text").remove();
+
       const mouse = d3.mouse(this);
       self.leftMouseDown = mouse;
       self.zoomStartX = self.xScale.invert(mouse[0]);
+
+      // Like the spectrum chart, Cmd-drag zooms the y-axis; Alt-drag does too, as Windows/Linux have no
+      //  usable Cmd key.  Captured once, so changing modifier keys mid-drag has no effect.
+      self.zoomAxis = (d3.event.metaKey || d3.event.altKey) ? 'y' : 'x';
       d3.event.preventDefault();
-      
+
       // Add document listeners for mouse move and up
       d3.select(document)
         .on("mousemove.releffzoom", function() { self.handleMouseMove(); })
@@ -150,55 +207,117 @@ RelEffPlot.prototype.setupMouseInteractions = function() {
         // Could add tooltip functionality here in the future
       }
     });
+
+  // On the whole SVG, so wheeling over a data point (which sits above the capture rect) works too
+  this.svg.on("wheel.releffzoom", function() { self.handleWheel(); });
 };//RelEffPlot.prototype.setupMouseInteractions
+
+
+/* Like the spectrum chart, the mouse wheel zooms the x-axis about the energy under the mouse (wheel down
+   zooms out), and a sideways scroll pans; the view stays within the data's energy range. */
+RelEffPlot.prototype.handleWheel = function() {
+  const e = d3.event;
+
+  // Modifier keys are left for other uses, as in the spectrum chart (ctrl is a trackpad pinch, so is used)
+  if( e.altKey || e.shiftKey || e.metaKey || this.leftMouseDown || !this.datasets )
+    return;
+
+  // Outside the plot area (axes, titles), leave the wheel to scroll the page
+  const m = d3.mouse( this.chartArea.node() );
+  const width = this.xScale.range()[1], height = this.yScale.range()[0];
+  if( !(width > 0) || (m[0] < 0) || (m[0] > width) || (m[1] < 0) || (m[1] > height) )
+    return;
+  e.preventDefault();
+
+  // Line or page based deltas (e.g., Firefox with a mouse wheel) to pixels
+  const pxPerUnit = (e.deltaMode === 1) ? 16 : ((e.deltaMode === 2) ? height : 1);
+  const dx = pxPerUnit * e.deltaX, dy = pxPerUnit * e.deltaY;
+
+  const full = this.fullXDomain();
+  const fullRange = full[1] - full[0];
+  const domain = this.xScale.domain();
+  const range = domain[1] - domain[0];
+
+  // Pinch deltas are much smaller than wheel deltas, so zoom faster for them
+  const zoomRate = e.ctrlKey ? 0.01 : 0.002;
+  const newRange = Math.max( Math.min( 1, fullRange ), Math.min( fullRange, range * Math.exp( zoomRate * dy ) ) );
+
+  // Keep the mouse over the same energy, then pan by the sideways scroll distance
+  let lower = this.xScale.invert( m[0] ) - (m[0] / width) * newRange + (dx / width) * newRange;
+  lower = Math.max( full[0], Math.min( lower, full[1] - newRange ) );
+
+  if( (Math.abs(lower - domain[0]) > 1.0E-9*range) || (Math.abs(newRange - range) > 1.0E-9*range) )
+    this.setXAxisRange( lower, lower + newRange );
+};//RelEffPlot.prototype.handleWheel
+
+
+/* The mouse position (chart-area coordinates) during a drag-zoom; for a y-zoom it is clamped to the plot
+   area, so dragging past the top or bottom zooms to that edge. */
+RelEffPlot.prototype.dragMousePos = function() {
+  const mouse = d3.mouse(this.mouseCapture.node());
+  if( this.zoomAxis === 'y' )
+    mouse[1] = Math.max( 0, Math.min( mouse[1], this.yScale.range()[0] ) );
+  return mouse;
+};//RelEffPlot.prototype.dragMousePos
+
+
+/* What releasing a drag-zoom from `start` to `current` would do: null if the drag is too short to act on,
+   otherwise `{zoomIn, mult}`.  Drag right (x) or down (y) zooms in; drag left (x) zooms all the way out,
+   while drag up (y) widens the y-range `mult` times (Infinity meaning all the way out), with the factor
+   picked by drag distance like the spectrum chart (but in fixed pixels, as this chart is often short). */
+RelEffPlot.prototype.dragZoomAction = function( start, current ) {
+  if( this.zoomAxis === 'y' ){
+    const dy = current[1] - start[1];
+    if( Math.abs(dy) <= 10 )
+      return null;
+    if( dy > 0 )
+      return { zoomIn: true, mult: 1 };
+    return { zoomIn: false, mult: ((-dy < 20) ? 2 : ((-dy < 35) ? 4 : Infinity)) };
+  }
+
+  const dx = current[0] - start[0];
+  return (Math.abs(dx) <= 5) ? null : { zoomIn: (dx > 0), mult: Infinity };
+};//RelEffPlot.prototype.dragZoomAction
 
 
 RelEffPlot.prototype.handleMouseMove = function() {
   if (!this.leftMouseDown) return;
-  
-  const currentMouse = d3.mouse(this.mouseCapture.node());
-  const startX = this.leftMouseDown[0];
-  const currentX = currentMouse[0];
-  
-  // Determine if zooming in (left to right) or out (right to left)
-  const zoomingIn = currentX > startX;
-  
-  // Update zoom box visual indicator
-  this.updateZoomBox(startX, currentX, zoomingIn);
+
+  this.updateZoomBox( this.leftMouseDown, this.dragMousePos() );
 };//RelEffPlot.prototype.handleMouseMove
 
 
 RelEffPlot.prototype.handleMouseUp = function() {
   if (!this.leftMouseDown) return;
-  
-  const currentMouse = d3.mouse(this.mouseCapture.node());
-  const startX = this.leftMouseDown[0];
-  const currentX = currentMouse[0];
-  
+
+  const start = this.leftMouseDown;
+  const current = this.dragMousePos();
+  const action = this.dragZoomAction( start, current );
+
   // Remove zoom box and text
-  this.chartArea.select(".zoom-box").remove();
-  this.chartArea.select(".zoom-text").remove();
-  
-  const startEnergy = this.xScale.invert(startX);
-  const endEnergy = this.xScale.invert(currentX);
-  
-  // Determine if zooming in or out
-  const zoomingIn = currentX > startX;
-  
-  if (Math.abs(currentX - startX) > 5) { // Minimum drag distance
-    if (zoomingIn) {
-      // Zoom in to the selected range
-      this.setXAxisRange(Math.min(startEnergy, endEnergy), Math.max(startEnergy, endEnergy));
-    } else {
-      // Zoom out
+  this.chartArea.selectAll(".zoom-box, .zoom-text").remove();
+
+  if( action && (this.zoomAxis === 'y') ){
+    if( action.zoomIn ){
+      const startY = this.yScale.invert( start[1] ), endY = this.yScale.invert( current[1] );
+      this.setYAxisRange( Math.min(startY, endY), Math.max(startY, endY) );
+    }else{
+      this.zoomOutY( action.mult );
+    }
+  }else if( action ){
+    if( action.zoomIn ){
+      const startEnergy = this.xScale.invert( start[0] ), endEnergy = this.xScale.invert( current[0] );
+      this.setXAxisRange( Math.min(startEnergy, endEnergy), Math.max(startEnergy, endEnergy) );
+    }else{
       this.zoomOut();
     }
   }
-  
+
   // Clean up
   this.leftMouseDown = null;
   this.zoomStartX = null;
-  
+  this.zoomAxis = null;
+
   // Remove document listeners
   d3.select(document)
     .on("mousemove.releffzoom", null)
@@ -206,93 +325,136 @@ RelEffPlot.prototype.handleMouseUp = function() {
 };//RelEffPlot.prototype.handleMouseUp
 
 
-RelEffPlot.prototype.updateZoomBox = function(startX, currentX, zoomingIn) {
-  const minX = Math.min(startX, currentX);
-  const width = Math.abs(currentX - startX);
-  
+/* Draws the band showing the range a drag-zoom will zoom to: vertical for an x-zoom, horizontal for a y-zoom. */
+RelEffPlot.prototype.updateZoomBox = function( start, current ) {
+  const chartAreaWidth = Math.max( 0, this.xScale.range()[1] );
+  const chartAreaHeight = Math.max( 0, this.yScale.range()[0] ); // Get the height from y scale range
+  const action = this.dragZoomAction( start, current );
+  const isY = (this.zoomAxis === 'y');
+
   let zoomBox = this.chartArea.select(".zoom-box");
   let zoomText = this.chartArea.select(".zoom-text");
-  
+
   if (zoomBox.empty()) {
     zoomBox = this.chartArea.append("rect")
       .attr("class", "zoom-box")
       .style("stroke-width", 1);
-      
+
     zoomText = this.chartArea.append("text")
       .attr("class", "zoom-text chartLineText")
       .style("text-anchor", "middle")
       .style("dominant-baseline", "middle")
       .style("pointer-events", "none");
   }
-  
+
+  const x = isY ? 0 : Math.min( start[0], current[0] );
+  const y = isY ? Math.min( start[1], current[1] ) : 0;
+  const width = isY ? chartAreaWidth : Math.abs( current[0] - start[0] );
+  const height = isY ? Math.abs( current[1] - start[1] ) : chartAreaHeight;
+
   // Apply appropriate CSS class and text
-  if (zoomingIn) {
-    zoomBox.attr("class", "zoom-box leftbuttonzoombox");
-    zoomText.text("Zoom In");
-  } else {
-    zoomBox.attr("class", "zoom-box leftbuttonzoomoutboxy");
-    zoomText.text("Zoom Out");
-  }
-  
-  const chartAreaHeight = this.yScale.range()[0]; // Get the height from y scale range
-  
+  const zoomingIn = isY ? (current[1] > start[1]) : (current[0] > start[0]);
+  zoomBox.attr("class", "zoom-box " + (zoomingIn ? "leftbuttonzoombox" : "leftbuttonzoomoutboxy"));
+
+  let label = zoomingIn ? "Zoom In" : "Zoom Out";
+  if( isY && action && !action.zoomIn )
+    label += isFinite(action.mult) ? (" x" + action.mult) : " full";
+
   zoomBox
-    .attr("x", minX)
-    .attr("y", 0)
+    .attr("x", x)
+    .attr("y", y)
     .attr("width", width)
-    .attr("height", chartAreaHeight);
-    
-  // Position text in center of zoom box
+    .attr("height", height);
+
+  // Position text in center of zoom box; hide it if the box is too small (or wont do anything)
   zoomText
-    .attr("x", minX + width / 2)
-    .attr("y", chartAreaHeight / 2)
-    .style("visibility", width > 50 ? "visible" : "hidden"); // Hide text if box too small
+    .text( label )
+    .attr("x", x + width / 2)
+    .attr("y", y + height / 2)
+    .style("visibility", (isY ? !!action : (width > 50)) ? "visible" : "hidden");
 };//RelEffPlot.prototype.updateZoomBox
 
 
+/* Whether the ranges `a` and `b` are the same, to within round-off. */
+RelEffPlot.sameRange = function( a, b ) {
+  const tol = 1.0E-9 * Math.max( Math.abs(b[1] - b[0]), Number.MIN_VALUE );
+  return (Math.abs(a[0] - b[0]) <= tol) && (Math.abs(a[1] - b[1]) <= tol);
+};
+
+
+/* Sets the energy range, re-fitting the y-axis to what is visible within it. */
 RelEffPlot.prototype.setXAxisRange = function(minEnergy, maxEnergy) {
-  // Update x scale domain
   this.xScale.domain([minEnergy, maxEnergy]);
-  
-  // Update x axis
+  this.yScale.domain( this.autoYDomain( this.xScale.domain() ) );
+
+  // Remembered so in-progress data updates can keep a zoom (see `setRelEffData`)
+  this.xZoomed = !RelEffPlot.sameRange( this.xScale.domain(), this.fullXDomain() );
+  this.yZoomed = false;
+
   this.chartArea.selectAll('.xAxis').call(this.xAxis);
-  
-  // Update y axis range based on visible data
-  this.updateYAxisRange();
-  
-  // Redraw the data with new ranges
-  if (this.datasets) {
-    this.redrawData();
-  }
+  this.chartArea.selectAll('.yAxis').call(this.yAxis);
+
+  this.relayoutOrRedraw();
 };//RelEffPlot.prototype.setXAxisRange
+
+
+RelEffPlot.prototype.setYAxisRange = function( minY, maxY ) {
+  this.yScale.domain( [minY, maxY] );
+  this.yZoomed = !RelEffPlot.sameRange( this.yScale.domain(), this.autoYDomain( this.xScale.domain() ) );
+  this.chartArea.selectAll('.yAxis').call(this.yAxis);
+
+  this.relayoutOrRedraw();
+};//RelEffPlot.prototype.setYAxisRange
 
 
 RelEffPlot.prototype.zoomOut = function() {
   // Zoom out to show the full data extent
-  if (!this.datasets || this.datasets.length === 0) {
-    // Default range if no data
-    this.setXAxisRange(0, 3000);
+  const xDomain = this.fullXDomain();
+  this.setXAxisRange( xDomain[0], xDomain[1] );
+};//RelEffPlot.prototype.zoomOut
+
+
+/* Widens the y-range `mult` times about its center, staying within the automatic y-range for the
+   visible energies; a `mult` of Infinity zooms all the way out to that range. */
+RelEffPlot.prototype.zoomOutY = function( mult ) {
+  const full = this.autoYDomain( this.xScale.domain() );
+  const domain = this.yScale.domain();
+  const span = mult * (domain[1] - domain[0]);
+
+  if( !isFinite(span) || (span >= (full[1] - full[0])) ){
+    this.setYAxisRange( full[0], full[1] );
     return;
   }
-  
-  // Find min/max energy across all datasets
+
+  // Expand about the center, then shift back inside the full range if we went past either end
+  let lower = 0.5*(domain[0] + domain[1]) - 0.5*span;
+  lower = Math.max( full[0], Math.min( lower, full[1] - span ) );
+  this.setYAxisRange( lower, lower + span );
+};//RelEffPlot.prototype.zoomOutY
+
+
+/* The energy range that shows every data point, with some padding. */
+RelEffPlot.prototype.fullXDomain = function() {
   let min_x = Number.MAX_VALUE;
-  let max_x = Number.MIN_VALUE;
-  
-  this.datasets.forEach(function(dataset) {
+  let max_x = -Number.MAX_VALUE;
+
+  (this.datasets || []).forEach(function(dataset) {
     if (dataset.data_vals && dataset.data_vals.length > 0) {
-      const data_min = d3.min(dataset.data_vals, function(d) { return d.energy; });
-      const data_max = d3.max(dataset.data_vals, function(d) { return d.energy; });
-      min_x = Math.min(min_x, data_min);
-      max_x = Math.max(max_x, data_max);
+      min_x = Math.min(min_x, d3.min(dataset.data_vals, function(d) { return d.energy; }));
+      max_x = Math.max(max_x, d3.max(dataset.data_vals, function(d) { return d.energy; }));
+    }
+
+    const extent = dataset.x_extent;
+    if( Array.isArray(extent) && (extent.length === 2) && (extent[0] < extent[1]) ){
+      min_x = Math.min( min_x, extent[0] );
+      max_x = Math.max( max_x, extent[1] );
     }
   });
-  
+
   // Handle edge case of no data
   if (min_x === Number.MAX_VALUE) min_x = 0;
-  if (max_x === Number.MIN_VALUE) max_x = 3000;
-  
-  // Apply the same padding logic as in setRelEffData
+  if (max_x === -Number.MAX_VALUE) max_x = 3000;
+
   const initial_x_range = max_x - min_x;
   let lower_padding = 0.025 * initial_x_range;
   if (Math.abs(initial_x_range) < 1.0) {
@@ -300,69 +462,67 @@ RelEffPlot.prototype.zoomOut = function() {
   } else if (((min_x - lower_padding) < 50.0) || (lower_padding > 0.2 * min_x)) {
     lower_padding = 0.2 * min_x;
   }
-  
-  min_x -= lower_padding;
-  max_x += 0.025 * initial_x_range;
-  
-  this.setXAxisRange(min_x, max_x);
-};//RelEffPlot.prototype.zoomOut
+
+  return [min_x - lower_padding, max_x + 0.025 * initial_x_range];
+};//RelEffPlot.prototype.fullXDomain
 
 
-RelEffPlot.prototype.updateYAxisRange = function() {
-  if (!this.datasets || this.datasets.length === 0) return;
-  
-  const xDomain = this.xScale.domain();
+/* The y-range that shows every data point, and the fit curves with their uncertainty bands, within the
+   energy range `xDomain`, with some padding. */
+RelEffPlot.prototype.autoYDomain = function( xDomain ) {
   let min_y = Number.MAX_VALUE;
-  let max_y = Number.MIN_VALUE;
-  let hasVisibleData = false;
-  
-  // Find min/max y values for visible x range across all datasets
-  this.datasets.forEach(function(dataset) {
-    if (dataset.data_vals && dataset.data_vals.length > 0) {
-      const visibleData = dataset.data_vals.filter(function(d) {
-        return d.energy >= xDomain[0] && d.energy <= xDomain[1];
-      });
-      
-      if (visibleData.length > 0) {
-        hasVisibleData = true;
-        const data_min_y = d3.min(visibleData, function(d) { return d.eff; });
-        const data_max_y = d3.max(visibleData, function(d) { return d.eff; });
-        min_y = Math.min(min_y, data_min_y);
-        max_y = Math.max(max_y, data_max_y);
-      }
+  let max_y = -Number.MAX_VALUE;
+  const addY = function( y ){
+    if( isFinite(y) ){
+      min_y = Math.min( min_y, y );
+      max_y = Math.max( max_y, y );
     }
-    
-    // Also check fit equation points if they exist
-    if (dataset.fit_eqn && dataset.fit_eqn_points) {
-      const visibleFitData = dataset.fit_eqn_points.filter(function(d) {
-        return d.energy >= xDomain[0] && d.energy <= xDomain[1];
-      });
-      
-      if (visibleFitData.length > 0) {
-        hasVisibleData = true;
-        visibleFitData.forEach(function(d) {
-          min_y = Math.min(min_y, d.eff - (d.eff_uncert ? 2 * d.eff_uncert : 0));
-          max_y = Math.max(max_y, d.eff + (d.eff_uncert ? 2 * d.eff_uncert : 0));
-        });
+  };
+
+  // Sample the curves at the same density they are drawn with
+  const num_eqn_points = Math.max( 1, Math.floor( Math.abs(this.xScale.range()[1] - this.xScale.range()[0]) / 4 ) );
+
+  (this.datasets || []).forEach(function(dataset) {
+    (dataset.data_vals || []).forEach(function(d) {
+      if( (d.energy >= xDomain[0]) && (d.energy <= xDomain[1]) )
+        addY( d.eff );
+    });
+
+    if( dataset.fit_eqn ){
+      for( let i = 0; i <= num_eqn_points; ++i ){
+        const ene = xDomain[0] + i * (xDomain[1] - xDomain[0]) / num_eqn_points;
+        const eff = dataset.fit_eqn(ene);
+        const eff_uncert = dataset.fit_uncert_fcn ? dataset.fit_uncert_fcn(ene) : null;
+        addY( eff - (eff_uncert ? eff_uncert : 0) );
+        addY( eff + (eff_uncert ? eff_uncert : 0) );
       }
     }
   });
-  
+
   // Handle edge case of no visible data
-  if (!hasVisibleData || min_y === Number.MAX_VALUE) {
+  if (min_y > max_y) {
     min_y = 0;
     max_y = 1;
   }
-  
-  // Apply padding
-  const initial_y_range = max_y - min_y;
-  min_y -= 0.1 * initial_y_range;
-  max_y += 0.2 * initial_y_range;
-  
-  // Update y scale and axis
-  this.yScale.domain([min_y, max_y]);
-  this.chartArea.selectAll('.yAxis').call(this.yAxis);
-};//RelEffPlot.prototype.updateYAxisRange
+
+  const initial_y_range = (max_y > min_y) ? (max_y - min_y) : ((max_y !== 0) ? Math.abs(max_y) : 1);
+  return [min_y - 0.1 * initial_y_range, max_y + 0.2 * initial_y_range];
+};//RelEffPlot.prototype.autoYDomain
+
+
+/* After an axis range changes, the y tick labels may be a different width than the left gutter was laid out
+   for (e.g., "0.04" -> "0.0012", which would get clipped), so redo the layout, keeping the zoom, if so. */
+RelEffPlot.prototype.relayoutOrRedraw = function() {
+  if( !this.datasets )
+    return;
+
+  const yAxisNode = this.chartArea.select('.yAxis').node();
+  const ytickw = yAxisNode ? yAxisNode.getBBox().width : 0;
+  if( Math.abs( ytickw - this.layoutYTickWidth ) > 1 )
+    this.layoutAndDraw( true );
+  else
+    this.redrawData();
+};//RelEffPlot.prototype.relayoutOrRedraw
 
 
 RelEffPlot.prototype.redrawData = function() {
@@ -399,27 +559,33 @@ RelEffPlot.prototype.redrawData = function() {
   this.chartArea.selectAll("path.line").remove();
   this.chartArea.selectAll("path.RelEffPlotErrorBounds").remove();
   
-  // Redraw fit lines and uncertainty bounds
+  // Redraw fit lines and uncertainty bounds.
+  //  Append into plotGroup (clipped, and BELOW the data-point circles and mouse-capture rect in
+  //  hit-test order), and with pointer-events disabled on the line - otherwise the 2px curve
+  //  stroke sits on top of the zoom-capture rect and the circles, silently eating the mousedown
+  //  that starts a drag-zoom and the mouseover that shows a point's tooltip (this regressed in a
+  //  merge once already; this is now the only place the curves are drawn).
   this.datasets.forEach(function(dataset, index) {
     if (dataset.fit_eqn && dataset.fit_eqn_points && dataset.fit_eqn_points.length > 0) {
       // Create path for fit line
       const valueline = d3.svg.line()
         .x(function(d) { return self.xScale(d.energy); })
         .y(function(d) { return self.yScale(d.eff); });
-        
-      const path = self.chartArea.append("path")
+
+      const path = self.plotGroup.append("path")
         .attr("class", "line dataset-" + index)
         .attr("d", valueline(dataset.fit_eqn_points))
-        .style("stroke", self.getDatasetColor(index));
-        
+        .style("stroke", self.getDatasetColor(index))
+        .style("pointer-events", "none");
+
       // Create path for uncertainty bounds if available
       if (dataset.fit_uncert_fcn) {
         const area = d3.svg.area()
           .x(function(d) { return self.xScale(d.energy); })
-          .y0(function(d) { return d.eff_uncert !== null ? self.yScale(d.eff - 2*d.eff_uncert) : null; })
-          .y1(function(d) { return d.eff_uncert !== null ? self.yScale(d.eff + 2*d.eff_uncert) : null; });
-          
-        const path_uncert = self.chartArea.append("path")
+          .y0(function(d) { return d.eff_uncert !== null ? self.yScale(d.eff - d.eff_uncert) : null; })  /* band is +-1 sigma, matching the data error bars */
+          .y1(function(d) { return d.eff_uncert !== null ? self.yScale(d.eff + d.eff_uncert) : null; });
+
+        const path_uncert = self.plotGroup.append("path")
           .attr("class", "RelEffPlotErrorBounds dataset-" + index)
           .attr("d", area(dataset.fit_eqn_points))
           .style("fill", self.getDatasetColor(index, 0.1))
@@ -458,11 +624,11 @@ RelEffPlot.prototype.setMargins = function( margins ){
     
   if( typeof margins.top === "number" )
     this.options.margins.top = margins.top;
-  if( typeof margins.right !== "number" )
+  if( typeof margins.right === "number" )
     this.options.margins.right = margins.right;
-  if( typeof margins.bottom !== "number" )
+  if( typeof margins.bottom === "number" )
     this.options.margins.bottom = margins.bottom;
-  if( typeof margins.left !== "number" )
+  if( typeof margins.left === "number" )
     this.options.margins.left = margins.left;
     
   this.handleResize();
@@ -533,16 +699,17 @@ RelEffPlot.prototype.setYAxisTitle = function( title, dontCallResize ){
    - fit_eqn: A function that takes a number as an argument (the x-value in the plot) and returns a y-value.
    - chi2_txt: A string that gets displayed on the chart.
    - fit_uncert_fcn: A function that gives the uncertainty on the solid line.
- 
- */
-RelEffPlot.prototype.setRelEffData = function (datasets) {
-  const self = this;
+   - x_extent: Optional [min, max] energies to show when zoomed all the way out, beyond the data points'.
+ @param keepZoom If true, the axis ranges the user zoomed to are kept (an axis they have not zoomed is
+   re-fit to the new data); otherwise the chart is zoomed all the way out.
 
+ */
+RelEffPlot.prototype.setRelEffData = function (datasets, keepZoom) {
   // If not an array of dataset objects, convert to array format for backward compatibility
-  if (!Array.isArray(datasets) || datasets.length === 0 || 
+  if (!Array.isArray(datasets) || datasets.length === 0 ||
       (datasets.length > 0 && (!datasets[0].hasOwnProperty('data_vals') && !datasets[0].hasOwnProperty('fit_eqn')))) {
     // Handle backward compatibility - convert single dataset to array of datasets
-    if (arguments.length >= 2) {
+    if ((arguments.length >= 2) && (typeof keepZoom !== 'boolean')) {
       const data_vals = arguments[0];
       const fit_eqn = arguments[1];
       const chi2_txt = arguments[2];
@@ -554,6 +721,10 @@ RelEffPlot.prototype.setRelEffData = function (datasets) {
     }
   }
 
+  // The axes the user has zoomed (see `setXAxisRange` / `setYAxisRange`)
+  const xZoomed = (keepZoom === true) && !!this.xZoomed;
+  const yZoomed = (keepZoom === true) && !!this.yZoomed;
+
   // Store the datasets
   this.datasets = datasets;
 
@@ -564,6 +735,26 @@ RelEffPlot.prototype.setRelEffData = function (datasets) {
   
   // For backward compatibility
   this.chi2Txt = this.chi2TxtArray.length > 0 ? this.chi2TxtArray[0] : null;
+
+  if( xZoomed || yZoomed ){
+    // An axis the user has not zoomed follows the new data
+    if( !xZoomed )
+      this.xScale.domain( this.fullXDomain() );
+    if( !yZoomed )
+      this.yScale.domain( this.autoYDomain( this.xScale.domain() ) );
+  }
+
+  this.layoutAndDraw( xZoomed || yZoomed );
+};//RelEffPlot.prototype.setRelEffData
+
+
+/** Lays out the axes, titles, and plot area for the chart's current size and axis ranges, and (re)creates
+ everything drawn in it.  If `keepZoom` is true the current axis ranges are kept, otherwise the chart is
+ zoomed all the way out.
+ */
+RelEffPlot.prototype.layoutAndDraw = function( keepZoom ) {
+  const self = this;
+  const datasets = this.datasets;
 
   const parentWidth = this.chart.clientWidth;
   const parentHeight = this.chart.clientHeight;
@@ -603,8 +794,12 @@ RelEffPlot.prototype.setRelEffData = function (datasets) {
     // Remove temporary elements
     tempTexts.forEach(txt => txt.remove());
     
-    // Calculate starting position for the x-coordinate of all texts
-    const startX = parentWidth - maxTextWidth;
+    // Calculate starting position for the x-coordinate of all texts.
+    //  The equation text is right-aligned, but a long one (e.g. a physical model) can be wider than the
+    //  chart and run off the left edge - keep a gutter for the omitted-points icon, which lives in the
+    //  top-left corner, so the two never overlap (see `updateOmittedPointsInfo`).
+    const omittedIconGutter = datasets.some( d => (d.omitted_pts && d.omitted_pts.length) ) ? 20 : 0;
+    const startX = Math.max( omittedIconGutter, parentWidth - maxTextWidth );
     
     // Create the actual text elements stacked vertically
     let currentY = 5;
@@ -641,95 +836,19 @@ RelEffPlot.prototype.setRelEffData = function (datasets) {
   let yticks = this.chartArea.selectAll('.yAxis');
   let ytickw = yticks.empty() ? 37 : Math.max(37, d3.max(yticks[0], function (t) { return d3.select(t).node().getBBox().width; })); //If we have no labels, we'll get like 7 px, so will require at least 37 px, which is the nominal value we should get
 
-  let chartAreaWidth = parentWidth - this.options.margins.left - this.options.margins.right - ytitleh - ytickw;
-  let chartAreaHeight = parentHeight - this.options.margins.top - this.options.margins.bottom - xtitleh - xtickh - chi2_txt_pad;
+  let chartAreaWidth = Math.max( 0, parentWidth - this.options.margins.left - this.options.margins.right - ytitleh - ytickw );
+  let chartAreaHeight = Math.max( 0, parentHeight - this.options.margins.top - this.options.margins.bottom - xtitleh - xtickh - chi2_txt_pad );
 
-  const num_eqn_points = chartAreaWidth / 4;
-
-  // Find min/max values across all datasets
-  let min_x = Number.MAX_VALUE;
-  let max_x = Number.MIN_VALUE;
-  let min_y = Number.MAX_VALUE;
-  let max_y = Number.MIN_VALUE;
-  
-  // We'll collect all fit equation points here
-  let all_fit_eqn_points = [];
-
-  // Process all datasets to find limits and collect fit data
-  datasets.forEach(function(dataset) {
-    const data_vals = dataset.data_vals;
-    const fit_eqn = dataset.fit_eqn;
-    const fit_uncert_fcn = dataset.fit_uncert_fcn;
-    
-    if (data_vals && data_vals.length > 0) {
-      min_x = Math.min(min_x, d3.min(data_vals, function (d) { return d.energy; }));
-      max_x = Math.max(max_x, d3.max(data_vals, function (d) { return d.energy; }));
-      min_y = Math.min(min_y, d3.min(data_vals, function (d) { return d.eff; }));
-      max_y = Math.max(max_y, d3.max(data_vals, function (d) { return d.eff; }));
-    }
-    
-    // Prepare fit equation points if available
-    if (fit_eqn) {
-      let fit_eqn_points = [];
-      
-      // We'll compute these later when we have the final min/max x values
-      dataset.fit_eqn_points = []; // Store to use later
-      all_fit_eqn_points.push({
-        fit_eqn: fit_eqn,
-        fit_uncert_fcn: fit_uncert_fcn,
-        points: dataset.fit_eqn_points // Reference to array we'll fill later
-      });
-    }
-  });
-  
-  // Handle edge case of no data
-  if (min_x === Number.MAX_VALUE) min_x = 0;
-  if (max_x === Number.MIN_VALUE) max_x = 3000;
-  if (min_y === Number.MAX_VALUE) min_y = 0;
-  if (max_y === Number.MIN_VALUE) max_y = 1;
-
-  // Compute padding for axes
-  const initial_x_range = max_x - min_x;
-    
-  let lower_padding = 0.025 * initial_x_range;
-  if (Math.abs(initial_x_range) < 1.0) {
-    lower_padding = 1.0;
-  } else if (((min_x - lower_padding) < 50.0) || (lower_padding > 0.2 * min_x)) {
-    lower_padding = 0.2 * min_x;
-  }
-    
-  min_x -= lower_padding;
-  max_x += 0.025 * initial_x_range;
-
-  const initial_y_range = max_y - min_y;
-  min_y -= 0.1 * initial_y_range;
-  max_y += 0.2 * initial_y_range;
-
-  // Now compute all fit equation points using final min/max x values
-  all_fit_eqn_points.forEach(function(fit_data) {
-    for (let i = 0; i < num_eqn_points; ++i) {
-      const ene = min_x + i * (max_x - min_x) / num_eqn_points;
-      const eff = fit_data.fit_eqn(ene);
-      const eff_uncert = fit_data.fit_uncert_fcn ? fit_data.fit_uncert_fcn(ene) : null;
-      
-      fit_data.points.push({ 
-        energy: ene, 
-        eff: eff, 
-        eff_uncert: eff_uncert 
-      });
-      
-      // Update min/max y based on fit equations
-      min_y = Math.min(min_y, eff - (eff_uncert ? 2 * eff_uncert : 0));
-      max_y = Math.max(max_y, eff + (eff_uncert ? 2 * eff_uncert : 0));
-    }
-  });
-
-  // Put initial estimate of areas into d3, so we can then get final sizes of axis and titles
+  // Pick the axis ranges before measuring the tick labels, so the gutter fits the labels actually shown
+  //  (autoYDomain samples the curves at a density set by the plot width, so set the ranges first).
   this.xScale.range([0, chartAreaWidth]);
   this.yScale.range([chartAreaHeight, 0]);
-  
-  this.xScale.domain([min_x, max_x]);
-  this.yScale.domain([min_y, max_y]);
+
+  if( !keepZoom ){
+    this.xScale.domain( this.fullXDomain() );
+    this.yScale.domain( this.autoYDomain( this.xScale.domain() ) );
+    this.xZoomed = this.yZoomed = false;
+  }
 
   this.chartArea.selectAll('.xAxis')
     .call(this.xAxis);
@@ -745,10 +864,12 @@ RelEffPlot.prototype.setRelEffData = function (datasets) {
           
   yticks = this.chartArea.selectAll('.yAxis');
   ytickw = yticks.empty() ? 7 : d3.max(yticks[0], function(t){ return d3.select(t).node().getBBox().width; });
-          
-  chartAreaWidth = parentWidth - this.options.margins.left - this.options.margins.right - ytitleh - ytickw;
-  chartAreaHeight = parentHeight - this.options.margins.top - this.options.margins.bottom - xtitleh - xtickh - chi2_txt_pad;
-    
+  this.layoutYTickWidth = ytickw;  // see relayoutOrRedraw
+
+  // Clamp to non-negative - the container may not yet be laid out, and SVG attrs reject negative values.
+  chartAreaWidth = Math.max( 0, parentWidth - this.options.margins.left - this.options.margins.right - ytitleh - ytickw );
+  chartAreaHeight = Math.max( 0, parentHeight - this.options.margins.top - this.options.margins.bottom - xtitleh - xtickh - chi2_txt_pad );
+
   this.xScale.range([0, chartAreaWidth]);
   this.yScale.range([chartAreaHeight, 0]);
        
@@ -779,43 +900,14 @@ RelEffPlot.prototype.setRelEffData = function (datasets) {
     .attr("width", chartAreaWidth)
     .attr("height", chartAreaHeight);
     
-  // Remove existing paths and create a group for each dataset
-  this.plotGroup.selectAll("path.line").remove();
-  this.plotGroup.selectAll("path.RelEffPlotErrorBounds").remove();
-  
-  // For each dataset with fit equation, create the fit line and uncertainty bounds
-  all_fit_eqn_points.forEach(function(fit_data, index) {
-    // Create path for fit line
-    const valueline = d3.svg.line()
-      .x(function(d) { return self.xScale(d.energy); })
-      .y(function(d) { return self.yScale(d.eff); });
-      
-    const path = self.plotGroup.append("path")
-      .attr("class", "line dataset-" + index)
-      .attr("d", valueline(fit_data.points))
-      .style("stroke", self.getDatasetColor(index))
-      .style("pointer-events", "none");
-      
-    // Create path for uncertainty bounds if available
-    if (fit_data.fit_uncert_fcn) {
-      const area = d3.svg.area()
-        .x(function(d) { return self.xScale(d.energy); })
-        .y0(function(d) { return d.eff_uncert !== null ? self.yScale(d.eff - 2*d.eff_uncert) : null; })
-        .y1(function(d) { return d.eff_uncert !== null ? self.yScale(d.eff + 2*d.eff_uncert) : null; });
-        
-      const path_uncert = self.plotGroup.append("path")
-        .attr("class", "RelEffPlotErrorBounds dataset-" + index)
-        .attr("d", area(fit_data.points))
-        .style("fill", self.getDatasetColor(index, 0.1))
-        .style("stroke", "none")
-        .style("pointer-events", "none");
-    }
-  });
-
   // For some reason the circles position arent being updated on resize, so we'll just remove them first
   //  With later versions of D3 there is a .merge() function that is maybe relevant
   this.plotGroup.selectAll("circle").remove();
   this.plotGroup.selectAll("line.errorbar").remove();
+
+  // Also drop any zoom box orphaned by a never-delivered mouseup - it paints above the data
+  //  points and would otherwise block hover/drag in its slab until the next click.
+  this.chartArea.selectAll(".zoom-box, .zoom-text").remove();
     
   // Calculate min and max counts across all datasets for radius scaling
   let minCounts = Number.MAX_VALUE;
@@ -839,7 +931,68 @@ RelEffPlot.prototype.setRelEffData = function (datasets) {
     const sqrtNormalized = Math.sqrt(normalized);
     return 2 + sqrtNormalized * 3; // Scale from 2 to 5
   }
-  
+
+  // The color to draw a point with: the dominant nuclide's color, when a single nuclide accounts for more than
+  //  half of the counts.  Returns null otherwise, so the ".multiiso"/".noiso" CSS rules take over.
+  function pointNucColor(d) {
+    if( !d.nuc_info || (d.nuc_info.length === 0) )
+      return null;
+
+    let max_contrib = 0, sum_contrib = 0, dominant_color = null;
+    for( const el of d.nuc_info ) {
+      const contrib = el.rel_act * el.br;
+      sum_contrib += contrib;
+      if( contrib > max_contrib ) {
+        max_contrib = contrib;
+        dominant_color = el.color;
+      }
+    }
+
+    if( !dominant_color || (typeof dominant_color !== 'string') || (dominant_color.length === 0) )
+      return null;
+
+    return (max_contrib > 0.5*sum_contrib) ? dominant_color : null;
+  }//pointNucColor
+
+  // A point is in a "shared region" when another relative efficiency curve also has gammas at this energy.
+  //  How the counts divide between the curves is not resolved by this peak itself (co-located gammas are
+  //  degenerate locally); the division is fitted through the attenuation physics / curve shapes, constrained
+  //  by the rest of the spectrum.  Such a point is faded (see `pointOpacity`) in proportion to this curve's
+  //  share, so its opacity roughly shows how much this curve contributes at that energy.
+  const blendedThreshold = 0.9;
+  function isBlendedPoint(d) {
+    return ((typeof d.blend_frac === 'number') && (d.blend_frac < blendedThreshold));
+  }
+
+  // For each energy shared by more than one rel. eff. curve, find the largest curve share there.  The curve
+  //  contributing most is drawn fully opaque; the others are faded in proportion to their share of that maximum,
+  //  so the point opacities roughly convey how much each curve contributes at that energy.  A shared cluster has
+  //  the same `energy` on every curve's point (see ObsEff::energy), so rounding to the emitted precision keys them
+  //  together.
+  const maxBlendByEnergy = {};
+  datasets.forEach(function(dataset) {
+    const dv = dataset.data_vals;
+    if( !dv )
+      return;
+    for( const d of dv ){
+      const key = d.energy.toFixed(2);
+      const frac = (typeof d.blend_frac === 'number') ? d.blend_frac : 1;
+      if( !(key in maxBlendByEnergy) || (frac > maxBlendByEnergy[key]) )
+        maxBlendByEnergy[key] = frac;
+    }
+  });
+
+  // Opacity a point is drawn at: 1 for a sole-owner point, and for a shared point its share relative to the
+  //  largest-contributing curve at that energy (floored so a surviving minor point stays visible/clickable).
+  const opacityFloor = 0.25;
+  function pointOpacity(d) {
+    if( !isBlendedPoint(d) )
+      return 1;
+    const maxf = maxBlendByEnergy[d.energy.toFixed(2)] || 1;
+    const rel = (maxf > 0) ? (d.blend_frac / maxf) : 1;
+    return Math.max( opacityFloor, Math.min( 1, rel ) );
+  }
+
   // Plot all data points across all datasets
   datasets.forEach(function(dataset, datasetIndex) {
     const data_vals = dataset.data_vals;
@@ -866,31 +1019,11 @@ RelEffPlot.prototype.setRelEffData = function (datasets) {
         return isNaN(val) ? 0 : val;
       })
       .style("stroke", function(d) {
-        // Check if there's a dominant nuclide with color
-        if (d.nuc_info && d.nuc_info.length > 0) {
-          let max_contrib = 0, dominant_color = null;
-          let sum_contrib = 0;
-          
-          for (const el of d.nuc_info) {
-            const contrib = el.rel_act * el.br;
-            sum_contrib += contrib;
-            if (contrib > max_contrib) {
-              max_contrib = contrib;
-              dominant_color = el.color;
-            }
-          }
-          
-          // Use the dominant nuclide's color if it's valid and contributes >50%
-          if (dominant_color && typeof dominant_color === 'string' && 
-              dominant_color.length > 0 && (max_contrib > 0.5 * sum_contrib)) {
-            return dominant_color;
-          }
-        }
-        
         // Fall back to dataset color if no valid color from nuc_info
-        return self.getDatasetColor(datasetIndex);
-      });
-    
+        return pointNucColor(d) || self.getDatasetColor(datasetIndex);
+      })
+      .style("opacity", pointOpacity);
+
     // Add the data points
     self.plotGroup
       .selectAll("circle.dataset-" + datasetIndex)
@@ -907,8 +1040,13 @@ RelEffPlot.prototype.setRelEffData = function (datasets) {
       })
       .attr("class", function (d) {
         let baseClass = "dataset-" + datasetIndex + " ";
-        
-        if (d.nuc_info.length === 0)
+        if( isBlendedPoint(d) )
+          baseClass += "blended ";
+
+        // Guard nuc_info: if this callback throws for a single datum, d3 never attaches the
+        //  mouseover/mouseout handlers to ANY circle (operators apply selection-wide in order),
+        //  killing every tooltip on the chart.
+        if (!d.nuc_info || (d.nuc_info.length === 0))
           return baseClass + "noiso";
 
         //Return the dominant nuclide, if no nuclide is over 50%, we'll use color defined by CSS "multiiso"
@@ -946,63 +1084,61 @@ RelEffPlot.prototype.setRelEffData = function (datasets) {
         return baseClass + "multiiso";
       })
       .style("fill", function(d) {
-        // Check if there's a dominant nuclide with color
-        if (d.nuc_info && d.nuc_info.length > 0) {
-          let max_contrib = 0, dominant_color = null;
-          let sum_contrib = 0;
-          
-          for (const el of d.nuc_info) {
-            const contrib = el.rel_act * el.br;
-            sum_contrib += contrib;
-            if (contrib > max_contrib) {
-              max_contrib = contrib;
-              dominant_color = el.color;
-            }
-          }
+        // A null return leaves the fill to the ".RelEffPlot circle.noiso"/".multiiso" CSS rules
+        if (d.nuc_info && d.nuc_info.length > 0)
+          return pointNucColor(d);
 
-          if( !dominant_color )
-            return null;  //We will rely on CSS of ".RelEffPlot circle.noiso" to handle this
-          
-          if( max_contrib < 0.5*sum_contrib )
-            return null;  // We will rely on CSS of ".RelEffPlot circle.multiiso" to handle this
-          
-          // Use the dominant nuclide's color if it's valid and contributes >50%
-          if (dominant_color && typeof dominant_color === 'string' && 
-              dominant_color.length > 0 && (max_contrib > 0.5 * sum_contrib)) {
-            return dominant_color;
-          }
-        }
-        
-        // Fall back to dataset color if no valid color from nuc_info
+        // Fall back to dataset color if no nuc_info at all
         return self.getDatasetColor(datasetIndex);
       })
+      .style("stroke", null)
+      // Shared points are faded in proportion to this curve's contribution (see `pointOpacity`), rather than
+      //  drawn hollow, so the opacity roughly conveys how much this curve contributes at that energy.
+      .style("opacity", pointOpacity)
       .on("mouseover", function (d, i) {
         self.tooltip.transition()
           .duration(200)
           .style("opacity", .9);
 
+        // Bring a faded (shared) point up on hover so it can be inspected; use style opacity to match how the
+        //  point is drawn (a `style` opacity would otherwise override an `attr` one).
         d3.select(this).transition()
           .duration('50')
-          .attr('opacity', '.85')
+          .style('opacity', Math.max( 0.85, pointOpacity(d) ))
           .attr("r", 6);
 
         const eqn_eff = dataset.fit_eqn ? dataset.fit_eqn(d.energy) : null;
 
-        let txt = "<div>Energy: " + (d.mean ? d.mean.toFixed(2) : d.energy.toFixed(2)) + " keV</div>"
+        let txt = "";
+
+        // With multiple rel. eff. curves, name the curve this point belongs to up-front, so the later
+        //  "this curve" attribution wording (and marker coloring) is never ambiguous.
+        if( datasets.length > 1 ){
+          const curve_name = dataset.curve_name ? dataset.curve_name : ("Curve " + (datasetIndex+1));
+          txt += "<div>Curve: " + curve_name + "</div>";
+        }
+
+        txt += "<div>Energy: " + (d.mean ? d.mean.toFixed(2) : d.energy.toFixed(2)) + " keV</div>"
           + "<div>Peak Area: " + d.counts.toFixed(1) + " &plusmn; " + d.counts_uncert.toFixed(1) + "</div>";
 
 
         // Add fit equation value if available for this dataset
         if (eqn_eff) {
           txt += "<div>RelEff Curve: " + eqn_eff.toPrecision(4);
-          if( dataset.fit_uncert_fcn )
-            txt += " &plusmn " + dataset.fit_uncert_fcn(d.energy);
+          if( dataset.fit_uncert_fcn ){
+            const crv_uncert = dataset.fit_uncert_fcn(d.energy);
+            if( (crv_uncert !== null) && (crv_uncert > 0) )
+              txt += " &plusmn; " + crv_uncert.toPrecision(4) + " (1&sigma;)";
+          }
           txt += "</div>";
         }
 
+        /* Data-point error bars/uncertainties are 1-sigma STATISTICAL only (counts_uncert/src_counts)
+           - deliberately excluding any user "Add. Uncert.", which is a model-error term the fitted
+           band accounts for, not a measurement error of the point. */
         txt += "<div>Measured RelEff: " + d.eff.toPrecision(4);
         if( d.eff_uncert && (d.eff_uncert > 0) ){
-          txt += " &plusmn " + d.eff_uncert.toPrecision(4);
+          txt += " &plusmn; " + d.eff_uncert.toPrecision(4) + " (1&sigma;)";
         }
         txt += "</div>";
 
@@ -1017,18 +1153,32 @@ RelEffPlot.prototype.setRelEffData = function (datasets) {
             txt += ", RelAct=" + el.rel_act.toPrecision(4);
           txt += "</div>";
         }
-              
+
+        // When the problem has more than one rel. eff. curve, always show what fraction of this energy's summed
+        //  counts the fit attributes to this curve - even when that is ~100% - so the split is never ambiguous.
+        if( (datasets.length > 1) && (typeof d.blend_frac === 'number') ){
+          txt += "<div class=\"RelEffPlotBlendNote\">Shared region: the fit attributes "
+               + (100*d.blend_frac).toFixed(0)
+               + "% of the summed counts at this energy to this curve.</div>";
+        }
+
         self.tooltip.html(txt);
 
-        // Make it so tooltip doesnt extend above/below/left/right of chart area
+        // Make it so tooltip doesnt extend above/below/left/right of chart area.
+        //  The tooltip is position:fixed, i.e. viewport coordinates - so use clientX/clientY
+        //  (pageX/pageY differ by the document scroll), and clamp to the viewport: a tall tooltip
+        //  (e.g. multi-curve shared-region notes with several nuclide lines) near the window top
+        //  used to get a negative `top` and render entirely off-screen.
         const svg_location = d3.mouse(self.chartArea.node());
         const svg_bb = self.chartArea.node().getBoundingClientRect();
         const tt_bb = self.tooltip.node().getBoundingClientRect();
         const render_right = ((svg_location[0] + tt_bb.width + 10 + 15) < svg_bb.width);
         const render_top = (svg_location[1] + tt_bb.height + 4 + 15 > svg_bb.height);
-        const x_offset = render_right ? d3.event.pageX + 10 : d3.event.pageX - 10 - tt_bb.width;
-        const y_offset = render_top ? d3.event.pageY - 10 - tt_bb.height : d3.event.pageY + 4;
-          
+        let x_offset = render_right ? d3.event.clientX + 10 : d3.event.clientX - 10 - tt_bb.width;
+        let y_offset = render_top ? d3.event.clientY - 10 - tt_bb.height : d3.event.clientY + 4;
+        x_offset = Math.max( 2, Math.min( x_offset, window.innerWidth - tt_bb.width - 2 ) );
+        y_offset = Math.max( 2, Math.min( y_offset, window.innerHeight - tt_bb.height - 2 ) );
+
         self.tooltip
           .style("left", x_offset + "px")
           .style("top", y_offset + "px");
@@ -1036,7 +1186,7 @@ RelEffPlot.prototype.setRelEffData = function (datasets) {
       .on('mouseout', function (d, i) {
         d3.select(this).transition()
           .duration('50')
-          .attr('opacity', '1')
+          .style('opacity', pointOpacity(d))
           .attr("r", calculateRadius(d.counts));
         self.tooltip.transition()
           .duration(500)
@@ -1044,16 +1194,147 @@ RelEffPlot.prototype.setRelEffData = function (datasets) {
       });
   });
   
-  // Auto-zoom out to show the full data extent when data is set
-  this.zoomOut();
-  
   // Position the mouse capture rectangle to cover the chart area
   if (this.mouseCapture) {
     this.mouseCapture
       .attr("width", chartAreaWidth)
       .attr("height", chartAreaHeight);
   }
-};//RelEffPlot.prototype.setRelEffData
+
+  this.updateOmittedPointsInfo();
+
+  // Draws the fit curves (and uncertainty bands) for the current x-range
+  this.redrawData();
+};//RelEffPlot.prototype.layoutAndDraw
+
+
+/* Shows a small info icon in the lower-left of the chart whenever some data points were intentionally left
+   off it (see `RelActAutoSolution::show_obs_eff_point`), which on hover/tap lists the omitted energies and
+   why each was left off.  Without this the points just silently disappear, and the user has no way to check
+   that what was dropped is believable.
+ */
+RelEffPlot.prototype.updateOmittedPointsInfo = function () {
+  const self = this;
+
+  if( this.omittedInfoIcon ){
+    this.omittedInfoIcon.remove();
+    this.omittedInfoIcon = null;
+  }
+  if( this.omittedInfoPanel ){
+    this.omittedInfoPanel.remove();
+    this.omittedInfoPanel = null;
+  }
+
+  const datasets = this.datasets ? this.datasets : [];
+  let num_omitted = 0;
+  datasets.forEach( function(dataset){
+    if( dataset.omitted_pts && dataset.omitted_pts.length )
+      num_omitted += dataset.omitted_pts.length;
+  } );
+
+  if( num_omitted === 0 )
+    return;
+
+  // The icon/panel are absolutely positioned within the chart's container; make sure that container is
+  //  actually a positioning ancestor, otherwise they escape to whatever dialog encloses the chart.
+  if( window.getComputedStyle(this.chart).position === "static" )
+    this.chart.style.position = "relative";
+
+  const fmtCounts = function(v){
+    return ((typeof v === 'number') && isFinite(v)) ? v.toPrecision(4) : "&mdash;";
+  };
+
+  let html = "<div class=\"RelEffPlotOmittedTitle\">Points not shown (" + num_omitted + ")</div>"
+           + "<div class=\"RelEffPlotOmittedExplain\">These peaks were left off the chart because their"
+           + " measured efficiency would not be meaningful:</div><table>"
+           + "<tr class=\"RelEffPlotOmittedHeader\"><td>Energy</td><td>Source(s)</td>"
+           + "<td>Fit counts</td><td>Expected</td><td>Why not shown</td></tr>";
+  datasets.forEach( function(dataset, datasetIndex){
+    if( !dataset.omitted_pts || !dataset.omitted_pts.length )
+      return;
+
+    if( datasets.length > 1 ){
+      html += "<tr><td colspan=\"5\" class=\"RelEffPlotOmittedCurve\" style=\"color:"
+            + self.getDatasetColor(datasetIndex) + "\">"
+            + (dataset.curve_name ? dataset.curve_name : ("Curve " + (datasetIndex+1))) + "</td></tr>";
+    }
+
+    dataset.omitted_pts.forEach( function(pt){
+      html += "<tr><td>" + pt.energy.toFixed(2) + " keV</td>"
+            + "<td>" + (pt.srcs ? pt.srcs : "") + "</td>"
+            + "<td>" + fmtCounts(pt.fit_counts) + "</td>"
+            + "<td>" + fmtCounts(pt.expected_counts) + "</td>"
+            + "<td>" + (pt.reason ? pt.reason : "") + "</td></tr>";
+    } );
+  } );
+  html += "</table>";
+
+  this.omittedInfoPanel = d3.select(this.chart).append("div")
+    .attr("class", "RelEffPlotOmittedPanel")
+    .style("opacity", 0)
+    .style("visibility", "hidden")
+    .style("pointer-events", "none")
+    .html(html);
+
+  // The panel is scrollable, so the user has to be able to move the mouse off the icon and onto it without
+  //  it vanishing: hiding is delayed, and cancelled when the pointer enters either the icon or the panel.
+  //  Clicking the icon pins the panel open (so a long list can be read without holding the mouse still).
+  let hideTimer = null, pinned = false;
+
+  const cancelHide = function(){
+    if( hideTimer ){
+      clearTimeout( hideTimer );
+      hideTimer = null;
+    }
+  };
+
+  const showPanel = function(){
+    cancelHide();
+    self.omittedInfoPanel.style("visibility", "visible").style("pointer-events", "auto")
+      .transition().duration(150).style("opacity", 1);
+  };
+
+  const hidePanel = function(){
+    cancelHide();
+    pinned = false;
+    // Stop blocking the chart immediately: if the fade-out transition is interrupted, the "end"
+    //  callback never runs and the panel would stay visibility:visible at opacity 0 - an invisible
+    //  near-full-chart overlay eating every hover and drag underneath.
+    self.omittedInfoPanel.style("pointer-events", "none")
+      .transition().duration(200).style("opacity", 0)
+      .each("end", function(){
+        if( !pinned )
+          self.omittedInfoPanel.style("visibility", "hidden");
+      });
+  };
+
+  const scheduleHide = function(){
+    if( pinned )
+      return;
+    cancelHide();
+    hideTimer = setTimeout( function(){ hideTimer = null; hidePanel(); }, 400 );
+  };
+
+  this.omittedInfoPanel
+    .on("mouseover", cancelHide)
+    .on("mouseout", scheduleHide);
+
+  this.omittedInfoIcon = d3.select(this.chart).append("div")
+    .attr("class", "RelEffPlotOmittedIcon")
+    .attr("title", num_omitted + " data point(s) not shown - click to keep open")
+    .text("i")
+    .on("mouseover", showPanel)
+    .on("mouseout", scheduleHide)
+    .on("click", function(){
+      if( pinned ){
+        hidePanel();
+      }else{
+        pinned = true;
+        showPanel();
+      }
+      d3.event.stopPropagation();
+    });
+};//RelEffPlot.prototype.updateOmittedPointsInfo
 
 // Helper function to get colors for different datasets
 RelEffPlot.prototype.getDatasetColor = function (index, alpha) {
@@ -1135,15 +1416,9 @@ RelEffPlot.prototype.handleResize = function () {
     this.setRelEffData(this.data_vals, this.fit_eqn, chi2_txt, this.fit_uncert_fcn);
   }
   
-  // Update mouse capture rectangle size if it exists
-  if (this.mouseCapture) {
-    const parentWidth = this.chart.clientWidth;
-    const parentHeight = this.chart.clientHeight;
-    const chartAreaWidth = parentWidth - this.options.margins.left - this.options.margins.right;
-    const chartAreaHeight = parentHeight - this.options.margins.top - this.options.margins.bottom;
-    
-    this.mouseCapture
-      .attr("width", chartAreaWidth)
-      .attr("height", chartAreaHeight);
-  }
+  // Note: the mouse-capture rect is sized at the end of layoutAndDraw (which both branches above
+  //  call) using the real plot-area size - axis tick/title space and the chi2-line padding
+  //  subtracted.  A margins-only re-size here used to override that with a rect ~40px wider/taller
+  //  than (and offset from) the plot area, so the capture geometry differed depending on whether
+  //  the last call was setData or a resize.
 };//RelEffPlot.prototype.handleResize

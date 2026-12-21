@@ -24,6 +24,9 @@
 #include "InterSpec_config.h"
 
 #include <string>
+#include <vector>
+#include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <stdexcept>
@@ -33,7 +36,11 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 #elif defined(_WIN32)
+// NOMINMAX is also set on the InterSpecLib compile command line; guard the local
+//  define so we don't trigger a C4005 macro-redefinition warning.
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #define WIN32_LEAN_AND_MEAN 1
 #include <Windows.h>
 #include <stdio.h>
@@ -54,8 +61,23 @@
 
 #include <boost/filesystem.hpp>  //for boost::filesystem::is_symlink and read_symlink
 
-#include <Wt/WLocale>
-#include <Wt/WApplication>
+#if( !ANDROID && !IOS && !BUILD_FOR_WEB_DEPLOYMENT )
+//for boost::process::child in showFileInOsFileBrowser
+#include <boost/version.hpp>
+#if( BOOST_VERSION >= 108800 )
+// Boost 1.88 made Process v2 the default; this code uses the v1 API, which this define puts back
+//  into the boost::process namespace.
+#define BOOST_PROCESS_VERSION 1
+#include <boost/process/v1.hpp>
+#else
+#include <boost/process.hpp>
+#endif
+#endif
+
+#include <Wt/WLocale.h>
+#include <Wt/WServer.h>
+#include <Wt/WIOService.h>
+#include <Wt/WApplication.h>
 
 #include "SpecUtils/Filesystem.h"
 #include "SpecUtils/StringAlgo.h"
@@ -63,7 +85,7 @@
 #include "InterSpec/AppUtils.h"
 
 #if( BUILD_AS_OSX_APP )
-#include "target/osx/macOsUtils.h" // for macOsUtils::showFileInFinder(filepath)
+#include "target/macos/macOsUtils.h" // for macOsUtils::showFileInFinder(filepath)
 #endif
 
 
@@ -171,6 +193,80 @@ namespace AppUtils
     
     return parts;
   }//std::map<std::string,std::string> split_query_str( const std::string &query )
+  
+  
+  namespace
+  {
+    const char * const sm_base32_chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  }
+  
+  
+  std::string base32_encode( const std::vector<uint8_t> &input )
+  {
+    std::string answer;
+    answer.reserve( ((input.size() + 4) / 5) * 8 );
+    
+    // Standard 5-bits-in, 8-bits-out bit accumulator; the trailing partial group is left-aligned
+    //  (zero-filled), which is what lets the decoder recover the original byte count without
+    //  padding characters.
+    uint32_t buffer = 0;
+    int nbits = 0;
+    
+    for( const uint8_t byte : input )
+    {
+      buffer = (buffer << 8) | byte;
+      nbits += 8;
+      
+      while( nbits >= 5 )
+      {
+        nbits -= 5;
+        answer += sm_base32_chars[(buffer >> nbits) & 0x1F];
+      }
+    }//for( const uint8_t byte : input )
+    
+    if( nbits > 0 )
+      answer += sm_base32_chars[(buffer << (5 - nbits)) & 0x1F];
+    
+    return answer;
+  }//std::string base32_encode( const std::vector<uint8_t> &input )
+  
+  
+  std::vector<uint8_t> base32_decode( const std::string &input )
+  {
+    // 8 base32 characters carry 5 bytes; the leftovers a partial group can legitimately produce
+    //  are 2, 4, 5 and 7 characters (1, 2, 3 and 4 bytes).  Lengths of 1, 3 and 6 (mod 8) cannot
+    //  come from any input.
+    const size_t tail = input.size() % 8;
+    if( (tail == 1) || (tail == 3) || (tail == 6) )
+      throw std::runtime_error( "base32_decode: invalid input length ("
+                                + std::to_string(input.size()) + ")" );
+    
+    std::vector<uint8_t> answer;
+    answer.reserve( (input.size() * 5) / 8 );
+    
+    uint32_t buffer = 0;
+    int nbits = 0;
+    
+    for( const char c : input )
+    {
+      const char upper = ((c >= 'a') && (c <= 'z')) ? static_cast<char>(c - 'a' + 'A') : c;
+      
+      const char * const pos = strchr( sm_base32_chars, upper );
+      if( !pos || !upper )
+        throw std::runtime_error( std::string("base32_decode: invalid character '") + c + "'" );
+      
+      buffer = (buffer << 5) | static_cast<uint32_t>( pos - sm_base32_chars );
+      nbits += 5;
+      
+      if( nbits >= 8 )
+      {
+        nbits -= 8;
+        answer.push_back( static_cast<uint8_t>( (buffer >> nbits) & 0xFF ) );
+      }
+    }//for( const char c : input )
+    
+    return answer;
+  }//std::vector<uint8_t> base32_decode( const std::string &input )
   
   /*
   vector<pair<string,string>> query_key_values( const string &query_str )
@@ -417,14 +513,33 @@ bool locate_file( string &filename, const bool is_dir,
 }//bool locate_file( ... )
   
   
+// Spawns `cmd` with the given arguments, without going through a shell.
+// Returns the child's exit status, or -1 on spawn/wait failure.
+// Avoids the shell-escaping pitfalls of system().
+static int run_no_shell( const std::string &cmd, const std::vector<std::string> &args )
+{
+  try
+  {
+    namespace bp = boost::process;
+    bp::child c( bp::search_path(cmd), bp::args(args) );
+    c.wait();
+    return c.exit_code();
+  }catch( const std::exception &e )
+  {
+    std::cerr << "run_no_shell: failed to launch '" << cmd << "': " << e.what() << "\n";
+    return -1;
+  }
+}
+
+
 bool showFileInOsFileBrowser( const std::string &filepath )
 {
   const bool isdir = SpecUtils::is_directory(filepath);
-  
+
   const string parentdir = isdir ? filepath : SpecUtils::parent_path(filepath);
   if( !SpecUtils::is_directory(parentdir) )
     return false;
-  
+
 //#if( BUILD_AS_ELECTRON_APP )
   //  TODO: we could (should?) implement this as an electron specific function in InterSpecAddOn.cpp/.h or ElectronUtils.h/.cpp; either as dedicated function, or via InterSpecAddOn::send_nodejs_message - probably dedicated function would be best
   // In node.js, we can do this via:
@@ -469,38 +584,76 @@ bool showFileInOsFileBrowser( const std::string &filepath )
     success = macOsUtils::openFinderToPath( filepath );
   else
     success = macOsUtils::showFileInFinder( filepath );
-  int rval = rval ? 0 : 1;
+  int rval = success ? 0 : 1;
   if( !success )
-  {
-    const string command = "open -R '" + filepath + "'"; //The "-R" option reveals file in Finder, with it highlighted
-    rval = system( command.c_str() );
-  }
+    rval = run_no_shell( "open", { "-R", filepath } );
 #elif( __APPLE__ )
   //  See https://chromium.googlesource.com/chromium/src/+/refs/heads/main/chrome/browser/platform_util_mac.mm for how this could/should be implemented, at least for BUILD_AS_OSX_APP
   // But the gist of it is:
   // NSString *nsstr_filepath = @(filepath.c_str());
   // NSURL *nsurl_filepath = [NSURL fileURLWithPath:nsstr_filepath];
   // [[NSWorkspace sharedWorkspace] activateFileViewerSelectingURLs:@[ nsurl_filepath ]];
-  // Should probably add to target/osx/macOsUtils.h/.mm
-  int rval = 0;
-  if( isdir )
-  {
-    const string command = "open -R '" + filepath + "'"; //The "-R" option reveals file in Finder, with it highlighted
-    rval = system( command.c_str() );
-  }else
-  {
-    const string command = "open -R '" + filepath + "'"; //The "-R" option reveals file in Finder, with it highlighted
-    rval = system( command.c_str() );
-  }
+  // Should probably add to target/macos/macOsUtils.h/.mm
+  const int rval = run_no_shell( "open", { "-R", filepath } );
 #else
   // See https://chromium.googlesource.com/chromium/src/+/refs/heads/main/chrome/browser/platform_util_linux.cc
-  #warning "xdg-open for parentdir has not been tested!"
-  const string command = "xdg-open '" + parentdir + "'";
-  const int rval = system( command.c_str() );
+  // Selecting a specific file in the file manager is not standard across Linux DEs;
+  //  open the containing directory instead.
+  const int rval = run_no_shell( "xdg-open", { parentdir } );
 #endif
   
   return (rval == 0);
 }//bool showFileInOsFileBrowser( const std::string &filepath )
+
+
+std::vector<std::string> candidate_user_data_dirs()
+{
+  std::vector<std::string> dirs;
+
+#if( defined(_WIN32) )
+  // Electron's app.getPath('userData'), and wxWidgets' GetUserDataDir().
+  try
+  {
+    dirs.push_back( SpecUtils::append_path( user_data_dir(), "InterSpec" ) );
+  }catch( std::exception & )
+  {
+  }
+#else
+  const char * const home = std::getenv( "HOME" );
+  const std::string home_dir = (home && home[0]) ? std::string( home ) : std::string();
+
+#if( defined(__APPLE__) )
+  if( !home_dir.empty() )
+  {
+    const std::string app_support = SpecUtils::append_path( home_dir, "Library/Application Support" );
+    dirs.push_back( SpecUtils::append_path( app_support, "InterSpec" ) );        // Electron
+    dirs.push_back( SpecUtils::append_path( app_support, "sandia.InterSpec" ) ); // native app, unsandboxed
+  }
+#else
+  const char * const xdg_data = std::getenv( "XDG_DATA_HOME" );
+  const char * const xdg_config = std::getenv( "XDG_CONFIG_HOME" );
+
+  const std::string data_base = (xdg_data && xdg_data[0])
+    ? std::string( xdg_data )
+    : (home_dir.empty() ? std::string() : SpecUtils::append_path( home_dir, ".local/share" ));
+  const std::string config_base = (xdg_config && xdg_config[0])
+    ? std::string( xdg_config )
+    : (home_dir.empty() ? std::string() : SpecUtils::append_path( home_dir, ".config" ));
+
+  // The wxWidgets app uses the directory the packaged Electron app did (InterSpecWxUtils::linux_user_data_dir).
+  if( !config_base.empty() )
+    dirs.push_back( SpecUtils::append_path( config_base, "InterSpec" ) );      // wxWidgets, Electron packaged
+  if( !data_base.empty() )
+    dirs.push_back( SpecUtils::append_path( data_base, "InterSpec" ) );        // plain XDG data dir
+  if( !config_base.empty() )
+    dirs.push_back( SpecUtils::append_path( config_base, "InterSpecAddOn" ) ); // Electron, development
+  if( !data_base.empty() )
+    dirs.push_back( SpecUtils::append_path( data_base, "sandia.InterSpec" ) );
+#endif
+#endif
+
+  return dirs;
+}//std::vector<std::string> candidate_user_data_dirs()
 #endif //#if( !ANDROID && !IOS && !BUILD_FOR_WEB_DEPLOYMENT )
   
   
@@ -542,19 +695,19 @@ std::string file_contents( const std::string &filename )
  */
 void getUtf8Args( int &argc, char ** &argv )
 {
+  // Nothing here may write to stdout: the stdio MCP server calls this before it takes stdout over for
+  //  the protocol, and anything buffered then would reach the client.
   LPWSTR *argvw = CommandLineToArgvW( GetCommandLineW(), &argc );
   if( !argvw )
   {
-    std::cout << "CommandLineToArgvW failed - good luck" << std::endl;
+    std::cerr << "CommandLineToArgvW failed - good luck" << std::endl;
     return ;
   }
-  
+
   argv = (char **)malloc(sizeof(char *)*argc);
-    
+
   for( int i = 0; i < argc; ++i)
   {
-    printf("Argument: %d: %ws\n", i, argvw[i]);
-  
     const std::string asutf8 = SpecUtils::convert_from_utf16_to_utf8( argvw[i] );
     argv[i] = (char *)malloc( sizeof(char)*(asutf8.size()+1) );
     strcpy( argv[i], asutf8.c_str() );
@@ -590,28 +743,83 @@ void cleanupUtf8Args( int &argc, char **&argv )
 
 
 std::string user_data_dir()
-{ 
-  //  Should we use SHGetKnownFolderPath with FOLDERID_RoamingAppData instead?
-  TCHAR ppszPath[MAX_PATH];
-  HRESULT hr = ::SHGetFolderPath( nullptr, CSIDL_APPDATA, nullptr, SHGFP_TYPE_CURRENT, ppszPath );
-  if( hr == E_FAIL ) // Folder doesnt exist, get default value?  
-    hr = ::SHGetFolderPath( nullptr, CSIDL_APPDATA, nullptr, SHGFP_TYPE_DEFAULT, ppszPath );
- 
-  if( hr != S_OK )
+{
+  // The wide-character API, so user names outside the ANSI code page survive.  The returned path
+  //  must be freed with CoTaskMemFree, whether or not the call succeeded.
+  PWSTR path = nullptr;
+  HRESULT hr = ::SHGetKnownFolderPath( FOLDERID_RoamingAppData, KF_FLAG_DEFAULT, nullptr, &path );
+  if( FAILED(hr) ) // e.g., the folder does not exist; get where it should be.
+  {
+    ::CoTaskMemFree( path );
+    path = nullptr;
+    hr = ::SHGetKnownFolderPath( FOLDERID_RoamingAppData, KF_FLAG_DONT_VERIFY, nullptr, &path );
+  }
+
+  const std::string answer = (SUCCEEDED(hr) && path) ? SpecUtils::convert_from_utf16_to_utf8( path ) : std::string();
+  ::CoTaskMemFree( path );
+
+  if( answer.empty() )
     throw runtime_error( "Couldnt get APP data directory" );
 
-  int len = MultiByteToWideChar( CP_ACP, 0, ppszPath, -1, NULL, 0 );
-  std::wstring wstr( len, 0 );
-  MultiByteToWideChar( CP_ACP, 0, ppszPath, -1, &wstr[0], len );
-
-
-  int utf8Len = WideCharToMultiByte( CP_UTF8, 0, &wstr[0], -1, NULL, 0, NULL, NULL );
-  std::string utf8Str( utf8Len, 0 );
-  WideCharToMultiByte( CP_UTF8, 0, &wstr[0], -1, &utf8Str[0], utf8Len, NULL, NULL );
-  
-  return utf8Str;
+  return answer;
 }//std::string AppUtils::user_data_dir()
 #endif
+
+void run_on_ioservice( std::function<void()> work,
+                       std::function<void()> on_session_complete )
+{
+  Wt::WApplication * const app = Wt::WApplication::instance();
+  assert( app );
+  if( !app )
+    return;
+
+  const std::string sessionId = app->sessionId();
+
+  // Qualified call bypasses WIOService::post()'s internal strand (which would
+  // otherwise serialize all background work).  See WIOService::schedule().
+  boost::asio::post( Wt::WServer::instance()->ioService(),
+    [work = std::move(work),
+     done = std::move(on_session_complete),
+     sessionId]() mutable
+  {
+    try
+    {
+      if( work )
+        work();
+    }catch( std::exception &e )
+    {
+      std::cerr << "AppUtils::run_on_ioservice worker threw: " << e.what() << std::endl;
+    }catch( ... )
+    {
+      std::cerr << "AppUtils::run_on_ioservice worker threw unknown exception" << std::endl;
+    }
+
+    Wt::WServer::instance()->post( sessionId,
+      [done = std::move(done)]()
+    {
+      // Guard the completion too, not just the worker.  Completions typically parse the work's
+      //  results and render a report template, either of which can throw; letting that escape into
+      //  Wt's event loop skips the triggerUpdate() below, so the client never learns the "please
+      //  wait" dialog was dismissed and the session appears hung.
+      try
+      {
+        if( done )
+          done();
+      }catch( std::exception &e )
+      {
+        std::cerr << "AppUtils::run_on_ioservice completion threw: " << e.what() << std::endl;
+      }catch( ... )
+      {
+        std::cerr << "AppUtils::run_on_ioservice completion threw unknown exception" << std::endl;
+      }
+
+      Wt::WApplication *session_app = Wt::WApplication::instance();
+      if( session_app )
+        session_app->triggerUpdate();
+    } );
+  } );
+}//run_on_ioservice(...)
+
 
 std::string find_localized_xml_file( const std::string &resource_base )
 {

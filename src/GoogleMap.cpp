@@ -32,15 +32,15 @@
 #include <stdexcept>
 #include <exception>
 
-#include <Wt/WResource>
-#include <Wt/WDateTime>
-#include <Wt/WGoogleMap>
-#include <Wt/WGridLayout>
-#include <Wt/WPushButton>
-#include <Wt/WApplication>
-#include <Wt/Http/Request>
-#include <Wt/Http/Response>
-#include <Wt/WContainerWidget>
+#include <Wt/WResource.h>
+#include <Wt/WDateTime.h>
+#include <Wt/WGoogleMap.h>
+#include <Wt/WGridLayout.h>
+#include <Wt/WPushButton.h>
+#include <Wt/WApplication.h>
+#include <Wt/Http/Request.h>
+#include <Wt/Http/Response.h>
+#include <Wt/WContainerWidget.h>
 
 #include "SpecUtils/SpecFile.h"
 #include "InterSpec/GoogleMap.h"
@@ -78,8 +78,8 @@ void wasClicked( const Wt::WGoogleMap::Coordinate &coord,
 class SrbGoogleMap: public Wt::WGoogleMap
 {
 public:
-  SrbGoogleMap(  const bool trackMapExtent, WContainerWidget *parent = 0) :
-    WGoogleMap( WGoogleMap::Version3, parent ),
+  SrbGoogleMap( const bool trackMapExtent ) :
+    WGoogleMap( WGoogleMap::Version3 ),
     m_center( 37.675821, -121.709863 ),  //wcjohns office
     m_dontUseSandiaKey( false ),
     m_trackMapExtent( trackMapExtent )
@@ -343,7 +343,7 @@ public:
         "self.overlay.setMap(map);"
         "var sendGpsExtent = function() {try{"
         "var ulpx = new google.maps.Point(0,0);"
-        "var lrpx = new google.maps.Point($(self).width(),$(self).height());"
+        "var lrpx = new google.maps.Point(self.offsetWidth,self.offsetHeight);"
         "var ul = overlay.getProjection().fromContainerPixelToLatLng(ulpx);"
         "var lr = overlay.getProjection().fromContainerPixelToLatLng(lrpx);"
         "if(ul!==null&&lr!==null)"
@@ -421,24 +421,20 @@ public:
       //  mechanism of Wt, and instead use the browsers.
       //app->require(jsapi, "googlemapapi");
       
-      string errorLoadingFcn = "function(jqxhr, textStatus, errorThrown){"
+      string errorLoadingFcn = "function(errorThrown){"
       "var self = " + jsRef() + ";\n"
-      "console.log('loadin google maps api error thrown: ' + errorThrown + ', and text status: ' + textStatus);"
+      "console.log('loading google maps api error: ' + errorThrown);"
       "if(self)self.appendChild(document.createTextNode(\"Error loading google maps: \" + errorThrown + \". Check internet connection, or google maps key may be invalid\"));"
       "}";
-    
-      string successfcn = "function(data,textStatus,jqXHR){ $(window).data('HasLoadedGMaps',true); }";
-      
-      
-      doJavaScript( "if(!$(window).data('HasLoadedGMaps'))"
-                   " $.ajax({url: \"" + jsapi + "\","
-                   + " dataType: \"script\""
-                   + ", cache: true"
-                   + ", timeout: 5000"
-                   + ", error: " + errorLoadingFcn
-                   + ", success: " + successfcn
-                   + " });"
-                   + " else " + initFcn + "();" );
+
+      doJavaScript( "window._IS=window._IS||{};"
+                   "if(!window._IS.HasLoadedGMaps){"
+                   "var s=document.createElement('script');"
+                   "s.src=\"" + jsapi + "\";"
+                   "s.onload=function(){window._IS.HasLoadedGMaps=true;};"
+                   "s.onerror=function(){(" + errorLoadingFcn + ")('Script load failed');};"
+                   "document.head.appendChild(s);"
+                   "}else{" + initFcn + "();}" );
       //doJavaScript( "$.getScript(\"" + jsapi + "\");" );
     }//if( flags & RenderFull )
     
@@ -448,8 +444,8 @@ public:
 
 
 
-GoogleMap::GoogleMap( const bool trackMapExtent, Wt::WContainerWidget *parent )
-  : WContainerWidget( parent ),
+GoogleMap::GoogleMap( const bool trackMapExtent )
+  : WContainerWidget(),
     m_map( 0 ),
     m_trackMapExtent( trackMapExtent ),
     m_clicked( this )
@@ -468,25 +464,23 @@ void GoogleMap::init()
   wApp->useStyleSheet( "InterSpec_resources/GoogleMap.css" );
   
   addStyleClass( "GoogleMapDiv" );
-  m_map = new SrbGoogleMap( m_trackMapExtent );
-  
-  WGridLayout *layout = new WGridLayout();
+
+  WGridLayout *layout = setLayout( std::make_unique<WGridLayout>() );
   layout->setVerticalSpacing( 0 );
   layout->setHorizontalSpacing( 0 );
   layout->setContentsMargins( 0, 0, 0, 0 );
-  setLayout( layout );
-  
-  layout->addWidget( m_map, 0, 0 );
-  m_map->clicked().connect( boost::bind( &wasClicked,
-                                        boost::placeholders::_1, boost::ref(m_clicked) ) );
+
+  m_map = layout->addWidget( std::make_unique<SrbGoogleMap>( m_trackMapExtent ), 0, 0 );
+  m_map->clicked().connect( this, [this]( const Wt::WGoogleMap::Coordinate &coord ){
+    wasClicked( coord, m_clicked );
+  } );
 
   m_mapExtents[0] = m_mapExtents[1] = m_mapExtents[2] = m_mapExtents[3] = -999.9f;
   if( !!m_map->m_mapGpsExtentFound )
-    m_map->m_mapGpsExtentFound->connect( boost::bind(&GoogleMap::updateMapGpsCoords, this,
-                                                     boost::placeholders::_1,
-                                                     boost::placeholders::_2,
-                                                     boost::placeholders::_3,
-                                                     boost::placeholders::_4 ) );
+    m_map->m_mapGpsExtentFound->connect( [this]( const double a, const double b,
+                                                 const double c, const double d ){
+      updateMapGpsCoords( a, b, c, d );
+    } );
 }//void init()
 
 void GoogleMap::updateMapGpsCoords( const double upperLat, const double leftLng,

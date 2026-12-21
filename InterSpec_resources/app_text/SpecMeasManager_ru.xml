@@ -49,15 +49,6 @@
   </message>
   <message id="smm-unsupported-document">Этот файл похож на документ и не поддерживается InterSpec.</message>
   <message id="smm-invalid-peak-csv">Загруженный файл выглядел как Peak CSV файл, но был недействительным.</message>
-  <message id="smm-file-is-drf">
-    <p style="white-space: nowrap;">
-      Этот файл похож на функцию отклика детектора.
-    </p>
-    <p style="text-align: left; white-space: nowrap;">
-      Имя: {1}
-    </p>
-   <p>Хотите использовать этот DRF?</p>
-  </message>
   <message id="smm-saved-drf-conf">
     Сохранён '{1}' для последующего использования и будет доступен в
     разделе "<em>Отн. эфф.</em>" инструмента "<em>Выбор функции отклика детектора</em>".
@@ -125,17 +116,10 @@
   <message id="smm-err-load-iso-by-nuc">Ошибка загрузки XML конфигурационного файла <em>Изотопики по нуклидам</em>: {1}</message>
   <message id="smm-err-load-xml-iso-by-nuc">Ошибка разбора конфигурационного XML: {1}{2}</message>
   <message id="smm-err-iso-by-nuc-window-title">Недействительный XML конфигурационный файл <em>Изотопики по нуклидам</em>.</message>
-  <message id="smm-ecc-curve">DRF кривой калибровки эффективности ISOCS</message>
-  <message id="smm-ecc-how-to-interpret">Как интерпретировать</message>
-  <message id="smm-ecc-far-field">DRF дальнего поля</message>
-  <message id="smm-ecc-fix-geom-total-act">Фиксированная геометрия - общая активность</message>
-  <message id="smm-ecc-fix-geom-act-cm2">Фиксированная геометрия - активность на см2</message>
-  <message id="smm-ecc-fix-geom-act-m2">Фиксированная геометрия - активность на м2</message>
-  <message id="smm-ecc-fix-geom-act-gram">Фиксированная геометрия - активность на грамм</message>
-  <message id="smm-ecc-det-diam">Диаметр детектора.</message>
-  <message id="smm-ecc-dist">Расстояние.</message>
-  <message id="smm-ecc-use-drf">Использовать DRF</message>
-  <message id="smm-ecc-error">Ошибка создания DRF из ECC: {1}</message>
+
+  <!-- Text for dialog when user drag-n-drop an ANGLE .outx file onto app -->
+
+  <!-- Text for dialog when user drag-n-drop an efficiency CSV file onto app -->
 
   <!-- Text for dialog when user drag-n-drop the Activity/Shielding fit file onto app -->
   <message id="smm-act-shield-xml">XML активности/экранирования</message>
@@ -242,7 +226,6 @@
     Используйте <b>Файловый менеджер</b> для изменения этого.
   </message>
 
-
   <!-- The visual components of the Spectrum Measurement Manager GUI -->
   <message id="smm-selected-spec-label">Выбранный спектр: </message>
   <message id="smm-disp-as-btn">Отобразить как</message>
@@ -255,7 +238,6 @@
   <message id="smm-export-btn">Экспорт...</message>
   <message id="smm-unload-btn">Выгрузить</message>
   <message id="smm-unassign-label">Отменить назначение: </message>
-
 
   <message id="smm-prev-states-window-title">Ранее сохранённые состояния</message>
   <message id="smm-err-prev-state-unexpected">Неожиданная проблема отображения доступных сохранённых состояний: {1}</message>
@@ -315,9 +297,7 @@
   <message id="musd-err-decoding-url">Ошибка декодирования URL: {1}</message>
   <message id="musd-received-urls-list">Получены URL {1} из {2}.<p>Ожидание дополнительных URL/QR-кодов</p></message>
 
-
   <message id="uid-qr-code-pic">Изображение QR-кода</message>
-  <message id="uid-no-qr-found">QR-коды не найдены ⓘ</message>
   <message id="uid-no-qr-found-title">QR-код не найден</message>
   <message id="uid-no-qr-content">
     <p>
@@ -378,4 +358,15 @@
   <message id="sfm-col-n-dets">К-во дет.</message>
   <message id="sfm-col-loaded">Загружен</message>
   <message id="sfm-col-file-rid">RID файла</message>
+  <message id="sfm-col-title">Название</message>
+  <message id="sfm-col-gam-cps">CPS гамма</message>
+  <message id="sfm-col-neut-cps">CPS нейтр.</message>
+  <message id="sfm-col-src-type">Тип спектра</message>
+  <message id="sfm-col-n-channels">Каналы</message>
+  <message id="sfm-col-instrument">Прибор</message>
+  <message id="sfm-col-serial-num">Серийный №</message>
+  <message id="sfm-col-location">Местоположение</message>
+  <message id="smm-tt-columns-menu">Выберите, какие столбцы показывать в таблице.</message>
+  <message id="smm-undo-rename-file">Переименовать файл спектра</message>
+  <message id="smm-undo-set-title">Задать название спектра</message>
 </messages>

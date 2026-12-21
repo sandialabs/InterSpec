@@ -49,15 +49,6 @@
   </message>
   <message id="smm-unsupported-document">此文件看起来是文档文件，InterSpec不支持。</message>
   <message id="smm-invalid-peak-csv">上传的文件看起来像峰CSV文件，但无效。</message>
-  <message id="smm-file-is-drf">
-    <p style="white-space: nowrap;">
-      此文件看起来是探测器响应函数。
-    </p>
-    <p style="text-align: left; white-space: nowrap;">
-      名称：{1}
-    </p>
-   <p>您想使用此DRF吗？</p>
-  </message>
   <message id="smm-saved-drf-conf">
     已保存'{1}'供以后使用，将在
     "<em>探测器响应函数选择</em>"工具的"<em>相对效率</em>"部分中可用。
@@ -125,17 +116,10 @@
   <message id="smm-err-load-iso-by-nuc">加载<em>按核素分析同位素</em>XML配置文件时出错：{1}</message>
   <message id="smm-err-load-xml-iso-by-nuc">解析配置XML时出错：{1}{2}</message>
   <message id="smm-err-iso-by-nuc-window-title">无效的<em>按核素分析同位素</em>XML配置文件。</message>
-  <message id="smm-ecc-curve">ISOCS效率校准曲线DRF</message>
-  <message id="smm-ecc-how-to-interpret">如何解释</message>
-  <message id="smm-ecc-far-field">远场DRF</message>
-  <message id="smm-ecc-fix-geom-total-act">固定几何 - 总活度</message>
-  <message id="smm-ecc-fix-geom-act-cm2">固定几何 - 每平方厘米活度</message>
-  <message id="smm-ecc-fix-geom-act-m2">固定几何 - 每平方米活度</message>
-  <message id="smm-ecc-fix-geom-act-gram">固定几何 - 每克活度</message>
-  <message id="smm-ecc-det-diam">探测器直径</message>
-  <message id="smm-ecc-dist">距离</message>
-  <message id="smm-ecc-use-drf">使用DRF</message>
-  <message id="smm-ecc-error">从ECC创建DRF时出错：{1}</message>
+
+  <!-- Text for dialog when user drag-n-drop an ANGLE .outx file onto app -->
+
+  <!-- Text for dialog when user drag-n-drop an efficiency CSV file onto app -->
 
   <!-- Text for dialog when user drag-n-drop the Activity/Shielding fit file onto app -->
   <message id="smm-act-shield-xml">活度/屏蔽XML</message>
@@ -242,7 +226,6 @@
     使用<b>文件管理器</b>更改此设置。
   </message>
 
-
   <!-- The visual components of the Spectrum Measurement Manager GUI -->
   <message id="smm-selected-spec-label">已选择的谱：</message>
   <message id="smm-disp-as-btn">显示为</message>
@@ -255,7 +238,6 @@
   <message id="smm-export-btn">导出...</message>
   <message id="smm-unload-btn">卸载</message>
   <message id="smm-unassign-label">取消分配：</message>
-
 
   <message id="smm-prev-states-window-title">先前存储的状态</message>
   <message id="smm-err-prev-state-unexpected">显示可用保存状态时出现意外问题：{1}</message>
@@ -315,9 +297,7 @@
   <message id="musd-err-decoding-url">解码URL时出错：{1}</message>
   <message id="musd-received-urls-list">已收到{2}个url中的{1}个。<p>等待更多URL/QR码</p></message>
 
-
   <message id="uid-qr-code-pic">QR码图片</message>
-  <message id="uid-no-qr-found">未找到QR码 ⓘ</message>
   <message id="uid-no-qr-found-title">未找到QR码</message>
   <message id="uid-no-qr-content">
     <p>
@@ -378,5 +358,16 @@
   <message id="sfm-col-n-dets">探测器数</message>
   <message id="sfm-col-loaded">已加载</message>
   <message id="sfm-col-file-rid">文件RID</message>
+  <message id="sfm-col-title">标题</message>
+  <message id="sfm-col-gam-cps">伽马计数率</message>
+  <message id="sfm-col-neut-cps">中子计数率</message>
+  <message id="sfm-col-src-type">谱类型</message>
+  <message id="sfm-col-n-channels">道数</message>
+  <message id="sfm-col-instrument">仪器</message>
+  <message id="sfm-col-serial-num">序列号</message>
+  <message id="sfm-col-location">位置</message>
+  <message id="smm-tt-columns-menu">选择表格中显示的列。</message>
+  <message id="smm-undo-rename-file">重命名谱文件</message>
+  <message id="smm-undo-set-title">设置谱标题</message>
 </messages>
 

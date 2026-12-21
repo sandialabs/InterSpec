@@ -41,35 +41,34 @@
 #pragma warning(disable:4244) // warning C4244: 'initializing' : conversion from 'std::streamoff' to 'size_t', possible loss of data
 #pragma warning(disable:4308) // warning C4308: negative integral constant converted to unsigned type
 
-#include <boost/any.hpp>
+#include <Wt/WAny.h>
 #include <boost/system/error_code.hpp>
 
-#include <Wt/WText>
-#include <Wt/Utils>
-#include <Wt/WLabel>
-#include <Wt/WAnchor>
-#include <Wt/WString>
-#include <Wt/Dbo/Dbo>
-#include <Wt/WServer>
-#include <Wt/WIconPair>
-#include <Wt/WTreeView>
-#include <Wt/WGroupBox>
-#include <Wt/WResource>
-#include <Wt/WDateTime>
-#include <Wt/WPushButton>
-#include <Wt/WGridLayout>
-#include <Wt/WModelIndex>
-#include <Wt/WFileUpload>
-#include <Wt/WButtonGroup>
-#include <Wt/WRadioButton>
-#include <Wt/WApplication>
-#include <Wt/WProgressBar>
-#include <Wt/Http/Response>
-#include <Wt/WItemDelegate>
-#include <Wt/WBorderLayout>
-#include <Wt/Dbo/WtSqlTraits>
-#include <Wt/WContainerWidget>
-#include <Wt/WAbstractItemModel>
+#include <Wt/WText.h>
+#include <Wt/Utils.h>
+#include <Wt/WLabel.h>
+#include <Wt/WAnchor.h>
+#include <Wt/WString.h>
+#include <Wt/Dbo/Dbo.h>
+#include <Wt/WServer.h>
+#include <Wt/WIconPair.h>
+#include <Wt/WTreeView.h>
+#include <Wt/WResource.h>
+#include <Wt/WDateTime.h>
+#include <Wt/WPushButton.h>
+#include <Wt/WGridLayout.h>
+#include <Wt/WModelIndex.h>
+#include <Wt/WFileUpload.h>
+#include <Wt/WButtonGroup.h>
+#include <Wt/WRadioButton.h>
+#include <Wt/WApplication.h>
+#include <Wt/WProgressBar.h>
+#include <Wt/Http/Response.h>
+#include <Wt/WItemDelegate.h>
+#include <Wt/WBorderLayout.h>
+#include <Wt/Dbo/WtSqlTraits.h>
+#include <Wt/WContainerWidget.h>
+#include <Wt/WAbstractItemModel.h>
 
 #include "InterSpec/PeakDef.h"
 #include "SpecUtils/SpecFile.h"
@@ -101,13 +100,13 @@ namespace
 {
   bool is_close_to_int( double t )
   {
-    return (fabs(t-floor(t)) < 0.01 );
+    return (fabs(t-floor(t)) < 0.01);
   }
   
   void giveMessageToApp( const string msg,
                         const WarningWidget::WarningMsgLevel level )
   {
-    passMessage( msg, level );
+    passMessage( msg, level);
     if( wApp )  //wApp should aways be valid here
       wApp->triggerUpdate();
   }
@@ -120,7 +119,7 @@ namespace
   {
     WServer *server = WServer::instance();  //can this ever be NULL?
     if( server )
-      server->post( appId, boost::bind( &giveMessageToApp, msg, level ) );
+      server->post( appId, [msg, level](){ giveMessageToApp( msg, level); } );
   }
   
   const char * const error_saving_spectrum_msg
@@ -137,6 +136,61 @@ namespace
                                 " database in mutliple sessions, becareful you"
                                 " dont over-write work in one session from"
                                 " another.";
+  
+  /** A file-system safe stem for naming a temporary file after a files display name, which the user
+   can edit, so may contain path separators, or characters not allowed in file names.
+   */
+  string temp_file_stem( const string &display_name )
+  {
+    string stem;
+    for( const char c : display_name )
+    {
+      const bool ok = ((c >= 'a') && (c <= 'z')) || ((c >= 'A') && (c <= 'Z'))
+                      || ((c >= '0') && (c <= '9')) || (c == '.') || (c == '-') || (c == '_');
+      stem += (ok ? c : '_');
+      if( stem.size() >= 64 )
+        break;
+    }
+    return stem;
+  }//temp_file_stem(...)
+  
+  
+  /** Count rate, or a negative value if `time` is not positive. */
+  double count_rate( const double counts, const double time )
+  {
+    return (time > 0.0) ? (counts / time) : -1.0;
+  }
+  
+  /** The source type all of a files samples share, or Unknown. */
+  SpecUtils::SourceType common_source_type( const SpectraFileHeader &header )
+  {
+    if( header.m_samples.empty() )
+      return SpecUtils::SourceType::Unknown;
+    
+    const SpecUtils::SourceType type = header.m_samples.front().spectra_type;
+    for( const SpectraHeader &sample : header.m_samples )
+    {
+      if( sample.spectra_type != type )
+        return SpecUtils::SourceType::Unknown;
+    }
+    
+    return type;
+  }//common_source_type(...)
+  
+  /** Unknown source type gives an empty string, to keep the table uncluttered. */
+  WString source_type_str( const SpecUtils::SourceType type )
+  {
+    switch( type )
+    {
+      case SpecUtils::SourceType::IntrinsicActivity: return WString::tr("intrinsic-activity");
+      case SpecUtils::SourceType::Calibration:       return WString::tr("Calibration");
+      case SpecUtils::SourceType::Background:        return WString::tr("Background");
+      case SpecUtils::SourceType::Foreground:        return WString::tr("Foreground");
+      case SpecUtils::SourceType::Unknown:           break;
+    }//switch( type )
+    
+    return WString();
+  }//source_type_str(...)
 }//namespace
 
 
@@ -145,6 +199,7 @@ namespace
 SpectraHeader::SpectraHeader()
 {
   live_time = real_time = 0.0;
+  gamma_live_time_ = neutron_live_time_ = 0.0f;
   contained_neutron_ = false;
   sample_number = -1;
   gamma_counts_ = neutron_counts_ = 0.0;
@@ -155,13 +210,15 @@ SpectraHeader::SpectraHeader()
 
 SpectraHeader::SpectraHeader( const std::vector<std::shared_ptr<const SpecUtils::Measurement>> &sample_measurements )
 {
-  init( sample_measurements );
+  init( sample_measurements);
 }
 
 
 void SpectraHeader::init( const std::vector<std::shared_ptr<const SpecUtils::Measurement>> &measurements )
 {
+  title.clear();
   live_time = real_time = 0.0;
+  gamma_live_time_ = neutron_live_time_ = 0.0f;
   contained_neutron_ = false;
   sample_number = -1;
   gamma_counts_ = neutron_counts_ = 0.0;
@@ -171,14 +228,19 @@ void SpectraHeader::init( const std::vector<std::shared_ptr<const SpecUtils::Mea
   for( const std::shared_ptr<const SpecUtils::Measurement> &m : measurements )
   {
     live_time += m->live_time();
-    real_time += m->live_time();
+    real_time += m->real_time();
+    if( m->num_gamma_channels() > 0 )
+      gamma_live_time_ += m->live_time();
+    neutron_live_time_ += m->neutron_live_time();
+    if( title.empty() )
+      title = m->title();
     contained_neutron_ |= m->contained_neutron();
     gamma_counts_ += m->gamma_count_sum();
     neutron_counts_ += m->neutron_counts_sum();
-    detector_names.push_back( m->detector_name() );
-    detector_numbers_.push_back( m->detector_number() );
+    detector_names.push_back( m->detector_name());
+    detector_numbers_.push_back( m->detector_number());
     spectra_type = m->source_type();
-    if( m->derived_data_properties() )
+    if( SpecMeas::is_derived_sample_data( *m ) )
       is_derived_data = true;
 
     for( size_t i = 0; i < m->remarks().size(); ++i )
@@ -187,22 +249,22 @@ void SpectraHeader::init( const std::vector<std::shared_ptr<const SpecUtils::Mea
         remarks += ", ";
       string thisRemark = m->remarks()[i];
 
-      size_t pos = thisRemark.find( m->detector_name() );
+      size_t pos = thisRemark.find( m->detector_name());
       if( pos != string::npos )
-        thisRemark.erase( pos, m->detector_name().length() );
+        thisRemark.erase( pos, m->detector_name().length());
 
-      pos = thisRemark.find( "Speed" );
+      pos = thisRemark.find( "Speed");
       if( pos != string::npos )
       {
-        size_t end = thisRemark.find_first_not_of( "= \t", pos+5 );
-        thisRemark.erase( pos, end-pos );
+        size_t end = thisRemark.find_first_not_of( "= \t", pos+5);
+        thisRemark.erase( pos, end-pos);
       }//if( pos != string::npos )
 
-      pos = thisRemark.find( "Survey" );
+      pos = thisRemark.find( "Survey");
       if( pos != string::npos )
       {
-        size_t end = thisRemark.find_first_not_of( " \t=", pos+6 );
-        thisRemark.erase( pos, end-pos );
+        size_t end = thisRemark.find_first_not_of( " \t=", pos+6);
+        thisRemark.erase( pos, end-pos);
       }//if( pos != string::npos )
     }//for( const string &s : m->remarks )
 
@@ -210,10 +272,10 @@ void SpectraHeader::init( const std::vector<std::shared_ptr<const SpecUtils::Mea
     // we arent filling in a new different value
 
     char buffer[32];
-    snprintf( buffer, sizeof(buffer), "%.1f m/s", m->speed() );
+    snprintf( buffer, sizeof(buffer), "%.1f m/s", m->speed());
     speed_ = buffer;
     sample_number = m->sample_number();
-    start_time = WDateTime::fromPosixTime( to_ptime( m->start_time() ) );
+    start_time = WDateTime::fromTime_t( std::chrono::system_clock::to_time_t( m->start_time() ));
   }//for( std::shared_ptr<const SpecUtils::Measurement> &m : measurements )
 
   live_time /= measurements.size();
@@ -229,18 +291,22 @@ SpectraHeader::~SpectraHeader()
 SpectraFileHeader::SpectraFileHeader( bool keepInMemmory,
                                       InterSpec *viewer )
 {
-  assert( viewer );
+  assert( viewer);
   m_viewer = viewer;
   m_sql = viewer->sql();
   m_fileSystemLocation = "";
   m_totalLiveTime = m_totalRealTime = 0.0;
   m_totalGammaCounts = m_totalNeutronCounts = 0.0;
+  m_totalNeutronLiveTime = 0.0f;
   m_numDetectors = -1;
   m_hasNeutronDetector = false;
+  m_numChannels = 0;
   m_keepCache = keepInMemmory;
   m_user = viewer->user();
   m_modifiedSinceDecode = false;
   m_candidateForSavingToDb = true;
+  m_userStateDbId = -1;
+  m_userStateDbIdSetDirectly = false;
   m_app = wApp;
   if( m_app )
     m_appId = m_app->sessionId();
@@ -255,7 +321,7 @@ SpectraFileHeader::~SpectraFileHeader() noexcept(true)
     std::shared_ptr<SpecMeas> memObj;
     
     {
-      RecursiveLock lock( m_mutex );
+      RecursiveLock lock( m_mutex);
       m_aboutToBeDeletedConnection.disconnect();
       memObj = m_weakMeasurmentPtr.lock();
       fileSystemLocation = m_fileSystemLocation;
@@ -263,9 +329,9 @@ SpectraFileHeader::~SpectraFileHeader() noexcept(true)
   
     if( fileSystemLocation.size() )
     {
-      const bool status = SpecUtils::remove_file( fileSystemLocation );;
+      const bool status = SpecUtils::remove_file( fileSystemLocation);;
       if( !status )
-        throw runtime_error( m_fileSystemLocation + " didn't exist to delete" );
+        throw runtime_error( m_fileSystemLocation + " didn't exist to delete");
     }// if we should delete the file
   }catch( ... )
   {
@@ -281,23 +347,23 @@ std::shared_ptr<SpecMeas> SpectraFileHeader::resetFromDatabase(
   Dbo::ptr<UserFileInDbData> dbdata;
   
   {//begin interaction with Database
-    DataBaseUtils::DbTransaction transaction( *m_sql );
+    DataBaseUtils::DbTransaction transaction( *m_sql);
     
     if( !info || info->filedata.size() < 1 )
       throw runtime_error( "SpectraFileHeader::resetFromDatabase(...):"
-                           "No UserFileInDbData for this UserFileInDb" );
+                           "No UserFileInDbData for this UserFileInDb");
   
     dbdata = m_sql->session()->find<UserFileInDbData>()
                              .where( "UserFileInDb_id = ?" )
-                             .bind( info->filedata.front().id() );
+                             .bind( info->filedata.front().id());
     transaction.commit();
   }//end interaction with Database
  
-  RecursiveLock lock( m_mutex );
+  RecursiveLock lock( m_mutex);
   std::shared_ptr<SpecMeas> memobj = dbdata->decodeSpectrum();
-  setMeasurmentInfo( memobj );
+  setMeasurmentInfo( memobj);
   
-  m_displayName = SpecUtils::filename( info->filename );
+  m_displayName = SpecUtils::filename( info->filename);
   m_uploadTime = info->uploadTime;
   m_modifiedSinceDecode = info->userHasModified;
   
@@ -319,7 +385,7 @@ bool SpectraFileHeader::candidateForSavingToDb() const
 
 bool SpectraFileHeader::shouldSaveToDb() const
 {
-  return (m_candidateForSavingToDb && m_user );
+  return (m_candidateForSavingToDb && m_user);
 }
 
 void SpectraFileHeader::setDbEntry( Wt::Dbo::ptr<UserFileInDb> entry )
@@ -327,29 +393,33 @@ void SpectraFileHeader::setDbEntry( Wt::Dbo::ptr<UserFileInDb> entry )
   Dbo::ptr<UserFileInDb> initialentry;
   
   {
-    RecursiveLock lock( m_mutex );
+    RecursiveLock lock( m_mutex);
     if( m_fileDbEntry == entry )
       return;
     initialentry = m_fileDbEntry;
     m_fileDbEntry.reset();
   }
   
-  if( initialentry )
+  if( initialentry && !initialentry.isTransient() )
   {
-    DataBaseUtils::DbTransaction transaction( *m_sql );
-    initialentry.remove();
+    // Remove the previous entry, unless it belongs to a saved state, in which case only the state may remove it.
+    DataBaseUtils::DbTransaction transaction( *m_sql);
+    Dbo::ptr<UserFileInDb> current = m_sql->session()->find<UserFileInDb>()
+                                      .where( "id = ?" ).bind( initialentry.id() ).resultValue();
+    if( current && !UserFileInDb::isOwnedByState( current, *m_sql->session() ) )
+      current.remove();
     transaction.commit();
-  }//if( m_fileDbEntry )
+  }//if( initialentry )
   
   if( entry && entry.id() < 0 )
   {
-    DataBaseUtils::DbTransaction transaction( *m_sql );
-    m_sql->session()->add( entry );
+    DataBaseUtils::DbTransaction transaction( *m_sql);
+    m_sql->session()->add( entry);
     transaction.commit();
   }//if( entry && entry.isTransient() )
   
   {
-    RecursiveLock lock( m_mutex );
+    RecursiveLock lock( m_mutex);
     m_fileDbEntry = entry;
   }
 }//void setDbEntry( Wt::Dbo::ptr<UserFileInDb> entry )
@@ -357,7 +427,7 @@ void SpectraFileHeader::setDbEntry( Wt::Dbo::ptr<UserFileInDb> entry )
 
 void SpectraFileHeader::clearDbEntry()
 {
-  RecursiveLock lock( m_mutex );
+  RecursiveLock lock( m_mutex);
   m_fileDbEntry.reset();
 }
 
@@ -368,17 +438,91 @@ Wt::Dbo::ptr<UserFileInDb> SpectraFileHeader::dbEntry()
 }//Wt::Dbo::ptr<UserFileInDb> dbEntry()
 
 
+Wt::Dbo::ptr<UserFileInDb> SpectraFileHeader::writableDbEntry( bool &wasStateRow ) const
+{
+  wasStateRow = false;
+  
+  Dbo::ptr<UserFileInDb> entry;
+  string uuid;
+  {
+    RecursiveLock lock( m_mutex);
+    entry = m_fileDbEntry;
+    uuid = m_uuid;
+  }
+  
+  if( !entry )
+    return entry;
+  
+  Dbo::ptr<UserFileInDb> standalone;
+  
+  {//begin interact with database
+    DataBaseUtils::DbTransaction transaction( *m_sql);
+    Wt::Dbo::Session &session = *m_sql->session();
+    
+    // A transient entry has been deleted from the database (e.g., its state was removed)
+    if( entry.isTransient() )
+    {
+      entry.reset();
+    }else
+    {
+      entry = session.find<UserFileInDb>().where( "id = ?" ).bind( entry.id() ).resultValue();
+      wasStateRow = (entry && UserFileInDb::isOwnedByState( entry, session ));
+    }
+    
+    // When disconnecting from a saved states entry, reuse this files most recent standalone entry, if
+    //  there is one, so that repeatedly working from a state (e.g., resuming the end-of-session state
+    //  each time the app starts) doesnt keep adding entries to the database.
+    //  An entry imported from a package is never reused this way: it holds work from elsewhere, that the
+    //  user has not chosen to carry on from, which this would silently overwrite.
+    if( wasStateRow && !uuid.empty() && m_user )
+    {
+      Dbo::collection<Dbo::ptr<UserFileInDb>> candidates = session.find<UserFileInDb>()
+        .where( "InterSpecUser_id = ? AND UUID = ? AND IsPartOfSaveState = 0 AND SnapshotParent_id IS NULL"
+                " AND (SessionID IS NULL OR SessionID != ?)" )
+        .bind( m_user.id() )
+        .bind( uuid )
+        .bind( std::string( UserFileInDb::sm_importedSessionId ) )
+        .orderBy( "id desc" )
+        .limit( 5 );
+      const vector<Dbo::ptr<UserFileInDb>> rows( candidates.begin(), candidates.end() );
+      
+      for( const Dbo::ptr<UserFileInDb> &row : rows )
+      {
+        if( !UserFileInDb::isOwnedByState( row, session ) )
+        {
+          standalone = row;
+          break;
+        }
+      }//for( const Dbo::ptr<UserFileInDb> &row : rows )
+    }//if( wasStateRow && !uuid.empty() && m_user )
+    
+    transaction.commit();
+  }//end interact with database
+  
+  if( !entry || wasStateRow )
+  {
+    // The entry was removed from the database, or belongs to a saved state; either way we need a
+    //  standalone entry for this file - we will never write to a saved states entry.
+    RecursiveLock lock( m_mutex);
+    m_fileDbEntry = standalone;
+    return standalone;
+  }//if( !entry || wasStateRow )
+  
+  return entry;
+}//Wt::Dbo::ptr<UserFileInDb> writableDbEntry( bool &wasStateRow ) const
+
+
 void SpectraFileHeader::setBasicFileInDbInfo( UserFileInDb *info ) const
 {
-  RecursiveLock lock( m_mutex );
+  RecursiveLock lock( m_mutex);
   
   info->user = m_user;
   info->uuid = m_uuid;
   if( static_cast<int>(info->uuid.length()) > UserFileInDb::sm_maxUuidLength )
-    info->uuid = info->uuid.substr( 0, UserFileInDb::sm_maxUuidLength );
+    info->uuid = info->uuid.substr( 0, UserFileInDb::sm_maxUuidLength);
   info->sessionID       = m_appId;
-  if( static_cast<int>(info->uuid.length()) > UserFileInDb::sm_maxSessionIdLength )
-    info->sessionID = info->sessionID.substr( 0, UserFileInDb::sm_maxSessionIdLength );
+  if( static_cast<int>(info->sessionID.length()) > UserFileInDb::sm_maxSessionIdLength )
+    info->sessionID = info->sessionID.substr( 0, UserFileInDb::sm_maxSessionIdLength);
   
   info->filename      = m_displayName; //meas->filename();
   info->uploadTime    = m_uploadTime;
@@ -418,7 +562,7 @@ void SpectraFileHeader::saveToDatabaseFromTempFileWorker() const
     try
     {
       {
-        DataBaseUtils::DbTransaction transaction( *m_sql );
+        DataBaseUtils::DbTransaction transaction( *m_sql);
         m_fileDbEntry.reread();
         transaction.commit();
       }
@@ -444,7 +588,7 @@ void SpectraFileHeader::saveToDatabaseFromTempFileWorker() const
   
   
   if( !m_appId.empty() && msg.size() )
-    postMessageToApp( msg, level, m_appId );
+    postMessageToApp( msg, level, m_appId);
 }//saveToDatabaseFromTempFileWorker(...)
 
 
@@ -457,7 +601,7 @@ void SpectraFileHeader::saveToDatabaseWorker(
   
   try
   {
-    SpectraFileHeader::saveToDatabase( measurment, header );
+    SpectraFileHeader::saveToDatabase( measurment, header);
   }catch( FileToLargeForDbException &e )
   {
     msg = error_saving_spectrum_size_msg;
@@ -468,13 +612,13 @@ void SpectraFileHeader::saveToDatabaseWorker(
     try
     {
       {
-        DataBaseUtils::DbTransaction transaction( *(header->m_sql) );
+        DataBaseUtils::DbTransaction transaction( *(header->m_sql));
         
         header->m_fileDbEntry.reread();
         transaction.commit();
       }
     
-      SpectraFileHeader::saveToDatabase( measurment, header );
+      SpectraFileHeader::saveToDatabase( measurment, header);
       
       msg = error_saving_spectrum_stale_msg;
       level = WarningWidget::WarningMsgInfo;
@@ -493,7 +637,7 @@ void SpectraFileHeader::saveToDatabaseWorker(
   }//try / catch
   
   if( !header->m_appId.empty() && msg.size() )
-    postMessageToApp( msg, level, header->m_appId );
+    postMessageToApp( msg, level, header->m_appId);
 }//void saveToDatabaseWorker( std::shared_ptr<SpecMeas> measurment )
 
 
@@ -502,71 +646,67 @@ void SpectraFileHeader::saveToDatabaseFromTempFile() const
   Dbo::ptr<UserFileInDb> fileDbEntry;
   
   {//begin locked section
-    RecursiveLock lock( m_mutex );
+    RecursiveLock lock( m_mutex);
     if( !shouldSaveToDb() )
       return;
 
     if( m_fileSystemLocation.empty() )
       throw runtime_error( "SpectraFileHeader::saveToDatabaseFromTempFile():"
                            " no cached file");
-    
-    fileDbEntry = m_fileDbEntry;
   }//end locked section
+  
+  // Grab a fresh copy of the entry (there is a chance m_fileDbEntry has gone stale), or if it belongs to
+  //  a saved state, disconnect from it, and we'll create a new standalone entry below (we cant check if
+  //  the file has been modified since the state was saved, as it isnt in memory).
+  bool wasStateRow = false;
+  fileDbEntry = writableDbEntry( wasStateRow );
   
   Dbo::ptr<UserFileInDbData> data;
 
-  //There is a chance m_fileDbEntry has gone stale
   vector< Dbo::ptr<UserFileInDbData> > files;
   if( fileDbEntry )
   {
-    DataBaseUtils::DbTransaction transaction( *m_sql );
-    
-    //grab a fresh copy of fileDbEntry to avoid any thread safety issues
-    fileDbEntry = m_sql->session()->find<UserFileInDb>()
-                                  .where( "id = ?" )
-                                  .bind( fileDbEntry.id() );
-    if( fileDbEntry )
-      std::copy( fileDbEntry->filedata.begin(), fileDbEntry->filedata.end(),
-                  std::back_inserter(files) );
-    
+    DataBaseUtils::DbTransaction transaction( *m_sql);
+    std::copy( fileDbEntry->filedata.begin(), fileDbEntry->filedata.end(),
+                std::back_inserter(files));
     transaction.commit();
-  }//if( m_fileDbEntry )
+  }//if( fileDbEntry )
 
   if( files.size() )
   {
     data = files[0];
-    DataBaseUtils::DbTransaction transaction( *m_sql );
+    DataBaseUtils::DbTransaction transaction( *m_sql);
     fileDbEntry.modify()->serializeTime = WDateTime::currentDateTime();
     transaction.commit();
   }else
   {
-    DataBaseUtils::DbTransaction transaction( *m_sql );
-    UserFileInDb *info = new UserFileInDb();
-    setBasicFileInDbInfo( info );
-    fileDbEntry = m_sql->session()->add( info );
-    
-    UserFileInDbData *dataptr = new UserFileInDbData();
-    dataptr->fileInfo = fileDbEntry;
-    data = m_sql->session()->add( dataptr );
+    DataBaseUtils::DbTransaction transaction( *m_sql);
+    auto infoOwned = std::make_unique<UserFileInDb>();
+    setBasicFileInDbInfo( infoOwned.get());
+    fileDbEntry = m_sql->session()->add( std::move(infoOwned));
+
+    auto dataptrOwned = std::make_unique<UserFileInDbData>();
+    dataptrOwned->fileInfo = fileDbEntry;
+    data = m_sql->session()->add( std::move(dataptrOwned));
     transaction.commit();
   }//if( m_fileDbEntry )
   
   
   try
   {
-    DataBaseUtils::DbTransaction transaction( *m_sql );
+    DataBaseUtils::DbTransaction transaction( *m_sql);
     data = m_sql->session()->find<UserFileInDbData>()
                             .where( "UserFileInDb_id = ?" )
-                            .bind( data.id() );
+                            .bind( data.id());
     if( data )
       data.modify()->setFileData( m_fileSystemLocation,
-                               UserFileInDbData::sm_defaultSerializationFormat );
+                               UserFileInDbData::sm_defaultSerializationFormat);
     transaction.commit();
   }catch( FileToLargeForDbException &e )
   {
     try
     {
-      DataBaseUtils::DbTransaction transaction( *m_sql );
+      DataBaseUtils::DbTransaction transaction( *m_sql);
       if( data )
         data.remove();
       if( fileDbEntry )
@@ -576,7 +716,7 @@ void SpectraFileHeader::saveToDatabaseFromTempFile() const
     }catch(...){}
     
     {
-      RecursiveLock lock( m_mutex );
+      RecursiveLock lock( m_mutex);
       m_fileDbEntry = fileDbEntry;
     }
     
@@ -586,7 +726,7 @@ void SpectraFileHeader::saveToDatabaseFromTempFile() const
   {
     try
     {
-      DataBaseUtils::DbTransaction transaction( *m_sql );
+      DataBaseUtils::DbTransaction transaction( *m_sql);
       if( data )
         data.remove();
       if( fileDbEntry )
@@ -596,17 +736,17 @@ void SpectraFileHeader::saveToDatabaseFromTempFile() const
     }catch(...){}
     
     {
-      RecursiveLock lock( m_mutex );
+      RecursiveLock lock( m_mutex);
       m_fileDbEntry = fileDbEntry;
     }
     
     cerr << "SpectraFileHeader::saveToDatabaseFromTempFile: caught: " << e.what() << endl;
-    throw runtime_error( e.what() );
+    throw runtime_error( e.what());
   }//try / catch
 
   
   {
-    RecursiveLock lock( m_mutex );
+    RecursiveLock lock( m_mutex);
     m_fileDbEntry = fileDbEntry;
   }
   
@@ -619,27 +759,27 @@ void SpectraFileHeader::saveToDatabaseFromTempFile() const
 void SpectraFileHeader::saveToDatabase( std::shared_ptr<SpecMeas> meas,
                                         std::shared_ptr<SpectraFileHeader> header )
 {
-  header->saveToDatabase( meas );
+  header->saveToDatabase( meas);
 }
 
 void SpectraFileHeader::saveToDatabase( std::shared_ptr<const SpecMeas> input ) const
 {
   if( !input )
-    throw runtime_error( "\n\n\nSpectraFileHeader::saveToDatabase(): !input" );
+    throw runtime_error( "\n\n\nSpectraFileHeader::saveToDatabase(): !input");
   
   Wt::log("info") << "Saving '" << input->filename() << " to DB.";
   
   std::shared_ptr<const SpecMeas> meas;
  
   {
-    RecursiveLock lock( m_mutex );
+    RecursiveLock lock( m_mutex);
     meas = m_weakMeasurmentPtr.lock();
   
     if( !m_weakMeasurmentPtr.expired() && meas != m_weakMeasurmentPtr.lock() )
-      throw runtime_error( "SpectraFileHeader::saveToDatabase(): meas != m_weakMeasurmentPtr" );
+      throw runtime_error( "SpectraFileHeader::saveToDatabase(): meas != m_weakMeasurmentPtr");
   
     if( !m_user || !m_user.session() )
-      throw runtime_error( "SpectraFileHeader::saveToDatabase(): !m_user || !m_user.session()" );
+      throw runtime_error( "SpectraFileHeader::saveToDatabase(): !m_user || !m_user.session()");
   }
   
   //In principle we should take a recursive mutex lock on meas for this entire function
@@ -647,7 +787,7 @@ void SpectraFileHeader::saveToDatabase( std::shared_ptr<const SpecMeas> input ) 
   
 #if( PERFORM_DEVELOPER_CHECKS && SpecUtils_ENABLE_EQUALITY_CHECKS )
   {//begin code block to do check
-    string filepath = SpecUtils::temp_file_name("DevTestSaveToDb", InterSpecApp::tempDirectory() );
+    string filepath = SpecUtils::temp_file_name("DevTestSaveToDb", InterSpecApp::tempDirectory());
     const string filename = filepath + ".n42";
     
     bool written = false;
@@ -655,112 +795,107 @@ void SpectraFileHeader::saveToDatabase( std::shared_ptr<const SpecMeas> input ) 
     {
 #ifdef _WIN32
       const std::wstring wfilename = SpecUtils::convert_from_utf8_to_utf16(filename);
-      ofstream output( wfilename.c_str(), ios::binary | ios::out );
+      ofstream output( wfilename.c_str(), ios::binary | ios::out);
 #else
-      ofstream output( filename.c_str(), ios::binary | ios::out );
+      ofstream output( filename.c_str(), ios::binary | ios::out);
 #endif
       if( !output.is_open() )
       {
-        log_developer_error( __func__, "Failed to open temp output file" );
+        log_developer_error( __func__, "Failed to open temp output file");
       }else
       {
-        written = meas->write_2012_N42( output );
+        written = meas->write_2012_N42( output);
         if( !written )
-          log_developer_error( __func__, "Failed to write write_2012_N42" );
+          log_developer_error( __func__, "Failed to write write_2012_N42");
       }
     }
     
     if( written )
     {
       SpecMeas newmeas;
-      const bool read = newmeas.load_N42_file( filename );
+      const bool read = newmeas.load_N42_file( filename);
       
       if( !read )
       {
-        log_developer_error( __func__, "Failed to re-read in 2012 N42 file" );
+        log_developer_error( __func__, "Failed to re-read in 2012 N42 file");
       }else
       {
-        newmeas.set_filename( meas->filename() );
+        newmeas.set_filename( meas->filename());
         try
         {
-          SpecMeas::equalEnough( *meas, newmeas );
+          SpecMeas::equalEnough( *meas, newmeas);
           
           cout << "Saving SpecMeas to file and reading it back in worked" << endl;
         }catch( std::exception &e )
         {
           log_developer_error( __func__,
-                               ("Failed check comparing re-serialized SpecMeas object: " + string(e.what())).c_str() );
+                               ("Failed check comparing re-serialized SpecMeas object: " + string(e.what())).c_str());
         }
       }
     }//if( written )
     
-    SpecUtils::remove_file( filename );
+    SpecUtils::remove_file( filename);
   }//end code block to do check
 #endif //#if( PERFORM_DEVELOPER_CHECKS )
-  
-  Wt::Dbo::ptr<UserFileInDb> fileDbEntry;
   
   bool modifiedSinceDecode;
   
   {
-    RecursiveLock lock( m_mutex );
+    RecursiveLock lock( m_mutex);
     modifiedSinceDecode = m_modifiedSinceDecode = meas->modified_since_decode();
-    fileDbEntry = m_fileDbEntry;
   }
   
+  // If we are connected to an entry that belongs to a saved state, we will disconnect from it, and
+  //  (if there are changes since the state was saved or loaded) create a new standalone entry.
+  bool wasStateRow = false;
+  Wt::Dbo::ptr<UserFileInDb> fileDbEntry = writableDbEntry( wasStateRow );
+  
+  if( wasStateRow )
+  {
+    bool modified;
+    {
+      RecursiveLock lock( m_mutex);
+      modified = meas->modified();
+    }
+    
+    if( !modified )
+      return;
+  }//if( wasStateRow )
   
   if( !fileDbEntry || fileDbEntry.isTransient() )
   {
-    UserFileInDb *info = new UserFileInDb();
-    Dbo::ptr<UserFileInDb> info_dbo_ptr( info );
-    setBasicFileInDbInfo( info );  //takes lock of m_mutex during execution
-    UserFileInDbData *data = new UserFileInDbData();
-    Dbo::ptr<UserFileInDbData> data_dbo_ptr( data );
+    auto infoOwned = std::make_unique<UserFileInDb>();
+    setBasicFileInDbInfo( infoOwned.get());  //takes lock of m_mutex during execution
+    auto dataOwned = std::make_unique<UserFileInDbData>();
+    UserFileInDbData *data = dataOwned.get();
     
     try
     {
-      data->setFileData( meas, UserFileInDbData::sm_defaultSerializationFormat );
+      data->setFileData( meas, UserFileInDbData::sm_defaultSerializationFormat);
     }catch( FileToLargeForDbException &e )
     {
       throw e;
     }catch( std::exception &e )
     {
-      throw runtime_error( e.what() );
+      throw runtime_error( e.what());
     }//try / catch
     
     {
-      DataBaseUtils::DbTransaction transaction( *m_sql );
-      fileDbEntry = m_sql->session()->add( info_dbo_ptr );
+      DataBaseUtils::DbTransaction transaction( *m_sql);
+      fileDbEntry = m_sql->session()->add( std::move(infoOwned));
       data->fileInfo = fileDbEntry;
-      Dbo::ptr<UserFileInDbData> dataPtr = m_sql->session()->add( data_dbo_ptr );
+      Dbo::ptr<UserFileInDbData> dataPtr = m_sql->session()->add( std::move(dataOwned));
       transaction.commit();
     }
   }else
   {
-    //TODO: couldnt the below query just be accomplished by `fileDbEntry.reread()`?
-    try
-    {
-      DataBaseUtils::DbTransaction transaction( *m_sql );
-      fileDbEntry = m_sql->session()->find<UserFileInDb>().where("id = ?").bind(fileDbEntry.id()).resultValue();
-      //fileDbEntry.flush();
-      transaction.commit();
-      
-      if( !fileDbEntry )
-        throw runtime_error("no entry");
-    }catch( Wt::Dbo::Exception &e )
-    {
-      throw runtime_error( "SpectraFileHeader::saveToDatabase(), database error: " + string(e.what()) );
-    }catch( std::exception & )
-    {
-      throw runtime_error( "SpectraFileHeader::saveToDatabase(): error re-reading UserFileInDb in DB" );
-    }//try / catch
-    
+    // Note: `writableDbEntry(...)` gave us a fresh copy of the entry from the database.
     typedef Dbo::collection<Dbo::ptr<UserFileInDbData> > Files;
     
     Dbo::ptr<UserFileInDbData> data;
     
     {//begin interact with database
-      DataBaseUtils::DbTransaction transaction( *m_sql );
+      DataBaseUtils::DbTransaction transaction( *m_sql);
       for( Files::const_iterator i = fileDbEntry->filedata.begin();
           i != fileDbEntry->filedata.end(); ++i )
       {
@@ -776,7 +911,7 @@ void SpectraFileHeader::saveToDatabase( std::shared_ptr<const SpecMeas> input ) 
       bool modified;
       
       {
-        RecursiveLock lock( m_mutex );
+        RecursiveLock lock( m_mutex);
         modified = meas->modified();
       }
 
@@ -791,11 +926,11 @@ void SpectraFileHeader::saveToDatabase( std::shared_ptr<const SpecMeas> input ) 
       // Make a copy of the `UserFileInDbData`, so we can do the work of serializing things, while
       //  not holding a DB transaction
       UserFileInDbData newdata = *data;
-      newdata.setFileData( meas, UserFileInDbData::sm_defaultSerializationFormat );
+      newdata.setFileData( meas, UserFileInDbData::sm_defaultSerializationFormat);
       
       try
       {
-        DataBaseUtils::DbTransaction transaction( *m_sql );
+        DataBaseUtils::DbTransaction transaction( *m_sql);
         (*data.modify()) = newdata;
         fileDbEntry.modify()->userHasModified = modifiedSinceDecode;
         transaction.commit();
@@ -803,53 +938,51 @@ void SpectraFileHeader::saveToDatabase( std::shared_ptr<const SpecMeas> input ) 
       {
         try
         {
-          DataBaseUtils::DbTransaction transaction( *m_sql );
+          DataBaseUtils::DbTransaction transaction( *m_sql);
           fileDbEntry.remove();
           transaction.commit();
         }catch(...){}
         
         {
-          RecursiveLock lock( m_mutex );
+          RecursiveLock lock( m_mutex);
           m_fileDbEntry.reset();
         }
         
-        throw runtime_error( e.what() );
+        throw runtime_error( e.what());
       }//try / catch
     }else
     {
-      UserFileInDbData *dataptr = new UserFileInDbData();
-      dataptr->fileInfo = fileDbEntry;
+      auto dataptrOwned = std::make_unique<UserFileInDbData>();
+      dataptrOwned->fileInfo = fileDbEntry;
       try
       {
-        dataptr->setFileData( meas, UserFileInDbData::sm_defaultSerializationFormat );
+        dataptrOwned->setFileData( meas, UserFileInDbData::sm_defaultSerializationFormat);
       }catch( std::exception &e )
       {
-        delete dataptr;
-        
         try
         {
-          DataBaseUtils::DbTransaction transaction( *m_sql );
+          DataBaseUtils::DbTransaction transaction( *m_sql);
           fileDbEntry.remove();
           transaction.commit();
         }catch(...){}
-        
+
         {
-          RecursiveLock lock( m_mutex );
+          RecursiveLock lock( m_mutex);
           m_fileDbEntry.reset();
         }
 
-        throw runtime_error( e.what() );
+        throw runtime_error( e.what());
       }//try / catch
-      
-      DataBaseUtils::DbTransaction transaction( *m_sql );
-      data = m_sql->session()->add( dataptr );
-      Wt::log("info") << "Adding '" << meas->filename() << "' spectrum to the database as id "
-                      << data.id() << " to parent " << m_fileDbEntry.id();
+
+      DataBaseUtils::DbTransaction transaction( *m_sql);
+      data = m_sql->session()->add( std::move(dataptrOwned));
+      Wt::log("info") << "Adding '" << meas->filename() << "' spectrum to the database"
+                      << " with parent id " << m_fileDbEntry.id();
       transaction.commit();
     }//if( !data )
     
     {
-      DataBaseUtils::DbTransaction transaction( *m_sql );
+      DataBaseUtils::DbTransaction transaction( *m_sql);
       fileDbEntry.modify()->serializeTime = WDateTime::currentDateTime();
     
       //XXX - a Wt::Dbo::StaleObjectException may be thrown if modifying the same
@@ -860,13 +993,13 @@ void SpectraFileHeader::saveToDatabase( std::shared_ptr<const SpecMeas> input ) 
   }//if( m_fileDbEntry )
   
   {
-    DataBaseUtils::DbTransaction transaction( *m_sql );
+    DataBaseUtils::DbTransaction transaction( *m_sql);
     m_sql->session()->flush();  //needed so fileDbEntry.id() will be come not -1
     transaction.commit();
   }
   
   {
-    RecursiveLock lock( m_mutex );
+    RecursiveLock lock( m_mutex);
     m_fileDbEntry = fileDbEntry;
   }
   
@@ -875,9 +1008,12 @@ void SpectraFileHeader::saveToDatabase( std::shared_ptr<const SpecMeas> input ) 
     std::shared_ptr<SpecMeas> ncmeas;
   
     {
-      RecursiveLock lock( m_mutex );
+      RecursiveLock lock( m_mutex);
       ncmeas = m_weakMeasurmentPtr.lock();
-      if( !!ncmeas )
+      
+      // If the file is connected to a user-saved state, leave it marked as modified, so the work
+      //  will still be saved as that states auto-saved work (see InterSpec::saveStateAtForegroundChange)
+      if( ncmeas && (ncmeas->dbStateId() < 0) )
         ncmeas->reset_modified();
     }
   }
@@ -889,30 +1025,30 @@ std::shared_ptr<SpecMeas> SpectraFileHeader::readFromDataBase() const
   long long int fileDbEntryID;
   
   {
-    RecursiveLock lock( m_mutex );
+    RecursiveLock lock( m_mutex);
     if( !m_fileDbEntry )
       throw runtime_error( "SpectraFileHeader::readFromDataBase(): "
-                           "no database entry" );
+                           "no database entry");
     fileDbEntryID = m_fileDbEntry.id();
   }
 
   Wt::Dbo::ptr<UserFileInDb> fileDbEntry;
   
   {//Start interacting with DB
-    DataBaseUtils::DbTransaction transaction( *m_sql );
-    fileDbEntry = m_sql->session()->find<UserFileInDb>().where("id = ?").bind( fileDbEntryID );
+    DataBaseUtils::DbTransaction transaction( *m_sql);
+    fileDbEntry = m_sql->session()->find<UserFileInDb>().where("id = ?").bind( fileDbEntryID);
     transaction.commit();
     
     if( !fileDbEntry )
       throw runtime_error( "SpectraFileHeader::readFromDataBase(): "
-                           "no database entry" );
+                           "no database entry");
   }//End interacting with DB
   
   
   Dbo::ptr<UserFileInDbData> data;
   
   {//begin interaction with db
-    DataBaseUtils::DbTransaction transaction( *m_sql );
+    DataBaseUtils::DbTransaction transaction( *m_sql);
   
     typedef Dbo::collection<Dbo::ptr<UserFileInDbData> > Files;
     if( fileDbEntry && fileDbEntry->filedata.size() )
@@ -930,7 +1066,7 @@ std::shared_ptr<SpecMeas> SpectraFileHeader::readFromDataBase() const
   
   if( meas )
   {
-    RecursiveLock lock( m_mutex );
+    RecursiveLock lock( m_mutex);
     meas->reset_modified();
   }
   
@@ -971,7 +1107,7 @@ std::shared_ptr<SpecMeas> SpectraFileHeader::initFile(
   {
     std::shared_ptr<SpecMeas> info = std::make_shared<SpecMeas>();
 
-    const bool success = info->load_file( filename, parseType, orig_file_ending );
+    const bool success = info->load_file( filename, parseType, orig_file_ending);
 
     if( success )
     {
@@ -979,9 +1115,9 @@ std::shared_ptr<SpecMeas> SpectraFileHeader::initFile(
       //  cause us to overwrite a state.
       // I *think* all opening of spectrum files from filesystem go through here of `setFile(...)`.
       //Currently we are not writing this info to the SpecFile, so this call is not actually needed.
-      info->clearAllDbStateId(); //JIV
+      info->setDbStateId( -1 ); //JIV
       
-      RecursiveLock lock( m_mutex );
+      RecursiveLock lock( m_mutex);
       m_weakMeasurmentPtr = info;
       return info;
     }//if( success )
@@ -1001,7 +1137,7 @@ std::shared_ptr<SpecMeas> SpectraFileHeader::initFile(
 void SpectraFileHeader::errorSavingCallback( std::string fileLocation,
                                              std::shared_ptr<SpecMeas> meas ) const
 {
-  RecursiveLock lock( m_mutex );
+  RecursiveLock lock( m_mutex);
   m_fileSystemLocation = "";
   cerr << "SpectraFileHeader::errorSavingCallback(...)\n\tThere was an error saving file to location: "
        << fileLocation << " - will attempt to cache it instead, but this is "
@@ -1026,39 +1162,46 @@ void SpectraFileHeader::errorSavingCallback( std::string fileLocation,
 
 void SpectraFileHeader::saveToFileSystemImmediately( SpecMeas *meas ) const
 {
-  RecursiveLock lock( m_mutex );
+  RecursiveLock lock( m_mutex);
   m_modifiedSinceDecode = meas->modified_since_decode();
   
   try
   {
     if( !meas )
-      throw runtime_error( "You must pass in a SpecMeas object to save." );
+      throw runtime_error( "You must pass in a SpecMeas object to save.");
 
+    // Keep the database state connection, so it can be restored when the file is parsed back in.
+    if( !m_userStateDbIdSetDirectly )
+      m_userStateDbId = meas->dbStateId();
+    m_userStateDbIdSetDirectly = false;
+    
     std::shared_ptr<SpecMeas> from_mem = measurementIfInMemory();
     if( from_mem && from_mem.get() != meas )
-      throw runtime_error( "SpecMeas passed in is not the same as in memmorry" );
+      throw runtime_error( "SpecMeas passed in is not the same as in memmorry");
 
-    if( !m_fileSystemLocation.empty() )
-    {
-      SpecUtils::remove_file( m_fileSystemLocation );
-      m_fileSystemLocation = "";
-    }//if( !m_fileSystemLocation.empty() )
-    
-    const string tempfile = SpecUtils::temp_file_name( m_displayName, InterSpecApp::tempDirectory() );
-    m_fileSystemLocation = tempfile;
-    
+    const string tempfile = SpecUtils::temp_file_name( temp_file_stem( m_displayName ),
+                                                       InterSpecApp::tempDirectory() );
     {
 #ifdef _WIN32
-      const std::wstring wfilename = SpecUtils::convert_from_utf8_to_utf16(m_fileSystemLocation);
-      ofstream output( wfilename.c_str(), ios::binary | ios::out );
+      const std::wstring wfilename = SpecUtils::convert_from_utf8_to_utf16( tempfile );
+      ofstream output( wfilename.c_str(), ios::binary | ios::out);
 #else
-      ofstream output( m_fileSystemLocation.c_str(), ios::binary | ios::out );
+      ofstream output( tempfile.c_str(), ios::binary | ios::out);
 #endif
       if( !output.is_open() )
-        throw runtime_error( "Couldnt open file for writing: " + m_fileSystemLocation );
+        throw runtime_error( "Couldnt open file for writing: " + tempfile );
       if( !meas->write_2012_N42( output ) )
-        throw runtime_error( "Failed to write 2012 N42 do to: " + m_fileSystemLocation );
+      {
+        output.close();
+        SpecUtils::remove_file( tempfile );
+        throw runtime_error( "Failed to write 2012 N42 do to: " + tempfile );
+      }
     }
+    
+    // Only replace the previous copy once the new one is written, so a failure doesnt lose the file.
+    if( !m_fileSystemLocation.empty() )
+      SpecUtils::remove_file( m_fileSystemLocation );
+    m_fileSystemLocation = tempfile;
 
 //#if( USE_DB_TO_STORE_SPECTRA )
 //    if( shouldSaveToDb() )
@@ -1084,13 +1227,13 @@ void SpectraFileHeader::saveToFileSystem( std::shared_ptr<SpecMeas> measurment )
     std::shared_ptr<SpecMeas> from_mem;
     
     {
-      RecursiveLock lock( m_mutex );
+      RecursiveLock lock( m_mutex);
       from_mem = measurementIfInMemory();
     }
     
     
     if( (from_mem && measurment) && (from_mem!=measurment) )
-      throw runtime_error( "Measurement passed in is not same as currently in memory" );
+      throw runtime_error( "Measurement passed in is not same as currently in memory");
 
     if( !measurment && !from_mem )
       from_mem = parseFile();
@@ -1098,10 +1241,10 @@ void SpectraFileHeader::saveToFileSystem( std::shared_ptr<SpecMeas> measurment )
     info = from_mem ? from_mem : measurment;
 
     if( !info )
-      throw runtime_error( "There is no SpecUtils::SpecFile anywhere to save" );
+      throw runtime_error( "There is no SpecUtils::SpecFile anywhere to save");
 
     {
-      RecursiveLock lock( m_mutex );
+      RecursiveLock lock( m_mutex);
       m_modifiedSinceDecode = info->modified_since_decode();
     }
     
@@ -1111,36 +1254,38 @@ void SpectraFileHeader::saveToFileSystem( std::shared_ptr<SpecMeas> measurment )
 
     try
     {
-      RecursiveLock lock( m_mutex );
+      RecursiveLock lock( m_mutex);
       if( !m_fileSystemLocation.empty() )
-        SpecUtils::remove_file( m_fileSystemLocation );
+        SpecUtils::remove_file( m_fileSystemLocation);
       m_fileSystemLocation = "";
     }catch(...)
     {
     }
 
-    const string tempfile = SpecUtils::temp_file_name( m_displayName, InterSpecApp::tempDirectory() );
+    const string tempfile = SpecUtils::temp_file_name( temp_file_stem( m_displayName ),
+                                                       InterSpecApp::tempDirectory() );
 
     {
-      RecursiveLock lock( m_mutex );
+      RecursiveLock lock( m_mutex);
       m_fileSystemLocation = tempfile;
       
-      m_userStateDbIndexes = info->dbUserStateIndexes();
+      m_userStateDbId = info->dbStateId();
+      m_userStateDbIdSetDirectly = false;
     }
     
     success = true;
     
-//    success = info->save_native_file( tempfile.generic_string() );
-    boost::function<void()> error_callback = boost::bind( &SpectraFileHeader::errorSavingCallback, this, tempfile, info );
-    SpecMeas::save2012N42FileInClientThread( info, tempfile, error_callback );
+//    success = info->save_native_file( tempfile.generic_string());
+    std::function<void()> error_callback = [this, tempfile, info](){ errorSavingCallback( tempfile, info); };
+    SpecMeas::save2012N42FileInClientThread( info, tempfile, error_callback);
     
     
 //#if( USE_DB_TO_STORE_SPECTRA )
 //    if( m_app && shouldSaveToDb() )
 //    {
-//      boost::function<void(void)> worker
-//                  = m_app->bind( boost::bind( &SpectraFileHeader::saveToDatabaseWorker, this, measurment ) );
-//      WServer::instance()->post( m_app->sessionId(), worker );
+//      std::function<void(void)> worker
+//                  = m_app->bind( boost::bind( &SpectraFileHeader::saveToDatabaseWorker, this, measurment ));
+//      WServer::instance()->post( m_app->sessionId(), worker);
 //    }else if( m_candidateForSavingToDb )
 //    {
 //      cerr << "\n\nSpectraFileHeader::saveToFileSystem(...)\n\tSerious error: m_app is invalid"
@@ -1162,7 +1307,7 @@ void SpectraFileHeader::saveToFileSystem( std::shared_ptr<SpecMeas> measurment )
          << " - am caching instead" << endl;
     if( info )
     {
-      RecursiveLock lock( m_mutex );
+      RecursiveLock lock( m_mutex);
       m_cachedMeasurement = info;
       m_weakMeasurmentPtr = info;
     }
@@ -1194,8 +1339,8 @@ struct SpectraHeaderMaker
     {
       const int sample = *iter;
       vector< std::shared_ptr<const SpecUtils::Measurement> > measurements
-                                      = m_info->sample_measurements( sample );
-      m_headerPos->init( measurements );
+                                      = m_info->sample_measurements( sample);
+      m_headerPos->init( measurements);
       ++m_headerPos;
     }//for( const int sample_number : sample_numbers )
   }//void operator()()
@@ -1204,44 +1349,91 @@ struct SpectraHeaderMaker
 
 void SpectraFileHeader::setMeasurmentInfo( std::shared_ptr<SpecMeas> info )
 {
-  RecursiveLock lock( m_mutex );
+  RecursiveLock lock( m_mutex);
+
+  m_userStateDbId = -1;  // Only valid while a (previous) measurement is not in memory
+  m_userStateDbIdSetDirectly = false;
+  m_uploadTime = WDateTime::currentDateTime();
+
+  refreshDisplayInfo( info );
+
+  if( m_keepCache )
+    m_cachedMeasurement = info;
+
+  m_weakMeasurmentPtr = info;
+
+
+  if( m_fileSystemLocation.size() )
+  {
+    SpecUtils::remove_file( m_fileSystemLocation);
+    m_fileSystemLocation = "";
+  }//if( m_fileSystemLocation.size() )
+
+
+  if( info )
+  {
+    if( m_aboutToBeDeletedConnection.isConnected() )
+      m_aboutToBeDeletedConnection.disconnect();
+    m_aboutToBeDeletedConnection
+             = info->aboutToBeDeleted().connect( [this, rawInfo = info.get()](){ saveToFileSystemImmediately( rawInfo); } );
+  }
+}//void setMeasurmentInfo( std::shared_ptr<SpecMeas>);
+
+
+void SpectraFileHeader::refreshDisplayInfo( const std::shared_ptr<const SpecMeas> &info )
+{
+  if( !info )
+    return;
+
+  RecursiveLock lock( m_mutex);
 
   m_displayName = info->filename();
 
-  m_uploadTime = WDateTime::currentDateTime();
   const set<int> sample_numbers = info->sample_numbers();
   const vector<int> &detector_numbers = info->detector_numbers();
-  m_numSamples = static_cast<int>( sample_numbers.size() );
+  m_numSamples = static_cast<int>( sample_numbers.size());
   m_isPassthrough = info->passthrough();
-  m_riidSummary = riidAnaSummary( info );
+  m_riidSummary = riidAnaSummary( info);
 
   m_totalLiveTime = info->gamma_live_time();
   m_totalRealTime = info->gamma_real_time();
   m_totalGammaCounts = info->gamma_count_sum();
   m_totalNeutronCounts = info->neutron_counts_sum();
-  m_numDetectors = static_cast<int>( info->detector_numbers().size() );
+  m_numDetectors = static_cast<int>( info->detector_numbers().size());
   m_hasNeutronDetector = !info->neutron_detector_names().empty();
+  m_numChannels = info->num_gamma_channels();
+  m_serialNumber = info->instrument_id();
+  m_locationName = info->measurement_location_name();
+  
+  m_instrument = info->manufacturer();
+  if( !info->instrument_model().empty() )
+    m_instrument += (m_instrument.empty() ? "" : " ") + info->instrument_model();
+  if( m_instrument.empty() && (info->detector_type() != SpecUtils::DetectorType::Unknown) )
+    m_instrument = SpecUtils::detectorTypeToString( info->detector_type() );
   
   m_uuid = info->uuid();
   if( static_cast<int>(m_uuid.length()) > UserFileInDb::sm_maxUuidLength )
-    m_uuid = m_uuid.substr( 0, UserFileInDb::sm_maxUuidLength );
+    m_uuid = m_uuid.substr( 0, UserFileInDb::sm_maxUuidLength);
   
   m_modifiedSinceDecode = info->modified_since_decode();
   
   // Incase we are updating an already filled out entity, clear out some variables we will fill in
   m_samples.clear();
   m_hasNeutronDetector = false;
+  m_totalNeutronLiveTime = 0.0f;
   m_spectrumTime = Wt::WDateTime();
   
   for( const int sample : sample_numbers )
   {
     for( const int detector : detector_numbers )
     {
-      const std::shared_ptr<const SpecUtils::Measurement> meas = info->measurement( sample, detector );
+      const std::shared_ptr<const SpecUtils::Measurement> meas = info->measurement( sample, detector);
       //This next line is not necessary, as long as we properly initialized 'info'
       m_hasNeutronDetector |= (meas && meas->contained_neutron());
+      if( meas )
+        m_totalNeutronLiveTime += meas->neutron_live_time();
       if( meas && (sample == (*sample_numbers.begin())) )
-        m_spectrumTime = WDateTime::fromPosixTime( to_ptime( meas->start_time() ) );
+        m_spectrumTime = WDateTime::fromTime_t( std::chrono::system_clock::to_time_t( meas->start_time() ));
     }//for( const int detector : detector_numbers )
   }//for( const int sample : sample_numbers )
 
@@ -1253,23 +1445,23 @@ void SpectraFileHeader::setMeasurmentInfo( std::shared_ptr<SpecMeas> info )
     for( const int sample_number : sample_numbers )
     {
       vector< std::shared_ptr<const SpecUtils::Measurement> > measurements
-                                      = info->sample_measurements( sample_number );
-      m_samples.push_back( SpectraHeader( measurements ) );
+                                      = info->sample_measurements( sample_number);
+      m_samples.push_back( SpectraHeader( measurements ));
     }//for( const int sample_number : sample_numbers )
   }else
   {
     //We'll do this multithreaded
-//    const vector<int> sample_num_vec( sample_numbers.begin(), sample_numbers.end() );
-    vector<int> sample_num_vec( nsamplenums );
+//    const vector<int> sample_num_vec( sample_numbers.begin(), sample_numbers.end());
+    vector<int> sample_num_vec( nsamplenums);
     std::copy( sample_numbers.begin(), sample_numbers.end(),
-               sample_num_vec.begin() );
+               sample_num_vec.begin());
 
     const int nthread = SpecUtilsAsync::num_logical_cpu_cores();
     const size_t meas_per_thread = nsamplenums / nthread;
 
 //    vector<SpectraHeaderMaker> workers;
     SpecUtilsAsync::ThreadPool pool;
-    m_samples.resize( nsamplenums );
+    m_samples.resize( nsamplenums);
 
     for( size_t pos = 0; pos < nsamplenums; pos += meas_per_thread )
     {
@@ -1281,50 +1473,48 @@ void SpectraFileHeader::setMeasurmentInfo( std::shared_ptr<SpecMeas> info )
       else
         end = sample_num_vec.begin() + nsamplenums;
 
-      pool.post( SpectraHeaderMaker( info, start, end, m_samples.begin()+pos ) );
+      pool.post( SpectraHeaderMaker( info, start, end, m_samples.begin()+pos ));
 //      workers.push_back(
-//                SpectraHeaderMaker( info, start, end, m_samples.begin()+pos ) );
+//                SpectraHeaderMaker( info, start, end, m_samples.begin()+pos ));
     }//for( size_t pos = 0; pos < nstart; pos += meas_per_thread )
 
-//    SpecUtils::do_asyncronous_work( workers, false );
+//    SpecUtils::do_asyncronous_work( workers, false);
     pool.join();
   }//if( sample_numbers.size() < 250 ) / else
-
-  if( m_keepCache )
-    m_cachedMeasurement = info;
-
-  m_weakMeasurmentPtr = info;
-
-
-  if( m_fileSystemLocation.size() )
+  
+  // For multiple samples, only show a title they all share.
+  m_title.clear();
+  if( m_samples.size() == 1 )
   {
-    SpecUtils::remove_file( m_fileSystemLocation );
-    m_fileSystemLocation = "";
-  }//if( m_fileSystemLocation.size() )
-
-
-  if( info )
+    m_title = m_samples.front().title;
+  }else
   {
-    if( m_aboutToBeDeletedConnection.connected() )
-      m_aboutToBeDeletedConnection.disconnect();
-    m_aboutToBeDeletedConnection
-             = info->aboutToBeDeleted().connect( boost::bind(
-                                &SpectraFileHeader::saveToFileSystemImmediately,
-                                                              this, info.get() ) );
-  }
-}//void setMeasurmentInfo( std::shared_ptr<SpecMeas> );
+    const vector<shared_ptr<const SpecUtils::Measurement>> meass = info->measurements();
+    for( size_t i = 0; i < meass.size(); ++i )
+    {
+      if( i == 0 )
+      {
+        m_title = meass[0]->title();
+      }else if( meass[i]->title() != m_title )
+      {
+        m_title.clear();
+        break;
+      }
+    }//for( loop over records )
+  }//if( single sample ) / else
+}//void refreshDisplayInfo( const std::shared_ptr<const SpecMeas> & )
 
 
 void SpectraFileHeader::setFile( const std::string &displayFileName, std::shared_ptr<SpecMeas> info )
 {
   if( !info )
-    throw runtime_error( "Not a valid spectrum file." );
+    throw runtime_error( "Not a valid spectrum file.");
   
-  RecursiveLock lock( m_mutex );
+  RecursiveLock lock( m_mutex);
     
   m_weakMeasurmentPtr = info;
   
-  info->set_filename( displayFileName );
+  info->set_filename( displayFileName);
   
   info->reset_modified();
   info->reset_modified_since_decode();
@@ -1333,12 +1523,12 @@ void SpectraFileHeader::setFile( const std::string &displayFileName, std::shared
   //  cause us to overwrite a state.
   // I *think* all opening of spectrum files from filesystem go through here of `initFile(...)`.
   //Currently we are not writing this info to the SpecFile, so this call is not actually needed.
-  info->clearAllDbStateId(); //JIC
+  info->setDbStateId( -1 ); //JIC
   
   m_modifiedSinceDecode = false;
   
-  setMeasurmentInfo( info );
-}//void setFile( const std::string &displayFileName, std::shared_ptr<SpecMeas> meas );
+  setMeasurmentInfo( info);
+}//void setFile( const std::string &displayFileName, std::shared_ptr<SpecMeas> meas);
 
 
 std::shared_ptr<SpecMeas> SpectraFileHeader::setFile(
@@ -1350,24 +1540,24 @@ std::shared_ptr<SpecMeas> SpectraFileHeader::setFile(
   try
   {
     if( !SpecUtils::is_file(filename) )
-      throw runtime_error( "" );
+      throw runtime_error( "");
   }catch(...)
   {
     Wt::log("error") << "Could not access the file '"
          << displayFileName << "', located at '" << filename << "'";
     
-    throw runtime_error( "Could not access file '" + displayFileName + "'" );
+    throw runtime_error( "Could not access file '" + displayFileName + "'");
   }//try / catch
   
   string orig_file_ending = SpecUtils::file_extension(displayFileName);
-  shared_ptr<SpecMeas> info = initFile( filename, parseType, orig_file_ending );
+  shared_ptr<SpecMeas> info = initFile( filename, parseType, orig_file_ending);
   if( !info )
   {
     throw std::runtime_error( "Could not open '" + displayFileName
-                             + "' with any of the available decoders, sorry." );
+                             + "' with any of the available decoders, sorry.");
   }
   
-  setFile( displayFileName, info );
+  setFile( displayFileName, info);
 
   return info;
 }//setFile(...)
@@ -1378,7 +1568,7 @@ std::shared_ptr<SpecMeas> SpectraFileHeader::parseFile() const
   string filesystemlocation;
  
   {//begin mutex protected code
-    RecursiveLock lock( m_mutex );
+    RecursiveLock lock( m_mutex);
     if( m_cachedMeasurement )
       return m_cachedMeasurement;
   
@@ -1395,7 +1585,23 @@ std::shared_ptr<SpecMeas> SpectraFileHeader::parseFile() const
   bool success = false;
   auto info = std::make_shared<SpecMeas>();
 
-  success = info->load_N42_file( filesystemlocation );
+  // Parse from the data, rather than with `SpecMeas::load_N42_file(...)`, which would set the files name to
+  //  the temporary files path; this way the files own name (written in InterSpec's part of the N42) is kept.
+  try
+  {
+    std::vector<char> data;
+    SpecUtils::load_file_data( filesystemlocation.c_str(), data );
+    success = !data.empty() && info->load_N42_from_data( &data.front(), (&data.front()) + data.size() );
+  }catch( std::exception & )
+  {
+    success = false;
+  }
+
+  if( success && info->filename().empty() )
+  {
+    RecursiveLock lock( m_mutex );
+    info->set_filename( m_displayName );
+  }
 
   if( !success )
   {
@@ -1405,11 +1611,11 @@ std::shared_ptr<SpecMeas> SpectraFileHeader::parseFile() const
         << "binary method - this is odd and probably an internal logic error, "
         << "please report this error";
             cout<<"Exit 3 LOCK parseFile"<<endl;
-    throw std::runtime_error( msg.str() );
+    throw std::runtime_error( msg.str());
   }//if( !success )  
   
   {//begin mutex protected code
-    RecursiveLock lock( m_mutex );
+    RecursiveLock lock( m_mutex);
     if( m_keepCache )
       m_cachedMeasurement = info;
     m_weakMeasurmentPtr = info;
@@ -1418,16 +1624,14 @@ std::shared_ptr<SpecMeas> SpectraFileHeader::parseFile() const
     if( info )
     {
       // Restore mappings of sample numbers in this file, to UserState indexes in the database
-      info->clearAllDbStateId(); //JIC, but not needed
-      for( const auto &sn_index : m_userStateDbIndexes )
-        info->setDbStateId( sn_index.second, sn_index.first );
-      m_userStateDbIndexes.clear();
+      info->setDbStateId( m_userStateDbId );
+      m_userStateDbId = -1;
+      m_userStateDbIdSetDirectly = false;
       
-      if( m_aboutToBeDeletedConnection.connected() )
+      if( m_aboutToBeDeletedConnection.isConnected() )
         m_aboutToBeDeletedConnection.disconnect();
       m_aboutToBeDeletedConnection = info->aboutToBeDeleted().connect(
-                  boost::bind( &SpectraFileHeader::saveToFileSystemImmediately,
-                               this, info.get() ) );
+                  [this, rawInfo = info.get()](){ saveToFileSystemImmediately( rawInfo); } );
     }//if( info )
 
   }//end mutex protected code
@@ -1441,6 +1645,28 @@ std::shared_ptr<SpecMeas> SpectraFileHeader::measurementIfInMemory() const
 {
   return m_weakMeasurmentPtr.lock();
 }//std::shared_ptr<SpecMeas> measurementIfInMemory()
+
+
+long long int SpectraFileHeader::dbStateId() const
+{
+  RecursiveLock lock( m_mutex );
+  const std::shared_ptr<SpecMeas> meas = m_cachedMeasurement ? m_cachedMeasurement : m_weakMeasurmentPtr.lock();
+  return meas ? meas->dbStateId() : m_userStateDbId;
+}//long long int dbStateId() const
+
+
+void SpectraFileHeader::setDbStateId( const long long int stateId )
+{
+  RecursiveLock lock( m_mutex );
+  const std::shared_ptr<SpecMeas> meas = m_cachedMeasurement ? m_cachedMeasurement : m_weakMeasurmentPtr.lock();
+  if( meas )
+    meas->setDbStateId( stateId );
+  else
+  {
+    m_userStateDbId = (stateId < 0) ? -1 : stateId;
+    m_userStateDbIdSetDirectly = true;
+  }
+}//void setDbStateId( const long long int stateId )
 
 
 int SpectraFileHeader::numSamples() const
@@ -1515,8 +1741,8 @@ const Wt::WDateTime &SpectraFileHeader::spectrumTime() const
 }
 
 
-SpectraFileModel::SpectraFileModel( Wt::WObject *parent )
-  : WAbstractItemModel( parent )
+SpectraFileModel::SpectraFileModel()
+  : WAbstractItemModel()
 {
   //m_spectra
 }
@@ -1533,17 +1759,17 @@ int SpectraFileModel::columnCount( const Wt::WModelIndex &parent ) const
   switch( indexLevel )
   {
     case FileHeaderLevel:
-      return static_cast<int>( NumDisplayFields );
+      return static_cast<int>( NumDisplayFields);
     case SampleLevel:
       return 0;
     case InvalidLevel:
-      return static_cast<int>( NumDisplayFields );
+      return static_cast<int>( NumDisplayFields);
   }//switch( level(index) )
 
   return 0;
 //  if( parent.internalPointer() )
 //    return 0;
-//  return static_cast<int>( NumDisplayFields );
+//  return static_cast<int>( NumDisplayFields);
 }//int columnCount(...)
 
 
@@ -1572,13 +1798,13 @@ int SpectraFileModel::rowCount( const Wt::WModelIndex &parent ) const
     case SampleLevel:
       return 0;
     case InvalidLevel:
-      return static_cast<int>( m_spectra.size() );
+      return static_cast<int>( m_spectra.size());
   }//switch( level(index) )
 
 //  if( parent.internalPointer() )
 //    return 0;
 //  if( !parent.isValid() )
-//    return static_cast<int>( m_spectra.size() );
+//    return static_cast<int>( m_spectra.size());
 //  const int row = parent.row();
 //  if( row >= static_cast<int>( m_spectra.size() ) )
 //    return 0;
@@ -1593,38 +1819,35 @@ int SpectraFileModel::rowCount( const Wt::WModelIndex &parent ) const
 }//int rowCount(...)
 
 
-boost::any SpectraFileModel::data( const Wt::WModelIndex &index,
-                                   int role ) const
+Wt::cpp17::any SpectraFileModel::data( const Wt::WModelIndex &index,
+                                   Wt::ItemDataRole role ) const
 {
-  if( role != Wt::DisplayRole )
-  {
-//    DisplayRole = 0,      //!< Role for textual representation
-//    DecorationRole = 1,   //!< Role for the url of an icon
-//    EditRole = 2,         //!< Role for the edited value
-//    StyleClassRole = 3,   //!< Role for the style class
-//    CheckStateRole = 4,
-//    ToolTipRole = 5,      //!< Role for a tooltip
-//    InternalPathRole = 6, //!< Role for an internal path activated when clicked
-//    UrlRole = 7,          //!< Role for a url activated when clicked
-//    LevelRole = 8,        //!< Level in aggregation, for header data.
-//    MarkerPenColorRole = 16,  //!< Marker pen color (for Chart::WCartesianChart)
-//    MarkerBrushColorRole = 17,//!< Marker brush color (for Chart::WCartesianChart)
-//    cerr << "\trole != Wt::DisplayRole: " << role << endl;
-    return boost::any();
-  }//else cerr << "Asked for display role" << endl;
+  const bool editRole = (role == Wt::ItemDataRole::Edit);
+  if( (role != Wt::ItemDataRole::Display) && !(editRole && isEditable(index)) )
+    return Wt::cpp17::any();
 
   const Level indexLevel = level(index);
 
   if( indexLevel == InvalidLevel )
   {
     cerr << "\t!index.isValid()" << endl;
-    return boost::any();
+    return Wt::cpp17::any();
   }//if( indexLevel == InvalidLevel )
 
   const int row = index.row();
   stringstream strm;
-  strm.setf( ios::fixed );
+  strm.setf( ios::fixed);
 
+  // Formats a value with 1 decimal if close to an integer, otherwise `ndec` decimals
+  const auto streamValue = [&strm]( const double value, const int nIntDec, const int ndec ){
+    strm << setprecision( is_close_to_int(value) ? nIntDec : ndec ) << value;
+  };
+  
+  const auto streamRate = [&strm]( const double rate ){
+    if( rate >= 0.0 )
+      strm << setprecision( 2 ) << rate;
+  };
+  
   if( indexLevel == SampleLevel )
   {
     //the parent index will have a null pointer, but the index.internalPointer()
@@ -1633,18 +1856,18 @@ boost::any SpectraFileModel::data( const Wt::WModelIndex &index,
     if( !fileHeader )
       throw std::runtime_error( "SpectraFileModel::data(...): Serious logic"
                                 " error, valid WModelIndex should always have a"
-                                " valid internal pointer when it has a parent" );
+                                " valid internal pointer when it has a parent");
 
     //now make sure this is still a valid pointer to a parent
     bool found = false;
     for( size_t i = 0; !found && i < m_spectra.size(); ++i )
-      found = (found || (m_spectra[i].get()==fileHeader) );
+      found = (found || (m_spectra[i].get()==fileHeader));
 
     if( !found )
     {
       cerr << "SpectraFileModel::data(...):\n\tfailed to find spectra, returning empty answer"
            << endl;
-      return boost::any();
+      return Wt::cpp17::any();
     }//if( !found )
 
     if( row >= static_cast<int>( fileHeader->m_samples.size() ) )
@@ -1652,12 +1875,12 @@ boost::any SpectraFileModel::data( const Wt::WModelIndex &index,
       cerr << "\trow >= static_cast<int>( fileHeader->m_samples.size() ) row="
            << row << ", fileHeader->m_samples.size()="
            << fileHeader->m_samples.size() << endl;
-      return boost::any();
+      return Wt::cpp17::any();
     }
 
     const SpectraHeader &spectra_header = fileHeader->m_samples[row];
 
-    const DisplayFields field = DisplayFields( index.column() );
+    const DisplayFields field = DisplayFields( index.column());
     
     switch( field )
     {
@@ -1665,14 +1888,15 @@ boost::any SpectraFileModel::data( const Wt::WModelIndex &index,
         strm << spectra_header.remarks;
       break;
         
+      case kTitle:
+        return Wt::cpp17::any( WString::fromUTF8( spectra_header.title ) );
+        
       case kNumDetectors:
         strm << spectra_header.detector_numbers_.size();
       break;
       
-      case kUploadTime:
-      break;
-      
-      case kRiidResult:
+      case kUploadTime:     case kRiidResult:   case kNumChannels:
+      case kInstrument:     case kSerialNumber: case kLocationName:
       break;
         
       case kNumMeasurements:
@@ -1680,39 +1904,37 @@ boost::any SpectraFileModel::data( const Wt::WModelIndex &index,
       break;
         
       case kLiveTime:
-        if( is_close_to_int(spectra_header.live_time) )
-          strm << setprecision(1) << spectra_header.live_time;
-        else
-          strm << setprecision(2) << spectra_header.live_time;
+        streamValue( spectra_header.live_time, 1, 2 );
       break;
         
       case kRealTime:
-        if( is_close_to_int(spectra_header.real_time) )
-          strm << setprecision(1) << spectra_header.real_time;
-        else
-          strm << setprecision(2) << spectra_header.real_time;
+        streamValue( spectra_header.real_time, 1, 2 );
       break;
         
       case kGammaCounts:
-        if( is_close_to_int(spectra_header.gamma_counts_) )
-          strm << setprecision(0) << spectra_header.gamma_counts_;
-        else
-          strm << setprecision(2) << spectra_header.gamma_counts_;
+        streamValue( spectra_header.gamma_counts_, 0, 2 );
+      break;
+        
+      case kGammaCps:
+        streamRate( count_rate( spectra_header.gamma_counts_, spectra_header.gamma_live_time_ ) );
       break;
         
       case kNeutronCounts:
         if( spectra_header.contained_neutron_ )
-        {
-          if( is_close_to_int(spectra_header.neutron_counts_) )
-            strm << setprecision(0) << spectra_header.neutron_counts_;
-          else
-            strm << setprecision(2) << spectra_header.neutron_counts_;
-        }//if( spectra_header.contained_neutron_ )
+          streamValue( spectra_header.neutron_counts_, 0, 2 );
+      break;
+        
+      case kNeutronCps:
+        if( spectra_header.contained_neutron_ )
+          streamRate( count_rate( spectra_header.neutron_counts_, spectra_header.neutron_live_time_ ) );
       break;
         
       case kSpectrumTime:
-        strm << spectra_header.start_time.toString( DATE_TIME_FORMAT_STR );
+        strm << spectra_header.start_time.toString( DATE_TIME_FORMAT_STR);
       break;
+        
+      case kSourceType:
+        return Wt::cpp17::any( source_type_str( spectra_header.spectra_type ) );
         
       case NumDisplayFields:
       break;
@@ -1723,8 +1945,8 @@ boost::any SpectraFileModel::data( const Wt::WModelIndex &index,
     //get rid of malicious stuff here
     
     if( !str.empty() )
-      return boost::any( WString(str) );
-    return boost::any();
+      return Wt::cpp17::any( WString(str));
+    return Wt::cpp17::any();
   }//if( index.parent().isValid() )
 
 //  indexLevel == FileHeaderLevel
@@ -1732,21 +1954,23 @@ boost::any SpectraFileModel::data( const Wt::WModelIndex &index,
   if( row >= static_cast<int>( m_spectra.size() ) )
   {
     cerr << "\trow >= static_cast<int>( m_spectra.size() )" << endl;
-    return boost::any();
+    return Wt::cpp17::any();
   }
 
   std::shared_ptr<SpectraFileHeader> header = m_spectra[row];
   
-  const DisplayFields field = DisplayFields( index.column() );
+  const DisplayFields field = DisplayFields( index.column());
   
   switch( field )
   {
     case kDisplayName:
-      strm << header->displayName().toUTF8();  //return boost::any( header->displayName() );
-    break;
+      return Wt::cpp17::any( header->displayName() );
+      
+    case kTitle:
+      return Wt::cpp17::any( WString::fromUTF8( header->m_title ) );
       
     case kUploadTime:
-      strm << header->uploadTime().toString( DATE_TIME_FORMAT_STR );
+      strm << header->uploadTime().toString( DATE_TIME_FORMAT_STR);
     break;
       
     case kRiidResult:
@@ -1762,39 +1986,51 @@ boost::any SpectraFileModel::data( const Wt::WModelIndex &index,
     break;
       
     case kLiveTime:
-      if( is_close_to_int(header->totalLiveTime()) )
-        strm << setprecision(1) << header->totalLiveTime();
-      else
-        strm << setprecision(2) << header->totalLiveTime();
+      streamValue( header->totalLiveTime(), 1, 2 );
     break;
       
     case kRealTime:
-      if( is_close_to_int(header->totalRealTime()) )
-        strm << setprecision(1) << header->totalRealTime();
-      else
-        strm << setprecision(2) << header->totalRealTime();
+      streamValue( header->totalRealTime(), 1, 2 );
     break;
       
     case kGammaCounts:
-      if( is_close_to_int( header->totalGammaCounts() ) )
-        strm << setprecision(0) << header->totalGammaCounts();
-      else
-        strm << setprecision(2) << header->totalGammaCounts();
+      streamValue( header->totalGammaCounts(), 0, 2 );
+    break;
+      
+    case kGammaCps:
+      streamRate( count_rate( header->totalGammaCounts(), header->totalLiveTime() ) );
     break;
       
     case kNeutronCounts:
       if( header->hasNeutronDetector() )
-      {
-        if( is_close_to_int( header->totalNeutronCounts() ) )
-          strm << setprecision(0) << header->totalNeutronCounts();
-        else
-          strm << setprecision(2) << header->totalNeutronCounts();
-      }//if( header->hasNeutronDetector() )
+        streamValue( header->totalNeutronCounts(), 0, 2 );
+    break;
+      
+    case kNeutronCps:
+      if( header->hasNeutronDetector() )
+        streamRate( count_rate( header->totalNeutronCounts(), header->m_totalNeutronLiveTime ) );
     break;
       
     case kSpectrumTime:
-      strm << header->spectrumTime().toString( DATE_TIME_FORMAT_STR );
+      strm << header->spectrumTime().toString( DATE_TIME_FORMAT_STR);
     break;
+      
+    case kSourceType:
+      return Wt::cpp17::any( source_type_str( common_source_type( *header ) ) );
+      
+    case kNumChannels:
+      if( header->m_numChannels > 0 )
+        strm << header->m_numChannels;
+    break;
+      
+    case kInstrument:
+      return Wt::cpp17::any( WString::fromUTF8( header->m_instrument ) );
+      
+    case kSerialNumber:
+      return Wt::cpp17::any( WString::fromUTF8( header->m_serialNumber ) );
+      
+    case kLocationName:
+      return Wt::cpp17::any( WString::fromUTF8( header->m_locationName ) );
       
     case NumDisplayFields:
     break;
@@ -1805,9 +2041,9 @@ boost::any SpectraFileModel::data( const Wt::WModelIndex &index,
   //get rid of malicious stuff here
   
   if( !str.empty() )
-    return boost::any( WString(str) );
-  return boost::any();
-}//boost::any SpectraFileModel::data(...)
+    return Wt::cpp17::any( WString(str));
+  return Wt::cpp17::any();
+}//Wt::cpp17::any SpectraFileModel::data(...)
 
 
 std::shared_ptr<const SpectraFileHeader> SpectraFileModel::fileHeader( int row ) const
@@ -1828,10 +2064,10 @@ std::shared_ptr<SpectraFileHeader> SpectraFileModel::fileHeader( int row )
 std::shared_ptr<SpectraFileHeader> SpectraFileModel::fileHeader(
                         std::shared_ptr<const SpecUtils::SpecFile> measinfo )
 {
-  WModelIndex in = index( measinfo );
+  WModelIndex in = index( measinfo);
   if( !in.isValid() )
     return std::shared_ptr<SpectraFileHeader>();
-  return fileHeader( in.row() );
+  return fileHeader( in.row());
 }//fileHeader(...)
 
 
@@ -1839,7 +2075,7 @@ std::shared_ptr<SpectraFileHeader> SpectraFileModel::fileHeader(
 Wt::Dbo::ptr<UserFileInDb> SpectraFileModel::dbEntry(
                         std::shared_ptr<const SpecUtils::SpecFile> measinfo )
 {
-  std::shared_ptr<SpectraFileHeader> head = fileHeader( measinfo );
+  std::shared_ptr<SpectraFileHeader> head = fileHeader( measinfo);
   if( !head )
     return Dbo::ptr<UserFileInDb>();
   return head->dbEntry();
@@ -1853,7 +2089,7 @@ Wt::WModelIndex SpectraFileModel::index( std::shared_ptr<SpectraFileHeader> head
   {
     const std::shared_ptr<SpectraFileHeader> &thisHeader = m_spectra[i];
     if( thisHeader == header )
-      return index( static_cast<int>(i), 0, WModelIndex() );
+      return index( static_cast<int>(i), 0, WModelIndex());
   }//for spectra
 
   return WModelIndex();
@@ -1874,22 +2110,37 @@ Wt::WModelIndex SpectraFileModel::index( std::shared_ptr<const SpecUtils::SpecFi
     meas = thisHeader->measurementIfInMemory();
 
     if( meas == measinfo )
-      return index( static_cast<int>(i), 0, WModelIndex() );
+      return index( static_cast<int>(i), 0, WModelIndex());
   }//for spectra
 
   return WModelIndex();
 }//Wt::WModelIndex SpectraFileModel::index( std::shared_ptr<SpecMeas> measinfo ) const
 
 
+void SpectraFileModel::refreshFileHeader( const std::shared_ptr<const SpecUtils::SpecFile> &meas )
+{
+  const std::shared_ptr<SpectraFileHeader> header = fileHeader( meas );
+  const std::shared_ptr<SpecMeas> spec = header ? header->measurementIfInMemory() : nullptr;
+  if( !spec )
+    return;
+
+  // A layout change (rather than dataChanged) is what CompactFileManager listens for, and lets the
+  //  Spectrum Manager tree pick up per-sample changes too; it keeps selection/expansion state.
+  layoutAboutToBeChanged().emit();
+  header->refreshDisplayInfo( spec );
+  layoutChanged().emit();
+}//void refreshFileHeader( const std::shared_ptr<const SpecUtils::SpecFile> & )
+
+
 int SpectraFileModel::addRow( std::shared_ptr<SpectraFileHeader> fileInfo )
 {
   beginInsertRows( WModelIndex(), 
 	               static_cast<int>(m_spectra.size()), 
-				   static_cast<int>(m_spectra.size()) );
-  m_spectra.push_back( fileInfo );
+				   static_cast<int>(m_spectra.size()));
+  m_spectra.push_back( fileInfo);
   endInsertRows();
 
-  return static_cast<int>( m_spectra.size()-1 );
+  return static_cast<int>( m_spectra.size()-1);
 }//int addRow(...)
 
 
@@ -1915,7 +2166,7 @@ bool SpectraFileModel::removeRows( int row, int count, const WModelIndex &parent
     return false;
   }//if( parent.isValid() )
 
-  if( row >= rowCount() )
+  if( (row < 0) || (row >= rowCount()) )
     return false;
 
   std::vector< std::shared_ptr<SpectraFileHeader> >::iterator startRow;
@@ -1938,19 +2189,19 @@ bool SpectraFileModel::removeRows( int row, int count, const WModelIndex &parent
   //  children become orphaned.
   for( int i = row; i <= lastRow; ++i )
   {
-    WModelIndex thisIndex = index( i, 0 );
+    WModelIndex thisIndex = index( i, 0);
     std::shared_ptr<SpectraFileHeader> thisHeader = m_spectra.at(i);
-    const int nsamples = rowCount( thisIndex );
+    const int nsamples = rowCount( thisIndex);
 
-    beginRemoveRows( thisIndex, 0, nsamples );
+    beginRemoveRows( thisIndex, 0, nsamples);
     thisHeader->m_numSamples = 0;
     thisHeader->m_samples.clear();
     endRemoveRows();
   }//for( int i = row; i <= lastRow; ++i )
 */
   //now actually remove this file
-  beginRemoveRows( parent, row, lastRow );
-  m_spectra.erase( startRow, startRow+count );
+  beginRemoveRows( parent, row, lastRow);
+  m_spectra.erase( startRow, startRow+count);
   endRemoveRows();
 
   return true;
@@ -1965,7 +2216,7 @@ WModelIndex SpectraFileModel::parent( const WModelIndex &index ) const
 
   for( size_t row = 0; row < m_spectra.size(); ++row )
     if( parentPtr == m_spectra[row].get() )
-      return createIndex( static_cast<int>(row), 0, (void *)NULL );
+      return createIndex( static_cast<int>(row), 0, (void *)NULL);
 
   cerr << "SpectraFileModel::parent(...):\n\tfailed to find parent for " << parentPtr << endl;
 
@@ -1980,7 +2231,7 @@ WModelIndex SpectraFileModel::index( int row, int column,
     return WModelIndex();
 
   if( !parent.isValid() )
-    return createIndex( row, column, (void *)0 );
+    return createIndex( row, column, (void *)0);
 
   if( column >= NumDisplayFields || (column<0) )
     return WModelIndex();
@@ -1989,48 +2240,56 @@ WModelIndex SpectraFileModel::index( int row, int column,
   if( parentRow >= static_cast<int>(m_spectra.size()) )
     return WModelIndex();
 
-  return createIndex( row, column, m_spectra[parentRow].get() );
+  return createIndex( row, column, m_spectra[parentRow].get());
 }//WModelIndex index(...)
 
 
-boost::any SpectraFileModel::headerData( int section, Orientation orientation, int role ) const
+Wt::cpp17::any SpectraFileModel::headerData( int section, Orientation orientation, Wt::ItemDataRole role ) const
 {
-  if( orientation == Horizontal && role==LevelRole )
+  if( orientation == Orientation::Horizontal && role == Wt::ItemDataRole::Level )
     return 0;
-  
-  if( role != Wt::DisplayRole  )
-    return boost::any();
 
-  if( orientation == Horizontal )
+  if( role != Wt::ItemDataRole::Display )
+    return Wt::cpp17::any();
+
+  if( orientation == Orientation::Horizontal )
   {
     // Make sure it's within the proper bounds
     if( section < 0 || section >= columnCount() )
-      return boost::any();
+      return Wt::cpp17::any();
 
-    const DisplayFields field = DisplayFields( section );
+    const DisplayFields field = DisplayFields( section);
     switch( field )
     {
-      case kDisplayName:     return boost::any( WString::tr("sfm-col-file") );
-      case kNumMeasurements: return boost::any( WString::tr("sfm-col-n-samples") );
-      case kLiveTime:        return boost::any( WString::tr("sfm-col-live-time") );
-      case kRealTime:        return boost::any( WString::tr("sfm-col-real-time") );
-      case kGammaCounts:     return boost::any( WString::tr("sfm-col-gam-count") );
-      case kNeutronCounts:   return boost::any( WString::tr("sfm-col-neut-count") );
-      case kSpectrumTime:    return boost::any( WString::tr("sfm-col-time-taken") );
-      case kNumDetectors:    return boost::any( WString::tr("sfm-col-n-dets") );
-      case kUploadTime:      return boost::any( WString::tr("sfm-col-loaded") );
-      case kRiidResult:      return boost::any( WString::tr("sfm-col-file-rid") );
+      case kDisplayName:     return Wt::cpp17::any( WString::tr("sfm-col-file"));
+      case kTitle:           return Wt::cpp17::any( WString::tr("sfm-col-title"));
+      case kNumMeasurements: return Wt::cpp17::any( WString::tr("sfm-col-n-samples"));
+      case kLiveTime:        return Wt::cpp17::any( WString::tr("sfm-col-live-time"));
+      case kRealTime:        return Wt::cpp17::any( WString::tr("sfm-col-real-time"));
+      case kGammaCounts:     return Wt::cpp17::any( WString::tr("sfm-col-gam-count"));
+      case kGammaCps:        return Wt::cpp17::any( WString::tr("sfm-col-gam-cps"));
+      case kNeutronCounts:   return Wt::cpp17::any( WString::tr("sfm-col-neut-count"));
+      case kNeutronCps:      return Wt::cpp17::any( WString::tr("sfm-col-neut-cps"));
+      case kSpectrumTime:    return Wt::cpp17::any( WString::tr("sfm-col-time-taken"));
+      case kNumDetectors:    return Wt::cpp17::any( WString::tr("sfm-col-n-dets"));
+      case kSourceType:      return Wt::cpp17::any( WString::tr("sfm-col-src-type"));
+      case kNumChannels:     return Wt::cpp17::any( WString::tr("sfm-col-n-channels"));
+      case kInstrument:      return Wt::cpp17::any( WString::tr("sfm-col-instrument"));
+      case kSerialNumber:    return Wt::cpp17::any( WString::tr("sfm-col-serial-num"));
+      case kLocationName:    return Wt::cpp17::any( WString::tr("sfm-col-location"));
+      case kUploadTime:      return Wt::cpp17::any( WString::tr("sfm-col-loaded"));
+      case kRiidResult:      return Wt::cpp17::any( WString::tr("sfm-col-file-rid"));
       case NumDisplayFields: break;
     };//switch( field )
 
-  }else if( orientation == Vertical )
+  }else if( orientation == Orientation::Vertical )
   {
     if( section < 0 || section >= rowCount() )
-      return boost::any();
-    return boost::any();
+      return Wt::cpp17::any();
+    return Wt::cpp17::any();
   }//if( orientation == Horizontal ) / else Vertical
 
-  return boost::any();
+  return Wt::cpp17::any();
 }//any SpectraFileModel::headerData(...)
 
 
@@ -2044,42 +2303,44 @@ struct SortSpectraFileModel
   bool operator()( const std::shared_ptr<SpectraFileHeader> &lhs,
                    const std::shared_ptr<SpectraFileHeader> &rhs ) const
   {
-    if( m_order == AscendingOrder )
-    {
-      switch( m_column )
-      {
-        case SpectraFileModel::kDisplayName:     return (lhs->displayName().toUTF8() < rhs->displayName().toUTF8());
-        case SpectraFileModel::kNumMeasurements: return (lhs->numSamples() < rhs->numSamples());
-        case SpectraFileModel::kNumDetectors:    return (lhs->numDetectors() < rhs->numDetectors());
-        case SpectraFileModel::kLiveTime:        return (lhs->totalLiveTime() < rhs->totalLiveTime());
-        case SpectraFileModel::kRealTime:        return (lhs->totalRealTime() < rhs->totalRealTime());
-        case SpectraFileModel::kGammaCounts:     return (lhs->totalGammaCounts() < rhs->totalGammaCounts());
-        case SpectraFileModel::kNeutronCounts:   return (lhs->totalNeutronCounts() < rhs->totalNeutronCounts());
-        case SpectraFileModel::kSpectrumTime:    return (lhs->spectrumTime() < rhs->spectrumTime());
-        case SpectraFileModel::kUploadTime:      return (lhs->uploadTime() < rhs->uploadTime());
-        case SpectraFileModel::kRiidResult:      return (lhs->riidSummary() < rhs->riidSummary());
-        case SpectraFileModel::NumDisplayFields: return false;
-      }//switch( m_column )
-    }//if( order == AscendingOrder )
+    // Descending order swaps the arguments, rather than using `>=`, so the comparison stays a
+    //  strict weak ordering, as std::sort requires.
+    return (m_order == SortOrder::Ascending) ? less( lhs, rhs ) : less( rhs, lhs );
+  }//bool operator()
 
+  bool less( const std::shared_ptr<SpectraFileHeader> &lhs,
+             const std::shared_ptr<SpectraFileHeader> &rhs ) const
+  {
     switch( m_column )
     {
-      case SpectraFileModel::kDisplayName:     return (lhs->displayName().toUTF8() >= rhs->displayName().toUTF8());
-      case SpectraFileModel::kNumMeasurements: return (lhs->numSamples() >= rhs->numSamples());
-      case SpectraFileModel::kNumDetectors:    return (lhs->numDetectors() >= rhs->numDetectors());
-      case SpectraFileModel::kLiveTime:        return (lhs->totalLiveTime() >= rhs->totalLiveTime());
-      case SpectraFileModel::kRealTime:        return (lhs->totalRealTime() >= rhs->totalRealTime());
-      case SpectraFileModel::kGammaCounts:     return (lhs->totalGammaCounts() >= rhs->totalGammaCounts());
-      case SpectraFileModel::kNeutronCounts:   return (lhs->totalNeutronCounts() >= rhs->totalNeutronCounts());
-      case SpectraFileModel::kSpectrumTime:    return (lhs->spectrumTime() >= rhs->spectrumTime());
-      case SpectraFileModel::kUploadTime:      return (lhs->uploadTime() >= rhs->uploadTime());
-      case SpectraFileModel::kRiidResult:      return (lhs->riidSummary() >= rhs->riidSummary());
-      case SpectraFileModel::NumDisplayFields: return true;
+      case SpectraFileModel::kDisplayName:     return (lhs->displayName().toUTF8() < rhs->displayName().toUTF8());
+      case SpectraFileModel::kNumMeasurements: return (lhs->numSamples() < rhs->numSamples());
+      case SpectraFileModel::kNumDetectors:    return (lhs->numDetectors() < rhs->numDetectors());
+      case SpectraFileModel::kLiveTime:        return (lhs->totalLiveTime() < rhs->totalLiveTime());
+      case SpectraFileModel::kRealTime:        return (lhs->totalRealTime() < rhs->totalRealTime());
+      case SpectraFileModel::kGammaCounts:     return (lhs->totalGammaCounts() < rhs->totalGammaCounts());
+      case SpectraFileModel::kNeutronCounts:   return (lhs->totalNeutronCounts() < rhs->totalNeutronCounts());
+      case SpectraFileModel::kSpectrumTime:    return (lhs->spectrumTime() < rhs->spectrumTime());
+      case SpectraFileModel::kUploadTime:      return (lhs->uploadTime() < rhs->uploadTime());
+      case SpectraFileModel::kRiidResult:      return (lhs->riidSummary() < rhs->riidSummary());
+      case SpectraFileModel::kTitle:           return (lhs->m_title < rhs->m_title);
+      case SpectraFileModel::kGammaCps:
+        return (count_rate( lhs->totalGammaCounts(), lhs->totalLiveTime() )
+                  < count_rate( rhs->totalGammaCounts(), rhs->totalLiveTime() ));
+      case SpectraFileModel::kNeutronCps:
+        return (count_rate( lhs->totalNeutronCounts(), lhs->m_totalNeutronLiveTime )
+                  < count_rate( rhs->totalNeutronCounts(), rhs->m_totalNeutronLiveTime ));
+      case SpectraFileModel::kSourceType:
+        return (common_source_type( *lhs ) < common_source_type( *rhs ));
+      case SpectraFileModel::kNumChannels:     return (lhs->m_numChannels < rhs->m_numChannels);
+      case SpectraFileModel::kInstrument:      return (lhs->m_instrument < rhs->m_instrument);
+      case SpectraFileModel::kSerialNumber:    return (lhs->m_serialNumber < rhs->m_serialNumber);
+      case SpectraFileModel::kLocationName:    return (lhs->m_locationName < rhs->m_locationName);
+      case SpectraFileModel::NumDisplayFields: return false;
     }//switch( m_column )
 
-    //shouldnt ever get here
     return false;
-  }//bool operator()
+  }//bool less(...)
 
   SortOrder m_order;
   SpectraFileModel::DisplayFields m_column;
@@ -2091,19 +2352,19 @@ void SpectraFileModel::sort( int column, SortOrder order )
   layoutAboutToBeChanged().emit();
   std::sort( m_spectra.begin(), m_spectra.end(),
              SortSpectraFileModel(SpectraFileModel::DisplayFields(column),
-                                  order) );
+                                  order));
   layoutChanged().emit();
 }//void sort(...);
 
 
 void *SpectraFileModel::toRawIndex( const Wt::WModelIndex &index ) const
 {
-  const Level indLevel = level( index );
+  const Level indLevel = level( index);
   if( indLevel == InvalidLevel )
     return NULL;
 
   const int row = index.row();
-  const DisplayFields column = DisplayFields( index.column() );
+  const DisplayFields column = DisplayFields( index.column());
 
 
   if( indLevel == FileHeaderLevel )
@@ -2124,6 +2385,13 @@ void *SpectraFileModel::toRawIndex( const Wt::WModelIndex &index ) const
       case kSpectrumTime:    return (void *)&(header.m_spectrumTime);
       case kUploadTime:      return (void *)&(header.m_uploadTime);
       case kRiidResult:      return (void *)&(header.m_riidSummary);
+      case kTitle:           return (void *)&(header.m_title);
+      case kNumChannels:     return (void *)&(header.m_numChannels);
+      case kInstrument:      return (void *)&(header.m_instrument);
+      case kSerialNumber:    return (void *)&(header.m_serialNumber);
+      case kLocationName:    return (void *)&(header.m_locationName);
+      // Computed values have no member to point to; selection is by row (i.e., column 0), so ok.
+      case kGammaCps:        case kNeutronCps:  case kSourceType:
       case NumDisplayFields: return NULL;
     }//switch( column )
   }//if( !index.parent().isValid() )
@@ -2141,10 +2409,16 @@ void *SpectraFileModel::toRawIndex( const Wt::WModelIndex &index ) const
 
     switch( column )
     {
-      case kDisplayName:     case kUploadTime: case kRiidResult:
+      // The row selection is kept at column 0, so it needs an address, to survive a layout change.
+      case kDisplayName:     return (void *)&(measurement.remarks);
+        
+      case kUploadTime: case kRiidResult:
       case kNumMeasurements:  case kNumDetectors:
+      case kGammaCps:        case kNeutronCps: case kSourceType:
+      case kNumChannels:     case kInstrument: case kSerialNumber: case kLocationName:
         return NULL;
 
+      case kTitle:           return (void *)&(measurement.title);
       case kLiveTime:        return (void *)&(measurement.live_time);
       case kRealTime:        return (void *)&(measurement.real_time);
       case kGammaCounts:     return (void *)&(measurement.gamma_counts_);
@@ -2168,45 +2442,59 @@ WModelIndex SpectraFileModel::fromRawIndex( void *rawIndex ) const
   {
     const SpectraFileHeader &header = *(m_spectra[row].get());
     if( rawIndex == &(header.m_displayName) )
-      result = index( row, kDisplayName );
+      result = index( row, kDisplayName);
     else if( rawIndex == &(header.m_uploadTime) )
-      result = index( row, kUploadTime );
+      result = index( row, kUploadTime);
     else if( rawIndex == &(header.m_riidSummary) )
-      result = index( row, kRiidResult );
+      result = index( row, kRiidResult);
     else if( rawIndex == &(header.m_numSamples) )
-      result = index( row, kNumMeasurements );
+      result = index( row, kNumMeasurements);
     else if( rawIndex == &(header.m_numDetectors) )
-      result = index( row, kNumDetectors );
+      result = index( row, kNumDetectors);
     else if( rawIndex == &(header.m_totalLiveTime) )
-      result = index( row, kLiveTime );
+      result = index( row, kLiveTime);
     else if( rawIndex == &(header.m_totalRealTime) )
-      result = index( row, kRealTime );
+      result = index( row, kRealTime);
     else if( rawIndex == &(header.m_totalGammaCounts) )
-      result = index( row, kGammaCounts );
+      result = index( row, kGammaCounts);
     else if( rawIndex == &(header.m_totalNeutronCounts) )
-      result = index( row, kNeutronCounts );
+      result = index( row, kNeutronCounts);
     else if( rawIndex == &(header.m_spectrumTime) )
-      result = index( row, kSpectrumTime );
+      result = index( row, kSpectrumTime);
+    else if( rawIndex == &(header.m_title) )
+      result = index( row, kTitle);
+    else if( rawIndex == &(header.m_numChannels) )
+      result = index( row, kNumChannels);
+    else if( rawIndex == &(header.m_instrument) )
+      result = index( row, kInstrument);
+    else if( rawIndex == &(header.m_serialNumber) )
+      result = index( row, kSerialNumber);
+    else if( rawIndex == &(header.m_locationName) )
+      result = index( row, kLocationName);
   }//for( loop over file headers... )
 
   for( size_t i = 0; !result.isValid() && (i < m_spectra.size()); ++i )
   {
     const SpectraFileHeader &spectra = *(m_spectra[i].get());
-    const int nsamples = static_cast<int>( spectra.m_samples.size() );
+    const int nsamples = static_cast<int>( spectra.m_samples.size());
 
     for( int row = 0; !result.isValid() && (row < nsamples); ++row )
     {
       const SpectraHeader &header = spectra.m_samples[row];
       if( rawIndex == &(header.live_time) )
-        result = createIndex( row, kLiveTime,      (void *)&spectra );
+        result = createIndex( row, kLiveTime,      (void *)&spectra);
       else if( rawIndex == &(header.real_time) )
-        result = createIndex( row, kRealTime,      (void *)&spectra );
+        result = createIndex( row, kRealTime,      (void *)&spectra);
       else if( rawIndex == &(header.gamma_counts_) )
-        result = createIndex( row, kGammaCounts,   (void *)&spectra );
+        result = createIndex( row, kGammaCounts,   (void *)&spectra);
       else if( rawIndex == &(header.neutron_counts_) )
-        result = createIndex( row, kNeutronCounts, (void *)&spectra );
+        result = createIndex( row, kNeutronCounts, (void *)&spectra);
       else if( rawIndex == &(header.start_time) )
-        result = createIndex( row, kSpectrumTime,  (void *)&spectra );
+        result = createIndex( row, kSpectrumTime,  (void *)&spectra);
+      else if( rawIndex == &(header.title) )
+        result = createIndex( row, kTitle,         (void *)&spectra);
+      else if( rawIndex == &(header.remarks) )
+        result = createIndex( row, kDisplayName,   (void *)&spectra);
     }//for( int row = 0; row < nsamples; ++row )
   }//for( loop over sample-level items... )
 
@@ -2219,14 +2507,14 @@ WModelIndex SpectraFileModel::fromRawIndex( void *rawIndex ) const
   // Verify round-trip: toRawIndex(fromRawIndex(ptr)) should equal ptr
   if( result.isValid() )
   {
-    void *roundTrip = toRawIndex( result );
+    void *roundTrip = toRawIndex( result);
     if( roundTrip != rawIndex )
     {
       char errormsg[512];
       snprintf( errormsg, sizeof(errormsg),
                 "fromRawIndex/toRawIndex round-trip failed: input=%p, result index=(%d,%d), "
-                "round-trip=%p", rawIndex, result.row(), result.column(), roundTrip );
-      log_developer_error( __func__, errormsg );
+                "round-trip=%p", rawIndex, result.row(), result.column(), roundTrip);
+      log_developer_error( __func__, errormsg);
     }
   }
 #endif
@@ -2235,8 +2523,160 @@ WModelIndex SpectraFileModel::fromRawIndex( void *rawIndex ) const
 }//WModelIndex fromRawIndex( void *rawIndex ) const
 
 
-Wt::WFlags<Wt::ItemFlag> SpectraFileModel::flags( const WModelIndex &/*index*/ ) const
+Wt::WFlags<Wt::ItemFlag> SpectraFileModel::flags( const WModelIndex &index ) const
 {
-  return ItemIsSelectable;
+  WFlags<ItemFlag> answer = ItemFlag::Selectable;
+  if( isEditable( index ) )
+    answer |= ItemFlag::Editable;
+  return answer;
 }
+
+
+bool SpectraFileModel::isEditable( const Wt::WModelIndex &index ) const
+{
+  const DisplayFields column = DisplayFields( index.column() );
+  
+  switch( level( index ) )
+  {
+    case FileHeaderLevel:
+    {
+      const int row = index.row();
+      if( (row < 0) || (row >= static_cast<int>(m_spectra.size())) )
+        return false;
+      
+      // A multi-sample files title is per-sample, so is only editable on the sample rows.
+      return (column == kDisplayName)
+             || ((column == kTitle) && (m_spectra[row]->numSamples() == 1));
+    }//case FileHeaderLevel:
+      
+    case SampleLevel:
+      return (column == kTitle);
+      
+    case InvalidLevel:
+      break;
+  }//switch( level( index ) )
+  
+  return false;
+}//bool isEditable( const Wt::WModelIndex &index ) const
+
+
+bool SpectraFileModel::setData( const Wt::WModelIndex &index, const Wt::cpp17::any &value,
+                                Wt::ItemDataRole role )
+{
+  if( (role != ItemDataRole::Edit) || !isEditable( index ) )
+    return false;
+  
+  const Level indexLevel = level( index );
+  const int row = index.row();
+  
+  shared_ptr<SpectraFileHeader> header;
+  if( indexLevel == FileHeaderLevel )
+  {
+    header = m_spectra[row];
+  }else
+  {
+    const SpectraFileHeader * const parentHeader = (const SpectraFileHeader *)index.internalPointer();
+    for( const shared_ptr<SpectraFileHeader> &h : m_spectra )
+    {
+      if( h.get() == parentHeader )
+        header = h;
+    }
+    
+    if( !header || (row < 0) || (row >= static_cast<int>(header->m_samples.size())) )
+      return false;
+  }//if( indexLevel == FileHeaderLevel ) / else
+  
+  // Called by the item view while closing its editor, so dont let exceptions escape.
+  try
+  {
+    InterSpec * const viewer = InterSpec::instance();
+    SpecMeasManager * const manager = viewer ? viewer->fileManager() : nullptr;
+    const shared_ptr<SpecMeas> meas = header->parseFile();
+    if( !manager || !meas )
+      return false;
+    
+    const string text = Wt::asString( value ).toUTF8();
+    
+    if( index.column() == kDisplayName )
+      return manager->setFileName( meas, text );
+    
+    assert( index.column() == kTitle );
+    const set<int> &samples = meas->sample_numbers();
+    if( samples.empty() )
+      return false;
+    
+    const int sample = (indexLevel == SampleLevel) ? header->m_samples[row].sample_number : *begin(samples);
+    
+    return manager->setSampleTitle( meas, sample, text );
+  }catch( std::exception &e )
+  {
+    passMessage( WString::fromUTF8( e.what() ), WarningWidget::WarningMsgHigh );
+  }//try / catch
+  
+  return false;
+}//bool setData(...)
+
+
+const char *SpectraFileModel::columnKey( const DisplayFields field )
+{
+  switch( field )
+  {
+    case kDisplayName:     return "File";
+    case kTitle:           return "Title";
+    case kNumMeasurements: return "NumSamples";
+    case kLiveTime:        return "LiveTime";
+    case kRealTime:        return "RealTime";
+    case kGammaCounts:     return "GammaCounts";
+    case kGammaCps:        return "GammaCps";
+    case kNeutronCounts:   return "NeutronCounts";
+    case kNeutronCps:      return "NeutronCps";
+    case kSpectrumTime:    return "StartTime";
+    case kNumDetectors:    return "NumDets";
+    case kSourceType:      return "SourceType";
+    case kNumChannels:     return "NumChannels";
+    case kInstrument:      return "Instrument";
+    case kSerialNumber:    return "SerialNum";
+    case kLocationName:    return "Location";
+    case kRiidResult:      return "RidResult";
+    case kUploadTime:      return "LoadTime";
+    case NumDisplayFields: break;
+  }//switch( field )
+  
+  assert( 0 );
+  return "";
+}//const char *columnKey( const DisplayFields field )
+
+
+std::vector<bool> SpectraFileModel::visibleColumnsFromString( const std::string &keys )
+{
+  vector<bool> visible( NumDisplayFields, false );
+  visible[kDisplayName] = true;
+  
+  vector<string> fields;
+  SpecUtils::split( fields, keys, "," );
+  for( string field : fields )
+  {
+    SpecUtils::trim( field );
+    for( int i = 0; i < NumDisplayFields; ++i )
+    {
+      if( field == columnKey( DisplayFields(i) ) )
+        visible[i] = true;
+    }
+  }//for( string field : fields )
+  
+  return visible;
+}//visibleColumnsFromString(...)
+
+
+std::string SpectraFileModel::visibleColumnsToString( const std::vector<bool> &visible )
+{
+  string answer;
+  for( size_t i = kDisplayName + 1; (i < visible.size()) && (i < NumDisplayFields); ++i )
+  {
+    if( visible[i] )
+      answer += (answer.empty() ? "" : ",") + string( columnKey( DisplayFields(i) ) );
+  }
+  
+  return answer;
+}//visibleColumnsToString(...)
 

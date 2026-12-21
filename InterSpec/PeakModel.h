@@ -28,13 +28,13 @@
 #include <deque>
 #include <vector>
 #include <memory>
+#include <iosfwd>
 
-#include <Wt/WResource>
-#include <Wt/WModelIndex>
-#include <Wt/Chart/WDataSeries>
-#include <Wt/WAbstractItemModel>
+#include <Wt/WModelIndex.h>
+#include <Wt/Chart/WDataSeries.h>
+#include <Wt/WAbstractItemModel.h>
 
-#include <boost/any.hpp>
+#include <Wt/WAny.h>
 
 #include "InterSpec/PeakDef.h"
 
@@ -95,7 +95,16 @@ public:
   typedef std::shared_ptr<const PeakDef> PeakShrdPtr;
 
 public:
-  PeakModel( Wt::WObject *parent = 0 );
+  /** Factory for `PeakModel`.
+
+   `PeakModel` is always owned via `std::shared_ptr` (the constructor is private), so it can be shared
+   without ownership ambiguity between the spectrum chart(s), the peak table view, and the various tools
+   that display peaks.  Whatever is handed a model (e.g. a chart via `setPeakModel`) co-owns it for as
+   long as it references it, which eliminates the dangling-`PeakModel*` footgun of the old raw-pointer
+   ownership.
+   */
+  static std::shared_ptr<PeakModel> create();
+
   virtual ~PeakModel();
 
   /** Sets the foreground spectrum - necessary for stepped continua. */
@@ -281,11 +290,25 @@ public:
                       const PeakDef::CoefficientType coef,
                       const bool fitfor );
   
+  /** As #setPeakFitFor, for whether `peak` is used for a detector efficiency
+   (PeakDef::useForDrfIntrinsicEffFit), which nothing displayed shows: the peak is replaced in place,
+   with no rows removed or added, so an editor open on it and what follows the peaks are undisturbed.
+   Returns the peak that replaced it (or `peak`, if it already had that value); throws if `peak` is
+   not one of this model's.
+   */
+  PeakShrdPtr setPeakUseForDrfIntrinsicEff( const PeakShrdPtr &peak, const bool use );
+
   //setContinuumPolynomialFitFor(...): analagous to setPeakFitFor(...), but for
   //  the continuum polynomial coefficients.
   void setContinuumPolynomialFitFor( const Wt::WModelIndex index,
                                      size_t polyCoefNum,
                                      const bool fitfor );
+
+  //setAllPeaksUseForShieldingSourceFit(...): sets useForShieldingSourceFit on every peak that
+  //  has a parent nuclide, in a single batch, emitting exactly one model refresh.  This avoids
+  //  the per-peak re-sort/dataChanged storm (from calling setData once per peak) that leaves the
+  //  tree view's "use" checkboxes visually stale.  Returns the number of peaks changed.
+  size_t setAllPeaksUseForShieldingSourceFit( const bool use );
 
 
   //Functions for the Wt::WAbstractItemModel interface - from these functions
@@ -295,12 +318,12 @@ public:
   virtual int rowCount( const Wt::WModelIndex &parent = Wt::WModelIndex() ) const;
   virtual int columnCount( const Wt::WModelIndex &parent = Wt::WModelIndex() ) const;
   virtual Wt::WModelIndex parent( const Wt::WModelIndex &index ) const;
-  virtual boost::any data( const Wt::WModelIndex &index, int role = Wt::DisplayRole ) const;
+  virtual Wt::cpp17::any data( const Wt::WModelIndex &index, Wt::ItemDataRole role = Wt::ItemDataRole::Display ) const;
   virtual Wt::WModelIndex index( int row, int column, const
                                  Wt::WModelIndex &parent = Wt::WModelIndex() ) const;
-  virtual boost::any headerData( int section,
-                                 Wt::Orientation orientation = Wt::Horizontal,
-                                 int role = Wt::DisplayRole ) const;
+  virtual Wt::cpp17::any headerData( int section,
+                                 Wt::Orientation orientation = Wt::Orientation::Horizontal,
+                                 Wt::ItemDataRole role = Wt::ItemDataRole::Display ) const;
 
   virtual bool removeRows( int row, int last,
                              const Wt::WModelIndex &parent = Wt::WModelIndex() );
@@ -310,8 +333,8 @@ public:
                               const Wt::WModelIndex &parent = Wt::WModelIndex() );
 
   virtual Wt::WFlags<Wt::ItemFlag> flags( const Wt::WModelIndex &index ) const;
-  virtual bool setData( const Wt::WModelIndex &index, const boost::any &value,
-                        int role = Wt::EditRole );
+  virtual bool setData( const Wt::WModelIndex &index, const Wt::cpp17::any &value,
+                        Wt::ItemDataRole role = Wt::ItemDataRole::Edit );
 
   
   enum class SetGammaSource
@@ -352,6 +375,16 @@ public:
                                     const PeakDef::SourceGammaType src_type,
                                     const double ref_energy,
                                     const double window_width = 0.0 );
+
+  /** Marks the peak as a sum peak of photons with energies \p energy_a and \p energy_b (keV).
+   \param label Optional source label for both photons: a nuclide ("Co60"), an element ("Pb", or
+          "Pb xray"), or a reaction; empty for none (e.g., a random sum of two sources' lines).
+   A peak newly marked as a sum peak is flagged for the Activity/Shielding fit (used only when the
+   fit corrects for random summing), and not for "Isotopics from peaks".
+   Returns FailedSourceChange if the label is not recognized.
+   */
+  static SetGammaSource setSumPeak( PeakDef &peak, const float energy_a, const float energy_b,
+                                    std::string label );
   
   
 /** Associates the peak with a given nuclide, x-ray, or reaction, specified using a string.
@@ -361,6 +394,7 @@ public:
   \c "H(n,g) 2223.248 keV"
   \c "Pb xray 84.9 kev"
   \c "Th232 D.E."
+  \c "Co60 1173.23+1332.49 keV" (a sum peak; see PeakDef::sumPeakFromUserInput)
   \c "none"
  Where for the first three examples, the energies given in the string will be used to associate the gamma with the peak, and for the
  fourth example that doesn't given an energy will use the peaks mean (with 1022 keV added since its a D.E.).  The sixth example of "none"
@@ -386,7 +420,7 @@ public:
   
   
 
-  virtual void sort( int column, Wt::SortOrder order = Wt::AscendingOrder );
+  virtual void sort( int column, Wt::SortOrder order = Wt::SortOrder::Ascending );
   static bool compare( const PeakShrdPtr &lhs, const PeakShrdPtr &rhs,
                        Columns column, Wt::SortOrder order,
                        const std::shared_ptr<const SpecUtils::Measurement> &data );
@@ -395,7 +429,15 @@ public:
   bool isWithinRange( const PeakDef &peak ) const;
   bool isOutOfRange( const PeakDef &peak ) const;  //conveinience function
 
-  Wt::WResource *peakCsvResource();
+  /** Writes the current foreground peaks (in display sort order), with the displayed background peaks
+   if present, as CSV to the given stream - the same format produced by `write_peak_csv` /
+   `write_for_and_back_peak_csv` and parsed by `csv_to_candidate_fit_peaks`.
+
+   This is the data side of the peak CSV download; the thin `WResource`/HTTP shell that exposes it lives
+   with its only consumer in `PeakInfoDisplay`, so this model header stays free of any `WResource`
+   dependency.
+   */
+  void writePeaksCsv( std::ostream &out ) const;
 
   //notifySpecMeasOfPeakChange(): The SpecMeas which the m_peaks actually
   //  belongs to needs to be notified when peaks are added/removed/modified, so
@@ -404,11 +446,20 @@ public:
   
   /** Reads a CSV file generated by PeakCsvResource to peaks that are suitable
    as starting values to fit those peaks.
-   
+
    Currently slightly forgiving that the CSV doesnt exactly match the output
    from this class, but flexible input is not a goal of this function (at this
    time - maybe in the future).
-   
+
+   The peak CSV has no file-level version field.  Where a continuum type's coefficients have changed
+   meaning, the `Continuum_Type` cell instead carries a trailing `"(vN)"` - e.g.
+   `"BiLinearStepCDF(v3)"` - naming the `PeakContinuum::sm_xmlSerializationVersion` its coefficients
+   follow; no suffix means version 2, which is all InterSpec v1.0.14 and earlier ever wrote.  Such
+   coefficients are converted on read (see `PeakContinuum::convert_legacy_bilinear_step_cdf`).
+   An older InterSpec meeting a tagged type simply fails to match it, and falls back to the
+   continuum it derived from the data - which is why the tag goes on the type rather than in a
+   comment line an older reader would silently skip.
+
    Throws exception if inputs are invalid, or no peaks present in the file.
    */
   static std::vector<PeakDef> csv_to_candidate_fit_peaks(
@@ -438,6 +489,9 @@ public:
   };
   
   /** Writes the peaks to a CSV file output - e.g., what the user gets when they click on the CSV download on the "Peak Manager" tab.
+
+   See `csv_to_candidate_fit_peaks` for how the `Continuum_Type` cell carries the coefficient
+   convention of the types that have changed one.
    */
   static void write_peak_csv( std::ostream &outstrm,
                              std::string specfilename,
@@ -454,7 +508,12 @@ public:
                              std::string background_specfilename,
                              const std::deque<std::shared_ptr<const PeakDef>> *background_peaks,
                              const std::shared_ptr<const SpecUtils::Measurement> &background );
-  
+
+private:
+  /** Private constructor - `PeakModel` is always created via `PeakModel::create()` so it is owned by a
+   `std::shared_ptr`.  See the factory for rationale. */
+  PeakModel();
+
 protected:
   
   /** Adds a new peak to the model, returning the inserted peak and its index.
@@ -500,28 +559,6 @@ protected:
   //  for user visualization purposes
   std::deque< PeakShrdPtr > m_sortedPeaks;
 
-  class PeakCsvResource;
-  PeakCsvResource *m_csvResource;
-
-  class PeakCsvResource : public Wt::WResource
-  {
-    //Simple class to allow downloading of peak info as a CSV file - compatible
-    //  with other major peak analysis tool pair
-  public:
-    PeakCsvResource( PeakModel *parent );
-    virtual ~PeakCsvResource();
-
-  private:
-    PeakModel *m_model;
-    Wt::WApplication *m_app;
-    
-    
-    virtual void handleRequest( const Wt::Http::Request &request,
-                                Wt::Http::Response &response );
-  };//class PeakCsvResource : public Wt::WResource
-
-  
-  friend class PeakCsvResource;
 };//class PeakModel
 
 #endif //PeakModel_h

@@ -48,14 +48,28 @@ enum class MoreActionsIndex : int;
  */
 class EnergyCalAddActionsWindow : public AuxWindow
 {
+  friend class AuxWindow;
+
 public:
+  virtual ~EnergyCalAddActionsWindow();
+  
+  MoreActionsIndex actionType() const { return m_actionType; }
+  
+  /** Whether this tool works from the "Apply Changes To" selection made when it was opened (so it
+   becomes stale if that selection, or the displayed spectra, change).
+   */
+  bool usesApplyToSnapshot() const
+  {
+    return (m_actionType != MoreActionsIndex::MultipleFilesCal)
+           && (m_actionType != MoreActionsIndex::GainMatch);
+  }
+  
+protected:
+  // Constructor is protected; use AuxWindow::make<EnergyCalAddActionsWindow>() to create.
   EnergyCalAddActionsWindow( const MoreActionsIndex actionType,
                              const std::vector<MeasToApplyCoefChangeTo> &measToChange,
                              EnergyCalTool *calibrator );
-  
-  virtual ~EnergyCalAddActionsWindow();
-  
-protected:
+
   const MoreActionsIndex m_actionType;
   std::shared_ptr<std::vector<MeasToApplyCoefChangeTo>> m_measToChange;
   EnergyCalTool *m_calibrator;

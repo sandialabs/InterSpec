@@ -3,6 +3,11 @@
   display: flex;
   flex-direction: column;
   flex-wrap: nowrap;
+
+  /* Establish a positioning context so the absolutely-positioned .MoreMenuIcon
+     anchors to the tool content area (below the window title bar), rather than
+     to the AuxWindow's outer div where it would overlap the close "x". */
+  position: relative;
 }
 
 
@@ -23,7 +28,7 @@
   margin-left: 5px;
   margin-right: 5px;
   
-  border: 1px solid #e1e1e1;
+  border: 1px solid var(--interspec-border-color);
   padding: 2px;
 
   display: flex;
@@ -83,17 +88,20 @@
   height: 100%;
 }
 
+/* Without `min-width: 0`, the flex item's default `min-width: auto` resolves
+   to the SVG spectrum's pixel width, so the stack cannot shrink below the
+   chart's current size when the AuxWindow is dragged narrower. The other two
+   tabs (RelEffChart, RelActTxtResults) don't hit this because their content
+   has small min-content; the spectrum's SVG does not. */
+.RelActAutoGui .UpperStack
+{
+  min-width: 0;
+  overflow: hidden;
+}
+
 .RelActAutoGui .D3SpectrumDisplayDiv, .RelActAutoGui .RelEffChart,  .RelActAutoGui .RelActTxtResults
 {
   height: 100%;
-}
-
-.RelActAutoGui .RelActTxtResults
-{
-  /* Let this text be selectable so user can copy/paste. */
-  user-select: auto;
-  -moz-user-select: auto;
-  -webkit-user-select: auto;
 }
 
 .RelActAutoGui .UpperMenu,
@@ -247,17 +255,12 @@ padding-bottom: 1px;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-
-  /* Let this text be selectable so user can copy/paste. */
-  user-select: auto;
-  -moz-user-select: auto;
-  -webkit-user-select: auto;
 }
 
 .RelActAutoGui .RelActAutoErrMsg
 {
   flex: 1 1 auto;
-  color: #ff6600; /* dark orange */
+  color: var(--interspec-warning-color); /* dark orange */
 }
 
 .RelActAutoGui .RelActAutoChi2Msg
@@ -267,9 +270,10 @@ padding-bottom: 1px;
 
 .RelActAutoGui .RelActAutoStatusMsg
 {
-  background: red;
-  color: white;
- 
+  background: var(--interspec-error-background);
+  color: var(--interspec-error-color);
+  font-variant-numeric: tabular-nums; /* so the once-a-second progress updates don't jitter */
+
  /*
   padding-right: 5px;
   padding-left: 5px;
@@ -286,12 +290,57 @@ padding-bottom: 1px;
 }
 
 
+/* While a calculation runs, the Spec. and Rel. Eff. tabs show the best fit so far, and the root gets
+   `RelActAutoProvisional` (see `RelActAutoGui::setProvisionalShown`); these mark it as not a result. */
+.RelActAutoGui .D3SpectrumDisplayDiv,
+.RelActAutoGui .RelEffChart
+{
+  position: relative; /* anchors the "Fit in progress" badge */
+}
+
+.RelActAutoGui.RelActAutoProvisional .D3SpectrumDisplayDiv::after,
+.RelActAutoGui.RelActAutoProvisional .RelEffChart::after
+{
+  content: attr(data-provisional-txt); /* translated text, set from C++ */
+  position: absolute;
+  top: 4px;
+  left: 50%;
+  transform: translateX(-50%);
+  padding: 1px 8px;
+  border: 1px solid var(--interspec-warning-color);
+  border-radius: 9px;
+  background: var(--interspec-warning-background);
+  color: var(--interspec-warning-color);
+  font-size: 0.85em;
+  font-style: italic;
+  white-space: nowrap;
+  pointer-events: none;
+  z-index: 1;
+}
+
+.RelActAutoGui.RelActAutoProvisional .D3SpectrumDisplayDiv .peakVis
+{
+  opacity: 0.6;
+}
+
+.RelActAutoGui.RelActAutoProvisional .RelEffChart path.line
+{
+  stroke-dasharray: 6 4;
+}
+
+.RelActAutoGui.RelActAutoProvisional .RelActAutoChi2Msg
+{
+  color: var(--interspec-warning-color);
+  font-style: italic;
+}
+
+
 .RelActAutoGui .RelActAutoGeneralOptionsRow
 {
   display: flex;
   flex-direction: row;
   
-  border: 1px solid #e1e1e1;
+  border: 1px solid var(--interspec-border-color);
   padding: 2px;
 
   gap: 5px;
@@ -307,17 +356,78 @@ padding-bottom: 1px;
 }
 
 
+/* "Spectrum and Peak Options", with the "Peak Skew" box to its right */
+.RelActAutoGui .RelActAutoSpectrumOptionsRow
+{
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: stretch;
+  gap: 5px;
+}
+
+/* Keep the option rows together at the top, when the skew box makes this one taller */
+.RelActAutoGui .RelActAutoSpectrumOptionsRow > .RelActAutoGeneralOptionsRow
+{
+  flex: 1 1 auto;
+  min-width: 0;
+  align-content: flex-start;
+}
+
+.RelActAutoGui .RelActAutoSkewGroup
+{
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+
+  border: 1px solid var(--interspec-border-color);
+  padding: 5px;
+}
+
+.RelActAutoGui .RelActAutoSkewNote
+{
+  font-size: 10px;
+  font-style: italic;
+  max-width: 260px;
+  opacity: 0.8;
+}
+
+.RelActAutoGui .RelActAutoSkewUseFit
+{
+  align-self: flex-end;
+  font-size: 10px;
+  cursor: pointer;
+  color: var(--interspec-link-color);
+  text-decoration: underline;
+}
+
+.RelActAutoGui .RelActAutoSkewUseFit:hover
+{
+  opacity: 0.7;
+}
+
+
 .RelActAutoGui .RelActAutoEnergyCalDiv,
 .RelActAutoGui .RelActAutoFwhmEstDiv,
 .RelActAutoGui .RelActAutoFwhmFormDiv,
 .RelActAutoGui .RelActAutoSkewDiv,
-.RelActAutoGui .RelActAutoAddUncertDiv
+.RelActAutoGui .RelActAutoAddUncertDiv,
+.RelActAutoGui .RelActAutoAutoSimplifyDiv,
+.RelActAutoGui .RelActAutoAutoSimplifyDchi2Div
 {
   display: flex;
   flex-direction: row;
   flex-wrap: nowrap;
   gap: 5px;
   align-items: center;
+}
+
+/* Keep the "Auto-simplify model" checkbox and its "Max Chi2 increase" input together. */
+.RelActAutoGui .RelActAutoAutoSimplifyDchi2Input
+{
+  width: 4.5em;
+  min-width: 4.5em;
 }
 
 
@@ -352,7 +462,10 @@ padding-bottom: 1px;
   display: flex;
   flex-direction: row;
   flex-wrap: nowrap;
-  
+  /* Dont stretch: the self-attenuation widget is a direct child, but the external-attenuation widgets are inside their
+     own container, so stretching made the self-attenuation box taller whenever the curve options were taller. */
+  align-items: center;
+
   /* flex: 1 1 auto; */
   gap: 10px;
 }
@@ -403,6 +516,43 @@ padding-bottom: 1px;
   transform: scale(0.80);
 }
 
+/* Keep each checkbox on one line (Wt puts an inline `white-space: normal` on checkbox text), as a wrapped label makes
+   the options too tall for the fixed-height curve options stack. */
+.RelActAutoGui .PhysicalModelOpts .PhysicalModelOptRow .PhysOptionCbDiv label,
+.RelActAutoGui .PhysicalModelOpts .PhysicalModelOptRow .PhysOptionCbDiv label > span
+{
+  white-space: nowrap !important;
+}
+
+/* The per-curve "Shielded by other curves" checkboxes, in a row below the other checkboxes; spans both grid columns, so
+   scale from the left edge.  The curve options stack is given room for this extra row only while it is shown. */
+.RelActAutoGui .PhysicalModelOpts .PhysicalModelOptRow .ShieldingCurvesDiv
+{
+  display: flex;
+  flex-direction: row;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 6px;
+  padding-left: 20px;
+  transform-origin: left center;
+}
+
+.RelActAutoGui .RelEffCurveOptsStack.ShowingShieldingCurves
+{
+  height: 84px;
+}
+
+/* The correction-function label and drop-down (only shown for Chebyshev configs), sharing one grid cell */
+.RelActAutoGui .PhysicalModelOpts .PhysicalModelOptRow .CorrFcnDiv
+{
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  column-gap: 4px;
+  white-space: nowrap;
+}
+
 .RelActAutoGui .PhysicalModelOpts .PhysicalModelOptRow > label
 {
 }
@@ -442,7 +592,7 @@ padding-bottom: 1px;
   gap: 10px;
   padding: 5px;
   
-  overflow-y: hidden;
+  overflow: hidden;
 }
 
 .RelActAutoGui .NuclidesHolder,
@@ -452,15 +602,14 @@ padding-bottom: 1px;
   flex-grow: 1;
   flex-shrink: 1;
   flex-basis: 50%;
-  
-  
+
   display: flex;
   flex-direction: column;
   flex-wrap: nowrap;
 
   padding-top: 0px; /* The legend takes care of top padding */
 
-  border: 1px solid #e1e1e1;
+  border: 1px solid var(--interspec-border-color);
 }
 
 .RelActAutoGui .NuclidesHolder legend
@@ -505,7 +654,7 @@ padding-bottom: 1px;
   
   flex: 1 1 auto;
   
-  border: 1px solid #e1e1e1;
+  border: 1px solid var(--interspec-border-color);
 }
 
 .RelActAutoGui .EnergyNucContent
@@ -514,14 +663,14 @@ padding-bottom: 1px;
   overflow-x: auto;
   overflow-y: auto;
 
-  border: 1px solid #e1e1e1;
+  border: 1px solid var(--interspec-border-color);
 }
 
 .RelActAutoGui .EnergyNucFooter
 {
-  border-left: 1px solid #e1e1e1;
-  border-right: 1px solid #e1e1e1;
-  border-bottom: 1px solid #e1e1e1;
+  border-left: 1px solid var(--interspec-border-color);
+  border-right: 1px solid var(--interspec-border-color);
+  border-bottom: 1px solid var(--interspec-border-color);
   display: flex;
   padding-right: 5px;
   align-items: center;
@@ -640,7 +789,7 @@ padding-bottom: 1px;
 .RelActAutoGui .RelActAutoGuiNuclide,
 .RelActAutoGui .RelActAutoGuiFreePeak
 {
-  border: 1px solid #e1e1e1;
+  border: 1px solid var(--interspec-border-color);
   margin: 5px;
   padding: 5px;
 }
@@ -669,6 +818,29 @@ padding-bottom: 1px;
   width: 9ex;
 }
 
+/* How far a non-fixed ROI extends past its lines, below and above; and the range it was fit over. */
+.RelActAutoGuiEnergyRange .RoiEdges
+{
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 12px;
+  row-gap: 4px;
+}
+
+.RelActAutoGuiEnergyRange .RoiEdge
+{
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 3px;
+}
+
+.RelActAutoGuiEnergyRange .RoiEdge > input
+{
+  width: 6ex;
+}
+
 
 .RelActAutoGui .RelActAutoGuiNuclide
 {
@@ -691,22 +863,37 @@ padding-bottom: 1px;
   gap: 5px;
 }
 
+/* Result summary is its own dedicated line at the bottom of the nuclide card.  It reserves
+   a single line's height (so the card doesn't jump when a result appears) and keeps the
+   content on one line, truncating with an ellipsis for the rare long result. */
 .RelActAutoGui .RelActAutoGuiNuclide .RelActAutoGuiNuclideSummaryText
 {
-  font-size: 10px;
-  overflow: hidden;
+  display: block;
+  font-size: 11px;
   margin-left: 5px;
-  flex: 1 1 auto;
+  min-height: 1.2em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 
-  /* Let this text be selectable so user can copy/paste. */
-  user-select: auto;
-  -moz-user-select: auto;
-  -webkit-user-select: auto;
+/* Italic, muted placeholder shown before a result is computed. */
+.RelActAutoGui .RelActAutoGuiNuclide .RelActAutoGuiNuclideSummaryText.PendingResult
+{
+  font-style: italic;
+  color: var(--interspec-fainter-text-color);
 }
 
 .RelActAutoGui .RelActAutoGuiNuclide .RelActAutGuiNuclideColorSelect
 {
   width: 35px;
+}
+
+/* Push the color picker (and the delete icon that follows it) to the right edge of the
+   upper row, since the summary text no longer fills that gap. */
+.RelActAutoGui .RelActAutoGuiNuclide .UpperRow > .RelActAutGuiNuclideColorSelect
+{
+  margin-left: auto;
 }
 
 .RelActAutoGui .RelActAutoGuiNuclide .UpperRow,
@@ -803,11 +990,12 @@ padding-bottom: 1px;
 
 .RelActAutoGui .InvalidFreePeakEnergy
 {
-  color: red;
+  color: var(--interspec-error-color);
   place-self: center;
 }
 
-.DownloadBtn.RelActDownload, .DownloadBtn.RelActDownload:hover
+.DownloadBtn.RelActDownload, .DownloadBtn.RelActDownload:hover,
+.DownloadLink.RelActDownload, .DownloadLink.RelActDownload:hover
 {
   float: left;
   padding-left: 2px;
@@ -829,6 +1017,26 @@ a.DownloadLink.RelActDownload > span
   float: left;
   padding-left: 0px;
   margin-left: 0px;
+}
+
+/* On phones, the AuxWindow footer must fit Back + HTML Report + XML Config + Upload + Help
+   on a single row. Compact the download/upload buttons so the upload icon doesn't wrap.
+   !important on font-size because ".IsPhone.Portrait .PhoneAuxWindowHeader button" in
+   InterSpecMobileCommon.css has equal specificity (0,3,1) on the non-hover state and
+   would otherwise win and cause a size-jitter every time the cursor enters/leaves the
+   button (since our :hover variant has 0,3,1 too and wins on hover by source order). */
+.IsPhone .DownloadBtn.RelActDownload, .IsPhone .DownloadBtn.RelActDownload:hover,
+.IsPhone .DownloadLink.RelActDownload, .IsPhone .DownloadLink.RelActDownload:hover,
+.IsPhone .UploadBtn.RelActDownload, .IsPhone .UploadBtn.RelActDownload:hover
+{
+  font-size: 12px !important;
+  margin-left: 1px;
+  margin-right: 1px;
+}
+
+.IsPhone a.DownloadLink.RelActDownload > span
+{
+  padding-right: 18px;
 }
 
 .SetToPeaksDialog
@@ -862,12 +1070,311 @@ a.DownloadLink.RelActDownload > span
 {
   display: block;
   
-  color: navy;
+  color: var(--interspec-warning-color);
   font-weight: bold;
   text-align: center;
 
   padding: 2px;
   margin: 1px;
-  border: 1px solid grey;
-  background: yellow;
+  border: 1px solid var(--interspec-outline-color);
+  background: var(--interspec-warning-background);
+}
+
+
+/* ========== PHONE LAYOUT OVERRIDES ========== */
+
+.RelActAutoGui.Phone
+{
+  height: 100%;
+}
+
+.RelActAutoGui.Phone .RelActAutoUpperArea
+{
+  height: 35%;
+  min-height: 200px;
+  max-height: 320px;
+  flex: 0 0 auto;
+}
+
+/* Tighten the vertical Spec/Rel.Eff/Result tabs on phone */
+.RelActAutoGui.Phone .RelActAutoUpperArea > ul.UpperMenu
+{
+  max-width: 25px;
+}
+
+.RelActAutoGui.Phone .PresetsRow
+{
+  flex-wrap: wrap;
+  row-gap: 4px;
+  padding: 4px 5px;
+  flex: 0 0 auto;
+}
+
+.RelActAutoGui.Phone .PresetsRow .RelActAutoUserNote
+{
+  max-width: 120px;
+  flex: 0 1 auto;
+}
+
+/* chi2 / error / status messages get a full-width row of their own.
+   Their DOM position (above the preset combo) is set in C++ for phone. */
+.RelActAutoGui.Phone .PresetsRow .RelActAutoChi2Msg,
+.RelActAutoGui.Phone .PresetsRow .RelActAutoErrMsg,
+.RelActAutoGui.Phone .PresetsRow .RelActAutoStatusMsg
+{
+  flex: 1 0 100%;
+  white-space: normal;
+  text-align: center;
+}
+
+/* Defensive: the desktop side-by-side holder is removed from DOM on phone,
+   but hide it as a fallback if a future change leaves it around. */
+.RelActAutoGui.Phone .EnergiesAndNuclidesHolder
+{
+  display: none;
+}
+
+.RelActAutoGui.Phone ul.PhoneSubTabs
+{
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  padding: 0;
+  margin: 0;
+  list-style: none;
+  border-bottom: 1px solid var(--interspec-border-color);
+  flex: 0 0 auto;
+}
+
+.RelActAutoGui.Phone ul.PhoneSubTabs li
+{
+  flex: 1 1 0;
+  text-align: center;
+  padding: 10px 6px;
+  font-size: 14px;
+  font-weight: bold;
+  /* Override vertical writing-mode used by .UpperMenu li / .RelEffCurveOptsMenu li */
+  writing-mode: horizontal-tb;
+  transform: none;
+  height: auto;
+  display: block;
+}
+
+.RelActAutoGui.Phone ul.PhoneSubTabs li
+{
+  border-bottom: 2px solid transparent;
+}
+.RelActAutoGui.Phone ul.PhoneSubTabs li.itemselected,
+.RelActAutoGui.Phone ul.PhoneSubTabs li.Wt-selected,
+.RelActAutoGui.Phone ul.PhoneSubTabs li.active
+{
+  border-bottom-color: var(--interspec-accent-color);
+}
+
+.RelActAutoGui.Phone .PhoneSubStack
+{
+  flex: 1 1 auto;
+  overflow-y: auto;
+  overflow-x: hidden;
+  min-height: 0;
+}
+
+.RelActAutoGui.Phone .PhoneOptionsPanel,
+.RelActAutoGui.Phone .PhoneNucsPanel,
+.RelActAutoGui.Phone .PhoneRoisPanel
+{
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 6px;
+}
+
+.RelActAutoGui.Phone .RelActAutoSpectrumOptionsRow
+{
+  flex-direction: column;
+}
+
+.RelActAutoGui.Phone .RelActAutoGeneralOptionsRow
+{
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+}
+
+.RelActAutoGui.Phone .RelActAutoGeneralOptionsRow > *
+{
+  width: 100%;
+}
+
+.RelActAutoGui.Phone .RelActAutoOptions
+{
+  width: 100%;
+}
+
+.RelActAutoGui.Phone .RelEffCurveOptsStack
+{
+  height: auto;
+  min-height: 70px;
+}
+
+.RelActAutoGui.Phone .RelEffCurveOptions
+{
+  flex-wrap: wrap;
+}
+
+.RelActAutoGui.Phone .NuclidesHolder,
+.RelActAutoGui.Phone .EnergiesHolder,
+.RelActAutoGui.Phone .FreePeaksHolder
+{
+  flex: 0 0 auto;
+  flex-basis: auto;
+  width: 100%;
+}
+
+/* PhoneSubStack is the only scroll region; nested scrollers would conflict. */
+.RelActAutoGui.Phone .EnergyNucContent,
+.RelActAutoGui.Phone .RelEffNuclidesStack
+{
+  overflow: visible;
+  flex: 0 0 auto;
+}
+
+.RelActAutoGui.Phone .MoreMenuIcon,
+.RelActAutoGui.Phone .MoreMenuIcon:hover
+{
+  width: 32px;
+  height: 32px;
+  top: max(env(safe-area-inset-top, 0px), 4px);
+  right: 4px;
+  z-index: 5;
+}
+
+.RelActAutoGui.Phone .AddEnergyRangeOrNuc,
+.RelActAutoGui.Phone .DeleteEnergyRangeOrNuc,
+.RelActAutoGui.Phone .SortEneRanges
+{
+  width: 28px;
+  height: 28px;
+}
+
+.RelActAutoGui.Phone .ShowFreePeaks,
+.RelActAutoGui.Phone .HideFreePeaks,
+.RelActAutoGui.Phone .ClearEnergyRanges
+{
+  height: 32px;
+  font-size: 90%;
+}
+
+/* Stack the nuclide card vertically on phone so each row is wide enough to read.
+   Row 1: Nuclide label + input + color picker + delete icon
+   Row 2: Age container (Age label/input + Fit Age + optional min/max edits)
+          -- m_age_range_container is reparented into m_age_container in C++ on phone
+   Row 3: Rel.Act / MassFrac summary -- always reserves a line so card height is stable */
+.RelActAutoGui.Phone .RelActAutoGuiNuclide .UpperRow
+{
+  flex-wrap: wrap;
+  height: auto;
+  row-gap: 4px;
+}
+
+/* Align the "Nuclide:" and "Age:" labels at the same x and give their inputs
+   the same width so the rows line up. */
+.RelActAutoGui.Phone .RelActAutoGuiNuclide .UpperRow > label,
+.RelActAutoGui.Phone .RelActAutoGuiNuclide .RelActAutoGuiNuclideAgeContainer > label
+{
+  min-width: 60px;
+}
+
+.RelActAutoGui.Phone .RelActAutoGuiNuclide .UpperRow > input[type="text"],
+.RelActAutoGui.Phone .RelActAutoGuiNuclide .RelActAutoGuiNuclideAgeContainer > input[type="text"]
+{
+  width: 100px !important;
+}
+
+/* Keep the color picker as a small square */
+.RelActAutoGui.Phone .RelActAutoGuiNuclide .RelActAutGuiNuclideColorSelect,
+.RelActAutoGui.Phone .RelActAutoGuiNuclide input[type="color"]
+{
+  width: 35px !important;
+  flex: 0 0 auto;
+}
+
+/* Keep the color picker and delete button on the same row as the Nuclide input,
+   pushed to the right via margin-left: auto on the first of the pair. */
+.RelActAutoGui.Phone .RelActAutoGuiNuclide .UpperRow > .RelActAutGuiNuclideColorSelect,
+.RelActAutoGui.Phone .RelActAutoGuiNuclide .UpperRow > .DeleteEnergyRangeOrNuc
+{
+  order: 2;
+}
+
+.RelActAutoGui.Phone .RelActAutoGuiNuclide .UpperRow > .RelActAutGuiNuclideColorSelect
+{
+  margin-left: auto;
+}
+
+.RelActAutoGui.Phone .RelActAutoGuiNuclide .RelActAutoGuiNuclideAgeContainer
+{
+  order: 3;
+  flex: 1 0 100%;
+  flex-wrap: wrap;
+  display: flex;
+  align-items: center;
+  gap: 4px 5px;
+  margin-left: 0;
+  padding-left: 0;
+}
+
+.RelActAutoGui.Phone .RelActAutoGuiNuclide .RelActAutoGuiNuclideAgeContainer .NucAgeRangeContainer
+{
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+}
+
+/* On phone the summary is already the last (bottom) child of the card; just align it
+   and let it wrap since horizontal room is tight. */
+.RelActAutoGui.Phone .RelActAutoGuiNuclide .RelActAutoGuiNuclideSummaryText
+{
+  margin-left: 0;
+  text-align: right;
+  white-space: normal;
+}
+
+/* Physical-model Rel.Eff. options: stack DetectorDisplay, options column,
+   self-attenuation, and external-attenuation widgets as separate rows so
+   each is wide enough to actually read on a phone. */
+.RelActAutoGui.Phone .PhysicalModelOpts
+{
+  flex-direction: column;
+  gap: 8px;
+}
+
+.RelActAutoGui.Phone .PhysicalModelOpts .PhysicalModelOptRow
+{
+  transform: none;
+  width: 100%;
+  gap: 6px;
+}
+
+.RelActAutoGui.Phone .PhysicalModelOpts .PhysicalModelOptRow > .DetectorDisplay
+{
+  width: 100%;
+}
+
+.RelActAutoGui.Phone .PhysicalModelOpts .PhysicalModelShields
+{
+  flex-direction: column;
+  gap: 8px;
+  width: 100%;
+}
+
+.RelActAutoGui.Phone .PhysicalModelOpts .PhysicalModelOptRow .PhysOptionCb
+{
+  transform: none;
+}
+
+.RelActAutoGui.Phone .PhysicalModelOpts .PhysicalModelOptRow .PhysOptionCbDiv
+{
+  grid-template-columns: 1fr;
 }

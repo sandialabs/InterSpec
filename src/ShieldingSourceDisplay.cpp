@@ -23,12 +23,14 @@
 
 #include "InterSpec_config.h"
 
+#include <regex>
 #include <memory>
 #include <vector>
 #include <cstdlib>
 #include <limits>
 #include <sstream>
 #include <iostream>
+#include <algorithm>
 
 #include <boost/scope_exit.hpp>
 
@@ -36,34 +38,39 @@
 #include "rapidxml/rapidxml_utils.hpp"
 #include "rapidxml/rapidxml_print.hpp"
 
-//Roots Minuit2 includes
-#include "Minuit2/MnUserParameters.h"
-#include "Minuit2/MnUserParameterState.h"
 
 
-#include <Wt/WText>
-#if( INCLUDE_ANALYSIS_TEST_SUITE )
-#include <Wt/WTable>
-#endif
-#include <Wt/WLabel>
-#include <Wt/WServer>
-#include <Wt/WPainter>
-#include <Wt/WGroupBox>
-#include <Wt/WTextArea>
-#include <Wt/WResource>
-#include <Wt/WIOService>
-#include <Wt/WTabWidget>
-#include <Wt/WGridLayout>
-#include <Wt/WPushButton>
-#include <Wt/WJavaScript>
-#include <Wt/WFileUpload>
-#include <Wt/Http/Response>
-#include <Wt/WSelectionBox>
-#include <Wt/WItemDelegate>
-#include <Wt/Dbo/QueryModel>
-#include <Wt/WSuggestionPopup>
-#include <Wt/WRegExpValidator>
-#include <Wt/WDoubleValidator>
+#include <Wt/WText.h>
+#include <Wt/WImage.h>
+#include <Wt/WAnchor.h>
+#include <Wt/WTable.h>
+#include <Wt/WTimer.h>
+#include <Wt/WLabel.h>
+#include <Wt/WTableCell.h>
+#include <Wt/WServer.h>
+#include <Wt/WPainter.h>
+#include <Wt/WTextArea.h>
+#include <Wt/WResource.h>
+#include <Wt/WIOService.h>
+#include <Wt/WTabWidget.h>
+#include <Wt/WGridLayout.h>
+#include <Wt/WPushButton.h>
+#include <Wt/WProgressBar.h>
+#include <Wt/WJavaScript.h>
+#include <Wt/WAny.h>
+#include <Wt/Utils.h>
+#include <Wt/WFileUpload.h>
+#include <Wt/Http/Response.h>
+#include <Wt/WSplitButton.h>
+#include <Wt/WComboBox.h>
+#include <Wt/WLineEdit.h>
+#include <Wt/WSelectionBox.h>
+#include <Wt/WItemDelegate.h>
+#include <Wt/WAbstractItemDelegate.h>
+#include <Wt/Dbo/QueryModel.h>
+#include <Wt/WSuggestionPopup.h>
+#include <Wt/WRegExpValidator.h>
+#include <Wt/WDoubleValidator.h>
 
 #include "SandiaDecay/SandiaDecay.h"
 
@@ -73,23 +80,31 @@
 
 #include <nlohmann/json.hpp>
 
+#include "io/DetectorResponse.h"  // ceelo::DetectorResponse::provenance for the volumetric-eff method preview
+
 #include "external_libs/SpecUtils/3rdparty/inja/inja.hpp"
 
+#include "InterSpec/WidgetUtils.h"
 #include "InterSpec/PeakDef.h"
+#include "InterSpec/PeakFit.h"
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/PopupDiv.h"
 #include "InterSpec/PeakModel.h"
 #include "InterSpec/InterSpec.h"
+#include "InterSpec/XmlUtils.hpp"
 #include "InterSpec/DrfSelect.h"
 #include "InterSpec/ColorTheme.h"
 #include "InterSpec/HelpSystem.h"
 #include "InterSpec/MaterialDB.h"
+#include "InterSpec/CeeLoUtils.h"
 #include "InterSpec/BatchInfoLog.h"
+#include "InterSpec/UserLibrary.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/SimpleDialog.h"
 #include "InterSpec/InjaLogDialog.h"
 #include "InterSpec/InterSpecUser.h"
 #include "InterSpec/DataBaseUtils.h"
+#include "InterSpec/DrfModifyCalc.h"
 #include "InterSpec/WarningWidget.h"
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/SwitchCheckbox.h"
@@ -101,13 +116,24 @@
 #include "InterSpec/NativeFloatSpinBox.h"
 #include "InterSpec/MassAttenuationTool.h"
 #include "InterSpec/DecayDataBaseServer.h"
+#include "InterSpec/DetectorEffG2kPar.h"
 #include "InterSpec/DetectorPeakResponse.h"
+#include "InterSpec/PeakFitUtils.h"
+#include "InterSpec/PeakFitDetPrefs.h"
+#include "InterSpec/PeakSearchGuiUtils.h"
 #include "InterSpec/GammaInteractionCalc.h"
+#include "InterSpec/SumPeakUtils.h"
+#include "InterSpec/CascadeSummingCalc.h"
+#include "InterSpec/MakeFixedGeomResponse.h"
 #include "InterSpec/IsotopeSelectionAids.h"
+#include "InterSpec/D3SpectrumDisplayDiv.h"
 #include "InterSpec/GammaInteractionCalc.h"
 #include "InterSpec/PhysicalUnitsLocalized.h"
+#include "InterSpec/ShieldSourcePullTrend.h"
 #include "InterSpec/ShieldingSourceDiagram.h"
+#include "InterSpec/GroupBox.h"
 #include "InterSpec/ShieldingSourceDisplay.h"
+#include "InterSpec/SourceFitNuclideDisplay.h"
 
 using namespace Wt;
 using namespace std;
@@ -193,7 +219,15 @@ rapidxml::xml_node<char> *ShieldingSourceDisplay::ShieldingSourceDisplayState::s
   rapidxml::xml_node<char> *base_node = doc->allocate_node( rapidxml::node_element, "ShieldingSourceFit" );
   parent_node->append_node( base_node );
   
-  const std::string version_str = std::to_string( versionMajor ) + "." + std::to_string( versionMinor );
+  // For backward compatibility, only claim the version that added back-decay (and random summing)
+  //  when one of them is actually in the XML; otherwise the XML is identical to what the previous
+  //  version wrote.
+  const bool uses_back_decay = config && (!config->options.back_decay.is_default()
+                                          || !config->options.random_sum.is_default());
+  const int minor_version = uses_back_decay
+                ? std::max( versionMinor, ShieldingSourceDisplay::sm_xmlSerializationMinorVersion )
+                : std::min( versionMinor, ShieldingSourceDisplay::sm_preBackDecayMinorVersion );
+  const std::string version_str = std::to_string( versionMajor ) + "." + std::to_string( minor_version );
   char *version_value = doc->allocate_string( version_str.c_str() );
   rapidxml::xml_attribute<char> *version_attr = doc->allocate_attribute( "version", version_value );
   base_node->append_attribute( version_attr );
@@ -288,8 +322,7 @@ rapidxml::xml_node<char> *ShieldingSourceDisplay::ShieldingSourceDisplayState::s
 }
 
 
-void ShieldingSourceDisplay::ShieldingSourceDisplayState::deSerialize( const rapidxml::xml_node<char> *base_node,
-                                                                       MaterialDB *materialDb )
+void ShieldingSourceDisplay::ShieldingSourceDisplayState::deSerialize( const rapidxml::xml_node<char> *base_node )
 {
   if( !base_node )
     throw runtime_error( "No ShieldingSourceFit node" );
@@ -320,6 +353,8 @@ void ShieldingSourceDisplay::ShieldingSourceDisplayState::deSerialize( const rap
     throw runtime_error( "Invalid version of ShieldingSourceDisplay XML" );
   }
   
+  if( versionMajor > ShieldingSourceDisplay::sm_xmlSerializationMajorVersion )
+    throw XmlUtils::FormatTooNew( "This Activity/Shielding Fit setup was written by a newer InterSpec." );
   if( versionMajor != ShieldingSourceDisplay::sm_xmlSerializationMajorVersion )
     throw runtime_error( "Invalid version of ShieldingSourceDisplay XML" );
   
@@ -339,7 +374,7 @@ void ShieldingSourceDisplay::ShieldingSourceDisplayState::deSerialize( const rap
   
   
   shared_ptr<GammaInteractionCalc::ShieldSourceConfig> config_ptr = make_shared<GammaInteractionCalc::ShieldSourceConfig>();
-  config_ptr->deSerialize( base_node, materialDb );
+  config_ptr->deSerialize( base_node );
   
   config = config_ptr;
   
@@ -415,10 +450,11 @@ void ShieldingSourceDisplay::ShieldingSourceDisplayState::deSerialize( const rap
         
         if( !energy_node || !energy_node->value()
            || !chi_node || !chi_node->value()
-           || !scale_node || !scale_node->value()
-           || !scale_uncert_node || !scale_uncert_node->value() )
+           || !scale_node || !scale_node->value() )
+        {
           throw runtime_error( "Invalid EvalPoint entry in Chi2Elements node" );
-        
+        }
+
         std::stringstream energy_stream;
         energy_stream.write( energy_node->value(), energy_node->value_size() );
         if( !(energy_stream >> point.energy) )
@@ -437,12 +473,18 @@ void ShieldingSourceDisplay::ShieldingSourceDisplayState::deSerialize( const rap
         point.colorCss.clear();
         if( color_node && color_node->value() )
           point.colorCss.assign( color_node->value(), color_node->value() + color_node->value_size() );
-        
-        std::stringstream scale_uncert_stream;
-        scale_uncert_stream.write( scale_uncert_node->value(), scale_uncert_node->value_size() );
-        if( !(scale_uncert_stream >> point.scaleUncert) )
-          throw runtime_error( "Invalid ScaleUncert value in EvalPoint" );
-        
+
+        if( scale_uncert_node && scale_uncert_node->value() )
+        {
+          std::stringstream scale_uncert_stream;
+          scale_uncert_stream.write( scale_uncert_node->value(), scale_uncert_node->value_size() );
+          if( !(scale_uncert_stream >> point.scaleUncert) )
+            throw runtime_error( "Invalid ScaleUncert value in EvalPoint" );
+        }else
+        {
+          point.scaleUncert = -1.0;
+        }//if( scale_uncert_node && scale_uncert_node->value() ) / else
+
         info.evalPoints.push_back( point );
       }
     }
@@ -452,10 +494,94 @@ void ShieldingSourceDisplay::ShieldingSourceDisplayState::deSerialize( const rap
 }
 
 
-#if( ANDROID )
-// Defined in target/android/android.cpp
-extern void android_download_workaround( Wt::WResource *resource, std::string description );
-#endif
+ShieldingSourceDisplay::ShieldingSourceDisplayState
+  ShieldingSourceDisplay::ShieldingSourceDisplayState::fromFitResults(
+                                        const ShieldingSourceFitCalc::ModelFitResults &results )
+{
+  // Keep this function in sync with `ShieldingSourceDisplay::serialize()`, which does the
+  //  equivalent thing, but from the GUI widgets.
+  ShieldingSourceDisplayState state;
+  state.versionMajor = ShieldingSourceDisplay::sm_xmlSerializationMajorVersion;
+  state.versionMinor = ShieldingSourceDisplay::sm_xmlSerializationMinorVersion;
+  state.showChiOnChart = true;  //A display preference; fit results have no equivalent of this.
+
+  shared_ptr<GammaInteractionCalc::ShieldSourceConfig> config
+                                  = make_shared<GammaInteractionCalc::ShieldSourceConfig>();
+  config->distance = results.distance;
+  config->geometry = results.geometry;
+  config->source_offsets[0] = results.source_offsets[0];
+  config->source_offsets[1] = results.source_offsets[1];
+  config->options = results.options;
+
+  // `FitShieldingInfo` derives from `ShieldingInfo`, and only the base-class information is
+  //  serialized - i.e., the fit dimension and mass-fraction uncertainties are not preserved.
+  config->shieldings.assign( begin(results.final_shieldings), end(results.final_shieldings) );
+
+  // Generic (AN/AD) shieldings have no geometry; the fit results stamp the models geometry onto
+  //  every shielding, but both `ShieldingSelect::toShieldingInfo()` and `ShieldingInfo::deSerialize`
+  //  use `NumGeometryType` for them - so normalize, or we wouldnt round-trip.
+  for( ShieldingSourceFitCalc::ShieldingInfo &shield : config->shieldings )
+  {
+    if( shield.m_isGenericMaterial )
+      shield.m_geometry = GammaInteractionCalc::GeometryType::NumGeometryType;
+  }
+
+  config->sources = results.fit_src_info;
+  state.config = config;
+
+  // `results.foreground_peaks` are the peaks actually used in the fit (already filtered down to
+  //  peaks with `useForShieldingSourceFit()` set) - we'll apply the same additional guard the GUI
+  //  applies when serializing.
+  for( const PeakDef &peak : results.foreground_peaks )
+  {
+    const SandiaDecay::Nuclide * const nuclide = peak.parentNuclide();
+    const SandiaDecay::RadParticle * const particle = peak.decayParticle();
+    const bool annhilation = (peak.sourceGammaType() == PeakDef::AnnihilationGamma);
+
+    if( nuclide && (particle || annhilation) )
+    {
+      ShieldingSourceDisplayState::Peak state_peak;
+      state_peak.use = true;
+      state_peak.nuclideSymbol = nuclide->symbol;
+      state_peak.energy = peak.gammaParticleEnergy();
+      state.peaks.push_back( state_peak );
+    }//if( peak is usable in the fit )
+  }//for( const PeakDef &peak : results.foreground_peaks )
+
+  if( results.peak_comparisons && !results.peak_comparisons->empty() )
+  {
+    ShieldingSourceDisplayState::Chi2Elements chi_state;
+    double chi2 = 0.0;
+    chi_state.evalPoints.reserve( results.peak_comparisons->size() );
+
+    for( const GammaInteractionCalc::PeakResultPlotInfo &p : *results.peak_comparisons )
+    {
+      ShieldingSourceDisplayState::Chi2EvalPoint point;
+      point.energy = p.energy;
+      point.chi = p.numSigmaOff;
+      point.scale = p.observedOverExpected;
+      point.colorCss = p.peakColor.isDefault() ? "" : p.peakColor.cssText();
+      point.scaleUncert = p.observedOverExpectedUncert;
+      if( !IsInf(point.chi) && !IsNan(point.chi) )
+        chi2 += point.chi * point.chi;
+      chi_state.evalPoints.push_back( point );
+    }//for( loop over peak comparisons )
+
+    chi_state.chi2 = chi2;
+
+    // `Chi2Elements::numParametersFit` is the number of free fit parameters, but `ModelFitResults`
+    //  only keeps the DOF (number of peaks, minus number of free parameters, floored at zero), so
+    //  we back the parameter count out of it.  This value is only used for display, and will only
+    //  be approximate for the degenerate case of more free parameters than peaks.
+    const size_t npeaks = results.foreground_peaks.size();
+    chi_state.numParametersFit = static_cast<unsigned int>( (npeaks > results.numDOF)
+                                                            ? (npeaks - results.numDOF) : npeaks );
+
+    state.chi2Elements = chi_state;
+  }//if( we have per-peak comparisons to the model )
+
+  return state;
+}//ShieldingSourceDisplayState fromFitResults( const ModelFitResults & )
 
 
 typedef std::shared_ptr<const PeakDef> PeakShrdPtr;
@@ -466,17 +592,35 @@ const int ShieldingSourceDisplay::sm_xmlSerializationMajorVersion = 0;
  - 20211031, Version 1: added "SourceType" node under the <Nuclide> to say whether its a point, intrinsic, or trace source.
                   added "Geometry" node under the "ShieldingSourceFit" node
  - 20230712, no version change: split out to SourceFitDef::sm_xmlSerializationMinorVersion.
+ - 20261107, Version 2: added the optional "BackDecay" node (see ShieldingSourceFitCalc::BackDecaySpec);
+                  version 1 is still written when that node is not present.
+ - 20261119, no version change: added the optional "RandomSumming" node under the options (see
+                  ShieldingSourceFitCalc::RandomSumSpec), written with version 2 like "BackDecay".
  */
-const int ShieldingSourceDisplay::sm_xmlSerializationMinorVersion = 1;
+const int ShieldingSourceDisplay::sm_xmlSerializationMinorVersion = 2;
+const int ShieldingSourceDisplay::sm_preBackDecayMinorVersion = 1;
 
 
 using GammaInteractionCalc::GeometryType;
-using GammaInteractionCalc::TraceActivityType;
 
 namespace
 {
-  const std::string ns_no_uncert_info_txt = "Perform model fit to update and get uncertainties.";
-  
+  /** Recomputes `results.back_decay` for back-decay setting `spec` (which is only applied if
+   `enabled`, i.e., checked with a valid value entered), so the calc log reflects the current
+   setting rather than the one the fit started with.  The caller must hold `results.m_mutex`. */
+  void sync_back_decay_results( ShieldingSourceFitCalc::ModelFitResults &results,
+                                const ShieldingSourceFitCalc::BackDecaySpec &spec,
+                                const bool enabled )
+  {
+    results.options.back_decay = spec;
+    results.options.back_decay.enabled = enabled;
+    results.back_decay.reset();
+    if( enabled && (results.successful == ShieldingSourceFitCalc::ModelFitResults::FitStatus::Final) )
+      results.back_decay = ShieldingSourceFitCalc::compute_back_decay( results.fit_src_info, spec,
+                                      results.foreground_start_time,
+                                      results.options.multiple_nucs_contribute_to_peaks );
+  }//void sync_back_decay_results(...)
+
   /** If a distance WLineEdit has a number, but no distance units, will add a " cm" to the text value. */
   void make_sure_distance_units_present( Wt::WLineEdit *edit )
   {
@@ -495,6 +639,20 @@ namespace
       edit->setText( diststr );
     }
   }//void make_sure_distance_units_present( Wt::WLineEdit *edit )
+
+
+  /** The detector description a fit with `det` traces the detector's outside from, for the
+   resolved volumetric `method` (as ShieldingSourceChi2Fcn::resolveVolumetricEffMethod picks it): an
+   EFFTRAN transfer of an imported grid goes through the user's edited geometry, everything else
+   through `geometry()` - which, with a response attached, is that response's own descriptor. */
+  std::shared_ptr<const ceelo::GeometryDescriptor> fit_geometry( const DetectorPeakResponse &det,
+                                                    const ShieldingSourceFitCalc::VolumetricEffMethod method )
+  {
+    if( (method == ShieldingSourceFitCalc::VolumetricEffMethod::EffTran)
+        && DetEffG2kPar::isGridResponse( det.ceeloResponse() ) )
+      return det.monteCarloGeometry();
+    return det.geometry();
+  }//fit_geometry(...)
 }//namespace
 
 
@@ -502,7 +660,11 @@ WT_DECLARE_WT_MEMBER
 (ShowChi2Info, Wt::JavaScriptFunction, "ShowChi2Info",
 function(id,info)
 {
-  $("<div id=\"" + id + "inf\" class=\"ChartMouseOverInfo\"></div>").html(info).appendTo($('#'+id));
+  var d = document.createElement('div');
+  d.id = id + 'inf';
+  d.className = 'ChartMouseOverInfo';
+  d.innerHTML = info;
+  document.getElementById(id).appendChild(d);
 }
 );
 
@@ -515,10 +677,17 @@ namespace
     Wt::WApplication *m_app;
     
   public:
-    StringDownloadResource( ShieldingSourceDisplay *parent )
-      : WResource( parent ), m_display( parent ), m_app( WApplication::instance() )
+    StringDownloadResource( ShieldingSourceDisplay *display )
+      : WResource(), m_display( display ), m_app( WApplication::instance() )
     {
       assert( m_app );
+
+      // Have Wt hold the session lock across handleRequest instead of dropping it for us: by
+      //  default `WResource::handle` unlocks before invoking us, so the session thread can be
+      //  inside `~WResource`'s `beingDeleted()` - waiting on our use-count - while we block
+      //  acquiring the lock it holds.  That is a deadlock.  Free: the `WApplication::UpdateLock`
+      //  in handleRequest already spanned the whole body, so this only moves it earlier.
+      setTakesUpdateLock( true );
     }
     
     virtual ~StringDownloadResource()
@@ -540,7 +709,23 @@ namespace
         return;
       }//if( !lock )
       
-      suggestFileName( "shielding_source_fit_model.xml", WResource::Attachment );
+      // "<foreground file name>.act.shield.xml" - like ".drf.xml" for detector efficiencies.
+      string filename;
+      InterSpec * const viewer = InterSpec::instance();
+      const shared_ptr<SpecMeas> foreground = viewer ? viewer->measurment( SpecUtils::SpectrumType::Foreground ) : nullptr;
+      if( foreground )
+        filename = SpecUtils::filename( foreground->filename() );
+      const string extension = SpecUtils::file_extension( filename );
+      if( !extension.empty() && (extension.size() < filename.size()) )
+        filename = filename.substr( 0, filename.size() - extension.size() );
+      for( char &c : filename )
+      {
+        if( string( "\\/:?\"<>|*" ).find( c ) != string::npos )
+          c = '_';
+      }
+      if( filename.empty() )
+        filename = "activity_shielding_fit";
+      suggestFileName( filename + ".act.shield.xml", ContentDisposition::Attachment );
       response.setMimeType( "application/xml" );
       if( !m_display )
         return;
@@ -548,9 +733,70 @@ namespace
       m_display->serialize( &doc );
       rapidxml::print( response.out(), doc, 0 );
     }
-  };//class PeakCsvResource : public Wt::WResource
-  
-  
+  };//class StringDownloadResource
+
+
+  /** Display delegate for the Activity/Shielding peaks table's "Nuclide" column: renders a small
+   colored swatch (the peak's line color, from PeakModel::kPeakLineColor) followed by the nuclide
+   text.  Display-only - nuclide assignment is edited in the main Peak Manager, and the design
+   shows the peaks here as read-only selection rows.
+   */
+  class PeakNuclideSwatchDelegate : public Wt::WAbstractItemDelegate
+  {
+    std::shared_ptr<PeakModel> m_peakModel;
+  public:
+    PeakNuclideSwatchDelegate( std::shared_ptr<PeakModel> peakModel )
+      : Wt::WAbstractItemDelegate(), m_peakModel( peakModel ){}
+
+    virtual std::unique_ptr<Wt::WWidget> update( Wt::WWidget *widget,
+                                                 const Wt::WModelIndex &index,
+                                                 Wt::WFlags<Wt::ViewItemRenderFlag> flags ) override
+    {
+      Wt::WText *text = dynamic_cast<Wt::WText *>( widget );
+      std::unique_ptr<Wt::WWidget> created;
+      if( !text )
+      {
+        auto t = std::make_unique<Wt::WText>();
+        t->setTextFormat( Wt::TextFormat::XHTML );
+        text = t.get();
+        created = std::move( t );
+      }//if( !text )
+
+      if( !index.isValid() )
+      {
+        text->setText( "" );
+        return created;
+      }
+
+      const std::string nuc = Wt::asString( index.data() ).toUTF8();
+
+      std::string colorCss;
+      if( m_peakModel )
+      {
+        const Wt::WModelIndex colIdx = m_peakModel->index( index.row(), PeakModel::kPeakLineColor );
+        const Wt::cpp17::any colAny = colIdx.isValid() ? m_peakModel->data( colIdx ) : Wt::cpp17::any();
+        if( colAny.has_value() )
+          colorCss = Wt::asString( colAny ).toUTF8();
+      }//if( m_peakModel )
+
+      std::string html;
+      if( !colorCss.empty() )
+        html += "<span class=\"PeakSwatch\" style=\"background:" + Wt::Utils::htmlEncode(colorCss) + "\"></span>";
+      html += Wt::Utils::htmlEncode( nuc );
+      text->setText( Wt::WString::fromUTF8(html) );
+
+      text->setToolTip( Wt::asString( index.data( Wt::ItemDataRole::ToolTip ) ) );
+
+      std::string sc = "PeakNucCell";
+      if( flags.test( Wt::ViewItemRenderFlag::Selected ) )
+        sc += " Wt-selected";
+      text->setStyleClass( Wt::WString::fromUTF8(sc) );
+
+      return created;
+    }//update(...)
+  };//class PeakNuclideSwatchDelegate
+
+
   /** Struct that saves the ShieldingSourceDisplay state to XML, when this struct is first constructed, and then again
    when the struct destructs; it then uses these two XML states to create a undo/redo point.
    If blocks all other undo/redo step insertions until this object is destructed.
@@ -694,11 +940,10 @@ namespace
 
 
 
-SourceFitModel::SourceFitModel( PeakModel *peakModel,
-                                const bool sameAgeIsotopes,
-                                Wt::WObject *parent )
-  : WAbstractItemModel( parent ),
-    m_sortOrder( Wt::AscendingOrder ),
+SourceFitModel::SourceFitModel( std::shared_ptr<PeakModel> peakModel,
+                                const bool sameAgeIsotopes )
+  : WAbstractItemModel(),
+    m_sortOrder( Wt::SortOrder::Ascending ),
     m_sortColumn( kIsotope ),
     m_peakModel( peakModel ),
     m_sameAgeForIsotopes( sameAgeIsotopes ),
@@ -749,7 +994,7 @@ void SourceFitModel::displayUnitsChanged( bool useBq )
   }
   
   //cout << "m_displayCuries is now: " << m_displayCuries << endl;
-}//void SourceFitModel::displayUnitsChanged( boost::any value )
+}//void SourceFitModel::displayUnitsChanged( Wt::cpp17::any value )
 
 
 const std::vector<ShieldingSourceFitCalc::SourceFitDef> &SourceFitModel::underlyingData() const
@@ -785,8 +1030,10 @@ void SourceFitModel::setUnderlyingData( const std::vector<ShieldingSourceFitCalc
   }//for( const ShieldingSourceFitCalc::SourceFitDef &in : input_data )
   
   std::sort( begin(data), end(data),
-             boost::bind( &SourceFitModel::compare, boost::placeholders::_1,
-                         boost::placeholders::_2, m_sortColumn, m_sortOrder ) );
+             [this]( const ShieldingSourceFitCalc::SourceFitDef &lhs,
+                     const ShieldingSourceFitCalc::SourceFitDef &rhs ){
+               return SourceFitModel::compare( lhs, rhs, m_sortColumn, m_sortOrder );
+             } );
   
   
   if( data.empty() && m_nuclides.empty() )
@@ -1237,7 +1484,7 @@ void SourceFitModel::setUseSameAgeForIsotopes( bool useSame )
         WModelIndex ind = index( nuc, SourceFitModel::kAge );
         setData( ind, fitAgeWanted );
         ind = index( nuc, SourceFitModel::kAgeUncertainty );
-        setData( ind, boost::any() );
+        setData( ind, Wt::cpp17::any() );
         setSharedAgeNuclide( nuc, NULL );
       }else
       {
@@ -1321,9 +1568,13 @@ void SourceFitModel::insertPeak( const PeakShrdPtr peak )
   
   
   std::vector<ShieldingSourceFitCalc::SourceFitDef>::iterator pos;
+  const Columns sortColumn = m_sortColumn;
+  const Wt::SortOrder sortOrder = m_sortOrder;
   pos = std::lower_bound( m_nuclides.begin(), m_nuclides.end(), newIso,
-                          boost::bind( &SourceFitModel::compare, boost::placeholders::_1,
-                                      boost::placeholders::_2, m_sortColumn, m_sortOrder ) );
+                          [sortColumn, sortOrder]( const ShieldingSourceFitCalc::SourceFitDef &a,
+                                                   const ShieldingSourceFitCalc::SourceFitDef &b ){
+                            return SourceFitModel::compare( a, b, sortColumn, sortOrder );
+                          } );
 
   const int row = static_cast<int>( pos - m_nuclides.begin() );
   beginInsertRows( WModelIndex(), row, row );
@@ -1742,7 +1993,7 @@ Wt::WFlags<Wt::ItemFlag> SourceFitModel::flags( const Wt::WModelIndex &index ) c
       switch( iso.sourceType )
       {
         case ShieldingSourceFitCalc::ModelSourceType::Point:
-          return WFlags<ItemFlag>(Wt::ItemIsEditable);
+          return WFlags<ItemFlag>(Wt::ItemFlag::Editable);
           
         case ShieldingSourceFitCalc::ModelSourceType::Intrinsic:
         case ShieldingSourceFitCalc::ModelSourceType::Trace:
@@ -1754,7 +2005,7 @@ Wt::WFlags<Wt::ItemFlag> SourceFitModel::flags( const Wt::WModelIndex &index ) c
       switch( iso.sourceType )
       {
         case ShieldingSourceFitCalc::ModelSourceType::Point:
-          return WFlags<ItemFlag>(ItemIsUserCheckable);
+          return WFlags<ItemFlag>(ItemFlag::UserCheckable);
           
         case ShieldingSourceFitCalc::ModelSourceType::Intrinsic:
         case ShieldingSourceFitCalc::ModelSourceType::Trace:
@@ -1771,16 +2022,16 @@ Wt::WFlags<Wt::ItemFlag> SourceFitModel::flags( const Wt::WModelIndex &index ) c
         for( const ShieldingSourceFitCalc::SourceFitDef &isodef : m_nuclides )
         {
           if( isodef.nuclide == iso.ageDefiningNuc )
-            return ageIsFittable(isodef) ? WFlags<ItemFlag>(Wt::ItemIsEditable) : WFlags<ItemFlag>();
+            return ageIsFittable(isodef) ? WFlags<ItemFlag>(Wt::ItemFlag::Editable) : WFlags<ItemFlag>();
         }
         return WFlags<ItemFlag>();
       }//if( iso.ageDefiningNuc )
       
-      return WFlags<ItemFlag>(Wt::ItemIsEditable);
+      return WFlags<ItemFlag>(Wt::ItemFlag::Editable);
     case kFitAge:
 //      if( iso.shieldingIsSource )
 //        return WFlags<ItemFlag>();
-      return WFlags<ItemFlag>(ItemIsUserCheckable);
+      return WFlags<ItemFlag>(ItemFlag::UserCheckable);
     case kIsotopeMass:
       return WFlags<ItemFlag>();
     case kActivityUncertainty:
@@ -1792,7 +2043,7 @@ Wt::WFlags<Wt::ItemFlag> SourceFitModel::flags( const Wt::WModelIndex &index ) c
     case kTruthActivityTolerance:
     case kTruthAge:
     case kTruthAgeTolerance:
-      return WFlags<ItemFlag>(Wt::ItemIsEditable);
+      return WFlags<ItemFlag>(Wt::ItemFlag::Editable);
 #endif
       
     case kNumColumns:
@@ -1805,20 +2056,20 @@ Wt::WFlags<Wt::ItemFlag> SourceFitModel::flags( const Wt::WModelIndex &index ) c
 
 
 
-boost::any SourceFitModel::headerData( int section, Orientation orientation, int role ) const
+Wt::cpp17::any SourceFitModel::headerData( int section, Orientation orientation, Wt::ItemDataRole role ) const
 {
   //When orientation is Horizontal, section is a column number,
   //  when orientation is Vertical, section is a row (peak) number.
 
-  if( role == LevelRole )
+  if( role == ItemDataRole::Level )
     return 0;
 
-  if( (orientation != Horizontal)
-      || ((role != DisplayRole)
-           &&  (role != Wt::ToolTipRole))  )
+  if( (orientation != Orientation::Horizontal)
+      || ((role != ItemDataRole::Display)
+           &&  (role != Wt::ItemDataRole::ToolTip))  )
     return WAbstractItemModel::headerData( section, orientation, role );
 
-  if( role == Wt::ToolTipRole )
+  if( role == Wt::ItemDataRole::ToolTip )
   {
     const char *tooltip_key = nullptr;
     switch( section )
@@ -1844,49 +2095,49 @@ boost::any SourceFitModel::headerData( int section, Orientation orientation, int
         break;
     }//switch( section )
     if( !tooltip_key )
-      return boost::any();
+      return Wt::cpp17::any();
     
-    return boost::any( WString::tr(tooltip_key) );
-  }//if( role == Wt::ToolTipRole )
+    return Wt::cpp17::any( WString::tr(tooltip_key) );
+  }//if( role == Wt::ItemDataRole::ToolTip )
 
-  //If we're here, role==DisplayRole
+  //If we're here, role==ItemDataRole::Display
   switch( section )
   {
-    case kIsotope:     return boost::any( WString::tr("Nuclide") );
+    case kIsotope:     return Wt::cpp17::any( WString::tr("Nuclide") );
     case kActivity:
       switch( m_det_type )
       {
         case DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic:
         case DetectorPeakResponse::EffGeometryType::FarFieldAbsolute:
         case DetectorPeakResponse::EffGeometryType::FixedGeomTotalAct:
-          return boost::any( WString::tr("Activity") );
+          return Wt::cpp17::any( WString::tr("Activity") );
           
         case DetectorPeakResponse::EffGeometryType::FixedGeomActPerCm2:
         case DetectorPeakResponse::EffGeometryType::FixedGeomActPerM2:
         case DetectorPeakResponse::EffGeometryType::FixedGeomActPerGram:
-          return boost::any( WString("{1}{2}")
+          return Wt::cpp17::any( WString("{1}{2}")
                             .arg( WString::tr("Activity"))
                             .arg( DetectorPeakResponse::det_eff_geom_type_postfix(m_det_type) ) );
       }//switch( m_det_type )
       assert( 0 );
       break;
       
-    case kAge:         return boost::any( WString::tr("Age") );
-    case kFitActivity: return boost::any( WString::tr("sfm-header-fit-act") );
-    case kFitAge:      return boost::any( WString::tr("sfm-header-fit-age") );
-    case kIsotopeMass: return boost::any( WString::tr("Mass") );
-    case kActivityUncertainty: return boost::any( WString::tr("sfm-header-act-uncert") );
-    case kAgeUncertainty:      return boost::any( WString::tr("sfm-header-age-uncert") );
+    case kAge:         return Wt::cpp17::any( WString::tr("Age") );
+    case kFitActivity: return Wt::cpp17::any( WString::tr("sfm-header-fit-act") );
+    case kFitAge:      return Wt::cpp17::any( WString::tr("sfm-header-fit-age") );
+    case kIsotopeMass: return Wt::cpp17::any( WString::tr("Mass") );
+    case kActivityUncertainty: return Wt::cpp17::any( WString::tr("sfm-header-act-uncert") );
+    case kAgeUncertainty:      return Wt::cpp17::any( WString::tr("sfm-header-age-uncert") );
 #if( INCLUDE_ANALYSIS_TEST_SUITE )
-    case kTruthActivity:          return boost::any( WString("Truth Act.") );
-    case kTruthActivityTolerance: return boost::any( WString("Truth Act. Tol.") );
-    case kTruthAge:               return boost::any( WString("Truth Age") );
-    case kTruthAgeTolerance:      return boost::any( WString("Truth Age Tol.") );
+    case kTruthActivity:          return Wt::cpp17::any( WString("Truth Act.") );
+    case kTruthActivityTolerance: return Wt::cpp17::any( WString("Truth Act. Tol.") );
+    case kTruthAge:               return Wt::cpp17::any( WString("Truth Age") );
+    case kTruthAgeTolerance:      return Wt::cpp17::any( WString("Truth Age Tol.") );
 #endif
-    case kNumColumns:  return boost::any();
+    case kNumColumns:  return Wt::cpp17::any();
   }//switch( section )
 
-  return boost::any();
+  return Wt::cpp17::any();
 }//headerData(...)
 
 
@@ -1896,14 +2147,14 @@ Wt::WModelIndex SourceFitModel::parent( const Wt::WModelIndex &index ) const
 }//Wt::WModelIndex parent(...) const
 
 
-boost::any SourceFitModel::data( const Wt::WModelIndex &index, int role ) const
+Wt::cpp17::any SourceFitModel::data( const Wt::WModelIndex &index, Wt::ItemDataRole role ) const
 {
   //should consider implementing ToolTipRole
-  if( (role != Wt::DisplayRole) && (role != Wt::EditRole) && (role != Wt::ToolTipRole)
-     && (role != (Wt::ItemDataRole::UserRole + 10))
-    && !((role==Wt::CheckStateRole) && ((index.column()==kFitActivity) || (index.column()==kFitAge))) )
+  if( (role != Wt::ItemDataRole::Display) && (role != Wt::ItemDataRole::Edit) && (role != Wt::ItemDataRole::ToolTip)
+     && (role != (Wt::ItemDataRole::User + 10))
+    && !((role==Wt::ItemDataRole::Checked) && ((index.column()==kFitActivity) || (index.column()==kFitAge))) )
   {
-    return boost::any();
+    return Wt::cpp17::any();
   }
 
   
@@ -1912,12 +2163,12 @@ boost::any SourceFitModel::data( const Wt::WModelIndex &index, int role ) const
   const int nrows = static_cast<int>( m_nuclides.size() );
   
   if( row<0 || column<0 || column>=kNumColumns || row>=nrows )
-    return boost::any();
+    return Wt::cpp17::any();
 
-  const bool extra_precision = (role == (Wt::ItemDataRole::UserRole + 10));
+  const bool extra_precision = (role == (Wt::ItemDataRole::User + 10));
   const ShieldingSourceFitCalc::SourceFitDef &isof = m_nuclides[row];
 
-  if( role == Wt::ToolTipRole )
+  if( role == Wt::ItemDataRole::ToolTip )
   {
     if( column == kIsotope )
     {
@@ -1925,20 +2176,20 @@ boost::any SourceFitModel::data( const Wt::WModelIndex &index, int role ) const
                       .arg( WString::tr("T1/2") )
                       .arg( PhysicalUnitsLocalized::printToBestTimeUnits( isof.nuclide->halfLife, 2, PhysicalUnits::second ) );
       // TODO: should put in dominant photopeaks or other information here
-      return boost::any( msg );
+      return Wt::cpp17::any( msg );
     }else if( column == kAge )
     {
       if( !ageIsFittable(isof) )
-        return boost::any( WString::tr("sfm-tt-aging-not-allowed") );
+        return Wt::cpp17::any( WString::tr("sfm-tt-aging-not-allowed") );
     }//if / else to determine column
 
-    return boost::any();
-  }//if( role == Wt::ToolTipRole )
+    return Wt::cpp17::any();
+  }//if( role == Wt::ItemDataRole::ToolTip )
 
   switch( column )
   {
     case kIsotope:
-      return boost::any( WString(isof.nuclide->symbol) );
+      return Wt::cpp17::any( WString(isof.nuclide->symbol) );
       
     case kActivity:
     {
@@ -1976,7 +2227,7 @@ boost::any SourceFitModel::data( const Wt::WModelIndex &index, int role ) const
         ans += DetectorPeakResponse::det_eff_geom_type_postfix(m_det_type);
       }//if( shouldHaveUncert )
       
-      return boost::any( WString(ans) );
+      return Wt::cpp17::any( WString(ans) );
     }//case kActivity:
 
     case kFitActivity:
@@ -1984,18 +2235,18 @@ boost::any SourceFitModel::data( const Wt::WModelIndex &index, int role ) const
       switch( isof.sourceType )
       {
         case ShieldingSourceFitCalc::ModelSourceType::Point:
-          return boost::any( isof.fitActivity );
+          return Wt::cpp17::any( isof.fitActivity );
           
         case ShieldingSourceFitCalc::ModelSourceType::Intrinsic:
         case ShieldingSourceFitCalc::ModelSourceType::Trace:
-          return boost::any();
+          return Wt::cpp17::any();
       }//switch( iso.sourceType )
     }//case kFitActivity:
 
     case kAge:
     {
 //      if( isof.shieldingIsSource )
-//        return boost::any();
+//        return Wt::cpp17::any();
       double age = 0.0, uncert = 0.0;
       const SandiaDecay::Nuclide *nuc = nullptr;
       if( isof.ageDefiningNuc && (isof.ageDefiningNuc != isof.nuclide) )
@@ -2026,33 +2277,33 @@ boost::any SourceFitModel::data( const Wt::WModelIndex &index, int role ) const
       }//if( isof.ageDefiningNuc && (isof.ageDefiningNuc!=isof.nuclide) )
       
       if( !ageIsFittable(isof) )
-        return boost::any( WString::tr("NA") );
+        return Wt::cpp17::any( WString::tr("NA") );
       
       string ans = PhysicalUnitsLocalized::printToBestTimeUnits( age, (extra_precision ? 8 : 2) );
       if( uncert > 0.0 )
         ans += " \xC2\xB1 " + PhysicalUnitsLocalized::printToBestTimeUnits( uncert, (extra_precision ? 8 : 1) );
       
-      return boost::any( WString(ans) );
+      return Wt::cpp17::any( WString(ans) );
     }//case kAge:
 
     case kFitAge:
     {
 //      if( isof.shieldingIsSource )
-//        return boost::any();
+//        return Wt::cpp17::any();
       if( isof.ageDefiningNuc && (isof.ageDefiningNuc != isof.nuclide) )
-        return boost::any();
+        return Wt::cpp17::any();
       
       // Make sure there is more than two peaks being fitted for this nuclide to enable fitting age
       //  (I guess you could fix activity, and shielding, and select a progeny peak, and fit for
       //   age based on that peak growing in, but this probably isnt realistically ever done, but if
       //   you did want to do it, you could round-about calculate it)
       if( (numProgenyPeaks(isof.nuclide) <= 1) && !isof.ageDefiningNuc )
-        return boost::any();
+        return Wt::cpp17::any();
       
       if( !ageIsFittable(isof) )
-        return boost::any();
+        return Wt::cpp17::any();
       
-      return boost::any( isof.fitAge );
+      return Wt::cpp17::any( isof.fitAge );
     }//case kFitAge:
 
     case kIsotopeMass:
@@ -2061,76 +2312,76 @@ boost::any SourceFitModel::data( const Wt::WModelIndex &index, int role ) const
       const double mass_grams = act / isof.nuclide->activityPerGram();
 
       if( IsInf(mass_grams) || IsNan(mass_grams) )
-        return boost::any();
+        return Wt::cpp17::any();
 
-      return boost::any( WString(PhysicalUnits::printToBestMassUnits(mass_grams,(extra_precision ? 8 : 3),1.0)) );
+      return Wt::cpp17::any( WString(PhysicalUnits::printToBestMassUnits(mass_grams,(extra_precision ? 8 : 3),1.0)) );
     }//case kIsotopeMass:
 
     case kActivityUncertainty:
     {
       if( !isof.activityUncertainty || (isof.activityUncertainty.value() <= 0.0) )
-        return boost::any();
+        return Wt::cpp17::any();
       
       const double act = isof.activityUncertainty.value();
       string ans = PhysicalUnits::printToBestActivityUnits( act, (extra_precision ? 8 : 2), m_displayCuries );
       ans += DetectorPeakResponse::det_eff_geom_type_postfix(m_det_type);
       
-      return boost::any( WString(ans) );
+      return Wt::cpp17::any( WString(ans) );
     }//case kActivityUncertainty:
 
     case kAgeUncertainty:
     {
       if( (!ageIsFittable(isof)) || !isof.ageUncertainty || (isof.ageUncertainty.value() <= 0.0) )
-        return boost::any();
+        return Wt::cpp17::any();
       const string ans = PhysicalUnitsLocalized::printToBestTimeUnits( isof.ageUncertainty.value(), (extra_precision ? 8 : 2) );
-      return boost::any( WString(ans) );
+      return Wt::cpp17::any( WString(ans) );
     }//case kAgeUncertainty:
 
 #if( INCLUDE_ANALYSIS_TEST_SUITE )
     case kTruthActivity:
     {
       if( !isof.truthActivity )
-        return boost::any();
+        return Wt::cpp17::any();
       
       string ans = PhysicalUnits::printToBestActivityUnits( *isof.truthActivity, (extra_precision ? 8 : 4), m_displayCuries );
       ans += DetectorPeakResponse::det_eff_geom_type_postfix(m_det_type);
       
-      return boost::any( WString(ans) );
+      return Wt::cpp17::any( WString(ans) );
     }
       
     case kTruthActivityTolerance:
     {
       if( !isof.truthActivityTolerance )
-        return boost::any();
+        return Wt::cpp17::any();
       string ans = PhysicalUnits::printToBestActivityUnits( *isof.truthActivityTolerance, (extra_precision ? 8 : 4), m_displayCuries );
       ans += DetectorPeakResponse::det_eff_geom_type_postfix(m_det_type);
       
-      return boost::any( WString(ans) );
+      return Wt::cpp17::any( WString(ans) );
     }
       
     case kTruthAge:
     {
       if( !isof.truthAge )
-        return boost::any();
+        return Wt::cpp17::any();
       const string ans = PhysicalUnitsLocalized::printToBestTimeUnits( *isof.truthAge, (extra_precision ? 8 : 4) );
-      return boost::any( WString(ans) );
+      return Wt::cpp17::any( WString(ans) );
     }
       
     case kTruthAgeTolerance:
     {
       if( !isof.truthAgeTolerance )
-        return boost::any();
+        return Wt::cpp17::any();
       const string ans = PhysicalUnitsLocalized::printToBestTimeUnits( *isof.truthAgeTolerance, (extra_precision ? 8 : 4) );
-      return boost::any( WString(ans) );
+      return Wt::cpp17::any( WString(ans) );
     }
 #endif  //#if( INCLUDE_ANALYSIS_TEST_SUITE )
       
     case kNumColumns:
-      return boost::any();
+      return Wt::cpp17::any();
   }//switch( column )
 
-  return boost::any();
-}//boost::any data(...) const
+  return Wt::cpp17::any();
+}//Wt::cpp17::any data(...) const
 
 
 Wt::WModelIndex SourceFitModel::index( int row, int column,
@@ -2163,14 +2414,14 @@ WModelIndex SourceFitModel::index( const string &symbol,
 }//WModelIndex index(...) const
 
 
-bool SourceFitModel::setData( const Wt::WModelIndex &index, const boost::any &value, int role )
+bool SourceFitModel::setData( const Wt::WModelIndex &index, const Wt::cpp17::any &value, Wt::ItemDataRole role )
 {
   try
   {
     if( !index.isValid() )
       return false;
 
-    if( (role != Wt::EditRole) && (role != Wt::CheckStateRole) )
+    if( (role != Wt::ItemDataRole::Edit) && (role != Wt::ItemDataRole::Checked) )
       return false;
 
     const int row = index.row();
@@ -2178,7 +2429,7 @@ bool SourceFitModel::setData( const Wt::WModelIndex &index, const boost::any &va
     const int nrows = static_cast<int>( m_nuclides.size() );
 
 #if( INCLUDE_ANALYSIS_TEST_SUITE )
-    if( value.empty() )
+    if( !value.has_value() )
     {
       switch( SourceFitModel::Columns(column) )
       {
@@ -2192,9 +2443,9 @@ bool SourceFitModel::setData( const Wt::WModelIndex &index, const boost::any &va
         default:
           return false;
       }//switch( column )
-    }//if( value.empty() )
+    }//if( !value.has_value() )
 #else
-    if( value.empty() && (column != kAgeUncertainty) && (column != kActivityUncertainty) )
+    if( !value.has_value() && (column != kAgeUncertainty) && (column != kActivityUncertainty) )
       return false;
 #endif  //#if( INCLUDE_ANALYSIS_TEST_SUITE )
     
@@ -2202,19 +2453,19 @@ bool SourceFitModel::setData( const Wt::WModelIndex &index, const boost::any &va
     if( (row < 0) || (column < 0) || (column >= kNumColumns) || (row >= nrows) )
       return false;
     
-    if( (role == Wt::CheckStateRole) && (column != kFitActivity) && (column != kFitAge) )
+    if( (role == Wt::ItemDataRole::Checked) && (column != kFitActivity) && (column != kFitAge) )
       return false;
     
-    // In principle we should only let (role == Wt::CheckStateRole) allow to change this value,
+    // In principle we should only let (role == Wt::ItemDataRole::Checked) allow to change this value,
     //  but it doesnt seem any harm in also allowing EditRole (the default value for the fcn call)
     //  affect this value, as long as a bool is passed in.
     bool boolean_val = false;
     if( (column == kFitActivity) || (column == kFitAge) )
     {
-      if( value.type() != boost::typeindex::type_id<bool>().type_info() )
+      if( value.type() != typeid(bool) )
         return false;
       
-      boolean_val = boost::any_cast<bool>( value );
+      boolean_val = Wt::cpp17::any_cast<bool>( value );
     }//if( (column==kFitActivity) || (column==kFitAge) )
 
     const WString txt_val = asString( value );
@@ -2241,8 +2492,8 @@ bool SourceFitModel::setData( const Wt::WModelIndex &index, const boost::any &va
 #if( SOURCE_FIT_MODEL_FULL_COPY_UNDO_REDO )
     const auto prev_data = make_shared<const vector<ShieldingSourceFitCalc::SourceFitDef>>( m_nuclides );
 #else
-    const boost::any prev_value = SourceFitModel::data( index, Wt::ItemDataRole::UserRole + 10 );
-    const boost::any new_value = value;
+    const Wt::cpp17::any prev_value = SourceFitModel::data( index, Wt::ItemDataRole::User + 10 );
+    const Wt::cpp17::any new_value = value;
 #endif
     
 
@@ -2335,19 +2586,19 @@ bool SourceFitModel::setData( const Wt::WModelIndex &index, const boost::any &va
       case kActivityUncertainty:
       {
         iso.activityUncertainty.reset();
-        if( !value.empty() )
+        if( value.has_value() )
         {
           const double uncert = PhysicalUnits::stringToActivity( utf_str );
           if( uncert > 0.0 )
             iso.activityUncertainty = uncert;
-        }//if( !value.empty() )
+        }//if( value.has_value() )
       break;
       }
 
       case kAgeUncertainty:
       {
         iso.ageUncertainty.reset();
-        if( ageIsFittable(iso) && !value.empty() )
+        if( ageIsFittable(iso) && value.has_value() )
         {
           const double hl = (iso.nuclide ? iso.nuclide->halfLife : -1.0);
           const double parsed = PhysicalUnitsLocalized::stringToTimeDurationPossibleHalfLife( utf_str, hl );
@@ -2372,14 +2623,14 @@ bool SourceFitModel::setData( const Wt::WModelIndex &index, const boost::any &va
 
 #if( INCLUDE_ANALYSIS_TEST_SUITE )
       case kTruthActivity:
-        if( value.empty() )
+        if( !value.has_value() )
           iso.truthActivity.reset();
         else
           iso.truthActivity = PhysicalUnits::stringToActivity( utf_str );
         break;
         
       case kTruthActivityTolerance:
-        if( value.empty() )
+        if( !value.has_value() )
           iso.truthActivityTolerance.reset();
         else
           iso.truthActivityTolerance = PhysicalUnits::stringToActivity( utf_str );
@@ -2388,7 +2639,7 @@ bool SourceFitModel::setData( const Wt::WModelIndex &index, const boost::any &va
       case kTruthAge:
       {
         const double hl = (iso.nuclide ? iso.nuclide->halfLife : -1.0);
-        if( value.empty() )
+        if( !value.has_value() )
           iso.truthAge.reset();
         else
           iso.truthAge = PhysicalUnitsLocalized::stringToTimeDurationPossibleHalfLife( utf_str, hl );
@@ -2398,7 +2649,7 @@ bool SourceFitModel::setData( const Wt::WModelIndex &index, const boost::any &va
       case kTruthAgeTolerance:
       {
         const double hl = (iso.nuclide ? iso.nuclide->halfLife : -1.0);
-        if( value.empty() )
+        if( !value.has_value() )
           iso.truthAgeTolerance.reset();
         else
           iso.truthAgeTolerance = PhysicalUnitsLocalized::stringToTimeDurationPossibleHalfLife( utf_str, hl );
@@ -2437,10 +2688,13 @@ bool SourceFitModel::setData( const Wt::WModelIndex &index, const boost::any &va
         
         srcmodel->layoutAboutToBeChanged().emit();
         srcmodel->m_nuclides = *(is_undo ? prev_data : current_data);
+        const SourceFitModel::Columns col = srcmodel->m_sortColumn;
+        const Wt::SortOrder order = srcmodel->m_sortOrder;
         std::sort( begin(srcmodel->m_nuclides), end(srcmodel->m_nuclides),
-                   boost::bind( &SourceFitModel::compare,
-                              boost::placeholders::_1, boost::placeholders::_2,
-                               srcmodel->m_sortColumn, srcmodel->m_sortOrder ) );
+                   [col, order]( const ShieldingSourceFitCalc::SourceFitDef &a,
+                                 const ShieldingSourceFitCalc::SourceFitDef &b ){
+                     return SourceFitModel::compare( a, b, col, order );
+                   } );
         srcmodel->layoutChanged().emit();
       };
       undoRedo->addUndoRedoStep( [=](){ undo_redo(true); }, [=](){ undo_redo(false); },
@@ -2493,7 +2747,7 @@ bool SourceFitModel::compare( const ShieldingSourceFitCalc::SourceFitDef &lhs_in
   };
 #endif
   
-  const bool ascend = (order == Wt::AscendingOrder);
+  const bool ascend = (order == Wt::SortOrder::Ascending);
   const ShieldingSourceFitCalc::SourceFitDef &lhs = ascend ? lhs_input : rhs_input;
   const ShieldingSourceFitCalc::SourceFitDef &rhs = ascend ? rhs_input : lhs_input;
   
@@ -2537,11 +2791,18 @@ void SourceFitModel::sort( int column, Wt::SortOrder order )
   layoutAboutToBeChanged().emit();
   m_sortOrder = order;
   m_sortColumn = Columns( column );
+  const Columns sortCol = m_sortColumn;
+  const Wt::SortOrder sortOrd = m_sortOrder;
   std::sort( m_nuclides.begin(), m_nuclides.end(),
-             boost::bind( &SourceFitModel::compare, boost::placeholders::_1,
-                         boost::placeholders::_2, m_sortColumn, m_sortOrder ) );
+             [sortCol, sortOrd]( const ShieldingSourceFitCalc::SourceFitDef &a,
+                                 const ShieldingSourceFitCalc::SourceFitDef &b ){
+               return SourceFitModel::compare( a, b, sortCol, sortOrd );
+             } );
   layoutChanged().emit();
 }//void sort(...)
+
+
+const double ShieldingSourceDisplay::sm_maxInitialWindowWidth = 1024.0;
 
 
 pair<ShieldingSourceDisplay *,AuxWindow *> ShieldingSourceDisplay::createWindow( InterSpec *viewer )
@@ -2556,12 +2817,9 @@ pair<ShieldingSourceDisplay *,AuxWindow *> ShieldingSourceDisplay::createWindow(
   
   try
   {
-    MaterialDB *matdb = viewer->materialDataBase();
-    PeakModel *peakModel = viewer->peakModel();
-    WSuggestionPopup *shieldSuggest = viewer->shieldingSuggester();
-    
-    disp = new ShieldingSourceDisplay( peakModel, viewer, shieldSuggest, matdb );
-    window = new AuxWindow( WString::tr("window-title-act-shield-fit"),
+    const std::shared_ptr<PeakModel> peakModel = viewer->peakModel();
+
+    window = AuxWindow::make( WString::tr("window-title-act-shield-fit"),
                            (AuxWindowProperties::SetCloseable | AuxWindowProperties::EnableResize) );
     // We have to set minimum size before calling setResizable, or else Wt's Resizable.js functions
     //  will be called first, which will then default to using the initial size as minimum allowable
@@ -2570,9 +2828,9 @@ pair<ShieldingSourceDisplay *,AuxWindow *> ShieldingSourceDisplay::createWindow(
       window->setMinimumSize( 800, 480 );
       window->setResizable( true );
     }
-    
-    window->contents()->setOffsets(WLength(0,WLength::Pixel));
-    window->stretcher()->addWidget( disp, 0, 0 );
+
+    window->contents()->setOffsets(WLength(0,WLength::Unit::Pixel));
+    disp = window->stretcher()->addWidget( std::make_unique<ShieldingSourceDisplay>( peakModel, viewer ), 0, 0 );
     window->stretcher()->setContentsMargins(0,0,0,0);
   //    window->footer()->resize(WLength::Auto, WLength(50.0));
       
@@ -2580,15 +2838,109 @@ pair<ShieldingSourceDisplay *,AuxWindow *> ShieldingSourceDisplay::createWindow(
     closeButton->clicked().connect(window, &AuxWindow::hide);
       
     AuxWindow::addHelpInFooter( window->footer(), "activity-shielding-dialog" );
-    
+
+    // Footer model controls (replace the old upper-right "..." menu): export (download),
+    //  import (upload), and a single database icon whose menu does open/save/clone.
+    //  createWindow() is a static member of ShieldingSourceDisplay, so it may set disp's
+    //  private members directly.
+    {
+      const bool showToolTips = UserPreferences::preferenceValue<bool>( "ShowTooltips", viewer );
+      WContainerWidget *footer = window->footer();
+
+      // Desktop: float the model icons (export/import/database) to the left, just after the help
+      //  icon, so the Close button stays the rightmost footer control (see .SsdModelFooterDesktop
+      //  CSS).  Not on phone, where these same buttons live in the top app bar.
+      if( !viewer->isPhone() )
+        footer->addStyleClass( "SsdModelFooterDesktop" );
+
+      WLink exportLink( disp->m_xmlDownloadResource->url() );
+      exportLink.setTarget( Wt::LinkTarget::NewWindow );
+#if( BUILD_AS_OSX_APP || IOS )
+      // The macOS and iOS web views only download from an anchor, not a button with a link.
+      WAnchor *exportAnchor = footer->addNew<WAnchor>( exportLink );
+      exportAnchor->setImage( std::make_unique<WImage>( WLink("InterSpec_resources/images/download_small.svg") ) );
+      exportAnchor->setStyleClass( "SsdFooterIcon" );
+      disp->m_exportModelBtn = exportAnchor;
+#else
+      WPushButton *exportBtn = footer->addNew<WPushButton>();
+      exportBtn->setStyleClass( "SsdFooterIcon" );
+      exportBtn->setIcon( WLink("InterSpec_resources/images/download_small.svg") );
+      exportBtn->setLink( exportLink );
+      disp->m_exportModelBtn = exportBtn;
+#endif
+      HelpSystem::attachToolTipOn( disp->m_exportModelBtn, WString::tr("ssd-tt-export-model"), showToolTips );
+
+      disp->m_importModelBtn = footer->addNew<WPushButton>();
+      disp->m_importModelBtn->setStyleClass( "SsdFooterIcon" );
+      disp->m_importModelBtn->setIcon( WLink("InterSpec_resources/images/upload_small.svg") );
+      disp->m_importModelBtn->clicked().connect( disp, &ShieldingSourceDisplay::startModelUpload );
+      HelpSystem::attachToolTipOn( disp->m_importModelBtn, WString::tr("ssd-tt-import-model"), showToolTips );
+
+      // Presets, in place of the old database menu: setups saved as "<name>.act.shield.xml" files (the
+      //  user's own, and from installed packages), plus - until a database upgrade writes them out as
+      //  files - those saved in the database.  Nothing is saved to the database any more.
+      bool use_presets = false;
+#if( USE_USER_LIBRARY )
+      use_presets = UserLibrary::available();
+      if( use_presets )
+      {
+        disp->m_savePresetBtn = footer->addNew<WPushButton>();
+        disp->m_savePresetBtn->setStyleClass( "SsdFooterIcon" );
+        disp->m_savePresetBtn->setIcon( WLink("InterSpec_resources/images/disk.svg") );
+        disp->m_savePresetBtn->clicked().connect( disp, &ShieldingSourceDisplay::startSavePreset );
+        HelpSystem::attachToolTipOn( disp->m_savePresetBtn, WString::tr("ssd-tt-save-preset"), showToolTips );
+      }
+#endif
+
+#if( USE_DB_TO_STORE_SPECTRA )
+      // Without a user data folder (e.g., a web deployment) there are no preset files: setups are
+      //  opened from, and saved to, the database as before.
+      if( !use_presets )
+      {
+        disp->m_dbButton = footer->addNew<WPushButton>();
+        disp->m_dbButton->setStyleClass( "SsdFooterIcon" );
+        disp->m_dbButton->setIcon( WLink("InterSpec_resources/images/db_small.png") );
+        HelpSystem::attachToolTipOn( disp->m_dbButton, WString::tr("ssd-tt-database"), showToolTips );
+
+        disp->m_dbMenu = makePopupMenu( disp->m_dbButton );
+        PopupDivMenuItem *dbItem = disp->m_dbMenu->addMenuItem( WString::tr("ssd-mi-from-db") );
+        dbItem->triggered().connect( disp, &ShieldingSourceDisplay::startBrowseDatabaseModels );
+        dbItem = disp->m_dbMenu->addMenuItem( WString::tr("ssd-mi-save-to-db") );
+        dbItem->triggered().connect( disp, [disp](){ disp->startSaveModelToDatabase( false ); } );
+        disp->m_saveAsNewModelInDb = disp->m_dbMenu->addMenuItem( WString::tr("ssd-mi-clone-db-entry") );
+        disp->m_saveAsNewModelInDb->triggered().connect( disp, &ShieldingSourceDisplay::saveCloneModelToDatabase );
+        disp->m_saveAsNewModelInDb->disable();
+      }//if( !use_presets )
+#endif //#if( USE_DB_TO_STORE_SPECTRA )
+
+      if( use_presets )
+      {
+        disp->m_presetRow = footer->addNew<WContainerWidget>();
+        disp->m_presetRow->addStyleClass( "SsdPresetRow" );
+        WLabel *presetLabel = disp->m_presetRow->addNew<WLabel>( WString::tr("ssd-preset") );
+        disp->m_presetSelect = disp->m_presetRow->addNew<WComboBox>();
+        presetLabel->setBuddy( disp->m_presetSelect );
+        HelpSystem::attachToolTipOn( disp->m_presetSelect, WString::tr("ssd-tt-preset"), showToolTips );
+        disp->m_presetSelect->activated().connect( disp, [disp]( int ){ disp->presetSelected(); } );
+        disp->refreshPresets();
+        viewer->userLibraryChanged().connect( disp, &ShieldingSourceDisplay::refreshPresets );
+      }//if( use_presets )
+    }
+
     window->rejectWhenEscapePressed();
       
     //Should take lock on m_dataMeasurement->mutex_
     
+    // Load the model saved for the displayed foreground samples - or if none, the model most recently
+    //  used for another sample of this file, which these samples inherit (it is only saved for these
+    //  samples if the user then changes it; see InterSpec::saveShieldingSourceModelToForegroundSpecMeas).
     shared_ptr<SpecMeas> meas = viewer->measurment(SpecUtils::SpectrumType::Foreground);
-    rapidxml::xml_document<char> *shield_source = nullptr;
-    if( meas )
-      shield_source = meas->shieldingSourceModel();
+    const set<int> &samples = viewer->displayedSamples(SpecUtils::SpectrumType::Foreground);
+    bool is_exact_state = false;
+    const shared_ptr<const rapidxml::xml_document<char>> shield_source
+                                        = meas ? meas->shieldingSourceModel( samples, &is_exact_state ) : nullptr;
+    if( meas && is_exact_state )
+      meas->markToolStateUsed( SpecMeas::ToolState::ShieldingSourceFit, samples );
       
     if( shield_source && shield_source->first_node() )
     {
@@ -2597,7 +2949,7 @@ pair<ShieldingSourceDisplay *,AuxWindow *> ShieldingSourceDisplay::createWindow(
       //cout << msg << endl << endl;
       try
       {
-        disp->deSerialize( shield_source->first_node(), 0 );
+        disp->deSerialize( shield_source->first_node(), Wt::WFlags<ShieldingSourceDisplay::DeserializeOptions>{} );
       }catch( std::exception &e )
       {
         string xmlstring;
@@ -2619,6 +2971,9 @@ pair<ShieldingSourceDisplay *,AuxWindow *> ShieldingSourceDisplay::createWindow(
 #endif
       }
     }//if( shield_source )
+
+    // Nothing the user did yet - constructing and loading the model dont count as changes.
+    disp->markStateSaved();
     
   //    m_shieldingSourceFitWindow->resizeScaledWindow( 0.75, 0.75 );
       
@@ -2637,13 +2992,18 @@ pair<ShieldingSourceDisplay *,AuxWindow *> ShieldingSourceDisplay::createWindow(
         {
           windowWidth = 0.8*windowWidth;
           windowHeight = 0.8*windowHeight;
-          window->resizeWindow( windowWidth, windowHeight );
         }else
         {
           windowWidth = 0.9*windowWidth;
           windowHeight = 0.9*windowHeight;
-          window->resizeWindow( windowWidth, windowHeight );
         }
+
+        // Nothing in the tool reads better for being wider than this, and on a wide monitor the
+        //  scaled width just strands the content across the dialog.  Only the size the window
+        //  opens at is capped - the user can still drag it wider.
+        windowWidth = std::min( windowWidth, sm_maxInitialWindowWidth );
+
+        window->resizeWindow( windowWidth, windowHeight );
       }//if( !viewer->isPhone() )
 
       //Give the m_shieldingSourceFitWindow a hint about what size it will be
@@ -2660,8 +3020,7 @@ pair<ShieldingSourceDisplay *,AuxWindow *> ShieldingSourceDisplay::createWindow(
     }
         
 #if( INCLUDE_ANALYSIS_TEST_SUITE )
-    WPushButton *setTruth = new WPushButton( "Set Truth Values" );
-    window->footer()->insertWidget( 0, setTruth );
+    WPushButton *setTruth = window->footer()->insertWidget( 0, std::make_unique<WPushButton>( "Set Truth Values" ) );
     setTruth->clicked().connect( disp, &ShieldingSourceDisplay::showInputTruthValuesWindow );
 #endif
     
@@ -2672,53 +3031,141 @@ pair<ShieldingSourceDisplay *,AuxWindow *> ShieldingSourceDisplay::createWindow(
     window->WDialog::setHidden(false);
     window->show();
     window->centerWindow();
+
+    // In live mode, fit right away rather than waiting for the first edit (construction and
+    //  deserialization are deliberately ignored by markModelChanged()).  Skipped when there are no
+    //  source nuclides, to not greet the user with a "No peaks" error.  The button shows
+    //  "Updating…" until the results arrive.
+    if( disp->autoFitEnabled() && (disp->m_sourceModel->numNuclides() > 0) )
+      disp->startAutoFit();
   }catch( std::exception &e )
   {
     passMessage( WString::tr("ssd-error-create-tool").tr(e.what()), WarningWidget::WarningMsgHigh );
     
-    if( disp )
-      delete disp;
+    // Wt4: `disp` is owned by window->stretcher() once added (line ~2592); deleteAuxWindow(window)
+    //  below destroys it - an explicit `delete disp` would double-free.
     disp = nullptr;
-    
+
     if( window )
       AuxWindow::deleteAuxWindow( window );
     window = nullptr;
   }//try / catch
-  
+
   return make_pair( disp, window );
 }//createWindow( InterSpec *viewer  )
 
 
 
 
-ShieldingSourceDisplay::ShieldingSourceDisplay( PeakModel *peakModel,
-                                                InterSpec *specViewer,
-                                                WSuggestionPopup *matSuggest,
-                                                MaterialDB *materialDB,
-                                                WContainerWidget *parent )
-  : WContainerWidget( parent ),
+/** The in-progress values `showProvisionalFitValues(...)` wrote into the GUI, and the values they
+ replaced.  Widgets are observed, as the user may delete a shielding while a live fit runs.
+ */
+struct ShieldingSourceDisplay::ProvisionalFitDisplay
+{
+  /** The provisional results last shown. */
+  std::shared_ptr<const ShieldingSourceFitCalc::ModelFitResults> m_shown;
+
+  /** The source rows before the first write, and as last written. */
+  std::vector<ShieldingSourceFitCalc::SourceFitDef> m_orig_sources, m_written_sources;
+
+  struct LengthValue
+  {
+    Wt::Core::observing_ptr<Wt::WLineEdit> edit;
+    Wt::WString orig, written;
+  };
+  std::vector<LengthValue> m_lengths;
+
+  struct FloatValue
+  {
+    Wt::Core::observing_ptr<NativeFloatSpinBox> edit;
+    float orig = 0.0f, written = 0.0f;
+  };
+  std::vector<FloatValue> m_floats;
+
+  struct TraceValue
+  {
+    Wt::Core::observing_ptr<ShieldingSelect> select;
+    Wt::Core::observing_ptr<Wt::WLineEdit> edit;   //the activity edit; only styled
+    const SandiaDecay::Nuclide *nuc = nullptr;
+    double orig = 0.0, orig_uncert = -1.0, written = 0.0;
+  };
+  std::vector<TraceValue> m_traces;
+
+  /** If the user changed a value we wrote, it is no longer ours to put back. */
+  static bool same_value( const double a, const double b )
+  {
+    return (a == b) || (fabs(a - b) <= 1.0E-6*std::max( fabs(a), fabs(b) ));
+  }
+
+  void set_length( Wt::WLineEdit *edit, const Wt::WString &txt )
+  {
+    auto pos = std::find_if( begin(m_lengths), end(m_lengths),
+                             [edit]( const LengthValue &v ){ return v.edit.get() == edit; } );
+    if( pos == end(m_lengths) )
+    {
+      m_lengths.push_back( LengthValue{ edit, edit->text(), txt } );
+      pos = end(m_lengths) - 1;
+      edit->addStyleClass( "SsdProvisionalVal" );
+    }
+    edit->setText( txt );
+    pos->written = edit->text();
+  }//set_length(...)
+
+  void set_float( NativeFloatSpinBox *edit, const float value )
+  {
+    auto pos = std::find_if( begin(m_floats), end(m_floats),
+                             [edit]( const FloatValue &v ){ return v.edit.get() == edit; } );
+    if( pos == end(m_floats) )
+    {
+      m_floats.push_back( FloatValue{ edit, edit->value(), value } );
+      pos = end(m_floats) - 1;
+      edit->addStyleClass( "SsdProvisionalVal" );
+    }
+    edit->setValue( value );
+    pos->written = edit->value();
+  }//set_float(...)
+};//struct ShieldingSourceDisplay::ProvisionalFitDisplay
+
+
+ShieldingSourceDisplay::ShieldingSourceDisplay( std::shared_ptr<PeakModel> peakModel,
+                                                InterSpec *specViewer )
+  : WContainerWidget(),
     m_chi2ChartNeedsUpdating( true ),
     m_width( 0 ),
     m_height( 0 ),
     m_nResizeSinceHint( 0 ),
-    m_modifiedThisForeground( false ),
+    m_stateNeedsSaving( false ),
     m_peakModel( peakModel ),
     m_specViewer( specViewer ),
     m_sourceModel( nullptr ),
     m_peakView( nullptr ),
-    m_sourceView( nullptr ),
+    m_nuclideDisplay( nullptr ),
     m_detectorDisplay( nullptr ),
     m_distanceLabel( nullptr ),
     m_prevDistStr(),
     m_distanceEdit( nullptr ),
-    m_addMaterialShielding( nullptr ),
-    m_addGenericShielding( nullptr ),
+    m_useOffsetCheck( nullptr ),
+    m_offsetLabel1( nullptr ),
+    m_offsetLabel2( nullptr ),
+    m_prevOffset1Str( "0 cm" ),
+    m_prevOffset2Str( "0 cm" ),
+    m_offsetEdit1( nullptr ),
+    m_offsetEdit2( nullptr ),
+    m_addShieldingBtn( nullptr ),
+    m_showDiagramBtn( nullptr ),
     m_layout( nullptr ),
-    m_addItemMenu( nullptr ),
+    m_importModelBtn( nullptr ),
+    m_exportModelBtn( nullptr ),
+    m_xmlDownloadResource( nullptr ),
 #if( USE_DB_TO_STORE_SPECTRA )
+    m_dbButton( nullptr ),
+    m_dbMenu( nullptr ),
     m_saveAsNewModelInDb( nullptr ),
 #endif
-    m_materialSuggest( matSuggest ),
+    m_savePresetBtn( nullptr ),
+    m_presetRow( nullptr ),
+    m_presetSelect( nullptr ),
+    m_presetChoices(),
     m_shieldingSelects( nullptr ),
     m_geometryLabel( nullptr ),
     m_prevGeometry( GammaInteractionCalc::GeometryType::Spherical ),
@@ -2726,6 +3173,7 @@ ShieldingSourceDisplay::ShieldingSourceDisplay( PeakModel *peakModel,
     m_fixedGeometryTxt( nullptr ),
     m_showChi2Text( nullptr ),
     m_chi2Plot( nullptr ),
+    m_trendTxt( nullptr ),
     m_multiIsoPerPeak( nullptr ),
     m_clusterWidth( nullptr ),
     m_attenForAir( nullptr ),
@@ -2736,20 +3184,39 @@ ShieldingSourceDisplay::ShieldingSourceDisplay( PeakModel *peakModel,
     m_optionsDiv( nullptr ),
     m_photopeak_cluster_sigma( 1.25 ),
     m_multithread_computation( true ),
+    m_skipBackgroundPeakCheck( false ),
     m_showLog( nullptr ),
     m_logDiv( nullptr ),
     m_diagramDialog( nullptr ),
-    m_calcLog{},
-    m_peakCalcLogInfo{},
     m_modelUploadWindow( nullptr ),
 #if( USE_DB_TO_STORE_SPECTRA )
     m_modelDbBrowseWindow( nullptr ),
     m_modelDbSaveWindow( nullptr ),
 #endif
-    m_materialDB( materialDB ),
+    m_fitMessage( nullptr ),
+    m_fitSplitButton( nullptr ),
     m_fitModelButton( nullptr ),
+    m_autoFitItem( nullptr ),
+    m_manualFitItem( nullptr ),
     m_fitProgressTxt( nullptr ),
-    m_cancelfitModelButton( nullptr )
+    m_cancelfitModelButton( nullptr ),
+    m_phoneFitBar( nullptr ),
+    m_phoneDistChip( nullptr ),
+    m_phoneActStrip( nullptr ),
+    m_phoneWarnPill( nullptr ),
+    m_phoneTabs( nullptr ),
+    m_phonePhysicalTabIndex( -1 ),
+    m_autoFitTimer( nullptr ),
+    m_autoFitEpoch( 0 ),
+    m_fitInProgress( false ),
+    m_modelNeedsFit( false ),
+    m_applyingFitResults( false ),
+    m_autoFitArmed( false ),
+    m_lastFitWasAuto( false ),
+    m_provisional{},
+    m_modelChangedDuringFit( false ),
+    m_provisionalStopped( false ),
+    m_provisionalInteractionJS{}
 {
   wApp->useStyleSheet( "InterSpec_resources/ShieldingSourceDisplay.css" );
   
@@ -2762,12 +3229,14 @@ ShieldingSourceDisplay::ShieldingSourceDisplay( PeakModel *peakModel,
   
   setLayoutSizeAware( true );
   const bool isotopesHaveSameAge = true;
-  m_sourceModel = new SourceFitModel( m_peakModel, isotopesHaveSameAge, this );
+  m_sourceModel = new SourceFitModel( m_peakModel, isotopesHaveSameAge );
   m_peakView = new RowStretchTreeView();
   m_peakView->setRootIsDecorated	(	false); //makes the tree look like a table! :)
   
   m_peakView->setAlternatingRowColors( true );
-  m_peakView->setEditTriggers( WAbstractItemView::SingleClicked | WAbstractItemView::DoubleClicked );
+  m_peakView->setEditTriggers( EditTrigger::SingleClicked | EditTrigger::DoubleClicked );
+  // m_peakModel is a shared_ptr<PeakModel>; the view co-owns it directly (the old no-op-deleter alias
+  //  was only needed when m_peakModel was a raw pointer).
   m_peakView->setModel( m_peakModel );
   m_peakView->addStyleClass( "PeakView" );
 
@@ -2787,95 +3256,40 @@ ShieldingSourceDisplay::ShieldingSourceDisplay( PeakModel *peakModel,
     }//switch( col )
   }//for( loop over peak columns )
 
-  WItemDelegate *dblDelagate = new WItemDelegate( this );
+  auto dblDelagate = std::make_shared<WItemDelegate>();
   dblDelagate->setTextFormat( "%.2f" );
   m_peakView->setItemDelegateForColumn( PeakModel::kMean, dblDelagate );
 
-  m_peakView->setColumnWidth( PeakModel::kMean, WLength(7.5,WLength::FontEx) );
-  m_peakView->setColumnWidth( PeakModel::kPhotoPeakEnergy, WLength(10,WLength::FontEx) );
-  m_peakView->setColumnWidth( PeakModel::kIsotope, WLength(9,WLength::FontEx) );
-  m_peakView->setColumnWidth( PeakModel::kUseForShieldingSourceFit, WLength(7,WLength::FontEx) );
+  m_peakView->setColumnWidth( PeakModel::kMean, WLength(7.5,WLength::Unit::FontEx) );
+  m_peakView->setColumnWidth( PeakModel::kPhotoPeakEnergy, WLength(10,WLength::Unit::FontEx) );
+  m_peakView->setColumnWidth( PeakModel::kIsotope, WLength(9,WLength::Unit::FontEx) );
+  m_peakView->setColumnWidth( PeakModel::kUseForShieldingSourceFit, WLength(7,WLength::Unit::FontEx) );
 
 
-  PhotopeakDelegate *nuclideDelegate = new PhotopeakDelegate( PhotopeakDelegate::NuclideDelegate, true, m_peakView );
+  // The Nuclide column shows a peak-color swatch + the nuclide name (display only; nuclide
+  //  assignment is edited in the main Peak Manager).
+  auto nuclideDelegate = std::make_shared<PeakNuclideSwatchDelegate>( m_peakModel );
   m_peakView->setItemDelegateForColumn( PeakModel::kIsotope, nuclideDelegate );
 
 
-  m_sourceView = new RowStretchTreeView();
-  m_sourceView->setRootIsDecorated	(	false); //makes the tree look like a table! :)
+  // The Nuclides column is a custom per-nuclide "card" display (replacing the old MVC table
+  //  view); SourceFitModel remains the single source of truth behind it.
+  //  On phone, the cards become accordions that nest each nuclide's peak rows (the user toggles a
+  //  peak's use-in-fit right inside the card), so the separate peak table is omitted there.
+  m_nuclideDisplay = new SourceFitNuclideDisplay( m_sourceModel, m_peakModel, m_specViewer,
+                                                  m_specViewer->isPhone() );
+
   
-
-  m_sourceView->setModel( m_sourceModel );
-  m_sourceView->setSortingEnabled( true );
-  m_sourceView->setAlternatingRowColors( true );
-  m_sourceView->addStyleClass( "SourceView" );
-
-  for( SourceFitModel::Columns col = SourceFitModel::Columns(0);
-       col < SourceFitModel::kNumColumns;
-       col = SourceFitModel::Columns(col+1) )
-  {
-    switch( col )
-    {
-      case SourceFitModel::kActivity:
-        //need make custom delegate
-      break;
-      case SourceFitModel::kAge:
-        //need to make custom delegate
-      break;
-
-      case SourceFitModel::kActivityUncertainty:
-      case SourceFitModel::kAgeUncertainty:
-        m_sourceView->setColumnHidden( static_cast<int>( col ), true );
-        break;
-        
-      case SourceFitModel::kFitActivity:
-      case SourceFitModel::kFitAge:
-      case SourceFitModel::kIsotope:
-      case SourceFitModel::kIsotopeMass:
-#if( INCLUDE_ANALYSIS_TEST_SUITE )
-      case SourceFitModel::kTruthActivity: case SourceFitModel::kTruthActivityTolerance:
-      case SourceFitModel::kTruthAge: case SourceFitModel::kTruthAgeTolerance:
-#endif
-      case SourceFitModel::kNumColumns:
-      break;
-    }//case( col )
-  }//for( loop over SourceFitModel columns )
-
-
-  m_sourceView->setColumnWidth( SourceFitModel::kActivity, WLength(150,WLength::Pixel) );
-  m_sourceView->setColumnWidth( SourceFitModel::kAge, WLength(9,WLength::FontEx) );
-  m_sourceView->setColumnWidth( SourceFitModel::kFitAge, WLength(10,WLength::FontEx) );
-  m_sourceView->setColumnWidth( SourceFitModel::kFitActivity, WLength(10,WLength::FontEx) );
-  m_sourceView->setColumnWidth( SourceFitModel::kIsotope, WLength(9,WLength::FontEx) );
-  m_sourceView->setColumnWidth( SourceFitModel::kIsotopeMass, WLength(9,WLength::FontEx) );
-
-  m_sourceView->setColumnWidth( SourceFitModel::kActivityUncertainty, WLength(10,WLength::FontEx) );
-  m_sourceView->setColumnWidth( SourceFitModel::kAgeUncertainty, WLength(10,WLength::FontEx) );
-
-#if( INCLUDE_ANALYSIS_TEST_SUITE )
-  m_sourceView->setColumnWidth( SourceFitModel::kTruthActivity, WLength(13,WLength::FontEx) );
-  m_sourceView->setColumnWidth( SourceFitModel::kTruthActivityTolerance, WLength(14,WLength::FontEx) );
-  m_sourceView->setColumnWidth( SourceFitModel::kTruthAge, WLength(13,WLength::FontEx) );
-  m_sourceView->setColumnWidth( SourceFitModel::kTruthAgeTolerance, WLength(14,WLength::FontEx) );
-#endif
-  
-  
-  m_detectorDisplay = new DetectorDisplay( m_specViewer, m_specViewer->fileManager()->model() );
+  m_detectorDisplay = new DetectorDisplay( m_specViewer );
   m_detectorDisplay->setInline( true );
 
-  Wt::WPushButton *addItemMenubutton = new WPushButton();
-  addItemMenubutton->setStyleClass( "RoundMenuIcon InvertInDark" );
-  addItemMenubutton->clicked().preventPropagation();
-  m_addItemMenu = new PopupDivMenu( addItemMenubutton, PopupDivMenu::TransientMenu );
-
   //this validates floating point numbers followed by a distance unit
-  WRegExpValidator *distValidator = new WRegExpValidator( PhysicalUnits::sm_distanceUnitOptionalRegex, this );
-  distValidator->setFlags( Wt::MatchCaseInsensitive );
+  auto distValidator = std::make_shared<WRegExpValidator>( PhysicalUnits::sm_distanceUnitOptionalRegex );
+  distValidator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
   m_distanceLabel = new WLabel( WString::tr("distance-label") );
-  
+
   m_distanceEdit = new WLineEdit( "100 cm" );
   
-  m_distanceEdit->setAttributeValue( "ondragstart", "return false" );
 #if( BUILD_AS_OSX_APP || IOS )
   m_distanceEdit->setAttributeValue( "autocorrect", "off" );
   m_distanceEdit->setAttributeValue( "spellcheck", "off" );
@@ -2885,6 +3299,43 @@ ShieldingSourceDisplay::ShieldingSourceDisplay( PeakModel *peakModel,
   m_distanceLabel->setBuddy( m_distanceEdit );
   m_distanceEdit->setValidator( distValidator );
   HelpSystem::attachToolTipOn( m_distanceEdit, WString::tr("ssd-tt-distance"), showToolTips );
+
+  // Off-axis source offsets; like distances, but may be negative
+  //  (the validators decimal part already allows a sign; parsing handles it).
+  //  The whole row is gated behind the "Offset" checkbox, and the number of
+  //  edits and their labels depend on geometry - see updateOffsetVisibility().
+  m_useOffsetCheck = new WCheckBox( WString::tr("ssd-offset-check") );
+  m_useOffsetCheck->setChecked( false );
+  // Vertically center the label with the checkbox, like the other checkboxes (.CbNoLineBreak).  This
+  //  one sits in a WGridLayout cell added with an alignment flag, so Wt positions it absolutely with
+  //  an inline display:block that beats the stylesheet; .SsdOffAxisCb re-asserts the flex (see CSS).
+  m_useOffsetCheck->addStyleClass( "CbNoLineBreak" );
+  m_useOffsetCheck->addStyleClass( "SsdOffAxisCb" );
+  HelpSystem::attachToolTipOn( m_useOffsetCheck, WString::tr("ssd-tt-offset-check"), showToolTips );
+
+  m_offsetLabel1 = new WLabel( WString::tr("ssd-offset-spherical") );
+  m_offsetLabel2 = new WLabel( WString::tr("ssd-offset-axial") );
+  m_offsetEdit1 = new WLineEdit( "0 cm" );
+  m_offsetEdit2 = new WLineEdit( "0 cm" );
+
+  for( WLineEdit *edit : { m_offsetEdit1, m_offsetEdit2 } )
+  {
+#if( BUILD_AS_OSX_APP || IOS )
+    edit->setAttributeValue( "autocorrect", "off" );
+    edit->setAttributeValue( "spellcheck", "off" );
+#endif
+    edit->setTextSize( 5 );
+    edit->setValidator( distValidator );
+  }//for( both offset edits )
+
+  m_offsetLabel1->setBuddy( m_offsetEdit1 );
+  m_offsetLabel2->setBuddy( m_offsetEdit2 );
+  // Per-geometry labels/tool-tips and visibility are applied by updateOffsetVisibility();
+  //  start hidden (offsets off, geometry Spherical).
+  m_offsetLabel1->hide();
+  m_offsetLabel2->hide();
+  m_offsetEdit1->hide();
+  m_offsetEdit2->hide();
 
   m_geometryLabel = new WLabel( WString::tr("ssd-geometry-label") );
   m_geometrySelect = new WComboBox();
@@ -2920,84 +3371,130 @@ ShieldingSourceDisplay::ShieldingSourceDisplay( PeakModel *peakModel,
 
   HelpSystem::attachToolTipOn( m_shieldingSelects, WString::tr("ssd-tt-shieldings"), showToolTips );
 
-  WLabel *addShieldingLabel = new WLabel( WString::tr("ssd-add-shield-label") );
-  m_addMaterialShielding = new WPushButton( WString::tr("Material") );
-  HelpSystem::attachToolTipOn( m_addMaterialShielding, WString::tr("ssd-tt-add-shield"),
-                              showToolTips, HelpSystem::ToolTipPosition::Top  );
-  m_addMaterialShielding->setIcon( "InterSpec_resources/images/shield_white.png" );
-  m_addMaterialShielding->clicked().connect( this,
-                                      &ShieldingSourceDisplay::doAddShielding );
-  
-  m_addGenericShielding = new WPushButton( WString::tr("ssd-generic-btn") );
-  HelpSystem::attachToolTipOn( m_addGenericShielding, WString::tr("ssd-tt-generic"),
-                              showToolTips , HelpSystem::ToolTipPosition::Top );
-  m_addGenericShielding->setIcon( "InterSpec_resources/images/atom_white.png" );
-  m_addGenericShielding->clicked().connect( this,
-                                     &ShieldingSourceDisplay::addGenericShielding );
-  
-  
-  m_fitModelButton = new WPushButton( WString::tr("ssd-perform-fit-btn") );
-  m_fitModelButton->clicked().connect( boost::bind(&ShieldingSourceDisplay::doModelFit, this, true) );
+  // "Add shielding" footer control.  The "+" always adds a material shielding (the user can
+  //  toggle it to generic); it uses the same icon/style as the "Isotopics by nuclides" tool's
+  //  add button.  The "Show Diagram" link sits beside it (placed in the layout below).
+  m_addShieldingBtn = new WPushButton();
+  m_addShieldingBtn->setStyleClass( "AddShieldingBtn Wt-icon" );
+  m_addShieldingBtn->setIcon( "InterSpec_resources/images/plus_min_black.svg" );
+  HelpSystem::attachToolTipOn( m_addShieldingBtn, WString::tr("ssd-tt-add-shield"), showToolTips );
+  m_addShieldingBtn->clicked().connect( this, &ShieldingSourceDisplay::doAddShielding );
+
+  m_showDiagramBtn = new WPushButton( WString::tr("ssd-show-diagram") );
+  m_showDiagramBtn->addStyleClass( "SsdLink ShowDiagramLink" );
+  m_showDiagramBtn->clicked().connect( this, &ShieldingSourceDisplay::showShieldSourceDiagram );
+  m_showDiagramBtn->hide();  // shown by handleShieldingChange() once there is >=1 shielding
+
+
+  // The fit control is a split button: the action half performs/shows the fit, and the
+  //  dropdown half lets the user choose "Live" (auto-update) vs "Manual" fitting.  We keep
+  //  m_fitModelButton pointing at the action half so existing show/hide/clicked() call-sites
+  //  keep working.  The Live/Manual choice is the app-level "AutoActShieldFit" preference.
+  m_fitSplitButton = new WSplitButton( WString::tr("ssd-perform-fit-btn") );
+  m_fitModelButton = m_fitSplitButton->actionButton();
+  // Tag the split button (desktop + phone) so the state classes set in updateFitButtonState() can
+  //  style it as one cohesive pill.  On phone .SsdPhone CSS applies; on desktop .FitActions CSS does.
+  m_fitSplitButton->addStyleClass( "SsdFitSplit" );
+  m_fitModelButton->clicked().connect( this, [this](){
+    // In manual mode this performs the fit; in live mode it forces a fresh recompute.
+    if( autoFitEnabled() )
+      startAutoFit();
+    else
+      doModelFit( true, true );
+  } );
+
+  {
+    // Use a plain WPopupMenu (NOT PopupDivMenu): a compact dropdown that pops up next to the
+    //  button on both desktop and phone.  PopupDivMenu renders as a full-height slide-in mobile
+    //  menu on phones, which is out of place for this little 2-item Live/Manual chooser.
+    auto fitMenuOwner = std::make_unique<WPopupMenu>();
+    WPopupMenu *fitMenu = fitMenuOwner.get();
+    m_autoFitItem = fitMenu->addItem( WString::tr("ssd-fit-mode-auto") );
+    m_autoFitItem->setCheckable( true );
+    m_manualFitItem = fitMenu->addItem( WString::tr("ssd-fit-mode-manual") );
+    m_manualFitItem->setCheckable( true );
+
+    // Set the preference; handleAutoFitPrefChanged() reacts to an actual change.  We also call
+    //  updateFitButtonState() directly so re-selecting the current mode still corrects the menu's
+    //  own click-toggle (the pref-changed callback doesn't fire when the value is unchanged).
+    m_autoFitItem->triggered().connect( this, [this](){
+      UserPreferences::setPreferenceValue<bool>( "AutoActShieldFit", true, m_specViewer );
+      updateFitButtonState();
+    } );
+    m_manualFitItem->triggered().connect( this, [this](){
+      UserPreferences::setPreferenceValue<bool>( "AutoActShieldFit", false, m_specViewer );
+      updateFitButtonState();
+    } );
+
+    // WSplitButton::setMenu takes unique_ptr<WPopupMenu> - the button owns the menu.
+    m_fitSplitButton->setMenu( std::unique_ptr<WPopupMenu>( std::move(fitMenuOwner) ) );
+    if( m_fitSplitButton->dropDownButton() )
+      HelpSystem::attachToolTipOn( m_fitSplitButton->dropDownButton(), WString::tr("ssd-tt-fit-mode"), showToolTips );
+  }
+
+  // Debounce timer for live/auto fitting: each model change restarts it, so a flurry of edits
+  //  collapses into a single (re)launch ~400 ms after the last change.
+  m_autoFitTimer = addChild( std::make_unique<WTimer>() );
+  m_autoFitTimer->setSingleShot( true );
+  m_autoFitTimer->setInterval( std::chrono::milliseconds(400) );
+  m_autoFitTimer->timeout().connect( this, &ShieldingSourceDisplay::startAutoFit );
+
+  m_provisionalInteractionJS = std::make_unique<JSignal<>>( this, "provInteract", false );
+  m_provisionalInteractionJS->connect( this, &ShieldingSourceDisplay::stopProvisionalDisplay );
 
   m_fitProgressTxt = new WText();
+  m_fitProgressTxt->addStyleClass( "SsdFitProgress" );
   m_fitProgressTxt->hide();
-  
+
   m_cancelfitModelButton = new WPushButton( WString::tr("ssd-cancel-fit") );
-  m_cancelfitModelButton->clicked().connect( boost::bind( &ShieldingSourceDisplay::cancelModelFit, this ) );
+  m_cancelfitModelButton->clicked().connect( this, [this](){ cancelModelFit(); } );
   m_cancelfitModelButton->hide();
-  
-  m_showLog = m_addItemMenu->addMenuItem( WString::tr("ssd-mi-calc-log") );
-  m_showLog->triggered().connect( this, &ShieldingSourceDisplay::showCalcLog );
-  m_showLog->disable();
 
-  PopupDivMenuItem *item = NULL;
-  item = m_addItemMenu->addMenuItem( WString::tr("ssd-show-model-diagram") );
-  item->triggered().connect( this, &ShieldingSourceDisplay::showShieldSourceDiagram );
+  // "calc. log" link, shown to the left of "Perform Model Fit"; only visible once a
+  //  fit has produced results (toggled in updateChi2Chart()).
+  m_showLog = new WPushButton( WString::tr("ssd-calc-log") );
+  m_showLog->addStyleClass( "SsdLink CalcLogLink" );
+  m_showLog->clicked().connect( this, &ShieldingSourceDisplay::showCalcLog );
+  m_showLog->hide();
 
-//  PopupDivMenuItem *item = m_addItemMenu->addMenuItem( "Test Serialization" );
-//  item->triggered().connect( this, &ShieldingSourceDisplay::testSerialization );
+  // Dedicated inline message area above "Perform Model Fit" (replaces toast for this tool).
+  m_fitMessage = new WText();
+  m_fitMessage->setInline( false );
+  m_fitMessage->addStyleClass( "FitMessage" );
+  m_fitMessage->addStyleClass( "SelectableTxt" );
+  m_fitMessage->hide();
 
-  item = m_addItemMenu->addMenuItem( WString::tr("ssd-mi-import-model") );
-  item->triggered().connect( this, &ShieldingSourceDisplay::startModelUpload );
-  
-  StringDownloadResource *xmlResource = new StringDownloadResource( this );
-  item = m_addItemMenu->addMenuItem( WString::tr("ssd-mi-export-model") );
-  item->setLink( WLink( xmlResource ) );
-  item->setLinkTarget(Wt::TargetNewWindow);
-  
-#if( ANDROID )
-  // Using hacked saving to temporary file in Android, instead of via network download of file.
-  item->clicked().connect( std::bind([xmlResource](){
-    android_download_workaround(xmlResource, "fit_model.xml");
-  }) );
-#endif //ANDROID
-  
-  
-#if( USE_DB_TO_STORE_SPECTRA )
-  item = m_addItemMenu->addMenuItem( WString::tr("ssd-mi-from-db") );
-  item->triggered().connect( this,
-                          &ShieldingSourceDisplay::startBrowseDatabaseModels );
-  
-  item = m_addItemMenu->addMenuItem( WString::tr("ssd-mi-save-to-db") );
-  item->triggered().connect(
-                boost::bind( &ShieldingSourceDisplay::startSaveModelToDatabase,
-                             this, false) );
-  
-  m_saveAsNewModelInDb = m_addItemMenu->addMenuItem( WString::tr("ssd-mi-clone-db-entry") );
-  m_saveAsNewModelInDb->triggered().connect( this,
-                            &ShieldingSourceDisplay::saveCloneModelToDatabase );
-  m_saveAsNewModelInDb->disable();
-#endif //#if( USE_DB_TO_STORE_SPECTRA )
-  
-  m_showChi2Text = new WText( WString::tr("ssd-to-small-for-chart"), XHTMLText );
+  // The XML export resource the footer "Export Model" link points to (footer built in
+  //  createWindow()).  Import/Export/Database controls now live in the window footer.
+  m_xmlDownloadResource = addChild( std::make_unique<StringDownloadResource>( this ) );
+
+  m_showChi2Text = new WText( WString::tr("ssd-to-small-for-chart"), TextFormat::XHTML );
   m_showChi2Text->setInline( false );
   m_showChi2Text->hide();
 
   m_chi2Plot = new ShieldingSourceFitPlot();
-  m_chi2Plot->setContentMargins( 5, 5, 13, 5 ); //top, right, bottom, left
+  m_chi2Plot->setContentMargins( 5, 5, 4, 5 ); //top, right, bottom, left; small bottom so the
+  //  trend/toggle strip sits just under the x-axis title without a large empty gap.
+
+  // Passive, always-current interpretation of the pull-trend chart (too much/little
+  //  shielding, wrong effective atomic number).  Hidden when there is no conclusion.
+  // Held here until it is handed to whichever layout the (phone / regular) branch below builds.
+  auto trendTxtOwned = std::make_unique<WText>();
+  m_trendTxt = trendTxtOwned.get();
+  m_trendTxt->setInline( false );
+  m_trendTxt->addStyleClass( "ShieldSourceTrendMsg" );
+  m_trendTxt->addStyleClass( "SelectableTxt" );
+  m_trendTxt->setTextFormat( TextFormat::XHTML );
+  m_trendTxt->hide();
       
   // Connect to display mode change signal to update m_showChiOnChart
-  m_chi2Plot->displayModeChanged().connect( boost::bind( &ShieldingSourceDisplay::handleChi2ChartDisplayModeChanged, this, boost::placeholders::_1 ) );
+  m_chi2Plot->displayModeChanged().connect( this, [this]( bool showChi ){ handleChi2ChartDisplayModeChanged( showChi ); } );
+
+#if( SHIELD_SOURCE_FIT_SHOW_UNUSED_SRC_PEAKS )
+  // Not on touch devices, where tapping a point to see its tooltip would also toggle it
+  m_chi2Plot->setClickToToggle( !(m_specViewer && m_specViewer->isMobile()) );
+  m_chi2Plot->dataPointClicked().connect( this, &ShieldingSourceDisplay::handleChi2ChartPeakClicked );
+#endif
 
   //The next line is kinda inefficient because if all that changed was
   //  fit activity or fit age, then we dont really need to update the chi2 chart
@@ -3019,107 +3516,122 @@ ShieldingSourceDisplay::ShieldingSourceDisplay( PeakModel *peakModel,
   m_sourceModel->rowsInserted().connect( this, &ShieldingSourceDisplay::addSourceIsotopesToShieldings );
   m_sourceModel->rowsAboutToBeRemoved().connect( this, &ShieldingSourceDisplay::removeSourceIsotopesFromShieldings );
 
+  // Which nuclides are fit (and so whether point sources sit alongside a volumetric one) gates the
+  //  "Create MC Eff" link.
+  m_sourceModel->rowsInserted().connect( this, [this](){ updateFixedGeomMcAvailability(); } );
+  m_sourceModel->rowsRemoved().connect( this, [this](){ updateFixedGeomMcAvailability(); } );
+  m_sourceModel->modelReset().connect( this, [this](){ updateFixedGeomMcAvailability(); } );
+
   m_sourceModel->layoutChanged().connect( this, &ShieldingSourceDisplay::updateChi2Chart );
   
   m_distanceEdit->changed().connect( this, &ShieldingSourceDisplay::handleUserDistanceChange );
   m_distanceEdit->enterPressed().connect( this, &ShieldingSourceDisplay::handleUserDistanceChange );
-  
-  m_specViewer->detectorChanged().connect( boost::bind( &ShieldingSourceDisplay::handleDetectorChanged, this, boost::placeholders::_1 ) );
-  m_specViewer->detectorModified().connect( boost::bind( &ShieldingSourceDisplay::handleDetectorChanged, this, boost::placeholders::_1 ) );
+  m_offsetEdit1->changed().connect( this, &ShieldingSourceDisplay::handleUserOffsetChange );
+  m_offsetEdit1->enterPressed().connect( this, &ShieldingSourceDisplay::handleUserOffsetChange );
+  m_offsetEdit2->changed().connect( this, &ShieldingSourceDisplay::handleUserOffsetChange );
+  m_offsetEdit2->enterPressed().connect( this, &ShieldingSourceDisplay::handleUserOffsetChange );
+  m_useOffsetCheck->changed().connect( this, &ShieldingSourceDisplay::handleOffsetCheckChange );
+
+  m_specViewer->detectorChanged().connect( this, [this]( std::shared_ptr<DetectorPeakResponse> det ){ handleDetectorChanged( det ); } );
+  m_specViewer->detectorModified().connect( this, [this]( std::shared_ptr<DetectorPeakResponse> det ){ handleDetectorChanged( det ); } );
   
   m_showChiOnChart = new SwitchCheckbox( "Mult.", "&chi;" );
   m_showChiOnChart->setChecked();
   HelpSystem::attachToolTipOn( m_showChiOnChart, WString::tr("ssd-tt-chi2-switch"),
-                                  showToolTips, HelpSystem::ToolTipPosition::Right );
+                                  showToolTips );
   //m_showChiOnChart->setToolTip( WString::tr("ssd-tt-chi2-switch") );
   m_showChiOnChart->checked().connect( this, &ShieldingSourceDisplay::showGraphicTypeChanged );
   m_showChiOnChart->unChecked().connect( this, &ShieldingSourceDisplay::showGraphicTypeChanged );
   
   WContainerWidget *allPeaksDiv = new WContainerWidget();
-  WCheckBox *allpeaks = new WCheckBox( WString::tr("ssd-cb-all-peaks"), allPeaksDiv );
+  WCheckBox *allpeaks = allPeaksDiv->addNew<WCheckBox>( WString::tr("ssd-cb-all-peaks") );
   allpeaks->addStyleClass( "CbNoLineBreak AllPeaksCb" );
   allpeaks->setTristate( true );
-  allpeaks->changed().connect( boost::bind( &ShieldingSourceDisplay::toggleUseAll, this, allpeaks ) );
-  m_peakModel->dataChanged().connect( boost::bind( &ShieldingSourceDisplay::updateAllPeaksCheckBox, this, allpeaks ) );
+  allpeaks->changed().connect( this, [this, allpeaks](){ toggleUseAll( allpeaks ); } );
+  m_peakModel->dataChanged().connect( this, [this, allpeaks](){ updateAllPeaksCheckBox( allpeaks ); } );
   updateAllPeaksCheckBox( allpeaks ); //initialize
   
   
-  m_optionsDiv = new WGroupBox( WString::tr("ssd-options-title") );
+  m_optionsDiv = new GroupBox( WString::tr("ssd-options-title") );
   m_optionsDiv->addStyleClass( "FitOptions" );
       
-  //The ToolTip of WCheckBoxes is a bit finicky, and only works over the
-  //  checkbox itself, so lets make it work over the label to, via lineDiv
-  WContainerWidget *lineDiv = new WContainerWidget( m_optionsDiv );
-  lineDiv->addStyleClass( "FitOptionsRow" );
-  m_multiIsoPerPeak = new WCheckBox( WString::tr("ssd-multi-iso-per-peak"), lineDiv );
+  // "Interference correct" and its "grouping width" entry are logically connected, so they share
+  //  one row (InterfRow): the checkbox, then "grouping width [N] σ".  (On phone this keeps them on
+  //  a single line.)  ToolTips attach to the widgets directly since they only fire over the box.
+  WContainerWidget *interfRow = m_optionsDiv->addNew<WContainerWidget>();
+  interfRow->addStyleClass( "FitOptionsRow InterfRow" );
+
+  m_multiIsoPerPeak = interfRow->addNew<WCheckBox>( WString::tr("ssd-multi-iso-per-peak") );
   m_multiIsoPerPeak->addStyleClass( "CbNoLineBreak" );
-  HelpSystem::attachToolTipOn( lineDiv, WString::tr("ssd-tt-multi-iso-per-peak"),
-                                      showToolTips, HelpSystem::ToolTipPosition::Right );
+  HelpSystem::attachToolTipOn( m_multiIsoPerPeak, WString::tr("ssd-tt-multi-iso-per-peak"), showToolTips );
   m_multiIsoPerPeak->setChecked();
   m_multiIsoPerPeak->checked().connect( this, &ShieldingSourceDisplay::multiNucsPerPeakChanged );
   m_multiIsoPerPeak->unChecked().connect( this, &ShieldingSourceDisplay::multiNucsPerPeakChanged );
-  
-  lineDiv = new WContainerWidget( m_optionsDiv );
-  lineDiv->addStyleClass( "NumInputOptLine FitOptionsRow" );
-  WLabel *clusterWidthLabel = new WLabel( WString::tr("ssd-cluster-width-label"), lineDiv );
-  lineDiv->addWidget( clusterWidthLabel );
-  m_clusterWidth = new NativeFloatSpinBox( lineDiv );
-  m_clusterWidth->addStyleClass( "CbNoLineBreak" );
+
+  // The grouping-width entry the checkbox controls: short "grouping width" label, then the value,
+  //  then a "σ" suffix (units).
+  WContainerWidget *gwDiv = interfRow->addNew<WContainerWidget>();
+  gwDiv->addStyleClass( "NumInputOptLine GroupingWidth" );
+  WLabel *clusterWidthLabel = gwDiv->addNew<WLabel>( WString::tr("ssd-grouping-width-label") );
+  m_clusterWidth = gwDiv->addNew<NativeFloatSpinBox>();
   m_clusterWidth->setRange( 0.0f, 10.0f );
-  m_clusterWidth->setWidth( 50 );
+  m_clusterWidth->setWidth( 36 );
   m_clusterWidth->setSpinnerHidden();
   clusterWidthLabel->setBuddy( m_clusterWidth );
-  HelpSystem::attachToolTipOn( lineDiv, WString::tr("ssd-tt-cluster-width"),
-                                showToolTips, HelpSystem::ToolTipPosition::Right );
+  WText *sigmaLbl = gwDiv->addNew<WText>( WString::fromUTF8("\xcf\x83") );  //"σ", placed after the entry
+  sigmaLbl->addStyleClass( "GwSigma" );
+  HelpSystem::attachToolTipOn( gwDiv, WString::tr("ssd-tt-cluster-width"), showToolTips );
   m_clusterWidth->setValue( m_photopeak_cluster_sigma );
   m_clusterWidth->valueChanged().connect( this, &ShieldingSourceDisplay::clusterWidthChanged );
   m_clusterWidth->setDisabled( !m_multiIsoPerPeak->isChecked() );
   if( m_clusterWidth->label() )
     m_clusterWidth->label()->setDisabled( !m_multiIsoPerPeak->isChecked() );
 
-  lineDiv = new WContainerWidget( m_optionsDiv );
+  WContainerWidget *lineDiv = nullptr;
+
+  lineDiv = m_optionsDiv->addNew<WContainerWidget>();
   lineDiv->addStyleClass( "FitOptionsRow" );
-  m_attenForAir = new WCheckBox( WString::tr("ssd-cb-atten-for-air"), lineDiv );
+  m_attenForAir = lineDiv->addNew<WCheckBox>( WString::tr("ssd-cb-atten-for-air") );
   m_attenForAir->addStyleClass( "CbNoLineBreak" );
   //lineDiv->setToolTip( WString::tr("ssd-tt-atten-for-air") );
   HelpSystem::attachToolTipOn( lineDiv, WString::tr("ssd-tt-atten-for-air"),
-                              showToolTips, HelpSystem::ToolTipPosition::Right );
+                              showToolTips );
   m_attenForAir->setChecked();
   m_attenForAir->checked().connect( this, &ShieldingSourceDisplay::attenuateForAirChanged );
   m_attenForAir->unChecked().connect( this, &ShieldingSourceDisplay::attenuateForAirChanged );
   
   
-  lineDiv = new WContainerWidget( m_optionsDiv );
+  lineDiv = m_optionsDiv->addNew<WContainerWidget>();
   lineDiv->addStyleClass( "FitOptionsRow" );
-  m_backgroundPeakSub = new WCheckBox( WString::tr("ssd-cb-sub-back-peaks"), lineDiv );
+  m_backgroundPeakSub = lineDiv->addNew<WCheckBox>( WString::tr("ssd-cb-sub-back-peaks") );
   m_backgroundPeakSub->addStyleClass( "CbNoLineBreak" );
   lineDiv->setToolTip( WString::tr("ssd-tt-sub-back-peaks") );
   HelpSystem::attachToolTipOn( lineDiv, WString::tr("ssd-tt-sub-back-peaks"),
-                                  showToolTips, HelpSystem::ToolTipPosition::Right );
+                                  showToolTips );
   m_backgroundPeakSub->checked().connect( this, &ShieldingSourceDisplay::backgroundPeakSubChanged );
   m_backgroundPeakSub->unChecked().connect( this, &ShieldingSourceDisplay::backgroundPeakSubChanged );
   
   
-  lineDiv = new WContainerWidget( m_optionsDiv );
+  lineDiv = m_optionsDiv->addNew<WContainerWidget>();
   lineDiv->addStyleClass( "FitOptionsRow" );
-  m_sameIsotopesAge = new WCheckBox( WString::tr("ssd-cb-same-el-same-age"), lineDiv );
+  m_sameIsotopesAge = lineDiv->addNew<WCheckBox>( WString::tr("ssd-cb-same-el-same-age") );
   m_sameIsotopesAge->addStyleClass( "CbNoLineBreak" );
   //lineDiv->setToolTip( WString::tr("ssd-tt-same-el-same-age") );
   HelpSystem::attachToolTipOn( lineDiv, WString::tr("ssd-tt-same-el-same-age"),
-                                showToolTips, HelpSystem::ToolTipPosition::Right );
+                                showToolTips );
   bool account_for_decay_during_meas = false;
   m_sameIsotopesAge->setChecked( account_for_decay_during_meas );
   m_sameIsotopesAge->checked().connect( this, &ShieldingSourceDisplay::sameIsotopesAgeChanged );
   m_sameIsotopesAge->unChecked().connect( this, &ShieldingSourceDisplay::sameIsotopesAgeChanged );
 
       
-  lineDiv = new WContainerWidget( m_optionsDiv );
+  lineDiv = m_optionsDiv->addNew<WContainerWidget>();
   lineDiv->addStyleClass( "FitOptionsRow" );
-  m_decayCorrect = new WCheckBox( WString::tr("ssd-cb-corr-for-decay"), lineDiv );
+  m_decayCorrect = lineDiv->addNew<WCheckBox>( WString::tr("ssd-cb-corr-for-decay") );
   m_decayCorrect->addStyleClass( "CbNoLineBreak" );
   //lineDiv->setToolTip( WString::tr("ssd-tt-corr-for-decay") );
   HelpSystem::attachToolTipOn( lineDiv, WString::tr("ssd-tt-corr-for-decay"),
-                                showToolTips, HelpSystem::ToolTipPosition::Right );
+                                showToolTips );
   
   // We'll set decay correction on by default, only if the measurement time is at least
   //  0.5% (arbitrary) of any of the nuclide half-lives.
@@ -3140,223 +3652,481 @@ ShieldingSourceDisplay::ShieldingSourceDisplay( PeakModel *peakModel,
   m_decayCorrect->setChecked( decayCorrectActivity );
   m_decayCorrect->checked().connect( this, &ShieldingSourceDisplay::decayCorrectChanged );
   m_decayCorrect->unChecked().connect( this, &ShieldingSourceDisplay::decayCorrectChanged );
-      
-  
+
+
+  // Detector-efficiency-uncertainty handling: a 3-option dropdown (None / propagate-to-results /
+  //  use-in-likelihood) mapping 1:1 onto ShieldingSourceFitCalc::DrfUncertaintyMethod, an opt-in for
+  //  an assumed uncertainty, and a status line saying what is used - see
+  //  #updateDrfUncertMethodAvailability.
+  m_drfUncertMethodRow = m_optionsDiv->addNew<WContainerWidget>();
+  m_drfUncertMethodRow->addStyleClass( "FitOptionsRow DrfUncertRow" );
+  WLabel *drfUncertLabel = m_drfUncertMethodRow->addNew<WLabel>( WString::tr("ssd-drf-uncert-label") );
+  HelpSystem::attachToolTipOn( m_drfUncertMethodRow, WString::tr("ssd-tt-drf-uncert"), showToolTips );
+  m_drfUncertMethodCombo = m_drfUncertMethodRow->addNew<WComboBox>();
+  drfUncertLabel->setBuddy( m_drfUncertMethodCombo );
+  // Items must match the DrfUncertaintyMethod enum order (None, ErrorPropagation, Likelihood).
+  m_drfUncertMethodCombo->addItem( WString::tr("ssd-drf-uncert-none") );
+  m_drfUncertMethodCombo->addItem( WString::tr("ssd-drf-uncert-prop") );
+  m_drfUncertMethodCombo->addItem( WString::tr("ssd-drf-uncert-like") );
+  m_drfUncertMethodCombo->setCurrentIndex( 1 );  //matches ShieldingSourceFitOptions default (ErrorPropagation)
+  m_lastDrfUncertMethodIndex = 1;
+  m_drfUncertMethodCombo->changed().connect( this, &ShieldingSourceDisplay::drfUncertMethodChanged );
+
+  // Only shown for a DRF that states no efficiency uncertainty of its own, yet reports an assumed one.
+  m_drfUncertAssumedCb = m_drfUncertMethodRow->addNew<WCheckBox>( WString::tr("ssd-cb-drf-uncert-assumed") );
+  m_drfUncertAssumedCb->addStyleClass( "CbNoLineBreak DrfUncertAssumedCb" );
+  m_drfUncertAssumedCb->setChecked( false );  //matches ShieldingSourceFitOptions default
+  m_drfUncertAssumedCb->setHidden( true );
+  HelpSystem::attachToolTipOn( m_drfUncertAssumedCb, WString::tr("ssd-tt-drf-uncert-assumed"), showToolTips );
+  m_drfUncertAssumedCb->checked().connect( this, &ShieldingSourceDisplay::drfUncertAssumedChanged );
+  m_drfUncertAssumedCb->unChecked().connect( this, &ShieldingSourceDisplay::drfUncertAssumedChanged );
+
+  m_drfUncertStatus = m_drfUncertMethodRow->addNew<WText>();
+  m_drfUncertStatus->addStyleClass( "DrfUncertStatus" );
+  m_drfUncertStatus->addStyleClass( "SelectableTxt" );
+  updateDrfUncertMethodAvailability();  //the detector display and distance already exist
+
+  lineDiv = m_optionsDiv->addNew<WContainerWidget>();
+  lineDiv->addStyleClass( "FitOptionsRow" );
+  m_correctForCascade = lineDiv->addNew<WCheckBox>( WString::tr("ssd-cb-cascade-corr") );
+  m_correctForCascade->addStyleClass( "CbNoLineBreak" );
+  HelpSystem::attachToolTipOn( lineDiv, WString::tr("ssd-tt-cascade-corr"), showToolTips );
+  m_correctForCascade->setChecked( false );  //matches ShieldingSourceFitOptions default
+  m_correctForCascade->checked().connect( this, &ShieldingSourceDisplay::correctForCascadeChanged );
+  m_correctForCascade->unChecked().connect( this, &ShieldingSourceDisplay::correctForCascadeChanged );
+
+  // Random (pile-up) summing: the resolving time is fit from the sum peaks marked for the fit, or
+  //  else the entered value is used - see ShieldingSourceFitCalc::RandomSumSpec.
+  lineDiv = m_optionsDiv->addNew<WContainerWidget>();
+  lineDiv->addStyleClass( "FitOptionsRow RandomSumRow" );
+  m_randomSumCb = lineDiv->addNew<WCheckBox>( WString::tr("ssd-cb-random-sum") );
+  m_randomSumCb->addStyleClass( "CbNoLineBreak" );
+  HelpSystem::attachToolTipOn( lineDiv, WString::tr("ssd-tt-random-sum"), showToolTips );
+  m_randomSumCb->checked().connect( this, &ShieldingSourceDisplay::randomSumInputChanged );
+  m_randomSumCb->unChecked().connect( this, &ShieldingSourceDisplay::randomSumInputChanged );
+
+  m_randomSumTimeEdit = lineDiv->addNew<WLineEdit>();
+  m_randomSumTimeEdit->addStyleClass( "RandomSumTimeEdit" );
+  m_randomSumTimeEdit->setAutoComplete( false );
+  m_randomSumTimeEdit->setPlaceholderText( WString::tr("ssd-random-sum-time-placeholder") );
+  m_randomSumTimeEdit->changed().connect( this, &ShieldingSourceDisplay::randomSumInputChanged );
+  m_randomSumTimeEdit->enterPressed().connect( this, &ShieldingSourceDisplay::randomSumInputChanged );
+  lineDiv->addNew<WText>( WString::tr("ssd-random-sum-time-units") )->addStyleClass( "RandomSumTimeUnits" );
+
+  m_randomSumFitCb = lineDiv->addNew<WCheckBox>( WString::tr("ssd-cb-random-sum-fit") );
+  m_randomSumFitCb->addStyleClass( "CbNoLineBreak" );
+  m_randomSumFitCb->setChecked( true );  //matches RandomSumSpec default
+  m_randomSumFitCb->checked().connect( this, &ShieldingSourceDisplay::randomSumInputChanged );
+  m_randomSumFitCb->unChecked().connect( this, &ShieldingSourceDisplay::randomSumInputChanged );
+
+  m_randomSumStatus = lineDiv->addNew<WText>( WString(), TextFormat::Plain );
+  m_randomSumStatus->addStyleClass( "RandomSumStatus" );
+  m_randomSumStatus->addStyleClass( "SelectableTxt" );
+
+  m_randomSumAssignBtn = lineDiv->addNew<WPushButton>();
+  m_randomSumAssignBtn->setStyleClass( "LinkBtn RandomSumAssignBtn" );
+  m_randomSumAssignBtn->clicked().connect( this, &ShieldingSourceDisplay::assignSumPeaks );
+  m_randomSumAssignBtn->hide();
+
+  // A peak edit emits several signals (a refit of k peaks, 2k), so update once, at the next render
+  const auto schedule_random_sum_update = [this](){
+    m_randomSumDisplayNeedsUpdate = true;
+    scheduleRender();
+  };
+  m_peakModel->dataChanged().connect( this, schedule_random_sum_update );
+  m_peakModel->rowsInserted().connect( this, schedule_random_sum_update );
+  m_peakModel->rowsRemoved().connect( this, schedule_random_sum_update );
+  updateRandomSumDisplay();
+
+  lineDiv = m_optionsDiv->addNew<WContainerWidget>();
+  lineDiv->addStyleClass( "FitOptionsRow" );
+  WLabel *volEffLabel = lineDiv->addNew<WLabel>( WString::tr("ssd-lbl-vol-eff") );
+  HelpSystem::attachToolTipOn( lineDiv, WString::tr("ssd-tt-vol-eff"), showToolTips );
+  m_volEffMethodCombo = lineDiv->addNew<WComboBox>();
+  volEffLabel->setBuddy( m_volEffMethodCombo );
+  // Items must match the VolumetricEffMethod enum order (Auto, MCTransfer, EffTran, FlatDisk); the
+  //  ImportedGrid item is appended only when it applies (see updateVolEffMethodAvailability).
+  m_volEffMethodCombo->addItem( WString::tr("ssd-vol-eff-auto") );
+  m_volEffMethodCombo->addItem( WString::tr("ssd-vol-eff-mc") );
+  m_volEffMethodCombo->addItem( WString::tr("ssd-vol-eff-efftran") );
+  m_volEffMethodCombo->addItem( WString::tr("ssd-vol-eff-flatdisk") );
+  m_volEffMethodCombo->setCurrentIndex( 0 );  //matches ShieldingSourceFitOptions default (Auto)
+  m_volEffMethodCombo->changed().connect( this, &ShieldingSourceDisplay::volEffMethodChanged );
+  m_volEffMethodStatus = lineDiv->addNew<WText>();
+  m_volEffMethodStatus->addStyleClass( "VolEffMethodStatus" );
+  m_volEffMethodStatus->addStyleClass( "SelectableTxt" );
+
+  // "Back decay": also quote the activities at another time (end of irradiation, a release, another
+  //  measurement, ...), entered as a duration before the measurement or as a date/time.  Does not
+  //  affect the fit - see ShieldingSourceFitCalc::BackDecaySpec.
+  lineDiv = m_optionsDiv->addNew<WContainerWidget>();
+  lineDiv->addStyleClass( "FitOptionsRow BackDecayRow" );
+  m_backDecayCb = lineDiv->addNew<WCheckBox>( WString::tr("ssd-cb-back-decay") );
+  m_backDecayCb->addStyleClass( "CbNoLineBreak" );
+  HelpSystem::attachToolTipOn( lineDiv, WString::tr("ssd-tt-back-decay"), showToolTips );
+  m_backDecayCb->checked().connect( this, &ShieldingSourceDisplay::backDecayInputChanged );
+  m_backDecayCb->unChecked().connect( this, &ShieldingSourceDisplay::backDecayInputChanged );
+
+  m_backDecayMode = lineDiv->addNew<WComboBox>();
+  m_backDecayMode->addStyleClass( "BackDecayMode" );
+  // Items must match the BackDecaySpec::Mode enum order (DurationBeforeMeas, DateTime).
+  m_backDecayMode->addItem( WString::tr("ssd-back-decay-mode-duration") );
+  m_backDecayMode->addItem( WString::tr("ssd-back-decay-mode-date") );
+  m_backDecayMode->setCurrentIndex( 0 );
+  m_backDecayMode->changed().connect( this, &ShieldingSourceDisplay::backDecayModeChanged );
+
+  m_backDecayEdit = lineDiv->addNew<WLineEdit>();
+  m_backDecayEdit->addStyleClass( "BackDecayEdit" );
+  m_backDecayEdit->setAutoComplete( false );
+  m_backDecayEdit->changed().connect( this, &ShieldingSourceDisplay::backDecayInputChanged );
+  m_backDecayEdit->enterPressed().connect( this, &ShieldingSourceDisplay::backDecayInputChanged );
+
+  // Plain text, as it may quote what the user typed.
+  m_backDecayStatus = lineDiv->addNew<WText>( WString(), TextFormat::Plain );
+  m_backDecayStatus->addStyleClass( "BackDecayStatus" );
+  m_backDecayStatus->addStyleClass( "SelectableTxt" );
+
+  // The nuclide cards show each activity at the reference time, computed from the model as it is.
+  m_nuclideDisplay->setBackDecayProvider( [this](){ return currentBackDecayResults(); } );
+
+  // A different foreground can have a different start time, which a reference date/time is relative to.
+  m_specViewer->displayedSpectrumChanged().connect( this, [this]( SpecUtils::SpectrumType type,
+                                std::shared_ptr<SpecMeas>, std::set<int>, std::vector<std::string> ){
+    if( (type == SpecUtils::SpectrumType::Foreground) && m_backDecaySpec.enabled )
+      updateBackDecayDisplay();
+
+    // The last fit's result was for the previous spectrum, and the likely-sum-peak count depends
+    //  on this one's live time and counts (the peak-model signals came before it was set).
+    if( type == SpecUtils::SpectrumType::Foreground )
+    {
+      m_randomSumLastResultTxt = WString();
+      updateRandomSumDisplay();
+    }
+  } );
+
+  updateBackDecayDisplay();
+
+
   WContainerWidget *detectorDiv = new WContainerWidget();
-  WGridLayout *detectorLayout = new WGridLayout();
-  detectorDiv->setLayout( detectorLayout );
-  
-  
+  WGridLayout *detectorLayout = detectorDiv->setLayout( std::make_unique<WGridLayout>() );
+
+
   WContainerWidget* smallerContainer = new WContainerWidget();
-  WGridLayout *smallLayout = new WGridLayout();
-  smallerContainer->setLayout(smallLayout);
-  
-  smallLayout->addWidget( m_distanceLabel,         0, 0, AlignRight | AlignMiddle );
-  smallLayout->addWidget( m_distanceEdit,          0, 1, 1, 2);
-  smallLayout->addWidget( m_geometryLabel,         1, 0, AlignRight | AlignMiddle );
-  smallLayout->addWidget( m_geometrySelect,        1, 1, 1, 2);
-  smallLayout->addWidget( m_fixedGeometryTxt,      2, 0, 1, 3, AlignCenter );
-  smallLayout->addWidget( addShieldingLabel,       3, 0, AlignRight | AlignMiddle );
-  smallLayout->addWidget( m_addMaterialShielding,  3, 1);
-  smallLayout->addWidget( m_addGenericShielding,   3, 2);
+  WGridLayout *smallLayout = smallerContainer->setLayout( std::make_unique<WGridLayout>() );
+
+  smallLayout->addWidget( std::unique_ptr<WWidget>(m_distanceLabel),        0, 0, AlignmentFlag::Right | AlignmentFlag::Middle );
+  smallLayout->addWidget( std::unique_ptr<WWidget>(m_distanceEdit),         0, 1);
+  smallLayout->addWidget( std::unique_ptr<WWidget>(m_useOffsetCheck),       0, 2, AlignmentFlag::Left | AlignmentFlag::Middle );
+  smallLayout->addWidget( std::unique_ptr<WWidget>(m_offsetLabel1),         1, 0, AlignmentFlag::Right | AlignmentFlag::Middle );
+  smallLayout->addWidget( std::unique_ptr<WWidget>(m_offsetEdit1),          1, 1);
+  smallLayout->addWidget( std::unique_ptr<WWidget>(m_offsetLabel2),         2, 0, AlignmentFlag::Right | AlignmentFlag::Middle );
+  smallLayout->addWidget( std::unique_ptr<WWidget>(m_offsetEdit2),          2, 1);
+  smallLayout->addWidget( std::unique_ptr<WWidget>(m_geometryLabel),        3, 0, AlignmentFlag::Right | AlignmentFlag::Middle );
+  smallLayout->addWidget( std::unique_ptr<WWidget>(m_geometrySelect),       3, 1, 1, 2);
+  smallLayout->addWidget( std::unique_ptr<WWidget>(m_fixedGeometryTxt),     4, 0, 1, 3, AlignmentFlag::Center );
+
+  m_fixedGeomLockedNote = new WText( WString::tr("ssd-fixed-geom-locked-note") );
+  m_fixedGeomLockedNote->addStyleClass( "FixedGeomLockedNote" );
+  m_fixedGeomLockedNote->addStyleClass( "SelectableTxt" );
+  m_fixedGeomLockedNote->setInline( false );  //holds block content (the embedded-scene summary)
+  m_fixedGeomLockedNote->hide();
+  smallLayout->addWidget( std::unique_ptr<WWidget>(m_fixedGeomLockedNote),  5, 0, 1, 3, AlignmentFlag::Center );
+
+  // A small link to the right of the "Shielding" caption (placed there below); only shown when
+  //  it can be used - see updateFixedGeomMcAvailability().
+  m_fixedGeomMcBtn = new WPushButton( WString::tr("ssd-fixed-geom-mc-btn") );
+  m_fixedGeomMcBtn->addStyleClass( "SsdLink FixedGeomMcLink" );
+  HelpSystem::attachToolTipOn( m_fixedGeomMcBtn, WString::tr("ssd-tt-fixed-geom-mc"), showToolTips );
+  m_fixedGeomMcBtn->clicked().connect( this, &ShieldingSourceDisplay::computeFixedGeomDrfRequested );
+  m_fixedGeomMcBtn->hide();
+
   smallLayout->setContentsMargins( 0, 5, 0, 5 );
   smallerContainer->setPadding(0);
-  
+
   //m_geometryLabel->setText( "Shield Geometry" );
   HelpSystem::attachToolTipOn( m_geometrySelect, WString::tr("ssd-tt-geometry"), showToolTips );
-  
+
   //---------------
-  
+
   WContainerWidget *peakDiv = new WContainerWidget();
-  
-  WGridLayout *peakGrid = new Wt::WGridLayout();
+
+  WGridLayout *peakGrid = peakDiv->setLayout( std::make_unique<WGridLayout>() );
   peakGrid->setContentsMargins( 0, 0, 0, 0 );
   peakGrid->setVerticalSpacing( 0 );
   peakGrid->setHorizontalSpacing( 0 );
-  peakGrid->setRowStretch( 0, 1 );
+  WText *peakCap = new WText( WString::tr("ssd-cap-peaks") );
+  peakCap->addStyleClass( "SsdCap" );
+  peakCap->setInline( false );
+  peakGrid->addWidget( std::unique_ptr<WWidget>(peakCap),    0, 0 );
+  peakGrid->addWidget( std::unique_ptr<WWidget>(m_peakView), 1, 0 );
+  peakGrid->addWidget( std::unique_ptr<WWidget>(allPeaksDiv), 2, 0 );
+  peakGrid->setRowStretch( 1, 1 );
   peakGrid->setColumnStretch( 0, 1 );
-  peakDiv->setLayout( peakGrid );
-  peakGrid->addWidget( m_peakView, 0, 0 );
-  peakGrid->addWidget( allPeaksDiv, 1, 0 );
-      
-  
-  m_layout = new WGridLayout();
+
+
+  m_layout = setLayout( std::make_unique<WGridLayout>() );
   m_layout->setContentsMargins( 0, 0, 0, 0 );
-  setLayout( m_layout );
-  
+
   WContainerWidget *peaksDiv = new WContainerWidget();
-  WGridLayout *peaksLayout = new WGridLayout();
-  peaksDiv->setLayout(peaksLayout);
-  peaksLayout->addWidget( peakDiv, 0, 0 );
+  WGridLayout *peaksLayout = peaksDiv->setLayout( std::make_unique<WGridLayout>() );
+  peaksLayout->addWidget( std::unique_ptr<WWidget>(peakDiv), 0, 0 );
   peaksLayout->setRowStretch( 0, 1 );
   peaksLayout->setVerticalSpacing( 0 );
   peaksLayout->setHorizontalSpacing( 0 );
   peaksLayout->setContentsMargins( 0, 0, 0, 0 );
-      
+
   WContainerWidget *sourceDiv = new WContainerWidget();
-  WGridLayout *sourceGrid = new Wt::WGridLayout();
-  sourceGrid->setRowStretch(0, 1);
+  WGridLayout *sourceGrid = sourceDiv->setLayout( std::make_unique<WGridLayout>() );
+  // On phone the "Nuclides" caption is redundant with the tab label, so it is omitted there
+  //  (leaving grid row 0 empty, which collapses to zero height).
+  if( !m_specViewer->isPhone() )
+  {
+    WText *srcCap = new WText( WString::tr("ssd-cap-nuclides") );
+    srcCap->addStyleClass( "SsdCap" );
+    srcCap->setInline( false );
+    sourceGrid->addWidget( std::unique_ptr<WWidget>(srcCap),       0, 0 );
+  }
+  sourceGrid->addWidget( std::unique_ptr<WWidget>(m_nuclideDisplay), 1, 0 );
+  sourceGrid->setRowStretch(1, 1);
   sourceGrid->setColumnStretch(0, 1);
-  sourceDiv->setLayout(sourceGrid);
-  sourceGrid->addWidget(m_sourceView,0,0);
   sourceGrid->setContentsMargins( 0, 0, 0, 0 );
   sourceGrid->setVerticalSpacing( 0 );
   sourceGrid->setHorizontalSpacing( 0 );
-      
-  
+
+
+  // Shielding section: borderless caption + bordered scrolling box of ShieldingSelects +
+  //  an add-footer ("+ Add Shielding" menu and a "Show Diagram" link).  Used by both the
+  //  desktop and phone layouts.
+  WContainerWidget *shieldSection = new WContainerWidget();
+  shieldSection->addStyleClass( "ShieldSection" );
+  WGridLayout *shieldSectionLayout = shieldSection->setLayout( std::make_unique<WGridLayout>() );
+  shieldSectionLayout->setContentsMargins( 0, 0, 0, 0 );
+  shieldSectionLayout->setVerticalSpacing( 3 );
+  shieldSectionLayout->setHorizontalSpacing( 0 );
+
+  // Caption row: "Shielding" on the left, the "Create MC Eff" link on the right.
+  WContainerWidget *shieldCap = new WContainerWidget();
+  shieldCap->addStyleClass( "ShieldCapRow" );
+  WText *shieldCapTxt = shieldCap->addNew<WText>( WString::tr("ssd-cap-shielding") );
+  shieldCapTxt->addStyleClass( "SsdCap" );
+  shieldCap->addWidget( std::unique_ptr<WWidget>(m_fixedGeomMcBtn) );
+
+  // Bordered box holding the scrollable shielding cards plus a bottom footer bar with a
+  //  round "+" add-button (left) and the "Show Diagram" link (right) - styled after the
+  //  "Isotopics by nuclides" tool's nuclide box.
+  WContainerWidget *shieldBox = new WContainerWidget();
+  shieldBox->addStyleClass( "ShieldBox" );
+  WGridLayout *shieldBoxLayout = shieldBox->setLayout( std::make_unique<WGridLayout>() );
+  shieldBoxLayout->setContentsMargins( 0, 0, 0, 0 );
+  shieldBoxLayout->setVerticalSpacing( 0 );
+  shieldBoxLayout->setHorizontalSpacing( 0 );
+
+  WContainerWidget *shieldFoot = new WContainerWidget();
+  shieldFoot->addStyleClass( "ShieldFoot" );
+  shieldFoot->addWidget( std::unique_ptr<WWidget>(m_addShieldingBtn) );
+  shieldFoot->addWidget( std::unique_ptr<WWidget>(m_showDiagramBtn) );
+
+  shieldBoxLayout->addWidget( std::unique_ptr<WWidget>(m_shieldingSelects), 0, 0 );
+  shieldBoxLayout->addWidget( std::unique_ptr<WWidget>(shieldFoot),         1, 0 );
+  shieldBoxLayout->setRowStretch( 0, 1 );
+  shieldBoxLayout->setColumnStretch( 0, 1 );
+
+  shieldSectionLayout->addWidget( std::unique_ptr<WWidget>(shieldCap),  0, 0 );
+  shieldSectionLayout->addWidget( std::unique_ptr<WWidget>(shieldBox),  1, 0 );
+  shieldSectionLayout->setRowStretch( 1, 1 );
+  shieldSectionLayout->setColumnStretch( 0, 1 );
+
+  // Fit zone: inline message area, an action row (calc.log link + Perform Model Fit),
+  //  then the progress text and cancel button.  Used by both layouts.
+  WContainerWidget *fitZone = new WContainerWidget();
+  fitZone->addStyleClass( "FitZone" );
+  fitZone->addWidget( std::unique_ptr<WWidget>(m_fitMessage) );
+  WContainerWidget *fitActions = fitZone->addNew<WContainerWidget>();
+  fitActions->addStyleClass( "FitActions" );
+  fitActions->addWidget( std::unique_ptr<WWidget>(m_showLog) );
+  // On phone the fit split-button is the primary control and lives in the sticky bottom bar
+  //  (added there in createPhoneFitBar); on desktop it sits here next to the calc-log link.
+  if( !m_specViewer->isPhone() )
+    fitActions->addWidget( std::unique_ptr<WWidget>(m_fitSplitButton) );
+  fitZone->addWidget( std::unique_ptr<WWidget>(m_fitProgressTxt) );
+  fitZone->addWidget( std::unique_ptr<WWidget>(m_cancelfitModelButton) );
+
+
   if( m_specViewer->isPhone() )
   {
-    //phone layout
-    detectorLayout->addWidget( smallerContainer,           0, 0);
-    detectorLayout->addWidget( m_shieldingSelects,         1, 0);
-    
-    detectorLayout->setRowStretch( 1, 1 );
+    // Phone layout (redesign): a pinned chart at top, then 3 tabs (Nuclides / Physical / Options),
+    //  then a sticky bottom status/fit bar.  peaksDiv (the separate peak table) is not used here -
+    //  peaks are nested inside each nuclide card (m_nuclideDisplay was built in nest-peaks mode).
+    addStyleClass( "SsdPhone" );
+
+    // The separate peak table (peaksDiv -> ... -> m_peakView) is not displayed on phone, but
+    //  m_peakView must stay alive (the fit start/done handlers disable/enable it).  Park peaksDiv
+    //  on the tool via addChild so it is owned (no leak) and hidden, without being in the layout.
+    peaksDiv->hide();
+    addChild( std::unique_ptr<WWidget>(peaksDiv) );
+
+    // Physical tab: detector pill, then distance/offset/geometry, then the shielding box.
+    detectorLayout->addWidget( std::unique_ptr<WWidget>(m_detectorDisplay), 0, 0, AlignmentFlag::Left );
+    detectorLayout->addWidget( std::unique_ptr<WWidget>(smallerContainer),  1, 0 );
+    detectorLayout->addWidget( std::unique_ptr<WWidget>(shieldSection),     2, 0 );
+    detectorLayout->setRowStretch( 2, 1 );
     detectorLayout->setColumnStretch( 0, 1 );
     detectorLayout->setHorizontalSpacing( 0 );
-    detectorLayout->setVerticalSpacing( 0 );
-    detectorLayout->setContentsMargins( 1, 1, 1, 1 );
-    
-    WTabWidget *tab = new WTabWidget();
-    tab->setMargin( 0 );
-    m_layout->addWidget( tab, 0, 0 );
+    detectorLayout->setVerticalSpacing( 5 );
+    detectorLayout->setContentsMargins( 4, 6, 4, 4 );
+
+    // The Options tab also carries the inline fit-message area, the calc-log link, and the
+    //  (now-secondary) fit split-button, so all existing fit controls remain reachable.  The
+    //  primary fit affordance on phone is the sticky bottom bar below.
+    WContainerWidget *optionsTab = new WContainerWidget();
+    optionsTab->addStyleClass( "SsdPhoneOptionsTab" );
+    WGridLayout *optionsTabLayout = optionsTab->setLayout( std::make_unique<WGridLayout>() );
+    optionsTabLayout->setContentsMargins( 4, 6, 4, 4 );
+    optionsTabLayout->setVerticalSpacing( 6 );
+    optionsTabLayout->addWidget( std::unique_ptr<WWidget>(m_optionsDiv), 0, 0 );
+    optionsTabLayout->addWidget( std::unique_ptr<WWidget>(fitZone),      1, 0 );
+    optionsTabLayout->setRowStretch( 0, 1 );
+    optionsTabLayout->setColumnStretch( 0, 1 );
+
+    // Pinned chart at the top (deviation drawn on the chart itself; Mult/χ toggle under it).
+    WContainerWidget *chartZone = new WContainerWidget();
+    chartZone->addStyleClass( "SsdPhoneChartZone" );
+    WGridLayout *chartLayout = chartZone->setLayout( std::make_unique<WGridLayout>() );
+    chartLayout->setContentsMargins( 4, 2, 4, 2 );
+    chartLayout->setVerticalSpacing( 0 );
+    chartLayout->addWidget( std::unique_ptr<WWidget>(m_chi2Plot),       0, 0 );
+    // The toolbar under the chart carries the pull-trend message (left, ellipsized) and the
+    //  Mult./chi switch (right).  It spans the full width so the message has room to ellipsize;
+    //  `.ChartToolbar` keeps the switch flush right whether or not a message is showing.
+    WContainerWidget *chartToolbar = new WContainerWidget();
+    chartToolbar->addStyleClass( "ChartToolbar" );
+    chartToolbar->addWidget( std::move(trendTxtOwned) );
+    chartToolbar->addWidget( std::unique_ptr<WWidget>(m_showChiOnChart) );
+    chartLayout->addWidget( std::unique_ptr<WWidget>(chartToolbar), 1, 0 );
+    chartLayout->setRowStretch( 0, 1 );
+
+    // The 3 tabs.
+    m_phoneTabs = new WTabWidget();
+    m_phoneTabs->setMargin( 0 );
+    m_phoneTabs->addStyleClass( "SsdPhoneTabs" );
+    m_phoneTabs->addTab( std::unique_ptr<WWidget>(sourceDiv),   WString::tr("ssd-phone-tab-nuclides"), ContentLoading::Eager );
+    m_phoneTabs->addTab( std::unique_ptr<WWidget>(detectorDiv), WString::tr("ssd-phone-tab-physical"), ContentLoading::Eager );
+    m_phoneTabs->addTab( std::unique_ptr<WWidget>(optionsTab),  WString::tr("ssd-phone-tab-options"),  ContentLoading::Eager );
+    m_phonePhysicalTabIndex = 1;
+
+    // Sticky bottom status/fit bar.
+    m_phoneFitBar = createPhoneFitBar();
+
+    m_layout->addWidget( std::unique_ptr<WWidget>(chartZone),    0, 0 );
+    m_layout->addWidget( std::unique_ptr<WWidget>(m_phoneTabs),  1, 0 );
+    m_layout->addWidget( std::unique_ptr<WWidget>(m_phoneFitBar), 2, 0 );
     m_layout->setColumnStretch( 0, 1 );
-    m_layout->setRowStretch( 0, 1 );
-    
-    tab->addTab(peaksDiv, WString::tr("ssd-phone-tab-source-peaks"), Wt::WTabWidget::PreLoading);
-    tab->addTab(sourceDiv, WString::tr("ssd-phone-tab-source-isotopes"), Wt::WTabWidget::PreLoading);
-    tab->addTab(detectorDiv, WString::tr("ssd-phone-tab-shielding"), Wt::WTabWidget::PreLoading);
-    
-    WContainerWidget *chartDiv = new WContainerWidget();
-    chartDiv->setOffsets(0);
-    chartDiv->setMargin(0);
-    chartDiv->setPadding(5);
-    WGridLayout *chartLayout = new WGridLayout();
-    chartDiv->setLayout(chartLayout);
-    chartLayout->setContentsMargins(0, 0, 0, 0);
-    
-    chartLayout->addWidget( m_detectorDisplay,      0, 0, AlignLeft );
-    chartLayout->addWidget( addItemMenubutton,      0, 1, AlignRight);
-    chartLayout->addWidget( m_chi2Plot,             1, 0, 1, 2 );
-    m_showChiOnChart->setWidth( 130 );
-    chartLayout->addWidget( m_showChiOnChart,       2, 1, AlignRight );
-    chartLayout->addWidget( m_optionsDiv,           3, 0, 1, 2 );
-    chartLayout->addWidget( m_fitModelButton,       4, 0, 1, 2, AlignCenter );
-    chartLayout->addWidget( m_fitProgressTxt,       5, 0, 1, 2, AlignCenter );
-    chartLayout->addWidget( m_cancelfitModelButton, 6, 0, 1, 2, AlignCenter );
-    
-    chartLayout->setRowStretch(1, 1);
-    tab->addTab(chartDiv,"Fit", Wt::WTabWidget::PreLoading);
+    m_layout->setRowStretch( 1, 1 );
+    m_layout->setRowResizable( 0, true, WLength(33.0,WLength::Unit::Percentage) );
+    m_layout->setVerticalSpacing( 0 );
+    m_layout->setHorizontalSpacing( 0 );
   }else
   {
     //regular layout
-    
-    // We'll put the detector and menu icon in a flexbox layout, which is less hassle than
-    //  the Wt layout
+
+    // The detector display sits at the top of the right column (the old upper-right
+    //  "..." menu has moved to the window footer).
     WContainerWidget *toprow = new WContainerWidget();
     toprow->addStyleClass( "DetAndMenu" );
-    toprow->addWidget( m_detectorDisplay );
-    toprow->addWidget( addItemMenubutton );
-    
-    
-    detectorLayout->addWidget( toprow,                     0, 0 );
-    detectorLayout->addWidget( smallerContainer,           1, 0 );
-    detectorLayout->addWidget( m_shieldingSelects,         2, 0 );
-    detectorLayout->addWidget( m_fitModelButton,           3, 0, AlignCenter );
-    detectorLayout->addWidget( m_fitProgressTxt,           4, 0 );
-    detectorLayout->addWidget( m_cancelfitModelButton,     5, 0, AlignCenter );
-    detectorLayout->addWidget( m_showChi2Text,             6, 0 );
-    
+    toprow->addWidget( std::unique_ptr<WWidget>(m_detectorDisplay) );
+
+
+    detectorLayout->addWidget( std::unique_ptr<WWidget>(toprow),           0, 0 );
+    detectorLayout->addWidget( std::unique_ptr<WWidget>(smallerContainer), 1, 0 );
+    detectorLayout->addWidget( std::unique_ptr<WWidget>(shieldSection),    2, 0 );
+    detectorLayout->addWidget( std::unique_ptr<WWidget>(fitZone),          3, 0 );
+    detectorLayout->addWidget( std::unique_ptr<WWidget>(m_showChi2Text),   4, 0 );
+
     detectorLayout->setRowStretch( 2, 1 );
     detectorLayout->setHorizontalSpacing( 0 );
     detectorLayout->setVerticalSpacing( 0 );
     detectorLayout->setContentsMargins( 1, 1, 1, 1 );
-    
-    WGridLayout *tablesLayout = new WGridLayout();
-    
-    tablesLayout->addWidget( peaksDiv,   0, 0 );
-    tablesLayout->addWidget( sourceDiv, 0, 1 );
-    tablesLayout->setColumnResizable( 0, true, WLength(340,WLength::Pixel) ); //335px seems to be the limit where the peak table will get horizontal scroll-bars
-    tablesLayout->setHorizontalSpacing( 5 );
-    tablesLayout->setVerticalSpacing( 0 );
-    tablesLayout->setContentsMargins( 0, 0, 0, 0 );
-    
-    
-    // We will put the chart in a div that will also hold the Rel/Chi switch; its a bit of a hack
-    //  to get the chart type switch near the chart; it would probably be best to have the switch be
-    //  at the top of the chart, but that doesnt work so well because the chart <img> will be over
-    //  the switch if we want the switch to be over the image...  probably something better to do
-    //  here
+
+    auto tablesLayout = std::make_unique<WGridLayout>();
+    WGridLayout *tablesLayoutPtr = tablesLayout.get();
+
+    tablesLayoutPtr->addWidget( std::unique_ptr<WWidget>(peaksDiv),  0, 0 );
+    tablesLayoutPtr->addWidget( std::unique_ptr<WWidget>(sourceDiv), 0, 1 );
+    tablesLayoutPtr->setColumnResizable( 0, true, WLength(340,WLength::Unit::Pixel) ); //335px seems to be the limit where the peak table will get horizontal scroll-bars
+    tablesLayoutPtr->setHorizontalSpacing( 5 );
+    tablesLayoutPtr->setVerticalSpacing( 0 );
+    tablesLayoutPtr->setContentsMargins( 0, 0, 0, 0 );
+
+
+    // Chart, with the Mult./Chi segmented switch in a toolbar *under* the chart (the
+    //  <dev>=… value is drawn on the chart itself by ShieldingSourceFitPlot).
     WContainerWidget *chartHolder = new WContainerWidget();
-    WGridLayout *chartLayout = new WGridLayout( chartHolder );
+    WGridLayout *chartLayout = chartHolder->setLayout( std::make_unique<WGridLayout>() );
     chartLayout->setVerticalSpacing( 0 );
     chartLayout->setHorizontalSpacing( 0 );
     chartLayout->setContentsMargins( 0, 0, 0, 0 );
-    chartLayout->addWidget( m_chi2Plot, 0, 0 );
-    
-    //Put the switch in a <div> (which will be 0x0 px), so we can position the switch using absolute
+    chartLayout->addWidget( std::unique_ptr<WWidget>(m_chi2Plot), 0, 0 );
+
+    // A compact strip just below the chart holding the pull-trend message (left, ellipsized) and
+    //  the Mult./chi switch (right), inline.  It sits above the resize handle and just below the
+    //  x-axis title (rather than overlaying the chart), so the message can't cover the title.
     WContainerWidget *switchHolder = new WContainerWidget();
-    switchHolder->addWidget( m_showChiOnChart );
-    m_showChiOnChart->setAttributeValue( "style", "position: absolute; bottom: 0px; right: 20px" );
-    switchHolder->setHeight( 0 );
-    chartLayout->addWidget( switchHolder, 1, 0, AlignRight );
+    switchHolder->addStyleClass( "ChartToolbar" );
+    switchHolder->addWidget( std::move(trendTxtOwned) );
+    switchHolder->addWidget( std::unique_ptr<WWidget>(m_showChiOnChart) );
+    chartLayout->addWidget( std::unique_ptr<WWidget>(switchHolder), 1, 0 );
     chartLayout->setRowStretch( 0, 1 );
-    
-    WGridLayout *leftLayout = new WGridLayout();
-    leftLayout->addWidget( chartHolder,    0, 0 );
-    leftLayout->addLayout( tablesLayout,   1, 0 );
-    leftLayout->addWidget( m_optionsDiv,   2, 0 );
-    leftLayout->setRowResizable( 0, true, WLength(40.0,WLength::Percentage) );
+
+    WContainerWidget *leftDiv = new WContainerWidget();
+    WGridLayout *leftLayout = leftDiv->setLayout( std::make_unique<WGridLayout>() );
+    leftLayout->addWidget( std::unique_ptr<WWidget>(chartHolder),   0, 0 );
+    leftLayout->addLayout( std::move(tablesLayout),                 1, 0 );
+    leftLayout->addWidget( std::unique_ptr<WWidget>(m_optionsDiv),  2, 0 );
+    leftLayout->setRowResizable( 0, true, WLength(40.0,WLength::Unit::Percentage) );
     leftLayout->setRowStretch( 1, 1 );
     leftLayout->setHorizontalSpacing( 5 );
     leftLayout->setVerticalSpacing( 5 );
     leftLayout->setContentsMargins( 0, 0, 0, 0 );
-    
-    WContainerWidget *leftDiv = new WContainerWidget();
-    leftDiv->setLayout(leftLayout);
-    leftDiv->setOverflow(WContainerWidget::OverflowHidden);
-    
-    detectorDiv->setOverflow( WContainerWidget::OverflowHidden );
+
+    leftDiv->setOverflow(Overflow::Hidden);
+
+    detectorDiv->setOverflow( Overflow::Hidden );
     detectorDiv->setWidth( 290 );
-    
-    m_layout->addWidget( leftDiv, 0, 0);
-    m_layout->addWidget( detectorDiv, 0, 1 );
+
+    m_layout->addWidget( std::unique_ptr<WWidget>(leftDiv),     0, 0);
+    m_layout->addWidget( std::unique_ptr<WWidget>(detectorDiv), 0, 1 );
     m_layout->setColumnStretch( 0, 1 );
     m_layout->setHorizontalSpacing( 0 );
     m_layout->setVerticalSpacing( 0 );
-    
-    setOverflow( WContainerWidget::OverflowVisible );
-    setOffsets( WLength(0,WLength::Pixel) );
+
+    setOverflow( Overflow::Visible );
+    setOffsets( WLength(0,WLength::Unit::Pixel) );
   } //regular layout
   
   handleDetectorChanged( m_detectorDisplay->detector() ); // Will also call updateChi2Chart()
+
+  // Live/manual fit: react to the app-level preference changing (menu selection, state load, etc.)
+  m_specViewer->preferences()->addCallbackWhenChanged( "AutoActShieldFit",
+                                      this, &ShieldingSourceDisplay::handleAutoFitPrefChanged );
+  updateFitButtonState();  // set the split-button's initial text/check-state for the current mode
+
+  // Nothing else calls this during construction (its only other entry point is
+  //  updateFixedGeomMcAvailability(), first reached long after), so without this the volumetric-eff
+  //  combo would start enabled with an empty status even when no volumetric source exists.
+  updateVolEffMethodAvailability();
+
+  // Everything is built; from here on, user-driven changes may (re)launch the auto-fit.
+  m_autoFitArmed = true;
 }//ShieldingSourceDisplay constructor
 
 
 //When the button is triggered, update model
 void ShieldingSourceDisplay::toggleUseAll( Wt::WCheckBox *button )
 {
-  UndoRedoManager::PeakModelChange peak_undo_creator;
-  
-  const bool useForFit = button->isChecked();
-  const size_t npeaks = m_peakModel->npeaks();
-  
-  for( size_t i = 0; i < npeaks; ++i )
-  {
-    try
-    {
-      const PeakModel::PeakShrdPtr peak = m_peakModel->peakPtr( i );
-      WModelIndex index = m_peakModel->indexOfPeak( peak );
-      
-      if( !!peak && index.isValid() && peak->parentNuclide() )
-      {
-        index = m_peakModel->index( index.row(), PeakModel::kUseForShieldingSourceFit );
-        m_peakModel->setData( index, useForFit );
-      }
-    }catch( std::exception & )
-    {
-      //shouldnt ever happen, wont worry about
-    }
-  }//for( size_t i = 0; i < npeaks; ++i )
+  // Single batch update + one model refresh (see PeakModel::setAllPeaksUseForShieldingSourceFit):
+  //  toggling each peak individually via setData caused a re-sort/dataChanged storm that left some
+  //  of the tree view's "use" checkboxes visually stale.
+  m_peakModel->setAllPeaksUseForShieldingSourceFit( button->isChecked() );
 }//void ShieldingSourceDisplay::toggleUseAll(Wt::WCheckBox* button)
 
 
@@ -3382,22 +4152,28 @@ void ShieldingSourceDisplay::updateAllPeaksCheckBox( WCheckBox *but)
     }//for
     
     if (alloff && !allon)
-        but->setCheckState(Wt::Unchecked);
+        but->setCheckState( CheckState::Unchecked );
     else if (allon && !alloff)
-        but->setCheckState(Wt::Checked);
+        but->setCheckState( CheckState::Checked );
     else
-        but->setCheckState(Wt::PartiallyChecked);
+        but->setCheckState( CheckState::PartiallyChecked );
 } //updateAllPeaksCheckBox( WCheckBox *but)
 
 
 void ShieldingSourceDisplay::render( Wt::WFlags<Wt::RenderFlag> flags )
 {
-  const bool renderFull = (flags & Wt::RenderFlag::RenderFull);
+  const bool renderFull = !!(flags & Wt::RenderFlag::Full);
   
   if( m_chi2ChartNeedsUpdating )
   {
     updateChi2ChartActual( nullptr );
     m_chi2ChartNeedsUpdating = false;
+  }
+
+  if( m_randomSumDisplayNeedsUpdate )
+  {
+    m_randomSumDisplayNeedsUpdate = false;
+    updateRandomSumDisplay();
   }
   
   WContainerWidget::render( flags );
@@ -3408,6 +4184,49 @@ SourceFitModel *ShieldingSourceDisplay::sourceFitModel()
 {
   return m_sourceModel;
 }
+
+
+CeeLoUtils::McUseNeeds ShieldingSourceDisplay::detectorUseNeeds() const
+{
+  const GammaInteractionCalc::GeometryType geom = geometry();
+  if( geom == GammaInteractionCalc::GeometryType::NumGeometryType )
+    return CeeLoUtils::McUseNeeds();
+
+  double distance = 0.0;
+  try
+  {
+    distance = PhysicalUnits::stringToSignedDistance( m_distanceEdit->text().toUTF8() );
+  }catch( std::exception & )
+  {
+    return CeeLoUtils::McUseNeeds();
+  }
+
+  double dx = 0.0, dy = 0.0;
+  sourceOffsets( dx, dy );
+
+  // The outermost material shell's cumulative extents, as the fit accumulates them.
+  double outer[3] = { 0.0, 0.0, 0.0 };
+  for( const WWidget *widget : m_shieldingSelects->children() )
+  {
+    const ShieldingSelect *select = dynamic_cast<const ShieldingSelect *>( widget );
+    if( !select )
+      continue;
+    const ShieldingSourceFitCalc::ShieldingInfo info = select->toShieldingInfo();
+    if( info.m_isGenericMaterial || !info.m_material )
+      continue;
+    for( int i = 0; i < 3; ++i )
+      outer[i] += std::max( 0.0, info.m_dimensions[i] );
+  }//for( each shielding )
+
+  try
+  {
+    return GammaInteractionCalc::detector_use_needs( geom, outer, distance, dx, dy,
+                                                     fitOptions().correct_for_cascade_summing );
+  }catch( std::exception & )
+  {
+    return CeeLoUtils::McUseNeeds();
+  }
+}//detectorUseNeeds()
 
 
 ShieldingSourceFitCalc::ShieldingSourceFitOptions ShieldingSourceDisplay::fitOptions() const
@@ -3424,7 +4243,33 @@ ShieldingSourceFitCalc::ShieldingSourceFitOptions ShieldingSourceDisplay::fitOpt
   options.photopeak_cluster_sigma = m_photopeak_cluster_sigma;
   options.background_peak_subtract = m_backgroundPeakSub->isChecked();
   options.same_age_isotopes = m_sameIsotopesAge->isChecked();
-  
+  options.correct_for_cascade_summing = (m_correctForCascade->isChecked()
+                                         && m_correctForCascade->isEnabled());
+
+  // Combo index maps directly to the DrfUncertaintyMethod enum (None, ErrorPropagation, Likelihood).
+  //  Read as chosen, whatever the DRF: this preserves the user's choice across DRF swaps and into
+  //  serialization.  A non-None choice against a DRF reporting no uncertainty runs statistics-only
+  //  and the calc warns (check_for_fit_warnings); the row stays visible and enabled, with a status
+  //  line saying the detector reports none, so the user can act on that warning.
+  options.drf_uncert_method = static_cast<ShieldingSourceFitCalc::DrfUncertaintyMethod>(
+                                std::max( 0, m_drfUncertMethodCombo->currentIndex() ) );
+  options.drf_uncert_include_assumed = m_drfUncertAssumedCb->isChecked();  //read even when hidden
+
+  // Combo index maps directly to the VolumetricEffMethod enum (Auto, MCTransfer, EffTran, FlatDisk,
+  //  ImportedGrid).
+  //  Read unconditionally: fitOptions() also feeds serialization, so gating on the widget's enabled
+  //  state would silently rewrite a saved "Flat-disk" to "Auto" whenever the model happens to have
+  //  no volumetric source (and WWidget::isEnabled() is ancestor-sensitive besides).
+  options.volumetric_eff_method = static_cast<ShieldingSourceFitCalc::VolumetricEffMethod>(
+                                    std::max( 0, m_volEffMethodCombo->currentIndex() ) );
+
+  // The last valid values entered; only enabled if what is entered now is valid, so a fit, save, or
+  //  batch run never uses a value the user is being told is invalid.
+  options.back_decay = m_backDecaySpec;
+  options.back_decay.enabled = (m_backDecaySpec.enabled && m_backDecayInputError.empty());
+
+  options.random_sum = m_randomSumSpec;
+
   return options;
 }//ShieldingSourceFitOptions fitOptions() const
 
@@ -3432,6 +4277,12 @@ ShieldingSourceFitCalc::ShieldingSourceFitOptions ShieldingSourceDisplay::fitOpt
 
 ShieldingSourceDisplay::~ShieldingSourceDisplay() noexcept(true)
 {
+  // The nuclide cards ask us for back-decay values as they refresh (see currentBackDecayResults);
+  //  make sure they no longer can, as our members are destroyed before our child widgets are.
+  if( m_nuclideDisplay )
+    m_nuclideDisplay->setBackDecayProvider( nullptr );
+
+  std::shared_future<void> fit_future;
   {//begin make sure calculation is cancelled
     std::lock_guard<std::mutex> lock( m_currentFitFcnMutex );
     if( m_currentFitFcn )
@@ -3444,16 +4295,43 @@ ShieldingSourceDisplay::~ShieldingSourceDisplay() noexcept(true)
         cerr << "Caught exception call m_currentFitFcn->cancelFit(), which probably shouldnt happen" << endl;
       }
     }
+    fit_future = m_currentFitFuture;
   }//end make sure calculation is cancelled
-  
-  if( m_addItemMenu )
+
+  // If a background fit is still in flight, wait for the worker on
+  //  `WServer::ioService()` to fully return.  `cancelFit()` causes
+  //  `DoEval` to throw `CancelException` at the next chi2 evaluation, so in
+  //  the normal case this returns in well under a second.  We cap the wait so
+  //  that if anything goes pear-shaped (e.g., the worker is somehow blocked
+  //  on a thread we'd need to release ourselves) the destructor still returns
+  //  in bounded time instead of hanging.  10s is generous compared to the
+  //  expected sub-second turnaround.
+  if( fit_future.valid() )
   {
-    delete m_addItemMenu;
-    m_addItemMenu = NULL;
-  }//if( m_addItemMenu )
+    try
+    {
+      const std::future_status status = fit_future.wait_for( std::chrono::seconds(10) );
+      if( status != std::future_status::ready )
+      {
+        cerr << "~ShieldingSourceDisplay: timed out waiting for in-flight"
+             << " ShieldingSourceFitCalc::fit_model worker to exit; proceeding"
+             << " with destruction anyway." << endl;
+      }
+    }catch( ... )
+    {
+      cerr << "Exception waiting on m_currentFitFuture in ~ShieldingSourceDisplay" << endl;
+    }
+  }
+
+
+  // m_dbMenu is owned (via WObject::addChild) by m_dbButton in the window footer, so it is
+  //  torn down with that button - no explicit menu cleanup is needed here.
   
+  // Wt4: m_diagramDialog is a SimpleDialog owned by wApp via addChild(); removeFromParent() is a
+  //  no-op for a global widget and would leak it (and can leave a modal cover stuck).  removeChild()
+  //  on the true owner (wApp) destroys it exactly once.
   if( m_diagramDialog )
-    delete m_diagramDialog;
+    wApp->removeChild( m_diagramDialog );
   m_diagramDialog = nullptr;
   
   closeModelUploadWindow();
@@ -3464,7 +4342,7 @@ ShieldingSourceDisplay::~ShieldingSourceDisplay() noexcept(true)
 }//ShieldingSourceDisplay destructor constructor
 
 
-pair<shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn>, ROOT::Minuit2::MnUserParameters>
+pair<shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn>, ShieldingSourceFitCalc::FitParameters>
                                                       ShieldingSourceDisplay::shieldingFitnessFcn()
 {
   //make sure fitting for at least one nuclide:
@@ -3478,7 +4356,7 @@ pair<shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn>, ROOT::Minuit2::Mn
       ShieldingSourceFitCalc::ShieldingInfo info = select->toShieldingInfo();
       
       if( !info.m_isGenericMaterial && !info.m_material )
-        info.m_material = make_shared<Material>( *m_materialDB->material( "void" ) );
+        info.m_material = MaterialDB::instance()->material( "void" );
       
       initial_shieldings.push_back( info );
     }//if( select )
@@ -3486,7 +4364,7 @@ pair<shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn>, ROOT::Minuit2::Mn
     
   const GeometryType geom = geometry();
   const string distanceStr = m_distanceEdit->text().toUTF8();
-  const double distance = PhysicalUnits::stringToDistance( distanceStr );
+  const double distance = PhysicalUnits::stringToSignedDistance( distanceStr );
   shared_ptr<SpecMeas> meas_file = m_specViewer->measurment(SpecUtils::SpectrumType::Foreground);
   shared_ptr<const SpecUtils::Measurement> foreground = m_specViewer->displayedHistogram(SpecUtils::SpectrumType::Foreground);
   shared_ptr<const SpecUtils::Measurement> background = m_specViewer->displayedHistogram(SpecUtils::SpectrumType::Background);
@@ -3612,6 +4490,7 @@ pair<shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn>, ROOT::Minuit2::Mn
   
   GammaInteractionCalc::ShieldingSourceChi2Fcn::ShieldSourceInput chi_input;
   chi_input.config.distance = distance;
+  sourceOffsets( chi_input.config.source_offsets[0], chi_input.config.source_offsets[1] );
   chi_input.config.geometry = geom;
   chi_input.config.shieldings = initial_shieldings;
   chi_input.config.sources = src_definitions;
@@ -3619,11 +4498,19 @@ pair<shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn>, ROOT::Minuit2::Mn
   chi_input.detector = detector;
   chi_input.foreground = foreground;
   chi_input.background = background;
+  if( background )
+    chi_input.background_sf = m_specViewer->displayScaleFactor( SpecUtils::SpectrumType::Background );
   chi_input.foreground_peaks.assign( peaks->begin(), peaks->end() );
   chi_input.background_peaks = background_peaks;
-  
+
+  // The per-peak detection limit checks, and the activities implied by peaks not used in the fit,
+  //  are computed by `fit_model(...)`; all that is needed here is the users activity units, so the
+  //  descriptions match the rest of the GUI.
+  chi_input.supplemental_options.use_curie
+      = !UserPreferences::preferenceValue<bool>( "DisplayBecquerel", m_specViewer );
+
   return GammaInteractionCalc::ShieldingSourceChi2Fcn::create( chi_input );
-}//pair<ShieldingSourceChi2Fcn,ROOT::Minuit2::MnUserParameters> shieldingFitnessFcn()
+}//pair<ShieldingSourceChi2Fcn,ShieldingSourceFitCalc::FitParameters> shieldingFitnessFcn()
 
   
 #if( INCLUDE_ANALYSIS_TEST_SUITE )
@@ -3633,19 +4520,19 @@ void ShieldingSourceDisplay::showInputTruthValuesWindow()
   //  not be used by end-users.
   //Also, if you change the model any while this window is open - bad things will happen.
   
-  AuxWindow *window = new AuxWindow( "Input Truth Values",
+  AuxWindow *window = AuxWindow::make( "Input Truth Values",
                                      (AuxWindowProperties::IsModal | AuxWindowProperties::TabletNotFullScreen) );
   
   WContainerWidget *contents = window->contents();
   
   try
   {
-    WTable *table = new WTable( contents );
+    WTable *table = contents->addNew<WTable>();
     table->addStyleClass( "TruthValueTable" );
     table->setHeaderCount( 1 );
-    new WLabel( "Quantity", table->elementAt(0, 0) );
-    new WLabel( "Value", table->elementAt(0, 1) );
-    new WLabel( "Tolerance", table->elementAt(0, 2) );
+    table->elementAt(0, 0)->addNew<WLabel>( "Quantity" );
+    table->elementAt(0, 1)->addNew<WLabel>( "Value" );
+    table->elementAt(0, 2)->addNew<WLabel>( "Tolerance" );
     
     const int nnuc = m_sourceModel->numNuclides();
     for( int i = 0; i < nnuc; ++i )
@@ -3690,12 +4577,11 @@ void ShieldingSourceDisplay::showInputTruthValuesWindow()
       if( fitAct )
       {
         const int row = table->rowCount();
-        WLabel *label = new WLabel( nuc->symbol + " Activity", table->elementAt(row, 0) );
-        WLineEdit *value = new WLineEdit( table->elementAt(row, 1) );
+        WLabel *label = table->elementAt(row, 0)->addNew<WLabel>( nuc->symbol + " Activity" );
+        WLineEdit *value = table->elementAt(row, 1)->addNew<WLineEdit>();
         label->setBuddy( value );
         
         value->setAutoComplete( false );
-        value->setAttributeValue( "ondragstart", "return false" );
 #if( BUILD_AS_OSX_APP || IOS )
         value->setAttributeValue( "autocorrect", "off" );
         value->setAttributeValue( "spellcheck", "off" );
@@ -3706,14 +4592,13 @@ void ShieldingSourceDisplay::showInputTruthValuesWindow()
           fieldUpdate( value, SourceFitModel::Columns::kTruthActivity );
         };
         
-        value->changed().connect( std::bind(valueUpdate) );
-        value->enterPressed().connect( std::bind(valueUpdate) );
-        
-        
-        WLineEdit *tolerance = new WLineEdit( table->elementAt(row, 2) );
-        
+        value->changed().connect( this, valueUpdate );
+        value->enterPressed().connect( this, valueUpdate );
+
+
+        WLineEdit *tolerance = table->elementAt(row, 2)->addNew<WLineEdit>();
+
         tolerance->setAutoComplete( false );
-        tolerance->setAttributeValue( "ondragstart", "return false" );
 #if( BUILD_AS_OSX_APP || IOS )
         tolerance->setAttributeValue( "autocorrect", "off" );
         tolerance->setAttributeValue( "spellcheck", "off" );
@@ -3722,20 +4607,19 @@ void ShieldingSourceDisplay::showInputTruthValuesWindow()
         auto toleranceUpdate = [fieldUpdate,tolerance](){
           fieldUpdate( tolerance, SourceFitModel::Columns::kTruthActivityTolerance );
         };
-        
-        tolerance->changed().connect( std::bind(toleranceUpdate) );
-        tolerance->enterPressed().connect( std::bind(toleranceUpdate) );
+
+        tolerance->changed().connect( this, toleranceUpdate );
+        tolerance->enterPressed().connect( this, toleranceUpdate );
       }//if( fitAct )
       
       
       if( fitAge )
       {
         const int row = table->rowCount();
-        new WLabel( nuc->symbol + " Age", table->elementAt(row, 0) );
-        WLineEdit *value = new WLineEdit( table->elementAt(row, 1) );
+        table->elementAt(row, 0)->addNew<WLabel>( nuc->symbol + " Age" );
+        WLineEdit *value = table->elementAt(row, 1)->addNew<WLineEdit>();
         
         value->setAutoComplete( false );
-        value->setAttributeValue( "ondragstart", "return false" );
 #if( BUILD_AS_OSX_APP || IOS )
         value->setAttributeValue( "autocorrect", "off" );
         value->setAttributeValue( "spellcheck", "off" );
@@ -3746,14 +4630,13 @@ void ShieldingSourceDisplay::showInputTruthValuesWindow()
           fieldUpdate( value, SourceFitModel::Columns::kTruthAge );
         };
         
-        value->changed().connect( std::bind(valueUpdate) );
-        value->enterPressed().connect( std::bind(valueUpdate) );
-        
-        
-        WLineEdit *tolerance = new WLineEdit( table->elementAt(row, 2) );
-        
+        value->changed().connect( this, valueUpdate );
+        value->enterPressed().connect( this, valueUpdate );
+
+
+        WLineEdit *tolerance = table->elementAt(row, 2)->addNew<WLineEdit>();
+
         tolerance->setAutoComplete( false );
-        tolerance->setAttributeValue( "ondragstart", "return false" );
 #if( BUILD_AS_OSX_APP || IOS )
         tolerance->setAttributeValue( "autocorrect", "off" );
         tolerance->setAttributeValue( "spellcheck", "off" );
@@ -3762,9 +4645,9 @@ void ShieldingSourceDisplay::showInputTruthValuesWindow()
         auto toleranceUpdate = [fieldUpdate,tolerance](){
           fieldUpdate( tolerance, SourceFitModel::Columns::kTruthAgeTolerance );
         };
-        
-        tolerance->changed().connect( std::bind(toleranceUpdate) );
-        tolerance->enterPressed().connect( std::bind(toleranceUpdate) );
+
+        tolerance->changed().connect( this, toleranceUpdate );
+        tolerance->enterPressed().connect( this, toleranceUpdate );
       }//if( fitAge )
     }//for( int i = 0; i < nnuc; ++i )
     
@@ -3780,16 +4663,15 @@ void ShieldingSourceDisplay::showInputTruthValuesWindow()
         if( select->fitArealDensity() )
         {
           const int row = table->rowCount();
-          WLabel *label = new WLabel( "Areal Density", table->elementAt(row, 0) );
-          WLineEdit *value = new WLineEdit( table->elementAt(row, 1) );
-          
+          WLabel *label = table->elementAt(row, 0)->addNew<WLabel>( "Areal Density" );
+          WLineEdit *value = table->elementAt(row, 1)->addNew<WLineEdit>();
+
           value->setAutoComplete( false );
-          value->setAttributeValue( "ondragstart", "return false" );
 #if( BUILD_AS_OSX_APP || IOS )
           value->setAttributeValue( "autocorrect", "off" );
           value->setAttributeValue( "spellcheck", "off" );
 #endif
-          WDoubleValidator *dblValidator = new WDoubleValidator( 0, 500, value );
+          auto dblValidator = std::make_shared<WDoubleValidator>( 0.0, 500.0 );
           value->setValidator( dblValidator );
           value->addStyleClass( "numberValidator"); //used to detect mobile keyboard
           label->setBuddy( value );
@@ -3807,21 +4689,20 @@ void ShieldingSourceDisplay::showInputTruthValuesWindow()
               value->setText( "" );
           };//updateVal(...)
           
-          value->changed().connect( std::bind(updateVal) );
-          value->enterPressed().connect( std::bind(updateVal) );
-          
-          WLineEdit *tolerance = new WLineEdit( table->elementAt(row, 2) );
-          
+          value->changed().connect( this, updateVal );
+          value->enterPressed().connect( this, updateVal );
+
+          WLineEdit *tolerance = table->elementAt(row, 2)->addNew<WLineEdit>();
+
           tolerance->setAutoComplete( false );
-          tolerance->setAttributeValue( "ondragstart", "return false" );
 #if( BUILD_AS_OSX_APP || IOS )
           tolerance->setAttributeValue( "autocorrect", "off" );
           tolerance->setAttributeValue( "spellcheck", "off" );
 #endif
-          dblValidator = new WDoubleValidator( 0, 100, tolerance );
-          tolerance->setValidator( dblValidator );
+          auto adTolValidator = std::make_shared<WDoubleValidator>( 0.0, 100.0 );
+          tolerance->setValidator( adTolValidator );
           tolerance->addStyleClass( "numberValidator"); //used to detect mobile keyboard
-          
+
           auto updateTolerance = [select,tolerance](){
             double answer = 0;
             if( (stringstream(tolerance->text().toUTF8()) >> answer) )
@@ -3831,28 +4712,27 @@ void ShieldingSourceDisplay::showInputTruthValuesWindow()
             else
               tolerance->setText( "" );
           };//updateVal(...)
-          
+
           if( select->truthADTolerance )
             tolerance->setText( std::to_string(*select->truthADTolerance) );
-          
-          tolerance->changed().connect( std::bind(updateTolerance) );
-          tolerance->enterPressed().connect( std::bind(updateTolerance) );
+
+          tolerance->changed().connect( this, updateTolerance );
+          tolerance->enterPressed().connect( this, updateTolerance );
         }//if( fit AD )
         
         if( select->fitAtomicNumber() )
         {
           const int row = table->rowCount();
-          WLabel *label = new WLabel( "Atomic Number", table->elementAt(row, 0) );
-          WLineEdit *value = new WLineEdit( table->elementAt(row, 1) );
-          
+          WLabel *label = table->elementAt(row, 0)->addNew<WLabel>( "Atomic Number" );
+          WLineEdit *value = table->elementAt(row, 1)->addNew<WLineEdit>();
+
           value->setAutoComplete( false );
-          value->setAttributeValue( "ondragstart", "return false" );
 #if( BUILD_AS_OSX_APP || IOS )
           value->setAttributeValue( "autocorrect", "off" );
           value->setAttributeValue( "spellcheck", "off" );
 #endif
-          WDoubleValidator *dblValidator = new WDoubleValidator( MassAttenuation::sm_min_xs_atomic_number,
-                                                                 MassAttenuation::sm_max_xs_atomic_number, value );
+          auto dblValidator = std::make_shared<WDoubleValidator>( MassAttenuation::sm_min_xs_atomic_number,
+                                                                   MassAttenuation::sm_max_xs_atomic_number );
           value->setValidator( dblValidator );
           value->addStyleClass( "numberValidator"); //used to detect mobile keyboard
           label->setBuddy( value );
@@ -3870,21 +4750,20 @@ void ShieldingSourceDisplay::showInputTruthValuesWindow()
               value->setText( "" );
           };//updateVal(...)
           
-          value->changed().connect( std::bind(updateVal) );
-          value->enterPressed().connect( std::bind(updateVal) );
-          
-          WLineEdit *tolerance = new WLineEdit( table->elementAt(row, 2) );
-          
+          value->changed().connect( this, updateVal );
+          value->enterPressed().connect( this, updateVal );
+
+          WLineEdit *tolerance = table->elementAt(row, 2)->addNew<WLineEdit>();
+
           tolerance->setAutoComplete( false );
-          tolerance->setAttributeValue( "ondragstart", "return false" );
 #if( BUILD_AS_OSX_APP || IOS )
           tolerance->setAttributeValue( "autocorrect", "off" );
           tolerance->setAttributeValue( "spellcheck", "off" );
 #endif
-          dblValidator = new WDoubleValidator( 0, 100, tolerance );
-          tolerance->setValidator( dblValidator );
+          auto anTolValidator = std::make_shared<WDoubleValidator>( 0.0, 100.0 );
+          tolerance->setValidator( anTolValidator );
           tolerance->addStyleClass( "numberValidator"); //used to detect mobile keyboard
-          
+
           auto updateTolerance = [select,tolerance](){
             double answer = 0;
             const string txt = tolerance->text().toUTF8();
@@ -3907,8 +4786,8 @@ void ShieldingSourceDisplay::showInputTruthValuesWindow()
           if( select->truthANTolerance )
             tolerance->setText( std::to_string(*select->truthANTolerance) );
           
-          tolerance->changed().connect( std::bind(updateTolerance) );
-          tolerance->enterPressed().connect( std::bind(updateTolerance) );
+          tolerance->changed().connect( this, updateTolerance );
+          tolerance->enterPressed().connect( this, updateTolerance );
         }//if( fit AN )
       }else
       {
@@ -4003,17 +4882,16 @@ void ShieldingSourceDisplay::showInputTruthValuesWindow()
           assert( thicknessVal && toleranceVal );
           
           const int row = table->rowCount();
-          WLabel *label = new WLabel( labeltxt, table->elementAt(row, 0) );
-          WLineEdit *value = new WLineEdit( table->elementAt(row, 1) );
-          
+          WLabel *label = table->elementAt(row, 0)->addNew<WLabel>( labeltxt );
+          WLineEdit *value = table->elementAt(row, 1)->addNew<WLineEdit>();
+
           value->setAutoComplete( false );
-          value->setAttributeValue( "ondragstart", "return false" );
 #if( BUILD_AS_OSX_APP || IOS )
           value->setAttributeValue( "autocorrect", "off" );
           value->setAttributeValue( "spellcheck", "off" );
 #endif
-          WRegExpValidator *validator = new WRegExpValidator( PhysicalUnits::sm_distanceRegex, value );
-          validator->setFlags( Wt::MatchCaseInsensitive );
+          auto validator = std::make_shared<WRegExpValidator>( PhysicalUnits::sm_distanceRegex );
+          validator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
           value->setValidator( validator );
           label->setBuddy( value );
           
@@ -4042,21 +4920,20 @@ void ShieldingSourceDisplay::showInputTruthValuesWindow()
             }//try / catch
           };//updateVal(...)
           
-          value->changed().connect( std::bind(updateVal) );
-          value->enterPressed().connect( std::bind(updateVal) );
-          
-          WLineEdit *tolerance = new WLineEdit( table->elementAt(row, 2) );
-          
+          value->changed().connect( this, updateVal );
+          value->enterPressed().connect( this, updateVal );
+
+          WLineEdit *tolerance = table->elementAt(row, 2)->addNew<WLineEdit>();
+
           tolerance->setAutoComplete( false );
-          tolerance->setAttributeValue( "ondragstart", "return false" );
 #if( BUILD_AS_OSX_APP || IOS )
           tolerance->setAttributeValue( "autocorrect", "off" );
           tolerance->setAttributeValue( "spellcheck", "off" );
 #endif
-          
-          validator = new WRegExpValidator( PhysicalUnits::sm_distanceRegex, tolerance );
-          validator->setFlags( Wt::MatchCaseInsensitive );
-          tolerance->setValidator( validator );
+
+          auto tolValidator = std::make_shared<WRegExpValidator>( PhysicalUnits::sm_distanceRegex );
+          tolValidator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
+          tolerance->setValidator( tolValidator );
           
           auto updateTolerance = [tolerance,toleranceVal](){
             const string txt = tolerance->text().toUTF8();
@@ -4083,8 +4960,8 @@ void ShieldingSourceDisplay::showInputTruthValuesWindow()
           if( *toleranceVal )
             tolerance->setText( PhysicalUnits::printToBestLengthUnits( **toleranceVal ) );
           
-          tolerance->changed().connect( std::bind(updateTolerance) );
-          tolerance->enterPressed().connect( std::bind(updateTolerance) );
+          tolerance->changed().connect( this, updateTolerance );
+          tolerance->enterPressed().connect( this, updateTolerance );
         };//setupLength lamda
         
         switch( geom )
@@ -4164,15 +5041,15 @@ void ShieldingSourceDisplay::showInputTruthValuesWindow()
               const SandiaDecay::Nuclide * const nuclide = get<0>(mass_frac);
               
               const int row = table->rowCount();
-              WLabel *label = new WLabel( (nuclide ? nuclide->symbol : "Other") + " mass frac.", table->elementAt(row, 0) );
-              
-              NativeFloatSpinBox *value = new NativeFloatSpinBox( table->elementAt(row, 1) );
+              WLabel *label = table->elementAt(row, 0)->addNew<WLabel>( (nuclide ? nuclide->symbol : "Other") + " mass frac." );
+
+              NativeFloatSpinBox *value = table->elementAt(row, 1)->addNew<NativeFloatSpinBox>();
               value->setSpinnerHidden( true );
               value->setRange( 0.0, 1.0 );
               value->setText( "" );
               label->setBuddy( value );
-              
-              NativeFloatSpinBox *tolerance = new NativeFloatSpinBox( table->elementAt(row, 2) );
+
+              NativeFloatSpinBox *tolerance = table->elementAt(row, 2)->addNew<NativeFloatSpinBox>();
               tolerance->setSpinnerHidden( true );
               tolerance->setRange( 0.0, 1.0 );
               tolerance->setText( "" );
@@ -4200,8 +5077,8 @@ void ShieldingSourceDisplay::showInputTruthValuesWindow()
                 truthNucs[nuclide] = make_pair(truthval, truthtol);
               };//updateValAndTol(...)
               
-              value->valueChanged().connect( std::bind(updateValAndTol) );
-              tolerance->valueChanged().connect( std::bind(updateValAndTol) );
+              value->valueChanged().connect( this, updateValAndTol );
+              tolerance->valueChanged().connect( this, updateValAndTol );
             }//for( const pair<const SandiaDecay::Nuclide *,double> &mass_frac : currentMassFractions )
           }//for( const auto &el_nucfracs : el_currentMassFractions )
         }//if( select->fitForAnyMassFractions() )
@@ -4210,18 +5087,18 @@ void ShieldingSourceDisplay::showInputTruthValuesWindow()
   }catch( std::exception &e )
   {
     contents->clear();
-    WText *txt = new WText( e.what() , contents );
+    WText *txt = contents->addNew<WText>( e.what() );
     txt->setInline( false );
   }//try / catch
 
   
-  WPushButton *button = window->addCloseButtonToFooter("Okay");
-  button->clicked().connect( boost::bind( &AuxWindow::deleteAuxWindow, window ) );
-    
+  WPushButton *button = window->addCloseButtonToFooter("Okay", WidgetUtils::ButtonRole::Affirm );
+  button->clicked().connect( window, [window](){ AuxWindow::deleteAuxWindow( window ); } );
+
   window->centerWindow();
   window->disableCollapse();
   window->rejectWhenEscapePressed();
-  window->finished().connect( boost::bind( &AuxWindow::deleteAuxWindow, window ) );
+  window->finished().connect( window, [window](){ AuxWindow::deleteAuxWindow( window ); } );
   window->resizeToFitOnScreen();
   window->show();
 }//showInputTruthValuesWindow()
@@ -4594,13 +5471,16 @@ tuple<bool,int,int,vector<string>> ShieldingSourceDisplay::testCurrentFitAgainst
             continue;
           }
           
-          const double fitAD = select->arealDensity();
+          // `arealDensity()` is in InterSpec internal units, while `truthAD` is the raw g/cm2
+          //  number the user typed in - so convert before comparing (cf. the same check in
+          //  test_ShieldingSourceFitCalc.cpp's FitAnalystShieldingSourcecases).
+          const double fitAD = select->arealDensity() / (PhysicalUnits::g/PhysicalUnits::cm2);
           const bool closeEnough = (fabs(*select->truthAD - fitAD) < *select->truthADTolerance);
-          
+
           numTested += 1;
           numCorrect += closeEnough;
-          
-          textInfoLines.push_back( "For Generic Shielding fit AN " + std::to_string(fitAD)
+
+          textInfoLines.push_back( "For Generic Shielding fit AD " + std::to_string(fitAD)
                                   + " with the truth value of " + std::to_string(*select->truthAD)
                                   + " and tolerance " + std::to_string(*select->truthADTolerance)
                                   + (closeEnough ? " - within tolerance." : " - out of tolerance." )
@@ -4864,7 +5744,11 @@ void ShieldingSourceDisplay::multiNucsPerPeakChanged()
   m_clusterWidth->setDisabled( !m_multiIsoPerPeak->isChecked() );
   if( m_clusterWidth->label() )
     m_clusterWidth->label()->setDisabled( !m_multiIsoPerPeak->isChecked() );
-  
+
+  // Whether a fitted nuclide's activity includes in-growth from other fitted sources changes.
+  if( m_backDecaySpec.enabled )
+    updateBackDecayDisplay();
+
   updateChi2Chart();
 }//void multiNucsPerPeakChanged()
 
@@ -4956,16 +5840,67 @@ void ShieldingSourceDisplay::backgroundPeakSubChanged()
     const set<int> &displayed = m_specViewer->displayedSamples(SpecUtils::SpectrumType::Background);
     peaks = back->peaks( displayed );
     
+    // Check for missing background peaks (including the case of no peaks at all).
+    // If auto-search finds candidates, a dialog will be shown offering to add them.
+    if( checkForMissingBackgroundPeaks( false ) )
+      return;
+
     if( !peaks || peaks->empty() )
     {
       m_backgroundPeakSub->setUnChecked();
       passMessage( WString::tr("ssd-warn-no-back-peaks-toggle"), WarningWidget::WarningMsgHigh );
       return;
     }//if( !peaks || peaks->empty() )
-  }//if( m_backgroundPeakSub->isChecked() )
-  
+  }else
+  {
+    // We could reset the skip flag when unchecking, so the check runs next time
+    //m_skipBackgroundPeakCheck = false;
+  }//if( m_backgroundPeakSub->isChecked() ) / else
+
   updateChi2Chart();
 }//void backgroundPeakSubChanged()
+
+
+bool ShieldingSourceDisplay::checkForMissingBackgroundPeaks( const bool triggeredFromFit )
+{
+  if( m_skipBackgroundPeakCheck )
+    return false;
+
+  if( !m_backgroundPeakSub->isChecked() )
+    return false;
+
+  const shared_ptr<const deque<PeakModel::PeakShrdPtr>> foreground_peaks = m_peakModel->peaks();
+  if( !foreground_peaks || foreground_peaks->empty() )
+    return false;
+
+  // Only the peaks used in the fit matter
+  vector<shared_ptr<const PeakDef>> fit_peaks;
+  for( const shared_ptr<const PeakDef> &fg_peak : *foreground_peaks )
+  {
+    if( fg_peak && fg_peak->useForShieldingSourceFit() )
+      fit_peaks.push_back( fg_peak );
+  }
+
+  // Saying "no" stops us asking again for this foreground; whatever the user does, a fit that was
+  //  waiting on the answer then carries on.  The dialogs handlers are tied to `this`, so are
+  //  disconnected if this tool is closed first.
+  const auto on_done = [this, triggeredFromFit]( const PeakSearchGuiUtils::MissingBackPeaksOutcome outcome ){
+    const bool skip = (outcome == PeakSearchGuiUtils::MissingBackPeaksOutcome::Declined)
+                      || (triggeredFromFit && (outcome == PeakSearchGuiUtils::MissingBackPeaksOutcome::NoBackground));
+    setSkipBackgroundPeakCheckAndOrDoFit( skip ? std::optional<bool>(true) : std::nullopt, triggeredFromFit );
+  };
+
+  return PeakSearchGuiUtils::prompt_to_add_missing_background_peaks( m_specViewer, fit_peaks, this, on_done );
+}//bool checkForMissingBackgroundPeaks( bool )
+
+
+void ShieldingSourceDisplay::setSkipBackgroundPeakCheckAndOrDoFit( const std::optional<bool> setSkip, const std::optional<bool> doFit )
+{
+  if( setSkip.has_value() )
+    m_skipBackgroundPeakCheck = setSkip.value();
+  if( doFit.has_value() && doFit.value() )
+    doModelFit( true, false );
+}
 
 
 void ShieldingSourceDisplay::sameIsotopesAgeChanged()
@@ -5012,6 +5947,973 @@ void ShieldingSourceDisplay::decayCorrectChanged()
 }//void decayCorrectChanged()
 
 
+void ShieldingSourceDisplay::drfUncertMethodChanged()
+{
+  const int new_index = m_drfUncertMethodCombo->currentIndex();
+  const int old_index = m_lastDrfUncertMethodIndex;
+  m_lastDrfUncertMethodIndex = new_index;
+
+  UndoRedoManager *undoRedo = UndoRedoManager::instance();
+  if( undoRedo && !undoRedo->isInUndoOrRedo() && (old_index != new_index) )
+  {
+    auto set_to = []( const int index ){
+      ShieldingSourceDisplay *display = InterSpec::instance()->shieldingSourceFit();
+      if( display )
+      {
+        display->m_drfUncertMethodCombo->setCurrentIndex( index );
+        display->drfUncertMethodChanged();
+      }
+    };
+    undoRedo->addUndoRedoStep( std::bind(set_to, old_index), std::bind(set_to, new_index),
+                               "Detector-efficiency uncertainty method changed." );
+  }//if( undoRedo )
+
+  updateChi2Chart();
+}//void drfUncertMethodChanged()
+
+
+void ShieldingSourceDisplay::drfUncertAssumedChanged()
+{
+  UndoRedoManager *undoRedo = UndoRedoManager::instance();
+  if( undoRedo && !undoRedo->isInUndoOrRedo() )
+  {
+    auto undo_redo = [](){
+      ShieldingSourceDisplay *display = InterSpec::instance()->shieldingSourceFit();
+      if( display )
+      {
+        display->m_drfUncertAssumedCb->setChecked( !display->m_drfUncertAssumedCb->isChecked() );
+        display->drfUncertAssumedChanged();
+      }
+    };
+
+    undoRedo->addUndoRedoStep( undo_redo, undo_redo, "Use assumed detector-efficiency uncertainty changed." );
+  }//if( undoRedo )
+
+  updateChi2Chart();
+}//void drfUncertAssumedChanged()
+
+
+void ShieldingSourceDisplay::correctForCascadeChanged()
+{
+  using GammaInteractionCalc::CascadeSummingCalc;
+
+  // Checking the option requires the DRF to carry total-efficiency info; if it
+  //  does not, un-check and point the user at the detector editor.
+  const shared_ptr<const DetectorPeakResponse> det = m_detectorDisplay->detector();
+  if( m_correctForCascade->isChecked() && !CascadeSummingCalc::drfHasNeededInfo(det) )
+  {
+    m_correctForCascade->setChecked( false );
+
+    // The detector editor can't add total efficiency to a fixed-geometry DRF.
+    if( det && det->isFixedGeometry() )
+    {
+      SimpleDialog::make<SimpleDialog>( WString::tr("ssd-cascade-need-total-eff-title"),
+                                        WString::tr("ssd-cascade-fixed-geom-no-info-msg") );
+      updateFixedGeomMcAvailability();
+      return;
+    }
+
+    SimpleDialog *dialog = SimpleDialog::make<SimpleDialog>(
+                              WString::tr("ssd-cascade-need-total-eff-title"),
+                              WString::tr("ssd-cascade-need-total-eff-msg") );
+    WPushButton *edit_btn = dialog->addButton( WString::tr("ssd-cascade-open-drf-editor"), WidgetUtils::ButtonRole::Affirm );
+    edit_btn->clicked().connect( std::bind( [](){
+      InterSpec * const viewer = InterSpec::instance();
+      if( viewer )
+        viewer->showDrfModifyWindow( nullptr );
+    } ) );
+    dialog->addButton( WString::tr("Cancel"), WidgetUtils::ButtonRole::Dismiss );
+
+    updateFixedGeomMcAvailability();
+    return;
+  }//if( checked, but DRF doesnt have the info )
+
+  UndoRedoManager *undoRedo = UndoRedoManager::instance();
+  if( undoRedo && !undoRedo->isInUndoOrRedo() )
+  {
+    auto undo_redo = [](){
+      ShieldingSourceDisplay *display = InterSpec::instance()->shieldingSourceFit();
+      if( display )
+      {
+        display->m_correctForCascade->setChecked( !display->m_correctForCascade->isChecked() );
+        display->correctForCascadeChanged();
+      }
+    };
+
+    undoRedo->addUndoRedoStep( undo_redo, undo_redo, "Cascade summing correction changed." );
+  }//if( undoRedo )
+
+  updateFixedGeomMcAvailability();  //summing + a volumetric source blocks the button
+  updateChi2Chart();
+
+  m_randomSumDisplayNeedsUpdate = true;  //its status says whether sum peaks' cascade part is modelled
+  scheduleRender();
+}//void correctForCascadeChanged()
+
+
+void ShieldingSourceDisplay::updateCascadeAvailability()
+{
+  using GammaInteractionCalc::CascadeSummingCalc;
+
+  const shared_ptr<const DetectorPeakResponse> det = m_detectorDisplay->detector();
+
+  bool enable = CascadeSummingCalc::drfHasNeededInfo( det );
+
+  if( enable && !det->isFixedGeometry() )
+  {
+    // Predicted maximum summing magnitude: solid angle x total intrinsic
+    //  efficiency; below ~0.3% the correction is negligible for this geometry.
+    double distance = 1.0*PhysicalUnits::meter;
+    try
+    {
+      distance = PhysicalUnits::stringToSignedDistance( m_distanceEdit->text().toUTF8() );
+    }catch( std::exception & )
+    {
+    }
+
+    // The closest any source material comes to the detector face, not the assembly centre: a
+    //  large source close to the detector sums strongly at its near surface.
+    try
+    {
+      double outer[3] = { 0.0, 0.0, 0.0 };
+      for( WWidget *widget : m_shieldingSelects->children() )
+      {
+        const ShieldingSelect * const select = dynamic_cast<const ShieldingSelect *>( widget );
+        if( !select || select->isGenericMaterial() )
+          continue;
+        const ShieldingSourceFitCalc::ShieldingInfo info = select->toShieldingInfo();
+        for( int i = 0; i < 3; ++i )
+          outer[i] += std::max( 0.0, info.m_dimensions[i] );
+      }//for( shieldings )
+
+      double offset_x = 0.0, offset_y = 0.0;
+      sourceOffsets( offset_x, offset_y );
+      double clearance = GammaInteractionCalc::detector_face_clearance( geometry(), outer,
+                                                                    distance, offset_x, offset_y );
+      // Beside or behind the detector, what matters is how near the source comes to the detector's
+      //  outside, not to the centre of its face.
+      using ShieldingSourceFitCalc::VolumetricEffMethod;
+      const VolumetricEffMethod requested = m_volEffMethodCombo
+            ? static_cast<VolumetricEffMethod>( std::max(0, m_volEffMethodCombo->currentIndex()) )
+            : VolumetricEffMethod::Auto;
+      const shared_ptr<const ceelo::GeometryDescriptor> gd = fit_geometry( *det,
+                  GammaInteractionCalc::ShieldingSourceChi2Fcn::resolveVolumetricEffMethodForDrf( det, requested ) );
+      if( gd && ((distance <= 0.0)
+                 || (GammaInteractionCalc::detector_face_plane_clearance( geometry(), outer, distance ) < 0.0)) )
+        clearance = GammaInteractionCalc::detector_enclosure_clearance( *gd, geometry(), outer, distance,
+                                                                        offset_x, offset_y );
+      distance = std::max( 0.1*PhysicalUnits::cm, clearance );
+    }catch( std::exception & )
+    {
+      //Incomplete shielding input; the centre distance is a fine estimate meanwhile
+    }
+
+    // A marked sum peak that may be partly a cascade sum needs the option to model that part,
+    //  however small the effect on the lines is (both random and cascade sums go as the product of
+    //  the two efficiencies, so a sum peak's cascade share does not shrink with distance).
+    const double predicted = CascadeSummingCalc::estimateMaxSummingMagnitude( det, distance );
+    enable = ((predicted >= 0.003) || m_randomSumCascadePeaks);
+  }//if( enable && !det->isFixedGeometry() )
+
+  if( !enable && m_correctForCascade->isChecked() )
+    m_correctForCascade->setChecked( false );
+
+  if( enable != m_correctForCascade->isEnabled() )
+  {
+    m_correctForCascade->setDisabled( !enable );
+    m_correctForCascade->setToolTip( enable ? WString()
+                                     : WString::tr("ssd-tt-cascade-negligible") );
+  }
+
+  updateFixedGeomMcAvailability();
+}//void updateCascadeAvailability()
+
+
+std::string ShieldingSourceDisplay::fixedGeomMcBlockReason() const
+{
+  const shared_ptr<const DetectorPeakResponse> det = m_detectorDisplay->detector();
+
+  // Needs a CeeLo detector model, and must not already be a fixed-geometry DRF.
+  if( !det || !det->isValid() || !det->ceeloResponse() || det->isFixedGeometry() )
+    return "ssd-fixed-geom-mc-needs-model";
+
+  // The scene has no off-axis placement (and a fixed-geometry DRF allows none).
+  double offset_x = 0.0, offset_y = 0.0;
+  sourceOffsets( offset_x, offset_y );
+  if( (offset_x != 0.0) || (offset_y != 0.0) )
+    return "ssd-fixed-geom-mc-blocked-offset";
+
+  size_t num_volumetric_layers = 0;
+  for( WWidget *widget : m_shieldingSelects->children() )
+  {
+    const ShieldingSelect * const select = dynamic_cast<const ShieldingSelect *>( widget );
+    if( !select )
+      continue;
+
+    // Nothing geometric may be getting fit (activity-only fits), and generic shieldings have no
+    //  physical extent to transport through.
+    if( select->isGenericMaterial() )
+      return "ssd-fixed-geom-mc-blocked-fitting";
+
+    const ShieldingSourceFitCalc::ShieldingInfo info = select->toShieldingInfo();
+    if( info.m_fitDimensions[0] || info.m_fitDimensions[1] || info.m_fitDimensions[2] )
+      return "ssd-fixed-geom-mc-blocked-fitting";
+
+    if( !info.m_traceSources.empty() || !info.m_nuclideFractions_.empty() )
+      num_volumetric_layers += 1;
+  }//for( shieldings )
+
+  // The response describes ONE emission distribution: a point at the centre, or a single source
+  //  layer.  A second source layer, or point sources alongside a volumetric one, would all be fit
+  //  with that one distribution's efficiency.
+  if( num_volumetric_layers > 1 )
+    return "ssd-fixed-geom-mc-blocked-multi-src-layer";
+
+  if( num_volumetric_layers == 1 )
+  {
+    for( int nuc = 0; nuc < m_sourceModel->numNuclides(); ++nuc )
+    {
+      if( m_sourceModel->sourceType( nuc ) == ShieldingSourceFitCalc::ModelSourceType::Point )
+        return "ssd-fixed-geom-mc-blocked-mixed-src";
+    }
+  }//if( a volumetric source )
+
+  // A fixed-geometry response only carries volume-AVERAGED efficiencies, so summing for an extended
+  //  source would be corrected with c_net(<eps_fep>,<eps_tot>) rather than per position, which
+  //  under-corrects near the detector.  Point sources are exact, so they keep the button.
+  if( (num_volumetric_layers > 0) && m_correctForCascade && m_correctForCascade->isChecked() )
+    return "ssd-fixed-geom-mc-blocked-cascade-vol";
+
+  return "";
+}//std::string fixedGeomMcBlockReason() const
+
+
+void ShieldingSourceDisplay::updateFixedGeomMcAvailability()
+{
+  if( !m_fixedGeomMcBtn )  //source-model signals can fire before the widgets exist
+    return;
+
+  // Only offered when it can be used (fixedGeomMcBlockReason() is also re-checked on click).
+  m_fixedGeomMcBtn->setHidden( !fixedGeomMcBlockReason().empty() );
+
+  updateVolEffMethodAvailability();
+}//void updateFixedGeomMcAvailability()
+
+
+void ShieldingSourceDisplay::volEffMethodChanged()
+{
+  const int new_index = m_volEffMethodCombo->currentIndex();
+  const int old_index = m_lastVolEffMethodIndex;
+  m_lastVolEffMethodIndex = new_index;
+
+  UndoRedoManager *undoRedo = UndoRedoManager::instance();
+  if( undoRedo && !undoRedo->isInUndoOrRedo() && (old_index != new_index) )
+  {
+    auto set_to = []( const int index ){
+      ShieldingSourceDisplay *display = InterSpec::instance()->shieldingSourceFit();
+      if( display )
+      {
+        display->setVolEffMethodIndex( index );
+        display->volEffMethodChanged();
+      }
+    };
+    undoRedo->addUndoRedoStep( std::bind(set_to, old_index), std::bind(set_to, new_index),
+                               "Volumetric efficiency method changed." );
+  }//if( undoRedo )
+
+  updateVolEffMethodAvailability();
+  updateChi2Chart();
+}//void volEffMethodChanged()
+
+
+void ShieldingSourceDisplay::randomSumInputChanged()
+{
+  using ShieldingSourceFitCalc::RandomSumSpec;
+
+  const RandomSumSpec before = m_randomSumSpec;
+  RandomSumSpec spec = m_randomSumSpec;
+  spec.enabled = m_randomSumCb->isChecked();
+  spec.fit_time = m_randomSumFitCb->isChecked();
+
+  // The resolving time: a number, in microseconds unless a unit (ns, us, ms, s) follows.  An entry
+  //  that can not be read, or that is longer than the dead time per recorded count (so physically
+  //  impossible - most likely a wrong unit), keeps the previous value.
+  const string txt = SpecUtils::trim_copy( m_randomSumTimeEdit->text().toUTF8() );
+  if( txt.empty() )
+  {
+    spec.resolving_time = 0.0;
+  }else
+  {
+    static const std::regex time_regex( "^\\s*([0-9]*\\.?[0-9]+(?:[eE][-+]?[0-9]+)?)\\s*(ns|us|\xC2\xB5s|\xCE\xBCs|ms|s)?\\s*$",
+                                        std::regex::ECMAScript | std::regex::icase );
+    std::smatch match;
+    double value_us = -1.0;
+    if( std::regex_match( txt, match, time_regex ) )
+    {
+      double value = 0.0;
+      if( SpecUtils::parse_double( match[1].str().c_str(), match[1].length(), value ) )
+      {
+        const string unit = SpecUtils::to_lower_ascii_copy( match[2].str() );
+        const double scale = (unit == "ns") ? 1.0E-3 : (unit == "ms") ? 1.0E3 : (unit == "s") ? 1.0E6 : 1.0;
+        value_us = value * scale;
+      }
+    }//if( std::regex_match( txt, match, time_regex ) )
+
+    double limit_us = 50.0;
+    const shared_ptr<const SpecUtils::Measurement> fore
+                    = m_specViewer->displayedHistogram( SpecUtils::SpectrumType::Foreground );
+    if( fore )
+    {
+      const std::optional<double> ub = SumPeakUtils::tau_upper_bound( fore->live_time(), fore->real_time(),
+                                                                      fore->gamma_count_sum() );
+      if( ub )
+        limit_us = std::min( limit_us, *ub / (1.0E-6 * PhysicalUnits::second) );
+    }//if( fore )
+
+    if( !(value_us >= 0.0) || !std::isfinite(value_us) )
+    {
+      passMessage( WString::tr("ssd-random-sum-invalid-time").arg( txt ), WarningWidget::WarningMsgHigh );
+    }else if( value_us > limit_us )
+    {
+      passMessage( WString::tr("ssd-random-sum-time-too-long").arg( txt )
+                     .arg( SpecUtils::printCompact( limit_us, 3 ) ), WarningWidget::WarningMsgHigh );
+    }else
+    {
+      spec.resolving_time = value_us * 1.0E-6 * PhysicalUnits::second;
+    }
+  }//if( txt.empty() ) / else
+
+  if( spec != before )
+  {
+    m_randomSumSpec = spec;
+    m_randomSumLastResultTxt = WString();
+    m_stateNeedsSaving = true;
+
+    UndoRedoManager *undoRedo = UndoRedoManager::instance();
+    if( undoRedo && !undoRedo->isInUndoOrRedo() )
+    {
+      auto set_to = []( const RandomSumSpec &value ){
+        ShieldingSourceDisplay *display = InterSpec::instance()->shieldingSourceFit();
+        if( display )
+        {
+          display->setRandomSumSpec( value );
+          display->updateChi2Chart();
+        }
+      };
+      undoRedo->addUndoRedoStep( std::bind(set_to, before), std::bind(set_to, spec),
+                                 "Random-summing correction changed." );
+    }//if( undoRedo )
+
+    updateChi2Chart();
+  }//if( spec != before )
+
+  setRandomSumSpec( m_randomSumSpec );  //normalizes the shown text
+}//void randomSumInputChanged()
+
+
+void ShieldingSourceDisplay::setRandomSumSpec( const ShieldingSourceFitCalc::RandomSumSpec &spec )
+{
+  m_randomSumSpec = spec;
+  m_randomSumLastResultTxt = WString();  //a restored or undone setting is not the last fit's
+  m_randomSumCb->setChecked( spec.enabled );
+  m_randomSumFitCb->setChecked( spec.fit_time );
+  const double value_us = spec.resolving_time / (1.0E-6 * PhysicalUnits::second);
+  m_randomSumTimeEdit->setText( (value_us > 0.0) ? WString::fromUTF8( SpecUtils::printCompact( value_us, 4 ) )
+                                                 : WString() );
+  updateRandomSumDisplay();
+}//void setRandomSumSpec(...)
+
+
+void ShieldingSourceDisplay::updateRandomSumDisplay()
+{
+  if( !m_randomSumCb || !m_randomSumTimeEdit || !m_randomSumFitCb || !m_randomSumStatus )
+    return;
+
+  const bool enabled = m_randomSumSpec.enabled;
+  m_randomSumTimeEdit->setDisabled( !enabled );
+
+  // With no time entered, the detector's own (DetectorPeakResponse::pileupResolvingTime) is used - and
+  //  shown in place of one, so it can be seen, and typed over
+  const shared_ptr<const DetectorPeakResponse> det = m_detectorDisplay ? m_detectorDisplay->detector() : nullptr;
+  const double det_tau_us = (det && det->pileupResolvingTime())
+                            ? (det->pileupResolvingTime()->value / (1.0E-6 * PhysicalUnits::second)) : 0.0;
+  const bool use_det_tau = (det_tau_us > 0.0) && !(m_randomSumSpec.resolving_time > 0.0);
+  m_randomSumTimeEdit->setPlaceholderText( (det_tau_us > 0.0)
+                                           ? WString::fromUTF8( SpecUtils::printCompact( det_tau_us, 4 ) )
+                                           : WString::tr("ssd-random-sum-time-placeholder") );
+
+  if( !enabled )
+  {
+    m_randomSumStatus->setText( WString() );
+    m_randomSumAssignBtn->hide();
+    m_randomSumFitCb->hide();
+    if( m_randomSumCascadePeaks )
+    {
+      m_randomSumCascadePeaks = false;
+      updateCascadeAvailability();
+    }
+    return;
+  }
+
+  m_randomSumDisplayNeedsUpdate = false;
+
+  // The marked sum peaks, and how many of them may be partly cascade summing: those whose two lines
+  //  their labelled nuclide emits together (the fit's own test, with the source geometry, can still
+  //  find that part negligible).  Cascade summing of a sum peak is only modelled with cascade
+  //  summing correction on, so keep that option available while there are any.
+  const shared_ptr<const deque<PeakModel::PeakShrdPtr>> all_peaks = m_peakModel ? m_peakModel->peaks() : nullptr;
+  size_t num_marked = 0, num_cascade = 0;
+  vector<shared_ptr<const PeakDef>> peaks;
+  if( all_peaks )
+  {
+    for( const PeakModel::PeakShrdPtr &p : *all_peaks )
+    {
+      if( !p )
+        continue;
+      peaks.push_back( p );
+      if( !p->useForShieldingSourceFitAsSumPeak() )
+        continue;
+
+      num_marked += 1;
+      const std::array<float,2> energies = p->sumPeakEnergies();
+      const SandiaDecay::Nuclide * const nuc = p->sumPeakNuclide();
+      const bool cascade = nuc && (SumPeakUtils::cascade_pair_probability( SumPeakUtils::nuclide_cascades( nuc ),
+                                                         energies[0], 1.0, energies[1], 1.0 ) > 0.0);
+      num_cascade += cascade;
+    }
+  }//if( all_peaks )
+
+  if( m_randomSumCascadePeaks != (num_cascade > 0) )
+  {
+    m_randomSumCascadePeaks = (num_cascade > 0);
+    updateCascadeAvailability();
+  }
+
+  // The resolving time can only be fit from a marked sum peak, so only offer "Fit" when there is
+  //  one; the remembered fit_time choice is left as it is.
+  m_randomSumFitCb->setHidden( !num_marked );
+
+  // The last fit's result, if it used random summing, else what will be used
+  WString status;
+  if( !m_randomSumLastResultTxt.empty() )
+  {
+    status = m_randomSumLastResultTxt;
+  }else if( num_cascade && !m_correctForCascade->isChecked() )
+  {
+    status = WString::tr( "ssd-random-sum-n-marked-cascade-off" ).arg( static_cast<int>(num_marked) )
+                                                                 .arg( static_cast<int>(num_cascade) );
+  }else if( num_marked )
+  {
+    status = WString::tr( "ssd-random-sum-n-marked" ).arg( static_cast<int>(num_marked) );
+  }else if( m_randomSumSpec.resolving_time > 0.0 )
+  {
+    status = WString::tr( "ssd-random-sum-none-marked" );
+  }else if( use_det_tau )
+  {
+    status = WString::tr( "ssd-random-sum-detector-time" ).arg( SpecUtils::printCompact( det_tau_us, 4 ) );
+  }else
+  {
+    status = WString::tr( "ssd-random-sum-need-time" );
+  }
+  m_randomSumStatus->setText( status );
+
+  // Offer to mark the likely sum peaks among the peaks with no source
+  size_t num_candidates = 0;
+  const shared_ptr<const SpecUtils::Measurement> fore
+                        = m_specViewer->displayedHistogram( SpecUtils::SpectrumType::Foreground );
+  if( fore && !peaks.empty() )
+  {
+    try
+    {
+      num_candidates = SumPeakUtils::find_sum_peaks( peaks, fore->live_time(), fore->real_time(),
+                                                     fore->gamma_count_sum(), true ).size();
+    }catch( std::exception & )
+    {
+    }
+  }//if( fore && !peaks.empty() )
+
+  if( num_candidates )
+    m_randomSumAssignBtn->setText( WString::tr("ssd-random-sum-assign").arg( static_cast<int>(num_candidates) ) );
+  m_randomSumAssignBtn->setHidden( !num_candidates );
+}//void updateRandomSumDisplay()
+
+
+void ShieldingSourceDisplay::assignSumPeaks()
+{
+  const shared_ptr<const SpecUtils::Measurement> fore
+                        = m_specViewer->displayedHistogram( SpecUtils::SpectrumType::Foreground );
+  const shared_ptr<const deque<PeakModel::PeakShrdPtr>> all_peaks = m_peakModel ? m_peakModel->peaks() : nullptr;
+  if( !fore || !all_peaks || all_peaks->empty() )
+    return;
+
+  vector<PeakModel::PeakShrdPtr> originals;
+  vector<PeakDef> values;
+  for( const PeakModel::PeakShrdPtr &p : *all_peaks )
+  {
+    if( p )
+    {
+      originals.push_back( p );
+      values.push_back( *p );
+    }
+  }//for( const PeakModel::PeakShrdPtr &p : *all_peaks )
+
+  const size_t nassigned = SumPeakUtils::assign_sum_peak_relationships( values, fore->live_time(),
+                                                        fore->real_time(), fore->gamma_count_sum() );
+  if( !nassigned )
+    return;
+
+  vector<PeakModel::PeakShrdPtr> changed_orig;
+  vector<PeakDef> changed_new;
+  for( size_t i = 0; i < originals.size(); ++i )
+  {
+    if( values[i].isSumPeak() && !originals[i]->isSumPeak() )
+    {
+      changed_orig.push_back( originals[i] );
+      changed_new.push_back( values[i] );
+    }
+  }//for( size_t i = 0; i < originals.size(); ++i )
+
+  UndoRedoManager::PeakModelChange peak_undo_creator;
+  m_peakModel->updatePeaks( changed_orig, changed_new );
+  updateRandomSumDisplay();
+}//void assignSumPeaks()
+
+
+void ShieldingSourceDisplay::backDecayInputChanged()
+{
+  using ShieldingSourceFitCalc::BackDecaySpec;
+
+  const BackDecaySpec before = m_backDecaySpec;
+  BackDecaySpec spec = m_backDecaySpec;
+  spec.enabled = m_backDecayCb->isChecked();
+  spec.mode = (m_backDecayMode->currentIndex() == 1) ? BackDecaySpec::Mode::DateTime
+                                                     : BackDecaySpec::Mode::DurationBeforeMeas;
+
+  // Read the entered value; one that can not be interpreted leaves the previous (valid) value.
+  m_backDecayInputError = WString();
+  const string txt = SpecUtils::trim_copy( m_backDecayEdit->text().toUTF8() );
+  if( txt.empty() )
+  {
+    if( spec.mode == BackDecaySpec::Mode::DateTime )
+      spec.date = SpecUtils::time_point_t{};
+    else
+      spec.duration = 0.0;
+    m_backDecayInputError = WString::tr( "ssd-back-decay-enter-value" );
+  }else if( spec.mode == BackDecaySpec::Mode::DurationBeforeMeas )
+  {
+    try
+    {
+      spec.duration = PhysicalUnitsLocalized::stringToTimeDuration( txt );
+    }catch( std::exception & )
+    {
+      m_backDecayInputError = WString::tr( "ssd-back-decay-err-duration" ).arg( txt );
+    }
+  }else
+  {
+    const SpecUtils::time_point_t date = SpecUtils::time_from_string( txt );
+    if( SpecUtils::is_special(date) )
+      m_backDecayInputError = WString::tr( "ssd-back-decay-err-date" ).arg( txt );
+    else
+      spec.date = date;
+  }//if( txt.empty() ) / else duration / else date
+
+  if( spec != before )
+  {
+    m_backDecaySpec = spec;
+    m_stateNeedsSaving = true;
+
+    UndoRedoManager *undoRedo = UndoRedoManager::instance();
+    if( undoRedo && !undoRedo->isInUndoOrRedo() )
+    {
+      auto set_to = []( const BackDecaySpec &value ){
+        ShieldingSourceDisplay *display = InterSpec::instance()->shieldingSourceFit();
+        if( display )
+          display->setBackDecaySpec( value );
+      };
+      undoRedo->addUndoRedoStep( std::bind(set_to, before), std::bind(set_to, spec),
+                                 "Back-decay changed." );
+    }//if( undoRedo )
+  }//if( spec != before )
+
+  // Back-decay does not affect the fit, so no re-fit; just update what is shown.
+  updateBackDecayDisplay();
+}//void backDecayInputChanged()
+
+
+void ShieldingSourceDisplay::backDecayModeChanged()
+{
+  using ShieldingSourceFitCalc::BackDecaySpec;
+
+  // Show the value previously entered for the new mode, or else the equivalent of the value in the
+  //  other mode (e.g., the date/time a duration before the measurement corresponds to).
+  const shared_ptr<const SpecUtils::Measurement> fore
+                      = m_specViewer->displayedHistogram( SpecUtils::SpectrumType::Foreground );
+  const SpecUtils::time_point_t meas_start = fore ? fore->start_time() : SpecUtils::time_point_t{};
+
+  if( m_backDecayMode->currentIndex() == 1 )
+  {
+    SpecUtils::time_point_t date = m_backDecaySpec.date;
+    if( SpecUtils::is_special(date) )
+    {
+      BackDecaySpec from_duration = m_backDecaySpec;
+      from_duration.mode = BackDecaySpec::Mode::DurationBeforeMeas;
+      date = from_duration.reference_time( meas_start );
+    }//if( no date entered yet )
+
+    m_backDecayEdit->setText( WString::fromUTF8( ShieldingSourceFitCalc::back_decay_time_str(date) ) );
+  }else
+  {
+    double duration = m_backDecaySpec.duration;
+    if( (duration == 0.0) && !SpecUtils::is_special(m_backDecaySpec.date) && !SpecUtils::is_special(meas_start) )
+    {
+      BackDecaySpec from_date = m_backDecaySpec;
+      from_date.mode = BackDecaySpec::Mode::DateTime;
+      duration = from_date.time_before_meas( meas_start );
+    }//if( no duration entered yet )
+
+    m_backDecayEdit->setText( (duration == 0.0) ? WString()
+                                                : WString::fromUTF8( backDecayDurationText(duration) ) );
+  }//if( to date/time mode ) / else
+
+  backDecayInputChanged();
+}//void backDecayModeChanged()
+
+
+void ShieldingSourceDisplay::setBackDecaySpec( const ShieldingSourceFitCalc::BackDecaySpec &spec )
+{
+  using ShieldingSourceFitCalc::BackDecaySpec;
+
+  m_backDecaySpec = spec;
+  m_backDecayCb->setChecked( spec.enabled );
+
+  const bool is_date = (spec.mode == BackDecaySpec::Mode::DateTime);
+  m_backDecayMode->setCurrentIndex( is_date ? 1 : 0 );
+  if( is_date )
+    m_backDecayEdit->setText( WString::fromUTF8( ShieldingSourceFitCalc::back_decay_time_str(spec.date) ) );
+  else
+    m_backDecayEdit->setText( (spec.duration == 0.0) ? WString()
+                                                     : WString::fromUTF8( backDecayDurationText(spec.duration) ) );
+
+  m_backDecayInputError = WString();
+  if( m_backDecayEdit->text().empty() )
+    m_backDecayInputError = WString::tr( "ssd-back-decay-enter-value" );
+
+  updateBackDecayDisplay();
+}//void setBackDecaySpec( const ShieldingSourceFitCalc::BackDecaySpec &spec )
+
+
+std::string ShieldingSourceDisplay::backDecayDurationText( const double duration )
+{
+  const string txt = PhysicalUnitsLocalized::printToBestTimeUnits( fabs(duration), 6 );
+  const string::size_type sp = txt.find( ' ' );
+  string value = txt.substr( 0, sp );
+  const string unit = (sp == string::npos) ? string() : txt.substr( sp );
+  // (Very long times are printed with an exponent, whose zeros must be kept.)
+  if( (value.find( '.' ) != string::npos) && (value.find_first_of( "eE" ) == string::npos) )
+  {
+    value.erase( value.find_last_not_of( '0' ) + 1 );
+    if( !value.empty() && (value.back() == '.') )
+      value.pop_back();
+  }//if( value has a decimal point, and no exponent )
+
+  return string( (duration < 0.0) ? "-" : "" ) + value + unit;
+}//std::string backDecayDurationText( const double duration )
+
+
+std::shared_ptr<const ShieldingSourceFitCalc::BackDecayResults> ShieldingSourceDisplay::currentBackDecayResults() const
+{
+  if( !m_backDecaySpec.enabled || !m_backDecayInputError.empty() || !m_sourceModel )
+    return nullptr;
+
+  // (The model holds total activities, also for trace sources - see deSerializeShieldings.)
+  const vector<ShieldingSourceFitCalc::SourceFitDef> &sources = m_sourceModel->underlyingData();
+
+  const shared_ptr<const SpecUtils::Measurement> fore
+                      = m_specViewer->displayedHistogram( SpecUtils::SpectrumType::Foreground );
+  const SpecUtils::time_point_t meas_start = fore ? fore->start_time() : SpecUtils::time_point_t{};
+  const bool interference = m_multiIsoPerPeak ? m_multiIsoPerPeak->isChecked() : true;
+
+  return make_shared<const ShieldingSourceFitCalc::BackDecayResults>(
+           ShieldingSourceFitCalc::compute_back_decay( sources, m_backDecaySpec, meas_start, interference ) );
+}//currentBackDecayResults()
+
+
+void ShieldingSourceDisplay::updateBackDecayDisplay()
+{
+  using ShieldingSourceFitCalc::BackDecaySpec;
+
+  if( !m_backDecayCb || !m_backDecayMode || !m_backDecayEdit || !m_backDecayStatus )
+    return;  //Still being constructed
+
+  const bool enabled = m_backDecayCb->isChecked();
+  const bool is_date = (m_backDecayMode->currentIndex() == 1);
+  m_backDecayMode->setHidden( !enabled );
+  m_backDecayEdit->setHidden( !enabled );
+  m_backDecayEdit->setPlaceholderText( WString::tr( is_date ? "ssd-back-decay-ph-date"
+                                                            : "ssd-back-decay-ph-duration" ) );
+
+  // The status says what the entered value means - or what is wrong with it.
+  WString status;
+  bool is_error = false;
+  if( enabled && !m_backDecayInputError.empty() )
+  {
+    status = m_backDecayInputError;
+    is_error = true;
+  }else if( enabled )
+  {
+    const shared_ptr<const SpecUtils::Measurement> fore
+                        = m_specViewer->displayedHistogram( SpecUtils::SpectrumType::Foreground );
+    const SpecUtils::time_point_t meas_start = fore ? fore->start_time() : SpecUtils::time_point_t{};
+
+    try
+    {
+      const double before_meas = m_backDecaySpec.time_before_meas( meas_start );
+      const WString span = WString::tr( (before_meas >= 0.0) ? "ssd-back-decay-before" : "ssd-back-decay-after" )
+                              .arg( backDecayDurationText( fabs(before_meas) ) );
+      // (In date/time mode this shows how the entered text was read.)
+      const string ref_str = ShieldingSourceFitCalc::back_decay_time_str( m_backDecaySpec.reference_time(meas_start) );
+      if( ref_str.empty() )
+        status = WString::tr( "ssd-back-decay-status-undated" ).arg( span );
+      else
+        status = WString::tr( "ssd-back-decay-status-dated" ).arg( ref_str ).arg( span );
+    }catch( std::exception & )
+    {
+      status = WString::tr( "ssd-back-decay-err-no-start" );
+      is_error = true;
+    }//try / catch
+  }//if( enabled && error ) / else if( enabled )
+
+  // The nuclides' footer shows the reference time, so on desktop the status is only needed for an
+  //  error (the footer is hidden then); on phones the options are on a tab of their own, away from it.
+  const bool is_phone = m_specViewer && m_specViewer->isPhone();
+  m_backDecayStatus->setHidden( !enabled || (!is_error && !is_phone) );
+  m_backDecayStatus->setText( status );
+  m_backDecayStatus->toggleStyleClass( "ErrorTxt", is_error );
+
+  // The nuclide cards' act(T_ref) - they ask currentBackDecayResults() as they refresh.
+  if( m_nuclideDisplay )
+    m_nuclideDisplay->reconcileCards();
+
+  // Keep the last fit's back-decay results (used by the calc log) in line with the setting.
+  //  (Never called while the results mutex is held: updateGuiWithModelFitResults, which holds it,
+  //  calls sync_back_decay_results directly.)
+  if( m_lastFitResults )
+  {
+    std::lock_guard<std::mutex> lock( m_lastFitResults->m_mutex );
+    sync_back_decay_results( *m_lastFitResults, m_backDecaySpec,
+                             (m_backDecaySpec.enabled && m_backDecayInputError.empty()) );
+  }//if( m_lastFitResults )
+
+  updatePhoneFitBar();
+}//void updateBackDecayDisplay()
+
+
+void ShieldingSourceDisplay::setVolEffMethodIndex( const int index )
+{
+  if( index >= m_volEffMethodCombo->count() )  //the on-demand "Imported efficiency grid" item
+    m_volEffMethodCombo->addItem( WString::tr("ssd-vol-eff-grid") );
+  m_volEffMethodCombo->setCurrentIndex( index );
+}//void setVolEffMethodIndex( const int index )
+
+
+void ShieldingSourceDisplay::updateVolEffMethodAvailability()
+{
+  using GammaInteractionCalc::ShieldingSourceChi2Fcn;
+  using ShieldingSourceFitCalc::VolumetricEffMethod;
+
+  // Enabled for ANY usable DRF, not just when a volumetric source is present: the model governs
+  //  every emitter in the fit - a point source needs the same near-field / off-axis treatment, and
+  //  the flat-disk fallback is theta-blind.
+  const shared_ptr<const DetectorPeakResponse> det = m_detectorDisplay->detector();
+  const bool enable = ( det && det->isValid() && !det->isFixedGeometry() );
+
+  // "Imported efficiency grid" is only listed for a DRF imported from a .par grid, or while selected.
+  const int grid_index = static_cast<int>( VolumetricEffMethod::ImportedGrid );
+  const bool list_grid = (det && det->hasImportedGrid())
+                         || (m_volEffMethodCombo->currentIndex() == grid_index);
+  if( list_grid && (m_volEffMethodCombo->count() <= grid_index) )
+    m_volEffMethodCombo->addItem( WString::tr("ssd-vol-eff-grid") );
+  else if( !list_grid && (m_volEffMethodCombo->count() > grid_index) )
+    m_volEffMethodCombo->removeItem( grid_index );
+
+  if( enable != m_volEffMethodCombo->isEnabled() )
+    m_volEffMethodCombo->setDisabled( !enable );
+
+  if( !enable )
+  {
+    m_volEffMethodStatus->setText( WString() );
+    return;
+  }
+
+  // What the fit will actually use, from the SAME resolution the fit runs - so this status can never
+  //  claim one method while the fit quietly picks another.  (The fit can still downgrade further if
+  //  *building* the transfer response or its ray sets throws; that shows up as a note or error on
+  //  the results.)  The resolution depends only on the DRF: one model per fit, at any distance.
+  const VolumetricEffMethod requested
+        = static_cast<VolumetricEffMethod>( std::max(0, m_volEffMethodCombo->currentIndex()) );
+  const VolumetricEffMethod resolved
+        = ShieldingSourceChi2Fcn::resolveVolumetricEffMethodForDrf( det, requested );
+
+  const char *resolvedKey = "ssd-vol-eff-name-flatdisk";
+  switch( resolved )
+  {
+    case VolumetricEffMethod::MCTransfer: resolvedKey = "ssd-vol-eff-name-mc";       break;
+    case VolumetricEffMethod::EffTran:    resolvedKey = "ssd-vol-eff-name-efftran";  break;
+    case VolumetricEffMethod::ImportedGrid: resolvedKey = "ssd-vol-eff-name-grid";   break;
+    case VolumetricEffMethod::FlatDisk:
+    case VolumetricEffMethod::Auto:       resolvedKey = "ssd-vol-eff-name-flatdisk"; break;
+  }//switch( resolved )
+
+  // Show the resolved method for Auto, or whenever the selection falls back to something else.
+  if( (requested == VolumetricEffMethod::Auto) || (resolved != requested) )
+    m_volEffMethodStatus->setText( WString::tr("ssd-vol-eff-resolved").arg( WString::tr(resolvedKey) ) );
+  else
+    m_volEffMethodStatus->setText( WString() );
+}//void updateVolEffMethodAvailability()
+
+
+void ShieldingSourceDisplay::computeFixedGeomDrfRequested()
+{
+  using GammaInteractionCalc::GeometryType;
+
+  const shared_ptr<const DetectorPeakResponse> det = m_detectorDisplay->detector();
+
+  // The button's enabled state can lag the model, so apply the rule again here.
+  const string block_reason = fixedGeomMcBlockReason();
+  if( !block_reason.empty() )
+  {
+    passMessage( WString::tr(block_reason), WarningWidget::WarningMsgHigh );
+    updateFixedGeomMcAvailability();
+    return;
+  }
+
+  MakeFixedGeomResponse::Setup setup;
+  setup.geometry = geometry();
+  try
+  {
+    setup.distance = PhysicalUnits::stringToSignedDistance( m_distanceEdit->text().toUTF8() );
+  }catch( std::exception & )
+  {
+    passMessage( "Invalid distance.", WarningWidget::WarningMsgHigh );
+    return;
+  }
+
+  for( WWidget *widget : m_shieldingSelects->children() )
+  {
+    ShieldingSelect *select = dynamic_cast<ShieldingSelect *>( widget );
+    if( !select )
+      continue;
+
+    // Nothing is fit against an embedded scene; don't let stale fit flags ride along in the blob.
+    ShieldingSourceFitCalc::ShieldingInfo info = select->toShieldingInfo();
+    info.m_fitDimensions[0] = info.m_fitDimensions[1] = info.m_fitDimensions[2] = false;
+    setup.shieldings.push_back( info );
+  }
+
+  string why;
+  if( !MakeFixedGeomResponse::sceneRepresentable( setup, &why ) )
+  {
+    passMessage( WString::fromUTF8(why), WarningWidget::WarningMsgHigh );
+    return;
+  }
+
+  // Fit-peak gamma lines get exact MC nodes.
+  vector<double> extra_energies;
+  {
+    const vector<PeakDef> peaks = m_peakModel ? m_peakModel->peakVec() : vector<PeakDef>();
+    for( const PeakDef &peak : peaks )
+    {
+      if( peak.useForShieldingSourceFit()
+          && (peak.decayParticle() || (peak.sourceGammaType() == PeakDef::AnnihilationGamma)) )
+        extra_energies.push_back( peak.gammaParticleEnergy() );
+    }
+  }
+
+  // The fit's nuclides, so the MC's total curve spans their cascade-summing partners (enumerated
+  //  on the worker - it can take a moment for a decay chain).
+  vector<pair<const SandiaDecay::Nuclide *,double>> nuc_ages;
+  for( int nuc = 0; nuc < m_sourceModel->numNuclides(); ++nuc )
+  {
+    if( m_sourceModel->nuclide( nuc ) )
+      nuc_ages.emplace_back( m_sourceModel->nuclide( nuc ), m_sourceModel->age( nuc ) );
+  }
+
+  // Progress dialog with cancel; worker thread does the MC.
+  SimpleDialog *dialog = SimpleDialog::make<SimpleDialog>(
+                              WString::tr("ssd-fixed-geom-mc-running-title"),
+                              WString::tr("ssd-fixed-geom-mc-running-msg") );
+  WProgressBar *progress_bar = dialog->contents()->addNew<WProgressBar>();
+  progress_bar->setRange( 0.0, 1.0 );
+
+  auto cancel_flag = make_shared<std::atomic<bool>>( false );
+  WPushButton *cancel_btn = dialog->addButton( WString::tr("Cancel"), WidgetUtils::ButtonRole::Dismiss );
+  cancel_btn->clicked().connect( std::bind( [cancel_flag](){
+    cancel_flag->store( true );
+  } ) );
+
+  const string session_id = wApp->sessionId();
+  const string bar_id = progress_bar->id();
+  const string dialog_id = dialog->id();
+  const shared_ptr<const DetectorPeakResponse> base_drf = det;
+
+  auto worker = [setup, extra_energies, nuc_ages, base_drf, cancel_flag, session_id, bar_id, dialog_id](){
+    shared_ptr<DetectorPeakResponse> new_drf;
+    string errmsg;
+    try
+    {
+      auto last_pct = make_shared<std::atomic<int>>( -1 );
+      const auto progress_fcn = [session_id, bar_id, last_pct]( const double frac ){
+        const int pct = static_cast<int>( 100.0 * frac );
+        if( last_pct->exchange(pct) == pct )
+          return;
+        WServer::instance()->post( session_id, [bar_id, frac](){
+          WProgressBar *bar = dynamic_cast<WProgressBar *>( wApp->domRoot()->findById(bar_id) );
+          if( bar )
+            bar->setValue( frac );
+          wApp->triggerUpdate();
+        } );
+      };
+
+      vector<double> partner_energies;
+      try
+      {
+        partner_energies = GammaInteractionCalc::CascadeSummingCalc::partnerEnergies( nuc_ages );
+      }catch( std::exception & )
+      {
+        // Only widens the energy grid; without it the grid is the DRF's own range.
+      }
+
+      new_drf = MakeFixedGeomResponse::computeFixedGeomDrf( base_drf, setup, extra_energies,
+                                  partner_energies, 0.005, progress_fcn, cancel_flag );
+    }catch( std::exception &e )
+    {
+      errmsg = e.what();
+    }
+
+    WServer::instance()->post( session_id, [new_drf, errmsg, dialog_id](){
+      SimpleDialog *dlg = dynamic_cast<SimpleDialog *>( wApp->domRoot()->findById(dialog_id) );
+      if( dlg )
+        dlg->accept();
+
+      InterSpecApp *app = dynamic_cast<InterSpecApp *>( wApp );
+      InterSpec *viewer = app ? app->viewer() : nullptr;
+      if( !viewer )
+        return;
+
+      if( new_drf )
+        viewer->detectorChanged().emit( new_drf );
+      else if( errmsg != "cancelled" )
+        passMessage( "Fixed-geometry MC failed: " + errmsg, WarningWidget::WarningMsgHigh );
+
+      wApp->triggerUpdate();
+    } );
+  };//worker
+
+  wApp->enableUpdates( true );
+  boost::asio::post( WServer::instance()->ioService(), worker );
+}//void computeFixedGeomDrfRequested()
+
+
 void ShieldingSourceDisplay::showGraphicTypeChanged()
 {
   UndoRedoManager *undoRedo = UndoRedoManager::instance();
@@ -5032,7 +6934,10 @@ void ShieldingSourceDisplay::showGraphicTypeChanged()
   
   const bool chi = m_showChiOnChart->isChecked();
   m_chi2Plot->setShowChi( chi );
-  updateChi2Chart();
+  // Pure display change (Mult. vs χ): redraw the chart, but do NOT mark the model as needing a
+  //  re-fit (so it never triggers a live/auto-fit or the manual "needs update" hint).
+  m_chi2ChartNeedsUpdating = true;
+  scheduleRender();
 }
 
 void ShieldingSourceDisplay::handleUserDistanceChange()
@@ -5049,9 +6954,9 @@ void ShieldingSourceDisplay::handleUserDistanceChange()
   
   try
   {
-    const double distance = PhysicalUnits::stringToDistance( distanceStr );
-    if( distance <= 0.0 )
-      throw runtime_error( "Must have a non-zero distance" );
+    // Zero or negative puts the source centre beside or behind the detector-face plane, which the
+    //  fit accepts only for a detector response that models the detector - it checks that.
+    PhysicalUnits::stringToSignedDistance( distanceStr );   //throws on an unparsable distance
     
     UndoRedoManager *undoRedo = UndoRedoManager::instance();
     if( undoRedo && !undoRedo->isInUndoOrRedo() )
@@ -5077,8 +6982,210 @@ void ShieldingSourceDisplay::handleUserDistanceChange()
     m_distanceEdit->setText( m_prevDistStr );
   }
   
+  updateCascadeAvailability();  //the summing-magnitude gate depends on distance
   updateChi2Chart();
 }//void ShieldingSourceDisplay::handleUserDistanceChange()
+
+
+namespace
+{
+  /** Parses an off-axis offset distance which, unlike normal distances, may be
+   negative; throws on invalid input.
+   */
+  double offset_text_to_distance( std::string txt )
+  {
+    SpecUtils::trim( txt );
+    if( txt.empty() )
+      return 0.0;
+
+    bool negative = false;
+    if( (txt[0] == '-') || (txt[0] == '+') )
+    {
+      negative = (txt[0] == '-');
+      txt = txt.substr( 1 );
+      SpecUtils::trim( txt );
+    }
+
+    if( txt.empty() )
+      return 0.0;
+
+    const double value = PhysicalUnits::stringToDistance( txt );
+    return negative ? -value : value;
+  }//offset_text_to_distance(...)
+}//namespace
+
+
+void ShieldingSourceDisplay::handleUserOffsetChange()
+{
+  auto normalize = []( WLineEdit *edit, string &prevStr ){
+    string txt = edit->text().toUTF8();
+    SpecUtils::trim( txt );
+
+    if( txt.empty() )
+      txt = "0 cm";
+
+    //Default to cm if no unit is given
+    if( txt.find_first_not_of( " \t0123456789.eE+-\n" ) == string::npos )
+      txt += " cm";
+
+    try
+    {
+      offset_text_to_distance( txt );  //throws if invalid
+      edit->setText( WString::fromUTF8(txt) );
+      prevStr = txt;
+    }catch( std::exception & )
+    {
+      edit->setText( WString::fromUTF8(prevStr) );
+    }
+  };//normalize lambda
+
+  const string prev1 = m_prevOffset1Str, prev2 = m_prevOffset2Str;
+  normalize( m_offsetEdit1, m_prevOffset1Str );
+  normalize( m_offsetEdit2, m_prevOffset2Str );
+
+  if( (prev1 != m_prevOffset1Str) || (prev2 != m_prevOffset2Str) )
+  {
+    UndoRedoManager *undoRedo = UndoRedoManager::instance();
+    if( undoRedo && !undoRedo->isInUndoOrRedo() )
+    {
+      const string cur1 = m_prevOffset1Str, cur2 = m_prevOffset2Str;
+      auto undo_redo = [prev1, prev2, cur1, cur2](){
+        UndoRedoManager *undoRedo = UndoRedoManager::instance();
+        ShieldingSourceDisplay *display = InterSpec::instance()->shieldingSourceFit();
+        if( display && undoRedo )
+        {
+          const bool isUndo = undoRedo->isInUndo();
+          display->m_offsetEdit1->setText( WString::fromUTF8(isUndo ? prev1 : cur1) );
+          display->m_offsetEdit2->setText( WString::fromUTF8(isUndo ? prev2 : cur2) );
+          display->handleUserOffsetChange();
+        }
+      };//undo_redo lambda
+
+      undoRedo->addUndoRedoStep( undo_redo, undo_redo, "Change source off-axis offset." );
+    }//if( undoRedo )
+  }//if( either offset changed )
+
+  updateCascadeAvailability();  //how close the source comes; also: an off-axis source can't get an MC fixed-geometry DRF
+  updateChi2Chart();
+}//void ShieldingSourceDisplay::handleUserOffsetChange()
+
+
+std::vector<ShieldingSourceDisplay::OffsetFieldSpec>
+ShieldingSourceDisplay::offsetFieldsForGeometry( GeometryType geom ) const
+{
+  switch( geom )
+  {
+    case GeometryType::Spherical:
+      return { { WString::tr("ssd-offset-spherical"), "ssd-tt-offset-spherical" } };
+
+    case GeometryType::CylinderEndOn:
+      // Detector is on the cylinder axis, so only the (magnitude of the) radial
+      //  offset perpendicular to the axis matters - a single field.
+      return { { WString::tr("ssd-offset-radial"), "ssd-tt-offset-radial" } };
+
+    case GeometryType::CylinderSideOn:
+      // source_offsets[0] is the radial (perpendicular) offset, [1] is along the axis.
+      return { { WString::tr("ssd-offset-radial"), "ssd-tt-offset-radial" },
+               { WString::tr("ssd-offset-axial"),  "ssd-tt-offset-axial"  } };
+
+    case GeometryType::Rectangular:
+      // source_offsets[0] is the width (horizontal) offset, [1] is the height (vertical).
+      return { { WString::tr("ssd-offset-width"),  "ssd-tt-offset-width"  },
+               { WString::tr("ssd-offset-height"), "ssd-tt-offset-height" } };
+
+    case GeometryType::NumGeometryType:
+      break;
+  }//switch( geom )
+
+  assert( 0 );
+  return { { WString::tr("ssd-offset-spherical"), "ssd-tt-offset-spherical" } };
+}//offsetFieldsForGeometry(...)
+
+
+void ShieldingSourceDisplay::updateOffsetVisibility()
+{
+  // Fixed-geometry DRFs hide the distance row entirely; offsets are meaningless then.
+  const bool fixed_geom = m_distanceEdit->isHidden();
+  m_useOffsetCheck->setHidden( fixed_geom );
+
+  const bool showToolTips = UserPreferences::preferenceValue<bool>( "ShowTooltips", m_specViewer );
+  const std::vector<OffsetFieldSpec> fields = offsetFieldsForGeometry( geometry() );
+  const bool show = !fixed_geom && m_useOffsetCheck->isChecked();
+
+  // Field 1 (always used by every geometry when offsets are shown).
+  m_offsetLabel1->setText( fields[0].label );
+  HelpSystem::attachToolTipOn( m_offsetEdit1, WString::tr(fields[0].toolTip), showToolTips );
+  m_offsetLabel1->setHidden( !show );
+  m_offsetEdit1->setHidden( !show );
+
+  // Field 2 (only geometries that use two offsets: side-on cylinder, rectangular).
+  const bool has_two = (fields.size() > 1);
+  if( has_two )
+  {
+    m_offsetLabel2->setText( fields[1].label );
+    HelpSystem::attachToolTipOn( m_offsetEdit2, WString::tr(fields[1].toolTip), showToolTips );
+  }
+  m_offsetLabel2->setHidden( !show || !has_two );
+  m_offsetEdit2->setHidden( !show || !has_two );
+}//void updateOffsetVisibility()
+
+
+void ShieldingSourceDisplay::handleOffsetCheckChange()
+{
+  updateOffsetVisibility();
+
+  UndoRedoManager *undoRedo = UndoRedoManager::instance();
+  if( undoRedo && !undoRedo->isInUndoOrRedo() )
+  {
+    const bool checked = m_useOffsetCheck->isChecked();
+    auto undo_redo = [checked](){
+      UndoRedoManager *undoRedo = UndoRedoManager::instance();
+      ShieldingSourceDisplay *display = InterSpec::instance()->shieldingSourceFit();
+      if( display && undoRedo )
+      {
+        const bool isUndo = undoRedo->isInUndo();
+        display->m_useOffsetCheck->setChecked( isUndo ? !checked : checked );
+        display->updateOffsetVisibility();
+        display->updateChi2Chart();
+      }
+    };//undo_redo lambda
+
+    undoRedo->addUndoRedoStep( undo_redo, undo_redo, "Toggle source off-axis offset." );
+  }//if( undoRedo )
+
+  updateCascadeAvailability();  //how close the source comes; also: an off-axis source can't get an MC fixed-geometry DRF
+  updateChi2Chart();
+}//void handleOffsetCheckChange()
+
+
+void ShieldingSourceDisplay::sourceOffsets( double &dx, double &dy ) const
+{
+  dx = dy = 0.0;
+
+  // Offsets only apply when enabled, and only for non-fixed geometries.
+  if( !m_useOffsetCheck->isChecked() || m_distanceEdit->isHidden() )
+    return;
+
+  // edit1 -> source_offsets[0], edit2 -> source_offsets[1]; the number of fields
+  //  the current geometry uses tells us whether the second slot is meaningful.
+  const std::vector<OffsetFieldSpec> fields = offsetFieldsForGeometry( geometry() );
+
+  try
+  {
+    if( fields.size() >= 1 )
+      dx = offset_text_to_distance( m_offsetEdit1->text().toUTF8() );
+  }catch( std::exception & )
+  {
+  }
+
+  try
+  {
+    if( fields.size() >= 2 )
+      dy = offset_text_to_distance( m_offsetEdit2->text().toUTF8() );
+  }catch( std::exception & )
+  {
+  }
+}//void sourceOffsets( double &dx, double &dy ) const
 
 
 GeometryType ShieldingSourceDisplay::geometry() const
@@ -5114,6 +7221,9 @@ void ShieldingSourceDisplay::handleGeometryTypeChange()
   
   m_prevGeometry = type;
   
+  // Update the offset row labels/visibility for the new geometry (field count + labels).
+  updateOffsetVisibility();
+
   for( WWidget *widget : m_shieldingSelects->children() )
   {
     ShieldingSelect *select = dynamic_cast<ShieldingSelect *>(widget);
@@ -5128,30 +7238,42 @@ void ShieldingSourceDisplay::handleGeometryTypeChange()
     try
     {
       checkDistanceAndThicknessConsistent();
+      if( !m_dimConsistencyMsg.empty() )
+        setFitMessage( WString::fromUTF8(m_dimConsistencyMsg), FitMsgType::Warning );
     }catch( std::exception &e )
     {
-      passMessage( e.what(), WarningWidget::WarningMsgMedium );
+      setFitMessage( WString::fromUTF8(e.what()), FitMsgType::Error );
     }//try / catch
   }//if( !is_same_geometry )
   
   handleShieldingChange();
   
   updateChi2Chart(); //I think this should have already been called, but JIC since its a cheap call
+  updateCascadeAvailability();
 }//void handleGeometryTypeChange()
 
 
 void ShieldingSourceDisplay::checkDistanceAndThicknessConsistent()
 {
-  const char * const contained_err_msg_key = "ssd-update-dim-to-be-min";
   const char * const scaled_err_msg_key = "ssd-scaled-shield-to-be-less-dist";
- 
-  
+
+  // Informational notice (currently only "shielding scaled to fit inside the detector distance")
+  //  that callers surface in the inline fit-message area / end-of-fit warnings, rather than as a
+  //  toast.  Cleared on every call; genuine input errors are still thrown.
+  m_dimConsistencyMsg.clear();
+
+
   // TODO: We should probably check that we arent trying to fit multiple AN of generic shieldings,
   //       or the AD of two generic shieldings that have similar AN, or many other potentially
   //       degenerate cases.
   
   const GeometryType type = geometry();
-  
+
+  // For fixed-geometry DRFs, distance is not meaningful - shielding can be any thickness
+  const std::shared_ptr<const DetectorPeakResponse> det = m_detectorDisplay->detector();
+  if( det && det->isFixedGeometry() )
+    return;
+
   // Lets grab the shielding's we care about
   vector<ShieldingSelect *> shieldings;
   shieldings.reserve( m_shieldingSelects->children().size() );
@@ -5208,126 +7330,21 @@ void ShieldingSourceDisplay::checkDistanceAndThicknessConsistent()
   
   
   // Now check shielding doesnt go past detector, and if it does, shrink things down.
+  //  Zero-thickness shieldings are allowed: a plain attenuator with zero thickness contributes no
+  //  attenuation, and a source-bearing shell with zero volume simply contributes no activity (and
+  //  earns a fit warning).  The volumetric calc guards the resulting zero-volume divisions (see
+  //  GammaInteractionCalc), so we no longer clamp dimensions up to a minimum thickness here.
   double shieldrad = 0.0, distance = 0.0;
-  
-  const double tolerance = PhysicalUnits::um;
-  
-  int shield_num = 0;
-  bool updated_a_dim = false;
+
   for( ShieldingSelect *select : shieldings )
   {
     assert( type == select->geometry() );
     if( type != select->geometry() )
       throw runtime_error( "A shieldings geometry didnt match expected." );
-    
+
     for( WLineEdit *edit : select->distanceEdits() )
       make_sure_distance_units_present( edit );
-    
-    // Check to make sure this shielding is larger than all shielding it contains
-    switch( type )
-    {
-      case GeometryType::Spherical:
-      {
-        double thick = select->thickness();
-        if( thick < tolerance )
-        {
-          updated_a_dim = true;
-          thick = tolerance;
-          select->setSphericalThickness( thick );
-        }
-        
-        break;
-      }//case GeometryType::Spherical:
-      
-      case GeometryType::CylinderEndOn:
-      case GeometryType::CylinderSideOn:
-      {
-        const double min_delta = (shield_num ? 0.0 : tolerance);
-        
-        double rad = select->cylindricalRadiusThickness();
-        double len = select->cylindricalLengthThickness();
-        
-        // If this is the first shielding, make sure it is at least 1 um rad/width.
-        //  After that, it makes sense to maybe have one of the dimensions be the same length
-        //  (e.x., in a hollow pipe, the inner void will be same length as metal tube).
-        if( rad < min_delta )
-        {
-          rad = min_delta;
-          updated_a_dim = true;
-          select->setCylindricalRadiusThickness( min_delta );
-        }
-        
-        if( len < min_delta )
-        {
-          len = min_delta;
-          updated_a_dim = true;
-          select->setCylindricalLengthThickness( min_delta );
-        }
-        
-        // Dont let the dimensions both be zero, even after first shielding... I think the code
-        //  would be fine if they are both zero, but this just doesnt quite seem right...
-        //  TODO: need to think about implications of (not) letting, both dimensions be zero
-        if( (rad == 0.0) && (len == 0.0) )
-        {
-          // I think we could leave
-          len = rad = tolerance;
-          updated_a_dim = true;
-          select->setCylindricalLengthThickness( tolerance );
-          select->setCylindricalLengthThickness( tolerance );
-        }
-        
-        break;
-      }//case GeometryType::CylinderSideOn:
-        
-      case GeometryType::Rectangular:
-      {
-        const double min_delta = (shield_num ? 0.0 : tolerance);
-        
-        double width = select->rectangularWidthThickness();
-        double height = select->rectangularHeightThickness();
-        double depth = select->rectangularDepthThickness();
-        
-        if( width < min_delta )
-        {
-          width = min_delta;
-          updated_a_dim = true;
-          select->setRectangularWidthThickness( min_delta );
-        }
-        
-        if( height < min_delta )
-        {
-          height = min_delta;
-          updated_a_dim = true;
-          select->setRectangularHeightThickness( min_delta );
-        }
-        
-        if( depth < min_delta )
-        {
-          depth = min_delta;
-          updated_a_dim = true;
-          select->setRectangularDepthThickness( min_delta );
-        }
-        
-        // Dont let the dimensions both be zero, even after first shielding.
-        //  See notes for cylindrical case.
-        if( (width == 0.0) && (height == 0.0) && (depth == 0.0) )
-        {
-          width = height = depth = tolerance;
-          updated_a_dim = true;
-          select->setRectangularWidthThickness( tolerance );
-          select->setRectangularHeightThickness( tolerance );
-          select->setRectangularDepthThickness( tolerance );
-        }
-        
-        break;
-      }//case GeometryType::CylinderSideOn:
-        
-      case GeometryType::NumGeometryType:
-        assert( 0 );
-        break;
-    }//switch( type )
-    
-    
+
     // Get the extent of the shielding, in the direction of the detector
     switch( type )
     {
@@ -5351,24 +7368,54 @@ void ShieldingSourceDisplay::checkDistanceAndThicknessConsistent()
         assert( 0 );
         break;
     }//switch( type )
-    
-    shield_num += 1;
   }//for( WWidget *widget : m_shieldingSelects->children() )
-  
+
   const string distanceStr = m_distanceEdit->text().toUTF8();
-  distance = PhysicalUnits::stringToDistance( distanceStr );
+  distance = PhysicalUnits::stringToSignedDistance( distanceStr );
+
+  // Past the detector-face plane - beside or behind the detector.  With a detector response that
+  //  models the detector, that is a valid scene so long as it stays clear of the detector itself,
+  //  and shrinking along the axis would only change what the user set up; the fit checks the
+  //  clearance against the detector's outside again as it runs.
+  const bool in_front = (distance > 0.0) && (shieldrad <= distance);
+  if( !in_front && det )
+  {
+    using ShieldingSourceFitCalc::VolumetricEffMethod;
+    const VolumetricEffMethod requested
+          = static_cast<VolumetricEffMethod>( std::max(0, m_volEffMethodCombo->currentIndex()) );
+    const VolumetricEffMethod method
+          = GammaInteractionCalc::ShieldingSourceChi2Fcn::resolveVolumetricEffMethodForDrf( det, requested );
+    const shared_ptr<const ceelo::GeometryDescriptor> gd = fit_geometry( *det, method );
+    if( gd && (method != VolumetricEffMethod::FlatDisk) )
+    {
+      double outer[3] = { 0.0, 0.0, 0.0 };
+      for( ShieldingSelect *select : shieldings )
+      {
+        const ShieldingSourceFitCalc::ShieldingInfo info = select->toShieldingInfo();
+        for( int i = 0; i < 3; ++i )
+          outer[i] += std::max( 0.0, info.m_dimensions[i] );
+      }
+      double offset_x = 0.0, offset_y = 0.0;
+      sourceOffsets( offset_x, offset_y );
+      const double clearance = GammaInteractionCalc::detector_enclosure_clearance( *gd, type,
+                                 (shieldings.empty() ? nullptr : outer), distance, offset_x, offset_y );
+      if( clearance > 0.0 )
+        return;
+
+      // Overlapping it: a source centred in front of the face is shrunk back in front of the face
+      //  plane, as always; beside or behind the face there is nothing along the axis to shrink to.
+      if( distance <= 0.0 )
+        throw runtime_error( WString::tr("ssd-err-overlaps-detector").toUTF8() );
+    }//if( the fit will use the response )
+
+    if( distance <= 0.0 )
+      throw runtime_error( WString::tr("ssd-err-behind-needs-response").toUTF8() );
+  }//if( beside or behind the detector )
+
   if( distance <= 0.0 )
     throw runtime_error( "Distance must be greater than zero" );
-  
-  if( shieldrad <= distance )
-  {
-    if( updated_a_dim )
-    {
-      handleShieldingChange();
-      
-      throw runtime_error( WString::tr(contained_err_msg_key).toUTF8() );
-    }
-  }else
+
+  if( shieldrad > distance )
   {
     const double scale = 0.95*distance/shieldrad;
     for( ShieldingSelect *select : shieldings )
@@ -5396,22 +7443,13 @@ void ShieldingSourceDisplay::checkDistanceAndThicknessConsistent()
           break;
       }//switch( type )
     }//for( WWidget *widget : m_shieldingSelects->children() )
-    
-    WString msg;
-    if( updated_a_dim )
-    {
-      msg = WString("{1}<br />{2}")
-        .arg(WString::tr(contained_err_msg_key))
-        .arg( WString::tr(scaled_err_msg_key) );
-    }else
-    {
-      msg = WString::tr(scaled_err_msg_key);
-    }
-    
+
     handleShieldingChange();
-    
-    throw runtime_error( msg.toUTF8() );
-  }//if( shieldrad < distance )
+
+    // Not an error: record the (informational) notice for callers to surface alongside the other
+    //  fit warnings, instead of throwing/toasting it.
+    m_dimConsistencyMsg = WString::tr(scaled_err_msg_key).toUTF8();
+  }//if( shieldrad > distance )
 }//void checkDistanceAndThicknessConsistent()
 
 
@@ -5470,9 +7508,98 @@ void ShieldingSourceDisplay::handleShieldingChange()
     for( const SandiaDecay::Nuclide *nuc : self_atten_srcs )
       updateActivityOfShieldingIsotope( select, nuc );
   }//for( WWidget *widget : m_shieldingSelects->children() )
-  
+
+  // "Show Diagram" is only meaningful with at least one shielding layer.
+  if( m_showDiagramBtn )
+    m_showDiagramBtn->setHidden( m_embeddedSetupXml.empty() && (numberShieldings() == 0) );
+
+  updateCascadeAvailability();  //the summing gate depends on how close the source comes; updates the MC availability too
   updateChi2Chart();
 }//void handleShieldingChange()
+
+
+namespace
+{
+  /** Read-only XHTML summary of the scene a fixed-geometry DRF was computed for (see
+   MakeFixedGeomResponse): geometry, distance, then each layer innermost first, with its sources.
+   */
+  WString embeddedSceneSummary( const MakeFixedGeomResponse::Setup &setup )
+  {
+    using GammaInteractionCalc::GeometryType;
+
+    const auto len = []( const double val ) -> string {
+      return PhysicalUnits::printToBestLengthUnitsCompact( val, 4 );
+    };
+
+    string layers;
+    for( size_t i = 0; i < setup.shieldings.size(); ++i )
+    {
+      const ShieldingSourceFitCalc::ShieldingInfo &info = setup.shieldings[i];
+      string item = Wt::Utils::htmlEncode( info.m_material ? info.m_material->name : string("?") );
+
+      // The innermost layer's dimensions are its radius / half-lengths; outer layers' are thicknesses.
+      const bool inner = (i == 0);
+      switch( setup.geometry )
+      {
+        case GeometryType::Spherical:
+          item += WString::tr( inner ? "ssd-emb-dims-sphere-inner" : "ssd-emb-dims-sphere" )
+                                .arg( len(info.m_dimensions[0]) ).toUTF8();
+          break;
+        case GeometryType::CylinderEndOn:
+        case GeometryType::CylinderSideOn:
+          item += WString::tr( inner ? "ssd-emb-dims-cyl-inner" : "ssd-emb-dims-cyl" )
+                                .arg( len(info.m_dimensions[0]) )
+                                .arg( len(info.m_dimensions[1]) ).toUTF8();
+          break;
+        case GeometryType::Rectangular:
+          item += WString::tr( inner ? "ssd-emb-dims-rect-inner" : "ssd-emb-dims-rect" )
+                                .arg( len(info.m_dimensions[0]) )
+                                .arg( len(info.m_dimensions[1]) )
+                                .arg( len(info.m_dimensions[2]) ).toUTF8();
+          break;
+        case GeometryType::NumGeometryType:
+          break;
+      }//switch( setup.geometry )
+
+      string srcs;
+      for( const ShieldingSourceFitCalc::TraceSourceInfo &trace : info.m_traceSources )
+      {
+        if( trace.m_nuclide )
+          srcs += (srcs.empty() ? "" : ", ") + trace.m_nuclide->symbol;
+      }
+      typedef std::tuple<const SandiaDecay::Nuclide *,double,bool> NucFrac;
+      for( const pair<const SandiaDecay::Element * const,vector<NucFrac>> &el_nucs : info.m_nuclideFractions_ )
+      {
+        for( const NucFrac &nuc : el_nucs.second )
+        {
+          if( std::get<0>(nuc) )
+            srcs += (srcs.empty() ? "" : ", ") + std::get<0>(nuc)->symbol;
+        }
+      }
+      if( !srcs.empty() )
+        item += WString::tr("ssd-emb-layer-srcs").arg( srcs ).toUTF8();
+
+      layers += "<li>" + item + "</li>";
+    }//for( layers )
+
+    if( layers.empty() )
+      layers = "<li>" + WString::tr("ssd-emb-no-layers").toUTF8() + "</li>";
+
+    const char *geom_key = "ssd-geom-point";  //same labels as the Geometry combo
+    switch( setup.geometry )
+    {
+      case GeometryType::Spherical:       geom_key = "ssd-geom-point";    break;
+      case GeometryType::CylinderEndOn:   geom_key = "ssd-geom-cyl-end";  break;
+      case GeometryType::CylinderSideOn:  geom_key = "ssd-geom-cyl-side"; break;
+      case GeometryType::Rectangular:     geom_key = "ssd-rectangular";   break;
+      case GeometryType::NumGeometryType: break;
+    }
+
+    return WString::tr("ssd-emb-scene").arg( WString::tr(geom_key) )
+                                       .arg( len(setup.distance) )
+                                       .arg( "<ul>" + layers + "</ul>" );
+  }//embeddedSceneSummary(...)
+}//namespace
 
 
 void ShieldingSourceDisplay::handleDetectorChanged( std::shared_ptr<DetectorPeakResponse> det )
@@ -5514,8 +7641,10 @@ void ShieldingSourceDisplay::handleDetectorChanged( std::shared_ptr<DetectorPeak
     m_geometryLabel->hide();
     m_geometrySelect->hide();
     m_fixedGeometryTxt->show();
-    
+
     m_geometrySelect->setCurrentIndex( static_cast<int>(GeometryType::Spherical) );
+    // The offset checkbox + row(s) are hidden by updateOffsetVisibility() (invoked from
+    //  handleGeometryTypeChange() below), since the now-hidden distance edit marks fixed geometry.
     handleGeometryTypeChange();
     
     for( WWidget *widget : m_shieldingSelects->children() )
@@ -5575,7 +7704,7 @@ void ShieldingSourceDisplay::handleDetectorChanged( std::shared_ptr<DetectorPeak
       for( const SandiaDecay::Nuclide *nuc : nucs_fitting_act )
       {
         WModelIndex index = m_sourceModel->index( nuc, SourceFitModel::Columns::kFitActivity );
-        m_sourceModel->setData( index, boost::any(true), Wt::CheckStateRole );
+        m_sourceModel->setData( index, Wt::cpp17::any(true), Wt::ItemDataRole::Checked );
       }
     }//for( WWidget *widget : m_shieldingSelects->children() )
     
@@ -5597,6 +7726,9 @@ void ShieldingSourceDisplay::handleDetectorChanged( std::shared_ptr<DetectorPeak
     m_geometryLabel->show();
     m_geometrySelect->show();
     m_fixedGeometryTxt->hide();
+    // Distance is now shown again, so the offset checkbox + row(s) can be (re)shown
+    //  per the checkbox state and current geometry.
+    updateOffsetVisibility();
     
     for( WWidget *widget : m_shieldingSelects->children() )
     {
@@ -5604,15 +7736,171 @@ void ShieldingSourceDisplay::handleDetectorChanged( std::shared_ptr<DetectorPeak
       if( thisSelect )
         thisSelect->setFixedGeometry( false );
     }//for( WWidget *widget : m_shieldingSelects->children() )
+
+    // Coming off a DRF that embedded its scene: put that scene back, sources included, so the
+    //  user is left with the model the fixed-geometry response was computed for.
+    if( !m_embeddedSetupXml.empty() && (numberShieldings() == 0) )
+    {
+      try
+      {
+        // Part of the DRF change the user made (its undo re-runs this), not steps of its own.
+        UndoRedoManager::BlockUndoRedoInserts undo_blocker;
+
+        MakeFixedGeomResponse::Setup setup;
+        setup.fromXmlString( m_embeddedSetupXml );
+
+        m_geometrySelect->setCurrentIndex( static_cast<int>(setup.geometry) );
+        m_prevGeometry = setup.geometry;  //else handleGeometryTypeChange() makes its own undo step
+        handleGeometryTypeChange();
+
+        m_prevDistStr = PhysicalUnits::printToBestLengthUnitsCompact( setup.distance, 6 );
+        m_distanceEdit->setValueText( WString::fromUTF8(m_prevDistStr) );
+
+        deSerializeShieldings( setup.shieldings );
+      }catch( std::exception &e )
+      {
+        cerr << "handleDetectorChanged: could not restore embedded scene: " << e.what() << endl;
+      }
+    }//if( coming off a DRF with an embedded scene )
   }//if( DRF is non-fixed geometry, but layout is for fixed geometry )
   
-  updateChi2Chart();
+  // A fixed-geometry DRF computed for a specific scene (MakeFixedGeomResponse) embeds it: its
+  //  source, shielding, and air are already in the response's curves, so no shielding layer may
+  //  be applied on top - it would be applied twice.  The scene is shown as a read-only summary
+  //  instead, and remembered so switching back to a non-fixed DRF can restore it.
+  m_embeddedSetupXml.clear();
+  WString embedded_summary;
+  if( fixed_geom && det && !det->fixedGeometrySetupXml().empty() )
+  {
+    try
+    {
+      MakeFixedGeomResponse::Setup setup;
+      setup.fromXmlString( det->fixedGeometrySetupXml() );
+      embedded_summary = embeddedSceneSummary( setup );
+
+      const vector<WWidget *> old_shields = m_shieldingSelects->children();
+      for( WWidget *child : old_shields )
+      {
+        if( dynamic_cast<ShieldingSelect *>( child ) )
+          m_shieldingSelects->removeWidget( child );
+      }
+
+      m_embeddedSetupXml = det->fixedGeometrySetupXml();
+    }catch( std::exception &e )
+    {
+      cerr << "handleDetectorChanged: invalid FixedGeomSourceSetup blob: "
+           << e.what() << endl;
+    }
+  }//if( fixed-geometry DRF with an embedded scene )
+
+  const bool locked_setup = !m_embeddedSetupXml.empty();
+  if( locked_setup )
+    m_fixedGeomLockedNote->setText( WString::tr("ssd-fixed-geom-locked-note").arg( embedded_summary ) );
+  m_fixedGeomLockedNote->setHidden( !locked_setup );
+  m_addShieldingBtn->setHidden( locked_setup );
+  if( m_showDiagramBtn )
+    m_showDiagramBtn->setHidden( !locked_setup && (numberShieldings() == 0) );
+
+  updateChi2Chart();  //also updates the efficiency-uncertainty controls
+  updateCascadeAvailability();
+  updateRandomSumDisplay();  //the detector's resolving time stands in for an entered one
 }//void handleDetectorChanged()
+
+
+void ShieldingSourceDisplay::updateDrfUncertMethodAvailability()
+{
+  if( !m_drfUncertMethodCombo || !m_drfUncertAssumedCb || !m_drfUncertStatus || !m_detectorDisplay )
+    return;  //still being constructed
+
+  // What the DRF reports, asked the way the fit asks (DetectorPeakResponse::efficiencyFracCovariance
+  //  / efficiencyEval): at a representative energy, and at the source distance when it is known, so
+  //  a response's near-field allowance shows.
+  const shared_ptr<const DetectorPeakResponse> det = m_detectorDisplay->detector();
+  DrfModifyCalc::UncertSummary summary;
+  if( det && det->isValid() )
+  {
+    summary = DrfModifyCalc::uncertSummary( *det );
+    if( summary.valid && !det->isFixedGeometry() )
+    {
+      try
+      {
+        // The summary is asked on the axis, so beside or behind the detector (distance <= 0) it
+        //  would land inside it; the far-field summary will do there.
+        const double distance = PhysicalUnits::stringToSignedDistance( m_distanceEdit->text().toUTF8() );
+        if( distance > 0.0 )
+          summary = DrfModifyCalc::uncertSummary( *det, summary.energy, distance );
+      }catch( std::exception & )
+      {
+        //Unparsable distance - the far-field summary will do
+      }
+    }//if( not fixed geometry )
+  }//if( det && det->isValid() )
+
+  const bool has_uncert = (summary.valid && (summary.total > 0.0));
+
+  // The row stays visible and enabled either way, so it is plain whether an uncertainty is used, and
+  //  a "requested but none available" fit warning can be answered by choosing "Don't use".
+
+  // First-load default: if the very first DRF we see has no efficiency uncertainty, start on None
+  //  rather than the struct default (ErrorPropagation), per the requested first-load behavior.  This
+  //  fires once; later DRF swaps only toggle availability, and a subsequent state restore overrides it.
+  if( !m_drfUncertMethodDefaultApplied )
+  {
+    m_drfUncertMethodDefaultApplied = true;
+    if( !has_uncert )
+    {
+      m_drfUncertMethodCombo->setCurrentIndex( static_cast<int>(ShieldingSourceFitCalc::DrfUncertaintyMethod::None) );
+      m_lastDrfUncertMethodIndex = m_drfUncertMethodCombo->currentIndex();
+    }
+  }//if( !m_drfUncertMethodDefaultApplied )
+
+  const auto pct = []( const double frac ) -> string {
+    return SpecUtils::printCompact( 100.0*frac, 2 );
+  };
+
+  m_drfUncertAssumedCb->setHidden( !summary.dataIsAssumed );
+  if( summary.dataIsAssumed )
+    m_drfUncertAssumedCb->setText( WString::tr("ssd-cb-drf-uncert-assumed").arg( pct(summary.data) ) );
+
+  char energy[32] = { '\0' };
+  snprintf( energy, sizeof(energy), "%.0f", summary.energy );
+
+  const bool include_assumed = m_drfUncertAssumedCb->isChecked();
+  const bool method_none = (m_drfUncertMethodCombo->currentIndex()
+                            == static_cast<int>(ShieldingSourceFitCalc::DrfUncertaintyMethod::None));
+  WString status;
+  if( !has_uncert )
+    status = WString::tr("ssd-drf-uncert-status-none");
+  else if( method_none )
+    status = WString::tr("ssd-drf-uncert-status-off");
+  else if( summary.usedFrac( include_assumed ) <= 0.0 )
+    status = WString::tr("ssd-drf-uncert-status-assumed-unused").arg( pct(summary.data) );
+  else if( summary.statesOwn && (summary.model > 0.0) )
+    status = WString::tr("ssd-drf-uncert-status-stated-model").arg( pct(summary.total) ).arg( energy )
+                                                               .arg( pct(summary.model) );
+  else if( summary.statesOwn )
+    status = WString::tr("ssd-drf-uncert-status-stated").arg( pct(summary.total) ).arg( energy );
+  else if( summary.dataIsAssumed && include_assumed )
+    status = WString::tr("ssd-drf-uncert-status-assumed").arg( pct(summary.total) ).arg( energy )
+                                                         .arg( pct(summary.data) );
+  else
+    status = WString::tr("ssd-drf-uncert-status-model-only").arg( pct(summary.model) ).arg( energy )
+                                                           .arg( pct(summary.data) );
+  m_drfUncertStatus->setText( status );
+}//void updateDrfUncertMethodAvailability()
 
 void ShieldingSourceDisplay::updateChi2Chart()
 {
   m_chi2ChartNeedsUpdating = true;
   scheduleRender(); //trigger re-render
+
+  // Every fit-input change (DRF, distance, method) can change what efficiency uncertainty is used.
+  updateDrfUncertMethodAvailability();
+
+  // Single chokepoint for "the user changed a fit input": drives live/auto-fit (re)launch, or
+  //  the manual-mode "needs update" button hint.  No-op during construction and while applying
+  //  fit results (guarded inside markModelChanged()).
+  markModelChanged();
 }//void updateChi2Chart()
 
 
@@ -5623,14 +7911,105 @@ void ShieldingSourceDisplay::handleChi2ChartDisplayModeChanged( const bool showC
 }//void handleChi2ChartDisplayModeChanged( bool showChi )
 
 
+void ShieldingSourceDisplay::handleChi2ChartPeakClicked( const double peak_mean )
+{
+  // A manual fit locks the rest of the tool (setWidgetStateForFitStarting), and its results would
+  //  overwrite this edit, so ignore clicks until it finishes.
+  if( m_fitInProgress && !m_lastFitWasAuto )
+    return;
+
+  // The chart sends the full-precision mean, so a match is normally exact; a miss means the chart
+  //  is stale, so do nothing.
+  PeakModel::PeakShrdPtr peak;
+  WModelIndex index;
+  double best_diff = 0.01;  //keV
+  for( int row = 0; row < m_peakModel->rowCount(); ++row )
+  {
+    const WModelIndex row_index = m_peakModel->index( row, PeakModel::kUseForShieldingSourceFit );
+    const PeakModel::PeakShrdPtr p = m_peakModel->peak( row_index );
+    const double diff = p ? fabs( p->mean() - peak_mean ) : best_diff;
+    if( diff < best_diff )
+    {
+      best_diff = diff;
+      peak = p;
+      index = row_index;
+    }
+  }//for( loop over peaks )
+
+  if( !peak )
+    return;
+
+  // Other edits during a fit end the provisional display first (see showProvisionalFitValues), but
+  //  clicks on the chart are excluded from that, so do it here.
+  if( m_provisional )
+    stopProvisionalDisplay();
+
+  // Same as clicking the peaks "Use" checkbox: PeakModel adds the undo step, and the source model,
+  //  chart, and (live) fit all update from its signal.
+  const bool currently_used = peak->isSumPeak() ? peak->useForShieldingSourceFitAsSumPeak()
+                                                : peak->useForShieldingSourceFit();
+  m_peakModel->setData( index, !currently_used, ItemDataRole::Checked );
+}//void handleChi2ChartPeakClicked( const double peak_mean )
+
+
+void ShieldingSourceDisplay::updateTrendMessage( const std::shared_ptr<const ShieldSourcePullTrend::TrendResult> &trend,
+                                                 const bool from_completed_fit )
+{
+  if( !m_trendTxt )
+    return;
+
+  // The pull-trend interpretation is only valid when the shielding/source model is at an actual
+  //  fit optimum.  During live editing (e.g. the user changed the atomic number but hasn't re-fit),
+  //  the model is stale - the activity/areal-density were not re-optimized - so a conclusion like
+  //  "a trend remains despite fitting shielding" is misleading.  Keep the trend CURVE updating live
+  //  (drawn from setData), but hide the interpretive TEXT until the model is re-fit.
+  const char * const key = (trend && from_completed_fit)
+                              ? ShieldSourcePullTrend::conclusion_txt_key( trend->conclusion )
+                              : nullptr;
+  if( !key )
+  {
+    m_trendTxt->hide();
+    m_trendTxt->setText( WString() );
+    m_trendTxt->setToolTip( WString() );
+    return;
+  }
+
+  // The driving statistics (likelihood-ratio sigmas, atomic-number discrimination power) are not
+  //  shown here - the reports carry them, from `ModelFitResults::pull_trend`.
+  const char * const conf_key = ShieldSourcePullTrend::confidence_txt_key( trend->confidence );
+  const ShieldSourcePullTrend::MessageHint hint = ShieldSourcePullTrend::message_hint( *trend );
+  WString hint_txt;
+  if( hint.key )
+  {
+    hint_txt = WString::tr( hint.key ).arg( WString::fromUTF8( hint.value_txt ) );
+    if( hint.zclass_key )
+      hint_txt.arg( WString::tr( hint.zclass_key ) );
+  }
+
+  WString msg = WString::tr(key).arg( WString::tr(conf_key) ).arg( hint_txt );
+  if( trend->possibleCascadeSumming )
+    msg = WString("{1} {2}").arg( msg ).arg( WString::tr( ShieldSourcePullTrend::summing_caveat_txt_key() ) );
+  m_trendTxt->setText( msg );
+  m_trendTxt->setToolTip( msg );  //the line may be clamped to two lines
+  m_trendTxt->show();
+}//updateTrendMessage(...)
+
+
 void ShieldingSourceDisplay::updateChi2ChartActual( std::shared_ptr<const ShieldingSourceFitCalc::ModelFitResults> results )
 {
   try
   {
     checkDistanceAndThicknessConsistent();
+    // Interactive refreshes (results==null) surface the informational notice (e.g. shielding
+    //  scaled to fit inside the detector distance) in the inline message area here.  When applying
+    //  fit results, updateGuiWithModelFitResults() folds m_dimConsistencyMsg into the combined
+    //  fit-warning list instead, so don't touch the message area in that case.
+    if( !results && !m_dimConsistencyMsg.empty() )
+      setFitMessage( WString::fromUTF8(m_dimConsistencyMsg), FitMsgType::Warning );
   }catch( exception &e )
   {
-    passMessage( e.what(), WarningWidget::WarningMsgHigh );
+    if( !results )
+      setFitMessage( WString::fromUTF8(e.what()), FitMsgType::Error );
   }//try / catch
 
   try
@@ -5641,8 +8020,6 @@ void ShieldingSourceDisplay::updateChi2ChartActual( std::shared_ptr<const Shield
       m_logDiv->hide();
     }//if( m_logDiv )
 
-    unsigned int ndof = 1;
-
     // Create a temporary results object if we don't have final results
     ShieldingSourceFitCalc::ModelFitResults temp_results;
     const ShieldingSourceFitCalc::ModelFitResults *results_to_use = results.get();
@@ -5650,58 +8027,107 @@ void ShieldingSourceDisplay::updateChi2ChartActual( std::shared_ptr<const Shield
     if( !results || !results->peak_comparisons || !results->peak_calc_details
        || (results->successful != ShieldingSourceFitCalc::ModelFitResults::FitStatus::Final) )
     {
-      m_calcLog.clear();
-      m_peakCalcLogInfo.reset();
+      // With no peaks selected for the fit, shieldingFitnessFcn()/ShieldingSourceChi2Fcn::create()
+      //  throws "no peaks selected", which the catch below swallows - leaving the chart showing
+      //  stale chi/pull points.  Detect that here (same test create() applies) and clear the chart
+      //  and interpretive text instead.
+      bool any_peak_selected = false;
+      const std::shared_ptr<const std::deque<PeakModel::PeakShrdPtr>> current_peaks = m_peakModel->peaks();
+      if( current_peaks )
+      {
+        for( const PeakModel::PeakShrdPtr &p : *current_peaks )
+        {
+          if( p && p->useForShieldingSourceFit() )
+          {
+            any_peak_selected = true;
+            break;
+          }
+        }//for( const PeakModel::PeakShrdPtr &p : *current_peaks )
+      }//if( current_peaks )
+
+      if( !any_peak_selected )
+      {
+        ShieldingSourceFitCalc::ModelFitResults empty_results;  // non-const: POD members default-init (see temp_results above)
+        m_chi2Plot->setData( empty_results );
+        updateTrendMessage( nullptr, false );
+        m_showLog->setHidden( !m_lastFitResults );
+        return;
+      }//if( !any_peak_selected )
 
       auto fcnAndPars = shieldingFitnessFcn();
 
       std::shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn> &chi2Fcn = fcnAndPars.first;
-      ROOT::Minuit2::MnUserParameters &inputPrams = fcnAndPars.second;
+      ShieldingSourceFitCalc::FitParameters &inputPrams = fcnAndPars.second;
 
-      ndof = inputPrams.VariableParameters();
-
-      const vector<double> params = inputPrams.Params();
-      const vector<double> errors = inputPrams.Errors();
+      const vector<double> params = inputPrams.values();
+      const vector<double> errors = inputPrams.stepSizes();
       GammaInteractionCalc::ShieldingSourceChi2Fcn::NucMixtureCache mixcache;
 
-      vector<GammaInteractionCalc::PeakDetail> calcLog;
-      vector<GammaInteractionCalc::PeakResultPlotInfo> chis = chi2Fcn->energy_chi_contributions( params, errors, mixcache, &m_calcLog, &calcLog );
-
-      m_peakCalcLogInfo.reset( new vector<GammaInteractionCalc::PeakDetail>( calcLog ) );
+      vector<GammaInteractionCalc::PeakDetail> peak_details;
+      const vector<GammaInteractionCalc::PeakResultPlotInfo> chis
+              = chi2Fcn->energy_chi_contributions( params, errors, mixcache, &peak_details );
 
       // Build temporary results object for the chart
-      temp_results.numDOF = ndof;
+      temp_results.numDOF = inputPrams.numVariable();
       temp_results.peak_comparisons.reset( new vector<GammaInteractionCalc::PeakResultPlotInfo>( chis ) );
-      temp_results.peak_calc_details.reset( new vector<GammaInteractionCalc::PeakDetail>( calcLog ) );
+      temp_results.peak_calc_details.reset( new vector<GammaInteractionCalc::PeakDetail>( peak_details ) );
+
+#if( SHIELD_SOURCE_FIT_SHOW_UNUSED_SRC_PEAKS )
+      try
+      {
+        ShieldingSourceFitCalc::compute_unused_peak_comparisons( *chi2Fcn, params, errors, temp_results );
+      }catch( std::exception &e )
+      {
+        cerr << "updateChi2ChartActual: failed to evaluate peaks not used in the fit: " << e.what() << endl;
+      }
+#endif
+
+      // Diagnose the pull trend from the live (interactive) fit configuration, so the trend
+      //  curve and message update as the user edits.  Uses the current fit-checkbox states.
+      try
+      {
+        const ShieldSourcePullTrend::FitConfigSummary trend_config =
+          ShieldSourcePullTrend::summarize_fit_config( chi2Fcn->initialShieldings(),
+                                                       chi2Fcn->initialSourceDefinitions() );
+        // Sum peaks are not lines of the sources, so leave them out, as fill_fit_results does
+        vector<GammaInteractionCalc::PeakResultPlotInfo> trend_comparisons;
+        vector<GammaInteractionCalc::PeakDetail> trend_details;
+        for( const GammaInteractionCalc::PeakResultPlotInfo &pc : *temp_results.peak_comparisons )
+        {
+          if( !pc.isSumPeak )
+            trend_comparisons.push_back( pc );
+        }
+        for( const GammaInteractionCalc::PeakDetail &pd : *temp_results.peak_calc_details )
+        {
+          if( !pd.isSumPeak )
+            trend_details.push_back( pd );
+        }
+        temp_results.pull_trend = make_shared<const ShieldSourcePullTrend::TrendResult>(
+          ShieldSourcePullTrend::fit_pull_trend( trend_comparisons, trend_details,
+                                                 chi2Fcn->initialShieldings(), trend_config ) );
+      }catch( std::exception & )
+      {
+        temp_results.pull_trend = nullptr;
+      }
+
       results_to_use = &temp_results;
-    }else
-    {
-      ndof = results->numDOF;
-      m_calcLog = results->peak_calc_log;
-      m_peakCalcLogInfo.reset( new vector<GammaInteractionCalc::PeakDetail>( *results->peak_calc_details ) );
-    }
+    }//if( we need to compute the peak comparisons ourselves )
 
-    m_showLog->setDisabled( !m_lastFitResults );
-
-    // Add info about number of parameters to calc log
-    if( !m_calcLog.empty() )
-    {
-      char buffer[64];
-      snprintf( buffer, sizeof(buffer), "There %s %i parameter%s fit for",
-                (ndof>1 ? "were" : "was"), int(ndof), (ndof>1 ? "s" : "") );
-      m_calcLog.push_back( "&nbsp;" );
-      m_calcLog.push_back( buffer );
-    }//if( !m_calcLog.empty() )
+    m_showLog->setHidden( !m_lastFitResults );
 
     // Pass the results directly to the new chart
     m_chi2Plot->setData( *results_to_use );
+
+    // Update the passive pull-trend interpretation text.  Only show the interpretive text when the
+    //  displayed model is a completed fit (results_to_use == the passed-in Final results); on the
+    //  live-edit path it is stale, so the text is hidden while the curve keeps updating.
+    const bool from_completed_fit = (results_to_use == results.get());
+    updateTrendMessage( results_to_use->pull_trend, from_completed_fit );
 
   }catch( std::exception &e )
   {
     cerr << "ShieldingSourceDisplay::updateChi2ChartActual()\n\tCaught:" << e.what() << endl;
   }
-
-  m_calcLog.push_back( ns_no_uncert_info_txt );
 }//void ShieldingSourceDisplay::updateChi2ChartActual()
 
 
@@ -5741,8 +8167,8 @@ void ShieldingSourceDisplay::showCalcLog()
     data["ParentDir"] = SpecUtils::parent_path( filename );
     data["Success"] = (m_lastFitResults->successful == ShieldingSourceFitCalc::ModelFitResults::FitStatus::Final);
     data["HasFitResults"] = true;
-    data["HasWarnings"] = false;
-    data["Warnings"] = nlohmann::json::array();
+    // "HasWarnings"/"Warnings" are populated from m_lastFitResults->warnings by
+    //  BatchInfoLog::shield_src_fit_results_to_json() below (shared with the batch report path).
     data["HasErrorMessage"] = !m_lastFitResults->errormsgs.empty();
     if( !m_lastFitResults->errormsgs.empty() )
     {
@@ -5769,7 +8195,7 @@ void ShieldingSourceDisplay::showCalcLog()
       deque<std::shared_ptr<const PeakDef>> fore_peaks_deque;
       for( const PeakDef &peak : m_lastFitResults->foreground_peaks )
         fore_peaks_deque.push_back( make_shared<const PeakDef>( peak ) );
-      BatchInfoLog::add_hist_to_json( spec_obj, false, foreground, foreground_file,
+      BatchInfoLog::add_hist_to_json( spec_obj, false, 1.0, foreground, foreground_file,
                                        foreground_samples, filename, &fore_peaks_deque );
     }
 
@@ -5781,13 +8207,33 @@ void ShieldingSourceDisplay::showCalcLog()
 
       auto &spec_obj = data["background"];
       deque<std::shared_ptr<const PeakDef>> back_peaks_deque;
-      for( const PeakDef &peak : m_lastFitResults->background_peaks )
-        back_peaks_deque.push_back( make_shared<const PeakDef>( peak ) );
-      BatchInfoLog::add_hist_to_json( spec_obj, true, background, back_file,
+
+      // `m_lastFitResults->background_peaks` were scaled for normalization time (see `ShieldingSourceChi2Fcn::setBackgroundPeaks(...)`)
+      //  (We _should_ change this in the future).
+      // `background_normalization_factor` is only set when there are background peaks; if
+      //  there are none (e.g., background spectrum loaded but no peaks fit) it remains -1.0.
+      double back_norm = m_lastFitResults->background_normalization_factor;
+      const bool back_norm_valid = (back_norm > 0.0) && !IsInf(back_norm) && !IsNan(back_norm);
+      assert( m_lastFitResults->background_peaks.empty() || back_norm_valid );
+
+      if( back_norm_valid )
+      {
+        for( PeakDef peak : m_lastFitResults->background_peaks )
+        {
+          peak.setPeakArea( peak.peakArea() / back_norm );
+          peak.setPeakAreaUncert( peak.peakAreaUncert() / back_norm );
+          back_peaks_deque.push_back( make_shared<const PeakDef>(peak) );
+        }//for( PeakDef peak : m_lastFitResults->background_peaks )
+      }//if( back_norm_valid )
+
+      BatchInfoLog::add_hist_to_json( spec_obj, true, back_norm, background, back_file,
                                        background_samples, back_filename, &back_peaks_deque );
 
-      data["background"]["Normalization"] = foreground->live_time() / background->live_time();
-    }
+      if( !back_norm_valid )
+        back_norm = foreground->live_time() / background->live_time();
+
+      data["background"]["Normalization"] = back_norm;
+    }//if( background )
 
     // Add activity fit options
     BatchInfoLog::add_act_shield_fit_options_to_json( m_lastFitResults->options, m_lastFitResults->distance,
@@ -5809,20 +8255,20 @@ void ShieldingSourceDisplay::showCalcLog()
       {
         auto fcnAndPars = shieldingFitnessFcn();
         std::shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn> &chi2Fcn = fcnAndPars.first;
-        ROOT::Minuit2::MnUserParameters &inputPrams = fcnAndPars.second;
+        ShieldingSourceFitCalc::FitParameters &inputPrams = fcnAndPars.second;
 
-        const vector<double> params = inputPrams.Params();
-        const vector<double> errors = inputPrams.Errors();
+        const vector<double> params = inputPrams.values();
+        const vector<double> errors = inputPrams.stepSizes();
         GammaInteractionCalc::ShieldingSourceChi2Fcn::NucMixtureCache mixcache;
 
-        vector<string> calc_log;
-        vector<GammaInteractionCalc::PeakDetail> calcLog;
-        vector<GammaInteractionCalc::PeakResultPlotInfo> chis = chi2Fcn->energy_chi_contributions( params, errors, mixcache, &calc_log, &calcLog );
+        vector<GammaInteractionCalc::PeakDetail> peak_details;
+        const vector<GammaInteractionCalc::PeakResultPlotInfo> chis
+                = chi2Fcn->energy_chi_contributions( params, errors, mixcache, &peak_details );
 
         // Create a temporary results object with just the peak comparison data for the plot
         ShieldingSourceFitCalc::ModelFitResults temp_results;
         temp_results.peak_comparisons.reset( new vector<GammaInteractionCalc::PeakResultPlotInfo>( chis ) );
-        temp_results.peak_calc_details.reset( new vector<GammaInteractionCalc::PeakDetail>( calcLog ) );
+        temp_results.peak_calc_details.reset( new vector<GammaInteractionCalc::PeakDetail>( peak_details ) );
 
         // Generate the plot JSON and add it to data
         const string plot_json_str = ShieldingSourceFitPlot::jsonForData( temp_results );
@@ -5865,93 +8311,73 @@ void ShieldingSourceDisplay::showCalcLog()
       }
     ) );
 
-    // Add deprecated text log (captured from m_calcLog)
-    // Copy m_calcLog to avoid capturing 'this'
-    const vector<string> deprecated_log_copy = m_calcLog;
-    templates.push_back( make_tuple(
-      WString::tr( "ssd-template-deprecated-txt" ),
-      "_deprecated_log.txt",
-      InjaLogDialog::LogType::Text,
-      [deprecated_log_copy]( inja::Environment &env, const nlohmann::json &data ) -> string {
-        // env and data are unused - just return the captured log text
-        string result;
-        for( const string &line : deprecated_log_copy )
-        {
-          result += line;
-          result += "\n";
-        }
-        return result;
-      }
-    ) );
-
-#if( BUILD_AS_ELECTRON_APP || IOS || ANDROID || BUILD_AS_OSX_APP || BUILD_AS_LOCAL_SERVER || BUILD_AS_WX_WIDGETS_APP || BUILD_AS_UNIT_TEST_SUITE )
-    const string tmplts_dir = SpecUtils::append_path( InterSpec::writableDataDirectory(), "act_shield_fit_templates" );
-
-    if( !tmplts_dir.empty() && SpecUtils::is_directory(tmplts_dir) )
+    // The user's own templates, and those from user library packages (each rendered with its own
+    //  folder as the Inja include folder, so its includes resolve beside it).
+    for( const UserLibrary::Item &item : UserLibrary::items( "act_shield_template" ) )
     {
+      if( item.source.kind == UserLibrary::SourceKind::BuiltIn )
+        continue;
+
+      const string filename = SpecUtils::filename( item.found.path );
+
       // Inja assumes trailing path seperator.
 #if( defined(_WIN32) )
       const char path_sep = '\\';
 #else
       const char path_sep = '/';
 #endif
-      const string tmplts_dir_inja = (tmplts_dir[tmplts_dir.size()-1] == path_sep) ? tmplts_dir : (tmplts_dir + path_sep);
+      const string tmplts_dir = SpecUtils::parent_path( item.found.path );
+      const string tmplts_dir_inja = (!tmplts_dir.empty() && (tmplts_dir.back() == path_sep)) ? tmplts_dir : (tmplts_dir + path_sep);
 
-      const vector<string> potential_tmplts = SpecUtils::ls_files_in_directory( tmplts_dir );
-      for( const string tmplt_path : potential_tmplts )
+      string outname = filename;
+      string tmplt_ext = SpecUtils::file_extension(filename);
+
+      size_t pos = SpecUtils::ifind_substr_ascii(outname, "tmplt");
+      if( pos == string::npos )
+        pos = SpecUtils::ifind_substr_ascii(outname, "template");
+      if( pos != string::npos )
+        outname = outname.substr(0, pos);
+
+      while( !outname.empty()
+            && (SpecUtils::iends_with(outname, "_")
+                || SpecUtils::iends_with(outname, ".")
+                || SpecUtils::iends_with(outname, "-")) )
       {
-        const string filename = SpecUtils::filename(tmplt_path);
+        outname = outname.substr(0, outname.size() - 1);
+      }
 
-        if( !SpecUtils::icontains(filename, "tmplt.")
-           && !SpecUtils::icontains(filename, "template.")
-           && !SpecUtils::icontains(filename, "inja.") )
-        {
-          continue;
-        }
+      if( tmplt_ext.empty()
+         || SpecUtils::iequals_ascii(tmplt_ext, "tmplt" )
+         || SpecUtils::iequals_ascii(tmplt_ext, "template" ) )
+        tmplt_ext = SpecUtils::file_extension(outname);
 
-        string outname = filename;
-        string tmplt_ext = SpecUtils::file_extension(filename);
+      if( tmplt_ext.empty() )
+        tmplt_ext = ".txt";
 
-        size_t pos = SpecUtils::ifind_substr_ascii(outname, "tmplt");
-        if( pos == string::npos )
-          pos = SpecUtils::ifind_substr_ascii(outname, "template");
-        if( pos != string::npos )
-          outname = outname.substr(0, pos);
+      outname += tmplt_ext;
 
-        while( !outname.empty()
-              && (SpecUtils::iends_with(outname, "_")
-                  || SpecUtils::iends_with(outname, ".")
-                  || SpecUtils::iends_with(outname, "-")) )
-        {
-          outname = outname.substr(0, outname.size() - 1);
-        }
+      InjaLogDialog::LogType rpt_type = InjaLogDialog::LogType::Text;
+      if( SpecUtils::icontains(tmplt_ext, "html") )
+        rpt_type = InjaLogDialog::LogType::Html;
 
-        if( tmplt_ext.empty()
-           || SpecUtils::iequals_ascii(tmplt_ext, "tmplt" )
-           || SpecUtils::iequals_ascii(tmplt_ext, "template" ) )
-          tmplt_ext = SpecUtils::file_extension(outname);
+      WString label = WString::fromUTF8( outname );
+      if( item.source.kind == UserLibrary::SourceKind::Package )
+        label = WString::tr( "ssd-template-from-package" ).arg( label ).arg( WString::fromUTF8( item.source.label ) );
 
-        if( tmplt_ext.empty() )
-          tmplt_ext = ".txt";
-
-        outname += tmplt_ext;
-
-        InjaLogDialog::LogType rpt_type = InjaLogDialog::LogType::Text;
-        if( SpecUtils::icontains(tmplt_ext, "html") )
-          rpt_type = InjaLogDialog::LogType::Html;
-
-        templates.push_back( make_tuple( WString::fromUTF8(outname), "_" + outname, rpt_type,
-                                        [filename,tmplts_dir_inja]( inja::Environment &dummy_env, const nlohmann::json &data ) -> string {
-          inja::Environment env = BatchInfoLog::get_default_inja_env( tmplts_dir_inja );
-          return env.render_file( filename, data );
-        }
-                                        ) );
-      }//for( const string tmplt_path : potential_tmplts )
-    }//if( SpecUtils::is_directory(tmplts_dir) )
-#endif
+      const bool from_package = (item.source.kind == UserLibrary::SourceKind::Package);
+      const string tmplt_path = item.found.path;
+      templates.push_back( make_tuple( label, "_" + outname, rpt_type,
+                                      [filename,tmplts_dir_inja,from_package,tmplt_path]( inja::Environment &dummy_env, const nlohmann::json &data ) -> string {
+        inja::Environment env = BatchInfoLog::get_default_inja_env( tmplts_dir_inja );
+        if( from_package )
+          UserLibrary::confineTemplateIncludes( env, tmplt_path );  //includes only from its own folder
+        return env.render_file( filename, data );
+      }
+                                      ) );
+    }//for( loop over user and package templates )
 
     // Create and show the dialog, store in m_logDiv
-    m_logDiv = new InjaLogDialog( WString::tr( "ssd-calc-log-html-title" ), data, templates );
+    m_logDiv = SimpleDialog::make<InjaLogDialog>( WString::tr( "ssd-calc-log-html-title" ), data, templates );
     m_logDiv->finished().connect( this, &ShieldingSourceDisplay::closeCalcLogWindow );
     m_logDiv->show();
 
@@ -5987,8 +8413,14 @@ void ShieldingSourceDisplay::closeCalcLogWindow()
   if( !m_logDiv )
     return;
 
-  // Delete the InjaLogDialog (it's a SimpleDialog, which is a WDialog subclass)
-  delete m_logDiv;
+  // SimpleDialog::make() gave ownership to WApplication and connected
+  //  finished() -> startDeleteSelf() (which posts a deferred removeChild).
+  //  We must NOT delete here: when closeCalcLogWindow() runs as a finished()
+  //  handler, startDeleteSelf has already been queued, and a synchronous
+  //  delete would double-free. Just clear our observer pointer; the deferred
+  //  removeChild will destroy the dialog. If we ever need to close the log
+  //  programmatically, call m_logDiv->done(...) instead and let the same
+  //  finished() chain handle teardown.
   m_logDiv = nullptr;
 
   UndoRedoManager *undoRedo = UndoRedoManager::instance();
@@ -6034,14 +8466,30 @@ const ShieldingSelect *ShieldingSourceDisplay::innerShielding( const ShieldingSe
 
 void ShieldingSourceDisplay::closeModelUploadWindow()
 {
-  AuxWindow::deleteAuxWindow( m_modelUploadWindow );
+  AuxWindow::deleteAuxWindow( m_modelUploadWindow.get() );
   m_modelUploadWindow = nullptr;
 }//void closeModelUploadWindow()
 
 
 void ShieldingSourceDisplay::finishModelUpload( WFileUpload *upload )
 {
-  ShieldSourceChange change( this, "Upload Activity/Shielding fit model." );
+  const std::string filename = upload->spoolFileName();
+  if( SpecUtils::file_size( filename ) > 50 * 1024 * 1024 )
+  {
+    passMessage( WString::tr("ssd-err-opening-import-model").arg( "Uploaded file is too large (max 50 MB)." ),
+                 WarningWidget::WarningMsgHigh );
+  }else
+  {
+    loadModelFromFile( filename, "Upload Activity/Shielding fit model." );
+  }
+
+  closeModelUploadWindow();
+}//void finishModelUpload(...)
+
+
+bool ShieldingSourceDisplay::loadModelFromFile( const std::string &path, const std::string &undo_label )
+{
+  ShieldSourceChange change( this, undo_label );
   
   shared_ptr<const ShieldingSourceDisplay::ShieldingSourceDisplayState> pre_state;
   if( change.m_pre_state )
@@ -6056,17 +8504,16 @@ void ShieldingSourceDisplay::finishModelUpload( WFileUpload *upload )
       change.m_pre_state = pre_state;
     }catch( std::exception &e )
     {
-      passMessage( "Error adding undo step for 'Upload Activity/Shielding fit model': "
-                  + string(e.what()), WarningWidget::WarningMsgHigh );
+      passMessage( "Error adding undo step for '" + undo_label + "': " + string(e.what()), WarningWidget::WarningMsgHigh );
     }
   }//if( change.m_pre_state ) / else
   
   try
   {
-    const std::string filename = upload->spoolFileName();
-    
     std::vector<char> data;
-    SpecUtils::load_file_data( filename.c_str(), data );
+    SpecUtils::load_file_data( path.c_str(), data );
+    if( data.empty() )
+      throw runtime_error( "Could not read the file." );
     
     rapidxml::xml_document<char> new_doc;
     const int flags = rapidxml::parse_normalize_whitespace
@@ -6074,10 +8521,10 @@ void ShieldingSourceDisplay::finishModelUpload( WFileUpload *upload )
     new_doc.parse<flags>( &data.front() );
     deSerialize( new_doc.first_node(), DeserializeOptions::UpdatePeaksUseForFittingFromState );
     
-    m_modifiedThisForeground = true;
+    m_stateNeedsSaving = true;
   }catch( std::exception &e )
   {
-    passMessage( WString::tr("ssd-err-opening-import-model").arg(e.what()), 
+    passMessage( WString::tr("ssd-err-opening-import-model").arg( Wt::Utils::htmlEncode( string( e.what() ) ) ),
                 WarningWidget::WarningMsgHigh );
     
     try
@@ -6089,15 +8536,224 @@ void ShieldingSourceDisplay::finishModelUpload( WFileUpload *upload )
                    WarningWidget::WarningMsgHigh );
     }//try / catch
     
-    // We wont insert an undo/redo step here, but this means if the user does an undo, then
-    //  there will be a blank step (i.e., will try to close the upload window when there is
-    //  none to close)
-    // lets keep the ShieldSourceChange from inserting a undo/redo step.
+    // Keep the ShieldSourceChange from inserting an undo/redo step for a change that did not happen.
     change.m_pre_state.reset();
+    return false;
   }//try / catch
-  
-  closeModelUploadWindow();
-}//void finishModelUpload(...)
+
+  return true;
+}//bool loadModelFromFile(...)
+
+
+void ShieldingSourceDisplay::refreshPresets()
+{
+  if( !m_presetSelect || !m_presetRow )
+    return;
+
+  m_presetSelect->clear();
+  m_presetChoices.clear();
+  m_presetSelect->addItem( WString::tr("ssd-preset-choose") );
+  m_presetChoices.push_back( PresetChoice() );
+
+  // The user's own preset files, then those from installed packages (labelled with the package).
+  const vector<UserLibrary::Item> items = UserLibrary::items( "act_shield_setup" );
+  for( const UserLibrary::SourceKind kind : { UserLibrary::SourceKind::User, UserLibrary::SourceKind::Package } )
+  {
+    for( const UserLibrary::Item &item : items )
+    {
+      if( item.source.kind != kind )
+        continue;
+      const WString name = WString::fromUTF8( item.names.empty() ? SpecUtils::filename( item.found.path ) : item.names.front() );
+      m_presetSelect->addItem( (kind == UserLibrary::SourceKind::Package)
+                                ? WString::tr("ssd-preset-from-package").arg( name ).arg( WString::fromUTF8( item.source.label ) )
+                                : name );
+      PresetChoice choice;
+      choice.path = item.found.path;
+      m_presetChoices.push_back( choice );
+    }//for( loop over items )
+  }//for( user's, then packages' )
+
+#if( USE_DB_TO_STORE_SPECTRA )
+  // Setups saved in the database (before presets were files): still offered, but never saved to.
+  try
+  {
+    std::shared_ptr<DataBaseUtils::DbSession> sql = m_specViewer ? m_specViewer->sql() : nullptr;
+    if( sql && m_specViewer->user() )
+    {
+      DataBaseUtils::DbTransaction transaction( *sql );
+      const Wt::Dbo::collection<Wt::Dbo::ptr<ShieldingSourceModel>> models
+                    = sql->session()->find<ShieldingSourceModel>()
+                                     .where( "InterSpecUser_id = ?" ).bind( m_specViewer->user().id() )
+                                     .orderBy( "name" );
+      for( const Wt::Dbo::ptr<ShieldingSourceModel> &model : models )
+      {
+        m_presetSelect->addItem( WString::tr("ssd-preset-from-db").arg( model->name ) );
+        PresetChoice choice;
+        choice.dbId = model.id();
+        m_presetChoices.push_back( choice );
+      }
+      transaction.commit();
+    }//if( sql && user )
+  }catch( std::exception &e )
+  {
+    cerr << "ShieldingSourceDisplay::refreshPresets(): reading the database: " << e.what() << endl;
+  }
+#endif //#if( USE_DB_TO_STORE_SPECTRA )
+
+  m_presetSelect->setCurrentIndex( 0 );
+  m_presetRow->setHidden( m_presetChoices.size() <= 1 );
+}//void refreshPresets()
+
+
+void ShieldingSourceDisplay::presetSelected()
+{
+  const int index = m_presetSelect ? m_presetSelect->currentIndex() : -1;
+  if( (index <= 0) || (index >= static_cast<int>( m_presetChoices.size() )) )
+    return;
+
+  const PresetChoice choice = m_presetChoices[index];
+  if( !choice.path.empty() )
+  {
+    loadModelFromFile( choice.path, "Load Activity/Shielding preset." );
+    return;
+  }
+
+#if( USE_DB_TO_STORE_SPECTRA )
+  if( choice.dbId >= 0 )
+  {
+    Wt::Dbo::ptr<ShieldingSourceModel> model;
+    try
+    {
+      std::shared_ptr<DataBaseUtils::DbSession> sql = m_specViewer->sql();
+      DataBaseUtils::DbTransaction transaction( *sql );
+      model = sql->session()->load<ShieldingSourceModel>( choice.dbId );
+      transaction.commit();
+    }catch( std::exception &e )
+    {
+      passMessage( WString::tr("ssd-err-opening-db-model").arg( e.what() ), WarningWidget::WarningMsgHigh );
+      return;
+    }
+
+    ShieldSourceChange change( this, "Load Activity/Shielding preset." );
+    if( loadModelFromDb( model ) )
+      m_stateNeedsSaving = true;
+    else
+      change.m_pre_state.reset();
+  }//if( choice.dbId >= 0 )
+#endif
+}//void presetSelected()
+
+
+void ShieldingSourceDisplay::startSavePreset()
+{
+#if( USE_USER_LIBRARY )
+  SimpleDialog * const dialog = SimpleDialog::make( WString::tr("ssd-save-preset-title"), WString::tr("ssd-save-preset-msg") );
+  WLineEdit *edit = dialog->contents()->addNew<WLineEdit>();
+  edit->addStyleClass( "SsdPresetName" );
+  edit->setInline( false );
+  edit->setWidth( WLength( 100, WLength::Unit::Percentage ) );
+  edit->setPlaceholderText( WString::tr("ssd-save-preset-placeholder") );
+
+  // The name of the preset last loaded, as a starting point.
+  const int index = m_presetSelect ? m_presetSelect->currentIndex() : -1;
+  if( (index > 0) && (index < static_cast<int>( m_presetChoices.size() )) && !m_presetChoices[index].path.empty() )
+  {
+    string name = SpecUtils::filename( m_presetChoices[index].path );
+    if( SpecUtils::iends_with( name, ".act.shield.xml" ) )
+      name = name.substr( 0, name.size() - 15 );
+    edit->setText( WString::fromUTF8( name ) );
+  }
+  edit->setFocus();
+
+  WPushButton *save = dialog->addButton( WString::tr("Save"), WidgetUtils::ButtonRole::Affirm );
+  dialog->addButton( WString::tr("Cancel"), WidgetUtils::ButtonRole::Dismiss );
+
+  // The dialog can outlive this tool, so find the tool again when clicked.
+  auto do_save = [edit](){
+    InterSpec * const viewer = InterSpec::instance();
+    ShieldingSourceDisplay * const display = viewer ? viewer->shieldingSourceFit( false ) : nullptr;
+    const string name = SpecUtils::trim_copy( edit->text().toUTF8() );
+    if( display && !name.empty() )
+      display->savePreset( name, false );
+  };
+  save->clicked().connect( std::bind( do_save ) );
+  edit->enterPressed().connect( std::bind( [save](){ save->clicked().emit( Wt::WMouseEvent() ); } ) );
+#endif
+}//void startSavePreset()
+
+
+void ShieldingSourceDisplay::savePreset( const std::string &name, const bool overwrite )
+{
+#if( USE_USER_LIBRARY )
+  try
+  {
+    const string dir = SpecUtils::append_path( InterSpec::writableDataDirectory(), "act_shield_setups" );
+    const string filename = UserLibrary::sanitizeFileName( name, "preset" ) + ".act.shield.xml";
+    const string path = SpecUtils::append_path( dir, filename );
+
+    if( !overwrite && SpecUtils::is_file( path ) )
+    {
+      SimpleDialog * const dialog = SimpleDialog::make( WString::tr("ssd-save-preset-title"),
+                        WString::tr("ssd-save-preset-replace").arg( WString::fromUTF8( Wt::Utils::htmlEncode( filename ) ) ) );
+      WPushButton *replace = dialog->addButton( WString::tr("ssd-save-preset-replace-btn"), WidgetUtils::ButtonRole::Destructive );
+      dialog->addButton( WString::tr("Cancel"), WidgetUtils::ButtonRole::Dismiss );
+      replace->clicked().connect( std::bind( [name](){
+        InterSpec * const viewer = InterSpec::instance();
+        ShieldingSourceDisplay * const display = viewer ? viewer->shieldingSourceFit( false ) : nullptr;
+        if( display )
+          display->savePreset( name, true );
+      } ) );
+      return;
+    }//if( a preset of that name exists )
+
+    rapidxml::xml_document<char> doc;
+    serialize( &doc );
+    string xml;
+    rapidxml::print( std::back_inserter( xml ), doc, 0 );
+
+    if( SpecUtils::create_directory( dir ) == 0 )
+      throw runtime_error( "Could not create the folder '" + dir + "'" );
+
+    // Written to a temporary file, then renamed, so a failed write never leaves half a preset.
+    const string tmp_path = path + ".partial";
+    {
+#ifdef _WIN32
+      std::ofstream output( SpecUtils::convert_from_utf8_to_utf16( tmp_path ).c_str(), ios::out | ios::binary | ios::trunc );
+#else
+      std::ofstream output( tmp_path.c_str(), ios::out | ios::binary | ios::trunc );
+#endif
+      output << xml;
+      if( !output )
+        throw runtime_error( "Could not write '" + tmp_path + "'" );
+    }
+    SpecUtils::remove_file( path );
+    if( !SpecUtils::rename_file( tmp_path, path ) )
+    {
+      SpecUtils::remove_file( tmp_path );
+      throw runtime_error( "Could not write '" + path + "'" );
+    }
+
+    // Every tool listing presets re-reads (this one included, via the signal), then show the new one.
+    UserLibrary::notifyChanged();
+    if( m_specViewer )
+      m_specViewer->userLibraryChanged().emit();
+    else
+      refreshPresets();
+    for( size_t i = 0; i < m_presetChoices.size(); ++i )
+    {
+      if( SpecUtils::lexically_normalize_path( m_presetChoices[i].path ) == SpecUtils::lexically_normalize_path( path ) )
+        m_presetSelect->setCurrentIndex( static_cast<int>( i ) );
+    }
+
+    passMessage( WString::tr("ssd-save-preset-done").arg( WString::fromUTF8( Wt::Utils::htmlEncode( name ) ) ),
+                 WarningWidget::WarningMsgInfo );
+  }catch( std::exception &e )
+  {
+    passMessage( WString::tr("ssd-save-preset-error").arg( WString::fromUTF8( Wt::Utils::htmlEncode( string( e.what() ) ) ) ),
+                 WarningWidget::WarningMsgHigh );
+  }
+#endif
+}//void savePreset(...)
 
 
 void ShieldingSourceDisplay::modelUploadError( const ::int64_t size_tried )
@@ -6117,21 +8773,20 @@ void ShieldingSourceDisplay::startModelUpload()
   if( m_modelUploadWindow )
     return;
   
-  m_modelUploadWindow = new AuxWindow( WString::tr("ssd-import-model-window-title"),
+  m_modelUploadWindow = AuxWindow::make( WString::tr("ssd-import-model-window-title"),
                       (AuxWindowProperties::IsModal | AuxWindowProperties::TabletNotFullScreen) );
   
   WContainerWidget *contents = m_modelUploadWindow->contents();
-  WFileUpload *upload = new WFileUpload( contents );
+  WFileUpload *upload = contents->addNew<WFileUpload>();
   upload->setInline( false );
   
-  upload->uploaded().connect( boost::bind( &ShieldingSourceDisplay::finishModelUpload, this, upload ) );
-  upload->fileTooLarge().connect( boost::bind( &ShieldingSourceDisplay::modelUploadError, this,
-                                              boost::placeholders::_1 ) );
+  upload->uploaded().connect( this, [this, upload](){ finishModelUpload( upload ); } );
+  upload->fileTooLarge().connect( this, [this]( ::int64_t size ){ modelUploadError( size ); } );
   upload->changed().connect( upload, &WFileUpload::upload );
   
   
   WPushButton *button = m_modelUploadWindow->addCloseButtonToFooter( WString::tr("Cancel") );
-  button->clicked().connect( m_modelUploadWindow, &AuxWindow::hide );
+  button->clicked().connect( m_modelUploadWindow.get(), &AuxWindow::hide );
   
   m_modelUploadWindow->centerWindow();
   m_modelUploadWindow->disableCollapse();
@@ -6179,7 +8834,7 @@ void updateDescription( WSelectionBox *select,
   if( row < 0 )
     return;
   
-  QueryModel_t *querymodel = dynamic_cast<QueryModel_t *>( select->model() );
+  QueryModel_t *querymodel = dynamic_cast<QueryModel_t *>( select->model().get() );
   if( !querymodel )
     throw runtime_error( "updateDescription(...): invalid input" );
   
@@ -6243,7 +8898,7 @@ void ShieldingSourceDisplay::removeModelFromDb( WSelectionBox *selec1,
   if( !selec || row < 0 )
     return;
 
-  QueryModel_t *querymodel = dynamic_cast<QueryModel_t *>( selec->model() );  
+  QueryModel_t *querymodel = dynamic_cast<QueryModel_t *>( selec->model().get() );
   if( !querymodel )
     throw runtime_error( "removeModelFromDb(...): invalid input" );
   
@@ -6265,11 +8920,11 @@ void ShieldingSourceDisplay::removeModelFromDb( WSelectionBox *selec1,
   
   
   if( selec1 )
-    querymodel = dynamic_cast<QueryModel_t *>( selec1->model() );
+    querymodel = dynamic_cast<QueryModel_t *>( selec1->model().get() );
   if( querymodel )
     querymodel->reload();
   if( selec2 )
-    querymodel = dynamic_cast<QueryModel_t *>( selec2->model() );
+    querymodel = dynamic_cast<QueryModel_t *>( selec2->model().get() );
   if( querymodel )
     querymodel->reload();
 }//void ShieldingSourceDisplay::removeModelFromDb( WSelectionBox *selec )
@@ -6327,8 +8982,8 @@ void ShieldingSourceDisplay::finishLoadModelFromDatabase( WSelectionBox *first_s
   if( !selec )
     throw runtime_error( "finishLoadModelFromDatabase(...): invalid slection box" );
   
-  QueryModel_t *querymodel = dynamic_cast<QueryModel_t *>( selec->model() );
-  
+  QueryModel_t *querymodel = dynamic_cast<QueryModel_t *>( selec->model().get() );
+
   if( row < 0 )
     return;
   if( !querymodel )
@@ -6350,7 +9005,7 @@ void ShieldingSourceDisplay::finishLoadModelFromDatabase( WSelectionBox *first_s
 
 void ShieldingSourceDisplay::closeBrowseDatabaseModelsWindow()
 {
-  AuxWindow::deleteAuxWindow( m_modelDbBrowseWindow );
+  AuxWindow::deleteAuxWindow( m_modelDbBrowseWindow.get() );
   m_modelDbBrowseWindow = nullptr;
 }//void closeBrowseDatabaseModelsWindow();
 
@@ -6365,7 +9020,7 @@ void ShieldingSourceDisplay::startBrowseDatabaseModels()
   
   WTextArea *summary = NULL;
   WPushButton *accept = NULL, *cancel = NULL, *del = NULL;
-  m_modelDbBrowseWindow = new AuxWindow( WString::tr("ssd-prev-saved-window-title"),
+  m_modelDbBrowseWindow = AuxWindow::make( WString::tr("ssd-prev-saved-window-title"),
               (AuxWindowProperties::IsModal | AuxWindowProperties::TabletNotFullScreen) );
   m_modelDbBrowseWindow->finished().connect( this, &ShieldingSourceDisplay::closeBrowseDatabaseModelsWindow );
   
@@ -6379,10 +9034,10 @@ void ShieldingSourceDisplay::startBrowseDatabaseModels()
     summary->disable();
     accept = new WPushButton( WString::tr("Load") );
     accept->disable();
-  
+
     cancel = new WPushButton( WString::tr("Cancel") );
-    cancel->clicked().connect( m_modelDbBrowseWindow, &AuxWindow::hide );
-  
+    cancel->clicked().connect( m_modelDbBrowseWindow.get(), &AuxWindow::hide );
+
     del = new WPushButton( WString::tr("Delete") );
     del->setIcon( "InterSpec_resources/images/minus_min_white.png" );
     del->disable();
@@ -6412,9 +9067,9 @@ void ShieldingSourceDisplay::startBrowseDatabaseModels()
       if( !nfileprev[i] )
         continue;
       
-     	WSelectionBox *selection = new WSelectionBox();
+      WSelectionBox *selection = new WSelectionBox();
       selections[i] = selection;
-      QueryModel_t *model = new QueryModel_t( selection );
+      auto model = std::make_shared<QueryModel_t>();
       if( i == 0 )
         model->setQuery( dbmeas->modelsUsedWith.find() );
       else
@@ -6425,47 +9080,49 @@ void ShieldingSourceDisplay::startBrowseDatabaseModels()
       selection->setHeight( 100 );
       selection->setWidth( 320 );
       selection->setMaximumSize( 320, 100 );
-      selection->setSelectionMode( Wt::SingleSelection );
+      selection->setSelectionMode( SelectionMode::Single );
       
       const char *msg_key = ((i==0) ? "ssd-models-prev-for-fore"
                                 : "ssd-models-prev-saved");
-      WText *title = new WText( WString::tr(msg_key), contents );
+      WText *title = contents->addNew<WText>( WString::tr(msg_key) );
       title->setAttributeValue( "style", "font-weight:bold;" );
-      title->setMargin( (i?8:12), Wt::Top );
+      title->setMargin( (i?8:12), Wt::Side::Top );
       title->setInline( false );
       selection->setInline( false );
-      selection->setMargin( 3, Wt::Top );
-      selection->setMargin( 9, Wt::Left );
-      contents->addWidget( selection );
+      selection->setMargin( 3, Wt::Side::Top );
+      selection->setMargin( 9, Wt::Side::Left );
+      contents->addWidget( std::unique_ptr<WWidget>(selection) );
     }//for( size_t i = 0; i < 2; ++i )
   
     if( selections[0] )
     {
-      selections[0]->activated().connect( boost::bind( &updateDescription,
-                selections[0], selections[1], summary, accept, m_specViewer ) );
-      selections[0]->doubleClicked().connect(
-            boost::bind( &ShieldingSourceDisplay::finishLoadModelFromDatabase,
-                         this, selections[0], selections[1] ) );
-      accept->clicked().connect(
-              boost::bind( &ShieldingSourceDisplay::finishLoadModelFromDatabase,
-                           this, selections[0], selections[1] ) );
+      selections[0]->activated().connect( this, [sel0=selections[0], sel1=selections[1], summary, accept, specViewer=m_specViewer]( int ){
+        updateDescription( sel0, sel1, summary, accept, specViewer );
+      } );
+      selections[0]->doubleClicked().connect( this, [this, sel0=selections[0], sel1=selections[1]]( Wt::WMouseEvent ){
+        finishLoadModelFromDatabase( sel0, sel1 );
+      } );
+      accept->clicked().connect( this, [this, sel0=selections[0], sel1=selections[1]](){
+        finishLoadModelFromDatabase( sel0, sel1 );
+      } );
     }//if( selections[0] )
-    
+
     if( selections[1] )
     {
-      selections[1]->activated().connect( boost::bind( &updateDescription,
-                selections[1], selections[0], summary, accept, m_specViewer ) );
-      selections[1]->doubleClicked().connect(
-             boost::bind( &ShieldingSourceDisplay::finishLoadModelFromDatabase,
-                          this, selections[1], selections[0] ) );
-      accept->clicked().connect(
-             boost::bind( &ShieldingSourceDisplay::finishLoadModelFromDatabase,
-                          this, selections[1], selections[0] ) );
+      selections[1]->activated().connect( this, [sel1=selections[1], sel0=selections[0], summary, accept, specViewer=m_specViewer]( int ){
+        updateDescription( sel1, sel0, summary, accept, specViewer );
+      } );
+      selections[1]->doubleClicked().connect( this, [this, sel1=selections[1], sel0=selections[0]]( Wt::WMouseEvent ){
+        finishLoadModelFromDatabase( sel1, sel0 );
+      } );
+      accept->clicked().connect( this, [this, sel1=selections[1], sel0=selections[0]](){
+        finishLoadModelFromDatabase( sel1, sel0 );
+      } );
     }//if( selections[1] )
-    
-    del->clicked().connect(
-                        boost::bind( &ShieldingSourceDisplay::removeModelFromDb,
-                                       this, selections[0], selections[1] ) );
+
+    del->clicked().connect( this, [this, sel0=selections[0], sel1=selections[1]](){
+      removeModelFromDb( sel0, sel1 );
+    } );
     
     if( nfileprev[0] || nfileprev[1] )
     {
@@ -6473,37 +9130,37 @@ void ShieldingSourceDisplay::startBrowseDatabaseModels()
       title->setAttributeValue( "style", "font-weight:bold;margin-top:12px;" );
 
       WCheckBox *cb = new WCheckBox( WString::tr("ssd-cb-allow-del") );
-      
-      m_modelDbBrowseWindow->footer()->addWidget( cb );
-      
+
+      m_modelDbBrowseWindow->footer()->addWidget( std::unique_ptr<WWidget>(cb) );
+
       if( !m_specViewer->isMobile() )
       {
-        cb->setFloatSide(Left);
-        del->setFloatSide(Left);
+        cb->setFloatSide( Wt::Side::Left );
+        del->setFloatSide( Wt::Side::Left );
       }
-        
-      m_modelDbBrowseWindow->footer()->addWidget( del );
-        
+
+      m_modelDbBrowseWindow->footer()->addWidget( std::unique_ptr<WWidget>(del) );
+
       cb->checked().connect( del, &WPushButton::enable );
       cb->unChecked().connect( del, &WPushButton::disable );
-      m_modelDbBrowseWindow->footer()->addWidget( cancel );
+      m_modelDbBrowseWindow->footer()->addWidget( std::unique_ptr<WWidget>(cancel) );
 
-      m_modelDbBrowseWindow->footer()->addWidget( accept );
+      m_modelDbBrowseWindow->footer()->addWidget( std::unique_ptr<WWidget>(accept) );
 
       title->setInline( false );
       summary->setInline( false );
-      summary->setMargin( 3, Wt::Top );
-      summary->setMargin( 9, Wt::Left );
-      
-      contents->addWidget( title );
-      contents->addWidget( summary );
+      summary->setMargin( 3, Wt::Side::Top );
+      summary->setMargin( 9, Wt::Side::Left );
+
+      contents->addWidget( std::unique_ptr<WWidget>(title) );
+      contents->addWidget( std::unique_ptr<WWidget>(summary) );
     }else
     {
       WText *info = new WText( WString::tr("ssd-no-model-in-db") );
       info->setInline( false );
-      contents->addWidget( info );
-      contents->addWidget( cancel );
-      
+      contents->addWidget( std::unique_ptr<WWidget>(info) );
+      contents->addWidget( std::unique_ptr<WWidget>(cancel) );
+
       if( accept )
       {
         delete accept;
@@ -6513,6 +9170,11 @@ void ShieldingSourceDisplay::startBrowseDatabaseModels()
       {
         delete summary;
         summary = NULL;
+      }
+      if( del )  // not shown when there are no models to delete; would otherwise leak (unparented)
+      {
+        delete del;
+        del = NULL;
       }
     }//if( nfileprev[0] || nfileprev[1] )
     
@@ -6542,18 +9204,21 @@ void ShieldingSourceDisplay::startBrowseDatabaseModels()
     }//if( undoRedo && undoRedo->canAddUndoRedoNow() )
   }catch( std::exception &e )
   {
-    if( accept )
+    // Wt4: any of these buttons already added to the window's footer/contents are owned by it,
+    //  and deleteAuxWindow() below destroys them.  Only delete the ones still orphaned (no parent
+    //  yet, e.g. if we threw before adding them); deleting a parented one would double-free.
+    if( accept && !accept->parent() )
       delete accept;
-    if( cancel )
+    if( cancel && !cancel->parent() )
       delete cancel;
-    if( summary )
-     delete summary;
-    if( del )
+    if( summary && !summary->parent() )
+      delete summary;
+    if( del && !del->parent() )
       delete del;
-    
-    AuxWindow::deleteAuxWindow( m_modelDbBrowseWindow );
+
+    AuxWindow::deleteAuxWindow( m_modelDbBrowseWindow.get() );
     m_modelDbBrowseWindow = nullptr;
-    
+
     passMessage( WString::tr("ssd-err-creating-db-browser"), WarningWidget::WarningMsgHigh );
     cerr << "\n\nShieldingSourceDisplay::startBrowseDatabaseModels() caught: "
          << e.what() << endl << endl;
@@ -6626,7 +9291,7 @@ std::string ShieldingSourceDisplay::defaultModelDescription() const
 #if( USE_DB_TO_STORE_SPECTRA )
 void ShieldingSourceDisplay::closeSaveModelToDatabaseWindow()
 {
-  AuxWindow::deleteAuxWindow( m_modelDbSaveWindow );
+  AuxWindow::deleteAuxWindow( m_modelDbSaveWindow.get() );
   m_modelDbSaveWindow = nullptr;
 }//void closeSaveModelToDatabaseWindow()
 
@@ -6642,7 +9307,7 @@ void ShieldingSourceDisplay::startSaveModelToDatabase( bool prompt )
   if( m_modelDbSaveWindow )
     return;
   
-  m_modelDbSaveWindow = new AuxWindow( WString::tr("ssd-save-model-to-db-window-title"),
+  m_modelDbSaveWindow = AuxWindow::make( WString::tr("ssd-save-model-to-db-window-title"),
                   (AuxWindowProperties::IsModal
                    | AuxWindowProperties::TabletNotFullScreen
                    | AuxWindowProperties::DisableCollapse) );
@@ -6653,23 +9318,21 @@ void ShieldingSourceDisplay::startSaveModelToDatabase( bool prompt )
   m_modelDbSaveWindow->finished().connect( this, &ShieldingSourceDisplay::closeSaveModelToDatabaseWindow );
   m_modelDbSaveWindow->show();
  
-  WLabel *label = new WLabel( WString::tr("ssd-save-to-db-name"), contents );
+  WLabel *label = contents->addNew<WLabel>( WString::tr("ssd-save-to-db-name") );
   label->setInline( false );
 
-  WLineEdit *nameEdit = new WLineEdit( contents );
-  nameEdit->setAttributeValue( "ondragstart", "return false" );
+  WLineEdit *nameEdit = contents->addNew<WLineEdit>();
   nameEdit->setInline( false );
   if( m_modelInDb )
     nameEdit->setValueText( m_modelInDb->name );
 
   if( nameEdit->valueText().empty() )
     nameEdit->setValueText( defaultModelName() );
-  
-  label = new WLabel( WString::tr("ssd-save-to-db-desc"), contents );
+
+  label = contents->addNew<WLabel>( WString::tr("ssd-save-to-db-desc") );
   label->setInline( false );
-  
-  WLineEdit *descEdit = new WLineEdit( contents );
-  descEdit->setAttributeValue( "ondragstart", "return false" );
+
+  WLineEdit *descEdit = contents->addNew<WLineEdit>();
   descEdit->setInline( false );
   if( m_modelInDb )
     descEdit->setValueText( m_modelInDb->description );
@@ -6677,20 +9340,19 @@ void ShieldingSourceDisplay::startSaveModelToDatabase( bool prompt )
   if( descEdit->valueText().empty() )
     descEdit->setValueText( defaultModelDescription() );
   
-  nameEdit->enterPressed().connect( boost::bind( &WFormWidget::setFocus, descEdit, true ) );
+  nameEdit->enterPressed().connect( descEdit, [descEdit](){ descEdit->setFocus( true ); } );
   
   descEdit->setTextSize( 32 );
   nameEdit->setTextSize( 32 );
 
  
 
-  WPushButton *button = new WPushButton( WString::tr("Save"), m_modelDbSaveWindow->footer() );
+  WPushButton *button = m_modelDbSaveWindow->footer()->addNew<WPushButton>( WString::tr("Save") );
+  WidgetUtils::applyButtonRole( button, WidgetUtils::ButtonRole::Affirm );
   button->setIcon( "InterSpec_resources/images/disk2.png" );
   
-  button->clicked().connect(
-              boost::bind( &ShieldingSourceDisplay::finishGuiSaveModelToDatabase,
-                           this, nameEdit, descEdit ) );
-  descEdit->enterPressed().connect( boost::bind( &WFormWidget::setFocus, button, true ) );
+  button->clicked().connect( this, [this, nameEdit, descEdit](){ finishGuiSaveModelToDatabase( nameEdit, descEdit ); } );
+  descEdit->enterPressed().connect( button, [button](){ button->setFocus( true ); } );
   
   
   UndoRedoManager *undoRedo = UndoRedoManager::instance();
@@ -6722,9 +9384,9 @@ void ShieldingSourceDisplay::finishGuiSaveModelToDatabase( WLineEdit *name_edit,
   
   if( name_edit && name_edit->valueText().empty() )
   {
-    WText *txt = new WText( WString::tr("ssd-must-enter-name"), m_modelDbSaveWindow->contents() );
+    WText *txt = m_modelDbSaveWindow->contents()->addNew<WText>( WString::tr("ssd-must-enter-name") );
     txt->setInline( false );
-    txt->setAttributeValue( "style", "color:red;" );
+    txt->addStyleClass( "ErrorTxt" );
     return;
   }//if( name_edit && name_edit->valueText().empty() )
   
@@ -6781,8 +9443,7 @@ bool ShieldingSourceDisplay::finishSaveModelToDatabase( const Wt::WString &name,
       model = new ShieldingSourceModel();
       model->user = m_specViewer->user();
       model->serializeTime = WDateTime::currentDateTime();
-      m_modelInDb.reset( new ShieldingSourceModel() );
-      m_modelInDb = sql->session()->add( model );
+      m_modelInDb = sql->session()->add( std::unique_ptr<ShieldingSourceModel>(model) );
     }//if( m_modelInDb ) / else
     
     model = m_modelInDb.modify();
@@ -6817,11 +9478,11 @@ bool ShieldingSourceDisplay::finishSaveModelToDatabase( const Wt::WString &name,
       model->filesUsedWith.insert( dbmeas );
     
     transaction.commit();
-    m_saveAsNewModelInDb->enable();
+    if( m_saveAsNewModelInDb ) m_saveAsNewModelInDb->enable();
   }catch( std::exception & )
   {
     m_modelInDb.reset();
-    m_saveAsNewModelInDb->disable();
+    if( m_saveAsNewModelInDb ) m_saveAsNewModelInDb->disable();
     transaction.rollback();
     return false;
   }//try / catch
@@ -6852,8 +9513,8 @@ void ShieldingSourceDisplay::saveCloneModelToDatabase()
     if( utfname.size() > 255 )
       model->name.fromUTF8( utfname.substr(0,255) );
     
-    m_modelInDb = sql->session()->add( model );
-    
+    m_modelInDb = sql->session()->add( std::unique_ptr<ShieldingSourceModel>(model) );
+
     Dbo::ptr<UserFileInDb> dbmeas;
     try
     {
@@ -6868,7 +9529,7 @@ void ShieldingSourceDisplay::saveCloneModelToDatabase()
   }catch( std::exception &e )
   {
     m_modelInDb.reset();
-    m_saveAsNewModelInDb->disable();
+    if( m_saveAsNewModelInDb ) m_saveAsNewModelInDb->disable();
     cerr << "\n\nException caught in ShieldingSourceDisplay::saveCloneModelToDatabase(): "
          << e.what() << endl;
     transaction.rollback();
@@ -7007,7 +9668,22 @@ void ShieldingSourceDisplay::deSerializeShieldings( const std::vector<ShieldingS
     if( !select )
       continue;
     
-    select->fromShieldingInfo( info );
+    if( is_fixed_geom )
+    {
+      // A fixed-geometry DRF can't have trace (volumetric) or self-attenuating sources,
+      //  and is always spherical.  Strip them before building widgets so we don't trigger
+      //  the trace-source signal chain (which asserts !m_fixedGeometry).  Mirrors
+      //  ShieldingSelect::deSerialize( node, is_fixed_geom_det ).
+      ShieldingSourceFitCalc::ShieldingInfo fixedInfo = info;
+      fixedInfo.m_nuclideFractions_.clear();
+      fixedInfo.m_traceSources.clear();
+      fixedInfo.m_geometry = GammaInteractionCalc::GeometryType::Spherical;
+      select->fromShieldingInfo( fixedInfo );
+    }else
+    {
+      select->fromShieldingInfo( info );
+    }
+
     select->handleUserChangeForUndoRedoWorker( false );
 
 #if( PERFORM_DEVELOPER_CHECKS )
@@ -7029,28 +9705,25 @@ void ShieldingSourceDisplay::deSerializeShieldings( const std::vector<ShieldingS
 
 void ShieldingSourceDisplay::reset( const bool set_use_peaks_false )
 {
-  m_modifiedThisForeground = false;
   m_prevDistStr = "100 cm";
   m_distanceEdit->setValueText( m_prevDistStr );
+  m_prevOffset1Str = m_prevOffset2Str = "0 cm";
+  m_useOffsetCheck->setChecked( false );
+  m_offsetEdit1->setValueText( WString::fromUTF8(m_prevOffset1Str) );
+  m_offsetEdit2->setValueText( WString::fromUTF8(m_prevOffset2Str) );
+  // Offset row visibility is refreshed by the handleDetectorChanged() call at the end of reset().
   const vector<WWidget *> shieldings = m_shieldingSelects->children();
   for( WWidget *child : shieldings )
   {
-    const ShieldingSelect *select = dynamic_cast<ShieldingSelect *>( child );
-    if( select )
-      delete select;
+    // Wt4: m_shieldingSelects owns each child via a unique_ptr - `delete` would double-free.
+    if( dynamic_cast<ShieldingSelect *>( child ) )
+      m_shieldingSelects->removeWidget( child );
   }//for( WWebWidget *child : shieldings )
   
+  m_embeddedSetupXml.clear();
+
   if( set_use_peaks_false )
-  {
-    for( int peakn = 0; peakn < m_peakModel->rowCount(); ++peakn )
-    {
-      WModelIndex index = m_peakModel->index( peakn,
-                                             PeakModel::kUseForShieldingSourceFit );
-      const PeakModel::PeakShrdPtr &peak = m_peakModel->peak( index );
-      if( peak->useForShieldingSourceFit() )
-        m_peakModel->setData( index, false );
-    }//for( int peakn = 0; peakn < m_peakModel->rowCount(); ++peakn )
-  }//if( set_use_peaks_false )
+    m_peakModel->setAllPeaksUseForShieldingSourceFit( false );
   
   //We shouldnt actually need the next line
 //  m_sourceModel->repopulateIsotopes();
@@ -7060,14 +9733,20 @@ void ShieldingSourceDisplay::reset( const bool set_use_peaks_false )
 
 void ShieldingSourceDisplay::newForegroundSet()
 {
-  m_modifiedThisForeground = false;
+  m_skipBackgroundPeakCheck = false;
 }//void newForegroundSet()
 
 
-bool ShieldingSourceDisplay::userChangedDuringCurrentForeground() const
+bool ShieldingSourceDisplay::stateNeedsSaving() const
 {
-  return m_modifiedThisForeground;
-}//bool userChangedDuringCurrentForeground() const;
+  return m_stateNeedsSaving;
+}//bool stateNeedsSaving() const
+
+
+void ShieldingSourceDisplay::markStateSaved()
+{
+  m_stateNeedsSaving = false;
+}//void markStateSaved()
 
 
 void ShieldingSourceDisplay::deSerialize( const rapidxml::xml_node<char> *base_node,
@@ -7084,7 +9763,7 @@ void ShieldingSourceDisplay::deSerialize( const rapidxml::xml_node<char> *base_n
   
   
   ShieldingSourceDisplayState state;
-  state.deSerialize( base_node, m_materialDB );
+  state.deSerialize( base_node );
   
   deSerialize( state, flags );
 }//void deSerialize( const rapidxml::xml_node<char> *base_node )
@@ -7097,7 +9776,10 @@ void ShieldingSourceDisplay::deSerialize( const ShieldingSourceDisplayState &sta
   
   if( !state.config )
     throw runtime_error( "ShieldingSourceDisplay::deSerialize: somehow ShieldingSourceDisplayState::config is invalid");
-  
+
+  // Drop any in-progress values first, so they cant be "restored" over the loaded model later.
+  restorePreFitValues();
+
   ShieldingSourceFitCalc::ShieldingSourceFitOptions options = state.config->options;
   
   options.background_peak_subtract = (options.background_peak_subtract
@@ -7106,7 +9788,7 @@ void ShieldingSourceDisplay::deSerialize( const ShieldingSourceDisplayState &sta
   m_multithread_computation = options.multithread_self_atten;
   m_photopeak_cluster_sigma = options.photopeak_cluster_sigma;
   
-  const bool update_use_peaks = flags.testFlag(DeserializeOptions::UpdatePeaksUseForFittingFromState);
+  const bool update_use_peaks = bool( flags & DeserializeOptions::UpdatePeaksUseForFittingFromState );
   
   //clear out the GUI
   reset( update_use_peaks );
@@ -7125,19 +9807,59 @@ void ShieldingSourceDisplay::deSerialize( const ShieldingSourceDisplayState &sta
   m_backgroundPeakSub->setChecked( options.background_peak_subtract );
   m_sameIsotopesAge->setChecked( options.same_age_isotopes );
   m_decayCorrect->setChecked( options.account_for_decay_during_meas );
+
+  // Restore the detector-efficiency-uncertainty method (a restore is authoritative - mark the
+  //  first-load default as already applied so it never clobbers the restored choice), then
+  //  re-evaluate the row's visibility against the current DRF.
+  m_drfUncertMethodDefaultApplied = true;
+  m_drfUncertMethodCombo->setCurrentIndex( static_cast<int>( options.drf_uncert_method ) );
+  m_lastDrfUncertMethodIndex = m_drfUncertMethodCombo->currentIndex();  //else the next user change undoes to a stale index
+  m_drfUncertAssumedCb->setChecked( options.drf_uncert_include_assumed );
+  updateDrfUncertMethodAvailability();
+  setVolEffMethodIndex( static_cast<int>( options.volumetric_eff_method ) );
+  m_lastVolEffMethodIndex = m_volEffMethodCombo->currentIndex();  //else the next user change undoes to a stale index
+  updateVolEffMethodAvailability();
+  setBackDecaySpec( options.back_decay );
+  setRandomSumSpec( options.random_sum );
   m_showChiOnChart->setChecked( state.showChiOnChart );
   m_chi2Plot->setShowChi( state.showChiOnChart );
-  string dist_str = PhysicalUnits::printToBestLengthUnits( state.config->distance, 6 );
+  string dist_str = PhysicalUnits::printToBestLengthUnitsCompact( state.config->distance );  //e.g. "1 m", not "1.000000 m"
   m_distanceEdit->setValueText( WString::fromUTF8(dist_str) );
   m_prevDistStr = dist_str;
   
+  auto offset_to_text = []( const double value ) -> string {
+    if( value == 0.0 )
+      return "0 cm";
+    const string txt = PhysicalUnits::printToBestLengthUnits( fabs(value), 3 );
+    return (value < 0.0) ? ("-" + txt) : txt;
+  };
+  m_prevOffset1Str = offset_to_text( state.config->source_offsets[0] );
+  m_prevOffset2Str = offset_to_text( state.config->source_offsets[1] );
+  m_offsetEdit1->setValueText( WString::fromUTF8(m_prevOffset1Str) );
+  m_offsetEdit2->setValueText( WString::fromUTF8(m_prevOffset2Str) );
+  // The checkbox state isn't serialized separately: a stored non-zero offset means
+  //  offsets were enabled.  Offset labels/visibility are applied by the
+  //  handleDetectorChanged() call below (which runs updateOffsetVisibility()).
+  m_useOffsetCheck->setChecked( (state.config->source_offsets[0] != 0.0)
+                                || (state.config->source_offsets[1] != 0.0) );
+
   if( update_use_peaks && !state.peaks.empty() )
     deSerializePeaksToUse( state.peaks );
   m_sourceModel->repopulateIsotopes();
   deSerializeSourcesToFitFor( state.config->sources );
   deSerializeShieldings( state.config->shieldings );
   
-  m_modifiedThisForeground = true;
+  m_stateNeedsSaving = true;
+
+  // The restored state is authoritative: don't let a previously displayed embedded scene be
+  //  "restored" over it.  (If the DRF embeds a scene, handleDetectorChanged() drops the restored
+  //  layers - states saved before 2026-09-29 serialized the scene's layers - and shows the scene.)
+  m_embeddedSetupXml.clear();
+
+  // Restored only now that distance and shieldings are: the availability gate (evaluated in
+  //  handleDetectorChanged() below) depends on them, and against reset()'s default 100 cm with no
+  //  shielding it would uncheck the box.
+  m_correctForCascade->setChecked( options.correct_for_cascade_summing );
 
   // Make sure if DRF is fixed/not-fixed, that the GUI state will be consistent with this
   //  (it may not have been the same when serialized)
@@ -7157,6 +9879,10 @@ void ShieldingSourceDisplay::deSerialize( const ShieldingSourceDisplayState &sta
 
 ShieldingSourceDisplay::ShieldingSourceDisplayState ShieldingSourceDisplay::serialize()
 {
+  // In-progress fit values must never be saved, or recorded as an undo state; a running fit shows
+  //  them again at its next update.
+  restorePreFitValues();
+
   ShieldingSourceDisplayState state;
   state.versionMajor = ShieldingSourceDisplay::sm_xmlSerializationMajorVersion;
   state.versionMinor = ShieldingSourceDisplay::sm_xmlSerializationMinorVersion;
@@ -7168,11 +9894,13 @@ ShieldingSourceDisplay::ShieldingSourceDisplayState ShieldingSourceDisplay::seri
   const std::string dist_text = m_distanceEdit->valueText().toUTF8();
   try
   {
-    config->distance = PhysicalUnits::stringToDistance( dist_text );
+    config->distance = PhysicalUnits::stringToSignedDistance( dist_text );
   }catch( const std::exception & )
   {
     config->distance = 0.0;
   }
+
+  sourceOffsets( config->source_offsets[0], config->source_offsets[1] );
 
   const vector<WWidget *> shielding_widgets = m_shieldingSelects->children();
   config->shieldings.reserve( shielding_widgets.size() );
@@ -7223,14 +9951,14 @@ ShieldingSourceDisplay::ShieldingSourceDisplayState ShieldingSourceDisplay::seri
       auto fcnAndPars = shieldingFitnessFcn();
       
       std::shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn> &chi2Fcn = fcnAndPars.first;
-      ROOT::Minuit2::MnUserParameters &inputPrams = fcnAndPars.second;
+      ShieldingSourceFitCalc::FitParameters &inputPrams = fcnAndPars.second;
       
-      const unsigned int ndof = inputPrams.VariableParameters();
-      const vector<double> params = inputPrams.Params();
-      const vector<double> errors = inputPrams.Errors();
+      const unsigned int ndof = inputPrams.numVariable();
+      const vector<double> params = inputPrams.values();
+      const vector<double> errors = inputPrams.stepSizes();
       GammaInteractionCalc::ShieldingSourceChi2Fcn::NucMixtureCache mixcache;
       const vector<GammaInteractionCalc::PeakResultPlotInfo> chis
-      = chi2Fcn->energy_chi_contributions( params, errors, mixcache, nullptr, nullptr );
+      = chi2Fcn->energy_chi_contributions( params, errors, mixcache );
       
       if( chis.size() )
       {
@@ -7381,14 +10109,14 @@ ShieldingSelect *ShieldingSourceDisplay::addShielding( ShieldingSelect *before,
   if( addUndoRedo )
     state_undo_creator = make_unique<ShieldSourceChange>( this, "Add Shielding" );
   
-  m_modifiedThisForeground = true;
+  m_stateNeedsSaving = true;
   
-  ShieldingSelect *select = new ShieldingSelect( m_materialDB, m_sourceModel, m_materialSuggest, this );
+  ShieldingSelect *select = new ShieldingSelect( m_sourceModel, this );
 
   if( before && m_shieldingSelects->indexOf(before) >= 0 )
-    m_shieldingSelects->insertBefore( select, before );
+    m_shieldingSelects->insertBefore( std::unique_ptr<WWidget>(select), before );
   else
-    m_shieldingSelects->addWidget( select );
+    m_shieldingSelects->addWidget( std::unique_ptr<WWidget>(select) );
   
   select->setGeometry( geometry() );
   
@@ -7396,10 +10124,8 @@ ShieldingSelect *ShieldingSourceDisplay::addShielding( ShieldingSelect *before,
   select->setFixedGeometry( det && det->isFixedGeometry() );
   
   
-  select->addShieldingBefore().connect( boost::bind( &ShieldingSourceDisplay::doAddShieldingBefore,
-                                                    this, boost::placeholders::_1 ) );
-  select->addShieldingAfter().connect( boost::bind( &ShieldingSourceDisplay::doAddShieldingAfter,
-                                                   this, boost::placeholders::_1 ) );
+  select->addShieldingBefore().connect( this, [this]( ShieldingSelect *sel ){ doAddShieldingBefore( sel ); } );
+  select->addShieldingAfter().connect( this, [this]( ShieldingSelect *sel ){ doAddShieldingAfter( sel ); } );
   
   //connect up signals of select and such
   select->m_arealDensityEdit->valueChanged().connect( this, &ShieldingSourceDisplay::updateChi2Chart );
@@ -7412,22 +10138,30 @@ ShieldingSelect *ShieldingSourceDisplay::addShielding( ShieldingSelect *before,
   select->materialModified().connect( this, &ShieldingSourceDisplay::materialModifiedCallback );
   select->materialChanged().connect( this, &ShieldingSourceDisplay::materialChangedCallback );
 
-  select->addingIsotopeAsSource().connect( boost::bind(
-      &ShieldingSourceDisplay::isotopeIsBecomingVolumetricSourceCallback, this,
-      select, boost::placeholders::_1, boost::placeholders::_2 ) );
-  select->removingIsotopeAsSource().connect( boost::bind(
-      &ShieldingSourceDisplay::isotopeRemovedAsVolumetricSourceCallback, this,
-      select, boost::placeholders::_1, boost::placeholders::_2 ) );
-  select->activityFromVolumeNeedUpdating().connect( boost::bind(
-      &ShieldingSourceDisplay::updateActivityOfShieldingIsotope, this,
-      boost::placeholders::_1, boost::placeholders::_2 ) );
+  select->addingIsotopeAsSource().connect( this, [this, select]( const SandiaDecay::Nuclide *nuc, ShieldingSourceFitCalc::ModelSourceType type ){
+    isotopeIsBecomingVolumetricSourceCallback( select, nuc, type );
+  } );
+  select->removingIsotopeAsSource().connect( this, [this, select]( const SandiaDecay::Nuclide *nuc, ShieldingSourceFitCalc::ModelSourceType type ){
+    isotopeRemovedAsVolumetricSourceCallback( select, nuc, type );
+  } );
+  select->activityFromVolumeNeedUpdating().connect( this, [this]( ShieldingSelect *sel, const SandiaDecay::Nuclide *nuc ){
+    updateActivityOfShieldingIsotope( sel, nuc );
+  } );
 
   
   Signal<ShieldingSelect *, shared_ptr<const string>, shared_ptr<const string>> &
       undoSignal = select->userChangedStateSignal();
-  undoSignal.connect( boost::bind(
-              &ShieldingSourceDisplay::handleShieldingUndoRedoPoint, this,
-              boost::placeholders::_1, boost::placeholders::_2, boost::placeholders::_3 ) );
+  undoSignal.connect( this, [this]( ShieldingSelect *sel,
+                              shared_ptr<const string> prev,
+                              shared_ptr<const string> curr ){
+    handleShieldingUndoRedoPoint( sel, prev, curr );
+    updateFixedGeomMcAvailability();  //e.g., a "Fit" checkbox was toggled
+    // Any user change to a shielding (including toggling a "Fit" checkbox for thickness / AN / AD,
+    //  which doesn't fire materialModified()) should refresh the chart and, in live mode, kick off
+    //  a re-fit.  updateChi2Chart() -> markModelChanged() does both; it's debounced so the extra
+    //  call when a change also fired materialModified() is harmless.
+    updateChi2Chart();
+  } );
   
   
   handleShieldingChange();
@@ -7442,7 +10176,7 @@ ShieldingSelect *ShieldingSourceDisplay::addShielding( ShieldingSelect *before,
 
 void ShieldingSourceDisplay::addSourceIsotopesToShieldings( Wt::WModelIndex, int firstRow, int lastRow )
 {
-//  m_modifiedThisForeground = true;
+//  m_stateNeedsSaving = true;
   
   firstRow = max( 0, firstRow );
   lastRow = min( lastRow, m_sourceModel->rowCount() );
@@ -7472,7 +10206,7 @@ void ShieldingSourceDisplay::addSourceIsotopesToShieldings( Wt::WModelIndex, int
 
 void ShieldingSourceDisplay::removeSourceIsotopesFromShieldings( Wt::WModelIndex, int firstRow, int lastRow )
 {
-//  m_modifiedThisForeground = true;
+//  m_stateNeedsSaving = true;
   
   const int nrow = m_sourceModel->rowCount();
   if( firstRow<0 || firstRow>lastRow || lastRow<0 || lastRow>=nrow )
@@ -7513,7 +10247,7 @@ void ShieldingSourceDisplay::materialModifiedCallback( ShieldingSelect *select )
   }//if( !select )
 
   
-  m_modifiedThisForeground = true;
+  m_stateNeedsSaving = true;
   
   //I meant to do some more work here, but dont recall what
 
@@ -7533,7 +10267,7 @@ void ShieldingSourceDisplay::materialChangedCallback( ShieldingSelect *select )
   //The select has already removed any isotopes as sources which arent in the
   //  current material, however, we have to add in all other candidate isotopes
 
-  m_modifiedThisForeground = true;
+  m_stateNeedsSaving = true;
   
   const int nrow = m_sourceModel->rowCount();
   for( int row = 0; row < nrow; ++row )
@@ -7693,7 +10427,7 @@ void ShieldingSourceDisplay::isotopeIsBecomingVolumetricSourceCallback(
       // Sync the model up so fitting activity is same as trace-source widget
       const bool fitAct = caller->fitTraceSourceActivity(nuc);
       WModelIndex fitActIndex = m_sourceModel->index( nuc, SourceFitModel::kFitActivity );
-      m_sourceModel->setData( fitActIndex, fitAct, Wt::CheckStateRole );
+      m_sourceModel->setData( fitActIndex, fitAct, Wt::ItemDataRole::Checked );
       break;
     }
   }//switch( type )
@@ -7724,6 +10458,9 @@ void ShieldingSourceDisplay::isotopeIsBecomingVolumetricSourceCallback(
   //Update activity displayed
   updateActivityOfShieldingIsotope( caller, nuc );
 
+  //A volumetric source now exists: refresh the volumetric-efficiency method + MC-button availability/indicator.
+  updateFixedGeomMcAvailability();  //also refreshes the volumetric-efficiency method
+
   //Update the Chi2
   updateChi2Chart();
 }//isotopeIsBecomingVolumetricSourceCallback(...)
@@ -7747,7 +10484,10 @@ void ShieldingSourceDisplay::isotopeRemovedAsVolumetricSourceCallback(
     if( select )
       select->setTraceSourceBtnStatus();
   }//for( WWidget *widget : children )
-  
+
+  //A volumetric source may no longer exist: refresh the volumetric-efficiency method + MC-button availability.
+  updateFixedGeomMcAvailability();  //also refreshes the volumetric-efficiency method
+
   //Update the Chi2
   updateChi2Chart();
 }//isotopeRemovedAsVolumetricSourceCallback(...)
@@ -7883,29 +10623,37 @@ void ShieldingSourceDisplay::removeShielding( ShieldingSelect *select )
 
   ShieldSourceChange state_undo_creator( this, "Remove Shielding" );
   
-  m_modifiedThisForeground = true;
+  m_stateNeedsSaving = true;
   
   bool foundShielding = false;
-  const vector<WWidget *> &children = m_shieldingSelects->children();
+  // Iterate a copy and pointer-compare (don't dynamic_cast every entry): we mutate the live
+  //  children() below, and `select` is the widget we were handed.
+  const vector<WWidget *> children = m_shieldingSelects->children();
   for( WWidget *widget : children )
   {
-    ShieldingSelect *shielding = dynamic_cast<ShieldingSelect *>( widget );
-    if( shielding == select )
+    if( widget == select )
     {
-      delete shielding;
+      // Wt4: m_shieldingSelects owns this child via a unique_ptr (so `delete` would double-free),
+      //  AND we are currently inside `select`'s own remove() signal emission - destroying it now
+      //  would free that signal while it is still emitting (use-after-free).  So detach it from the
+      //  container now (so the model/UI updates immediately) but defer its destruction to the next
+      //  event-loop iteration, by which time the emit has unwound.
+      WidgetUtils::removeWidgetLater( m_shieldingSelects, widget );
       handleShieldingChange();
       foundShielding = true;
       break;
-    }//if( shielding == select )
+    }//if( widget == select )
   }//for( WWidget *widget : children )
 
-  // Now go through and update if we can add a trace source to the other shieldings
-  for( WWidget *widget : children )
+  // Now go through and update if we can add a trace source to the other shieldings (re-fetch the
+  //  live children, which no longer includes the just-removed one).
+  const vector<WWidget *> remaining = m_shieldingSelects->children();
+  for( WWidget *widget : remaining )
   {
     ShieldingSelect *shielding = dynamic_cast<ShieldingSelect *>( widget );
     if( shielding )
       shielding->setTraceSourceBtnStatus();
-  }//for( WWidget *widget : children )
+  }//for( WWidget *widget : remaining )
   
   assert( foundShielding );
   if( !foundShielding )
@@ -7919,46 +10667,472 @@ void ShieldingSourceDisplay::removeShielding( ShieldingSelect *select )
 
 
 
-void ShieldingSourceDisplay::setWidgetStateForFitStarting()
+void ShieldingSourceDisplay::setFitMessage( const WString &msg, const FitMsgType type )
 {
-  m_fitModelButton->hide();
+  if( !m_fitMessage )
+    return;
+
+  if( (type == FitMsgType::None) || msg.empty() )
+  {
+    clearFitMessage();
+    return;
+  }
+
+  m_fitMessage->removeStyleClass( "FitMsgInfo" );
+  m_fitMessage->removeStyleClass( "FitMsgWarn" );
+  m_fitMessage->removeStyleClass( "FitMsgError" );
+
+  const char *cls = "FitMsgInfo";
+  switch( type )
+  {
+    case FitMsgType::None:    case FitMsgType::Info: cls = "FitMsgInfo";  break;
+    case FitMsgType::Warning:                        cls = "FitMsgWarn";  break;
+    case FitMsgType::Error:                          cls = "FitMsgError"; break;
+  }//switch( type )
+
+  m_fitMessage->addStyleClass( cls );
+  m_fitMessage->setText( msg );
+  m_fitMessage->show();
+}//void setFitMessage( const WString &msg, const FitMsgType type )
+
+
+void ShieldingSourceDisplay::clearFitMessage()
+{
+  if( !m_fitMessage )
+    return;
+  m_fitMessage->setText( "" );
+  m_fitMessage->hide();
+}//void clearFitMessage()
+
+
+bool ShieldingSourceDisplay::autoFitEnabled() const
+{
+  return UserPreferences::preferenceValue<bool>( "AutoActShieldFit", m_specViewer );
+}//bool autoFitEnabled() const
+
+
+void ShieldingSourceDisplay::markModelChanged()
+{
+  // Ignore changes during construction/deserialization (m_autoFitArmed) and changes we cause
+  //  ourselves while writing fit results back into the model (m_applyingFitResults).
+  if( !m_autoFitArmed || m_applyingFitResults )
+    return;
+
+  if( m_fitInProgress )
+    m_modelChangedDuringFit = true;
+
+  // The user changed a fit input, so the model should be saved for the displayed samples.  (Peaks
+  //  changing because other samples are displayed also land here, but InterSpec calls
+  //  markStateSaved() right after the swap; see InterSpec::reloadToolStatesForDisplayedForeground().)
+  m_stateNeedsSaving = true;
+
+  if( autoFitEnabled() )
+  {
+    // Live mode: (re)start the debounce timer so rapid edits collapse into a single (re)launch.
+    if( m_autoFitTimer )
+    {
+      m_autoFitTimer->stop();
+      m_autoFitTimer->start();
+    }
+  }else
+  {
+    // Manual mode: flag the button so the user knows the showing results are now stale.
+    m_modelNeedsFit = true;
+    updateFitButtonState();
+  }
+}//void markModelChanged()
+
+
+void ShieldingSourceDisplay::startAutoFit()
+{
+  if( !autoFitEnabled() )
+    return;
+
+  // doModelFit() cancels/supersedes any in-flight fit itself (see its top), so we just launch.
+  //  The superseded fit's eventual result is dropped by the epoch guard in its gui_updater.
+  const std::shared_ptr<ShieldingSourceFitCalc::ModelFitResults> res
+        = doModelFit( true /*fitInBackground*/, false /*checkForMissingBackPeaks*/, true /*autoTriggered*/ );
+
+  // If the relaunch couldn't start (e.g., the edit left the model invalid), restore the idle button
+  //  so it isn't stuck on "Updating…".
+  if( !res && m_fitInProgress )
+    setWidgetStateForFitBeingDone();
+  else if( !res )
+    updateFitButtonState();
+}//void startAutoFit()
+
+
+void ShieldingSourceDisplay::updateFitButtonState()
+{
+  if( !m_fitModelButton || !m_fitSplitButton )
+    return;
+
+  const bool autoMode = autoFitEnabled();
+  const bool phone = (m_specViewer && m_specViewer->isPhone());
+  // A pending live relaunch (debounce timer running, e.g., after a stale fit was discarded) is not
+  //  "Up to date".
+  const bool working = m_fitInProgress || (autoMode && m_autoFitTimer && m_autoFitTimer->isActive());
+
+  // Keep the dropdown menu's check marks in sync with the current mode (the preference is the
+  //  authoritative source - this corrects the WMenuItem's own click-toggle behavior too).
+  if( m_autoFitItem )
+    m_autoFitItem->setChecked( autoMode );
+  if( m_manualFitItem )
+    m_manualFitItem->setChecked( !autoMode );
+
+  // Reset the state classes we manage, then apply the one for the current mode/state.  On phone
+  //  the same classes drive a *compact* footer pill (icon-only) via the .SsdFitBar CSS, so the
+  //  text is left empty for the icon states and short ("Fit") for manual idle.
+  m_fitModelButton->removeStyleClass( "FitLive" );
+  m_fitModelButton->removeStyleClass( "FitUpToDate" );
+  m_fitModelButton->removeStyleClass( "FitUpdating" );
+  m_fitModelButton->removeStyleClass( "FitNeeded" );
+
+  if( working )
+  {
+    // Working: a pulsing "Updating…" pill (desktop/auto) or just a spinner glyph (phone).
+    m_fitModelButton->addStyleClass( "FitLive" );
+    m_fitModelButton->addStyleClass( "FitUpdating" );
+    m_fitModelButton->setText( phone ? WString() : WString::tr("ssd-fit-updating") );
+  }else if( autoMode )
+  {
+    // Live + idle: green "Up to date" pill (desktop) or just the green status dot (phone).
+    m_fitModelButton->addStyleClass( "FitLive" );
+    m_fitModelButton->addStyleClass( "FitUpToDate" );
+    m_fitModelButton->setText( phone ? WString() : WString::tr("ssd-fit-up-to-date") );
+  }else
+  {
+    // Manual idle: the action button performs the fit; flag it when the showing results are stale.
+    m_fitModelButton->setText( phone ? WString::tr("ssd-phone-fit-btn")
+                                     : WString::tr("ssd-perform-fit-btn") );
+    if( m_modelNeedsFit )
+      m_fitModelButton->addStyleClass( "FitNeeded" );
+  }
+
+  // Set a state class on the WSplitButton container so both halves (action + dropdown caret) read as
+  //  one cohesive pill (see .SsdFitSplit CSS - phone: .SsdPhone scope; desktop: .FitActions scope):
+  //  working while fitting, green+● when live & up-to-date, default when manual.  Set on both phone
+  //  and desktop (desktop previously had a disjoint grey caret in the live states).
+  if( m_fitSplitButton )
+  {
+    m_fitSplitButton->toggleStyleClass( "SsdFitWorking", working );
+    m_fitSplitButton->toggleStyleClass( "SsdFitLiveOk", !working && autoMode );
+    m_fitSplitButton->toggleStyleClass( "SsdFitManual", !working && !autoMode );
+    // Manual + stale: accent the WHOLE split button (action half + dropdown caret) via one ring on
+    //  the container, instead of just the action half (which read as discontinuous from the caret).
+    m_fitSplitButton->toggleStyleClass( "SsdFitNeeded", m_modelNeedsFit && !m_fitInProgress && !autoMode );
+  }
+
+  // Keep the phone bottom bar (distance chip / activity strip / warning pill) in sync.
+  updatePhoneFitBar();
+}//void updateFitButtonState()
+
+
+void ShieldingSourceDisplay::handleAutoFitPrefChanged( bool enabled )
+{
+  if( enabled )
+  {
+    // Entering live mode: if there were pending manual-mode edits, fit now.
+    const bool wasStale = m_modelNeedsFit;
+    m_modelNeedsFit = false;
+    updateFitButtonState();
+    if( wasStale )
+      markModelChanged();  // schedules the debounced auto-fit
+  }else
+  {
+    // Entering manual mode: cancel any pending debounce (an in-flight fit is left to finish).
+    if( m_autoFitTimer )
+      m_autoFitTimer->stop();
+    updateFitButtonState();
+  }
+}//void handleAutoFitPrefChanged( bool enabled )
+
+
+Wt::WContainerWidget *ShieldingSourceDisplay::createPhoneFitBar()
+{
+  WContainerWidget *bar = new WContainerWidget();
+  bar->addStyleClass( "SsdFitBar" );
+
+  // Left: pinned, accent-tinted distance chip - tap to jump to the Physical tab + focus distance.
+  m_phoneDistChip = bar->addNew<WPushButton>();
+  m_phoneDistChip->addStyleClass( "SsdDistChip" );
+  m_phoneDistChip->setTextFormat( TextFormat::XHTML );
+  HelpSystem::attachToolTipOn( m_phoneDistChip, WString::tr("ssd-phone-dist-tt"), true );
+  m_phoneDistChip->clicked().connect( this, &ShieldingSourceDisplay::showPhoneDistanceInput );
+
+  // Middle: a horizontally-scrollable strip of fitted-activity chips (stays visible during a fit,
+  //  showing the latest values; the right-edge fade cues that more may be off-screen).  Tapping it
+  //  opens the full results sheet.
+  m_phoneActStrip = bar->addNew<WContainerWidget>();
+  m_phoneActStrip->addStyleClass( "SsdActStrip" );
+  m_phoneActStrip->clicked().connect( this, &ShieldingSourceDisplay::showPhoneFitResults );
+
+  // Amber warning pill (shown when the last fit had warnings or a large deviation).
+  m_phoneWarnPill = bar->addNew<WPushButton>();
+  m_phoneWarnPill->addStyleClass( "SsdWarnPill" );
+  m_phoneWarnPill->setTextFormat( TextFormat::XHTML );
+  m_phoneWarnPill->clicked().connect( this, &ShieldingSourceDisplay::showPhoneFitResults );
+  m_phoneWarnPill->hide();
+
+  // Right: the (shared) fit split-button - on phone it is the primary fit control and lives here in
+  //  the footer (not in the Options tab).  Its compact appearance is driven by updateFitButtonState()
+  //  + the .SsdFitBar CSS: a "Fit" button (manual), a spinner (while fitting), or a green dot +
+  //  Live/Manual dropdown (auto).  m_fitModelButton == m_fitSplitButton->actionButton().
+  //  (The "SsdFitSplit" class is added once at construction.)
+  bar->addWidget( std::unique_ptr<WWidget>(m_fitSplitButton) );
+
+  // Whenever the source model changes (incl. a finished fit writing results back), refresh the
+  //  activity strip; this keeps the chips current independent of the fit-button state path.
+  m_sourceModel->dataChanged().connect( this, &ShieldingSourceDisplay::updatePhoneFitBar );
+  m_sourceModel->rowsInserted().connect( this, &ShieldingSourceDisplay::updatePhoneFitBar );
+  m_sourceModel->rowsRemoved().connect( this, &ShieldingSourceDisplay::updatePhoneFitBar );
+  m_sourceModel->modelReset().connect( this, &ShieldingSourceDisplay::updatePhoneFitBar );
+
+  return bar;
+}//Wt::WContainerWidget *createPhoneFitBar()
+
+
+void ShieldingSourceDisplay::updatePhoneFitBar()
+{
+  if( !m_phoneFitBar )
+    return;  // desktop, or not yet built
+
+  // Distance chip (m_distanceEdit stays the single source of truth).
+  if( m_phoneDistChip )
+  {
+    const string dist = Wt::Utils::htmlEncode( m_distanceEdit->text().toUTF8() );
+    m_phoneDistChip->setText( WString::fromUTF8(
+        "<span class=\"SsdDistIcon\"></span><span class=\"SsdDistVal\">" + dist + "</span>" ) );
+  }//if( m_phoneDistChip )
+
+  // Fitted-activity chips (the strip stays visible during a fit; the split button shows the
+  //  "working" state).
+  if( m_phoneActStrip )
+  {
+    m_phoneActStrip->clear();
+
+    const vector<SourceFitNuclideDisplay::NucActivitySummary> sums
+                  = m_nuclideDisplay ? m_nuclideDisplay->activitySummaries()
+                                     : vector<SourceFitNuclideDisplay::NucActivitySummary>{};
+    for( const SourceFitNuclideDisplay::NucActivitySummary &s : sums )
+    {
+      WContainerWidget *chip = m_phoneActStrip->addNew<WContainerWidget>();
+      chip->addStyleClass( "SsdActChip" );
+
+      WContainerWidget *cdot = chip->addNew<WContainerWidget>();
+      cdot->addStyleClass( "SsdActDot" );
+      cdot->setAttributeValue( "style", "background:" + (s.colorCss.empty() ? string("var(--interspec-fainter-text-color)") : s.colorCss) + ";" );
+
+      WText *nuc = chip->addNew<WText>( WString::fromUTF8(s.symbol) );
+      nuc->addStyleClass( "SsdActNuc" );
+      WText *val = chip->addNew<WText>( WString::fromUTF8(s.activity) );
+      val->addStyleClass( "SsdActVal" );
+    }//for( const NucActivitySummary &s : sums )
+  }//if( m_phoneActStrip )
+
+  // Warning pill: shows the number of non-fatal "issues" from the last fit (poor average deviation,
+  //  x-ray peaks, ...), read straight from m_lastFitResults->warnings.  This read is intentionally
+  //  lock-free: the fit worker fills `warnings` before m_lastFitResults is published on the session
+  //  thread, and this method can be re-entered (via updateFitButtonState()) while the results mutex
+  //  is held during fit-result application, so it must never take that mutex.
+  if( m_phoneWarnPill )
+  {
+    const size_t nwarn = m_lastFitResults ? m_lastFitResults->warnings.size() : static_cast<size_t>(0);
+    if( nwarn > 0 )
+    {
+      m_phoneWarnPill->setText( WString::tr("ssd-phone-warn-pill").arg( static_cast<int>(nwarn) ) );
+      m_phoneWarnPill->setHidden( m_fitInProgress );
+    }else
+    {
+      m_phoneWarnPill->hide();
+    }
+  }//if( m_phoneWarnPill )
+
+  // The fit control itself (the split button in the footer) is styled by updateFitButtonState();
+  //  nothing else to do here for it.
+}//void updatePhoneFitBar()
+
+
+void ShieldingSourceDisplay::showPhoneDistanceInput()
+{
+  if( m_phoneTabs && (m_phonePhysicalTabIndex >= 0) )
+    m_phoneTabs->setCurrentIndex( m_phonePhysicalTabIndex );
+  if( m_distanceEdit )
+    m_distanceEdit->setFocus();
+}//void showPhoneDistanceInput()
+
+
+void ShieldingSourceDisplay::showPhoneFitResults()
+{
+  // A bottom-sheet-style dialog with a results table (nuclide / activity ± uncert / age), plus any
+  //  fit warnings and a "View calculation log" link when a log is available.
+  SimpleDialog *dialog = SimpleDialog::make( WString::tr("ssd-phone-results-title") );
+  dialog->addStyleClass( "SsdResultsSheet" );
+  WContainerWidget *contents = dialog->contents();
+
+  const vector<SourceFitNuclideDisplay::NucActivitySummary> sums
+                = m_nuclideDisplay ? m_nuclideDisplay->activitySummaries()
+                                   : vector<SourceFitNuclideDisplay::NucActivitySummary>{};
+
+  if( sums.empty() )
+  {
+    contents->addNew<WText>( WString::tr("ssd-phone-results-none") );
+  }else
+  {
+    WTable *table = contents->addNew<WTable>();
+    table->addStyleClass( "SsdResultsTable" );
+    table->addStyleClass( "SelectableTxt" );
+    table->setHeaderCount( 1 );
+    table->elementAt(0,0)->addNew<WText>( WString::tr("ssd-phone-col-nuclide") );
+    table->elementAt(0,1)->addNew<WText>( WString::tr("ssd-phone-col-activity") );
+    table->elementAt(0,2)->addNew<WText>( WString::tr("ssd-phone-col-age") );
+
+    // Activity at the back-decay reference time, when that option is in use.
+    bool show_back_decay = false;
+    for( const SourceFitNuclideDisplay::NucActivitySummary &s : sums )
+      show_back_decay |= !s.backDecayActivity.empty();
+    if( show_back_decay )
+      table->elementAt(0,3)->addNew<WText>( WString::tr("ssd-phone-col-act-tref") );
+
+    int r = 1;
+    for( const SourceFitNuclideDisplay::NucActivitySummary &s : sums )
+    {
+      // Nuclide cell: color swatch + symbol.
+      WText *nuc = table->elementAt(r,0)->addNew<WText>();
+      nuc->setTextFormat( TextFormat::XHTML );
+      const string col = s.colorCss.empty() ? string("#888") : s.colorCss;
+      nuc->setText( WString::fromUTF8( "<span class=\"PeakSwatch\" style=\"background:"
+                       + Wt::Utils::htmlEncode(col) + "\"></span>" + Wt::Utils::htmlEncode(s.symbol) ) );
+
+      string actStr = s.activity;
+      if( !s.activityUncert.empty() )
+        actStr += " \xC2\xB1 " + s.activityUncert;  //UTF-8 plus-minus
+      WText *act = table->elementAt(r,1)->addNew<WText>( WString::fromUTF8(actStr) );
+      act->addStyleClass( "SsdResultMono" );
+
+      WText *age = table->elementAt(r,2)->addNew<WText>( WString::fromUTF8( s.age.empty() ? string("—") : s.age ) );
+      age->addStyleClass( "SsdResultMono" );
+
+      if( show_back_decay )
+      {
+        const string bd = s.backDecayActivity.empty() ? string("—") : s.backDecayActivity;
+        WText *bdtxt = table->elementAt(r,3)->addNew<WText>( WString::fromUTF8(bd), TextFormat::Plain );
+        bdtxt->addStyleClass( "SsdResultMono" );
+      }//if( show_back_decay )
+      ++r;
+    }//for( const NucActivitySummary &s : sums )
+  }//if( sums.empty() ) / else
+
+  // Fit warnings (if any), then a calc-log link if a log exists.
+  if( m_lastFitResults )
+  {
+    vector<string> msgs;
+    {
+      std::lock_guard<std::mutex> lock( m_lastFitResults->m_mutex );
+      msgs = m_lastFitResults->warnings;  // the "issues" the pill counts...
+      msgs.insert( msgs.end(), m_lastFitResults->errormsgs.begin(),
+                   m_lastFitResults->errormsgs.end() );  // ...plus any lower-level fit messages
+    }
+    if( !msgs.empty() )
+    {
+      WContainerWidget *box = contents->addNew<WContainerWidget>();
+      box->addStyleClass( "SsdResultsWarn" );
+      box->addStyleClass( "SelectableTxt" );
+      string warn;
+      for( const string &m : msgs )
+        warn += (warn.empty() ? string() : string("<br />")) + Wt::Utils::htmlEncode(m);
+      WText *t = box->addNew<WText>( WString::fromUTF8(warn) );
+      t->setTextFormat( TextFormat::XHTML );
+    }//if( !msgs.empty() )
+  }//if( m_lastFitResults )
+
+  // `showCalcLog()` requires fit results, same as the desktop `m_showLog` button.
+  if( m_lastFitResults )
+  {
+    WPushButton *logBtn = contents->addNew<WPushButton>( WString::tr("ssd-phone-view-log") );
+    logBtn->addStyleClass( "LinkBtn SsdViewLog" );
+    logBtn->clicked().connect( this, &ShieldingSourceDisplay::showCalcLog );
+  }//if( m_lastFitResults )
+
+  dialog->addButton( WString::tr("ssd-phone-done"), WidgetUtils::ButtonRole::Affirm );
+}//void showPhoneFitResults()
+
+
+void ShieldingSourceDisplay::setWidgetStateForFitStarting( const bool autoTriggered )
+{
+  m_fitInProgress = true;
   m_fitProgressTxt->show();
   m_fitProgressTxt->setText("");
+
+  // Reflect the "fitting" state on the split button (auto: pill -> "Updating…").
+  updateFitButtonState();
+
+  // Keep the UI interactive (no widget-disable, no hiding the split button) for live/auto fits
+  //  AND on phone - on phone the split button lives in the always-visible bottom bar and shows the
+  //  working state there, so locking the UI / hiding it would be wrong.
+  if( autoTriggered || (m_specViewer && m_specViewer->isPhone()) )
+  {
+    m_cancelfitModelButton->hide();
+    return;
+  }//if( keep interactive )
+
+  // Manual fit: hide the split button, show a cancel button, and lock the rest of the UI down
+  //  while the (blocking-feeling) fit runs.
+  m_fitSplitButton->hide();
   m_cancelfitModelButton->show();
-  
+
   m_peakView->disable();
-  m_sourceView->disable();
+  m_nuclideDisplay->disable();
   m_optionsDiv->disable();
-  m_addItemMenu->disable();
   m_distanceEdit->disable();
+  m_useOffsetCheck->disable();
+  m_offsetEdit1->disable();
+  m_offsetEdit2->disable();
   m_detectorDisplay->disable();
   m_shieldingSelects->disable();
-  m_addGenericShielding->disable();
-  m_addMaterialShielding->disable();
+  m_addShieldingBtn->disable();
+  // Footer controls (created in createWindow()); may be null on code paths without a window.
+  if( m_importModelBtn ) m_importModelBtn->disable();
+  if( m_exportModelBtn ) m_exportModelBtn->disable();
+  if( m_savePresetBtn ) m_savePresetBtn->disable();
+  if( m_presetSelect ) m_presetSelect->disable();
 #if( USE_DB_TO_STORE_SPECTRA )
-  m_saveAsNewModelInDb->disable();
+  if( m_dbButton ) m_dbButton->disable();
+  if( m_saveAsNewModelInDb ) m_saveAsNewModelInDb->disable();
 #endif
 }//void setWidgetStateForFitStarting()
 
 
 void ShieldingSourceDisplay::setWidgetStateForFitBeingDone()
 {
-  m_fitModelButton->show();
+  m_fitInProgress = false;
+  m_fitSplitButton->show();
   m_fitProgressTxt->setText("");
   m_fitProgressTxt->hide();
   m_cancelfitModelButton->hide();
-  
+
+  // Reflect the idle state on the split button (auto: pill -> "Up to date"; manual: "Perform
+  //  Model Fit", possibly with the needs-update hint).  The enable() calls below are no-ops for
+  //  auto fits (which never disabled anything).
+  updateFitButtonState();
+
   m_peakView->enable();
-  m_sourceView->enable();
+  m_nuclideDisplay->enable();
   m_optionsDiv->enable();
-  m_addItemMenu->enable();
   m_distanceEdit->enable();
+  m_useOffsetCheck->enable();
+  m_offsetEdit1->enable();
+  m_offsetEdit2->enable();
   m_detectorDisplay->enable();
   m_shieldingSelects->enable();
-  m_addGenericShielding->enable();
-  m_addMaterialShielding->enable();
+  m_addShieldingBtn->enable();
+  if( m_importModelBtn ) m_importModelBtn->enable();
+  if( m_exportModelBtn ) m_exportModelBtn->enable();
+  if( m_savePresetBtn ) m_savePresetBtn->enable();
+  if( m_presetSelect ) m_presetSelect->enable();
 #if( USE_DB_TO_STORE_SPECTRA )
-  m_saveAsNewModelInDb->enable();
+  if( m_dbButton ) m_dbButton->enable();
+  if( m_saveAsNewModelInDb ) m_saveAsNewModelInDb->enable();
 #endif
 }//void setWidgetStateForFitBeingDone();
 
@@ -7974,14 +11148,22 @@ void ShieldingSourceDisplay::cancelModelFit()
 
 void ShieldingSourceDisplay::cancelModelFitWithNoUpdate()
 {
-  std::lock_guard<std::mutex> lock( m_currentFitFcnMutex );
-  if( m_currentFitFcn )
-  {
-    m_currentFitFcn->cancelFit();
-    m_currentFitFcn = nullptr;
-    
-    setWidgetStateForFitBeingDone();
-  }//if( m_currentFitFcn )
+  {// begin lock on m_currentFitFcnMutex
+    std::lock_guard<std::mutex> lock( m_currentFitFcnMutex );
+    if( m_currentFitFcn )
+    {
+      m_currentFitFcn->cancelFit();
+      m_currentFitFcn = nullptr;
+
+      // Bump the epoch so the cancelled fit's queued gui_updater is dropped silently by its guard,
+      //  rather than reaching updateGuiWithModelFitResults() (which would warn about a null fcn).
+      ++m_autoFitEpoch;
+
+      setWidgetStateForFitBeingDone();
+    }//if( m_currentFitFcn )
+  }// end lock on m_currentFitFcnMutex
+
+  restorePreFitValues();
 }//void cancelModelFitWithNoUpdate()
 
 
@@ -7995,7 +11177,11 @@ void ShieldingSourceDisplay::updateGuiWithModelFitProgress( std::shared_ptr<Shie
     status.numFcnCalls = progress->numFcnCalls;
     status.elapsedTime = progress->elapsedTime;
     status.parameters = progress->parameters;
+    status.provisional = progress->provisional;
   }
+
+  if( status.provisional )
+    showProvisionalFitValues( status.provisional );
 
   status.chi2 = floor(10.0*status.chi2 + 0.5) / 10.0;
   status.elapsedTime = floor(10.0*status.elapsedTime + 0.5) / 10.0;
@@ -8010,6 +11196,293 @@ void ShieldingSourceDisplay::updateGuiWithModelFitProgress( std::shared_ptr<Shie
   
   wApp->triggerUpdate();
 }//void updateGuiWithModelFitProgress( std::shared_ptr<ModelFitProgress> progress )
+
+
+void ShieldingSourceDisplay::showProvisionalFitValues( const std::shared_ptr<const ShieldingSourceFitCalc::ModelFitResults> &prov )
+{
+  // Once the user changes the model, the running fit is stale (a live fit gets relaunched).
+  if( !prov || !m_fitInProgress || m_modelChangedDuringFit || m_provisionalStopped )
+    return;
+
+  if( m_provisional && (m_provisional->m_shown == prov) )
+    return;
+
+  vector<ShieldingSelect *> selects;
+  for( WWidget *widget : m_shieldingSelects->children() )
+  {
+    ShieldingSelect * const select = dynamic_cast<ShieldingSelect *>( widget );
+    if( select )
+      selects.push_back( select );
+  }
+
+  if( (prov->final_shieldings.size() != selects.size()) || (prov->geometry != geometry()) )
+    return;
+
+  // Writing into the model fires dataChanged -> updateChi2Chart -> markModelChanged; this guard
+  //  makes that a no-op, so no auto-fit is triggered, and no undo step is made.
+  const bool prev_applying = m_applyingFitResults;
+  m_applyingFitResults = true;
+  BOOST_SCOPE_EXIT( this_, prev_applying ){
+    this_->m_applyingFitResults = prev_applying;
+  } BOOST_SCOPE_EXIT_END
+  UndoRedoManager::BlockUndoRedoInserts undo_blocker;
+
+  if( !m_provisional )
+  {
+    m_provisional = std::make_unique<ProvisionalFitDisplay>();
+    m_provisional->m_orig_sources = m_sourceModel->underlyingData();
+    addStyleClass( "SsdProvisional" );
+    m_chi2Plot->setAttributeValue( "data-prov-txt", WString::tr("ssd-fit-in-progress") );
+
+    // A live (or phone) fit leaves the tool editable; the user's first click, key or focus in it,
+    //  other than on the chart, calls stopProvisionalDisplay() before that event is processed.
+    if( m_lastFitWasAuto || (m_specViewer && m_specViewer->isPhone()) )
+      doJavaScript( "(function(){"
+                      "const el=" + jsRef() + ";"
+                      "if(!el) return;"
+                      "el.ssdProvArmed=true;"
+                      "if(el.ssdProvLsn) return;"
+                      "el.ssdProvLsn=function(e){"
+                        "if(!el.ssdProvArmed) return;"
+                        "const c=" + m_chi2Plot->jsRef() + ";"
+                        "if(c && c.contains(e.target)) return;"
+                        "el.ssdProvArmed=false;"
+                        + m_provisionalInteractionJS->createCall( {} ) + ";"
+                      "};"
+                      "['mousedown','touchstart','keydown','focusin'].forEach(function(t){"
+                        "el.addEventListener(t,el.ssdProvLsn,true);"
+                      "});"
+                    "})();" );
+  }
+
+  ProvisionalFitDisplay &rec = *m_provisional;
+  rec.m_shown = prov;
+
+  // The writes below emit signals; defensively, stop if a handler dropped the record (e.g., by
+  //  serializing, which restores the pre-fit values).
+  const auto record_gone = [this,&rec]() -> bool { return (m_provisional.get() != &rec); };
+
+  // Best effort: dont overwrite a field the user may be typing in (Wt only knows the focus as of the
+  //  last client event).
+  const auto focus_within = []( const WWidget * const ancestor ) -> bool {
+    for( const WWidget *w = wApp->focusedWidget(); ancestor && w; w = w->parent() )
+    {
+      if( w == ancestor )
+        return true;
+    }
+    return false;
+  };
+
+  // Sources: only the values change, so fit-flag changes stay as they are.
+  if( !focus_within( m_nuclideDisplay ) )
+  {
+    vector<ShieldingSourceFitCalc::SourceFitDef> rows = m_sourceModel->underlyingData();
+    for( ShieldingSourceFitCalc::SourceFitDef &row : rows )
+    {
+      for( const ShieldingSourceFitCalc::SourceFitDef &src : prov->fit_src_info )
+      {
+        if( src.nuclide != row.nuclide )
+          continue;
+        row.activity = src.activity;
+        row.age = src.age;
+        row.activityUncertainty.reset();
+        row.ageUncertainty.reset();
+      }
+    }//for( loop over source rows )
+
+    m_sourceModel->setUnderlyingData( rows );
+    if( record_gone() )
+      return;
+    rec.m_written_sources = m_sourceModel->underlyingData();
+  }//if( user not in a nuclide field )
+
+  for( size_t i = 0; i < selects.size(); ++i )
+  {
+    if( record_gone() )
+      return;
+
+    ShieldingSelect * const select = selects[i];
+    const ShieldingSourceFitCalc::FitShieldingInfo &fit = prov->final_shieldings[i];
+    if( select->isGenericMaterial() != fit.m_isGenericMaterial )
+      continue;
+
+    if( fit.m_isGenericMaterial )
+    {
+      const double ad_units = PhysicalUnits::gram / PhysicalUnits::cm2;
+      if( fit.m_fitDimensions[0] && !select->m_atomicNumberEdit->hasFocus() )
+        rec.set_float( select->m_atomicNumberEdit, static_cast<float>(fit.m_dimensions[0]) );
+      if( fit.m_fitDimensions[1] && !select->m_arealDensityEdit->hasFocus() )
+        rec.set_float( select->m_arealDensityEdit, static_cast<float>(fit.m_dimensions[1] / ad_units) );
+    }else
+    {
+      WLineEdit *edits[3] = { nullptr, nullptr, nullptr };
+      switch( fit.m_geometry )
+      {
+        case GeometryType::Spherical:
+          edits[0] = select->m_thicknessEdit;
+          break;
+        case GeometryType::CylinderEndOn:
+        case GeometryType::CylinderSideOn:
+          edits[0] = select->m_cylRadiusEdit;
+          edits[1] = select->m_cylLengthEdit;
+          break;
+        case GeometryType::Rectangular:
+          edits[0] = select->m_rectWidthEdit;
+          edits[1] = select->m_rectHeightEdit;
+          edits[2] = select->m_rectDepthEdit;
+          break;
+        case GeometryType::NumGeometryType:
+          break;
+      }//switch( fit.m_geometry )
+
+      for( size_t dim = 0; dim < 3; ++dim )
+      {
+        if( edits[dim] && fit.m_fitDimensions[dim] && !edits[dim]->hasFocus() )
+          rec.set_length( edits[dim], PhysicalUnits::printToBestLengthUnits( fit.m_dimensions[dim] ) );
+      }
+    }//if( generic ) / else
+
+    // Trace source activities are shown in the shielding.
+    for( const ShieldingSourceFitCalc::SourceFitDef &src : prov->fit_src_info )
+    {
+      if( (src.sourceType != ShieldingSourceFitCalc::ModelSourceType::Trace)
+         || !select->isTraceSourceForNuclide( src.nuclide ) )
+        continue;
+
+      Wt::WLineEdit * const act_edit = select->traceSourceActivityEdit( src.nuclide );
+      if( act_edit && act_edit->hasFocus() )
+        continue;  //don't overwrite what the user is typing
+
+      auto pos = std::find_if( begin(rec.m_traces), end(rec.m_traces),
+                               [select,&src]( const ProvisionalFitDisplay::TraceValue &v ){
+                                 return (v.select.get() == select) && (v.nuc == src.nuclide);
+                               } );
+      if( pos == end(rec.m_traces) )
+      {
+        ProvisionalFitDisplay::TraceValue value;
+        value.select = select;
+        value.edit = act_edit;
+        value.nuc = src.nuclide;
+        if( act_edit )
+          act_edit->addStyleClass( "SsdProvisionalVal" );
+        value.orig = select->traceSourceTotalActivity( src.nuclide );
+        for( const ShieldingSourceFitCalc::SourceFitDef &orig : rec.m_orig_sources )
+        {
+          if( (orig.nuclide == src.nuclide) && orig.activityUncertainty.has_value() )
+            value.orig_uncert = *orig.activityUncertainty;
+        }
+        rec.m_traces.push_back( value );
+        pos = end(rec.m_traces) - 1;
+      }//if( first write to this trace source )
+
+      select->setTraceSourceTotalActivity( src.nuclide, src.activity, -1.0, false );
+      if( record_gone() )
+        return;
+      pos->written = select->traceSourceTotalActivity( src.nuclide );
+    }//for( loop over sources )
+  }//for( loop over shieldings )
+
+  // Show the provisional chart directly, rather than recomputing one from the GUI.
+  m_chi2Plot->setData( *prov );
+  m_chi2ChartNeedsUpdating = false;
+}//void showProvisionalFitValues(...)
+
+
+void ShieldingSourceDisplay::restorePreFitValues()
+{
+  if( !m_provisional )
+    return;
+
+  const std::unique_ptr<ProvisionalFitDisplay> rec = std::move( m_provisional );
+  typedef ProvisionalFitDisplay PFD;
+
+  const bool prev_applying = m_applyingFitResults;
+  m_applyingFitResults = true;
+  BOOST_SCOPE_EXIT( this_, prev_applying ){
+    this_->m_applyingFitResults = prev_applying;
+  } BOOST_SCOPE_EXIT_END
+  UndoRedoManager::BlockUndoRedoInserts undo_blocker;
+
+  removeStyleClass( "SsdProvisional" );
+  doJavaScript( "{const el=" + jsRef() + "; if(el) el.ssdProvArmed=false;}" );
+
+  // Each value is put back only if it is still what we wrote.
+  if( !rec->m_written_sources.empty() )
+  {
+    bool changed = false;
+    vector<ShieldingSourceFitCalc::SourceFitDef> rows = m_sourceModel->underlyingData();
+    for( ShieldingSourceFitCalc::SourceFitDef &row : rows )
+    {
+      const ShieldingSourceFitCalc::SourceFitDef *written = nullptr, *orig = nullptr;
+      for( const ShieldingSourceFitCalc::SourceFitDef &w : rec->m_written_sources )
+        written = (w.nuclide == row.nuclide) ? &w : written;
+      for( const ShieldingSourceFitCalc::SourceFitDef &o : rec->m_orig_sources )
+        orig = (o.nuclide == row.nuclide) ? &o : orig;
+
+      if( !written || !orig
+         || !PFD::same_value( row.activity, written->activity )
+         || !PFD::same_value( row.age, written->age ) )
+        continue;
+
+      row.activity = orig->activity;
+      row.activityUncertainty = orig->activityUncertainty;
+      row.age = orig->age;
+      row.ageUncertainty = orig->ageUncertainty;
+      changed = true;
+    }//for( loop over source rows )
+
+    if( changed )
+      m_sourceModel->setUnderlyingData( rows );
+  }//if( we wrote any sources )
+
+  for( const PFD::LengthValue &value : rec->m_lengths )
+  {
+    if( !value.edit )
+      continue;
+    value.edit->removeStyleClass( "SsdProvisionalVal" );
+    if( value.edit->text() == value.written )
+      value.edit->setText( value.orig );
+  }
+
+  for( const PFD::FloatValue &value : rec->m_floats )
+  {
+    if( !value.edit )
+      continue;
+    value.edit->removeStyleClass( "SsdProvisionalVal" );
+    if( PFD::same_value( value.edit->value(), value.written ) )
+      value.edit->setValue( value.orig );
+  }
+
+  for( const PFD::TraceValue &value : rec->m_traces )
+  {
+    if( value.edit )
+      value.edit->removeStyleClass( "SsdProvisionalVal" );
+
+    try
+    {
+      if( value.select && value.select->isTraceSourceForNuclide( value.nuc )
+         && PFD::same_value( value.select->traceSourceTotalActivity( value.nuc ), value.written ) )
+        value.select->setTraceSourceTotalActivity( value.nuc, value.orig, value.orig_uncert, false );
+    }catch( std::exception &e )
+    {
+      cerr << "restorePreFitValues: trace source: " << e.what() << endl;
+    }
+  }//for( loop over trace sources )
+
+  // The chart is recomputed from the (restored) GUI, unless fit results are applied next.
+  m_chi2ChartNeedsUpdating = true;
+  scheduleRender();
+}//void restorePreFitValues()
+
+
+void ShieldingSourceDisplay::stopProvisionalDisplay()
+{
+  if( !m_fitInProgress )
+    return;
+
+  m_provisionalStopped = true;
+  restorePreFitValues();
+}//void stopProvisionalDisplay()
 
 
 void ShieldingSourceDisplay::updateGuiWithModelFitResults( std::shared_ptr<ShieldingSourceFitCalc::ModelFitResults> results )
@@ -8030,13 +11503,56 @@ void ShieldingSourceDisplay::updateGuiWithModelFitResults( std::shared_ptr<Shiel
       app->triggerUpdate();
   } BOOST_SCOPE_EXIT_END
 
+  // Writing the fit results back into the model below fires dataChanged -> updateChi2Chart ->
+  //  markModelChanged; this guard makes markModelChanged() a no-op so applying results can't
+  //  re-trigger an auto-fit.  Cleared on every exit path (including early returns).
+  bool * const applyingFlag = &m_applyingFitResults;
+  *applyingFlag = true;
+  BOOST_SCOPE_EXIT(applyingFlag){
+    *applyingFlag = false;
+  } BOOST_SCOPE_EXIT_END
+
+  // For live/auto fits, suppress the per-fit undo step: a debounced live fit fires repeatedly and
+  //  would otherwise flood the undo stack.  Blocking inserts *before* constructing
+  //  state_undo_creator makes its ctor see canAddUndoRedoNow()==false, so it captures no
+  //  pre-state and its dtor adds no step.  (Declared first so it outlives state_undo_creator.)
+  std::unique_ptr<UndoRedoManager::BlockUndoRedoInserts> block_auto_undo;
+  if( m_lastFitWasAuto )
+  {
+    UndoRedoManager * const undoRedo = UndoRedoManager::instance();
+    if( undoRedo )
+      block_auto_undo = std::make_unique<UndoRedoManager::BlockUndoRedoInserts>();
+  }
+
+  // Put the pre-fit values back first, so the undo step below records them (not in-progress
+  //  values) as the "before" state, and a failed or cancelled fit leaves the original values.
+  restorePreFitValues();
+
+  // A live fit whose model the user changed while it ran is stale, and its relaunch is pending (the
+  //  debounce timer is running) - applying it would overwrite the user's edit.
+  if( m_lastFitWasAuto && m_modelChangedDuringFit )
+  {
+    {
+      std::lock_guard<std::mutex> lock( m_currentFitFcnMutex );
+      m_currentFitFcn.reset();
+    }
+    m_modelNeedsFit = true;
+    setWidgetStateForFitBeingDone();
+    return;
+  }//if( stale live fit )
+
   ShieldSourceChange state_undo_creator( this, "Fit activity/shielding" );
 
   assert( results );
 
   // Cache the fit results for HTML log display
   m_lastFitResults = results;
-  
+
+  // Reset the dimension-consistency notice; the post-fit consistency check (updateChi2ChartActual)
+  //  re-sets it if needed, and it is folded into the fit warnings near the end of this function.
+  m_dimConsistencyMsg.clear();
+
+
   setWidgetStateForFitBeingDone();
   
   std::lock( results->m_mutex, m_currentFitFcnMutex );
@@ -8084,6 +11600,33 @@ void ShieldingSourceDisplay::updateGuiWithModelFitResults( std::shared_ptr<Shiel
     m_currentFitFcn.reset();
     return;
   }//if( initial_shieldings.size() != gui_shieldings.size() )
+
+  // The random-summing result: a fit time becomes the entered value (so the next fit starts there,
+  //  and it is saved), and is shown in the option's row.  Done after the checks above, so the
+  //  results of a fit that no longer matches the model are not used.
+  m_randomSumLastResultTxt = WString();
+  if( results->random_sum && (results->successful == ShieldingSourceFitCalc::ModelFitResults::FitStatus::Final) )
+  {
+    const ShieldingSourceFitCalc::RandomSumResults &rs = *results->random_sum;
+    const double us = 1.0E-6 * PhysicalUnits::second;
+    const string time_str = (rs.resolving_time_uncert > 0.0)
+              ? PhysicalUnits::printValueWithUncertainty( rs.resolving_time / us, rs.resolving_time_uncert / us, 2 )
+              : SpecUtils::printCompact( rs.resolving_time / us, 3 );
+    m_randomSumLastResultTxt = WString::tr( rs.time_was_fit ? "ssd-random-sum-result-fit" : "ssd-random-sum-result-fixed" )
+                                 .arg( WString::fromUTF8(time_str) )
+                                 .arg( WString::fromUTF8( SpecUtils::printCompact( 100.0*rs.loss_fraction, 2 ) ) );
+    // Only if the settings are still the ones the fit ran with: a live fit can finish after the user
+    //  changed them, and must not overwrite what they entered.
+    if( rs.time_was_fit && (results->options.random_sum == m_randomSumSpec) )
+    {
+      ShieldingSourceFitCalc::RandomSumSpec spec = m_randomSumSpec;
+      spec.resolving_time = rs.resolving_time;
+      const WString result_txt = m_randomSumLastResultTxt;
+      setRandomSumSpec( spec );
+      m_randomSumLastResultTxt = result_txt;
+    }
+  }//if( results->random_sum )
+  updateRandomSumDisplay();
   
 #if( PERFORM_DEVELOPER_CHECKS || BUILD_AS_UNIT_TEST_SUITE )
   for( size_t i = 0; i < initial_shieldings.size(); ++i )
@@ -8096,11 +11639,15 @@ void ShieldingSourceDisplay::updateGuiWithModelFitResults( std::shared_ptr<Shiel
       ShieldingSourceFitCalc::ShieldingInfo::equalEnough( now_info, orig_info );
     }catch( std::exception &e )
     {
+      // This is a developer diagnostic (e.g., can trip for a shielding left with no material
+      //  selected); log it, but do NOT assert(0)/abort - crashing the whole app on a user's
+      //  "Perform Model Fit" is far worse than applying results, and release builds (where this
+      //  whole block is compiled out) proceed anyway.
       cerr << "shieldings changed: " << e.what() << endl;
 #if( PERFORM_DEVELOPER_CHECKS )
-      log_developer_error( __func__, "Programming Logic Error - shieldings changed - fit results when model was no longer valid." );
+      log_developer_error( __func__, ("shieldings changed during fit (continuing anyway): "
+                                      + string(e.what())).c_str() );
 #endif
-      assert( 0 );
     }//try / catch
   }//for( size_t i = 0; i < initial_shieldings.size(); ++i )
 #endif
@@ -8118,9 +11665,9 @@ void ShieldingSourceDisplay::updateGuiWithModelFitResults( std::shared_ptr<Shiel
       string msg = "<b>" + WString::tr("ssd-fit-failed").toUTF8() + "</b>.";
       for( auto &s : errormsgs )
         msg += "<div>&nbsp;&nbsp;" + s + "</div>";
-      
-      passMessage( msg, WarningWidget::WarningMsgHigh );
-      
+
+      setFitMessage( WString::fromUTF8(msg), FitMsgType::Error );
+
       m_currentFitFcn.reset();
       return;
     }//
@@ -8136,9 +11683,16 @@ void ShieldingSourceDisplay::updateGuiWithModelFitResults( std::shared_ptr<Shiel
   }//switch( status )
   
   
-  for( auto &s : errormsgs )
-    passMessage( s + "<br />" + WString::tr("ssd-using-fit-anyway").toUTF8(), WarningWidget::WarningMsgHigh );
-  
+  // Collect non-fatal fit warnings + lower-level fit messages now, but defer showing them until
+  //  after the post-fit consistency check has run (in updateChi2ChartActual, below) so its
+  //  informational notice - e.g. shielding scaled to fit inside the detector distance - is folded
+  //  in and they all appear together in the dedicated inline area at once (replaces the old toast).
+  //  results->warnings holds the curated warnings (poor average deviation, x-ray peaks, ...) from
+  //  fill_fit_results; errormsgs holds lower-level fit messages.  The phone fit bar's warning pill
+  //  reads results->warnings directly, so the dimension notice is appended to it too, below.
+  vector<string> shown_msgs = results->warnings;
+  shown_msgs.insert( shown_msgs.end(), errormsgs.begin(), errormsgs.end() );
+
   try
   {
     const size_t nshieldings = gui_shieldings.size();
@@ -8147,23 +11701,21 @@ void ShieldingSourceDisplay::updateGuiWithModelFitResults( std::shared_ptr<Shiel
       throw logic_error( "Number of shieldings changed during fitting - should not happen." );
     
     // First we'll update mass-fractions of self-attenuating sources, if we were fitting any of them
-    const vector<const Material *> massfracFitMaterials
-                                           = m_currentFitFcn->materialsFittingMassFracsFor();
-    
     for( size_t shielding_index = 0; shielding_index < nshieldings; ++shielding_index )
     {
       ShieldingSelect *select = gui_shieldings[shielding_index];
       assert( select );
-      
+
       if( select->isGenericMaterial() )
         continue;
-      
+
       shared_ptr<const Material> usrmaterial = select->material();
-      assert( usrmaterial );
-      if( !usrmaterial )
+      if( !usrmaterial )  //e.g., a material shielding with no material selected - just skip it
         continue;
-      
-      const bool calcFitMassFrac = std::count(begin(massfracFitMaterials), end(massfracFitMaterials), usrmaterial.get());
+
+      // Ask by shielding index, not by material identity: the widget may hold a different Material
+      //  object than the fit started with (e.g., the user edited its density during a live fit).
+      const bool calcFitMassFrac = m_currentFitFcn->hasVariableMassFraction( shielding_index );
       if( calcFitMassFrac != select->fitForAnyMassFractions() )
       {
         throw logic_error( "GUI fit mass fraction for material '" + usrmaterial->name
@@ -8593,7 +12145,7 @@ void ShieldingSourceDisplay::updateGuiWithModelFitResults( std::shared_ptr<Shiel
           
           if( activityUncert < FLT_EPSILON )
           {
-            m_sourceModel->setData( actUncertIndex, boost::any() );
+            m_sourceModel->setData( actUncertIndex, Wt::cpp17::any() );
           }else
           {
             char actUncertStr[64] = { '\0' };
@@ -8615,7 +12167,7 @@ void ShieldingSourceDisplay::updateGuiWithModelFitResults( std::shared_ptr<Shiel
         }
       }else if( m_sourceModel->activityUncert(ison) >= 0.0 )
       {
-        m_sourceModel->setData( actUncertIndex, boost::any() );
+        m_sourceModel->setData( actUncertIndex, Wt::cpp17::any() );
       }//if( effectivelyFitActivity )
     }//for( int ison = 0; ison < niso; ++ison )
     */
@@ -8623,7 +12175,6 @@ void ShieldingSourceDisplay::updateGuiWithModelFitResults( std::shared_ptr<Shiel
     
     updateChi2ChartActual( results );
     m_chi2ChartNeedsUpdating = false;
-    updateCalcLogWithFitResults( m_currentFitFcn, results, m_calcLog );
   }catch( std::exception &e )
   {
     passMessage( "Programming issue - caught exception: " + string(e.what())
@@ -8632,48 +12183,133 @@ void ShieldingSourceDisplay::updateGuiWithModelFitResults( std::shared_ptr<Shiel
     log_developer_error( __func__, ("Programming Issue - caught exception: " + string(e.what())).c_str() );
 #endif
   }//try / catch
-  
+
+  // Fold the post-fit dimension-consistency notice (set by updateChi2ChartActual, above) into the
+  //  fit-warning list - in results->warnings so the phone fit-bar pill and reports pick it up, and
+  //  in the inline message we compose now - then show everything together, or clear if nothing.
+  if( !m_dimConsistencyMsg.empty() )
+  {
+    results->warnings.push_back( m_dimConsistencyMsg );
+    shown_msgs.push_back( m_dimConsistencyMsg );
+  }
+
+  if( !shown_msgs.empty() )
+  {
+    string warn;
+    for( const string &s : shown_msgs )
+      warn += (warn.empty() ? string() : string("<br />")) + s;
+    warn += "<br />" + WString::tr("ssd-using-fit-anyway").toUTF8();
+    setFitMessage( WString::fromUTF8(warn), FitMsgType::Warning );
+  }else
+  {
+    clearFitMessage();
+  }
+
+  // The fit computed its back-decay values with the setting it started with; make them match the
+  //  current setting (we already hold results->m_mutex, so must not call updateBackDecayDisplay()).
+  sync_back_decay_results( *results, m_backDecaySpec,
+                           (m_backDecaySpec.enabled && m_backDecayInputError.empty()) );
+
+  // A successful fit means the showing results now match the model: clear the manual-mode
+  //  "needs update" hint and refresh the button/pill to its idle state.
+  m_modelNeedsFit = false;
+  updateFitButtonState();
+
+  // This function runs from the fit worker thread's post back into the session, so the client
+  //  needs an explicit push for any of the above to be seen.
+  wApp->triggerUpdate();
+
   m_currentFitFcn.reset();
 }//void updateGuiWithModelFitResults( std::vector<double> paramValues, paramErrors )
 
 
-std::shared_ptr<ShieldingSourceFitCalc::ModelFitResults> ShieldingSourceDisplay::doModelFit( const bool fitInBackground )
+std::shared_ptr<ShieldingSourceFitCalc::ModelFitResults> ShieldingSourceDisplay::doModelFit( const bool fitInBackground,
+                                                                                           const bool checkForMissingBackPeaks,
+                                                                                           const bool autoTriggered )
 {
+  // Clear any prior message; fit warnings/errors are shown in the dedicated inline area.
+  clearFitMessage();
+
+  // Supersede any in-flight fit up front (before any early-return validation), so a fit we are
+  //  replacing is always invalidated: bump the epoch (its result is dropped by the gui_updater
+  //  guard) and signal it to stop wasting CPU.  In manual mode the UI is locked while a fit runs,
+  //  so there is never an in-flight fit here; this matters for live-mode cancel-and-relaunch.
+  {
+    std::lock_guard<std::mutex> lock( m_currentFitFcnMutex );
+    if( m_currentFitFcn )
+      m_currentFitFcn->cancelFit();
+  }
+  const std::size_t launch_epoch = ++m_autoFitEpoch;
+
+  // Put back any in-progress values of a fit being replaced, so they never become fit inputs (a fit's
+  //  answer must not depend on when it was started).
+  restorePreFitValues();
+  m_modelChangedDuringFit = false;
+  m_provisionalStopped = false;
+
+  // Remember whether this launch was auto-triggered so updateGuiWithModelFitResults() can suppress
+  //  the per-fit undo step (live fits debounce many times and would otherwise flood the stack).
+  m_lastFitWasAuto = autoTriggered;
+
+  // A material shielding with no material selected can't be fit (and trips internal
+  //  consistency checks); flag it and don't start the fit.
+  for( WWidget *w : m_shieldingSelects->children() )
+  {
+    ShieldingSelect * const select = dynamic_cast<ShieldingSelect *>( w );
+    if( select && !select->isGenericMaterial() && !select->material() )
+    {
+      setFitMessage( WString::tr("ssd-err-empty-material"), FitMsgType::Error );
+      return nullptr;
+    }
+  }//for( WWidget *w : m_shieldingSelects->children() )
+
   try
   {
     checkAndWarnZeroMassFraction();
   }catch( std::exception &e )
   {
-    passMessage( WString::tr("ssd-err-fit-not-performed").arg(e.what()), WarningWidget::WarningMsgHigh );
+    setFitMessage( WString::tr("ssd-err-fit-not-performed").arg(e.what()), FitMsgType::Error );
     return nullptr;
   }
-    
+
   try
   {
     checkForMultipleGenericMaterials();
   }catch( exception &e )
   {
-    passMessage( WString::tr("ssd-err-fit-not-performed").arg(e.what()), WarningWidget::WarningMsgHigh );
+    setFitMessage( WString::tr("ssd-err-fit-not-performed").arg(e.what()), FitMsgType::Error );
     return nullptr;
   }//try / catch
-  
-  m_modifiedThisForeground = true;
-  
+
+  // An explicit fit is a user action; automatic (live-mode) fits alone dont make the model need saving.
+  if( !autoTriggered )
+    m_stateNeedsSaving = true;
+
   try
   {
     checkDistanceAndThicknessConsistent();
+    // Give immediate feedback if the pre-fit consistency check adjusted dimensions (e.g. scaled the
+    //  shielding to fit inside the detector distance); the post-fit results display re-surfaces it.
+    if( !m_dimConsistencyMsg.empty() )
+      setFitMessage( WString::tr("ssd-err-before-fit").arg(WString::fromUTF8(m_dimConsistencyMsg)), FitMsgType::Warning );
   }catch( exception &e )
   {
-    passMessage( WString::tr("ssd-err-before-fit").arg(e.what()), WarningWidget::WarningMsgHigh );
+    setFitMessage( WString::tr("ssd-err-before-fit").arg(e.what()), FitMsgType::Warning );
   }//try / catch
-  
+
+  if( checkForMissingBackPeaks && m_backgroundPeakSub->isChecked() )
+  {
+    if( checkForMissingBackgroundPeaks( true ) )
+      return nullptr;
+  }//if( background subtract is checked )
+
   shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn> chi2Fcn;
   vector<string> errormsgs;
   vector<ShieldingSelect *> shieldings;
   
   //make sure fitting for at least one nuclide:
   
-  auto inputPrams = make_shared<ROOT::Minuit2::MnUserParameters>();
+  auto inputPrams = make_shared<ShieldingSourceFitCalc::FitParameters>();
   std::vector<ShieldingSourceFitCalc::ShieldingInfo> initial_shieldings;
   
   try
@@ -8692,314 +12328,85 @@ std::shared_ptr<ShieldingSourceFitCalc::ModelFitResults> ShieldingSourceDisplay:
   }catch( std::exception &e )
   {
     
-    passMessage( WString::tr("ssd-err-couldnt-make-chi2-fcn").arg(e.what()),
-                WarningWidget::WarningMsgHigh );
+    setFitMessage( WString::tr("ssd-err-couldnt-make-chi2-fcn").arg(e.what()), FitMsgType::Error );
     return nullptr;
   }//try / catch
-  
-  setWidgetStateForFitStarting();
+
+  setWidgetStateForFitStarting( autoTriggered );
 
   //Need to disable "All Peaks", Detector, Distance, and "Material", and "Generic"
-  
+
   {
     std::lock_guard<std::mutex> lock( m_currentFitFcnMutex );
     m_currentFitFcn = chi2Fcn;
   }
-  
+
   auto results = make_shared<ShieldingSourceFitCalc::ModelFitResults>();
   results->successful = ShieldingSourceFitCalc::ModelFitResults::FitStatus::InvalidOther;
-  
+
   auto progress = std::make_shared<ShieldingSourceFitCalc::ModelFitProgress>();
-  boost::function<void()> progress_updater = wApp->bind( boost::bind( &ShieldingSourceDisplay::updateGuiWithModelFitProgress, this, progress ) );
-  
-  //Wrap the GUI update with WApplication::bind in case this
-  //  ShieldingSourceDisplay widget gets deleted before the computation is over
-  boost::function<void()> gui_updater = wApp->bind( boost::bind( &ShieldingSourceDisplay::updateGuiWithModelFitResults, this, results ) );
+  // Best-so-far values are only shown for background fits (a blocking fit can't show them anyway).
+  progress->want_provisional = fitInBackground;
+
+  // Wt4: these updaters are dispatched to the session thread via WServer::post() from fit_model(),
+  //  possibly after this widget is destroyed (the dtor waits for the worker thread, but updaters
+  //  already queued to the session thread can still run post-destruction).  Re-resolve via
+  //  findById() instead of capturing a raw `this` -> avoids use-after-free.
+  const string thisid = id();
+  std::function<void()> progress_updater = [thisid, progress, launch_epoch](){
+    ShieldingSourceDisplay *self = dynamic_cast<ShieldingSourceDisplay *>( wApp->domRoot() ? wApp->domRoot()->findById(thisid) : nullptr );
+    if( self && (self->m_autoFitEpoch == launch_epoch) )
+      self->updateGuiWithModelFitProgress( progress );
+  };
+
+  std::function<void()> gui_updater = [thisid, results, launch_epoch, autoTriggered](){
+    ShieldingSourceDisplay *self = dynamic_cast<ShieldingSourceDisplay *>( wApp->domRoot() ? wApp->domRoot()->findById(thisid) : nullptr );
+    if( !self )
+      return;
+    // Discard a stale/superseded fit's result: a newer fit was launched after this one (live-mode
+    //  cancel-and-relaunch), so applying this would clobber the newer state.  Epoch is only
+    //  touched on the session thread, so this read needs no lock.
+    if( self->m_autoFitEpoch != launch_epoch )
+      return;
+    self->updateGuiWithModelFitResults( results );
+
+    // The results of a fit the user asked for need saving - even if the model was saved (e.g., for
+    //  an export) while the fit was running.
+    if( !autoTriggered )
+      self->m_stateNeedsSaving = true;
+  };
   
   const string sessionid = wApp->sessionId();
   if( fitInBackground )
   {
     Wt::WServer *server = Wt::WServer::instance();
-    server->ioService().boost::asio::io_service::post( boost::bind( &ShieldingSourceFitCalc::fit_model,
-                            sessionid, chi2Fcn, inputPrams, progress, progress_updater, results, gui_updater ) );
+    // Wrap the fit in a packaged_task so the destructor can wait on its
+    //  future and guarantee the worker has fully returned before this widget
+    //  is freed.  Heap-allocated via shared_ptr because the lambda dispatched
+    //  to the io_service may outlive any local stack.
+    auto task = std::make_shared<std::packaged_task<void()>>(
+      [sessionid, chi2Fcn, inputPrams, progress, progress_updater, results, gui_updater]()
+      {
+        ShieldingSourceFitCalc::fit_model( sessionid, chi2Fcn, inputPrams,
+                                           progress, progress_updater,
+                                           results, gui_updater );
+      } );
+
+    {
+      std::lock_guard<std::mutex> lock( m_currentFitFcnMutex );
+      m_currentFitFuture = task->get_future().share();
+    }
+
+    boost::asio::post( server->ioService(), [task](){ (*task)(); } );
   }else
   {
     ShieldingSourceFitCalc::fit_model( sessionid, chi2Fcn, inputPrams, progress, progress_updater, results, gui_updater );
   }
-  
+
   return results;
 }//void doModelFit()
 
 
-
-
-
-void ShieldingSourceDisplay::updateCalcLogWithFitResults(
-                                  shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn> chi2Fcn,
-                                    std::shared_ptr<ShieldingSourceFitCalc::ModelFitResults> results,
-                                                         vector<string> &calcLog )
-{
-  // This function is not internationalized - the plan is to eventually totally overhaul this
-  //  how results are logged, so it isnt worth internationalizing this function now (and also,
-  //  probably only the primary developer uses this calc log).
-  assert( chi2Fcn );
-  assert( results );
-  const std::vector<double> &params = results->paramValues;
-  const std::vector<double> &errors = results->paramErrors;
-  
-  if( calcLog.size() && calcLog.back() == ns_no_uncert_info_txt )
-    calcLog.erase( calcLog.end()-1, calcLog.end() );
-  
-  const shared_ptr<const DetectorPeakResponse> &det = chi2Fcn->detector();
-  
-  const DetectorPeakResponse::EffGeometryType detType = (det && det->isValid())
-                                                  ? det->geometryType()
-                                                  : DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic;
-  
-  try
-  {
-    for( size_t shielding_index = 0; shielding_index < chi2Fcn->numMaterials(); ++shielding_index )
-    {
-      if( !chi2Fcn->hasVariableMassFraction(shielding_index) )
-        continue;
-      
-      const Material *mat = chi2Fcn->material(shielding_index);
-      assert( mat );
-      if( !mat )
-        continue;
-      
-      stringstream msg;
-      msg << "Shielding material " << mat->name << " fit mass fractions for isotopes:";
-      
-      const map<const SandiaDecay::Element *,vector<const SandiaDecay::Nuclide *>> el_to_nucs
-                                            = chi2Fcn->nuclideFittingMassFracFor( shielding_index );
-      for( const auto &el_nuc : el_to_nucs )
-      {
-        const SandiaDecay::Element * const el = el_nuc.first;
-        
-        for( const SandiaDecay::Nuclide *n : el_nuc.second )
-        {
-          double frac, uncert;
-          chi2Fcn->massFractionOfElement( frac, uncert, shielding_index, n, el, params, errors );
-          
-          msg << " " << n->symbol << "(massfrac=" << frac << "+-" << uncert << "),";
-        }//for( size_t shielding_index = 0; shielding_index < chi2Fcn->numMaterials(); ++shielding_index )
-      }
-      
-      calcLog.push_back( msg.str() );
-    }//for( const Material *mat : chi2Fcn->materialsFittingMassFracsFor() )
-    
-  {//begin add chi2 line
-    stringstream msg;
-    msg << "It took " << results->num_fcn_calls
-        << " solution trials to reach chi2=" << results->chi2
-        << " with an estimated distance to minumum of " << results->edm;
-    calcLog.push_back( msg.str() );
-  }//end add chi2 line
-    
-  //Need to list fit parameters and uncertainties here
-  const size_t nnuc = chi2Fcn->numNuclides();
-  for( size_t nucn = 0; nucn < nnuc; ++nucn )
-  {
-    const SandiaDecay::Nuclide *nuc = chi2Fcn->nuclide( nucn );
-    if( nuc )
-    {
-      const bool useCi = !UserPreferences::preferenceValue<bool>( "DisplayBecquerel", InterSpec::instance() );
-      const double act = chi2Fcn->activity( nuc, params );
-      const string actStr = PhysicalUnits::printToBestActivityUnits( act, 2, useCi );
-      
-      const double actUncert = chi2Fcn->activityUncertainty( nuc, params, errors );
-      const string actUncertStr = PhysicalUnits::printToBestActivityUnits( actUncert, 2, useCi );
-      
-      const double mass = (act / nuc->activityPerGram()) * PhysicalUnits::gram;
-      const std::string massStr = PhysicalUnits::printToBestMassUnits( mass, 2, PhysicalUnits::gram );
-      
-      const double age = chi2Fcn->age( nuc, params );
-      const double ageUncert = chi2Fcn->age( nuc, errors );
-      const string ageStr = PhysicalUnitsLocalized::printToBestTimeUnits( age, 2 );
-      const string ageUncertStr = PhysicalUnitsLocalized::printToBestTimeUnits( ageUncert, 2 );
-  
-      string act_postfix = DetectorPeakResponse::det_eff_geom_type_postfix(detType), trace_total = "";
-      if( chi2Fcn->isTraceSource(nuc) )
-      {
-        const double total_act = chi2Fcn->totalActivity(nuc,params);
-        trace_total = "Total activity "
-                      + PhysicalUnits::printToBestActivityUnits( total_act, 2, useCi )
-                      + DetectorPeakResponse::det_eff_geom_type_postfix(detType) + ", ";
-        
-        switch( chi2Fcn->traceSourceActivityType(nuc) )
-        {
-          case TraceActivityType::TotalActivity:
-            trace_total = "";
-            break;
-            
-          case TraceActivityType::ActivityPerCm3:
-            act_postfix = " per cm3";
-            break;
-          
-          case TraceActivityType::ExponentialDistribution:
-            act_postfix = " per m2, with relaxation length "
-                          + PhysicalUnits::printToBestLengthUnits(chi2Fcn->relaxationLength(nuc) );
-            break;
-            
-          case GammaInteractionCalc::TraceActivityType::ActivityPerGram:
-            act_postfix = " per gram shielding";
-            break;
-            
-          case GammaInteractionCalc::TraceActivityType::NumTraceActivityType:
-            assert(0);
-            break;
-        }//switch( chi2Fcn->traceSourceActivityType(nuc) )
-      }//if( chi2Fcn->isTraceSource(nuc) )
-      
-      stringstream msg;
-      msg << nuc->symbol << " fit activity " << actStr << act_postfix
-          << " (" << trace_total << nuc->symbol << " mass: " << massStr
-          << act_postfix << ") with uncertainty " << actUncertStr << act_postfix
-          << " (" << floor(0.5 + 10000*actUncert/act)/100.0 << "%)";
-      
-      if( ageUncert <= DBL_EPSILON )
-        msg << " at assumed age " << ageStr;
-      else
-        msg << " with age " << ageStr << "+- " << ageUncertStr;
-      
-      if( chi2Fcn->isSelfAttenSource(nuc) )
-        msg << ", a self attenuating source";
-      else if( chi2Fcn->isTraceSource(nuc) )
-        msg << ", a trace source";
-  
-      msg << ".";
-      
-      calcLog.push_back( msg.str() );
-    }//if( nuc )
-  }//for( size_t nucn = 0; nucn < nnuc; ++nucn )
-  
-    calcLog.push_back( "Geometry: " + string(GammaInteractionCalc::to_str(chi2Fcn->geometry())) );
-    
-  const int nmat = static_cast<int>( chi2Fcn->numMaterials() );
-  for( int matn = 0; matn < nmat; ++matn )
-  {
-    stringstream msg;
-    const Material *mat = chi2Fcn->material( matn );
-    if( !mat )
-    {
-      const double adUnits = PhysicalUnits::gram / PhysicalUnits::cm2;
-      const double ad = chi2Fcn->arealDensity( matn, params ) / adUnits;
-      const double adUncert = chi2Fcn->arealDensity( matn, errors ) / adUnits;
-      
-      const double an = chi2Fcn->atomicNumber( matn, params );
-      const double anUncert = chi2Fcn->atomicNumber( matn, errors );
-      
-      msg << std::setprecision(3) << "Shielding " << matn+1 << " has "
-      << "AtomicNumber=" << an;
-      if( anUncert > DBL_EPSILON )
-        msg << " (+-" << anUncert << ")";
-      msg << " and ArealDensity=" << ad;
-      if( adUncert > DBL_EPSILON )
-        msg << " (+-" << adUncert << ")";
-      msg << " g/cm2";
-      
-    }else //if( !mat )
-    {
-      //assert( geometry() == chi2Fcn->geometry() );
-      
-      const double density = mat->density * PhysicalUnits::cm3 / PhysicalUnits::gram;
-      msg << mat->name << " has density " << std::setprecision(3) << density << "g/cm3 ";
-      
-      switch( chi2Fcn->geometry() )
-      {
-        case GeometryType::Spherical:
-        {
-          const double thickness = chi2Fcn->sphericalThickness( matn, params );
-          const double thicknessUncert = chi2Fcn->sphericalThickness( matn, errors );
-          
-          if( thicknessUncert > DBL_EPSILON )
-          {
-            msg << "and fit thickness "
-                << PhysicalUnits::printToBestLengthUnits(thickness,thicknessUncert) << ".";
-          }else
-          {
-            msg << "and has fixed thickness " << PhysicalUnits::printToBestLengthUnits(thickness)
-                 << ".";
-          }
-          
-          break;
-        }//case GeometryType::Spherical:
-          
-        case GeometryType::CylinderEndOn:
-        case GeometryType::CylinderSideOn:
-        {
-          msg << "and dimensions [";
-          const double radThickness = chi2Fcn->cylindricalRadiusThickness( matn, params );
-          const double radThicknessUncert = chi2Fcn->cylindricalRadiusThickness( matn, errors );
-          const double lenThickness = chi2Fcn->cylindricalLengthThickness( matn, errors );
-          const double halfLenUncert = chi2Fcn->cylindricalLengthThickness( matn, errors );
-          
-          const char *radLabel = matn ? "radial-thickness=" : "radius=";
-          const char *lengthLabel = matn ? "length-thickness=" : "half-length=";
-          
-          if( radThicknessUncert > DBL_EPSILON )
-            msg << radLabel << PhysicalUnits::printToBestLengthUnits(radThickness,radThicknessUncert);
-          else
-            msg << radLabel << PhysicalUnits::printToBestLengthUnits(radThickness) << " (fixed), ";
-          
-          if( lenThickness > DBL_EPSILON )
-            msg << lengthLabel << PhysicalUnits::printToBestLengthUnits(radThickness,radThicknessUncert);
-          else
-            msg << lengthLabel << PhysicalUnits::printToBestLengthUnits(radThickness) << " (fixed)";
-          
-          msg << "]";
-          
-          break;
-        }//case GeometryType::CylinderEndOn and CylinderSideOn:
-                    
-        case GeometryType::Rectangular:
-        {
-          const double widthThickness = chi2Fcn->rectangularWidthThickness( matn, params );
-          const double widthThicknessUncert = chi2Fcn->rectangularWidthThickness( matn, errors );
-          const double heightThickness = chi2Fcn->rectangularHeightThickness( matn, params );
-          const double heightThicknessUncert = chi2Fcn->rectangularHeightThickness( matn, errors );
-          const double depthThickness = chi2Fcn->rectangularDepthThickness( matn, params );
-          const double depthThicknessUncert = chi2Fcn->rectangularDepthThickness( matn, errors );
-          
-          const char *widthLabel  = matn ? "width-thickness="  : "half-width=";
-          const char *heightLabel = matn ? "height-thickness=" : "half-height=";
-          const char *depthLabel  = matn ? "depth-thickness="  : "half-depth=";
-          
-          msg << widthLabel;
-          if( widthThicknessUncert > DBL_EPSILON )
-            msg << PhysicalUnits::printToBestLengthUnits(widthThickness,widthThicknessUncert) << ", ";
-          else
-            msg << PhysicalUnits::printToBestLengthUnits(widthThickness) << " (fixed), ";
-          
-          msg << heightLabel;
-          if( heightThicknessUncert > DBL_EPSILON )
-            msg << PhysicalUnits::printToBestLengthUnits(heightThickness,heightThicknessUncert) << ", ";
-          else
-            msg << PhysicalUnits::printToBestLengthUnits(heightThickness) << " (fixed), ";
-          
-          msg << depthLabel;
-          if( depthThicknessUncert > DBL_EPSILON )
-            msg << PhysicalUnits::printToBestLengthUnits(depthThickness,depthThicknessUncert);
-          else
-            msg << PhysicalUnits::printToBestLengthUnits(depthThickness) << " (fixed)";
-          
-          break;
-        }//case GeometryType::Rectangular:
-          
-        case GammaInteractionCalc::GeometryType::NumGeometryType:
-          assert( 0 );
-          break;
-      }//switch( geometry() )
-    }//if( !mat ) / else
-    
-    calcLog.push_back( msg.str() );
-  }//for( size_t matn = 0; matn < nmat; ++matn )
-  }catch( std::exception & )
-  {
-    calcLog.push_back( "There was an error and log may not be complete." );
-  }
-}//updateCalcLogWithFitResults(...)
 
 
 void ShieldingSourceDisplay::showShieldSourceDiagram()
@@ -9016,10 +12423,27 @@ void ShieldingSourceDisplay::showShieldSourceDiagram()
   string distanceStr = m_distanceEdit->text().toUTF8();
   double distance = 100.0 * PhysicalUnits::cm; // Default
   try {
-     distance = PhysicalUnits::stringToDistance( distanceStr );
+     distance = PhysicalUnits::stringToSignedDistance( distanceStr );
   } catch(...) {
      // Ignore, use default or what was parsed.
   }
+
+  GeometryType geom_type = geometry();
+
+  // A DRF that embeds its scene: draw that scene (it has no layers in m_shieldingSelects).
+  if( !m_embeddedSetupXml.empty() )
+  {
+    try
+    {
+      MakeFixedGeomResponse::Setup setup;
+      setup.fromXmlString( m_embeddedSetupXml );
+      shieldings = setup.shieldings;
+      distance = setup.distance;
+      geom_type = setup.geometry;
+    }catch( std::exception & )
+    {
+    }
+  }//if( !m_embeddedSetupXml.empty() )
   
   std::shared_ptr<const DetectorPeakResponse> det = m_detectorDisplay->detector();
   double detDiameter = 3.0 * 2.54 * PhysicalUnits::cm; // Default 3 inches
@@ -9027,17 +12451,20 @@ void ShieldingSourceDisplay::showShieldSourceDiagram()
     detDiameter = det->detectorDiameter();
 
   std::vector<ShieldingSourceFitCalc::SourceFitDef> sources = m_sourceModel->underlyingData();
-  const GeometryType geom_type = geometry();
-  
+
+  // User-set off-axis offsets (zero when the offset checkbox is unchecked).
+  double offset0 = 0.0, offset1 = 0.0;
+  sourceOffsets( offset0, offset1 );
+
   if( m_diagramDialog )
   {
     // Dialog already exists, update its data and show it
-    m_diagramDialog->updateData( shieldings, sources, geom_type, distance, detDiameter );
+    m_diagramDialog->updateData( shieldings, sources, geom_type, distance, detDiameter, offset0, offset1, det );
     m_diagramDialog->show();
     return;
   }
-  
-  m_diagramDialog = ShieldingDiagramDialog::createShieldingDiagram( shieldings, sources, geom_type, distance, detDiameter );
+
+  m_diagramDialog = ShieldingDiagramDialog::createShieldingDiagram( shieldings, sources, geom_type, distance, detDiameter, offset0, offset1, det );
   
   //m_diagramDialog->destroyed().connect( std::bind([dialog_ptr]( Wt::WObject * ){
   //  InterSpec *viewer = InterSpec::instance();
@@ -9047,7 +12474,8 @@ void ShieldingSourceDisplay::showShieldSourceDiagram()
   //}, std::placeholders::_1 ) );
   
   m_diagramDialog->finished().connect( this, &ShieldingSourceDisplay::handleShieldSourceDiagramClosed );
-  
+  m_diagramDialog->volumetricLinesRequested().connect( this, &ShieldingSourceDisplay::handleDiagramLinesRequested );
+
   UndoRedoManager *undoRedo = UndoRedoManager::instance();
   if( undoRedo && undoRedo->canAddUndoRedoNow() )
   {
@@ -9066,6 +12494,28 @@ void ShieldingSourceDisplay::showShieldSourceDiagram()
     undoRedo->addUndoRedoStep( undo, redo, "Show shielding diagram." );
   }//if( undoRedo && undoRedo->canAddUndoRedoNow() )
 }//void showShieldSourceDiagram()
+
+
+void ShieldingSourceDisplay::handleDiagramLinesRequested( const double energy )
+{
+  if( !m_diagramDialog )
+    return;
+
+  // The lines follow the model as the GUI currently has it, so they come from a fit function built
+  //  for it now - the same construction a fit starts from.
+  const size_t max_lines = 300;
+  try
+  {
+    const pair<shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn>, ShieldingSourceFitCalc::FitParameters>
+                                                                      fcn_pars = shieldingFitnessFcn();
+    const GammaInteractionCalc::VolumetricLineSample sample
+                  = fcn_pars.first->sampleVolumetricLines( fcn_pars.second.values(), energy, max_lines );
+    m_diagramDialog->setVolumetricLines( sample );
+  }catch( std::exception &e )
+  {
+    m_diagramDialog->setVolumetricLinesError( WString::tr("ssd-diag-lines-err").arg( e.what() ) );
+  }
+}//handleDiagramLinesRequested(...)
 
 
 void ShieldingSourceDisplay::handleShieldSourceDiagramClosed()

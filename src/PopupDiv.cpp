@@ -23,31 +23,36 @@
 
 #include "InterSpec_config.h"
 
-#include <Wt/WText>
-#include <Wt/WPoint>
-#include <Wt/WLabel>
-#include <Wt/WString>
-#include <Wt/WAnchor>
-#include <Wt/WCheckBox>
-#include <Wt/WJavaScript>
-#include <Wt/WPushButton>
-#include <Wt/WEnvironment>
-#include <Wt/WApplication>
-#include <Wt/WContainerWidget>
+#include <Wt/WText.h>
+#include <Wt/WPoint.h>
+#include <Wt/WLabel.h>
+#include <Wt/WString.h>
+#include <Wt/WAnchor.h>
+#include <Wt/WCheckBox.h>
+#include <Wt/WJavaScript.h>
+#include <Wt/WPushButton.h>
+#include <Wt/WEnvironment.h>
+#include <Wt/WApplication.h>
+#include <Wt/WContainerWidget.h>
 
 #include "InterSpec/PopupDiv.h"
 #include "InterSpec/InterSpec.h"
+#include "SpecUtils/StringAlgo.h"
 #include "SpecUtils/Filesystem.h"
 #include "InterSpec/InterSpecApp.h"
 
 #if(USE_OSX_NATIVE_MENU)
-#include "target/osx/NativeMenu.h"
+#include "target/macos/NativeMenu.h"
+#endif
+
+#if( USING_ELECTRON_NATIVE_MENU )
+#include "target/electron/NativeMenu.h"
 #endif
 
 using namespace Wt;
 using namespace std;
 
-#include <Wt/WPopupWidget>
+#include <Wt/WPopupWidget.h>
 
 #define INLINE_JAVASCRIPT(...) #__VA_ARGS__
 
@@ -57,31 +62,36 @@ WT_DECLARE_WT_MEMBER
 (BringAboveDialogs, Wt::JavaScriptFunction, "BringAboveDialogs",
  function( id )
  {
-   let target = $('#'+id);
-   //if( target.length === 0 || !target.is(":visible") )
-   //  return;
-  
+   var target = document.getElementById(id);
+   if( !target )
+     return;
+
+   /* Wt 4 positions popups with CSS `position-anchor`, which the browser only honours if the anchor
+      is laid out before the popup.  A menu created before the dialog holding its button (e.g., a
+      tool built, then put in its AuxWindow) sits earlier in the DOM root, so its anchor is ignored
+      and it lands off-screen; moving the popup to the end of the DOM root fixes that. */
+   const parent = target.parentNode;
+   if( parent && parent.classList && parent.classList.contains('Wt-domRoot')
+       && (parent.lastElementChild !== target) )
+     parent.appendChild( target );
+
    /* bring above all dialogs and popup menus
-     $('#id').css('z-index') looks to return either a number _as a string_, or the string "auto"
+     getComputedStyle(el).zIndex returns either a number as a string, or the string "auto"
     */
-  
+
    let z = 0;
-   $('.Wt-dialog, .Wt-popup').each( function(i,v){
-     //This next commented-out jQuery check to see if it is visible seems to erroneously fail
-     //  sometimes; dont know if its semantics, or timing, but will keep commented out.
-     //if( $(v).is(":visible") ){
-       const popz = Number( $(v).css('z-index') );
+   document.querySelectorAll('.Wt-dialog, .Wt-popup').forEach( function(v){
+       const popz = Number( parseInt(getComputedStyle(v).zIndex) || 0 );
        if( (v.id !== id) && !isNaN(popz) )
          z = Math.max( z, popz );
-     //}
    });
-  
+
    if( z === 0 )
      return;
-  
-   const dialz = Number( target.css('z-index') );
+
+   const dialz = Number( parseInt(getComputedStyle(target).zIndex) || 0 );
    if( isNaN(dialz) || (z >= dialz) ){
-     target.css('z-index',z+1);
+     target.style.zIndex = z+1;
    }
 });
 
@@ -92,9 +102,13 @@ WT_DECLARE_WT_MEMBER
  {
    var w = Wt.WT.getElement(id);
    if(!w) return;
-   
+
+   //The menu may have been hidden client-side only (see SetupHideOverlay), in
+   //  which case the server doesnt know to re-render it - so force it showing.
+   w.style.display = 'block';
+
    var t0 = (new Date()).valueOf();
-   var width = $(w).width();
+   var width = w.offsetWidth;
    w.style['top'] = '0px';
    (function slidein(){
      var t = (new Date()).valueOf();
@@ -103,41 +117,44 @@ WT_DECLARE_WT_MEMBER
      if(pos<0)
        setTimeout(slidein,1);
   })();
-   
-     
+
+
    var z = 0;
-   $('.Wt-dialog').each(function(i,v){z=Math.max(z,$(v).css('z-index'));});
-   $('.MobileMenuButton').each(function(i,v){z=Math.max(z,$(v).css('z-index'));});
-   $('.PopupDivMenu').each(function(i,v){z=Math.max(z,$(v).css('z-index'));});
-   if(z>$('#'+id).css('z-index'))
+   var wEl = document.getElementById(id);
+   document.querySelectorAll('.Wt-dialog').forEach(function(v){z=Math.max(z,parseInt(getComputedStyle(v).zIndex)||0);});
+   document.querySelectorAll('.MobileMenuButton').forEach(function(v){z=Math.max(z,parseInt(getComputedStyle(v).zIndex)||0);});
+   var elZ = wEl ? (parseInt(getComputedStyle(wEl).zIndex)||0) : 0;
+   if( z > elZ )
    {
-       //if menu is below dialogs, set above, and also set overlay right below it
-       $('#'+id).css('z-index',z+2);
-       if ($('.mobilePopupMenuOverlay').is(':hidden'))
-       {
-           $('.mobilePopupMenuOverlay').css('z-index',z+1);
-       } //check if the overlay is hidden already
-   } //z>$('#'+id).css('z-index')
-   else
-   {
-       if ($('.mobilePopupMenuOverlay').is(':hidden'))
-       {
-           $('.mobilePopupMenuOverlay').css('z-index',$('#'+id).css('z-index')-1);
-       } //$('.mobilePopupMenuOverlay').is(':hidden')
-   } //already above max z index, so not a problem.
-     
+     //if menu is below dialogs and the hamburger button, raise it above them
+     if(wEl) wEl.style.zIndex = z+2;
+     elZ = z+2;
+   }
+
+   //Keep the dimming overlay just below the lowest visible phone menu, so the
+   //  root menu stays usable after navigating into, and back out of, a
+   //  sub-menu (which has a higher z-index than the root menu).
+   var minZ = elZ;
+   document.querySelectorAll('.PopupDivMenuPhone').forEach(function(v){
+     if( getComputedStyle(v).display !== 'none' )
+     {
+       var vz = parseInt(getComputedStyle(v).zIndex) || 0;
+       if( (vz > 0) && (vz < minZ) )
+         minZ = vz;
+     }
+   });
+   var overlay = document.querySelector('.mobilePopupMenuOverlay');
+   if( overlay && (minZ > 0) )
+     overlay.style.zIndex = minZ - 1;
+
    //Immediately make sure none of items for this menu have the active class
-//   var k = w.childNodes;
-//   for(var i = 0; i<k.length;++i)
-//     if(k[i].className)
-//       k[i].className = k[i].className.replace(/\\bactive\\b/, "");
-   $(w).children('.active').removeClass("active");
-   
+   w.querySelectorAll(':scope > .active').forEach(function(ch){ ch.classList.remove("active"); });
+
    //make sure none of the items for any menu have the active class, but only
    //  after all the animations have occurred
    setTimeout( function(){
-     $('.PopupDivMenuPhone').each( function(){
-       $(this).children('.active').removeClass("active");
+     document.querySelectorAll('.PopupDivMenuPhone').forEach( function(el){
+       el.querySelectorAll(':scope > .active').forEach(function(ch){ ch.classList.remove("active"); });
      } );
    }, 500 );
  });
@@ -146,30 +163,51 @@ WT_DECLARE_WT_MEMBER(SetupHideOverlay, Wt::JavaScriptFunction, "SetupHideOverlay
 {
   function hideverything(e)
   {
-    var menus = $('.PopupDivMenuPhone');
-    if( !menus.is(e.target) // if the target of the click isn't the menus...
-        && menus.has(e.target).length === 0) // ... nor a descendant of the menus
+    var menus = document.querySelectorAll('.PopupDivMenuPhone');
+    var targetInMenu = false;
+    menus.forEach(function(m){
+      if( m === e.target || m.contains(e.target) )
+        targetInMenu = true;
+    });
+    if( !targetInMenu )
     {
       //slide menus out to the left and then hide
-      menus.each( function( index, el ){
-        var jel = $(el);
-        jel.children('.active').removeClass("active");
-        if( !jel.is(":visible") ) return;
-        
+      menus.forEach( function( el ){
+        el.querySelectorAll(':scope > .active').forEach(function(ch){ ch.classList.remove("active"); });
+        if( el.offsetParent === null ) return;
+
         //Scroll back to the top of the menu
-        jel.scrollTop(0);
-        
-        var a = -jel.width() - 10;
-        jel.animate({left: a+'px'}, {queue: false, duration: 255}, "linear", function(){jel.hide();});
+        el.scrollTop = 0;
+
+        var a = -el.offsetWidth - 10;
+        el.style.transition = 'left 255ms linear';
+        el.style.left = a + 'px';
+        var onEnd = function(){
+          el.style.display = 'none';
+          el.style.removeProperty('transition');
+          el.removeEventListener('transitionend', onEnd);
+        };
+        el.addEventListener('transitionend', onEnd);
       });
-          
-      $('.mobilePopupMenuOverlay').hide();
-      $(document).off("touchstart.mobileOverlay");  //unbind event listener
-    } //if(!menus.is(e.target)
+
+      var overlay = document.querySelector('.mobilePopupMenuOverlay');
+      if( overlay ) overlay.style.display = 'none';
+      // Abort the touchstart listener
+      if( window._IS && window._IS._mobileOverlayCtrl ){
+        window._IS._mobileOverlayCtrl.abort();
+        window._IS._mobileOverlayCtrl = null;
+      }
+    } //if( !targetInMenu )
   }//function hideverything(e)
-    
-  //define mobileOverlay namespace, so can easily remove event listener later
-  $(document).on("touchstart.mobileOverlay",hideverything);
+
+  // Abort any previous listeners, then set up new ones via AbortController.
+  //  Bind both touch and mouse, so clicking the overlay also dismisses the
+  //  menus when a mouse is in use (e.g., desktop browser emulating a phone).
+  if( !window._IS ) window._IS = {};
+  if( window._IS._mobileOverlayCtrl ) window._IS._mobileOverlayCtrl.abort();
+  window._IS._mobileOverlayCtrl = new AbortController();
+  document.addEventListener("touchstart", hideverything, {signal: window._IS._mobileOverlayCtrl.signal});
+  document.addEventListener("click", hideverything, {signal: window._IS._mobileOverlayCtrl.signal});
 });
 
 //XXX - this is a hack!  The Wt JavaScript function fitToWindow(...) doesnt
@@ -215,19 +253,18 @@ WT_DECLARE_WT_MEMBER
   if( !el || !btn || !wtapp )
     return; //shouldnt ever happen
   
-  let obj = jQuery.data(el, 'obj'); //Wt 3.3.4
-  if( !obj ) obj = el.wtObj; //Wt 3.7.1
+  let obj = el.wtObj;
   if( !obj ) console.log('parentMouseWentOver: !obj' );
-  
-  if( $('.PopupMenuParentButton.active').length === 0 ){
+
+  if( document.querySelectorAll('.PopupMenuParentButton.active').length === 0 ){
     if(obj) obj.setHidden(1); //do cleanup from the c++ popup( WPoint(....) ); call
     return; // No menus are showing, so dont do anything
   }
-  
+
   // Check if we are going from the menu, back to parent button (I think this is the only case
   // where the button has active class, and yet mouse is entering the parent button
-  const showing = $(btn).hasClass('active');
-  
+  const showing = btn.classList.contains('active');
+
   if( showing ){
     // Fixup 'popup( WPoint(-10000,-10000) );' call from C++  ...
     if (obj) obj.setHidden(0); //jic
@@ -235,35 +272,29 @@ WT_DECLARE_WT_MEMBER
     Wt.WT.BringAboveDialogs(el.id);
     return; //Nothing more to do
   }
-  
-  // Lets try to trigger the 'cancel' signal so C++ will know about things
-  //  - this doesnt work because the keydown event happens even if we put the below stuff in a
-  //    setTimeout(...) call
-  //"jQuery.event.trigger({ type : 'keydown', keyCode: 27 });"
-  
+
   //remove "active" class from all other buttons with style class "PopupMenuParentButton"
   //  The C++ aboutToHide() callback would do this anyway, but lets be a little more snappy
-  $('.PopupMenuParentButton.active').each(function(){
-    $(this).removeClass('active');
+  document.querySelectorAll('.PopupMenuParentButton.active').forEach(function(b){
+    b.classList.remove('active');
   });
-  
-  $('.PopupDivMenu.AppMenu.current').each(function(){
-    $(this).removeClass('current');
-    let thisobj = jQuery.data(this, 'obj'); //Wt 3.3.4
-    if( !thisobj ) thisobj = this.wtObj;    //Wt 3.7.1
+
+  document.querySelectorAll('.PopupDivMenu.AppMenu.current').forEach(function(m){
+    m.classList.remove('current');
+    let thisobj = m.wtObj;
     if(!thisobj)
       console.log( 'ParentMouseWentOver: !thisobj' );
-      
+
     if(thisobj)
       thisobj.setHidden(1);
     
     // Hide the menu, and emit the 'cancel' signal so the C++ will
-    this.style.display = 'none';
-    Wt.emit(this.id, 'cancel');
+    m.style.display = 'none';
+    Wt.emit(m.id, 'cancel');
   });
   
-  $(el).addClass('current');
-  $(btn).addClass('active');
+  el.classList.add('current');
+  btn.classList.add('active');
   if(obj) obj.setHidden(0);
   wtapp.positionAtWidget(el.id,btn.id,wtapp.Vertical);
   Wt.WT.BringAboveDialogs(el.id);
@@ -275,11 +306,10 @@ WT_DECLARE_WT_MEMBER
   function(elId, btnId, wtapp)
 {
   const el = document.getElementById(elId);
-  let obj = jQuery.data(el, "obj"); //Wt 3.3.4
-  if (!obj) obj = el.wtObj;  // Wt 3.7.1
+  let obj = el.wtObj;
   if (!obj) console.error("ParentClickedCleanupFromCpp: !obj");
 
-  const showing = $(el).hasClass("current");
+  const showing = el.classList.contains("current");
   if (showing && obj) {
     obj.setHidden(0);
     wtapp.positionAtWidget(el.id, btnId, wtapp.Vertical);
@@ -304,128 +334,526 @@ WT_DECLARE_WT_MEMBER
   if( !el || !btn || !wtapp )
     return; //shouldnt ever happen
   
-  let obj = jQuery.data(el, 'obj'); //Wt 3.3.4
-  if( !obj ) obj = el.wtObj;  // Wt 3.7.1
+  let obj = el.wtObj;
   if( !obj ) console.error('ParentClicked: !obj');
-  
-  const showing = $(btn).hasClass('active');  //el.style.display !== 'block'
+
+  if( !window._IS ) window._IS = {};
+
+  const showing = btn.classList.contains('active');  //el.style.display !== 'block'
   if( !showing ){
     //remove "active" class from all other buttons with style class "PopupMenuParentButton"
-    $('.PopupMenuParentButton.active').each(function(){
-      $(this).removeClass('active');
+    document.querySelectorAll('.PopupMenuParentButton.active').forEach(function(b){
+      b.classList.remove('active');
     });
-    
-    $('.PopupDivMenu.AppMenu.current').each(function(){
-      $(this).removeClass('current');
+
+    document.querySelectorAll('.PopupDivMenu.AppMenu.current').forEach(function(m){
+      m.classList.remove('current');
     });
-    
-    $(el).addClass('current');
-    $(btn).addClass('active');
-    
+
+    el.classList.add('current');
+    btn.classList.add('active');
+
     // This next call (defined in WPopupMenu.js) binds signals to hide the menu on document mouse
     //  click or escape presses, as well as sets the menus display to 'block'
     if(obj) obj.setHidden(0);
-    
+
     wtapp.positionAtWidget(el.id,btn.id,wtapp.Vertical);
-    
+
     Wt.WT.BringAboveDialogs(el.id);
+
+    // Wt's WPopupMenu doHide() (triggered by escape or clicking outside) hides the menu
+    //  and emits 'cancel' to the C++ server directly - but doesnt clear our .active/.current
+    //  classes.  We bind our own one-shot cleanup handlers to clear those immediately in JS,
+    //  rather than waiting for the C++ aboutToHide() server round-trip.
+    function menuDismissCleanup(){
+      if( window._IS._menuCleanupCtrl ){
+        window._IS._menuCleanupCtrl.abort();
+        window._IS._menuCleanupCtrl = null;
+      }
+      // Only clean up if Wt's doHide already hid the menu
+      if( el.style.display !== 'block' ){
+        el.classList.remove('current');
+        document.querySelectorAll('.PopupMenuParentButton.active').forEach(function(b){ b.classList.remove('active'); });
+        Wt.WT._kbSubMenu = null;
+      }
+    }
+    setTimeout(function(){
+      if( window._IS._menuCleanupCtrl ) window._IS._menuCleanupCtrl.abort();
+      window._IS._menuCleanupCtrl = new AbortController();
+      var sig = window._IS._menuCleanupCtrl.signal;
+      document.addEventListener('click', function(){
+        setTimeout(menuDismissCleanup, 1);
+      }, {signal: sig});
+      document.addEventListener('keydown', function(evt){
+        if( evt.keyCode === 27 )
+          setTimeout(menuDismissCleanup, 1);
+      }, {signal: sig});
+    }, 0);
   }else{
-    $(el).removeClass('current');
-    $(btn).removeClass('active');
-    
+    el.classList.remove('current');
+    btn.classList.remove('active');
+    Wt.WT._kbSubMenu = null;
+
     // This next call unbinds the document mouse click and escape press, and sets menu display to ''
-    // (not sure why this is needed
     if(obj) obj.setHidden(1);
+    if( window._IS._menuCleanupCtrl ){
+      window._IS._menuCleanupCtrl.abort();
+      window._IS._menuCleanupCtrl = null;
+    }
   }
 });
 
 
+// Returns the navigable <li> children of a menu (skipping separators, hidden, disabled)
+WT_DECLARE_WT_MEMBER
+(MenuNavGetItems, Wt::JavaScriptFunction, "MenuNavGetItems",
+  function( menuEl )
+{
+  var items = [];
+  var children = menuEl.children;
+  for( var i = 0; i < children.length; i++ )
+  {
+    var li = children[i];
+    if( li.tagName !== 'LI' )
+      continue;
+    if( li.classList.contains('Wt-separator') )
+      continue;
+    if( li.offsetParent === null || li.style.display === 'none' )
+      continue;
+    if( li.classList.contains('Wt-disabled') )
+      continue;
+    items.push(li);
+  }
+  return items;
+});
 
-PopupDivMenu::PopupDivMenu( Wt::WPushButton *menuParent,
-                            const PopupDivMenu::MenuType menutype )
+
+// Handles arrow key and Enter navigation for app-level menus, entirely in JS.
+// Uses Wt's own .active class on <li> elements for consistent highlight styling.
+// Tracks the active keyboard-navigated submenu via a module-level variable to
+// avoid unreliable DOM selector lookups.
+// keyCode: 37=Left, 38=Up, 39=Right, 40=Down, 13=Enter, 32=Space
+WT_DECLARE_WT_MEMBER
+(MenuArrowNav, Wt::JavaScriptFunction, "MenuArrowNav",
+  function( keyCode, wtapp )
+{
+  var LEFT = 37, UP = 38, RIGHT = 39, DOWN = 40, ENTER = 13, SPACE = 32;
+
+  var activeBtn = document.querySelector('.PopupMenuParentButton.active');
+  if( !activeBtn )
+  {
+    Wt.WT._kbSubMenu = null;
+    return;
+  }
+
+  var currentMenu = document.querySelector('.PopupDivMenu.AppMenu.current');
+  if( !currentMenu )
+  {
+    Wt.WT._kbSubMenu = null;
+    return;
+  }
+
+  // Get the Wt popup menu JS object for a menu element
+  const getObj = function( menuEl ){
+    return menuEl.wtObj || null;
+  };
+
+  // Get the submenu <ul> for a menu item <li>, using Wt's cached subMenu property,
+  // or by searching children for a UL element (may not be lastChild in all cases).
+  // Also checks if the submenu was already moved out of the <li> by Wt's showSubmenu
+  // (which reparents it to el.parentNode) by looking at the parentItem back-reference.
+  const getSubmenu = function( li ){
+    if( li.subMenu )
+      return li.subMenu;
+
+    // Check children for a UL element
+    var children = li.childNodes;
+    for( var i = children.length - 1; i >= 0; i-- )
+    {
+      if( children[i].tagName === 'UL' )
+      {
+        li.subMenu = children[i];
+        children[i].parentItem = li;
+        return children[i];
+      }
+    }
+
+    return null;
+  };
+
+  // The active keyboard-navigated submenu, tracked as a variable
+  var kbSub = Wt.WT._kbSubMenu || null;
+
+  // Helper: close the keyboard-tracked submenu
+  const closeKbSub = function(){
+    if( kbSub )
+    {
+      kbSub.querySelectorAll(':scope > li.active').forEach(function(li){ li.classList.remove('active'); });
+      kbSub.style.display = 'none';
+      Wt.WT._kbSubMenu = null;
+      kbSub = null;
+    }
+  };
+
+  // Helper: open a submenu for the given <li>, track it, highlight first item
+  const openKbSub = function( li ){
+    var sm = getSubmenu(li);
+    if( !sm )
+      return false;
+
+    // Close any previously open keyboard submenu
+    closeKbSub();
+
+    sm.style.display = 'block';
+    if( sm.parentNode === li )
+    {
+      li.removeChild(sm);
+      currentMenu.parentNode.appendChild(sm);
+    }
+    sm.parentItem = li;
+    // wtapp is Wt.WT which has px(), positionAtWidget(), Horizontal, etc.
+    var margin = wtapp.px(sm, 'paddingTop') + wtapp.px(sm, 'borderTopWidth');
+    wtapp.positionAtWidget(sm.id, li.id, wtapp.Horizontal, -margin);
+    Wt.WT.BringAboveDialogs(sm.id);
+    Wt.WT.AdjustTopPos(sm.id);
+
+    sm.querySelectorAll(':scope > li.active').forEach(function(li){ li.classList.remove('active'); });
+    var subItems = Wt.WT.MenuNavGetItems(sm);
+    if( subItems.length > 0 )
+      subItems[0].classList.add('active');
+
+    Wt.WT._kbSubMenu = sm;
+    kbSub = sm;
+    return true;
+  };
+
+  // Helper: close a menu and its button, notifying C++ via cancel signal
+  const closeMenu = function( menuEl ){
+    closeKbSub();
+
+    var obj = getObj(menuEl);
+    if( obj ) obj.setHidden(1);
+
+    menuEl.classList.remove('current');
+    var btnId = menuEl.getAttribute('data-btn-id');
+    if( btnId ){
+      var btnEl = document.getElementById(btnId);
+      if( btnEl ) btnEl.classList.remove('active');
+    }
+
+    menuEl.style.display = 'none';
+    Wt.emit(menuEl.id, 'cancel');
+  };
+
+  const inSubMenu = (kbSub !== null);
+
+  if( keyCode === LEFT || keyCode === RIGHT )
+  {
+    // If in a submenu and LEFT pressed, close submenu and return to parent
+    if( keyCode === LEFT && inSubMenu )
+    {
+      closeKbSub();
+      return;
+    }
+
+    // If RIGHT pressed on a highlighted item that has a submenu, open it
+    if( keyCode === RIGHT )
+    {
+      var navMenu = inSubMenu ? kbSub : currentMenu;
+      var hl = navMenu.querySelector(':scope > li.active');
+      if( hl && getSubmenu(hl) )
+      {
+        openKbSub(hl);
+        return;
+      }
+    }
+
+    // Switch to next/prev top-level menu
+    closeKbSub();
+
+    // Use Wt's setOthersInactive to fully clear the old menu (removes all .active)
+    var oldObj = getObj(currentMenu);
+    if( oldObj ) oldObj.setHidden(1);
+    currentMenu.style.display = 'none';
+
+    var allBtns = Array.from(document.querySelectorAll('.PopupMenuParentButton'));
+    var currentIdx = allBtns.indexOf(activeBtn);
+    var nextIdx;
+    if( keyCode === LEFT )
+      nextIdx = (currentIdx - 1 + allBtns.length) % allBtns.length;
+    else
+      nextIdx = (currentIdx + 1) % allBtns.length;
+
+    var nextBtn = allBtns[nextIdx];
+    var nextMenuId = nextBtn.getAttribute('data-menu-id');
+
+    if( nextMenuId )
+      Wt.WT.ParentMouseWentOver( nextMenuId, nextBtn.id, wtapp );
+    return;
+  }
+
+  if( keyCode === UP || keyCode === DOWN )
+  {
+    var navMenu = inSubMenu ? kbSub : currentMenu;
+    var items = Wt.WT.MenuNavGetItems(navMenu);
+    if( items.length === 0 )
+      return;
+
+    // Find currently highlighted item
+    var activeLis = Array.from(navMenu.querySelectorAll(':scope > li.active'));
+    var curIdx = -1;
+    for( var i = 0; i < items.length; i++ )
+    {
+      if( activeLis.indexOf(items[i]) >= 0 )
+      {
+        curIdx = i;
+        break;
+      }
+    }
+
+    // Remove highlight from all items in this menu
+    activeLis.forEach(function(li){ li.classList.remove('active'); });
+
+    // If navigating in parent menu and a keyboard submenu is open, close it
+    if( !inSubMenu )
+      closeKbSub();
+
+    var nextIdx;
+    if( keyCode === DOWN )
+      nextIdx = (curIdx < 0) ? 0 : ((curIdx + 1) % items.length);
+    else
+      nextIdx = (curIdx <= 0) ? (items.length - 1) : (curIdx - 1);
+
+    items[nextIdx].classList.add('active');
+
+    // Scroll into view if needed
+    if( items[nextIdx].scrollIntoView )
+      items[nextIdx].scrollIntoView({block:'nearest'});
+    return;
+  }
+
+  if( keyCode === ENTER || keyCode === SPACE )
+  {
+    var navMenu = inSubMenu ? kbSub : currentMenu;
+    var hl = navMenu.querySelector(':scope > li.active');
+    if( !hl )
+      return;
+
+    // If the item has a submenu, open it (same as RIGHT arrow)
+    if( keyCode === ENTER && getSubmenu(hl) )
+    {
+      openKbSub(hl);
+      return;
+    }
+
+    // Check if this item contains a checkbox input
+    var cb = hl.querySelector('input[type="checkbox"]');
+    if( cb )
+    {
+      // Toggle the checkbox; dont close the menu
+      cb.click();
+      return;
+    }
+
+    // For non-checkbox items: close the menu, then activate
+    if( keyCode === ENTER )
+    {
+      closeMenu( currentMenu );
+
+      var anch = hl.querySelector('a');
+      if( anch )
+        anch.click();
+      else
+        hl.click();
+    }
+  }
+});
+
+
+PopupDivMenu::PopupDivMenu( const PopupDivMenu::MenuType menutype )
 : WPopupMenu(),
-  m_parentItem( 0 ),
-  m_menuParent( menuParent ),
-  m_menuParentID( menuParent ? menuParent->id() : string() ),
+  m_parentItem( nullptr ),
+  m_menuParent( nullptr ),
+  m_menuParentID(),
 #if(USE_OSX_NATIVE_MENU)
-  m_nsmenu( 0 ),
+  m_nsmenu( nullptr ),
+#endif
+#if( USING_ELECTRON_NATIVE_MENU )
+  m_electronMenu(),
 #endif
   m_mobile( false ),
   m_type( menutype )
 {
-#if( WT_VERSION < 0x3070000 ) //I'm not sure what version of Wt "wtNoReparent" went away.
-  addStyleClass( "wt-no-reparent" );
-  setJavaScriptMember("wtNoReparent", "true");
-#endif
-  
   InterSpec *viewer = InterSpec::instance();
-  
   m_mobile = (viewer && viewer->isMobile());
-  
+
   if( m_mobile )
   {
     addStyleClass( "PopupDivMenuPhone" );
     LOAD_JAVASCRIPT(wApp, "PopupDiv.cpp", "ShowPhone", wtjsShowPhone);
     LOAD_JAVASCRIPT(wApp, "PopupDiv.cpp", "SetupHideOverlay", wtjsSetupHideOverlay);
-    
-    // Note: need to call this to reset the menus when a submenu is
-    //  selected/hidden.  No need to call triggered(), as it will be hidden too.
-    aboutToHide().connect( this, &PopupDivMenu::mobileDoHide );
+
+    // On phones sub-menus are shown *over* their parent (they are separate top-level menus - see
+    //  addPopupMenuItem), so selecting the item that opens one must not collapse the parent.  That
+    //  is exactly what `hideOnSelect` controls in `WPopupMenu::done()`.  Closing menus on activation
+    //  is done by us instead, through mobileHideMenuAndParents()/mobileDoHide().
+    //  (This replaces an `isHidden()` override that used to return true unconditionally on mobile;
+    //   that made `done()` take its early-out, which silently killed aboutToHide(), triggered(),
+    //   cancel(), and every `isHidden()` query on a phone menu.)
+    setHideOnSelect( false );
   }else
   {
     addStyleClass( "PopupDivMenu" );
-    LOAD_JAVASCRIPT(wApp, "PopupDiv.cpp", "PopupDivMenu", wtjsBringAboveDialogs);
     LOAD_JAVASCRIPT(wApp, "PopupDiv.cpp", "PopupDivMenu", wtjsAdjustTopPos);
   }//if( mobile ) / else
 
-#if( USE_OSX_NATIVE_MENU )
-  const bool useNativeMenu = InterSpecApp::isPrimaryWindowInstance();
-#else
-  const bool useNativeMenu = false;
-#endif
-    
-  if( m_mobile)
-  {
-    if( menuParent )
-    {
-      addPhoneBackItem( nullptr );
-      menuParent->clicked().connect( this, &PopupDivMenu::showMobile );
-    }//if( menuParent )
-  }else if( menuParent )
-  {
-#if(USE_OSX_NATIVE_MENU)
-    if( useNativeMenu && (menutype == AppLevelMenu) )
-    {
-      const string buttontxt = menuParent->text().toUTF8();
-      if( buttontxt.length() )
-        m_nsmenu = addOsxMenu( this, buttontxt.c_str() );
-    } //AppLevelMenu
-#endif
-      
-    if( !useNativeMenu && (menutype == AppLevelMenu) )
-    {
-      setupDesktopMenuStuff();
-    }else
-    {
-      menuParent->setMenu( this );
-        
-      const string js = "function(){"
-        //"let fcn = function(){"
-          "Wt.WT.BringAboveDialogs('" + id() + "');"
-          "Wt.WT.AdjustTopPos('" + menuParent->id() + "');"
-        //"};"
-        //"fcn();"
-        //"setTimeout(fcn,10);"
-      "}";
-      
-      menuParent->clicked().connect( js );
-    }
-  }else //if( m_mobile) / else if( menuParent )
-  {
-    if( menutype != AppLevelMenu )
-      setAutoHide( true, 500 );
-  }//if( menuParent ) / else
+  // BringAboveDialogs is invoked unconditionally from setupAsTransientMenu()/setupAsButtonOwnedMenu()
+  //  and the popup paths (for both desktop and mobile menus), so it must be loaded in either mode.
+  //  It used to be loaded only in the desktop branch above, so tapping any transient PopupDivMenu on
+  //  a phone threw "Wt.WT.BringAboveDialogs is not a function", which tore down the whole session.
+  LOAD_JAVASCRIPT(wApp, "PopupDiv.cpp", "PopupDivMenu", wtjsBringAboveDialogs);
 }//PopupDivMenu( constructor )
+
+
+void PopupDivMenu::setupAsTransientMenu( Wt::WPushButton *button )
+{
+  assert( button );
+  m_menuParent = button;
+  m_menuParentID = button->id();
+
+  button->clicked().connect( this, [this](){
+    popup( m_menuParent, Wt::Orientation::Vertical );
+    doJavaScript( "Wt.WT.BringAboveDialogs('" + id() + "');" );
+  });
+
+  setAutoHide( true, 500 );
+}//void setupAsTransientMenu(...)
+
+
+PopupDivMenu *PopupDivMenu::setupAsButtonOwnedMenu( std::unique_ptr<PopupDivMenu> menu,
+                                                     Wt::WPushButton *button )
+{
+  assert( menu && button );
+  PopupDivMenu *ptr = menu.get();
+
+  ptr->m_menuParent = button;
+  ptr->m_menuParentID = button->id();
+
+  const string js = "function(){"
+    "Wt.WT.BringAboveDialogs('" + ptr->id() + "');"
+  "}";
+  button->clicked().connect( js );
+
+  button->setMenu( std::unique_ptr<WPopupMenu>( std::move(menu) ) );
+
+  return ptr;
+}//PopupDivMenu *setupAsButtonOwnedMenu(...)
+
+
+void PopupDivMenu::setupAsAppMenu( Wt::WPushButton *button )
+{
+  assert( button );
+  m_menuParent = button;
+  m_menuParentID = button->id();
+
+#if( USE_OSX_NATIVE_MENU )
+  if( InterSpecApp::isPrimaryWindowInstance() )
+  {
+    const string buttontxt = button->text().toUTF8();
+    if( buttontxt.length() )
+      m_nsmenu = addOsxMenu( this, buttontxt.c_str() );
+  }else
+#elif( USING_ELECTRON_NATIVE_MENU )
+  if( InterSpecApp::isPrimaryWindowInstance() )
+  {
+    const string buttontxt = button->text().toUTF8();
+    if( buttontxt.length() )
+      m_electronMenu = addElectronMenu( this, buttontxt.c_str() );
+  }else
+#endif
+  {
+    setupDesktopMenuStuff();
+  }
+}//void setupAsAppMenu(...)
+
+
+void PopupDivMenu::setupAsMobileMenu( Wt::WPushButton *button )
+{
+  m_menuParent = button;
+  m_menuParentID = button ? button->id() : string();
+
+  if( button )
+  {
+    addPhoneBackItem( nullptr );
+    button->clicked().connect( this, &PopupDivMenu::showMobile );
+  }
+}//void setupAsMobileMenu(...)
+
+
+void syncNativeMenuCheckBox( Wt::WCheckBox *cb )
+{
+#if( USING_ELECTRON_NATIVE_MENU )
+  if( !cb )
+    return;
+
+  for( WWidget *w = cb->parent(); w; w = w->parent() )
+  {
+    PopupDivMenuItem * const item = dynamic_cast<PopupDivMenuItem *>( w );
+    if( !item )
+      continue;
+
+    const string &id = item->nativeMenuItemId();
+    if( !id.empty() )
+    {
+      setElectronMenuItemChecked( id, cb->isChecked() );
+      setElectronMenuItemEnabled( id, cb->isEnabled() );
+    }
+
+    return;
+  }//for( walk up to the enclosing menu item )
+#endif //USING_ELECTRON_NATIVE_MENU
+}//void syncNativeMenuCheckBox( Wt::WCheckBox *cb )
+
+
+PopupDivMenu *makeAppLevelMenu( Wt::WPushButton *button )
+{
+  assert( button );
+
+  auto menu = std::make_unique<PopupDivMenu>( PopupDivMenu::AppLevelMenu );
+
+  if( menu->isMobile() )
+    menu->setupAsMobileMenu( button );
+  else
+    menu->setupAsAppMenu( button );
+
+  return button->addChild( std::move(menu) );
+}//PopupDivMenu *makeAppLevelMenu(...)
+
+
+PopupDivMenu *makePopupMenu( Wt::WPushButton *button )
+{
+  assert( button );
+
+  auto menu = std::make_unique<PopupDivMenu>();
+  menu->setupAsTransientMenu( button );
+
+  return button->addChild( std::move(menu) );
+}//PopupDivMenu *makePopupMenu(...)
+
+
+PopupDivMenu *makeButtonOwnedPopupMenu( Wt::WPushButton *button )
+{
+  assert( button );
+  if( !button )
+    return nullptr;
+
+  auto menu = std::make_unique<PopupDivMenu>();
+  menu->setAutoHide( true, 500 );
+
+  // Note: deliberately no `button->clicked()` connection here (see header) - the caller pops the
+  //  menu up from its own click handler.
+  return button->addChild( std::move(menu) );
+}//PopupDivMenu *makeButtonOwnedPopupMenu(...)
 
 
 
@@ -466,8 +894,9 @@ Wt::WMenuItem *PopupDivMenu::addSeparatorAt( int index )
   
   if( (index >= 0) && (indexOf(item) != index) )
   {
-    removeItem( item );
-    WMenu::insertItem( index, item );
+    // In Wt4, removeItem returns unique_ptr; insertItem takes unique_ptr
+    auto itemPtr = removeItem( item );
+    WMenu::insertItem( index, std::move(itemPtr) );
   }
   
 #if( USE_OSX_NATIVE_MENU )
@@ -478,6 +907,13 @@ Wt::WMenuItem *PopupDivMenu::addSeparatorAt( int index )
     void *macItem = addOsxSeparatorAt( index, m_nsmenu );
     item->setData( macItem );
   }
+#endif
+  
+#if( USING_ELECTRON_NATIVE_MENU )
+  // A separator is a plain WMenuItem, so its id() is all the handle we need - nothing to stash in
+  //  setData(), and nothing to preserve when Wt destroys it.
+  if( !m_electronMenu.empty() )
+    addElectronSeparatorAt( index, m_electronMenu, item->id() );
 #endif
   
   return item;
@@ -495,11 +931,28 @@ bool PopupDivMenu::removeSeperator( Wt::WMenuItem *sepertor )
     cerr << "PopupDivMenu::removeSeperator: !Couldnt find sepertor" << endl;
     return false;
   }
+
+#if( USE_OSX_NATIVE_MENU )
+  // removeItem() destroys the returned unique_ptr when it is discarded, so preserve the opaque
+  // native pointer before removing the Wt item.
+  void *nativeSepertor = sepertor->data();
+#endif
+
+#if( USING_ELECTRON_NATIVE_MENU )
+  // Separators are plain WMenuItems, so unlike ordinary items nothing tells the native menu about
+  //  them going away - do it here, before removeItem() frees the widget we get the id from.
+  const string electronSepertor = m_electronMenu.empty() ? string() : sepertor->id();
+#endif
+
   removeItem( sepertor );
   
 #if( USE_OSX_NATIVE_MENU )
   if( m_nsmenu )
-    removeOsxSeparator( m_nsmenu, sepertor->data() );
+    removeOsxSeparator( m_nsmenu, nativeSepertor );
+#endif
+
+#if( USING_ELECTRON_NATIVE_MENU )
+  removeElectronMenuItem( electronSepertor );
 #endif
 
   return true;
@@ -512,6 +965,15 @@ Wt::WMenuItem *PopupDivMenu::addSeparator()
 }//void PopupDivMenu::addSeparator(void)
 
 
+#if( USING_ELECTRON_NATIVE_MENU )
+void PopupDivMenu::setNativeMenuRole( const char *role )
+{
+  setElectronMenuRole( m_electronMenu, role );
+}//void setNativeMenuRole( const char *role )
+
+#endif //USING_ELECTRON_NATIVE_MENU
+
+
 void PopupDivMenu::setHidden( bool hidden, const Wt::WAnimation &animation )
 {
   //WPopupMenu sets some javascript stuff I'de rather not meddle with for the
@@ -522,12 +984,12 @@ void PopupDivMenu::setHidden( bool hidden, const Wt::WAnimation &animation )
     {
       if( hasStyleClass("Root") )
       {
-        doJavaScript("$('.mobilePopupMenuOverlay').hide();");
-        doJavaScript("$(document).off(\"touchstart.mobileOverlay\");"); //unbind event listener
+        doJavaScript("{var o=document.querySelector('.mobilePopupMenuOverlay');if(o)o.style.display='none';}");
+        doJavaScript("if(window._IS&&window._IS._mobileOverlayCtrl){window._IS._mobileOverlayCtrl.abort();window._IS._mobileOverlayCtrl=null;}"); //unbind event listener
       }//hasStyleClass("Root") -- is the top parent
     }else
     {
-      doJavaScript("$('.mobilePopupMenuOverlay').show();");
+      doJavaScript("{var o=document.querySelector('.mobilePopupMenuOverlay');if(o)o.style.display='';}");
     }//if( hidden ) / else
     
     WCompositeWidget::setHidden(hidden, animation);
@@ -546,13 +1008,13 @@ void PopupDivMenu::setHidden( bool hidden, const Wt::WAnimation &animation )
 void PopupDivMenu::showMobile()
 {
   if( m_menuParent )
-    popup( m_menuParent, Wt::Vertical );
+    popup( m_menuParent, Wt::Orientation::Vertical );
   else
     popup( {0,0} );
   
   if( m_mobile )
   {
-    doJavaScript("$('.mobilePopupMenuOverlay').show();");
+    doJavaScript("{var o=document.querySelector('.mobilePopupMenuOverlay');if(o)o.style.display='';}");
     doJavaScript( "Wt.WT.ShowPhone('" + id() + "');" );
     doJavaScript( "Wt.WT.SetupHideOverlay();" );
   }//if( m_mobile )
@@ -603,10 +1065,10 @@ void PopupDivMenu::parentTouchStarted()
   popup( WPoint( -10000, -10000 ) );
     
   const string parent_clicked_js =
-    "const btn = $('#" + m_menuParentID + "');"
-    "const wasActive = btn.hasClass('active');"
+    "var btn = document.getElementById('" + m_menuParentID + "');"
+    "var wasActive = btn ? btn.classList.contains('active') : false;"
     "Wt.WT.ParentMouseWentOver('" + id() + "','" + m_menuParentID + "'," WT_CLASS ");"
-    "if( !wasActive) $('#" + m_menuParentID + "').removeClass('active');"
+    "if( !wasActive && btn) btn.classList.remove('active');"
     "Wt.WT.ParentClicked('" + id() + "','" + m_menuParentID + "'," WT_CLASS ");"
     ;
   doJavaScript( parent_clicked_js );
@@ -648,8 +1110,8 @@ void PopupDivMenu::setupDesktopMenuStuff()
        make it function like that (e.g., maybe no timeout at all)
      - [ ] See https://css-tricks.com/in-praise-of-the-unambiguous-click-menu/#building-click-menus
      - [x] Check behaviour of mousing over parent button when no menus are open, for Electron build, and mirror that
-     - [ ] Enable using arrows to change menus, and go up/down in the menu, with enter selecting an element
-          - `InterSpec::arrowKeyPressed()` currently cant really work - should implement in JS; maybe need to set a reference between the menu and the button in JS, so we can handle arrow keys in just JS
+     - [x] Enable using arrows to change menus, and go up/down in the menu, with enter selecting an element
+          - Implemented via MenuArrowNav JS function; button-to-menu link via data-menu-id/data-btn-id attributes
      - [ ] When you hit Alt (on windows at least), it underlines the first leter of each menu button, and also maybe 
            select the menu, so you can use the arrows to select and display menus
      
@@ -667,9 +1129,18 @@ void PopupDivMenu::setupDesktopMenuStuff()
   
   assert( m_menuParent );
   
+#if( USE_OSX_NATIVE_MENU )
+  const bool useNativeMenu = InterSpecApp::isPrimaryWindowInstance();
+#else
+  const bool useNativeMenu = false;
+#endif
+  
   LOAD_JAVASCRIPT(wApp, "PopupDiv.cpp", "PopupDivMenu", wtjsParentMouseWentOver);
   LOAD_JAVASCRIPT(wApp, "PopupDiv.cpp", "PopupDivMenu", wtjsParentClicked);
   LOAD_JAVASCRIPT(wApp, "PopupDiv.cpp", "PopupDivMenu", wtjsParentClickedCleanupFromCpp);
+  LOAD_JAVASCRIPT(wApp, "PopupDiv.cpp", "PopupDivMenu", wtjsMenuNavGetItems);
+  if( !useNativeMenu )
+    LOAD_JAVASCRIPT(wApp, "PopupDiv.cpp", "PopupDivMenu", wtjsMenuArrowNav);
   
   
   //menuParent->setMenu( this );  //adds/removes active class to menuParent, etc
@@ -677,6 +1148,10 @@ void PopupDivMenu::setupDesktopMenuStuff()
   addStyleClass( "AppMenu" );
   m_menuParent->addStyleClass("dropdown-toggle");
   m_menuParent->addStyleClass( "PopupMenuParentButton" );
+
+  // Link button and menu via data attributes, so JS can discover the relationship
+  m_menuParent->setAttributeValue( "data-menu-id", id() );
+  setAttributeValue( "data-btn-id", m_menuParentID );
   
   //setAutoHide( true, 500 );
   
@@ -726,7 +1201,7 @@ void PopupDivMenu::mobileDoHide()
 {
   assert( m_mobile );
   if( m_mobile )
-    setHidden(true, WAnimation(WAnimation::SlideInFromLeft,WAnimation::Linear,200));
+    setHidden(true, WAnimation(AnimationEffect::SlideInFromLeft,TimingFunction::Linear,200));
 }//void mobileDoHide()
 
 
@@ -747,7 +1222,7 @@ PopupDivMenuItem *PopupDivMenu::addWidget( Wt::WWidget *widget,
   if( !dynamic_cast<WCheckBox *>(widget) )
     item->addStyleClass( "PopupDivMenuWidget" );
   
-  item->addWidget( widget );
+  item->addWidget( std::unique_ptr<WWidget>(widget) );
   
   // We could `item->anchor()->hide();`, but we dont appear to need to.
   
@@ -757,13 +1232,43 @@ PopupDivMenuItem *PopupDivMenu::addWidget( Wt::WWidget *widget,
     WCheckBox *cb = static_cast<WCheckBox *>( widget );
     if( cb )
     {
+      // The ordinary native item is removed asynchronously. Invalidate and release its Target
+      //  bridge before losing our pointer so neither an AppKit action nor a queued Wt callback can
+      //  act on this item while it is being converted to a checkable native item.
+      if( item->m_nsmenuitemtarget )
+      {
+        invalidateOsxMenuItemTarget( item->m_nsmenuitemtarget );
+        item->m_nsmenuitemtarget = nullptr;
+      }
       removeOsxMenuItem( item->m_nsmenuitem, m_nsmenu );
-      item->m_nsmenuitem = addOsxCheckableMenuItem( m_nsmenu, cb, item );
+      item->m_nsmenuitem = nullptr;
+      item->m_nsmenuitem = addOsxCheckableMenuItem( m_nsmenu, cb, item,
+                                                    &item->m_nsmenuitemtarget );
     }else
     {
       cerr << "PopupDivMenu::addWidget: Unsuppored Widget type on OS X" << endl;
     }
   }//if( m_nsmenu )
+#endif
+  
+#if( USING_ELECTRON_NATIVE_MENU )
+  if( !item->m_electronItem.empty() )
+  {
+    // The macOS path has to destroy and re-create the native item to make it checkable; Electron
+    //  lets us change the template node in place.
+    WCheckBox * const cb = dynamic_cast<WCheckBox *>( widget );
+    if( cb )
+    {
+      makeElectronMenuItemCheckable( item->m_electronItem, cb );
+      
+      // WCheckBox::setChecked() emits nothing, so this only catches changes made through the
+      //  signals (which is what the undo/redo steps use) - see the limitations in PopupDiv.h.
+      const string itemid = item->m_electronItem;
+      cb->checked().connect( cb, [itemid](){ setElectronMenuItemChecked( itemid, true ); } );
+      cb->unChecked().connect( cb, [itemid](){ setElectronMenuItemChecked( itemid, false ); } );
+    }else
+      cerr << "PopupDivMenu::addWidget: Unsupported Widget type for the Electron native menu" << endl;
+  }//if( item has a native counterpart )
 #endif
   
   return item;
@@ -797,19 +1302,20 @@ PopupDivMenuItem *PopupDivMenu::insertMenuItem( const int index,
   if( !closeMenuOnActivation )
   {
     item->setSelectable( false );
-    item->clicked().connect( boost::bind(&doTriggeredEmit, item) );
+    item->clicked().connect( item, [item](){ doTriggeredEmit( item ); } );
     item->clicked().preventPropagation();
     Wt::WAnchor *a = item->anchor();
     if( a )
     {
       item->anchor()->clicked().preventPropagation();
-      item->anchor()->clicked().connect( boost::bind(&doTriggeredEmit, item) );
+      item->anchor()->clicked().connect( item, [item](){ doTriggeredEmit( item ); } );
     }
   }
   
 
-  WMenu::insertItem( ((index >= 0) ? index : count()), item );
-  
+  // In Wt4, insertItem takes unique_ptr; item raw pointer remains valid after ownership transfer
+  WMenu::insertItem( ((index >= 0) ? index : count()), std::unique_ptr<WMenuItem>(item) );
+
   //addItem( item );
   
   if( m_mobile && closeMenuOnActivation )
@@ -818,9 +1324,18 @@ PopupDivMenuItem *PopupDivMenu::insertMenuItem( const int index,
 #if(USE_OSX_NATIVE_MENU)
   if( m_nsmenu )
   {
-    item->m_nsmenuitem = insertOsxMenuItem( m_nsmenu, item, index );
+    item->m_nsmenuitem = insertOsxMenuItem( m_nsmenu, item, index,
+                                           &item->m_nsmenuitemtarget );
     item->m_nsmenu = m_nsmenu;
     item->setData( item->m_nsmenuitem );
+  }
+#endif
+  
+#if( USING_ELECTRON_NATIVE_MENU )
+  if( !m_electronMenu.empty() )
+  {
+    item->m_electronItem = insertElectronMenuItem( m_electronMenu, item, index );
+    item->m_electronMenu = m_electronMenu;
   }
 #endif
   
@@ -837,10 +1352,10 @@ void PopupDivMenu::desktopDoHide()
 {
   assert( m_menuParent );
   
-  string js = "$('#" + id() + "').removeClass('current');";
+  string js = "{var e=document.getElementById('" + id() + "');if(e)e.classList.remove('current');}";
   if( !m_menuParentID.empty() )
-    js += "$('#" + m_menuParentID + "').removeClass('active');";
-  
+    js += "{var e=document.getElementById('" + m_menuParentID + "');if(e)e.classList.remove('active');}";
+
   doJavaScript( js );
 }//void PopupDivMenu::desktopDoHide()
 
@@ -858,20 +1373,14 @@ void PopupDivMenu::mobileHideMenuAndParents()
 }//void mobileHideMenuAndParents()
 
 
-bool PopupDivMenu::isHidden() const
-{
-  //See notes in header for how big of a hack this function is.
-  return m_mobile || WPopupMenu::isHidden();
-}
-
-
 PopupDivMenuItem *PopupDivMenu::addPhoneBackItem( PopupDivMenu *parent )
 {
   const char *txt = parent ? "Previous" : "Close";
   const char *icon = parent ? "InterSpec_resources/images/back-alt-16.png" : "InterSpec_resources/images/menuclose.png";
   PopupDivMenuItem *backitem = new PopupDivMenuItem( txt, icon );
-  
-  addItem( backitem );
+
+  // In Wt4, addItem takes unique_ptr; raw pointer remains valid after ownership transfer
+  addItem( std::unique_ptr<WMenuItem>(backitem) );
   
   if( parent )
   {
@@ -893,17 +1402,23 @@ PopupDivMenuItem *PopupDivMenu::addPhoneBackItem( PopupDivMenu *parent )
 PopupDivMenu *PopupDivMenu::addPopupMenuItem( const Wt::WString &text,
                                               const std::string &iconPath )
 {
-  PopupDivMenu* menu = new PopupDivMenu(nullptr, m_type );
+  PopupDivMenu* menu = new PopupDivMenu( m_type );
 
   if( m_mobile )
   {
+    // On phones the sub-menu is shown *over* its parent, so it is a separate top-level menu rather
+    //  than a Wt sub-menu (no addMenu(), hence nothing takes ownership of it below).  A WPopupMenu
+    //  parents itself to domRoot_ through addGlobalWidget() but that hands ownership straight back,
+    //  so without this addChild() the menu would never be freed.
+    addChild( std::unique_ptr<PopupDivMenu>(menu) );
+
     menu->m_menuParent = m_menuParent;
     menu->m_menuParentID = (m_menuParent ? m_menuParent->id() : string());
     menu->m_parentItem = addItem( text );
     menu->m_parentItem->clicked().preventPropagation();
     menu->m_parentItem->clicked().preventDefaultAction();
     menu->m_parentItem->setStyleClass( "submenu" );
-    menu->m_parentItem->setMargin(10,Wt::Right);
+    menu->m_parentItem->setMargin(10,Wt::Side::Right);
     menu->m_parentItem->triggered().connect( menu, &PopupDivMenu::showMobile );
     menu->addPhoneBackItem( this );
   }else
@@ -918,10 +1433,20 @@ PopupDivMenu *PopupDivMenu::addPopupMenuItem( const Wt::WString &text,
     }
     
 #if( BUILD_AS_ELECTRON_APP )
-    menu->setMargin( 25, Wt::Top );
+    menu->setMargin( 25, Wt::Side::Top );
 #endif
     
-    menu->m_parentItem = addMenu( iconPath, text, menu );
+#if( USING_ELECTRON_NATIVE_MENU )
+    // Build the sub-menu's parent as a PopupDivMenuItem rather than the plain WMenuItem
+    //  WMenu::addMenu() would give us, so that hiding or disabling the sub-menu reaches the native
+    //  menu - InterSpec disables the "Detectors" sub-menu until a file is loaded.  WMenu::addMenu()
+    //  is itself just addItem() followed by setMenu(), so this is the same thing done by hand.
+    menu->m_parentItem = insertMenuItem( -1, text, iconPath, true );
+    menu->m_parentItem->setMenu( std::unique_ptr<WMenu>(menu) );
+#else
+    // In Wt4, addMenu takes unique_ptr<WMenu>; raw pointer `menu` remains valid after transfer
+    menu->m_parentItem = addMenu( iconPath, text, std::unique_ptr<WMenu>(menu) );
+#endif
     
     menu->m_parentItem->clicked().preventPropagation();
     menu->m_parentItem->clicked().preventDefaultAction();
@@ -936,6 +1461,15 @@ PopupDivMenu *PopupDivMenu::addPopupMenuItem( const Wt::WString &text,
     if( m_nsmenu && (!p || p->m_type==PopupDivMenu::AppLevelMenu) )
       menu->m_nsmenu = addOsxSubMenu( m_nsmenu, menu, text.toUTF8().c_str() );
 #endif
+
+#if( USING_ELECTRON_NATIVE_MENU )
+    // Electron has no one-level-deep restriction, so unlike the macOS path any sub-menu of a menu
+    //  that has a native counterpart gets one too.  State changes (hide/disable) address the parent
+    //  item, while items added to the sub-menu address the sub-menu itself.
+    if( !m_electronMenu.empty() )
+      menu->m_electronMenu = addElectronSubMenu( m_electronMenu, menu, text.toUTF8().c_str(),
+                                                 menu->m_parentItem->id() );
+#endif
   }//if( m_mobile ) / else
   
   return menu;
@@ -945,26 +1479,48 @@ PopupDivMenu *PopupDivMenu::addPopupMenuItem( const Wt::WString &text,
 
 PopupDivMenuItem::PopupDivMenuItem( const Wt::WString &text,
                                     const std::string &iconPath )
-  : WMenuItem( iconPath, text, 0, WMenuItem::PreLoading )
+  : WMenuItem( iconPath, text, nullptr, ContentLoading::Lazy )
 #if( USE_OSX_NATIVE_MENU )
    , m_nsmenu( 0 )
    , m_nsmenuitem( 0 )
+   , m_nsmenuitemtarget( 0 )
+#endif
+#if( USING_ELECTRON_NATIVE_MENU )
+   , m_electronMenu()
+   , m_electronItem()
 #endif
 {
-  WAnchor *a = anchor();
-  if( a )
-  {
-    a->clicked().preventPropagation();
-    clicked().connect( this, &PopupDivMenuItem::nonAnchorClickHack );
-  }//if( a )
+  // In Wt 3, preventPropagation() on the anchor was needed to prevent double-firing.
+  //  In Wt 4, this prevents the click from reaching the WPopupMenu item selection logic,
+  //  so menu items with icons (PopupDivMenuItem) never trigger. Remove it for Wt 4.
+  //  The nonAnchorClickHack is also no longer needed since Wt 4 handles this properly.
+  // WAnchor *a = anchor();
+  // if( a )
+  // {
+  //   a->clicked().preventPropagation();
+  //   clicked().connect( this, &PopupDivMenuItem::nonAnchorClickHack );
+  // }//if( a )
 }//PopupDivMenuItem constructor
 
 
 PopupDivMenuItem::~PopupDivMenuItem()
 {
 #if( USE_OSX_NATIVE_MENU )
+  // Invalidate and release the native Target's Wt-bound callbacks synchronously, before the Wt
+  //  observable base classes begin destruction. The NSMenuItem association retains Target until
+  //  asynchronous AppKit removal finishes.
+  if( m_nsmenuitemtarget )
+  {
+    invalidateOsxMenuItemTarget( m_nsmenuitemtarget );
+    m_nsmenuitemtarget = nullptr;
+  }
   if( m_nsmenu && m_nsmenuitem )
     removeOsxMenuItem( m_nsmenuitem, m_nsmenu );
+#endif
+
+#if( USING_ELECTRON_NATIVE_MENU )
+  // Drops the click registration as well, so nothing can route back to this item once it is gone.
+  removeElectronMenuItem( m_electronItem );
 #endif
 }//~PopupDivMenuItem()
 
@@ -989,7 +1545,78 @@ void PopupDivMenuItem::setHidden( bool hidden, const Wt::WAnimation &animation )
   if( m_nsmenuitem )
     setOsxMenuItemHidden( m_nsmenuitem, hidden );
 }
+
+void PopupDivMenuItem::setDisabled( bool disabled )
+{
+  WMenuItem::setDisabled( disabled );
+  // Push the new enabled state to the native menu item's Target so validateMenuItem (AppKit thread)
+  //  reflects it without having to dereference this widget.
+  if( m_nsmenuitemtarget )
+    setOsxMenuItemTargetEnabled( m_nsmenuitemtarget, isEnabled() );
+}
+
+void PopupDivMenuItem::propagateSetEnabled( bool enabled )
+{
+  WMenuItem::propagateSetEnabled( enabled );
+  if( m_nsmenuitemtarget )
+    setOsxMenuItemTargetEnabled( m_nsmenuitemtarget, isEnabled() );
+}
 #endif //USE_OSX_NATIVE_MENU
+
+
+#if( USING_ELECTRON_NATIVE_MENU )
+const std::string &PopupDivMenuItem::nativeMenuItemId() const
+{
+  return m_electronItem;
+}
+
+void PopupDivMenuItem::setHidden( bool hidden, const Wt::WAnimation &animation )
+{
+  WMenuItem::setHidden( hidden, animation );
+  setElectronMenuItemHidden( m_electronItem, hidden );
+}
+
+void PopupDivMenuItem::setDisabled( bool disabled )
+{
+  WMenuItem::setDisabled( disabled );
+  setElectronMenuItemEnabled( m_electronItem, isEnabled() );
+}
+
+void PopupDivMenuItem::propagateSetEnabled( bool enabled )
+{
+  WMenuItem::propagateSetEnabled( enabled );
+  setElectronMenuItemEnabled( m_electronItem, isEnabled() );
+}
+#endif //USING_ELECTRON_NATIVE_MENU
+
+
+void PopupDivMenuItem::setNativeAccelerator( const std::string &accelerator )
+{
+  m_accelerator = accelerator;
+  
+#if( USING_ELECTRON_NATIVE_MENU )
+  // MenuItem.accelerator is read-only once a Menu is built, so main.js treats this as a structural
+  //  change and re-builds - which is why this may be called after the item is in a menu.
+  if( !m_electronItem.empty() )
+    setElectronMenuItemAccelerator( m_electronItem, accelerator );
+#endif
+}
+
+
+const std::string &PopupDivMenuItem::nativeAccelerator() const
+{
+  return m_accelerator;
+}
+
+
+void PopupDivMenuItem::setMenuText( const Wt::WString &text )
+{
+  setText( text );
+  
+#if( USING_ELECTRON_NATIVE_MENU )
+  setElectronMenuItemLabel( m_electronItem, SpecUtils::trim_copy( text.toUTF8() ) );
+#endif
+}//void setMenuText( const Wt::WString &text )
 
 
 void PopupDivMenuItem::makeTextXHTML()
@@ -1003,7 +1630,7 @@ void PopupDivMenuItem::makeTextXHTML()
       WLabel *label = dynamic_cast<WLabel *>(a->widget(i));
       if( label )
       {
-        label->setTextFormat( Wt::XHTMLText );
+        label->setTextFormat( Wt::TextFormat::XHTML );
         return;
       }
     }
@@ -1057,6 +1684,4 @@ Wt::WAnchor *PopupDivMenuItem::anchor()
 
   return 0;
 }//Wt::WAnchor *PopupDivMenuItem::anchor()
-
-
 

@@ -16,6 +16,7 @@
 #include "InterSpec/LlmConfig.h"
 #include "InterSpec/LlmInterface.h"
 #include "InterSpec/LlmToolGui.h"
+#include "InterSpec/LlmToolRegistry.h"
 #include "InterSpec/LlmConversationHistory.h"
 #include "InterSpec/PeakDef.h"
 #include "InterSpec/PeakModel.h"
@@ -26,16 +27,20 @@
 #include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/GammaInteractionCalc.h"
 #include "InterSpec/DetectorPeakResponse.h"
+#include "InterSpec/CascadeSummingCalc.h"
+#include "InterSpec/ShieldSourcePullTrend.h"
 #include "InterSpec/ShieldingSourceFitCalc.h"
+#include "InterSpec/ShieldingSourceFitPlot.h"
 #include "InterSpec/ShieldingSourceDisplay.h"
+#include "InterSpec/ShieldingSourceDiagram.h"
 
-#include "Minuit2/MnUserParameters.h"
 
-#include <Wt/WDialog>
-#include <Wt/WTextArea>
-#include <Wt/WLineEdit>
-#include <Wt/WPushButton>
-#include <Wt/WApplication>
+#include <Wt/WDialog.h>
+#include <Wt/WServer.h>
+#include <Wt/WTextArea.h>
+#include <Wt/WLineEdit.h>
+#include <Wt/WPushButton.h>
+#include <Wt/WApplication.h>
 
 #include "SpecUtils/SpecFile.h"
 #include "SpecUtils/StringAlgo.h"
@@ -49,6 +54,22 @@ namespace LlmTools {
 namespace ActivityFitTool {
 
 namespace {
+  double round_to_decimal_places( const double val, const int n )
+  {
+    char buf[32];
+    snprintf( buf, sizeof(buf), "%.*f", n, val );
+    return strtod( buf, nullptr );
+  }
+
+  double round_to_sig_figs( const double val, const int n )
+  {
+    if( val == 0.0 )
+      return 0.0;
+    char buf[32];
+    snprintf( buf, sizeof(buf), "%.*g", n, val );
+    return strtod( buf, nullptr );
+  }
+
   // Helper functions for activity/shielding fitting
 
   /** Parse a boolean value from a JSON object field.
@@ -153,6 +174,85 @@ namespace {
 
     return get_double( val );
   }//double get_double( const json& val, const double default_value )
+
+
+  vector<double> get_number_array( const json& parent, const string &name )
+  {
+    if( !parent.contains(name) )
+      throw runtime_error( "'" + name + "' parameter must be specified." );
+
+    const json &val = parent[name];
+
+    vector<double> answer;
+
+    const auto convert_array = [&]( const json &arr ){
+      for( const json &v : arr )
+      {
+        if( v.is_number() )
+        {
+          answer.push_back( v.get<double>() );
+          continue;
+        }
+
+        try
+        {
+          double num = get_double( v );
+          answer.push_back( num );
+          continue;
+        }catch( ... )
+        {
+        }
+
+        throw runtime_error( "An element in the '" + name + "' array is not a number." );
+      }
+    };
+
+
+    if( val.is_array() )
+    {
+      convert_array(val);
+      return answer;
+    }//if( val.is_array() )
+
+    if( val.is_number() )
+    {
+      answer.push_back( val.get<double>() );
+      return answer;
+    }
+
+    if( !val.is_string() )
+      throw runtime_error( "The '" + name + "' element should be an array of numbers." );
+
+    const string strval = val.get<string>();
+
+    try
+    {
+      // TODO: use LlmInterfaceTests::lenientlyParseJson
+      nlohmann::json maybe_array = nlohmann::json::parse( strval );
+      if( maybe_array.is_array() )
+      {
+        convert_array(maybe_array);
+        return answer;
+      }else if( maybe_array.is_number() )
+      {
+        answer.push_back( maybe_array.get<double>() );
+        return answer;
+      }
+    }catch( ... )
+    {
+    }
+
+    try
+    {
+      const double val = get_double( strval );
+      answer.push_back( val );
+      return answer;
+    }catch( ... )
+    {
+    }
+
+    throw runtime_error( "The '" + name + "' element should be an array of numbers." );
+  }//
 
 
   /** Parse a distance/length string with units (e.g., "100 cm", "3 ft", "1.5 m")
@@ -359,6 +459,10 @@ namespace {
 
     std::shared_ptr<const PeakDef> found_peak;
 
+    std::shared_ptr<const PeakDef> second_best_peak;
+    double best_distance = std::numeric_limits<double>::max();
+    double second_best_distance = std::numeric_limits<double>::max();
+
     for( const auto &peak : *peaks )
     {
       if( !peak )
@@ -366,20 +470,42 @@ namespace {
 
       const double peak_energy = peak->mean();
       const double tolerance = std::max( peak->fwhm(), 1.0 );
+      const double distance = fabs( energy - peak_energy );
 
-      if( fabs(energy - peak_energy) <= tolerance )
+      if( distance <= tolerance )
       {
-        if( found_peak )
+        if( distance < best_distance )
         {
-          // Multiple peaks match - ambiguous
-          string msg = "Multiple peaks found near " + std::to_string(energy) + " keV";
-          if( !context_msg.empty() )
-            msg += " (" + context_msg + ")";
-          msg += ". Found peaks at " + std::to_string(found_peak->mean())
-                + " keV and " + std::to_string(peak_energy) + " keV.";
-          throw runtime_error( msg );
+          // New best match - demote previous best to second best
+          second_best_peak = found_peak;
+          second_best_distance = best_distance;
+          found_peak = peak;
+          best_distance = distance;
         }
-        found_peak = peak;
+        else if( distance < second_best_distance )
+        {
+          // New second best match
+          second_best_peak = peak;
+          second_best_distance = distance;
+        }
+      }
+    }
+
+    // Check if we have an ambiguous match
+    if( found_peak && second_best_peak )
+    {
+      const double fwhm_threshold = 0.15 * found_peak->fwhm();
+      const double distance_difference = second_best_distance - best_distance;
+
+      if( distance_difference < fwhm_threshold )
+      {
+        // Multiple peaks are ambiguously close
+        string msg = "Multiple peaks found near " + std::to_string(energy) + " keV";
+        if( !context_msg.empty() )
+          msg += " (" + context_msg + ")";
+        msg += ". Found peaks at " + std::to_string(found_peak->mean())
+              + " keV and " + std::to_string(second_best_peak->mean()) + " keV.";
+        throw runtime_error( msg );
       }
     }
 
@@ -450,14 +576,35 @@ nlohmann::json executeCloseActivityShieldingDisplay(
   json result;
   result["success"] = false;
 
-  // Get the ShieldingSourceDisplay from InterSpec
-  ShieldingSourceDisplay *display = interspec->shieldingSourceFit();
+  // Get the ShieldingSourceDisplay from InterSpec, without creating it
+  ShieldingSourceDisplay *display = interspec->shieldingSourceFit( false );
 
   if( !display )
   {
     result["message"] = "Activity/Shielding fit GUI is not currently open";
     result["success"] = true; // Not an error - just wasn't open
     return result;
+  }
+
+  // Put in a slight delay so user cad
+  const int num_ms_delay = 2000;
+
+  if( num_ms_delay > 0 )
+  {
+    const string sessionid = Wt::WApplication::instance()->sessionId();
+    Wt::WServer::instance()->schedule( std::chrono::milliseconds(2000), sessionid, [](){
+      Wt::WApplication *app = Wt::WApplication::instance();
+      InterSpec *viewer = InterSpec::instance();
+      assert( app && viewer );
+
+      if( !app || !viewer )
+        return;
+      viewer->closeShieldingSourceFit();
+      app->triggerUpdate();
+    } );
+  }else
+  {
+    interspec->closeShieldingSourceFit();
   }
 
   // Close the display (this will delete it)
@@ -487,27 +634,36 @@ nlohmann::json executeAskUserQuestion(
 
   json result;
 
+#if( NO_INTERACTIVE_GUI_USER )
+  // Not registered for the MCP servers (no one could answer, and the modal dialog would block the
+  //  session forever); see ToolRegistry::registerDefaultTools().
+  throw runtime_error( "ask_user_question is not available: there is no interactive user." );
+#else
+
   // Create a modal dialog
-  Wt::WDialog *dialog = new Wt::WDialog( "Question from Analysis Agent" );
+  // Wt4 has no owner-taking WDialog ctor; hold it locally so it is destroyed when this function
+  //  returns (exec() blocks until the user is done, so the scope outlives the dialog's use).
+  auto dialogOwned = std::make_unique<Wt::WDialog>( "Question from Analysis Agent" );
+  Wt::WDialog * const dialog = dialogOwned.get();
   dialog->setModal( true );
   dialog->rejectWhenEscapePressed( false );
 
   // Add question text
-  new Wt::WText( question, dialog->contents() );
-  dialog->contents()->addWidget( new Wt::WBreak() );
-  dialog->contents()->addWidget( new Wt::WBreak() );
+  dialog->contents()->addNew<Wt::WText>( question );
+  dialog->contents()->addNew<Wt::WBreak>();
+  dialog->contents()->addNew<Wt::WBreak>();
 
   // Add text area for response
-  Wt::WTextArea *response_area = new Wt::WTextArea( dialog->contents() );
+  Wt::WTextArea *response_area = dialog->contents()->addNew<Wt::WTextArea>();
   response_area->setColumns( 60 );
   response_area->setRows( 5 );
   if( !default_response.empty() )
     response_area->setText( default_response );
 
-  dialog->contents()->addWidget( new Wt::WBreak() );
+  dialog->contents()->addNew<Wt::WBreak>();
 
   // Add submit button
-  Wt::WPushButton *submit_btn = new Wt::WPushButton( "Submit", dialog->contents() );
+  Wt::WPushButton *submit_btn = dialog->contents()->addNew<Wt::WPushButton>( "Submit" );
   submit_btn->setDefault( true );
 
   // Result will be stored here
@@ -529,6 +685,7 @@ nlohmann::json executeAskUserQuestion(
   result["success"] = true;
 
   return result;
+#endif //NO_INTERACTIVE_GUI_USER / else
 }//executeAskUserQuestion(...)
 
 
@@ -541,8 +698,12 @@ nlohmann::json executeMarkPeaksForActivityFit(
     throw runtime_error( "InterSpec instance required for mark_peaks_for_activity_fit" );
 
   // Get parameters
-  if( !params.contains("peak_energies") || !params["peak_energies"].is_array() )
+  if( !params.contains("peak_energies") )
     throw runtime_error( "peak_energies array parameter is required" );
+
+  const vector<double> peak_energies = get_number_array( params, "peak_energies" );
+  if( peak_energies.empty() )
+    throw runtime_error( "peak_energies must not be empty" );
 
   const bool use_for_fit = params.value( "use_for_fit", true );
   const string spec_type_str = params.value( "specType", string("Foreground") );
@@ -554,7 +715,7 @@ nlohmann::json executeMarkPeaksForActivityFit(
     spec_type = SpecUtils::SpectrumType::SecondForeground;
 
   // Get the PeakModel - this is the correct way to modify peaks
-  PeakModel *peakModel = interspec->peakModel();
+  const std::shared_ptr<PeakModel> peakModel = interspec->peakModel();
   if( !peakModel )
     throw runtime_error( "PeakModel not available" );
 
@@ -569,10 +730,8 @@ nlohmann::json executeMarkPeaksForActivityFit(
   int num_marked = 0;
 
   // Process each energy
-  for( const auto &energy_json : params["peak_energies"] )
+  for( const double &energy : peak_energies )
   {
-    const double energy = energy_json.get<double>();
-
     try
     {
       // Find the peak by energy
@@ -595,10 +754,10 @@ nlohmann::json executeMarkPeaksForActivityFit(
             Wt::WModelIndex peak_index = peakModel->indexOfPeak(peak);
             assert( peak_index.isValid() );
             Wt::WModelIndex model_index = peakModel->index( peak_index.row(), PeakModel::kUseForShieldingSourceFit );
-            peakModel->setData( model_index, boost::any(use_for_fit) );
+            peakModel->setData( model_index, Wt::cpp17::any(use_for_fit) );
 
             json marked_peak;
-            marked_peak["energy"] = peak_energy;
+            marked_peak["energy"] = round_to_decimal_places( peak_energy, 3 );
             marked_peak["use_for_fit"] = use_for_fit;
             if( peak->parentNuclide() )
               marked_peak["nuclide"] = peak->parentNuclide()->symbol;
@@ -615,7 +774,7 @@ nlohmann::json executeMarkPeaksForActivityFit(
       if( !found )
       {
         json error;
-        error["energy"] = energy;
+        error["energy"] = round_to_decimal_places( energy, 3 );
         error["error"] = "No peak found near " + std::to_string(energy) + " keV";
         result["errors"].push_back( error );
       }
@@ -623,7 +782,7 @@ nlohmann::json executeMarkPeaksForActivityFit(
     }catch( std::exception &e )
     {
       json error;
-      error["energy"] = energy;
+      error["energy"] = round_to_decimal_places( energy, 3 );
       error["error"] = e.what();
       result["errors"].push_back( error );
     }
@@ -692,6 +851,7 @@ nlohmann::json format_shielding_source_state_to_json(
     if( shield.m_material )
     {
       shield_json["material"] = shield.m_material->name;
+      shield_json["density_g_per_cm3"] = shield.m_material->density * PhysicalUnits::cm3 / PhysicalUnits::g;
       shield_json["is_generic"] = false;
     }
     else if( shield.m_isGenericMaterial )
@@ -740,7 +900,7 @@ nlohmann::json format_shielding_source_state_to_json(
         if( trace.m_nuclide )
           trace_json["nuclide"] = trace.m_nuclide->symbol;
 
-        trace_json["activity"] = trace.m_activity;
+        trace_json["activity"] = round_to_sig_figs( trace.m_activity, 6 );
         trace_json["fit_activity"] = trace.m_fitActivity;
 
         // Format trace activity type
@@ -757,7 +917,7 @@ nlohmann::json format_shielding_source_state_to_json(
           case GammaInteractionCalc::TraceActivityType::ExponentialDistribution:
             trace_json["activity_type"] = "ExponentialDistribution";
             trace_json["units"] = "Bq/m2";
-            trace_json["relaxation_distance_cm"] = trace.m_relaxationDistance;
+            trace_json["relaxation_distance_cm"] = round_to_sig_figs( trace.m_relaxationDistance, 6 );
             break;
           case GammaInteractionCalc::TraceActivityType::ActivityPerGram:
             trace_json["activity_type"] = "ActivityPerGram";
@@ -814,12 +974,12 @@ nlohmann::json format_shielding_source_state_to_json(
     if( src.nuclide )
       src_json["nuclide"] = src.nuclide->symbol;
 
-    src_json["activity_bq"] = src.activity;
+    src_json["activity_bq"] = round_to_sig_figs( src.activity, 6 );
     src_json["fit_activity"] = src.fitActivity;
 
     if( src.age > 0.0 )
     {
-      src_json["age_years"] = src.age / PhysicalUnits::year;
+      src_json["age_years"] = round_to_sig_figs( src.age / PhysicalUnits::year, 6 );
       src_json["fit_age"] = src.fitAge;
     }
 
@@ -858,7 +1018,7 @@ nlohmann::json format_shielding_source_state_to_json(
   for( const ShieldingSourceDisplay::ShieldingSourceDisplayState::Peak &peak : state.peaks )
   {
     json peak_json;
-    peak_json["energy_kev"] = peak.energy;
+    peak_json["energy_kev"] = round_to_decimal_places( peak.energy, 3 );
     peak_json["use_for_fit"] = peak.use;
     if( !peak.nuclideSymbol.empty() )
       peak_json["nuclide"] = peak.nuclideSymbol;
@@ -872,6 +1032,27 @@ nlohmann::json format_shielding_source_state_to_json(
   result["options"]["background_peak_subtract"] = config.options.background_peak_subtract;
   result["options"]["same_age_isotopes"] = config.options.same_age_isotopes;
   result["options"]["account_for_decay_during_meas"] = config.options.account_for_decay_during_meas;
+  result["options"]["drf_uncert_method"] = ShieldingSourceFitCalc::drfUncertMethodName( config.options.drf_uncert_method );
+  result["options"]["include_assumed_drf_uncert"] = config.options.drf_uncert_include_assumed;
+  result["options"]["correct_for_cascade_summing"] = config.options.correct_for_cascade_summing;
+  result["options"]["correct_for_random_summing"] = config.options.random_sum.enabled;
+  if( config.options.random_sum.enabled )
+  {
+    result["options"]["fit_random_sum_time"] = config.options.random_sum.fit_time;
+    result["options"]["random_sum_time_us"] = round_to_sig_figs(
+                       config.options.random_sum.resolving_time / (1.0E-6*PhysicalUnits::second), 4 );
+  }
+
+  // Only when used, so the output is unchanged for setups that do not use it.
+  const ShieldingSourceFitCalc::BackDecaySpec &back_decay = config.options.back_decay;
+  if( back_decay.enabled )
+  {
+    if( back_decay.mode == ShieldingSourceFitCalc::BackDecaySpec::Mode::DateTime )
+      result["options"]["back_decay_to"] = ShieldingSourceFitCalc::back_decay_time_str( back_decay.date );
+    else
+      result["options"]["back_decay_to"] = PhysicalUnits::printToBestTimeUnits( fabs(back_decay.duration), 4 )
+                                + ((back_decay.duration < 0.0) ? " after" : " before") + " measurement start";
+  }//if( back_decay.enabled )
 
   return result;
 }//format_shielding_source_state_to_json(...)
@@ -913,7 +1094,7 @@ nlohmann::json executeGetShieldingSourceConfig(
   }
 
   // Get peaks from InterSpec for progeny counting
-  PeakModel *peakModel = interspec->peakModel();
+  const std::shared_ptr<PeakModel> peakModel = interspec->peakModel();
   const std::deque<std::shared_ptr<const PeakDef>> *peaks = nullptr;
   std::shared_ptr<const std::deque<std::shared_ptr<const PeakDef>>> peaks_ptr;
   if( peakModel )
@@ -958,19 +1139,15 @@ nlohmann::json executeGetShieldingSourceConfig(
     if( !base_node )
       throw runtime_error( "XML does not contain ShieldingSourceFit node" );
 
-    MaterialDB *materialDb = interspec->materialDataBase();
-    if( !materialDb )
-      throw runtime_error( "Material database not available" );
-
     // Deserialize the XML into a state object
     ShieldingSourceDisplay::ShieldingSourceDisplayState state;
-    state.deSerialize( base_node, materialDb );
+    state.deSerialize( base_node );
 
     if( !state.config )
       throw runtime_error( "Failed to parse configuration from XML" );
 
     // Get peaks from InterSpec for progeny counting
-    PeakModel *peakModel = interspec->peakModel();
+    const std::shared_ptr<PeakModel> peakModel = interspec->peakModel();
     const std::deque<std::shared_ptr<const PeakDef>> *peaks = nullptr;
     std::shared_ptr<const std::deque<std::shared_ptr<const PeakDef>>> peaks_ptr;
     if( peakModel )
@@ -1034,60 +1211,92 @@ nlohmann::json executeModifyShieldingSourceConfig(
   if( !state.config )
     throw runtime_error( "No configuration available to modify" );
 
+  vector<string> modify_warnings;
   GammaInteractionCalc::ShieldSourceConfig modified_config = *state.config;
+
+  shared_ptr<const SpecMeas> meas = interspec->measurment( SpecUtils::SpectrumType::Foreground );
+  shared_ptr<const DetectorPeakResponse> detector = meas ? meas->detector() : nullptr;
 
   // Apply the requested operation
   if( operation == "set_distance" )
   {
     const string distance_str = params.value( "distance", string() );
-    if( distance_str.empty() )
-      throw runtime_error( "distance parameter is required for set_distance operation" );
 
-    modified_config.distance = parse_distance_string( distance_str );
-    const double distance_cm = modified_config.distance / PhysicalUnits::cm;
-    result["new_distance_cm"] = distance_cm;
-  }
-  else if( operation == "set_geometry" )
+    if( detector && detector->isFixedGeometry() )
+    {
+      if( !distance_str.empty() )
+        throw runtime_error( "The current detector efficiency function is for a fixed geometry - you can not set the distance for this setup." );
+    }else
+    {
+      if( distance_str.empty() )
+        throw runtime_error( "distance parameter is required for set_distance operation" );
+
+      modified_config.distance = parse_distance_string( distance_str );
+      const double distance_cm = modified_config.distance / PhysicalUnits::cm;
+      result["new_distance_cm"] = distance_cm;
+    }
+  }else if( operation == "set_geometry" )
   {
     const string geometry_str = params.value( "geometry", string() );
-    if( geometry_str.empty() )
-      throw runtime_error( "geometry parameter is required for set_geometry operation" );
 
-    if( geometry_str == "Spherical" )
-      modified_config.geometry = GammaInteractionCalc::GeometryType::Spherical;
-    else if( geometry_str == "CylinderSideOn" )
-      modified_config.geometry = GammaInteractionCalc::GeometryType::CylinderSideOn;
-    else if( geometry_str == "CylinderEndOn" )
-      modified_config.geometry = GammaInteractionCalc::GeometryType::CylinderEndOn;
-    else if( geometry_str == "Rectangular" )
-      modified_config.geometry = GammaInteractionCalc::GeometryType::Rectangular;
-    else
-      throw runtime_error( "Invalid geometry: " + geometry_str );
+    if( detector && detector->isFixedGeometry() )
+    {
+      if( !geometry_str.empty() )
+        throw runtime_error( "The current detector efficiency function is for a fixed geometry - you can not set geometry for this setup." );
+    }else
+    {
+      if( geometry_str.empty() )
+        throw runtime_error( "geometry parameter is required for set_geometry operation" );
 
-    result["new_geometry"] = geometry_str;
-  }
-  else if( operation == "add_shielding" )
+      if( geometry_str == "Spherical" )
+        modified_config.geometry = GammaInteractionCalc::GeometryType::Spherical;
+      else if( geometry_str == "CylinderSideOn" )
+        modified_config.geometry = GammaInteractionCalc::GeometryType::CylinderSideOn;
+      else if( geometry_str == "CylinderEndOn" )
+        modified_config.geometry = GammaInteractionCalc::GeometryType::CylinderEndOn;
+      else if( geometry_str == "Rectangular" )
+        modified_config.geometry = GammaInteractionCalc::GeometryType::Rectangular;
+      else
+        throw runtime_error( "Invalid geometry: " + geometry_str );
+
+      result["new_geometry"] = geometry_str;
+    }
+  }else if( operation == "add_shielding" )
   {
     string material = params.value( "material", string() );
     if( material.empty() )
       throw runtime_error( "material parameter is required for add_shielding operation" );
 
-    MaterialDB *materialDb = interspec->materialDataBase();
-    if( !materialDb )
+    const std::shared_ptr<const MaterialDB> materialDB = MaterialDB::instance();
+    if( !materialDB )
       throw runtime_error( "Material database not available" );
 
     ShieldingSourceFitCalc::ShieldingInfo shielding;
     shielding.m_geometry = modified_config.geometry;
 
-    // Try to find the material and normalize the name to match what's in the database
-    const Material *mat = materialDb->material( material );
+    // Try to find the material (a database name, or a chemical formula), and normalize the name
+    //  to match what's in the database
+    const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
+    std::shared_ptr<const Material> mat = MaterialDB::materialFromNameOrFormula( material, db );
     if( !mat )
       throw runtime_error( "Material '" + material + "' not found in database" );
 
     // Use the canonical material name from the database (e.g., "Fe (iron)" instead of "Fe")
     material = mat->name;
 
-    shielding.m_material = std::make_shared<const Material>( *mat );
+    // An optional density, if the actual object differs from the materials default
+    if( params.contains( "density_g_per_cm3" ) )
+    {
+      const double density_g_cm3 = params.value( "density_g_per_cm3", 0.0 );
+      if( (density_g_cm3 <= 0.0) || (density_g_cm3 > 50.0) )
+        throw runtime_error( "density_g_per_cm3 must be between 0 and 50 g/cm3" );
+
+      auto modified = make_shared<Material>( *mat );
+      modified->density = static_cast<float>( density_g_cm3 * PhysicalUnits::g / PhysicalUnits::cm3 );
+      mat = modified;
+    }//if( params.contains( "density_g_per_cm3" ) )
+
+    shielding.m_material = mat;
     shielding.m_isGenericMaterial = false;
     shielding.m_forFitting = true;
 
@@ -1149,8 +1358,7 @@ nlohmann::json executeModifyShieldingSourceConfig(
     modified_config.shieldings.push_back( shielding );
     result["material_added"] = material;
     result["num_shieldings"] = modified_config.shieldings.size();
-  }
-  else if( operation == "remove_shielding" )
+  }else if( operation == "remove_shielding" )
   {
     string material = params.value( "material", string() );
     const int index = params.value( "index", -1 );
@@ -1178,10 +1386,10 @@ nlohmann::json executeModifyShieldingSourceConfig(
     else
     {
       // Try to normalize material name using database
-      MaterialDB *materialDb = interspec->materialDataBase();
-      if( materialDb )
+      const std::shared_ptr<const MaterialDB> materialDB = MaterialDB::instance();
+      if( materialDB )
       {
-        const Material *mat = materialDb->material( material );
+        const std::shared_ptr<const Material> mat = materialDB->material( material );
         if( mat )
           material = mat->name;  // Use canonical name from database
       }
@@ -1273,7 +1481,7 @@ nlohmann::json executeModifyShieldingSourceConfig(
     modified_config.sources.push_back( source );
 
     // Mark all peaks with this nuclide to be used for fitting
-    PeakModel *peakModel = interspec->peakModel();
+    const std::shared_ptr<PeakModel> peakModel = interspec->peakModel();
     if( !peakModel )
       throw runtime_error( "No currently active peak model - this is really not expected" );
     
@@ -1295,7 +1503,7 @@ nlohmann::json executeModifyShieldingSourceConfig(
       {
         Wt::WModelIndex peak_index = peakModel->indexOfPeak(peak);
         Wt::WModelIndex model_index = peakModel->index( peak_index.row(), PeakModel::kUseForShieldingSourceFit );
-        peakModel->setData( model_index, boost::any(true) );
+        peakModel->setData( model_index, Wt::cpp17::any(true) );
         ++num_peaks_marked;
       }//if( peak && (peak->parentNuclide() == nuclide) )
     }//for( size_t i = 0; i < peaks->size(); ++i )
@@ -1311,7 +1519,6 @@ nlohmann::json executeModifyShieldingSourceConfig(
     result["activity_bq"] = activity_bq;
     result["num_sources"] = modified_config.sources.size();
   }
-   */
   else if( operation == "remove_source" )
   {
     const string nuclide_str = params.value( "nuclide", string() );
@@ -1335,7 +1542,7 @@ nlohmann::json executeModifyShieldingSourceConfig(
     modified_config.sources.erase( it );
 
     // Unmark all peaks with this nuclide from being used for fitting
-    PeakModel *peakModel = interspec->peakModel();
+    const std::shared_ptr<PeakModel> peakModel = interspec->peakModel();
     if( peakModel )
     {
       std::shared_ptr<const std::deque<std::shared_ptr<const PeakDef>>> peaks = peakModel->peaks();
@@ -1350,7 +1557,7 @@ nlohmann::json executeModifyShieldingSourceConfig(
             // Create model index for this peak's kUseForShieldingSourceFit column
             Wt::WModelIndex model_index = peakModel->index( i, PeakModel::kUseForShieldingSourceFit );
             // Set the value to false (unchecked)
-            peakModel->setData( model_index, boost::any(false) );
+            peakModel->setData( model_index, Wt::cpp17::any(false) );
             ++num_peaks_unmarked;
           }
         }
@@ -1360,8 +1567,7 @@ nlohmann::json executeModifyShieldingSourceConfig(
 
     result["nuclide_removed"] = nuclide_str;
     result["num_sources"] = modified_config.sources.size();
-  }
-  else if( operation == "set_source_age" )
+  }else if( operation == "set_source_age" )
   {
     const string nuclide_str = params.value( "nuclide", string() );
     if( nuclide_str.empty() )
@@ -1391,7 +1597,429 @@ nlohmann::json executeModifyShieldingSourceConfig(
     result["age_years"] = it->age / PhysicalUnits::year;
     result["fit_age"] = it->fitAge;
   }
-  else if( operation == "set_fit_options" )
+   */
+  else if( operation == "modify_source" )
+  {
+    // Check nuclide is specified and valid
+    const string nuclide_str = params.value( "nuclide", string() );
+    if( nuclide_str.empty() )
+      throw runtime_error( "nuclide parameter is required for modify_source operation" );
+
+    const SandiaDecay::SandiaDecayDataBase *db = DecayDataBaseServer::database();
+    const SandiaDecay::Nuclide *nuclide = db->nuclide( nuclide_str );
+    if( !nuclide )
+      throw runtime_error( "Nuclide '" + nuclide_str + "' not found in database" );
+
+    auto src_it = std::find_if( modified_config.sources.begin(), modified_config.sources.end(),
+      [nuclide]( const ShieldingSourceFitCalc::SourceFitDef &s ) {
+        return s.nuclide == nuclide;
+      });
+
+    if( src_it == modified_config.sources.end() )
+      throw runtime_error( "Source '" + nuclide_str + "' not found in configuration" );
+
+    ShieldingSourceFitCalc::SourceFitDef &src_def = *src_it;
+
+    // Helper: remove this nuclide from all trace/intrinsic shielding associations.
+    const auto remove_shielding_associations = [&]()
+    {
+      const SandiaDecay::Element *el = db->element( nuclide->atomicNumber );
+      for( ShieldingSourceFitCalc::ShieldingInfo &shield : modified_config.shieldings )
+      {
+        // Remove from trace sources
+        shield.m_traceSources.erase(
+          std::remove_if( shield.m_traceSources.begin(), shield.m_traceSources.end(),
+            [nuclide]( const ShieldingSourceFitCalc::TraceSourceInfo &t ) {
+              return t.m_nuclide == nuclide;
+            }),
+          shield.m_traceSources.end() );
+
+        // Remove from intrinsic mass-fraction map
+        if( el )
+        {
+          auto el_it = shield.m_nuclideFractions_.find( el );
+          if( el_it != shield.m_nuclideFractions_.end() )
+          {
+            auto &nuc_vec = el_it->second;
+            nuc_vec.erase(
+              std::remove_if( nuc_vec.begin(), nuc_vec.end(),
+                [nuclide]( const std::tuple<const SandiaDecay::Nuclide *, double, bool> &t ) {
+                  return std::get<0>(t) == nuclide;
+                }),
+              nuc_vec.end() );
+            if( nuc_vec.empty() )
+              shield.m_nuclideFractions_.erase( el_it );
+          }//if( el is in map )
+        }//if( el )
+      }//for( each shielding )
+    };//remove_shielding_associations lambda
+
+    // Helper: resolve a shielding layer by index or material name.
+    // Returns a pointer into modified_config.shieldings (null on failure throws).
+    const auto resolve_shielding = [&]() -> ShieldingSourceFitCalc::ShieldingInfo &
+    {
+      const bool has_material = params.contains("material") && !params.value("material", string()).empty();
+      const bool has_index = params.contains("index");
+
+      if( !has_material && !has_index )
+        throw runtime_error( "source_type 'Trace'/'Intrinsic' requires 'material' or 'index' to identify the shielding layer" );
+      if( has_material && has_index )
+        throw runtime_error( "Specify exactly one of 'material' or 'index', not both" );
+
+      if( has_index )
+      {
+        const int idx = params.value( "index", -1 );
+        if( idx < 0 || idx >= static_cast<int>(modified_config.shieldings.size()) )
+          throw runtime_error( "Shielding index " + std::to_string(idx) + " out of range (have "
+                               + std::to_string(modified_config.shieldings.size()) + " shielding layers)" );
+        return modified_config.shieldings[static_cast<size_t>(idx)];
+      }
+
+      // Resolve by material name
+      string material = params.value( "material", string() );
+      const std::shared_ptr<const MaterialDB> materialDB = MaterialDB::instance();
+      if( materialDB )
+      {
+        const std::shared_ptr<const Material> mat = materialDB->material( material );
+        if( mat )
+          material = mat->name;
+      }
+
+      vector<size_t> matching;
+      for( size_t i = 0; i < modified_config.shieldings.size(); ++i )
+      {
+        const ShieldingSourceFitCalc::ShieldingInfo &s = modified_config.shieldings[i];
+        if( !s.m_material )
+          continue;
+        if( s.m_material->name == material || s.m_material->description == material
+            || s.m_material->name.find(material) != string::npos )
+          matching.push_back(i);
+      }
+
+      if( matching.empty() )
+        throw runtime_error( "No shielding layer with material '" + material
+                             + "' found; use 'index' to select by position" );
+      if( matching.size() > 1 )
+        throw runtime_error( "Multiple shielding layers match material '" + material
+                             + "'; use 'index' to select unambiguously" );
+      return modified_config.shieldings[matching[0]];
+    };//resolve_shielding lambda
+
+    // --- source_type transition ---
+    const string source_type_str = params.value( "source_type", string() );
+    if( !source_type_str.empty() )
+    {
+      if( source_type_str == "Point" )
+      {
+        if( params.contains("material") || params.contains("index") )
+          modify_warnings.push_back( "'material'/'index' ignored when source_type is Point" );
+
+        remove_shielding_associations();
+        src_def.sourceType = ShieldingSourceFitCalc::ModelSourceType::Point;
+        // Intrinsic sources always have fitActivity=false; reset to true when promoting to Point.
+        if( !src_def.fitActivity )
+          src_def.fitActivity = true;
+      }
+      else if( source_type_str == "Trace" )
+      {
+        if( detector && detector->isFixedGeometry() )
+          throw runtime_error( "Current detector efficiency is a fixed-geometry efficiency - you can not define trace sources. The dector efficiency has aready accounted for geometry and attenuation.  You should not be using 'Air' shielding either." );
+
+        ShieldingSourceFitCalc::ShieldingInfo &target = resolve_shielding();
+        remove_shielding_associations();
+
+        // Parse optional activity_type
+        GammaInteractionCalc::TraceActivityType trace_act_type = GammaInteractionCalc::TraceActivityType::TotalActivity;
+        const string activity_type_str = params.value( "activity_type", string() );
+        if( !activity_type_str.empty() )
+        {
+          if( activity_type_str == "total_activity" )
+            trace_act_type = GammaInteractionCalc::TraceActivityType::TotalActivity;
+          else if( activity_type_str == "per_cm3" )
+            trace_act_type = GammaInteractionCalc::TraceActivityType::ActivityPerCm3;
+          else if( activity_type_str == "per_gram" )
+            trace_act_type = GammaInteractionCalc::TraceActivityType::ActivityPerGram;
+          else if( activity_type_str == "exponential" )
+            trace_act_type = GammaInteractionCalc::TraceActivityType::ExponentialDistribution;
+          else
+            throw runtime_error( "Invalid activity_type '" + activity_type_str
+                                 + "'; must be per_cm3, total_activity, per_gram, or exponential" );
+        }
+
+        ShieldingSourceFitCalc::TraceSourceInfo trace;
+        trace.m_nuclide = nuclide;
+        trace.m_type = trace_act_type;
+        trace.m_fitActivity = true;
+        trace.m_relaxationDistance = 0.0f;
+
+        // Default activity depends on distribution type
+        switch( trace_act_type )
+        {
+          case GammaInteractionCalc::TraceActivityType::TotalActivity:
+            trace.m_activity = (src_def.activity > 0.0) ? src_def.activity : 1.0 * PhysicalUnits::microCi;
+            break;
+          case GammaInteractionCalc::TraceActivityType::ActivityPerCm3:
+          case GammaInteractionCalc::TraceActivityType::ExponentialDistribution:
+            trace.m_activity = 1.0 * PhysicalUnits::bq / PhysicalUnits::cm3;
+            break;
+          case GammaInteractionCalc::TraceActivityType::ActivityPerGram:
+            trace.m_activity = 1.0 * PhysicalUnits::bq / PhysicalUnits::gram;
+            break;
+          case GammaInteractionCalc::TraceActivityType::NumTraceActivityType:
+            break;
+        }
+
+        // Relaxation distance: only meaningful for ExponentialDistribution
+        if( trace_act_type == GammaInteractionCalc::TraceActivityType::ExponentialDistribution )
+        {
+          const string relax_str = params.value( "relaxation_distance", string() );
+          if( !relax_str.empty() )
+            trace.m_relaxationDistance = static_cast<float>( parse_distance_string( relax_str ) );
+          else
+            trace.m_relaxationDistance = static_cast<float>( 1.0 * PhysicalUnits::cm );
+        }
+
+        target.m_traceSources.push_back( trace );
+        src_def.sourceType = ShieldingSourceFitCalc::ModelSourceType::Trace;
+        src_def.activity = trace.m_activity;
+        src_def.fitActivity = true;
+      }
+      else if( source_type_str == "Intrinsic" )
+      {
+        if( params.contains("activity") )
+          throw runtime_error( "'activity' cannot be set when source_type is Intrinsic" );
+        if( params.contains("fit_activity") )
+          throw runtime_error( "'fit_activity' cannot be set when source_type is Intrinsic" );
+
+        ShieldingSourceFitCalc::ShieldingInfo &target = resolve_shielding();
+
+        // Verify the nuclide's element exists in the target material
+        const SandiaDecay::Element *el = db->element( nuclide->atomicNumber );
+        if( !el )
+          throw runtime_error( "Could not resolve element for nuclide '" + nuclide_str + "'" );
+        if( target.m_material )
+        {
+          bool element_in_material = false;
+          for( const auto &mat_el : target.m_material->elements )
+            element_in_material = element_in_material || (mat_el.first == el);
+          for( const auto &mat_nuc : target.m_material->nuclides )
+            element_in_material = element_in_material || (mat_nuc.first == nuclide);
+          if( !element_in_material )
+            throw runtime_error( "Nuclide '" + nuclide_str + "' element is not present in material '"
+                                 + target.m_material->name + "'" );
+        }
+
+        remove_shielding_associations();
+
+        // Default mass fraction is a small value; fit flag is true
+        const double default_fraction = 1.0e-6;
+        target.m_nuclideFractions_[el].emplace_back( nuclide, default_fraction, true );
+
+        src_def.sourceType = ShieldingSourceFitCalc::ModelSourceType::Intrinsic;
+        src_def.fitActivity = false; // Intrinsic sources never fit activity
+      }
+      else
+      {
+        throw runtime_error( "Invalid source_type '" + source_type_str
+                             + "'; must be Point, Trace, or Intrinsic" );
+      }
+    }//if( !source_type_str.empty() )
+
+    // --- activity_type update for an already-Trace source (source_type not changing) ---
+    if( source_type_str.empty() && params.contains("activity_type")
+        && src_def.sourceType == ShieldingSourceFitCalc::ModelSourceType::Trace )
+    {
+      const string activity_type_str = params.value( "activity_type", string() );
+
+      GammaInteractionCalc::TraceActivityType trace_act_type = GammaInteractionCalc::TraceActivityType::TotalActivity;
+      if( activity_type_str == "total_activity" )
+        trace_act_type = GammaInteractionCalc::TraceActivityType::TotalActivity;
+      else if( activity_type_str == "per_cm3" )
+        trace_act_type = GammaInteractionCalc::TraceActivityType::ActivityPerCm3;
+      else if( activity_type_str == "per_gram" )
+        trace_act_type = GammaInteractionCalc::TraceActivityType::ActivityPerGram;
+      else if( activity_type_str == "exponential" )
+        trace_act_type = GammaInteractionCalc::TraceActivityType::ExponentialDistribution;
+      else
+        throw runtime_error( "Invalid activity_type '" + activity_type_str
+                             + "'; must be per_cm3, total_activity, per_gram, or exponential" );
+
+      float relax_dist = 0.0f;
+      if( trace_act_type == GammaInteractionCalc::TraceActivityType::ExponentialDistribution )
+      {
+        const string relax_str = params.value( "relaxation_distance", string() );
+        if( !relax_str.empty() )
+          relax_dist = static_cast<float>( parse_distance_string( relax_str ) );
+        else
+          relax_dist = static_cast<float>( 1.0 * PhysicalUnits::cm );
+      }
+
+      for( ShieldingSourceFitCalc::ShieldingInfo &shield : modified_config.shieldings )
+      {
+        for( ShieldingSourceFitCalc::TraceSourceInfo &trace : shield.m_traceSources )
+        {
+          if( trace.m_nuclide == nuclide )
+          {
+            trace.m_type = trace_act_type;
+            if( trace_act_type == GammaInteractionCalc::TraceActivityType::ExponentialDistribution )
+              trace.m_relaxationDistance = relax_dist;
+          }
+        }
+      }
+    }//if( updating activity_type of already-Trace source )
+
+    // --- age ---
+    const string age_str = params.value( "age", string() );
+    if( !age_str.empty() )
+    {
+
+      src_def.age = parse_age_string( age_str );
+    }
+
+    // --- fit_age ---
+    if( params.contains("fit_age") )
+    {
+      const bool fit = get_boolean( params, "fit_age" );
+      const bool ageAllowed = !PeakDef::ageFitNotAllowed( nuclide );
+
+      if( src_def.ageDefiningNuc && (src_def.ageDefiningNuc != nuclide) )
+      {
+        // TODO: in principle, if modified_config.options.same_age_isotopes, we should just set set the age of the controlling nuclide, and add a warning in `result["warnings"]`.
+        throw runtime_error( "Age can not be set to fit for '" + nuclide_str + "' - it age is controlled by '"
+                            + src_def.ageDefiningNuc->symbol + "' (see same_age_isotopes option, or set age for '"
+                            + src_def.ageDefiningNuc->symbol + "')." );
+      }
+
+      if( fit && !ageAllowed )
+        throw runtime_error( "Age can not be fit for '" + nuclide_str + "' - its peak amplitudes dont change enough as a function of age." );
+
+      src_def.fitAge = fit;
+    }
+
+    // --- activity (Point and Trace only) ---
+    const string activity_str = params.value( "activity", string() );
+    if( !activity_str.empty() )
+    {
+      if( src_def.sourceType == ShieldingSourceFitCalc::ModelSourceType::Point )
+      {
+        src_def.activity = parse_activity_string( activity_str );
+      }else if( src_def.sourceType == ShieldingSourceFitCalc::ModelSourceType::Trace )
+      {
+        const pair<GammaInteractionCalc::TraceActivityType, double> activity_type_val = parse_trace_activity_string( activity_str );
+
+        for( ShieldingSourceFitCalc::ShieldingInfo &shield : modified_config.shieldings )
+        {
+          for( ShieldingSourceFitCalc::TraceSourceInfo &trace : shield.m_traceSources )
+          {
+            if( trace.m_nuclide == nuclide )
+            {
+              trace.m_activity = activity_type_val.second;
+              trace.m_type = activity_type_val.first;
+            }
+          }
+        }//for( ShieldingSourceFitCalc::ShieldingInfo &shield : modified_config.shieldings )
+      }else
+      {
+        assert( src_def.sourceType == ShieldingSourceFitCalc::ModelSourceType::Intrinsic );
+        throw runtime_error( "'activity' cannot be set for Intrinsic sources" );
+      }
+    }//if( !activity_str.empty() )
+
+    // --- fit_activity (Point and Trace only) ---
+    if( params.contains("fit_activity") )
+    {
+      if( src_def.sourceType == ShieldingSourceFitCalc::ModelSourceType::Intrinsic )
+        throw runtime_error( "'fit_activity' cannot be set for Intrinsic sources" );
+
+      const bool new_fit_activity = get_boolean( params, "fit_activity" );
+      src_def.fitActivity = new_fit_activity;
+
+      if( src_def.sourceType == ShieldingSourceFitCalc::ModelSourceType::Trace )
+      {
+        for( ShieldingSourceFitCalc::ShieldingInfo &shield : modified_config.shieldings )
+        {
+          for( ShieldingSourceFitCalc::TraceSourceInfo &trace : shield.m_traceSources )
+          {
+            if( trace.m_nuclide == nuclide )
+              trace.m_fitActivity = new_fit_activity;
+          }
+        }
+      }
+    }//if( params.contains("fit_activity") )
+
+    // --- Build result payload ---
+    const auto source_type_name = []( ShieldingSourceFitCalc::ModelSourceType t ) -> string
+    {
+      switch( t )
+      {
+        case ShieldingSourceFitCalc::ModelSourceType::Point:     return "Point";
+        case ShieldingSourceFitCalc::ModelSourceType::Trace:     return "Trace";
+        case ShieldingSourceFitCalc::ModelSourceType::Intrinsic: return "Intrinsic";
+      }
+      return "Unknown";
+    };
+
+    result["nuclide"] = nuclide_str;
+    result["source_type"] = source_type_name( src_def.sourceType );
+    result["age_s"] = src_def.age;
+    result["fit_age"] = src_def.fitAge;
+
+    if( src_def.sourceType != ShieldingSourceFitCalc::ModelSourceType::Intrinsic )
+    {
+      result["activity_bq"] = src_def.activity / PhysicalUnits::bq;
+      result["fit_activity"] = src_def.fitActivity;
+    }
+
+    // Report shielding assignment for Trace/Intrinsic
+    if( src_def.sourceType == ShieldingSourceFitCalc::ModelSourceType::Trace
+        || src_def.sourceType == ShieldingSourceFitCalc::ModelSourceType::Intrinsic )
+    {
+      const SandiaDecay::Element *el = db->element( nuclide->atomicNumber );
+      for( size_t i = 0; i < modified_config.shieldings.size(); ++i )
+      {
+        const ShieldingSourceFitCalc::ShieldingInfo &shield = modified_config.shieldings[i];
+        bool found = false;
+        for( const ShieldingSourceFitCalc::TraceSourceInfo &trace : shield.m_traceSources )
+        {
+          if( trace.m_nuclide == nuclide )
+          {
+            found = true;
+            // Report trace activity type
+            switch( trace.m_type )
+            {
+              case GammaInteractionCalc::TraceActivityType::TotalActivity:
+                result["activity_type"] = "total_activity"; break;
+              case GammaInteractionCalc::TraceActivityType::ActivityPerCm3:
+                result["activity_type"] = "per_cm3"; break;
+              case GammaInteractionCalc::TraceActivityType::ActivityPerGram:
+                result["activity_type"] = "per_gram"; break;
+              case GammaInteractionCalc::TraceActivityType::ExponentialDistribution:
+                result["activity_type"] = "exponential";
+                result["relaxation_distance_cm"] = trace.m_relaxationDistance / PhysicalUnits::cm;
+                break;
+              case GammaInteractionCalc::TraceActivityType::NumTraceActivityType:
+                break;
+            }
+          }
+        }
+        if( !found && el )
+        {
+          const auto el_it = shield.m_nuclideFractions_.find(el);
+          if( el_it != shield.m_nuclideFractions_.end() )
+          {
+            for( const auto &nuc_info : el_it->second )
+              found = found || (std::get<0>(nuc_info) == nuclide);
+          }
+        }
+        if( found )
+        {
+          result["shielding_index"] = i;
+          result["shielding_material"] = shield.m_material ? shield.m_material->name : string("Generic");
+          break;
+        }
+      }//for( each shielding )
+    }//if( Trace or Intrinsic )
+  }else if( operation == "set_fit_options" )
   {
     // Set fitting options
     bool options_changed = false;
@@ -1428,19 +2056,92 @@ nlohmann::json executeModifyShieldingSourceConfig(
       options_changed = true;
     }
 
+    if( params.contains("drf_uncert_method") )
+    {
+      const string method = params.at( "drf_uncert_method" ).get<string>();
+      if( method == "None" )
+        modified_config.options.drf_uncert_method = ShieldingSourceFitCalc::DrfUncertaintyMethod::None;
+      else if( method == "ErrorPropagation" )
+        modified_config.options.drf_uncert_method = ShieldingSourceFitCalc::DrfUncertaintyMethod::ErrorPropagation;
+      else if( method == "Likelihood" )
+        modified_config.options.drf_uncert_method = ShieldingSourceFitCalc::DrfUncertaintyMethod::Likelihood;
+      else
+        throw runtime_error( "drf_uncert_method must be 'None', 'ErrorPropagation', or 'Likelihood'" );
+      result["drf_uncert_method"] = method;
+      options_changed = true;
+    }
+
+    if( params.contains("include_assumed_drf_uncert") )
+    {
+      const bool new_value = get_boolean( params, "include_assumed_drf_uncert" );
+      modified_config.options.drf_uncert_include_assumed = new_value;
+      result["include_assumed_drf_uncert"] = new_value;
+      options_changed = true;
+    }
+
+    if( params.contains("correct_for_cascade_summing") )
+    {
+      const bool new_value = get_boolean( params, "correct_for_cascade_summing" );
+      if( new_value && !GammaInteractionCalc::CascadeSummingCalc::drfHasNeededInfo( detector ) )
+        throw runtime_error( "correct_for_cascade_summing needs a detector efficiency function with"
+                             " total-efficiency information (e.g., a Monte-Carlo characterization);"
+                             " the current one has none." );
+      modified_config.options.correct_for_cascade_summing = new_value;
+      result["correct_for_cascade_summing"] = new_value;
+      options_changed = true;
+    }
+
+    if( params.contains("correct_for_random_summing") )
+    {
+      const bool new_value = get_boolean( params, "correct_for_random_summing" );
+      modified_config.options.random_sum.enabled = new_value;
+      result["correct_for_random_summing"] = new_value;
+      options_changed = true;
+    }
+
+    if( params.contains("fit_random_sum_time") )
+    {
+      const bool new_value = get_boolean( params, "fit_random_sum_time" );
+      modified_config.options.random_sum.fit_time = new_value;
+      result["fit_random_sum_time"] = new_value;
+      options_changed = true;
+    }
+
+    if( params.contains("random_sum_time_us") )
+    {
+      const double value_us = params.at( "random_sum_time_us" ).get<double>();
+      if( !(value_us >= 0.0) || !(value_us <= 50.0) )
+        throw runtime_error( "random_sum_time_us must be between 0 and 50 (microseconds)" );
+      modified_config.options.random_sum.resolving_time = value_us * 1.0E-6 * PhysicalUnits::second;
+      result["random_sum_time_us"] = value_us;
+      options_changed = true;
+    }
+
     if( !options_changed )
-      throw runtime_error( "set_fit_options requires at least one option parameter (attenuate_for_air, multiple_nucs_contribute_to_peaks, background_peak_subtract, or same_age_isotopes)" );
+      throw runtime_error( "set_fit_options requires at least one option parameter (attenuate_for_air,"
+                           " multiple_nucs_contribute_to_peaks, background_peak_subtract, same_age_isotopes,"
+                           " drf_uncert_method, include_assumed_drf_uncert, correct_for_cascade_summing,"
+                           " correct_for_random_summing, fit_random_sum_time, or random_sum_time_us)" );
   }
   else
   {
     throw runtime_error( "Unknown operation: " + operation );
   }
 
+
+  if( !modify_warnings.empty() )
+  {
+    json warnings_arr = json::array();
+    for( const string &w : modify_warnings )
+      warnings_arr.push_back(w);
+    result["warnings"] = warnings_arr;
+  }
+
   // Update the state with the modified config
   state.config = std::make_shared<const GammaInteractionCalc::ShieldSourceConfig>( modified_config );
 
   // Deserialize the modified state back to the GUI
-  display->deSerialize( state, 0 );
+  display->deSerialize( state, Wt::WFlags<ShieldingSourceDisplay::DeserializeOptions>{} );
 
   // Save to SpecMeas
   interspec->saveShieldingSourceModelToForegroundSpecMeas();
@@ -1498,33 +2199,33 @@ void add_activity_to_json(
     activity_json["postfix"] = trace_postfix;
 
     // Display activity (per-unit: Bq/cm³, Bq/g, etc.)
-    activity_json["display_bq"] = src.traceSrcDisplayAct / PhysicalUnits::bq;
-    activity_json["display_ci"] = src.traceSrcDisplayAct / PhysicalUnits::ci;
+    activity_json["display_bq"] = round_to_sig_figs( src.traceSrcDisplayAct / PhysicalUnits::bq, 6 );
+    activity_json["display_ci"] = round_to_sig_figs( src.traceSrcDisplayAct / PhysicalUnits::ci, 6 );
     activity_json["display_str"] = PhysicalUnits::printToBestActivityUnits( src.traceSrcDisplayAct, 4, !use_bq ) + trace_postfix;
 
     // Total activity in entire shielding volume
-    activity_json["total_bq"] = src.activity / PhysicalUnits::bq;
-    activity_json["total_ci"] = src.activity / PhysicalUnits::ci;
+    activity_json["total_bq"] = round_to_sig_figs( src.activity / PhysicalUnits::bq, 6 );
+    activity_json["total_ci"] = round_to_sig_figs( src.activity / PhysicalUnits::ci, 6 );
     activity_json["total_str"] = PhysicalUnits::printToBestActivityUnits( src.activity, 4, !use_bq );
 
     activity_json["was_fit"] = src.activityIsFit;
 
     if( src.activityIsFit )
     {
-      activity_json["display_uncertainty_bq"] = src.traceSrcDisplayActUncertainty / PhysicalUnits::bq;
-      activity_json["display_uncertainty_ci"] = src.traceSrcDisplayActUncertainty / PhysicalUnits::ci;
+      activity_json["display_uncertainty_bq"] = round_to_sig_figs( src.traceSrcDisplayActUncertainty / PhysicalUnits::bq, 6 );
+      activity_json["display_uncertainty_ci"] = round_to_sig_figs( src.traceSrcDisplayActUncertainty / PhysicalUnits::ci, 6 );
       activity_json["display_uncertainty_str"] = PhysicalUnits::printToBestActivityUnits( src.traceSrcDisplayActUncertainty, 4, !use_bq ) + trace_postfix;
 
-      activity_json["total_uncertainty_bq"] = src.activityUncertainty / PhysicalUnits::bq;
-      activity_json["total_uncertainty_ci"] = src.activityUncertainty / PhysicalUnits::ci;
+      activity_json["total_uncertainty_bq"] = round_to_sig_figs( src.activityUncertainty / PhysicalUnits::bq, 6 );
+      activity_json["total_uncertainty_ci"] = round_to_sig_figs( src.activityUncertainty / PhysicalUnits::ci, 6 );
       activity_json["total_uncertainty_str"] = PhysicalUnits::printToBestActivityUnits( src.activityUncertainty, 4, !use_bq );
 
       const double display_uncert_percent = 100.0 * src.traceSrcDisplayActUncertainty / src.traceSrcDisplayAct;
-      activity_json["uncertainty_percent"] = display_uncert_percent;
+      activity_json["uncertainty_percent"] = round_to_sig_figs( display_uncert_percent, 6 );
     }//if( src.activityIsFit )
 
     // Add nuclide mass
-    activity_json["nuclide_mass_grams"] = src.nuclideMass / PhysicalUnits::gram;
+    activity_json["nuclide_mass_grams"] = round_to_sig_figs( src.nuclideMass / PhysicalUnits::gram, 6 );
     activity_json["nuclide_mass_str"] = PhysicalUnits::printToBestMassUnits( src.nuclideMass, 4 );
 
     return;
@@ -1616,7 +2317,18 @@ void add_peak_info_to_json(
 
   peak_json["observed_counts"] = peak.observedCounts;
   peak_json["observed_counts_uncert"] = peak.observedUncert;
-  peak_json["observed_cps"] = peak.cps;
+
+  // The rate the fit used - background-subtracted, like observed_counts - and the gross peak rate.
+  //  The uncertainty is the counting statistics only (observedUncert may include the DRF's).
+  if( peak.liveTime > 0.0 )
+  {
+    const double live_time = peak.liveTime;
+    const double bkg_uncert = (peak.backgroundCounts > 0.0f) ? peak.backgroundCountsUncert : 0.0;
+    peak_json["observed_cps"] = LlmTools::compact_rate( peak.observedCounts / live_time );
+    peak_json["observed_cps_uncert"] = LlmTools::compact_rate(
+                    sqrt( peak.countsUncert*peak.countsUncert + bkg_uncert*bkg_uncert ) / live_time );
+    peak_json["gross_cps"] = LlmTools::compact_rate( peak.cps );
+  }//if( we know the live time )
   peak_json["predicted_counts"] = peak.expectedCounts;
   peak_json["num_sigma_off"] = peak.numSigmaOff;
   peak_json["observed_over_predicted"] = peak.observedOverExpected;
@@ -1628,6 +2340,25 @@ void add_peak_info_to_json(
     if( peak.backgroundCountsUncert > 0.0f )
       peak_json["background_counts_uncert"] = peak.backgroundCountsUncert;
   }//if( peak.backgroundCounts > 0.0f )
+
+  if( peak.cascadeCorrApplied )
+    peak_json["cascade_summing_multiplier"] = round_to_sig_figs( peak.cascadeNetMult, 5 );
+
+  if( peak.randomSumCorrApplied )
+  {
+    peak_json["random_summing_multiplier"] = round_to_sig_figs( peak.randomSumLossMult, 5 );
+    if( peak.randomSumInCounts > 0.0 )
+      peak_json["random_sum_in_counts"] = round_to_sig_figs( peak.randomSumInCounts, 4 );
+  }
+
+  if( peak.isSumPeak )
+  {
+    peak_json["is_sum_peak"] = true;
+    peak_json["sum_of_energies_kev"] = { round_to_decimal_places( peak.sumEnergies[0], 2 ),
+                                         round_to_decimal_places( peak.sumEnergies[1], 2 ) };
+    if( peak.sumCascadeCounts > 0.0 )
+      peak_json["cascade_sum_counts"] = round_to_sig_figs( peak.sumCascadeCounts, 4 );
+  }//if( peak.isSumPeak )
 
   // Detector efficiency information
   peak_json["detector_solid_angle"] = peak.detSolidAngle;
@@ -1843,6 +2574,15 @@ void add_fit_config_to_json(
   fit_options["photopeak_cluster_sigma"] = results.options.photopeak_cluster_sigma;
   fit_options["background_peak_subtract"] = results.options.background_peak_subtract;
   fit_options["element_nuclides_same_age"] = results.options.same_age_isotopes;
+
+  fit_options["drf_uncert_method"] = ShieldingSourceFitCalc::drfUncertMethodName( results.options.drf_uncert_method );
+  fit_options["include_assumed_drf_uncert"] = results.options.drf_uncert_include_assumed;
+  fit_options["correct_for_cascade_summing"] = results.options.correct_for_cascade_summing;
+  fit_options["correct_for_random_summing"] = results.options.random_sum.enabled;
+
+  // What detector-efficiency uncertainty the fit actually used - "None", "Stated", "GeometryModelOnly",
+  //  or "IncludesAssumed" - so it is plain whether the activity uncertainties include one.
+  fit_options["drf_uncert_used"] = ShieldingSourceFitCalc::drfUncertUsedName( results.drf_uncert_used );
 }//add_fit_config_to_json(...)
 
 
@@ -1874,11 +2614,14 @@ nlohmann::json fit_results_to_comprehensive_json(
                                   ? (fit_results->chi2 / fit_results->numDOF)
                                   : 0.0;
   fit_quality["num_peaks_used"] = fit_results->foreground_peaks.size();
-  fit_quality["edm"] = fit_results->edm;
   fit_quality["num_fcn_calls"] = fit_results->num_fcn_calls;
 
   // 2. Fit configuration
   add_fit_config_to_json( *fit_results, drf, result["fit_configuration"] );
+
+  // Anything that qualifies the fit (efficiency outside the detector's validated range, etc.).
+  if( !fit_results->warnings.empty() )
+    result["warnings"] = fit_results->warnings;
 
   // 3. Sources (using SourceDetails, not SourceFitDef)
   if( fit_results->source_calc_details )
@@ -1985,6 +2728,99 @@ nlohmann::json fit_results_to_comprehensive_json(
     }//for( sources )
   }//if( source_calc_details )
 
+  // The random-summing correction, when that option is used.
+  if( fit_results->random_sum.has_value() )
+  {
+    const ShieldingSourceFitCalc::RandomSumResults &rs = *fit_results->random_sum;
+    const double us = 1.0E-6 * PhysicalUnits::second;
+    json &rs_json = result["random_summing"];
+    rs_json["resolving_time_us"] = round_to_sig_figs( rs.resolving_time / us, 4 );
+    if( rs.time_was_fit )
+      rs_json["resolving_time_uncert_us"] = round_to_sig_figs( rs.resolving_time_uncert / us, 3 );
+    rs_json["resolving_time_was_fit"] = rs.time_was_fit;
+    rs_json["total_count_rate_cps"] = round_to_sig_figs( rs.total_rate * PhysicalUnits::second, 5 );
+    rs_json["loss_percent"] = round_to_sig_figs( 100.0*rs.loss_fraction, 3 );
+    rs_json["description"] = "Every peak keeps exp(-2 tau n) of its counts (tau the resolving time, n the"
+                             " true pulse rate, a little above the recorded rate at high rates); random sums"
+                             " of the peaks' photons are added to the peaks they fall on.";
+    rs_json["sum_peaks"] = json::array();
+    for( const ShieldingSourceFitCalc::RandomSumResults::SumPeak &sp : rs.sum_peaks )
+    {
+      json sp_json;
+      sp_json["energy_kev"] = round_to_decimal_places( sp.mean, 2 );
+      sp_json["sum_of_kev"] = { round_to_decimal_places( sp.energies[0], 2 ), round_to_decimal_places( sp.energies[1], 2 ) };
+      if( !sp.label.empty() )
+        sp_json["label"] = sp.label;
+      sp_json["observed_counts"] = round_to_sig_figs( sp.observed_counts, 5 );
+      sp_json["predicted_counts"] = round_to_sig_figs( sp.expected_counts, 5 );
+      sp_json["random_counts"] = round_to_sig_figs( sp.random_counts, 4 );
+      if( sp.cascade_counts > 0.0 )
+        sp_json["cascade_counts"] = round_to_sig_figs( sp.cascade_counts, 4 );
+      if( sp.line_counts > 0.0 )
+        sp_json["line_counts"] = round_to_sig_figs( sp.line_counts, 4 );
+      sp_json["num_sigma_off"] = round_to_sig_figs( sp.num_sigma_off, 3 );
+      if( sp.implied_resolving_time >= 0.0 )
+        sp_json["implied_resolving_time_us"] = round_to_sig_figs( sp.implied_resolving_time / us, 3 );
+      rs_json["sum_peaks"].push_back( sp_json );
+    }//for( loop over sum peaks )
+    if( !rs.notes.empty() )
+      rs_json["notes"] = rs.notes;
+  }//if( fit_results->random_sum.has_value() )
+
+  // Activities at the "Back decay" reference time, when that option is used.
+  if( fit_results->back_decay.has_value() && fit_results->options.back_decay.enabled )
+  {
+    const ShieldingSourceFitCalc::BackDecayResults &bd = *fit_results->back_decay;
+    json &bd_json = result["back_decay"];
+
+    if( !bd.error.empty() )
+    {
+      bd_json["error"] = bd.error;
+    }else
+    {
+      const double dt = bd.time_before_meas;
+      // (Omitted when not known - e.g., a duration with a spectrum that has no valid start time.)
+      const string ref_str = ShieldingSourceFitCalc::back_decay_time_str( bd.ref_time );
+      const string meas_str = ShieldingSourceFitCalc::back_decay_time_str( bd.meas_start );
+      if( !ref_str.empty() )
+        bd_json["reference_time"] = ref_str;
+      if( !meas_str.empty() )
+        bd_json["measurement_start"] = meas_str;
+      bd_json["time_before_measurement_s"] = round_to_sig_figs( dt / PhysicalUnits::second, 8 );
+      bd_json["time_before_measurement_str"] = PhysicalUnits::printToBestTimeUnits( fabs(dt), 4 )
+                                               + ((dt < 0.0) ? " after" : " before") + " measurement start";
+      bd_json["description"] = "Each source's own activity at the reference time (excluding in-growth"
+                               " from other fitted sources, as for the fit activities).";
+      if( !bd.warnings.empty() )
+        bd_json["warnings"] = bd.warnings;
+
+      bd_json["sources"] = json::array();
+      for( const ShieldingSourceFitCalc::BackDecaySourceResult &src : bd.sources )
+      {
+        json src_json;
+        src_json["nuclide"] = src.nuclide ? src.nuclide->symbol : string("?");
+        src_json["status"] = ShieldingSourceFitCalc::backDecayStatusName( src.status );
+        src_json["half_lives"] = round_to_sig_figs( src.half_lives, 5 );
+        if( src.status == ShieldingSourceFitCalc::BackDecayStatus::Ok )
+        {
+          src_json["activity_bq"] = round_to_sig_figs( src.activity / PhysicalUnits::bq, 6 );
+          src_json["activity_str"] = string( (src.activity < 0.0) ? "-" : "" )
+                              + PhysicalUnits::printToBestActivityUnits( fabs(src.activity), 4, !use_bq );
+          if( src.activity_uncertainty.has_value() )
+          {
+            src_json["uncertainty_bq"] = round_to_sig_figs( *src.activity_uncertainty / PhysicalUnits::bq, 4 );
+            src_json["uncertainty_str"] = PhysicalUnits::printToBestActivityUnits( *src.activity_uncertainty, 4, !use_bq );
+          }
+        }//if( determined )
+        if( src.has_fitted_ancestor )
+          src_json["fed_by_fitted_source"] = true;
+        if( !src.note.empty() )
+          src_json["note"] = src.note;
+        bd_json["sources"].push_back( src_json );
+      }//for( bd.sources )
+    }//if( error ) / else
+  }//if( back-decay used )
+
   // 4. Shielding
   if( fit_results->shield_calc_details )
   {
@@ -2049,6 +2885,143 @@ nlohmann::json fit_results_to_comprehensive_json(
     }//for( peak comparisons )
   }//if( peak_comparisons )
 
+  // 6. Pull-trend / atomic-number diagnostic.
+  //   Whether changing the shielding amount (or adding shielding), or its effective atomic number
+  //   (AN), explains the per-peak residuals significantly better than the fit model (profile
+  //   likelihood-ratio tests).  We ALWAYS report an AN-consistency status, distinguishing "the data
+  //   could not resolve AN" (not_determinable) from "AN is consistent with the data".  See
+  //   ShieldSourcePullTrend.h.
+  {
+    using namespace ShieldSourcePullTrend;
+
+    json &trend_json = result["pull_trend_diagnostic"];
+    const std::shared_ptr<const TrendResult> &trend = fit_results->pull_trend;
+
+    if( !trend )
+    {
+      // Diagnostic could not run (degenerate fit, no shielding in the model, or it threw).
+      trend_json["available"] = false;
+      trend_json["atomic_number_status"] = "not_determinable";
+      trend_json["atomic_number_status_explanation"]
+        = "The pull-trend diagnostic could not be run for this fit, so whether the shielding's"
+          " effective atomic number is consistent with the data cannot be judged.";
+    }else
+    {
+      trend_json["available"] = true;
+
+      // Atomic-number consistency status - always present.  There is no dedicated "consistent"
+      // conclusion enum; consistency is inferred from "the data could resolve an AN error, yet
+      // none was found".  A null result with low discrimination power is inconclusive, NOT
+      // confirmation the AN is correct.
+      const char *an_status = "not_determinable";
+      const char *an_explanation = nullptr;
+      switch( trend->conclusion )
+      {
+        case TrendConclusion::AtomicNumberTooLow:
+          an_status = "too_low";
+          an_explanation = "Peak residuals indicate the shielding's effective atomic number is"
+                           " likely too low (modeled material is lighter than the true shielding).";
+          break;
+
+        case TrendConclusion::AtomicNumberTooHigh:
+          an_status = "too_high";
+          an_explanation = "Peak residuals indicate the shielding's effective atomic number is"
+                           " likely too high (modeled material is heavier than the true shielding).";
+          break;
+
+        case TrendConclusion::ShieldingAmountTooLow:
+        case TrendConclusion::ShieldingAmountTooHigh:
+        case TrendConclusion::OtherModelInconsistency:
+        case TrendConclusion::ModelLacksShielding:
+          // A different model problem dominates the residuals; until it is fixed, the absence of
+          //  an atomic-number signature says nothing about whether the AN is right.
+          an_status = "not_determinable";
+          an_explanation = "The peak residuals show a different model problem (see 'conclusion');"
+                           " the shielding's effective atomic number cannot be judged until that is"
+                           " resolved.";
+          break;
+
+        case TrendConclusion::NoConclusion:
+          if( trend->anDiscriminable )
+          {
+            an_status = "consistent";
+            an_explanation = "The data could resolve an effective-atomic-number error of this size,"
+                             " and none was seen, so the shielding's effective atomic number is"
+                             " consistent with the data.";
+          }else
+          {
+            an_status = "not_determinable";
+            an_explanation = "The data do not have the power to resolve the shielding's effective"
+                             " atomic number, so AN consistency cannot be judged (a null result"
+                             " here is inconclusive, not confirmation the AN is correct).";
+          }
+          break;
+      }//switch( trend->conclusion )
+
+      trend_json["atomic_number_status"] = an_status;
+      trend_json["atomic_number_status_explanation"] = an_explanation;
+      trend_json["data_can_resolve_atomic_number"] = trend->anDiscriminable;
+      trend_json["atomic_number_discrimination_power"] = trend->anDiscriminationT;
+
+      // Broader trend conclusion (shielding amount / other), from the same TrendResult.
+      const char *conclusion_str = "none";
+      switch( trend->conclusion )
+      {
+        case TrendConclusion::NoConclusion:            conclusion_str = "none";                       break;
+        case TrendConclusion::ShieldingAmountTooLow:   conclusion_str = "shielding_amount_too_low";   break;
+        case TrendConclusion::ShieldingAmountTooHigh:  conclusion_str = "shielding_amount_too_high";  break;
+        case TrendConclusion::AtomicNumberTooLow:      conclusion_str = "atomic_number_too_low";      break;
+        case TrendConclusion::AtomicNumberTooHigh:     conclusion_str = "atomic_number_too_high";     break;
+        case TrendConclusion::OtherModelInconsistency: conclusion_str = "other_model_inconsistency";  break;
+        case TrendConclusion::ModelLacksShielding:     conclusion_str = "model_lacks_shielding";      break;
+      }//switch( trend->conclusion )
+
+      trend_json["conclusion"] = conclusion_str;
+
+      if( trend->conclusion != TrendConclusion::NoConclusion )
+      {
+        const char *confidence_str = "weak";
+        switch( trend->confidence )
+        {
+          case TrendConfidence::Tentative: confidence_str = "tentative"; break;
+          case TrendConfidence::Weak:      confidence_str = "weak";      break;
+          case TrendConfidence::Moderate:  confidence_str = "moderate";  break;
+          case TrendConfidence::Strong:    confidence_str = "strong";    break;
+        }//switch( trend->confidence )
+
+        trend_json["conclusion_confidence"] = confidence_str;
+
+        const std::string conclusion_msg = conclusion_report_text( *trend );
+        if( !conclusion_msg.empty() )
+          trend_json["conclusion_message"] = conclusion_msg;
+      }//if( a conclusion was reached )
+
+      // Shielding estimate behind the call (amount and "lacks shielding" conclusions: best-fit total
+      //  areal density; atomic-number conclusions: the favored effective Z and its areal density).
+      if( trend->suggestedArealDensity > 0.0 )
+        trend_json["suggested_areal_density_g_cm2"]
+                   = trend->suggestedArealDensity / (PhysicalUnits::g / PhysicalUnits::cm2);
+      if( (trend->suggestedAtomicNumber > 0.0) && trend->suggestedAtomicNumberResolved )
+        trend_json["suggested_atomic_number"] = trend->suggestedAtomicNumber;
+      trend_json["model_has_shielding"] = trend->modelHasShielding;
+      trend_json["tests_run"] = trend->testsRun;
+      if( trend->possibleCascadeSumming )
+        trend_json["possible_cascade_summing"] = true;
+
+      // Supporting statistics, for transparency into the call: likelihood-ratio significances
+      //  (sigma; amount > 0 = wants more shielding, atomic_number > 0 = wants higher Z, other = smooth
+      //  residual trend beyond those), and the descriptive trend-curve fit.
+      trend_json["amount_sigma"] = trend->amountT;
+      trend_json["atomic_number_sigma"] = trend->atomicNumberT;
+      trend_json["other_trend_sigma"] = trend->otherT;
+      trend_json["residual_scale"] = trend->residualScale;
+      trend_json["num_peaks_tested"] = static_cast<int>( trend->numPeaksTested );
+      trend_json["curve_slope_t"] = trend->slopeT;
+      trend_json["curve_curvature_t"] = trend->curvatureT;
+      trend_json["curve_reduced_chi2"] = trend->redChi2;
+    }//if( !trend ) / else
+  }//end pull-trend / atomic-number diagnostic
+
   return result;
 }//fit_results_to_comprehensive_json(...)
 
@@ -2064,27 +3037,30 @@ nlohmann::json executeActivityFit(
   json result;
   result["status"] = "failed";
 
-  // Check if GUI is already open
-  ShieldingSourceDisplay *display = interspec->shieldingSourceFit();
+  // Opens the tool, if not already open
+  ShieldingSourceDisplay *display = interspec->shieldingSourceFit( true );
 
   if( !display )
-  {
-    throw runtime_error( "Activity/Shielding fit GUI is not currently open. "
-                       "Please open it manually from the Tools menu, or use 'activity_fit_one_off' for direct fitting without the GUI." );
-  }
+    throw runtime_error( "The Activity/Shielding fit tool could not be opened; use 'activity_fit_one_off' instead." );
+
+  // The fit uses the peaks marked for it, so do not quietly fit other peaks than were asked for.
+  if( params.contains( "peak_energies" ) )
+    throw runtime_error( "activity_fit uses the peaks marked for fitting, and does not take 'peak_energies';"
+                         " choose them with mark_peaks_for_activity_fit, or use activity_fit_one_off." );
 
   // TODO: Apply any parameter overrides from params (distance, add shielding, etc.)
   // For now, just trigger the fit with existing configuration
 
   // Trigger the fit - doModelFit returns results when fit completes
-  std::shared_ptr<ShieldingSourceFitCalc::ModelFitResults> fit_results = display->doModelFit( false );
+  std::shared_ptr<ShieldingSourceFitCalc::ModelFitResults> fit_results = display->doModelFit( false, false );
 
-  result["status"] = "success";
+  result["success"] = true;
   result["gui_displayed"] = true;
 
   // If we got results back, format and return them using the helper function
   if( fit_results )
   {
+    result["status"] = "success";  // was initialized to "failed" above; the fit completed
     result["message"] = "Activity/Shielding fit completed successfully in GUI.";
 
     // Get detector from foreground spectrum (may be nullptr)
@@ -2103,12 +3079,63 @@ nlohmann::json executeActivityFit(
     result["sources"] = formatted_results["sources"];
     result["shielding"] = formatted_results["shielding"];
     result["solution_to_peak_comparison"] = formatted_results["solution_to_peak_comparison"];
+    result["pull_trend_diagnostic"] = formatted_results["pull_trend_diagnostic"];
+    if( formatted_results.contains("back_decay") )
+      result["back_decay"] = formatted_results["back_decay"];
+    if( formatted_results.contains("random_summing") )
+      result["random_summing"] = formatted_results["random_summing"];
 
     // Keep legacy fields for backward compatibility
     result["chi2"] = formatted_results["fit_quality"]["chi2"];
     result["dof"] = formatted_results["fit_quality"]["dof"];
     result["chi2_per_dof"] = formatted_results["fit_quality"]["chi2_per_dof"];
     result["num_peaks_used"] = formatted_results["fit_quality"]["num_peaks_used"];
+
+    // Add visual content for display in LlmInteractionDisplay (not sent to LLM)
+    try
+    {
+      json visuals = json::array();
+
+      // Chi-squared / multiplier plot
+      {
+        json chiVis;
+        chiVis["type"] = "chi_squared_plot";
+        chiVis["title"] = "Fit Quality";
+        chiVis["description"] = "Chi-squared residuals and observed/expected multiplier vs energy";
+        chiVis["data"] = json::parse( ShieldingSourceFitPlot::jsonForData( *fit_results ) );
+        chiVis["heightPx"] = 185;
+        chiVis["widthPx"] = 250;
+        visuals.push_back( std::move( chiVis ) );
+      }
+
+      // Shielding diagram
+      {
+        const vector<ShieldingSourceFitCalc::ShieldingInfo> shieldings(
+          fit_results->final_shieldings.begin(), fit_results->final_shieldings.end() );
+
+        const double det_diam = detector ? detector->detectorDiameter() : 50.0 * PhysicalUnits::mm;
+
+        const string diagJson = createShieldingDiagramJson(
+          shieldings, fit_results->fit_src_info, fit_results->geometry,
+          fit_results->distance, det_diam );
+
+        if( !diagJson.empty() )
+        {
+          json diagVis;
+          diagVis["type"] = "shielding_diagram_2d";
+          diagVis["title"] = "Shielding Geometry";
+          diagVis["data"] = json::parse( diagJson );
+          diagVis["heightPx"] = 300;
+          visuals.push_back( std::move( diagVis ) );
+        }
+      }
+
+      if( !visuals.empty() )
+        result["_visuals"] = std::move( visuals );
+    }catch( std::exception &e )
+    {
+      cerr << "Error creating visual content for activity_fit: " << e.what() << endl;
+    }
   }
   else
   {
@@ -2168,19 +3195,41 @@ nlohmann::json executeActivityFitOneOff(
   // Filter peaks to use for fitting
   std::deque<std::shared_ptr<const PeakDef>> fitting_peaks;
 
+  // When correcting for random summing, sum peaks may be fit too, and every peak's area is needed
+  //  (the random sums of their photons are added to the peaks they fall on).
+  const bool random_sum_opt = params.contains("options") && params["options"].is_object()
+                              && params["options"].value( "correct_for_random_summing", false );
+
+  // The session's peaks the caller asked for (the originals, before any marked copy below)
+  std::set<std::shared_ptr<const PeakDef>> requested;
   if( params.contains("peak_energies") && params["peak_energies"].is_array() )
   {
     // Use specified peaks
     for( const auto &energy_json : params["peak_energies"] )
     {
       const double energy = energy_json.get<double>();
-      auto peak = find_peak_by_energy( energy, all_peaks, "activity_fit" );
+      std::shared_ptr<const PeakDef> peak = find_peak_by_energy( energy, all_peaks, "activity_fit" );
       if( !peak )
         throw runtime_error( "No peak found near " + std::to_string(energy) + " keV" );
 
-      if( !peak->parentNuclide() )
+      if( !peak->parentNuclide() && !(random_sum_opt && peak->isSumPeak()) )
         throw runtime_error( "Peak at " + std::to_string(peak->mean())
-                           + " keV does not have a nuclide assigned" );
+                           + " keV does not have a nuclide assigned"
+                           + (peak->isSumPeak() ? string(" (it is a sum peak, which is only used when"
+                                                         " correcting for random summing)") : string()) );
+
+      // Two energies matching the same peak must not count it twice.
+      if( !requested.insert( peak ).second )
+        continue;
+
+      // A requested peak is used whether or not it is marked for the activity fit (the fit
+      //  otherwise drops unmarked peaks, without saying so); a copy, so the session is unchanged.
+      if( !peak->useForShieldingSourceFit() )
+      {
+        auto marked = std::make_shared<PeakDef>( *peak );
+        marked->useForShieldingSourceFit( true );
+        peak = marked;
+      }
 
       fitting_peaks.push_back( peak );
     }
@@ -2189,7 +3238,8 @@ nlohmann::json executeActivityFitOneOff(
     // Use peaks marked for fitting
     for( const auto &peak : *all_peaks )
     {
-      if( peak && peak->useForShieldingSourceFit() && peak->parentNuclide() )
+      if( peak && ((peak->useForShieldingSourceFit() && peak->parentNuclide())
+                   || (random_sum_opt && peak->useForShieldingSourceFitAsSumPeak())) )
         fitting_peaks.push_back( peak );
     }
   }
@@ -2206,6 +3256,22 @@ nlohmann::json executeActivityFitOneOff(
   chi_input.background = background;
   chi_input.foreground_peaks.assign( fitting_peaks.begin(), fitting_peaks.end() );
   chi_input.background_peaks = background_peaks;
+
+  // The other peaks - not used in the fit - are what the random sums are made of.
+  if( random_sum_opt )
+  {
+    for( const auto &peak : *all_peaks )
+    {
+      // Skip the peaks in the fit - including requested ones that were swapped for a marked copy,
+      //  which would otherwise be in twice and double their random sums
+      if( !peak || requested.count( peak )
+          || (std::find( begin(fitting_peaks), end(fitting_peaks), peak ) != end(fitting_peaks)) )
+        continue;
+      auto unused = std::make_shared<PeakDef>( *peak );
+      unused->useForShieldingSourceFit( false );
+      chi_input.foreground_peaks.push_back( unused );
+    }
+  }//if( random_sum_opt )
 
   // Parse distance
   if( detector->isFixedGeometry() )
@@ -2245,9 +3311,23 @@ nlohmann::json executeActivityFitOneOff(
     chi_input.config.options.photopeak_cluster_sigma = opts.value( "photopeak_cluster_sigma", 1.25 );
     chi_input.config.options.background_peak_subtract = opts.value( "background_peak_subtract", true );
     chi_input.config.options.same_age_isotopes = opts.value( "same_age_isotopes", true );
+    chi_input.config.options.correct_for_cascade_summing = opts.value( "correct_for_cascade_summing", false );
+    if( chi_input.config.options.correct_for_cascade_summing
+        && !GammaInteractionCalc::CascadeSummingCalc::drfHasNeededInfo( detector ) )
+      throw runtime_error( "correct_for_cascade_summing needs a detector efficiency function with"
+                           " total-efficiency information (e.g., a Monte-Carlo characterization)." );
+    chi_input.config.options.random_sum.enabled = opts.value( "correct_for_random_summing", false );
+    chi_input.config.options.random_sum.fit_time = opts.value( "fit_random_sum_time", true );
+    const double tau_us = opts.value( "random_sum_time_us", 0.0 );
+    if( !(tau_us >= 0.0) || !(tau_us <= 50.0) )
+      throw runtime_error( "random_sum_time_us must be between 0 and 50 (microseconds)" );
+    chi_input.config.options.random_sum.resolving_time = tau_us * 1.0E-6 * PhysicalUnits::second;
   }
-  
-  
+
+  // Background peaks are only for subtraction (as in the GUI): ShieldingSourceChi2Fcn::create
+  //  treats being handed them with subtraction off as a caller error.
+  if( !chi_input.config.options.background_peak_subtract )
+    chi_input.background_peaks = nullptr;
 
   // Build source definitions from peaks or parse from parameters
   chi_input.config.sources.clear();
@@ -2406,8 +3486,8 @@ nlohmann::json executeActivityFitOneOff(
 
   if( params.contains("shielding") && params["shielding"].is_array() )
   {
-    MaterialDB *materialDb = interspec->materialDataBase();
-    if( !materialDb )
+    const std::shared_ptr<const MaterialDB> materialDB = MaterialDB::instance();
+    if( !materialDB )
       throw runtime_error( "Material database not available" );
 
     const SandiaDecay::SandiaDecayDataBase *db = DecayDataBaseServer::database();
@@ -2421,15 +3501,30 @@ nlohmann::json executeActivityFitOneOff(
         throw runtime_error( "Each shielding must have a 'material' field (string)" );
 
       const string material_name = shield_json["material"].get<string>();
-      const Material *mat = materialDb->material( material_name );
+      std::shared_ptr<const Material> mat = MaterialDB::materialFromNameOrFormula( material_name, db );
 
       if( !mat )
         throw runtime_error( "Material '" + material_name + "' not found in database" );
 
+      // Optional field: density_g_per_cm3, if the actual object differs from the materials default
+      if( shield_json.contains("density_g_per_cm3") )
+      {
+        if( !shield_json["density_g_per_cm3"].is_number() )
+          throw runtime_error( "Shielding 'density_g_per_cm3' must be a number" );
+
+        const double density_g_cm3 = shield_json["density_g_per_cm3"].get<double>();
+        if( (density_g_cm3 <= 0.0) || (density_g_cm3 > 50.0) )
+          throw runtime_error( "Shielding 'density_g_per_cm3' must be between 0 and 50 g/cm3" );
+
+        auto modified = make_shared<Material>( *mat );
+        modified->density = static_cast<float>( density_g_cm3 * PhysicalUnits::g / PhysicalUnits::cm3 );
+        mat = modified;
+      }//if( shield_json.contains("density_g_per_cm3") )
+
       // Create ShieldingInfo object
       ShieldingSourceFitCalc::ShieldingInfo shielding;
       shielding.m_geometry = chi_input.config.geometry;
-      shielding.m_material = std::make_shared<const Material>( *mat );
+      shielding.m_material = mat;
       shielding.m_isGenericMaterial = false;
       shielding.m_forFitting = true;
 
@@ -2677,7 +3772,7 @@ nlohmann::json executeActivityFitOneOff(
   ShieldingSourceFitCalc::fit_model(
     "",  // Empty wtsession = synchronous
     chi2Fcn,
-    std::make_shared<ROOT::Minuit2::MnUserParameters>(inputParams),
+    std::make_shared<ShieldingSourceFitCalc::FitParameters>(inputParams),
     progress,
     [](){},  // No progress callback
     fit_results,
@@ -2685,7 +3780,8 @@ nlohmann::json executeActivityFitOneOff(
   );
 
   // Format results using the comprehensive JSON function
-  result["status"] = "success";
+  result["status"] = "success";  // was initialized to "failed" above; the fit completed
+  result["success"] = true;
 
   // Get user preference for Bq vs Ci
   InterSpec *interspec_inst = InterSpec::instance();
@@ -2701,6 +3797,11 @@ nlohmann::json executeActivityFitOneOff(
   result["sources"] = fit_json["sources"];
   result["shielding"] = fit_json["shielding"];
   result["solution_to_peak_comparison"] = fit_json["solution_to_peak_comparison"];
+  result["pull_trend_diagnostic"] = fit_json["pull_trend_diagnostic"];
+  if( fit_json.contains("back_decay") )
+    result["back_decay"] = fit_json["back_decay"];
+  if( fit_json.contains("random_summing") )
+    result["random_summing"] = fit_json["random_summing"];
 
   // Keep legacy fields for backward compatibility
   result["chi2"] = fit_json["fit_quality"]["chi2"];
@@ -2709,6 +3810,52 @@ nlohmann::json executeActivityFitOneOff(
   result["num_peaks_used"] = fit_json["fit_quality"]["num_peaks_used"];
 
   result["message"] = "Fit completed successfully";
+
+  // Add visual content for display in LlmInteractionDisplay (not sent to LLM)
+  try
+  {
+    json visuals = json::array();
+
+    // Chi-squared / multiplier plot
+    {
+      json chiVis;
+      chiVis["type"] = "chi_squared_plot";
+      chiVis["title"] = "Fit Quality";
+      chiVis["description"] = "Chi-squared residuals and observed/expected multiplier vs energy";
+      chiVis["data"] = json::parse( ShieldingSourceFitPlot::jsonForData( *fit_results ) );
+      chiVis["heightPx"] = 250;
+      visuals.push_back( std::move( chiVis ) );
+    }
+
+    // Shielding diagram
+    {
+      // Convert FitShieldingInfo vector to ShieldingInfo vector for the diagram
+      const vector<ShieldingSourceFitCalc::ShieldingInfo> shieldings(
+        fit_results->final_shieldings.begin(), fit_results->final_shieldings.end() );
+
+      const double det_diam = detector ? detector->detectorDiameter() : 50.0 * PhysicalUnits::mm;
+
+      const string diagJson = createShieldingDiagramJson(
+        shieldings, fit_results->fit_src_info, fit_results->geometry,
+        fit_results->distance, det_diam );
+
+      if( !diagJson.empty() )
+      {
+        json diagVis;
+        diagVis["type"] = "shielding_diagram_2d";
+        diagVis["title"] = "Shielding Geometry";
+        diagVis["data"] = json::parse( diagJson );
+        diagVis["heightPx"] = 300;
+        visuals.push_back( std::move( diagVis ) );
+      }
+    }
+
+    if( !visuals.empty() )
+      result["_visuals"] = std::move( visuals );
+  }catch( std::exception &e )
+  {
+    cerr << "Error creating visual content for activity_fit_one_off: " << e.what() << endl;
+  }
 
   return result;
 }//executeActivityFitOneOff(...)

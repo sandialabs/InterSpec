@@ -10,7 +10,44 @@
     followed by units; valid units are: meters, m, cm, mm, km, feet,
     ft, ', in, inches, or ".  You may also add multiple distances,
     such as '3ft 4in', or '3.6E-2 m 12 cm' which are equivalent to
-    40inches and 15.6cm respectively.
+    40inches and 15.6cm respectively.  With a detector response that models the
+    detector's geometry, the distance may be zero or negative, as long as the
+    source and its shielding stay clear of the detector: the source then sits
+    beside the detector (with "Off-axis" checked), or behind it.
+  </message>
+  <message id="ssd-offset-check">Off-axis</message>
+  <message id="ssd-tt-offset-check">
+    Displace the whole source/shielding assembly off the detector axis.  When checked,
+    one or two offset inputs appear (depending on geometry) so you can position the
+    item off to the side of where the detector is pointing.  The offsets are user
+    inputs; they are never fit for.  With a detector response that models the
+    detector's geometry, the source may sit beside or behind the detector face, as
+    long as it and its shielding stay clear of the detector itself.
+  </message>
+  <message id="ssd-offset-spherical">Offset:</message>
+  <message id="ssd-offset-radial">Radial Offset:</message>
+  <message id="ssd-offset-axial">Axial Offset:</message>
+  <message id="ssd-offset-width">Width Offset:</message>
+  <message id="ssd-offset-height">Height Offset:</message>
+  <message id="ssd-tt-offset-spherical">
+    Distance the source is displaced off to the side of the detector axis.  May be
+    negative.  For Point/Spherical geometry only the magnitude matters.
+  </message>
+  <message id="ssd-tt-offset-radial">
+    Displacement of the source perpendicular to the cylinder axis (off to the side of
+    where the detector points).  May be negative.
+  </message>
+  <message id="ssd-tt-offset-axial">
+    Displacement of the source along the cylinder axis (toward one end or the other).
+    May be negative.
+  </message>
+  <message id="ssd-tt-offset-width">
+    Horizontal displacement of the source off the detector axis (along the box width).
+    May be negative.
+  </message>
+  <message id="ssd-tt-offset-height">
+    Vertical displacement of the source off the detector axis (along the box height).
+    May be negative.
   </message>
   <message id="ssd-geom-point">Point/Spherical</message>
   <message id="ssd-geom-cyl-end">Cylindrical: end-on</message>
@@ -38,13 +75,73 @@
   <message id="ssd-mi-from-db">Open From Database...</message>
   <message id="ssd-mi-save-to-db">Save To Database...</message>
   <message id="ssd-mi-clone-db-entry">Clone In Database...</message>
+  <!-- Redesign (Phase 1): section captions, add-shielding footer, footer model controls -->
+  <message id="ssd-cap-peaks">Peaks</message>
+  <message id="ssd-cap-nuclides">Nuclides</message>
+  <message id="ssd-cap-shielding">Shielding</message>
+  <message id="ssd-add-shielding">+ Add Shielding</message>
+  <message id="ssd-mi-material-layer">Material layer</message>
+  <message id="ssd-mi-generic-shielding">Generic shielding</message>
+  <message id="ssd-show-diagram">Show Diagram</message>
+  <message id="ssd-calc-log">calc. log</message>
+  <message id="ssd-tt-export-model">Export / download the current model as an XML config.</message>
+  <message id="ssd-tt-import-model">Import a previously exported model from an XML file.</message>
+  <message id="ssd-tt-database">Open, save, or clone this model in the database.</message>
+  <message id="ssd-preset">Preset</message>
+  <message id="ssd-preset-choose">Choose...</message>
+  <message id="ssd-preset-from-package">{1} ({2})</message>
+  <message id="ssd-preset-from-db">{1} (database)</message>
+  <message id="ssd-tt-preset">Load a saved setup: yours, one from an installed package, or one saved in the database by an earlier InterSpec.</message>
+  <message id="ssd-tt-save-preset">Save this setup as a preset, so it is in the Preset menu (and can be put in a package to share).</message>
+  <message id="ssd-save-preset-title">Save as Preset</message>
+  <message id="ssd-save-preset-msg">Name for this setup:</message>
+  <message id="ssd-save-preset-placeholder">e.g. Steel drum, 1 m</message>
+  <message id="ssd-save-preset-replace">A preset named “{1}” already exists.  Replace it?</message>
+  <message id="ssd-save-preset-replace-btn">Replace</message>
+  <message id="ssd-save-preset-done">Saved preset “{1}”.</message>
+  <message id="ssd-save-preset-error">Could not save the preset: {1}</message>
+  <!-- Phase 2: per-nuclide card display (sfn- = SourceFitNuclideDisplay) -->
+  <message id="sfn-activity">Activity</message>
+  <message id="sfn-age">Age</message>
+  <message id="sfn-fit">Fit</message>
+  <message id="sfn-mass">mass =</message>
+  <message id="sfn-mass-approx">mass &#8776;</message>
+  <message id="sfn-act-tref">act(T<sub>ref</sub>)</message>
+  <message id="sfn-act-tref-undetermined">not determinable</message>
+  <message id="sfn-tt-act-tref-before">Activity at the back-decay reference time, {1}, which is {2} before the start of the measurement ({3} half-lives of {4}).</message>
+  <message id="sfn-tt-act-tref-after">Activity at the back-decay reference time, {1}, which is {2} after the start of the measurement ({3} half-lives of {4}).</message>
+  <message id="sfn-tref-unknown-date">date not known</message>
+  <message id="sfn-foot-tref">T<sub>ref</sub>: {1}</message>
+  <message id="sfn-foot-before">({1} before meas.)</message>
+  <message id="sfn-foot-after">({1} after meas.)</message>
+  <message id="sfn-show-decay">Show Decay</message>
+  <message id="sfn-tt-show-decay">Opens the Nuclide Decay tool with the activities at the back-decay reference time, decaying through the start of the measurement, to three times the time between them (for a reference time after the measurement, it starts from the measurement instead).  Each nuclide is added with its age then, as the back-decay calculation has it, so the activities at the measurement are those fit for.  Nuclides whose activity at the reference time could not be determined, or is negative, are left out.</message>
+  <message id="sfn-via-progeny">via progeny</message>
+  <message id="sfn-tag-trace">trace source</message>
+  <message id="sfn-tag-shield-src">shielding source</message>
+  <!-- Phase 4 (phone): nested-peak accordion strings -->
+  <message id="sfn-kev">keV</message>
+  <message id="sfn-peaks-in-fit"><![CDATA[<b>{1}</b> keV in fit]]></message>
+  <message id="sfn-no-peaks-selected">no peaks selected</message>
+  <message id="sfn-peaks-n-of-m">Peaks · {1} of {2} used</message>
+  <message id="sfn-peak-xray">x-ray</message>
+  <message id="sfn-peak-escape">escape peak</message>
+  <message id="ssd-err-empty-material">A shielding has no material selected. Please choose a material (or remove that shielding) before fitting.</message>
+  <!-- Phase 3: live/manual fit split-button -->
+  <message id="ssd-fit-mode-auto">Live (auto-update)</message>
+  <message id="ssd-fit-mode-manual">Manual update</message>
+  <message id="ssd-tt-fit-mode">Choose whether the model is re-fit automatically as you make changes ("Live"), or only when you click the button ("Manual").</message>
+  <message id="ssd-fit-up-to-date">Up to date</message>
+  <message id="ssd-fit-updating">Updating…</message>
+  <message id="ssd-tt-fit-needed">The model has changed since the last fit — click to update the results.</message>
   <message id="ssd-to-small-for-chart">(make window taller to show χ<sup>2</sup>)</message>
   <message id="ssd-tt-chi2-switch">Show the Chi of each peak for the current model on the chart, or the relative peak area multiple between current model and observed peak.</message>
   <message id="ssd-cb-all-peaks">All Peaks</message>
   <message id="ssd-multi-iso-per-peak">Interference correct</message>
-  <message id="ssd-options-title">Options</message>
+  <message id="ssd-options-title">Fit options</message>
   <message id="ssd-tt-multi-iso-per-peak">Checking this option will allow other nuclides being fit for, other that the one assigned to a peak, to contribute to the expected counts in a observed peak.  This could for instance be useful when fitting for both Ho166m and U235 that both have a peak near 185 keV.</message>
   <message id="ssd-cluster-width-label">Interference width (num σ):</message>
+  <message id="ssd-grouping-width-label">grouping width</message>
   <message id="ssd-tt-cluster-width">The number of sigma away from the mean of the peak that gamma lines,
     from any nuclide, will be summed and attributed to the peak. The default value is 1.25 sigma, but if the peak is
     obviously widened due to interferences, or its a poor fit, you may wish to increase this value.
@@ -54,11 +151,148 @@
   <message id="ssd-cb-atten-for-air">Attenuate for air</message>
   <message id="ssd-tt-atten-for-air">When checked attenuation due to air between the source, or outer shielding, and detector will be accounted for in the calculations.</message>
   <message id="ssd-cb-sub-back-peaks">Subtract background peaks</message>
-  <message id="ssd-tt-sub-back-peaks">This forces the isotopes of a element to all be the same age in the fit.</message>
+  <message id="ssd-tt-sub-back-peaks">When checked, the area of any background peak within one sigma of a foreground
+    peak is subtracted from that foreground peak, after scaling the background to the foreground (using the
+    background's display scale factor, or else the ratio of live times).  If the background spectrum's
+    automated peak search finds peaks under your foreground peaks that you have not fit in the background,
+    you will be offered to fit and add them.</message>
   <message id="ssd-cb-same-el-same-age">Same Z same age</message>
   <message id="ssd-tt-same-el-same-age">Enforce isotopes for the same element should all have the same age.</message>
   <message id="ssd-cb-corr-for-decay">Correct for decay during meas.</message>
   <message id="ssd-tt-corr-for-decay">Corrects for decay and in-growth effects that happen during the time the measurement is being taken.  Resulting activities correspond to the start time of the measurement. May take take additional computation time to find solution.</message>
+  <message id="ssd-drf-uncert-label">Det. eff. uncertainty</message>
+  <message id="ssd-drf-uncert-none">Don't use</message>
+  <message id="ssd-drf-uncert-prop">Propagate to results</message>
+  <message id="ssd-drf-uncert-like">Use in fit</message>
+  <message id="ssd-tt-drf-uncert">How the detector response's efficiency uncertainty (including its correlation between nearby energies) is used, when the response carries it:
+    "Don't use" - only the peak counting-statistics uncertainties are used (the historical behavior).
+    "Propagate to results" (default) - the best-fit activities/shieldings are the same as "Don't use", but the reported uncertainties are widened to include the efficiency uncertainty. This is usually what you want: a detector-wide efficiency error maps onto the reported activity uncertainty rather than being averaged away across peaks, without moving the answer.
+    "Use in fit" - folds the correlated efficiency uncertainty into the fit itself, so it can also shift the best-fit values when peaks disagree under the efficiency band. The residual chart then shows the coherent offset; see the Help for why.</message>
+  <message id="ssd-cb-drf-uncert-assumed">Include assumed {1}%</message>
+  <message id="ssd-tt-drf-uncert-assumed">This detector response does not state how well its efficiency is known.  Because it describes the detector's geometry, InterSpec assigns its efficiency curve an assumed uncertainty - 5%, from comparing the shipped GADRAS detectors' efficiencies against Monte Carlo simulations of the geometries they describe (median deviations of 2.3% to 3.0% for LaBr3, NaI and CZT, and 5.8% for HPGe).  That number does not reflect how well the curve describes your particular detector, so it is only used when this is checked.  The geometry-model part of the uncertainty (for near-field and off-axis positions) is used either way.</message>
+  <message id="ssd-drf-uncert-status-none">The detector response reports no efficiency uncertainty.</message>
+  <message id="ssd-drf-uncert-status-off">Not used: uncertainties are from counting statistics only.</message>
+  <message id="ssd-drf-uncert-status-stated">Using {1}% (at {2} keV), as stated by the detector response.</message>
+  <message id="ssd-drf-uncert-status-stated-model">Using {1}% (at {2} keV), as stated by the detector response, including {3}% from the geometry model.</message>
+  <message id="ssd-drf-uncert-status-model-only">Using {1}% (at {2} keV) from the geometry model only; the detector response states no uncertainty of its own, and the assumed {3}% is not used.</message>
+  <message id="ssd-drf-uncert-status-assumed">Using {1}% (at {2} keV), including the assumed {3}% - the detector response states no uncertainty of its own.</message>
+  <message id="ssd-drf-uncert-status-assumed-unused">The detector response states no efficiency uncertainty of its own; the assumed {1}% is not used.</message>
+  <message id="ssd-cb-cascade-corr">Cascade summing corr.</message>
+  <message id="ssd-tt-cascade-corr">Correct expected peak counts for true-coincidence (cascade) summing:
+    gammas emitted in coincidence (e.g., Co-60, Eu-152, Ba-133 cascades) can sum in the detector,
+    suppressing (summing-out) or enhancing (summing-in) full-energy peaks for close-in geometries.
+    Requires the detector response to have total-efficiency information (e.g., from a Monte-Carlo
+    characterization); shielded sources use the GADRAS shield-scatter model, and volumetric sources
+    apply the correction per volume element inside the integration.</message>
+  <message id="ssd-tt-cascade-negligible">Predicted cascade-summing effect is negligible (less than ~0.3%) at this
+    distance, or the detector response lacks total-efficiency information.</message>
+  <message id="ssd-cascade-need-total-eff-title">Detector response needs more info</message>
+  <message id="ssd-cascade-need-total-eff-msg">The current detector response has no total-efficiency
+    information, which cascade-summing corrections require.  Open the detector editor and attach a
+    Monte-Carlo characterization (or a total-efficiency curve), then re-enable this option.</message>
+  <message id="ssd-cascade-fixed-geom-no-info-msg">This fixed-geometry detector response has no
+    total-efficiency information for its geometry, which cascade-summing corrections require.  A
+    fixed-geometry response that supports them can be made with the "Create MC Eff" link next to "Shielding",
+    starting from a detector response with a Monte-Carlo detector model.</message>
+  <message id="ssd-cascade-open-drf-editor">Open detector editor</message>
+  <message id="ssd-cb-random-sum">Random summing corr.</message>
+  <message id="ssd-tt-random-sum">Correct expected peak counts for random (pile-up) summing: at high count
+    rates two unrelated photons can be recorded as one pulse, which takes counts from every peak, and adds
+    them to sum peaks.  With a resolving time tau and a true count rate n (a little above the recorded
+    rate when rates are high), each peak keeps exp(-2 tau n) of its counts.  Since this is nearly the same for every peak, tau can only be determined
+    from sum peaks: mark them in the Peak Manager (e.g., enter "Cs137 661.66+661.66 keV" as the nuclide),
+    and check "Fit"; otherwise enter tau, in microseconds.  With none entered, the detector response's
+    own resolving time is used, if it has one (Make Detector Response records it, and it can be entered
+    in the detector editor).  Random sums of the peaks' photons that fall on other peaks are added to
+    them too.</message>
+  <message id="ssd-random-sum-time-placeholder">tau</message>
+  <message id="ssd-random-sum-time-units">us</message>
+  <message id="ssd-cb-random-sum-fit">Fit</message>
+  <message id="ssd-random-sum-invalid-time">Invalid random-summing resolving time '{1}': enter a number of microseconds, optionally followed by a unit (ns, us, ms).</message>
+  <message id="ssd-random-sum-time-too-long">A random-summing resolving time of '{1}' is longer than the {2} us the dead time and count rate allow, which is impossible; check the unit (a number alone is taken as microseconds).</message>
+  <message id="ssd-random-sum-n-marked">{1} sum peak(s) marked for the fit, to set the resolving time.</message>
+  <message id="ssd-random-sum-n-marked-cascade-off">{1} sum peak(s) marked for the fit, to set the resolving time; {2} of them may be partly cascade summing, which is only modelled with "Cascade summing corr." checked.</message>
+  <message id="ssd-random-sum-none-marked">No sum peaks marked for the fit; the entered time is used.</message>
+  <message id="ssd-random-sum-need-time">Mark sum peaks for the fit, or enter a resolving time.</message>
+  <message id="ssd-random-sum-detector-time">No sum peaks marked for the fit; the detector response's {1} us is used.</message>
+  <message id="ssd-random-sum-result-fit">Fit {1} us; {2}% of each peak lost to summing.</message>
+  <message id="ssd-random-sum-result-fixed">{1} us; {2}% of each peak lost to summing.</message>
+  <message id="ssd-random-sum-assign">Mark {1} likely sum peak(s)</message>
+  <message id="ssd-cb-back-decay">Back decay</message>
+  <message id="ssd-tt-back-decay">Also quote the activities at another time - e.g., the end of an irradiation, a release,
+    or another measurement - entered as a duration before the measurement start, or as a date/time (in the spectrum
+    file's time zone).  Does not change the fit.  A nuclide also fed by another nuclide being fit (e.g., I132 from
+    Te132) is quoted as its own share; a parent whose age is shorter than the back-decay time is taken as pure at the
+    reference time.  More than about 47 half-lives back can not be determined.  See the help for details.</message>
+  <message id="ssd-back-decay-mode-duration">time before meas.</message>
+  <message id="ssd-back-decay-mode-date">to date/time</message>
+  <message id="ssd-back-decay-ph-duration">e.g., 3.5 d</message>
+  <message id="ssd-back-decay-ph-date">e.g., 2026-01-31 14:30</message>
+  <message id="ssd-back-decay-before">{1} before meas. start</message>
+  <message id="ssd-back-decay-after">{1} after meas. start</message>
+  <message id="ssd-back-decay-status-dated">= {1} ({2})</message>
+  <message id="ssd-back-decay-status-undated">({1})</message>
+  <message id="ssd-back-decay-enter-value">Enter a time</message>
+  <message id="ssd-back-decay-err-duration">Could not interpret "{1}" as a duration</message>
+  <message id="ssd-back-decay-err-date">Could not interpret "{1}" as a date/time</message>
+  <message id="ssd-back-decay-err-no-start">The spectrum start time is not known; enter a duration instead</message>
+  <message id="ssd-lbl-vol-eff">Detector eff. model</message>
+  <message id="ssd-tt-vol-eff">The detector-efficiency model used for every source in the fit -
+    point sources at the assembly centre, and trace or self-attenuating (volumetric) sources
+    integrated over their volume.  "Auto" uses the best the detector response carries: its attached
+    Monte-Carlo or transfer model, else an EFFTRAN transfer of its measured efficiency through its
+    geometry, else flat-disk.  "Monte Carlo" evaluates the DRF's attached MC model (near-field and
+    off-axis correct); "EFFTRAN" transfers the DRF's measured efficiency to this geometry
+    (deterministic, near-field correct); "Flat-disk" is the legacy far-field solid-angle
+    approximation, applied to point and volumetric sources alike.  "Imported efficiency grid" is
+    only listed for a detector response imported from a Genie/ISOCS .par file, and is what "Auto"
+    picks for one: it uses that file&apos;s efficiency grid as-is.  Cascade-summing corrections with
+    it need a Monte-Carlo total efficiency, which the detector&apos;s &quot;Modify&quot; dialog can
+    add.  The status to the right shows
+    which model the fit will actually use with the current detector response; the calculation log
+    names it for both source kinds.  All distances are measured from the front face of the
+    detector.</message>
+  <message id="ssd-vol-eff-auto">Auto</message>
+  <message id="ssd-vol-eff-mc">Monte Carlo</message>
+  <message id="ssd-vol-eff-efftran">EFFTRAN</message>
+  <message id="ssd-vol-eff-flatdisk">Flat-disk</message>
+  <message id="ssd-vol-eff-grid">Imported efficiency grid</message>
+  <message id="ssd-vol-eff-name-mc">MC transfer</message>
+  <message id="ssd-vol-eff-name-efftran">EFFTRAN transfer</message>
+  <message id="ssd-vol-eff-name-flatdisk">flat-disk</message>
+  <message id="ssd-vol-eff-name-grid">imported efficiency grid</message>
+  <message id="ssd-vol-eff-resolved">&#8594; {1}</message>
+  <message id="ssd-fixed-geom-mc-btn">Create MC Eff</message>
+  <message id="ssd-tt-fixed-geom-mc">Runs a CeeLo Monte-Carlo over the exact source/shielding scene
+    (including scatter, near-field response, and total efficiency), producing a fixed-geometry
+    detector response that embeds this setup and switching to it; the scene's shieldings are then
+    part of the response.  Cascade-summing corrections stay available: exact for a point source,
+    volume-averaged for a trace or self-attenuating source.  Only shown when no shielding dimension
+    is being fit, there is a single source distribution, cascade summing is not being corrected for
+    a trace or self-attenuating source, and the detector response has a Monte-Carlo detector model
+    attached (add one via the detector editor).  Takes a few minutes.</message>
+  <message id="ssd-fixed-geom-locked-note">This fixed-geometry detector response was computed for the
+    scene below; its source, shielding, and air are already part of the response, so no shieldings
+    are applied on top.  Select a different detector response to change the scene.{1}</message>
+  <message id="ssd-emb-scene"><div>{1}, {2} from the detector face to its center:</div>{3}</message>
+  <message id="ssd-emb-dims-sphere">, {1} thick</message>
+  <message id="ssd-emb-dims-sphere-inner">, radius {1}</message>
+  <message id="ssd-emb-dims-cyl">, {1} radial, {2} at each end</message>
+  <message id="ssd-emb-dims-cyl-inner">, radius {1}, half-length {2}</message>
+  <message id="ssd-emb-dims-rect">, {1} / {2} / {3} thick (width / height / depth)</message>
+  <message id="ssd-emb-dims-rect-inner">, half-width {1}, half-height {2}, half-depth {3}</message>
+  <message id="ssd-emb-layer-srcs"> (source: {1})</message>
+  <message id="ssd-emb-no-layers">Bare point source</message>
+  <message id="ssd-fixed-geom-mc-blocked-fitting">Unavailable while a shielding dimension is being fit, or a generic shielding is present.</message>
+  <message id="ssd-fixed-geom-mc-blocked-offset">Unavailable while the source is offset off-axis: the fixed-geometry response is computed on-axis.</message>
+  <message id="ssd-fixed-geom-mc-blocked-multi-src-layer">Unavailable while more than one shielding carries a trace or self-attenuating source: a fixed-geometry response describes a single source distribution.</message>
+  <message id="ssd-fixed-geom-mc-blocked-mixed-src">Unavailable while point sources are fit alongside a trace or self-attenuating source: a fixed-geometry response describes a single source distribution, so the point sources would be fit with the volumetric source's efficiency.</message>
+  <message id="ssd-fixed-geom-mc-blocked-cascade-vol">Unavailable while "Cascade summing corr." is checked and a trace or self-attenuating source is defined: a fixed-geometry response can only apply summing corrections with its volume-averaged efficiencies, which under-corrects summing for extended sources near the detector.  Uncheck the summing correction to compute one anyway.</message>
+  <message id="ssd-fixed-geom-mc-running-title">Computing fixed-geometry response</message>
+  <message id="ssd-fixed-geom-mc-running-msg">Running the Monte-Carlo over the current scene; this
+    typically takes a few minutes.</message>
+  <message id="ssd-fixed-geom-mc-needs-model">The detector response needs a Monte-Carlo detector
+    model attached (via the detector editor) before a fixed-geometry response can be computed.</message>
   <message id="ssd-tt-geometry">Geometry to use for modeling "trace" sources, or self-attenuating sources.
     <br />
     <br />
@@ -77,6 +311,23 @@
   <message id="ssd-phone-tab-source-peaks">Source Peaks</message>
   <message id="ssd-phone-tab-source-isotopes">Source Isotopes</message>
   <message id="ssd-phone-tab-shielding">Shielding</message>
+  <!-- Phase 4 (phone): 3-tab labels + sticky bottom status/fit bar + nested-peak accordion -->
+  <message id="ssd-phone-tab-nuclides">Nuclides</message>
+  <message id="ssd-phone-tab-physical">Physical</message>
+  <message id="ssd-phone-tab-options">Options</message>
+  <message id="ssd-phone-dist-tt">Source-to-detector distance — tap to change</message>
+  <message id="ssd-phone-updating">Updating fit…</message>
+  <message id="ssd-phone-live">Live</message>
+  <message id="ssd-phone-fit-btn">Fit</message>
+  <message id="ssd-phone-warn-pill">{1} &#9888;</message>
+  <message id="ssd-phone-results-title">Fit results</message>
+  <message id="ssd-phone-results-none">No fit results yet — edit a value (Live) or tap Fit.</message>
+  <message id="ssd-phone-col-nuclide">Nuclide</message>
+  <message id="ssd-phone-col-activity">Activity</message>
+  <message id="ssd-phone-col-age">Age</message>
+  <message id="ssd-phone-col-act-tref">act(T<sub>ref</sub>)</message>
+  <message id="ssd-phone-view-log">View calculation log</message>
+  <message id="ssd-phone-done">Done</message>
   <message id="ssd-warn-no-back-peaks">There are no background peaks defined, not subtracting them</message>
   <message id="ssd-warn-no-back-spec">There is no background spectrum loaded, so can not subtract background peak areas from foreground.</message>
   <message id="ssd-warn-no-back-peaks-toggle">
@@ -84,7 +335,8 @@
     the foreground, identify the peaks to potentially be subtracted, and then switch back to your current
     foreground/background combination.
   </message>
-  <message id="ssd-update-dim-to-be-min">Updated shielding dimension to be a minimum thickness.</message>
+  <message id="ssd-err-overlaps-detector">The source or its shielding overlaps the detector.</message>
+  <message id="ssd-err-behind-needs-response">The source is beside or behind the detector face.  Only a detector response that models the detector's geometry can be used there - the flat-disk efficiency describes the detector face-on only.</message>
   <message id="ssd-scaled-shield-to-be-less-dist">Shielding thicknesses have been scaled to be less then detector distance.</message>
   <message id="ssd-err-fit-only-one-an">You can only fit for the atomic number of one generic shielding at a time.</message>
   <message id="ssd-warn-invalid-chi2-for-energy">An invalid chi2 was calculated for {1} keV, other results may be invalid</message>
@@ -92,8 +344,8 @@
   <message id="ssd-calc-log-export-txt">TXT file</message>
   <message id="ssd-calc-log-html-title">Calculation Log</message>
   <message id="ssd-template-text-log">Standard Log (Text)</message>
+  <message id="ssd-template-from-package">{1} ({2})</message>
   <message id="ssd-template-html-report">Activity Fit Report (HTML)</message>
-  <message id="ssd-template-deprecated-txt">Deprecated Txt</message>
   <message id="ssd-no-fit-results">No fit results available to display.</message>
   <message id="ssd-error-creating-html-log">Error creating HTML calculation log: {1}</message>
   <message id="ssd-err-opening-import-model">Error opening uploaded Source Shielding Fit Model: {1}</message>
@@ -113,6 +365,7 @@
   <message id="ssd-must-enter-name">You must enter a name</message>
   <message id="ssd-err-saving-to-db">Error saving to the database</message>
   <message id="ssd-Best">Best</message>
+  <message id="ssd-fit-in-progress">Fit in progress - best so far</message>
   <message id="ssd-fit-failed">Fit to model failed</message>
   <message id="ssd-using-fit-anyway">Using fit solution anyway.</message>
   <message id="ssd-err-fit-not-performed">
@@ -133,6 +386,25 @@
   <message id="ssd-error-create-tool">Error creating Activity/Shielding fit display: {1}</message>
   <message id="ssd-shield-source-diagram">Shielding/Source Diagram</message>
   <message id="ssd-show-model-diagram">Show Model Diagram</message>
+  <message id="ssd-diag-show-lines">Integration lines</message>
+  <message id="ssd-diag-tt-show-lines">
+    Draws some of the lines through the detector that the fit integrates a self-attenuating
+    or trace source along, picked in proportion to how much each contributes at the selected
+    gamma energy - so where the lines bunch is where the counts come from.  Orange marks where
+    90% of a line's counts are emitted (deeper in the source they are absorbed on the way out),
+    blue where 90% of its photons interact in the crystal.
+  </message>
+  <message id="ssd-diag-tt-line-energy">Gamma energy the lines are picked by contribution at.</message>
+  <message id="ssd-diag-line-energy">{1} keV</message>
+  <message id="ssd-diag-lines-none">The fit integrates no source along lines: that needs a self-attenuating or trace source, a detector response with a geometry, and a detector efficiency model other than flat-disk.</message>
+  <message id="ssd-diag-lines-none-at">No line contributes at {1} keV.</message>
+  <message id="ssd-diag-lines-err">Could not compute the integration lines: {1}</message>
+  <message id="ssd-diag-lines-src">source: where 90% of the counts are emitted</message>
+  <message id="ssd-diag-lines-crystal">crystal: where 90% of the photons interact</message>
+  <message id="ssd-diag-lines-path">rest of the line</message>
+  <message id="ssd-diag-lines-caption">{1} of {2} integration lines, by contribution at {3} keV</message>
+  <message id="ssd-diag-to-surface">To surface:</message>
+  <message id="ssd-diag-to-center">To center:</message>
 
   <!-- SourceFitModel quantities -->
   <message id="sfm-tt-header-isotope">Nuclides are added or removed according to the photopeaks used for this fit, thus may not be edited in this table</message>
@@ -149,12 +421,52 @@
   <message id="sfm-header-age-uncert">Age Uncert.</message>
   <message id="sfm-tt-aging-not-allowed">Nuclides children are stable so aging is not allowed because it doesn't effect gamma spectrum.</message>
 
-  <!-- Chi2Graphic -->
+  <!-- Chi2Graphic / ShieldingSourceFitPlot -->
   <message id="x2g-yaxis-title-chi">(observed-model)/uncert</message>
   <message id="x2g-yaxis-title-mult">Mult. of Model</message>
-  <message id="x2g-">The Y-axis is the peak area counts, minus the expected number of counts from the currently displayed"
-    " source and shielding values, all divided by the statistical uncertainty.  The square of this"
-    " is what is used to optimize the shielding and sources.</message>
   <message id="x2g-tt-chi-axis">The Y-axis is the peak area counts, minus the expected number of counts from the currently displayed source and shielding values, all divided by the statistical uncertainty.  The square of this is what is used to optimize the shielding and sources.</message>
   <message id="x2g-tt-scale-axis">The Y-axis is the multiple of observed peak counts, relative to what would be expected from the current source and shielding values.</message>
+  <message id="x2g-tt-num-observed">Num Observed:</message>
+  <message id="x2g-tt-num-expected">Num Expected:</message>
+  <message id="x2g-tt-num-sigma-off">Num Sigma Off:</message>
+  <message id="x2g-tt-obs-over-exp">Obs/Exp:</message>
+  <message id="x2g-tt-num-foreground">Num Foreground:</message>
+  <message id="x2g-tt-num-background">Num Background:</message>
+  <message id="x2g-tt-sources-contributing">Sources contributing:</message>
+  <message id="x2g-tt-counts-abbrev">cnts</message>
+  <message id="x2g-tt-br-abbrev">br</message>
+  <message id="x2g-tt-not-used">Not used in the fit</message>
+  <message id="x2g-tt-click-to-use">Click to use this peak in the fit</message>
+  <message id="x2g-tt-click-to-remove">Click to not use this peak in the fit</message>
+  <message id="x2g-dev-label"><![CDATA[<dev>]]></message>
+  <!-- {1} is the coherent efficiency-driven offset magnitude (in sigma).  Shown on the Chi chart only
+       when "Use in fit" (Likelihood) folds a correlated detector-efficiency band into the fit, where
+       every peak's pull shares one common offset - see the "Detector-efficiency uncertainty" help. -->
+  <message id="x2g-eff-corr-note">Det. eff. correlations bias residuals ~{1}σ from zero — see Help for why.</message>
+
+  <!-- Pull-trend interpretation messages.  {1} is the confidence qualifier (x2g-trend-conf-*), {2}
+       an optional hint clause (x2g-trend-hint-*, or empty).  The diagnosis tests whether changing
+       the shielding amount (or adding shielding), or its effective atomic number, explains the
+       per-peak residuals significantly better than the fitted model. -->
+  <message id="x2g-trend-shield-too-low">Peak residuals {1} too little modeled shielding{2}.</message>
+  <message id="x2g-trend-shield-too-high">Peak residuals {1} too much modeled shielding{2}.</message>
+  <message id="x2g-trend-lacks-shielding">Peak residuals {1} the model lacks shielding{2}.</message>
+  <message id="x2g-trend-an-too-low">Peak residuals {1} the shielding's effective atomic number is too low{2}.</message>
+  <message id="x2g-trend-an-too-high">Peak residuals {1} the shielding's effective atomic number is too high{2}.</message>
+  <message id="x2g-trend-other-inconsistency">A residual energy trend remains that changing the shielding does not explain — check distance, geometry, age, or detector response.</message>
+  <message id="x2g-trend-hint-amount">; about {1} in total would fit best</message>
+  <message id="x2g-trend-hint-no-shield">; the peaks fit best with little or no shielding</message>
+  <message id="x2g-trend-hint-lacks-z">; the peaks are consistent with roughly {1} of {2} material</message>
+  <message id="x2g-trend-hint-lacks-feeq">; the peaks are consistent with roughly {1} of iron-equivalent shielding</message>
+  <message id="x2g-trend-hint-z">; the peaks favor an effective atomic number near {1}</message>
+  <message id="x2g-trend-zclass-water">a very low-Z (water- or plastic-like)</message>
+  <message id="x2g-trend-zclass-al">a low-Z (aluminum-like)</message>
+  <message id="x2g-trend-zclass-fe">a medium-Z (iron-like)</message>
+  <message id="x2g-trend-zclass-sn">a high-Z (tin-like)</message>
+  <message id="x2g-trend-zclass-pb">a very high-Z (lead-like)</message>
+  <message id="x2g-trend-summing-caveat">The source is close to the detector and cascade-summing correction is off, so summing may also contribute.</message>
+  <message id="x2g-trend-conf-tentative">possibly indicate</message>
+  <message id="x2g-trend-conf-weak">may indicate</message>
+  <message id="x2g-trend-conf-moderate">probably indicate</message>
+  <message id="x2g-trend-conf-strong">strongly indicate</message>
 </messages>

@@ -30,7 +30,7 @@
 #include <vector>
 #include <functional>
 
-#include <Wt/WContainerWidget>
+#include <Wt/WContainerWidget.h>
 
 #include "InterSpec/AuxWindow.h"
 
@@ -76,7 +76,7 @@ public:
                                     std::function<void(LeafletRadMapWindow *)> on_create = nullptr,
                                           const bool forceNoWarning = false );
   
-  LeafletRadMap( Wt::WContainerWidget *parent = nullptr );
+  LeafletRadMap();
   virtual ~LeafletRadMap();
   
   void displayMeasurementOnMap( const std::shared_ptr<const SpecMeas> &meas,
@@ -126,6 +126,9 @@ public:
   
   /** Returns the measurment this map is for. */
   std::shared_ptr<const SpecMeas> measurement() const { return m_meas; };
+
+  /** Signal emitted from JS when map tiles fail to load (e.g., proxy, no internet). */
+  Wt::JSignal<> &tileLoadFailed();
   
 protected:
   void defineJavaScript();
@@ -156,6 +159,7 @@ protected:
   NativeFloatSpinBox *m_filter_upper_energy;
 
   Wt::JSignal<std::string,std::string> m_displaySamples;
+  Wt::JSignal<> m_tileLoadFailed;
   Wt::Signal<SpecUtils::SpectrumType, std::shared_ptr<const SpecMeas>, std::set<int>> m_loadSelected;
   
   
@@ -172,14 +176,22 @@ protected:
 /** This class creates a popup window to display the LeafletRadMap widget. */
 class LeafletRadMapWindow : public AuxWindow
 {
+  friend class AuxWindow;
+
 public:
-  LeafletRadMapWindow();
   virtual ~LeafletRadMapWindow();
-  
+
   LeafletRadMap *map();
-  
+
 protected:
+  // Constructor is protected; use AuxWindow::make<LeafletRadMapWindow>() to create.
+  LeafletRadMapWindow();
+
+
+  void handleTileLoadFailed();
+
   LeafletRadMap *m_map;
-};//class GammaXsWindow
+  Wt::WPushButton *m_tileLoadWarningBtn;
+};//class LeafletRadMapWindow
 
 #endif //LeafletRadMap_h

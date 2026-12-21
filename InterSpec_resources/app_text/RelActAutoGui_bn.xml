@@ -1,7 +1,7 @@
 <?xml version='1.0' encoding='UTF-8'?>
 <messages>
   
-  <message id="raag-window-title">Relative Act. Isotopics</message>
+  <message id="raag-window-title">নিউক্লাইড দ্বারা আইসোটোপিক্স</message>
   
   
   <message id="raag-presets">Presets</message>
@@ -23,6 +23,7 @@
   <message id="raag-fwhm-est">FWHM Est.</message>
   <message id="raag-fwhm-form">FWHM Form</message>
   <message id="raag-peak-skew">পিক Skew</message>
+  <message id="raag-lorentzian-xrays">Lorentzian এক্স-রে</message>
   <message id="raag-add-uncert">Add. Uncert</message>
   <message id="raag-yield-info">Yield Info</message>
   
@@ -69,6 +70,7 @@
   </message>
   <message id="raag-tt-fwhm-form">The equation type used to model peak FWHM as a function of energy.</message>
   <message id="raag-tt-skew-type">The type of skew to apply to the peaks; skew parameters will be fit.</message>
+  <message id="raag-tt-lorentzian-xrays">চেক করা হলে, এক্স-রে পিকগুলি Voigt প্রোফাইল ব্যবহার করবে যেখানে Lorentzian প্রস্থ প্রাকৃতিক এক্স-রে লাইনউইডথে সেট করা হয়। এটি এক্স-রে লাইনের অন্তর্নিহিত Lorentzian আকৃতি বিবেচনা করে। শুধুমাত্র NoSkew বা GaussPlusBortel পিক স্কিউ টাইপের সাথে সামঞ্জস্যপূর্ণ।</message>
   <message id="raag-tt-u-pu-data-source">The nuclear data source for gamma branching ratios of uranium and plutonium.</message>
   <message id="raag-tt-add-source">Add a source.</message>
   <message id="raag-tt-add-energy-range">Add an energy range.</message>
@@ -91,7 +93,7 @@
   
   
   <message id="raag-import-xml-config-title">ইমপোর্ট XML config file</message>
-  <message id="raag-select-isotopics-xml-file">Select the <em>Isotopics by nuclide</em> XML file to use</message>
+  <message id="raag-select-isotopics-xml-file">Select the <em>Isotopics by nuclides</em> XML file to use</message>
   <message id="raag-file-too-large-title">File to large to upload</message>
   <message id="raag-drag-drop-note">
     <p style="font-size: small;">Note: you can also drag-n-drop the XML config files onto InterSpec</p>
@@ -135,13 +137,13 @@
   <message id="raag-and-background-period"> and background</message>
 
   
-  <message id="raag-error-creating-tool">ত্রুটি creating Relative Act. Isotopics tool: {1}</message>
+  <message id="raag-error-creating-tool">ত্রুটি creating Isotopics by nuclides tool: {1}</message>
   <message id="raag-handle-double-click-error">handleDoubleLeftClick error: {1}</message>
   <message id="raag-expected-state-info">Expected state information for '{1}' is not available - this is not expected - sorry!</message>
   <message id="raag-state-info-not-saved">State information was not previously able to be saved for '{1}' - this is not expected - sorry!</message>
   <message id="raag-error-deserializing">ত্রুটি de-serializing tool state: {1}</message>
   <message id="raag-error-loading-preset">ত্রুটি loading preset: {1}</message>
   <message id="raag-error-applying-energy-cal">ত্রুটি applying energy calibration: {1}</message>
-  <message id="raag-error-loading-xml-config">ত্রুটি loading <em>Isotopics by nuclide</em> XML config file: {1}</message>
+  <message id="raag-error-loading-xml-config">ত্রুটি loading <em>Isotopics by nuclides</em> XML config file: {1}</message>
   
 </messages>

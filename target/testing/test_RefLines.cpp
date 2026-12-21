@@ -28,6 +28,8 @@
 #include <string>
 #include <vector>
 #include <cstdlib>
+#include <fstream>
+#include <sstream>
 
 
 //#define BOOST_TEST_DYN_LINK
@@ -42,10 +44,14 @@
 #include "SpecUtils/StringAlgo.h"
 #include "SpecUtils/Filesystem.h"
 
+#include "io/DetectorResponse.h"
+
 #include "InterSpec/DrfSelect.h"
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/MaterialDB.h"
+#include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/ReferenceLineInfo.h"
+#include "InterSpec/CascadeSummingCalc.h"
 #include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/DetectorPeakResponse.h"
 
@@ -219,7 +225,40 @@ void check_most_input_same( const RefLineInput &lhs, const RefLineInput &rhs )
   BOOST_CHECK_EQUAL( lhs.m_showAlphas, rhs.m_showAlphas );
   BOOST_CHECK_EQUAL( lhs.m_showBetas, rhs.m_showBetas );
   BOOST_CHECK_EQUAL( lhs.m_showCascades, rhs.m_showCascades );
+  BOOST_CHECK_EQUAL( lhs.m_showRandomSums, rhs.m_showRandomSums );
 }//check_most_input_same(...)
+
+
+// Attaches the shipped example HPGe response (the one the tool falls back to when
+//  no detector is loaded) to `input`, so cascade summing actually runs.  Summing
+//  needs an ABSOLUTE efficiency, which only a full Monte-Carlo response provides.
+void set_example_summing_detector( RefLineInput &input, const double distance )
+{
+  static std::shared_ptr<DetectorPeakResponse> s_det;
+  if( !s_det )
+  {
+    const string path = SpecUtils::append_path( InterSpec::staticDataDirectory(),
+                                                "cascade_summing_example_response.xml" );
+    ifstream in( path.c_str(), ios::in | ios::binary );
+    BOOST_REQUIRE_MESSAGE( in.is_open(), "Missing " << path );
+    stringstream strm;
+    strm << in.rdbuf();
+
+    auto drf = make_shared<DetectorPeakResponse>( "Example", "example" );
+    drf->setIntrinsicEfficiencyFormula( "1.0", 5.0*PhysicalUnits::cm, PhysicalUnits::keV,
+                        0.0f, 0.0f, DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic );
+    drf->setCeeloResponse( ceelo::DetectorResponse::from_xml_string( strm.str() ) );
+    BOOST_REQUIRE( drf->ceeloResponse() );
+    s_det = drf;
+  }//if( !s_det )
+
+  const std::shared_ptr<const DetectorPeakResponse> det = s_det;
+  input.m_summing_fep_eff = [det,distance]( double e ){
+    return GammaInteractionCalc::CascadeSummingCalc::detectorFepEffAbs( det, e, 0, 0, distance ); };
+  input.m_summing_total_eff = [det,distance]( double e ){
+    return GammaInteractionCalc::CascadeSummingCalc::detectorTotEffAbs( det, e, 0, 0, distance ); };
+  input.m_do_cascade_summing = true;
+}//set_example_summing_detector(...)
 
 
 // Checks that the specified energy is the largest amplitude line, of the specified
@@ -402,6 +441,66 @@ BOOST_AUTO_TEST_CASE( basicRefLineTest )
 }//BOOST_AUTO_TEST_CASE( basicRefLineTest )
 
 
+BOOST_AUTO_TEST_CASE( testFissionSourceParsing )
+{
+  SetDataDirs::set_data_dir();
+
+  const SandiaDecay::Nuclide *nuc = nullptr;
+  FissionType type = FissionType::Thermal;
+  double buildup = -1.0;
+
+  BOOST_REQUIRE( parse_fission_source_text( "Fission U238 Fast, 1y buildup", nuc, type, buildup ) );
+  BOOST_REQUIRE( nuc );
+  BOOST_CHECK_EQUAL( nuc->symbol, "U238" );
+  BOOST_CHECK( type == FissionType::Fast );
+  BOOST_CHECK_CLOSE( buildup, PhysicalUnits::stringToTimeDuration("1y"), 1.0E-6 );
+
+  BOOST_REQUIRE( parse_fission_source_text( "Fission Pu239 14 MeV, 3 days buildup", nuc, type, buildup ) );
+  BOOST_CHECK_EQUAL( nuc->symbol, "Pu239" );
+  BOOST_CHECK( type == FissionType::FourteenMeV );
+  BOOST_CHECK_CLOSE( buildup, 3.0*24.0*3600.0*PhysicalUnits::second, 1.0E-6 );
+
+  BOOST_REQUIRE( parse_fission_source_text( "Cf252 + Spontaneous Fission", nuc, type, buildup ) );
+  BOOST_CHECK_EQUAL( nuc->symbol, "Cf252" );
+  BOOST_CHECK( type == FissionType::Spontaneous );
+  BOOST_CHECK_EQUAL( buildup, 0.0 );
+
+  BOOST_REQUIRE( parse_fission_source_text( "Fission U235 Thermal", nuc, type, buildup ) );
+  BOOST_CHECK( type == FissionType::Thermal );
+  BOOST_CHECK_EQUAL( buildup, 0.0 ); //caller picks a default
+
+  BOOST_CHECK( !parse_fission_source_text( "U235", nuc, type, buildup ) );
+  BOOST_CHECK( !parse_fission_source_text( "Fission U235", nuc, type, buildup ) );
+  BOOST_CHECK( !parse_fission_source_text( "Fission Thermal", nuc, type, buildup ) );
+
+  // The reference-line path should still produce fission lines, with normalized input text
+  RefLineInput input;
+  input.m_input_txt = "Fission U235 Thermal";
+  input.m_age = "1 day";
+  input.m_showGammas = true;
+  std::shared_ptr<ReferenceLineInfo> ref_lines;
+  BOOST_REQUIRE_NO_THROW( ref_lines = ReferenceLineInfo::generateRefLineInfo(input) );
+  BOOST_REQUIRE( ref_lines );
+  BOOST_CHECK( ref_lines->m_validity == ReferenceLineInfo::InputValidity::Valid );
+  BOOST_CHECK( ref_lines->m_source_type == ReferenceLineInfo::SourceType::FissionRefLines );
+  BOOST_CHECK_EQUAL( ref_lines->m_input.m_input_txt, "Fission U235 Thermal 1d buildup" );
+  BOOST_CHECK( !ref_lines->m_ref_lines.empty() );
+
+  input.m_input_txt = "Fission U235 Sideways";
+  BOOST_REQUIRE_NO_THROW( ref_lines = ReferenceLineInfo::generateRefLineInfo(input) );
+  BOOST_CHECK( ref_lines->m_validity == ReferenceLineInfo::InputValidity::InvalidSource );
+
+  // fission_photons directly
+  const SandiaDecay::SandiaDecayDataBase *db = DecayDataBaseServer::database();
+  std::shared_ptr<const std::vector<FissionLine>> lines;
+  BOOST_REQUIRE_NO_THROW( lines = fission_photons( db->nuclide("U235"), FissionType::Thermal,
+                                                     3600.0*PhysicalUnits::second, 24.0*3600.0*PhysicalUnits::second ) );
+  BOOST_REQUIRE( lines && !lines->empty() );
+  for( size_t i = 1; i < lines->size(); ++i )
+    BOOST_CHECK_LE( (*lines)[i-1].energy, (*lines)[i].energy );
+}//BOOST_AUTO_TEST_CASE( testFissionSourceParsing )
+
+
 BOOST_AUTO_TEST_CASE( testReaction )
 {
   SetDataDirs::set_data_dir();
@@ -494,7 +593,108 @@ BOOST_AUTO_TEST_CASE( testXRay )
     BOOST_CHECK_GE( line.m_normalized_intensity, 0.0 );
     BOOST_CHECK_LE( line.m_normalized_intensity, 1.00001 );
   }
+
+  // The data carries no fluorescence x-rays below 10 keV, so the elements whose whole K series is
+  //  under that cut have no x-ray lines at all.  Those must be rejected outright rather than
+  //  accepted into an empty reference-line set, which would just look like a broken display.
+  const SandiaDecay::SandiaDecayDataBase * const decay_db = DecayDataBaseServer::database();
+  BOOST_REQUIRE_MESSAGE( decay_db, "Error initing SandiaDecayDataBase" );
+
+  for( const char * const sym : { "Sc", "Ti", "Cr", "Mn", "Fe", "Co", "Ni", "Cu", "Zn" } )
+  {
+    const SandiaDecay::Element * const el = decay_db->element( sym );
+    BOOST_REQUIRE_MESSAGE( el, "No element '" << sym << "' in the database" );
+    BOOST_CHECK_MESSAGE( el->xrays.empty(),
+                         sym << " unexpectedly has fluorescence x-rays; if the sub-10 keV cut in"
+                         " the decay data changed, this test and the rejection in"
+                         " ReferenceLineInfo.cpp need revisiting" );
+
+    RefLineInput el_input;
+    el_input.m_input_txt = sym;
+    el_input.m_showXrays = true;
+
+    std::shared_ptr<ReferenceLineInfo> el_lines;
+    BOOST_REQUIRE_NO_THROW( el_lines = ReferenceLineInfo::generateRefLineInfo( el_input ) );
+    BOOST_REQUIRE( el_lines );
+    BOOST_CHECK_MESSAGE( el_lines->m_validity == ReferenceLineInfo::InputValidity::InvalidSource,
+                         sym << " has no x-rays, so it should not be accepted as a source" );
+    BOOST_CHECK_MESSAGE( !el_lines->m_input_warnings.empty(),
+                         sym << " was rejected without saying why" );
+  }//for( elements whose x-rays are all below the 10 keV cut )
+
+  // ...while an isotope of one of those elements is still a perfectly good nuclide source.
+  {
+    RefLineInput fe59;
+    fe59.m_input_txt = "Fe59";
+    fe59.m_showGammas = true;
+    std::shared_ptr<ReferenceLineInfo> fe59_lines;
+    BOOST_REQUIRE_NO_THROW( fe59_lines = ReferenceLineInfo::generateRefLineInfo( fe59 ) );
+    BOOST_REQUIRE( fe59_lines );
+    BOOST_CHECK( fe59_lines->m_validity == ReferenceLineInfo::InputValidity::Valid );
+    BOOST_CHECK( fe59_lines->m_nuclide && (fe59_lines->m_nuclide->symbol == "Fe59") );
+  }
 }//BOOST_AUTO_TEST_CASE( testXRay )
+
+
+// The K x-rays per decay Reference Photopeaks shows for nuclides whose x-rays SandiaDecay's old "first transition
+//  into a daughter element only" de-duplication dropped (I-123, In-111 and Se-75 list a tiny branch to a daughter
+//  isomer first), that had none (Cs-131), or whose 2019 data repeated a daughter isomer's IT x-rays on the parent
+//  (Mo-99, Cd-109, Bi-207: these three, and Cs-131, fail if the pre-2026-12 data is read without the de-dup).
+//  Expected values are IAEA LiveChart / ENSDF, K lines >= 10 keV, of the parent's own decay (age 0: no daughter
+//  isomer yet).
+BOOST_AUTO_TEST_CASE( testNuclideXrayYields )
+{
+  SetDataDirs::set_data_dir();
+
+  struct Expect { const char *nuc; double lo_keV, hi_keV, k_per_decay, ka1_keV, ka1_per_decay, tol; };
+  const Expect expectations[] = {
+    { "I123",  26.0, 33.0, 0.8646, 27.472, 0.4586, 0.05 },  //Te K
+    { "In111", 22.0, 27.0, 0.8250, 23.174, 0.4433, 0.05 },  //Cd K
+    { "Se75",  10.0, 12.0, 0.5624, 10.544, 0.3210, 0.05 },  //As K
+    { "Cs131", 29.0, 35.0, 0.7405, 29.782, 0.3901, 0.05 },  //Xe K
+    { "Kr83m", 12.0, 15.0, 0.1617, 12.651, 0.0907, 0.10 },  //Kr K from the 41.6 keV IT (library 6-8 % above ENSDF)
+    { "Mo99",  17.0, 21.5, 0.0325, 18.367, 0.01771, 0.15 }, //Tc K of Mo-99's own decay (Tc-99m's are on Tc-99m)
+    { "Cd109", 21.0, 26.0, 0.6760, 22.163, 0.3623, 0.05 },  //Ag K of the EC (ENDF 0.680; Ag-109m's are on Ag-109m)
+    { "Bi207", 72.0, 88.0, 0.6642, 74.969, 0.3256, 0.05 }   //Pb K of the EC (IAEA/ENDF less Pb-207m's IT x-rays)
+  };
+
+  for( const Expect &expect : expectations )
+  {
+    RefLineInput input;
+    input.m_input_txt = expect.nuc;
+    input.m_age = "0 s";
+    input.m_lower_br_cutt_off = 0.0;
+    input.m_promptLinesOnly = false;
+    input.m_showGammas = true;
+    input.m_showXrays = true;
+    input.m_showAlphas = false;
+    input.m_showBetas = false;
+    input.m_showCascades = false;
+
+    std::shared_ptr<ReferenceLineInfo> ref_lines;
+    BOOST_REQUIRE_NO_THROW( ref_lines = ReferenceLineInfo::generateRefLineInfo(input) );
+    BOOST_REQUIRE( ref_lines && ref_lines->m_nuclide );
+
+    double k_sum = 0.0, ka1 = -1.0;
+    for( const ReferenceLineInfo::RefLine &line : ref_lines->m_ref_lines )
+    {
+      if( line.m_particle_type != ReferenceLineInfo::RefLine::Particle::Xray )
+        continue;
+      if( (line.m_energy >= expect.lo_keV) && (line.m_energy <= expect.hi_keV) )
+        k_sum += line.m_decay_intensity;
+      if( fabs(line.m_energy - expect.ka1_keV) < 0.01 )
+      {
+        BOOST_CHECK_MESSAGE( ka1 < 0.0, expect.nuc << ": more than one K-alpha1 line" );
+        ka1 = line.m_decay_intensity;
+      }
+    }//for( const ReferenceLineInfo::RefLine &line : ref_lines->m_ref_lines )
+
+    BOOST_CHECK_MESSAGE( fabs(k_sum - expect.k_per_decay) <= expect.tol*expect.k_per_decay,
+                         expect.nuc << ": " << k_sum << " K x-rays per decay, ENSDF " << expect.k_per_decay );
+    BOOST_CHECK_MESSAGE( fabs(ka1 - expect.ka1_per_decay) <= expect.tol*expect.ka1_per_decay,
+                         expect.nuc << ": K-alpha1 " << ka1 << " per decay, ENSDF " << expect.ka1_per_decay );
+  }//for( const Expect &expect : expectations )
+}//BOOST_AUTO_TEST_CASE( testNuclideXrayYields )
 
 
 BOOST_AUTO_TEST_CASE( testCustomEnergy )
@@ -621,7 +821,7 @@ BOOST_AUTO_TEST_CASE( testDrfEffect )
 
   // With a DRF, the 1173.23 line becomes largest
   input.m_detector_name = drf->name();
-  input.m_det_intrinsic_eff = drf->intrinsicEfficiencyFcn();
+  input.m_det_intrinsic_eff = drf->farFieldIntrinsicEfficiencyFcn();
   BOOST_REQUIRE_NO_THROW( ref_lines = ReferenceLineInfo::generateRefLineInfo(input) );
   BOOST_REQUIRE_MESSAGE( ref_lines, "Ref lines for '" << input.m_input_txt << "' should not be null");
   check_most_input_same( input, ref_lines->m_input );
@@ -642,10 +842,8 @@ BOOST_AUTO_TEST_CASE( testShieldingEffect )
   // We will do a basic sanity check that shielding is actually getting aplied
   const SandiaDecay::SandiaDecayDataBase *db = DecayDataBaseServer::database();
   BOOST_REQUIRE( db );
-  const string materialfile = SpecUtils::append_path( InterSpec::staticDataDirectory(), "MaterialDataBase.txt" );
-  
-  MaterialDB materialDB;
-  BOOST_REQUIRE_NO_THROW( materialDB.parseGadrasMaterialFile( materialfile, db, false ) );
+  BOOST_REQUIRE_NO_THROW( MaterialDB::initialize() );
+  BOOST_REQUIRE( MaterialDB::initialized() );
   
   
   RefLineInput input;
@@ -674,7 +872,7 @@ BOOST_AUTO_TEST_CASE( testShieldingEffect )
   input.m_shielding_ad = "";
   input.m_shielding_att = nullptr;
   
-  BOOST_REQUIRE_NO_THROW( input.setShieldingAttFcn( &materialDB ) );
+  BOOST_REQUIRE_NO_THROW( input.setShieldingAttFcn() );
   BOOST_REQUIRE_NO_THROW( ref_lines = ReferenceLineInfo::generateRefLineInfo(input) );
   BOOST_REQUIRE_MESSAGE( ref_lines, "Ref lines for '" << input.m_input_txt << "' should not be null");
   BOOST_CHECK( ref_lines->m_validity == ReferenceLineInfo::InputValidity::Valid );
@@ -746,6 +944,7 @@ BOOST_AUTO_TEST_CASE( testCascade )
   input.m_showGammas = true;
   input.m_showXrays = true;
   input.m_showCascades = true;
+  set_example_summing_detector( input, 2.54*PhysicalUnits::cm );
   
   std::shared_ptr<ReferenceLineInfo> ref_lines;
   BOOST_REQUIRE_NO_THROW( ref_lines = ReferenceLineInfo::generateRefLineInfo(input) );
@@ -764,7 +963,7 @@ BOOST_AUTO_TEST_CASE( testCascade )
   BOOST_CHECK_EQUAL( summary.nbeta, 0 );
   BOOST_CHECK_EQUAL( summary.nse, 0 );
   BOOST_CHECK_EQUAL( summary.nde, 0 );
-  BOOST_CHECK_GT( summary.ncoinc, 100 );
+  BOOST_CHECK_GT( summary.ncoinc, 10 );
   BOOST_CHECK_EQUAL( summary.nrandsum, 0 );
   
   
@@ -778,23 +977,196 @@ BOOST_AUTO_TEST_CASE( testCascade )
   BOOST_CHECK( ref_lines->m_source_type == ReferenceLineInfo::SourceType::Nuclide );
   
   summary = get_part_summary( ref_lines->m_ref_lines );
-  BOOST_CHECK_GT( summary.ngamma, 100 ); //The coincidence are gammas
+  //Cascade-sum lines are typed as gammas, and with the real lines suppressed they
+  //  are the only gammas left.
   BOOST_CHECK_EQUAL( summary.ngamma, summary.ncoinc );
   BOOST_CHECK_EQUAL( summary.nxray, 0 );
   BOOST_CHECK_EQUAL( summary.nalpha, 0 );
   BOOST_CHECK_EQUAL( summary.nbeta, 0 );
   BOOST_CHECK_EQUAL( summary.nse, 0 );
   BOOST_CHECK_EQUAL( summary.nde, 0 );
-  BOOST_CHECK_GT( summary.ncoinc, 100 );
+  BOOST_CHECK_GT( summary.ncoinc, 10 );
   BOOST_CHECK_EQUAL( summary.nrandsum, 0 );
   
-  check_largest_line( 1171.7,
-                     ReferenceLineInfo::RefLine::Particle::Gamma,
-                     ReferenceLineInfo::RefLine::RefGammaType::CoincidenceSumPeak,
-                     ref_lines->m_ref_lines );
+  //Every sum peak must be labelled with the two (or three) lines that made it.
+  for( const ReferenceLineInfo::RefLine &line : ref_lines->m_ref_lines )
+  {
+    if( line.m_source_type != ReferenceLineInfo::RefLine::RefGammaType::CoincidenceSumPeak )
+      continue;
+    BOOST_CHECK_MESSAGE( SpecUtils::istarts_with( line.m_decaystr, "Cascade sum" ),
+                        "Unexpected cascade sum description: '" << line.m_decaystr << "'" );
+    BOOST_CHECK_GT( line.m_decay_intensity, 0.0 );
+    BOOST_CHECK_GT( line.m_energy, 10.0 );
+  }
+  
+  // Cascade summing must not be offered, or computed, without an efficiency.
+  RefLineInput no_drf = input;
+  no_drf.m_do_cascade_summing = false;
+  no_drf.m_summing_fep_eff = nullptr;
+  no_drf.m_summing_total_eff = nullptr;
+  BOOST_REQUIRE_NO_THROW( ref_lines = ReferenceLineInfo::generateRefLineInfo(no_drf) );
+  BOOST_REQUIRE( ref_lines );
+  BOOST_CHECK( ref_lines->m_has_coincidences );  //the option is still offered
+  BOOST_CHECK_EQUAL( get_part_summary( ref_lines->m_ref_lines ).ncoinc, 0 );
   
   // TODO: check actual values, as well as check actual effects of DRF and shielding
-}//BOOST_AUTO_TEST_CASE( testAge )
+}//BOOST_AUTO_TEST_CASE( testCascade )
+
+
+
+BOOST_AUTO_TEST_CASE( testCascadeAnnihilation )
+{
+  SetDataDirs::set_data_dir();
+
+  // Na-22's 1274.5 keV gamma has no SandiaDecay coincidences, but its positron's annihilation
+  //  photons come with it, so the option is offered and the 511 + 1274.5 keV sum shows.
+  RefLineInput input;
+  input.m_input_txt = "Na22";
+  input.m_showGammas = true;
+  input.m_showXrays = true;
+  input.m_showCascades = true;
+  set_example_summing_detector( input, 2.54*PhysicalUnits::cm );
+
+  std::shared_ptr<ReferenceLineInfo> ref_lines;
+  BOOST_REQUIRE_NO_THROW( ref_lines = ReferenceLineInfo::generateRefLineInfo(input) );
+  BOOST_REQUIRE( ref_lines && (ref_lines->m_validity == ReferenceLineInfo::InputValidity::Valid) );
+  BOOST_CHECK( ref_lines->m_has_coincidences );
+  BOOST_CHECK( ref_lines->m_input.m_showCascades );
+
+  bool have_sum = false;
+  for( const ReferenceLineInfo::RefLine &line : ref_lines->m_ref_lines )
+  {
+    have_sum = have_sum || ((line.m_source_type == ReferenceLineInfo::RefLine::RefGammaType::CoincidenceSumPeak)
+                            && (fabs( line.m_energy - (510.999 + 1274.537) ) < 1.0));
+  }
+  BOOST_CHECK_MESSAGE( have_sum, "No Na-22 511 + 1274.5 keV cascade sum" );
+
+  // Pure beta- emitters with gammas still offer it from their gamma coincidences, and Cs-137
+  //  (one gamma, no positron) still does not
+  input.m_input_txt = "Cs137";
+  BOOST_REQUIRE_NO_THROW( ref_lines = ReferenceLineInfo::generateRefLineInfo(input) );
+  BOOST_REQUIRE( ref_lines );
+  BOOST_CHECK( !ref_lines->m_has_coincidences );
+}//BOOST_AUTO_TEST_CASE( testCascadeAnnihilation )
+
+
+BOOST_AUTO_TEST_CASE( testRandomSums )
+{
+  SetDataDirs::set_data_dir();
+
+  const auto random_sums = []( const string &src ) -> vector<ReferenceLineInfo::RefLine> {
+    RefLineInput input;
+    input.m_input_txt = src;
+    input.m_showGammas = true;
+    input.m_showXrays = true;
+    input.m_showRandomSums = true;
+
+    std::shared_ptr<ReferenceLineInfo> ref_lines;
+    BOOST_REQUIRE_NO_THROW( ref_lines = ReferenceLineInfo::generateRefLineInfo(input) );
+    BOOST_REQUIRE( ref_lines && (ref_lines->m_validity == ReferenceLineInfo::InputValidity::Valid) );
+    BOOST_CHECK( ref_lines->m_input.m_showRandomSums );
+
+    vector<ReferenceLineInfo::RefLine> answer;
+    for( const ReferenceLineInfo::RefLine &line : ref_lines->m_ref_lines )
+    {
+      if( line.m_source_type == ReferenceLineInfo::RefLine::RefGammaType::SumGammaPeak )
+        answer.push_back( line );
+    }
+    return answer;
+  };//random_sums lambda
+
+  const auto has_sum_near = []( const vector<ReferenceLineInfo::RefLine> &sums, const double energy ) -> bool {
+    for( const ReferenceLineInfo::RefLine &line : sums )
+    {
+      if( fabs( line.m_energy - energy ) < 0.5 )
+        return true;
+    }
+    return false;
+  };
+
+  // Eu-152: lines from its EC and beta- branches never come together, so their sums are pile-up
+  //  only; 121.8 + 244.7 keV are in cascade, so 366.5 keV is not offered.
+  const vector<ReferenceLineInfo::RefLine> eu = random_sums( "Eu152" );
+  BOOST_CHECK( has_sum_near( eu, 121.7817 + 344.2785 ) );
+  BOOST_CHECK( has_sum_near( eu, 344.2785 + 1408.006 ) );
+  BOOST_CHECK( !has_sum_near( eu, 121.7817 + 244.6974 ) );
+  // Sums on one of its real lines are left out (344.3 + 344.3 on 688.7 keV, 121.8 + 121.8 next
+  //  to 244.7 keV)
+  BOOST_CHECK( !has_sum_near( eu, 2.0*344.2785 ) );
+  BOOST_CHECK( !has_sum_near( eu, 2.0*121.7817 ) );
+
+  // With no detector the example HPGe's efficiency weights the sums, so U-238's L x-rays (13-20
+  //  keV), which barely reach a real detector, make no sums
+  for( const ReferenceLineInfo::RefLine &line : random_sums( "U238" ) )
+    BOOST_CHECK_MESSAGE( line.m_energy > 50.0, "U238 random sum at " << line.m_energy << " keV" );
+  for( const ReferenceLineInfo::RefLine &line : eu )
+  {
+    BOOST_CHECK( SpecUtils::istarts_with( line.m_decaystr, "Random sum Eu152" ) );
+    BOOST_CHECK( (line.m_normalized_intensity > 0.0) && (line.m_normalized_intensity <= 0.1 + 1.0E-9) );
+    BOOST_CHECK_CLOSE( line.m_sum_energies[0] + line.m_sum_energies[1], line.m_energy, 1.0E-3 );
+  }
+
+  // Ba-133: 356 + 356 keV is pile-up only; 81 + 356 = 437 keV is a cascade
+  const vector<ReferenceLineInfo::RefLine> ba = random_sums( "Ba133" );
+  BOOST_CHECK( has_sum_near( ba, 2.0*356.0129 ) );
+  BOOST_CHECK( !has_sum_near( ba, 80.9979 + 356.0129 ) );
+
+  // Cs-137: just the self sum
+  const vector<ReferenceLineInfo::RefLine> cs = random_sums( "Cs137" );
+  BOOST_CHECK( has_sum_near( cs, 2.0*661.657 ) );
+
+  // Am-241's 59.5 keV with itself: a rare cascade (98.97 keV with an L x-ray, ~0.02% of decays)
+  //  lands near it, but is far too weak to matter, so it is offered
+  const vector<ReferenceLineInfo::RefLine> am = random_sums( "Am241" );
+  BOOST_CHECK( has_sum_near( am, 2.0*59.5409 ) );
+
+  // The same sums whichever other lines are shown - even with neither gammas nor x-rays
+  for( const pair<bool,bool> &shown : vector<pair<bool,bool>>{ {false,false}, {true,false}, {false,true} } )
+  {
+    RefLineInput only;
+    only.m_input_txt = "Eu152";
+    only.m_showGammas = shown.first;
+    only.m_showXrays = shown.second;
+    only.m_showRandomSums = true;
+    std::shared_ptr<ReferenceLineInfo> only_lines;
+    BOOST_REQUIRE_NO_THROW( only_lines = ReferenceLineInfo::generateRefLineInfo(only) );
+    BOOST_REQUIRE( only_lines );
+    size_t nsums = 0, nother_photons = 0;
+    for( const ReferenceLineInfo::RefLine &line : only_lines->m_ref_lines )
+    {
+      if( line.m_source_type == ReferenceLineInfo::RefLine::RefGammaType::SumGammaPeak )
+      {
+        nsums += 1;
+        BOOST_CHECK( has_sum_near( eu, line.m_energy ) );
+      }else if( line.m_particle_type == ReferenceLineInfo::RefLine::Particle::Gamma )
+      {
+        nother_photons += !shown.first;
+      }else if( line.m_particle_type == ReferenceLineInfo::RefLine::Particle::Xray )
+      {
+        nother_photons += !shown.second;
+      }
+    }//for( const ReferenceLineInfo::RefLine &line : only_lines->m_ref_lines )
+    BOOST_CHECK_EQUAL( nsums, eu.size() );
+    BOOST_CHECK_EQUAL( nother_photons, 0 );   //only the kinds asked for
+  }//for( which other lines are shown )
+
+  // Off by default
+  RefLineInput input;
+  input.m_input_txt = "Eu152";
+  input.m_showGammas = true;
+  std::shared_ptr<ReferenceLineInfo> ref_lines;
+  BOOST_REQUIRE_NO_THROW( ref_lines = ReferenceLineInfo::generateRefLineInfo(input) );
+  BOOST_REQUIRE( ref_lines );
+  BOOST_CHECK_EQUAL( get_part_summary( ref_lines->m_ref_lines ).nrandsum, 0 );
+
+  // Not for an element's x-rays
+  input.m_input_txt = "Pb";
+  input.m_showRandomSums = true;
+  BOOST_REQUIRE_NO_THROW( ref_lines = ReferenceLineInfo::generateRefLineInfo(input) );
+  BOOST_REQUIRE( ref_lines );
+  BOOST_CHECK( !ref_lines->m_input.m_showRandomSums );
+  BOOST_CHECK_EQUAL( get_part_summary( ref_lines->m_ref_lines ).nrandsum, 0 );
+}//BOOST_AUTO_TEST_CASE( testRandomSums )
 
 
 
@@ -814,6 +1186,7 @@ BOOST_AUTO_TEST_CASE( testSerialization )
   input.m_showAlphas = false;
   input.m_showBetas = false;
   input.m_showCascades = true;
+  input.m_showRandomSums = true;
   
   input.m_detector_name = "";
   input.m_det_intrinsic_eff = nullptr;

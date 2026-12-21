@@ -23,17 +23,23 @@
 
 #include "InterSpec_config.h"
 
-#include <Wt/WText>
-#include <Wt/WLabel>
-#include <Wt/WTable>
-#include <Wt/WComboBox>
-#include <Wt/WCheckBox>
-#include <Wt/WLineEdit>
-#include <Wt/WGridLayout>
-#include <Wt/WPushButton>
-#include <Wt/WApplication>
-#include <Wt/WSuggestionPopup>
-#include <Wt/WContainerWidget>
+#include <map>
+#include <string>
+#include <vector>
+
+#include <Wt/WText.h>
+#include <Wt/WLabel.h>
+#include <Wt/WTable.h>
+#include <Wt/WComboBox.h>
+#include <Wt/WCheckBox.h>
+#include <Wt/WLineEdit.h>
+#include <Wt/WGridLayout.h>
+#include <Wt/WPushButton.h>
+#include <Wt/WApplication.h>
+#include <Wt/WSuggestionPopup.h>
+#include <Wt/WContainerWidget.h>
+
+#include "SpecUtils/Filesystem.h"
 
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/ColorTheme.h"
@@ -47,8 +53,8 @@ using namespace Wt;
 
 #define INLINE_JAVASCRIPT(...) #__VA_ARGS__
 
-ColorThemeWidget::ColorThemeWidget(WContainerWidget *parent)
-	: WContainerWidget(parent),
+ColorThemeWidget::ColorThemeWidget()
+	: WContainerWidget(),
 	m_themeTitle( nullptr ),
 	m_themeDescription( nullptr ),
   m_nonChartAreaCssTheme( nullptr ),
@@ -72,581 +78,515 @@ ColorThemeWidget::ColorThemeWidget(WContainerWidget *parent)
   
   addStyleClass( "ColorThemeWidget" );
   
-	WTable *table = new WTable( this );
+	WTable *table = addNew<WTable>();
   table->addStyleClass( "ColorThemeSelectTable" );
 
   const bool nativeColorSelect = ColorSelect::willUseNativeColorPicker();
   
 	int row = 0;
 	WTableCell *cell = table->elementAt(row, 0);
-	WLabel *label = new WLabel(WString::tr("ctwidget-theme-name"), cell);
+	WLabel *label = cell->addNew<WLabel>(WString::tr("ctwidget-theme-name"));
 	cell = table->elementAt(row, 1);
 	cell->setColumnSpan(2);
-	m_themeTitle = new WLineEdit(WString::tr("ctwidget-title-placeholder"), cell);
-  m_themeTitle->setAttributeValue( "ondragstart", "return false" );
+	m_themeTitle = cell->addNew<WLineEdit>(WString::tr("ctwidget-title-placeholder"));
 	label->setBuddy(m_themeTitle);
-	m_themeTitle->setWidth(WLength(95, WLength::Percentage));
+	m_themeTitle->setWidth(WLength(95, WLength::Unit::Percentage));
 
 	++row;
 	cell = table->elementAt(row, 0);
-	label = new WLabel(WString::tr("ctwidget-description"),cell);
+	label = cell->addNew<WLabel>(WString::tr("ctwidget-description"));
 	cell = table->elementAt(row, 1);
 	cell->setColumnSpan(2);
-  m_themeDescription = new WLineEdit(WString::tr("ctwidget-desc-placeholder"), cell);
-  m_themeDescription->setAttributeValue( "ondragstart", "return false" );
+  m_themeDescription = cell->addNew<WLineEdit>(WString::tr("ctwidget-desc-placeholder"));
 	label->setBuddy(m_themeDescription);
-	m_themeDescription->setWidth(WLength(95, WLength::Percentage));
+	m_themeDescription->setWidth(WLength(95, WLength::Unit::Percentage));
 	
   
   ++row;
   cell = table->elementAt(row, 0);
   cell->setColumnSpan(3);
-  cell->setContentAlignment(Wt::AlignmentFlag::AlignCenter);
+  cell->setContentAlignment(Wt::AlignmentFlag::Center);
   cell->addStyleClass( "ThemeColorsTitle" );
-  new WText(WString::tr("ctwidget-non-chart-area"), cell);
+  cell->addNew<WText>(WString::tr("ctwidget-non-chart-area"));
   
   
   ++row;
   cell = table->elementAt(row, 0);
   cell->addStyleClass( "CTRowLabel" );
-  new WLabel(WString::tr("ctwidget-backdrop-theme"), cell);
+  cell->addNew<WLabel>(WString::tr("ctwidget-backdrop-theme"));
   cell = table->elementAt(row, 1);
-  
-  //ToDo: right m_nonChartAreaCssTheme only lists names given by ColorTheme::predefinedThemeName(),
-  //      but what we should *really* do is list options in InterSpec_resources/themes
-  m_nonChartAreaCssTheme = new WComboBox( cell );
+
+  // Every InterSpec_resources/themes/<name>/<name>.css is offered; "default" is first.
+  m_nonChartAreaCssTheme = cell->addNew<WComboBox>();
   m_nonChartAreaCssTheme->setNoSelectionEnabled( true );
+
+  const string resourcesDir = SpecUtils::append_path( wApp->docRoot(), "InterSpec_resources" );
+  m_cssThemeNames = ColorTheme::availableCssThemes( resourcesDir );
+  for( const string &name : m_cssThemeNames )
+    m_nonChartAreaCssTheme->addItem( name );
   
-  for( ColorTheme::PredefinedColorTheme t = ColorTheme::DefaultColorTheme;
-      t < ColorTheme::NumPredefinedColorTheme;
-      t = ColorTheme::PredefinedColorTheme(t+1) )
+  cell = table->elementAt(row, 2);
+  cell->addStyleClass( "CTRowDesc" );
+  cell->addNew<WText>(WString::tr("ctwidget-backdrop-desc"));
+
+  // The app (non-chart) colour rows are generated from ColorTheme::appColorTokens().  A picker
+  //  left unset means the CSS theme's own value applies; that value is shown as a hint.
+  string currentGroup;
+  for( const ColorTheme::AppColorToken &token : ColorTheme::appColorTokens() )
   {
-    m_nonChartAreaCssTheme->addItem( ColorTheme::predefinedThemeName(t) );
-  }
-  
-  cell = table->elementAt(row, 2);
-  cell->addStyleClass( "CTRowDesc" );
-  new WText(WString::tr("ctwidget-backdrop-desc"), cell);
+    if( currentGroup != token.group )
+    {
+      currentGroup = token.group;
+      ++row;
+      cell = table->elementAt(row, 0);
+      cell->setColumnSpan(3);
+      cell->addStyleClass( "CTGroupTitle" );
+      cell->addNew<WText>( WString::tr( "ctwidget-app-group-" + currentGroup ) );
+    }
 
-  ++row;
-  cell = table->elementAt(row, 0);
-  cell->addStyleClass( "CTRowLabel" );
-  new WLabel(WString::tr("ctwidget-app-background"), cell);
-  cell = table->elementAt(row, 1);
-  cell->addStyleClass( "CTSelect" );
-  m_colorSelects[AppBackground] = new ColorSelect(0, cell);
-  cell = table->elementAt(row, 2);
-  cell->addStyleClass( "CTRowDesc" );
-  new WText(WString::tr("ctwidget-app-background-desc"), cell);
+    const string name = token.name;
+    const string trKey = string("ctwidget-app-") + token.trKey;
 
-  ++row;
-  cell = table->elementAt(row, 0);
-  cell->addStyleClass( "CTRowLabel" );
-  new WLabel(WString::tr("ctwidget-app-text"), cell);
-  cell = table->elementAt(row, 1);
-  cell->addStyleClass( "CTSelect" );
-  m_colorSelects[AppText] = new ColorSelect(0, cell);
-  cell = table->elementAt(row, 2);
-  cell->addStyleClass( "CTRowDesc" );
-  new WText(WString::tr("ctwidget-app-text-desc"), cell);
-
-  ++row;
-  cell = table->elementAt(row, 0);
-  cell->addStyleClass( "CTRowLabel" );
-  new WLabel(WString::tr("ctwidget-app-border"), cell);
-  cell = table->elementAt(row, 1);
-  cell->addStyleClass( "CTSelect" );
-  m_colorSelects[AppBorder] = new ColorSelect(0, cell);
-  cell = table->elementAt(row, 2);
-  cell->addStyleClass( "CTRowDesc" );
-  new WText(WString::tr("ctwidget-app-border-desc"), cell);
-
-  ++row;
-  cell = table->elementAt(row, 0);
-  cell->addStyleClass( "CTRowLabel" );
-  new WLabel(WString::tr("ctwidget-app-link"), cell);
-  cell = table->elementAt(row, 1);
-  cell->addStyleClass( "CTSelect" );
-  m_colorSelects[AppLink] = new ColorSelect(0, cell);
-  cell = table->elementAt(row, 2);
-  cell->addStyleClass( "CTRowDesc" );
-  new WText(WString::tr("ctwidget-app-link-desc"), cell);
-
-  ++row;
-  cell = table->elementAt(row, 0);
-  cell->addStyleClass( "CTRowLabel" );
-  new WLabel(WString::tr("ctwidget-app-label"), cell);
-  cell = table->elementAt(row, 1);
-  cell->addStyleClass( "CTSelect" );
-  m_colorSelects[AppLabel] = new ColorSelect(0, cell);
-  cell = table->elementAt(row, 2);
-  cell->addStyleClass( "CTRowDesc" );
-  new WText(WString::tr("ctwidget-app-label-desc"), cell);
-
-  ++row;
-  cell = table->elementAt(row, 0);
-  cell->addStyleClass( "CTRowLabel" );
-  new WLabel(WString::tr("ctwidget-app-input-bg"), cell);
-  cell = table->elementAt(row, 1);
-  cell->addStyleClass( "CTSelect" );
-  m_colorSelects[AppInputBackground] = new ColorSelect(0, cell);
-  cell = table->elementAt(row, 2);
-  cell->addStyleClass( "CTRowDesc" );
-  new WText(WString::tr("ctwidget-app-input-bg-desc"), cell);
-
-  ++row;
-  cell = table->elementAt(row, 0);
-  cell->addStyleClass( "CTRowLabel" );
-  new WLabel(WString::tr("ctwidget-app-button-bg"), cell);
-  cell = table->elementAt(row, 1);
-  cell->addStyleClass( "CTSelect" );
-  m_colorSelects[AppButtonBackground] = new ColorSelect(0, cell);
-  cell = table->elementAt(row, 2);
-  cell->addStyleClass( "CTRowDesc" );
-  new WText(WString::tr("ctwidget-app-button-bg-desc"), cell);
-
-  ++row;
-  cell = table->elementAt(row, 0);
-  cell->addStyleClass( "CTRowLabel" );
-  new WLabel(WString::tr("ctwidget-app-button-border"), cell);
-  cell = table->elementAt(row, 1);
-  cell->addStyleClass( "CTSelect" );
-  m_colorSelects[AppButtonBorder] = new ColorSelect(0, cell);
-  cell = table->elementAt(row, 2);
-  cell->addStyleClass( "CTRowDesc" );
-  new WText(WString::tr("ctwidget-app-button-border-desc"), cell);
-
-  ++row;
-  cell = table->elementAt(row, 0);
-  cell->addStyleClass( "CTRowLabel" );
-  new WLabel(WString::tr("ctwidget-app-button-text"), cell);
-  cell = table->elementAt(row, 1);
-  cell->addStyleClass( "CTSelect" );
-  m_colorSelects[AppButtonText] = new ColorSelect(0, cell);
-  cell = table->elementAt(row, 2);
-  cell->addStyleClass( "CTRowDesc" );
-  new WText(WString::tr("ctwidget-app-button-text-desc"), cell);
+    ++row;
+    cell = table->elementAt(row, 0);
+    cell->addStyleClass( "CTRowLabel" );
+    cell->addNew<WLabel>( WString::tr(trKey) );
+    cell = table->elementAt(row, 1);
+    cell->addStyleClass( "CTSelect" );
+    ColorSelect *select = cell->addNew<ColorSelect>( ColorSelect::AllowNoColor );
+    select->cssColorChanged().connect( this, [this, name](){ appColorChanged( name ); } );
+    m_appColorSelects[name] = select;
+    cell = table->elementAt(row, 2);
+    cell->addStyleClass( "CTRowDesc" );
+    cell->addNew<WText>( WString::tr(trKey + "-desc") );
+    WText *hint = cell->addNew<WText>();
+    hint->addStyleClass( "CTDefaultHint" );
+    m_appColorDefaultTxt[name] = hint;
+  }//for( const ColorTheme::AppColorToken &token : ColorTheme::appColorTokens() )
 
 	++row;
 	cell = table->elementAt(row, 0);
 	cell->setColumnSpan(3);
-	cell->setContentAlignment(Wt::AlignmentFlag::AlignCenter);
+	cell->setContentAlignment(Wt::AlignmentFlag::Center);
   cell->addStyleClass( "ThemeColorsTitle" );
-	new WText(WString::tr("ctwidget-chart-colors"), cell);
+	cell->addNew<WText>(WString::tr("ctwidget-chart-colors"));
   
 
 	++row;
 	cell = table->elementAt(row, 0);
   cell->addStyleClass( "CTRowLabel" );
-	new WLabel(WString::tr("ctwidget-spec-foreground"), cell);
+	cell->addNew<WLabel>(WString::tr("ctwidget-spec-foreground"));
 	cell = table->elementAt(row, 1);
   cell->addStyleClass( "CTSelect" );
-	m_colorSelects[ForegroundLine] = new ColorSelect(0,cell); 
+	m_colorSelects[ForegroundLine] = cell->addNew<ColorSelect>(Wt::WFlags<ColorSelect::ColorSelectOptions>{});
 	cell = table->elementAt(row, 2);
   cell->addStyleClass( "CTRowDesc" );
-	new WText(WString::tr("ctwidget-spec-foreground-desc"), cell);
+	cell->addNew<WText>(WString::tr("ctwidget-spec-foreground-desc"));
   
 	++row;
 	cell = table->elementAt(row, 0);
   cell->addStyleClass( "CTRowLabel" );
-	new WLabel(WString::tr("ctwidget-spec-background"), cell);
+	cell->addNew<WLabel>(WString::tr("ctwidget-spec-background"));
 	cell = table->elementAt(row, 1);
   cell->addStyleClass( "CTSelect" );
-	m_colorSelects[BackgroundLine] = new ColorSelect(0,cell);
+	m_colorSelects[BackgroundLine] = cell->addNew<ColorSelect>(Wt::WFlags<ColorSelect::ColorSelectOptions>{});
 	cell = table->elementAt(row, 2);
   cell->addStyleClass( "CTRowDesc" );
-	new WText(WString::tr("ctwidget-spec-background-desc"), cell);
+	cell->addNew<WText>(WString::tr("ctwidget-spec-background-desc"));
 
 	++row;
 	cell = table->elementAt(row, 0);
   cell->addStyleClass( "CTRowLabel" );
-	new WLabel(WString::tr("ctwidget-spec-secondary"), cell);
+	cell->addNew<WLabel>(WString::tr("ctwidget-spec-secondary"));
 	cell = table->elementAt(row, 1);
   cell->addStyleClass( "CTSelect" );
-	m_colorSelects[SecondaryLine] = new ColorSelect(0,cell);
+	m_colorSelects[SecondaryLine] = cell->addNew<ColorSelect>(Wt::WFlags<ColorSelect::ColorSelectOptions>{});
 	cell = table->elementAt(row, 2);
   cell->addStyleClass( "CTRowDesc" );
-	new WText(WString::tr("ctwidget-spec-secondary-desc"), cell);
+	cell->addNew<WText>(WString::tr("ctwidget-spec-secondary-desc"));
 	
 
 
 	++row;
 	cell = table->elementAt(row, 0);
 	cell->setColumnSpan(2);
-	m_peaksTakeRefLineColor = new WCheckBox(WString::tr("ctwidget-peaks-use-ref-color"), cell);
+	m_peaksTakeRefLineColor = cell->addNew<WCheckBox>(WString::tr("ctwidget-peaks-use-ref-color"));
 	cell = table->elementAt(row, 2);
-	new WText(WString::tr("ctwidget-peaks-use-ref-desc"), cell);
+	cell->addNew<WText>(WString::tr("ctwidget-peaks-use-ref-desc"));
 
 
 	++row;
 	cell = table->elementAt(row, 0);
   cell->addStyleClass( "CTRowLabel" );
-	new WLabel(WString::tr("ctwidget-default-peak-color"), cell);
+	cell->addNew<WLabel>(WString::tr("ctwidget-default-peak-color"));
 	cell = table->elementAt(row, 1);
   cell->addStyleClass( "CTSelect" );
-	m_colorSelects[DefaultPeakLine] = new ColorSelect(0,cell);
+	m_colorSelects[DefaultPeakLine] = cell->addNew<ColorSelect>(Wt::WFlags<ColorSelect::ColorSelectOptions>{});
 	cell = table->elementAt(row, 2);
   cell->addStyleClass( "CTRowDesc" );
-	new WText(WString::tr("ctwidget-default-peak-desc"), cell);
+	cell->addNew<WText>(WString::tr("ctwidget-default-peak-desc"));
 
 	++row;
 	cell = table->elementAt(row, 0);
   cell->addStyleClass( "CTRowLabel" );
-	new WLabel(WString::tr("ctwidget-spectrum-axis"), cell);
+	cell->addNew<WLabel>(WString::tr("ctwidget-spectrum-axis"));
 	cell = table->elementAt(row, 1);
   cell->addStyleClass( "CTSelect" );
-	m_colorSelects[SpectrumAxis] = new ColorSelect(0,cell);
+	m_colorSelects[SpectrumAxis] = cell->addNew<ColorSelect>(Wt::WFlags<ColorSelect::ColorSelectOptions>{});
 	cell = table->elementAt(row, 2);
   cell->addStyleClass( "CTRowDesc" );
-	new WText(WString::tr("ctwidget-spectrum-axis-desc"), cell);
+	cell->addNew<WText>(WString::tr("ctwidget-spectrum-axis-desc"));
 
 	++row;
 	cell = table->elementAt(row, 0);
   cell->addStyleClass( "CTRowLabel" );
-	new WLabel(WString::tr("ctwidget-spectrum-text"), cell);
+	cell->addNew<WLabel>(WString::tr("ctwidget-spectrum-text"));
 	cell = table->elementAt(row, 1);
   cell->addStyleClass( "CTSelect" );
-	m_colorSelects[SpectrumChartText] = new ColorSelect(0,cell);
+	m_colorSelects[SpectrumChartText] = cell->addNew<ColorSelect>(Wt::WFlags<ColorSelect::ColorSelectOptions>{});
 	cell = table->elementAt(row, 2);
   cell->addStyleClass( "CTRowDesc" );
-	new WText(WString::tr("ctwidget-spectrum-text-desc"), cell);
+	cell->addNew<WText>(WString::tr("ctwidget-spectrum-text-desc"));
 
 	++row;
 	cell = table->elementAt(row, 0);
   cell->addStyleClass( "CTRowLabel" );
-	new WLabel(WString::tr("ctwidget-spectrum-area"), cell);
+	cell->addNew<WLabel>(WString::tr("ctwidget-spectrum-area"));
 	cell = table->elementAt(row, 1);
-  
+
   if( nativeColorSelect )
   {
-    m_noSpectrumBackground = new WCheckBox( WString::tr("None"), cell );
+    m_noSpectrumBackground = cell->addNew<WCheckBox>( WString::tr("None") );
     m_noSpectrumBackground->setInline( false );
   }
   cell->addStyleClass( "CTSelect" );
-	m_colorSelects[SpectrumChartBackground] = new ColorSelect(ColorSelect::AllowNoColor,cell);
+	m_colorSelects[SpectrumChartBackground] = cell->addNew<ColorSelect>(ColorSelect::AllowNoColor);
 	cell = table->elementAt(row, 2);
   cell->addStyleClass( "CTRowDesc" );
-	new WText(WString::tr("ctwidget-spectrum-area-desc"), cell);
+	cell->addNew<WText>(WString::tr("ctwidget-spectrum-area-desc"));
     
 	++row;
 	cell = table->elementAt(row, 0);
   cell->addStyleClass( "CTRowLabel" );
-	new WLabel(WString::tr("ctwidget-spectrum-margin"), cell);
+	cell->addNew<WLabel>(WString::tr("ctwidget-spectrum-margin"));
 	cell = table->elementAt(row, 1);
   cell->addStyleClass( "CTSelect" );
   if( nativeColorSelect )
   {
-    m_noSpectrumMargin = new WCheckBox( WString::tr("None"), cell );
+    m_noSpectrumMargin = cell->addNew<WCheckBox>( WString::tr("None") );
     m_noSpectrumMargin->setInline( false );
   }
-	m_colorSelects[SpectrumChartMargins] = new ColorSelect(ColorSelect::AllowNoColor,cell);
+	m_colorSelects[SpectrumChartMargins] = cell->addNew<ColorSelect>(ColorSelect::AllowNoColor);
 	cell = table->elementAt(row, 2);
   cell->addStyleClass( "CTRowDesc" );
-	new WText(WString::tr("ctwidget-spectrum-margin-desc"), cell);
-	m_specMarginSameAsBackground = new WCheckBox(WString::tr("ctwidget-same-as-spectrum"), cell);
+	cell->addNew<WText>(WString::tr("ctwidget-spectrum-margin-desc"));
+	m_specMarginSameAsBackground = cell->addNew<WCheckBox>(WString::tr("ctwidget-same-as-spectrum"));
 	m_specMarginSameAsBackground->setInline(false);
 
 
   ++row;
   cell = table->elementAt(row, 0);
   cell->addStyleClass( "CTRowLabel" );
-  new WLabel(WString::tr("ctwidget-time-gamma"), cell);
+  cell->addNew<WLabel>(WString::tr("ctwidget-time-gamma"));
   cell = table->elementAt(row, 1);
   cell->addStyleClass( "CTSelect" );
-  m_colorSelects[TimeChartGammas] = new ColorSelect(0,cell);
+  m_colorSelects[TimeChartGammas] = cell->addNew<ColorSelect>(Wt::WFlags<ColorSelect::ColorSelectOptions>{});
   cell = table->elementAt(row, 2);
   cell->addStyleClass( "CTRowDesc" );
-  new WText(WString::tr("ctwidget-time-gamma-desc"), cell);
+  cell->addNew<WText>(WString::tr("ctwidget-time-gamma-desc"));
   
   ++row;
   cell = table->elementAt(row, 0);
   cell->addStyleClass( "CTRowLabel" );
-  new WLabel(WString::tr("ctwidget-time-neutron"), cell);
+  cell->addNew<WLabel>(WString::tr("ctwidget-time-neutron"));
   cell = table->elementAt(row, 1);
   cell->addStyleClass( "CTSelect" );
-  m_colorSelects[TimeChartNeutrons] = new ColorSelect(0,cell);
+  m_colorSelects[TimeChartNeutrons] = cell->addNew<ColorSelect>(Wt::WFlags<ColorSelect::ColorSelectOptions>{});
   cell = table->elementAt(row, 2);
   cell->addStyleClass( "CTRowDesc" );
-  new WText(WString::tr("ctwidget-time-neutron-desc"), cell);
+  cell->addNew<WText>(WString::tr("ctwidget-time-neutron-desc"));
   
   
 	++row;
 	cell = table->elementAt(row, 0);
   cell->addStyleClass( "CTRowLabel" );
-	new WLabel(WString::tr("ctwidget-time-axis"), cell);
+	cell->addNew<WLabel>(WString::tr("ctwidget-time-axis"));
 	cell = table->elementAt(row, 1);
   cell->addStyleClass( "CTSelect" );
-	m_colorSelects[TimeAxisLines] = new ColorSelect(0,cell);
+	m_colorSelects[TimeAxisLines] = cell->addNew<ColorSelect>(Wt::WFlags<ColorSelect::ColorSelectOptions>{});
 	cell = table->elementAt(row, 2);
   cell->addStyleClass( "CTRowDesc" );
-	new WText(WString::tr("ctwidget-time-axis-desc"), cell);
+	cell->addNew<WText>(WString::tr("ctwidget-time-axis-desc"));
 
   
 	++row;
 	cell = table->elementAt(row, 0);
   cell->addStyleClass( "CTRowLabel" );
-	new WLabel(WString::tr("ctwidget-time-background"), cell);
+	cell->addNew<WLabel>(WString::tr("ctwidget-time-background"));
 	cell = table->elementAt(row, 1);
   cell->addStyleClass( "CTSelect" );
   if( nativeColorSelect )
   {
-    m_noTimeBackground = new WCheckBox( WString::tr("None"), cell );
+    m_noTimeBackground = cell->addNew<WCheckBox>( WString::tr("None") );
     m_noTimeBackground->setInline( false );
   }
-  m_colorSelects[TimeChartBackground] = new ColorSelect(ColorSelect::AllowNoColor,cell);
+  m_colorSelects[TimeChartBackground] = cell->addNew<ColorSelect>(ColorSelect::AllowNoColor);
 	cell = table->elementAt(row, 2);
   cell->addStyleClass( "CTRowDesc" );
-	new WText(WString::tr("ctwidget-time-background-desc"), cell);
+	cell->addNew<WText>(WString::tr("ctwidget-time-background-desc"));
   
 
 	++row;
 	cell = table->elementAt(row, 0);
   cell->addStyleClass( "CTRowLabel" );
-	new WLabel(WString::tr("ctwidget-time-margins"), cell);
+	cell->addNew<WLabel>(WString::tr("ctwidget-time-margins"));
 	cell = table->elementAt(row, 1);
   cell->addStyleClass( "CTSelect" );
   if( nativeColorSelect )
   {
-    m_noTimeMargin = new WCheckBox( WString::tr("None"), cell );
+    m_noTimeMargin = cell->addNew<WCheckBox>( WString::tr("None") );
     m_noTimeMargin->setInline( false );
   }
-  m_colorSelects[TimeChartMargins] = new ColorSelect(ColorSelect::AllowNoColor,cell);
+  m_colorSelects[TimeChartMargins] = cell->addNew<ColorSelect>(ColorSelect::AllowNoColor);
 	cell = table->elementAt(row, 2);
   cell->addStyleClass( "CTRowDesc" );
-	new WText(WString::tr("ctwidget-time-margins-desc"), cell);
-	m_timeMarginSameAsBackground = new WCheckBox(WString::tr("ctwidget-same-as-background"), cell);
+	cell->addNew<WText>(WString::tr("ctwidget-time-margins-desc"));
+	m_timeMarginSameAsBackground = cell->addNew<WCheckBox>(WString::tr("ctwidget-same-as-background"));
 	m_timeMarginSameAsBackground->setInline(false);
   
   
 	++row;
 	cell = table->elementAt(row, 0);
   cell->addStyleClass( "CTRowLabel" );
-	new WLabel(WString::tr("ctwidget-time-text"), cell);
+	cell->addNew<WLabel>(WString::tr("ctwidget-time-text"));
 	cell = table->elementAt(row, 1);
   cell->addStyleClass( "CTSelect" );
-	m_colorSelects[TimeChartText] = new ColorSelect(0,cell);
+	m_colorSelects[TimeChartText] = cell->addNew<ColorSelect>(Wt::WFlags<ColorSelect::ColorSelectOptions>{});
 	cell = table->elementAt(row, 2);
   cell->addStyleClass( "CTRowDesc" );
-	new WText(WString::tr("ctwidget-time-text-desc"), cell);
+	cell->addNew<WText>(WString::tr("ctwidget-time-text-desc"));
 
   
 	++row;
 	cell = table->elementAt(row, 0);
   cell->addStyleClass( "CTRowLabel" );
-	new WLabel(WString::tr("ctwidget-occ-lines"), cell);
+	cell->addNew<WLabel>(WString::tr("ctwidget-occ-lines"));
 	cell = table->elementAt(row, 1);
   cell->addStyleClass( "CTSelect" );
-	m_colorSelects[OccupancyIndicatorLines] = new ColorSelect(0,cell);
+	m_colorSelects[OccupancyIndicatorLines] = cell->addNew<ColorSelect>(Wt::WFlags<ColorSelect::ColorSelectOptions>{});
 	cell = table->elementAt(row, 2);
   cell->addStyleClass( "CTRowDesc" );
-	new WText(WString::tr("ctwidget-occ-lines-desc"), cell);
+	cell->addNew<WText>(WString::tr("ctwidget-occ-lines-desc"));
 
 	
 	++row;
 	cell = table->elementAt(row, 0);
   cell->addStyleClass( "CTRowLabel" );
-	new WLabel(WString::tr("ctwidget-time-fore-highlight"), cell);
+	cell->addNew<WLabel>(WString::tr("ctwidget-time-fore-highlight"));
 	cell = table->elementAt(row, 1);
   cell->addStyleClass( "CTSelect" );
-	m_colorSelects[TimeHistoryForegroundHighlight] = new ColorSelect(0,cell);
+	m_colorSelects[TimeHistoryForegroundHighlight] = cell->addNew<ColorSelect>(Wt::WFlags<ColorSelect::ColorSelectOptions>{});
 	cell = table->elementAt(row, 2);
   cell->addStyleClass( "CTRowDesc" );
-	new WText(WString::tr("ctwidget-time-fore-highlight-desc"), cell);
+	cell->addNew<WText>(WString::tr("ctwidget-time-fore-highlight-desc"));
 
 	++row;
 	cell = table->elementAt(row, 0);
   cell->addStyleClass( "CTRowLabel" );
-	new WLabel(WString::tr("ctwidget-time-back-highlight"), cell);
+	cell->addNew<WLabel>(WString::tr("ctwidget-time-back-highlight"));
 	cell = table->elementAt(row, 1);
   cell->addStyleClass( "CTSelect" );
-	m_colorSelects[TimeHistoryBackgroundHighlight] = new ColorSelect(0,cell);
+	m_colorSelects[TimeHistoryBackgroundHighlight] = cell->addNew<ColorSelect>(Wt::WFlags<ColorSelect::ColorSelectOptions>{});
 	cell = table->elementAt(row, 2);
   cell->addStyleClass( "CTRowDesc" );
-	new WText(WString::tr("ctwidget-time-back-highlight-desc"), cell);
+	cell->addNew<WText>(WString::tr("ctwidget-time-back-highlight-desc"));
 		
 	++row;
 	cell = table->elementAt(row, 0);
   cell->addStyleClass( "CTRowLabel" );
-	new WLabel(WString::tr("ctwidget-time-sec-highlight"), cell);
+	cell->addNew<WLabel>(WString::tr("ctwidget-time-sec-highlight"));
 	cell = table->elementAt(row, 1);
   cell->addStyleClass( "CTSelect" );
-	m_colorSelects[TimeHistorySecondaryHighlight] = new ColorSelect(0,cell);
+	m_colorSelects[TimeHistorySecondaryHighlight] = cell->addNew<ColorSelect>(Wt::WFlags<ColorSelect::ColorSelectOptions>{});
 	cell = table->elementAt(row, 2);
   cell->addStyleClass( "CTRowDesc" );
-	new WText(WString::tr("ctwidget-time-sec-highlight-desc"), cell);
+	cell->addNew<WText>(WString::tr("ctwidget-time-sec-highlight-desc"));
 	
   
-  WContainerWidget *refLineContainer = new WContainerWidget( this );
+  WContainerWidget *refLineContainer = addNew<WContainerWidget>();
   refLineContainer->addStyleClass( "RefLinesArea" );
-  WGridLayout *refLayout = new WGridLayout();
+  auto refLayoutOwned = std::make_unique<WGridLayout>();
+  WGridLayout *refLayout = refLayoutOwned.get();
   refLayout->setContentsMargins( 0, 0, 0, 0 );
   refLayout->setVerticalSpacing( 0 );
   refLayout->setHorizontalSpacing( 0 );
-  refLineContainer->setLayout(refLayout);
-  
-  WContainerWidget *genericRef = new WContainerWidget();
+  refLineContainer->setLayout( std::move(refLayoutOwned) );
+
+  auto genericRefOwned = std::make_unique<WContainerWidget>();
+  WContainerWidget *genericRef = genericRefOwned.get();
   genericRef->addStyleClass( "GenericRefLineColors" );
-  refLayout->addWidget( genericRef, 0, 0 );
-  
-  WText *genericTitle = new WText( WString::tr("ctwidget-ref-line-colors"), genericRef );
+  refLayout->addWidget( std::move(genericRefOwned), 0, 0 );
+
+  WText *genericTitle = genericRef->addNew<WText>( WString::tr("ctwidget-ref-line-colors") );
   genericTitle->addStyleClass( "ColorRefLineTitle" );
   genericTitle->setInline( false );
-  
-  WText *genericDesc = new WText( WString::tr("ctwidget-ref-line-colors-desc"), genericRef );
+
+  WText *genericDesc = genericRef->addNew<WText>( WString::tr("ctwidget-ref-line-colors-desc") );
   genericDesc->addStyleClass( "ColorRefLineDesc" );
   genericDesc->setInline( false );
-  
-  table = new WTable( genericRef );
+
+  table = genericRef->addNew<WTable>();
   table->addStyleClass( "ReferenceLinColorTable" );
   for( int i = 0; i < sm_numRefLineColors; ++i )
   {
     cell = table->elementAt(i,0);
-    new WText( std::to_string(i+1), cell );
+    cell->addNew<WText>( std::to_string(i+1) );
     cell->addStyleClass( "GenericRefLineNumber" );
     cell = table->elementAt(i,1);
-    m_referenceLineColor[i] = new ColorSelect( 0, cell );
-    m_referenceLineColor[i]->cssColorChanged().connect( boost::bind( &ColorThemeWidget::genericRefLineColorChangedCallback, this, i ) );
+    m_referenceLineColor[i] = cell->addNew<ColorSelect>(Wt::WFlags<ColorSelect::ColorSelectOptions>{});
+    m_referenceLineColor[i]->cssColorChanged().connect( this, [this, i](){ genericRefLineColorChangedCallback( i ); } );
   }
-  
-  WContainerWidget *specificRef = new WContainerWidget();
+
+  auto specificRefOwned = std::make_unique<WContainerWidget>();
+  WContainerWidget *specificRef = specificRefOwned.get();
   specificRef->addStyleClass( "SpecificRefLineColors" );
-  refLayout->addWidget( specificRef, 0, 1 );
-  
-  WText *specificTitle = new WText( WString::tr("ctwidget-specific-ref-colors"), specificRef );
+  refLayout->addWidget( std::move(specificRefOwned), 0, 1 );
+
+  WText *specificTitle = specificRef->addNew<WText>( WString::tr("ctwidget-specific-ref-colors") );
   specificTitle->addStyleClass( "ColorRefLineTitle" );
   specificTitle->setInline( false );
-  
-  WText *specificDesc = new WText( WString::tr("ctwidget-specific-ref-desc"), specificRef );
+
+  WText *specificDesc = specificRef->addNew<WText>( WString::tr("ctwidget-specific-ref-desc") );
   specificDesc->addStyleClass( "ColorRefLineDesc" );
   specificDesc->setInline( false );
   
   string replacerJs, matcherJs;
   IsotopeNameFilterModel::replacerJs( replacerJs );
   IsotopeNameFilterModel::nuclideNameMatcherJs( matcherJs );
-  IsotopeNameFilterModel *isoSuggestModel = new IsotopeNameFilterModel( this );
+  auto isoSuggestModel = std::make_shared<IsotopeNameFilterModel>();
   isoSuggestModel->addCustomSuggestPossibility( "background" );
-  WSuggestionPopup *nuclideSuggest = new WSuggestionPopup( matcherJs, replacerJs, this );
+  WSuggestionPopup *nuclideSuggest = addNew<WSuggestionPopup>( matcherJs, replacerJs );
 #if( WT_VERSION < 0x3070000 ) //I'm not sure what version of Wt "wtNoReparent" went away.
   nuclideSuggest->setJavaScriptMember("wtNoReparent", "true");
 #endif
   nuclideSuggest->addStyleClass( "nuclide-suggest" );
 
   IsotopeNameFilterModel::setQuickTypeFixHackjs( nuclideSuggest );
-  
+
   isoSuggestModel->filter( "" );
   nuclideSuggest->setFilterLength( -1 );
   nuclideSuggest->setModel( isoSuggestModel );
-  nuclideSuggest->filterModel().connect( isoSuggestModel, &IsotopeNameFilterModel::filter );
-  
-  
-  table = new WTable( specificRef );
+  nuclideSuggest->filterModel().connect( isoSuggestModel.get(), &IsotopeNameFilterModel::filter );
+
+
+  table = specificRef->addNew<WTable>();
   table->addStyleClass( "SpecificRefLineColorTable" );
   for( int i = 0; i < sm_numRefLineColors; ++i )
   {
     cell = table->elementAt(i,0);
-    m_specificRefLineName[i] = new WLineEdit( cell );
-    m_specificRefLineName[i]->setAttributeValue( "ondragstart", "return false" );
-    nuclideSuggest->forEdit( m_specificRefLineName[i], WSuggestionPopup::Editing );
+    m_specificRefLineName[i] = cell->addNew<WLineEdit>();
+    nuclideSuggest->forEdit( m_specificRefLineName[i], PopupTrigger::Editing );
     IsotopeNameFilterModel::setEnterKeyMatchFixJs( nuclideSuggest, m_specificRefLineName[i] );
-    m_specificRefLineName[i]->changed().connect( boost::bind( &ColorThemeWidget::specificRefLineSourceChangedCallback, this, i ) );
-    m_specificRefLineName[i]->enterPressed().connect( boost::bind( &ColorThemeWidget::specificRefLineSourceChangedCallback, this, i ) );
-    
+    m_specificRefLineName[i]->changed().connect( this, [this, i](){ specificRefLineSourceChangedCallback( i ); } );
+    m_specificRefLineName[i]->enterPressed().connect( this, [this, i](){ specificRefLineSourceChangedCallback( i ); } );
+
     m_specificRefLineName[i]->addStyleClass( "SpecificRefLineInput" );
     cell = table->elementAt(i,1);
     cell->addStyleClass( "SpecificRefLineColorCell" );
-    m_specificRefLineColor[i] = new ColorSelect( ColorSelect::AllowNoColor, cell );
-    m_specificRefLineColor[i]->cssColorChanged().connect( boost::bind( &ColorThemeWidget::specificRefLineColorChangedCallback, this, i ) );
+    m_specificRefLineColor[i] = cell->addNew<ColorSelect>( ColorSelect::AllowNoColor );
+    m_specificRefLineColor[i]->cssColorChanged().connect( this, [this, i](){ specificRefLineColorChangedCallback( i ); } );
     m_specificRefLineColor[i]->setColor( WColor() );
   }
   
   
   
   {
-    WContainerWidget *dynamicRefCats = new WContainerWidget();
+    auto dynamicRefCatsOwned = std::make_unique<WContainerWidget>();
+    WContainerWidget *dynamicRefCats = dynamicRefCatsOwned.get();
     dynamicRefCats->addStyleClass( "DynamicRefLineColors" );
-    refLayout->addWidget( dynamicRefCats, 1, 0 );
-    
-    WText *dynamicTitle = new WText( WString::tr("ctwidget-dynamic-ref-lines"), dynamicRefCats );
+    refLayout->addWidget( std::move(dynamicRefCatsOwned), 1, 0 );
+
+    WText *dynamicTitle = dynamicRefCats->addNew<WText>( WString::tr("ctwidget-dynamic-ref-lines") );
     dynamicTitle->addStyleClass( "ColorRefLineTitle" );
     dynamicTitle->setInline( false );
-    
-    WText *genericDesc = new WText( WString::tr("ctwidget-dynamic-ref-desc"), dynamicRefCats );
+
+    WText *genericDesc = dynamicRefCats->addNew<WText>( WString::tr("ctwidget-dynamic-ref-desc") );
     genericDesc->addStyleClass( "ColorRefLineDesc" );
     genericDesc->setInline( false );
-    
-    table = new WTable( dynamicRefCats );
+
+    table = dynamicRefCats->addNew<WTable>();
     table->addStyleClass( "ReferenceLinColorTable" );
-    
+
     int dynamic_ref_row = table->rowCount();
     cell = table->elementAt(dynamic_ref_row, 0);
     cell->addStyleClass( "CTRowLabel" );
-    new WLabel(WString::tr("ctwidget-medical"), cell);
+    cell->addNew<WLabel>(WString::tr("ctwidget-medical"));
     cell = table->elementAt(dynamic_ref_row, 1);
     cell->addStyleClass( "CTSelect" );
-    m_colorSelects[DynamicRefLineMedical] = new ColorSelect(0,cell);
-    
-    
+    m_colorSelects[DynamicRefLineMedical] = cell->addNew<ColorSelect>(Wt::WFlags<ColorSelect::ColorSelectOptions>{});
+
+
     dynamic_ref_row = table->rowCount();
     cell = table->elementAt(dynamic_ref_row, 0);
     cell->addStyleClass( "CTRowLabel" );
-    new WLabel(WString::tr("ctwidget-industrial"), cell);
+    cell->addNew<WLabel>(WString::tr("ctwidget-industrial"));
     cell = table->elementAt(dynamic_ref_row, 1);
     cell->addStyleClass( "CTSelect" );
-    m_colorSelects[DynamicRefLineIndustrial] = new ColorSelect(0,cell);
-    
-    
+    m_colorSelects[DynamicRefLineIndustrial] = cell->addNew<ColorSelect>(Wt::WFlags<ColorSelect::ColorSelectOptions>{});
+
+
     dynamic_ref_row = table->rowCount();
     cell = table->elementAt(dynamic_ref_row, 0);
     cell->addStyleClass( "CTRowLabel" );
-    new WLabel(WString::tr("ctwidget-norm"), cell);
+    cell->addNew<WLabel>(WString::tr("ctwidget-norm"));
     cell = table->elementAt(dynamic_ref_row, 1);
     cell->addStyleClass( "CTSelect" );
-    m_colorSelects[DynamicRefLineNorm] = new ColorSelect(0,cell);
-    
+    m_colorSelects[DynamicRefLineNorm] = cell->addNew<ColorSelect>(Wt::WFlags<ColorSelect::ColorSelectOptions>{});
+
     dynamic_ref_row = table->rowCount();
     cell = table->elementAt(dynamic_ref_row, 0);
     cell->addStyleClass( "CTRowLabel" );
-    new WLabel(WString::tr("ctwidget-snm"), cell);
+    cell->addNew<WLabel>(WString::tr("ctwidget-snm"));
     cell = table->elementAt(dynamic_ref_row, 1);
     cell->addStyleClass( "CTSelect" );
-    m_colorSelects[DynamicRefLineSnm] = new ColorSelect(0,cell);
-    
+    m_colorSelects[DynamicRefLineSnm] = cell->addNew<ColorSelect>(Wt::WFlags<ColorSelect::ColorSelectOptions>{});
+
     dynamic_ref_row = table->rowCount();
     cell = table->elementAt(dynamic_ref_row, 0);
     cell->addStyleClass( "CTRowLabel" );
-    new WLabel(WString::tr("ctwidget-common"), cell);
+    cell->addNew<WLabel>(WString::tr("ctwidget-common"));
     cell = table->elementAt(dynamic_ref_row, 1);
     cell->addStyleClass( "CTSelect" );
-    m_colorSelects[DynamicRefLineCommon] = new ColorSelect(0,cell);
-    
+    m_colorSelects[DynamicRefLineCommon] = cell->addNew<ColorSelect>(Wt::WFlags<ColorSelect::ColorSelectOptions>{});
+
     dynamic_ref_row = table->rowCount();
     cell = table->elementAt(dynamic_ref_row, 0);
     cell->addStyleClass( "CTRowLabel" );
-    new WLabel(WString::tr("ctwidget-other"), cell);
+    cell->addNew<WLabel>(WString::tr("ctwidget-other"));
     cell = table->elementAt(dynamic_ref_row, 1);
     cell->addStyleClass( "CTSelect" );
-    m_colorSelects[DynamicRefLineOther] = new ColorSelect(0,cell);
+    m_colorSelects[DynamicRefLineOther] = cell->addNew<ColorSelect>(Wt::WFlags<ColorSelect::ColorSelectOptions>{});
   }
   
   
   
   row = 0;
-  table = new WTable( this );
+  table = addNew<WTable>();
   table->addStyleClass( "ColorThemeOtherOptionsTable" );
-  
+
   cell = table->elementAt(row, 0);
   cell->setColumnSpan(3);
-  cell->setContentAlignment(Wt::AlignmentFlag::AlignCenter);
+  cell->setContentAlignment(Wt::AlignmentFlag::Center);
   cell->addStyleClass( "ThemePeakLabelTitle" );
-  new WText(WString::tr("ctwidget-other-options"), cell);
-  
+  cell->addNew<WText>(WString::tr("ctwidget-other-options"));
+
   ++row;
   cell = table->elementAt(row, 0);
   cell->addStyleClass( "CTRowLabel" );
-  new WLabel(WString::tr("ctwidget-peak-label-size"), cell);
+  cell->addNew<WLabel>(WString::tr("ctwidget-peak-label-size"));
   cell = table->elementAt(row, 1);
   cell->addStyleClass( "CTSelect" );
-  m_peakLabelFontSize = new WComboBox( cell);
+  m_peakLabelFontSize = cell->addNew<WComboBox>();
   m_peakLabelFontSize->addItem( WString::tr("Default") );
   m_peakLabelFontSize->addItem( "smaller" );
   m_peakLabelFontSize->addItem( "larger" );
@@ -658,81 +598,81 @@ ColorThemeWidget::ColorThemeWidget(WContainerWidget *parent)
   m_peakLabelFontSize->addItem( "x-large" );
   cell = table->elementAt(row, 2);
   cell->addStyleClass( "CTRowDesc" );
-  new WText(WString::tr("ctwidget-peak-label-size-desc"), cell);
-  
-  
+  cell->addNew<WText>(WString::tr("ctwidget-peak-label-size-desc"));
+
+
   ++row;
   cell = table->elementAt(row, 0);
   cell->addStyleClass( "CTRowLabel" );
-  new WLabel(WString::tr("ctwidget-peak-label-angle"), cell);
+  cell->addNew<WLabel>(WString::tr("ctwidget-peak-label-angle"));
   cell = table->elementAt(row, 1);
   cell->addStyleClass( "CTSelect" );
-  m_peakLabelAngle = new NativeFloatSpinBox( cell);
+  m_peakLabelAngle = cell->addNew<NativeFloatSpinBox>();
   m_peakLabelAngle->setSpinnerHidden( true );
   m_peakLabelAngle->setRange( -180, 270 );
   m_peakLabelAngle->setWidth( 50 );
   cell = table->elementAt(row, 2);
   cell->addStyleClass( "CTRowDesc" );
-  new WText(WString::tr("ctwidget-peak-label-angle-desc"), cell);
-  
-  
+  cell->addNew<WText>(WString::tr("ctwidget-peak-label-angle-desc"));
+
+
   ++row;
   cell = table->elementAt(row, 0);
   cell->addStyleClass( "CTRowLabel" );
-  new WLabel(WString::tr("ctwidget-log-y-min"), cell);
+  cell->addNew<WLabel>(WString::tr("ctwidget-log-y-min"));
   cell = table->elementAt(row, 1);
   cell->addStyleClass( "CTSelect" );
-  m_logYAxisMin = new NativeFloatSpinBox( cell);
+  m_logYAxisMin = cell->addNew<NativeFloatSpinBox>();
   m_logYAxisMin->setSpinnerHidden( true );
   m_logYAxisMin->setRange( 1.0E-8, 1000 );
   m_logYAxisMin->setWidth( 50 );
   cell = table->elementAt(row, 2);
   cell->addStyleClass( "CTRowDesc" );
-  new WText(WString::tr("ctwidget-log-y-min-desc"), cell);
+  cell->addNew<WText>(WString::tr("ctwidget-log-y-min-desc"));
   
   
-  m_themeTitle->changed().connect( boost::bind( &ColorThemeWidget::titleChangedCallback, this ) );
-  m_themeDescription->changed().connect( boost::bind( &ColorThemeWidget::descriptionChangedCallback, this ) );
-  m_peaksTakeRefLineColor->checked().connect( boost::bind( &ColorThemeWidget::peaksTakeRefLineColorChangedCallback, this ) );
-  m_peaksTakeRefLineColor->unChecked().connect( boost::bind( &ColorThemeWidget::peaksTakeRefLineColorChangedCallback, this ) );
+  m_themeTitle->changed().connect( this, [this](){ titleChangedCallback(); } );
+  m_themeDescription->changed().connect( this, [this](){ descriptionChangedCallback(); } );
+  m_peaksTakeRefLineColor->checked().connect( this, [this](){ peaksTakeRefLineColorChangedCallback(); } );
+  m_peaksTakeRefLineColor->unChecked().connect( this, [this](){ peaksTakeRefLineColorChangedCallback(); } );
 
-  m_peakLabelFontSize->activated().connect( boost::bind( &ColorThemeWidget::peakLabelFontSizeChanged, this ) );
-  m_peakLabelAngle->valueChanged().connect( boost::bind( &ColorThemeWidget::peakLabelRotationChanged, this ) );
-  m_logYAxisMin->valueChanged().connect( boost::bind( &ColorThemeWidget::logYAxisMinValueChanged, this ) );
-  
-  m_nonChartAreaCssTheme->changed().connect( boost::bind( &ColorThemeWidget::nonChartAreaThemeChanged, this ) );
-  
-  m_specMarginSameAsBackground->checked().connect( boost::bind( &ColorThemeWidget::newColorSelectedCallback, this, SpectrumChartMargins ) );
-  m_specMarginSameAsBackground->unChecked().connect( boost::bind( &ColorThemeWidget::newColorSelectedCallback, this, SpectrumChartMargins ) );
-  
-  m_timeMarginSameAsBackground->checked().connect( boost::bind( &ColorThemeWidget::newColorSelectedCallback, this, TimeChartMargins ) );
-  m_timeMarginSameAsBackground->unChecked().connect( boost::bind( &ColorThemeWidget::newColorSelectedCallback, this, TimeChartMargins ) );
+  m_peakLabelFontSize->activated().connect( this, [this]( int ){ peakLabelFontSizeChanged(); } );
+  m_peakLabelAngle->valueChanged().connect( this, [this]( double ){ peakLabelRotationChanged(); } );
+  m_logYAxisMin->valueChanged().connect( this, [this]( double ){ logYAxisMinValueChanged(); } );
+
+  m_nonChartAreaCssTheme->changed().connect( this, [this](){ nonChartAreaThemeChanged(); } );
+
+  m_specMarginSameAsBackground->checked().connect( this, [this](){ newColorSelectedCallback( SpectrumChartMargins ); } );
+  m_specMarginSameAsBackground->unChecked().connect( this, [this](){ newColorSelectedCallback( SpectrumChartMargins ); } );
+
+  m_timeMarginSameAsBackground->checked().connect( this, [this](){ newColorSelectedCallback( TimeChartMargins ); } );
+  m_timeMarginSameAsBackground->unChecked().connect( this, [this](){ newColorSelectedCallback( TimeChartMargins ); } );
 
   if( m_noSpectrumBackground )
   {
-    m_noSpectrumBackground->checked().connect( boost::bind( &ColorThemeWidget::newColorSelectedCallback, this, SpectrumChartBackground ) );
-    m_noSpectrumBackground->unChecked().connect( boost::bind( &ColorThemeWidget::newColorSelectedCallback, this, SpectrumChartBackground ) );
+    m_noSpectrumBackground->checked().connect( this, [this](){ newColorSelectedCallback( SpectrumChartBackground ); } );
+    m_noSpectrumBackground->unChecked().connect( this, [this](){ newColorSelectedCallback( SpectrumChartBackground ); } );
   }
-  
+
   if( m_noSpectrumMargin )
-    m_noSpectrumMargin->changed().connect( boost::bind( &ColorThemeWidget::newColorSelectedCallback, this, TimeChartMargins ) );
-  
+    m_noSpectrumMargin->changed().connect( this, [this](){ newColorSelectedCallback( TimeChartMargins ); } );
+
   if( m_noTimeBackground )
   {
-    m_noTimeBackground->checked().connect( boost::bind( &ColorThemeWidget::newColorSelectedCallback, this, TimeChartBackground ) );
-    m_noTimeBackground->unChecked().connect( boost::bind( &ColorThemeWidget::newColorSelectedCallback, this, TimeChartBackground ) );
+    m_noTimeBackground->checked().connect( this, [this](){ newColorSelectedCallback( TimeChartBackground ); } );
+    m_noTimeBackground->unChecked().connect( this, [this](){ newColorSelectedCallback( TimeChartBackground ); } );
   }
-  
+
   if( m_noTimeMargin )
   {
-    m_noTimeMargin->checked().connect( boost::bind( &ColorThemeWidget::newColorSelectedCallback, this, TimeChartMargins ) );
-    m_noTimeMargin->unChecked().connect( boost::bind( &ColorThemeWidget::newColorSelectedCallback, this, TimeChartMargins ) );
+    m_noTimeMargin->checked().connect( this, [this](){ newColorSelectedCallback( TimeChartMargins ); } );
+    m_noTimeMargin->unChecked().connect( this, [this](){ newColorSelectedCallback( TimeChartMargins ); } );
   }
 
 
 	for( SelectableColor color = SelectableColor(0); color < NumSelectableColors; color = SelectableColor(color + 1) )
 	{
-		m_colorSelects[color]->cssColorChanged().connect(boost::bind(&ColorThemeWidget::newColorSelectedCallback, this, color));
+		m_colorSelects[color]->cssColorChanged().connect( this, [this, color](){ newColorSelectedCallback( color ); } );
 	}
 }//ColorThemeWidget( constructor )
 
@@ -766,6 +706,8 @@ void ColorThemeWidget::setTheme(const ColorTheme *theme, const bool modifieable)
     //  theme)
     for( auto i : m_colorSelects )
       i->setDisabled( !modifieable );
+    for( const auto &nameAndSelect : m_appColorSelects )
+      nameAndSelect.second->setDisabled( !modifieable );
     for( auto i : m_referenceLineColor )
       i->setDisabled( !modifieable );
     for( auto i : m_specificRefLineColor )
@@ -795,25 +737,14 @@ void ColorThemeWidget::setTheme(const ColorTheme *theme, const bool modifieable)
   else
     m_logYAxisMin->setValue( 0.1f );
   
-  if( theme->nonChartAreaTheme.empty() || theme->nonChartAreaTheme=="default" )
+  const string cssTheme = (theme->nonChartAreaTheme.empty() || (theme->nonChartAreaTheme == "default"))
+                          ? string("default") : theme->nonChartAreaTheme;
+  m_nonChartAreaCssTheme->setCurrentIndex( -1 );  // stays unselected if the CSS theme is not on disk
+  for( size_t i = 0; i < m_cssThemeNames.size(); ++i )
   {
-    m_nonChartAreaCssTheme->setCurrentIndex( 0 );
-  }else
-  {
-    m_nonChartAreaCssTheme->setCurrentIndex( -1 );
-    for( ColorTheme::PredefinedColorTheme t = ColorTheme::DefaultColorTheme;
-        t < ColorTheme::NumPredefinedColorTheme;
-        t = ColorTheme::PredefinedColorTheme(t+1) )
-    {
-      //ToDo: right m_nonChartAreaCssTheme only lists names given by ColorTheme::predefinedThemeName(),
-      //      but what we should *really* do is list options in InterSpec_resources/themes
-      if( theme->nonChartAreaTheme == ColorTheme::predefinedThemeName(t) )
-      {
-        m_nonChartAreaCssTheme->setCurrentIndex( t - ColorTheme::DefaultColorTheme );
-        break;
-      }
-    }
-  }//if( default ) / else
+    if( m_cssThemeNames[i] == cssTheme )
+      m_nonChartAreaCssTheme->setCurrentIndex( static_cast<int>(i) );
+  }
   
 	m_peaksTakeRefLineColor->setChecked(theme->peaksTakeOnReferenceLineColor);
 
@@ -897,15 +828,12 @@ void ColorThemeWidget::setTheme(const ColorTheme *theme, const bool modifieable)
                                                   Wt::WColor( ColorTheme::sm_dynamic_ref_line_other_color ) :
                                                   theme->dynamicRefLineOtherColor );
 
-  m_colorSelects[AppBackground]->setColor( theme->appBackgroundColor );
-  m_colorSelects[AppText]->setColor( theme->appTextColor );
-  m_colorSelects[AppBorder]->setColor( theme->appBorderColor );
-  m_colorSelects[AppLink]->setColor( theme->appLinkColor );
-  m_colorSelects[AppLabel]->setColor( theme->appLabelColor );
-  m_colorSelects[AppInputBackground]->setColor( theme->appInputBackground );
-  m_colorSelects[AppButtonBackground]->setColor( theme->appButtonBackground );
-  m_colorSelects[AppButtonBorder]->setColor( theme->appButtonBorderColor );
-  m_colorSelects[AppButtonText]->setColor( theme->appButtonTextColor );
+  for( const auto &nameAndSelect : m_appColorSelects )
+  {
+    const map<string,WColor>::const_iterator pos = theme->appColors.find( nameAndSelect.first );
+    nameAndSelect.second->setColor( (pos == end(theme->appColors)) ? WColor() : pos->second );
+  }
+  updateAppColorDefaults();
 
   for( int i = 0; i < sm_numRefLineColors; ++i )
   {
@@ -930,8 +858,11 @@ void ColorThemeWidget::setTheme(const ColorTheme *theme, const bool modifieable)
       m_specificRefLineColor[position]->show();
       m_specificRefLineColor[position]->setColor( c.second );
       ++position;
-    }else
+    }else if( position < sm_numRefLineColors )
     {
+      // Guarded: without the bounds check, a theme with more specificSources than we have colour
+      //  widgets (ColorTheme::fromJson does not cap them) indexes one past m_specificRefLineColor,
+      //  which is immediately followed by the m_edited signal member.
       m_specificRefLineColor[position]->hide();
     }
   }
@@ -1110,41 +1041,6 @@ void ColorThemeWidget::newColorSelectedCallback(const ColorThemeWidget::Selectab
       m_currentTheme->dynamicRefLineOtherColor = m_colorSelects[color]->color();
       break;
 
-    case AppBackground:
-      m_currentTheme->appBackgroundColor = m_colorSelects[color]->color();
-      break;
-
-    case AppText:
-      m_currentTheme->appTextColor = m_colorSelects[color]->color();
-      break;
-
-    case AppBorder:
-      m_currentTheme->appBorderColor = m_colorSelects[color]->color();
-      break;
-
-    case AppLink:
-      m_currentTheme->appLinkColor = m_colorSelects[color]->color();
-      break;
-
-    case AppLabel:
-      m_currentTheme->appLabelColor = m_colorSelects[color]->color();
-      break;
-
-    case AppInputBackground:
-      m_currentTheme->appInputBackground = m_colorSelects[color]->color();
-      break;
-
-    case AppButtonBackground:
-      m_currentTheme->appButtonBackground = m_colorSelects[color]->color();
-      break;
-
-    case AppButtonBorder:
-      m_currentTheme->appButtonBorderColor = m_colorSelects[color]->color();
-      break;
-
-    case AppButtonText:
-      m_currentTheme->appButtonTextColor = m_colorSelects[color]->color();
-      break;
 
 	  case NumSelectableColors:
 		  break;
@@ -1186,11 +1082,12 @@ void ColorThemeWidget::descriptionChangedCallback()
 
 void ColorThemeWidget::nonChartAreaThemeChanged()
 {
-  const ColorTheme::PredefinedColorTheme theme = ColorTheme::PredefinedColorTheme(ColorTheme::DefaultColorTheme + m_nonChartAreaCssTheme->currentIndex());
-  string themeName = ColorTheme::predefinedThemeName(theme);
-  if( theme == ColorTheme::DefaultColorTheme )
+  const int index = m_nonChartAreaCssTheme->currentIndex();
+  string themeName = ((index >= 0) && (index < static_cast<int>(m_cssThemeNames.size())))
+                     ? m_cssThemeNames[index] : string();
+  if( themeName == "default" )
     themeName = "";
-  
+
   if( !m_currentTheme )
   {
     assert( m_origTheme );
@@ -1198,11 +1095,59 @@ void ColorThemeWidget::nonChartAreaThemeChanged()
       return;
     m_currentTheme.reset( new ColorTheme(*m_origTheme) );
   }
-  
+
   m_currentTheme->nonChartAreaTheme = themeName;
-  
+  updateAppColorDefaults();
+
   m_edited.emit();
 }//void nonChartAreaThemeChanged()
+
+
+void ColorThemeWidget::appColorChanged( const std::string &token )
+{
+  const map<string,ColorSelect *>::const_iterator pos = m_appColorSelects.find( token );
+  assert( pos != end(m_appColorSelects) );
+  if( pos == end(m_appColorSelects) )
+    return;
+
+  if( !m_currentTheme )
+  {
+    assert( m_origTheme );
+    m_currentTheme.reset( new ColorTheme(*m_origTheme) );
+  }
+
+  // Clearing the picker removes the override, so the CSS theme's value applies again
+  const WColor color = pos->second->color();
+  if( color.isDefault() )
+    m_currentTheme->appColors.erase( token );
+  else
+    m_currentTheme->appColors[token] = color;
+
+  m_edited.emit();
+}//void appColorChanged( const std::string &token )
+
+
+void ColorThemeWidget::updateAppColorDefaults()
+{
+  const ColorTheme * const theme = m_currentTheme ? m_currentTheme.get() : m_origTheme.get();
+  const string cssTheme = theme ? theme->nonChartAreaTheme : string();
+  const string resourcesDir = SpecUtils::append_path( wApp->docRoot(), "InterSpec_resources" );
+  const map<string,string> defaults = ColorTheme::cssThemeTokenDefaults( resourcesDir, cssTheme );
+
+  for( const auto &nameAndTxt : m_appColorDefaultTxt )
+  {
+    const map<string,string>::const_iterator pos = defaults.find( nameAndTxt.first );
+    if( pos == end(defaults) )
+    {
+      nameAndTxt.second->setText( "" );
+      continue;
+    }
+
+    // The swatch shows the value itself, so an inline background is the right tool here
+    const string swatch = "<span class=\"CTDefaultSwatch\" style=\"background:" + pos->second + "\"></span>";
+    nameAndTxt.second->setText( WString::tr("ctwidget-app-theme-default").arg( swatch + pos->second ) );
+  }//for( const auto &nameAndTxt : m_appColorDefaultTxt )
+}//void updateAppColorDefaults()
 
 
 void ColorThemeWidget::peaksTakeRefLineColorChangedCallback()

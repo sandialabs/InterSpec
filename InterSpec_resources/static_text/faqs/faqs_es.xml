@@ -368,7 +368,7 @@
     <p>
     <code>InterSpec</code> puede exportar espectros a los siguientes formatos: <code>N42-2012</code>,
     <code>N42-2006</code>, <code>CHN</code>, <code>IAEA</code>, <code>SPE</code>, <code>CSV</code>,
-    <code>TXT</code>, <code>PCF</code>, <code>CNF</code>, <code>SPC</code> (punto flotante, entero y ascii),
+    <code>TXT</code>, <code>PCF</code>, <code>ASC</code> (texto de GADRAS), <code>CNF</code>, <code>SPC</code> (punto flotante, entero y ascii),
      <code>TKA</code>, <code>EXPLORANIUM GR-130/135</code>, archivo HTML autónomo, códigos QR, y
      URIs <code>raddata://</code>
      (ver <a target="_blank" href="https://sandialabs.github.io/InterSpec/tutorials/references/spectrum_in_a_qr_code_uur_latest.pdf">aquí</a>).
@@ -741,7 +741,7 @@
     otras fuentes de datos. Los datos de rayos X provienen de la base de datos LBNL ToRI.<br />
     Toda esta información se accede a través de la biblioteca <code>SandiaDecay</code>
     (<a target="_blank" href="https://github.com/sandialabs/SandiaDecay">https://github.com/sandialabs/SandiaDecay</a>).
-    Las secciones eficaces de gamma/rayos X también provienen de ENSDF.<br />
+    Las secciones eficaces de atenuación de gamma/rayos X provienen de la EPICS2023 Evaluated Photon Data Library (EPDL), a través de la biblioteca CeeLo.<br />
     Los datos de reacción provienen de varios lugares, incluyendo
     &quot;<em>Atlas of Gamma-Ray Spectra from the Inelastic Scattering of Reactor Fast Neutrons</em>&quot; (A.M. Demidov <i>et al.</i>),
     y la &quot;<em>base de datos de Análisis por Activación con Gammas Promptos (PGAA) de la IAEA</em>&quot;.
@@ -1017,7 +1017,7 @@
   </message>
 
   <message id="how-compile" title="Cómo compilar &lt;code&gt;InterSpec&lt;/code&gt; desde el código fuente">
-    El directorio <a target="_blank" href="https://github.com/sandialabs/InterSpec/tree/master/target/patches">InterSpec/target/patches</a>
+    El directorio <a target="_blank" href="https://github.com/sandialabs/InterSpec/tree/master/target/dep_build">InterSpec/target/dep_build</a>
     en el código (disponible en <a target="_blank" href="https://github.com/sandialabs/InterSpec">https://github.com/sandialabs/InterSpec</a>)
     proporciona instrucciones para esto.
   </message>
@@ -1081,7 +1081,7 @@
   <message id="max-file-size" title="Tamaño máximo de archivo que se puede abrir">
     Por defecto, el archivo de espectro más grande que se puede abrir en la versión de Windows de <code>InterSpec</code>
     es de 512 MB. Sin embargo, si necesita abrir un archivo más grande, puede editar el
-    elemento &quot;max-memory-request-size&quot; del archivo <code>InterSpec\data\config\wt_config_wx.xml</code>, para aumentarlo
+    elemento &quot;max-memory-request-size&quot; del archivo <code>InterSpec\data\config\wt_config_desktop.xml</code>, para aumentarlo
     (realmente no hay un límite estricto en el tamaño, pero el análisis se realiza en memoria, por lo que los archivos
     muy grandes consumirán su RAM).<br />
     También podría intentar comprimir el archivo en un archivo zip, y si eso está por debajo de 512 MB, puede abrirlo en

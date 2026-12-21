@@ -23,27 +23,32 @@
 
 #include "InterSpec_config.h"
 
+#include <set>
 #include <regex>
+#include <optional>
+#include <algorithm>
 
 #include <boost/algorithm/string/regex.hpp>
 
-#include <Wt/WDate>
-#include <Wt/WTable>
-#include <Wt/WLabel>
-#include <Wt/WComboBox>
-#include <Wt/WDateEdit>
-#include <Wt/WLineEdit>
-#include <Wt/WCheckBox>
-#include <Wt/WMenuItem>
-#include <Wt/WPopupMenu>
-#include <Wt/WTableCell>
-#include <Wt/WPushButton>
-#include <Wt/WApplication>
-#include <Wt/WDoubleSpinBox>
-#include <Wt/WDoubleValidator>
-#include <Wt/WRegExpValidator>
-#include <Wt/WContainerWidget>
-#include <Wt/WSuggestionPopup>
+#include <Wt/WDate.h>
+#include <Wt/WLabel.h>
+#include <Wt/WTable.h>
+#include <Wt/WComboBox.h>
+#include <Wt/WDateEdit.h>
+#include <Wt/WDateTime.h>
+#include <Wt/WLineEdit.h>
+#include <Wt/WCheckBox.h>
+#include <Wt/WMenuItem.h>
+#include <Wt/WPopupMenu.h>
+#include <Wt/WTableCell.h>
+#include <Wt/WPushButton.h>
+#include <Wt/WApplication.h>
+#include <Wt/WDoubleSpinBox.h>
+#include <Wt/WDateValidator.h>
+#include <Wt/WDoubleValidator.h>
+#include <Wt/WRegExpValidator.h>
+#include <Wt/WContainerWidget.h>
+#include <Wt/WSuggestionPopup.h>
 
 #include "SpecUtils/DateTime.h"
 #include "SpecUtils/Filesystem.h"
@@ -57,6 +62,9 @@
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/MaterialDB.h"
 #include "InterSpec/HelpSystem.h"
+#include "InterSpec/MakeDrfCalc.h"
+#include "InterSpec/UserLibrary.h"
+#include "InterSpec/WidgetUtils.h"
 #include "InterSpec/MakeDrfSrcDef.h"
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/ShieldingSelect.h"
@@ -74,14 +82,19 @@ using namespace Wt;
 namespace
 {
   const int sm_distance_row        = 1;
-  const int sm_activity_row        = 2;
-  const int sm_activity_uncert_row = 3;
-  const int sm_assay_date_row      = 4;
-  const int sm_spec_date_row       = 5;
-  const int sm_age_at_assay_row    = 6;
-  const int sm_decayed_info_row    = 7;
-  const int sm_shield_material_row = 8;
-  const int sm_options_row         = 9;
+  const int sm_distance_uncert_row = 2;
+  const int sm_activity_row        = 3;
+  const int sm_activity_uncert_row = 4;
+  const int sm_assay_date_row      = 5;
+  const int sm_spec_date_row       = 6;
+  const int sm_age_at_assay_row    = 7;
+  const int sm_decayed_info_row    = 8;
+  const int sm_shield_material_row = 9;
+  const int sm_options_row         = 10;
+  const int sm_problems_row        = 11;
+
+  /** The format the date fields are entered in. */
+  const char * const sm_date_format = "yyyy-MM-dd";
   
   
   // Returns if the candidate source is already in the vector of sources
@@ -296,16 +309,48 @@ std::vector<SrcLibLineInfo> SrcLibLineInfo::sources_in_all_libs()
 {
   vector<SrcLibLineInfo> source_lib_srcs;
   
+  // Libraries earlier in the list win a repeated source name.  First the user library's: the user's
+  //  (`source_libs/*.lib`, and "Source.lib" in the user data folder), then packages'.
+  vector<string> source_lib_files;
+  set<string> skip_files;  //handled by the user library (incl. those the user disabled)
+  string packages_dir;
+#if( USE_USER_LIBRARY )
+  try
+  {
+    if( UserLibrary::available() )
+    {
+      packages_dir = UserLibrary::packagesDirectory();
+      for( const UserLibrary::Item &item : UserLibrary::items( "source_lib", true ) )
+      {
+        skip_files.insert( SpecUtils::lexically_normalize_path( item.found.path ) );
+        if( !item.disabled && !item.needsNewer )
+          source_lib_files.push_back( item.found.path );
+      }
+    }//if( UserLibrary::available() )
+  }catch( std::exception &e )
+  {
+    cerr << "Failed to list check-source libraries: " << e.what() << endl;
+  }
+#endif
+
+  // Then "Source.lib" files anywhere else in InterSpec's data, the working, or the user data folder;
+  //  not in packages (the user library knows which of those are installed and enabled).
   vector<string> base_paths{ InterSpec::staticDataDirectory(), SpecUtils::get_working_path() };
 #if( BUILD_AS_ELECTRON_APP || IOS || ANDROID || BUILD_AS_OSX_APP || BUILD_AS_WX_WIDGETS_APP || BUILD_AS_LOCAL_SERVER )
   try{ base_paths.push_back( InterSpec::writableDataDirectory() ); } catch(...){}
 #endif
-  vector<string> source_lib_files;
   for( const string &path : base_paths )
   {
-    const vector<string> files = SpecUtils::recursive_ls(path, "Source.lib" );
-    source_lib_files.insert( end(source_lib_files), begin(files), end(files) );
-  }
+    for( const string &file : SpecUtils::recursive_ls(path, "Source.lib" ) )
+    {
+      const bool in_packages = !packages_dir.empty() && !UserLibrary::relativePath( packages_dir, file ).empty();
+      if( !in_packages && !skip_files.count( SpecUtils::lexically_normalize_path( file ) ) )
+      {
+        skip_files.insert( SpecUtils::lexically_normalize_path( file ) );
+        source_lib_files.push_back( file );
+      }
+    }//for( loop over Source.lib files )
+  }//for( loop over base paths )
   
   for( const string &lib : source_lib_files )
   {
@@ -327,18 +372,17 @@ std::vector<SrcLibLineInfo> SrcLibLineInfo::sources_in_all_libs()
 
 
 MakeDrfSrcDef::MakeDrfSrcDef( const SandiaDecay::Nuclide *nuc,
-              const boost::posix_time::ptime &measDate,
-              MaterialDB *materialDB,
-              Wt::WSuggestionPopup *materialSuggest,
-              Wt::WContainerWidget *parent )
-: WContainerWidget( parent ),
+              const boost::posix_time::ptime &measDate )
+: WContainerWidget(),
   m_table( nullptr ),
+  m_effGeomType( static_cast<int>(DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic) ),
+  m_problemsTxt( nullptr ),
   m_nuclide( nuc ),
-  m_materialDB( materialDB ),
-  m_materialSuggest( materialSuggest ),
   m_nuclideLabel( nullptr ),
   m_distanceLabel( nullptr ),
   m_distanceEdit( nullptr ),
+  m_distanceUncertLabel( nullptr ),
+  m_distanceUncertEdit( nullptr ),
   m_activityLabel( nullptr ),
   m_activityEdit( nullptr ),
   m_activityUncertainty( nullptr ),
@@ -354,7 +398,7 @@ MakeDrfSrcDef::MakeDrfSrcDef( const SandiaDecay::Nuclide *nuc,
   m_lib_srcs_for_nuc{},
   m_lib_srcs_from_file{},
   m_lib_srcs_added{},
-  m_updated( this )
+  m_updated()
 {
   wApp->useStyleSheet( "InterSpec_resources/MakeDrfSrcDef.css" );
   
@@ -365,20 +409,14 @@ MakeDrfSrcDef::MakeDrfSrcDef( const SandiaDecay::Nuclide *nuc,
   setNuclide( m_nuclide );
   
   if( !measDate.is_special() )
-  {
-    m_drfMeasurementDate->setDate( WDateTime::fromPosixTime(measDate).date() );
-    validateDateFields();
-  }
+    m_drfMeasurementDate->setDate( WDateTime::fromTime_t( boost::posix_time::to_time_t(measDate) ).date() );
+
+  validate();
 }//MakeDrfSrcDef constructor
 
 
 MakeDrfSrcDef::~MakeDrfSrcDef()
 {
-#if( WT_VERSION >= 0x3070000 )
-  if( m_lib_src_menu )
-    delete m_lib_src_menu;
-  m_lib_src_menu = nullptr;
-#endif
 }
 
 
@@ -438,7 +476,7 @@ void MakeDrfSrcDef::updateSourceLibNuclides()
       assert( src.m_nuclide == m_nuclide );
       
       WMenuItem *item = menu->addItem( src.m_source_name );
-      item->triggered().connect( boost::bind( &MakeDrfSrcDef::setSrcInfo, this, src) );
+      item->triggered().connect( this, [this, src](){ setSrcInfo( src ); } );
     }//for( const SrcLibLineInfo &src : m_lib_srcs_for_nuc )
   }//if( menu )
 }//void updateSourceLibNuclides()
@@ -459,11 +497,7 @@ void MakeDrfSrcDef::setNuclide( const SandiaDecay::Nuclide *nuc )
     m_sourceAgeAtAssay->setText( "0s" );
   }else
   {
-    double ageval = 5.0*nuc->halfLife;
-    if( nuc->canObtainPromptEquilibrium() )
-      ageval = log(10000.0)/log(2.0) * nuc->promptEquilibriumHalfLife();
-    if( ageval > 20*PhysicalUnits::year )
-      ageval = 20*PhysicalUnits::year;
+    const double ageval = MakeDrfCalc::typicalAgeAtAssay( nuc );
     m_sourceAgeAtAssay->setText( PhysicalUnitsLocalized::printToBestTimeUnits(ageval) );
   }
   
@@ -476,7 +510,7 @@ void MakeDrfSrcDef::setNuclide( const SandiaDecay::Nuclide *nuc )
     m_useAgeInfo->show();
   }else
   {
-    m_nuclideLabel->setText( "Non-specified Nuclide" );
+    m_nuclideLabel->setText( WString::tr("msd-non-specified-nuc") );
     m_useAgeInfo->setUnChecked();
     m_distanceEdit->setValueText( "25 cm" );
     
@@ -491,13 +525,13 @@ void MakeDrfSrcDef::setNuclide( const SandiaDecay::Nuclide *nuc )
 
 void MakeDrfSrcDef::create()
 {
-  m_table = new WTable( this );
+  m_table = addNew<WTable>();
   m_table->addStyleClass( "SrcInputTable" );
-  
+
   WTableCell *cell = m_table->elementAt(0,0);
   cell->setColumnSpan( 2 );
   cell->addStyleClass( "SrcNuclideTitle" );
-  m_nuclideLabel = new WText( cell );
+  m_nuclideLabel = cell->addNew<WText>();
   
 /*
   //Code to put a nuclide suggestion into a WLineEdit so user could select nuclide.
@@ -510,11 +544,11 @@ void MakeDrfSrcDef::create()
   nucSuggest->setJavaScriptMember("wtNoReparent", "true");
 #endif
   
-  nucSuggest->setMaximumSize( WLength::Auto, WLength(15, WLength::FontEm) );
+  nucSuggest->setMaximumSize( WLength::Auto, WLength(15, WLength::Unit::FontEm) );
   nucSuggest->forEdit( m_nuclideEdit,
-                       WSuggestionPopup::Editing | WSuggestionPopup::DropDownIcon );
+                       PopupTrigger::Editing | PopupTrigger::DropDownIcon );
   
-  IsotopeNameFilterModel *filterModel = new IsotopeNameFilterModel( this );
+  IsotopeNameFilterModel *filterModel = new IsotopeNameFilterModel();
   
   filterModel->excludeNuclides( false );
   filterModel->excludeXrays( true );
@@ -529,34 +563,51 @@ void MakeDrfSrcDef::create()
 */
   
   cell = m_table->elementAt(sm_distance_row,0);
-  m_distanceLabel = new WLabel( "Distance", cell );
+  m_distanceLabel = cell->addNew<WLabel>( WString::tr("msd-distance") );
   cell = m_table->elementAt(sm_distance_row,1);
-  m_distanceEdit = new WLineEdit( cell );
+  m_distanceEdit = cell->addNew<WLineEdit>();
   m_distanceEdit->setTextSize( 16 );
   
   m_distanceEdit->setAutoComplete( false );
-  m_distanceEdit->setAttributeValue( "ondragstart", "return false" );
 #if( BUILD_AS_OSX_APP || IOS )
   m_distanceEdit->setAttributeValue( "autocorrect", "off" );
   m_distanceEdit->setAttributeValue( "spellcheck", "off" );
 #endif
   m_distanceLabel->setBuddy( m_distanceEdit );
-  WRegExpValidator *distValidator = new WRegExpValidator( PhysicalUnits::sm_distanceUnitOptionalRegex, this );
-  distValidator->setFlags( Wt::MatchCaseInsensitive );
+  auto distValidator = std::make_shared<WRegExpValidator>( PhysicalUnits::sm_distanceUnitOptionalRegex );
+  distValidator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
+  distValidator->setInvalidNoMatchText( WString::tr("msd-tt-dist-format") );
   m_distanceEdit->setValidator( distValidator );
   m_distanceEdit->setText( "50 cm" );
-  m_distanceEdit->changed().connect( this, &MakeDrfSrcDef::handleUserChangedDistance );
-  m_distanceEdit->enterPressed().connect( this, &MakeDrfSrcDef::handleUserChangedDistance );
+  m_distanceEdit->changed().connect( this, &MakeDrfSrcDef::handleUserInput );
+  m_distanceEdit->enterPressed().connect( this, &MakeDrfSrcDef::handleUserInput );
+
+  // Optional distance uncertainty: fully correlated for all this source's peaks, it propagates
+  //  into the efficiency uncertainty through the geometric factor's distance slope.
+  cell = m_table->elementAt(sm_distance_uncert_row,0);
+  m_distanceUncertLabel = cell->addNew<WLabel>( WString::tr("msd-distance-uncert") );
+  cell = m_table->elementAt(sm_distance_uncert_row,1);
+  m_distanceUncertEdit = cell->addNew<WLineEdit>();
+  m_distanceUncertEdit->setTextSize( 16 );
+  m_distanceUncertEdit->setAutoComplete( false );
+#if( BUILD_AS_OSX_APP || IOS )
+  m_distanceUncertEdit->setAttributeValue( "autocorrect", "off" );
+  m_distanceUncertEdit->setAttributeValue( "spellcheck", "off" );
+#endif
+  m_distanceUncertLabel->setBuddy( m_distanceUncertEdit );
+  m_distanceUncertEdit->setValidator( distValidator );
+  m_distanceUncertEdit->setPlaceholderText( WString::tr("msd-distance-uncert-ph") );
+  m_distanceUncertEdit->changed().connect( this, &MakeDrfSrcDef::handleUserInput );
+  m_distanceUncertEdit->enterPressed().connect( this, &MakeDrfSrcDef::handleUserInput );
   
   
   cell = m_table->elementAt(sm_activity_row,0);
-  m_activityLabel = new WLabel( "Activity", cell );
-  
+  m_activityLabel = cell->addNew<WLabel>( WString::tr("msd-activity") );
+
   cell = m_table->elementAt(sm_activity_row,1);
-  m_activityEdit = new WLineEdit( cell );
+  m_activityEdit = cell->addNew<WLineEdit>();
   
   m_activityEdit->setAutoComplete( false );
-  m_activityEdit->setAttributeValue( "ondragstart", "return false" );
 #if( BUILD_AS_OSX_APP || IOS )
   m_activityEdit->setAttributeValue( "autocorrect", "off" );
   m_activityEdit->setAttributeValue( "spellcheck", "off" );
@@ -564,18 +615,19 @@ void MakeDrfSrcDef::create()
   m_activityEdit->setTextSize( 16 );
   m_activityLabel->setBuddy( m_activityEdit );
   
-  WRegExpValidator *val = new WRegExpValidator( PhysicalUnits::sm_activityRegex, this );
-  val->setFlags( Wt::MatchCaseInsensitive );
+  auto val = std::make_shared<WRegExpValidator>( PhysicalUnits::sm_activityRegex );
+  val->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
+  val->setInvalidNoMatchText( WString::tr("msd-tt-act-format") );
   m_activityEdit->setValidator( val );
   const bool useCi = !UserPreferences::preferenceValue<bool>( "DisplayBecquerel", InterSpec::instance() );
   m_activityEdit->setText( useCi ? "100 uCi" : "3.7 MBq" );
-  m_activityEdit->changed().connect( this, &MakeDrfSrcDef::handleUserChangedActivity );
-  m_activityEdit->enterPressed().connect( this, &MakeDrfSrcDef::handleUserChangedActivity );
+  m_activityEdit->changed().connect( this, &MakeDrfSrcDef::handleUserInput );
+  m_activityEdit->enterPressed().connect( this, &MakeDrfSrcDef::handleUserInput );
 
   cell = m_table->elementAt(sm_activity_uncert_row,0);
-  WLabel *label = new WLabel( "Act. Uncert.&nbsp;", cell );  //The nbsp is to make this the longest label so when acti ity or shielding is shown, the width doesnt get changed
+  WLabel *label = cell->addNew<WLabel>( WString::tr("msd-act-uncert") );
   cell = m_table->elementAt(sm_activity_uncert_row,1);
-  m_activityUncertainty = new WDoubleSpinBox( cell );
+  m_activityUncertainty = cell->addNew<WDoubleSpinBox>();
   m_activityUncertainty->setValue( 0.0 );
   m_activityUncertainty->setTextSize( 14 );
   m_activityUncertainty->setAutoComplete( false );
@@ -590,100 +642,84 @@ void MakeDrfSrcDef::create()
   m_activityUncertainty->setRange( 0.0, 100.0 );
   m_activityUncertainty->setSingleStep( 1.0 );
   
-  m_activityUncertainty->changed().connect( this, &MakeDrfSrcDef::handleUserChangedActivityUncertainty );
-  m_activityUncertainty->enterPressed().connect( this, &MakeDrfSrcDef::handleUserChangedActivityUncertainty );
+  m_activityUncertainty->changed().connect( this, &MakeDrfSrcDef::handleUserInput );
+  m_activityUncertainty->enterPressed().connect( this, &MakeDrfSrcDef::handleUserInput );
   
   //WDoubleValidator *percentVal = new WDoubleValidator( this );
   //percentVal->setRange( 0.0, 100.0 );
   //m_activityUncertainty->setValidator( percentVal );
   
   cell = m_table->elementAt(sm_assay_date_row,0);
-  label = new WLabel( "Assay Date", cell );
+  label = cell->addNew<WLabel>( WString::tr("msd-assay-date") );
   cell = m_table->elementAt(sm_assay_date_row,1);
-  m_assayDate = new WDateEdit( cell );
-  //m_assayDate->setTextSize( 9 );
+  m_assayDate = cell->addNew<WDateEdit>();
+  WidgetUtils::setupDateEdit( m_assayDate, sm_date_format );
   label->setBuddy( m_assayDate );
-  m_assayDate->changed().connect( this, &MakeDrfSrcDef::handleEnteredDatesUpdated );
+  m_assayDate->changed().connect( this, [this](){ handleDateInput( m_assayDate ); } );
   
   cell = m_table->elementAt(sm_spec_date_row,0);
-  label = new WLabel( "Spec. Date", cell );
+  label = cell->addNew<WLabel>( WString::tr("msd-spec-date") );
   cell = m_table->elementAt(sm_spec_date_row,1);
-  m_drfMeasurementDate = new WDateEdit( cell );
-  //m_drfMeasurementDate->setTextSize( 10 );
-  //The right padding is 40px, could reduce down to 30.
+  m_drfMeasurementDate = cell->addNew<WDateEdit>();
+  WidgetUtils::setupDateEdit( m_drfMeasurementDate, sm_date_format );
   label->setBuddy( m_drfMeasurementDate );
-  m_drfMeasurementDate->changed().connect( this, &MakeDrfSrcDef::handleEnteredDatesUpdated );
+  m_drfMeasurementDate->changed().connect( this, [this](){ handleDateInput( m_drfMeasurementDate ); } );
   
   
   cell = m_table->elementAt(sm_age_at_assay_row,0);
-  label = new WLabel( "Age@Assay", cell );
+  label = cell->addNew<WLabel>( WString::tr("msd-age-at-assay") );
   cell = m_table->elementAt(sm_age_at_assay_row,1);
-  m_sourceAgeAtAssay = new WLineEdit( cell );
+  m_sourceAgeAtAssay = cell->addNew<WLineEdit>();
   
   m_sourceAgeAtAssay->setAutoComplete( false );
-  m_sourceAgeAtAssay->setAttributeValue( "ondragstart", "return false" );
 #if( BUILD_AS_OSX_APP || IOS )
   m_sourceAgeAtAssay->setAttributeValue( "autocorrect", "off" );
   m_sourceAgeAtAssay->setAttributeValue( "spellcheck", "off" );
 #endif
   label->setBuddy( m_sourceAgeAtAssay );
-  m_sourceAgeAtAssay->changed().connect( this, &MakeDrfSrcDef::handleUserChangedAgeAtAssay );
-  m_sourceAgeAtAssay->enterPressed().connect( this, &MakeDrfSrcDef::handleUserChangedAgeAtAssay );
-  
-  val = new WRegExpValidator( PhysicalUnitsLocalized::timeDurationRegex(), this );
-  val->setFlags( Wt::MatchCaseInsensitive );
+  m_sourceAgeAtAssay->setPlaceholderText( WString::tr("msd-age-at-assay-ph") );
+  m_sourceAgeAtAssay->changed().connect( this, &MakeDrfSrcDef::handleUserInput );
+  m_sourceAgeAtAssay->enterPressed().connect( this, &MakeDrfSrcDef::handleUserInput );
+
+  val = std::make_shared<WRegExpValidator>( PhysicalUnitsLocalized::timeDurationRegex() );
+  val->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
+  val->setInvalidNoMatchText( WString::tr("msd-tt-age-format") );
   m_sourceAgeAtAssay->setValidator( val );
   m_sourceAgeAtAssay->setText( "0s" );
   
   
   cell = m_table->elementAt(sm_decayed_info_row,0);
-  label = new WLabel( "Aging Res.", cell );
+  label = cell->addNew<WLabel>( WString::tr("msd-aging-res") );
   cell = m_table->elementAt(sm_decayed_info_row,1);
-  m_sourceInfoAtMeasurement = new WText( cell );
+  m_sourceInfoAtMeasurement = cell->addNew<WText>();
+  m_sourceInfoAtMeasurement->addStyleClass( "SelectableTxt" );
   
   //Wt::WDateEdit *m_sourceCreationDate;
   
   cell = m_table->elementAt(sm_options_row,0);
-  
-  m_lib_src_btn = new WPushButton( cell );
+
+  m_lib_src_btn = cell->addNew<WPushButton>();
   m_lib_src_btn->setIcon( "InterSpec_resources/images/db_small.png" );
   m_lib_src_btn->setStyleClass( "LinkBtn DownloadBtn DialogFooterQrBtn" );
-  m_lib_src_btn->setFloatSide( Wt::Left );
+  m_lib_src_btn->setFloatSide( Wt::Side::Left );
   
-#if( WT_VERSION < 0x3070000 )
-  m_lib_src_menu = new PopupDivMenu( m_lib_src_btn, PopupDivMenu::TransientMenu );
-  m_lib_src_menu->setJavaScriptMember("wtNoReparent", "true");
-#else
-  // If we have the button own the popup menu, the menu will be placed in our current div holding
-  //  all src info, that may have a significant amount of scroll in it, so we will then have to
-  //  scroll this div, to see all the menu items, which is annoying.
-  //  So instead we'll make the menu a global widget, and just pop it up at the clicked location.
-  //  This is a little less than optimal, and make auto-hide of menu not quite as good, but maybe
-  //  better than the alternative.
-  m_lib_src_menu = new PopupDivMenu( nullptr, PopupDivMenu::TransientMenu );
-  m_lib_src_menu->setMaximumSize( WLength::Auto, WLength(15, WLength::FontEm) );
-  m_lib_src_btn->clicked().connect( boost::bind( 
-          static_cast<void (WPopupMenu::*)(const WMouseEvent &)>(&WPopupMenu::popup),
-          m_lib_src_menu, boost::placeholders::_1 ) );
-#endif
+  m_lib_src_menu = makePopupMenu( m_lib_src_btn );
+  m_lib_src_menu->setMaximumSize( WLength::Auto, WLength(15, WLength::Unit::FontEm) );
   
   m_lib_src_menu->setAutoHide( true, 2500 );
   
   const bool showToolTips = UserPreferences::preferenceValue<bool>( "ShowTooltips", InterSpec::instance() );
-  const char *tooltip = "Sources defined in Source.lib file in your users data directory.<br/>"
-  "When clicked, this button will display a menu with all sources for this nuclide - and when"
-  " on of the items is selected, its information will be populated.";
-  HelpSystem::attachToolTipOn( m_lib_src_btn, tooltip, showToolTips, HelpSystem::ToolTipPosition::Right );
-  
-  m_useAgeInfo = new WCheckBox( "Age?", cell );
-  m_useAgeInfo->setFloatSide( Wt::Right );
+  HelpSystem::attachToolTipOn( m_lib_src_btn, WString::tr("msd-tt-lib-src"), showToolTips );
+
+  m_useAgeInfo = cell->addNew<WCheckBox>( WString::tr("msd-use-age-cb") );
+  m_useAgeInfo->setFloatSide( Wt::Side::Right );
   m_useAgeInfo->setChecked( false );
   m_useAgeInfo->checked().connect( this, &MakeDrfSrcDef::useAgeInfoUserToggled );
   m_useAgeInfo->unChecked().connect( this, &MakeDrfSrcDef::useAgeInfoUserToggled );
   
   cell = m_table->elementAt(sm_options_row,1);
-  m_useShielding = new WCheckBox( "Shielded?", cell );
-  m_useShielding->setFloatSide( Wt::Right );
+  m_useShielding = cell->addNew<WCheckBox>( WString::tr("msd-shielded-cb") );
+  m_useShielding->setFloatSide( Wt::Side::Right );
   m_useShielding->setChecked( false );
   m_useShielding->checked().connect( this, &MakeDrfSrcDef::useShieldingInfoUserToggled );
   m_useShielding->unChecked().connect( this, &MakeDrfSrcDef::useShieldingInfoUserToggled );
@@ -692,13 +728,21 @@ void MakeDrfSrcDef::create()
   cell = m_table->elementAt(sm_shield_material_row,0);
   cell->setColumnSpan( 2 );
   
-  m_shieldingSelect = new ShieldingSelect( m_materialDB, m_materialSuggest, cell );
-  m_shieldingSelect->materialModified().connect( this, &MakeDrfSrcDef::handleUserChangedShielding );
-  m_shieldingSelect->materialChanged().connect( this, &MakeDrfSrcDef::handleUserChangedShielding );
-  m_shieldingSelect->addingIsotopeAsSource().connect( this, &MakeDrfSrcDef::handleUserChangedShielding );
-  m_shieldingSelect->removingIsotopeAsSource().connect( this, &MakeDrfSrcDef::handleUserChangedShielding );
+  m_shieldingSelect = cell->addNew<ShieldingSelect>();
+  m_shieldingSelect->materialModified().connect( this, &MakeDrfSrcDef::handleUserInput );
+  m_shieldingSelect->materialChanged().connect( this, &MakeDrfSrcDef::handleUserInput );
+  m_shieldingSelect->addingIsotopeAsSource().connect( this, &MakeDrfSrcDef::handleUserInput );
+  m_shieldingSelect->removingIsotopeAsSource().connect( this, &MakeDrfSrcDef::handleUserInput );
   m_shieldingSelect->hide();
-  
+
+  // What is wrong with the inputs, if anything - see validate()
+  cell = m_table->elementAt(sm_problems_row,0);
+  cell->setColumnSpan( 2 );
+  m_problemsTxt = cell->addNew<WText>( "", Wt::TextFormat::Plain );
+  m_problemsTxt->addStyleClass( "FieldErrorMsg SrcProblems" );
+  m_problemsTxt->setInline( false );
+  m_table->rowAt(sm_problems_row)->hide();
+
   useAgeInfoUserToggled();
 }//void create()
 
@@ -706,36 +750,49 @@ void MakeDrfSrcDef::create()
 void MakeDrfSrcDef::useAgeInfoUserToggled()
 {
   const bool useAge = m_useAgeInfo->isChecked();
-  m_activityEdit->label()->setText( useAge ? "Assay Act." : "Activity" );
-  
+
   m_table->rowAt(sm_assay_date_row)->setHidden( !useAge );
   m_table->rowAt(sm_spec_date_row)->setHidden( !useAge );
-  
+
   const bool notMuchEvolution = (!m_nuclide || PeakDef::ageFitNotAllowed(m_nuclide));
   m_table->rowAt(sm_age_at_assay_row)->setHidden( !useAge || notMuchEvolution );
-  
+
   m_table->rowAt(sm_decayed_info_row)->setHidden( !useAge );
-  
+
   m_assayDate->setDisabled( !useAge );
   m_drfMeasurementDate->setDisabled( !useAge );
   m_sourceInfoAtMeasurement->setDisabled( !useAge );
   m_sourceAgeAtAssay->setDisabled( !useAge );
-  
-  if( useAge )
-  {
-    // If the text fields are empty, the red error background wont show up, so we'll at least put
-    //  a space there
-    if( m_assayDate->text().empty() )
-      m_assayDate->setText( " " );
-    
-    if( m_drfMeasurementDate->text().empty() )
-      m_drfMeasurementDate->setText( " " );
-    
-    validateDateFields();
-  }//if( useAge )
-  
+
+  // While aging is used both dates are needed, so Wt marks an empty one just like bad text.
+  m_assayDate->dateValidator()->setMandatory( useAge );
+  m_drfMeasurementDate->dateValidator()->setMandatory( useAge );
+
+  updateActivityLabel();
+  validate();
+  updateAgedText();
+
   m_updated.emit();
 }//void useAgeInfoUserToggled()
+
+
+void MakeDrfSrcDef::updateActivityLabel()
+{
+  const char *key = "msd-activity";
+  switch( static_cast<DetectorPeakResponse::EffGeometryType>(m_effGeomType) )
+  {
+    case DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic:
+    case DetectorPeakResponse::EffGeometryType::FarFieldAbsolute:
+      key = (m_useAgeInfo && m_useAgeInfo->isChecked()) ? "msd-assay-act" : "msd-activity";
+      break;
+    case DetectorPeakResponse::EffGeometryType::FixedGeomTotalAct:   key = "msd-total-act";    break;
+    case DetectorPeakResponse::EffGeometryType::FixedGeomActPerCm2:  key = "msd-act-per-cm2";  break;
+    case DetectorPeakResponse::EffGeometryType::FixedGeomActPerM2:   key = "msd-act-per-m2";   break;
+    case DetectorPeakResponse::EffGeometryType::FixedGeomActPerGram: key = "msd-act-per-gram"; break;
+  }//switch( effective geometry type )
+
+  m_activityLabel->setText( WString::tr(key) );
+}//void updateActivityLabel()
 
 
 void MakeDrfSrcDef::updateAgedText()
@@ -761,152 +818,245 @@ void MakeDrfSrcDef::updateAgedText()
     m_sourceInfoAtMeasurement->setText( WString::fromUTF8(txt) );
   }catch( std::exception & )
   {
-    m_sourceInfoAtMeasurement->setText( "" );
+    // The inputs it is computed from have a problem, which validate() shows below
+    m_sourceInfoAtMeasurement->setText( WString::fromUTF8("\xe2\x80\x94") );  //em dash
   }
 }//void updateAgedText()
 
 
-void MakeDrfSrcDef::handleUserChangedDistance()
+void MakeDrfSrcDef::handleUserInput()
 {
+  validate();
+  updateAgedText();
+  m_updated.emit();
+}//void handleUserInput()
+
+
+void MakeDrfSrcDef::handleDateInput( Wt::WDateEdit *edit )
+{
+  // "2019-1-5" and the like become "2019-01-05"; text that isnt a date is left for validate() to flag
+  WidgetUtils::normalizeDateEdit( edit );
+  handleUserInput();
+}//void handleDateInput( Wt::WDateEdit *edit )
+
+
+std::vector<MakeDrfSrcDef::InputProblem> MakeDrfSrcDef::validate()
+{
+  vector<InputProblem> problems;
+  auto add = [&problems]( WFormWidget *field, const WString &msg ){
+    InputProblem p;
+    p.field = field;
+    p.message = msg;
+    problems.push_back( std::move(p) );
+  };//add
+
+  auto trimmed = []( const WString &txt ) -> string {
+    return SpecUtils::trim_copy( txt.toUTF8() );
+  };
+
+  // Distance, and its optional uncertainty - not shown for fixed geometries
+  if( !m_distanceEdit->isHidden() )
+  {
+    double dist = -1.0;
+    const string txt = trimmed( m_distanceEdit->text() );
+    if( txt.empty() )
+    {
+      add( m_distanceEdit, WString::tr("msd-err-dist-missing") );
+    }else
+    {
+      try
+      {
+        dist = PhysicalUnits::stringToDistance( txt );
+        if( !(dist > 0.0) || IsInf(dist) )
+          add( m_distanceEdit, WString::tr("msd-err-dist-nonpos") );
+      }catch( std::exception & )
+      {
+        add( m_distanceEdit, WString::tr("msd-err-dist-invalid") );
+      }
+    }//if( txt.empty() ) / else
+
+    const string uncert_txt = trimmed( m_distanceUncertEdit->text() );
+    if( !uncert_txt.empty() )
+    {
+      try
+      {
+        const double uncert = PhysicalUnits::stringToDistance( uncert_txt );
+        if( (uncert < 0.0) || IsNan(uncert) || IsInf(uncert) )
+          add( m_distanceUncertEdit, WString::tr("msd-err-dist-uncert-invalid") );
+        else if( (dist > 0.0) && (uncert >= dist) )
+          add( m_distanceUncertEdit, WString::tr("msd-err-dist-uncert-range") );
+      }catch( std::exception & )
+      {
+        add( m_distanceUncertEdit, WString::tr("msd-err-dist-uncert-invalid") );
+      }
+    }//if( !uncert_txt.empty() )
+  }//if( !m_distanceEdit->isHidden() )
+
+  // Activity: an activity of zero would make the efficiency infinite
+  {
+    const string txt = trimmed( m_activityEdit->text() );
+    if( txt.empty() )
+    {
+      add( m_activityEdit, WString::tr("msd-err-act-missing") );
+    }else
+    {
+      try
+      {
+        const double act = PhysicalUnits::stringToActivity( txt );
+        if( !(act > 0.0) || IsInf(act) )
+          add( m_activityEdit, WString::tr("msd-err-act-nonpos") );
+      }catch( std::exception & )
+      {
+        add( m_activityEdit, WString::tr("msd-err-act-invalid") );
+      }
+    }//if( txt.empty() ) / else
+  }
+
   try
   {
-    distance();
-    if( m_distanceEdit->hasStyleClass( "SrcInputError" ) )
-      m_distanceEdit->removeStyleClass( "SrcInputError" );
+    fractionalActivityUncertainty();
   }catch( std::exception & )
   {
-    if( !m_distanceEdit->hasStyleClass( "SrcInputError" ) )
-      m_distanceEdit->addStyleClass( "SrcInputError" );
+    add( m_activityUncertainty, WString::tr("msd-err-act-uncert") );
   }
-  
-  m_updated.emit();
-}//void handleUserChangedDistance()
 
-
-void MakeDrfSrcDef::handleUserChangedActivity()
-{
-  try
+  // The assay and spectrum dates, and age at assay, when the activity is decayed
+  if( m_nuclide && m_useAgeInfo->isChecked() )
   {
-    enteredActivity();
-    if( m_activityEdit->hasStyleClass( "SrcInputError" ) )
-      m_activityEdit->removeStyleClass( "SrcInputError" );
-  }catch( std::exception & )
-  {
-    if( !m_activityEdit->hasStyleClass( "SrcInputError" ) )
-      m_activityEdit->addStyleClass( "SrcInputError" );
-  }
-  
-  if( m_useAgeInfo->isChecked() )
-    updateAgedText();
-  
-  m_updated.emit();
-}//void handleUserChangedActivity()
+    auto check_date = [&]( WDateEdit *edit, const char *missing_key, const char *label_key ) -> WDate {
+      const string txt = trimmed( edit->text() );
+      WDate date;
+      switch( WidgetUtils::parseLenientDate( txt, sm_date_format, date ) )
+      {
+        case WidgetUtils::DateParse::Empty:
+          add( edit, WString::tr(missing_key) );
+          return WDate();
 
+        case WidgetUtils::DateParse::Ambiguous:
+          add( edit, WString::tr("msd-err-date-ambiguous").arg( WString::tr(label_key) ).arg( txt ) );
+          return WDate();
 
-void MakeDrfSrcDef::handleUserChangedActivityUncertainty()
-{
-  if( WValidator::State::Valid == m_activityUncertainty->validate() )
-  {
-    if( m_activityUncertainty->hasStyleClass( "SrcInputError" ) )
-      m_activityUncertainty->removeStyleClass( "SrcInputError" );
-  }else
-  {
-    if( !m_activityUncertainty->hasStyleClass( "SrcInputError" ) )
-      m_activityUncertainty->addStyleClass( "SrcInputError" );
-  }
-  
-  m_updated.emit();
-}//void handleUserChangedActivityUncertainty();
+        case WidgetUtils::DateParse::Invalid:
+          add( edit, WString::tr("msd-err-date-invalid").arg( WString::tr(label_key) ) );
+          return WDate();
 
+        case WidgetUtils::DateParse::Valid:
+          break;
+      }//switch( parse the date )
 
-void MakeDrfSrcDef::handleUserChangedAgeAtAssay()
-{
-  string agestr = m_sourceAgeAtAssay->text().toUTF8();
-  SpecUtils::trim( agestr );
-  
+      // Readable, but not (yet) re-written into the fields format - which is what the getters read
+      if( !edit->date().isValid() )
+      {
+        add( edit, WString::tr("msd-err-date-invalid").arg( WString::tr(label_key) ) );
+        return WDate();
+      }
 
-  if( agestr.empty() || (agestr.find_first_not_of("+-0.")==string::npos) )
-  {
-    const bool useCi = !UserPreferences::preferenceValue<bool>( "DisplayBecquerel", InterSpec::instance() );
-    m_sourceAgeAtAssay->setText( useCi ? "0 uCi" : "0 bq" );
-  }else
-  {
-    try
+      return date;
+    };//check_date
+
+    const WDate assay = check_date( m_assayDate, "msd-err-assay-date-missing", "msd-assay-date" );
+    const WDate meas = check_date( m_drfMeasurementDate, "msd-err-spec-date-missing", "msd-spec-date" );
+    if( assay.isValid() && meas.isValid() && (assay > meas) )
+      add( m_assayDate, WString::tr("msd-err-assay-after-spec")
+                          .arg( assay.toString(sm_date_format) )
+                          .arg( meas.toString(sm_date_format) ) );
+
+    if( !m_table->rowAt(sm_age_at_assay_row)->isHidden() )
     {
-      const double hl = m_nuclide ? m_nuclide->halfLife : -1.0;
-      PhysicalUnitsLocalized::stringToTimeDurationPossibleHalfLife( agestr, hl );
-      if( m_activityEdit->hasStyleClass( "SrcInputError" ) )
-        m_activityEdit->removeStyleClass( "SrcInputError" );
-    }catch( std::exception &e )
+      // Blank, or just zeros, means no age - see ageAtSpectrumTime()
+      const string agestr = trimmed( m_sourceAgeAtAssay->text() );
+      if( !agestr.empty() && (agestr.find_first_not_of("+-0.") != string::npos) )
+      {
+        try
+        {
+          const double age = PhysicalUnitsLocalized::stringToTimeDurationPossibleHalfLife( agestr, m_nuclide->halfLife );
+          if( (age < 0.0) || IsNan(age) || IsInf(age) )
+            add( m_sourceAgeAtAssay, WString::tr("msd-err-age-neg") );
+        }catch( std::exception & )
+        {
+          add( m_sourceAgeAtAssay, WString::tr("msd-err-age-invalid") );
+        }
+      }//if( an age was entered )
+    }//if( age at assay is shown )
+  }//if( m_nuclide && m_useAgeInfo->isChecked() )
+
+  // Shielding between source and detector
+  if( m_useShielding->isChecked() && m_shieldingSelect )
+  {
+    if( m_shieldingSelect->isGenericMaterial() )
     {
-      if( !m_activityEdit->hasStyleClass( "SrcInputError" ) )
-        m_activityEdit->addStyleClass( "SrcInputError" );
-    }
-  }//if( zero / else )
-  
-  updateAgedText();
-  
-  m_updated.emit();
-}//void handleUserChangedAgeAtAssay()
+      try
+      {
+        m_shieldingSelect->atomicNumber();
+      }catch( std::exception & )
+      {
+        add( m_shieldingSelect->atomicNumberEdit(), WString::tr("msd-err-shield-an") );
+      }
 
+      try
+      {
+        m_shieldingSelect->arealDensity();
+      }catch( std::exception & )
+      {
+        add( m_shieldingSelect->arealDensityEdit(), WString::tr("msd-err-shield-ad") );
+      }
+    }else if( !m_shieldingSelect->material() )
+    {
+      add( m_shieldingSelect->materialEdit(), WString::tr("msd-err-shield-material") );
+    }else
+    {
+      try
+      {
+        m_shieldingSelect->thickness();
+      }catch( std::exception & )
+      {
+        add( m_shieldingSelect->thicknessEdit(), WString::tr("msd-err-shield-thick") );
+      }
+    }//if( generic material ) / else
+  }//if( shielding is used )
 
-void MakeDrfSrcDef::validateDateFields()
-{
-  // Only validate if we are actually using the date fields
-  if( !m_useAgeInfo->isChecked() )
-    return;
-  
-  string txt = m_drfMeasurementDate->text().toUTF8();
-  if( (txt.length() > 1) && std::isspace(txt[0]) )
-    m_drfMeasurementDate->setText( WString::fromUTF8( SpecUtils::trim_copy(txt) ) );
-  
-  txt = m_assayDate->text().toUTF8();
-  if( (txt.length() > 1) && std::isspace(txt[0]) )
-    m_assayDate->setText( WString::fromUTF8( SpecUtils::trim_copy(txt) ) );
-  
-  if( m_drfMeasurementDate->validate() == Wt::WValidator::Valid )
+  // Mark the fields.  Text a fields own validator rejects is marked by Wt itself ("Wt-invalid", as
+  //  the user types); a field whose text is well-formed, but whose value is not usable, gets
+  //  "InputValueError".  The activity uncertainty spin-box is left to Wt: its validator does not
+  //  give the right answer in the request that created it (see fractionalActivityUncertainty()).
+  vector<WFormWidget *> fields{ m_distanceEdit, m_distanceUncertEdit, m_activityEdit,
+                                m_assayDate, m_drfMeasurementDate, m_sourceAgeAtAssay };
+  if( m_shieldingSelect )
   {
-    if( m_drfMeasurementDate->hasStyleClass( "SrcInputError" ) )
-      m_drfMeasurementDate->removeStyleClass( "SrcInputError" );
-  }else
-  {
-    if( !m_drfMeasurementDate->hasStyleClass( "SrcInputError" ) )
-      m_drfMeasurementDate->addStyleClass( "SrcInputError" );
-  }
-  
-  if( m_assayDate->validate() == Wt::WValidator::Valid )
-  {
-    if( m_assayDate->hasStyleClass( "SrcInputError" ) )
-      m_assayDate->removeStyleClass( "SrcInputError" );
-  }else
-  {
-    if( !m_assayDate->hasStyleClass( "SrcInputError" ) )
-      m_assayDate->addStyleClass( "SrcInputError" );
-  }
-}//void validateDateFields();
+    fields.push_back( m_shieldingSelect->materialEdit() );
+    fields.push_back( m_shieldingSelect->thicknessEdit() );
+    fields.push_back( m_shieldingSelect->atomicNumberEdit() );
+    fields.push_back( m_shieldingSelect->arealDensityEdit() );
+  }//if( m_shieldingSelect )
 
+  for( WFormWidget *field : fields )
+  {
+    if( !field )
+      continue;
 
-void MakeDrfSrcDef::handleEnteredDatesUpdated()
-{
-  validateDateFields();
-  
-  updateAgedText();
-  
-  m_updated.emit();
-}//void handleEnteredDatesUpdated()
+    const bool has_problem = std::any_of( begin(problems), end(problems),
+                                [field]( const InputProblem &p ){ return p.field == field; } );
+    const bool value_problem = has_problem && (field->validate() == ValidationState::Valid);
+    WidgetUtils::setInputValueError( field, value_problem );
+  }//for( WFormWidget *field : fields )
+
+  string txt;
+  for( const InputProblem &p : problems )
+    txt += (txt.empty() ? "" : "\n") + p.message.toUTF8();
+
+  m_problemsTxt->setText( WString::fromUTF8(txt) );
+  m_table->rowAt(sm_problems_row)->setHidden( txt.empty() );
+  toggleStyleClass( "SrcDefHasError", !problems.empty() );
+
+  return problems;
+}//std::vector<InputProblem> validate()
 
 
 void MakeDrfSrcDef::useShieldingInfoUserToggled()
 {
   m_shieldingSelect->setHidden( !m_useShielding->isChecked() );
-  m_updated.emit();
+  handleUserInput();
 }//void useShieldingInfoUserToggled()
-
-
-void MakeDrfSrcDef::handleUserChangedShielding()
-{
-  m_updated.emit();
-}
 
 
 double MakeDrfSrcDef::enteredActivity() const
@@ -956,10 +1106,7 @@ double MakeDrfSrcDef::activityAtSpectrumTime() const
   
   const int numDays = assayDate.daysTo( measDate );
   
-  SandiaDecay::NuclideMixture mix;
-  mix.addNuclideByActivity( m_nuclide, userActivity );
-  
-  return mix.activity( 24.0*3600.0*numDays, m_nuclide );
+  return MakeDrfCalc::decayedActivity( m_nuclide, userActivity, 24.0*3600.0*numDays );
 }//double activityAtSpectrumTime() const
 
 
@@ -1035,7 +1182,57 @@ ShieldingSelect *MakeDrfSrcDef::shielding()
 void MakeDrfSrcDef::setDistance( const double dist )
 {
   m_distanceEdit->setText( PhysicalUnits::printToBestLengthUnits(dist) );
+  validate();
 }//void setDistance( const double dist );
+
+
+double MakeDrfSrcDef::distanceUncertainty() const
+{
+  string txt = m_distanceUncertEdit->text().toUTF8();
+  SpecUtils::trim( txt );
+  if( txt.empty() )
+    return 0.0;
+  try
+  {
+    const double val = PhysicalUnits::stringToDistance( txt );
+    return (val > 0.0) ? val : 0.0;
+  }catch( std::exception & )
+  {
+    return 0.0;
+  }
+}//distanceUncertainty()
+
+
+void MakeDrfSrcDef::setDistanceUncertainty( const double uncert )
+{
+  if( uncert > 0.0 )
+    m_distanceUncertEdit->setText( PhysicalUnits::printToBestLengthUnits(uncert) );
+  else
+    m_distanceUncertEdit->setText( "" );
+  validate();
+}//setDistanceUncertainty(...)
+
+
+std::string MakeDrfSrcDef::assayInfoString() const
+{
+  string answer;
+  try
+  {
+    if( m_useAgeInfo->isChecked() )
+    {
+      const bool useCi = !UserPreferences::preferenceValue<bool>( "DisplayBecquerel", InterSpec::instance() );
+      answer += "Assay " + m_assayDate->date().toString("yyyy-MM-dd").toUTF8()
+                + ": " + PhysicalUnits::printToBestActivityUnits( enteredActivity(), 5, useCi );
+      const string age = m_sourceAgeAtAssay->text().toUTF8();
+      if( !age.empty() )
+        answer += "; age at assay " + age;
+      answer += "; spectrum " + m_drfMeasurementDate->date().toString("yyyy-MM-dd").toUTF8();
+    }
+  }catch( std::exception & )
+  {
+  }
+  return answer;
+}//assayInfoString()
 
 
 void MakeDrfSrcDef::setActivity( const double act )
@@ -1043,6 +1240,7 @@ void MakeDrfSrcDef::setActivity( const double act )
   const bool useCi = !UserPreferences::preferenceValue<bool>( "DisplayBecquerel", InterSpec::instance() );
   const int ndecimals = 4;
   m_activityEdit->setText( PhysicalUnits::printToBestActivityUnits(act, ndecimals, useCi) );
+  validate();
   updateAgedText();
 }//void MakeDrfSrcDef::setActivity( const double dist )
 
@@ -1050,27 +1248,22 @@ void MakeDrfSrcDef::setActivity( const double act )
 void MakeDrfSrcDef::setAssayInfo( const double activity,
                                   const boost::posix_time::ptime &assay_date )
 {
-  // We only want to update the UI at the end of this function - so block emitting updates until
-  //  then (and actually we'll possible get an error in calculation if we dont wait until
-  //  everything is updated)
-  const bool updateBlocked = m_updated.isBlocked();
-  m_updated.setBlocked( true );
-  
+  // We only want to update the UI at the end of this function; intermediate updates are harmless
+  //  but we'll emit once more at the end to ensure final state is propagated.
   m_useAgeInfo->setChecked( !assay_date.is_special() );
-  m_assayDate->setDate( WDateTime::fromPosixTime(assay_date).date() );
+  m_assayDate->setDate( WDateTime::fromTime_t( boost::posix_time::to_time_t(assay_date) ).date() );
   useAgeInfoUserToggled();
-  
+
   if( activity > 0.0 )
   {
     const int ndecimals = 4;
     const bool useCi = !UserPreferences::preferenceValue<bool>( "DisplayBecquerel", InterSpec::instance() );
     m_activityEdit->setText( PhysicalUnits::printToBestActivityUnits(activity, ndecimals, useCi) );
   }
-  
-  validateDateFields();
+
+  validate();
   updateAgedText();
-  
-  m_updated.setBlocked( updateBlocked );
+
   m_updated.emit();
 }//void setAssayInfo(..);
 
@@ -1138,7 +1331,7 @@ void MakeDrfSrcDef::setAgeAtMeas( const double age )
   
   m_sourceAgeAtAssay->setText( PhysicalUnitsLocalized::printToBestTimeUnits(age-assayToMeasTime) );
 
-  validateDateFields();
+  validate();
   updateAgedText();
 }//void setAgeAtMeas( const double age );
 
@@ -1148,6 +1341,7 @@ void MakeDrfSrcDef::setShielding( const float atomic_number, const float areal_d
   m_useShielding->setChecked();
   m_shieldingSelect->setHidden( false );
   m_shieldingSelect->setAtomicNumberAndArealDensity( atomic_number, areal_density );
+  validate();
 }//void setShielding( const float atomic_number, const float areal_density )
 
 
@@ -1161,106 +1355,258 @@ void MakeDrfSrcDef::setIsEffGeometryType( const int drf_eff_geom_type )
          || (type == DetectorPeakResponse::EffGeometryType::FixedGeomActPerM2)
          || (type == DetectorPeakResponse::EffGeometryType::FixedGeomActPerGram) );
   
-  bool hide_distance = false;
-  const char *text = "Activity";
-  switch( type )
-  {
-    case DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic:
-    case DetectorPeakResponse::EffGeometryType::FarFieldAbsolute:
-      hide_distance = false;
-      text = "Activity";
-      break;
-    case DetectorPeakResponse::EffGeometryType::FixedGeomTotalAct:
-      hide_distance = true;
-      text = "Total Act.";
-      break;
-    case DetectorPeakResponse::EffGeometryType::FixedGeomActPerCm2:
-      hide_distance = true;
-      text = "Act./cm2";
-      break;
-    case DetectorPeakResponse::EffGeometryType::FixedGeomActPerM2:
-      hide_distance = true;
-      text = "Act./m2";
-      break;
-    case DetectorPeakResponse::EffGeometryType::FixedGeomActPerGram:
-      hide_distance = true;
-      text = "Act./gram";
-      break;
-  }//switch( type )
-  
-  m_activityLabel->setText( text );
+  m_effGeomType = drf_eff_geom_type;
+
+  const bool hide_distance = ((type != DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic)
+                              && (type != DetectorPeakResponse::EffGeometryType::FarFieldAbsolute));
+
+  updateActivityLabel();
   m_distanceEdit->setHidden( hide_distance );
   m_distanceLabel->setHidden( hide_distance );
+  m_distanceUncertEdit->setHidden( hide_distance );
+  m_distanceUncertLabel->setHidden( hide_distance );
+
+  validate();
 }//void setIsEffGeometryType( const bool is_fixed )
 
 
-std::string MakeDrfSrcDef::toGadrasLikeSourceString() const
+MakeDrfCalc::SourceSpec MakeDrfSrcDef::toSourceSpec() const
 {
-  string answer;
-  if( m_nuclide )
+  MakeDrfCalc::SourceSpec spec;
+  spec.nuclide = m_nuclide;
+  spec.activity = enteredActivity();
+
+  const double frac_uncert = fractionalActivityUncertainty();
+  if( frac_uncert > 0.0 )
   {
-    //m_nuclide->symbol == 'U235m2'
-    const size_t numpos = m_nuclide->symbol.find_first_of("0123456789");
-    assert( numpos != string::npos );
-    string numbers = m_nuclide->symbol.substr(numpos);  //235m2
-    string meta;
-    const size_t metapos = numbers.find_first_not_of("0123456789");
-    if( metapos != string::npos )
+    spec.activityUncert = frac_uncert;
+    spec.activityUncertIsFraction = true;
+    spec.coverageFactor = 1.0;
+  }
+
+  if( m_nuclide && m_useAgeInfo->isChecked() )
+  {
+    const WDate assayDate = m_assayDate->date();
+    if( !assayDate.isValid() )
+      throw runtime_error( "Assay date invalid" );
+
+    spec.referenceTime = SpecUtils::time_from_string( assayDate.toString("yyyy-MM-dd").toUTF8().c_str() );
+    spec.referenceHasTimeOfDay = false;
+
+    // As #ageAtSpectrumTime reads the age at assay: blank is zero
+    if( !PeakDef::ageFitNotAllowed( m_nuclide ) )
     {
-      meta = numbers.substr(metapos);  //m2
-      numbers = numbers.substr(0,metapos); //235
+      string age = m_sourceAgeAtAssay->text().toUTF8();
+      SpecUtils::trim( age );
+      spec.ageAtReference = 0.0;
+      if( !age.empty() && (age.find_first_not_of("+-0.") != string::npos) )
+        spec.ageAtReference = PhysicalUnitsLocalized::stringToTimeDurationPossibleHalfLife( age, m_nuclide->halfLife );
     }
-    
-    answer = numbers + m_nuclide->symbol.substr(0,numpos) + meta;
-  }//if( m_nuclide )
-  
-  if( !answer.empty() )
-    answer += ",";
-  
-  const double activity = activityAtSpectrumTime();
-  const bool useCi = !UserPreferences::preferenceValue<bool>( "DisplayBecquerel", InterSpec::instance() );
-  answer += PhysicalUnits::printToBestActivityUnits(activity,5,useCi);
-  
+  }//if( aging is used )
+
+  if( !m_distanceEdit->isHidden() )
+  {
+    spec.distance = distance();
+    spec.distanceUncert = distanceUncertainty();
+  }
+
   if( m_shieldingSelect && m_useShielding->isChecked() )
   {
-    double an = 14, ad = 0.0;
     if( m_shieldingSelect->isGenericMaterial() )
     {
       if( !m_shieldingSelect->atomicNumberEdit()->text().empty()
          && !m_shieldingSelect->arealDensityEdit()->text().empty() )
       {
-        an = m_shieldingSelect->atomicNumber();
-        ad = m_shieldingSelect->arealDensity();
+        spec.shieldAtomicNumber = m_shieldingSelect->atomicNumber();
+        spec.shieldArealDensity = m_shieldingSelect->arealDensity();
+      }
+    }else if( const std::shared_ptr<const Material> mat = m_shieldingSelect->material() )
+    {
+      spec.shieldMaterial = mat->name;
+      spec.shieldThickness = m_shieldingSelect->thickness();
+    }
+  }//if( user is using shielding )
+
+  // What the inputs cannot show of a source read from a file, kept while the inputs it would come
+  //  from are as they were set: a re-saved file then says what the original did.  Another activity or
+  //  reference date is another certificate, so its note (a certificate number, say) goes too.
+  if( m_loadedSpec && (m_loadedSpec->nuclide == spec.nuclide) )
+  {
+    const MakeDrfCalc::SourceSpec &loaded = *m_loadedSpec;
+    const auto day_of = []( const std::optional<SpecUtils::time_point_t> &t ) -> string {
+      return t ? SpecUtils::to_extended_iso_string( *t ).substr( 0, 10 ) : string();
+    };
+
+    // The activity input shows 8 digits, and the percentage three decimals at most
+    const bool same_activity = (fabs( spec.activity - loaded.activity )
+                                <= 1.0E-6 * std::max( fabs( spec.activity ), fabs( loaded.activity ) ));
+    const bool same_day = (day_of( spec.referenceTime ) == day_of( loaded.referenceTime ));
+
+    if( same_activity && same_day )
+    {
+      spec.activity = loaded.activity;
+      spec.note = loaded.note;
+
+      if( fabs( 100.0*(spec.fracActivityUncert() - loaded.fracActivityUncert()) ) < 6.0E-4 )
+      {
+        spec.activityUncert = loaded.activityUncert;
+        spec.activityUncertIsFraction = loaded.activityUncertIsFraction;
+        spec.coverageFactor = loaded.coverageFactor;
+      }
+
+      if( spec.referenceTime && loaded.referenceHasTimeOfDay )
+      {
+        spec.referenceTime = loaded.referenceTime;
+        spec.referenceHasTimeOfDay = true;
+      }
+    }//if( the same certificate )
+  }//if( the source was read from a file )
+
+  return spec;
+}//toSourceSpec()
+
+
+std::string MakeDrfSrcDef::measurementDateIso() const
+{
+  if( !m_nuclide || !m_useAgeInfo->isChecked() )
+    return "";
+
+  const WDate date = m_drfMeasurementDate->date();
+  return date.isValid() ? date.toString( "yyyy-MM-dd" ).toUTF8() : string();
+}//measurementDateIso()
+
+
+void MakeDrfSrcDef::setFromSourceSpec( const MakeDrfCalc::SourceSpec &spec )
+{
+  m_loadedSpec = std::make_shared<const MakeDrfCalc::SourceSpec>( spec );
+
+  // As many digits as it takes for the fit to be as it was - more than a person would type, when
+  //  the value is not a round one - but no zeros that say nothing: "20.500000 cm" is "20.5 cm".
+  const auto no_trailing_zeros = []( const string &text ) -> string {
+    const string trimmed = std::regex_replace( text, std::regex( "(\\.\\d*?)0+(?=\\D|$)" ), "$1" );
+    return std::regex_replace( trimmed, std::regex( "\\.(?=\\D|$)" ), "" );
+  };//no_trailing_zeros lambda
+
+  if( spec.distance > 0.0 )
+  {
+    m_distanceEdit->setText( PhysicalUnits::printToBestLengthUnitsCompact( spec.distance, 9 ) );
+    m_distanceUncertEdit->setText( (spec.distanceUncert > 0.0)
+                                   ? PhysicalUnits::printToBestLengthUnitsCompact( spec.distanceUncert, 9 ) : string() );
+  }
+
+  if( spec.activity > 0.0 )
+  {
+    // In the units it is the rounder number in: 390.2 kBq is not better read as 10.5459459 uCi
+    const bool useCi = !UserPreferences::preferenceValue<bool>( "DisplayBecquerel", InterSpec::instance() );
+    const string preferred = no_trailing_zeros( PhysicalUnits::printToBestActivityUnits( spec.activity, 8, useCi ) );
+    const string other = no_trailing_zeros( PhysicalUnits::printToBestActivityUnits( spec.activity, 8, !useCi ) );
+    m_activityEdit->setText( (other.size() < preferred.size()) ? other : preferred );
+  }
+
+  const double percent_uncert = 100.0 * spec.fracActivityUncert();
+  if( fabs( 10.0*percent_uncert - std::round( 10.0*percent_uncert ) ) > 1.0E-6 )
+    m_activityUncertainty->setDecimals( 3 );
+  m_activityUncertainty->setValue( percent_uncert );
+
+  const bool ages = (m_nuclide && !PeakDef::ageFitNotAllowed( m_nuclide ));
+  if( m_nuclide && spec.referenceTime )
+  {
+    const string when = SpecUtils::to_extended_iso_string( *spec.referenceTime ).substr( 0, 10 );
+    m_useAgeInfo->setChecked( true );
+    m_assayDate->setDate( WDate::fromString( WString::fromUTF8(when), "yyyy-MM-dd" ) );
+    // An age that was not given is left as this tool starts it: the typical age, as it is assumed
+    //  wherever else it is not given (MakeDrfCalc::typicalAgeAtAssay) - it matters: the U x-rays
+    //  an Am-241 source grows in a percent of in a decade sit in peaks of its own lines.
+    if( ages && (spec.ageAtReference >= 0.0) )
+      m_sourceAgeAtAssay->setText( no_trailing_zeros(
+                                PhysicalUnitsLocalized::printToBestTimeUnits( spec.ageAtReference, 6 ) ) );
+
+    // As #useAgeInfoUserToggled, but for telling anyone
+    m_table->rowAt(sm_assay_date_row)->setHidden( false );
+    m_table->rowAt(sm_spec_date_row)->setHidden( false );
+    m_table->rowAt(sm_age_at_assay_row)->setHidden( !ages );
+    m_table->rowAt(sm_decayed_info_row)->setHidden( false );
+    m_assayDate->setDisabled( false );
+    m_drfMeasurementDate->setDisabled( false );
+    m_sourceInfoAtMeasurement->setDisabled( false );
+    m_sourceAgeAtAssay->setDisabled( false );
+    m_assayDate->dateValidator()->setMandatory( true );
+    m_drfMeasurementDate->dateValidator()->setMandatory( true );
+    updateActivityLabel();
+  }else if( ages && (spec.ageAtReference >= 0.0) )
+  {
+    setAgeAtMeas( spec.ageAtReference );
+  }
+
+  try
+  {
+    if( !spec.shieldMaterial.empty() )
+    {
+      m_shieldingSelect->setMaterialNameAndThickness( spec.shieldMaterial,
+                                PhysicalUnits::printToBestLengthUnitsCompact( spec.shieldThickness, 9 ) );
+      m_useShielding->setChecked();
+      m_shieldingSelect->setHidden( false );
+    }else if( (spec.shieldAtomicNumber >= 1.0) && (spec.shieldArealDensity > 0.0) )
+    {
+      m_useShielding->setChecked();
+      m_shieldingSelect->setHidden( false );
+      m_shieldingSelect->setAtomicNumberAndArealDensity( spec.shieldAtomicNumber, spec.shieldArealDensity );
+    }
+  }catch( std::exception &e )
+  {
+    cerr << "MakeDrfSrcDef::setFromSourceSpec: could not set shielding: " << e.what() << endl;
+  }
+
+  validate();
+  updateAgedText();
+}//setFromSourceSpec(...)
+
+
+std::string MakeDrfSrcDef::toGadrasLikeSourceString() const
+{
+  MakeDrfCalc::SourceRemarkInput src;
+  src.nuclide = m_nuclide;
+  src.activity = activityAtSpectrumTime();
+  src.useCurie = !UserPreferences::preferenceValue<bool>( "DisplayBecquerel", InterSpec::instance() );
+  
+  if( m_shieldingSelect && m_useShielding->isChecked() )
+  {
+    src.hasShielding = true;
+    if( m_shieldingSelect->isGenericMaterial() )
+    {
+      if( !m_shieldingSelect->atomicNumberEdit()->text().empty()
+         && !m_shieldingSelect->arealDensityEdit()->text().empty() )
+      {
+        src.shieldAtomicNumber = m_shieldingSelect->atomicNumber();
+        src.shieldArealDensity = m_shieldingSelect->arealDensity();
       }
     }else
     {
       std::shared_ptr<const Material> mat = m_shieldingSelect->material();
       if( mat )
       {
-        an = mat->massWeightedAtomicNumber();
-        ad = mat->density * m_shieldingSelect->thickness();
+        src.shieldAtomicNumber = mat->massWeightedAtomicNumber();
+        src.shieldArealDensity = mat->density * m_shieldingSelect->thickness();
       }//if( mat )
     }//if( shield->isGenericMaterial() ) / else
-    
-    answer += "{" + std::to_string(an) + "," + std::to_string(ad) + "}";
   }//if( user is using shielding )
   
   const bool mayEvolve = (m_nuclide && !PeakDef::ageFitNotAllowed(m_nuclide));
   const double age = ageAtSpectrumTime();
   if( mayEvolve && age >= 0.0 )
-    answer += " Age=" + PhysicalUnitsLocalized::printToBestTimeUnits(age);
+    src.ageText = PhysicalUnits::printToBestTimeUnits( age );  //English units: GADRAS, and the file's readers, read them
   
   try
   {
-    const double dist = distance();
-    if( dist > 0.0 )
-      answer += " Distance=" + PhysicalUnits::printToBestLengthUnits( dist, 6 );
+    // A fixed geometry has no distance (and distance() asserts against being asked)
+    src.distance = m_distanceEdit->isHidden() ? 0.0 : distance();
+    src.distanceUncert = distanceUncertainty();
   }catch( std::exception &e )
   {
     // Fixed geometry or something
   }
   
-  return answer;
+  return MakeDrfCalc::gadrasLikeSourceString( src );
 }//std::string toGadrasLikeSourceString() const
 
 

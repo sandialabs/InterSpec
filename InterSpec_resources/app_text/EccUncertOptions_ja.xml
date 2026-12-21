@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<messages>
+  <!-- euo- is short for EccUncertOptions -->
+
+  <message id="euo-import-cb">ISOCS 不確かさをインポート</message>
+  <message id="euo-mode-label">相関成分（エネルギー間）:</message>
+  <message id="euo-mode-fully-corr">完全相関</message>
+  <message id="euo-mode-gaussian">ガウス型（対数エネルギー）</message>
+  <message id="euo-mode-uncorr">無相関</message>
+  <message id="euo-corrlen-label">相関長:</message>
+  <message id="euo-example-title">効果の例</message>
+  <message id="euo-example-e1">E&#8321; (keV)</message>
+  <message id="euo-example-e2">E&#8322; (keV)</message>
+  <message id="euo-example-rho">相関</message>
+  <message id="euo-tt-mode"><p>不確かさの<b>相関</b>成分（ISOCS .ecc ファイルのベースライン（&quot;%err&quot;）、
+    または表示されている場合は「相関 %」列）が、エネルギー間でどのように振る舞うかを設定します。
+    これは系統的なモデル化/ジオメトリの不確かさであるため、あるエネルギーで効率が（たとえば）5% 高ければ、
+    近いエネルギーでも高くなる傾向があります。その「近い」がどこまで及ぶかを、
+    ここで設定します。</p>
+    <ul>
+    <li><b>完全相関</b> - すべてのエネルギーで一緒に変動します
+    （相関 &#961;&#8776;1）。これは GENIE が ISOCS 不確かさを扱う方法であり、
+    デフォルトです。</li>
+    <li><b>ガウス型（対数エネルギー）</b> - 相関は ln(エネルギー) の差に応じて
+    滑らかに減少し、その度合いは下の相関長で制御されます。</li>
+    <li><b>無相関</b> - 各エネルギーの相関成分も、結局は互いに独立として扱います
+    （異なるエネルギー間で &#961;=0）。</li>
+    </ul>
+    <p><b>無相関</b>成分（ISOCS のモンテカルロ収束（&quot;%cnvrg&quot;）、
+    または「非相関 %」列）には影響しません。これは定義上、
+    エネルギー間で独立です。</p></message>
+  <message id="euo-tt-corrlen"><p>「ガウス型（対数エネルギー）」相関を選択したときに使用する、自然対数エネルギー単位でのガウス相関長です。
+    2つのエネルギー間の相関は
+    &#961; = exp(-&#189;&#183;((ln E&#8321; - ln E&#8322;)/L)&#178;) です。</p>
+    <p>たとえば L=0.35 の場合、e 倍（&#8776;2.72）離れた2つのエネルギーの
+    相関は exp(-1/(2&#183;0.35&#178;))&#8776;0.02 ですが、10% 離れたエネルギーの
+    相関は &#8776;0.96 です。値を大きくすると、不確かさのエネルギー間の相関が強くなります。</p></message>
+</messages>

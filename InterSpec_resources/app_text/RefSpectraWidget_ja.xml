@@ -3,7 +3,9 @@
   <!-- rs- is short for Reference Spectra -->
   <message id="rs-dialog-title">参照スペクトル</message>
   <message id="rs-show-foreground">フォアグラウンド表示</message>
+  <message id="rs-show-foreground-portrait">比較</message>
   <message id="rs-show-background">バックグラウンド</message>
+  <message id="rs-show-background-portrait">背景</message>
   <message id="rs-load-background">バックグラウンドを読み込む</message>
   <message id="rs-load-background-portrait">+バックグラウンド</message>
   <message id="rs-tt-add-dir-btn">参照スペクトルを開くディレクトリを追加。</message>
@@ -21,6 +23,7 @@
       その中にスペクトルを含むサブディレクトリを追加することで、独自の参照スペクトルディレクトリを追加することもできます）
     </div>
   </message>
+  <message id="rs-package-set">{1} ({2})</message>
   <message id="rs-some-dirs-removed">{1}ディレクトリは利用できなくなり、削除されました。</message>
   <message id="rs-dir-added-successfully">パス'{1}'を追加しました。</message>
   <message id="rs-show-as">読み込み方法</message>

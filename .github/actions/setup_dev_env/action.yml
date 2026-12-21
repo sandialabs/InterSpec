@@ -1,6 +1,42 @@
 name: Build InterSpec Dependencies
 description: Sets up build environment, and builds InterSpec dependencies
 
+# ------------------------------------------------------------------------------------------------
+# This is the Windows dependency-prefix action.  It follows the same rules as the `build-linux`
+# job in build_app.yml and .github/actions/macos_deps_prefix:
+#   - Cache the dependency *prefix*, never a build directory.
+#   - Key over every input, and assert the hashed file exists - hashFiles() returns "" when it
+#     matches nothing, which would silently turn the key into a constant.
+#   - No `restore-keys`.  An ABI-incompatible near-miss is worse than a rebuild.
+#   - Split restore/save, so the save is gated on both cache-miss and success().
+#   - Verify on a cache HIT as well as a miss, since gating the save cannot catch a bad *restore*.
+# ------------------------------------------------------------------------------------------------
+
+inputs:
+  install_sccache:
+    description: >
+      Pass 'false' to skip the sccache setup.  A job that only builds the dependency prefix
+      compiles none of InterSpec's own code, so an sccache entry there is pure cache-budget burn.
+    required: false
+    default: 'true'
+  cache_family:
+    description: >
+      Names this job's sccache, which is kept as `sccache-<cache_family>-<timestamp>` entries; each
+      run restores the newest entry of its family.  Give every job that compiles a different set of
+      objects its own family, and never let one family be a string prefix of another (restore and
+      the prune-caches job both match by prefix).  Required whenever sccache is set up: there is no
+      default, so two jobs can not end up sharing one family by omission.
+    required: false
+    default: ''
+
+outputs:
+  prefix-dir:
+    description: Absolute path of the dependency prefix.
+    value: ${{ steps.paths.outputs.prefix-dir }}
+  cache-hit:
+    description: "'true' when the prefix was restored from cache rather than built."
+    value: ${{ steps.cache-deps.outputs.cache-hit }}
+
 runs:
   using: "composite"
   steps:
@@ -12,67 +48,164 @@ runs:
     # Get CMake, see https://github.com/marketplace/actions/get-cmake
     - name: get-cmake
       uses: lukka/get-cmake@v3.24.3
-      
-    #Now go to using: https://github.com/marketplace/actions/run-cmake     
-    - name: Print some info
-      shell: cmd
-      run: | 
-        echo "The job was automatically triggered by a ${{ github.event_name }} event."
-        echo "This job is now running on a ${{ runner.os }} server hosted by GitHub"
-        echo "Building branch ${{ github.ref }} of repository ${{ github.repository }}."
-        echo "The ${{ github.repository }} repository has been cloned to the runner."
-        echo "The files in the repository:
-        ls ${{ github.workspace }}
-  
-  # TODO: the below needs an if to only run on windows
-    - name: Cache Windows Dependencies
-      if: runner.os == 'Windows'
-      id: cache-deps
-      uses: actions/cache@v3
-      with:
-        path: '${{runner.temp}}/install'
-        key: ${{ runner.os }}-dependencies-${{ hashFiles('**/dep_build_msvc2022.bat') }}
-    
-# TODO: dep_build_msvc2022.bat seems to work just fine from PowerShell, so we should really switch to just always using that to be consistent across platforms
-    - name: Build dependencies on windows
-      shell: cmd
-      if: steps.cache-deps.outputs.cache-hit != 'true' && runner.os == 'Windows'
-      working-directory: ${{runner.temp}}
-      run: |
-        echo github.event.action: ${{ github.event.action }}
-        echo github.event_name: ${{ github.event_name }}
-        echo github.workflow: ${{ github.workflow }}
-        ${{ github.workspace }}\target\patches\dep_build_msvc2022.bat "${{runner.temp}}\dep_build" "${{runner.temp}}\install"
 
-
-# Note: each checkout sets each files timestamps to current time, so we will use sccache action
-#       but after building the dependencies
-    - name: Ccache for gh actions
-      uses: hendrikmuhs/ccache-action@v1.2.7
-      with: 
-        key: sccache-${{ github.job }}-${{ runner.os }}
-        # key: sccache-${{ github.job }}-${{ runner.os }}-${{ hashFiles('**/CMakeLists.txt') }}
-        max-size: 10G
-        variant: sccache
-        append-timestamp: false
-        verbose: 2
-        
-    - name: List files in prefix
+    # pwsh, not bash: RUNNER_TEMP is a native `C:\...` path, and mixing it with `/` separators
+    # inside Git Bash produces paths that mostly work and occasionally do not.
+    - name: Define dependency paths
+      id: paths
       shell: pwsh
       run: |
-        echo "In Install"
-        ls '${{runner.temp}}/install'
-        echo "In Install/lib"
-        ls '${{runner.temp}}/install/lib'
-        echo "In Install/include"
-        ls '${{runner.temp}}/install/include'
-        echo "In Install/bin"
-        ls '${{runner.temp}}/install/bin'
-        echo github.event.action: ${{ github.event.action }}
-        echo github.event_name: ${{ github.event_name }}
-        echo github.workflow: ${{ github.workflow }}
+        # -Encoding utf8 explicitly: the runner parses GITHUB_OUTPUT as UTF-8, and Out-File's
+        # default encoding differs between Windows PowerShell and pwsh.
+        "build-dir=$env:RUNNER_TEMP\dep_build" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+        "prefix-dir=$env:RUNNER_TEMP\install"  | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
 
+    - name: Compute the dependency cache key
+      id: deps-key
+      shell: bash
+      env:
+        # An explicit path, NOT '**/dep_build_msvc2022.bat'.  A `**/` pattern matches on basename
+        # alone, so it is blind to the file moving between directories - which is exactly what
+        # happened when target/patches was renamed to target/dep_build.
+        DEPS_HASH: ${{ hashFiles('target/dep_build/dep_build_msvc2022.bat') }}
+      run: |
+        set -euo pipefail
+        if [ ! -f "target/dep_build/dep_build_msvc2022.bat" ]; then
+          echo "::error::target/dep_build/dep_build_msvc2022.bat does not exist, so the cache key"
+          echo "::error::does not cover what it claims to."
+          exit 1
+        fi
+        if [ -z "${DEPS_HASH}" ]; then
+          echo "::error::hashFiles() matched nothing; the dependency cache key would be constant."
+          exit 1
+        fi
+        # `wt4-v1` is a literal, human-authored discriminator, and it is what actually keeps a
+        # master-branch (Wt 3.7.1) prefix from ever being restored on the Wt4 branch - a run on a
+        # feature branch can restore caches created on the default branch, so a colliding key
+        # would be silently honoured.  A content hash is not a discriminator: it collides the
+        # moment the file contents do.  Bump v1 when the prefix layout changes invisibly to the
+        # hash.
+        KEY="windows-deps-wt4-v1-msvc2022-${ImageOS:-unknown}-${DEPS_HASH}"
+        echo "key=${KEY}" >> "${GITHUB_OUTPUT}"
+        echo "Dependency cache key: ${KEY}"
 
+    - name: Restore the dependency prefix
+      id: cache-deps
+      uses: actions/cache/restore@v4
+      with:
+        path: ${{ steps.paths.outputs.prefix-dir }}
+        key: ${{ steps.deps-key.outputs.key }}
+        # Deliberately no restore-keys.
 
+    - name: Build dependencies on windows
+      # Never add `continue-on-error` here - it would make a failed build "succeed" and the save
+      # step below would cache a broken prefix.
+      shell: cmd
+      if: steps.cache-deps.outputs.cache-hit != 'true'
+      env:
+        DEP_BAT: ${{ github.workspace }}\target\dep_build\dep_build_msvc2022.bat
+        DEPS_BUILD_DIR: ${{ steps.paths.outputs.build-dir }}
+        DEPS_PREFIX_DIR: ${{ steps.paths.outputs.prefix-dir }}
+      run: |
+        if not exist "%DEP_BAT%" (
+          echo ::error::%DEP_BAT% does not exist.
+          exit /b 1
+        )
+        rem `shell: cmd` exits with the errorlevel of the LAST program it ran and has no
+        rem  fail-fast, so the failure has to be propagated explicitly.
+        call "%DEP_BAT%" "%DEPS_BUILD_DIR%" "%DEPS_PREFIX_DIR%" || exit /b 1
 
+    # Runs on a cache hit as well as a miss, so a bad *restore* is caught too - the one thing
+    # gating the save cannot do for us.
+    - name: Verify the dependency prefix
+      shell: pwsh
+      env:
+        PREFIX_DIR: ${{ steps.paths.outputs.prefix-dir }}
+      run: |
+        $ErrorActionPreference = "Stop"
+        $prefix = $env:PREFIX_DIR
+        $sentinel = Join-Path $prefix ".interspec_deps_complete"
+        if ( -Not (Test-Path $sentinel) ) {
+          Write-Output "::error::$prefix has no completion sentinel - it is not a usable prefix."
+          if (Test-Path $prefix) { Get-ChildItem $prefix }
+          exit 1
+        }
+        Write-Output "### prefix provenance ###"
+        Get-Content $sentinel
 
+        # Wt bakes absolute paths into its installed CMake config files and into CONFIGDIR, so a
+        # prefix restored to a different path than it was built at is broken in ways that would
+        # otherwise only surface at link or run time.  This is not hypothetical on Windows:
+        # RUNNER_TEMP on windows-2022 moved from D:\ to C:\ in June 2025.
+        $recorded = ((Get-Content $sentinel) -match '^prefix_path=' | Select-Object -First 1) -replace '^prefix_path=', ''
+        if ( $recorded.TrimEnd('\').ToLower() -ne $prefix.TrimEnd('\').ToLower() ) {
+          Write-Output "::error::prefix was built at '$recorded' but restored to '$prefix'."
+          exit 1
+        }
+
+        $required = @(
+          # wttest is for the stdio MCP server (target/mcp_stdio), which hosts its session with it.
+          "lib\wt.lib", "lib\wthttp.lib", "lib\wttest.lib", "lib\wtdbo.lib", "lib\wtdbosqlite3.lib",
+          "lib\WebView2LoaderStatic.lib", "include\Wt\WObject.h",
+          # wxWidgets installs its libraries here; target/wxwidgets is configured with
+          # -DwxWidgets_LIB_DIR="$prefix/lib/vc_x64_lib".
+          "lib\vc_x64_lib"
+        )
+        foreach ($f in $required) {
+          if ( -Not (Test-Path (Join-Path $prefix $f)) ) {
+            Write-Output "::error::$f is missing from the dependency prefix."
+            exit 1
+          }
+        }
+
+        $bytes = (Get-ChildItem $prefix -Recurse -File | Measure-Object -Property Length -Sum).Sum
+        Write-Output ("Prefix size: {0:N1} GB" -f ($bytes / 1GB))
+
+    - name: Save the dependency prefix
+      # Implicitly `if: success()`, so a failed dependency build or a failed verification never
+      # gets committed to the cache.
+      if: steps.cache-deps.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ${{ steps.paths.outputs.prefix-dir }}
+        key: ${{ steps.deps-key.outputs.key }}
+
+    # Several GB of boost/Wt/Ceres/wxWidgets build trees that nothing downstream reads.
+    - name: Reclaim the dependency build directory
+      if: always() && steps.cache-deps.outputs.cache-hit != 'true'
+      shell: pwsh
+      run: |
+        if (Test-Path "${{ steps.paths.outputs.build-dir }}") {
+          Remove-Item "${{ steps.paths.outputs.build-dir }}" -Recurse -Force -ErrorAction SilentlyContinue
+        }
+
+    # sccache is content-addressed (it hashes the preprocessed source and the command line), so it
+    #  is immune to actions/checkout rewriting every mtime, and can never hand back a stale object.
+    #
+    # The key carries no commit SHA: ccache-action appends a timestamp when saving, and restores the
+    #  newest entry whose key starts with `sccache-<key>-` - so each run starts from the previous
+    #  run's cache.  (With the SHA in the key, as before, no run could ever hit another commit's.)
+    #  The prune-caches job in build_wt4_edge.yml deletes all but the newest entry of each family.
+    #
+    # Pinned by commit to v1.2.24 (2026-08-31); v1.2.7 used a cache-service API GitHub has since
+    #  retired, so it could neither restore nor save.  `install: binary` makes it install its own
+    #  sha256-checked sccache (0.17.0) rather than whatever a package manager has newest.
+    - name: Check the sccache family is named
+      if: inputs.install_sccache != 'false' && inputs.cache_family == ''
+      shell: bash
+      run: |
+        echo "::error::setup_dev_env needs a cache_family input (see its description) when it sets up sccache."
+        exit 1
+
+    # An optimization only: if this fails (e.g. the download), the callers configure without sccache.
+    - name: sccache for gh actions
+      if: inputs.install_sccache != 'false'
+      continue-on-error: true
+      uses: hendrikmuhs/ccache-action@f09c25b45002a07be2955cbe52e8cee55643f89d # v1.2.24
+      with:
+        key: ${{ inputs.cache_family }}
+        # Well under the 10 GB per-repo cache budget; a full Release build is a few hundred MB.
+        max-size: 2G
+        variant: sccache
+        install: binary
+        verbose: 2

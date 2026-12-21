@@ -31,9 +31,20 @@
 #include <sstream>
 #include <stdexcept>
 
+#include <boost/version.hpp>
+#if( BOOST_VERSION >= 108800 )
+// Boost 1.88 made Process v2 the default; this code uses the v1 API, which this define puts back
+//  into the boost::process namespace.
+#define BOOST_PROCESS_VERSION 1
+#include <boost/process/v1.hpp>
+#if( defined(_WIN32) )
+#include <boost/process/v1/windows.hpp>
+#endif
+#else
 #include <boost/process.hpp>
 #if( defined(_WIN32) )
 #include <boost/process/windows.hpp>
+#endif
 #endif
 #include <boost/filesystem.hpp>
 
@@ -48,6 +59,8 @@
 
 #include "InterSpec/PeakDef.h"
 #include "InterSpec/PeakFit.h"
+#include "InterSpec/PeakFitUtils.h"
+#include "InterSpec/PeakFitDetPrefs.h"
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/FarmAnalysis.h"
@@ -67,7 +80,7 @@ namespace Farm
 std::vector<std::shared_ptr<const PeakDef>> perform_peak_search(
     const std::shared_ptr<const SpecUtils::Measurement> &foreground,
     const std::shared_ptr<const DetectorPeakResponse> &drf,
-    const bool is_hpge,
+    const std::shared_ptr<const PeakFitDetPrefs> &fit_prefs,
     SpecFileInfoToQuery &info )
 {
   info.farm_peaks_json.clear();
@@ -80,6 +93,10 @@ std::vector<std::shared_ptr<const PeakDef>> perform_peak_search(
     std::shared_ptr<std::deque<std::shared_ptr<const PeakDef>>> existing_peaks
         = std::make_shared<std::deque<std::shared_ptr<const PeakDef>>>();
 
+    // Make sure the search has a known detector type (it would otherwise use low-res defaults)
+    const std::shared_ptr<const PeakFitDetPrefs> prefs
+        = PeakFitUtils::prefs_with_effective_det_type( fit_prefs, foreground, nullptr );
+
     // Use single-threaded for batch processing stability
     std::vector<std::shared_ptr<const PeakDef>> peaks =
         ExperimentalAutomatedPeakSearch::search_for_peaks(
@@ -87,7 +104,7 @@ std::vector<std::shared_ptr<const PeakDef>> perform_peak_search(
             drf,
             existing_peaks,
             true,   // singleThreaded - important for batch processing
-            is_hpge );
+            prefs );
 
     // Serialize peaks to JSON array
     nlohmann::json peaks_array = nlohmann::json::array();
@@ -353,7 +370,7 @@ EnrichmentResults run_relact_isotopics(
     const std::vector<std::shared_ptr<const PeakDef>> &peaks,
     const std::string &options_xml_path,
     const std::shared_ptr<const DetectorPeakResponse> &drf,
-    MaterialDB *materialDB )
+    const std::shared_ptr<const PeakFitDetPrefs> &fit_prefs )
 {
   EnrichmentResults result;
   result.analysis_program = "RelActCalcAuto";
@@ -394,10 +411,14 @@ EnrichmentResults run_relact_isotopics(
     }
 
     RelActCalcAuto::Options options;
-    options.fromXml( opts_node, materialDB );
+    options.fromXml( opts_node );
+
+    const std::shared_ptr<const PeakFitDetPrefs> prefs
+        = PeakFitUtils::prefs_with_effective_det_type( fit_prefs, foreground, nullptr );
+    const PeakFitUtils::CoarseResolutionType det_type = prefs->m_det_type;
 
     const RelActCalcAuto::RelActAutoSolution solution = RelActCalcAuto::solve(
-        options, foreground, background, drf, peaks, nullptr );
+        options, foreground, background, drf, peaks, det_type, nullptr, prefs );
 
     if( solution.m_status != RelActCalcAuto::RelActAutoSolution::Status::Success )
     {

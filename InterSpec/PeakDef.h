@@ -26,13 +26,17 @@
 #include "InterSpec_config.h"
 
 #include <map>
+#include <array>
+#include <cmath>
 #include <memory>
 #include <vector>
 #include <utility>
 #include <assert.h>
+#include <optional>
+#include <algorithm>
 #include <stdexcept>
 
-#include <Wt/WColor>
+#include <Wt/WColor.h>
 
 #include "InterSpec/ReactionGamma.h"
 
@@ -56,6 +60,32 @@ namespace rapidxml
 }//namespace rapidxml
 
 
+/** The text labels the spectrum charts can show above each peak.
+
+ Headers that only pass this type around can forward declare it, as
+ `enum class PeakLabelType : int;`, rather than including this header.
+
+ The values are bit positions in `UserState::showingPeakLabels` (saved app states; see
+ `InterSpec::saveStateToDb(...)`), so must not be changed.
+ */
+enum class PeakLabelType : int
+{
+  /** The label the user gave the peak. */
+  ShowPeakUserLabel = 0,
+
+  /** The peak mean, e.g., "661.66 keV". */
+  ShowPeakEnergyLabel = 1,
+
+  /** The nuclide, x-ray, or reaction the peak is assigned to. */
+  ShowPeakNuclideLabel = 2,
+
+  /** The energy of the assigned source gamma, appended to `ShowPeakNuclideLabel`. */
+  ShowPeakNuclideEnergies = 3,
+
+  NumPeakLabels = 4
+};//enum class PeakLabelType
+
+
 /**
  
  TODO: When PeakDefs are copied, their continuum still points to the same PeakContinuum object,
@@ -63,6 +93,17 @@ namespace rapidxml
        This is currently necessary since multiple PeakDefs can share a PeakContinuum.  To fix this
        a ROI (e.g., continuum) should own the peaks, not the other way around
  */
+
+
+/** When set to 1, the data-based step continuums (FlatStep, LinearStep, BiLinearStep) subtract
+ the minimum channel count in the ROI before forming the CDF, concentrating the step shape
+ around the peak rather than the flat continuum.  When 0, the old, pre 20260227 behavior of using raw data
+ counts for the CDF is used.
+ 
+ The visual or area difference on a range of example peaks seems pretty minimal.
+ */
+#define PEAK_CONTINUUM_DATA_STEP_SUBTRACT 1
+
 struct PeakContinuum
 {
   enum OffsetType : int
@@ -99,13 +140,47 @@ struct PeakContinuum
     /** Two parameters; first gives offset as #OffsetType::Constant, with the second parameter giving change in dy (density of counts
      per keV) between the left and right side of the ROI - the change in count density varies across the ROI as the fraction of data in the
      ROI up to that point (if that makes any sense).
+
+     This distribution comes from section 5.3.4 ("Subtraction of Smoothed-Step Compton Continuum") of
+     Passive nondestructive assay of nuclear materials (NUREG/CR-5550; LA-UR-90-732), https://doi.org/10.2172/5428834,
+     which cites its origin as: R. Gunnink, “Computer Techniques for Analysis of Gamma-Ray Spectra" LLNL UCRL-80297 (1978).
      */
     FlatStep,
     
     LinearStep,
     
     BiLinearStep,
-    
+
+    /** Like FlatStep, but uses the CDF of the peaks in the ROI to define the step shape,
+     rather than the cumulative data histogram.  This avoids circular dependence on the data
+     being fit, producing cleaner step shapes especially for low-statistics spectra.
+     Two parameters: the polynomial continuum term, and a step coefficient.
+     The step coefficient is fit by the non-linear optimizer and not by LLS.
+     */
+    FlatStepCDF,
+
+    /** Like LinearStep, but uses peak CDF for the step shape.
+     Three parameters: two polynomial continuum terms, and a step coefficient.
+     The step coefficient is fit by the non-linear optimizer and not by LLS.
+     */
+    LinearStepCDF,
+
+    /** Like BiLinearStep, but uses the CDF of the peaks in the ROI to blend from a left to a right
+     line, rather than the cumulative data histogram.  This avoids circular dependence on the data
+     being fit.
+
+     Parameterised as a linear continuum plus a *linearly varying* step coefficient:
+       density(E) = p0 + p1*E' + (s0 + s1*E')*SUM_j( amp_j * CDFbar_j(E) )
+     where E' is relative to the reference energy and CDFbar_j is peak j's ROI-anchored CDF.
+     This is algebraically the same family as blending two lines with the amplitude-weighted CDF
+     fraction, but it is *linear* in the peak amplitudes, so the amplitudes stay solvable by LLS
+     and the blend is amplitude-weighted without needing to know the amplitudes up front.
+
+     Four parameters: two polynomial terms solved by LLS, and two step coefficients fit by the
+     non-linear optimizer.
+     */
+    BiLinearStepCDF,
+
     /** A continuum is determined algorithmically for the entire spectrum; not recommended to use.
 
      It use the Sensitive Nonlinear Iterative Peak (SNIP) clipping algorithm to estimate the background.
@@ -119,14 +194,57 @@ struct PeakContinuum
   /** The `WString::tr` key to use to render text appropriate for use as a label for the continuum type in the gui. */
   static const char *offset_type_label_tr( const OffsetType type );
   
-  /** Returns string to be used for XML or JSON identification of continuum type. */
+  /** Returns string to be used for XML or JSON identification of continuum type.
+
+   Note: for backwards compatibility of saved files, Quadratic is spelled "Quardratic"; for
+   interfaces without that constraint (e.g., LLM tools), use #offset_type_name instead.
+   */
   static const char *offset_type_str( const OffsetType type );
+
+  /** Same as #offset_type_str, except Quadratic is spelled correctly. */
+  static const char *offset_type_name( const OffsetType type );
   
-  /** Returns the number of parameters for a specified offset type. */
+  /** Returns the total number of parameters for a specified offset type.
+   For the CDF step types this includes the step coefficients that are optimized by non-linear
+   solvers: FlatStepCDF returns 2 (1 polynomial + 1 step), LinearStepCDF 3 (2 + 1), and
+   BiLinearStepCDF 4 (2 polynomial + 2 step).
+
+   @sa num_linear_fit_pars
+   */
   static size_t num_parameters( const OffsetType type );
-  
-  /** Returns true if continuum type is FlatStep, LinearStep, or BiLinearStep and otherwise false */
+
+  /** Returns the number of continuum parameters solved by the linear least-squares (LLS) system.
+   For non-CDF types, this is the same as num_parameters().
+   For the CDF step types this excludes the step coefficients, which are optimized by the
+   non-linear solver (Ceres/L-M) rather than the LLS: FlatStepCDF returns 1, LinearStepCDF
+   returns 2, and BiLinearStepCDF returns 2.
+
+   This is the value to pass to fit_amp_and_offset_imp() and fit_continuum() as the polynomial term count.
+
+   @sa num_parameters
+   @sa num_cdf_step_pars
+   */
+  static size_t num_linear_fit_pars( const OffsetType type );
+
+  /** Returns the number of peak-CDF step coefficients of the continuum type; i.e., the trailing
+   parameters that are bilinear with the peak amplitudes and so are fit by the non-linear solver
+   rather than the LLS.
+
+   Returns 0 for every non-CDF type, 1 for FlatStepCDF and LinearStepCDF, and 2 for
+   BiLinearStepCDF.  Always equals `num_parameters(type) - num_linear_fit_pars(type)`.
+
+   @sa num_parameters
+   @sa num_linear_fit_pars
+   */
+  static size_t num_cdf_step_pars( const OffsetType type );
+
+  /** Returns true if continuum type is FlatStep, LinearStep, BiLinearStep, FlatStepCDF, LinearStepCDF, or BiLinearStepCDF. */
   static bool is_step_continuum( const OffsetType type );
+
+  /** Returns true if continuum type uses the CDF of the peaks in the ROI to define the step,
+   i.e., FlatStepCDF, LinearStepCDF, or BiLinearStepCDF.
+   */
+  static bool is_peak_cdf_step_continuum( const OffsetType type );
   
   /** Throws exception if string does not match a string returned by #offset_type_str.
    @param str String to be tested.  Must not be a null pointer, but string does not need to be null terminated.
@@ -205,47 +323,70 @@ struct PeakContinuum
                                  const size_t num_lower_channels,
                                  const size_t num_upper_channels );
   
-  //offset_integral: returns the area of the continuum from x0 to x1.  If m_type
-  //  is NoOffset, then will return 0.  If a polynomial, then the integral of
-  //  the continuum density will be returned.  If globally defined continuum,
-  //  then the integral will be returned, using linear interpolation for
-  //  ranges not exactly on the bin edges.
-  //  If FlatStep, then data histogram is necessary
-  //  If possible, consider calling the other overload of this function to compute all
-  //  channels in the ROI in one function call, as it is a lot more efficient for stepped continua.
-  double offset_integral( const double x0, const double x1,
-                          const std::shared_ptr<const SpecUtils::Measurement> &data ) const;
-  
-  /** Computes the channel-by-channel continua for the entire ROI at once.
- 
-   Adds each channels continuum component to the `channels` array.
-   
-   For stepped continua, using this overload, rather than calling `offset_integral(double,double,data)` in
-   `PeakFitChi2Fcn::chi2(const double *)`, makes fitting peaks a factor of 5 faster! (and even makes fitting
-   peaks with linear continua 34% faster).
-   
-   \param energies Array of lower channel energies; must have at least one more entry than
-          `nchannel`.  For stepped continua (FlatStep, LinearStep, BiLinearStep), this must point
-          into the energy calibration energies array of `data`.
-   \param channels Channel count array integrals of Gaussian and Skew will be _added_ to (e.g.,
-          will not be zeroed); must have at least `nchannel` entries
-   \param nchannel The number of channels to do the integration over.
-   \param data The spectrum (only used for stepped continua).
+  /** Returns the area of the continuum from x0 to x1.
+
+   For non-CDF types (polynomial, data-step, external), roi_peaks is ignored but must still be
+   explicitly specified.
+   For CDF step types (FlatStepCDF, LinearStepCDF, BiLinearStepCDF), roi_peaks must point to all peaks sharing
+   this ROI's continuum.
+
+   @param data Spectrum data (needed for step types; may be nullptr for polynomial/external).
+   @param roi_peaks Array of pointers to all peaks in this ROI (nullptr only for non-CDF types).
+   @param num_peaks Number of entries in roi_peaks.
+
+   If possible, use the batch overload for all channels in a ROI, as it is much more efficient
+   for stepped continua.
    */
-   void offset_integral( const float *energies, double *channels, const size_t nchannel,
-                        const std::shared_ptr<const SpecUtils::Measurement> &data ) const;
-   
-  
-  
+  double offset_integral( const double x0, const double x1,
+                          const std::shared_ptr<const SpecUtils::Measurement> &data,
+                          const PeakDef * const *roi_peaks,
+                          const size_t num_peaks ) const;
+
+  /** Computes channel-by-channel continuum integrals for the entire ROI at once.
+
+   Adds each channels continuum component to the `channels` array.
+   Same semantics as the single-channel version regarding roi_peaks.
+
+   For stepped continua, using this overload rather than calling per-channel
+   makes fitting peaks a factor of 5 faster.
+
+   \param energies Array of lower channel energies; must have at least one more entry than
+          `nchannel`.  For data-based stepped continua, this must point into the energy
+          calibration energies array of `data`.
+   \param channels Channel count array integrals of continuum; will be _added_ to (e.g.,
+          will not be zeroed); must have at least `nchannel` entries.
+   \param nchannel The number of channels to do the integration over.
+   \param data Spectrum data (needed for step types; may be nullptr for polynomial/external).
+   \param roi_peaks Array of pointers to all peaks in this ROI (nullptr only for non-CDF types).
+   \param num_peaks Number of entries in roi_peaks.
+   */
+  void offset_integral( const float *energies, double *channels, const size_t nchannel,
+                        const std::shared_ptr<const SpecUtils::Measurement> &data,
+                        const PeakDef * const *roi_peaks,
+                        const size_t num_peaks ) const;
+
+  /** Convenience: single-channel with shared_ptr peak vector.
+   Extracts raw pointers and forwards to the primary overload.
+   */
+  double offset_integral( const double x0, const double x1,
+                          const std::shared_ptr<const SpecUtils::Measurement> &data,
+                          const std::vector<std::shared_ptr<const PeakDef>> &roi_peaks ) const;
+
+  /** Convenience: multi-channel with shared_ptr peak vector. */
+  void offset_integral( const float *energies, double *channels, const size_t nchannel,
+                        const std::shared_ptr<const SpecUtils::Measurement> &data,
+                        const std::vector<std::shared_ptr<const PeakDef>> &roi_peaks ) const;
+
+
   /** Returns true if a _valid_ polynomial, step, or external continuum type.
    Where valid polynomial and step continuums means any of the coefficients are non zero, not that they actually make sense.
    */
   bool parametersProbablySet() const;
-  
+
   //energyRangeDefined: returns if an energy range has explicitely been set
   bool energyRangeDefined() const;
-  
-  /** Returns true if Constant, Linear, Quadratic, Cubic, or FlatStep: */
+
+  /** Returns true if the continuum type has polynomial parameters, including step types. */
   bool isPolynomial() const;
   
   double lowerEnergy() const { return m_lowerEnergy; }
@@ -284,13 +425,61 @@ struct PeakContinuum
                                            const double old_reference_energy );
   bool operator==( const PeakContinuum &rhs ) const;
  
+  /** The serialization version of the peak/continuum format this InterSpec writes.
+
+   Version 1 adds "FlatStep", "LinearStep", and "BiLinearStep" continuum types.
+   Version 2 adds "FlatStepCDF", "LinearStepCDF", and "BiLinearStepCDF" continuum types.
+   Version 3 changes the "BiLinearStepCDF" definition to a form that covers the same shapes, but is
+   constructed to be better optimized.
+
+   The peak CSV has no version field of its own, so it tags affected `Continuum_Type` cells with
+   this number - see `PeakModel::csv_to_candidate_fit_peaks`.
+   */
+  static constexpr int sm_xmlSerializationVersion = 3;
+
   //toXml: XXX = does not support serializing of m_externalContinuum is pretty 
   //  bad currently!  Currently serializes a new continuum for each peak, even
   //  if they should be shared across peaks
   void toXml( rapidxml::xml_node<char> *parent, const int contId ) const;
+
+  /** Deserializes the continuum.
+
+   Continua written by an older InterSpec are brought up to the current parameter conventions here;
+   `node` must therefore still be attached to the document that holds the `<Peak>` nodes, since
+   converting a pre-version-3 BiLinearStepCDF needs its ROI's total peak area.
+   */
   void fromXml( const rapidxml::xml_node<char> *node, int &contId );
 
-  
+  /** Converts pre-version-3 `BiLinearStepCDF` coefficients, in-place, to the current convention.
+
+   Serialization versions 2 and earlier stored `BiLinearStepCDF` as two lines blended by an
+   amplitude-weighted CDF fraction, `(left_const, left_linear, right_const, right_linear)`; version
+   3 stores `(const, linear, step0, step1)` - the same family of shapes, but linear in the peak
+   amplitudes.  Both the XML (`fromXml`) and peak-CSV (`PeakModel::csv_to_candidate_fit_peaks`)
+   readers convert on read, so this is the single statement of that map.
+
+   @param values Four coefficients in the old convention; converted in place.  A no-op if not
+          exactly four.
+   @param uncertainties Zeroed in slots 2 and 3 if of length four - the old uncertainties were on
+          the right-hand line, not on a step, so they do not carry over.
+   @param total_amp `SUM_j( amp_j )` over the ROI's peaks.  A non-positive or non-finite value
+          drops the step (and is logged in developer-check builds), since it cannot be recovered.
+          Note that the CSV caller can only sum the peaks it retained: a row dropped because its
+          mean falls outside the spectrum being loaded against still contributed area when the file
+          was written, so the recovered step will be too large by that fraction.  The XML caller
+          reads the `<Peak>` nodes directly and does not have this limitation.
+   @param amp_cdf0 `SUM_j( amp_j * CDF_j(roi_lower) )`; the offset the un-anchored version-2 CDF
+          carried at the ROI's lower edge, which the ROI-anchored version-3 model does not.  It is
+          folded into the polynomial terms - skipping it shifts a skewed ROI by several percent.
+   @param context Names this continuum in the developer-check log, should `total_amp` be unusable;
+          e.g. its XML id, or its ROI for a CSV where there is no id.
+   */
+  static void convert_legacy_bilinear_step_cdf( std::vector<double> &values,
+                                                std::vector<double> &uncertainties,
+                                                const double total_amp,
+                                                const double amp_cdf0,
+                                                const std::string &context );
+
 #if( PERFORM_DEVELOPER_CHECKS )
   //equalEnough(...): tests whether the passed in PeakDef objects are
   //  equal, for most intents and purposes.  Allows some small numerical
@@ -300,6 +489,39 @@ struct PeakContinuum
 #endif
 
   
+private:
+  /** Non-CDF single-channel implementation (polynomial, data-step, external). */
+  double offset_integral_non_cdf( const double x0, const double x1,
+                                  const std::shared_ptr<const SpecUtils::Measurement> &data ) const;
+
+  /** Non-CDF multi-channel batch implementation. */
+  void offset_integral_non_cdf( const float *energies, double *channels, const size_t nchannel,
+                                const std::shared_ptr<const SpecUtils::Measurement> &data ) const;
+
+  /** Energies the peak-CDF step continua anchor their CDFs to.
+
+   Returns false when no ROI energy range is set, in which case callers should use the un-anchored
+   CDF (i.e. F0=0, F1=1).  Otherwise sets `lower`/`upper` to the channel edges containing the ROI
+   bounds when `data` is usable, and to the raw ROI bounds when it is not - `data` is optional
+   here, and must remain so.
+
+   The fitters cumulative-sum unit-area channel integrals across the ROI, giving
+   `CDF(center) - CDF(roi_lower)` saturating at the ROI's upper edge.  Anchoring the analytic CDF
+   the same way is what keeps the drawn continuum equal to the fitted one.
+   */
+  bool cdf_step_anchor_energies( const std::shared_ptr<const SpecUtils::Measurement> &data,
+                                 double &lower, double &upper ) const;
+
+  /** CDF step single-channel implementation. */
+  double offset_integral_cdf_step( const double x0, const double x1,
+                                   const std::shared_ptr<const SpecUtils::Measurement> &data,
+                                   const PeakDef * const *roi_peaks, const size_t num_peaks ) const;
+
+  /** CDF step multi-channel batch implementation. */
+  void offset_integral_cdf_step( const float *energies, double *channels, const size_t nchannel,
+                                 const std::shared_ptr<const SpecUtils::Measurement> &data,
+                                 const PeakDef * const *roi_peaks, const size_t num_peaks ) const;
+
 protected:
   OffsetType m_type;
   
@@ -329,8 +551,6 @@ protected:
   //  \TODO: use #Measurement::set_energy_calibration when translating a peaks mean for energy
   //         calibrations.
   std::shared_ptr<const SpecUtils::Measurement> m_externalContinuum;
-  
-  static const int sm_xmlSerializationVersion;
   
   friend std::ostream &operator<<( std::ostream &, const PeakContinuum & );
 };//struct PeakContinuum
@@ -490,6 +710,13 @@ public:
      - SkewPar1: `n_low` - Lower power-law exponent (range: 0.1-50)
      - SkewPar2: `alpha_high` - Upper threshold (range: 0.1-10)
      - SkewPar3: `n_high` - Upper power-law exponent (range: 0.1-50)
+
+     OPEN ISSUE (2026-11, CrystalBall too): fits can take `n` down to its 1.05 bound, where the tail
+     has no finite mean and most of its area is extrapolated beyond the ROI.  On high-dead-time HPGe
+     (JRC point sources) that inflated areas up to ~7%, and their uncertainties; a bound of n >= 2
+     fixed it.  But on GADRAS-simulated CZT, n >= 2 read the H3D M400 at ~0.55x truth (n >= 1.05:
+     ~1.0x median, +-40% per peak; yet 1.2-7x on other CZT models).  A GadrasCZT shape fit once per
+     detector and held fixed gave ~0.96x on the M400.  The bound was left at 1.05 for now.
      */
     DoubleSidedCrystalBall,
 
@@ -548,6 +775,46 @@ public:
      */
     DoubleBortel,
 
+    // ========== GADRAS peak-shape distributions ==========
+
+    /** GADRAS peak shape for "generic" detector materials (NaI, HPGe, CsI, LaBr3, TlBr, ...).
+
+     The continuous (analytic) limit of the GADRASw discrete-line peak shape: a Gaussian core mixed
+     with exponential tails convolved with that core (see PeakDists_imp.hpp, and
+     scratch/GADRAS_skew_par_audit_20261006.md).  The tails are described by low/high skew
+     magnitudes whose energy dependence is intrinsic to the distribution (via the skew "power"
+     terms), so this type does NOT use InterSpec's generic energy-dependent-skew machinery.
+     With `USE_GADRAS_TRUNCATION` (PeakDists.h) the tails stop where GADRAS's zeta grid ends.
+
+     Uses 6 skew parameters:
+     - SkewPar0: `low_skew`         - low-energy tail amplitude (GADRAS magnitude @ 661 keV); range
+                                      -100 to 100.  Fittable.  A negative value counts as |value|
+                                      toward the tail fraction but builds no low tail (as in GADRAS).
+     - SkewPar1: `high_skew`        - high-energy tail amplitude, same as SkewPar0.  Fittable.
+     - SkewPar2: `low_skew_power`   - low-tail energy-dependence exponent (0 to 5; GADRAS treats a
+                                      negative power as 0).  Detector characteristic.
+     - SkewPar3: `high_skew_power`  - high-tail energy-dependence exponent (0 to 5).  Detector characteristic.
+     - SkewPar4: `low_skew_extent`  - low-tail slope shaping (-100 to 30): the tail scale is multiplied
+                                      by 1+extent/3 when >= 0, or exp(extent/3) when < 0.  Detector characteristic.
+     - SkewPar5: `high_skew_extent` - high-tail slope shaping, same as SkewPar4.  Detector characteristic.
+     The detector characteristics are not fit by default (see #skew_parameter_fit_by_default); at a
+     single energy the powers are degenerate with the magnitudes.
+     */
+    GadrasGeneric,
+
+    /** GADRAS peak shape for CZT / CdTe detector materials (GADRAS uses this tail construction only
+     for exactly those two materials).
+
+     Same parameterization as `GadrasGeneric`, but uses the CZT/CdTe tail construction internally.
+
+     Uses 6 skew parameters, identical meaning to `GadrasGeneric` (see above).
+
+     Note: GADRAS's third tail construction, for PVT-like detectors ("low photopeak probability"),
+     is implemented in PeakDists (`GadrasMaterial::LowPhotopeakProbability`), but deliberately not
+     exposed as a skew type, as those detectors have no usable photopeaks.
+     */
+    GadrasCZT,
+
     /** Sentinel value for bounds checking and iteration. Not a valid skew type. */
     NumSkewType
   };//enum SkewType
@@ -573,6 +840,8 @@ public:
     SkewPar1,
     SkewPar2,
     SkewPar3,
+    SkewPar4,
+    SkewPar5,
     Chi2DOF,           //for peaks that share a ROI/Continuum, this values is for entire ROI/Continuum
     NumCoefficientTypes
   };//enum CoefficientType
@@ -583,7 +852,13 @@ public:
     AnnihilationGamma,
     SingleEscapeGamma,
     DoubleEscapeGamma,
-    XrayGamma
+    XrayGamma,
+
+    /** Two photons deposited together: a cascade (true-coincidence) sum, a random (pile-up) sum,
+     or both.  The peak records the two summing energies (see #setSumPeak), and optionally one
+     source label; #parentNuclide, #xrayElement, and #reaction return null for these peaks.
+     */
+    SumPeak
   };//enum SourceGammaType
   
   //gammaTypeFromUserInput: guesses SourceGammaType from txt string.
@@ -591,7 +866,19 @@ public:
   //  strings recognized as something other than DecayGamma, are:
   //  'se ', 's.e.', 'de', 'de ', 'single escape', 'double escape'
   static void gammaTypeFromUserInput( std::string &txt, SourceGammaType &type );
-  
+
+  /** Recognizes a sum-peak specification - two energies joined by a "+", like
+   "Co60 1173.23+1332.49 keV", "cascade sum 356.01 + 80.99", "Sum 0.662 + 0.662 MeV", or
+   "Pb xray 74.97+74.97 keV".  Units are keV unless "kev" or "mev" follow a number (a unit after
+   the second number applies to both).
+
+   On success returns true, sets the two energies (keV, ascending), and removes the energies and
+   any of the words "sum", "cascade", "random", "coincidence", "pile-up", "pileup", and "peak" from
+   \p txt, leaving just the source label (possibly empty).  On failure returns false and leaves
+   \p txt unchanged.
+   */
+  static bool sumPeakFromUserInput( std::string &txt, float &energy_a, float &energy_b );
+
   /** Function to extract energy from a peaks source string, such as "U238 185.7 keV".
    On success, returns energy extracted, as well as modifies the input string to remove the portion of the string that specified the energy.
    On failure, returns -1.0 and does not modify input string.
@@ -629,17 +916,72 @@ public:
                                    double &starting_value, double &step_size );
   
   /** Returns the number of parameters required to describe the skew type.
-   Will return 0, 1, 2, 3, or 4
+   Will return 0, 1, 2, 3, 4, or 6 (the GADRAS types use 6).
    */
   static size_t num_skew_parameters( const SkewType skew_type );
-  
+
   /** Returns if a skew parameter has an energy dependence across the spectrum, or if the parameter should have
    the same value, no matter the energy of the peak.
-   
+
    This is currently experimental - I dont actually know!!!
    */
   static bool is_energy_dependent( const SkewType skew_type, const CoefficientType coefficient );
-  
+
+  /** Returns the value to fix a skew coefficient at in order to remove skew (i.e. make the peak a
+   pure Gaussian, or as close as the model allows).
+
+   The "no skew" limit is at a different end of the parameter range for different skew models: some
+   reach a pure Gaussian at an exact finite value (e.g. Bortel skew=0, GaussPlusBortel R=0), while
+   GaussExp/ExpGaussExp/CrystalBall approach a Gaussian only asymptotically, so their no-skew value
+   is taken as the (negligible-tail) upper bound from #skew_parameter_range.  Coefficients that no
+   longer affect the shape once skew is turned off (e.g. CrystalBall `n`, a Bortel decay constant
+   paired with a zeroed mixing fraction) are set to a neutral starting value.
+
+   Returns true and sets `no_skew_value` when `skew_type` has a reachable no-skew configuration and
+   `coefficient` applies to it; otherwise returns false (e.g. DoubleBortel, which has no pure-Gaussian
+   limit, or a coefficient not used by `skew_type`).  Used by RelActAuto auto-simplify to drop a skew
+   degree of freedom the data does not want (see #skew_parameter_range for the bounds rationale).
+   */
+  static bool skew_no_skew_value( const SkewType skew_type, const CoefficientType coefficient,
+                                  double &no_skew_value );
+
+  /** Returns whether a given skew parameter should be fit (varied) by default, versus held fixed.
+
+   Most skew types fit all their parameters by default, so this returns true for any parameter within
+   `num_skew_parameters(skew_type)`.  The GADRAS types are an exception: only the two amplitude parameters
+   (SkewPar0=low_skew, SkewPar1=high_skew) are fit by default; the energy-dependence powers and tail extents
+   (SkewPar2..SkewPar5) are detector characteristics, held fixed unless the user chooses to fit them.
+   */
+  static bool skew_parameter_fit_by_default( const SkewType skew_type, const CoefficientType coefficient );
+
+  /** As above, for a fit of one shape to `peaks` (of one or more spectra) together: the GADRAS powers
+   (SkewPar2, SkewPar3) are then fit by default too when the peaks can pin down how the tails change
+   with energy - more than one ROI, spanning at least the 100 keV PeakFitLM needs for an energy
+   dependence.  As Make Detector Response's skew tool, and its tools for the LLM, fit.
+   */
+  static bool skew_parameter_fit_by_default( const SkewType skew_type, const CoefficientType coefficient,
+                                             const std::vector<std::shared_ptr<const PeakDef>> &peaks );
+
+  /** Moves a fit's skew starting values off a point the fit could never leave: where the shape is an
+   exact Gaussian, and its derivative with respect to the coefficient(s) that would give it a tail is
+   zero.  Those coefficients, if being fit, are set to their #skew_parameter_range starting value:
+   - the GADRAS types' two tail amplitudes (SkewPar0/1), when both are zero;
+   - DoubleBortel's second tail (`tau2 - tau1` and `eta`), when both are zero;
+   - VoigtPlusBortel's Lorentzian width, when zero, only if built with the true Voigt
+     (`USE_PSEUDO_VOIGT_DISTRIBUTION` 0).
+   No-op otherwise: e.g., Bortel's tau, and the pseudo-Voigt's Lorentzian width, are zero on their
+   lower bound, but the shape's derivative with respect to them is not zero there, so a fit can
+   leave it - and a value a fit ended on is kept.  (A new `PeakDef` has all its skew coefficients
+   zero.)
+
+   `values` and `is_fit` are indexed from SkewPar0, and are `num_skew_parameters(skew_type)` long.
+   */
+  static void avoid_stationary_skew_start( const SkewType skew_type, std::vector<double> &values,
+                                           const std::vector<bool> &is_fit );
+
+  /** As above, for `peak`'s own skew coefficients (of its #skewType, those it fits). */
+  static void avoid_stationary_skew_start( PeakDef &peak );
+
 public:
   PeakDef();
 
@@ -692,6 +1034,16 @@ public:
   
   /** Returns the area between the continuum and data, everywhere data is above
      continuum in the ROI.
+
+   KNOWN LIMITATION: evaluates the continuum with `this` as the ROI's only peak.  The peak-CDF step
+   continua (FlatStepCDF/LinearStepCDF/BiLinearStepCDF) build their step from
+   `SUM_j(amp_j*CDFbar_j)` over every peak sharing the ROI, so for one of those shared by several
+   peaks the continuum comes back too small and the returned area correspondingly too large.
+   `PeakDef` has no back-pointer to its ROI siblings, so fixing this means an overload taking them;
+   until then, prefer computing the area at a call site that has the ROI's peaks in hand.  Most
+   callers only reach this for data-defined (`!gausPeak()`) peaks, which are not given a CDF step
+   continuum in practice - but `BatchInfoLog` calls it for every peak, and writes the result to the
+   batch report's `AreaBetweenContinuumAndData` field.
    */
   double areaFromData( std::shared_ptr<const SpecUtils::Measurement> data ) const;
   
@@ -798,6 +1150,9 @@ public:
   //sourceGammaType():
   SourceGammaType sourceGammaType() const;
   
+  //setXray(): sets the peak as an x-ray of `el` (nullptr un-sets it).  Assigning a different element
+  //  also turns off useForManualRelEff (fluorescence x-rays are opt-in for "Isotopics from peaks"), so
+  //  set that flag after calling this.
   void setXray( const SandiaDecay::Element *el, const float energy );
   const SandiaDecay::Element *xrayElement() const;
   float xrayEnergy() const;
@@ -809,12 +1164,45 @@ public:
   
   const ReactionGamma::Reaction *reaction() const;
   float reactionEnergy() const;
-  
+
+  /** Marks this peak as a sum peak of two photons of energies \p energy_a and \p energy_b (keV), with
+   at most one optional label for where both came from (e.g., "Co60" for 1173+1332 keV, or "Pb"
+   for two Pb x-rays); a random sum of photons from different sources should have no label.
+
+   Clears any nuclide, x-ray, or reaction assignment; afterwards #sourceGammaType is SumPeak, and
+   #parentNuclide, #xrayElement, and #reaction return null, so code that treats a peak's source
+   as something to fit, calibrate, or decay does not mistake the label for the peak's source.
+
+   Throws std::invalid_argument if either energy is not positive, or more than one label is given.
+   */
+  void setSumPeak( const float energy_a, const float energy_b,
+                   const SandiaDecay::Nuclide *nuclide_label = nullptr,
+                   const SandiaDecay::Element *element_label = nullptr,
+                   const ReactionGamma::Reaction *reaction_label = nullptr );
+
+  /** If this peak is a sum peak (i.e., #setSumPeak was called, and no other source set since). */
+  bool isSumPeak() const;
+
+  /** The two summing energies (keV, ascending) of a sum peak; both zero if not a sum peak. */
+  std::array<float,2> sumPeakEnergies() const;
+
+  /** The optional source label of a sum peak; at most one of these is non-null. */
+  const SandiaDecay::Nuclide *sumPeakNuclide() const;
+  const SandiaDecay::Element *sumPeakElement() const;
+  const ReactionGamma::Reaction *sumPeakReaction() const;
+
+  /** If this sum peak should be used as an observation in the Activity/Shielding fit, when it
+   corrects for random summing.  Kept separate from #useForShieldingSourceFit, which is always
+   false for a sum peak, as the fit takes its nuclides from the peaks that function accepts.
+   */
+  bool useForShieldingSourceFitAsSumPeak() const;
+
   //gammaParticleEnergy(): returns the energy of the gamma/xray responsible for
   //  this peak, despite if it is a normal nuclear transition, an annihilation,
   //  an xray, or a reaction gamma.  For single and double excape peaks, the 511
   //  or 1022 keV is subtracted off of the SandiaDecay::RadParticle::energy
-  //  or reactionEnergy() that gave rise to this escape peak.
+  //  or reactionEnergy() that gave rise to this escape peak.  For a sum peak,
+  //  returns the sum of the two energies.
   //Throws an exception if there is no gamma associated with this peak.
   float gammaParticleEnergy() const;
 
@@ -878,11 +1266,33 @@ public:
    \param nchannel The number of channels to do the integration over.
    */
   void gauss_integral( const float *energies, double *channels, const size_t nchannel ) const;
-  
-  
-  //offset_integral(): gives area of the continuum component between x0 and x1.
-  double offset_integral( const double x0, const double x1,
-                          const std::shared_ptr<const SpecUtils::Measurement> &data ) const;
+
+  /** The energy range, for drawing, outside of which only about 1E-6 of the peaks area lies.
+
+   For distributions whose tails are too long for this to be found, `lowerX()` and `upperX()` are
+   returned instead.  Returns nothing if the limits could not be computed (e.g., invalid skew).
+   Only meaningful for `GaussianDefined` peaks.
+   */
+  std::optional<std::pair<double,double>> visRange() const;
+
+  /** The continuum counts in each channel of a step (see `PeakContinuum::is_step_continuum`) or
+   External continuum's ROI, extended by two channels on each side, for drawing; the spectrum
+   charts draw these continua from the cumulative sum of these counts.
+
+   For step continua the channels are of `data`, with counts from the continuums
+   `offset_integral(...)`; for External continua they are the external histograms channels.
+
+   @param roi_peaks All the peaks in the ROI (i.e., that share the continuum); must not be empty.
+   @param data The spectrum the peaks belong to.
+   @param[out] energies The lower energy of each channel, followed by the upper energy of the last.
+   @param[out] counts The continuum counts of each channel (one fewer entry than `energies`).
+   @returns If the continuum is one of these types, and the outputs were filled.
+   */
+  static bool continuum_channel_counts( const std::vector<std::shared_ptr<const PeakDef>> &roi_peaks,
+                                        const std::shared_ptr<const SpecUtils::Measurement> &data,
+                                        std::vector<float> &energies,
+                                        std::vector<double> &counts );
+
 
   inline bool fitFor( CoefficientType type ) const;
   inline void setFitFor( CoefficientType type, bool fit );
@@ -1078,7 +1488,15 @@ public:
   float m_xrayEnergy;
   const ReactionGamma::Reaction *m_reaction;
   float m_reactionEnergy;
-  
+
+  /** For a sum peak (m_sourceGammaType == SumPeak): the two energies (ascending), and at most one
+   optional source label.  Kept apart from m_parentNuclide etc., which are null for a sum peak.
+   */
+  std::array<float,2> m_sumEnergies;
+  const SandiaDecay::Nuclide *m_sumNuclide;
+  const SandiaDecay::Element *m_sumElement;
+  const ReactionGamma::Reaction *m_sumReaction;
+
   bool m_useForEnergyCal;
   bool m_useForShieldingSourceFit;
   bool m_useForManualRelEff;
@@ -1283,7 +1701,9 @@ bool PeakDef::useForEnergyCalibration() const
 {
   // We wont use this peak for fitting for energy calibration if the mean
   //  has been fixed
+  // Sum peaks are not used: a random sum may be shifted from the sum of the two energies.
   return ( m_useForEnergyCal && m_fitFor[PeakDef::Mean]
+          && (m_sourceGammaType != PeakDef::SumPeak)
           && ( (m_radparticleIndex>=0 && m_transition && m_parentNuclide)
                || (m_parentNuclide && (m_sourceGammaType==PeakDef::AnnihilationGamma))
                || (m_xrayElement && m_xrayEnergy>0.0)
@@ -1313,9 +1733,10 @@ bool PeakDef::useForShieldingSourceFit() const
       return (m_parentNuclide && (m_sourceGammaType==PeakDef::AnnihilationGamma));
     case PeakDef::SingleEscapeGamma:
     case PeakDef::DoubleEscapeGamma:
+    case PeakDef::SumPeak:   //See useForShieldingSourceFitAsSumPeak()
       break;
   }//switch( srcType )
-  
+
   return false;
 }//bool useForShieldingSourceFit() const
 
@@ -1328,7 +1749,7 @@ void PeakDef::useForShieldingSourceFit( const bool use )
 
 bool PeakDef::useForManualRelEff() const
 {
-  if( !m_useForManualRelEff || (!m_parentNuclide && !m_reaction) )
+  if( !m_useForManualRelEff || (!m_parentNuclide && !m_reaction && !m_xrayElement) )
     return false;
   
   switch( m_sourceGammaType )
@@ -1344,9 +1765,10 @@ bool PeakDef::useForManualRelEff() const
 
     case PeakDef::SingleEscapeGamma:
     case PeakDef::DoubleEscapeGamma:
+    case PeakDef::SumPeak:
       break;
   }//switch( srcType )
-  
+
   return false;
 }//bool useForManualRelEff() const
 
@@ -1394,5 +1816,66 @@ void PeakDef::setUseForDrfDepthOfInteractionFit( const bool use )
 {
   m_useForDrfDepthOfInteractionFit = use;
 }
+
+
+/** Helper to extract the raw PeakContinuum pointer from any peak-like type.
+
+ Supports PeakDef (by value/reference), PeakDef*, shared_ptr<PeakDef>,
+ and shared_ptr<const PeakDef>.
+ */
+inline const PeakContinuum *peak_continuum_ptr( const PeakDef &p ) { return p.continuum().get(); }
+inline const PeakContinuum *peak_continuum_ptr( const PeakDef *p ) { return p ? p->continuum().get() : nullptr; }
+
+template<typename T>
+const PeakContinuum *peak_continuum_ptr( const std::shared_ptr<T> &p ) { return p ? p->continuum().get() : nullptr; }
+
+
+/** Group peak-like items by their shared PeakContinuum, returning groups sorted
+ by continuum lower energy for deterministic iteration order.
+
+ This avoids the non-determinism caused by `std::map<std::shared_ptr<PeakContinuum>, ...>`
+ whose iteration order depends on pointer values (which differ run to run: ASLR, and macOS malloc
+ handing out per-CPU-core regions).  Groups whose continua have the same energy range (e.g., both
+ undefined) keep the order their first peaks have in `peaks`, so the result depends only on `peaks`.
+
+ @tparam PeakT Any type for which `peak_continuum_ptr()` is defined:
+         PeakDef, PeakDef*, shared_ptr<PeakDef>, shared_ptr<const PeakDef>.
+ @param peaks The peaks to group.
+ @return Vector of (raw-continuum-pointer, peaks-in-that-roi) pairs, sorted by lowerEnergy().
+         The raw pointer is for identification only; lifetime is guaranteed by the peaks themselves.
+ */
+template<typename PeakT>
+std::vector<std::pair<const PeakContinuum *, std::vector<PeakT>>>
+group_peaks_by_roi( const std::vector<PeakT> &peaks )
+{
+  std::vector<std::pair<const PeakContinuum *, std::vector<PeakT>>> result;
+  std::map<const PeakContinuum *, size_t> group_index;  //only looked up, never iterated
+  for( const PeakT &p : peaks )
+  {
+    const PeakContinuum * const cont = peak_continuum_ptr( p );
+    if( !cont )
+      continue;
+    const auto pos = group_index.find( cont );
+    if( pos != group_index.end() )
+    {
+      result[pos->second].second.push_back( p );
+    }else
+    {
+      group_index[cont] = result.size();
+      result.emplace_back( cont, std::vector<PeakT>{ p } );
+    }
+  }//for( const PeakT &p : peaks )
+
+  std::stable_sort( result.begin(), result.end(),
+    []( const std::pair<const PeakContinuum *, std::vector<PeakT>> &a,
+        const std::pair<const PeakContinuum *, std::vector<PeakT>> &b ) -> bool {
+      if( a.first->lowerEnergy() != b.first->lowerEnergy() )
+        return a.first->lowerEnergy() < b.first->lowerEnergy();
+      return a.first->upperEnergy() < b.first->upperEnergy();
+    } );
+
+  return result;
+}
+
 
 #endif

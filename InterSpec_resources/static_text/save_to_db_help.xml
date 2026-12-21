@@ -12,6 +12,15 @@
 this will save the entire InterSpec state (includes current spectra) to the database under your specified name/description which you can restore back to at a later time.  To save any changes in the future, <u>select</u> <b>InterSpec  &#8594; Store</b> which will overwrite the save data.  This is known as the HEAD, and will always contain the latest changes.   </div>
 
       <div style="padding-top: 10px">
+       If you have other spectrum files open, that are not currently displayed (e.g., the several calibration
+       spectra used to make a detector efficiency), you can also save them with the state, by checking
+       <b>Also save other open files</b> in the <b>Store As</b> dialog, and selecting which files to include.
+       When you later open the state, these files are opened too (but not displayed), so you can pick up
+       working with all of them.  Any of the state's files can then be displayed as the foreground, and
+       <b>Store</b> will save all of the state's files that are still open; a file you close is no longer part
+       of the state, once you next store it.
+      </div>
+      <div style="padding-top: 10px">
        To &quot;tag&quot; the current state, <u>select</u> <b>InterSpec  &#8594; Tag</b>.  Tags can not be overwritten.  Think of them as an archived state.
       </div>
       <div style="padding-top: 10px">

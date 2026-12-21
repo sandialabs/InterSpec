@@ -23,6 +23,7 @@
 
 #include "InterSpec_config.h"
 
+#include <map>
 #include <deque>
 #include <string>
 #include <vector>
@@ -30,18 +31,18 @@
 #include <cctype>
 #include <algorithm>
 
-#include <Wt/WResource>
-#include <Wt/WModelIndex>
-#include <Wt/Http/Request>
-#include <Wt/Http/Response>
-#include <Wt/WStringStream>
-#include <Wt/WAbstractItemModel>
+#include <Wt/WResource.h>
+#include <Wt/WModelIndex.h>
+#include <Wt/Http/Request.h>
+#include <Wt/Http/Response.h>
+#include <Wt/WStringStream.h>
+#include <Wt/WAbstractItemModel.h>
 
 
 // Block out some warnings occurring in boost files.
 #pragma warning(disable:4244)  // warning C4244: 'initializing' : conversion from 'std::streamoff' to 'size_t', possible loss of data
 
-#include <boost/any.hpp>
+#include <Wt/WAny.h>
 #include <boost/tokenizer.hpp>
 
 #include "SandiaDecay/SandiaDecay.h"
@@ -57,12 +58,12 @@
 #include "InterSpec/PeakFit.h"
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/InterSpec.h"
+#include "InterSpec/PeakDists.h"
 #include "InterSpec/PeakModel.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/PeakFitUtils.h"
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/WarningWidget.h"
-#include "InterSpec/PeakFitChi2Fcn.h"
 #include "InterSpec/PeakInfoDisplay.h"  //Only for ALLOW_PEAK_COLOR_DELEGATE
 #include "InterSpec/UndoRedoManager.h"
 #include "InterSpec/DecayDataBaseServer.h"
@@ -291,7 +292,7 @@ std::vector<PeakDef> PeakModel::csv_to_candidate_fit_peaks(
                                       std::shared_ptr<const SpecUtils::Measurement> meas,
                                       std::istream &csv )
 {
-  //Info that will be parsed is based on PeakModel::PeakCsvResource::handleRequest(...)
+  //Info that will be parsed is based on PeakModel::writePeaksCsv(...)
   //  with a few small accommodations for how other programs may save peak CSVs.
   
   using SpecUtils::trim_copy;
@@ -327,6 +328,7 @@ std::vector<PeakDef> PeakModel::csv_to_candidate_fit_peaks(
   int roi_lower_index = -1, roi_upper_index = -1, nuc_index = -1, nuc_energy_index = -1;
   int color_index = -1, label_index = -1, cont_type_index = -1, skew_type_index = -1;
   int cont_coef_index = -1, skew_coef_index = -1, area_uncert_index = -1, peak_type_index = -1;
+  int sum_energies_index = -1;
   
   {//begin to get field_pos
     vector<string> headers;
@@ -349,6 +351,7 @@ std::vector<PeakDef> PeakModel::csv_to_candidate_fit_peaks(
     const auto cont_coef_pos = std::find( begin(headers), end(headers), "continuum_coefficients");
     const auto skew_coef_pos = std::find( begin(headers), end(headers), "skew_coefficients");
     const auto peak_type_pos = std::find( begin(headers), end(headers), "peak_type");
+    const auto sum_energies_pos = std::find( begin(headers), end(headers), "sum_energies");
     
     if( centroid_pos == end(headers) )
       throw runtime_error( "Header did not contain 'Centroid'" );
@@ -399,12 +402,20 @@ std::vector<PeakDef> PeakModel::csv_to_candidate_fit_peaks(
     
     if( peak_type_pos != end(headers) )
       peak_type_index = static_cast<int>( peak_type_pos - begin(headers) );
+
+    if( sum_energies_pos != end(headers) )
+      sum_energies_index = static_cast<int>( sum_energies_pos - begin(headers) );
   }//end to get field_pos
   
   
   vector<PeakDef> answer;
   set<std::shared_ptr<PeakContinuum>> continuums_with_type_set;
-  
+
+  /** Continua whose coefficients were read under the pre-version-3 BiLinearStepCDF convention, and
+   so must be converted once all the peaks sharing them are known.
+   */
+  set<std::shared_ptr<PeakContinuum>> legacy_bilinear_cdf_continua;
+
   while( SpecUtils::safe_get_line(csv, line, 2048) )
   {
     SpecUtils::trim(line);
@@ -428,7 +439,7 @@ std::vector<PeakDef> PeakModel::csv_to_candidate_fit_peaks(
     
     const int nfields = static_cast<int>( fields.size() );
     
-    if( nfields < mean_index || nfields < area_index || nfields < fwhm_index )
+    if( nfields <= mean_index || nfields <= area_index || nfields <= fwhm_index )
       continue;
     
     try
@@ -476,14 +487,37 @@ std::vector<PeakDef> PeakModel::csv_to_candidate_fit_peaks(
       if( cont_type_index >= 0 && cont_type_index < nfields )
       {
         const string &strval = fields[cont_type_index];
-        
+
         try
         {
+          // A trailing "(vN)" gives the serialization convention the coefficients follow; its
+          //  absence means version 2, which is all a pre-v1.0.15 InterSpec ever wrote.
+          string type_str = strval;
+          int cont_version = 2;
+          if( !type_str.empty() && (type_str.back() == ')') )
+          {
+            const size_t paren_pos = type_str.rfind( "(v" );
+            if( paren_pos != string::npos )
+            {
+              const string ver_str = type_str.substr( paren_pos + 2, type_str.size() - paren_pos - 3 );
+              if( !ver_str.empty()
+                 && (ver_str.find_first_not_of("0123456789") == string::npos) )
+              {
+                cont_version = std::stoi( ver_str );
+                type_str = type_str.substr( 0, paren_pos );
+              }
+            }//if( there is a "(v" to go with the ")" )
+          }//if( the type may carry a version tag )
+
+          if( cont_version > PeakContinuum::sm_xmlSerializationVersion )
+            throw runtime_error( "continuum convention version " + std::to_string(cont_version)
+                                + " is newer than this InterSpec understands" );
+
           const PeakContinuum::OffsetType type
-                          = PeakContinuum::str_to_offset_type_str( strval.c_str(), strval.size() );
+                          = PeakContinuum::str_to_offset_type_str( type_str.c_str(), type_str.size() );
           peak.continuum()->setType( type );
           continuums_with_type_set.insert( peak.continuum() );
-          
+
           if( (cont_coef_index >= 0) && (cont_coef_index < nfields) )
           {
             const string &flt_list_str = fields[cont_coef_index];
@@ -492,16 +526,34 @@ std::vector<PeakDef> PeakModel::csv_to_candidate_fit_peaks(
             //  incase we switch things up.
             SpecUtils::split_to_floats( flt_list_str.c_str(), values, " ,\r\n\t;", false );
             
-            if( values.size() == (1 + PeakContinuum::num_parameters(type)) )
+            const size_t num_cont_par = PeakContinuum::num_parameters( type );
+
+            if( values.size() == (1 + num_cont_par) )
             {
               const float ref_energy = values[0];
               vector<double> dvalues( begin(values) + 1, end(values) );
               peak.continuum()->setParameters( ref_energy, dvalues, {} );
+
+              // Version 2 and earlier wrote BiLinearStepCDF's four coefficients under a different
+              //  convention.  Converting needs the ROI's total peak area, so it has to wait until
+              //  every row sharing this continuum has been read - see the pass after this loop.
+              //  Only coefficients we actually read are marked: a continuum still holding the
+              //  linear fit from the data has nothing to convert, and converting it anyway would
+              //  read the zeroed step slots as the legacy right-hand line and cancel the continuum.
+              static_assert( PeakContinuum::sm_xmlSerializationVersion == 3,
+                  "PeakModel::csv_to_candidate_fit_peaks needs updating for a new"
+                  " serialization version." );
+              if( (type == PeakContinuum::BiLinearStepCDF) && (cont_version < 3) )
+                legacy_bilinear_cdf_continua.insert( peak.continuum() );
+            }else if( (num_cont_par == 0) && values.empty() )
+            {
+              // NoOffset and External have no coefficients, so `write_peak_csv` leaves the field
+              //  empty - not even a reference energy.  Nothing to read, and nothing wrong.
             }else
             {
               const string msg = "For peak at " + std::to_string(peak.mean()) + " keV, read in "
                       + std::to_string(values.size()) + " continuum coefficients, but expected 1+"
-                      + std::to_string(PeakContinuum::num_parameters(type));
+                      + std::to_string(num_cont_par);
               cerr << msg << endl;
               
 #if( PERFORM_DEVELOPER_CHECKS )
@@ -510,9 +562,10 @@ std::vector<PeakDef> PeakModel::csv_to_candidate_fit_peaks(
 #endif
             }//if( we have the reference energy plus correct number of continuum parameters ) / else
           }//if( (cont_coef_index >= 0) && (cont_coef_index < nfields) )
-        }catch( std::exception & )
+        }catch( std::exception &e )
         {
-          const string msg = "Failed to convert '" + strval + "' to a PeakContinuum::OffsetType.";
+          const string msg = "Failed to use '" + strval + "' as a PeakContinuum::OffsetType: "
+                             + string(e.what()) + ".  Continuum left as fit from the data.";
           cerr << msg << endl;
 #if( PERFORM_DEVELOPER_CHECKS )
           log_developer_error( __func__, msg.c_str() );
@@ -529,7 +582,14 @@ std::vector<PeakDef> PeakModel::csv_to_candidate_fit_peaks(
         {
           const PeakDef::SkewType type = PeakDef::skew_from_string( strval );
           peak.setSkewType( type );
-          
+
+          // The CSV doesnt carry fit-for flags, so use the defaults (e.g., GADRAS powers/extents fixed)
+          for( size_t i = 0; i < PeakDef::num_skew_parameters(type); ++i )
+          {
+            const auto coef = PeakDef::CoefficientType(PeakDef::SkewPar0 + i);
+            peak.setFitFor( coef, PeakDef::skew_parameter_fit_by_default( type, coef ) );
+          }
+
           if( (skew_coef_index >= 0) && (skew_coef_index < nfields) )
           {
             const string &flt_list_str = fields[skew_coef_index];
@@ -566,11 +626,55 @@ std::vector<PeakDef> PeakModel::csv_to_candidate_fit_peaks(
         }//try / catch
       }//if( (skew_type_index >= 0) && (skew_type_index < nfields) )
       
-      if( nuc_index >= 0 && nuc_energy_index >= 0
+      // A sum peak has its energies, like "1173.2280+1332.4920", in the "Sum_Energies" column, and an
+      //  empty "Photopeak_Energy" (so earlier versions leave it without a source).
+      if( (sum_energies_index >= 0) && (sum_energies_index < nfields)
+         && !fields[sum_energies_index].empty() )
+      {
+        string label = (nuc_index >= 0) && (nuc_index < nfields) ? fields[nuc_index] : string();
+        SpecUtils::ireplace_all( label, "-xray", " xray" );
+        const size_t open_pos = label.find( '(' ), space_pos = label.find( ' ', open_pos );
+        if( (space_pos != string::npos) && (space_pos < label.find( ')', open_pos )) )
+          label[space_pos] = ',';   //A reaction's comma is written as a space, e.g., "H(n g)"
+        const string sumtxt = label + " " + fields[sum_energies_index] + " keV";
+        if( setNuclideXrayReaction( peak, sumtxt, 4.0 ) == SetGammaSource::FailedSourceChange )
+          cerr << "csv_to_candidate_fit_peaks: could not assign sum peak '" << sumtxt << "'" << endl;
+      }else if( nuc_index >= 0 && nuc_energy_index >= 0
          && nuc_index < nfields && nuc_energy_index < nfields
          && !fields[nuc_index].empty() && !fields[nuc_energy_index].empty() )
       {
-        const string nuctxt = fields[nuc_index] + " " + fields[nuc_energy_index] + " keV";
+        // Undo how `write_peak_csv` encodes the source, so `setNuclideXrayReaction` can read it.
+        string nuc = fields[nuc_index];
+        string energy = fields[nuc_energy_index];
+
+        // Element x-rays are written like "Pb-xray"
+        SpecUtils::ireplace_all( nuc, "-xray", " xray" );
+
+        // A reaction's comma is written as a space, e.g., "H(n g)"
+        const size_t open_pos = nuc.find( '(' );
+        const size_t close_pos = nuc.find( ')', open_pos );
+        const size_t space_pos = nuc.find( ' ', open_pos );
+        if( (close_pos != string::npos) && (space_pos < close_pos)
+           && (nuc.find( ',', open_pos ) > close_pos) )
+        {
+          nuc[space_pos] = ',';
+        }
+
+        // Escape peaks are written at the escape-peak energy (i.e., `gammaParticleEnergy()`),
+        //  but `setNuclideXrayReaction` wants the photon energy.
+        const bool single_escape = SpecUtils::iends_with( nuc, " (s.e.)" );
+        const bool double_escape = SpecUtils::iends_with( nuc, " (d.e.)" );
+        double escape_energy = 0.0;
+        if( (single_escape || double_escape)
+           && SpecUtils::parse_double( energy.c_str(), energy.size(), escape_energy ) )
+        {
+          char buffer[64];
+          snprintf( buffer, sizeof(buffer), "%.4f",
+                   escape_energy + (single_escape ? 1.0 : 2.0) * 510.9989 );
+          energy = buffer;
+        }
+
+        const string nuctxt = nuc + " " + energy + " keV";
         const SetGammaSource result = setNuclideXrayReaction( peak, nuctxt, 4.0 );
         if( result == SetGammaSource::FailedSourceChange )
           cerr << "csv_to_candidate_fit_peaks: could not assign src txt '"
@@ -644,7 +748,30 @@ std::vector<PeakDef> PeakModel::csv_to_candidate_fit_peaks(
               if( meas && energycal && energycal->valid() && meas->channel_energies() )
               {
                 datasum = meas->gamma_integral( lx, ux );
-                continuumsum = peak.continuum()->offset_integral( lx, ux, meas );
+
+                assert( peak_type == PeakDef::DefintionType::DataDefined );
+                // A data-defined peak should never have a CDF-step continuum; if it somehow did,
+                //  and its coefficients were the pre-version-3 BiLinearStepCDF ones, this area
+                //  would be computed before the conversion pass below runs.
+                assert( !PeakContinuum::is_peak_cdf_step_continuum( peak.continuum()->type() ) );
+
+                if( PeakContinuum::is_peak_cdf_step_continuum( peak.continuum()->type() ) )
+                {
+                  // Collect ROI peers that share the same continuum
+                  //. The offset type shouldnt be a step-CDF type, so we dont really need to do this, but we will in case of bad input.
+                  vector<shared_ptr<const PeakDef>> roi_peaks;
+                  for( const PeakDef &p : answer )
+                  {
+                    if( p.continuum() == peak.continuum() )
+                      roi_peaks.push_back( make_shared<PeakDef>( p ) );
+                  }
+                  roi_peaks.push_back( make_shared<PeakDef>( peak ) );
+
+                  continuumsum = peak.continuum()->offset_integral( lx, ux, meas, roi_peaks );
+                }else
+                {
+                  continuumsum = peak.continuum()->offset_integral( lx, ux, meas, nullptr, 0 );
+                }
               }
               double peaksum = datasum - continuumsum;
               peaksum = ((peaksum >= 0.0) && !IsNan(peaksum) && !IsInf(peaksum)) ? peaksum : 0.0;
@@ -689,16 +816,65 @@ std::vector<PeakDef> PeakModel::csv_to_candidate_fit_peaks(
       }//if( new peak has a defined energy range )
       
       answer.push_back( peak );
+
+      if( answer.size() > 25000 )
+        throw runtime_error( "Too many peaks in CSV file (max 25000)." );
     }catch( std::exception &e )
     {
       throw runtime_error( "Invalid value on line '" + line + "', " + string(e.what()) );
     }//try / catch to parse a line into a peak
   }//while( SpecUtils::safe_get_line(csv, line, 2048) )
-  
-  
+
+
   if( answer.empty() )
     throw runtime_error( "No peak rows found in file." );
-  
+
+  // Bring any pre-version-3 BiLinearStepCDF continua up to the current convention.  This has to be
+  //  a second pass: the conversion needs the ROI's total peak area, and a continuum is only shared
+  //  out to its other peaks by the ROI-matching block above, as their rows are read.
+  //  Summing by continuum, rather than re-scanning the peaks for each one, also skips the continua
+  //  a peak left behind when it joined an earlier peak's ROI - those have no peaks at all.
+  struct RoiSums{ double total_amp = 0.0, amp_cdf0 = 0.0; };
+  std::map<shared_ptr<PeakContinuum>,RoiSums> legacy_roi_sums;
+
+  for( const PeakDef &p : answer )
+  {
+    const shared_ptr<PeakContinuum> cont
+                          = std::const_pointer_cast<PeakContinuum>( p.continuum() );
+    if( !legacy_bilinear_cdf_continua.count(cont) )
+      continue;
+
+    const double amp = (std::max)( p.amplitude(), 0.0 );
+    if( !std::isfinite(amp) )
+      continue;
+
+    RoiSums &sums = legacy_roi_sums[cont];
+    sums.total_amp += amp;
+
+    if( !p.gausPeak() || (p.sigma() <= 0.0) )
+      continue;
+
+    // The version-2 model used the CDF measured from -infinity, so it carried a constant offset
+    //  of CDF(ROI lower edge) that the anchored version-3 model does not.
+    const double * const skew_pars = p.coefficients() + PeakDef::CoefficientType::SkewPar0;
+    const double cdf0 = PeakDists::peak_cdf( cont->lowerEnergy(), p.mean(), p.sigma(),
+                                            p.skewType(), skew_pars );
+    if( std::isfinite(cdf0) )
+      sums.amp_cdf0 += amp * cdf0;
+  }//for( loop over peaks, summing each legacy ROI )
+
+  for( const std::pair<const shared_ptr<PeakContinuum>,RoiSums> &roi : legacy_roi_sums )
+  {
+    const shared_ptr<PeakContinuum> &cont = roi.first;
+    vector<double> values = cont->parameters();
+    vector<double> uncerts = cont->uncertainties();
+    PeakContinuum::convert_legacy_bilinear_step_cdf( values, uncerts,
+                          roi.second.total_amp, roi.second.amp_cdf0,
+                          "the ROI [" + std::to_string(cont->lowerEnergy()) + ", "
+                          + std::to_string(cont->upperEnergy()) + "] keV" );
+    cont->setParameters( cont->referenceEnergy(), values, uncerts );
+  }//for( loop over legacy BiLinearStepCDF ROIs )
+
   return answer;
 }//csv_to_candidate_fit_peaks(...)
 
@@ -738,9 +914,9 @@ vector<PeakDef> PeakModel::gadras_peak_csv_to_peaks( std::shared_ptr<const SpecU
     if( fields.empty() )
       continue;
     
-    if( fields.size() < 9 )
+    if( fields.size() < 4 )
       throw runtime_error( "Invalid Peak CSV header line: '" + line + "'" );
-    
+
     if( (fields[0] == "Energy(keV)") && (fields[1] == "sigma")
        && (fields[2] == "Rate(cps)") && (fields[3] == "sigma") )
     {
@@ -813,8 +989,11 @@ vector<PeakDef> PeakModel::gadras_peak_csv_to_peaks( std::shared_ptr<const SpecU
           fwhm_uncert = -1.0;
           
           const double live_time = ((fields.size() > 10) ? std::stod(fields[10]) : meas_live_time );
-          counts /= live_time;
-          counts_uncert /= live_time;
+          if( live_time > 0.0 )
+          {
+            counts /= live_time;
+            counts_uncert /= live_time;
+          }
           
           //const size_t peak_cps_index = 3, fwhm_percent_index = 5;
           //const size_t roi_total_counts_index = 6, roi_id_index = 7, filename_index = 8;
@@ -859,12 +1038,15 @@ vector<PeakDef> PeakModel::gadras_peak_csv_to_peaks( std::shared_ptr<const SpecU
         info.setSigmaUncert( fwhm_uncert  / 2.35482f );
       
       answer.push_back( info );
+
+      if( answer.size() > 25000 )
+        throw runtime_error( "Too many peaks in CSV file (max 25000)." );
     }catch( std::exception &e )
     {
       throw runtime_error( "Invalid value on line '" + line + "', " + string(e.what()) );
     }//try / catch to parse a line into a peak
   }//while( SpecUtils::safe_get_line(csv, line, 2048) )
-  
+
   if( answer.empty() )
     throw runtime_error( "No peak rows found in file." );
   
@@ -873,61 +1055,19 @@ vector<PeakDef> PeakModel::gadras_peak_csv_to_peaks( std::shared_ptr<const SpecU
 
 
 
-PeakModel::PeakCsvResource::PeakCsvResource( PeakModel *parent )
-  : WResource( parent ),
-    m_model( parent ),
-    m_app( WApplication::instance() )
+void PeakModel::writePeaksCsv( std::ostream &out ) const
 {
-  assert( m_app );
-}
-
-
-PeakModel::PeakCsvResource::~PeakCsvResource()
-{
-  beingDeleted();
-}
-
-
-
-
-void PeakModel::PeakCsvResource::handleRequest( const Wt::Http::Request &/*request*/,
-                                                Wt::Http::Response& response )
-{
-  WApplication::UpdateLock lock( m_app );
-  
-  if( !lock )
-  {
-    log("error") << "Failed to WApplication::UpdateLock in PeakCsvResource.";
-    response.out() << "Error grabbing application lock to form PeakCsvResource resource; please report to InterSpec@sandia.gov.";
-    response.setStatus(500);
-    assert( 0 );
-    return;
-  }//if( !lock )
-  
   //If you update the fields or headers of this function, you should also update
   //  PeakModel::csv_to_candidate_fit_peaks(...)
-  
-  std::shared_ptr<SpecMeas> meas = m_model->m_measurment.lock();
-  string filename = "peaks.CSV", specfilename = "Unknown";
-  if( meas && !meas->filename().empty() )
-  {
-    specfilename = meas->filename();
-    filename = "peaks_" + specfilename;
-    const string::size_type pos = filename.find_last_of( "." );
-    if( pos != string::npos )
-      filename = filename.substr( 0, pos );
-    filename += ".CSV";
-  }//if( meas && !meas->filename().empty() )
-    
-  suggestFileName( filename, WResource::Attachment ); //WResource::NoDisposition
 
-  response.setMimeType( "text/csv" );
-
-  if( !m_model || !m_model->m_peaks )
+  if( !m_peaks )
     return;
 
-  const shared_ptr<const SpecUtils::Measurement> &data = m_model->m_foreground;
-  
+  std::shared_ptr<SpecMeas> meas = m_measurment.lock();
+  const string specfilename = (meas && !meas->filename().empty()) ? meas->filename() : string("Unknown");
+
+  const shared_ptr<const SpecUtils::Measurement> &data = m_foreground;
+
   string backfilename;
   shared_ptr<const SpecUtils::Measurement> background;
   shared_ptr<const deque<shared_ptr<const PeakDef>>> background_peaks;
@@ -944,39 +1084,45 @@ void PeakModel::PeakCsvResource::handleRequest( const Wt::Http::Request &/*reque
       background_peaks = bmeas->peaks( samples );
     }//if( bmeas )
   }//if( interspec )
-  
-  
+
   if( background && background_peaks && !background_peaks->empty() )
   {
-    PeakModel::write_for_and_back_peak_csv( response.out(), specfilename,
-                                        PeakModel::PeakCsvType::Full, m_model->m_sortedPeaks, data,
-                                        backfilename, background_peaks.get(), background );
+    write_for_and_back_peak_csv( out, specfilename, PeakCsvType::Full, m_sortedPeaks, data,
+                                 backfilename, background_peaks.get(), background );
   }else
   {
-    PeakModel::write_peak_csv( response.out(), specfilename, PeakModel::PeakCsvType::Full,
-                              m_model->m_sortedPeaks, data );
+    write_peak_csv( out, specfilename, PeakCsvType::Full, m_sortedPeaks, data );
   }
-}//void handleRequest(...)
+}//void PeakModel::writePeaksCsv( std::ostream &out ) const
 
 
 
 
 
 
-PeakModel::PeakModel( Wt::WObject *parent )
-  : WAbstractItemModel( parent ),
+std::shared_ptr<PeakModel> PeakModel::create()
+{
+  // Private ctor, so cannot use std::make_shared here.
+  return std::shared_ptr<PeakModel>( new PeakModel() );
+}//PeakModel::create()
+
+
+PeakModel::PeakModel()
+  : WAbstractItemModel(),
     m_foreground( nullptr ),
-    m_backgroundPeaksChanged( this ),
-    m_secondaryPeaksChanged( this ),
+    m_backgroundPeaksChanged(),
+    m_secondaryPeaksChanged(),
     m_sortColumn( kMean ),
-    m_sortOrder( Wt::AscendingOrder ),
-    m_csvResource( NULL )
+    m_sortOrder( Wt::SortOrder::Ascending )
 {
   auto app = dynamic_cast<InterSpecApp *>( WApplication::instance() );
   if( app )
     app->useMessageResourceBundle( "PeakModel" );
 
-  m_csvResource = new PeakCsvResource( this );
+  // The peak CSV download resource is not owned by the model; the thin HTTP shell lives with its only
+  //  consumer in `PeakInfoDisplay` (a file-local `PeakCsvResource` owned by the download link), and calls
+  //  `PeakModel::writePeaksCsv()` for the content.  Keeping the shell out of the model means transient/
+  //  preview models do not allocate a resource that is never used, and this header needs no `WResource`.
 }//PeakModel constructor
 
 PeakModel::~PeakModel()
@@ -1044,13 +1190,15 @@ void PeakModel::setPeakFromSpecMeas( std::shared_ptr<SpecMeas> meas,
     m_peaks = peaks;
   }else
   {
-    boost::function<bool(const PeakShrdPtr &, const PeakShrdPtr &)> sortfcn, meansort;
+    std::function<bool(const PeakShrdPtr &, const PeakShrdPtr &)> sortfcn, meansort;
     
     const shared_ptr<const SpecUtils::Measurement> &data = m_foreground;
-    sortfcn = boost::bind( &PeakModel::compare, boost::placeholders::_1, boost::placeholders::_2,
-                          m_sortColumn, m_sortOrder, data );
-    meansort = boost::bind( &PeakModel::compare, boost::placeholders::_1, boost::placeholders::_2,
-                           kMean, Wt::AscendingOrder, data );
+    sortfcn = [col = m_sortColumn, ord = m_sortOrder, data]( const PeakShrdPtr &lhs, const PeakShrdPtr &rhs ){
+      return PeakModel::compare( lhs, rhs, col, ord, data );
+    };
+    meansort = [data]( const PeakShrdPtr &lhs, const PeakShrdPtr &rhs ){
+      return PeakModel::compare( lhs, rhs, kMean, Wt::SortOrder::Ascending, data );
+    };
 
     //Make sure no null peaks
     peaks->erase( std::remove_if( peaks->begin(), peaks->end(), [](std::shared_ptr<const PeakDef> a){return !a;}), peaks->end() );
@@ -1126,10 +1274,11 @@ PeakModel::PeakShrdPtr PeakModel::nearestPeak( double energy ) const
   if( !m_peaks || m_peaks->empty() )
     return nullptr;
   
-  boost::function<bool( const PeakShrdPtr &, const PeakShrdPtr &)> meansort;
   const shared_ptr<const SpecUtils::Measurement> &data = m_foreground;
-  meansort = boost::bind( &PeakModel::compare, boost::placeholders::_1, boost::placeholders::_2,
-                         kMean, Wt::AscendingOrder, data );
+  std::function<bool( const PeakShrdPtr &, const PeakShrdPtr &)> meansort =
+    [data]( const PeakShrdPtr &lhs, const PeakShrdPtr &rhs ){
+      return PeakModel::compare( lhs, rhs, kMean, Wt::SortOrder::Ascending, data );
+    };
   PeakDef *new_peak_ptr = new PeakDef();
   PeakShrdPtr peak_ptr( new_peak_ptr );
   new_peak_ptr->setMean( energy );
@@ -1229,9 +1378,9 @@ weak_ptr<SpecMeas> PeakModel::measurement( const SpecUtils::SpectrumType type )
     case SpecUtils::SpectrumType::Foreground:
       return m_measurment;
     case SpecUtils::SpectrumType::SecondForeground:
-      return m_background;
-    case SpecUtils::SpectrumType::Background:
       return m_secondary;
+    case SpecUtils::SpectrumType::Background:
+      return m_background;
   }
   
   assert( 0 );
@@ -1288,12 +1437,6 @@ bool PeakModel::isOutOfRange( const PeakDef &peak ) const
 }
 
 
-WResource *PeakModel::peakCsvResource()
-{
-  return m_csvResource;
-}
-
-
 void PeakModel::notifySpecMeasOfPeakChange()
 {
   std::shared_ptr<SpecMeas> meas = m_measurment.lock();
@@ -1324,12 +1467,15 @@ std::pair<std::shared_ptr<const PeakDef>,Wt::WModelIndex> PeakModel::addNewPeakI
   definePeakXRange( *new_peak_ptr );
   //Need to go through and estimate the Chi2Dof here.
   
-  boost::function<bool(const PeakShrdPtr &, const PeakShrdPtr &)> sortfcn, meansort;
   const shared_ptr<const SpecUtils::Measurement> &data = m_foreground;
-  sortfcn = boost::bind( &PeakModel::compare, boost::placeholders::_1, boost::placeholders::_2,
-                        m_sortColumn, m_sortOrder, data );
-  meansort = boost::bind( &PeakModel::compare, boost::placeholders::_1, boost::placeholders::_2,
-                         kMean, Wt::AscendingOrder, data );
+  std::function<bool(const PeakShrdPtr &, const PeakShrdPtr &)> sortfcn =
+    [col = m_sortColumn, ord = m_sortOrder, data]( const PeakShrdPtr &lhs, const PeakShrdPtr &rhs ){
+      return PeakModel::compare( lhs, rhs, col, ord, data );
+    };
+  std::function<bool(const PeakShrdPtr &, const PeakShrdPtr &)> meansort =
+    [data]( const PeakShrdPtr &lhs, const PeakShrdPtr &rhs ){
+      return PeakModel::compare( lhs, rhs, kMean, Wt::SortOrder::Ascending, data );
+    };
 
   deque< PeakShrdPtr >::iterator mean_pos
          = lower_bound( m_peaks->begin(), m_peaks->end(), peak_ptr, meansort );
@@ -1484,7 +1630,7 @@ void PeakModel::setPeaks( vector<shared_ptr<const PeakDef>> peaks )
     };
     
     auto meansort = [this, data]( const PeakShrdPtr &lhs, const PeakShrdPtr &rhs ) -> bool {
-      return PeakModel::compare( lhs, rhs, kMean, Wt::AscendingOrder, data );
+      return PeakModel::compare( lhs, rhs, kMean, Wt::SortOrder::Ascending, data );
     };
 
     beginInsertRows( WModelIndex(), 0, int(npeaksadd - 1) );
@@ -1530,8 +1676,7 @@ void PeakModel::setPeaks( vector<PeakDef> peaks )
   // Remove any peaks that aren't within the range.
   const vector<PeakDef>::const_iterator peaks_end
               = remove_if( peaks.begin(), peaks.end(),
-                           boost::bind( &PeakModel::isOutOfRange, this,
-                                       boost::placeholders::_1 ) );
+                           [this]( const PeakDef &peak ){ return isOutOfRange( peak ); } );
   
   
   const size_t npeaksadd = peaks_end - peaks.begin();
@@ -1542,12 +1687,15 @@ void PeakModel::setPeaks( vector<PeakDef> peaks )
       definePeakXRange( peaks[i] );
 //    need to go through and estimate the chi2DOF here
     
-    boost::function<bool(const PeakShrdPtr &, const PeakShrdPtr &)> sortfcn, meansort;
     const shared_ptr<const SpecUtils::Measurement> &data = m_foreground;
-    sortfcn = boost::bind( &PeakModel::compare, boost::placeholders::_1, boost::placeholders::_2,
-                          m_sortColumn, m_sortOrder, data );
-    meansort = boost::bind( &PeakModel::compare, boost::placeholders::_1, boost::placeholders::_2,
-                           kMean, Wt::AscendingOrder, data );
+    std::function<bool(const PeakShrdPtr &, const PeakShrdPtr &)> sortfcn =
+      [col = m_sortColumn, ord = m_sortOrder, data]( const PeakShrdPtr &lhs, const PeakShrdPtr &rhs ){
+        return PeakModel::compare( lhs, rhs, col, ord, data );
+      };
+    std::function<bool(const PeakShrdPtr &, const PeakShrdPtr &)> meansort =
+      [data]( const PeakShrdPtr &lhs, const PeakShrdPtr &rhs ){
+        return PeakModel::compare( lhs, rhs, kMean, Wt::SortOrder::Ascending, data );
+      };
 
     beginInsertRows( WModelIndex(), 0, int(npeaksadd - 1) );
 
@@ -1587,7 +1735,7 @@ void PeakModel::setPeaks( const deque<shared_ptr<const PeakDef>> &peakdeque, con
   const bool is_background = (type == SpecUtils::SpectrumType::Background);
     
   weak_ptr<SpecMeas> &meas_wk = is_background ? m_background : m_secondary;
-  shared_ptr<deque<shared_ptr<const PeakDef>>> &peaks = is_background ? m_background_peaks : m_background_peaks;
+  shared_ptr<deque<shared_ptr<const PeakDef>>> &peaks = is_background ? m_background_peaks : m_secondary_peaks;
   assert( peaks );
   if( !peaks )
     throw runtime_error( "PeakModel::setPeaks(...) for " + std::string(is_background ? "background" : "secondary")
@@ -1795,6 +1943,30 @@ void PeakModel::setPeakFitFor( const Wt::WModelIndex index,
 }//setPeakFitFor(...)
 
 
+PeakModel::PeakShrdPtr PeakModel::setPeakUseForDrfIntrinsicEff( const PeakShrdPtr &peak, const bool use )
+{
+  const Wt::WModelIndex index = indexOfPeak( peak );
+  if( !m_peaks || !peak || !index.isValid() )
+    throw std::runtime_error( "PeakModel::setPeakUseForDrfIntrinsicEff(...): not a peak of the model" );
+
+  if( peak->useForDrfIntrinsicEffFit() == use )
+    return peak;
+
+  const std::deque<PeakShrdPtr>::iterator energy_pos = find( m_peaks->begin(), m_peaks->end(), peak );
+  if( energy_pos == m_peaks->end() )
+    throw runtime_error( "Serious logic error in setPeakUseForDrfIntrinsicEff(...)" );
+
+  const std::shared_ptr<PeakDef> changed = std::make_shared<PeakDef>( *peak );
+  changed->setUseForDrfIntrinsicEffFit( use );
+  m_sortedPeaks[index.row()] = changed;
+  *energy_pos = changed;
+
+  notifySpecMeasOfPeakChange();
+
+  return changed;
+}//setPeakUseForDrfIntrinsicEff(...)
+
+
 void PeakModel::setContinuumPolynomialFitFor( const Wt::WModelIndex index,
                                               size_t polyCoefNum,
                                               const bool fitfor )
@@ -1852,9 +2024,62 @@ void PeakModel::setContinuumPolynomialFitFor( const Wt::WModelIndex index,
   }//for( const auto &p : m_sortedPeaks )
   
   notifySpecMeasOfPeakChange();
-  
+
   //dataChanged().emit( index, PeakModel::index(...) );
 }//void setContinuumPolynomialFitFor(...)
+
+
+size_t PeakModel::setAllPeaksUseForShieldingSourceFit( const bool use )
+{
+  if( !m_peaks || m_peaks->empty() )
+    return 0;
+
+  // Batch the whole change into a single undo step, and notify the SpecMeas once.
+  UndoRedoManager::PeakModelChange peak_undo_creator;
+  notifySpecMeasOfPeakChange();
+
+  size_t nchanged = 0;
+
+  // Update every peak that has a parent nuclide, replacing the shared_ptr in both m_sortedPeaks
+  //  and (by identity) m_peaks - see the same idiom in setContinuumPolynomialFitFor(...).
+  for( PeakShrdPtr &p : m_sortedPeaks )
+  {
+    if( !p || !p->parentNuclide() || (p->useForShieldingSourceFit() == use) )
+      continue;
+
+    auto new_peak = std::make_shared<PeakDef>( *p );
+    new_peak->useForShieldingSourceFit( use );
+
+    const auto pos = std::find( std::begin(*m_peaks), std::end(*m_peaks), p );
+    assert( pos != std::end(*m_peaks) );
+    if( pos == std::end(*m_peaks) )
+      throw std::runtime_error( "PeakModel::setAllPeaksUseForShieldingSourceFit(...):"
+                                " failed to find peak in m_peaks" );
+
+    *pos = new_peak;
+    p = new_peak;
+    nchanged += 1;
+  }//for( PeakShrdPtr &p : m_sortedPeaks )
+
+  // Emit a single refresh.  Doing this per-peak (via setData) instead triggers a re-sort /
+  //  layoutChanged / dataChanged storm that leaves the tree view's checkboxes visually stale.
+  if( nchanged )
+  {
+    if( m_sortColumn == kUseForShieldingSourceFit )
+    {
+      // sort() re-orders for the new use values and emits one layoutChanged + full dataChanged,
+      //  repainting every row (and driving the dependent callbacks) in a single pass.
+      sort( m_sortColumn, m_sortOrder );
+    }else
+    {
+      const int nrows = static_cast<int>( m_sortedPeaks.size() );
+      dataChanged().emit( PeakModel::index(0, kUseForShieldingSourceFit),
+                          PeakModel::index(nrows - 1, kUseForShieldingSourceFit) );
+    }
+  }//if( nchanged )
+
+  return nchanged;
+}//size_t setAllPeaksUseForShieldingSourceFit( const bool use )
 
 
 //Functions for the Wt::WAbstractItemModel interface
@@ -1899,10 +2124,10 @@ const PeakModel::PeakShrdPtr &PeakModel::peak( const Wt::WModelIndex &index ) co
   return m_sortedPeaks[index.row()];
 }//PeakShrdPtr peak( const Wt::WModelIndex &index ) const
 
-boost::any PeakModel::data( const WModelIndex &index, int role ) const
+Wt::cpp17::any PeakModel::data( const WModelIndex &index, Wt::ItemDataRole role ) const
 {
-  using boost::any;
-  
+  using Wt::cpp17::any;
+
   if( !m_peaks )
     return any();
 
@@ -1915,17 +2140,17 @@ boost::any PeakModel::data( const WModelIndex &index, int role ) const
     throw std::runtime_error( msg );
   }//if( m_sortedPeaks.size() != m_peaks->size() )
 
-  // TODO: implement ToolTipRole
-  if( role == ToolTipRole )
+  // TODO: implement ItemDataRole::ToolTip
+  if( role == ItemDataRole::ToolTip )
   {
     if( index.column() == kUseForCalibration )
       return WString::tr("pm-tt-use-for-cal");
     return any();
-  }//if( role == ToolTipRole )
+  }//if( role == ItemDataRole::ToolTip )
   
-  if( (role != Wt::DisplayRole)
-     && (role != Wt::EditRole)
-     && !((role==Wt::CheckStateRole)
+  if( (role != Wt::ItemDataRole::Display)
+     && (role != Wt::ItemDataRole::Edit)
+     && !((role==Wt::ItemDataRole::Checked)
             && ((index.column()==kUseForCalibration)
             || (index.column()==kUseForShieldingSourceFit)
             || (index.column()==kUseForManualRelEff))
@@ -1949,7 +2174,7 @@ boost::any PeakModel::data( const WModelIndex &index, int role ) const
   const PeakShrdPtr &peak = m_sortedPeaks[row];
 
   
-  auto getPeakArea = [&peak,this]() -> boost::any {
+  auto getPeakArea = [&peak,this]() -> Wt::cpp17::any {
     switch( peak->type() )
     {
       case PeakDef::GaussianDefined:
@@ -1958,13 +2183,13 @@ boost::any PeakModel::data( const WModelIndex &index, int role ) const
       case PeakDef::DataDefined:
       {
         if( !m_foreground )
-          return boost::any();
+          return Wt::cpp17::any();
         
         double contArea = 0.0;
         const std::shared_ptr<const SpecUtils::Measurement> &dataH = m_foreground;
         
         if( !dataH )
-          return boost::any();
+          return Wt::cpp17::any();
         
         assert( peak->continuum()->energyRangeDefined() );
         const double lowx = peak->lowerX();
@@ -1972,7 +2197,19 @@ boost::any PeakModel::data( const WModelIndex &index, int role ) const
         
         assert( peak->continuum()->parametersProbablySet() );
         if( peak->continuum()->parametersProbablySet() )
-          contArea = peak->offset_integral( lowx, upperx, dataH );
+        {
+          {
+            // Collect ROI peers sharing the same continuum
+            vector<shared_ptr<const PeakDef>> roi_peaks;
+            for( const PeakShrdPtr &p : *m_peaks )
+            {
+              if( p && (p->continuum() == peak->continuum()) )
+                roi_peaks.push_back( p );
+            }
+
+            contArea = peak->continuum()->offset_integral( lowx, upperx, dataH, roi_peaks );
+          }
+        }
         
         
         const size_t lower_channel = dataH->find_gamma_channel( lowx );
@@ -1983,31 +2220,64 @@ boost::any PeakModel::data( const WModelIndex &index, int role ) const
       }//case PeakDef::DataDefined:
     }//switch( peak->type() )
 
-    return boost::any();
+    return Wt::cpp17::any();
   };//auto getPeakArea lambda
   
   switch( column )
   {
     case kMean:
+    {
+      if( role == Wt::ItemDataRole::Edit )
+      {
+        const double uncert = peak->meanUncert();
+        if( uncert > 0.0 )
+        {
+          const string txt = PhysicalUnits::printValueWithUncertainty( peak->mean(), uncert, 7 );
+          return WString::fromUTF8( txt );
+        }
+        char text[64];
+        snprintf( text, sizeof(text), "%.2f", peak->mean() );
+        return WString::fromUTF8( text );
+      }//if( role == Wt::ItemDataRole::Edit )
+
       return peak->mean();
-      
+    }//case kMean:
+
     case kFwhm:
+    {
       switch( peak->type() )
       {
         case PeakDef::GaussianDefined:
-          return 2.3548201*peak->sigma();
-          
+        {
+          const double fwhm = 2.3548201 * peak->sigma();
+          if( role == Wt::ItemDataRole::Edit )
+          {
+            const double uncert = 2.3548201 * peak->sigmaUncert();
+            if( uncert > 0.0 )
+            {
+              const string txt = PhysicalUnits::printValueWithUncertainty( fwhm, uncert, 5 );
+              return WString::fromUTF8( txt );
+            }
+            char text[64];
+            snprintf( text, sizeof(text), "%.2f", fwhm );
+            return WString::fromUTF8( text );
+          }//if( role == Wt::ItemDataRole::Edit )
+
+          return fwhm;
+        }//case PeakDef::GaussianDefined:
+
         case PeakDef::DataDefined:
-          return boost::any();
+          return Wt::cpp17::any();
       }//switch( peak->type() )
+    }//case kFwhm:
       
     case kAmplitude:
     {
-      boost::any areaAny = getPeakArea();
-      if( areaAny.empty() )
+      Wt::cpp17::any areaAny = getPeakArea();
+      if( !areaAny.has_value() )
         return areaAny;
       
-      const double area = boost::any_cast<double>(areaAny);
+      const double area = Wt::cpp17::any_cast<double>(areaAny);
       double uncert = peak->amplitudeUncert();
       
       switch( peak->type() )
@@ -2037,16 +2307,16 @@ boost::any PeakModel::data( const WModelIndex &index, int role ) const
       
     case PeakModel::kCps:
     {
-      boost::any areaAny = getPeakArea();
+      Wt::cpp17::any areaAny = getPeakArea();
       
-      if( areaAny.empty() )
+      if( !areaAny.has_value() )
         return areaAny;
       
-      const double area = boost::any_cast<double>(areaAny);
+      const double area = Wt::cpp17::any_cast<double>(areaAny);
       const shared_ptr<const SpecUtils::Measurement> &dataH = m_foreground;
       const float liveTime = dataH ? dataH->live_time() : -1.0f;
       if( liveTime <= 0.0f )
-        return boost::any();
+        return Wt::cpp17::any();
       
       const double cps = area / liveTime;
       const double uncert = peak->amplitudeUncert();
@@ -2072,14 +2342,19 @@ boost::any PeakModel::data( const WModelIndex &index, int role ) const
         return WString( peak->xrayElement()->symbol + " xray" );
       else if( peak->reaction() )
         return WString( peak->reaction()->name() );
+      else if( peak->isSumPeak() )
+      {
+        const string label = peak->sourceName();
+        return label.empty() ? WString::tr("pm-sum-peak") : WString::tr("pm-src-sum-peak").arg( label );
+      }
       
-      return boost::any();
+      return Wt::cpp17::any();
     }//case kIsotope:
 
     case kDifference:
     {
       if( !peak->hasSourceGammaAssigned() )
-        return boost::any();
+        return Wt::cpp17::any();
       
       try
       {
@@ -2089,14 +2364,14 @@ boost::any PeakModel::data( const WModelIndex &index, int role ) const
         return WString( text );
       }catch( std::exception & )
       {
-        return boost::any();
+        return Wt::cpp17::any();
       }
     }
       
     case kPhotoPeakEnergy:
     {
       if( !peak->hasSourceGammaAssigned() )
-        return boost::any();
+        return Wt::cpp17::any();
       
       try
       {
@@ -2105,6 +2380,14 @@ boost::any PeakModel::data( const WModelIndex &index, int role ) const
         
         switch( peak->sourceGammaType() )
         {
+          case PeakDef::SumPeak:
+          {
+            const std::array<float,2> energies = peak->sumPeakEnergies();
+            char text[64];
+            snprintf( text, sizeof(text), "%.2f+%.2f keV", energies[0], energies[1] );
+            return WString( text );
+          }
+
           case PeakDef::NormalGamma:
           case PeakDef::AnnihilationGamma:
             break;
@@ -2128,7 +2411,7 @@ boost::any PeakModel::data( const WModelIndex &index, int role ) const
         return WString( text );
       }catch( std::exception & )
       {
-        return boost::any();
+        return Wt::cpp17::any();
       }
     }//case kPhotoPeakEnergy:
 
@@ -2142,20 +2425,24 @@ boost::any PeakModel::data( const WModelIndex &index, int role ) const
         case PeakDef::NormalGamma:
         case PeakDef::XrayGamma:
           if( !peak->nuclearTransition() || !peak->parentNuclide() || (peak->decayParticleIndex() < 0) )
-            return boost::any();
+            return Wt::cpp17::any();
           break;
           
         case PeakDef::AnnihilationGamma:
           // Annihilation gammas wont have a nuclearTransition or decay particle index associated with them
           if( !peak->parentNuclide() )
-            return boost::any();
+            return Wt::cpp17::any();
           break;
         
         case PeakDef::SingleEscapeGamma:
         case PeakDef::DoubleEscapeGamma:
           // Don't show "use for shielding/source fit" checkbox for single and double escape peaks
-          return boost::any();
+          return Wt::cpp17::any();
           break;
+
+        case PeakDef::SumPeak:
+          // Used by the fit only when it corrects for random summing
+          return peak->useForShieldingSourceFitAsSumPeak();
       }//switch( peak->sourceGammaType() )
       
       return peak->useForShieldingSourceFit();
@@ -2165,7 +2452,7 @@ boost::any PeakModel::data( const WModelIndex &index, int role ) const
     {
       const bool fixed_mean = !peak->fitFor(PeakDef::CoefficientType::Mean);
       if( fixed_mean )
-        return boost::any();
+        return Wt::cpp17::any();
       return peak->useForEnergyCalibration();
     }
       
@@ -2176,18 +2463,19 @@ boost::any PeakModel::data( const WModelIndex &index, int role ) const
         case PeakDef::XrayGamma:
           if( peak->parentNuclide() )
             return peak->useForManualRelEff();
-          return boost::any();
+          return Wt::cpp17::any();
         break;
 
         case PeakDef::NormalGamma:
         case PeakDef::AnnihilationGamma:
-          if( !peak->parentNuclide() && !peak->reaction() )
-            return boost::any();
+          if( !peak->parentNuclide() && !peak->reaction() && !peak->xrayElement() )
+            return Wt::cpp17::any();
           break;
 
         case PeakDef::SingleEscapeGamma:
         case PeakDef::DoubleEscapeGamma:
-          return boost::any();
+        case PeakDef::SumPeak:
+          return Wt::cpp17::any();
           break;
       }//switch( peak->sourceGammaType() )
       
@@ -2197,15 +2485,15 @@ boost::any PeakModel::data( const WModelIndex &index, int role ) const
     case kPeakLineColor:
     {
       if( peak->lineColor().isDefault() )
-        return boost::any();
-      return boost::any( WString::fromUTF8(peak->lineColor().cssText(false)) );
+        return Wt::cpp17::any();
+      return Wt::cpp17::any( WString::fromUTF8(peak->lineColor().cssText(false)) );
     }//case kPeakLineColor:
       
     case kUserLabel:
     {
       if( peak->userLabel().empty() )
-        return boost::any();
-      return boost::any( WString::fromUTF8(peak->userLabel()) );
+        return Wt::cpp17::any();
+      return Wt::cpp17::any( WString::fromUTF8(peak->userLabel()) );
     }//case kUserLabel:
       
     case kHasSkew:
@@ -2267,6 +2555,17 @@ boost::any PeakModel::data( const WModelIndex &index, int role ) const
                     peak->coefficient(PeakDef::SkewPar1),
                     peak->coefficient(PeakDef::SkewPar2) );
           break;
+
+        case PeakDef::GadrasGeneric:
+        case PeakDef::GadrasCZT:
+          snprintf( text, sizeof(text), "%.3f, %.3f, %.3f, %.3f, %.3f, %.3f",
+                    peak->coefficient(PeakDef::SkewPar0),
+                    peak->coefficient(PeakDef::SkewPar1),
+                    peak->coefficient(PeakDef::SkewPar2),
+                    peak->coefficient(PeakDef::SkewPar3),
+                    peak->coefficient(PeakDef::SkewPar4),
+                    peak->coefficient(PeakDef::SkewPar5) );
+          break;
       }//switch( peak->skewType() )
       
       return WString::fromUTF8( text );
@@ -2285,14 +2584,21 @@ boost::any PeakModel::data( const WModelIndex &index, int role ) const
     {
       shared_ptr<const PeakContinuum> continuum = peak->continuum();
       assert( continuum->energyRangeDefined() );
-      return (column == kLowerX) ? peak->lowerX() : peak->upperX();
+      const double val = (column == kLowerX) ? peak->lowerX() : peak->upperX();
+      if( role == Wt::ItemDataRole::Edit )
+      {
+        char text[64];
+        snprintf( text, sizeof(text), "%.2f", val );
+        return WString::fromUTF8( text );
+      }
+      return val;
     }//case kLowerX / case kUpperX:
     
       
     case kRoiCounts:
     {
       if( !m_foreground )
-        return boost::any();
+        return Wt::cpp17::any();
       
       assert( peak->continuum()->energyRangeDefined() );
       const double lowx = peak->lowerX();
@@ -2309,7 +2615,7 @@ boost::any PeakModel::data( const WModelIndex &index, int role ) const
   }//switch( section )
 
   return any();
-}//boost::any PeakModel::data( const WModelIndex &index, int role ) const
+}//Wt::cpp17::any PeakModel::data( const WModelIndex &index, Wt::ItemDataRole role ) const
 
 
 
@@ -2319,7 +2625,7 @@ PeakModel::SetGammaSource PeakModel::setNuclide( PeakDef &peak,
                                  const double ref_energy,
                                  const double nsigma_window )
 {
-  const bool hadSource = (peak.parentNuclide() || peak.xrayElement() || peak.reaction() );
+  const bool hadSource = (peak.parentNuclide() || peak.xrayElement() || peak.reaction() || peak.isSumPeak());
   assert( !nuclide || (ref_energy > 1.0) );
   
   if( !nuclide )
@@ -2359,6 +2665,10 @@ PeakModel::SetGammaSource PeakModel::setNuclide( PeakDef &peak,
       else if( sourceGammaType == PeakDef::AnnihilationGamma )
         transition = nullptr;  //dont expect this to ever happen
       break;
+
+    case PeakDef::SumPeak:   //Sum peaks are set with PeakModel::setSumPeak(...)
+      peak.clearSources();
+      return SetGammaSource::FailedSourceChange;
   }//switch( src_type )
   
   
@@ -2386,6 +2696,7 @@ PeakModel::SetGammaSource PeakModel::setNuclide( PeakDef &peak,
     case PeakDef::SingleEscapeGamma:
     case PeakDef::DoubleEscapeGamma:
     case PeakDef::XrayGamma:
+    case PeakDef::SumPeak:
       shouldFit = false;
       break;
   }//switch( src_type )
@@ -2410,7 +2721,7 @@ PeakModel::SetGammaSource PeakModel::setXray( PeakDef &peak,
                               const double ref_energy )
 {
   const SandiaDecay::Element * const prevEl = peak.xrayElement();
-  const bool hadSource = (peak.parentNuclide() || prevEl || peak.reaction() );
+  const bool hadSource = (peak.parentNuclide() || prevEl || peak.reaction() || peak.isSumPeak());
   assert( !el || (ref_energy > 1.0) );
   
   if( !el )
@@ -2430,19 +2741,22 @@ PeakModel::SetGammaSource PeakModel::setXray( PeakDef &peak,
   if( isSame )
     return SetGammaSource::NoSourceChange;
   
+  const bool wasUsedForShielding = peak.useForShieldingSourceFit();
+  const bool wasUsedForRelEff = peak.useForManualRelEff();
+
+  // X-rays are opt-in for "Isotopics from peaks" (like decay x-rays are; see setNuclide(...)):
+  //  PeakDef::setXray clears the flag when the element changes, but keeps it for another line of the
+  //  same element.
   peak.setXray( el, xray_energy );
-  
+
   if( !nearXray && !hadSource )
     return SetGammaSource::NoSourceChange;
-  
-  if( peak.useForShieldingSourceFit() || peak.useForManualRelEff() )
-  {
-    peak.useForShieldingSourceFit( false );
-    peak.useForManualRelEff( false );
-    return SetGammaSource::SourceAndUseChanged;
-  }
-  
-  return SetGammaSource::SourceChange;
+
+  // X-rays are not used for activity/shielding fits.
+  peak.useForShieldingSourceFit( false );
+
+  const bool useChanged = (wasUsedForShielding || (wasUsedForRelEff != peak.useForManualRelEff()));
+  return useChanged ? SetGammaSource::SourceAndUseChanged : SetGammaSource::SourceChange;
 }//setXray(...)
 
 
@@ -2452,7 +2766,7 @@ PeakModel::SetGammaSource PeakModel::setReaction( PeakDef &peak,
                                   const double ref_energy,
                                   const double windowHalfWidth )
 {
-  const bool hadSource = (peak.parentNuclide() || peak.xrayElement() || peak.reaction() );
+  const bool hadSource = (peak.parentNuclide() || peak.xrayElement() || peak.reaction() || peak.isSumPeak());
   assert( label.empty() || (ref_energy > 1.0) );
   
   if( label.empty() || SpecUtils::iequals_ascii(label, "none") )
@@ -2516,6 +2830,105 @@ PeakModel::SetGammaSource PeakModel::setReaction( PeakDef &peak,
 }//setReaction
 
 
+PeakModel::SetGammaSource PeakModel::setSumPeak( PeakDef &peak, const float energy_a,
+                                                const float energy_b, std::string label )
+{
+  const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
+  if( !db || !(energy_a > 0.0f) || !(energy_b > 0.0f) || IsInf(energy_a) || IsInf(energy_b) )
+    return SetGammaSource::FailedSourceChange;
+
+  // The two energies must add up to about the peak's: otherwise it is a typo (or a wrong unit),
+  //  and the fit would pair the peak with unrelated peaks.
+  const double fwhm = peak.gausPeak() ? peak.fwhm() : 0.5*peak.roiWidth();
+  if( fabs( (static_cast<double>(energy_a) + energy_b) - peak.mean() ) > std::max( 3.0*fwhm, 5.0 ) )
+    return SetGammaSource::FailedSourceChange;
+
+  SpecUtils::trim( label );
+
+  // A label of two sources, like "Cs137 + K40" (as sum_peak_check words a random sum), is no label
+  //  - unless both are the same source.
+  if( label.find( '+' ) != string::npos )
+  {
+    vector<string> parts;
+    SpecUtils::split( parts, label, "+" );
+    for( string &part : parts )
+      SpecUtils::trim( part );
+    const bool all_same = !parts.empty() && std::all_of( begin(parts), end(parts),
+                            [&parts]( const string &p ){ return SpecUtils::iequals_ascii( p, parts.front() ); } );
+    label = all_same ? parts.front() : string();
+  }//if( label.find( '+' ) != string::npos )
+
+  // Resolve the optional label: a nuclide, an element (e.g., "Pb", "Pb xray", "Lead"), or a reaction.
+  const SandiaDecay::Nuclide *nuc = nullptr;
+  const SandiaDecay::Element *el = nullptr;
+  const ReactionGamma::Reaction *rctn = nullptr;
+
+  if( !label.empty() )
+  {
+    string el_label = label;
+    PeakDef::SourceGammaType xray_type = PeakDef::NormalGamma;
+    PeakDef::gammaTypeFromUserInput( el_label, xray_type );
+
+    const SandiaDecay::Element * const maybe_el = db->element( el_label );
+
+    if( maybe_el && (SpecUtils::iequals_ascii(maybe_el->symbol, el_label)
+                     || SpecUtils::iequals_ascii(maybe_el->name, el_label)) )
+    {
+      el = maybe_el;
+    }else if( (nuc = db->nuclide( label )) )
+    {
+    }else if( SpecUtils::istarts_with( label, "annih" ) || (label.find( ')' ) != string::npos) )
+    {
+      // A reaction, matched by name as PeakDef::fromXml does; the annihilation reaction is named
+      //  just "Annihilation".
+      const string name = SpecUtils::istarts_with( label, "annih" ) ? string( "Annihilation" )
+                                                                     : label.substr( 0, label.find(')') + 1 );
+      try
+      {
+        vector<ReactionGamma::ReactionPhotopeak> photopeaks;
+        ReactionGammaServer::database()->gammas( name, photopeaks );
+        for( const ReactionGamma::ReactionPhotopeak &rp : photopeaks )
+        {
+          if( rp.reaction && SpecUtils::iequals_ascii( rp.reaction->name(), name ) )
+            rctn = rp.reaction;
+        }
+        if( !rctn && !photopeaks.empty() )
+          rctn = photopeaks.front().reaction;
+      }catch( std::exception & )
+      {
+      }
+    }
+
+    if( !nuc && !el && !rctn )
+      return SetGammaSource::FailedSourceChange;
+  }//if( !label.empty() )
+
+  const bool was_sum = peak.isSumPeak();
+  const std::array<float,2> prev_energies = peak.sumPeakEnergies();
+  const bool same = was_sum
+                    && (fabs(prev_energies[0] - std::min(energy_a, energy_b)) < 0.001f)
+                    && (fabs(prev_energies[1] - std::max(energy_a, energy_b)) < 0.001f)
+                    && (peak.sumPeakNuclide() == nuc) && (peak.sumPeakElement() == el)
+                    && (peak.sumPeakReaction() == rctn);
+  if( same )
+    return SetGammaSource::NoSourceChange;
+
+  const bool prev_fit_use = peak.useForShieldingSourceFit();
+  const bool prev_rel_eff_use = peak.useForManualRelEff();
+
+  peak.setSumPeak( energy_a, energy_b, nuc, el, rctn );
+
+  // A newly marked sum peak is offered to the Activity/Shielding fit, which uses it only when
+  //  correcting for random summing.
+  if( !was_sum )
+    peak.useForShieldingSourceFit( true );
+  peak.useForManualRelEff( false );
+
+  const bool use_changed = prev_fit_use || prev_rel_eff_use || !was_sum;
+  return use_changed ? SetGammaSource::SourceAndUseChanged : SetGammaSource::SourceChange;
+}//setSumPeak(...)
+
+
 PeakModel::SetGammaSource PeakModel::setNuclideXrayReaction( PeakDef &peak,
                                                             std::string label,
                                                     const double nsigma_window )
@@ -2527,7 +2940,7 @@ PeakModel::SetGammaSource PeakModel::setNuclideXrayReaction( PeakDef &peak,
   
   SpecUtils::to_lower_ascii( label );
   
-  const bool hadSource = (peak.parentNuclide() || peak.xrayElement() || peak.reaction() );
+  const bool hadSource = (peak.parentNuclide() || peak.xrayElement() || peak.reaction() || peak.isSumPeak());
   
   if( label.empty()
      || SpecUtils::contains( label, "none" )
@@ -2547,6 +2960,35 @@ PeakModel::SetGammaSource PeakModel::setNuclideXrayReaction( PeakDef &peak,
   }//if( getting rid of source )
   
   
+  // Sum peaks, like "Co60 1173.23+1332.49 keV" or "sum 661.66+661.66"; for a peak that already is a
+  //  sum peak, a label with the word "sum" but no energies (e.g., "Co60 sum", as the Nuclide column
+  //  shows it) changes just the label.
+  {
+    string sum_txt = label;
+    float energy_a = 0.0f, energy_b = 0.0f;
+    if( PeakDef::sumPeakFromUserInput( sum_txt, energy_a, energy_b ) )
+      return setSumPeak( peak, energy_a, energy_b, sum_txt );
+
+    vector<string> words;
+    SpecUtils::split( words, label, " \t" );
+    const bool says_sum = std::any_of( begin(words), end(words), []( const string &w ){
+      return SpecUtils::iequals_ascii( w, "sum" ) || SpecUtils::iequals_ascii( w, "cascade-sum" )
+             || SpecUtils::iequals_ascii( w, "random-sum" );
+    } );
+
+    if( says_sum )
+    {
+      if( !peak.isSumPeak() )
+        return SetGammaSource::FailedSourceChange;
+
+      const std::array<float,2> energies = peak.sumPeakEnergies();
+      sum_txt = label + " " + std::to_string(energies[0]) + "+" + std::to_string(energies[1]) + " kev";
+      if( !PeakDef::sumPeakFromUserInput( sum_txt, energy_a, energy_b ) )
+        return SetGammaSource::FailedSourceChange;
+      return setSumPeak( peak, energies[0], energies[1], sum_txt );
+    }//if( says_sum )
+  }
+
   PeakDef::SourceGammaType srcType;
   PeakDef::gammaTypeFromUserInput( label, srcType );
   
@@ -2570,6 +3012,9 @@ PeakModel::SetGammaSource PeakModel::setNuclideXrayReaction( PeakDef &peak,
         
       case PeakDef::DoubleEscapeGamma:
         ref_energy += 2.0*510.99891;
+        break;
+
+      case PeakDef::SumPeak:   //gammaTypeFromUserInput(...) does not return this
         break;
     }//switch( src_type )
   }//if( input string didnt contain energy )
@@ -2635,6 +3080,10 @@ PeakModel::SetGammaSource PeakModel::setNuclideXrayReaction( PeakDef &peak,
   if( nuclide )
     return setNuclide( peak, srcType, nuclide, ref_energy, nsigma_window );
   
+  // The annihilation reaction is named just "Annihilation", without a "(...)"
+  if( SpecUtils::istarts_with( label, "annih" ) )
+    return PeakModel::setReaction( peak, "annihilation", srcType, ref_energy, nsigma_window );
+
   //lets check for a reaction
   const size_t paren_pos = label.find_first_of( ')' );
   if( paren_pos != string::npos )
@@ -2681,7 +3130,7 @@ PeakModel::SetGammaSource PeakModel::setNuclideXrayReaction( PeakDef &peak,
 
 
 bool PeakModel::setData( const WModelIndex &index,
-                         const boost::any &value, int role )
+                         const Wt::cpp17::any &value, Wt::ItemDataRole role )
 {
   if( !m_peaks )
     throw runtime_error( "Set a primary spectrum before setting peak data" );
@@ -2692,7 +3141,7 @@ bool PeakModel::setData( const WModelIndex &index,
   
   try
   {
-    if( (role != Wt::EditRole) && (role != Wt::CheckStateRole) )
+    if( (role != Wt::ItemDataRole::Edit) && (role != Wt::ItemDataRole::Checked) )
       return false;
 
     const int row = index.row();
@@ -2701,7 +3150,7 @@ bool PeakModel::setData( const WModelIndex &index,
 
     bool changedFit = false;
     
-    if( value.empty() || row < 0 || column < 0 || column>=kNumColumns || row >= nrows )
+    if( !value.has_value() || row < 0 || column < 0 || column>=kNumColumns || row >= nrows )
       return false;
 
     switch( column )
@@ -2732,8 +3181,13 @@ bool PeakModel::setData( const WModelIndex &index,
         break;
       }//case kFwhm or kAmplitude
 
-      case kCps: case kHasSkew: case kSkewAmount: case kType: case kLowerX: case kUpperX:
-      case kRoiCounts: case kContinuumType: case kNumColumns: case kDifference:
+      case kLowerX:
+      case kUpperX:
+      case kContinuumType:
+      break;
+
+      case kCps: case kHasSkew: case kSkewAmount: case kType:
+      case kRoiCounts: case kNumColumns: case kDifference:
       default:
         cerr << "PeakModel::setData(...)\n\tUn Supported column" << endl;
         return false;
@@ -2744,13 +3198,13 @@ bool PeakModel::setData( const WModelIndex &index,
 
     try
     {
-      txt_val = boost::any_cast<WString>( value );
+      txt_val = Wt::cpp17::any_cast<WString>( value );
     }catch(...)
     {}
 
     switch( column )
     {
-      case kMean: case kFwhm: case kAmplitude:
+      case kMean: case kFwhm: case kAmplitude: case kLowerX: case kUpperX:
         try
         {
           const string strval = txt_val.toUTF8();
@@ -2783,10 +3237,10 @@ bool PeakModel::setData( const WModelIndex &index,
           
           // There could be some rounding in the string representation of the uncertainty, or the
           //  area so lets avoid this if the user hasnt changed that part of it
-          const boost::any prevData = data( index, role );
-          if( !prevData.empty() )
+          const Wt::cpp17::any prevData = data( index, role );
+          if( prevData.has_value() )
           {
-            WString prevDataWstr = boost::any_cast<WString>( prevData );
+            WString prevDataWstr = Wt::cpp17::any_cast<WString>( prevData );
             
             assert( row < m_sortedPeaks.size() );
             const PeakShrdPtr &peak = m_sortedPeaks[row];
@@ -2802,6 +3256,10 @@ bool PeakModel::setData( const WModelIndex &index,
                 dbl_val = peak->fwhm();
               else if( column == kAmplitude && (peak->type() == PeakDef::GaussianDefined) )
                 dbl_val = peak->amplitude();
+              else if( column == kLowerX )
+                dbl_val = peak->lowerX();
+              else if( column == kUpperX )
+                dbl_val = peak->upperX();
             }//if( prevValStr == valstr )
             
             if( (uncert_val > 0.0) && (prevUncertStr == uncertstr) )
@@ -2947,6 +3405,21 @@ bool PeakModel::setData( const WModelIndex &index,
         
         string text = SpecUtils::to_lower_ascii_copy( txt_val.narrow() );
 
+        // A sum peak takes new energies, like "1173.23+1332.49 keV", keeping its label.
+        if( new_peak.isSumPeak() )
+        {
+          float energy_a = 0.0f, energy_b = 0.0f;
+          if( !PeakDef::sumPeakFromUserInput( text, energy_a, energy_b ) || !text.empty() )
+            return false;
+          // The energies must add up to about the peak's (as PeakModel::setSumPeak requires)
+          const double fwhm = new_peak.gausPeak() ? new_peak.fwhm() : 0.5*new_peak.roiWidth();
+          if( fabs( (static_cast<double>(energy_a) + energy_b) - new_peak.mean() ) > std::max( 3.0*fwhm, 5.0 ) )
+            return false;
+          new_peak.setSumPeak( energy_a, energy_b, new_peak.sumPeakNuclide(),
+                               new_peak.sumPeakElement(), new_peak.sumPeakReaction() );
+          break;
+        }//if( new_peak.isSumPeak() )
+
         PeakDef::SourceGammaType srcType;
         PeakDef::gammaTypeFromUserInput( text, srcType );
         
@@ -2980,6 +3453,9 @@ bool PeakModel::setData( const WModelIndex &index,
             case PeakDef::DoubleEscapeGamma:
               energy = new_peak.mean() + 1022.0;
               break;
+
+            case PeakDef::SumPeak:   //gammaTypeFromUserInput(...) does not return this
+              return false;
           }//switch( srcType )
         }//if( !(convertstr >> energy) )
         
@@ -3012,6 +3488,8 @@ bool PeakModel::setData( const WModelIndex &index,
               if( energy > 1022.0 )
                 sourceGammaType = srcType;
               break;
+            case PeakDef::SumPeak:
+              return false;
           }//switch( srcType )
           
           new_peak.setNuclearTransition( new_peak.parentNuclide(), transition,
@@ -3029,6 +3507,7 @@ bool PeakModel::setData( const WModelIndex &index,
               break;
             case PeakDef::SingleEscapeGamma:
             case PeakDef::DoubleEscapeGamma:
+            case PeakDef::SumPeak:
               break;
             case PeakDef::XrayGamma:
               shouldFit = false;
@@ -3073,7 +3552,7 @@ bool PeakModel::setData( const WModelIndex &index,
       {
         try
         {
-          const vector<PeakDef::CandidateNuclide> candidates = boost::any_cast< vector<PeakDef::CandidateNuclide> >( value );
+          const vector<PeakDef::CandidateNuclide> candidates = Wt::cpp17::any_cast< vector<PeakDef::CandidateNuclide> >( value );
           new_peak.setCandidateNuclides( candidates );
         }catch(...)
         {
@@ -3087,24 +3566,27 @@ bool PeakModel::setData( const WModelIndex &index,
       {
         try
         {
-          const bool use = boost::any_cast<bool>( value );
+          const bool use = Wt::cpp17::any_cast<bool>( value );
           
 //          cerr << "useForShieldingSourceFit=" << use << " type="
 //               << value.type().name() << endl;
-//          boost::any myfalsebool( bool(false) ), mytrueebool( bool(true) );
-//          cerr << "myfalsebool value=" << boost::any_cast<bool>( myfalsebool)
-//               << " mytrueebool value=" << boost::any_cast<bool>( mytrueebool)
+//          Wt::cpp17::any myfalsebool( bool(false) ), mytrueebool( bool(true) );
+//          cerr << "myfalsebool value=" << Wt::cpp17::any_cast<bool>( myfalsebool)
+//               << " mytrueebool value=" << Wt::cpp17::any_cast<bool>( mytrueebool)
 //               << " and typename=" << myfalsebool.type().name() << endl;
-          if( use && !new_peak.parentNuclide() )
+          if( use && !new_peak.parentNuclide() && !new_peak.isSumPeak() )
             passMessage( WString::tr("pm-err-use-fit-no-nuc"), WarningWidget::WarningMsgHigh );
           
-          if( new_peak.useForShieldingSourceFit() == use )
+          // A sum peak is never reported as used by `useForShieldingSourceFit()`, so compare its
+          //  own flag.
+          const bool current = new_peak.isSumPeak() ? new_peak.useForShieldingSourceFitAsSumPeak()
+                                                    : new_peak.useForShieldingSourceFit();
+          if( current == use )
             return false;
-          
-          const SandiaDecay::RadParticle *radpart = new_peak.decayParticle();
-          if( use && radpart && (radpart->type == SandiaDecay::XrayParticle) )
-            passMessage( WString::tr("pm-warn-use-xray-fit"), WarningWidget::WarningMsgLow );
-          
+
+          // Note: using x-ray peaks in the activity/shielding fit is now reported as a warning on
+          //  the fit results (ShieldingSourceFitCalc::check_for_fit_warnings) rather than a toast
+          //  here, so it shows up consistently in the GUI, the phone fit bar, and the reports.
           new_peak.useForShieldingSourceFit( use );
         }catch(...)
         {
@@ -3119,7 +3601,7 @@ bool PeakModel::setData( const WModelIndex &index,
       {
         try
         {
-          const bool use = boost::any_cast<bool>( value );
+          const bool use = Wt::cpp17::any_cast<bool>( value );
           if( use && !new_peak.xrayElement() && !new_peak.parentNuclide()
               && !new_peak.reaction() )
             passMessage( WString::tr("pm-err-use-cal-no-nuc"), WarningWidget::WarningMsgHigh );
@@ -3141,11 +3623,11 @@ bool PeakModel::setData( const WModelIndex &index,
       {
         try
         {
-          const bool use = boost::any_cast<bool>( value );
+          const bool use = Wt::cpp17::any_cast<bool>( value );
           
           if( use )
           {
-            const bool has_parent = (new_peak.parentNuclide() || new_peak.reaction());
+            const bool has_parent = (new_peak.parentNuclide() || new_peak.reaction() || new_peak.xrayElement());
             const bool is_gamma = ((new_peak.sourceGammaType() == PeakDef::SourceGammaType::NormalGamma)
                                    || (new_peak.sourceGammaType() == PeakDef::SourceGammaType::AnnihilationGamma) );
             const bool is_decay_xray = (new_peak.parentNuclide()
@@ -3188,9 +3670,162 @@ bool PeakModel::setData( const WModelIndex &index,
         break;
       }
         
+      case kLowerX:
+      case kUpperX:
+      {
+        // Validate the new ROI bound
+        const double oldLower = old_peak->lowerX();
+        const double oldUpper = old_peak->upperX();
+        const double peakMean = old_peak->mean();
+
+        double newLower = (column == kLowerX) ? dbl_val : oldLower;
+        double newUpper = (column == kUpperX) ? dbl_val : oldUpper;
+
+        if( newLower >= newUpper )
+          return false;
+
+        // If the ROI previously contained the peak mean, the new bounds must still contain it
+        const bool meanWasInRoi = (peakMean >= oldLower) && (peakMean <= oldUpper);
+        if( meanWasInRoi && ((peakMean < newLower) || (peakMean > newUpper)) )
+          return false;
+
+        // Get all peaks sharing this ROI and update them all
+        const vector<shared_ptr<const PeakDef>> oldPeaksInRoi = peaksSharingRoi( old_peak );
+
+        // Also check that the new bounds contain all peaks in the ROI that were previously contained
+        for( const shared_ptr<const PeakDef> &p : oldPeaksInRoi )
+        {
+          const double pm = p->mean();
+          if( (pm >= oldLower) && (pm <= oldUpper) && ((pm < newLower) || (pm > newUpper)) )
+            return false;
+        }//for( check all ROI peers )
+
+        auto newContinuum = make_shared<PeakContinuum>( *old_peak->continuum() );
+        newContinuum->setRange( newLower, newUpper );
+
+        vector<shared_ptr<const PeakDef>> newCandidatePeaks;
+        for( const auto &p : oldPeaksInRoi )
+        {
+          auto np = make_shared<PeakDef>( *p );
+          np->setContinuum( newContinuum );
+          newCandidatePeaks.push_back( np );
+        }
+
+        // Try to refit the peaks for the new ROI range
+        shared_ptr<const DetectorPeakResponse> detector;
+        shared_ptr<SpecMeas> meas = m_measurment.lock();
+        if( meas )
+          detector = meas->detector();
+        const PeakFitUtils::CoarseResolutionType det_type
+          = PeakFitUtils::coarse_det_type( m_foreground, meas );
+
+        vector<shared_ptr<const PeakDef>> result
+          = refitPeaksThatShareROI( m_foreground, detector, newCandidatePeaks,
+                                    det_type, Wt::WFlags<PeakFitLM::PeakFitLMOptions>{} );
+
+        if( result.size() == newCandidatePeaks.size() )
+        {
+          vector<PeakDef> newPeaks;
+          for( const auto &p : result )
+            newPeaks.push_back( *p );
+          updatePeaks( oldPeaksInRoi, newPeaks );
+        }else
+        {
+          // Refit failed - just update the range without refitting
+          vector<PeakDef> newPeaks;
+          for( const auto &p : newCandidatePeaks )
+            newPeaks.push_back( *p );
+          updatePeaks( oldPeaksInRoi, newPeaks );
+        }
+
+        return true;
+      }//case kLowerX / case kUpperX:
+
+      case kContinuumType:
+      {
+        const string typetxt = txt_val.toUTF8();
+
+        // Find the matching OffsetType from the translated label
+        PeakContinuum::OffsetType newType = PeakContinuum::OffsetType::NoOffset;
+        bool foundType = false;
+        for( int i = 0; i <= static_cast<int>(PeakContinuum::External); ++i )
+        {
+          const PeakContinuum::OffsetType t = static_cast<PeakContinuum::OffsetType>( i );
+          if( WString::tr( PeakContinuum::offset_type_label_tr(t) ).toUTF8() == typetxt )
+          {
+            newType = t;
+            foundType = true;
+            break;
+          }
+        }
+
+        if( !foundType )
+          return false;
+
+        if( old_peak->continuum()->type() == newType )
+          return false;
+
+        const vector<shared_ptr<const PeakDef>> oldPeaksInRoi = peaksSharingRoi( old_peak );
+
+        auto newContinuum = make_shared<PeakContinuum>( *old_peak->continuum() );
+        newContinuum->setType( newType );
+
+        if( newType == PeakContinuum::External )
+        {
+          shared_ptr<SpecUtils::Measurement> continuumHist = estimateContinuum( m_foreground );
+          newContinuum->setExternalContinuum( continuumHist );
+        }
+
+        vector<shared_ptr<const PeakDef>> newCandidatePeaks;
+        for( const auto &p : oldPeaksInRoi )
+        {
+          auto np = make_shared<PeakDef>( *p );
+          np->setContinuum( newContinuum );
+          newCandidatePeaks.push_back( np );
+        }
+
+        // For DataDefined peaks, just update without refitting
+        if( old_peak->type() == PeakDef::DataDefined )
+        {
+          vector<PeakDef> newPeaks;
+          for( const auto &p : newCandidatePeaks )
+            newPeaks.push_back( *p );
+          updatePeaks( oldPeaksInRoi, newPeaks );
+          return true;
+        }
+
+        // Refit the peaks with the new continuum type
+        shared_ptr<const DetectorPeakResponse> detector;
+        shared_ptr<SpecMeas> meas = m_measurment.lock();
+        if( meas )
+          detector = meas->detector();
+        const PeakFitUtils::CoarseResolutionType det_type
+          = PeakFitUtils::coarse_det_type( m_foreground, meas );
+
+        const vector<shared_ptr<const PeakDef>> result
+          = refitPeaksThatShareROI( m_foreground, detector, newCandidatePeaks,
+                                    det_type, Wt::WFlags<PeakFitLM::PeakFitLMOptions>{} );
+
+        if( result.size() == newCandidatePeaks.size() )
+        {
+          vector<PeakDef> newPeaks;
+          for( const auto &p : result )
+            newPeaks.push_back( *p );
+          updatePeaks( oldPeaksInRoi, newPeaks );
+        }else
+        {
+          // Refit failed - just update the type without refitting
+          vector<PeakDef> newPeaks;
+          for( const auto &p : newCandidatePeaks )
+            newPeaks.push_back( *p );
+          updatePeaks( oldPeaksInRoi, newPeaks );
+        }
+
+        return true;
+      }//case kContinuumType:
+
       case kHasSkew: case kSkewAmount: case kType:
-      case kLowerX: case kUpperX: case kRoiCounts:
-      case kCps: case kContinuumType:
+      case kRoiCounts: case kCps:
       case kNumColumns:
         return false;
     }//switch( section )
@@ -3200,15 +3835,23 @@ bool PeakModel::setData( const WModelIndex &index,
 
     if( column != kIsotope
         && column != kPhotoPeakEnergy
-        && column != kMean 
+        && column != kMean
         && column != kAmplitude )
     {
       dataChanged().emit( index, index );
     }else if( (column == kPhotoPeakEnergy) || (column == kAmplitude) )
     {
       if( changedFit )
-        dataChanged().emit( PeakModel::index(row, kIsotope), PeakModel::index(row, kNumColumns-1) ); //just update whole row, jic
-      else
+      {
+        // A re-fit can change the identity, fit, and ROI columns.  Emit these as separate narrow
+        //  ranges rather than a single kIsotope..last-column range - a model should only signal the
+        //  cells that actually changed.  See the kIsotope branch below.
+        dataChanged().emit( PeakModel::index(row, kIsotope), PeakModel::index(row, kIsotope) );
+        dataChanged().emit( PeakModel::index(row, kUseForManualRelEff), PeakModel::index(row, kUseForManualRelEff) );
+        dataChanged().emit( PeakModel::index(row, kMean), PeakModel::index(row, kCps) );
+        dataChanged().emit( PeakModel::index(row, kPhotoPeakEnergy), PeakModel::index(row, kUseForShieldingSourceFit) );
+        dataChanged().emit( PeakModel::index(row, kLowerX), PeakModel::index(row, kContinuumType) );
+      }else
         dataChanged().emit( index, PeakModel::index(row, kDifference) );
     }else if( column == kMean )
     {
@@ -3218,7 +3861,13 @@ bool PeakModel::setData( const WModelIndex &index,
         dataChanged().emit( index, index );
     }else
     {
-      dataChanged().emit( index, PeakModel::index(row, kUserLabel) );
+      // column == kIsotope: a nuclide change updates the isotope name, its assigned gamma energy,
+      //  the difference columns, and the use-for flags (which also depend on the source type).  Emit
+      //  these as narrow, separate ranges rather than one wide kIsotope..kUserLabel range - a model
+      //  should only signal the cells that actually changed.
+      dataChanged().emit( index, index ); // kIsotope
+      dataChanged().emit( PeakModel::index(row, kUseForManualRelEff), PeakModel::index(row, kUseForManualRelEff) );
+      dataChanged().emit( PeakModel::index(row, kPhotoPeakEnergy), PeakModel::index(row, kUseForShieldingSourceFit) );
     }
 
 
@@ -3243,7 +3892,7 @@ WFlags<ItemFlag> PeakModel::flags( const WModelIndex &index ) const
 #if( ALLOW_PEAK_COLOR_DELEGATE )
     case kPeakLineColor:
 #endif
-      return ItemIsEditable | ItemIsSelectable; //ItemIsSelectabl
+      return ItemFlag::Editable | ItemFlag::Selectable; //ItemIsSelectabl
 
     case kFwhm: case kAmplitude:
     {
@@ -3253,28 +3902,31 @@ WFlags<ItemFlag> PeakModel::flags( const WModelIndex &index ) const
         switch( m_sortedPeaks[row]->type() )
         {
           case PeakDef::GaussianDefined:
-            return ItemIsEditable | ItemIsSelectable;
+            return ItemFlag::Editable | ItemFlag::Selectable;
           case PeakDef::DataDefined:
-            return ItemIsSelectable;
+            return ItemFlag::Selectable;
         }//switch( peak type )
       }//if( a valid row of a peak )
       
-      return ItemIsEditable | ItemIsSelectable;
+      return ItemFlag::Editable | ItemFlag::Selectable;
     }//case kFwhm: case kAmplitude:
       
     case kUseForShieldingSourceFit:
     case kUseForCalibration:
     case kUseForManualRelEff:
-      return ItemIsUserCheckable | ItemIsSelectable;
+      return ItemFlag::UserCheckable | ItemFlag::Selectable;
+
+    case kLowerX: case kUpperX:
+    case kContinuumType:
+      return ItemFlag::Editable | ItemFlag::Selectable;
 
     case kHasSkew: case kSkewAmount: case kType:
-    case kLowerX: case kUpperX: case kRoiCounts:
-    case kContinuumType: case kCps:
+    case kRoiCounts: case kCps:
 #if( !ALLOW_PEAK_COLOR_DELEGATE )
     case kPeakLineColor:
 #endif
     case kNumColumns:
-      return ItemIsSelectable;
+      return ItemFlag::Selectable;
   }//switch( section )
 
   return WFlags<ItemFlag>();
@@ -3288,75 +3940,75 @@ WModelIndex PeakModel::index( int row, int column, const WModelIndex & ) const
 
 
 
-boost::any PeakModel::headerData( int section, Orientation orientation, int role ) const
+Wt::cpp17::any PeakModel::headerData( int section, Orientation orientation, ItemDataRole role ) const
 {
   //When orientation is Horizontal, section is a column number,
   //  when orientation is Vertical, section is a row (peak) number.
 
-  if( role == LevelRole )
+  if( role == ItemDataRole::Level )
   {
     return 0;
-  } //LevelRole
-  else if (role == DisplayRole)
+  } //ItemDataRole::Level
+  else if( role == ItemDataRole::Display )
   {
     //If we are here, we want the column title
     switch( section )
     {
-      case kMean:           return boost::any( WString::tr("Mean") );
-      case kFwhm:           return boost::any( WString::tr("FWHM") ); //\x03C3
-      case kAmplitude:      return boost::any( WString::tr("Area") );
-      case kCps:            return boost::any( WString::tr("CPS") );
-      case kIsotope:        return boost::any( WString::tr("Nuclide") );
-      case kPhotoPeakEnergy:return boost::any( WString::tr("Photopeak") );
-      case kDifference:     return boost::any( WString::tr("pm-hdr-diff") );
-      case kUseForShieldingSourceFit: return boost::any( WString::tr("Use") );
-      case kCandidateIsotopes:  return boost::any();
-      case kUseForCalibration:  return boost::any( WString::tr("pm-hdr-cal-peak") );
-      case kUseForManualRelEff: return boost::any( WString::tr("pm-hdr-rel-act") );
-      case kUserLabel:      return boost::any( WString::tr("pm-hdr-label") );
-      case kPeakLineColor:  return boost::any( WString::tr("pm-hdr-color") );
-      case kHasSkew:        return boost::any( WString::tr("Skew") );
-      case kSkewAmount:     return boost::any( WString::tr("pm-hdr-skew-amp") );
-      case kType:           return boost::any( WString::tr("pm-hdr-peak-type") );
-      case kLowerX:         return boost::any( WString::tr("pm-hdr-low-energy") );
-      case kUpperX:         return boost::any( WString::tr("pm-hdr-up-energy") );
-      case kRoiCounts:      return boost::any( WString::tr("pm-hdr-roi-counts") );
-      case kContinuumType:  return boost::any( WString::tr("cont-type") );
-      case kNumColumns:     return boost::any();
+      case kMean:           return Wt::cpp17::any( WString::tr("Mean") );
+      case kFwhm:           return Wt::cpp17::any( WString::tr("FWHM") ); //\x03C3
+      case kAmplitude:      return Wt::cpp17::any( WString::tr("Area") );
+      case kCps:            return Wt::cpp17::any( WString::tr("CPS") );
+      case kIsotope:        return Wt::cpp17::any( WString::tr("Nuclide") );
+      case kPhotoPeakEnergy:return Wt::cpp17::any( WString::tr("Photopeak") );
+      case kDifference:     return Wt::cpp17::any( WString::tr("pm-hdr-diff") );
+      case kUseForShieldingSourceFit: return Wt::cpp17::any( WString::tr("Use") );
+      case kCandidateIsotopes:  return Wt::cpp17::any();
+      case kUseForCalibration:  return Wt::cpp17::any( WString::tr("pm-hdr-cal-peak") );
+      case kUseForManualRelEff: return Wt::cpp17::any( WString::tr("pm-hdr-rel-act") );
+      case kUserLabel:      return Wt::cpp17::any( WString::tr("pm-hdr-label") );
+      case kPeakLineColor:  return Wt::cpp17::any( WString::tr("pm-hdr-color") );
+      case kHasSkew:        return Wt::cpp17::any( WString::tr("Skew") );
+      case kSkewAmount:     return Wt::cpp17::any( WString::tr("pm-hdr-skew-amp") );
+      case kType:           return Wt::cpp17::any( WString::tr("pm-hdr-peak-type") );
+      case kLowerX:         return Wt::cpp17::any( WString::tr("pm-hdr-low-energy") );
+      case kUpperX:         return Wt::cpp17::any( WString::tr("pm-hdr-up-energy") );
+      case kRoiCounts:      return Wt::cpp17::any( WString::tr("pm-hdr-roi-counts") );
+      case kContinuumType:  return Wt::cpp17::any( WString::tr("cont-type") );
+      case kNumColumns:     return Wt::cpp17::any();
     }//switch( section )
-  } //DisplayRole
-  else if (role == ToolTipRole)
+  } //ItemDataRole::Display
+  else if( role == ItemDataRole::ToolTip )
   {
     switch( section )
     {
-      case kMean:           return boost::any( WString::tr("pm-hdr-tt-mean") );
-      case kFwhm:           return boost::any( WString::tr("pm-hdr-tt-fwhm") ); //\x03C3
-      case kAmplitude:      return boost::any( WString::tr("pm-hdr-tt-amp") );
-      case kCps:            return boost::any( WString::tr("pm-hdr-tt-cps") );
-      case kIsotope:        return boost::any();
-      case kPhotoPeakEnergy:return boost::any( WString::tr("pm-hdr-tt-photopeak-energy") );
-      case kDifference:     return boost::any( WString::tr("pm-hdr-tt-diff") );
-      case kUseForShieldingSourceFit: return boost::any();
-      case kCandidateIsotopes:  return boost::any();
-      case kUseForCalibration:  return boost::any();
-      case kUseForManualRelEff: return boost::any( WString::tr("pm-hdr-tt-man-rel-eff") );
-      case kPeakLineColor:     return boost::any( WString::tr("pm-hdr-tt-color") );
-      case kUserLabel:         return boost::any( WString::tr("pm-hdr-tt-label") );
-      case kRoiCounts:         return boost::any( WString::tr("pm-hdr-tt-roi-counts") );
+      case kMean:           return Wt::cpp17::any( WString::tr("pm-hdr-tt-mean") );
+      case kFwhm:           return Wt::cpp17::any( WString::tr("pm-hdr-tt-fwhm") ); //\x03C3
+      case kAmplitude:      return Wt::cpp17::any( WString::tr("pm-hdr-tt-amp") );
+      case kCps:            return Wt::cpp17::any( WString::tr("pm-hdr-tt-cps") );
+      case kIsotope:        return Wt::cpp17::any();
+      case kPhotoPeakEnergy:return Wt::cpp17::any( WString::tr("pm-hdr-tt-photopeak-energy") );
+      case kDifference:     return Wt::cpp17::any( WString::tr("pm-hdr-tt-diff") );
+      case kUseForShieldingSourceFit: return Wt::cpp17::any();
+      case kCandidateIsotopes:  return Wt::cpp17::any();
+      case kUseForCalibration:  return Wt::cpp17::any();
+      case kUseForManualRelEff: return Wt::cpp17::any( WString::tr("pm-hdr-tt-man-rel-eff") );
+      case kPeakLineColor:     return Wt::cpp17::any( WString::tr("pm-hdr-tt-color") );
+      case kUserLabel:         return Wt::cpp17::any( WString::tr("pm-hdr-tt-label") );
+      case kRoiCounts:         return Wt::cpp17::any( WString::tr("pm-hdr-tt-roi-counts") );
       case kHasSkew:
       case kSkewAmount:
       case kType:
       case kLowerX:
       case kUpperX:
       case kContinuumType:
-      case kNumColumns:     return boost::any();
+      case kNumColumns:     return Wt::cpp17::any();
     }//switch( section )
-    
-  } //ToolTipRole
-  else if( (orientation != Horizontal) || (role != DisplayRole) )
+
+  } //ItemDataRole::ToolTip
+  else if( (orientation != Orientation::Horizontal) || (role != ItemDataRole::Display) )
     return WAbstractItemModel::headerData( section, orientation, role );
 
-  return boost::any();
+  return Wt::cpp17::any();
 }//any headerData( int section, Orientation orientation, int role ) const
 
 
@@ -3408,8 +4060,6 @@ bool PeakModel::removeColumns( int, int, const Wt::WModelIndex & )
 
 void PeakModel::sort( int col, Wt::SortOrder order )
 {
-  using boost::bind;
-
   if( m_sortedPeaks.empty() )
     return;
 
@@ -3419,10 +4069,11 @@ void PeakModel::sort( int col, Wt::SortOrder order )
   if( m_sortColumn==kNumColumns )
     m_sortColumn = kMean;
 
-  boost::function<bool(const PeakShrdPtr &, const PeakShrdPtr &)> sortfcn;
   const shared_ptr<const SpecUtils::Measurement> &data = m_foreground;
-  sortfcn = boost::bind( &PeakModel::compare, boost::placeholders::_1, boost::placeholders::_2,
-                        m_sortColumn, order, data );
+  std::function<bool(const PeakShrdPtr &, const PeakShrdPtr &)> sortfcn =
+    [col = m_sortColumn, order, data]( const PeakShrdPtr &lhs, const PeakShrdPtr &rhs ){
+      return PeakModel::compare( lhs, rhs, col, order, data );
+    };
 
   layoutAboutToBeChanged().emit();
   stable_sort( m_sortedPeaks.begin(), m_sortedPeaks.end(), sortfcn );
@@ -3458,7 +4109,7 @@ bool PeakModel::compare( const PeakShrdPtr &lhs, const PeakShrdPtr &rhs,
                          Columns column, Wt::SortOrder order,
                          const std::shared_ptr<const SpecUtils::Measurement> &data )
 {
-  const bool asscend = (order==AscendingOrder);
+  const bool asscend = (order == SortOrder::Ascending);
 
   if( lhs == rhs )
     return false;
@@ -3533,11 +4184,21 @@ bool PeakModel::compare( const PeakShrdPtr &lhs, const PeakShrdPtr &rhs,
       {
         try
         {
-          rhs_area = rhs->offset_integral( rhs->lowerX(), rhs->upperX(), data );
-          lhs_area = lhs->offset_integral( lhs->lowerX(), lhs->upperX(), data );
+          // Only reached when there is no spectrum.  Passes each peak as its own ROI's only peer,
+          //  which the comparator cannot avoid - it is handed two peaks, not the peak list.  The
+          //  data-based step types throw here (caught below); the peak-CDF step types do NOT -
+          //  they fall back to the raw ROI bounds for their anchor - so for one of those shared by
+          //  several peaks this sort key is computed from a step that is missing the other peaks'
+          //  `amp_j*CDFbar_j` terms.  It only affects row ordering, and only with no spectrum
+          //  loaded.
+          const PeakDef *rhs_ptr = rhs.get();
+          rhs_area = rhs->continuum()->offset_integral( rhs->lowerX(), rhs->upperX(), data, &rhs_ptr, 1 );
+          const PeakDef *lhs_ptr = lhs.get();
+          lhs_area = lhs->continuum()->offset_integral( lhs->lowerX(), lhs->upperX(), data, &lhs_ptr, 1 );
         }catch(...)
         {
-          //Will only fail for FlatStep, LinearStep, and BiLinearStep continuum - which I doubt we will ever get here anyway.
+          //The data-based step continua (FlatStep, LinearStep, BiLinearStep) throw without a
+          //  spectrum; the peak-CDF ones do not - see the note above.
         }
       }
       
@@ -3613,8 +4274,8 @@ bool PeakModel::compare( const PeakShrdPtr &lhs, const PeakShrdPtr &rhs,
       
     case kUseForShieldingSourceFit:
     {
-      const bool lhsUse = lhs->useForShieldingSourceFit();
-      const bool rhsUse = rhs->useForShieldingSourceFit();
+      const bool lhsUse = lhs->useForShieldingSourceFit() || lhs->useForShieldingSourceFitAsSumPeak();
+      const bool rhsUse = rhs->useForShieldingSourceFit() || rhs->useForShieldingSourceFitAsSumPeak();
 
       if( lhsUse == rhsUse )
         return (asscend ? (lhs->mean() < rhs->mean()) : (lhs->mean() > rhs->mean()));
@@ -3741,7 +4402,8 @@ void PeakModel::write_peak_csv( std::ostream &outstrm,
         "<th>Continuum_Coefficients</th>"
         "<th>Skew_Coefficients</th>"
         "<th>RealTime (s)</th>"
-        "<th>Peak_Type</th>";
+        "<th>Peak_Type</th>"
+        "<th>Sum_Energies</th>";
       }
       outstrm << eol_char << "    </tr>" << eol_char
       << "  </thead>" << eol_char;
@@ -3754,7 +4416,7 @@ void PeakModel::write_peak_csv( std::ostream &outstrm,
       {
         outstrm <<
         ",         ,     ,     , Nuclide, Photopeak_Energy, ROI_Lower_Energy, ROI_Upper_Energy, Color, User_Label, Continuum_Type, "
-        "Skew_Type, Continuum_Coefficients, Skew_Coefficients,         , Peak_Type";
+        "Skew_Type, Continuum_Coefficients, Skew_Coefficients,         , Peak_Type, Sum_Energies";
       }
       outstrm << eol_char
       <<
@@ -3765,7 +4427,7 @@ void PeakModel::write_peak_csv( std::ostream &outstrm,
       {
         outstrm <<
         ", LiveTime, Date, Time,        ,              keV,              keV,              keV, (css),           ,               , "
-        "         ,                       ,                  , RealTime,          ";
+        "         ,                       ,                  , RealTime,          ,          keV";
       }
       outstrm << eol_char;
     }//if( write_html ) / else
@@ -3793,11 +4455,27 @@ void PeakModel::write_peak_csv( std::ostream &outstrm,
       region_area = gamma_integral( data, xlow, xhigh );
     }//if( data )
     
-    string nuclide;
+    string nuclide, sum_energies;
     char energy[32];
     energy[0] = '\0';
     
-    if( peak.hasSourceGammaAssigned() )
+    if( peak.isSumPeak() )
+    {
+      // Photopeak_Energy is left empty, so earlier versions, which do not know the Sum_Energies
+      //  column, do not assign the label's nearest line to the peak.
+      const std::array<float,2> energies = peak.sumPeakEnergies();
+      snprintf( energy, sizeof(energy), "%.4f+%.4f", energies[0], energies[1] );
+      sum_energies = energy;
+      energy[0] = '\0';
+
+      if( peak.sumPeakNuclide() )
+        nuclide = peak.sumPeakNuclide()->symbol;
+      else if( peak.sumPeakElement() )
+        nuclide = peak.sumPeakElement()->symbol + "-xray";
+      else if( peak.sumPeakReaction() )
+        nuclide = SpecUtils::trim_copy( peak.sumPeakReaction()->name() );
+      SpecUtils::ireplace_all( nuclide, ",", " " );
+    }else if( peak.hasSourceGammaAssigned() )
     {
       try
       {
@@ -3835,6 +4513,9 @@ void PeakModel::write_peak_csv( std::ostream &outstrm,
               
             case PeakDef::SourceGammaType::DoubleEscapeGamma:
               nuclide += " (D.E.)";
+              break;
+
+            case PeakDef::SourceGammaType::SumPeak:   //handled above
               break;
           }//switch( peak.sourceGammaType() )
         }//if( peak.parentNuclide() || peak.reaction() )
@@ -3953,7 +4634,16 @@ void PeakModel::write_peak_csv( std::ostream &outstrm,
     std::shared_ptr<const PeakContinuum> continuum = peak.continuum();
     assert( continuum );
     const PeakContinuum::OffsetType cont_type = continuum->type();
-    const string continuum_type = PeakContinuum::offset_type_str( cont_type );
+    // BiLinearStepCDF's four coefficients changed meaning in serialization version 3, and the CSV
+    //  has no other version field, so tag the type with the convention its coefficients follow.
+    //  The HTML variants get the tag too - they are the clipboard's `text/html` rendering of this
+    //  same export, so they must stay re-importable.  See the format notes on
+    //  `PeakModel::csv_to_candidate_fit_peaks`.
+    static_assert( PeakContinuum::sm_xmlSerializationVersion == 3,
+                  "PeakModel::write_peak_csv needs to be updated for a new serialization version." );
+    const string continuum_type = string( PeakContinuum::offset_type_str( cont_type ) )
+                    + ((cont_type == PeakContinuum::BiLinearStepCDF) ? "(v3)" : "");
+
     const string skew_type = PeakDef::to_string( peak.skewType() );
     const char *peak_type = PeakDef::to_str( peak.type() );
     
@@ -3964,10 +4654,12 @@ void PeakModel::write_peak_csv( std::ostream &outstrm,
       case PeakContinuum::External:
         break;
         
-      case PeakContinuum::Constant:  case PeakContinuum::Linear:
-      case PeakContinuum::Quadratic: case PeakContinuum::Cubic:
-      case PeakContinuum::FlatStep:  case PeakContinuum::LinearStep:
+      case PeakContinuum::Constant:      case PeakContinuum::Linear:
+      case PeakContinuum::Quadratic:     case PeakContinuum::Cubic:
+      case PeakContinuum::FlatStep:      case PeakContinuum::LinearStep:
       case PeakContinuum::BiLinearStep:
+      case PeakContinuum::FlatStepCDF:   case PeakContinuum::LinearStepCDF:
+      case PeakContinuum::BiLinearStepCDF:
       {
         const size_t num_cont_par = PeakContinuum::num_parameters( cont_type );
         const double ref_energy = continuum->referenceEnergy();
@@ -4046,7 +4738,8 @@ void PeakModel::write_peak_csv( std::ostream &outstrm,
         << field_sep << cont_coefs
         << field_sep << skew_coefs
         << field_sep << real_time_str
-        << field_sep << peak_type;
+        << field_sep << peak_type
+        << field_sep << sum_energies;
       }
       outstrm << "</td></tr>" << eol_char;
     }else
@@ -4078,7 +4771,8 @@ void PeakModel::write_peak_csv( std::ostream &outstrm,
         << ',' << cont_coefs
         << ',' << skew_coefs
         << ',' << real_time_str
-        << ',' << peak_type;
+        << ',' << peak_type
+        << ',' << sum_energies;
       }
       
       outstrm << eol_char;

@@ -1,0 +1,168 @@
+/* Styles for FitSkewParamsTool — the fit skew parameters dialog content */
+
+/* Main container: flex column, chart fills top, controls fixed at bottom */
+.FitSkewParamsTool
+{
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  min-height: 0;
+  height: 100%;
+  box-sizing: border-box;
+}
+
+/* Chart fills the remaining space above the controls */
+.FswChart
+{
+  flex: 1 1 0px;
+  min-height: 150px;
+  overflow: hidden;
+  box-sizing: border-box;
+  width: 100%;
+}
+
+/* Controls below the chart, in three columns: the spectra options, the skew options, and the fit status
+   and button.  The left and right columns share the space equally, so the skew options stay centered,
+   and the "Fit" button at the far right whether or not there is status text.  Does not grow. */
+.FswControls
+{
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 8px;
+  border-top: 1px solid var(--interspec-border-color);
+}
+
+/* Left: the displayed spectrum, and which peaks and spectra to fit */
+.FswSpectraOpts
+{
+  flex: 1 1 0px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 3px;
+}
+
+/* Middle: skew type, and the skew parameters */
+.FswSkewOpts
+{
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+
+/* Right: what will be fit, and the fit status, to the left of the "Fit" button */
+.FswFitOpts
+{
+  flex: 1 1 0px;
+  min-width: 0;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.FswStatusDiv
+{
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  text-align: right;
+  gap: 2px;
+}
+
+/* Skew type row: label + combo side by side */
+.FswSkewRow
+{
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.FswLabel
+{
+  font-size: 11px;
+  font-weight: bold;
+  white-space: nowrap;
+}
+
+.FswCombo
+{
+  font-size: 11px;
+  box-sizing: border-box;
+}
+
+.FswSpectrumCombo
+{
+  max-width: 100%;
+  min-width: 0;
+  text-overflow: ellipsis;
+}
+
+label.FswOptCb:has(input[type="checkbox"])
+{
+  font-size: 11px;
+  display: inline-flex;
+  white-space: nowrap;
+}
+
+/* Stacked, and centered, on phones and narrow windows */
+@media screen and (max-width: 900px)
+{
+  .FswControls { flex-direction: column; align-items: stretch; gap: 6px; }
+  .FswSpectraOpts, .FswFitOpts { flex: 0 0 auto; }
+  .FswSpectraOpts { align-items: center; }
+  .FswFitOpts { justify-content: center; }
+  .FswStatusDiv { flex: 0 1 auto; align-items: center; text-align: center; }
+}
+
+.IsPhone .FswControls { flex-direction: column; align-items: stretch; gap: 6px; }
+.IsPhone .FswSpectraOpts, .IsPhone .FswFitOpts { flex: 0 0 auto; }
+.IsPhone .FswSpectraOpts { align-items: center; }
+.IsPhone .FswFitOpts { justify-content: center; }
+.IsPhone .FswStatusDiv { flex: 0 1 auto; align-items: center; text-align: center; }
+
+
+/* ==================== Skew parameters section ==================== */
+
+/* The skew parameter grid (see SkewParamsGrid.css) */
+.FitSkewParamsTool .FswSkewParams
+{
+  border-top: 1px solid var(--interspec-border-color);
+  padding-top: 3px;
+}
+
+
+/* ==================== Fit status and button ==================== */
+.FswFitBtn
+{
+  flex: 0 0 auto;
+  font-size: 11px;
+}
+
+.FswDesc
+{
+  font-size: 11px;
+}
+
+.FswStatus
+{
+  font-size: 10px;
+  opacity: 0.7;
+  font-style: italic;
+}
+
+label.FswUpdatePeaksCb:has(input[type="checkbox"])
+{
+  font-size: 10px;
+  display: inline-flex;
+  float: left;
+}

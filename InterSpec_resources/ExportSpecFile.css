@@ -3,17 +3,12 @@
 .simple-dialog.export-spec-file
 {
   font-size: 16px;
-  max-width: 95vw;
-  max-height: 95vh;
 }
 
 .simple-dialog.export-spec-file .body
 {
-  height: min(calc(95vh - 90px), 400px);
-  
-  max-width: calc(95vw - 30px);
-  max-height: calc(95vh - 90px);
-  
+  /* The height of this element is set from C++, in ExportSpecFileWindow's constructor - Wt 4 lays
+     the dialog out with a flex layout that overwrites any height set here.  */
   padding-bottom: 10px;
 }
 
@@ -29,12 +24,11 @@
 
 .simple-dialog.export-spec-file.export-spec-phone .body
 {
+  /* The 10px margins here are the 20px of "chrome" the C++ leaves room for. */
   margin-top: 10px;
   margin-left: 10px;
   margin-right: 10px;
   margin-bottom: 10px;
-  height: min(calc(95vh - 20px), 400px);
-  max-height: calc(95vh - 20px);
 }
 
 
@@ -43,7 +37,7 @@
   display: flex;
   flex-direction: column;
   height: calc(100% - 2px);
-  border: 1px solid #e1e1e1;
+  border: 1px solid var(--interspec-border-color);
   border-radius: 3px;
 }
 
@@ -85,7 +79,7 @@
   padding-left: 3px;
   padding-right: 3px;
   margin-bottom: 2px;
-  border-bottom: 1px solid #e1e1e1;
+  border-bottom: 1px solid var(--interspec-border-color);
 }
 
 .ExportSpecFileTool .ExportSpecSelect,
@@ -93,7 +87,7 @@
 .ExportSpecFileTool .ExportSpecSamples,
 .ExportSpecFileTool .ExportSpecOptions
 {
-  border: 1px solid #e1e1e1;
+  border: 1px solid var(--interspec-border-color);
   border-radius: 3px;
   display: flex;
   flex-direction: column;
@@ -273,7 +267,7 @@
   padding-bottom: 5px;
   display: flex;
   margin-top: 10px;
-  border-top: 1px solid #e1e1e1;
+  border-top: 1px solid var(--interspec-border-color);
   justify-content: space-between;
   align-items: center;
 }
@@ -298,7 +292,116 @@
 
 .ExportSpecFileTool button.Wt-btn.with-label.LightButton.LinkBtn.ExportSpecExportBtn
 {
-  color: blue;
+  color: var(--interspec-link-color);
   float: none;
-  border: 1px solid blue !important;
+  border: 1px solid var(--interspec-link-color) !important;
+}
+
+
+/* When the CNF format is selected the GENIE options share the "Samples to Include" column, and
+   need more room than the plain sample checkboxes do. */
+.ExportSpecFileTool.ExportSpecFileToolCnf .ExportSpecSamples
+{
+  min-width: 345px;
+}
+
+/* CNF-only GENIE options panel (see ExportSpecFileCAM.cpp).
+   The panel shares the dialog's third column with "Samples to Include"/"Options", so it is laid
+   out as a column that can scroll on its own - otherwise the library table pushes the FWHM and
+   efficiency controls out of the dialog entirely. */
+.ExportSpecFileTool .GenieCnfOptions
+{
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  min-height: 0;
+  flex: 1 1 auto;
+  overflow-y: auto;
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--interspec-border-color);
+}
+
+.ExportSpecFileTool .GenieCnfOptions > *
+{
+  flex: 0 0 auto;
+  margin-bottom: 4px;
+}
+
+/* The panel stretches its children, which would leave a combo as wide as the whole column; these
+   should only be as wide as their longest entry. */
+.ExportSpecFileTool .GenieCnfOptions > select
+{
+  align-self: flex-start;
+  width: auto;
+  max-width: 100%;
+}
+
+/* A label and its input, kept on one line so hiding the pair leaves no stray gap. */
+.ExportSpecFileTool .GenieCnfRow
+{
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  padding-left: 12px;
+}
+
+/* This panel lives inside the "Samples to include" column, whose `.ExportSpecSamples label` rule
+   makes every label a block-level flex container - which would put the input on its own line.
+   Note also that Safari 13 has no flexbox `column-gap`, so the pair is spaced with a margin. */
+.ExportSpecFileTool .GenieCnfRow > label
+{
+  display: inline-block;
+  flex: 0 0 auto;
+  width: auto;
+  white-space: nowrap;
+  margin: 0 5px 0 0;
+}
+
+.ExportSpecFileTool .GenieCnfRow > input
+{
+  flex: 0 1 auto;
+  min-width: 0;
+  width: 5em;
+}
+
+/* The library options that only qualify the checkbox above them, indented to show that. */
+.ExportSpecFileTool .GenieCnfSubOption
+{
+  margin-left: 5px;
+}
+
+.ExportSpecFileTool .GenieEffDistance
+{
+  width: 90px;
+  max-width: 90px;
+}
+
+/* Dont use setHeight()/resize() on a RowStretchTreeView (see its header) - size it with CSS. */
+.ExportSpecFileTool .GenieLibraryTable
+{
+  width: 100%;
+  height: 150px;
+  min-height: 150px;
+  flex: 0 0 auto;
+}
+
+.ExportSpecFileTool .GenieCnfWarnings
+{
+  font-size: x-small;
+  color: var(--interspec-warning-color);
+  white-space: normal;
+}
+
+.ExportSpecFileTool .GenieCnfFitResult
+{
+  font-size: x-small;
+  font-family: monospace;
+}
+
+.ExportSpecFileTool .GenieCnfOptions input.InvalidInput
+{
+  background: var(--interspec-error-background);
+  border: 1px solid var(--interspec-error-color);
 }

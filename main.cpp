@@ -32,6 +32,7 @@
 #include "InterSpec_config.h"
 
 #include <string>
+#include <cstdlib>
 #include <iostream>
 
 #include <boost/program_options.hpp>
@@ -47,9 +48,10 @@
 #include "InterSpec/BatchCommandLine.h"
 #endif
 
-//#if( USE_REL_ACT_TOOL )
-//#include "InterSpec/RelActAutoDev.h"
-//#endif
+#if( USE_LLM_INTERFACE )
+#include "InterSpec/LlmConfig.h"
+#endif
+
 
 int main( int argc, char **argv )
 {
@@ -57,31 +59,42 @@ int main( int argc, char **argv )
   AppUtils::getUtf8Args( argc, argv );
 #endif
   
-  std::cout << std::showbase << std::hex << "Running with Wt version "
+  // A batch mode whose output is written to stdout needs it free of this banner.
+  bool stdout_is_output = false;
+#if( USE_BATCH_CLI_TOOLS )
+  for( int i = 1; i < argc; ++i )
+  {
+    const std::string arg = argv[i];
+    stdout_is_output = (stdout_is_output || (arg == "--batch-cascade-factors")
+                        || (arg.rfind( "--batch-cascade-factors=", 0 ) == 0));
+  }
+#endif
+  std::ostream &banner = stdout_is_output ? std::cerr : std::cout;
+
+  banner << std::showbase << std::hex << "Running with Wt version "
   << WT_VERSION << std::dec << ", from executable compiled on "
   << __DATE__ << std::endl;
   
 #if( PERFORM_DEVELOPER_CHECKS )
-  std::cout << "Developer tests are being performed" << std::endl;
+  banner << "Developer tests are being performed" << std::endl;
 #endif
   
-  std::cout << std::endl;
+  banner << std::endl;
   
   int server_port_num;
   std::string docroot, wt_config, user_data_dir;
   
 #if( USE_BATCH_CLI_TOOLS )
-  bool batch_peak_fit = false, batch_act_fit = false;
-#endif
-  
-#if( USE_LLM_INTERFACE )
-  static_assert( !BUILD_FOR_WEB_DEPLOYMENT, "MCP interface can not be enabled for web deployment." );
+  bool batch_peak_fit = false, batch_act_fit = false, batch_iso_from_nucs = false;
+  bool batch_cascade_factors = false;
 #endif
   
 #if( BUILD_FOR_WEB_DEPLOYMENT )
   std::string http_address = "127.0.0.1";
   static_assert( !BUILD_AS_LOCAL_SERVER, "Web and local server should not both be enabled");
 #endif
+
+  std::string llm_config_dir;
   
   namespace po = boost::program_options;
   
@@ -98,10 +111,17 @@ int main( int argc, char **argv )
    "The network HTTP address to bind the web-server too; '127.0.0.1' is localhost, while '0.0.0.0' will serve the web-app to the external network."
    )
 #endif
+#if( USE_LLM_INTERFACE )
+  ("llm-config-dir", po::value<std::string>(&llm_config_dir),
+   "Directory searched first for llm_config.xml, llm_tools_config.xml, llm_agent_*.xml, and an"
+   " llm_knowledge directory.  The INTERSPEC_LLM_CONFIG_DIR environment variable is used if not"
+   " specified."
+   )
+#endif
   ("userdatadir", po::value<std::string>(&user_data_dir),
    "The directory to store user data to, or to look in for custom user data (serial_to_model.csv, etc)."
    )
-  ("config", po::value<std::string>(&wt_config),
+  ("config,c", po::value<std::string>(&wt_config),
    "The Wt config XML file to use."
    )
   ("docroot", po::value<std::string>(&docroot),
@@ -112,7 +132,7 @@ int main( int argc, char **argv )
 #endif
    "\nThis value sets Wts 'docroot' and 'approot' variables."
    )
-  ("static-data-dir", "The static data directory (e.g., 'data' dir that holds cross-sections, "
+  ("static-data-dir", po::value<std::string>(), "The static data directory (e.g., 'data' dir that holds cross-sections, "
    "nuclear-data, etc) to use.  If not specified, uses 'data' in the `docroot` directory."
    )
 #if( USE_BATCH_CLI_TOOLS )
@@ -123,6 +143,15 @@ int main( int argc, char **argv )
   ("batch-act-fit", po::value<bool>(&batch_act_fit)->implicit_value(true)->default_value(false),
      "Batch shielding/source fit.\n"
      "\tUse '--batch-act-fit --help' to see available options."
+  )
+  ("batch-cascade-factors", po::value<bool>(&batch_cascade_factors)->implicit_value(true)->default_value(false),
+     "Detection efficiencies and cascade-summing corrections, per peak window, for a detector"
+     " response, source geometry, and nuclides (as the Activity/Shielding fit computes them).\n"
+     "\tUse '--batch-cascade-factors --help' to see available options."
+  )
+  ("batch-iso-from-nucs", po::value<bool>(&batch_iso_from_nucs)->implicit_value(true)->default_value(false),
+     "Batch isotopics-by-nuclides (RelActCalcAuto) analysis.\n"
+     "\tUse '--batch-iso-from-nucs --help' to see available options."
   )
 #endif
   ;
@@ -149,7 +178,7 @@ int main( int argc, char **argv )
   
   
 #if( USE_BATCH_CLI_TOOLS )
-  const bool is_batch = (batch_peak_fit || batch_act_fit);
+  const bool is_batch = (batch_peak_fit || batch_act_fit || batch_iso_from_nucs || batch_cascade_factors);
 #else
   const bool is_batch = false;
 #endif
@@ -184,6 +213,25 @@ int main( int argc, char **argv )
   }
 #endif
   
+#if( USE_LLM_INTERFACE )
+  if( llm_config_dir.empty() )
+  {
+    const char * const env_dir = std::getenv( "INTERSPEC_LLM_CONFIG_DIR" );
+    if( env_dir )
+      llm_config_dir = env_dir;
+  }
+
+  if( !llm_config_dir.empty() )
+  {
+    if( !SpecUtils::is_directory( llm_config_dir ) )
+    {
+      std::cerr << "The LLM config directory ('" << llm_config_dir << "') is not a directory." << std::endl;
+      return -27;
+    }
+    LlmConfig::setConfigDirectory( llm_config_dir );
+  }//if( !llm_config_dir.empty() )
+#endif
+
   if( (server_port_num <= 0) || (server_port_num > 65535) )
   {
     std::cerr << "Invalid server port number: " << server_port_num
@@ -262,7 +310,7 @@ int main( int argc, char **argv )
     docroot = ".";
   
   if( wt_config.empty() )
-    wt_config = SpecUtils::append_path( docroot, "data/config/wt_config_localweb.xml" );
+    wt_config = SpecUtils::append_path( docroot, "data/config/wt_config_desktop.xml" );
 #endif
   
   if( cl_vm.count("static-data-dir") )
@@ -309,9 +357,6 @@ int main( int argc, char **argv )
   }//if( cl_vm.count("static-data-dir") ) / else
 #endif
 
-#if( USE_REL_ACT_TOOL )
-  //return RelActAutoDev::dev_code();
-#endif
 
 #if( USE_BATCH_CLI_TOOLS )
   if( is_batch )

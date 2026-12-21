@@ -140,7 +140,7 @@ namespace DataBaseUtils
     
 #if( !USE_GLOBAL_DATABASE_CONNECTION_POOL )
     void keepDbConnectionAlive();
-    Wt::WTimer *m_keepAliveTimer;  //should probably use a asio deadline_timer,
+    std::unique_ptr<Wt::WTimer> m_keepAliveTimer;  //should probably use a asio deadline_timer,
     std::shared_ptr<Wt::Dbo::SqlConnectionPool> m_connection;
 #endif
   };//class DbSession
@@ -163,6 +163,8 @@ namespace DataBaseUtils
   //  in principle it should only be changed by setPreferenceDatabaseFile(...)
   //  and only then before this function is ever called (this is dicey, but I
   //  think valid).
+  //  In the unit-test and stdio MCP server builds the default is an
+  //  in-memory database, private to the process.
   const std::string &preferenceDatabaseFile();
   
   //setPreferenceDatabaseFile(...): should be set before any instances of

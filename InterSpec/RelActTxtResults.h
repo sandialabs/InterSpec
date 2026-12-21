@@ -29,17 +29,17 @@
 #include <memory>
 #include <utility>
 
-#include <Wt/WContainerWidget>
+#include <Wt/WContainerWidget.h>
 
 namespace RelActCalcAuto
 {
-  class RelActAutoSolution;
+  struct RelActAutoSolution;  //declared `struct` to match its definition (MSVC C4099 otherwise)
 }
 
 class RelActTxtResults : public Wt::WContainerWidget
 {
 public:
-  RelActTxtResults( Wt::WContainerWidget *parent = nullptr );
+  RelActTxtResults();
   
   void setNoResults();
   

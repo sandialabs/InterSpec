@@ -5,19 +5,19 @@
 
 .DetectionLimitSimple .ErrMsg {
   display: block;
-  color: red;
+  color: var(--interspec-error-color);
 }
 
 .DetectionLimitSimple button.MdaFitFwhm.Wt-btn.with-label.LightButton
 {
   align-self: center;
-  color: red;
-  border: 1px solid red;
+  color: var(--interspec-error-color);
+  border: 1px solid var(--interspec-error-color);
   
 }
 
 .DetectionLimitSimple .ResultsArea {
-  border: 1px solid #e1e1e1;
+  border: 1px solid var(--interspec-border-color);
   margin-bottom: 5px;
 }
 
@@ -27,15 +27,18 @@
   align-items: center; /* Align vertical */
   text-align: center;
   
-  border: 1px solid #e1e1e1;
+  border: 1px solid var(--interspec-border-color);
   margin-left: 10px;
   margin-right: 10px;
   
-  height: 41px;
+  /* Two lines of 14px text at the usual width, but the projected-band suffix can push a long
+     result to three - so grow rather than clip what the user came here to read. */
+  height: auto;
+  min-height: 41px;
   
   font-size: 14px;
   font-weight: 500;
-  background: white;
+  background: var(--interspec-panel-background);
   border-radius: 3px;
 }
 
@@ -111,6 +114,48 @@
   font-size: xx-small;
 }
 
+/* "Advanced" sits at the far right of the Calc. Method row.  An auto margin absorbs the free space,
+   so `justify-content` can stay flex-start and the label and radios keep hugging the left. */
+.DetectionLimitSimple .MethodSelect .AdvancedCb {
+  margin-left: auto;
+}
+
+/* The advanced statistical inputs: a two-pair-per-row grid, so the labels and fields line up in
+   columns across both rows.  Unlike `.GeneralInput` this declares an explicit column template, which
+   is what lets the note below span the full width with `1 / -1` and removes any need for the
+   per-widget placement classes (and their phone renumbering table) the main grid needs.
+   `grid-gap` rather than the newer `gap`, and no flex `gap` anywhere - Safari 13 (macOS 10.15's
+   WKWebView) supports gaps on grid but not on flex. */
+.DetectionLimitSimple .AdvancedInput {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr) max-content minmax(0, 1fr);
+  grid-gap: 6px 8px;
+  align-items: center;
+  margin: 8px 20px 0 20px;
+  padding-top: 8px;
+  border-top: 1px solid var(--interspec-border-color);
+}
+
+.DetectionLimitSimple .AdvancedInput > label {
+  white-space: nowrap;
+  justify-self: end;
+}
+
+.DetectionLimitSimple .AdvancedInput > input {
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+/* Its own full-width row under the fields. */
+.DetectionLimitSimple .AdvancedInput .AdvancedNote {
+  grid-column: 1 / -1;
+  display: block;
+  font-style: italic;
+  font-size: xx-small;
+  margin-top: 2px;
+}
+
 
 .DetectionLimitSimple .BackCbDiv {
   display: flex;
@@ -118,6 +163,23 @@
   align-items: center;
   justify-content: flex-end;
   column-gap: 5px;
+}
+
+.DetectionLimitSimple .ScaleEntryDiv {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  column-gap: 5px;
+  /* Let this cell shrink to its grid column so the flex child can compute its width. */
+  min-width: 0;
+}
+
+.DetectionLimitSimple .ScaleEntryDiv input[type="text"] {
+  /* Fill the column alongside the help icon; min-width:0 lets it shrink below its
+     intrinsic content width so the input + icon never overflow the grid column. */
+  flex: 1 1 auto;
+  min-width: 0;
+  width: auto;
 }
 
 .DeconvMoreInfo {
@@ -147,3 +209,121 @@
   border-spacing: 5px 5px;
 }
 
+
+/* Phone-only: shrink inputs, and let DetectorDisplay take its own row.  The result text growing
+   rather than clipping is no longer phone-specific - see `.ResultsTxtArea` above. */
+.IsPhone .DetectionLimitSimple .GeneralInput > input { width: 75px; }
+.IsPhone .DetectionLimitSimple .GeneralInput > select { width: 80px; }
+.IsPhone .DetectionLimitSimple .GeneralInput input.Wt-spinbox { width: 55px; }
+
+/* On phone we insert a dedicated row 3 for the DetectorDisplay, on the right side,
+   and shift everything else in rows 3-10 down by one row to make room. */
+.IsPhone .DetectionLimitSimple .GeneralInput .GridThirdRow { grid-row-start: 4; }
+.IsPhone .DetectionLimitSimple .GeneralInput .GridFourthRow { grid-row-start: 5; }
+.IsPhone .DetectionLimitSimple .GeneralInput .GridFifthRow { grid-row-start: 6; }
+.IsPhone .DetectionLimitSimple .GeneralInput .GridSixthRow { grid-row-start: 7; }
+.IsPhone .DetectionLimitSimple .GeneralInput .GridSeventhRow { grid-row-start: 8; }
+.IsPhone .DetectionLimitSimple .GeneralInput .GridEighthRow { grid-row-start: 9; }
+.IsPhone .DetectionLimitSimple .GeneralInput .GridNinthRow { grid-row-start: 10; }
+.IsPhone .DetectionLimitSimple .GeneralInput .GridTenthRow { grid-row-start: 11; }
+
+/* Pin the DetectorDisplay back to row 3 (overrides the GridThirdRow shift above).
+   It spans every column to claim the whole row, but min-width:0 + overflow:hidden
+   stop its intrinsic content width from forcing the grid wider than the viewport.
+   "1 / span 5" (not "1 / -1") because the grid has no explicit grid-template-columns
+   on phone, so the implicit columns aren't reached by the -1 line. */
+.IsPhone .DetectionLimitSimple .GeneralInput .DetectorDisplay {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  grid-column: 1 / span 5;
+  grid-row: 3 / span 1;
+  overflow: hidden;
+}
+
+.IsPhone .DetectionLimitSimple .GeneralInput {
+  margin-left: 6px;
+  margin-right: 6px;
+}
+
+/* Shrink the Scale-Time entry so it fits the narrower phone column. */
+.IsPhone .DetectionLimitSimple .ScaleEntryDiv input[type="text"] {
+  max-width: 75px;
+}
+
+/* The default chart title is 1.5em, which overflows the phone screen for the
+   "Peak for upper bound of X counts @Y CL" string.  Drop it to 1em on phone,
+   and translateY to lift the title text up so it sits near the top of the
+   padded area instead of touching the chart plot below it.  (The chart's JS
+   positions <text class="title"> with an alphabetic baseline near the top of
+   the SVG, so the rendered glyphs hang downward into the plot area — shifting
+   up moves the glyphs into the padding-top whitespace we add below.) */
+.IsPhone .DetectionLimitSimple .SpectrumChartD3 .title {
+  font-size: 1em;
+  transform: translateY(-5px);
+}
+
+/* Expand the chart container vertically on phone: 8px padding-top for title
+   breathing room, and 15px margin-bottom (vs the desktop 5px) so the chart
+   doesn't crowd the result text below. box-sizing: content-box is the default,
+   so the 200px chart drawing area is preserved -- the padding adds outside it. */
+.IsPhone .DetectionLimitSimple .D3SpectrumDisplayDiv {
+  box-sizing: content-box;
+  padding-top: 8px;
+  margin-bottom: 15px;
+}
+
+/* Soft warnings qualify a limit that WAS produced; hard errors (.ErrMsg) mean there is no limit.
+   Duplicated from DetectionLimitTool.css because this widget loads only its own stylesheet.
+   Both themes' values come from the --interspec-warning-color token. */
+.DetectionLimitSimple .MdaWarnMsg {
+  display: block;
+  color: var(--interspec-warning-color);
+}
+
+/* Whether the limit includes the detector-efficiency uncertainty: informational, so de-emphasized. */
+.DetectionLimitSimple .MdaDrfUncertTxt {
+  display: block;
+  font-size: smaller;
+  font-style: italic;
+  opacity: 0.8;
+}
+
+/* Phone: shrink the advanced inputs to match the rest of the tool, and let the Calc. Method row wrap
+   - "Calc. Method:" + two radio labels + "Adv." do not fit across 320px, and once it wraps the auto
+   margin would strand the checkbox on the right of an otherwise empty line. */
+/* One label/field pair per row on phone; the note still spans, since `1 / -1` follows the template. */
+.IsPhone .DetectionLimitSimple .AdvancedInput {
+  grid-template-columns: max-content minmax(0, 1fr);
+  margin-left: 6px;
+  margin-right: 6px;
+}
+.IsPhone .DetectionLimitSimple .MethodSelect { flex-wrap: wrap; }
+.IsPhone .DetectionLimitSimple .MethodSelect .AdvancedCb { margin-left: 0; }
+
+
+/* The Simple MDA dialog body.  Same pattern as `.simple-dialog .body` in SimpleDialog.css.
+   Wt's dialog layout gives this a definite height whenever the dialog is capped, and `overflow-y`
+   turns the excess into a scrollbar rather than letting it spill over the footer.  The `max-height`
+   is the half that holds without any JavaScript - Wt re-measures the dialog only when asked, so a
+   section revealed after the window opened would otherwise push the footer off screen; the layout
+   also honours this cap when measuring the body's preferred size, so the dialog itself never asks to
+   be taller than the screen either.  90px is the 25px title bar, the 45px footer, and the 10px the
+   fit-to-screen JavaScript leaves as margin. */
+.AuxWindow-content.SimpleMdaBody {
+  max-height: calc( 100vh - 90px );
+  overflow-y: auto;
+}
+
+/* On phone the dialog is full screen and its buttons live in the title bar, so there is no footer
+   row to leave room for, and Wt gives the body its exact height; a cap here would just waste the
+   bottom of the screen. */
+.IsPhone .AuxWindow-content.SimpleMdaBody {
+  max-height: none;
+}
+
+/* Keep the panels at their content height rather than letting a squeezed column crush the 200px
+   chart - the body scrolling is what should absorb the overflow. */
+.DetectionLimitSimple > * {
+  flex-shrink: 0;
+}

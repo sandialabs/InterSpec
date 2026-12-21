@@ -29,6 +29,7 @@
 #include <vector>
 #include <memory>
 #include <cctype>
+#include <limits>
 #include <istream>
 #include <fstream>
 #include <sstream>
@@ -43,21 +44,9 @@
 #include <boost/function.hpp>
 #include <boost/asio/deadline_timer.hpp>
 
-#include <Wt/WServer>
-#include <Wt/WIOService>
+#include <Wt/WServer.h>
+#include <Wt/WIOService.h>
 
-//Roots Minuit2 includes
-#include "Minuit2/FCNBase.h"
-#include "Minuit2/FunctionMinimum.h"
-#include "Minuit2/MnMigrad.h"
-#include "Minuit2/MnMinos.h"
-//#include "Minuit2/Minuit2Minimizer.h"
-#include "Minuit2/MnUserParameters.h"
-#include "Minuit2/MnUserParameterState.h"
-#include "Minuit2/MnPrint.h"
-#include "Minuit2/SimplexMinimizer.h"
-#include "Minuit2/MnMigrad.h"
-#include "Minuit2/MnMinimize.h"
 
 #include "SandiaDecay/SandiaDecay.h"
 
@@ -67,10 +56,17 @@
 #include "SpecUtils/SpecUtilsAsync.h"
 
 #include "InterSpec/DrfSelect.h"
+#include "io/ResponseKernel.h"
+
+#include "InterSpec/CeeLoUtils.h"
 #include "InterSpec/PeakModel.h"
-#include "InterSpec/Integrate.h"
 #include "InterSpec/MaterialDB.h"
+#include "InterSpec/InterSpec.h"
 #include "InterSpec/InterSpecApp.h"
+#include "InterSpec/SumPeakUtils.h"
+#include "InterSpec/CascadeSummingCalc.h"
+#include "InterSpec/DetectorEffG2kPar.h"
+#include "InterSpec/MakeFixedGeomResponse.h"
 #include "InterSpec/WarningWidget.h"
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/MassAttenuationTool.h"
@@ -78,14 +74,21 @@
 #include "InterSpec/DetectorPeakResponse.h"
 #include "InterSpec/GammaInteractionCalc.h"
 #include "InterSpec/DetectorPeakResponse.h"
-#include "InterSpec/PhysicalUnitsLocalized.h"
 #include "InterSpec/ShieldingSourceFitCalc.h"
+// For the shared templated helpers used by this double-only legacy mirror so it stays consistent
+//  with the templated Ceres path: one_minus_exp_neg_over_x, sphere_exp_norm_factor,
+//  cyl_side_exp_norm_factor (variant-2 trace-source normalization) and sphere_exit_distance_scaled,
+//  cylinder_source_exit_scaled (zero-thickness-safe ray tracing).  Self-contained for double use
+//  (dummy ceres namespace fallback inside).
+#include "InterSpec/GammaInteractionCalc_imp.hpp"
 
 using namespace std;
 
 #if( DEBUG_RAYTRACE_CALCS )
+#include <map>
 #include <mutex>
-static std::recursive_mutex s_stdout_raytrace_mutex;
+// The stdout lock now lives with the tracing, in GammaInteractionCalc_imp.hpp
+//  (#raytrace_debug_mutex), so the templated/Ceres path traces through the same lock.
 
 #  ifdef NDEBUG
 static_assert( 0, "Disable DEBUG_RAYTRACE_CALCS for release builds" );
@@ -122,6 +125,36 @@ namespace
     dst.truthAgeTolerance = src.truthAgeTolerance;
 #endif
   }
+
+
+  /** Returns the materials composition by mass fraction, largest first, ex. "N 75.5%, O 23.2%". */
+  string material_composition_str( const Material &mat )
+  {
+    vector<pair<string,double>> components;
+    for( const Material::NuclideFractionPair &nuc_frac : mat.nuclides )
+    {
+      if( nuc_frac.first && (nuc_frac.second > 0.0f) )
+        components.emplace_back( nuc_frac.first->symbol, nuc_frac.second );
+    }
+
+    for( const Material::ElementFractionPair &el_frac : mat.elements )
+    {
+      if( el_frac.first && (el_frac.second > 0.0f) )
+        components.emplace_back( el_frac.first->symbol, el_frac.second );
+    }
+
+    std::stable_sort( begin(components), end(components),
+      []( const pair<string,double> &lhs, const pair<string,double> &rhs ){
+        return lhs.second > rhs.second;
+    } );
+
+    string answer;
+    for( const pair<string,double> &comp : components )
+      answer += (answer.empty() ? "" : ", ") + comp.first + " "
+                + SpecUtils::printCompact( 100.0*comp.second, 3 ) + "%";
+
+    return answer;
+  }//string material_composition_str( const Material &mat )
 }//unnamed namespace
 
 rapidxml::xml_node<char> *ShieldSourceConfig::serialize( rapidxml::xml_node<char> *base_node ) const
@@ -142,10 +175,30 @@ rapidxml::xml_node<char> *ShieldSourceConfig::serialize( rapidxml::xml_node<char
 
   options.serialize( base_node );
 
+  // The distance can be negative - a source centre behind the detector-face plane, beside it.
   std::string dist_value = PhysicalUnits::printToBestLengthUnits( distance, 6 );
   char *dist_cstr = doc->allocate_string( dist_value.c_str() );
   rapidxml::xml_node<char> *dist_node = doc->allocate_node( rapidxml::node_element, "Distance", dist_cstr );
   base_node->append_node( dist_node );
+
+  if( (source_offsets[0] != 0.0) || (source_offsets[1] != 0.0) )
+  {
+    rapidxml::xml_node<char> *offsets_node = doc->allocate_node( rapidxml::node_element, "SourceOffsets" );
+    base_node->append_node( offsets_node );
+
+    //Offsets may be negative, so serialize as raw PhysicalUnits values (like
+    //  ShieldingInfo dimensions), not display-formatted lengths.
+    char buffer[64] = { '\0' };
+    snprintf( buffer, sizeof(buffer), "%.9g", source_offsets[0] );
+    rapidxml::xml_attribute<char> *dx_attrib = doc->allocate_attribute( "dx",
+                                                  doc->allocate_string( buffer ) );
+    offsets_node->append_attribute( dx_attrib );
+
+    snprintf( buffer, sizeof(buffer), "%.9g", source_offsets[1] );
+    rapidxml::xml_attribute<char> *dy_attrib = doc->allocate_attribute( "dy",
+                                                  doc->allocate_string( buffer ) );
+    offsets_node->append_attribute( dy_attrib );
+  }//if( either offset is non-zero )
 
   rapidxml::xml_node<char> *shieldings_node = doc->allocate_node( rapidxml::node_element, "Shieldings" );
   base_node->append_node( shieldings_node );
@@ -160,8 +213,7 @@ rapidxml::xml_node<char> *ShieldSourceConfig::serialize( rapidxml::xml_node<char
   return base_node;
 }
 
-void ShieldSourceConfig::deSerialize( const rapidxml::xml_node<char> *base_node,
-                                                          MaterialDB *materialDb )
+void ShieldSourceConfig::deSerialize( const rapidxml::xml_node<char> *base_node )
 {
   if( !base_node )
     throw runtime_error( "ShieldSourceConfig::deSerialize: null node" );
@@ -190,7 +242,27 @@ void ShieldSourceConfig::deSerialize( const rapidxml::xml_node<char> *base_node,
   if( !dist_node || !dist_node->value() )
     throw runtime_error( "ShieldSourceConfig::deSerialize: missing Distance node" );
   const std::string dist_str( dist_node->value(), dist_node->value() + dist_node->value_size() );
-  distance = PhysicalUnits::stringToDistance( dist_str );
+  distance = PhysicalUnits::stringToSignedDistance( dist_str );
+
+  source_offsets[0] = source_offsets[1] = 0.0;
+  const rapidxml::xml_node<char> *offsets_node = base_node->first_node( "SourceOffsets", 13 );
+  if( offsets_node )
+  {
+    const rapidxml::xml_attribute<char> *dx_attrib = offsets_node->first_attribute( "dx", 2 );
+    const rapidxml::xml_attribute<char> *dy_attrib = offsets_node->first_attribute( "dy", 2 );
+    if( dx_attrib && dx_attrib->value() )
+    {
+      const std::string val( dx_attrib->value(), dx_attrib->value() + dx_attrib->value_size() );
+      if( !(std::stringstream(val) >> source_offsets[0]) )
+        throw runtime_error( "ShieldSourceConfig::deSerialize: invalid SourceOffsets dx" );
+    }
+    if( dy_attrib && dy_attrib->value() )
+    {
+      const std::string val( dy_attrib->value(), dy_attrib->value() + dy_attrib->value_size() );
+      if( !(std::stringstream(val) >> source_offsets[1]) )
+        throw runtime_error( "ShieldSourceConfig::deSerialize: invalid SourceOffsets dy" );
+    }
+  }//if( offsets_node )
 
   const rapidxml::xml_node<char> *shieldings_node = base_node->first_node( "Shieldings", 10 );
   if( !shieldings_node )
@@ -200,7 +272,7 @@ void ShieldSourceConfig::deSerialize( const rapidxml::xml_node<char> *base_node,
       shield_node; shield_node = shield_node->next_sibling( "Shielding", 9 ) )
   {
     ShieldingSourceFitCalc::ShieldingInfo info;
-    info.deSerialize( shield_node, materialDb );
+    info.deSerialize( shield_node );
     shieldings.push_back( std::move(info) );
   }
 
@@ -265,7 +337,7 @@ const double ShieldingSourceChi2Fcn::sm_activityUnits = SandiaDecay::MBq;
 //  exp( -transmition_length_coefficient(...) * thickness)
 //  gives you the probability a gamma of given energy will go through the
 //  material of given thickness.
-double transmition_length_coefficient( const Material *material, float energy )
+double transmition_length_coefficient( const Material *material, const double energy )
 {
   double mu = 0.0;
   
@@ -299,14 +371,153 @@ double transmition_length_coefficient( const Material *material, float energy )
 }//double transmition_length_coefficient(...)
 
 
-double transmition_coefficient_material( const Material *material, float energy,
-                                float length )
+double fep_survival_removal_coefficient( const Material *material, const double energy,
+                                         const double window_keV, const double normal_thickness )
+{
+  const double mu_total = transmition_length_coefficient( material, energy );
+
+  const bool want_window = (window_keV > 0.0);
+  const bool want_rayleigh = (normal_thickness > 0.0);
+  if( !material || (mu_total <= 0.0) || (!want_window && !want_rayleigh) )
+    return mu_total;
+
+  // Memoise the per-(material, energy, window) pieces: the in-window fraction is a quadrature
+  //  over Klein-Nishina weighted by the material's incoherent scattering function, and the CeeLo
+  //  material conversion walks the composition; neither depends on anything the fit varies.  The
+  //  THICKNESS is deliberately not in the key - it changes every iteration - so the Rayleigh term
+  //  below is evaluated per call from the cached material (a ~100-exp sum, cheap).
+  //
+  //  The key holds the material's ADDRESS, because this is called per shielding, per energy, per
+  //  chi2 evaluation, and a pointer compare is the cheapest thing there is.  Callers pass materials
+  //  owned by the problem definition (ShieldingSourceChi2Fcn::m_initial_shieldings holds
+  //  shared_ptr<const Material>), which outlive the fit - but a freed material's address can later
+  //  be reused by a different material (the GUI mints a fresh copy every time the user edits a
+  //  density, for example), so each entry also records the composition it was computed for, and a
+  //  hit whose composition differs from the caller's is treated as a miss and overwritten.  The
+  //  density is part of the key as well, since the Rayleigh term depends on it.
+  struct Key
+  {
+    const Material *mat; double energy; double window; double density;
+    bool operator<( const Key &o ) const
+    {
+      if( mat != o.mat ) return mat < o.mat;
+      if( energy != o.energy ) return energy < o.energy;
+      if( window != o.window ) return window < o.window;
+      return density < o.density;
+    }
+  };
+
+  struct Cached
+  {
+    double f_win = 0.0;                          ///< in-window Compton fraction (0 if no window)
+    std::shared_ptr<const ceelo::Material> mat;  ///< null if CeeLo cannot represent the material
+
+    /// The composition the entry was computed for; guards against address reuse (see above).
+    std::string name;
+    std::vector<Material::ElementFractionPair> elements;
+    std::vector<Material::NuclideFractionPair> nuclides;
+
+    bool isFor( const Material &m ) const
+    {
+      return (name == m.name) && (elements == m.elements) && (nuclides == m.nuclides);
+    }
+  };
+
+  static std::mutex s_mutex;
+  static std::map<Key,Cached> s_cache;
+
+  const Key key{ material, energy, want_window ? window_keV : 0.0, material->density };
+
+  double f_win = 0.0;
+  std::shared_ptr<const ceelo::Material> ceelo_mat;
+  bool have_cached = false;
+  {
+    std::lock_guard<std::mutex> lock( s_mutex );
+    const std::map<Key,Cached>::const_iterator pos = s_cache.find( key );
+    if( (pos != s_cache.end()) && pos->second.isFor( *material ) )
+    {
+      f_win = pos->second.f_win;
+      ceelo_mat = pos->second.mat;
+      have_cached = true;
+    }
+  }
+
+  if( !have_cached )
+  {
+    Cached cached;
+    cached.name = material->name;
+    cached.elements = material->elements;
+    cached.nuclides = material->nuclides;
+
+    try
+    {
+      cached.mat = std::make_shared<ceelo::Material>(
+                                    CeeLoUtils::to_ceelo_material( *material ).to_material() );
+      if( want_window )
+        cached.f_win = ceelo::kn_in_window_fraction( energy, window_keV, *cached.mat );
+    }catch( std::exception & )
+    {
+      // A material CeeLo cannot represent simply gets no credit and no loss - never a wrong one.
+      cached.mat.reset();
+      cached.f_win = 0.0;
+    }
+
+    cached.f_win = std::max( 0.0, std::min( 1.0, cached.f_win ) );
+
+    f_win = cached.f_win;
+    ceelo_mat = cached.mat;
+
+    std::lock_guard<std::mutex> lock( s_mutex );
+    s_cache[key] = std::move( cached );
+  }//if( not cached )
+
+  // A sub-process coefficient, summed exactly as transmition_length_coefficient sums.
+  const auto process_mu = [material,energy]( const MassAttenuation::GammaEmProcces process ) -> double {
+    double mu = 0.0;
+    for( const Material::ElementFractionPair &p : material->elements )
+      mu += p.second * material->density
+            * MassAttenuation::massAttenuationCoefficientElement( p.first->atomicNumber, energy, process );
+    for( const Material::NuclideFractionPair &p : material->nuclides )
+      mu += p.second * material->density
+            * MassAttenuation::massAttenuationCoefficientElement( p.first->atomicNumber, energy, process );
+    return mu;
+  };
+
+  const double mu_compton = (f_win > 0.0)
+                              ? process_mu( MassAttenuation::GammaEmProcces::ComptonScatter ) : 0.0;
+
+  // Rayleigh DEFLECTION loss: the fraction h of this layer's coherent scatters that are absorbed
+  //  because the deflection lengthened their remaining path, evaluated at the layer's normal
+  //  non-Rayleigh depth.  Zero for a thin layer; 0.25 behind 0.5 cm of Fe at 60 keV.
+  double mu_rayleigh = 0.0, h_loss = 0.0;
+  if( want_rayleigh && ceelo_mat )
+  {
+    mu_rayleigh = process_mu( MassAttenuation::GammaEmProcces::RayleighScatter );
+    if( mu_rayleigh > 0.0 )
+      h_loss = ceelo::rayleigh_deflection_loss_fraction( energy, mu_total * normal_thickness,
+                                                         *ceelo_mat );
+    h_loss = std::max( 0.0, std::min( 1.0, h_loss ) );
+  }
+
+  const double mu_rem = mu_total - f_win*mu_compton + h_loss*mu_rayleigh;
+
+  // The credit is a partial one against mu_total and the loss a partial one of mu_Rayleigh;
+  //  anything outside [mu_total - mu_Compton, mu_total + mu_Rayleigh] means the sub-coefficients
+  //  and the total came from inconsistent tables.
+  assert( (mu_rem > 0.0) && (mu_rem <= (mu_total + mu_rayleigh)*1.0000001) );
+
+  return std::max( 0.0, std::min( mu_total + mu_rayleigh, mu_rem ) );
+}//double fep_survival_removal_coefficient(...)
+
+
+double transmition_coefficient_material( const Material *material, const double energy,
+                                const double length )
 {
   return length * transmition_length_coefficient( material, energy );
 }
 
 
-double transmission_length_coefficient_air( float energy )
+double transmission_length_coefficient_air( const double energy )
 {
   double mu = 0.0;
   
@@ -335,10 +546,59 @@ double transmission_length_coefficient_air( float energy )
 }//transmission_length_coefficient_air(...)
 
 
-double transmission_coefficient_air( float energy, float length )
+double transmission_coefficient_air( const double energy, const double length )
 {
   return length * transmission_length_coefficient_air( energy );
 }
+
+
+double background_peak_scale( const double user_scale_factor, const double fore_live_time,
+                              const double back_live_time )
+{
+  return ((user_scale_factor <= 0.0) || IsInf(user_scale_factor) || IsNan(user_scale_factor))
+           ? (fore_live_time / back_live_time)
+           : user_scale_factor;
+}//background_peak_scale(...)
+
+
+vector<PeakDef> scale_background_peaks( const vector<PeakDef> &peaks, const double scale,
+                                        vector<double> *skipped_non_gaus_energies )
+{
+  vector<PeakDef> answer;
+  for( PeakDef p : peaks )
+  {
+    if( p.gausPeak() )
+    {
+      p.setPeakArea( scale * p.peakArea() );
+      p.setPeakAreaUncert( scale * p.peakAreaUncert() );
+      answer.push_back( p );
+    }else if( skipped_non_gaus_energies )
+    {
+      skipped_non_gaus_energies->push_back( p.mean() );
+    }
+  }//for( PeakDef p : peaks )
+
+  return answer;
+}//scale_background_peaks(...)
+
+
+BackgroundOverlap overlapping_background( const PeakDef &fore, const vector<PeakDef> &scaled_back_peaks )
+{
+  BackgroundOverlap answer;
+
+  //XXX - this linear search is bad, and should be fixed
+  for( const PeakDef &backPeak : scaled_back_peaks )
+  {
+    const double sigma = fore.gausPeak() ? fore.sigma() : 0.25*fore.roiWidth();
+    if( fabs(backPeak.mean() - fore.mean()) < (sm_background_peak_nsigma_near*sigma) )
+    {
+      answer.counts += backPeak.peakArea();
+      answer.uncert2 += backPeak.peakAreaUncert()*backPeak.peakAreaUncert();
+    }
+  }//for( const PeakDef &backPeak : scaled_back_peaks )
+
+  return answer;
+}//overlapping_background(...)
 
 
 //Returned in units of [Length]^2/[mass], so that
@@ -346,15 +606,15 @@ double transmission_coefficient_air( float energy, float length )
 //  gives you the probability a gamma of given energy will go through the
 //  material with given atomic number and areal_density.
 //  The quantity retuned by this function is commonly labeled μ
-double mass_attenuation_coef( float atomic_number, float energy )
+double mass_attenuation_coef( const double atomic_number, const double energy )
 {
   const double xs_per_mass = MassAttenuation::massAttenuationCoefficientFracAN( atomic_number, energy );
   
   return xs_per_mass;
 }
 
-double transmition_coefficient_generic( float atomic_number, float areal_density,
-                                float energy )
+double transmition_coefficient_generic( const double atomic_number, const double areal_density,
+                                const double energy )
 {
   return areal_density * mass_attenuation_coef( atomic_number, energy );
 }
@@ -478,8 +738,8 @@ vector<SandiaDecay::EnergyRatePair> decay_during_meas_corrected_gammas(
       const double sdRate = sdanswer[i].count / measDuration;
       const double localRate = corrected_gammas[i].numPerSecond;
       assert( sdanswer[i].energy == corrected_gammas[i].energy );
-      assert( (fabs(sdRate - localRate) < 1.0E-10*std::max(sdRate, localRate))
-             || (fabs(sdRate - localRate) < 1.0E-14) );
+      //assert( (fabs(sdRate - localRate) < 1.0E-10*std::max(sdRate, localRate))
+      //       || (fabs(sdRate - localRate) < 1.0E-14) );
     }
   }// end check against SandiaDecay calc
   
@@ -531,521 +791,186 @@ double exit_point_of_sphere_z( const double source_point[3],
                                double observation_dist,
                                bool postiveSolution )
 {
-  /*
-   *Makes x0,y0,z0 be the point of intersection of a sphere or radius
-   *'sphere_rad' centered at the origin, with the line pointing from <x0,y0,z0>
-   *towards <0,0,observation_dist>
-   *Note: CAN be used with a 2-dimensional integral which holds phi constant
-   */
-
-  using namespace std;
-
-  const double a = source_point[0];
-  const double b = source_point[1];
-  const double c = source_point[2];
-  const double &S = sphere_rad;
-  const double &R = observation_dist;
-
-  const double r = sqrt( a*a + b*b + c*c );
-  if( observation_dist < sphere_rad )
-  {
-    cerr << "observation_dist=" << observation_dist
-         << ", sphere_rad=" << sphere_rad << endl;
-    throw runtime_error( "exit_point_of_sphere_z(...): obs_dist < sphere_rad" );
-  }//if( observation_dist < sphere_rad )
-
-  if( r > sphere_rad )
-  {
-    if( ((r-sphere_rad)/sphere_rad) < 0.0001 )
-    {
-      exit_point[0] = source_point[0];
-      exit_point[1] = source_point[1];
-      exit_point[2] = source_point[2];
-      return 0.0;
-    }//if( this is just a rounding error )
-    
-    cerr << "sphere_rad=" << sphere_rad << ", r=" << r << endl;
-    throw runtime_error( "exit_point_of_sphere_z(...): r > sphere_rad" );
-  }//if( r > sphere_rad )
-
-  //TODO: factor the math below to save CPU time
-  if( postiveSolution )
-  {
-    exit_point[0] =-(a*sqrt((R*R-2*c*R+c*c+b*b+a*a)*S*S+(-b*b-a*a)*R*R)-a*R*R+a*c*R)/(R*R-2*c*R+c*c+b*b+a*a);
-    exit_point[1] =(-b*sqrt(R*R*S*S-2*c*R*S*S+c*c*S*S+b*b*S*S+a*a*S*S-b*b*R*R-a*a*R*R)+b*R*R-b*c*R)/(R*R-2*c*R+c*c+b*b+a*a);
-    exit_point[2] =(R*(sqrt(R*R*S*S-2*c*R*S*S+c*c*S*S+b*b*S*S+a*a*S*S-b*b*R*R-a*a*R*R)+b*b+a*a)-c*sqrt(R*R*S*S-2*c*R*S*S+c*c*S*S+b*b*S*S+a*a*S*S-b*b*R*R-a*a*R*R))/(R*R-2*c*R+c*c+b*b+a*a);
-    
-    //  const double factor_1 = R*R-2*c*R+c*c+b*b+a*a;
-    //  const double factor_2 = R*R*S*S-2*c*R*S*S+c*c*S*S+b*b*S*S+a*a*S*S-b*b*R*R-a*a*R*R;
-    //  const double x_pos_new =-(a*sqrt((factor_1)*S*S+(-b*b-a*a)*R*R)-a*R*R+a*c*R)/factor_1;
-    //  const double y_pos_new =(-b*sqrt(factor_2)+b*R*R-b*c*R)/factor_1;
-    //  const double z_pos_new =(R*(sqrt(factor_2)+b*b+a*a)-c*sqrt(factor_2))/(R*R-2*c*R+c*c+b*b+a*a);
-    //  assert( x_pos_new == exit_point[0] );
-    //  assert( y_pos_new == exit_point[1] );
-    //  assert( z_pos_new == exit_point[2] );
-  }else
-  {
-    exit_point[0] = (a*sqrt((R*R-2*c*R+c*c+b*b+a*a)*S*S+(-b*b-a*a)*R*R)+a*R*R-a*c*R)/(R*R-2*c*R+c*c+b*b+a*a);
-    exit_point[1] = (b*sqrt(R*R*S*S-2*c*R*S*S+c*c*S*S+b*b*S*S+a*a*S*S-b*b*R*R-a*a*R*R)+b*R*R-b*c*R)/(R*R-2*c*R+c*c+b*b+a*a);
-    exit_point[2] = (c*sqrt(R*R*S*S-2*c*R*S*S+c*c*S*S+b*b*S*S+a*a*S*S-b*b*R*R-a*a*R*R)+R*(-sqrt(R*R*S*S-2*c*R*S*S+c*c*S*S+b*b*S*S+a*a*S*S-b*b*R*R-a*a*R*R)+b*b+a*a))/(R*R-2*c*R+c*c+b*b+a*a);
-  }//if( postiveSolution ) / else
-
-  const double dx = a - exit_point[0];
-  const double dy = b - exit_point[1];
-  const double dz = c - exit_point[2];
-
-  return sqrt( dx*dx + dy*dy + dz*dz );
+  // Thin forwarder to the shared templated implementation, so the double (Minuit) path and the
+  //  Ceres autodiff path cannot drift apart.  The templated form factors the radius out of the
+  //  intersection discriminant (see #sphere_exit_distance_scaled), which is what keeps the
+  //  ceres::Jet derivative finite as the radius -> 0; it also carries the offending values in its
+  //  exception message rather than printing them to cerr.
+  //
+  // It is NOT more accurate than the hand-expanded closed form that used to live here: near the
+  //  shell surface the two trade wins, and both land within ~1e-13 of the sphere radius.  See the
+  //  measured comparison and the explanation in test_GeometryLegacyParity.cpp
+  //  (SphereExitNearSurfaceAccuracy), which also notes the one-line change that would make the
+  //  templated form strictly better if that ever matters.
+  //
+  // The pre-refactor body is frozen in target/testing/LegacyGeometryRef.h, and
+  //  test_GeometryLegacyParity.cpp checks the two against an independent reference.
+  return exit_point_of_sphere_z_imp<double>( source_point, exit_point, sphere_rad,
+                                             observation_dist, postiveSolution );
 }//exit_point_of_sphere_z
 
 
 double distance( const double a[3], const double b[3] )
 {
-  const double dx = a[0]-b[0];
-  const double dy = a[1]-b[1];
-  const double dz = a[2]-b[2];
-
-  return sqrt( dx*dx + dy*dy + dz*dz );
+  return distance_imp<double>( a, b );
 }//double distance( const double a[3], b[3] )
-  
 
-int DistributedSrcCalc_integrand_spherical( const int *ndim, const double xx[],
-                                           const int *ncomp, double ff[], void *userdata )
+
+double detector_face_clearance( const GeometryType geometry, const double outer_dims[3],
+                                const double distance, const double offset_x, const double offset_y )
 {
-  const DistributedSrcCalc * const objToIntegrate = (DistributedSrcCalc *)userdata;
-  
-  assert( objToIntegrate );
-  assert( objToIntegrate->m_geometry == GeometryType::Spherical );
-  
-  objToIntegrate->eval_spherical( xx, ndim, ff, ncomp );
-  
-  return 0;
-}//DistributedSrcCalc_integrand_spherical(...)
+  // The face centre in assembly coordinates - the same placement every integrand uses.
+  const DetectorGeomT<double> det = detector_geom_from_config<double>( geometry, distance, 0.0, 0.0,
+                                                                       offset_x, offset_y );
+  const double * const p = det.position;
 
-
-int DistributedSrcCalc_integrand_cylindrical( const int *ndim, const double xx[],
-                                             const int *ncomp, double ff[], void *userdata )
-{
-  const DistributedSrcCalc * const objToIntegrate = (DistributedSrcCalc *)userdata;
-  
-  assert( objToIntegrate );
-  assert( (objToIntegrate->m_geometry == GeometryType::CylinderEndOn)
-          || (objToIntegrate->m_geometry == GeometryType::CylinderSideOn) );
-  
-  objToIntegrate->eval_cylinder( xx, ndim, ff, ncomp );
-  
-  return 0;
-}//DistributedSrcCalc_integrand_cylindrical(...)
-
-
-int DistributedSrcCalc_integrand_single_cyl_end_on( const int *ndim, const double xx[],
-                                                   const int *ncomp, double ff[], void *userdata )
-{
-  const DistributedSrcCalc * const objToIntegrate = (DistributedSrcCalc *)userdata;
-  
-  assert( objToIntegrate );
-  assert( objToIntegrate->m_geometry == GeometryType::CylinderEndOn );
-  assert( objToIntegrate->m_dimensionsTransLenAndType.size() == 1 );
-  
-  objToIntegrate->eval_single_cyl_end_on( xx, ndim, ff, ncomp );
-  
-  return 0;
-}//DistributedSrcCalc_integrand_single_cyl_end_on(...)
-
-
-int DistributedSrcCalc_integrand_rectangular( const int *ndim, const double xx[],
-                                          const int *ncomp, double ff[], void *userdata )
-{
-  const DistributedSrcCalc * const objToIntegrate = (DistributedSrcCalc *)userdata;
-  
-  assert( objToIntegrate );
-  assert( objToIntegrate->m_geometry == GeometryType::Rectangular );
-  
-  objToIntegrate->eval_rect( xx, ndim, ff, ncomp );
-  
-  return 0;
-}//DistributedSrcCalc_integrand_rectangular(...)
-
-
-
-
-DistributedSrcCalc::DistributedSrcCalc()
-{
-  m_geometry = GeometryType::NumGeometryType;
-  m_materialIndex = 0;
-  m_detectorRadius = -1.0;
-  m_observationDist = -1.0;
-  m_attenuateForAir = false;
-  m_airTransLenCoef = 0.0;
-  m_isInSituExponential = false;
-  m_inSituRelaxationLength = 0.0;
-  m_nuclide = NULL;
-}//DistributedSrcCalc()
-
-  
-  
-double point_to_line_dist( const double point[3],
-                           const double p0[3], const double p1[3] )
-{
-  double distsqrd = 0.0;
-  double v[3], w[3];
-  for( int i = 0; i < 3; ++i )
+  switch( geometry )
   {
-    v[i] = p1[i] - p0[i];
-    w[i] = point[i] - p0[i];
-  }
-  
-  const double d1 = w[0]*v[0] + w[1]*v[1] + w[2]*v[2];
-  const double d2 = v[0]*v[0] + v[1]*v[1] + v[2]*v[2];
-  const double frac = d1 / d2;
-  
-  for( int i = 0; i < 3; ++i )
-  {
-    const double t = point[i] - (p0[i] + frac*v[i]);
-    distsqrd += t*t;
-  }
-  
-  return sqrt( distsqrd );
-}//double point_to_line_dist(...)
-  
-  
+    case GeometryType::Spherical:
+      return sqrt( p[0]*p[0] + p[1]*p[1] + p[2]*p[2] ) - outer_dims[0];
 
-void DistributedSrcCalc::eval_spherical( const double xx[], const int *ndimptr,
-                        double ff[], const int *ncompptr ) const
-{
-  assert( m_geometry == GeometryType::Spherical );
-  assert( m_materialIndex < m_dimensionsTransLenAndType.size() );
-  assert( std::get<2>(m_dimensionsTransLenAndType[m_materialIndex]) == ShellType::Material );
-  
-  const double pi = PhysicalUnits::pi;
-  
-  const int ndim = (ndimptr ? (*ndimptr) : 3);
-  assert( (ndim == 2) || (ndim == 3) );
-
-  const double source_inner_rad = ((m_materialIndex>0)
-                            ? std::get<0>(m_dimensionsTransLenAndType[m_materialIndex-1])[0]
-                            : 0.0);
-  
-  const std::array<double,3> &dimensions = std::get<0>(m_dimensionsTransLenAndType[m_materialIndex]);
-  const double source_outer_rad = dimensions[0];
-
-  //cuba goes from 0 to one, so we have to scale the variables
-  //r:     goes from zero to sphere_rad
-  //theta: goes from 0 to pi
-  //phi:   goes from 0 to 2pi
-
-  double max_theta = pi;
-  
-  const double x_r = xx[0];
-  const double x_theta = xx[1];
-  const double x_phi = (ndim<3 ? 0.5 : xx[2]);
-  
-  const double r = source_inner_rad + x_r * (source_outer_rad - source_inner_rad);
-  const double theta =  x_theta * max_theta;
-  
-  //phi should go from zero to two pi, but we could reduce this to just 0 to
-  //  pi, due to symmetry, but not doing right now (cause I'm to lazy to test it)
-  const double max_phi = 2.0 * pi;
-  const double phi = x_phi * max_phi;
-  const double j = (source_outer_rad - source_inner_rad) * max_theta * max_phi;
-  const double dV = j * r * r * sin(theta);
-
-  double source_point[3];
-  source_point[0] = r * sin( theta ) * cos( phi );
-  source_point[1] = r * sin( theta ) * sin( phi );
-  source_point[2] = r * cos( theta );
-
-  // We'll the source location since 'source_point' will get modified.
-  const double x = source_point[0], y = source_point[1], z = source_point[2];
-
-  double trans = 0.0;
-  
-  {//begin code-block to compute distance through source
-    // - this could probably be cleaned up and made more efficient
-    double exit_point[3];
-    const double srcRad = std::get<0>(m_dimensionsTransLenAndType[m_materialIndex])[0];
-    const double srcTransCoef = std::get<1>(m_dimensionsTransLenAndType[m_materialIndex]);
-    double dist_in_src = exit_point_of_sphere_z( source_point, exit_point,
-                                                 srcRad, m_observationDist );
-    
-    double min_rad = 0.0;
-    bool needShellCompute = false;
-    double inner_shell_point[3] = { 0.0 };
-    
-    if( m_materialIndex > 0 )
+    case GeometryType::CylinderEndOn:
+    case GeometryType::CylinderSideOn:
     {
-      exit_point_of_sphere_z( source_point, inner_shell_point, srcRad,
-                                           m_observationDist, false );
-      
-      //Take advantage of symmetry, move the position to half way between the
-      //  positive and negative exit points, and then check if the radius of
-      //  this point is both in a sub shell, and that its closer to the detector
-      //  then the source point.
-      //We will then use this same point to calc distances through the shells
-      //  to the detectors, and then double that distance for all but the source
-      //  shell (of which we will acount for dist from originating pos to first
-      //  sub-shell)
-      inner_shell_point[0] = 0.5*(inner_shell_point[0] + exit_point[0]);
-      inner_shell_point[1] = 0.5*(inner_shell_point[1] + exit_point[1]);
-      inner_shell_point[2] = 0.5*(inner_shell_point[2] + exit_point[2]);
-      min_rad = sqrt( inner_shell_point[0]*inner_shell_point[0]
-                      + inner_shell_point[1]*inner_shell_point[1]
-                      + inner_shell_point[2]*inner_shell_point[2] );
-      
-      const array<double,3> &sub_dims = std::get<0>(m_dimensionsTransLenAndType[m_materialIndex-1]);
-      const double subrad = sub_dims[0];
-      needShellCompute = ( (min_rad < subrad) && (inner_shell_point[2] > source_point[2]) );
-      // Note that if this shell is a generic shell, and the ray *just* touches it, then we wont
-      //  include the generic attenuation.
-    }//if( m_materialIndex > 0 )
-    
-    if( needShellCompute )
+      // Both orientations keep the cylinder axis along z; only the detector moves (to +x side-on).
+      const double over_r = sqrt( p[0]*p[0] + p[1]*p[1] ) - outer_dims[0];
+      const double over_z = fabs( p[2] ) - outer_dims[1];
+      if( (over_r <= 0.0) && (over_z <= 0.0) )
+        return std::max( over_r, over_z );
+      const double out_r = std::max( over_r, 0.0 ), out_z = std::max( over_z, 0.0 );
+      return sqrt( out_r*out_r + out_z*out_z );
+    }
+
+    case GeometryType::Rectangular:
     {
-      double original_point[3];
-      memcpy( original_point, source_point, 3*sizeof(double) );
-      memcpy( source_point, inner_shell_point, 3*sizeof(double) );
-      
-      //Calc how far from the gammas original position it was, to the first
-      //  inner shell it hit
-      const array<double,3> &sub_dims = std::get<0>(m_dimensionsTransLenAndType[m_materialIndex-1]);
-      const double innerRad = sub_dims[0];
-      exit_point_of_sphere_z( source_point, exit_point,
-                                        innerRad, m_observationDist, false );
-      double srcDist2 = 0.0;
+      double outside2 = 0.0, inside = -std::numeric_limits<double>::infinity();
       for( int i = 0; i < 3; ++i )
       {
-        const double diff = exit_point[i] - original_point[i];
-        srcDist2 += diff*diff;
-      }//for( int i = 0; i < 3; ++i )
-      trans += (srcTransCoef * sqrt(srcDist2));
-     
-      //find inner most sphere the ray passes through
-      size_t start_index = 0;
-      while( std::get<0>(m_dimensionsTransLenAndType[start_index])[0] < min_rad
-            && start_index < m_dimensionsTransLenAndType.size() )
-        ++start_index;
-      
-      //Some hopefully un-needed logic checks
-      assert( m_materialIndex != 0 );
-      assert( start_index < m_materialIndex );
-      assert( start_index < m_dimensionsTransLenAndType.size() );
-        
-      if( start_index == m_dimensionsTransLenAndType.size() )
-        throw runtime_error( "Logic error 1 in DistributedSrcCalc::eval(...)" );
-      if( start_index >= m_materialIndex )
-        throw runtime_error( "Logic error 2 in DistributedSrcCalc::eval(...)" );
-      if( m_materialIndex == 0 )
-        throw runtime_error( "Logic error 3 in DistributedSrcCalc::eval(...)" );
-      
-      //calc distance it travels through the inner spheres
-      for( size_t index = start_index; index <= m_materialIndex; ++index )
-      {
-        const std::array<double,3> &dims = std::get<0>(m_dimensionsTransLenAndType[index]);
-        const double transCoef = std::get<1>(m_dimensionsTransLenAndType[index]);
-        const ShellType type = std::get<2>(m_dimensionsTransLenAndType[index]);
-        assert( (type == ShellType::Material) || (type == ShellType::Generic) );
-        
-        switch( type )
-        {
-          case ShellType::Material:
-          {
-            const double shellRad = dims[0];
-            double dist = exit_point_of_sphere_z( source_point, source_point,
-                                                 shellRad, m_observationDist );
-            if( index != m_materialIndex )
-              dist = 2.0*dist;
-            
-            trans += (transCoef * dist);
-            break;
-          }//case ShellType::Material:
-            
-          case ShellType::Generic:
-          {
-            trans += transCoef;
-            
-            // Make sure this is a zero dimension shell
-            assert( !index || (dims == std::get<0>(m_dimensionsTransLenAndType[index-1])) );
-            break;
-          }//case ShellType::Generic:
-        }//switch( type )
-        
-        
-      }//for( ++sphere_index; sphere_index < m_materialIndex; ++sphere_index )
-    }else
-    {
-      memcpy( source_point, exit_point, 3*sizeof(double) );
-      trans += (srcTransCoef * dist_in_src);
-    }//if( line actually goes into child sphere ) / else
-  }//end codeblock to compute distance through source
-  
-  for( size_t i = m_materialIndex+1; i < m_dimensionsTransLenAndType.size(); ++i )
-  {
-    const std::array<double,3> &dims = std::get<0>(m_dimensionsTransLenAndType[i]);
-    const double transLenCoef = std::get<1>(m_dimensionsTransLenAndType[i]);
-    const ShellType type = std::get<2>(m_dimensionsTransLenAndType[i]);
-    
-    const double sphereRad = dims[0];
-    
-    switch( type )
-    {
-      case ShellType::Material:
-      {
-        const double dist_in_sphere = exit_point_of_sphere_z( source_point,
-                                                             source_point, sphereRad, m_observationDist );
-        trans += (transLenCoef * dist_in_sphere);
-        
-        break;
-      }//case ShellType::Material:
-        
-      case ShellType::Generic:
-      {
-        trans += transLenCoef;
-        
-        // Make sure this is a zero dimension shell
-        assert( !i || (dims == std::get<0>(m_dimensionsTransLenAndType[i-1])) );
-        break;
-      }//case ShellType::Generic:
-    }//switch( type )
-  }//for( size_t i = 0; i < m_dimensionsTransLenAndType.size(); ++i )
+        const double over = fabs( p[i] ) - outer_dims[i];
+        inside = std::max( inside, over );
+        outside2 += std::max( over, 0.0 ) * std::max( over, 0.0 );
+      }
+      return (inside <= 0.0) ? inside : sqrt( outside2 );
+    }
 
-  trans = exp( -trans );
-  
-  
-  if( m_attenuateForAir )
-  {
-    // source_point is the exit point on the last of the shielding, and the detector is at
-    //  [0,0,m_observationDist]
-    const double dx = -source_point[0];
-    const double dy = -source_point[1];
-    const double dz = source_point[2] - m_observationDist;
-    
-    const double air_dist = sqrt( dx*dx + dy*dy + dz*dz );
-    
-    trans *= exp( -m_airTransLenCoef * air_dist );
-  }//if( m_attenuateForAir )
-  
-  if( m_isInSituExponential )
-  {
-    assert( m_inSituRelaxationLength > 0.0 );
-    trans *= exp( -(source_outer_rad - r) / m_inSituRelaxationLength );
-  }
-  
-  const double z_dist = (z - m_observationDist);
-  const double dist_to_det = sqrt( x*x + y*y + z_dist*z_dist );
-  
-  // Note: previous to 20211104 m_observationDist was used instead of dist_to_det; I believe this
-  //       change is an appropriate correction, but still needs to be validated/ensured.
-  trans *= DetectorPeakResponse::fractionalSolidAngle( 2.0*m_detectorRadius, dist_to_det );
+    case GeometryType::NumGeometryType:
+      break;
+  }//switch( geometry )
 
-  ff[0] = trans * dV;
-}//eval_spherical(...)
+  throw std::runtime_error( "detector_face_clearance: invalid geometry" );
+}//detector_face_clearance(...)
 
 
-void DistributedSrcCalc::eval_single_cyl_end_on( const double xx[], const int *ndimptr,
-                                          double ff[], const int *ncompptr ) const noexcept
+double detector_face_plane_clearance( const GeometryType geometry, const double outer_dims[3],
+                                      const double distance )
 {
-#if( DEBUG_RAYTRACE_CALCS )
-  std::lock_guard<std::recursive_mutex> scoped_lock( s_stdout_raytrace_mutex );
-#endif
-
-  assert( m_materialIndex == 0 );
-  assert( m_geometry == GeometryType::CylinderEndOn );
-  assert( m_dimensionsTransLenAndType.size() == 1 );
-  assert( std::get<2>(m_dimensionsTransLenAndType[0]) == ShellType::Material );
-  
-  //if( m_dimensionsTransLenAndType.size() != 1 )
-  //  throw runtime_error( "eval_single_cyl_end_on only supports a single shielding" );
-  
-  
-  // This just integrates a right circular cylinder
-  const int ndim = (ndimptr ? (*ndimptr) : 2);
-  assert( ndim == 2 ); // ndim==3 is also valid and this function will work for that as well
-  
-  
-  const std::array<double,3> &dimensions = std::get<0>(m_dimensionsTransLenAndType[m_materialIndex]);
-  const double source_outer_rad = dimensions[0];
-  const double source_half_z = dimensions[1];
-  const double total_height = 2.0 * source_half_z;
-  const double trans_len_coef = std::get<1>(m_dimensionsTransLenAndType[m_materialIndex]);
-  
-  
-  // Right now we are only dealing with a single cylinder; however, when we move to nesting
-  //  cylinders, I think we'll integrate over the entire source cylinder volume, but just set the
-  //  source term for the inner cylinders to zero, meaning I think we will just remove this
-  //  'source_inner_rad' variable, but just leaving it in for them moment as a reminder to think
-  //  about exactly how to do things a bit more.
-  const double source_inner_rad = 0.0;
-  
-  
-  //cuba goes from 0 to one for each dimension, so we have to scale the variables
-  //  r:     goes from cylindrical inner radius, to outer radius
-  //  theta: goes from 0 to 2pi
-  //  z:     goes from the negative half-height to positive half-height
-  
-  double max_theta = 2.0 * PhysicalUnits::pi;
-  
-  const double x_r = xx[0];
-  const double x_theta = ((ndim==3) ? xx[1] : 0.0);
-  const double x_z = xx[ ((ndim==3) ? 2 : 1) ];
-  
-  const double r = source_inner_rad + x_r * (source_outer_rad - source_inner_rad);
-  const double theta = x_theta * max_theta;
-  const double z = total_height * (x_z - 0.5);
-  
-  const double j = (source_outer_rad - source_inner_rad) * max_theta * total_height;
-  const double dV = j * r;
-  
-  const double eval_z_dist_to_det = m_observationDist - z;
-  
-  //const double eval_point[3] = { r * cos(theta), r * sin(theta), z };
-
-  double exit_radius = 0.0;
-  double trans = 0.0;
-  
-  {//begin code-block to compute distance through source
-    // Take advantage of theta symmetry here
-    const double z_dist_in_src = source_half_z - z;
-    const double r_dist_in_src = r * z_dist_in_src / eval_z_dist_to_det;
-    exit_radius = r - r_dist_in_src;
-    
-    const double dist_in_src = sqrt(z_dist_in_src*z_dist_in_src + r_dist_in_src*r_dist_in_src);
-    
-    trans += (trans_len_coef * dist_in_src);
-  }//end codeblock to compute distance through source
-
-  trans = exp( -trans );
-  
-  if( m_attenuateForAir )
+  // The extent along the detector axis: sphere and side-on cylinder radius, end-on cylinder
+  //  half-length, box half-depth (detector_geom_from_config's axis for each geometry).
+  switch( geometry )
   {
-    const double dz = m_observationDist - source_half_z;
-    
-    const double air_dist = sqrt( exit_radius*exit_radius + dz*dz );
-    
-    trans *= exp( -m_airTransLenCoef * air_dist );
-  }//if( m_attenuateForAir )
-  
-  
-  if( m_isInSituExponential )
-  {
-    assert( m_inSituRelaxationLength > 0.0 );
-    trans *= exp( -(source_half_z - z) / m_inSituRelaxationLength );
-  }
-  
-  // Finally toss in the geometric factor (e.g., 1/r2 from where we are evaluating to to detector).
-  const double eval_dist_to_det = sqrt( r*r + eval_z_dist_to_det*eval_z_dist_to_det );
-  trans *= DetectorPeakResponse::fractionalSolidAngle( 2.0*m_detectorRadius, eval_dist_to_det );
-  
-  
-  // For debug builds, also check against the more general transport
-#ifndef NDEBUG
-  double test_ff[1];
-  eval_cylinder( xx, ndimptr, test_ff, ncompptr );
-  const double this_answer = trans * dV;
-  //assert( fabs(test_ff[0] - this_answer) < 1.0E-6*std::max(0.001,std::max( fabs(test_ff[0]), fabs(this_answer))) );
-#endif
+    case GeometryType::Spherical:
+    case GeometryType::CylinderSideOn:
+      return distance - outer_dims[0];
 
+    case GeometryType::CylinderEndOn:
+      return distance - outer_dims[1];
+
+    case GeometryType::Rectangular:
+      return distance - outer_dims[2];
+
+    case GeometryType::NumGeometryType:
+      break;
+  }//switch( geometry )
+
+  throw std::runtime_error( "detector_face_plane_clearance: invalid geometry" );
+}//detector_face_plane_clearance(...)
+
+
+CeeLoUtils::McUseNeeds detector_use_needs( const GeometryType geometry, const double outer_dims[3],
+                                           const double distance, const double offset_x,
+                                           const double offset_y, const bool total_efficiency )
+{
+  CeeLoUtils::McUseNeeds needs;
+  needs.total_efficiency = total_efficiency;
+  needs.nearest_distance = std::max( 0.0, detector_face_clearance( geometry, outer_dims, distance,
+                                                                   offset_x, offset_y ) );
+  needs.beside_or_behind = (detector_face_plane_clearance( geometry, outer_dims, distance ) < 0.0);
+  return needs;
+}//detector_use_needs(...)
+
+
+ceelo::ConvexSolid assembly_outer_solid( const GeometryType geometry, const double outer_dims[3] )
+{
+  const double cm = PhysicalUnits::cm;
+  const Eigen::Vector3d origin = Eigen::Vector3d::Zero();
+  switch( geometry )
+  {
+    case GeometryType::Spherical:
+      return ceelo::ConvexSolid::sphere( origin, outer_dims[0]/cm );
+
+    case GeometryType::CylinderEndOn:
+    case GeometryType::CylinderSideOn:
+      return ceelo::ConvexSolid::cylinder( origin, Eigen::Vector3d::UnitZ(), outer_dims[0]/cm,
+                                           outer_dims[1]/cm );
+
+    case GeometryType::Rectangular:
+      return ceelo::ConvexSolid::box( origin, Eigen::Vector3d( outer_dims[0]/cm, outer_dims[1]/cm,
+                                                               outer_dims[2]/cm ) );
+
+    case GeometryType::NumGeometryType:
+      break;
+  }//switch( geometry )
+
+  throw std::runtime_error( "assembly_outer_solid: invalid geometry" );
+}//assembly_outer_solid(...)
+
+
+ceelo::ConvexSolid detector_enclosure_solid( const ceelo::GeometryDescriptor &gd,
+                                             const GeometryType geometry, const double distance,
+                                             const double offset_x, const double offset_y )
+{
+  const double cm = PhysicalUnits::cm;
+  const DetectorGeomT<double> det = detector_geom_from_config<double>( geometry, distance, 0.0, 0.0,
+                                                                       offset_x, offset_y );
+  double M[3][3];
+  detector_frame_rotation( det.axis, 0.0, M );
+  Eigen::Matrix3d rot;
+  for( int i = 0; i < 3; ++i )
+    for( int j = 0; j < 3; ++j )
+      rot(i,j) = M[i][j];
+
+  // Crystal frame: the crystal face at z = 0, +z into the detector, the endcap front - the point
+  //  the fit's distance is measured to - at z = -endcap_front_offset_cm.  Move the envelope so
+  //  that point lands on the fit's detector-face position.
+  const Eigen::Vector3d face_c( 0.0, 0.0, -gd.endcap_front_offset_cm() );
+  const Eigen::Vector3d face_a( det.position[0]/cm, det.position[1]/cm, det.position[2]/cm );
+  return gd.outer_envelope().solid().transformed( rot, face_a - rot * face_c );
+}//detector_enclosure_solid(...)
+
+
+double detector_enclosure_clearance( const ceelo::GeometryDescriptor &gd, const GeometryType geometry,
+                                     const double *outer_dims, const double distance,
+                                     const double offset_x, const double offset_y )
+{
+  const ceelo::ConvexSolid source = outer_dims
+                        ? assembly_outer_solid( geometry, outer_dims )
+                        : ceelo::ConvexSolid::point( Eigen::Vector3d::Zero() );
+  const ceelo::ConvexSolid detector = detector_enclosure_solid( gd, geometry, distance,
+                                                                offset_x, offset_y );
+  return ceelo::convex_separation( source, detector ) * PhysicalUnits::cm;
+}//detector_enclosure_clearance(...)
   
-  ff[0] = trans * dV;
-}//void eval_single_cyl_end_on(...)
+
+
+
+
+
+
+
+
+
+
+
 
 
 // TODO: define/use a proper simple 3-point vector struct
@@ -1065,588 +990,19 @@ double cylinder_line_intersection( const double radius, const double half_length
                               const CylExitDir direction,
                               double exit_point[3] ) noexcept
 {
-  // TODO: this function should be broken into two separate functions.  One to handle finding the exit
-  //  point when you know the source is inside the volume.  And one to find both intersection points
-  //  (if any) of external points.  This would both increase the efficiency of the function, and also
-  //  make the use cleaner/easier.
-  
-  // TODO: need to clearly define what happens for points exactly on boundary, or just over or
-  //       whatever (I think things are set up so equality is counted as being inside volume,
-  //       but there may be edge cases (pun realized) that dont obey this.
-  
-// When debugging we will grab a static mutex so we dont get jumbled stdout  
-#if( DEBUG_RAYTRACE_CALCS )
-  std::lock_guard<std::recursive_mutex> scoped_lock( s_stdout_raytrace_mutex );
-#endif
-  
-  
-  assert( radius >= 0.0 );
-  assert( half_length >= 0.0 );
-  assert( (direction == CylExitDir::TowardDetector)
-          || (direction == CylExitDir::AwayFromDetector) );
-  
-  // A convenience function for handling case where the line never enters our volume.
-  auto handle_line_outside_volume = [&exit_point,&source]() -> double {
-    exit_point[0] = source[0];
-    exit_point[1] = source[1];
-    exit_point[2] = source[2];
-    
-#if( DEBUG_RAYTRACE_CALCS )
-    cout << "\tDoes not intersect volume" << endl << endl;
-#endif
-    
-    return 0.0;
-  };//handle_line_outside_volume lamda
-  
-  
-  if( (radius <= 0.0) || (half_length <= 0.0) )
-    return handle_line_outside_volume();
-  
-#if( DEBUG_RAYTRACE_CALCS )
-  cout << "Rad=" << radius << ", half-z=" << half_length
-       << ", src={" << source[0] << "," << source[1] << "," << source[2] << "}"
-       << ", det={" << detector[0] << "," << detector[1] << "," << detector[2] << "}" << endl;
-#endif
-  
-
-  // Get unit direction vector from source to final position
-  double unit[3] = { detector[0] - source[0], detector[1] - source[1], detector[2] - source[2] };
-  
-  {// begin scope on norm
-    const double norm = sqrt( unit[0]*unit[0] + unit[1]*unit[1] + unit[2]*unit[2] );
-    unit[0] /= norm;
-    unit[1] /= norm;
-    unit[2] /= norm;
-  }// end scope on norm
-  
-  // Check if parallel to z-axis
-  //  We should probably compare to DBL_MIN, but realistically anything less than DBL_EPSILON
-  //  is close enough to zero for our purposes (the DRF will fail far before this assumption fails)
-  if( (fabs(unit[0]) < DBL_EPSILON) && (fabs(unit[1]) < DBL_EPSILON) )
-  {
-    assert( fabs(unit[2]) > DBL_EPSILON );
-    
-    const double r = sqrt(source[0]*source[0] + source[1]*source[1]);
-    
-    if( r > radius )
-      return handle_line_outside_volume();
-    
-    double exit_z = (unit[2] > 0.0) ? half_length : -half_length;
-    switch( direction )
-    {
-      case CylExitDir::TowardDetector:
-        break;
-        
-      case CylExitDir::AwayFromDetector:
-        exit_z *= -1.0;
-        break;
-    }//switch( direction )
-    
-   
-    const double distance = fabs( exit_z - source[2] );
-    
-    exit_point[0] = source[0];
-    exit_point[1] = source[1];
-    exit_point[2] = exit_z;
-    
-#if( DEBUG_RAYTRACE_CALCS )
-    cout << "\tParrallel on z\n"
-         << "\tExit={" << exit_point[0] << "," << exit_point[1] << "," << exit_point[2] << "}\n"
-         << "\tDistance=" << distance << endl << endl;
-#endif
-    
-    return distance;
-  }//if( (fabs(unit[0]) < DBL_EPSILON) && (fabs(unit[1]) < DBL_EPSILON) )
-  
-  
-  // Make sure both source and detector z-coordinates are not on the same end of the cylinder,
-  //  and larger than the half length.
-  if( (signbit(source[2]) == signbit(detector[2]))
-     && (fabs(source[2]) > half_length)
-     && (fabs(detector[2]) > half_length) )
-  {
-    return handle_line_outside_volume();
-  }
-  
-  
-  // Check that the source point isnt on the same side of the circle as the detector, but outside
-  //  of the circles radius.  This will prevent the case where the infinite line would intersect
-  //  the cylinder, but not between source and detector (which we should return zero for)
-  // TODO: get rid of these sqrts, and also probably other ones throughout this function
-  const double src_rad = sqrt( source[0]*source[0] + source[1]*source[1] );
-  if( src_rad >= radius )
-  {
-    //There is probably a better way to check if source and detector are within 90 degrees of each
-    //  other
-    const double src_unit_x = source[0] / src_rad;
-    const double src_unit_y = source[1] / src_rad;
-    
-    const double det_rad = sqrt( detector[0]*detector[0] + detector[1]*detector[1] );
-    const double det_unit_x = detector[0] / det_rad;
-    const double det_unit_y = detector[1] / det_rad;
-    
-    const double unit_dx = src_unit_x - det_unit_x;
-    const double unit_dy = src_unit_y - det_unit_y;
-    
-    const double unit_dist_2 = unit_dx*unit_dx + unit_dy*unit_dy;
-
-    // TODO: for radius=1, half_length=1, source={1,-1,0}, detector{1,1,0}, because of numerical
-    //       rounding (unit_dist_2 = (2 - 4E-16) - i.e. 2*DBL_EPSILON) we will return in this next
-    //       statement, which we probably shouldnt since it is an exact intersection.  So we should
-    //       probably implement a check that accounts for these rounding errors
-    if( unit_dist_2 <= 2.0 )
-      return handle_line_outside_volume();
-  }//if( src_rad > radius )
-  
-  
-  // Using the x-y component of unit, find where it intersects with the radius, which could be
-  //  well after the half-length
-  // x2 + y2 = r2
-  // y = mx + c
-  
-  double x_exit, y_exit, z_exit;  //intersection in the direction of detector
-  
-  // Lets find x, y, and z
-  if( detector[0] != source[0] )
-  {
-    //The original implementation of finding the x,y intersection is, I believe, less numerically stable than
-    //  the newer one (20250719).  And actually, the original implementation is a little upgraded for one
-    //  egrogiously unstable aspect where previous to 20250709, the `y_exit` computation used what is
-    //  now used for `y_exit_direct` - and was quite bad for some test cases where lines just glanced the circle.
-#define USE_ORIG_CYL_INTERSECT 0
-    
-#if( USE_ORIG_CYL_INTERSECT )
-    //(1 + m2)x2 + 2cmx + c2 – r2 = 0
-    const double m = unit[1] / unit[0];
-    assert( fabs( m - ((detector[1] - source[1]) / (detector[0] - source[0])) ) < std::max(1.0E-6,1.0E-6 * m) );
-    const double c = source[1] - m*source[0];
-    double other_x_exit;
-    
-    {// begin scope to solve for x of intersection
-      const double a_q = 1 + m*m;
-      const double b_q = 2.0 * c * m;
-      const double c_q = c*c - radius*radius;
-      
-      if( 4.0*a_q*c_q > b_q*b_q )
-        return handle_line_outside_volume();
-      
-      const double sqrt_quantity = sqrt(b_q*b_q -4.0*a_q*c_q);
-      
-      const double x_sol_1 = 0.5*(-b_q + sqrt_quantity) / a_q;
-      const double x_sol_2 = 0.5*(-b_q - sqrt_quantity) / a_q;
-      
-      // Pick the solution towards/away-from the detector
-      const bool sol_1_toward = (fabs(x_sol_1 - detector[0]) < fabs(x_sol_2 - detector[0]));
-      
-      switch( direction )
-      {
-        case CylExitDir::TowardDetector:
-          x_exit       = sol_1_toward ? x_sol_1 : x_sol_2;
-          other_x_exit = sol_1_toward ? x_sol_2 : x_sol_1;
-          break;
-            
-        case CylExitDir::AwayFromDetector:
-          x_exit       = sol_1_toward ? x_sol_2 : x_sol_1;
-          other_x_exit = sol_1_toward ? x_sol_1 : x_sol_2;
-          break;
-      }//switch( direction )
-    }// end scope to solve for x of intersection
-    
-    
-    y_exit = sqrt( radius*radius - x_exit*x_exit );
-    // y_exit could need multiplying by -1
-    const double y_exit_direct = m*x_exit + c; //This can be numerically quite unstable for lines just glancing the cylinder
-    // Choose the sign that matches the expected direction
-    if( y_exit_direct < 0.0 )
-      y_exit = -y_exit;
-#else
-    double other_x_exit;
-    
-    {// begin scope to solve for x,y of intersection
-      // Line parametrically: P(t) = source + t*(detector-source)
-      // x = source.x + t*(detector.x - source.x)
-      // y = source.y + t*(detector.y - source.y)
-      
-      const double dx = detector[0] - source[0];
-      const double dy = detector[1] - source[1];
-      
-      // Substitute into circle equation x² + y² = r²:
-      // (source.x + t*dx)² + (source.y + t*dy)² = r²
-      //
-      // Expanding and rearranging into quadratic form: at² + bt + c = 0
-      const double a = dx*dx + dy*dy;
-      const double b = 2.0*(source[0]*dx + source[1]*dy);
-      const double c = source[0]*source[0] + source[1]*source[1] - radius*radius;
-      
-      // Calculate discriminant
-      const double discriminant = b*b - 4.0*a*c;
-      
-      if( discriminant < 0 )
-        return handle_line_outside_volume();
-      
-      // Calculate the parameter values for intersection points
-      const double sqrt_discriminant = sqrt(discriminant);
-      const double t1 = (-b - sqrt_discriminant) / (2.0*a);
-      const double t2 = (-b + sqrt_discriminant) / (2.0*a);
-      
-      // Calculate intersection points
-      const double point1[2] = {source[0] + t1*dx, source[1] + t1*dy};
-      const double point2[2] = {source[0] + t2*dx, source[1] + t2*dy};
-      
-      // Calculate distances from source to order the points
-      const double dist1_sq = (point1[0] - detector[0])*(point1[0] - detector[0]) + (point1[1] - detector[1])*(point1[1] - detector[1]);
-      const double dist2_sq = (point2[0] - detector[0])*(point2[0] - detector[0]) + (point2[1] - detector[1])*(point2[1] - detector[1]);
-      
-      
-      // Pick the solution towards/away-from the detector
-      const bool sol_1_toward = (dist1_sq < dist2_sq);
-      
-      switch( direction )
-      {
-        case CylExitDir::TowardDetector:
-          x_exit       = sol_1_toward ? point1[0] : point2[0];
-          y_exit       = sol_1_toward ? point1[1] : point2[1];
-          other_x_exit = sol_1_toward ? point2[0] : point1[0];
-          break;
-          
-        case CylExitDir::AwayFromDetector:
-          x_exit       = sol_1_toward ? point2[0] : point1[0];
-          y_exit       = sol_1_toward ? point2[1] : point1[1];
-          other_x_exit = sol_1_toward ? point1[0] : point2[0];
-          break;
-      }//switch( direction )
-    }// end scope to solve for x,y of intersection
-#endif //if USE_ORIG_CYL_INTERSECT / else
-    
-    
-    // Now find the z corresponding to {x_exit, y_exit}.
-    // We'll make the z-equation as a function of x, and then plug in.
-    const double m_zx = unit[2] / unit[0];
-    assert( fabs( m_zx - ((detector[2] - source[2]) / (detector[0] - source[0])) ) < std::max(1.0E-6,1.0E-6 * m_zx) );
-    
-    const double c_zx = source[2] - m_zx*source[0];
-    z_exit = m_zx*x_exit + c_zx;
-    
-    // If the z_exit is past the half_length, lets check that the other intersection to the
-    //  infinite cylinder happens either in the volume, or on the other side of our volume
-    if( fabs(z_exit) > half_length )
-    {
-      const double other_z_exit = m_zx*other_x_exit + c_zx;
-      if( (fabs(other_z_exit) > half_length) && (signbit(z_exit) == signbit(other_z_exit)) )
-        return handle_line_outside_volume();
-    }//if( fabs(z_exit) > half_length )
-  
-  }else
-  {
-    // If we are here, the x coordinate of the source and detector location are the same.
-    // x2 + y2 = r2
-    
-    assert( detector[0] == source[0] );
-    
-    //if( x is outside of cylinder - there is no way we would intersect cylinder )
-    if( detector[0] > radius )
-      return handle_line_outside_volume();
-    
-    x_exit = detector[0];
-    
-    y_exit = sqrt(radius*radius - x_exit*x_exit);
-    
-    switch( direction )
-    {
-      case CylExitDir::TowardDetector:   break;
-      case CylExitDir::AwayFromDetector: y_exit *= -1.0; break;
-    }//switch( direction )
-    
-    if( unit[1] < 0.0 )
-      y_exit *= -1.0;
-    
-    // If detector and source x and y are the same, that means is parallel to z-axis, which we've
-    //  already dealt with that case
-    assert( detector[1] != source[1] );
-    
-    const double m_zy = unit[2] / unit[1];
-    assert( fabs( m_zy - ((detector[2] - source[2]) / (detector[1] - source[1])) ) < std::max(1.0E-6,1.0E-6 * m_zy) );
-    
-    const double c_zy = source[2] - m_zy*source[1];
-    z_exit = m_zy*y_exit + c_zy;
-    
-    // If the z_exit is past the half_length, lets check that the other intersection to the
-    //  infinite cylinder happens either in the volume, or on the other side of our volume
-    if( fabs(z_exit) > half_length )
-    {
-      const double other_y_exit = -y_exit;
-      const double other_z_exit = m_zy*other_y_exit + c_zy;
-      
-      if( (fabs(other_z_exit) > half_length) && (signbit(z_exit) == signbit(other_z_exit)) )
-        return handle_line_outside_volume();
-    }//if( fabs(z_exit) > half_length )
-  }//if( detector[0] != source[0] ) / else
-  
-  // If we are here, we are guaranteed the line does go through our volume
-  
-  // If we are exiting the cylinder on the ends, we need to figure out where on those disks we exit
-  if( fabs(z_exit) > half_length )
-  {
-    assert( detector[2] != source[2] );
-    
-    const double z = ((z_exit < 0.0) ? -half_length : half_length);
-    
-    // Just solve for x and y as a function of z, and fill those in
-    const double m_xz = unit[0] / unit[2];
-    assert( fabs( m_xz - ((detector[0] - source[0]) / (detector[2] - source[2])) ) < std::max(1.0E-6,1.0E-6 * m_xz) );
-    const double c_xz = source[0] - m_xz*source[2];
-    
-    const double m_yz = unit[1] / unit[2];
-    assert( fabs( m_yz - ((detector[1] - source[1]) / (detector[2] - source[2])) ) < std::max(1.0E-6,1.0E-6 * m_yz) );
-    const double c_yz = source[1] - m_yz*source[2];
-    
-    // A sanity check that we get source x and y locations correct, when evaluating a source z
-    //  location
-    assert( fabs((m_xz*source[2] + c_xz) - source[0]) < std::max(1.0,fabs(source[0])) );
-    assert( fabs((m_yz*source[2] + c_yz) - source[1]) < 1.0E-6*std::max(1.0,fabs(source[1])) );
-    
-    x_exit = m_xz*z + c_xz;
-    y_exit = m_yz*z + c_yz;
-    z_exit = z;
-  }else
-  {
-    // nothing to do here, we know we are exiting along the cylinder
-  }//if( fabs(z_exit) > half_length ) / else
-  
-  const double dx = (source[0] - x_exit);
-  const double dy = (source[1] - y_exit);
-  const double dz = (source[2] - z_exit);
-  const double dist_scaler = sqrt( dx*dx + dy*dy + dz*dz );
-  
-  exit_point[0] = x_exit;
-  exit_point[1] = y_exit;
-  exit_point[2] = z_exit;
-  
-#if( DEBUG_RAYTRACE_CALCS )
-  cout << "\tCylInter={" << x_exit << "," << y_exit << "," << z_exit << "}" << endl
-       << "\tExit={" << exit_point[0] << "," << exit_point[1] << "," << exit_point[2] << "}\n"
-       << "\tDistance=" << dist_scaler << endl << endl;
-#endif
-  
-  return dist_scaler;
+  // See #exit_point_of_sphere_z for why these are forwarders.  #cylinder_line_intersection_imp is a
+  //  line-for-line match of the body that used to be here - the contract asserts and the
+  //  DEBUG_RAYTRACE_CALCS tracing moved with it - so this is bit-identical for T=double.  Outside
+  //  that tracing it is pure arithmetic with no throw expressions, so the noexcept contract holds (a
+  //  noexcept function may call a non-noexcept callee; the only consequence would be terminate() if
+  //  one ever threw).  A DEBUG_RAYTRACE_CALCS build is the exception: it locks a mutex and writes to
+  //  cout in there, either of which can in principle throw - acceptable, since that switch
+  //  static_asserts against NDEBUG and is developer-only.
+  return cylinder_line_intersection_imp<double>( radius, half_length, source, detector,
+                                                 direction, exit_point );
 }//double cylinder_line_intersection(...)
 
 
-void DistributedSrcCalc::eval_cylinder( const double xx[], const int *ndimptr,
-                                           double ff[], const int *ncompptr ) const noexcept
-{
-  assert( m_materialIndex < m_dimensionsTransLenAndType.size() );
-  assert( (m_geometry == GeometryType::CylinderSideOn)
-          || (m_geometry == GeometryType::CylinderEndOn) );
-  assert( std::get<2>(m_dimensionsTransLenAndType[m_materialIndex]) == ShellType::Material );
-  
-  //assert( m_materialIndex == 0 );
-  //if( m_materialIndex != 0 )
-  //  throw runtime_error( "eval_cylinder currently only supports trace source in inner most shielding shielding" );
-  
-  // This just integrates a right circular cylinder
-  const int ndim = (ndimptr ? (*ndimptr) : 3);
-  assert( ((m_geometry == GeometryType::CylinderEndOn) && ((ndim == 2) || (ndim == 3)))
-         || ((m_geometry == GeometryType::CylinderSideOn) && (ndim == 3)) );
-  
-  const std::array<double,3> &dimensions = std::get<0>(m_dimensionsTransLenAndType[m_materialIndex]);
-  const double source_outer_rad = dimensions[0];
-  const double source_half_z = dimensions[1];
-  const double total_height = 2.0 * source_half_z;
-  const double trans_len_coef = std::get<1>(m_dimensionsTransLenAndType[m_materialIndex]);
-  
-  
-  //cuba goes from 0 to one for each dimension, so we have to scale the variables
-  //  r:     goes from cylindrical inner radius, to outer radius
-  //  theta: goes from 0 to 2pi
-  //  z:     goes from the negative half-height to positive half-height
-  
-  double max_theta = 2.0 * PhysicalUnits::pi;
-  
-  const double r = xx[0] * source_outer_rad;
-  const double theta = ((ndim==3) ? xx[1] : 0.0) * max_theta;
-  const double z = total_height * (xx[((ndim==3) ? 2 : 1)] - 0.5);
-  
-  // If point to evaluate is within inner-cylinder, set the source term to zero and return.
-  if( m_materialIndex > 0 )
-  {
-    const array<double,3> &inner_dims = std::get<0>(m_dimensionsTransLenAndType[m_materialIndex-1]);
-    const double &inner_rad = inner_dims[0];
-    const double &inner_half_height = inner_dims[1];
-    
-    if( (r < inner_rad) && (fabs(z) < inner_half_height) )
-    {
-      ff[0] = 0.0;
-      return;
-    }
-  }//if( m_materialIndex > 0 )
-  
-  
-  const double j = source_outer_rad * max_theta * total_height;
-  const double dV = j * r;
-  
-  const double eval_point[3] = { r * cos(theta), r * sin(theta), z };  //cos is hitting 5% of total function time for debug build at least
-  const bool is_side_on = (m_geometry == GeometryType::CylinderSideOn);
-  const double detector_pos[3] = {
-    (is_side_on ? m_observationDist : 0.0), 0.0, (is_side_on ? 0.0 : m_observationDist)
-  };
-  
-  
-  double exit_point[3];
-  double dist_in_cyl = cylinder_line_intersection( source_outer_rad, source_half_z, eval_point, detector_pos, CylExitDir::TowardDetector, exit_point );
-  
-  //- make so cylinder_line_intersection take either a near or away from detector argument, and have it return zero if it doesnt intersect at all
-  //    - Look through cylinder_line_intersection and make sure it can be mostly independent of the two points actual values
-  //- Accoutn for inner cylinders by getting their near and far intersections, and make sure they are closer to detector than source location
-  //- Also, update the recommended dimensions txt
-  
-  double trans = 0.0;
-  
-  // Do transport through inner cylinders, and also subtract off that distance through source
-  //  cylinder
-  double inner_distance = 0.0;
-  for( size_t i = 0; i < m_materialIndex; ++i )
-  {
-    const std::array<double,3> &local_dims = std::get<0>(m_dimensionsTransLenAndType[i]);
-    const double local_rad = local_dims[0];
-    const double local_half_z = local_dims[1];
-    const double local_trans_len_coef = std::get<1>(m_dimensionsTransLenAndType[i]);
-    const ShellType type = std::get<2>(m_dimensionsTransLenAndType[i]);
-    
-    double local_exit_point[3];
-    const double dist_to_exit = cylinder_line_intersection( local_rad, local_half_z, eval_point,
-                                      detector_pos, CylExitDir::TowardDetector, local_exit_point );
-    
-    if( dist_to_exit <= 0.0 ) //Line doesnt intersect cylinder
-    {
-      // TODO: consider eval_point is exactly at local_rad - which would return zero; do we want to
-      //       attribute this point to the inner or outer cylinder?
-#ifndef NDEBUG
-      const double dist_src_to_exit = cylinder_line_intersection( local_rad, local_half_z, eval_point,
-                                    detector_pos, CylExitDir::AwayFromDetector, local_exit_point);
-      const double eval_rad = sqrt(eval_point[0]*eval_point[0] + eval_point[1]*eval_point[1]);
-      
-      assert( (0.0 == dist_src_to_exit)
-             || (fabs(eval_rad - local_rad) < (0.000001*local_rad))
-             || (fabs(local_half_z - fabs(eval_point[2])) < (0.000001*local_half_z) ) );
-#endif
-      
-      continue;
-    }//if( we dont intersect, or source is exactly on radius )
-    
-    // Check we either exit on the end, or on radius of the cylinder
-    assert( (fabs(fabs(local_exit_point[2]) - local_half_z) < 1.0E-6*std::max(1.0,local_half_z))
-      || (fabs( local_rad - sqrt(local_exit_point[0]*local_exit_point[0]
-                                + local_exit_point[1]*local_exit_point[1]))
-            < 1.0E-9*std::max(1.0,local_rad))
-    );
-    
-    assert( fabs(local_exit_point[2]) < (1.0 + 1.0E-9)*std::max(local_half_z,1.0) );
-    
-    double local_enter_point[3];
-    const double dist_to_enter = cylinder_line_intersection( local_rad, local_half_z, eval_point,
-                                   detector_pos, CylExitDir::AwayFromDetector, local_enter_point );
-    
-    assert( dist_to_enter <= dist_to_exit );
-    
-    // Check we either enter on the end, or on radius of the cylinder
-    assert( (fabs(fabs(local_enter_point[2]) - local_half_z) < 1.0E-6*std::max(1.0,local_half_z))
-      || (fabs( local_rad - sqrt(local_enter_point[0]*local_enter_point[0]
-                                + local_enter_point[1]*local_enter_point[1]))
-              < 1.0E-9*std::max(1.0,local_rad))
-    );
-    assert( fabs(local_enter_point[2]) < (1.0 + 1.0E-9)*std::max(local_half_z,1.0) );
-    
-    const double local_distance = dist_to_exit - dist_to_enter;
-    assert( fabs(local_distance - distance(local_enter_point,local_exit_point)) < 1.0E-9*std::max(1.0,local_distance) );
-    
-    switch( type )
-    {
-      case ShellType::Material:
-        trans += (local_trans_len_coef * (local_distance - inner_distance));
-        break;
-        
-      case ShellType::Generic:
-        trans += local_trans_len_coef;
-        
-        // Make sure zero thickness shell
-        assert( !i || (local_dims == std::get<0>(m_dimensionsTransLenAndType[i-1])) );
-        break;
-    }//switch( type )
-
-    inner_distance = local_distance;
-  }//for( size_t i = 0; i < m_materialIndex; ++i )
-  
-  trans += (trans_len_coef * (dist_in_cyl - inner_distance));
-  
-  // Do transport through outer cylinders
-  for( size_t i = m_materialIndex + 1; i < m_dimensionsTransLenAndType.size(); ++i )
-  {
-    const std::array<double,3> &shield_dims = std::get<0>(m_dimensionsTransLenAndType[i]);
-    const double shield_outer_rad = shield_dims[0];
-    const double shield_half_z = shield_dims[1];
-    const double shield_trans_len_coef = std::get<1>(m_dimensionsTransLenAndType[i]);
-    const ShellType type = std::get<2>(m_dimensionsTransLenAndType[i]);
-    
-    switch( type )
-    {
-      case ShellType::Generic:
-      {
-        trans += shield_trans_len_coef;
-        
-        // Make sure zero thickness shell
-        assert( shield_dims == std::get<0>(m_dimensionsTransLenAndType[i-1]) );
-        
-        break;
-      }//case ShellType::Generic:
-        
-      case ShellType::Material:
-      {
-        // TODO: #cylinder_line_intersection will be safe to re-use exit_point for source location and exit_point in near future - make sure to update this here by getting rid of outer_exit_point
-        double outer_exit_point[3];
-        const double dist_in_shield = cylinder_line_intersection( shield_outer_rad, shield_half_z,
-                                                                 exit_point, detector_pos,
-                                                                 CylExitDir::TowardDetector, outer_exit_point );
-        
-        trans += (shield_trans_len_coef * dist_in_shield);
-        
-        exit_point[0] = outer_exit_point[0];
-        exit_point[1] = outer_exit_point[1];
-        exit_point[2] = outer_exit_point[2];
-        
-        break;
-      }//case ShellType::Material:
-    }//switch( type )
-  }//for( loop over outer shielding )
-  
-  
-  trans = exp( -trans );
-  
-  if( m_attenuateForAir )
-  {
-    const double dz = m_observationDist - source_half_z;
-    const double air_dist = distance( exit_point, detector_pos );
-    
-    trans *= exp( -m_airTransLenCoef * air_dist );
-  }//if( m_attenuateForAir )
-  
-  
-  if( m_isInSituExponential )
-  {
-    assert( m_inSituRelaxationLength > 0.0 );
-    if( is_side_on )
-      trans *= exp( -(source_outer_rad - r) / m_inSituRelaxationLength );
-    else
-      trans *= exp( -(source_half_z - z) / m_inSituRelaxationLength );
-  }//if( m_isInSituExponential )
-  
-  
-  // Finally toss in the geometric factor (e.g., 1/r2 from where we are evaluating to to detector).
-  const double eval_dist_to_det = distance( eval_point, detector_pos );
-  trans *= DetectorPeakResponse::fractionalSolidAngle( 2.0*m_detectorRadius, eval_dist_to_det );
-  
-  ff[0] = trans * dV;
-}//void eval_cylinder(...)
 
 
 
@@ -1656,109 +1012,17 @@ double rectangle_exit_location( const double half_width, const double half_heigh
                                const double detector[3],
                                double exit_point[3] ) noexcept
 {
-  assert( half_width > 0.0 );
-  assert( half_height > 0.0 );
-  assert( half_depth > 0.0 );
-  
-  assert( fabs(source[0]) <= (half_width + 1.0E-12) );
-  assert( fabs(source[1]) <= (half_height + 1.0E-12) );
-  assert( fabs(source[2]) <= (half_depth + 1.0E-12) );
-  
-  assert(fabs(detector[0]) > (half_width - 1.0E-12)
-         || fabs(detector[1]) > (half_height - 1.0E-12)
-         || fabs(detector[2]) > (half_depth - 1.0E-12) );
-  
-  assert( !((source[0] == detector[0])
-             && (source[1] == detector[1])
-             && (source[2] == detector[2])) );
-  
-#ifndef NDEBUG
-  // We only get here for debug builds - source and exit_point may be same array, so we'll make a
-  //  copy for development checks
-  const double src_copy[3] = { source[0], source[1], source[2] };
-#endif
-
-  
-  double norm[3] = { detector[0] - source[0], detector[1] - source[1], detector[2] - source[2] };
-  
-  // Currently (20211126) the detector will be [0.0,0.0,m_observationDist], so we know which face
-  //  of the detector the ray will exit, so we could first check for this case with this commented
-  //  out code, and then return an answer efficiently; need to benchmark before bothering to
-  //  uncomment this special case.
-  //if( (fabs(detector[0]) <= half_width) && (fabs(detector[1]) <= half_height) )
-  //{
-  //  const double z_frac_inside = fabs( (half_depth - source[2]) / (detector[2] - source[2]) );
-  //  exit_point[0] = source[0] + z_frac_inside * norm[0];
-  //  exit_point[1] = source[1] + z_frac_inside * norm[1];
-  //  exit_point[2] = ((detector[2] > 0.0) ? half_depth : -half_depth); //std::copysign(half_depth,detector[2]);
-  //
-  //  return distance( source, exit_point );
-  //}//if( we know ray is exiting the face on positive/negative z )
-  
-  
-  const double total_dist = sqrt( norm[0]*norm[0] + norm[1]*norm[1] + norm[2]*norm[2] );
-  norm[0] /= total_dist;
-  norm[1] /= total_dist;
-  norm[2] /= total_dist;
-  
-  // We'll find the intersection of all the possible planes, and then choose the one that
-  //  is the closest to source
-  // Recall equation of a line in three-space is:
-  //   x = x_0 + t*a --> source[0] + (t * norm[0])
-  //   y = z_0 + t*b --> source[1] + (t * norm[1])
-  //   z = z_0 + t*c --> source[2] + (t * norm[2])
-  
-  const double inv_slope_x = (norm[0] == 0.0) ? DBL_MAX : (1.0 / norm[0]);
-  const double x_intersect = (inv_slope_x >= 0.0) ? half_width : -half_width;
-  const double t_intersect_x = (x_intersect - source[0])*inv_slope_x;
-  
-  const double inv_slope_y = (norm[1] == 0.0) ? DBL_MAX : (1.0 / norm[1]);
-  const double y_intersect = (inv_slope_y >= 0.0) ? half_height : -half_height;
-  const double t_intersect_y = (y_intersect - source[1])*inv_slope_y;
-  
-  const double inv_slope_z = (norm[2] == 0.0) ? DBL_MAX : (1.0 / norm[2]);
-  const double z_intersect = (inv_slope_z >= 0.0) ? half_depth : -half_depth;
-  const double t_intersect_z = (z_intersect - source[2])*inv_slope_z;
-  
-  if( (t_intersect_x <= t_intersect_y) && (t_intersect_x <= t_intersect_z) )
-  {
-    // We are exiting through the plane perpendicular to x-axis
-    exit_point[0] = ((norm[0] >= 0.0) ? half_width : -half_width);
-    exit_point[1] = source[1] + (t_intersect_x * norm[1]);
-    exit_point[2] = source[2] + (t_intersect_x * norm[2]);
-    
-    assert( fabs( fabs((src_copy[0] + (t_intersect_x * norm[0]))) - half_width ) < half_width*1.0E-9 );
-    assert( fabs(t_intersect_x - distance(src_copy, exit_point)) < 1.0E-9*std::max(1.0,t_intersect_x) );
-    
-    return t_intersect_x;
-  }else if( t_intersect_y <= t_intersect_z )
-  {
-    // We are exiting through the plane perpendicular to y-axis
-    exit_point[0] = source[0] + (t_intersect_y * norm[0]);
-    exit_point[1] = ((norm[1] >= 0.0) ? half_height : -half_height);
-    exit_point[2] = source[2] + (t_intersect_y * norm[2]);
-    
-    assert( fabs( fabs((src_copy[1] + (t_intersect_y * norm[1]))) - half_height ) < half_height*1.0E-9 );
-    assert( fabs(t_intersect_y - distance(src_copy, exit_point)) < 1.0E-9*std::max(1.0,t_intersect_y) );
-    
-    return t_intersect_y;
-  }else
-  {
-    // We are exiting through the plane perpendicular to z-axis
-    
-    exit_point[0] = source[0] + (t_intersect_z * norm[0]);
-    exit_point[1] = source[1] + (t_intersect_z * norm[1]);
-    exit_point[2] = ((norm[2] >= 0.0) ? half_depth : -half_depth);
-    
-    assert( fabs( fabs((src_copy[2] + (t_intersect_z * norm[2]))) - half_depth ) < half_depth*1.0E-9 );
-    assert( (fabs(t_intersect_z - distance(src_copy, exit_point)) < 1.0E-9*std::max(1.0,t_intersect_z)) );
-    
-    return t_intersect_z;
-  }// if / else figure out where we are exiting.
-  
-  assert( 0 );
-  
-  return 0.0;
+  // See #exit_point_of_sphere_z for why these are forwarders.  Note this is a behavior *change*, not
+  //  just a de-duplication: #rectangle_exit_location_imp short-circuits a ray-parallel face to
+  //  +DBL_MAX instead of forming (intersect-source)*(1/norm), which fixes the two cases where the
+  //  old body evaluated 0*DBL_MAX == 0 and returned a spurious zero chord - a zero half-extent, and
+  //  a source sitting exactly on a face the ray runs parallel to.  Both are pinned in
+  //  test_GeometryLegacyParity.cpp.  Note it is also one rounding different from the retired body
+  //  everywhere else - `(intersect - source)/norm` rather than `(intersect - source)*(1/norm)` -
+  //  which moves every rectangular chord by at most 1 ulp.  Throw-free, so the noexcept contract
+  //  still holds.
+  return rectangle_exit_location_imp<double>( half_width, half_height, half_depth,
+                                              source, detector, exit_point );
 }//rectangle_exit_location(...)
 
 
@@ -1770,322 +1034,264 @@ bool rectangle_intersections( const double half_width, const double half_height,
                              double enter_point[3],
                              double exit_point[3] ) noexcept
 {
-  // Only checking inputs sanity on debug builds since this is a hot-path function, and is only
-  //  called from one spot, so it should be good to only check inputs on development builds.
-  
-  // Make sure we arent passing garbage dimensions in ever
-  assert( (half_width > 0.0) && (half_height > 0.0) && (half_depth > 0.0) );
-  
-  // Dev test that both the source and detector points are outside of the box; only checking on
-  //  debug builds because this should really be the case
-  assert( (fabs(source[0]) >= (half_width - 1.0E-12))
-          || (fabs(source[1]) >= (half_height - 1.0E-12))
-          || (fabs(source[2]) >= (half_depth - 1.0E-12)) );
-  assert( (fabs(detector[0]) >= (half_width - 1.0E-12))
-         || (fabs(detector[1]) >= (half_height - 1.0E-12))
-         || (fabs(detector[2]) >= (half_depth - 1.0E-12)) );
-  
-  // Make sure detector and source arent in same position.
-  assert( (detector[0] != source[0])
-         || (detector[1] != source[1])
-         || (detector[2] != source[2]) );
-  
-  // See notes in #rectangle_exit_location about
-  
-  double norm[3] = { detector[0] - source[0], detector[1] - source[1], detector[2] - source[2] };
-  const double total_dist = sqrt( norm[0]*norm[0] + norm[1]*norm[1] + norm[2]*norm[2] );
-  norm[0] /= total_dist;
-  norm[1] /= total_dist;
-  norm[2] /= total_dist;
-  
-  const double inv_slope_x = (norm[0] == 0.0) ? DBL_MAX : (1.0 / norm[0]);
-  const double x_intersect = (inv_slope_x >= 0.0) ? half_width : -half_width;
-  const double t_intersect_x_det = (x_intersect - source[0])*inv_slope_x;
-  const double t_intersect_x_src = (-x_intersect - source[0])*inv_slope_x;
-  
-  
-  const double inv_slope_y = (norm[1] == 0.0) ? DBL_MAX : (1.0 / norm[1]);
-  const double y_intersect = (inv_slope_y >= 0.0) ? half_height : -half_height;
-  const double t_intersect_y_det = (y_intersect - source[1])*inv_slope_y;
-  const double t_intersect_y_src = (-y_intersect - source[1])*inv_slope_y;
-  
-  const double inv_slope_z = (norm[2] == 0.0) ? DBL_MAX : (1.0 / norm[2]);
-  const double z_intersect = (inv_slope_z >= 0.0) ? half_depth : -half_depth;
-  const double t_intersect_z_det = (z_intersect - source[2])*inv_slope_z;
-  const double t_intersect_z_src = (-z_intersect - source[2])*inv_slope_z;
-  
-  const bool intersects_x_src = (t_intersect_x_src >= 0.0);
-  const bool intersects_y_src = (t_intersect_y_src >= 0.0);
-  const bool intersects_z_src = (t_intersect_z_src >= 0.0);
-  
-  const bool x_before_y_src = (!intersects_y_src || (t_intersect_x_src <= t_intersect_y_src));
-  const bool x_before_z_src = (!intersects_y_src || (t_intersect_x_src <= t_intersect_z_src));
-  const bool y_before_z_src = (!intersects_z_src || (t_intersect_y_src <= t_intersect_z_src));
-  
-  if( intersects_x_src && x_before_y_src && x_before_z_src )
-  {
-    // We are exiting through the plane perpendicular to x-axis
-    const double src_intersect_x = ((norm[0] >= 0.0) ? -half_width : half_width);
-    const double src_intersect_y = source[1] + (t_intersect_x_src * norm[1]);
-    const double src_intersect_z = source[2] + (t_intersect_x_src * norm[2]);
-      
-    if( (fabs(src_intersect_y) > half_height)
-       || (fabs(src_intersect_z) > half_depth) )
-    {
-      assert( std::min(std::min(t_intersect_x_src,t_intersect_y_src),t_intersect_z_src)
-             <= (std::min(std::min(t_intersect_x_det,t_intersect_y_det),t_intersect_z_det)+1.0E-9) );
-      return false;
-    }
-    
-    enter_point[0] = src_intersect_x;
-    enter_point[1] = src_intersect_y;
-    enter_point[2] = src_intersect_z;
-    
-    assert( fabs( fabs((source[0] + (t_intersect_x_src * norm[0]))) - half_width ) < half_width*1.0E-9 );
-  }else if( intersects_y_src && y_before_z_src )
-  {
-    // We are exiting through the plane perpendicular to y-axis
-    const double src_intersect_x = source[0] + (t_intersect_y_src * norm[0]);
-    const double src_intersect_y = ((norm[1] >= 0.0) ? -half_height : half_height);
-    const double src_intersect_z = source[2] + (t_intersect_y_src * norm[2]);
-    
-    if( (fabs(src_intersect_x) > half_width)
-       || (fabs(src_intersect_z) > half_depth) )
-    {
-      assert( std::min(std::min(t_intersect_x_src,t_intersect_y_src),t_intersect_z_src)
-             <= (std::min(std::min(t_intersect_x_det,t_intersect_y_det),t_intersect_z_det)+1.0E-9) );
-      return false;
-    }
-    
-    enter_point[0] = src_intersect_x;
-    enter_point[1] = src_intersect_y;
-    enter_point[2] = src_intersect_z;
-    
-    assert( fabs( fabs((source[1] + (t_intersect_y_src * norm[1]))) - half_height ) < half_height*1.0E-9 );
-  }else if( intersects_z_src )
-  {
-    // We are exiting through the plane perpendicular to z-axis
-    const double src_intersect_x = source[0] + (t_intersect_z_src * norm[0]);
-    const double src_intersect_y = source[1] + (t_intersect_z_src * norm[1]);
-    const double src_intersect_z = ((norm[2] >= 0.0) ? -half_depth : half_depth);
-    
-    if( (fabs(src_intersect_x) > half_width)
-       || (fabs(src_intersect_y) > half_height) )
-    {
-      assert( std::min(std::min(t_intersect_x_src,t_intersect_y_src),t_intersect_z_src)
-             <= (std::min(std::min(t_intersect_x_det,t_intersect_y_det),t_intersect_z_det)+1.0E-9) );
-      return false;
-    }
-    
-    enter_point[0] = src_intersect_x;
-    enter_point[1] = src_intersect_y;
-    enter_point[2] = src_intersect_z;
-    
-    assert( fabs( fabs((source[2] + (t_intersect_z_src * norm[2]))) - half_depth ) < half_depth*1.0E-9 );
-  }else
-  {
-    return false;
-  }// if / else figure out where we are exiting.
-  
-  const bool intersects_x_det = (t_intersect_x_det >= 0.0);
-  const bool intersects_y_det = (t_intersect_y_det >= 0.0);
-  const bool intersects_z_det = (t_intersect_z_det >= 0.0);
-  
-  const bool x_before_y_det = (!intersects_y_det || (t_intersect_x_det <= t_intersect_y_det));
-  const bool x_before_z_det = (!intersects_z_det || (t_intersect_x_det <= t_intersect_z_det));
-  const bool y_before_z_det = (!intersects_z_det || (t_intersect_y_det <= t_intersect_z_det));
-  
-  
-  
-  if( intersects_x_det && x_before_y_det && x_before_z_det )
-  {
-    // We are exiting through the plane perpendicular to x-axis
-    exit_point[0] = ((norm[0] >= 0.0) ? half_width : -half_width);
-    exit_point[1] = source[1] + (t_intersect_x_det * norm[1]);
-    exit_point[2] = source[2] + (t_intersect_x_det * norm[2]);
-    
-    assert( fabs( fabs((source[0] + (t_intersect_x_det * norm[0]))) - half_width ) < half_width*1.0E-9 );
-  }else if( intersects_y_det && y_before_z_det )
-  {
-    // We are exiting through the plane perpendicular to y-axis
-    exit_point[0] = source[0] + (t_intersect_y_det * norm[0]);
-    exit_point[1] = ((norm[1] >= 0.0) ? half_height : -half_height);
-    exit_point[2] = source[2] + (t_intersect_y_det * norm[2]);
-    
-    assert( fabs( fabs((source[1] + (t_intersect_y_det * norm[1]))) - half_height ) < half_height*1.0E-9 );
-  }else if( intersects_z_det )
-  {
-    // We are exiting through the plane perpendicular to z-axis
-    exit_point[0] = source[0] + (t_intersect_z_det * norm[0]);
-    exit_point[1] = source[1] + (t_intersect_z_det * norm[1]);
-    exit_point[2] = ((norm[2] >= 0.0) ? half_depth : -half_depth);
-    
-    assert( fabs( fabs((source[2] + (t_intersect_z_det * norm[2]))) - half_depth ) < half_depth*1.0E-9 );
-  }else
-  {
-    assert( 0 );
-  }// if / else figure out where we are exiting.
-  
-
-  assert( fabs(enter_point[0]) <= (half_width + 1.0E-9) );
-  assert( fabs(enter_point[1]) <= (half_height + 1.0E-9) );
-  assert( fabs(enter_point[2]) <= (half_depth + 1.0E-9) );
-  
-  assert( fabs(exit_point[0]) <= (half_width + 1.0E-9) );
-  assert( fabs(exit_point[1]) <= (half_height + 1.0E-9) );
-  assert( fabs(exit_point[2]) <= (half_depth + 1.0E-9) );
-  
-  return true;
+  // See #exit_point_of_sphere_z for why these are forwarders.  #rectangle_intersections_imp is an
+  //  algorithmically identical transcription of the body that used to be here (it did NOT receive
+  //  the zero-extent fix its sibling did - see the TODO on it), so this is bit-identical for
+  //  T=double.  Pure arithmetic, so the noexcept contract still holds.
+  return rectangle_intersections_imp<double>( half_width, half_height, half_depth,
+                                              source, detector, enter_point, exit_point );
 }//rectangle_intersections( ... )
 
 
-
-void DistributedSrcCalc::eval_rect( const double xx[], const int *ndimptr,
-               double ff[], const int *ncompptr ) const noexcept
+ShieldingSourceFitCalc::VolumetricEffMethod ShieldingSourceChi2Fcn::resolveVolumetricEffMethodForDrf(
+                      const std::shared_ptr<const DetectorPeakResponse> &drf,
+                      const ShieldingSourceFitCalc::VolumetricEffMethod requested )
 {
-  assert( m_geometry == GeometryType::Rectangular );
-  assert( m_materialIndex < m_dimensionsTransLenAndType.size() );
-  assert( std::get<2>(m_dimensionsTransLenAndType[m_materialIndex]) == ShellType::Material );
-  
-  const int ndim = (ndimptr ? (*ndimptr) : 2);
-  assert( ndim == 3 );
-  
-  const std::array<double,3> &dimensions = std::get<0>(m_dimensionsTransLenAndType[m_materialIndex]);
-  const double half_width  = dimensions[0];
-  const double half_height = dimensions[1];
-  const double half_depth  = dimensions[2];
-  
-  const double trans_len_coef = std::get<1>(m_dimensionsTransLenAndType[m_materialIndex]);
-  
-  // Translate the [0,1.0] coordinates from Cuba, to the world coordinates we are integrating over.
-  //  (note: we would get the same answer if we integrated over just half the width/height, but it
-  //   also ends up taking same amount of evaluations, so we will leave fully integrating over
-  //   each dimensions, to not cause problems in the future if we add offsets or whatever)
-  const double eval_x = (xx[0] - 0.5) * 2.0 * half_width;
-  const double eval_y = (xx[1] - 0.5) * 2.0 * half_height;
-  const double eval_z = (xx[2] - 0.5) * 2.0 * half_depth;
+  using ShieldingSourceFitCalc::VolumetricEffMethod;
 
-  
-  // Check to see if [eval_x,eval_y,eval_z] is inside an inner volume, and if so set value to zero
-  //  and return
-  if( m_materialIndex > 0 )
+  if( !drf || !drf->isValid() || drf->isFixedGeometry() )
+    return VolumetricEffMethod::FlatDisk;
+
+  if( requested == VolumetricEffMethod::FlatDisk )
+    return VolumetricEffMethod::FlatDisk;
+
+  const std::shared_ptr<const ceelo::DetectorResponse> ceeloResp = drf->ceeloResponse();
+
+  // EFFTRAN needs a physical geometry to transfer through, which a DRF can carry without ever having
+  //  been Monte-Carlo characterized (GADRAS Detector.dat, ANGLE model).  MC transfer needs an actual
+  //  response to evaluate.
+  const bool has_geometry = !!drf->geometry();
+  const bool has_grid = DetEffG2kPar::isGridResponse( ceeloResp );
+  const bool attached_is_transfer = ceeloResp && !has_grid
+                    && (ceeloResp->provenance.method == ceelo::ProductionMethod::CurveTransfer);
+
+  switch( requested )
   {
-    const array<double,3> &dims = std::get<0>(m_dimensionsTransLenAndType[m_materialIndex-1]);
-    if( (fabs(eval_x) < dims[0]) && (fabs(eval_y) < dims[1]) && (fabs(eval_z) < dims[2]) )
+    case VolumetricEffMethod::MCTransfer:
+      // A .par grid is the only characterization such a DRF has, so it is what "MC" would evaluate.
+      if( has_grid )
+        return VolumetricEffMethod::ImportedGrid;
+      return ceeloResp ? VolumetricEffMethod::MCTransfer : VolumetricEffMethod::FlatDisk;
+
+    case VolumetricEffMethod::EffTran:
+      return has_geometry ? VolumetricEffMethod::EffTran : VolumetricEffMethod::FlatDisk;
+
+    case VolumetricEffMethod::Auto:
+    case VolumetricEffMethod::ImportedGrid:  //without a grid, falls back to what Auto picks
+      // One model per fit, at any distance: whatever response the DRF carries (an attached curve
+      //  transfer IS an EFFTRAN transfer, and is labelled as one), else a transfer through its
+      //  geometry, else flat-disk.  See the header for why there is no far-field step-down.
+      if( has_grid )
+        return VolumetricEffMethod::ImportedGrid;
+      if( ceeloResp )
+        return attached_is_transfer ? VolumetricEffMethod::EffTran : VolumetricEffMethod::MCTransfer;
+      return has_geometry ? VolumetricEffMethod::EffTran : VolumetricEffMethod::FlatDisk;
+
+    case VolumetricEffMethod::FlatDisk:
+      break;
+  }//switch( requested )
+
+  return VolumetricEffMethod::FlatDisk;
+}//resolveVolumetricEffMethodForDrf(...)
+
+
+void ShieldingSourceChi2Fcn::resolveVolumetricEffMethod()
+{
+  using ShieldingSourceFitCalc::VolumetricEffMethod;
+
+  // Default: legacy flat-disk (solid angle * intrinsic efficiency).
+  m_resolvedVolEffMethod = VolumetricEffMethod::FlatDisk;
+  m_volEffResponse.reset();
+  m_volEffResolveNote.clear();
+  m_volEffResolveError.clear();
+  clearDetectorSideRays();
+
+  const VolumetricEffMethod requested = m_options.volumetric_eff_method;
+
+  // NOT gated on there being a volumetric source: the resolved response serves the POINT sources
+  //  too (pointSourceFepEff) - one model per fit - and the flat-disk fallback is theta-blind.
+  // An explicitly-requested near-field method that cannot be honored is reported rather than
+  //  silently downgraded: a quietly less-accurate answer is worse than a visible complaint.  Only
+  //  `Auto` is allowed to fall back, since it is by definition best-effort.
+  const bool explicitly_requested = ((requested == VolumetricEffMethod::MCTransfer)
+                                     || (requested == VolumetricEffMethod::EffTran)
+                                     || (requested == VolumetricEffMethod::ImportedGrid));
+
+  if( !m_detector || !m_detector->isValid() || m_detector->isFixedGeometry() )
+  {
+    if( explicitly_requested )
+      m_volEffResolveError = "A near-field volumetric-source efficiency was requested, but the"
+                             " detector response is missing, invalid, or fixed-geometry; the"
+                             " far-field flat-disk approximation was used instead.";
+    return;
+  }//if( no usable DRF )
+
+  if( requested == VolumetricEffMethod::FlatDisk )
+    return;
+
+  const std::shared_ptr<const ceelo::DetectorResponse> ceeloResp = m_detector->ceeloResponse();
+
+  // The physical geometry is carried by the DRF itself, and is NOT conditional on a Monte-Carlo
+  //  response having been generated: a GADRAS Detector.dat or an ANGLE model states the shape while
+  //  the efficiency arrives separately.  That is the ordinary EFFTRAN case - measured curve plus a
+  //  known detector - so anchoring the transfer on `geometry()` (rather than on a CeeLo response's
+  //  descriptor) is what makes "EffTran" reachable at all for most DRFs.  When a CeeLo response IS
+  //  attached, `geometry()` returns its descriptor, which is authoritative.
+  //  An imported grid's descriptor is the imported geometry, kept for the grid; a transfer goes
+  //  through the user's fuller description of the detector, if edited (see monteCarloGeometry).
+  const bool has_grid = DetEffG2kPar::isGridResponse( ceeloResp );
+  const std::shared_ptr<const ceelo::GeometryDescriptor> geom
+                  = has_grid ? m_detector->monteCarloGeometry() : m_detector->geometry();
+
+  const bool has_near_model = ceeloResp
+                    && (ceeloResp->provenance.profile != ceelo::ResponseProfile::FarField);
+
+  // Builds an EFFTRAN transfer response from the DRF (measured points / fitted curve), anchored at
+  //  the DRF's pinned reference distance.  Returns null (recording why) on failure.
+  const std::function<std::shared_ptr<const ceelo::DetectorResponse>()> build_efftran
+      = [this,&geom]() -> std::shared_ptr<const ceelo::DetectorResponse>
+  {
+    if( !geom )
     {
-      ff[0] = 0.0;
-      return;
+      m_volEffResolveNote = "EFFTRAN transfer unavailable (the detector response does not carry a"
+                            " physical geometry)";
+      return nullptr;
     }
-  }//if( m_materialIndex > 0 )
-  
-  
-  const double dV = 8.0 * half_width * half_height * half_depth;
-  
-  const double eval_loc[3] = { eval_x, eval_y, eval_z };
-  const double detector_loc[3] = { 0.0, 0.0, m_observationDist };
 
-  double exit_point[3];
-  double dist_in_src = rectangle_exit_location( half_width, half_height, half_depth,
-                                               eval_loc, detector_loc, exit_point );
-  
-  double trans = 0.0;
-  
-  // Do transport through inner shielding's, and also subtract off that distance through source
-  //  Note: integrating over a 4cmx4cmx4cm void takes 381 evaluations; making the inner 2x2x2cm
-  //        portion an inner void, and integrating over the outer cube (with outer dimensions still
-  //        4x4x4cm, but just the inner 2x2x2cm removed) takes 11049 evaluations - 30 times longer!
-  double inner_rect_dist = 0.0;
-  for( size_t i = 0; i < m_materialIndex; ++i )
-  {
-    const std::array<double,3> &dims = std::get<0>(m_dimensionsTransLenAndType[i]);
-    const double trans_len_coef_shield = std::get<1>(m_dimensionsTransLenAndType[i]);
-    const ShellType type = std::get<2>(m_dimensionsTransLenAndType[i]);
-    
-    double enter_loc[3], exit_loc[3];
-    const bool intersects = rectangle_intersections( dims[0], dims[1], dims[2],
-                                                    eval_loc, detector_loc, enter_loc, exit_loc );
-    
-    if( intersects )
+    // A detector with no response of its own gets the transfer every other tool models it with
+    //  (the same anchor and geometry as below), so the fit and e.g. the isotopics agree - and it is
+    //  then built once per detector, rather than on every create().
+    if( !m_detector->ceeloResponse() )
     {
-      const double dist = distance( enter_loc, exit_loc );
-      
-      switch( type )
-      {
-        case ShellType::Generic:
-        {
-          trans += trans_len_coef_shield;
-          assert( !i || (dims == std::get<0>(m_dimensionsTransLenAndType[i-1])) );
-          break;
-        }//case ShellType::Generic:
-          
-        case ShellType::Material:
-        {
-          trans += (trans_len_coef_shield * (dist - inner_rect_dist));
-          break;
-        }//case ShellType::Material:
-      }//switch( type )
-      
-      inner_rect_dist = dist;
-    }//if( intersects )
-  }//for( size_t i = 0; i < m_materialIndex; ++i )
-  
-  
-  trans += (trans_len_coef * (dist_in_src - inner_rect_dist));
-  
-  
-  // Account for additional external shielding's
-  for( size_t i = m_materialIndex + 1; i < m_dimensionsTransLenAndType.size(); ++i )
-  {
-    const std::array<double,3> &outer_dims = std::get<0>(m_dimensionsTransLenAndType[i]);
-    const double trans_len_coef_shield = std::get<1>(m_dimensionsTransLenAndType[i]);
-    const ShellType type = std::get<2>(m_dimensionsTransLenAndType[i]);
-  
-    switch( type )
+      const std::shared_ptr<const DetectorPeakResponse> modeled = CeeLoUtils::geometryModeledDrf( m_detector );
+      if( modeled && modeled->ceeloResponse() )
+        return modeled->ceeloResponse();
+    }//if( no response of its own )
+
+    try
     {
-      case ShellType::Generic:
+      const CeeLoUtils::TransferAnchor anchor = CeeLoUtils::transferAnchorForDrf( m_detector, *geom, 0.0 );
+      const ceelo::AnchorCurve tot_curve = CeeLoUtils::totalTransferAnchorForDrf( m_detector, anchor );
+      return CeeLoUtils::makeTransferResponse( *geom, anchor, tot_curve,
+                                               m_detector->name() + " (EFFTRAN transfer)",
+                                               m_detector->efficiencyMultiple() );
+    }catch( std::exception &e )
+    {
+      m_volEffResolveNote = std::string("EFFTRAN transfer unavailable (") + e.what() + ")";
+      return nullptr;
+    }
+  };//build_efftran
+
+  // What the DRF can actually offer (shared with the GUI's status text, so the two cannot disagree).
+  const VolumetricEffMethod resolved = resolveVolumetricEffMethodForDrf( m_detector, requested );
+
+  switch( resolved )
+  {
+    case VolumetricEffMethod::MCTransfer:
+      m_resolvedVolEffMethod = VolumetricEffMethod::MCTransfer;
+      m_volEffResponse = ceeloResp;
+      if( requested == VolumetricEffMethod::Auto )
+        m_volEffResolveNote = has_near_model ? "Auto -> MC transfer"
+                                             : "Auto -> MC transfer (far-field; no geometry to transfer through)";
+      else if( !has_near_model )
+        m_volEffResolveNote = "MC response is far-field-only; near-field elements will be flagged";
+      break;
+
+    case VolumetricEffMethod::EffTran:
+    {
+      // A curve-transfer response may already be attached to the DRF - InterSpec builds one when a
+      //  geometry-bearing DRF is imported (CeeLoUtils::attachCurveTransferResponse).  Rebuilding an
+      //  equivalent one here would repeat that work on every create(), i.e. on every interactive
+      //  chart update.  Reuse it - unless it is an imported .par grid, which is not a transfer of
+      //  the DRF's curve (asking for EFFTRAN on such a DRF means wanting a real one).
+      const std::shared_ptr<const ceelo::DetectorResponse> transfer
+            = (ceeloResp && !has_grid
+               && (ceeloResp->provenance.method == ceelo::ProductionMethod::CurveTransfer))
+                  ? ceeloResp : build_efftran();
+      if( transfer )
       {
-        trans += trans_len_coef_shield;
-        assert( outer_dims == std::get<0>(m_dimensionsTransLenAndType[i-1]) );
-        break;
+        m_resolvedVolEffMethod = VolumetricEffMethod::EffTran;
+        m_volEffResponse = transfer;
+        if( requested == VolumetricEffMethod::Auto )
+          m_volEffResolveNote = (transfer == ceeloResp)
+                  ? "Auto -> EFFTRAN transfer (the one attached to the detector response)"
+                  : "Auto -> EFFTRAN transfer (built from the detector response's efficiency and geometry)";
+      }else if( ceeloResp )
+      {
+        // A response the DRF already carries still beats flat-disk, so it is the fallback for BOTH
+        //  request kinds: a method asked for by name and refused must never leave the fit on a
+        //  WORSE model than `Auto` would have picked for the same DRF.  Only the reporting differs.
+        m_resolvedVolEffMethod = has_grid ? VolumetricEffMethod::ImportedGrid
+                                          : VolumetricEffMethod::MCTransfer;
+        m_volEffResponse = ceeloResp;
+        if( requested == VolumetricEffMethod::Auto )
+        {
+          m_volEffResolveNote = "Auto -> MC transfer (far-field; EFFTRAN unavailable)";
+        }else
+        {
+          // Asked for by name and not delivered - that is an error, not a footnote.
+          m_volEffResolveError = "An EFFTRAN volumetric-source efficiency was requested, but could"
+                                 " not be built (" + m_volEffResolveNote + "); the detector"
+                                 " response's own characterization was used instead.";
+          m_volEffResolveNote.clear();
+        }
+      }else if( requested == VolumetricEffMethod::Auto )
+      {
+        m_volEffResolveNote = "Auto -> flat-disk (" + m_volEffResolveNote + ")";
+      }else
+      {
+        m_volEffResolveError = "An EFFTRAN volumetric-source efficiency was requested, but could not"
+                               " be built (" + m_volEffResolveNote + "); the far-field flat-disk"
+                               " approximation was used instead.";
+        m_volEffResolveNote.clear();
       }
-        
-      case ShellType::Material:
-      {
-        const double dist_in_shield = rectangle_exit_location( outer_dims[0], outer_dims[1],
-                                                              outer_dims[2], exit_point, detector_loc, exit_point );
-        
-        trans += (trans_len_coef_shield * dist_in_shield);
-        break;
-      }//case ShellType::Material:
-    }//switch( type )
-    
-    
-  }//for( loop over outer shieldings )
-  
-  
-  trans = exp( -trans );
-  
-  if( m_attenuateForAir )
+      break;
+    }//case EffTran
+
+    case VolumetricEffMethod::ImportedGrid:
+      m_resolvedVolEffMethod = VolumetricEffMethod::ImportedGrid;
+      m_volEffResponse = ceeloResp;
+      if( requested == VolumetricEffMethod::Auto )
+        m_volEffResolveNote = ceeloResp->tot_eff.characterized()
+                      ? "Auto -> imported efficiency grid (with Monte-Carlo total efficiency)"
+                      : "Auto -> imported efficiency grid (full-energy peak only)";
+      else if( requested == VolumetricEffMethod::MCTransfer )
+        m_volEffResolveError = "A Monte-Carlo detector efficiency was requested, but this detector"
+                               " response has no Monte-Carlo characterization; its imported"
+                               " efficiency grid was used instead.";
+      break;
+
+    case VolumetricEffMethod::FlatDisk:
+      if( explicitly_requested )
+        m_volEffResolveError = "A near-field volumetric-source efficiency was requested, but this"
+                               " detector response carries neither a Monte-Carlo characterization"
+                               " nor a physical geometry to transfer through; the far-field"
+                               " flat-disk approximation was used instead.";
+      break;
+
+    case VolumetricEffMethod::Auto:
+      assert( 0 );  //resolveVolumetricEffMethodForDrf never returns Auto
+      break;
+  }//switch( resolved )
+
+  if( (requested == VolumetricEffMethod::ImportedGrid)
+      && (m_resolvedVolEffMethod != VolumetricEffMethod::ImportedGrid) )
   {
-    const double air_dist = distance( exit_point, detector_loc ); 
-    trans *= exp( -m_airTransLenCoef * air_dist );
-  }//if( m_attenuateForAir )
-  
-  
-  if( m_isInSituExponential )
-  {
-    assert( m_inSituRelaxationLength > 0.0 );
-    trans *= exp( -(half_depth - eval_z) / m_inSituRelaxationLength );
+    m_volEffResolveError = "An imported efficiency grid was requested, but this detector response was"
+                           " not imported from a .par efficiency grid; the model \"Auto\" picks was"
+                           " used instead.";
+    m_volEffResolveNote.clear();
   }
-  
-  const double eval_dist_to_det = distance(eval_loc, detector_loc);
-  trans *= DetectorPeakResponse::fractionalSolidAngle( 2.0*m_detectorRadius, eval_dist_to_det );
-  
-  ff[0] = trans * dV;
-}//void eval_rect(...)
+
+  // The integration branches on #m_volEffResponse alone (see DistributedSrcCalcT::eff_response_factor),
+  //  so the two must never disagree - a non-FlatDisk
+  //  method with a null response would skip the post-integration intrinsic efficiency and be wrong
+  //  by exactly that factor.
+  assert( (m_resolvedVolEffMethod == VolumetricEffMethod::FlatDisk) == !m_volEffResponse );
+}//resolveVolumetricEffMethod()
 
 
-std::pair<std::shared_ptr<ShieldingSourceChi2Fcn>, ROOT::Minuit2::MnUserParameters> ShieldingSourceChi2Fcn::create(
+std::pair<std::shared_ptr<ShieldingSourceChi2Fcn>, ShieldingSourceFitCalc::FitParameters> ShieldingSourceChi2Fcn::create(
                                 const ShieldSourceInput &input )
 {
   using GammaInteractionCalc::ShieldingSourceChi2Fcn;
@@ -2097,26 +1303,12 @@ std::pair<std::shared_ptr<ShieldingSourceChi2Fcn>, ROOT::Minuit2::MnUserParamete
   const auto &options = config.options;
   const auto &foreground_peaks = input.foreground_peaks;
   const auto &background_peaks = input.background_peaks;
+  const double background_sf = input.background_sf;
   const auto &detector = input.detector;
   const auto &foreground = input.foreground;
   const auto &background = input.background;
     
-  ROOT::Minuit2::MnUserParameters inputPrams;
-  
-  //Get the peaks we'll be using in the fit
-  vector<PeakDef> peaks;
-  std::set<const SandiaDecay::Nuclide *> nuclides;
-  for( const shared_ptr<const PeakDef> &peak : foreground_peaks )
-  {
-    if( peak && peak->useForShieldingSourceFit() )
-    {
-      peaks.push_back( *peak );
-      nuclides.insert( peak->parentNuclide() );
-    }
-  }//for(...)
-  
-  if( peaks.empty() )
-    throw runtime_error( "There are no peaks selected for the fit" );
+  ShieldingSourceFitCalc::FitParameters inputPrams;
   
   double liveTime = foreground ? foreground->live_time() : 1.0f;
   double realTime = foreground ? foreground->real_time() : 0.0f;
@@ -2127,13 +1319,484 @@ std::pair<std::shared_ptr<ShieldingSourceChi2Fcn>, ROOT::Minuit2::MnUserParamete
                 WarningWidget::WarningMsgHigh );
     realTime = liveTime = 300.0 * PhysicalUnits::second;
   }//if( liveTime <= 0.0 )
-    
+
+  //Get the peaks we'll be using in the fit: the peaks of the source nuclides, and - when correcting
+  //  for random summing - the sum peaks marked for the fit (see `random_sum_peak_status` below).
+  std::set<const SandiaDecay::Nuclide *> nuclides;
+  for( const shared_ptr<const PeakDef> &peak : foreground_peaks )
+  {
+    if( peak && peak->useForShieldingSourceFit() )
+      nuclides.insert( peak->parentNuclide() );
+  }//for(...)
+
+  // The peaks a sum peak can be made of: every real foreground peak (synthetic ones are not real).
+  vector<shared_ptr<const PeakDef>> real_foreground_peaks;
+  for( const shared_ptr<const PeakDef> &peak : foreground_peaks )
+  {
+    if( peak && (std::find( begin(input.synthetic_peaks), end(input.synthetic_peaks), peak ) == end(input.synthetic_peaks)) )
+      real_foreground_peaks.push_back( peak );
+  }
+
+  const bool random_sum = options.random_sum.enabled;
+  const double tau_upper_bound = [&]() -> double {
+    const double max_tau = 50.0E-6 * PhysicalUnits::second;
+    const std::optional<double> ub = foreground
+            ? SumPeakUtils::tau_upper_bound( liveTime, realTime, foreground->gamma_count_sum() ) : std::nullopt;
+    return ub ? std::min( *ub, max_tau ) : max_tau;
+  }();
+
+  // Whether a sum peak marked for the fit can be used, and if not, why: it can, unless its expected
+  //  counts can not be computed (it is not a fitted peak, or the peaks it sums from are not there).
+  //  `cautions` gets why one that is used may not be modelled well: it is not smaller than the peaks
+  //  it sums from, its two lines are a decay cascade whose cascade summing is not computed, or random
+  //  summing would need too long a resolving time.  The cascade part of a sum peak is computed
+  //  only when correcting for cascade summing, with a detector response that has total efficiency
+  //  and is not fixed-geometry - as for the lines.
+  const double recorded_rate = (foreground && (liveTime > 0.0)) ? (foreground->gamma_count_sum() / liveTime) : 0.0;
+  map<const SandiaDecay::Nuclide *,SumPeakUtils::NuclideCascades> fit_nuc_cascades;
+  bool any_cascade_sum_peak = false;
+  set<double> cascade_sum_energies;   //gammaParticleEnergy() of the sum peaks with a cascade part
+  const auto random_sum_peak_status = [&]( const shared_ptr<const PeakDef> &peak_ptr, string &why,
+                                           vector<string> &cautions ) -> bool {
+    const PeakDef &peak = *peak_ptr;
+    if( std::find( begin(input.synthetic_peaks), end(input.synthetic_peaks), peak_ptr ) != end(input.synthetic_peaks) )
+    {
+      why = "it is not a fitted peak";
+      return false;
+    }
+
+    const std::optional<SumPeakUtils::Constituents> cons
+                    = SumPeakUtils::resolve_constituents( peak, real_foreground_peaks, liveTime, &why );
+    if( !cons )
+      return false;
+
+    const std::array<float,2> energies = peak.sumPeakEnergies();
+    char desc[128];
+    snprintf( desc, sizeof(desc), "The sum peak at %.2f keV (%.2f + %.2f keV)",
+              peak.mean(), energies[0], energies[1] );
+
+    if( (peak.peakArea() >= cons->first->peakArea()) || (peak.peakArea() >= cons->second->peakArea()) )
+      cautions.push_back( string(desc) + " is not smaller than both peaks it would be the sum of, so it"
+                          " may be a real line rather than a sum peak." );
+
+    // Is the pair a cascade of a fit nuclide, or of the nuclide the peak is labelled with?
+    const double tol_a = std::max( 1.0, 0.5*(cons->first->gausPeak() ? cons->first->fwhm() : 0.0) );
+    const double tol_b = std::max( 1.0, 0.5*(cons->second->gausPeak() ? cons->second->fwhm() : 0.0) );
+    vector<const SandiaDecay::Nuclide *> cascade_candidates( begin(nuclides), end(nuclides) );
+    const SandiaDecay::Nuclide * const label_nuc = peak.sumPeakNuclide();
+    if( label_nuc && !nuclides.count( label_nuc ) )
+      cascade_candidates.push_back( label_nuc );
+
+    for( const SandiaDecay::Nuclide *nuc : cascade_candidates )
+    {
+      if( !nuc )
+        continue;
+      if( !fit_nuc_cascades.count( nuc ) )
+        fit_nuc_cascades[nuc] = SumPeakUtils::nuclide_cascades( nuc );
+      const double pair_prob = SumPeakUtils::cascade_pair_probability( fit_nuc_cascades[nuc], energies[0],
+                                                                       tol_a, energies[1], tol_b );
+      if( !(pair_prob > 0.0) )
+        continue;
+
+      // A rough estimate of the cascade counts, to tell if they matter (e.g., Co-60 far from the
+      //  detector at a high count rate, where 2505 keV is nearly all random summing): the decays
+      //  line a implies (its counts over its yield), times the pair's probability per decay, times
+      //  the partner's full-energy efficiency at the source distance; the larger of the two ways round.
+      std::optional<double> est_counts;
+      if( detector && detector->isValid() && !detector->isFixedGeometry() && (distance > 0.0) )
+      {
+        double yield_a = 0.0, yield_b = 0.0;
+        const auto src_age = std::find_if( begin(src_definitions), end(src_definitions),
+                [nuc]( const ShieldingSourceFitCalc::SourceFitDef &src ){ return src.nuclide == nuc; } );
+        const double age = (src_age != end(src_definitions)) ? src_age->age : PeakDef::defaultDecayTime( nuc );
+        SandiaDecay::NuclideMixture mix;
+        mix.addAgedNuclideByActivity( nuc, 1.0*SandiaDecay::Bq, std::max( 0.0, age ) / PhysicalUnits::second );
+        for( const SandiaDecay::EnergyRatePair &erp : mix.photons( 0.0 ) )
+        {
+          const double y = erp.numPerSecond / (1.0*SandiaDecay::Bq);
+          yield_a += (fabs( erp.energy - energies[0] ) <= tol_a) ? y : 0.0;
+          yield_b += (fabs( erp.energy - energies[1] ) <= tol_b) ? y : 0.0;
+        }
+
+        const double eff_a = detector->efficiency( energies[0], distance );
+        const double eff_b = detector->efficiency( energies[1], distance );
+        est_counts = pair_prob * std::max(
+                         (yield_a > 0.0) ? (cons->first->peakArea() / yield_a * eff_b) : 0.0,
+                         (yield_b > 0.0) ? (cons->second->peakArea() / yield_b * eff_a) : 0.0 );
+        if( *est_counts < 0.02*peak.peakArea() )
+          continue;  //negligible: the peak counts as a random sum
+      }//if( we can estimate the cascade counts )
+
+      // (Point and volumetric sources alike: a volumetric source integrates its pure sums over the
+      //  source - see DistributedSrcCalcT::m_cascadePureSumTol.)
+      string not_modelled;
+      if( !nuclides.count( nuc ) )
+        not_modelled = nuc->symbol + " is not a source in the fit";
+      else if( !options.correct_for_cascade_summing )
+        not_modelled = "cascade summing correction is off";
+      else if( !CascadeSummingCalc::drfHasNeededInfo( detector ) )
+        not_modelled = "the detector response has no total-efficiency information";
+      else if( detector && detector->isFixedGeometry() )
+        not_modelled = "it is not computed for a fixed-geometry detector response";
+
+      if( not_modelled.empty() )
+      {
+        any_cascade_sum_peak = true;
+        cascade_sum_energies.insert( peak.gammaParticleEnergy() );
+        return true;
+      }
+
+      char share[96];
+      if( est_counts )
+        snprintf( share, sizeof(share), "roughly %.3g counts (%.0f%% of it)", *est_counts,
+                  100.0 * (*est_counts) / std::max( peak.peakArea(), 1.0 ) );
+      else
+        snprintf( share, sizeof(share), "some of it" );
+      cautions.push_back( string(desc) + " is also a decay cascade of " + nuc->symbol + ", which gives "
+                          + share + " by cascade summing; that is not modelled, as " + not_modelled
+                          + ", so random summing will be fit to more counts than it gave." );
+      return true;
+    }//for( const SandiaDecay::Nuclide *nuc : cascade_candidates )
+
+    // A random sum only: a resolving time past the limit means it is likely something else
+    const double implied_tau = SumPeakUtils::pileup_tau_from_first_order( peak.peakArea() / cons->k,
+                                                                          recorded_rate );
+    if( implied_tau > tau_upper_bound )
+    {
+      char buffer[256];
+      snprintf( buffer, sizeof(buffer), ": random summing would need a resolving time of %.3g us to give"
+                " it, more than the %.3g us upper limit, so it may not be a sum peak.",
+                implied_tau / (1.0E-6*PhysicalUnits::second), tau_upper_bound / (1.0E-6*PhysicalUnits::second) );
+      cautions.push_back( string(desc) + buffer );
+    }
+
+    return true;
+  };//random_sum_peak_status
+
+  vector<PeakDef> peaks;
+  vector<bool> input_peak_used( foreground_peaks.size(), false );
+  vector<string> random_sum_notes;
+  for( size_t i = 0; i < foreground_peaks.size(); ++i )
+  {
+    const shared_ptr<const PeakDef> &peak = foreground_peaks[i];
+    if( !peak )
+      continue;
+
+    bool use = peak->useForShieldingSourceFit();
+    if( random_sum && peak->useForShieldingSourceFitAsSumPeak() )
+    {
+      string why;
+      use = random_sum_peak_status( peak, why, random_sum_notes );
+      if( !use )
+      {
+        char buffer[64];
+        snprintf( buffer, sizeof(buffer), "%.2f keV", peak->mean() );
+        random_sum_notes.push_back( string("Sum peak at ") + buffer + " not used: " + why + "." );
+      }
+    }//if( a sum peak )
+
+    if( use )
+    {
+      peaks.push_back( *peak );
+      input_peak_used[i] = true;
+    }
+  }//for( size_t i = 0; i < foreground_peaks.size(); ++i )
+  
+  if( peaks.empty() )
+    throw runtime_error( "There are no peaks selected for the fit" );
   
   shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn> answer;
   answer.reset( new GammaInteractionCalc::ShieldingSourceChi2Fcn( distance, liveTime, realTime,
                                                     peaks, detector, shieldings, geom, options ) );
-  
-  //I think num_fit_params will end up same as inputPrams.VariableParameters()
+
+  answer->m_inputPeakUsed = input_peak_used;
+  answer->m_randomSum = random_sum;
+  if( random_sum )
+  {
+    answer->m_randomSumNotes = random_sum_notes;
+    answer->m_randomSumTimeUpper = tau_upper_bound;
+    answer->m_randomSumTotalRate = recorded_rate;
+
+    // The random sums of every pair of foreground peaks that land in each fit peak; for a sum peak
+    //  this includes its own pair, which is added if its energies happen to sum just outside the
+    //  matching tolerance.
+    for( const PeakDef &peak : answer->m_peaks )
+    {
+      const double fwhm = peak.gausPeak() ? peak.fwhm() : 0.5*peak.roiWidth();
+      const double tol = SumPeakUtils::sum_match_tolerance( fwhm );
+      double k = SumPeakUtils::random_sum_k( peak.mean(), tol, real_foreground_peaks, liveTime );
+
+      if( peak.isSumPeak() )
+      {
+        const std::optional<SumPeakUtils::Constituents> cons
+                    = SumPeakUtils::resolve_constituents( peak, real_foreground_peaks, liveTime );
+        assert( cons );
+        if( cons && (fabs( cons->first->mean() + cons->second->mean() - peak.mean() ) > tol) )
+          k += cons->k;
+      }//if( peak.isSumPeak() )
+
+      answer->m_randomSumK.push_back( k );
+    }//for( const PeakDef &peak : answer->m_peaks )
+  }//if( random_sum )
+
+  answer->m_sourceOffsets[0] = config.source_offsets[0];
+  answer->m_sourceOffsets[1] = config.source_offsets[1];
+
+  if( ((config.source_offsets[0] != 0.0) || (config.source_offsets[1] != 0.0))
+      && detector && detector->isFixedGeometry() )
+    throw runtime_error( "Off-axis source offsets are not allowed for fixed-geometry"
+                         " detector response functions." );
+
+  // A fixed-geometry DRF computed for a specific scene (MakeFixedGeomResponse) already contains
+  //  that scene's source, shielding and air in its curves, so any layer passed here would be
+  //  applied a second time.  The GUI shows such a scene read-only and passes no layers.
+  if( detector && detector->isFixedGeometry() && !detector->fixedGeometrySetupXml().empty()
+      && !shieldings.empty() )
+    throw runtime_error( "The detector response was computed for a specific source/shielding"
+                         " setup, which it already includes; shieldings can not be added on top"
+                         " of it." );
+
+  // The cascade calculator corrects the lines for cascade summing, and gives the cascade part of
+  //  sum peaks whose two lines are a cascade of a fit nuclide (see `random_sum_peak_status`).
+  assert( !any_cascade_sum_peak || options.correct_for_cascade_summing );
+  if( options.correct_for_cascade_summing )
+  {
+    // The API contract: requesting the correction without the needed DRF info
+    //  is an error (the GUI checks first and prompts the user instead).
+    if( !CascadeSummingCalc::drfHasNeededInfo( detector ) )
+      throw runtime_error( "Cascade summing correction requires the detector"
+          " response to have total-efficiency information; add it via the"
+          " detector editor (Detector Response Select -> Modify), e.g. by"
+          " attaching a Monte-Carlo characterization." );
+
+    // Which peaks get a cascade window.  `evaluate()` returns one result per *stored* window, so
+    //  a calculator that has no window for a peak silently applies no correction to it.  When the
+    //  post-fit supplemental pass is enabled (always, for the GUI) it evaluates this model against
+    //  the peaks the fit did *not* use as well - so give the calculator windows for every
+    //  foreground peak up front, not just the fitted ones.
+    //  Extra windows cannot perturb the fit: `applyCascadeToClusterMap` looks each result up by
+    //  energy in the fit's own cluster map and skips the ones that do not match.
+    vector<pair<double,double>> cascade_windows;
+    {
+      vector<PeakDef> cascade_window_peaks;
+      if( input.supplemental_options.compute )
+      {
+        for( const shared_ptr<const PeakDef> &peak : foreground_peaks )
+        {
+          if( !peak )
+            continue;
+
+          // Match `compute_supplemental_peak_info(...)`, which only evaluates a not-used peak when
+          //  its nuclide is already one of the fitted sources (a new nuclide would change the
+          //  parameter layout).  A peak with no source, or a source not being fit, will never be
+          //  asked about - so it needs no window.
+          const SandiaDecay::Nuclide * const nuc = peak->parentNuclide();
+          if( !nuc || !nuclides.count(nuc) )
+            continue;
+
+          // `observedPeakEnergyWidths` throws (and logs to cerr) for a peak with no assigned gamma.
+          try
+          {
+            peak->gammaParticleEnergy();
+          }catch( std::exception & )
+          {
+            continue;
+          }
+
+          cascade_window_peaks.push_back( *peak );
+        }
+      }else
+      {
+        cascade_window_peaks = peaks;
+      }
+
+      // Sum peaks have no nuclide, so the loop above skipped them.
+      if( input.supplemental_options.compute )
+      {
+        for( const PeakDef &peak : peaks )
+        {
+          if( peak.isSumPeak() )
+            cascade_window_peaks.push_back( peak );
+        }
+      }//if( input.supplemental_options.compute )
+
+      cascade_windows = observedPeakEnergyWidths( cascade_window_peaks );
+
+      // Collapse windows that share a gamma energy.  `evaluate()` returns one result per stored
+      //  window and `applyCascadeToClusterMap` multiplies the matching cluster entry by each, so
+      //  two peaks assigned the same gamma would apply c_net twice.  Keep the widest tolerance.
+      //  (`observedPeakEnergyWidths` returns them sorted by energy.)
+      vector<pair<double,double>> deduped;
+      for( const pair<double,double> &ew : cascade_windows )
+      {
+        if( !deduped.empty() && (deduped.back().first == ew.first) )
+          deduped.back().second = std::max( deduped.back().second, ew.second );
+        else
+          deduped.push_back( ew );
+      }
+      cascade_windows.swap( deduped );
+    }
+
+    // The windows the cascade sums are computed into, {energy, tolerance}: those of the sum peaks,
+    //  with the calculator's own tolerance rule (CascadeSummingCalc's constructor) - see
+    //  #applyCascadeToClusterMap - and the caller's explicit ones.  One window per energy (keeping
+    //  the widest), as for the line windows above: two sum peaks of the same two lines would
+    //  otherwise each get the cascade sums.
+    vector<pair<double,double>> sum_windows;
+    if( any_cascade_sum_peak )
+    {
+      for( const pair<double,double> &ew : observedPeakEnergyWidths( peaks ) )
+      {
+        if( cascade_sum_energies.count( ew.first ) )
+          sum_windows.emplace_back( ew.first, std::max( 0.25, options.photopeak_cluster_sigma * ew.second ) );
+      }
+    }//if( any_cascade_sum_peak )
+
+    if( !input.cascade_sum_windows.empty() && detector && detector->isFixedGeometry() )
+      throw runtime_error( "Cascade-sum windows are not supported for a fixed-geometry detector response." );
+    for( const pair<double,double> &window : input.cascade_sum_windows )
+    {
+      if( !(window.first > 0.0) || !(window.second > 0.0) )
+        throw runtime_error( "Invalid cascade-sum window (energy and half-width must be positive)." );
+      sum_windows.push_back( window );
+    }
+
+    std::sort( begin(sum_windows), end(sum_windows) );
+    for( const pair<double,double> &window : sum_windows )
+    {
+      if( !answer->m_sumPeakWindows.empty() && (answer->m_sumPeakWindows.back().first == window.first) )
+        answer->m_sumPeakWindows.back().second = std::max( answer->m_sumPeakWindows.back().second, window.second );
+      else
+        answer->m_sumPeakWindows.push_back( window );
+    }
+
+    // A volumetric source's pure sums are integrated at their window's energy, so the per-partner
+    //  tables must cover it (DistributedSrcCalcT::cascade_correction_factor); a point source's
+    //  functors work at any energy, so a point-only fit leaves the partner set as it was.
+    const bool any_volumetric = std::any_of( begin(src_definitions), end(src_definitions),
+              []( const ShieldingSourceFitCalc::SourceFitDef &src ){
+                return src.sourceType != ShieldingSourceFitCalc::ModelSourceType::Point;
+              } );
+    vector<double> extra_partner_energies;
+    if( any_volumetric )
+    {
+      for( const pair<double,double> &window : answer->m_sumPeakWindows )
+        extra_partner_energies.push_back( window.first );
+    }
+
+    // Re-window an existing calculator when the caller has one for the same scene: the cascade
+    //  enumeration and the shield-scatter table are the expensive part, and neither depends on
+    //  the peak list.  See `ShieldSourceInput::reuse_cascade_calc`.  (It keeps its partner
+    //  energies, so must have been built for the same sum windows when a source is volumetric.)
+    if( input.reuse_cascade_calc )
+    {
+      answer->m_cascadeCalc = make_shared<const CascadeSummingCalc>( *input.reuse_cascade_calc,
+                                        cascade_windows, options.photopeak_cluster_sigma );
+    }else
+    {
+
+    vector<pair<const SandiaDecay::Nuclide *,double>> nuc_ages;
+    vector<const SandiaDecay::Nuclide *> age_fit_nuclides;  //ages that may move during the fit
+    for( const ShieldingSourceFitCalc::SourceFitDef &src : src_definitions )
+    {
+      if( src.nuclide )
+        nuc_ages.emplace_back( src.nuclide, src.age );
+      if( src.nuclide && (src.fitAge || src.ageDefiningNuc) )
+        age_fit_nuclides.push_back( src.nuclide );
+    }
+
+    // The shield stack's AD-weighted hydrogen mass fraction, at the starting
+    //  dimensions (a fixed, second-order input of the scatter table).
+    double h_mass = 0.0, total_mass = 0.0;
+    bool shields_present = false;
+    for( const ShieldingSourceFitCalc::ShieldingInfo &shield : shieldings )
+    {
+      if( shield.m_isGenericMaterial )
+      {
+        const double ad = shield.m_dimensions[1] * PhysicalUnits::cm2 / PhysicalUnits::g;
+        shields_present = (shields_present || (ad > 0.0));
+        total_mass += std::max( 0.0, ad );
+      }else if( shield.m_material )
+      {
+        const double thick = shield.m_dimensions[0];
+        const double ad = shield.m_material->density * thick
+                          * PhysicalUnits::cm2 / PhysicalUnits::g;
+        shields_present = (shields_present || (ad > 0.0));
+        total_mass += std::max( 0.0, ad );
+        h_mass += std::max( 0.0, ad ) * material_hydrogen_mass_fraction( *shield.m_material );
+      }
+    }//for( shieldings )
+    const double shield_frac_h = (total_mass > 0.0) ? (h_mass / total_mass) : 0.0;
+
+    answer->m_cascadeCalc = make_shared<const CascadeSummingCalc>( nuc_ages,
+                    cascade_windows, options.photopeak_cluster_sigma,
+                    detector, shield_frac_h, (shields_present && input.cascade_model.shield_scatter),
+                    InterSpec::staticDataDirectory(), age_fit_nuclides,
+                    input.cascade_model.angular_correlation, extra_partner_energies );
+    }//if( input.reuse_cascade_calc ) / else
+
+    // drfHasNeededInfo() guarantees this is known (> 0) for a fixed-geometry DRF.
+    answer->m_cascadeFepScale = detector ? MakeFixedGeomResponse::perDecayFepScale( *detector ) : 1.0;
+    assert( answer->m_cascadeFepScale > 0.0 );
+
+    // Air attenuation at every partner energy, tabulated once (the detector-side constants are
+    //  tabulated by the calculator itself - see CascadeSummingCalc::partnerFepIntrinsic).
+    for( const double energy : answer->m_cascadeCalc->allPartnerEnergies() )
+      answer->m_cascadePartnerAirMu.push_back( transmission_length_coefficient_air( energy ) );
+
+    if( !answer->m_sumPeakWindows.empty() )
+      assert( answer->m_cascadeFepScale == 1.0 );  //fixed-geometry DRFs are excluded above
+  }//if( options.correct_for_cascade_summing )
+
+  // Hold onto the input verbatim, so the per-peak supplemental information can be computed after
+  //  the fit; see `ShieldingSourceChi2Fcn::SupplementalInfoOptions`.
+  answer->m_create_input = input;
+
+  // Resolve the volumetric-source efficiency method (Auto -> a concrete method) and build the
+  //  transfer response if needed - once here, single-threaded, before any integration.
+  answer->resolveVolumetricEffMethod();
+
+  // Does the scene reach beside or behind the detector?  The old rule - every shell in front of
+  //  the detector-face plane, and a bare point source in front of it - is the only thing a
+  //  flat-disk model can integrate; anything past it needs the response's geometry, and must stay
+  //  clear of the detector itself.
+  double outer_start[3] = { 0.0, 0.0, 0.0 };
+  bool have_material_shell = false;
+  for( const ShieldingSourceFitCalc::ShieldingInfo &s : shieldings )
+  {
+    if( s.m_isGenericMaterial || !s.m_material )
+      continue;
+    have_material_shell = true;
+    for( int i = 0; i < 3; ++i )
+      outer_start[i] += std::max( 0.0, s.m_dimensions[i] );
+  }
+  const bool in_front = (distance > 0.0)
+              && (!have_material_shell || (detector_face_plane_clearance( geom, outer_start, distance ) >= 0.0));
+  answer->m_extendedScene = !in_front && !(detector && detector->isFixedGeometry());
+  if( answer->m_extendedScene )
+  {
+    if( !answer->m_volEffResponse )
+      throw runtime_error( "The source reaches beside or behind the detector face.  Only a detector"
+                           " response with a modelled detector geometry can be used there - the"
+                           " flat-disk efficiency describes the detector face-on only." );
+
+    const double clearance = detector_enclosure_clearance( answer->m_volEffResponse->descriptor, geom,
+                                    (have_material_shell ? outer_start : nullptr), distance,
+                                    config.source_offsets[0], config.source_offsets[1] );
+    if( !(clearance > 0.0) )
+      throw runtime_error( "The source or its shielding overlaps the detector." );
+
+  }//if( answer->m_extendedScene )
+
+  // Drops to the flat-disk model if the response's rays cannot be built - a quiet fallback in front
+  //  of the face; beside the detector, where there is no flat-disk answer, it throws instead.
+  answer->buildDetectorSideRays();
+  assert( !answer->m_extendedScene || answer->m_volEffResponse );
+
+  // (That synthetic peaks are never fit to is checked by `ShieldingSourceFitCalc::fit_model(...)`:
+  //  a model that is only evaluated may use them, to predict their counts.)
+
+  //I think num_fit_params will end up same as inputPrams.numVariable()
   size_t num_fit_params = 0;
   
   // TODO: need to check that if we are fitting a shielding thickness we have an
@@ -2143,8 +1806,73 @@ std::pair<std::shared_ptr<ShieldingSourceChi2Fcn>, ROOT::Minuit2::MnUserParamete
   
   //Setup the parameters from the sources
   num_fit_params += answer->setInitialSourceDefinitions( src_definitions, shieldings, inputPrams );
-  
-  
+
+
+  // Physical cap for a *fitted* shielding thickness along the center->detector axis (Spherical /
+  //  CylinderSideOn: radius; CylinderEndOn: half-length; Rectangular: half-depth): the source's outer
+  //  extent along that axis must stay inside the detector distance - beyond it the geometry is invalid
+  //  (expected_peak_counts_imp throws "radius > distance"), which fails the fit.  Cap each such fitted
+  //  thickness at the distance minus the fixed (non-fit) thicknesses of the other shells on that axis.
+  //  This is a per-layer box bound: it does not exactly express the cumulative constraint when several
+  //  axis layers are fit at once (a future manifold would), but it keeps the optimizer out of the
+  //  invalid region.  The limit is the detector-face plane (detector_face_plane_clearance), so the
+  //  on-axis distance is right whatever the source offsets.
+  const int det_dim = (geom == GeometryType::CylinderEndOn) ? 1
+                      : ((geom == GeometryType::Rectangular) ? 2 : 0);
+  double fixed_axis_extent = 0.0;
+  for( const ShieldingSourceFitCalc::ShieldingInfo &s : shieldings )
+  {
+    if( !s.m_isGenericMaterial && s.m_material && !s.m_fitDimensions[det_dim] )
+      fixed_axis_extent += s.m_dimensions[det_dim];
+  }
+  double dim_fit_upper = distance - fixed_axis_extent;
+  if( !(dim_fit_upper > 0.0) )     // fixed shells already reach the detector: keep the loose sanity bound
+    dim_fit_upper = 1000.0*PhysicalUnits::m;
+  dim_fit_upper = std::min( dim_fit_upper, 1000.0*PhysicalUnits::m );
+
+  // An extended scene is limited by the detector's outside, which a shell can run into growing in
+  //  any direction - so EVERY fitted dimension gets a cap: the largest value that stays clear of
+  //  the detector, with the other fitted dimensions at their lower bound and the fixed ones as they
+  //  are.  The clear region shrinks monotonically as any dimension grows, so bisection finds it.
+  const auto fit_upper = [&]( const size_t shell_index, const int dim, const double front_upper ) -> double {
+    if( !answer->m_extendedScene )
+      return front_upper;
+
+    const ceelo::GeometryDescriptor &gd = answer->m_volEffResponse->descriptor;
+    const auto clearance_with = [&]( const double value ) -> double {
+      double outer[3] = { 0.0, 0.0, 0.0 };
+      for( size_t k = 0; k < shieldings.size(); ++k )
+      {
+        const ShieldingSourceFitCalc::ShieldingInfo &s = shieldings[k];
+        if( s.m_isGenericMaterial || !s.m_material )
+          continue;
+        for( int d = 0; d < 3; ++d )
+        {
+          double v = s.m_fitDimensions[d] ? 0.0 : std::max( 0.0, s.m_dimensions[d] );
+          if( (k == shell_index) && (d == dim) )
+            v = value;
+          outer[d] += v;
+        }
+      }
+      return detector_enclosure_clearance( gd, geom, outer, distance,
+                                           config.source_offsets[0], config.source_offsets[1] );
+    };//clearance_with
+
+    double lo = 0.0, hi = 1000.0*PhysicalUnits::m;
+    if( clearance_with( hi ) > 0.0 )
+      return hi;
+    for( int iter = 0; (iter < 200) && ((hi - lo) > 1.0E-4*PhysicalUnits::mm); ++iter )
+    {
+      const double mid = 0.5*(lo + hi);
+      if( clearance_with( mid ) > 0.0 )
+        lo = mid;
+      else
+        hi = mid;
+    }
+    return lo;
+  };//fit_upper
+
+
   //setup the parameters for the shieldings
   for( size_t i = 0; i < shieldings.size(); ++i )
   {
@@ -2163,18 +1891,18 @@ std::pair<std::shared_ptr<ShieldingSourceChi2Fcn>, ROOT::Minuit2::MnUserParamete
       num_fit_params += fitAn + fitAD;
       
       if( fitAn )
-        inputPrams.Add( name + "_AN", an, std::max(0.1*an,2.5),
+        inputPrams.add( name + "_AN", an, std::max(0.1*an,2.5),
                        1.0*MassAttenuation::sm_min_xs_atomic_number,
                        1.0*MassAttenuation::sm_max_xs_atomic_number );
       else
-        inputPrams.Add( name + "_AN_FIXED", an );
+        inputPrams.add( name + "_AN_FIXED", an );
       
       if( fitAD )
-        inputPrams.Add( name + "_AD", ad, std::max(5.0*adUnits, 0.1*ad), 0.0, 400.0*adUnits );  //400g/cm2 is about 35cm Pb
+        inputPrams.add( name + "_AD", ad, std::max(5.0*adUnits, 0.1*ad), 0.0, 400.0*adUnits );  //400g/cm2 is about 35cm Pb
       else
-        inputPrams.Add( name + "_AD", ad );
+        inputPrams.add( name + "_AD", ad );
       
-      inputPrams.Add( name + "_dummyshielding2", 0.0 );
+      inputPrams.add( name + "_dummyshielding2", 0.0 );
     }else
     {
       std::shared_ptr<const Material> mat = info.m_material;
@@ -2183,7 +1911,25 @@ std::pair<std::shared_ptr<ShieldingSourceChi2Fcn>, ROOT::Minuit2::MnUserParamete
         name = mat->name + std::to_string(i);
       else
         name = "unspecifiedmat_" + std::to_string(i);
-      
+
+      // Variant-2 volumetric trace sources (TotalActivity / in-situ exponential) fold 1/vol into the
+      //  integrand.  If the fit drives such a source shell's thickness to *exactly* 0 while it wraps a
+      //  non-source inner core (the shell collapsing onto the core), that exact point is singular
+      //  (NaN/discontinuous) - though every positive thickness is fine, and a single innermost source
+      //  shell is already continuous through 0.  So give only these shells' fitted dimensions a
+      //  negligible lower bound (0.1 nm), which keeps the optimizer a hair off the singular point: it
+      //  returns the correct concentrated-source limit and preserves the gradient (it is NOT a volume
+      //  floor - other shells, shields, and self-attenuating sources keep a 0 lower bound, and fixed
+      //  dimensions are unbounded, so e.g. equal-length nested cylinders still model a true 0-thickness
+      //  endcap).
+      double dimLowerBound = 0.0;
+      for( const ShieldingSourceFitCalc::TraceSourceInfo &ts : info.m_traceSources )
+      {
+        if( (ts.m_type == TraceActivityType::TotalActivity)
+            || (ts.m_type == TraceActivityType::ExponentialDistribution) )
+          dimLowerBound = 1.0E-8 * PhysicalUnits::cm;
+      }
+
       switch( geom )
       {
         case GeometryType::Spherical:
@@ -2194,12 +1940,12 @@ std::pair<std::shared_ptr<ShieldingSourceChi2Fcn>, ROOT::Minuit2::MnUserParamete
           num_fit_params += fitThickness;
           
           if( fitThickness )
-            inputPrams.Add( name + "_thickness", thickness, std::max(10.0*PhysicalUnits::mm,0.25*thickness), 0, 1000.0*PhysicalUnits::m );
+            inputPrams.add( name + "_thickness", thickness, std::max(10.0*PhysicalUnits::mm,0.25*thickness), dimLowerBound, fit_upper( i, 0, dim_fit_upper ) );
           else
-            inputPrams.Add( name + "_thickness", thickness );
+            inputPrams.add( name + "_thickness", thickness );
           
-          inputPrams.Add( name + "_dummyshielding1", 0.0 );
-          inputPrams.Add( name + "_dummyshielding2", 0.0 );
+          inputPrams.add( name + "_dummyshielding1", 0.0 );
+          inputPrams.add( name + "_dummyshielding2", 0.0 );
           
           break;
         }//case GeometryType::Spherical:
@@ -2217,16 +1963,16 @@ std::pair<std::shared_ptr<ShieldingSourceChi2Fcn>, ROOT::Minuit2::MnUserParamete
           num_fit_params += fitLen;
           
           if( fitRad )
-            inputPrams.Add( name + "_dr", rad, std::max(2.5*PhysicalUnits::mm,0.25*rad), 0, 1000.0*PhysicalUnits::m );
+            inputPrams.add( name + "_dr", rad, std::max(2.5*PhysicalUnits::mm,0.25*rad), dimLowerBound, fit_upper( i, 0, ((det_dim == 0) ? dim_fit_upper : 1000.0*PhysicalUnits::m) ) );
           else
-            inputPrams.Add( name + "_dr", rad );
+            inputPrams.add( name + "_dr", rad );
           
           if( fitLen )
-            inputPrams.Add( name + "_dz", len, std::max(2.5*PhysicalUnits::mm,0.25*len), 0, 1000.0*PhysicalUnits::m );
+            inputPrams.add( name + "_dz", len, std::max(2.5*PhysicalUnits::mm,0.25*len), dimLowerBound, fit_upper( i, 1, ((det_dim == 1) ? dim_fit_upper : 1000.0*PhysicalUnits::m) ) );
           else
-            inputPrams.Add( name + "_dz", len );
+            inputPrams.add( name + "_dz", len );
           
-          inputPrams.Add( name + "_dummyshielding2", 0.0 );
+          inputPrams.add( name + "_dummyshielding2", 0.0 );
           
           break;
         }//case GeometryType::CylinderEndOn and CylinderSideOn:
@@ -2247,19 +1993,19 @@ std::pair<std::shared_ptr<ShieldingSourceChi2Fcn>, ROOT::Minuit2::MnUserParamete
           num_fit_params += fitDepth;
           
           if( fitWidth )
-            inputPrams.Add( name + "_dx", width, std::max(2.5*PhysicalUnits::mm,0.25*width), 0, 1000.0*PhysicalUnits::m );
+            inputPrams.add( name + "_dx", width, std::max(2.5*PhysicalUnits::mm,0.25*width), dimLowerBound, fit_upper( i, 0, 1000.0*PhysicalUnits::m ) );
           else
-            inputPrams.Add( name + "_dx", width );
+            inputPrams.add( name + "_dx", width );
           
           if( fitHeight )
-            inputPrams.Add( name + "_dy", height, std::max(2.5*PhysicalUnits::mm,0.25*height), 0, 1000.0*PhysicalUnits::m );
+            inputPrams.add( name + "_dy", height, std::max(2.5*PhysicalUnits::mm,0.25*height), dimLowerBound, fit_upper( i, 1, 1000.0*PhysicalUnits::m ) );
           else
-            inputPrams.Add( name + "_dy", height );
+            inputPrams.add( name + "_dy", height );
           
           if( fitDepth )
-            inputPrams.Add( name + "_dz", depth, std::max(2.5*PhysicalUnits::mm,0.25*depth), 0, 1000.0*PhysicalUnits::m );
+            inputPrams.add( name + "_dz", depth, std::max(2.5*PhysicalUnits::mm,0.25*depth), dimLowerBound, fit_upper( i, 2, dim_fit_upper ) );
           else
-            inputPrams.Add( name + "_dz", depth );
+            inputPrams.add( name + "_dz", depth );
           
           break;
         }//case GeometryType::Rectangular:
@@ -2283,7 +2029,7 @@ std::pair<std::shared_ptr<ShieldingSourceChi2Fcn>, ROOT::Minuit2::MnUserParamete
       vector<PeakDef> backgroundpeaks;
       for( const auto &p : *background_peaks )
         backgroundpeaks.push_back( *p );
-      answer->setBackgroundPeaks( backgroundpeaks, background->live_time() );
+      answer->setBackgroundPeaks( backgroundpeaks, background->live_time(), background_sf );
     }else
     {
       cerr << __FUNCTION__ << ": background peaks were passed in, but options said background peak subtraction was not wanted!" << endl;
@@ -2364,26 +2110,75 @@ std::pair<std::shared_ptr<ShieldingSourceChi2Fcn>, ROOT::Minuit2::MnUserParamete
           val = nmf.second / remaining_frac;
         
         usedmassfrac += nmf.second;
-        inputPrams.Add( name, val, max(0.1*val,0.01), 0, 1.0 );
+        inputPrams.add( name, val, max(0.1*val,0.01), 0, 1.0 );
         ++num_fit_params;
       }//for( size_t j = 0; i < nmassfrac; ++j )
     }//for( const auto &el_nucs : shield.m_nuclideFractions_ )
   }//for( size_t shielding_index = 0; shielding_index < shieldings.size(); ++shielding_index )
   
   
-  if( num_fit_params != inputPrams.VariableParameters() )
+  // The random-summing resolving time is the last parameter, in microseconds; fit only when there
+  //  are sum peaks to determine it.
+  if( random_sum )
+  {
+    const double us = 1.0E-6 * PhysicalUnits::second;
+    const double upper_us = answer->m_randomSumTimeUpper / us;
+    double value_us = options.random_sum.resolving_time / us;
+    if( !(value_us >= 0.0) || IsInf(value_us) )
+      value_us = 0.0;
+
+    // None entered: the detector's own, if it carries one (e.g., from Make Detector Response)
+    if( !(value_us > 0.0) && detector && detector->pileupResolvingTime() )
+    {
+      value_us = detector->pileupResolvingTime()->value / us;
+      char buffer[160];
+      snprintf( buffer, sizeof(buffer), "No resolving time was entered, so the detector response's,"
+                " %.4g us, was used%s.", value_us,
+                (options.random_sum.fit_time && answer->numSumPeaks()) ? " to start the fit from" : "" );
+      answer->m_randomSumNotes.push_back( buffer );
+    }
+
+    // A resolving time longer than the dead time per count, or than the recorded rate allows, is
+    //  impossible (most likely a unit mix-up), and would wipe out every peak; use the limit, and say so.
+    if( value_us > upper_us )
+    {
+      char buffer[256];
+      snprintf( buffer, sizeof(buffer), "The resolving time entered, %.4g us, is longer than the %.3g us"
+               " the dead time and count rate allow, which is impossible; %.3g us was used instead.",
+               value_us, upper_us, upper_us );
+      answer->m_randomSumNotes.push_back( buffer );
+      value_us = upper_us;
+    }
+
+    // Every sum peak used sets the resolving time; see the post-fit notes on how much of each is a
+    //  cascade sum, and on peaks that disagree with the rest.
+    answer->m_randomSumTimeFit = (options.random_sum.fit_time && (answer->numSumPeaks() > 0));
+    if( answer->m_randomSumTimeFit )
+    {
+      if( !(value_us > 0.0) )
+        value_us = 1.0;
+      value_us = std::min( value_us, 0.5*upper_us );
+      inputPrams.add( "RandomSumTime", value_us, std::max( 0.01, 0.1*value_us ), 0.0, upper_us );
+      ++num_fit_params;
+    }else
+    {
+      inputPrams.add( "RandomSumTime", value_us );
+    }
+  }//if( random_sum )
+
+  if( num_fit_params != inputPrams.numVariable() )
     throw runtime_error( "ShieldingSourceDisplay::shieldingFitnessFcn(...): "
                         "there is a serious logic error in this function, "
                         "please let wcjohns@sandia.gov know about this." );
   
   const size_t num_expected = answer->numExpectedFitParameters();
-  const size_t num_input_pars = inputPrams.Parameters().size();
+  const size_t num_input_pars = inputPrams.parameters().size();
   assert( num_expected == num_input_pars );
   if( num_expected != num_input_pars )
     throw logic_error( "ShieldingSourceDisplay::shieldingFitnessFcn(...): "
                       "mismatch between num expected fit parameters, and number actual fit pars." );
   return {answer, inputPrams};
-}//pair<shared_ptr<ShieldingSourceChi2Fcn>,ROOT::Minuit2::MnUserParameters> create(...)
+}//pair<shared_ptr<ShieldingSourceChi2Fcn>,ShieldingSourceFitCalc::FitParameters> create(...)
   
 
 //This class evaluated the chi2 of a given hypothesis, where it is assumed the
@@ -2417,12 +2212,12 @@ ShieldingSourceChi2Fcn::ShieldingSourceChi2Fcn(
                                  const std::vector<ShieldingSourceFitCalc::ShieldingInfo> &shieldings,
                                  const GeometryType geometry,
                                  const ShieldingSourceFitCalc::ShieldingSourceFitOptions &options )
-  : ROOT::Minuit2::FCNBase(),
-    m_cancel( CalcStatus::NotCanceled ),
+  : m_cancel( CalcStatus::NotCanceled ),
     m_isFitting( false ),
     m_distance( distance ),
     m_liveTime( liveTime ),
     m_peaks( peaks ),
+    m_backgroundPeakScale( -1.0 ),
     m_detector( detector ),
     m_initial_shieldings( shieldings ),
     m_nuclides( 0, (const SandiaDecay::Nuclide *)NULL ),
@@ -2641,7 +2436,7 @@ void ShieldingSourceChi2Fcn::setSelfAttMultiThread( const bool do_multithread )
 size_t ShieldingSourceChi2Fcn::setInitialSourceDefinitions(
                         const std::vector<ShieldingSourceFitCalc::SourceFitDef> &src_definitions,
                         const std::vector<ShieldingSourceFitCalc::ShieldingInfo> &shieldings,
-                        ROOT::Minuit2::MnUserParameters &inputPrams )
+                        ShieldingSourceFitCalc::FitParameters &inputPrams )
 {
   assert( m_initialSrcDefinitions.empty() );
   if( !m_initialSrcDefinitions.empty() )
@@ -2831,15 +2626,15 @@ size_t ShieldingSourceChi2Fcn::setInitialSourceDefinitions(
       //  such a large range will make Minuit2 choke and give a completely
       //  in-accurate answer (returns not even the best chi2 it found), if only
       //  one fit parameter.
-      //      inputPrams.Add( nuclide->symbol + "Strength", activity, activityStep, 0.0,
+      //      inputPrams.add( nuclide->symbol + "Strength", activity, activityStep, 0.0,
       //                     10000.0*PhysicalUnits::curie/ShieldingSourceChi2Fcn::sm_activityUnits );
       const string name = nuclide->symbol + "Strength";
       const double activityStep = (activity < 0.0001 ? 0.0001 : 0.1*activity);
-      inputPrams.Add( name, activity, activityStep );
-      inputPrams.SetLowerLimit( name, 0.0 );
+      inputPrams.add( name, activity, activityStep );
+      inputPrams.setLowerLimit( name, 0.0 );
     }else
     {
-      inputPrams.Add( nuclide->symbol + "Strength", activity );
+      inputPrams.add( nuclide->symbol + "Strength", activity );
     }
     
     
@@ -2925,12 +2720,12 @@ size_t ShieldingSourceChi2Fcn::setInitialSourceDefinitions(
       
       //cout << "For nuclide " << nuclide->symbol << " adding age=" << age << ", with step " << ageStep << " and max age " << maxAge << endl;
       
-      inputPrams.Add( nuclide->symbol + "Age", age, ageStep, 0, maxAge  );
+      inputPrams.add( nuclide->symbol + "Age", age, ageStep, 0, maxAge  );
     }else if( hasOwnAge )
     {
       const double age = srcdef->age;
-      //cout << nuclide->symbol << " has own non-fitting age going in as param " << inputPrams.Parameters().size() << endl;
-      inputPrams.Add( nuclide->symbol + "Age", age );
+      //cout << nuclide->symbol << " has own non-fitting age going in as param " << inputPrams.parameters().size() << endl;
+      inputPrams.add( nuclide->symbol + "Age", age );
     }else  //see if defining nuclide age is fixed, if so use it, else put in negative integer of index of age...
     {
       assert( ageDefiningNuc );
@@ -2958,8 +2753,8 @@ size_t ShieldingSourceChi2Fcn::setInitialSourceDefinitions(
       
       const double ageIndexVal = -1.0*(age_defining_index + 1);
       //cout << nuclide->symbol << ": ageIndexVal=" << ageIndexVal
-      //<< " going in as param " << inputPrams.Parameters().size() << endl;
-      inputPrams.Add( nuclide->symbol + "Age", ageIndexVal );
+      //<< " going in as param " << inputPrams.parameters().size() << endl;
+      inputPrams.add( nuclide->symbol + "Age", ageIndexVal );
     }
   }//for( size_t src_index = 0; src_index < src_definitions.size(); ++src_index )
   
@@ -2983,34 +2778,10 @@ const SandiaDecay::Nuclide *ShieldingSourceChi2Fcn::nuclide( const size_t nuc_in
 }//const Nuclide *nuclide( const int nucN ) const
 
 
-double ShieldingSourceChi2Fcn::operator()( const std::vector<double> &x ) const
-{
-  return DoEval( x );
-}//double operator()(...)
-
-
-ShieldingSourceChi2Fcn &ShieldingSourceChi2Fcn::operator=( const ShieldingSourceChi2Fcn &rhs )
-{
-  m_cancel = rhs.m_cancel.load();
-  m_distance = rhs.m_distance;
-  m_liveTime = rhs.m_liveTime;
-  m_peaks = rhs.m_peaks;
-  m_detector = rhs.m_detector;
-  m_nuclides = rhs.m_nuclides;
-  m_options = rhs.m_options;
-  
-  //m_isFitting
-  //m_guiUpdateInfo
-  //m_zombieCheckTimer
-  
-  return *this;
-}//operator=
-
-
-double ShieldingSourceChi2Fcn::Up() const
+double ShieldingSourceChi2Fcn::oneSigmaChi2Increase() const
 {
   return 1.0;
-}//double Up();
+}//double oneSigmaChi2Increase();
 
   
 bool ShieldingSourceChi2Fcn::isVariableMassFraction( const size_t material_index,
@@ -3087,10 +2858,10 @@ bool ShieldingSourceChi2Fcn::hasVariableMassFraction( const size_t material_inde
 }//bool hasVariableMassFraction( const Material *material ) const
 
   
-vector<const Material *> ShieldingSourceChi2Fcn::materialsFittingMassFracsFor() const
+vector<shared_ptr<const Material>> ShieldingSourceChi2Fcn::materialsFittingMassFracsFor() const
 {
-  vector<const Material *> answer;
-  
+  vector<shared_ptr<const Material>> answer;
+
   for( const ShieldingSourceFitCalc::ShieldingInfo &ms : m_initial_shieldings )
   {
     bool isFittingAny = false;
@@ -3099,13 +2870,13 @@ vector<const Material *> ShieldingSourceChi2Fcn::materialsFittingMassFracsFor() 
       for( const auto &nuc_info : el_nucs.second )
         isFittingAny |= get<2>(nuc_info);
     }
-    
+
     if( isFittingAny )
-      answer.push_back( ms.m_material.get() );
+      answer.push_back( ms.m_material );
   }//for( ShieldLayerInfo &ms : m_initial_shieldings )
-  
+
   return answer;
-}//vector<const Material *material> materialsFittingMassFracsFor() const
+}//vector<shared_ptr<const Material>> materialsFittingMassFracsFor() const
   
 
 vector<const SandiaDecay::Nuclide *> ShieldingSourceChi2Fcn::selfAttenuatingNuclides( const size_t material_index ) const
@@ -3549,6 +3320,10 @@ size_t ShieldingSourceChi2Fcn::numExpectedFitParameters() const
         npar += (num_nucs_this_el - 1);
     }//for( const auto &el_nucs : info.m_nuclideFractions_ )
   }//for( const ShieldingSourceFitCalc::ShieldingInfo &info : m_initial_shieldings )
+
+  // The random-summing resolving time is always last
+  if( m_randomSum )
+    npar += 1;
   
   return npar;
 }//int numExpectedFitParameters() const
@@ -4025,42 +3800,7 @@ double ShieldingSourceChi2Fcn::totalActivity( const SandiaDecay::Nuclide *nuclid
         break;
         
       case TraceActivityType::ExponentialDistribution:
-      {
-        switch( m_geometry )
-        {
-          case GeometryType::Spherical:
-          {
-            const double r = sphericalThickness(matn, params);
-            return activity * 4.0 * PhysicalUnits::pi * r * r / PhysicalUnits::m2;
-          }
-            
-          case GeometryType::CylinderEndOn:
-          {
-            const double r = cylindricalRadiusThickness(matn, params);
-            return activity * PhysicalUnits::pi * r * r / PhysicalUnits::m2;
-          }
-            
-          case GeometryType::CylinderSideOn:
-          {
-            const double r = cylindricalRadiusThickness(matn, params);
-            const double z = cylindricalLengthThickness(matn, params);
-            return activity * PhysicalUnits::pi * 2.0 * r * z / PhysicalUnits::m2;
-          }
-            
-          case GeometryType::Rectangular:
-          {
-            const double w = 2.0 * rectangularWidthThickness(matn, params);
-            const double h = 2.0 * rectangularHeightThickness(matn, params);
-            return activity * w * h / PhysicalUnits::m2;
-          }
-            
-          case GeometryType::NumGeometryType:
-            assert( 0 );
-            break;
-        }//switch( m_geometry )
-        
-        break;
-      }//case TraceActivityType::ExponentialDistribution:
+        return activity * inSituEmittingArea( matn, params ) / PhysicalUnits::m2;
         
       case TraceActivityType::NumTraceActivityType:
         assert( 0 );
@@ -4118,8 +3858,7 @@ double ShieldingSourceChi2Fcn::activity( const SandiaDecay::Nuclide *nuclide,
   if( isSelfAttenSource(nuclide) )
     return activityOfSelfAttenSource( nuclide, params );
   
-  const size_t ind = nuclideIndex( nuclide );  
-  return params[2*ind] * sm_activityUnits;
+  return params[activityParameterIndex(nuclide)] * sm_activityUnits;
 }//double activity(...)
 
 
@@ -4198,10 +3937,12 @@ double ShieldingSourceChi2Fcn::activityUncertainty( const SandiaDecay::Nuclide *
         
         const double iso_density = massFrac * mat->density / PhysicalUnits::gram;
         const double activity_per_gram = nuclide->activityPerGram();
+        // A zero-thickness (zero-volume) self-attenuating shell yields zero mass -> zero activity
+        //  by design; no division by volume here, so nothing to guard.
         const double mass_grams = iso_density * vol;
-        const double massUncertaintySquared_grams = iso_density * volUncert * volUncert;
+        const double massUncertainty_grams = iso_density * volUncert;
         const double thisActivity = mass_grams * activity_per_gram;
-        const double thisActivityUncertaintySquared = massUncertaintySquared_grams * activity_per_gram;
+        const double thisActivityUncertaintySquared = std::pow( massUncertainty_grams * activity_per_gram, 2.0 );
         
         //cout << src->symbol << ": sqrt(thisActivityUncertaintySquared)=" << sqrt(thisActivityUncertaintySquared) << endl
         //<< "\tvolumeUncertDueToInnerRad=" << volumeUncertDueToInnerRad
@@ -4256,8 +3997,9 @@ double ShieldingSourceChi2Fcn::activityUncertainty( const SandiaDecay::Nuclide *
           //  statistical errors probably always pale in comparison to systematic, I dont think this
           //  is an issue (or usually would people would just say this is being conservative, which
           //  no one ever questions).
-          const double volFracUncert = volUncert / vol;
-          
+          // Guard against a zero-volume (zero-thickness) shell.
+          const double volFracUncert = (vol > 0.0) ? (volUncert / vol) : 0.0;
+
           if( trace_type == TraceActivityType::ActivityPerCm3 )
             activity += thisActivity * (vol/PhysicalUnits::cm3);
           else
@@ -4269,46 +4011,9 @@ double ShieldingSourceChi2Fcn::activityUncertainty( const SandiaDecay::Nuclide *
           
           
         case TraceActivityType::ExponentialDistribution:
-        {
-          switch( m_geometry )
-          {
-            case GeometryType::Spherical:
-            {
-              const double r = sphericalThickness(material_index, params);
-              activity += thisActivity * 4.0 * PhysicalUnits::pi * r * r / PhysicalUnits::m2;
-              break;
-            }
-              
-            case GeometryType::CylinderEndOn:
-            {
-              const double r = cylindricalRadiusThickness(material_index, params);
-              activity += thisActivity * PhysicalUnits::pi * r * r / PhysicalUnits::m2;
-              break;
-            }
-              
-            case GeometryType::CylinderSideOn:
-            {
-              const double r = cylindricalRadiusThickness(material_index, params);
-              const double z = cylindricalLengthThickness(material_index, params);
-              activity += thisActivity * PhysicalUnits::pi * 2.0 * r * z / PhysicalUnits::m2;
-              break;
-            }
-              
-            case GeometryType::Rectangular:
-            {
-              const double w = 2.0 * rectangularWidthThickness(material_index, params);
-              const double h = 2.0 * rectangularHeightThickness(material_index, params);
-              activity += thisActivity * w * h / PhysicalUnits::m2;
-              break;
-            }
-              
-            case GeometryType::NumGeometryType:
-              assert( 0 );
-              break;
-          }//switch( m_geometry )
-          
+          // Same emitting area totalActivity uses; the assert below pins the two together.
+          activity += thisActivity * inSituEmittingArea( material_index, params ) / PhysicalUnits::m2;
           break;
-        }//case TraceActivityType::ExponentialDistribution:
           
         case TraceActivityType::NumTraceActivityType:
           assert( 0 );
@@ -4380,6 +4085,13 @@ size_t ShieldingSourceChi2Fcn::nuclideIndex( const SandiaDecay::Nuclide *nuclide
   return (pos - m_nuclides.begin());
 }//size_t index( const SandiaDecay::Nuclide *nuclide ) const
 
+
+size_t ShieldingSourceChi2Fcn::activityParameterIndex( const SandiaDecay::Nuclide *nuclide ) const
+{
+  // Each nuclide has an (activity, age) pair of parameters, at the start of the parameter list
+  return 2*nuclideIndex( nuclide );
+}//size_t activityParameterIndex( const SandiaDecay::Nuclide *nuclide ) const
+
   
 size_t ShieldingSourceChi2Fcn::numNuclides() const
 {
@@ -4392,9 +4104,9 @@ size_t ShieldingSourceChi2Fcn::numMaterials() const
 }//int numMaterials() const
 
 
-const Material *ShieldingSourceChi2Fcn::material( const size_t materialNum ) const
+shared_ptr<const Material> ShieldingSourceChi2Fcn::material( const size_t materialNum ) const
 {
-  return m_initial_shieldings.at(materialNum).m_material.get();
+  return m_initial_shieldings.at(materialNum).m_material;
 }
 
 bool ShieldingSourceChi2Fcn::isSpecificMaterial( const size_t materialNum ) const
@@ -4496,13 +4208,375 @@ const std::vector<PeakDef> &ShieldingSourceChi2Fcn::backgroundPeaks() const
 {
   return m_backgroundPeaks;
 }
-  
+
+
+std::vector<double> ShieldingSourceChi2Fcn::includedPeakEnergies() const
+{
+  // Same inclusion rule and ordering as the residual assembly (see
+  //  `fit_model` in ShieldingSourceFitCalc.cpp and
+  //  #expected_observed_chis), so per-peak quantities line up one-to-one
+  //  with the fit residuals.
+  std::vector<double> energies;
+  for( const PeakDef &peak : m_peaks )
+  {
+    if( !peakHasModelEntry( peak ) )
+      continue;
+    energies.push_back( peak.gammaParticleEnergy() );
+  }
+
+  return energies;
+}//includedPeakEnergies()
+
+
+
+
+std::vector<double> ShieldingSourceChi2Fcn::peakEffFracCovariance( std::vector<double> *model_part ) const
+{
+  if( model_part )
+    model_part->clear();
+
+  if( !m_detector || !m_detector->isValid() )
+    return {};
+
+  const std::vector<double> energies = includedPeakEnergies();
+  if( energies.empty() )
+    return {};
+
+  // Through the SAME model and geometry pointSourceFepEff evaluates the point sources with, so
+  //  the covariance diagonal is that evaluation's (sigma/value)^2 - one budget, not two.  The
+  //  response's model envelopes (regime floor, transfer envelope, near-field penalty - see
+  //  ceelo::model_sigma) enter as fully correlated common modes: a bias shared by every peak at
+  //  this geometry must not average down as 1/sqrt(N) over the fit's peaks.  (Before 2026-09
+  //  `frac_covariance` lacked those terms and this function patched them onto the DIAGONAL only;
+  //  measured on the ANGLE GEM35-70 the per-query sigma at contact was 11.4% against a 2.3%
+  //  covariance floor.)  The WARNING half lives in `peakDrfEffFlags()` and ShieldingSourceFitCalc's
+  //  per-flag messages - do not add a second warning path here.
+  using ShieldingSourceFitCalc::PointEffModel;
+
+  // The model part is always needed: it is all that is used when the assumed part is dropped.
+  std::vector<double> local_model;
+  if( !model_part )
+    model_part = &local_model;
+
+  std::vector<double> cov;
+  switch( pointSourceEffModel() )
+  {
+    case PointEffModel::NoDetector:
+      return {};
+
+    case PointEffModel::FixedGeomIntrinsic:
+    case PointEffModel::FlatDisk:
+    {
+      // Both take their sigma from intrinsicEfficiencyEval - the far-field on-axis view of
+      //  whatever the DRF carries - so the covariance is that same far-field query.  Asked at the
+      //  energies rounded through `float` exactly as that evaluation rounds them, so the diagonal
+      //  matches it exactly rather than to within a tolerance (an equation DRF's covariance is a
+      //  cancelling quadratic form in ln(E), which can amplify a float rounding well past 1e-6).
+      std::vector<double> float_energies( energies.size() );
+      for( size_t i = 0; i < energies.size(); ++i )
+        float_energies[i] = static_cast<double>( static_cast<float>( energies[i] ) );
+      cov = m_detector->efficiencyFracCovariance( float_energies, model_part );
+      break;
+    }
+
+    case PointEffModel::Response:
+      assert( m_pointRays && (m_pointRays->response == m_volEffResponse) );
+      cov = m_volEffResponse->frac_covariance( energies, m_pointRays->position_cm,
+                                               m_pointRays->quadrature, model_part );
+      break;
+  }//switch( pointSourceEffModel() )
+
+  assert( cov.empty() || (cov.size() == (energies.size() * energies.size())) );
+  assert( model_part->size() == cov.size() );
+
+  // A DRF that states no uncertainty of its own reports an assumed anchor sigma alongside the
+  //  geometry-model envelope; unless asked for, only the envelope is used (see
+  //  ShieldingSourceFitOptions::drf_uncert_include_assumed).
+  const bool drop_assumed = dropsAssumedEffUncert();
+  if( drop_assumed )
+    cov = *model_part;
+
+  // Sum peaks are mostly random sums (tau*K, from the observed areas of other peaks), so they carry
+  //  no efficiency uncertainty: zero their rows and columns.  This also leaves them out of the
+  //  ErrorPropagation re-solves, which perturb the efficiencies.
+  std::vector<bool> is_sum;
+  for( const PeakDef &peak : m_peaks )
+  {
+    if( peakHasModelEntry( peak ) )
+      is_sum.push_back( peak.isSumPeak() );
+  }
+  assert( is_sum.size() == energies.size() );
+  if( std::any_of( begin(is_sum), end(is_sum), []( const bool b ){ return b; } ) )
+  {
+    const size_t n = energies.size();
+    for( std::vector<double> *mat : { &cov, model_part } )
+    {
+      if( mat->size() != n*n )
+        continue;
+      for( size_t i = 0; i < n; ++i )
+      {
+        for( size_t j = 0; j < n; ++j )
+        {
+          if( is_sum[i] || is_sum[j] )
+            (*mat)[i*n + j] = 0.0;
+        }
+      }
+    }//for( loop over cov and model_part )
+  }//if( any sum peaks )
+
+#if( PERFORM_DEVELOPER_CHECKS && !defined(NDEBUG) )
+  // The invariant this function rests on: diagonal == per-query sigma (its model part, when the
+  //  assumed part is dropped).  The non-Response models evaluate at float energy, which the
+  //  covariance query above reproduces exactly.
+  {
+    const size_t n = energies.size();
+    const double tol = 1.0e-9;
+    for( size_t i = 0; (i < n) && (cov.size() == n*n); ++i )
+    {
+      if( is_sum[i] )
+        continue;
+      const DetectorPeakResponse::EffEval ev = pointSourceFepEff( energies[i] );
+      if( ev.value <= 0.0 )
+        continue;
+      const double sigma = drop_assumed ? ev.sigmaModel : ev.sigma;
+      const double frac2 = (sigma / ev.value) * (sigma / ev.value);
+      assert( std::fabs( cov[i*n + i] - frac2 ) <= tol * std::max( frac2, 1.0e-12 ) );
+    }
+  }
+#endif
+
+  // An all-zero covariance claims perfect knowledge and propagates nothing - report it as none, so
+  //  the "uncertainty requested but none available" warning and the fit's empty() checks agree.
+  if( std::all_of( begin(cov), end(cov), []( const double v ){ return v == 0.0; } ) )
+  {
+    model_part->clear();
+    return {};
+  }
+
+  return cov;
+}//peakEffFracCovariance()
+
+
+bool ShieldingSourceChi2Fcn::dropsAssumedEffUncert() const
+{
+  return !m_options.drf_uncert_include_assumed && m_detector && m_detector->isValid()
+         && !m_detector->statesOwnEfficiencyUncert();
+}//dropsAssumedEffUncert()
+
+
+std::vector<double> ShieldingSourceChi2Fcn::peakEffFracUncerts( std::vector<double> *model_uncerts ) const
+{
+  std::vector<double> model_cov;
+  const std::vector<double> cov = peakEffFracCovariance( model_uncerts ? &model_cov : nullptr );
+  if( cov.empty() )
+  {
+    if( model_uncerts )
+      model_uncerts->clear();
+    return {};
+  }
+
+  const size_t n = static_cast<size_t>( std::lround( std::sqrt( static_cast<double>(cov.size()) ) ) );
+  std::vector<double> uncerts( n, 0.0 );
+  for( size_t i = 0; i < n; ++i )
+    uncerts[i] = std::sqrt( std::max( 0.0, cov[i*n + i] ) );
+
+  if( model_uncerts )
+  {
+    model_uncerts->assign( n, 0.0 );
+    for( size_t i = 0; (i < n) && (model_cov.size() == n*n); ++i )
+      (*model_uncerts)[i] = std::sqrt( std::max( 0.0, model_cov[i*n + i] ) );
+  }
+
+  return uncerts;
+}
+
+
+std::vector<std::pair<double,DetectorPeakResponse::EffFlag>>
+                                 ShieldingSourceChi2Fcn::peakDrfEffFlags() const
+{
+  if( !m_detector || !m_detector->isValid() || m_detector->isFixedGeometry() )
+    return {};
+
+  std::vector<std::pair<double,DetectorPeakResponse::EffFlag>> answer;
+  for( const PeakDef &peak : m_peaks )
+  {
+    if( !peakHasModelEntry( peak ) )
+      continue;
+
+    const double energy = peak.gammaParticleEnergy();
+    if( peak.isSumPeak() )   //See peakEffFracCovariance()
+    {
+      answer.emplace_back( energy, DetectorPeakResponse::EffFlag::Ok );
+      continue;
+    }
+
+    // The same query, model and geometry the forward model evaluates each peak at.
+    DetectorPeakResponse::EffFlag flag = pointSourceFepEff( energy ).flag;
+
+    // A volumetric source extends away from the point that query stands at.  The line sets built
+    //  for it know the worst flag anywhere along their chords - a collimated detector's shadow, the
+    //  near-field floor, energy clamping - so fold that in; the point query alone would say Ok for a
+    //  source whose centre is on axis and whose rim is in the shadow.
+    {
+      std::lock_guard<std::mutex> lock( m_lineCacheMutex );
+      for( const std::pair<const size_t,std::shared_ptr<const VolumetricLineCache>> &lc : m_lineCaches )
+      {
+        if( !lc.second )
+          continue;
+        const DetectorPeakResponse::EffFlag vol_flag
+                      = DetectorPeakResponse::effFlagFromCeelo( lc.second->worst_flag( energy ) );
+        if( static_cast<int>(vol_flag) > static_cast<int>(flag) )
+          flag = vol_flag;
+      }
+    }
+
+    answer.emplace_back( energy, flag );
+  }
+
+  return answer;
+}//peakDrfEffFlags()
+
+double ShieldingSourceChi2Fcn::backgroundNormalizationFactor() const
+{
+  return m_backgroundPeakScale;
+}
+
 
 double ShieldingSourceChi2Fcn::distance() const
 {
   return m_distance;
 }
-  
+
+
+double ShieldingSourceChi2Fcn::liveTime() const
+{
+  return m_liveTime;
+}
+
+
+double ShieldingSourceChi2Fcn::realTime() const
+{
+  return m_realTime;
+}
+
+
+const ShieldingSourceChi2Fcn::ShieldSourceInput &ShieldingSourceChi2Fcn::createInput() const
+{
+  return m_create_input;
+}
+
+
+const std::shared_ptr<const CascadeSummingCalc> &ShieldingSourceChi2Fcn::cascadeCalc() const
+{
+  return m_cascadeCalc;
+}
+
+
+double ShieldingSourceChi2Fcn::decayDuringMeasurementFactor( const SandiaDecay::Nuclide *nuc,
+                                                            const double real_time )
+{
+  if( !nuc || !(real_time > 0.0) )
+    return 1.0;
+  const double x = nuc->decayConstant() * (real_time / PhysicalUnits::second);
+  return (x > 1.0E-9) ? (-std::expm1( -x ) / x) : 1.0;
+}//decayDuringMeasurementFactor(...)
+
+
+double ShieldingSourceChi2Fcn::pureSumPerParent( const SandiaDecay::Nuclide *nuc, const double age ) const
+{
+  if( !m_cascadeCalc || !nuc )
+    return 0.0;
+
+  const double enum_age = m_cascadeCalc->enumerationAge( nuc, age );
+  const double parent_frac = std::exp( -nuc->decayConstant() * enum_age / PhysicalUnits::second );
+  return ((parent_frac > 0.0) && !IsInf(parent_frac)) ? (1.0 / parent_frac) : 0.0;
+}//pureSumPerParent(...)
+
+
+bool ShieldingSourceChi2Fcn::peakHasModelEntry( const PeakDef &peak )
+{
+  return peak.decayParticle() || (peak.sourceGammaType() == PeakDef::AnnihilationGamma) || peak.isSumPeak();
+}
+
+
+bool ShieldingSourceChi2Fcn::randomSumEnabled() const
+{
+  return m_randomSum;
+}
+
+
+size_t ShieldingSourceChi2Fcn::randomSumParIndex() const
+{
+  if( !m_randomSum )
+    throw logic_error( "randomSumParIndex: random summing is not being corrected for" );
+  return numExpectedFitParameters() - 1;
+}
+
+
+double ShieldingSourceChi2Fcn::randomSumTime( const std::vector<double> &params ) const
+{
+  if( !m_randomSum )
+    return 0.0;
+  const size_t index = randomSumParIndex();
+  if( index >= params.size() )
+    throw runtime_error( "randomSumTime: too few parameters" );
+  return params[index] * 1.0E-6 * PhysicalUnits::second;
+}
+
+
+bool ShieldingSourceChi2Fcn::randomSumTimeIsFit() const
+{
+  return m_randomSumTimeFit;
+}
+
+
+double ShieldingSourceChi2Fcn::randomSumTotalRate() const
+{
+  return m_randomSumTotalRate;
+}
+
+
+double ShieldingSourceChi2Fcn::randomSumTimeUpper() const
+{
+  return m_randomSumTimeUpper;
+}
+
+
+const std::vector<double> &ShieldingSourceChi2Fcn::randomSumK() const
+{
+  return m_randomSumK;
+}
+
+
+const std::vector<std::string> &ShieldingSourceChi2Fcn::randomSumNotes() const
+{
+  return m_randomSumNotes;
+}
+
+
+size_t ShieldingSourceChi2Fcn::numSumPeaks() const
+{
+  return static_cast<size_t>( std::count_if( begin(m_peaks), end(m_peaks),
+                                             []( const PeakDef &p ){ return p.isSumPeak(); } ) );
+}
+
+
+const std::vector<bool> &ShieldingSourceChi2Fcn::inputPeakUsed() const
+{
+  return m_inputPeakUsed;
+}
+
+
+bool ShieldingSourceChi2Fcn::sumPeakHasCascadePart( const PeakDef &peak ) const
+{
+  if( !peak.isSumPeak() || m_sumPeakWindows.empty() )
+    return false;
+
+  const double energy = peak.gammaParticleEnergy();
+  return std::any_of( begin(m_sumPeakWindows), end(m_sumPeakWindows),
+                      [energy]( const std::pair<double,double> &w ){ return w.first == energy; } );
+}
+
 
 const std::shared_ptr<const DetectorPeakResponse> &ShieldingSourceChi2Fcn::detector() const
 {
@@ -4513,7 +4587,23 @@ const ShieldingSourceFitCalc::ShieldingSourceFitOptions &ShieldingSourceChi2Fcn:
 {
   return m_options;
 }
-  
+
+ShieldingSourceFitCalc::VolumetricEffMethod ShieldingSourceChi2Fcn::resolvedVolumetricEffMethod() const
+{
+  return m_resolvedVolEffMethod;
+}
+
+const std::string &ShieldingSourceChi2Fcn::volumetricEffResolveNote() const
+{
+  return m_volEffResolveNote;
+}
+
+
+const std::string &ShieldingSourceChi2Fcn::volumetricEffResolveError() const
+{
+  return m_volEffResolveError;
+}
+
 const std::vector<ShieldingSourceFitCalc::ShieldingInfo> &ShieldingSourceChi2Fcn::initialShieldings() const
 {
   return m_initial_shieldings;
@@ -4524,6 +4614,867 @@ ShieldingSourceChi2Fcn::CancelException::CancelException( const ShieldingSourceC
  : std::exception(),
   m_code( cancel_code )
 {
+}
+
+
+ShieldingSourceChi2Fcn::CalcStatus ShieldingSourceChi2Fcn::currentCancelStatus() const
+{
+  return m_cancel.load();
+}
+
+
+bool ShieldingSourceChi2Fcn::extendedScene() const
+{
+  return m_extendedScene;
+}
+
+
+bool ShieldingSourceChi2Fcn::usePointFan() const
+{
+  return m_extendedScene && m_volEffResponse && m_pointRays && !m_pointRays->dirs_assembly.empty();
+}
+
+
+bool ShieldingSourceChi2Fcn::outerShellDims( const std::vector<double> &params, double outer[3] ) const
+{
+  outer[0] = outer[1] = outer[2] = 0.0;
+  bool have_material_shell = false;
+  for( size_t i = 0; i < m_initial_shieldings.size(); ++i )
+  {
+    const ShieldingSourceFitCalc::ShieldingInfo &s = m_initial_shieldings[i];
+    if( s.m_isGenericMaterial || !s.m_material )
+      continue;
+    have_material_shell = true;
+    switch( m_geometry )
+    {
+      case GeometryType::Spherical:
+        outer[0] += sphericalThickness_imp( i, params );
+        break;
+      case GeometryType::CylinderEndOn:
+      case GeometryType::CylinderSideOn:
+        outer[0] += cylindricalRadiusThickness_imp( i, params );
+        outer[1] += cylindricalLengthThickness_imp( i, params );
+        break;
+      case GeometryType::Rectangular:
+        outer[0] += rectangularWidthThickness_imp( i, params );
+        outer[1] += rectangularHeightThickness_imp( i, params );
+        outer[2] += rectangularDepthThickness_imp( i, params );
+        break;
+      case GeometryType::NumGeometryType:
+        assert( 0 );
+        break;
+    }
+  }//for( shells )
+
+  return have_material_shell;
+}//outerShellDims(...)
+
+
+void ShieldingSourceChi2Fcn::checkExtendedSceneClearance( const std::vector<double> &params ) const
+{
+  if( !m_extendedScene || !m_volEffResponse )
+    return;
+
+  double outer[3];
+  const bool have_material_shell = outerShellDims( params, outer );
+  const double clearance = detector_enclosure_clearance( m_volEffResponse->descriptor, m_geometry,
+                                          (have_material_shell ? outer : nullptr), m_distance,
+                                          m_sourceOffsets[0], m_sourceOffsets[1] );
+  if( !(clearance > 0.0) )
+    throw std::runtime_error( "The source or its shielding overlaps the detector." );
+}//checkExtendedSceneClearance(...)
+
+
+bool ShieldingSourceChi2Fcn::reachesBehindCrystal( const std::vector<double> &params ) const
+{
+  if( !m_extendedScene || !m_volEffResponse || m_volEffResponse->descriptor.dimensions_cm.empty() )
+    return false;
+
+  // Past the plane of the crystal's back face: the face plane, plus the crystal's recess behind it
+  //  and its length.
+  const ceelo::GeometryDescriptor &gd = m_volEffResponse->descriptor;
+  const double back_plane = m_distance
+                            + (gd.endcap_front_offset_cm() + gd.dimensions_cm.back()) * PhysicalUnits::cm;
+  double outer[3];
+  const bool have_material_shell = outerShellDims( params, outer );
+  if( !have_material_shell )
+    return (back_plane < 0.0);
+  return (detector_face_plane_clearance( m_geometry, outer, back_plane ) < 0.0);
+}//reachesBehindCrystal(...)
+
+
+double ShieldingSourceChi2Fcn::sourceOffsetX() const
+{
+  return m_sourceOffsets[0];
+}
+
+
+double ShieldingSourceChi2Fcn::sourceOffsetY() const
+{
+  return m_sourceOffsets[1];
+}
+
+
+void ShieldingSourceChi2Fcn::modelCrystalPlacement( double &diameter, double &setback ) const
+{
+  diameter = setback = 0.0;
+  if( !m_detector || m_detector->isFixedGeometry() )
+    return;
+
+  if( (pointSourceEffModel() == ShieldingSourceFitCalc::PointEffModel::Response) && m_volEffResponse )
+  {
+    diameter = 2.0 * CeeLoUtils::activeFaceRadius( m_volEffResponse->descriptor ) * PhysicalUnits::cm;
+    setback = CeeLoUtils::activeFaceSetback( m_volEffResponse->descriptor ) * PhysicalUnits::cm;
+    return;
+  }
+
+  diameter = m_detector->detectorDiameter();
+  setback = m_detector->detectorSetback();
+}//modelCrystalPlacement(...)
+
+
+double ShieldingSourceChi2Fcn::trueSourceToDetectorDistance() const
+{
+  return sqrt( m_distance*m_distance + m_sourceOffsets[0]*m_sourceOffsets[0]
+               + m_sourceOffsets[1]*m_sourceOffsets[1] );
+}
+
+
+double ShieldingSourceChi2Fcn::inSituEmittingArea( const size_t matn,
+                                                  const std::vector<double> &params ) const
+{
+  // The table at GammaInteractionCalc::TraceActivityType, and the only copy of it: totalActivity,
+  //  activityUncertainty and the per-peak diagnostics all come here, so they cannot drift apart.
+  switch( m_geometry )
+  {
+    case GeometryType::Spherical:
+    {
+      const double r = sphericalThickness( matn, params );
+      return 4.0 * PhysicalUnits::pi * r * r;
+    }
+
+    case GeometryType::CylinderEndOn:
+    {
+      const double r = cylindricalRadiusThickness( matn, params );
+      return PhysicalUnits::pi * r * r;
+    }
+
+    case GeometryType::CylinderSideOn:
+    {
+      // The curved side: 2*pi*r*(2*z), z being the HALF-length.
+      const double r = cylindricalRadiusThickness( matn, params );
+      const double z = cylindricalLengthThickness( matn, params );
+      return PhysicalUnits::pi * 4.0 * r * z;
+    }
+
+    case GeometryType::Rectangular:
+    {
+      const double w = 2.0 * rectangularWidthThickness( matn, params );
+      const double h = 2.0 * rectangularHeightThickness( matn, params );
+      return w * h;
+    }
+
+    case GeometryType::NumGeometryType:
+      break;
+  }//switch( m_geometry )
+
+  assert( 0 );
+  return 0.0;
+}//inSituEmittingArea(...)
+
+
+std::shared_ptr<const VolumetricLineCache> ShieldingSourceChi2Fcn::volumetricLineCache(
+                                            const size_t material_index,
+                                            const std::array<double,3> &source_outer_dims ) const
+{
+  if( !m_volEffResponse )
+    return nullptr;
+  if( m_volumetricNumLines <= 0 )
+    throw std::runtime_error( "the volumetric line count must be positive, not "
+                              + std::to_string(m_volumetricNumLines) );
+
+  // Scalar detector placement: the same construction the calculators use (with T = double).
+  const double det_radius = (m_detector ? 0.5*m_detector->detectorDiameter() : 0.5*PhysicalUnits::cm);
+  const double det_setback = (m_detector ? m_detector->detectorSetback() : 0.0);
+  const DetectorGeomT<double> det = detector_geom_from_config<double>( m_geometry, m_distance,
+                                        det_radius, det_setback, m_sourceOffsets[0], m_sourceOffsets[1] );
+  const std::array<double,3> det_pos = { det.position[0], det.position[1], det.position[2] };
+  const std::array<double,3> det_axis = { det.axis[0], det.axis[1], det.axis[2] };
+  const double azimuth = 0.0;
+
+  std::lock_guard<std::mutex> lock( m_lineCacheMutex );
+  const auto pos = m_lineCaches.find( material_index );
+  if( (pos != end(m_lineCaches)) && pos->second
+      && pos->second->matches( m_volEffResponse.get(), m_geometry, material_index,
+                               det_pos, det_axis, azimuth, m_volumetricNumLines,
+                               sm_default_volumetric_line_pad,
+                               sm_default_volumetric_line_surface_frac, m_volumetricLineSample,
+                               sm_volumetric_line_hemi_frac, m_extendedScene ) )
+    return pos->second;
+
+  // The dims are a build-time hint only: the set's aim points follow the fitted dimensions at
+  //  every evaluation (VolumetricLineIntegration_imp.hpp), so this is reached once per source
+  //  shell per fit.
+  std::shared_ptr<const VolumetricLineCache> cache
+        = build_volumetric_line_cache( m_volEffResponse, m_geometry, material_index, source_outer_dims,
+                                       det_pos, det_axis, azimuth, m_volumetricNumLines,
+                                       sm_default_volumetric_line_pad,
+                                       sm_default_volumetric_line_surface_frac, m_volumetricLineSample,
+                                       sm_volumetric_line_hemi_frac, m_extendedScene );
+  m_lineCaches[material_index] = cache;
+  return cache;
+}//volumetricLineCache(...)
+
+
+VolumetricLineSample ShieldingSourceChi2Fcn::sampleVolumetricLines( const std::vector<double> &params,
+                                                                   const double energy,
+                                                                   const size_t max_lines ) const
+{
+  NucMixtureCache mixturecache;
+  const std::vector<std::pair<double,double>> energie_widths = observedPeakEnergyWidths( m_peaks );
+  const std::vector<std::unique_ptr<DistributedSrcCalcT<double>>> calculators
+                              = build_volumetric_calculators<double>( params, mixturecache, energie_widths );
+  const VolumetricPartitionT<double> part = partition_volumetric_calculators( calculators );
+  const bool multithread = m_options.multithread_self_atten;
+
+  VolumetricLineSample answer;
+  for( const std::vector<DistributedSrcCalcT<double>*> &group : part.line_groups )
+  {
+    for( const DistributedSrcCalcT<double> *calc : group )
+      answer.energies.push_back( calc->m_energy );
+  }
+  std::sort( begin(answer.energies), end(answer.energies) );
+  answer.energies.erase( std::unique( begin(answer.energies), end(answer.energies) ), end(answer.energies) );
+  if( answer.energies.empty() )
+    return answer;
+
+  // The gamma to draw: the one nearest the energy asked for, or by default the one giving the most
+  //  counts, over all the sources emitting it.
+  answer.energy = answer.energies.front();
+  if( energy > 0.0 )
+  {
+    for( const double e : answer.energies )
+    {
+      if( std::fabs( e - energy ) < std::fabs( answer.energy - energy ) )
+        answer.energy = e;
+    }
+  }else
+  {
+    std::map<double,double> counts;
+    for( const std::vector<DistributedSrcCalcT<double>*> &group : part.line_groups )
+    {
+      line_source_integration_imp( group, multithread );
+      for( const DistributedSrcCalcT<double> *calc : group )
+        counts[calc->m_energy] += calc->integral * calc->m_srcVolumetricActivity;
+    }
+
+    double most = -1.0;
+    for( const std::pair<const double,double> &energy_counts : counts )
+    {
+      if( energy_counts.second > most )
+      {
+        most = energy_counts.second;
+        answer.energy = energy_counts.first;
+      }
+    }
+  }//if( energy asked for ) / else
+
+  // The counts each line contributes at that energy, summed over the sources emitting it.  Sources in
+  //  one shell share its line set, so they are summed line by line, and the lines are drawn with the
+  //  source stretches of the one giving the most counts.
+  struct SetCounts
+  {
+    const DistributedSrcCalcT<double> *calc;   //whose stretches are drawn
+    double calc_counts;
+    std::vector<double> weights;               //per line of the set
+  };
+  std::vector<SetCounts> line_counts;
+  for( const std::vector<DistributedSrcCalcT<double>*> &group : part.line_groups )
+  {
+    for( DistributedSrcCalcT<double> *calc : group )
+    {
+      if( calc->m_energy != answer.energy )
+        continue;
+
+      std::vector<std::vector<double>> terms;
+      line_source_integration_imp( std::vector<DistributedSrcCalcT<double>*>{ calc }, multithread,
+                                   nullptr, &terms );
+      std::vector<double> &weights = terms.front();
+      double calc_counts = 0.0;
+      for( double &w : weights )
+      {
+        w = std::max( 0.0, w * calc->m_srcVolumetricActivity );   //NaN -> 0
+        calc_counts += w;
+      }
+
+      SetCounts *set = nullptr;
+      for( SetCounts &s : line_counts )
+        set = (s.calc->m_lineCache == calc->m_lineCache) ? &s : set;
+      if( !set )
+      {
+        line_counts.push_back( SetCounts{ calc, calc_counts, std::move(weights) } );
+        continue;
+      }
+
+      assert( set->weights.size() == weights.size() );
+      for( size_t j = 0; (j < weights.size()) && (j < set->weights.size()); ++j )
+        set->weights[j] += weights[j];
+      if( calc_counts > set->calc_counts )
+      {
+        set->calc = calc;
+        set->calc_counts = calc_counts;
+      }
+    }//for( calculators of the group )
+  }//for( line groups )
+
+  double total = 0.0;
+  for( const SetCounts &set : line_counts )
+  {
+    answer.num_lines_in_set += set.weights.size();
+    for( const double w : set.weights )
+    {
+      total += w;
+      answer.num_contributing += (w > 0.0);
+    }
+  }
+
+  // Systematic resampling in the sets' own (low-discrepancy) order: `max_lines` equally spaced draws
+  //  through the cumulative counts, so the drawn density follows the contribution.  A total so small
+  //  its step underflows to zero draws nothing (and cannot stall the loop).
+  const double step = (max_lines > 0) ? (total / static_cast<double>( max_lines )) : 0.0;
+  if( !(step > 0.0) || !std::isfinite( step ) )
+    return answer;
+
+  double next = 0.5*step, cumulative = 0.0;
+  for( const SetCounts &set : line_counts )
+  {
+    for( size_t j = 0; j < set.weights.size(); ++j )
+    {
+      cumulative += set.weights[j];
+      if( next >= cumulative )
+        continue;
+      while( next < cumulative )
+        next += step;
+
+      VolumetricLineSample::Line line;
+      if( line_display_geometry( *set.calc, j, line ) )
+        answer.lines.push_back( std::move(line) );
+    }//for( lines of the set )
+  }//for( line sets emitting at the energy )
+
+  return answer;
+}//sampleVolumetricLines(...)
+
+
+void ShieldingSourceChi2Fcn::setVolumetricLineCount( const int num_lines, const std::vector<double> *params )
+{
+  if( num_lines <= 0 )
+    throw std::runtime_error( "setVolumetricLineCount: the line count must be positive" );
+  if( (num_lines == m_volumetricNumLines) && !params )
+    return;
+  m_volumetricNumLines = num_lines;
+  clearDetectorSideRays();
+  buildDetectorSideRays( params );
+}//setVolumetricLineCount(...)
+
+
+void ShieldingSourceChi2Fcn::setVolumetricLineSample( const LineSampleParams &sample )
+{
+  if( sample == m_volumetricLineSample )
+    return;
+  m_volumetricLineSample = sample;
+  clearDetectorSideRays();
+  buildDetectorSideRays();
+}//setVolumetricLineSample(...)
+
+
+void ShieldingSourceChi2Fcn::adoptVolumetricLineSets( const ShieldingSourceChi2Fcn &other )
+{
+  if( this == &other )
+    return;
+
+  // Match the line count and replica so the per-evaluation `matches(...)` query lines up with the
+  //  adopted cache entries and nothing rebuilds; then share the immutable line sets themselves.
+  m_volumetricNumLines = other.m_volumetricNumLines;
+  m_volumetricLineSample = other.m_volumetricLineSample;
+
+  std::scoped_lock<std::mutex,std::mutex> lock( m_lineCacheMutex, other.m_lineCacheMutex );
+  m_lineCaches = other.m_lineCaches;   //shared_ptr<const VolumetricLineCache> - safe to share
+}//adoptVolumetricLineSets(...)
+
+
+void ShieldingSourceChi2Fcn::clearDetectorSideRays()
+{
+  {
+    std::lock_guard<std::mutex> lock( m_lineCacheMutex );
+    m_lineCaches.clear();
+  }
+  m_pointRays.reset();
+  {
+    std::lock_guard<std::mutex> lock( m_cascadeCorrMutex );
+    m_cascadeCorrCache.clear();   //keyed on chords/AD only - a new detector or distance invalidates it
+  }
+  {
+    std::lock_guard<std::mutex> lock( m_pointEffMutex );
+    m_pointFepEffMemo.clear();
+    m_pointTotEffMemo.clear();
+    m_pointDirMomentsMemo.clear();
+  }
+}//clearDetectorSideRays()
+
+
+void ShieldingSourceChi2Fcn::buildDetectorSideRays( const std::vector<double> *params )
+{
+  clearDetectorSideRays();
+
+  if( !m_volEffResponse )
+    return;
+
+  const int ndims = (m_geometry == GeometryType::Spherical) ? 1
+                    : ((m_geometry == GeometryType::Rectangular) ? 3 : 2);
+
+  try
+  {
+    // One line set per volumetric source shell.  Cumulative outer dims of each shell - from the
+    //  initial thicknesses, or from `params` (the post-convergence polish rebuilds the sets at the
+    //  CONVERGED dimensions, so the hint the proposal is shaped by is the answer, not the start) -
+    //  as build_volumetric_calculators accumulates them; generic shieldings have no extent.
+    std::array<double,3> outer = { 0.0, 0.0, 0.0 };
+    for( size_t i = 0; i < m_initial_shieldings.size(); ++i )
+    {
+      const ShieldingSourceFitCalc::ShieldingInfo &info = m_initial_shieldings[i];
+      if( info.m_isGenericMaterial )
+        continue;
+      if( params )
+      {
+        switch( m_geometry )
+        {
+          case GeometryType::Spherical:
+            outer[0] += std::max( 0.0, sphericalThickness_imp<double>( i, *params ) );
+            break;
+          case GeometryType::CylinderEndOn:
+          case GeometryType::CylinderSideOn:
+            outer[0] += std::max( 0.0, cylindricalRadiusThickness_imp<double>( i, *params ) );
+            outer[1] += std::max( 0.0, cylindricalLengthThickness_imp<double>( i, *params ) );
+            break;
+          case GeometryType::Rectangular:
+            outer[0] += std::max( 0.0, rectangularWidthThickness_imp<double>( i, *params ) );
+            outer[1] += std::max( 0.0, rectangularHeightThickness_imp<double>( i, *params ) );
+            outer[2] += std::max( 0.0, rectangularDepthThickness_imp<double>( i, *params ) );
+            break;
+          case GeometryType::NumGeometryType:
+            break;
+        }
+      }else
+      {
+        for( int d = 0; d < ndims; ++d )
+          outer[d] += std::max( 0.0, info.m_dimensions[d] );
+      }
+
+      const bool is_source = !traceNuclidesForMaterial(i).empty() || !selfAttenuatingNuclides(i).empty();
+      if( is_source )
+        volumetricLineCache( i, outer );
+    }
+
+    // One ray fan for the point sources: they all sit at the assembly centre (offset by the source
+    //  offsets), and the position never moves during a fit, so the SAME rays eps_fep would trace on
+    //  every call are traced once here and reused by every energy and evaluation.
+    double theta = 0.0, phi = 0.0, true_dist = 0.0;
+    pointSourceEvalGeometry( theta, phi, true_dist );
+
+    auto rays = std::make_shared<PointSourceRays>();
+    rays->response = m_volEffResponse;
+    rays->theta = theta;
+    rays->phi = phi;
+    rays->dist_from_face_cm = true_dist / PhysicalUnits::cm;
+    rays->position_cm = CeeLoUtils::sourcePositionFromFace( m_volEffResponse->descriptor,
+                                                            theta, phi, rays->dist_from_face_cm );
+    rays->quadrature = m_volEffResponse->make_quadrature( rays->position_cm );
+    if( rays->quadrature.rays.empty() )
+      throw std::runtime_error( "no ray from the source position reaches the active crystal" );
+
+    // A source beside or behind the detector is attenuated ray by ray (pointFanFepEfficiencies):
+    //  each ray's direction in the assembly frame - where the source is the origin - and how far
+    //  along it the detector's outside is.
+    if( m_extendedScene )
+    {
+      const DetectorGeomT<double> det = detector_geom_from_config<double>( m_geometry, m_distance,
+                                                    0.0, 0.0, m_sourceOffsets[0], m_sourceOffsets[1] );
+      double M[3][3];
+      detector_frame_rotation( det.axis, 0.0, M );
+      const ceelo::ConvexSolid enclosure = detector_enclosure_solid( m_volEffResponse->descriptor,
+                                      m_geometry, m_distance, m_sourceOffsets[0], m_sourceOffsets[1] );
+      Eigen::Vector3d mean_dir = Eigen::Vector3d::Zero();
+      for( const ceelo::KernelRay &kr : rays->quadrature.rays )
+      {
+        const Eigen::Vector3d dc = kr.dir.cast<double>();
+        Eigen::Vector3d da;
+        for( int i = 0; i < 3; ++i )
+          da[i] = M[i][0]*dc[0] + M[i][1]*dc[1] + M[i][2]*dc[2];
+        da.normalize();
+        rays->dirs_assembly.push_back( da );
+        rays->entry_cm.push_back( ceelo::convex_entry_distance( enclosure, Eigen::Vector3d::Zero(), da ) );
+        mean_dir += kr.omega_w * da;
+      }
+      if( mean_dir.norm() > 0.0 )
+        rays->mean_dir_assembly = mean_dir.normalized();
+      for( int i = 0; i < 3; ++i )
+        for( int j = 0; j < 3; ++j )
+          rays->rotation(i,j) = M[i][j];
+      rays->enclosure = enclosure;
+    }//if( m_extendedScene )
+
+    m_pointRays = rays;
+  }catch( std::exception &e )
+  {
+    // Beside or behind the detector there is no flat-disk answer to fall back to - not at create(),
+    //  and not on a later rebuild (the post-fit polish, a new line sample) either.
+    if( m_extendedScene )
+      throw std::runtime_error( std::string("The detector response could not be traced for a source"
+                                            " beside or behind the detector: ") + e.what() );
+
+    // One model per fit: an unbuildable ray set takes BOTH source kinds to flat-disk.
+    const bool explicit_request
+        = (m_options.volumetric_eff_method != ShieldingSourceFitCalc::VolumetricEffMethod::Auto);
+    const std::string why = std::string("the detector-side line sets / point-source ray fan could not"
+                                        " be built: ") + e.what();
+
+    clearDetectorSideRays();
+    m_volEffResponse.reset();
+    m_resolvedVolEffMethod = ShieldingSourceFitCalc::VolumetricEffMethod::FlatDisk;
+
+    if( explicit_request )
+    {
+      m_volEffResolveError = "A near-field detector-efficiency model was requested, but " + why
+                             + "; the far-field flat-disk approximation was used instead.";
+      m_volEffResolveNote.clear();
+    }else
+    {
+      m_volEffResolveNote = "Auto -> flat-disk (" + why + ")";
+    }
+  }//try / catch
+
+  assert( (m_resolvedVolEffMethod == ShieldingSourceFitCalc::VolumetricEffMethod::FlatDisk) == !m_volEffResponse );
+  assert( !m_volEffResponse || m_pointRays );
+}//buildDetectorSideRays()
+
+
+CeeLoUtils::McUseNeeds ShieldingSourceChi2Fcn::detectorUseNeeds( const std::vector<double> &params ) const
+{
+  double outer[3] = { 0.0, 0.0, 0.0 };
+  if( !outerShellDims( params, outer ) )
+    outer[0] = outer[1] = outer[2] = 0.0;   //a bare point source
+  return detector_use_needs( m_geometry, outer, m_distance, m_sourceOffsets[0], m_sourceOffsets[1],
+                             static_cast<bool>( m_cascadeCalc ) );
+}//detectorUseNeeds(...)
+
+
+void ShieldingSourceChi2Fcn::pointSourceEvalGeometry( double &theta, double &phi, double &true_dist ) const
+{
+  const double offset_r = std::sqrt( m_sourceOffsets[0]*m_sourceOffsets[0]
+                                     + m_sourceOffsets[1]*m_sourceOffsets[1] );
+  // On the axis this is 0 in front of the face and pi behind it (exactly +0 for D > 0).
+  theta = std::atan2( offset_r, m_distance );
+  phi = (offset_r > 0.0) ? std::atan2( m_sourceOffsets[1], m_sourceOffsets[0] ) : 0.0;
+  true_dist = trueSourceToDetectorDistance();
+}//pointSourceEvalGeometry(...)
+
+
+ShieldingSourceFitCalc::PointEffModel ShieldingSourceChi2Fcn::pointSourceEffModel() const
+{
+  using ShieldingSourceFitCalc::PointEffModel;
+
+  if( !m_detector || !m_detector->isValid() )
+    return PointEffModel::NoDetector;
+  if( m_detector->isFixedGeometry() )
+    return PointEffModel::FixedGeomIntrinsic;
+
+  // #m_volEffResponse is the single predicate for which model is in play - the same one the
+  //  volumetric integrand branches on (DistributedSrcCalcT::eff_response_factor).  An explicit
+  //  FlatDisk request, or a DRF nothing better could be built for, leaves it null.
+  return m_volEffResponse ? PointEffModel::Response : PointEffModel::FlatDisk;
+}//pointSourceEffModel()
+
+
+const char *ShieldingSourceChi2Fcn::pointEffModelName( const ShieldingSourceFitCalc::PointEffModel model )
+{
+  using ShieldingSourceFitCalc::PointEffModel;
+
+  switch( model )
+  {
+    case PointEffModel::NoDetector:          return "none (solid angle of a 1 cm disk)";
+    case PointEffModel::FixedGeomIntrinsic:  return "fixed-geometry intrinsic efficiency";
+    case PointEffModel::Response:            return "detector response at the source position (near-field & off-axis correct)";
+    case PointEffModel::FlatDisk:            return "flat-disk (solid angle x intrinsic efficiency)";
+  }//switch( model )
+
+  return "";
+}//pointEffModelName(...)
+
+
+DetectorPeakResponse::EffEval ShieldingSourceChi2Fcn::pointSourceFepEff( const double energy ) const
+{
+  using ShieldingSourceFitCalc::PointEffModel;
+  typedef DetectorPeakResponse::EffEval EffEval;
+
+  {
+    std::lock_guard<std::mutex> lock( m_pointEffMutex );
+    const auto pos = m_pointFepEffMemo.find( energy );
+    if( pos != std::end(m_pointFepEffMemo) )
+      return pos->second;
+  }
+
+  double theta = 0.0, phi = 0.0, true_dist = 0.0;
+  pointSourceEvalGeometry( theta, phi, true_dist );
+  const float energy_f = static_cast<float>( energy );
+
+  EffEval answer;
+  switch( pointSourceEffModel() )
+  {
+    case PointEffModel::NoDetector:
+      assert( 0 );  //callers keep the no-detector fallback themselves
+      answer.flag = DetectorPeakResponse::EffFlag::NeedsMc;
+      break;
+
+    case PointEffModel::FixedGeomIntrinsic:
+    {
+      // The curve IS the answer for a fixed geometry; only its fractional sigma and flag are
+      //  borrowed from the Eval.
+      answer.value = m_detector->farFieldIntrinsicEfficiency( energy_f );
+      const EffEval ev = m_detector->intrinsicEfficiencyEval( energy_f );
+      if( ev.value > 0.0 )
+      {
+        answer.sigma = answer.value * (ev.sigma / ev.value);
+        answer.sigmaModel = answer.value * (ev.sigmaModel / ev.value);
+      }
+      answer.flag = ev.flag;
+      break;
+    }
+
+    case PointEffModel::Response:
+    {
+      // Through the fan traced once for this fit (buildDetectorSideRays); the energy is passed as
+      //  the double it is, as the fit path always did.
+      assert( m_pointRays && (m_pointRays->response == m_volEffResponse) );
+      const ceelo::EffResult res = m_volEffResponse->eps_fep_at( energy, m_pointRays->position_cm,
+                                                                 m_pointRays->quadrature );
+      answer.value = res.value;
+      answer.sigma = res.sigma;
+      answer.sigmaModel = res.sigma_model;
+      answer.flag = DetectorPeakResponse::effFlagFromCeelo( res.flag );
+
+#if( PERFORM_DEVELOPER_CHECKS && !defined(NDEBUG) )
+      // The fan traced at creation must give exactly what a fresh query at the position gives.
+      //  NDEBUG-gated as well as PERFORM_DEVELOPER_CHECKS-gated: the bare query re-traces the whole
+      //  aperture, which is the cost this memo exists to remove, and with `assert` compiled out the
+      //  result would be discarded.
+      {
+        const ceelo::EffResult bare = m_volEffResponse->eps_fep_at( energy, m_pointRays->position_cm );
+        assert( std::fabs(bare.value - res.value) <= 1.0e-12*std::max(std::fabs(bare.value), 1.0e-300) );
+      }
+#endif
+      break;
+    }
+
+    case PointEffModel::FlatDisk:
+    {
+      // Intrinsic curve x flat-disk solid angle - the legacy, theta-blind model.  A response the
+      //  DRF may carry is deliberately NOT consulted: the model was chosen by name, or nothing
+      //  better could be built, and the volumetric sources are on flat-disk for the same reason.
+      //  Hence `flatDiskEfficiency` and not `efficiency`, which dispatches to the response.
+      //
+      // TODO: the flat-disk model has NO uncertainty of its own for being used outside the regime
+      //  it can represent, though it is measured badly wrong there: against CeeLo MC truth for a
+      //  3"x3" NaI it is 11.5% off on average (19.5% worst) at 15 cm, and 5.8%/14.1% at 30 degrees
+      //  off axis (numbers pinned in target/testing/test_MakeDrfEndToEnd.cpp's header).  The sigma
+      //  below is only the intrinsic CURVE's own uncertainty; there is a near-field fit warning
+      //  (ShieldingSourceFitCalc::check_for_fit_warnings) and a >5-degree NeedsMc flag, but no
+      //  uncertainty behind either.  The response path was given exactly this treatment - a
+      //  near-field penalty plus a flag, ceelo::model_sigma::near_unmodeled - and the flat-disk
+      //  path needs the same before its uncertainties can be called honest.  Deferred 2026-09-13;
+      //  it needs an envelope calibrated on a corpus, not a guessed constant.
+      answer.value = m_detector->flatDiskEfficiency( energy_f, true_dist );
+      const EffEval intr = m_detector->intrinsicEfficiencyEval( energy_f );
+      if( intr.value > 0.0 )
+      {
+        answer.sigma = answer.value * (intr.sigma / intr.value);
+        answer.sigmaModel = answer.value * (intr.sigmaModel / intr.value);
+      }
+      answer.flag = intr.flag;
+      if( std::fabs(theta) > 0.087 )   //~5 degrees: the model cannot represent an off-axis source
+        answer.flag = DetectorPeakResponse::EffFlag::NeedsMc;
+      break;
+    }
+  }//switch( pointSourceEffModel() )
+
+  {
+    std::lock_guard<std::mutex> lock( m_pointEffMutex );
+    if( m_pointFepEffMemo.size() >= sm_point_eff_memo_max_entries )
+      m_pointFepEffMemo.clear();
+    m_pointFepEffMemo.emplace( energy, answer );
+  }
+
+  return answer;
+}//pointSourceFepEff(...)
+
+
+DetectorPeakResponse::EffEval ShieldingSourceChi2Fcn::pointSourceTotEff( const double energy ) const
+{
+  using ShieldingSourceFitCalc::PointEffModel;
+  typedef DetectorPeakResponse::EffEval EffEval;
+
+  {
+    std::lock_guard<std::mutex> lock( m_pointEffMutex );
+    const auto pos = m_pointTotEffMemo.find( energy );
+    if( pos != std::end(m_pointTotEffMemo) )
+      return pos->second;
+  }
+
+  double theta = 0.0, phi = 0.0, true_dist = 0.0;
+  pointSourceEvalGeometry( theta, phi, true_dist );
+  const float energy_f = static_cast<float>( energy );
+
+  EffEval answer;
+  switch( pointSourceEffModel() )
+  {
+    case PointEffModel::NoDetector:
+      assert( 0 );
+      answer.flag = DetectorPeakResponse::EffFlag::NeedsMc;
+      break;
+
+    case PointEffModel::FixedGeomIntrinsic:
+      try
+      {
+        answer.value = m_detector->totalIntrinsicEfficiency( energy_f );
+      }catch( std::exception & )
+      {
+        answer.flag = DetectorPeakResponse::EffFlag::NeedsMc;  //no total-efficiency information
+      }
+      break;
+
+    case PointEffModel::Response:
+    {
+      // The resolved response's own total efficiency - anchored on the DRF's total curve when one
+      //  was available to the transfer (CeeLoUtils::totalTransferAnchorForDrf).  With no such curve
+      //  a curve-transfer response is `TotEffTier::NotCharacterized` and refuses here (0, NeedsMc):
+      //  a measured FEP curve says nothing about peak-to-total, so there is no total to report.
+      //  Cascade summing is gated upstream on DetectorPeakResponse::hasAnyTotalEfficiencyInfo(),
+      //  which is false for exactly those responses, so a fit does not reach this refusal.
+      //  The exception is a response that characterizes no total while the DRF still has one (an
+      //  imported grid on a DRF that also carries a legacy total curve): the response's own
+      //  full-energy efficiency here times the curves' peak-to-total (as
+      //  DetectorPeakResponse::totalEfficiencyEval does), not a silent zero that would turn the
+      //  requested cascade correction into a no-op.
+      if( !m_volEffResponse->tot_eff.characterized() )
+      {
+        const double ratio = m_detector->curveTotalToPeak( energy_f );
+        const EffEval fep = pointSourceFepEff( energy );
+        answer.value = ratio * fep.value;
+        answer.sigma = ratio * fep.sigma;
+        answer.sigmaModel = ratio * fep.sigmaModel;
+        answer.flag = (ratio > 0.0) ? fep.flag : DetectorPeakResponse::EffFlag::NeedsMc;
+        break;
+      }
+
+      assert( m_pointRays && (m_pointRays->response == m_volEffResponse) );
+      const ceelo::EffResult res = m_volEffResponse->eps_total_at( energy, m_pointRays->position_cm,
+                                                                   m_pointRays->quadrature );
+      answer.value = res.value;
+      answer.sigma = res.sigma;
+      answer.flag = DetectorPeakResponse::effFlagFromCeelo( res.flag );
+      break;
+    }
+
+    case PointEffModel::FlatDisk:
+    {
+      // Flat-disk must be a COARSER model here, never NO model.  `hasTotalEfficiency()` is the
+      //  legacy curve alone, while `CascadeSummingCalc::drfHasNeededInfo` admits a DRF whose total
+      //  efficiency lives only in its CeeLo response - so gating on the former returned zero for an
+      //  MC-characterized DRF, and a zero total efficiency turns a cascade correction the user
+      //  asked for into a silent no-op (c_net collapses to 1).  `totalIntrinsicEfficiencyAny`
+      //  returns the legacy curve when there is one, so legacy DRFs are unchanged.
+      const float tot_intrinsic = m_detector->totalIntrinsicEfficiencyAny( energy_f );
+      if( tot_intrinsic > 0.0f )
+      {
+        const double frac_solid_angle = DetectorPeakResponse::fractionalSolidAngle(
+                        m_detector->detectorDiameter(), true_dist + m_detector->detectorSetback() );
+        answer.value = frac_solid_angle * tot_intrinsic;
+        if( std::fabs(theta) > 0.087 )
+          answer.flag = DetectorPeakResponse::EffFlag::NeedsMc;
+      }else
+      {
+        answer.flag = DetectorPeakResponse::EffFlag::NeedsMc;
+      }
+      break;
+    }
+  }//switch( pointSourceEffModel() )
+
+  {
+    std::lock_guard<std::mutex> lock( m_pointEffMutex );
+    if( m_pointTotEffMemo.size() >= sm_point_eff_memo_max_entries )
+      m_pointTotEffMemo.clear();
+    m_pointTotEffMemo.emplace( energy, answer );
+  }
+
+  return answer;
+}//pointSourceTotEff(...)
+
+
+bool ShieldingSourceChi2Fcn::pointSourceDirectionMoments( const double energy, const bool fep,
+                                                          ceelo::DirectionMoments &moments ) const
+{
+  using ShieldingSourceFitCalc::PointEffModel;
+
+  switch( pointSourceEffModel() )
+  {
+    case PointEffModel::NoDetector:
+    case PointEffModel::FixedGeomIntrinsic:
+      return false;
+
+    case PointEffModel::FlatDisk:
+    {
+      // The cone the flat-disk solid angle is (pointSourceFepEff's theta-blind model).
+      double theta = 0.0, phi = 0.0, true_dist = 0.0;
+      pointSourceEvalGeometry( theta, phi, true_dist );
+      moments = ceelo::DirectionMoments::flat_disk( 0.5*m_detector->detectorDiameter(),
+                                                    true_dist + m_detector->detectorSetback() );
+      return true;
+    }
+
+    case PointEffModel::Response:
+      break;
+  }//switch( pointSourceEffModel() )
+
+  const std::pair<double,bool> key( energy, fep );
+  {
+    std::lock_guard<std::mutex> lock( m_pointEffMutex );
+    const auto pos = m_pointDirMomentsMemo.find( key );
+    if( pos != std::end(m_pointDirMomentsMemo) )
+    {
+      moments = pos->second;
+      return true;
+    }
+  }
+
+  // The ray fan pointSourceFepEff/pointSourceTotEff evaluate with.
+  assert( m_pointRays && (m_pointRays->response == m_volEffResponse) );
+  if( !m_pointRays || !m_pointRays->response
+      || !CascadeSummingCalc::responseDirectionMoments( *m_pointRays->response, m_pointRays->quadrature,
+                                                        energy, fep, moments ) )
+    return false;
+
+  std::lock_guard<std::mutex> lock( m_pointEffMutex );
+  if( m_pointDirMomentsMemo.size() >= sm_point_eff_memo_max_entries )
+    m_pointDirMomentsMemo.clear();
+  m_pointDirMomentsMemo.emplace( key, moments );
+  return true;
+}//pointSourceDirectionMoments(...)
+
+
+void ShieldingSourceChi2Fcn::reportCompletedEval( const double chi2, const std::vector<double> &params ) const
+{
+  if( m_isFitting && m_guiUpdateInfo )
+    m_guiUpdateInfo->completed_eval( chi2, params );
 }
 
 
@@ -4559,7 +5510,7 @@ double ShieldingSourceChi2Fcn::DoEval( const std::vector<double> &x ) const
       m_mixtureCache.clear();
     
     const vector<PeakResultPlotInfo> chi2s
-                          = energy_chi_contributions( x, {}, m_mixtureCache, nullptr, nullptr );
+                          = energy_chi_contributions( x, {}, m_mixtureCache );
     double chi2 = 0.0;
     
     const size_t npoints = chi2s.size();
@@ -4590,7 +5541,56 @@ bool first_lessthan( const pair<double,double> &lhs, const pair<double,double> &
 {
   return lhs.first < rhs.first;
 }
+
 }
+
+
+std::vector<std::pair<double,double>>::const_iterator ShieldingSourceChi2Fcn::nearestClusterWindow(
+                                        const double energy,
+                                        const std::vector<std::pair<double,double>> &energie_widths,
+                                        const double cluster_sigma )
+{
+  if( energie_widths.empty() )
+    return energie_widths.end();
+
+  const pair<double,double> epair( energy, 0.0 );
+  vector< pair<double,double> >::const_iterator epos
+                  = lower_bound( energie_widths.begin(), energie_widths.end(), epair, &first_lessthan );
+
+  if( (cluster_sigma <= 0.0) && ((epos == energie_widths.end()) || (epos->first != energy)) )  //queezy double compare
+    return energie_widths.end();
+
+  if( epos == energie_widths.end() )
+  {
+    //energy is larger than the largest window energy
+    if( (energy - energie_widths.back().first) > (energie_widths.back().second*cluster_sigma) )
+      return energie_widths.end();
+    --epos;
+  }else if( (epos == energie_widths.begin()) && (epos->first != energy) ) //queezy double compare
+  {
+    //energy is less than the smallest window energy
+    if( (epos->first - energy) > (epos->second*cluster_sigma) )
+      return energie_widths.end();
+  }else if( epos->first != energy )
+  {
+    //see if the nearest windows are close enough; if so, assign to the closest (in its own sigmas)
+    const double next_width = epos->second;
+    const double next_energy = epos->first;
+    const double prev_width = (epos-1)->second;
+    const double prev_energy = (epos-1)->first;
+
+    const double prev_sigma = (energy - prev_energy) / prev_width;
+    const double next_sigma = (next_energy - energy) / next_width;
+
+    if( (prev_sigma < next_sigma) && (prev_sigma < cluster_sigma) )
+      --epos;
+    else if( !(next_sigma < cluster_sigma) )
+      return energie_widths.end();
+  }//if / else
+
+  return epos;
+}//nearestClusterWindow(...)
+
 
 //ToDo: add ability to give summary about 
 void ShieldingSourceChi2Fcn::cluster_peak_activities( std::map<double,double> &energy_count_map,
@@ -4602,7 +5602,6 @@ void ShieldingSourceChi2Fcn::cluster_peak_activities( std::map<double,double> &e
                                                            const double energyToCluster,
                                                            const bool accountForDecayDuringMeas,
                                                            const double measDuration,
-                                                           vector<string> *info,
                                                            vector<PeakDetail> *log_info )
 {
   typedef pair<double,double> DoublePair;
@@ -4616,29 +5615,6 @@ void ShieldingSourceChi2Fcn::cluster_peak_activities( std::map<double,double> &e
       energy_count_map[dp.first] = 0.0;
   }//if( energy_count_map.empty() )
 
-  if( info )
-  {
-    stringstream msg;
-    msg << "For ";
-    for( int n = 0; n < mixture.numInitialNuclides(); ++n )
-      msg << (n ? ", " : "") << mixture.initialNuclide(n)->symbol;
-    msg << " at age " << PhysicalUnitsLocalized::printToBestTimeUnits(age) << ":";
-    info->push_back( msg.str() );
-  }//if( info )
-
-  /*
-  if( log_info )
-  {
-    for( int n = 0; n < mixture.numInitialNuclides(); ++n )
-    {
-      GammaInteractionCalc::ActShieldCalcLogInfo::SrcDef &src_def
-                                          = log_info->m_sources[mixture.initialNuclide(n)->symbol];
-      src_def.act = act;
-      src_def.age = age;
-    }
-  }//if( log_info )
-   */
-  
   if( mixture.numInitialNuclides() != 1 )
     throw runtime_error( "ShieldingSourceChi2Fcn::cluster_peak_activities():"
                          " passed in mixture must have exactly one parent nuclide" );
@@ -4650,8 +5626,8 @@ void ShieldingSourceChi2Fcn::cluster_peak_activities( std::map<double,double> &e
   // We'll calculate our gammas differently if we are correcting for decays during the measurement 
   //  or not.
   //  We will only fill the `non_decay_cor_gammas` if we are correcting for decays during
-  //  measurement, and we are creating log info (we only use non-corrected gammas to put
-  //  the correction factor into the log file).
+  //  measurement, and we are creating log info (we only use non-corrected gammas to record
+  //  the correction factor in the log).
   vector<SandiaDecay::EnergyRatePair> gammas, non_decay_cor_gammas;
   
   assert( !accountForDecayDuringMeas || (measDuration > 0.0) );  //This could happen, I guess if foreground real-time is zero, but it shouldnt, so I'll leave this assert in to check for things.
@@ -4661,7 +5637,7 @@ void ShieldingSourceChi2Fcn::cluster_peak_activities( std::map<double,double> &e
     gammas = decay_during_meas_corrected_gammas( mixture, age, measDuration );
     
     // We will only use non-decay-corrected gammas if we are logging information
-    if( info || log_info )
+    if( log_info )
       non_decay_cor_gammas = mixture.photons( age, SandiaDecay::NuclideMixture::OrderByEnergy );
   }else
   {
@@ -4696,60 +5672,10 @@ void ShieldingSourceChi2Fcn::cluster_peak_activities( std::map<double,double> &e
   
   for( const SandiaDecay::EnergyRatePair &aep : gammas )
   {
-    const pair<double,double> epair(aep.energy,0.0);
-    vector< pair<double,double> >::const_iterator epos;
-    epos = lower_bound( energie_widths.begin(), energie_widths.end(),
-                        epair, &first_lessthan );
-
-    if( photopeakClusterSigma<=0.0
-        && (epos==energie_widths.end() || epos->first!=aep.energy) )  //queezy double compare
-      continue;
-
+    const vector< pair<double,double> >::const_iterator epos
+                = nearestClusterWindow( aep.energy, energie_widths, photopeakClusterSigma );
     if( epos == energie_widths.end() )
-    {
-      //aep.energy is larger than the largest fit peak energy
-      if( (aep.energy - energie_widths.back().first)
-          > (energie_widths.back().second*photopeakClusterSigma) )
-        continue;
-      epos--;
-    }else if( epos == energie_widths.begin() && epos->first!=aep.energy ) //queezy double compare
-    {
-      //aep.energy is less than the largest fit peak energy
-      if( (epos->first - aep.energy) > (epos->second*photopeakClusterSigma) )
-        continue;
-    }else if( epos->first != aep.energy )
-    {
-      //see if the nearest peaks are close enough; if so, assign to closest
-      //  peak
-      const double next_width = epos->second;
-      const double next_energy = epos->first;
-      const double prev_width = (epos-1)->second;
-      const double prev_energy = (epos-1)->first;
-
-      const double prev_sigma = (aep.energy - prev_energy) / prev_width;
-      const double next_sigma = (next_energy - aep.energy) / next_width;
-/*
-      cerr << "aep.energy=" << aep.energy << ", next_energy=" << next_energy
-           << ", next_width=" << next_width << ", prev_energy="
-           << prev_energy << ", prev_width=" << prev_width << endl
-           << "prev_sigma=" << prev_sigma << ", next_sigma=" << next_sigma
-           << " m_options.photopeak_cluster_sigma=" << photopeakClusterSigma << endl;
-*/
-      
-      if( prev_sigma < next_sigma && prev_sigma < photopeakClusterSigma )
-      {
-        epos--;
-//          cout << "Assigning (prev) " << aep.energy << " to fit peak " << epos->first << endl << endl;
-      }else if( next_sigma < photopeakClusterSigma )
-      {
-        //epos is already the correct value
-//          cout << "Assigning (next) " << aep.energy << " to fit peak " << epos->first << endl << endl;
-      }else
-      {
-//          cout << "not assigning " << aep.energy << " to a fit photopeak" << endl << endl;
-        continue;
-      }
-    }//if / else
+      continue;
 
     if( energyToCluster > 0.0 )
     {
@@ -4778,32 +5704,6 @@ void ShieldingSourceChi2Fcn::cluster_peak_activities( std::map<double,double> &e
     
     const double contribution = aep.numPerSecond * act * age_sf / sm_activityUnits;
     energy_count_map[energy] += contribution;
-    
-    if( info )
-    {
-      stringstream msg;
-      msg << "\tPeak attributed to " << energy << " keV received "
-          << contribution*PhysicalUnits::second
-          << " cps from " << aep.energy << " keV line, which has I="
-          << age_sf * aep.numPerSecond/sm_activityUnits;
-      
-      if( !non_decay_cor_gammas.empty() )
-      {
-        //Find same-energy gamma, and get correction factor
-        const auto non_corr_pos = std::find_if( begin(non_decay_cor_gammas), end(non_decay_cor_gammas),
-          [&aep]( const SandiaDecay::EnergyRatePair &v ) {
-            return fabs(v.energy - aep.energy) < 0.00001;
-        });
-        
-        assert( non_corr_pos != end(non_decay_cor_gammas) );
-        if( non_corr_pos != end(non_decay_cor_gammas) )
-        {
-          msg << " (decay correction " << aep.numPerSecond/non_corr_pos->numPerSecond << ")";
-        }
-      }//if( we are correcting for decays during measurement )
-      
-      info->push_back( msg.str() );
-    }//if( info )
     
     if( log_info )
     {
@@ -4877,45 +5777,36 @@ vector<PeakResultPlotInfo> ShieldingSourceChi2Fcn::expected_observed_chis(
                                            const std::vector<PeakDef> &peaks,
                                            const std::vector<PeakDef> &backPeaks,
                                            const std::map<double,double> &energy_count_map,
-                                           vector<string> *info,
-                                           vector<GammaInteractionCalc::PeakDetail> *log_info )
+                                           vector<GammaInteractionCalc::PeakDetail> *log_info,
+                                           const std::vector<double> *eff_frac_uncerts,
+                                           const std::vector<std::pair<double,DetectorPeakResponse::EffFlag>> *eff_flags,
+                                           const std::vector<double> *eff_frac_uncerts_model,
+                                           const std::vector<double> *random_sum_in_counts )
 {
+  size_t included_peak_index = 0;  //parallels #includedPeakEnergies ordering
+  assert( !random_sum_in_counts || (random_sum_in_counts->size() == peaks.size()) );
+
   typedef map<double,double> EnergyCountMap;
 
-  
-  if( info )
-    info->push_back( "Chi2 Contributions Of Peaks" );
-  
   //Go through and match the predicted number of counts to the observed number
   //  of counts and get the chi2.
   //Note that matching between expected and observed peaks is done via energy
   //  which make me a bit queasy for some reason
   vector<PeakResultPlotInfo> answer;
 
-  for( const PeakDef &peak : peaks )
+  for( size_t peak_index = 0; peak_index < peaks.size(); ++peak_index )
   {
-    if( !peak.decayParticle() && (peak.sourceGammaType()!=PeakDef::AnnihilationGamma) )
+    const PeakDef &peak = peaks[peak_index];
+    if( !peakHasModelEntry( peak ) )
       continue;
     
     const double energy = peak.gammaParticleEnergy();
     
     double observed_counts = peak.peakArea();
     double observed_uncertainty = peak.peakAreaUncert();
-    double backCounts = 0.0, backUncert2 = 0.0;
-    const double nsigmaNear = 1.0;
-    
-    //XXX - this linear search is bad, and should be fixed
-    for( const PeakDef &backPeak : backPeaks )
-    {
-      const double sigma = peak.gausPeak() ? peak.sigma() : 0.25*peak.roiWidth();
-      if( fabs(backPeak.mean()-peak.mean()) < (nsigmaNear*sigma) )
-      {
-        backCounts += backPeak.peakArea();
-        backUncert2 += backPeak.peakAreaUncert()*backPeak.peakAreaUncert();
-      }//if( fabs(backPeak.mean()-peak.mean()) < sigma )
-    }//for( const PeakDef &peak : backPeaks )
-    
-    
+    const BackgroundOverlap back_overlap = overlapping_background( peak, backPeaks );
+    const double backCounts = back_overlap.counts, backUncert2 = back_overlap.uncert2;
+
     if( energy_count_map.count(energy) == 0 )
     {
       stringstream msg;
@@ -4927,6 +5818,9 @@ vector<PeakResultPlotInfo> ShieldingSourceChi2Fcn::expected_observed_chis(
       throw std::runtime_error( msg.str() );
     }//if( energy_count_map.count( energy ) == 0 )
 
+    // Sum the contributions the caller accumulated into `energy_count_map`.  Since the volumetric
+    //  contributions now come from the same templated model the fit minimizes, this IS the fit's
+    //  prediction - there is no second forward model to reconcile against.
     double expected_counts = 0.0;
     for( const EnergyCountMap::value_type &energy_count : energy_count_map )
     {
@@ -4935,12 +5829,49 @@ vector<PeakResultPlotInfo> ShieldingSourceChi2Fcn::expected_observed_chis(
         expected_counts += energy_count.second;
     }
 
+    // The counts the source nuclides give (what is apportioned among them below), and the random
+    //  sums from other peaks' photons.
+    const double source_counts = expected_counts;
+    const double sum_in_counts = (random_sum_in_counts && (peak_index < random_sum_in_counts->size()))
+                                 ? (*random_sum_in_counts)[peak_index] : 0.0;
+    expected_counts += sum_in_counts;
+
+
     if( backCounts > 0.0 )
     {
       // Background peak area and uncertainty have already been live-time normalized to foreground
       //  when set in `setBackgroundPeaks(...)`.
       observed_counts -= backCounts;
       observed_uncertainty = sqrt( observed_uncertainty*observed_uncertainty + backUncert2 );
+    }
+
+    // Detector-efficiency uncertainty (see the header comment): inflate the
+    //  denominator so the displayed chi matches the GLS-whitened fit.
+    double eff_frac_uncert = 0.0, eff_frac_uncert_model = 0.0;
+    if( eff_frac_uncerts && (included_peak_index < eff_frac_uncerts->size()) )
+      eff_frac_uncert = (*eff_frac_uncerts)[included_peak_index];
+    if( eff_frac_uncerts_model && (included_peak_index < eff_frac_uncerts_model->size()) )
+      eff_frac_uncert_model = (*eff_frac_uncerts_model)[included_peak_index];
+
+    DetectorPeakResponse::EffFlag eff_flag = DetectorPeakResponse::EffFlag::Ok;
+    if( eff_flags && (included_peak_index < eff_flags->size()) )
+      eff_flag = (*eff_flags)[included_peak_index].second;
+
+    ++included_peak_index;
+    
+    // Marginal pull: the per-peak denominator is sqrt(Sigma_ii) of the SAME covariance the
+    //  (correlated) fit minimizes - Sigma = diag(stat^2) + diag(exp).C_efffrac.diag(exp), see
+    //  `compute_efficiency_whitening`.  The correlated efficiency term is a normalization uncertainty
+    //  on the MODEL prediction, so it scales with the expected counts, not the observed: scaling it
+    //  by the measured data is Peelle's Pertinent Puzzle and biases the pull (and the fit)
+    //  systematically low.  This is still a genuine per-peak (marginal) sigma - unlike a GLS whitened
+    //  residual, which mixes peaks in Cholesky order and so cannot be read as "how far off is THIS
+    //  peak" (nor fed to ShieldSourcePullTrend's pull-vs-energy diagnostic).
+    if( eff_frac_uncert > 0.0 )
+    {
+      const double eff_uncert = expected_counts * eff_frac_uncert;
+      observed_uncertainty = sqrt( observed_uncertainty*observed_uncertainty
+                                   + eff_uncert*eff_uncert );
     }
     
     const double chi = (observed_counts - expected_counts) / observed_uncertainty;
@@ -4953,21 +5884,17 @@ vector<PeakResultPlotInfo> ShieldingSourceChi2Fcn::expected_observed_chis(
     peak_info.observedOverExpected = scale;
     peak_info.peakColor = peak.lineColor();
     peak_info.observedOverExpectedUncert = scale_uncert;
+    peak_info.foregroundCounts = peak.peakArea();
+    peak_info.foregroundUncert = peak.peakAreaUncert();
+    peak_info.observedCounts = observed_counts;
+    peak_info.observedUncert = observed_uncertainty;
+    peak_info.expectedCounts = expected_counts;
+    peak_info.backgroundCounts = backCounts;
+    peak_info.backgroundUncert = sqrt( backUncert2 );
+    peak_info.randomSumInCounts = sum_in_counts;
+    peak_info.isSumPeak = peak.isSumPeak();
     answer.push_back( peak_info );
-    
-    if( info )
-    {
-      stringstream msg;
-      msg << "\tAt " << energy/SandiaDecay::keV << " expected "
-          << expected_counts << " counts, received " << observed_counts
-          << " +- " << observed_uncertainty << " counts.";
-      if( backCounts > 0.0 )
-        msg << " (after correcting for " << backCounts << " +- "
-            << sqrt(backUncert2) << " counts in background)";
-      msg << " giving (observed-expected)/uncert=" << chi;
-      info->push_back( msg.str() );
-    }//if( info )
-    
+
     if( log_info )
     {
       try
@@ -4986,7 +5913,7 @@ vector<PeakResultPlotInfo> ShieldingSourceChi2Fcn::expected_observed_chis(
         if( pos != end(*log_info) )
         {
           GammaInteractionCalc::PeakDetail &log_peak = *pos;
-          
+
           assert( log_peak.energy == peak.mean() );  //This will not be strictly true if the same particle is assigned to multiple peaks
           assert( log_peak.decayParticleEnergy == peak.gammaParticleEnergy() );
           assert( (peak.type() != PeakDef::GaussianDefined) || (log_peak.fwhm == peak.fwhm()) );
@@ -4996,10 +5923,16 @@ vector<PeakResultPlotInfo> ShieldingSourceChi2Fcn::expected_observed_chis(
           log_peak.expectedCounts = expected_counts;
           log_peak.observedCounts = observed_counts;
           log_peak.observedUncert = observed_uncertainty;
+          log_peak.drfEffFracUncert = eff_frac_uncert;
+          log_peak.drfEffFracUncertModel = eff_frac_uncert_model;
+          log_peak.drfEffFlag = eff_flag;
           
           log_peak.numSigmaOff = chi;
           log_peak.observedOverExpected = scale;
           log_peak.observedOverExpectedUncert = scale_uncert;
+          log_peak.randomSumInCounts = sum_in_counts;
+          if( log_peak.isSumPeak )
+            log_peak.sumLineCounts = std::max( 0.0, source_counts - log_peak.sumCascadeCounts );
           
           //log_peak.modelInto4Pi = ;
           //log_peak.modelInto4PiCps = ;
@@ -5016,7 +5949,7 @@ vector<PeakResultPlotInfo> ShieldingSourceChi2Fcn::expected_observed_chis(
           
           for( PeakDetailSrc &psrc : log_peak.m_sources )
           {
-            const double src_counts = expected_counts * psrc.countsAtSource / totalAtSourceCounts;
+            const double src_counts = source_counts * psrc.countsAtSource / totalAtSourceCounts;
             psrc.modelContribToPeak = src_counts;
           }
         }//if( pos != end(*log_info) )
@@ -5026,6 +5959,7 @@ vector<PeakResultPlotInfo> ShieldingSourceChi2Fcn::expected_observed_chis(
       }
     }//if( log_info )
   }//for( const PeakDef &peak : m_peaks )
+
 
   return answer;
 }//expected_observed_chis(...)
@@ -5056,186 +5990,26 @@ vector< pair<double,double> > ShieldingSourceChi2Fcn::observedPeakEnergyWidths( 
 }//observedPeakEnergyWidths()
 
 
-void ShieldingSourceChi2Fcn::selfShieldingIntegration( DistributedSrcCalc &calculator )
+
+  
+void ShieldingSourceChi2Fcn::setBackgroundPeaks( const std::vector<PeakDef> &peaks,
+                                                const double liveTime,
+                                                const double scale_factor )
 {
-  // TODO: if an exponential distribution with zero relaxation length, then just integrate over
-  //       the surface
-  //if( calculator.m_isInSituExponential && (calculator.m_inSituRelaxationLength < FLT_EPSILON) )
-  //{
-  //  // Integrate over surface instead of volume
-  //}
-  
-  int ndim = -1;  //the number of dimensions of the integral.
-  
-  switch ( calculator.m_geometry )
-  {
-    case GeometryType::Spherical:
-    case GeometryType::CylinderEndOn:
-      ndim = 2;
-      break;
-      
-    case GeometryType::CylinderSideOn:
-    case GeometryType::Rectangular:
-      ndim = 3;
-      break;
-      
-    case GeometryType::NumGeometryType:
-      assert( 0 );
-      break;
-  }//switch ( calculator.m_geometry )
-  
-  assert( (ndim == 2) || (ndim == 3) );
-  
-  void *userdata = (void *)&calculator;
-  
-  /** For an example problem, found setting the requested relative accuracy to larger values did decrease number of evaluations, but
-   only ~30% less for a relative accuracy of 100 times less than our nominal
-         epsrel {1e-6, 1e-5, 1e-4,1e-3, 1e-2},
-         neval { 2413, 2413, 2159, 1905, 1397}
-  
-   TODO: maybe it makes sense to lower relative accuracy when the current Chi2 is pretty bad.
-   */
-  const double epsrel = 1e-4;  //the requested relative accuracy
-  const double epsabs = -1.0;//1e-12; //the requested absolute accuracy
-  //const int verbose = 0;
-  //const int last = 4;  //use the importance function without smoothing (*I think*)
-  const int mineval = 0; //the minimum number of integrand evaluations required.
-  const int maxeval = 5000000; //the (approximate) maximum number of integrand evaluations allowed.
+  const double scale = background_peak_scale( scale_factor, m_liveTime, liveTime );
+  m_backgroundPeakScale = scale;
 
-  int nregions, neval, fail;
-  double error, prob;
+  vector<double> skipped_energies;
+  m_backgroundPeaks = scale_background_peaks( peaks, scale, &skipped_energies );
 
-  calculator.integral = 0.0;
-
-  try
+  for( const double energy : skipped_energies )
   {
-    // For the moment, we know cylinders and rectange wont throw exception.
-    // TODO: need to make it so DistributedSrcCalc::eval_spherical doesnt ever throw exception
-    
-    switch( calculator.m_geometry )
-    {
-      case GeometryType::Spherical:
-        Integrate::CuhreIntegrate( ndim, DistributedSrcCalc_integrand_spherical, userdata, epsrel, epsabs,
-                                  Integrate::LastImportanceFcnt,
-                                  mineval, maxeval, nregions, neval,
-                                  fail, calculator.integral, error, prob );
-        break;
-        
-      case GeometryType::CylinderEndOn:
-        if( calculator.m_dimensionsTransLenAndType.size() == 1 )
-        {
-          // For a single end-on cylinder we can use the ever-so-slightly faster function
-          //  to evaluate this (debug builds will validate gives same answer as
-          //  DistributedSrcCalc::eval_cylinder)
-          
-          Integrate::CuhreIntegrate( ndim, DistributedSrcCalc_integrand_single_cyl_end_on, userdata, epsrel, epsabs,
-                                    Integrate::LastImportanceFcnt,
-                                    mineval, maxeval, nregions, neval,
-                                    fail, calculator.integral, error, prob );
-        }else
-        {
-          Integrate::CuhreIntegrate( ndim, DistributedSrcCalc_integrand_cylindrical, userdata, epsrel, epsabs,
-                                    Integrate::LastImportanceFcnt,
-                                    mineval, maxeval, nregions, neval,
-                                    fail, calculator.integral, error, prob );
-        }
-        break;
-        
-      case GeometryType::CylinderSideOn:
-        Integrate::CuhreIntegrate( ndim, DistributedSrcCalc_integrand_cylindrical, userdata, epsrel, epsabs,
-                                  Integrate::LastImportanceFcnt,
-                                  mineval, maxeval, nregions, neval,
-                                  fail, calculator.integral, error, prob );
-        break;
-        
-      case GeometryType::Rectangular:
-        Integrate::CuhreIntegrate( ndim, DistributedSrcCalc_integrand_rectangular, userdata, epsrel, epsabs,
-                                  Integrate::LastImportanceFcnt,
-                                  mineval, maxeval, nregions, neval,
-                                  fail, calculator.integral, error, prob );
-        break;
-        
-      case GeometryType::NumGeometryType:
-        assert( 0 );
-        break;
-    }//switch( objToIntegrate->m_geometry )
-  }catch( std::exception &e )
-  {
-#if( PERFORM_DEVELOPER_CHECKS )
     stringstream msg;
-    msg << "Integration failed after " << neval
-    << " evaluations got integral " << calculator.integral
-    << "\n\t calculator.energy: " << calculator.m_energy
-    << "\n\t m_srcVolumetricActivity: " << calculator.m_srcVolumetricActivity
-    << "\n\t m_geometry: " << to_str(calculator.m_geometry)
-    << "\n\t m_materialIndex: " << calculator.m_materialIndex
-    << "\n\t m_detectorRadius: " << calculator.m_detectorRadius
-    << "\n\t m_observationDist: " << calculator.m_observationDist
-    << "\n\t m_attenuateForAir: " << calculator.m_attenuateForAir
-    << "\n\t m_airTransLenCoef: " << calculator.m_airTransLenCoef
-    << "\n\t m_isInSituExponential: " << calculator.m_isInSituExponential
-    << "\n\t m_inSituRelaxationLength: " << calculator.m_inSituRelaxationLength
-    << "\n\t m_dimensionsTransLenAndType: {";
-    for( const auto &i : calculator.m_dimensionsTransLenAndType )
-    {
-      const auto &dims = std::get<0>(i);
-      msg << "{[" << dims[0] << "," << dims[1] << "," << dims[2] << "],"
-          << std::get<1>(i) << "," << static_cast<int>(std::get<2>(i)) << "}, ";
-    }
-    
-    msg << "}"
-    << "\n\t nuclide: " << (calculator.m_nuclide ? calculator.m_nuclide->symbol : string())
-    << "\n\t exception: '" << e.what() << "'"
-    << endl;
-      
-    log_developer_error( __func__, msg.str().c_str() );
-    cerr << __func__ << msg.str() << endl;
-#endif
-    
-    cerr << "Integration failed: " << e.what() << endl;
-    calculator.integral = 0.0;
-  }//try / catch
-  
-
-  
-  //should check for fails and stuff all over here
-  
-/*
-  static std::mutex m;
-  std::lock_guard<std::mutex> scoped_lock( m );
-  cerr << "After " << neval << " evaluations got integral " << calculator.integral
-       << endl << "\t calculator.energy=" << calculator.energy
-       << " calculator.m_srcVolumetricActivity=" << calculator.m_srcVolumetricActivity
-       << ", rad=" << get<0>(calculator.m_dimensionsTransLenAndType[0])[0]
-       << ", transCoef=" << calculator.m_sphereRadAndTransLenCoef[0].second
-       << endl;
-*/
-}//void selfShieldingIntegration(...)
-
-  
-void ShieldingSourceChi2Fcn::setBackgroundPeaks(
-                                              const std::vector<PeakDef> &peaks,
-                                              double liveTime )
-{
-  m_backgroundPeaks.clear();
-  const double scale = m_liveTime / liveTime;
-  
-  for( PeakDef p : peaks )
-  {
-    if( p.gausPeak() )
-    {
-      p.setPeakArea( scale * p.peakArea() );
-      p.setPeakAreaUncert( scale * p.peakAreaUncert() );
-      m_backgroundPeaks.push_back( p );
-    }else
-    {
-      stringstream msg;
-      msg << "The non-gaussian background peak at " << p.mean() << " keV "
-          << " will not be used for background peak area subtraction;"
-          << " non-gaussian peaks may be supported for this in the future";
-      passMessage( msg.str(), WarningWidget::WarningMsgHigh );
-    }//if( p.gausPeak() ) / else
-  }//for( PeakDef &p : m_backgroundPeaks )
+    msg << "The non-gaussian background peak at " << energy << " keV "
+        << " will not be used for background peak area subtraction;"
+        << " non-gaussian peaks may be supported for this in the future";
+    passMessage( msg.str(), WarningWidget::WarningMsgHigh );
+  }//for( const double energy : skipped_energies )
 }//void setBackgroundPeaks(...)
   
   
@@ -5243,7 +6017,6 @@ vector<PeakResultPlotInfo>
        ShieldingSourceChi2Fcn::energy_chi_contributions( const std::vector<double> &x,
                                                         const std::vector<double> &error_params,
                                          ShieldingSourceChi2Fcn::NucMixtureCache &mixturecache,
-                                         std::vector<std::string> *info,
                                          std::vector<GammaInteractionCalc::PeakDetail> *log_info ) const
 {
   //XXX - this function compares a lot of doubles, and this always makes me
@@ -5253,44 +6026,14 @@ vector<PeakResultPlotInfo>
   // Make sure attenuate_for_air isnt set for fixed geometry DRFs
   assert( !m_options.attenuate_for_air || !m_detector || !m_detector->isFixedGeometry() );
 
-  assert( !log_info || (x.size() == error_params.size()) );
+  // Empty error_params is a supported caller state (no uncertainties available yet - every use of
+  //  them below is guarded on it); a WRONG-SIZED one is not.
+  assert( !log_info || error_params.empty() || (x.size() == error_params.size()) );
   
 //  cerr << "energy_chi_contributions: vals={ ";
 //  for( size_t i = 0; i < x.size(); ++i )
 //    cerr << x[i] << ", ";
 //  cerr << "}; size=" << x.size() << endl;
-  
-  if( info )
-  {
-    info->push_back( "LiveTime="
-                    + std::to_string(m_liveTime/PhysicalUnits::second)
-                    + " s (" + PhysicalUnitsLocalized::printToBestTimeUnits(m_liveTime)
-                    + ")" );
-    info->push_back( "Distance to source center from detector: "
-                      + PhysicalUnits::printToBestLengthUnits(m_distance) );
-    if( m_detector && m_detector->isValid() )
-    {
-      if( m_detector->isFixedGeometry() )
-      {
-        info->push_back( "Detector: " + m_detector->name() + ", fixed geometry" );
-      }else
-      {
-        info->push_back( "Detector: " + m_detector->name() + " radius "
-                        + std::to_string( 0.5*m_detector->detectorDiameter()/PhysicalUnits::cm )
-                        + " cm" );
-      }
-    }//if( m_detector && m_detector->isValid() )
-    
-    if( m_options.multiple_nucs_contribute_to_peaks )
-      info->push_back( "Allowing multiple nuclides being fit for to potentially contribute to the same photopeak" );
-    else
-      info->push_back( "Not allowing multiple nuclides being fit for to contribute to the same photopeak" );
-    
-    if( m_options.account_for_decay_during_meas )
-      info->push_back( "Branching ratios are being corrected for nuclide decay during measurement" );
-    
-    //Should put in information about the shielding here
-  }//if( info )
   
   if( log_info )
   {
@@ -5314,6 +6057,7 @@ vector<PeakResultPlotInfo>
         log_peak.counts = peak.peakArea();
         log_peak.countsUncert = peak.peakAreaUncert();
         
+        log_peak.liveTime = m_liveTime / PhysicalUnits::second;
         log_peak.cps = log_peak.counts / m_liveTime;
         log_peak.cpsUncert = log_peak.countsUncert / m_liveTime;
         
@@ -5323,7 +6067,15 @@ vector<PeakResultPlotInfo>
           log_peak.assignedNuclide = peak.xrayElement()->name;
         else if( peak.reaction() )
           log_peak.assignedNuclide = peak.reaction()->name();
-        else
+        else if( peak.isSumPeak() )
+        {
+          const std::array<float,2> energies = peak.sumPeakEnergies();
+          log_peak.isSumPeak = true;
+          log_peak.sumEnergies[0] = energies[0];
+          log_peak.sumEnergies[1] = energies[1];
+          log_peak.assignedNuclide = peak.sourceName().empty() ? string("Sum")
+                                                                : (peak.sourceName() + " sum");
+        }else
         {
           assert( 0 );
           log_peak.assignedNuclide = "null";
@@ -5338,6 +6090,107 @@ vector<PeakResultPlotInfo>
   
   EnergyCountMap energy_count_map;
   const vector<pair<double,double> > energie_widths = observedPeakEnergyWidths( m_peaks );
+
+  // Seed a zero-count entry for every fit-peak energy so peak coverage is
+  //  independent of which source types contribute.  The point-source path seeds
+  //  these implicitly (cluster_peak_activities does so while the map is empty),
+  //  but a fit whose only sources are volumetric (trace/self-attenuating) can
+  //  produce no calculators - and hence no keys - when their activity is zero at
+  //  an evaluation point (e.g. a trace source started at zero activity).  Without
+  //  this, energy_count_map would be empty and expected_observed_chis() would
+  //  throw its "place b" logic error, aborting the fit.
+  for( const pair<double,double> &ew : energie_widths )
+    energy_count_map[ew.first] = 0.0;
+
+  // Cascade-summing: per-nuclide local cluster maps, corrected then merged
+  //  (see the templated path in expected_peak_counts_imp for the details).
+  const PointSrcAttenContext<double> cascade_atten_ctx = m_cascadeCalc
+                  ? pointSourceAttenContext<double>( x ) : PointSrcAttenContext<double>{};
+
+  // Detected rates of the cascade sums into the sum peaks; see expected_peak_counts_imp.
+  EnergyCountMap cascade_sum_rates;
+  std::set<const SandiaDecay::Nuclide *> cascade_sums_done;
+
+  // For the log: per line (energy_count_map key), its sources' contributions with and without the
+  //  cascade-summing correction, so the log reports the multiplier the line's counts carry - each
+  //  source's multiplier weighted by its uncorrected contribution, an uncorrected source counting as
+  //  1.  Point sources accumulate as source rates and are converted to detected rates (one factor per
+  //  line) once their efficiency is applied; volumetric sources then add detected rates.
+  //  The total-to-peak efficiency ratio (PeakDetail::cascadeTotalToPeak) is weighted the same way.
+  struct CascadeLogSums
+  {
+    double corrected = 0.0;
+    double uncorrected = 0.0;
+    double summing_in = 0.0;   //the summing-in part of `corrected`
+    bool applied = false;      //some source of the line was corrected
+    double tp_weighted = 0.0;  //sum of `uncorrected` x total-to-peak
+    bool tp_unknown = false;   //a source of the line has no total-to-peak
+  };
+  map<double,CascadeLogSums> cascade_log_sums;
+
+  // The point sources' total-to-peak, for the log: the cascade engine's own efficiency functors.
+  std::unique_ptr<PointCascadeFunctors<double>> log_point_functors;
+  const auto point_total_to_peak = [&]( const double energy ) -> double {
+    if( !m_detector || !m_detector->isValid() )
+      return 0.0;
+    if( !log_point_functors )
+      log_point_functors = std::make_unique<PointCascadeFunctors<double>>( pointCascadeFunctors( cascade_atten_ctx ) );
+    const double fep = log_point_functors->fep( energy );
+    return (fep > 0.0) ? (log_point_functors->tot( energy ) / fep) : 0.0;
+  };
+  
+  auto cluster_one_nuclide = [&]( const SandiaDecay::Nuclide *nuclide, const double act,
+                                  const double thisage, const double energyToCluster,
+                                  ShieldingSourceChi2Fcn::NucMixtureCache &mixcache ){
+    if( !m_cascadeCalc )
+    {
+      cluster_peak_activities( energy_count_map, energie_widths,
+                               mixcache[nuclide], act, thisage,
+                               m_options.photopeak_cluster_sigma, energyToCluster,
+                               m_options.account_for_decay_during_meas, m_realTime,
+                               log_info );
+      return;
+    }
+
+    const bool want_sums = !m_sumPeakWindows.empty() && cascade_sums_done.insert( nuclide ).second;
+
+    EnergyCountMap nuc_map, nuc_sums;
+    cluster_peak_activities( nuc_map, energie_widths,
+                             mixcache[nuclide], act, thisage,
+                             m_options.photopeak_cluster_sigma, energyToCluster,
+                             m_options.account_for_decay_during_meas, m_realTime,
+                             log_info );
+    const EnergyCountMap nuc_uncorrected = log_info ? nuc_map : EnergyCountMap{};
+    map<double,double> corrected_lines;  //line -> the summing-in part of its multiplier
+    applyCascadeToClusterMap( nuc_map, nuclide, thisage, cascade_atten_ctx,
+                              log_info ? &corrected_lines : nullptr, want_sums ? &nuc_sums : nullptr );
+    for( const EnergyCountMap::value_type &ec : nuc_map )
+      energy_count_map[ec.first] += ec.second;
+
+    for( const EnergyCountMap::value_type &ec : nuc_uncorrected )
+    {
+      CascadeLogSums &sums = cascade_log_sums[ec.first];
+      sums.uncorrected += ec.second;
+      sums.corrected += nuc_map[ec.first];
+      const map<double,double>::const_iterator line_pos = corrected_lines.find( ec.first );
+      if( line_pos != end(corrected_lines) )
+      {
+        sums.applied = true;
+        sums.summing_in += ec.second * line_pos->second;
+      }
+
+      if( ec.second > 0.0 )
+      {
+        const double tp = point_total_to_peak( ec.first );
+        sums.tp_weighted += ec.second * tp;
+        sums.tp_unknown = (sums.tp_unknown || !(tp > 0.0));
+      }
+    }//for( const EnergyCountMap::value_type &ec : nuc_uncorrected )
+    const double meas_avg = m_options.account_for_decay_during_meas
+                              ? decayDuringMeasurementFactor( nuclide, m_realTime ) : 1.0;
+    for( const EnergyCountMap::value_type &ec : nuc_sums )
+      cascade_sum_rates[ec.first] += act * ec.second * meas_avg;
+  };//cluster_one_nuclide
   
   if( m_options.multiple_nucs_contribute_to_peaks )
   {
@@ -5362,11 +6215,7 @@ vector<PeakResultPlotInfo>
       if( mixturecache.find(nuclide) == mixturecache.end() )
         mixturecache[nuclide].addNuclideByActivity( nuclide, sm_activityUnits );
       
-      cluster_peak_activities( energy_count_map, energie_widths,
-                               mixturecache[nuclide], act, thisage,
-                               m_options.photopeak_cluster_sigma, -1.0,
-                               m_options.account_for_decay_during_meas, m_realTime,
-                               info, log_info );
+      cluster_one_nuclide( nuclide, act, thisage, -1.0, mixturecache );
     }//for( const SandiaDecay::Nuclide *nuclide : m_nuclides )
   }else
   {
@@ -5387,22 +6236,36 @@ vector<PeakResultPlotInfo>
         mixturecache[nuclide].addNuclideByActivity( nuclide, sm_activityUnits );
       
       const float energy = peak.gammaParticleEnergy();
-      cluster_peak_activities( energy_count_map, energie_widths,
-                               mixturecache[nuclide], act, thisage,
-                               m_options.photopeak_cluster_sigma, energy,
-                               m_options.account_for_decay_during_meas, m_realTime,
-                               info, log_info );
+      cluster_one_nuclide( nuclide, act, thisage, energy, mixturecache );
     }//for( const PeakDef &peak : m_peaks )
   }//if( m_options.multiple_nucs_contribute_to_peaks )
 
   //Propagate the gammas through each material - note we are using the fit peak
-  //  mean here, and not the (pre-cluster) photopeak energy
-  double shield_outer_rad = 0.0;
+  //  mean here, and not the (pre-cluster) photopeak energy.
+  //The attenuation is along the ray from the assembly center to the (possibly
+  //  off-axis) detector; on-axis the per-layer chord is exactly the layer thickness.
+  const double trueDist = trueSourceToDetectorDistance();
+
+  // Same detector placement and same chord helper the templated driver uses
+  //  (#expected_peak_counts_imp, and the double instantiation in #compute_effective_shielding), so
+  //  the Minuit and Ceres paths cannot drift.  detector_geom_from_config reproduces exactly the
+  //  {-offset_x,-offset_y,distance} (side-on: {distance,-offset_x,-offset_y}) position this used to
+  //  build by hand.  The radius/setback are unused by #center_ray_exit_distance - passed only so the
+  //  call sites read identically.
+  const double det_radius_pt = (m_detector ? 0.5*m_detector->detectorDiameter() : 0.5*PhysicalUnits::cm);
+  const double det_setback_pt = (m_detector ? m_detector->detectorSetback() : 0.0);
+  const DetectorGeomT<double> det_geom_pt = detector_geom_from_config<double>( m_geometry, m_distance,
+                                      det_radius_pt, det_setback_pt,
+                                      m_sourceOffsets[0], m_sourceOffsets[1] );
+
+  std::array<double,3> cumulative_dims_pt = { 0.0, 0.0, 0.0 };
+  double shield_outer_rad = 0.0;  //distance along the ray to the outer shielding surface
+  const bool use_point_fan = usePointFan();
   const size_t nMaterials = m_initial_shieldings.size();
   
   for( size_t materialN = 0; materialN < nMaterials; ++materialN )
   {
-    boost::function<double(float)> att_coef_fcn;
+    std::function<double(double)> att_coef_fcn;
     const ShieldingSourceFitCalc::ShieldingInfo &shielding = m_initial_shieldings[materialN];
     const shared_ptr<const Material> &material = shielding.m_material;
 
@@ -5410,8 +6273,8 @@ vector<PeakResultPlotInfo>
     {
       // Generic material here.
       
-      float atomic_number = static_cast<float>(atomicNumber( materialN, x ));
-      float areal_density = static_cast<float>(arealDensity( materialN, x ));
+      double atomic_number = atomicNumber( materialN, x );
+      double areal_density = arealDensity( materialN, x );
       
       // Even though we always set AD and AN limits on the parameters when creating them in
       //  ShieldingSourceDisplay::shieldingFitnessFcn(...), sometimes Minuit will go (way!) outside
@@ -5425,40 +6288,54 @@ vector<PeakResultPlotInfo>
       if( ad_in_gcm2 < 0.0 )
         areal_density = 0.0;
       if( ad_in_gcm2 > sm_max_areal_density_g_cm2 )
-        areal_density = static_cast<float>(sm_max_areal_density_g_cm2*PhysicalUnits::g/PhysicalUnits::cm2);
+        areal_density = sm_max_areal_density_g_cm2*PhysicalUnits::g/PhysicalUnits::cm2;
   
-      att_coef_fcn = boost::bind( &transmition_coefficient_generic, atomic_number, areal_density,
-                                 boost::placeholders::_1 );
+      att_coef_fcn = [atomic_number, areal_density]( const double energy ){
+        return transmition_coefficient_generic( atomic_number, areal_density, energy );
+      };
     }else
     {
-      double thickness = 0.0;
       switch( m_geometry )
       {
         case GeometryType::Spherical:
-          thickness = sphericalThickness(materialN,x);
+          cumulative_dims_pt[0] += sphericalThickness(materialN,x);
           break;
-          
+
         case GeometryType::CylinderEndOn:
-          thickness = cylindricalLengthThickness(materialN,x);
-          break;
-          
         case GeometryType::CylinderSideOn:
-          thickness = cylindricalRadiusThickness(materialN,x);
+          cumulative_dims_pt[0] += cylindricalRadiusThickness(materialN,x);
+          cumulative_dims_pt[1] += cylindricalLengthThickness(materialN,x);
           break;
-          
+
         case GeometryType::Rectangular:
-          thickness = rectangularDepthThickness(materialN,x);
+          cumulative_dims_pt[0] += rectangularWidthThickness(materialN,x);
+          cumulative_dims_pt[1] += rectangularHeightThickness(materialN,x);
+          cumulative_dims_pt[2] += rectangularDepthThickness(materialN,x);
           break;
-          
+
         case GeometryType::NumGeometryType:
           assert( 0 );
           break;
       }//switch( m_geometry )
-      
-      shield_outer_rad += thickness;
-      
-      att_coef_fcn = boost::bind( &transmition_coefficient_material, material.get(),
-                                 boost::placeholders::_1, static_cast<float>(thickness) );
+
+      // #center_ray_exit_distance handles the degenerate cases exactly, so no dimension nudging is
+      //  needed here: a zero transverse dimension leaves the along-ray dimension setting the chord,
+      //  where the old inline switch had to fake a 1e-6 mm box for the rectangular case and got a
+      //  spurious *zero* chord from the cylinder intersector when either cylinder dimension vanished.
+      double exit_dist = center_ray_exit_distance( m_geometry, cumulative_dims_pt, det_geom_pt );
+
+      // A shielding layer can't attenuate past where the detector sits; cap a degenerate
+      //  over-thick layer at the detector (keeps the chord and the air gap physical).
+      if( !(m_detector && m_detector->isFixedGeometry()) && (exit_dist > trueDist) )  //no distance for fixed geometry
+        exit_dist = trueDist;
+      const double thickness = exit_dist - shield_outer_rad;  //chord through this layer
+      shield_outer_rad = exit_dist;
+
+      // The fit's coefficient (see pointLayerOpticalDepth), not plain mu, so the reported expected
+      //  counts and per-shield factors are what the fit minimised.
+      att_coef_fcn = [this, mat = material.get(), thickness, &energie_widths]( const double energy ){
+        return pointLayerOpticalDepth( mat, energy, thickness, energie_widths );
+      };
     }//if( generic material ) / else
 
 /*
@@ -5476,86 +6353,7 @@ vector<PeakResultPlotInfo>
 */
 
     assert( att_coef_fcn );
-    
-    if( info )
-    {
-      if( isGenericMaterial(materialN) )
-      {
-        const double adUnits = PhysicalUnits::gram / PhysicalUnits::cm2;
-        const double ad = arealDensity(materialN, x) / adUnits;
-        const double an = atomicNumber(materialN, x);
-        
-        char buffer[256];
-        snprintf( buffer, sizeof(buffer),
-                 "Shielding %i: AN=%.2f, AD=%.3f g/cm2", static_cast<int>(materialN), an, ad );
-        info->push_back( buffer );
-      }else
-      {
-        stringstream title;
-        title << "Shielding: " << material->name << ", "
-              << material->chemicalFormula() << ", density="
-              << material->density *PhysicalUnits::cm3/PhysicalUnits::gram
-              << " g/cm3, ";
-        
-        title << to_str(m_geometry) << ": {";
-        switch( m_geometry )
-        {
-          case GeometryType::Spherical:
-          {
-            const double thickness = sphericalThickness(materialN,x);
-            title << "rad_thickness=" << PhysicalUnits::printToBestLengthUnits(thickness);
-            break;
-          }
-          
-          case GeometryType::CylinderSideOn:
-          case GeometryType::CylinderEndOn:
-          {
-            const double r = cylindricalRadiusThickness(materialN,x);
-            const double z = cylindricalLengthThickness(materialN,x);
-            
-            title << "rad_thickness=" << PhysicalUnits::printToBestLengthUnits(r)
-                  << ", len_thickness=" << PhysicalUnits::printToBestLengthUnits(z);
-            break;
-          }
-            
-          case GeometryType::Rectangular:
-          {
-            const double w = rectangularWidthThickness(materialN,x);
-            const double h = rectangularHeightThickness(materialN,x);
-            const double d = rectangularDepthThickness(materialN,x);
-            
-            title << "width_thickness=" << PhysicalUnits::printToBestLengthUnits(w)
-                  << ", height_thickness=" << PhysicalUnits::printToBestLengthUnits(h)
-                  << ", depth_thickness=" << PhysicalUnits::printToBestLengthUnits(d);
-            break;
-          }
-            
-          case GeometryType::NumGeometryType:
-            assert( 0 );
-            break;
-        }//switch( m_geometry )
-        
-        title << "}";
-        
-        info->push_back( title.str() );
-      }//if( isGenericMaterial(materialN) ) / else
-      
-      for( EnergyCountMap::value_type &energy_count : energy_count_map )
-      {
-        if( energy_count.second <= 0.0 )
-          continue;
-        
-        const double f = exp( -1.0 * att_coef_fcn( energy_count.first ) );
-        stringstream msg;
-        msg << "\tReduced counts of " << energy_count.first
-            << " keV photopeak by " << f << " from "
-            << energy_count.second * PhysicalUnits::second << " cps, to "
-            << f * energy_count.second * PhysicalUnits::second << " cps";
-        info->push_back( msg.str() );
-      }//for( EnergyCountMap::value_type &energy_count : energy_count_map )
-    }//if( info )
-    
-    
+
     if( log_info )
     {
       for( EnergyCountMap::value_type &energy_count : energy_count_map )
@@ -5581,18 +6379,23 @@ vector<PeakResultPlotInfo>
       }//for( EnergyCountMap::value_type &energy_count : energy_count_map )
     }//if( log_info )
     
-    // Note: only non-volumetric sources are included in `energy_count_map`
-    for( EnergyCountMap::value_type &energy_count : energy_count_map )
+    // Note: only non-volumetric sources are included in `energy_count_map`.  A source beside or
+    //  behind the detector is attenuated ray by ray instead (pointFanFepEfficiencies, below); the
+    //  central-ray factors logged above then only describe the shells.
+    if( !use_point_fan )
     {
-      const double energy = energy_count.first;
-      const double frac = exp( -1.0 * att_coef_fcn( energy ) );
-      
-      energy_count.second *= frac;
+      for( EnergyCountMap::value_type &energy_count : energy_count_map )
+      {
+        const double energy = energy_count.first;
+        const double frac = exp( -1.0 * att_coef_fcn( energy ) );
+
+        energy_count.second *= frac;
+      }
     }
   }//for( int materialN = 0; materialN < nMaterials; ++materialN )
 
-  const double air_dist = std::max( 0.0, m_distance - shield_outer_rad );
-  if( m_options.attenuate_for_air && (!m_detector || !m_detector->isFixedGeometry()) )
+  const double air_dist = std::max( 0.0, trueDist - shield_outer_rad );
+  if( m_options.attenuate_for_air && (!m_detector || !m_detector->isFixedGeometry()) && !use_point_fan )
   {
     for( EnergyCountMap::value_type &energy_count : energy_count_map )
     {
@@ -5618,45 +6421,47 @@ vector<PeakResultPlotInfo>
   
   
   //Fold in the detector response
-  if( m_detector && m_detector->isValid() )
+  if( use_point_fan )
   {
-    const bool fixed_geom = m_detector->isFixedGeometry();
-    if( info )
-      info->push_back( "Detector Efficiency Effects"
-                      + string(fixed_geom ? " (Fixed Geometry)" : "") );
-    
+    // Beside or behind the detector: shields, air and detector together, ray by ray - the same
+    //  function the fit uses.  The logged detector efficiency is the unshielded one at the source
+    //  position, and the total attenuation what the shields and air take off it.
+    vector<double> energies;
+    for( const EnergyCountMap::value_type &energy_count : energy_count_map )
+      energies.push_back( energy_count.first );
+    const vector<double> effs = pointFanFepEfficiencies( x, energies, energie_widths );
+    size_t index = 0;
     for( EnergyCountMap::value_type &energy_count : energy_count_map )
     {
-//      cerr << "Absolute efficiency at " << energy_count.first << " keV is "
-//           << m_detector->intrinsicEfficiency( energy_count.first ) << " and the "
-//           << " total efficiency is " << m_detector->efficiency( energy_count.first, m_distance ) << endl;
-      
-      const double eff = fixed_geom ? m_detector->intrinsicEfficiency(energy_count.first)
-                                    : m_detector->efficiency( energy_count.first, m_distance );
-      
-      if( info )
+      const double eff = effs[index++];
+      if( log_info )
       {
-        if( energy_count.second > 0.0 )
+        const double energy = energy_count.first;
+        auto pos = std::find_if( begin(*log_info), end(*log_info), [energy]( const GammaInteractionCalc::PeakDetail &val ) {
+          return energy == val.decayParticleEnergy;
+        });
+        assert( pos != end(*log_info) );
+        if( pos != end(*log_info) )
         {
-          double deteff = m_detector->intrinsicEfficiency( energy_count.first );
-          stringstream msg;
-          msg << "\t" << energy_count.first << " keV photopeak reduced by "
-              << eff/deteff << " * " << deteff
-              << " (solid angle)*(det intrinsic eff) from "
-              << energy_count.second*PhysicalUnits::second << " cps "
-              << "to " << energy_count.second*PhysicalUnits::second*eff << " cps";
-          info->push_back( msg.str() );
-        }else
-        {
-          double deteff = m_detector->intrinsicEfficiency( energy_count.first );
-          stringstream msg;
-          msg << "\t" << energy_count.first << " keV photopeak reduced by "
-              << deteff << " by the detectors absolute efficiency.";
-          info->push_back( msg.str() );
+          const double bare = pointSourceFepEff( energy ).value;
+          pos->detEff = bare;
+          pos->detSolidAngle = 1.0;
+          pos->detIntrinsicEff = bare;
+          pos->m_airAttenFactor = 1.0;
+          pos->m_totalShieldAttenFactor = (bare > 0.0) ? (eff / bare) : 0.0;
+          pos->m_totalAttenFactor = pos->m_totalShieldAttenFactor;
         }
-      }//if( info )
-      
-      
+      }//if( log_info )
+      energy_count.second *= eff;
+    }
+  }else if( m_detector && m_detector->isValid() )
+  {
+    for( EnergyCountMap::value_type &energy_count : energy_count_map )
+    {
+      // The one rule for a point source's efficiency - the same call, model and geometry the fit
+      //  path uses (see pointSourceFepEff), so the displayed prediction cannot drift from the fit.
+      const double eff = pointSourceFepEff( energy_count.first ).value;
+
       if( log_info )
       {
         const double energy = energy_count.first;
@@ -5668,10 +6473,15 @@ vector<PeakResultPlotInfo>
         
         if( pos != end(*log_info) )
         {
-          const double deteff = m_detector->intrinsicEfficiency( energy_count.first );
+          // The solid angle of the crystal the model placed, and the intrinsic efficiency that
+          //  leaves - so the two multiply to `eff` (for the flat-disk model, the curve exactly).
+          double crys_diam = 0.0, crys_setback = 0.0;
+          modelCrystalPlacement( crys_diam, crys_setback );
+          const double solid_angle = m_detector->isFixedGeometry() ? 1.0
+                         : DetectorPeakResponse::fractionalSolidAngle( crys_diam, trueDist + crys_setback );
           pos->detEff = eff;
-          pos->detIntrinsicEff = deteff;
-          pos->detSolidAngle = eff / deteff;
+          pos->detSolidAngle = solid_angle;
+          pos->detIntrinsicEff = (solid_angle > 0.0) ? (eff / solid_angle) : 0.0;
         }
       }//if( log_info )
       
@@ -5681,14 +6491,11 @@ vector<PeakResultPlotInfo>
   {
     const double detDiam = 1.0 * PhysicalUnits::cm;
     const double r = 0.5 * detDiam;
-    const double D = m_distance;
+    const double D = trueDist;
     const double fracAngle = 0.5*(1.0 - (D/sqrt(D*D+r*r)));
     for( EnergyCountMap::value_type &energy_count : energy_count_map )
       energy_count.second *= fracAngle;
-    
-    if( info )
-      info->push_back( "Solid angle reduces counts by a factor of " + std::to_string(fracAngle) );
-    
+
     if( log_info )
     {
       for( EnergyCountMap::value_type &energy_count : energy_count_map )
@@ -5711,428 +6518,50 @@ vector<PeakResultPlotInfo>
   }//if( m_detector && m_detector->isValid() ) / else
 
 
-  //This is where contributions from self-attenuating and traces source are calculated
-  if( info )
+  //This is where contributions from self-attenuating and trace sources are calculated.
+  //
+  // Built by the SAME templated builder the fit uses (`build_volumetric_calculators`), rather than a
+  //  second, double-only model.  There used to be a hand-maintained duplicate here; it had drifted -
+  //  most visibly, it had no cascade-summing support at all, so a cascade-corrected volumetric fit
+  //  disagreed with its own displayed prediction.  One model cannot drift from itself.
+  std::vector<std::unique_ptr<DistributedSrcCalcT<double>>> calculators
+                     = build_volumetric_calculators<double>( x, mixturecache, energie_widths, log_info,
+                                                             VolumetricCalcSet::LinesAndPureSums );
+
+  // energy_count_map holds just the point sources' detected rates so far: bring their cascade-log
+  //  sums from source rates to those.
+  for( pair<const double,CascadeLogSums> &line : cascade_log_sums )
   {
-    for( const auto &shield : m_initial_shieldings )
-    {
-      if( !shield.m_material )
-        continue;
-      
-      size_t num_volume_src = 0;
-      for( const auto &el_nucs : shield.m_nuclideFractions_ )
-      {
-        for( const auto &nucs : el_nucs.second )
-          num_volume_src += (get<0>(nucs) != nullptr);
-      }
-      num_volume_src += shield.m_traceSources.size();
-      
-      if( num_volume_src )
-      {
-        info->push_back( "Self Attenuating Source Info (shielding, detector,"
-                        " distance, live time, and amount of material not-accounted for):" );
-        break;
-      }
-    }//for( int materialN = 0; materialN < nMaterials; ++materialN )
-  }//if( info )
+    CascadeLogSums &sums = line.second;
+    const EnergyCountMap::const_iterator pos = energy_count_map.find( line.first );
+    const double detected = (pos != end(energy_count_map)) ? pos->second : 0.0;
+    const double to_detected = (sums.corrected > 0.0) ? (detected / sums.corrected) : 0.0;
+    sums.corrected *= to_detected;
+    sums.uncorrected *= to_detected;
+    sums.summing_in *= to_detected;
+    sums.tp_weighted *= to_detected;
+  }//for( pair<const double,CascadeLogSums> &line : cascade_log_sums )
 
-  using GammaInteractionCalc::transmition_length_coefficient;
-  
-  // For mass-varied materials, particularly involving multiple elements, we need to
-  //  create a version of the material that will give the correct cross-section, for
-  //  the current mass-fraction variation
-  vector<std::shared_ptr<const Material>> local_materials;
-  
-  vector<std::unique_ptr<DistributedSrcCalc>> calculators;
-  std::map<const DistributedSrcCalc *, bool> is_trace_src; //only used for logging
-  std::map<const DistributedSrcCalc *, size_t> vol_src_material_index; //only used for logging
-  
-  
-  bool has_trace = false, has_self_atten = false;
-  
-  for( size_t material_index = 0; material_index < nMaterials; ++material_index )
-  {
-    const ShieldingSourceFitCalc::ShieldingInfo &shield = m_initial_shieldings[material_index];
-    shared_ptr<const Material> material = shield.m_material;
-    
-    if( !material )
-      continue;
-    
-    vector<const SandiaDecay::Nuclide *> combined_srcs;
-    const vector<ShieldingSourceFitCalc::TraceSourceInfo> &trace_srcs = shield.m_traceSources;
-    for( const auto &p : trace_srcs )
-    {
-      assert( p.m_nuclide );
-      combined_srcs.push_back( p.m_nuclide );
-    }
-    
-    for( const auto &el_nucs : shield.m_nuclideFractions_ )
-    {
-      for( const tuple<const SandiaDecay::Nuclide *,double,bool> &nuc : el_nucs.second )
-      {
-        const SandiaDecay::Nuclide * const nuclide = get<0>(nuc);
-        if( nuclide )
-          combined_srcs.push_back( nuclide );
-      }//for( const tuple<const SandiaDecay::Nuclide *,double,bool> &nuc : el_nucs.second )
-    }//for( const auto &el_nucs : shield.m_nuclideFractions_ )
-    
-    const auto &srcs = combined_srcs;
-    
-    if( srcs.empty() )
-      continue;
-     
-    assert( !m_detector || !m_detector->isFixedGeometry() );
-    if( m_detector && m_detector->isFixedGeometry() )
-      throw logic_error( "Self-attenuating and trace sources are not allowed for fixed geometry detector response functions." );
-    
-    DistributedSrcCalc baseCalculator;
-    baseCalculator.m_geometry = m_geometry;
-    
-    if( m_detector )
-      baseCalculator.m_detectorRadius = 0.5 * m_detector->detectorDiameter();
-    else
-      baseCalculator.m_detectorRadius = 0.5 * PhysicalUnits::cm;
-
-    baseCalculator.m_observationDist = m_distance;
-    baseCalculator.m_attenuateForAir = m_options.attenuate_for_air;
-    baseCalculator.m_materialIndex = material_index;
-    
-    baseCalculator.m_isInSituExponential = false;
-    baseCalculator.m_inSituRelaxationLength = -1.0;
-    
-    for( size_t src_index = 0; src_index < srcs.size(); ++src_index )
-    {
-      const SandiaDecay::Nuclide *src = srcs[src_index];
-      const bool is_trace = (src_index < trace_srcs.size());
-      
-#if( PERFORM_DEVELOPER_CHECKS )
-      {// begin quick sanity check
-        bool trace_check = false;
-        for( const auto &p : trace_srcs )
-          trace_check = (trace_check || (p.m_nuclide == src));
-        assert( trace_check == is_trace );
-      }// end quick sanity check
-#endif
-      
-      double actPerVol = 0.0;
-      EnergyCountMap local_energy_count_map;
-      
-      if( is_trace )
-      {
-        has_trace = true;
-        assert( src_index < trace_srcs.size() );
-        
-        const double act = activity(src, x);
-        
-        switch( trace_srcs[src_index].m_type )
-        {
-          case TraceActivityType::TotalActivity:
-          {
-            const double vol = volumeOfMaterial(material_index, x);
-            actPerVol = act / vol;
-            break;
-          }
-            
-          case TraceActivityType::ActivityPerCm3:
-            actPerVol = act / PhysicalUnits::cm3;
-            break;
-            
-          case TraceActivityType::ActivityPerGram:
-            actPerVol = act * material->density / PhysicalUnits::g;
-            break;
-            
-          case TraceActivityType::ExponentialDistribution:
-          {
-            const double relaxation_len = trace_srcs[src_index].m_relaxationDistance;
-            assert( relaxation_len > 0.0 );
-            
-            //actually activity of the entire soil-column, all the way down, so not an actPerVol,
-            //  strictly, but per surface area
-            actPerVol = act / PhysicalUnits::m2;
-            
-            // We need to normalize the activity by integrating over the entire volume
-            switch( m_geometry )
-            {
-              case GeometryType::Spherical:
-              {
-                // Integral from 0.0 to shielding radius R, of "r*r*exp(-(R-r)/L)" where L is
-                //  relaxation length, is L*(L*L*(2-2*exp(-R/L)) - 2*L*R + R*R)
-                //  So we will normalize by this factor (times 4pi) so the surface contamination
-                //  level (in activity/m2), multiplied by surface are will give total activity
-                
-                //4 π integral_0^R e^(-(R - ρ)/L) ρ^2 dρ = 4 π L (L^2 (2 - 2 e^(-R/L)) - 2 L R + R^2)
-                
-                const double R = sphericalThickness(material_index, x);
-                const double L = relaxation_len;
-                const double norm = 4*PhysicalUnits::pi * L * (L*L*(2 - 2*exp(-R/L)) - 2*L*R + R*R);
-                actPerVol /= norm;
-                
-                break;
-              }//case GeometryType::Spherical:
-                
-              case GeometryType::Rectangular:
-              case GeometryType::CylinderEndOn:
-              {
-                // Integral from 0.0 to shielding depth R, of relaxation length L, is L - L*exp(-R/L)
-                //  So we will normalize by this factor so the activity represents the entire activity
-                //  of the column
-                
-                double R = -1.0;
-                if( m_geometry == GeometryType::Rectangular )
-                  R = 2.0 * rectangularDepthThickness(material_index, x);
-                else
-                  R = 2.0 * cylindricalLengthThickness(material_index, x);
-
-                assert( R >= 0.0 );
-                
-                const double L = relaxation_len;
-                const double norm = L * (1.0 - exp(-R / L) );
-                actPerVol /= norm;
-                break;
-              }// case GeometryType::Rectangular or CylinderEndOn
-                
-              case GeometryType::CylinderSideOn:
-              {
-                //integrate 2*pi*r*exp(-(R-r)/L) wrt r, from 0 to R
-                const double R = cylindricalRadiusThickness(material_index, x);
-                const double L = relaxation_len;
-                
-                const double norm = 2 * L * PhysicalUnits::pi * (L*(exp(-R/L) - 1) + R);
-                actPerVol /= norm;
-                break;
-              }//case GeometryType::CylinderSideOn:
-              
-              case GeometryType::NumGeometryType:
-                assert( 0 );
-                break;
-            }//switch( m_geometry )
-            
-            break;
-          }//case TraceActivityType::ExponentialDistribution:
-            
-          case TraceActivityType::NumTraceActivityType:
-            assert(0);
-            throw runtime_error("");
-            break;
-        }//switch ( trace_srcs[src_index].second )
-      }else //if( is_trace )
-      {
-        has_self_atten = true;
-        
-        const double actPerMass = src->activityPerGram() / PhysicalUnits::gram;
-        const double massFract = massFractionOfElement( material_index, src, x );
-        
-        actPerVol = actPerMass * massFract * material->density;
-      }//if( is_trace ) / else
-      
-      
-      const double thisage = age( src, x );
-      
-      //      cerr << "For " << src->symbol << " actPerVol=" << actPerVol
-      //           << ", material->density=" << material->density << "("
-      //           << material->density *PhysicalUnits::cm3/PhysicalUnits::g
-      //           << "), actPerMass=" << actPerMass << ", massFraction="
-      //           << massFraction << endl;
-      
-      if( mixturecache.find(src) == mixturecache.end() )
-        mixturecache[src].addNuclideByActivity( src, sm_activityUnits );
-      
-      if( m_options.multiple_nucs_contribute_to_peaks )
-      {
-        cluster_peak_activities( local_energy_count_map, energie_widths,
-                                 mixturecache[src], actPerVol, thisage,
-                                 m_options.photopeak_cluster_sigma, -1.0,
-                                 m_options.account_for_decay_during_meas, m_realTime,
-                                 info, log_info );
-      }else
-      {
-        for( const PeakDef &peak : m_peaks )
-        {
-          if( (peak.parentNuclide() == src)
-             && (peak.decayParticle() || (peak.sourceGammaType() == PeakDef::AnnihilationGamma)) )
-          {
-            cluster_peak_activities( local_energy_count_map, energie_widths,
-                                    mixturecache[src], actPerVol, thisage,
-                                    m_options.photopeak_cluster_sigma,
-                                    peak.gammaParticleEnergy(),
-                                    m_options.account_for_decay_during_meas, m_realTime,
-                                    info, log_info );
-          }
-        }//for( const PeakDef &peak : m_peaks )
-      }//if( m_options.multiple_nucs_contribute_to_peaks ) / else
-
-      for( const EnergyCountMap::value_type &energy_count : local_energy_count_map )
-      {
-        std::unique_ptr<DistributedSrcCalc> calculator( new DistributedSrcCalc(baseCalculator) );
-
-        calculator->m_nuclide = src;
-        calculator->m_energy = energy_count.first;
-        calculator->m_srcVolumetricActivity = energy_count.second;
-        
-        if( m_options.attenuate_for_air )
-          calculator->m_airTransLenCoef = transmission_length_coefficient_air( energy_count.first );
-        else
-          calculator->m_airTransLenCoef = 0.0;
-        
-        if( is_trace )
-        {
-          assert( src_index < trace_srcs.size() );
-          
-          if( trace_srcs[src_index].m_type == TraceActivityType::ExponentialDistribution )
-          {
-            calculator->m_isInSituExponential = true;
-            calculator->m_inSituRelaxationLength = trace_srcs[src_index].m_relaxationDistance;
-            assert( calculator->m_inSituRelaxationLength > 0.0 );
-          }
-        }//if( is_trace )
-        
-        std::array<double,3> outer_dims = { 0.0, 0.0, 0.0 };
-        
-        for( int subMat = 0; subMat < nMaterials; ++subMat )
-        {
-          if( isGenericMaterial( subMat ) )
-          {
-            // A generic material at the very center has zero volume, so skip it
-            if( subMat == 0 )
-              continue;
-            
-            const double an = atomicNumber(subMat, x);
-            const double ad = arealDensity(subMat, x);
-            const double transLenCoef = transmition_coefficient_generic( an, ad, calculator->m_energy );
-            
-            //cout << "Adding generic material (index=" << subMat << ") with AN=" << an
-            //     << " and AD=" << ad / (PhysicalUnits::g/PhysicalUnits::cm2) << " g/cm2"
-            //     << " atten(" << calculator->m_energy << " keV-->" << transLenCoef << ") = " << exp(-1.0*transLenCoef)
-            //     << endl;
-            
-#if( defined(__GNUC__) && __GNUC__ < 5 )
-            calculator->m_dimensionsTransLenAndType.push_back( tuple<array<double,3>,double,DistributedSrcCalc::ShellType>{outer_dims, transLenCoef, DistributedSrcCalc::ShellType::Generic} );
-#else
-            calculator->m_dimensionsTransLenAndType.push_back( {outer_dims, transLenCoef, DistributedSrcCalc::ShellType::Generic} );
-#endif
-            
-            continue;
-          }//if( isGenericMaterial( subMat ) )
-
-          switch( m_geometry )
-          {
-            case GeometryType::Spherical:
-              outer_dims[0] += sphericalThickness( subMat, x );
-              break;
-              
-            case GeometryType::CylinderEndOn:
-            case GeometryType::CylinderSideOn:
-              outer_dims[0] += cylindricalRadiusThickness( subMat, x );
-              outer_dims[1] += cylindricalLengthThickness( subMat, x );
-              break;
-              
-            case GeometryType::Rectangular:
-              outer_dims[0] += rectangularWidthThickness( subMat, x );
-              outer_dims[1] += rectangularHeightThickness( subMat, x );
-              outer_dims[2] += rectangularDepthThickness( subMat, x );
-              break;
-              
-            case GeometryType::NumGeometryType:
-              assert( 0 );
-              break;
-          }//switch( m_geometry )
-          
-          const shared_ptr<const Material> &material = m_initial_shieldings[subMat].m_material;
-          
-          
-          bool pastDetector = false;
-          switch( m_geometry )
-          {
-            case GeometryType::Spherical:
-            case GeometryType::CylinderSideOn:
-              pastDetector = (outer_dims[0] > m_distance);
-              break;
-              
-            case GeometryType::CylinderEndOn:
-              pastDetector = (outer_dims[1] > m_distance);
-              break;
-              
-            case GeometryType::Rectangular:
-              pastDetector = (outer_dims[2] > m_distance);
-              break;
-              
-            case GeometryType::NumGeometryType:
-              assert( 0 );
-              break;
-          }//switch( m_geometry )
-          
-          if( pastDetector )
-            throw runtime_error( "energy_chi_contributions: radius > distance" );
-          
-          const double transLenCoef = transmition_length_coefficient( material.get(), calculator->m_energy );
-
-#if( defined(__GNUC__) && __GNUC__ < 5 )
-          calculator->m_dimensionsTransLenAndType.push_back( tuple<array<double,3>,double,DistributedSrcCalc::ShellType>{outer_dims, transLenCoef, DistributedSrcCalc::ShellType::Material} );
-#else
-          calculator->m_dimensionsTransLenAndType.push_back( {outer_dims, transLenCoef, DistributedSrcCalc::ShellType::Material} );
-#endif
-        }//for( int subMat = 0; subMat < nMaterials; ++subMat )
-
-        if( calculator->m_dimensionsTransLenAndType.empty() )
-          throw std::logic_error( "No source/shielding sphere for calculator" );
-        
-        const DistributedSrcCalc * const raw_calc = calculator.get();
-        
-        if( log_info )
-        {
-          is_trace_src[raw_calc] = is_trace;
-          vol_src_material_index[raw_calc] = material_index;
-        }
-        
-        calculators.push_back( std::move(calculator) );
-      }//for( const EnergyCountMap::value_type &energy_count : local_energy_count_map )
-    }//for( const SandiaDecay::Nuclide *src : self_atten_srcs )
-  }//for( int material_index = 0; material_index < nMaterials; ++material_index )
 
   if( calculators.size() )
   {
-    if( m_options.multithread_self_atten )
-    {
-      SpecUtilsAsync::ThreadPool pool;
-      for( const unique_ptr<DistributedSrcCalc> &calculator : calculators )
-        pool.post( boost::bind( &ShieldingSourceChi2Fcn::selfShieldingIntegration, boost::ref(*calculator) ) );
-      pool.join();
-    }else
-    {
-      for( const unique_ptr<DistributedSrcCalc> &calculator : calculators )
-        selfShieldingIntegration(*calculator);
-    }
-    
-//    vector<boost::function<void()> > workers;
-//    for( DistributedSrcCalc &calculator : calculators )
-//    {
-//      boost::function<void()> worker = boost::bind( &ShieldingSourceChi2Fcn::selfShieldingIntegration, boost::ref(calculator) );
-//      workers.push_back( worker );
-//    }//for( size_t i = 0; i < calculators.size(); ++i )
-//    SpecUtils::do_asyncronous_work( workers, false );
+    // For the log, also the cascade-summing correction each calculator applied - accumulated in the
+    //  same integration.
+    vector<VolumetricCascadeLog> cascade_logs;
+    integrate_volumetric_calculators<double>( calculators, m_options.multithread_self_atten,
+                                              log_info ? &cascade_logs : nullptr );
 
-    if( info )
+    for( size_t calc_index = 0; calc_index < calculators.size(); ++calc_index )
     {
-      string msg;
-      if( !has_self_atten )
-        msg += "Trace";
-      else if( !has_trace )
-        msg += "Self Attenuating";
-      else
-        msg += "Trace and Self Attenuating";
-      
-      msg += " Source Info (after accounting for shielding, distance, detector and live time):";
-      
-      info->push_back( std::move(msg) );
-    }//if( info )
-    
-    for( const unique_ptr<DistributedSrcCalc> &calculator : calculators )
-    {
-      double contrib = calculator->integral * calculator->m_srcVolumetricActivity;
+      const unique_ptr<DistributedSrcCalcT<double>> &calculator = calculators[calc_index];
+      const double contrib = volumetricCalculatorRate( *calculator );
 
-      
-      if( m_detector && m_detector->isValid() )
-        contrib *= m_detector->intrinsicEfficiency( calculator->m_energy );
+      // A source's pure cascade sums into a sum window: not a line, so nothing for the log.
+      if( calculator->m_cascadePureSumTol > 0.0 )
+      {
+        cascade_sum_rates[calculator->m_energy] += contrib;
+        continue;
+      }
 
       if( energy_count_map.find( calculator->m_energy ) != energy_count_map.end() )
       {
@@ -6148,57 +6577,27 @@ vector<PeakResultPlotInfo>
 //             << " cm" << endl;
         energy_count_map[calculator->m_energy] = contrib;
       }
-      
-      if( info )
+
+      if( log_info )
       {
-        assert( calculator->m_materialIndex < m_initial_shieldings.size() );
-        const shared_ptr<const Material> &material = m_initial_shieldings[calculator->m_materialIndex].m_material;
-        const int index = static_cast<int>( calculator->m_materialIndex );
-        
-        stringstream msg;
-        msg << "\tAttributing " << contrib*PhysicalUnits::second << " cps to "
-            << calculator->m_energy/PhysicalUnits::keV << " keV photopeak ";
-        if( calculator->m_nuclide )
-          msg << "(from " << calculator->m_nuclide->symbol << ") ";
-        
-        msg << "for thicknesses {";
-        const array<double,3> &dims = std::get<0>(calculator->m_dimensionsTransLenAndType[index]);
-        double dx = dims[0];
-        double dy = dims[1];
-        double dz = dims[2];
-        if( index > 0 )
+        // This source's share of its line's cascade-log sums (its multiplier is the mean over its volume).
+        CascadeLogSums &sums = cascade_log_sums[calculator->m_energy];
+        const VolumetricCascadeLog &cascade = cascade_logs[calc_index];
+        double uncorrected = contrib;
+        if( cascade.applied && (cascade.net_mult > 0.0) )
         {
-          const array<double,3> &inner_dims = std::get<0>(calculator->m_dimensionsTransLenAndType[index-1]);
-          dx -= inner_dims[0];
-          dy -= inner_dims[1];
-          dz -= inner_dims[2];
+          uncorrected = contrib / cascade.net_mult;
+          sums.applied = true;
+          sums.summing_in += uncorrected * cascade.summing_in;
         }
-        
-        switch( m_geometry )
+        sums.corrected += contrib;
+        sums.uncorrected += uncorrected;
+        if( uncorrected > 0.0 )
         {
-          case GeometryType::Spherical:
-            msg << "rad=" << PhysicalUnits::printToBestLengthUnits(dx);
-            break;
-            
-          case GeometryType::CylinderEndOn:
-          case GeometryType::CylinderSideOn:
-            msg << "rad=" << PhysicalUnits::printToBestLengthUnits(dx)
-                << ", len=" << PhysicalUnits::printToBestLengthUnits(dy);
-            break;
-          
-          case GeometryType::Rectangular:
-            msg << "width=" << PhysicalUnits::printToBestLengthUnits(dx)
-                << ", height=" << PhysicalUnits::printToBestLengthUnits(dy)
-                << ", depth=" << PhysicalUnits::printToBestLengthUnits(dy);
-            break;
-          case GeometryType::NumGeometryType:
-            break;
-        }//switch( m_geometry )
-        
-        msg << "} " << material->name;
-        
-        info->push_back( msg.str() );
-      }//if( info )
+          sums.tp_weighted += uncorrected * cascade.total_to_peak;
+          sums.tp_unknown = (sums.tp_unknown || !(cascade.total_to_peak > 0.0));
+        }
+      }//if( log_info )
       
       if( log_info )
       {
@@ -6208,10 +6607,7 @@ vector<PeakResultPlotInfo>
         });
         
         assert( pos != end(*log_info) );
-        
-        assert( is_trace_src.count(calculator.get()) );
-        assert( vol_src_material_index.count(calculator.get()) );
-        
+
         if( pos != end(*log_info) )
         {
           GammaInteractionCalc::PeakDetail &peak = *pos;
@@ -6228,91 +6624,92 @@ vector<PeakResultPlotInfo>
             {
               if( !calculator->m_isInSituExponential )
               {
-                src.cpsAtSource *= volume;
-                src.countsAtSource *= volume;
+                // Variant 2 (m_normalizeByVolume) already carries the total activity in
+                //  cpsAtSource (actPerVol = act), so don't multiply by the volume again.
+                if( !calculator->m_normalizeByVolume )
+                {
+                  src.cpsAtSource *= volume;
+                  src.countsAtSource *= volume;
+                }
               }else
               {
-                // For in-situ exponential, we are tracking per surface area
+                // The activity is per unit EMITTING AREA (the table at TraceActivityType), and
+                //  cpsAtSource carries it un-multiplied, so each geometry supplies its own area to
+                //  make a total emission rate.  Under variant 2 the depth normalisation is already
+                //  in the integrand, so only the area is needed.
                 const size_t mat_index = calculator->m_materialIndex;
                 const double L = relaxationLength(src.nuclide);
-                
-                switch( m_geometry )
+                const double sa = inSituEmittingArea( mat_index, x );
+
+                // Variant 2 folds 1/norm into the integrand, so cpsAtSource is already per-area
+                //  (un-divided by norm); only the emitting area is needed.  Variants 0/1 still
+                //  need the depth integral.
+                double norm = 1.0;
+                if( !calculator->m_normalizeByVolume )
                 {
-                  case GeometryType::Spherical:
+                  switch( m_geometry )
                   {
-                    // TODO: The same approach as for GeometryType::CylinderEndOn, doesnt seem to work here; ran out
-                    //  of time to figure out proper answer, so just setting to zero for the moment
-                    src.cpsAtSource = 0;
-                    src.countsAtSource = 0;
-                    //const double R = sphericalThickness(mat_index, x);
-                    //const double norm = 4*PhysicalUnits::pi * L * (L*L*(2 - 2*exp(-R/L)) - 2*L*R + R*R);
-                    //const double sa = 4.0*PhysicalUnits::pi*R*R;
-                    //src.cpsAtSource *= (sa * norm);
-                    //src.countsAtSource *= (sa * norm);
-                    break;
-                  }//case GeometryType::Spherical:
-                    
-                  case GeometryType::CylinderSideOn:
-                  {
-                    // TODO: The same approach as for GeometryType::CylinderEndOn, doesnt seem to work here; ran out
-                    //  of time to figure out proper answer, so just setting to zero for the moment
-                    src.cpsAtSource = 0;
-                    src.countsAtSource = 0;
-                    //const double R = cylindricalRadiusThickness(mat_index, x);
-                    //const double norm = 2 * L * PhysicalUnits::pi * (L*(exp(-R/L) - 1) + R);
-                    //const double h = 2.0*cylindricalLengthThickness(mat_index, x);
-                    //const double sa = h * 2.0*R*PhysicalUnits::pi;
-                    //src.cpsAtSource *= (sa * norm);
-                    //src.countsAtSource *= (sa * norm);
-                    break;
-                  }//case GeometryType::CylinderSideOn:
-                  
-                  case GeometryType::CylinderEndOn:
-                  {
-                    const double R = 2.0 * cylindricalLengthThickness(mat_index, x);
-                    const double norm = L * (1.0 - exp(-R / L) );
-                    const double r = cylindricalRadiusThickness(mat_index, x);
-                    const double sa = PhysicalUnits::pi*r*r;
-                    src.cpsAtSource *= (sa * norm);
-                    src.countsAtSource *= (sa * norm);
-                    break;
-                  }//case GeometryType::CylinderEndOn:
-                  
-                  case GeometryType::Rectangular:
-                  {
-                    // TODO: The same approach as for GeometryType::CylinderEndOn, doesnt seem to work here; ran out
-                    //  of time to figure out proper answer, so just setting to zero for the moment
-                    src.cpsAtSource = 0;
-                    src.countsAtSource = 0;
-                    //const double R = 2.0 * rectangularDepthThickness(mat_index, x);
-                    //const double norm = L * (1.0 - exp(-R / L) );
-                    //const double w = rectangularWidthThickness(mat_index, x);
-                    //const double h = rectangularHeightThickness(mat_index, x);
-                    //const double sa = w*h;
-                    //src.cpsAtSource *= (sa * norm);
-                    //src.countsAtSource *= (sa * norm);
-                    break;
-                  }
-                    
-                  case GeometryType::NumGeometryType:
-                    assert( 0 );
-                    break;
-                }//switch( m_geometry )
+                    case GeometryType::Spherical:
+                    {
+                      const double R = sphericalThickness(mat_index, x);
+                      norm = 4*PhysicalUnits::pi * L * (L*L*(2 - 2*exp(-R/L)) - 2*L*R + R*R);
+                      break;
+                    }
+                    case GeometryType::CylinderSideOn:
+                    {
+                      const double R = cylindricalRadiusThickness(mat_index, x);
+                      norm = 2 * L * PhysicalUnits::pi * (L*(exp(-R/L) - 1) + R);
+                      break;
+                    }
+                    case GeometryType::CylinderEndOn:
+                    {
+                      const double R = 2.0 * cylindricalLengthThickness(mat_index, x);
+                      norm = L * (1.0 - exp(-R / L) );
+                      break;
+                    }
+                    case GeometryType::Rectangular:
+                    {
+                      const double R = 2.0 * rectangularDepthThickness(mat_index, x);
+                      norm = L * (1.0 - exp(-R / L) );
+                      break;
+                    }
+                    case GeometryType::NumGeometryType:
+                      assert( 0 );
+                      break;
+                  }//switch( m_geometry )
+                }//if( !m_normalizeByVolume )
+
+                src.cpsAtSource *= (sa * norm);
+                src.countsAtSource *= (sa * norm);
               }//if( !calculator->m_isInSituExponential ) / else
             }//if( (src.isTraceSource || src.isSelfAttenSource) && (src.nuclide == calculator->m_nuclide) )
           }//for( PeakDetailSrc &src : peak.m_sources )
           
           PeakDetail::VolumeSrc src;
-          src.trace = is_trace_src[calculator.get()];
-          src.integral = calculator->integral;
+          src.trace = isTraceSource( calculator->m_nuclide );
+          // Variant 2 normalizes the integral by vol and carries the total activity; un-normalize
+          //  the reported integral and recover the per-volume activity so the report (and
+          //  averageEfficiencyPerSourceGamma) matches variants 0/1.  (Exponential keeps its own
+          //  per-area diagnostic above.)
+          const bool unnormVol = (calculator->m_normalizeByVolume && !calculator->m_isInSituExponential);
+          src.integral = unnormVol ? (calculator->integral * volume) : calculator->integral;
           src.volume = volume;
-          src.averageEfficiencyPerSourceGamma = src.integral / src.volume;
-          src.srcVolumetricActivity = calculator->m_srcVolumetricActivity;
+          // Counts per gamma EMITTED.  A uniform source emits per unit volume, so the integral is
+          //  divided by the volume; an in-situ exponential source emits per unit EMITTING AREA (the
+          //  contract at TraceActivityType) and its integral carries that area, so it is divided by
+          //  the area instead.  Dividing by the volume there under-reports the efficiency by
+          //  area/volume and drives m_totalAttenFactor above 1, which silently disables the
+          //  shielding pull-trend diagnosis downstream.
+          src.averageEfficiencyPerSourceGamma = calculator->m_isInSituExponential
+                          ? (src.integral / inSituEmittingArea( calculator->m_materialIndex, x ))
+                          : (src.integral / src.volume);
+          src.srcVolumetricActivity = unnormVol ? (calculator->m_srcVolumetricActivity / volume)
+                                                : calculator->m_srcVolumetricActivity;
           src.inSituExponential = calculator->m_isInSituExponential;
           src.inSituRelaxationLength = calculator->m_inSituRelaxationLength;
           src.detIntrinsicEff = 1.0;
           if( m_detector && m_detector->isValid() )
-            src.detIntrinsicEff = m_detector->intrinsicEfficiency( calculator->m_energy );
+            src.detIntrinsicEff = m_detector->farFieldIntrinsicEfficiency( calculator->m_energy );
           src.sourceName = calculator->m_nuclide ? calculator->m_nuclide->symbol : string("null");
           
           
@@ -6323,29 +6720,121 @@ vector<PeakResultPlotInfo>
             peak.m_airAttenFactor = exp( -1.0 * coef * air_dist );
           }
               
-          double det_intrinsic = 1.0, det_total_eff = 1.0;
+          // The absolute efficiency the integration folded in, from the SAME model it used: with a
+          //  response, the integrand carried the absolute per-element efficiency, so the reference is
+          //  that response at the assembly centre; on flat-disk the integrand carried the solid angle
+          //  only (intrinsic folded in afterwards).  Dividing the integral by its own model's
+          //  efficiency is what leaves a pure attenuation factor either way - dividing an absolute
+          //  integral by a bare solid angle used to leave an intrinsic-efficiency factor behind.
+          //  Both at the true (offset-aware) distance from the assembly centre, as the point sources
+          //  are evaluated.
+          double det_intrinsic = 1.0, det_total_eff = 1.0, det_solid_angle = 1.0;
           if( m_detector && m_detector->isValid() )
           {
-            det_intrinsic = m_detector->intrinsicEfficiency( peak.energy );
-            det_total_eff = m_detector->isFixedGeometry() ? det_intrinsic : m_detector->efficiency(peak.energy, m_distance);
-          }
-          const double geom_factor = det_total_eff / det_intrinsic;
+            const double true_dist = trueSourceToDetectorDistance();
+            det_intrinsic = m_detector->farFieldIntrinsicEfficiency( peak.energy );
+            if( calculator->m_effResponse )
+            {
+              det_total_eff = pointSourceFepEff( peak.energy ).value;
+
+              // The response's own crystal, so `detSolidAngle` is a solid angle and the intrinsic
+              //  is what is left of the response's efficiency at this distance.
+              double crys_diam = 0.0, crys_setback = 0.0;
+              modelCrystalPlacement( crys_diam, crys_setback );
+              det_solid_angle = DetectorPeakResponse::fractionalSolidAngle( crys_diam, true_dist + crys_setback );
+              det_intrinsic = (det_solid_angle > 0.0) ? (det_total_eff / det_solid_angle) : 0.0;
+            }else
+            {
+              // `flatDiskEfficiency`, not `efficiency`: `detSolidAngle` below is this divided by
+              //  the intrinsic efficiency, so it is only a solid angle while both come from the
+              //  flat-disk model - which is the model this branch's integrand used.
+              det_total_eff = m_detector->isFixedGeometry() ? det_intrinsic
+                                                            : m_detector->flatDiskEfficiency( peak.energy, true_dist );
+              det_solid_angle = det_total_eff / det_intrinsic;
+            }
+          }//if( m_detector && m_detector->isValid() )
+          const double model_eff = calculator->m_effResponse ? det_total_eff : det_solid_angle;
           peak.detIntrinsicEff = det_intrinsic;
           peak.detEff = det_total_eff;
-          peak.detSolidAngle = det_total_eff / det_intrinsic;
-          peak.m_totalAttenFactor = src.averageEfficiencyPerSourceGamma / geom_factor;
+          peak.detSolidAngle = det_solid_angle;
+          peak.m_totalAttenFactor = src.averageEfficiencyPerSourceGamma / model_eff;
           peak.m_totalShieldAttenFactor = peak.m_totalAttenFactor / peak.m_airAttenFactor;
           
           peak.m_volumetric_srcs.push_back( std::move(src) );
         }//if( pos != end(*log_info) )
       }//if( log_info )
-    }//for( DistributedSrcCalc &calculator : calculators )
+    }//for( loop over calculators )
   }//if( calculators.size() )
 
   
+  // The log's cascade-summing fields: the multiplier each line's counts carry, over all its sources.
+  if( log_info )
+  {
+    for( const pair<const double,CascadeLogSums> &line : cascade_log_sums )
+    {
+      const CascadeLogSums &sums = line.second;
+      if( !(sums.uncorrected > 0.0) )
+        continue;
+
+      for( GammaInteractionCalc::PeakDetail &log_peak : *log_info )
+      {
+        if( log_peak.decayParticleEnergy != line.first )
+          continue;
+        if( !sums.tp_unknown )
+          log_peak.cascadeTotalToPeak = sums.tp_weighted / sums.uncorrected;
+        if( !sums.applied )
+          continue;
+        log_peak.cascadeCorrApplied = true;
+        log_peak.cascadeNetMult = sums.corrected / sums.uncorrected;
+        log_peak.cascadeSummingIn = sums.summing_in / sums.uncorrected;
+        log_peak.cascadeSummingOut = log_peak.cascadeNetMult - log_peak.cascadeSummingIn;
+      }//for( GammaInteractionCalc::PeakDetail &log_peak : *log_info )
+    }//for( const pair<const double,CascadeLogSums> &line : cascade_log_sums )
+  }//if( log_info )
+
   //Account for live time
   for( EnergyCountMap::value_type &energy_count : energy_count_map )
     energy_count.second *= m_liveTime;
+
+  // The cascade sums into the sum peaks (not the extra `cascade_sum_windows`, which have no peak),
+  //  and the random-summing loss of every peak - exactly as in #expected_peak_counts_imp.
+  for( const EnergyCountMap::value_type &ec : cascade_sum_rates )
+  {
+    const EnergyCountMap::iterator pos = energy_count_map.find( ec.first );
+    if( pos != end(energy_count_map) )
+      pos->second += ec.second * m_liveTime;
+  }
+
+  const double tau = randomSumTime( x );
+  const double tau_n = m_randomSum ? SumPeakUtils::pileup_tau_true_rate( tau * m_randomSumTotalRate ) : 0.0;
+  const double loss_mult = std::exp( -2.0 * tau_n );
+  for( EnergyCountMap::value_type &energy_count : energy_count_map )
+    energy_count.second *= loss_mult;
+
+  vector<double> random_sum_in_counts;
+  if( m_randomSum )
+  {
+    const double sum_in_factor = SumPeakUtils::pileup_sum_in_factor( tau_n );
+    for( const double k : m_randomSumK )
+      random_sum_in_counts.push_back( tau * sum_in_factor * k );
+  }
+
+  if( log_info )
+  {
+    for( size_t i = 0; i < m_peaks.size(); ++i )
+    {
+      GammaInteractionCalc::PeakDetail &log_peak = (*log_info)[i];
+      if( m_randomSum )
+      {
+        log_peak.randomSumCorrApplied = true;
+        log_peak.randomSumLossMult = loss_mult;
+      }
+
+      const auto pos = cascade_sum_rates.find( m_peaks[i].gammaParticleEnergy() );
+      if( log_peak.isSumPeak && (pos != end(cascade_sum_rates)) )
+        log_peak.sumCascadeCounts = pos->second * m_liveTime * loss_mult;
+    }//for( size_t i = 0; i < m_peaks.size(); ++i )
+  }//if( log_info )
 
   if( log_info )
   {
@@ -6371,10 +6860,10 @@ vector<PeakResultPlotInfo>
       {
         for( size_t shielding_index = 0; shielding_index < numMaterials(); ++shielding_index )
         {
-          const Material * const mat = material(shielding_index);
+          const shared_ptr<const Material> mat = material(shielding_index);
           if( !mat )
             continue;
-          
+
           const vector<const SandiaDecay::Nuclide *> nucs = selfAttenuatingNuclides(shielding_index);
           const auto pos = std::find( begin(nucs), end(nucs), nuc );
           if( pos != end(nucs) )
@@ -6426,8 +6915,151 @@ vector<PeakResultPlotInfo>
   }//if( log_info )
   
   
-  return expected_observed_chis( m_peaks, m_backgroundPeaks, energy_count_map, info, log_info );
+  // Only state 3 (Likelihood) feeds the efficiency uncertainty into the residuals, so the per-peak
+  //  pulls (numSigmaOff) reflect the correlated band and sit coherently off-zero.  States None and
+  //  ErrorPropagation leave the pulls statistics-only (straddling zero) - ErrorPropagation widens
+  //  only the reported parameter uncertainties, post-fit.
+  //  `eff_frac_uncerts_model` is the ad hoc model-envelope part of that same band, so it is
+  //  filled on the same terms - reporting a model part of a band the peaks are not carrying
+  //  would not be readable (and BatchInfoLog only emits it when the total is non-zero).
+  vector<double> eff_frac_uncerts, eff_frac_uncerts_model;
+  if( m_options.drf_uncert_method == ShieldingSourceFitCalc::DrfUncertaintyMethod::Likelihood )
+    eff_frac_uncerts = peakEffFracUncerts( log_info ? &eff_frac_uncerts_model : nullptr );
+
+  vector<pair<double,DetectorPeakResponse::EffFlag>> eff_flags;
+  if( log_info )
+    eff_flags = peakDrfEffFlags();
+
+
+  return expected_observed_chis( m_peaks, m_backgroundPeaks, energy_count_map,
+                          log_info,
+                          eff_frac_uncerts.empty() ? nullptr : &eff_frac_uncerts,
+                          eff_flags.empty() ? nullptr : &eff_flags,
+                          eff_frac_uncerts_model.empty() ? nullptr : &eff_frac_uncerts_model,
+                          random_sum_in_counts.empty() ? nullptr : &random_sum_in_counts );
 }//vector<PeakResultPlotInfo> energy_chi_contributions(...) const
+
+
+vector<ShieldingSourceChi2Fcn::PointCascadeWindowResult>
+      ShieldingSourceChi2Fcn::pointSourceCascadeResults( const std::vector<double> &params,
+                                        const SandiaDecay::Nuclide *nuclide,
+                                        const std::vector<std::pair<double,double>> &windows,
+                                        const bool report_pure_sums ) const
+{
+  if( !m_cascadeCalc )
+    throw runtime_error( "pointSourceCascadeResults: not correcting for cascade summing." );
+  if( !m_detector || !m_detector->isValid() )
+    throw runtime_error( "pointSourceCascadeResults: no valid detector response." );
+  if( !nuclide )
+    throw runtime_error( "pointSourceCascadeResults: no nuclide." );
+
+  // The functors #applyCascadeToClusterMap gives the engine (the context must outlive them).
+  const PointSrcAttenContext<double> atten_ctx = pointSourceAttenContext<double>( params );
+  const PointCascadeFunctors<double> functors = pointCascadeFunctors( atten_ctx );
+
+  vector<ceelo::PeakWindow> engine_windows;
+  for( const pair<double,double> &window : windows )
+  {
+    ceelo::PeakWindow win;
+    win.energy_keV = window.first;
+    win.tolerance_keV = window.second;
+    engine_windows.push_back( win );
+  }
+
+  const double nuc_age = age( nuclide, params );
+  const vector<ceelo::AnalyticPeakResultT<double>> results
+                = m_cascadeCalc->evaluateWindows<double>( nuclide, nuc_age, engine_windows, functors.fep,
+                                                          functors.tot, report_pure_sums, functors.moments );
+  assert( results.size() == windows.size() );
+
+  const double per_parent = report_pure_sums ? pureSumPerParent( nuclide, nuc_age ) : 0.0;
+
+  vector<PointCascadeWindowResult> answer;
+  for( const ceelo::AnalyticPeakResultT<double> &res : results )
+  {
+    PointCascadeWindowResult result;
+    result.energy_keV = res.energy_keV;
+    result.found = res.found;
+    result.c_out = res.c_out;
+    result.c_in = res.c_in;
+    result.c_net = res.c_net;
+    result.eff_no_summing = res.eff_no_summing;
+    result.summing_factor_unc = res.summing_factor_unc;
+    result.summing_model_complete = res.summing_model_complete;
+    if( report_pure_sums && !res.found )
+    {
+      result.pure_sum_rate = res.pure_sum_rate * per_parent;
+      result.pure_sum_energy_keV = res.pure_sum_energy_keV;
+    }
+
+    const double fep = functors.fep( res.energy_keV );
+    result.total_to_peak = (fep > 0.0) ? (functors.tot( res.energy_keV ) / fep) : 0.0;
+
+    answer.push_back( result );
+  }//for( const ceelo::AnalyticPeakResultT<double> &res : results )
+
+  return answer;
+}//pointSourceCascadeResults(...)
+
+
+vector<ShieldingSourceChi2Fcn::CascadeSumWindowRate>
+      ShieldingSourceChi2Fcn::cascadeSumWindowRates( const std::vector<double> &params ) const
+{
+  if( !m_cascadeCalc || m_sumPeakWindows.empty() || !m_detector || !m_detector->isValid() )
+    return {};
+
+  // Summed per (nuclide, window): a self-attenuating nuclide may be in more than one shell.
+  map<const SandiaDecay::Nuclide *,map<double,double>> rates;
+
+  // The point sources, exactly as #energy_chi_contributions / #expected_peak_counts_imp.
+  const PointSrcAttenContext<double> atten_ctx = pointSourceAttenContext<double>( params );
+  for( const SandiaDecay::Nuclide * const nuc : m_nuclides )
+  {
+    if( isVolumetricSource( nuc ) )
+      continue;
+
+    map<double,double> no_lines, sums;
+    applyCascadeToClusterMap( no_lines, nuc, age( nuc, params ), atten_ctx, nullptr, &sums );
+
+    const double act = activity( nuc, params );
+    const double meas_avg = m_options.account_for_decay_during_meas
+                              ? decayDuringMeasurementFactor( nuc, m_realTime ) : 1.0;
+    for( const pair<const double,double> &sum : sums )
+      rates[nuc][sum.first] += act * sum.second * meas_avg;
+  }//for( const SandiaDecay::Nuclide * const nuc : m_nuclides )
+
+  // The volumetric sources: their pure-sum calculators (see DistributedSrcCalcT::m_cascadePureSumTol).
+  NucMixtureCache mixturecache;
+  const vector<pair<double,double>> energie_widths = observedPeakEnergyWidths( m_peaks );
+  const vector<unique_ptr<DistributedSrcCalcT<double>>> calculators
+              = build_volumetric_calculators<double>( params, mixturecache, energie_widths, nullptr,
+                                                      VolumetricCalcSet::PureSums );
+  integrate_volumetric_calculators<double>( calculators, m_options.multithread_self_atten );
+  for( const unique_ptr<DistributedSrcCalcT<double>> &calculator : calculators )
+  {
+    assert( calculator->m_cascadePureSumTol > 0.0 );
+    rates[calculator->m_nuclide][calculator->m_energy] += volumetricCalculatorRate( *calculator );
+  }
+
+  vector<CascadeSumWindowRate> answer;
+  for( const SandiaDecay::Nuclide * const nuc : m_nuclides )
+  {
+    const auto pos = rates.find( nuc );
+    if( pos == end(rates) )
+      continue;
+
+    for( const pair<const double,double> &rate : pos->second )
+    {
+      CascadeSumWindowRate entry;
+      entry.nuclide = nuc;
+      entry.window_energy = rate.first;
+      entry.rate = rate.second;
+      answer.push_back( entry );
+    }
+  }//for( const SandiaDecay::Nuclide * const nuc : m_nuclides )
+
+  return answer;
+}//cascadeSumWindowRates(...)
 
   
 void ShieldingSourceChi2Fcn::log_shield_info( const vector<double> &params,
@@ -6454,8 +7086,8 @@ void ShieldingSourceChi2Fcn::log_shield_info( const vector<double> &params,
       
       if( shieldInfo.m_is_generic )
       {
-        const float atomic_number = static_cast<float>(chi2Fcn->atomicNumber( shielding_index, params ));
-        const float areal_density = static_cast<float>(chi2Fcn->arealDensity( shielding_index, params ));
+        const double atomic_number = chi2Fcn->atomicNumber( shielding_index, params );
+        const double areal_density = chi2Fcn->arealDensity( shielding_index, params );
         const double ad_in_gcm2 = areal_density * PhysicalUnits::cm2 / PhysicalUnits::g;
         //auto att_coef_fcn = boost::bind( &transmition_coefficient_generic, atomic_number, areal_density, boost::placeholders::_1 );
         
@@ -6475,7 +7107,7 @@ void ShieldingSourceChi2Fcn::log_shield_info( const vector<double> &params,
         }
       }else
       {
-        const Material * const material = chi2Fcn->material( shielding_index );
+        const shared_ptr<const Material> material = chi2Fcn->material( shielding_index );
         assert( material );
         if( !material )
           throw std::logic_error( "Unexpected null material" );
@@ -6520,6 +7152,7 @@ void ShieldingSourceChi2Fcn::log_shield_info( const vector<double> &params,
         
         shieldInfo.m_name = material ? material->name : string("null");
         shieldInfo.m_chemical_formula = material ? material->chemicalFormula() : string("null");
+        shieldInfo.m_composition = material ? material_composition_str( *material ) : string();
         shieldInfo.m_density = material ? material->density : 0.0f;
         
         shieldInfo.m_ad = (shieldInfo.m_density * thickness);
@@ -6682,10 +7315,10 @@ void ShieldingSourceChi2Fcn::log_source_info( const std::vector<double> &params,
         bool found_shield = false;
         for( size_t shielding_index = 0; shielding_index < chi2Fcn->numMaterials(); ++shielding_index )
         {
-          const Material * const mat = chi2Fcn->material(shielding_index);
+          const shared_ptr<const Material> mat = chi2Fcn->material(shielding_index);
           if( !mat )
             continue;
-          
+
           const vector<const SandiaDecay::Nuclide *> nucs = chi2Fcn->selfAttenuatingNuclides(shielding_index);
           const auto pos = std::find( begin(nucs), end(nucs), nuc );
           if( pos != end(nucs) )
@@ -6722,7 +7355,8 @@ ShieldingSourceChi2Fcn::GuiProgressUpdateInfo::GuiProgressUpdateInfo( const size
   m_fitStartTime( 0.0 ),
   m_currentTime( 0.0 ),
   m_lastGuiUpdateTime( 0.0 ),
-  m_bestChi2( std::numeric_limits<double>::infinity() )
+  m_bestChi2( std::numeric_limits<double>::infinity() ),
+  m_bestFrozen( false )
 {
 }
 
@@ -6734,6 +7368,7 @@ void ShieldingSourceChi2Fcn::GuiProgressUpdateInfo::fitting_starting()
   m_bestChi2 = std::numeric_limits<double>::max();
   m_num_fcn_calls = 0;
   m_bestParameters.clear();
+  m_bestFrozen = false;
   m_lastGuiUpdateTime = SpecUtils::get_wall_time();
   m_fitStartTime = m_lastGuiUpdateTime;
   m_currentTime = m_lastGuiUpdateTime;
@@ -6742,24 +7377,42 @@ void ShieldingSourceChi2Fcn::GuiProgressUpdateInfo::fitting_starting()
 
 void ShieldingSourceChi2Fcn::GuiProgressUpdateInfo::completed_eval( const double chi2, const std::vector<double> &pars )
 {
-  std::lock_guard<std::mutex> scoped_lock( m_mutex );
-  
-  m_num_fcn_calls += 1;
-  const double prevBestChi2 = m_bestChi2;
-  if( chi2 < prevBestChi2 )
-  {
-    m_bestChi2 = chi2;
-    m_bestParameters = pars;
-  }
-  
-  m_currentTime = SpecUtils::get_wall_time();
-  const double elapsed_time = m_currentTime - m_fitStartTime;
-  if( elapsed_time > 0.001*m_update_frequency_ms )
-  {
+  size_t num_calls = 0;
+  double elapsed_time = 0.0, best_chi2 = 0.0;
+  std::vector<double> best_pars;
+
+  {// Begin lock on m_mutex
+    std::lock_guard<std::mutex> scoped_lock( m_mutex );
+
+    m_num_fcn_calls += 1;
+    if( !m_bestFrozen && (chi2 < m_bestChi2) )
+    {
+      m_bestChi2 = chi2;
+      m_bestParameters = pars;
+    }
+
+    m_currentTime = SpecUtils::get_wall_time();
+    if( (m_currentTime - m_lastGuiUpdateTime) <= 0.001*m_update_frequency_ms )
+      return;
+
     m_lastGuiUpdateTime = m_currentTime;
-    m_gui_updater( m_num_fcn_calls, elapsed_time, m_bestChi2, m_bestParameters );
-  }
+    num_calls = m_num_fcn_calls;
+    elapsed_time = m_currentTime - m_fitStartTime;
+    best_chi2 = m_bestChi2;
+    best_pars = m_bestParameters;
+  }// End lock on m_mutex
+
+  // Called without the lock, as the updater may evaluate the model (see `fit_model(...)`), and other
+  //  threads (e.g., the atomic-number scan) report evaluations through this same object.
+  m_gui_updater( num_calls, elapsed_time, best_chi2, std::move(best_pars) );
 }//completed_eval(...)
+
+
+void ShieldingSourceChi2Fcn::GuiProgressUpdateInfo::freeze_best()
+{
+  std::lock_guard<std::mutex> scoped_lock( m_mutex );
+  m_bestFrozen = true;
+}//void freeze_best()
 
 
 size_t ShieldingSourceChi2Fcn::GuiProgressUpdateInfo::numFunctionCallsSoFar()

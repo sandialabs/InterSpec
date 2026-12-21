@@ -1,0 +1,158 @@
+/* InterSpecToast.css: styles for the bespoke in-app toast notification system,
+   replacing qTip2 jGrowl-style notifications. */
+
+#toast-container {
+  position: fixed;
+  top: 10px;
+  right: 10px;
+  z-index: 2000000000; /* must be above everything, including Wt dialogs */
+  pointer-events: none; /* allow clicks to pass through gaps between toasts */
+  max-width: 300px;
+}
+
+/* For electron/wxWidgets builds with in-app titlebar */
+#toast-container.belowMenu {
+  top: 35px;
+}
+
+.ispec-toast {
+  position: relative;
+  width: 250px;
+  margin: 0 0 5px 0;
+  border: 1px solid var(--interspec-border-color);
+  border-radius: 5px;
+  box-shadow: 1px 1px 3px 1px rgba(0, 0, 0, 0.15);
+  overflow: hidden;
+  pointer-events: auto; /* re-enable pointer events on the toast itself */
+  opacity: 0;
+  max-height: 0;
+  transition: opacity 0.35s ease, max-height 0.35s ease, margin 0.35s ease;
+  font-size: 0.85em;
+  line-height: 1.35;
+}
+
+.ispec-toast.show {
+  opacity: 1;
+  max-height: 300px; /* large enough for any reasonable content */
+}
+
+.ispec-toast-title {
+  position: relative; /* for the close button */
+  display: flex;
+  align-items: center;
+  padding: 5px 28px 4px 8px; /* right padding for close button */
+  font-weight: bold;
+  font-size: 0.9em;
+}
+
+.ispec-toast-title img {
+  width: 16px;
+  height: 16px;
+  margin-right: 6px;
+  vertical-align: middle;
+  flex-shrink: 0;
+}
+
+/* Spans the title bar's height, with its drawn "x" centered in it (a text glyph's height in its line
+   depends on the font), so the "x" is vertically centered without affecting the title bar's height. */
+.ispec-toast-close {
+  position: absolute;
+  top: 0;
+  right: 5px;
+  height: 100%; /* buttons don't stretch between top and bottom */
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  background: none;
+  border: none;
+  cursor: pointer;
+  color: inherit;
+  opacity: 0.6;
+  margin: 0;
+  padding: 1px 4px 0 4px; /* the title's content is 1px below its middle (5px top, 4px bottom padding) */
+}
+
+.ispec-toast-close svg {
+  display: block;
+  width: 9px;
+  height: 9px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+}
+
+.ispec-toast-close:hover {
+  opacity: 1;
+}
+
+.ispec-toast-body {
+  padding: 4px 8px 6px 8px;
+  word-wrap: break-word;
+  overflow-wrap: break-word;
+}
+
+/* The body text is selectable (it has .SelectableTxt), but the inline action buttons some messages
+   embed are not, so clicking one doesn't start a selection. */
+.ispec-toast-body .clearsession,
+.ispec-toast-body .RemoteRidToastButtons,
+.ispec-toast-body .GainMatchToastButtons {
+  -webkit-user-select: none;
+  user-select: none;
+  cursor: default;
+}
+
+
+/* Type-specific color schemes, matching the prior qTip2 notification colors */
+
+/* Info (WarningMsgInfo) - light/white */
+.ispec-toast-info {
+  background-color: var(--interspec-background-color);
+  border-color: var(--interspec-border-color);
+  color: var(--interspec-secondary-text-color);
+}
+.ispec-toast-info .ispec-toast-title {
+  background-color: var(--interspec-panel-background);
+}
+
+/* Low/Medium notice (WarningMsgLow, WarningMsgMedium) - default/yellow */
+.ispec-toast-notice {
+  background-color: var(--interspec-tooltip-background);
+  border-color: var(--interspec-tooltip-border-color);
+  color: var(--interspec-secondary-text-color);
+}
+.ispec-toast-notice .ispec-toast-title {
+  background-color: var(--interspec-tooltip-border-color);
+}
+
+/* Error (WarningMsgHigh) - red */
+/* The semantic tints are translucent, so they sit on an opaque app-background layer to stay
+   readable over whatever the toast floats above. */
+.ispec-toast-error {
+  background: linear-gradient(var(--interspec-error-background), var(--interspec-error-background)), var(--interspec-background-color);
+  border-color: var(--interspec-error-border-color);
+  color: var(--interspec-error-color);
+}
+.ispec-toast-error .ispec-toast-title {
+  background: linear-gradient(var(--interspec-error-border-color), var(--interspec-error-border-color)), var(--interspec-background-color);
+}
+
+/* Save (WarningMsgSave) - green */
+.ispec-toast-save {
+  background: linear-gradient(var(--interspec-success-background), var(--interspec-success-background)), var(--interspec-background-color);
+  border-color: var(--interspec-success-border-color);
+  color: var(--interspec-success-color);
+}
+.ispec-toast-save .ispec-toast-title {
+  background: linear-gradient(var(--interspec-success-border-color), var(--interspec-success-border-color)), var(--interspec-background-color);
+}
+
+/* RIID results (WarningMsgShowOnBoardRiid, WarningMsgExternalRiid) - blue */
+.ispec-toast-riid {
+  background: linear-gradient(var(--interspec-highlight-background), var(--interspec-highlight-background)), var(--interspec-background-color);
+  border-color: var(--interspec-accent-color);
+  color: var(--interspec-text-color);
+}
+.ispec-toast-riid .ispec-toast-title {
+  background: linear-gradient(var(--interspec-highlight-background), var(--interspec-highlight-background)), var(--interspec-background-color);
+}

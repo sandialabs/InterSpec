@@ -29,7 +29,7 @@
 #include <vector>
 #include <memory>
 
-#include <Wt/WContainerWidget>
+#include <Wt/WContainerWidget.h>
 
 #include "InterSpec/AuxWindow.h"
 
@@ -37,7 +37,7 @@ class MaterialDB;
 class DoseCalcWidget;
 class InterSpec;
 class ShieldingSelect;
-class GadrasScatterTable;
+class GadrasShieldScatter;
 class NuclideSourceEnter;
 
 
@@ -64,16 +64,17 @@ namespace Wt
 
 class DoseCalcWindow : public AuxWindow
 {
+  friend class AuxWindow;
+
 public:
-  DoseCalcWindow( MaterialDB *materialDB,
-                  Wt::WSuggestionPopup *materialSuggestion,
-                  InterSpec* viewer );
-  
   virtual ~DoseCalcWindow();
 
   DoseCalcWidget *tool();
-  
+
 protected:
+  // Constructor is protected; use AuxWindow::make<DoseCalcWindow>() to create.
+  DoseCalcWindow( InterSpec* viewer );
+
   DoseCalcWidget *m_dose;
 };//class DoseCalcWindow
 
@@ -88,11 +89,8 @@ protected:
 class DoseCalcWidget : public Wt::WContainerWidget
 {
 public:
-  
-  DoseCalcWidget( MaterialDB *materialDB,
-                  Wt::WSuggestionPopup *materialSuggestion,
-                  InterSpec *specViewer,
-                  Wt::WContainerWidget *parent = 0 );
+
+  DoseCalcWidget( InterSpec *specViewer );
   
   
   virtual ~DoseCalcWidget();
@@ -101,7 +99,7 @@ public:
    half-way reasonable.
    Throws exception with a descriptive message if there is an issue.
    */
-  static void runtime_sanity_checks( const GadrasScatterTable * const scatter );
+  static void runtime_sanity_checks( const GadrasShieldScatter * const scatter );
   
   /** Handles receiving a "deep-link" url starting with "interspec://dose/act?...".
    
@@ -148,16 +146,14 @@ protected:
   //  PhysicalUnits.
   double currentDose();
   
-  std::unique_ptr<GadrasScatterTable> m_scatter;
+  std::unique_ptr<GadrasShieldScatter> m_scatter;
   
   InterSpec *m_viewer;
-  Wt::WSuggestionPopup *m_materialSuggest;
-  MaterialDB *m_materialDB;
   ShieldingSelect *m_enterShieldingSelect;
   ShieldingSelect *m_answerShieldingSelect;
 
   NuclideSourceEnter *m_gammaSource;
-  Wt::WButtonGroup *m_sourceType;
+  std::shared_ptr<Wt::WButtonGroup> m_sourceType;
   Wt::WContainerWidget *m_gammaSourceDiv;
   Wt::WContainerWidget *m_neutronSourceDiv;
   Wt::WComboBox *m_neutronSourceCombo;

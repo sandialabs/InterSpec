@@ -67,6 +67,14 @@
     This format is most commonly used for importing data into GADRAS.
   </message>
 
+  <message id="ASC">
+    The ASC format is the text equivalent of the GADRAS PCF format, and is written the same way GADRAS writes it.
+
+    Multiple spectra can be written to a single file.  Energy calibration (excluding deviation pairs), foreground/background, live and real times, start time, title (up to 128 characters), neutron counts, and channel counts will be preserved, along with the instrument information GADRAS keeps.  All other information, including deviation pairs, GPS, and InterSpec specific information (DRFs, peaks fit, fit activities, etc), will be lost.
+
+    This format is most commonly used for importing data into GADRAS.
+  </message>
+
   <message id="CNF">
     Mirion/Canberra CNF files are binary single spectrum files.
 

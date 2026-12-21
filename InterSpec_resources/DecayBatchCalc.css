@@ -1,0 +1,252 @@
+/* Styling for the Batch Decay tool (DecayBatchCalcWidget / DecayBatchCalcNuclide). */
+
+.DecayBatchCalcWidget
+{
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  height: 100%;
+  box-sizing: border-box;
+  overflow-y: auto;  /* only when shorter than the areas' minimums: scroll, rather than clip the bottom */
+}
+
+/* --- Nuclide input area ---
+   The input rows and the results table split whatever height the options leave, evenly: both grow
+   from a zero basis (with an `auto` basis a long results table would take all of the shrinking), and
+   the inputs never grow past their own rows, handing any spare to the results.  The minimum keeps
+   the old steady ~5-row input area when there is room, and a percentage of the tool (not of the
+   browser window, which the dialog can be much shorter than) when there is not. */
+.DecayBatchCalcWidget .DbcNuclideArea
+{
+  border: 1px solid var(--interspec-border-color);
+  border-radius: 4px;
+  margin-bottom: 6px;
+  flex: 1 1 0;
+  min-height: min(200px, 30%);
+  max-height: max-content;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+}
+
+/* Scrolls internally once the groups/rows don't fit. */
+.DecayBatchCalcWidget .DbcNuclideRows
+{
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  padding: 4px;
+  overflow-y: auto;
+  box-sizing: border-box;
+}
+
+/* --- Location groups (DecayBatchCalcLocation) ---
+   A <fieldset>/<legend> per physical location.  These only appear for a CSV that names locations;
+   the ordinary case is one `DbcUntitled` group, which is styled to leave no trace (below). */
+.DecayBatchCalcWidget .DbcLocation
+{
+  border: 1px solid var(--interspec-border-color);
+  border-radius: 4px;
+  margin: 0 0 6px 0;
+  padding: 0 6px 4px 6px;
+  min-width: 0;  /* let a fieldset shrink inside the flex column, instead of forcing the row width */
+  flex: 0 0 auto;
+}
+
+.DecayBatchCalcWidget .DbcLocation > legend
+{
+  padding: 0 4px;
+  font-size: 0.9em;
+  font-weight: bold;
+  color: var(--interspec-label-color);
+}
+
+.DecayBatchCalcWidget .DbcLocationRows
+{
+  display: flex;
+  flex-direction: column;
+}
+
+/* The single, untitled group of the hand-entry case: no border, legend or spacing, so the rows sit
+   exactly where they did before locations existed.  (GroupBox always has a legend - there is no way
+   to un-set it - so it is hidden rather than omitted.) */
+.DecayBatchCalcWidget .DbcLocation.DbcUntitled
+{
+  border: 0;
+  margin: 0;
+  padding: 0;
+}
+
+.DecayBatchCalcWidget .DbcLocation.DbcUntitled > legend
+{
+  display: none;
+}
+
+.DecayBatchCalcWidget .DecayBatchCalcNuclide
+{
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 0;
+  /* Fixed-height rows so adding/removing/toggling age never jitters neighbors. */
+  min-height: 30px;
+}
+
+/* Age / activity are label+edit groups; keep the label snug to its field, with spacing between the
+   groups so the row reads clearly. */
+.DecayBatchCalcWidget .DbcAgeContainer,
+.DecayBatchCalcWidget .DbcActContainer
+{
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: 12px;
+}
+
+.DecayBatchCalcWidget .DecayBatchCalcNuclide label
+{
+  white-space: nowrap;
+}
+
+/* Push the remove button to the far right of each row.  The :hover variant is included (and has
+   higher specificity than the chrome rule's :hover below) so hovering does not reset margin-left to
+   the shorthand's value -- otherwise the button would jump left, lose :hover, jump back, and flicker. */
+.DecayBatchCalcWidget .DecayBatchCalcNuclide > .DeleteEnergyRangeOrNuc,
+.DecayBatchCalcWidget .DecayBatchCalcNuclide > .DeleteEnergyRangeOrNuc:hover
+{
+  margin-left: auto;
+}
+
+/* Footer bar; its top border draws the horizontal line above the "+" row. */
+.DecayBatchCalcWidget .DbcAddBar
+{
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 5px;
+  border-top: 1px solid var(--interspec-border-color);
+}
+
+/* "+" / "-" buttons: strip the default button chrome, matching "Isotopics by nuclides". */
+.DecayBatchCalcWidget .AddEnergyRangeOrNuc, .DecayBatchCalcWidget .AddEnergyRangeOrNuc:hover,
+.DecayBatchCalcWidget .DeleteEnergyRangeOrNuc, .DecayBatchCalcWidget .DeleteEnergyRangeOrNuc:hover
+{
+  opacity: 0.6;
+  cursor: pointer;
+  background: none;
+  border: 0;
+  padding: 0px;
+  margin: 2px;
+  width: 16px;
+  height: 21px;
+  flex: 0 0 auto;
+}
+
+.DecayBatchCalcWidget .AddEnergyRangeOrNuc:hover,
+.DecayBatchCalcWidget .DeleteEnergyRangeOrNuc:hover
+{
+  opacity: 1.0;
+}
+
+/* --- Options area --- */
+.DecayBatchCalcWidget .DbcOptionsArea
+{
+  flex: 0 0 auto;
+  margin-bottom: 6px;
+}
+
+.DecayBatchCalcWidget .DbcOptRow
+{
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  padding: 3px 0;
+}
+
+.DecayBatchCalcWidget .DbcOptRow > label
+{
+  margin-right: 4px;
+}
+
+.DecayBatchCalcWidget .DbcOptRow > *
+{
+  margin-right: 10px;
+}
+
+/* --- CSV drop / upload area (lives in the "+" footer row, sized to its text and floated right) --- */
+.DecayBatchCalcWidget .DbcAddBar .DbcDropArea
+{
+  flex: 0 0 auto;
+  margin-left: auto;
+  border: 1px dashed var(--interspec-outline-color);
+  border-radius: 4px;
+  padding: 2px 8px;
+  color: var(--interspec-fainter-text-color);
+  cursor: pointer;
+  font-size: 0.85em;
+}
+
+.DecayBatchCalcWidget .DbcDropArea.DragedOver,
+.DecayBatchCalcWidget .DbcDropArea.DomIsDrugOver
+{
+  border-color: var(--interspec-accent-color);
+  background: var(--interspec-highlight-background);
+}
+
+/* --- Results area --- */
+.DecayBatchCalcWidget .DbcResultArea
+{
+  flex: 1 1 0;
+  min-height: 100px;
+  border: 1px solid var(--interspec-border-color);
+  border-radius: 4px;
+  padding: 4px;
+  overflow: auto;
+}
+
+.DecayBatchCalcWidget .DbcWarning
+{
+  color: var(--interspec-error-color);
+  white-space: pre-wrap;
+  margin-bottom: 4px;
+}
+
+.DecayBatchCalcWidget table.DbcResultTable
+{
+  border-collapse: collapse;
+  font-size: 0.9em;
+}
+
+.DecayBatchCalcWidget table.DbcResultTable th,
+.DecayBatchCalcWidget table.DbcResultTable td
+{
+  border: 1px solid var(--interspec-border-color);
+  padding: 2px 8px;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.DecayBatchCalcWidget table.DbcResultTable thead th
+{
+  position: sticky;
+  top: 0;
+  background: var(--interspec-header-background);
+}
+
+.DecayBatchCalcWidget table.DbcResultTable tbody th
+{
+  text-align: left;
+  background: var(--interspec-panel-background);
+}
+
+/* --- Export row --- */
+.DecayBatchCalcWidget .DbcExportRow
+{
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding-top: 6px;
+}

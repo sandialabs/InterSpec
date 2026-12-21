@@ -28,6 +28,8 @@
   <message id="fow-fram-header"><![CDATA[<b>Isotopics via FRAM</b>]]></message>
   <message id="fow-enable-fram">Enable FRAM Isotopics</message>
   <message id="fow-tt-enable-fram">Perform isotopics analysis using the FRAM executable.</message>
+  <message id="fow-v6-fram">FRAM v6</message>
+  <message id="fow-v7-fram">FRAM v7</message>
   <message id="fow-fram-path">FRAM Executable:</message>
   <message id="fow-fram-path-placeholder">Path to FRAM executable</message>
   <message id="fow-fram-output-path">FRAM Output:</message>

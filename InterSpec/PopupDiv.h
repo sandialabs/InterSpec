@@ -25,10 +25,23 @@
 
 #include "InterSpec_config.h"
 
-#include <Wt/WMenuItem>
-#include <Wt/WPopupMenu>
+#include <string>
 
+#include <Wt/WMenuItem.h>
+#include <Wt/WPopupMenu.h>
+
+class PopupDivMenu;
 class PopupDivMenuItem;
+
+
+/** Pushes a menu check box's current checked/enabled state to its native menu counterpart.
+
+ `WCheckBox::setChecked(bool)`, `enable()` and `disable()` are not virtual and emit nothing, so
+ changing a menu check box directly - rather than through its `checked()`/`unChecked()` signals -
+ leaves a native menu item stale.  Call this after doing so.  Does nothing if `cb` is not inside a
+ menu item, or for builds without native menus, so call sites need no `#if`.
+ */
+void syncNativeMenuCheckBox( Wt::WCheckBox *cb );
 
 namespace Wt
 {
@@ -36,8 +49,51 @@ namespace Wt
   class WPushButton;
 }
 
+
+/** Creates an application-level PopupDivMenu (e.g., File, View, Tools, Help)
+ and wires it to the given menu-bar button.
+
+ On desktop: sets up stateless JS for instant display, hover-switching between
+ menus, and keyboard navigation.  On macOS with USE_OSX_NATIVE_MENU: creates a
+ native menu bar entry.  On phones: sets up slide-in animation with back/close.
+
+ Lifetime is managed by the button (via button->addChild()); the menu is
+ automatically destroyed when the button is destroyed.
+
+ @param button  The menu-bar button that will trigger this menu. Must not be null.
+ @return Non-owning pointer to the menu (lifetime managed by button).
+ */
+PopupDivMenu *makeAppLevelMenu( Wt::WPushButton *button );
+
+
+/** Creates a transient/dropdown PopupDivMenu and wires it to the given button.
+
+ The menu pops up on button click and auto-hides when the user clicks elsewhere
+ or selects an item.
+
+ Lifetime is managed by the button (via button->addChild()); the menu is
+ automatically destroyed when the button is destroyed.
+
+ @param button  The button that will trigger this popup menu. Must not be null.
+ @return Non-owning pointer to the menu (lifetime managed by button).
+ */
+PopupDivMenu *makePopupMenu( Wt::WPushButton *button );
+
+
+/** Like #makePopupMenu, but does NOT connect `button->clicked()` to `popup()`.
+
+ For callers that already have their own `clicked()` handler on `button` (e.g. so the menu items
+ can be built lazily on first click).  Those callers must call `menu->popup( button )` themselves;
+ going through #makePopupMenu instead would pop the menu up twice per click.
+
+ The menu is owned by `button` (via `WObject::addChild`), so it is destroyed with the button -
+ never `delete` the returned pointer.
+ */
+PopupDivMenu *makeButtonOwnedPopupMenu( Wt::WPushButton *button );
+
+
 /* We want the application-level menus (i.e., "File", "View", "Tools", and "Help")
-to appear instantly when you click on the buttons, but by default Wt needs a 
+to appear instantly when you click on the buttons, but by default Wt needs a
 round-trip to C++ and back to JS, causing a slight (>100 ms), but perceptable delay.
 So instead if `APP_MENU_STATELESS_FIX` is defined, we'll fix things up so the
 menu will be shown using just JS, so the delay isnt perceptable.  However, because
@@ -46,13 +102,23 @@ the menus still behave well.
 */
 #define APP_MENU_STATELESS_FIX 1
 
-//Limitations of enabling USE_OSX_NATIVE_MENU:
+//Limitations shared by USE_OSX_NATIVE_MENU and USING_ELECTRON_NATIVE_MENU:
 //  -disabling the closing of the menu when an item is selected isn't supported.
 //  -CheckBox items must be created through passing a WCheckBox to
-//   PopupDivMenu::addWidget(...).
+//   PopupDivMenu::addWidget(...); WMenuItem::setCheckable() is Wt-side only.
 //  -Only WCheckBox is supported by PopupDivMenu::addWidget(...), adding any
 //   other widget to, or as, a menu item is not supported.
-//  -USE_OSX_NATIVE_MENU implementation casts the objective-c pointers to void*
+//  -A WCheckBox changed from outside the menu (e.g. a preference toggled
+//   elsewhere) does not push its new state to the native item; setChecked()
+//   emits nothing we can hook.
+//  -Items that rely on their anchor holding a URL (downloads, opening a new
+//   window) do not work; see the note in target/macos/NativeMenu.h.
+//  -XHTML labels (PopupDivMenuItem::makeTextXHTML()) render as plain text.
+//Limitations specific to USE_OSX_NATIVE_MENU:
+//  -sub-menus are only mirrored one level deep, below an app-level menu.
+//  -changing an item's text after creation is not propagated; the Electron
+//   path handles this through PopupDivMenuItem::setMenuText(...).
+//  -implementation casts the objective-c pointers to void*
 //   pointers, I tried doing some forward declartions using things similar to
 //   'typedef struct objc_object NSMenu', but then ran into linking errors.
 
@@ -61,29 +127,49 @@ class PopupDivMenu : public Wt::WPopupMenu
 public:
   enum MenuType
   {
-    //AppLevelMenu says the menu is for an applications level menu that should
-    //  be customized for the device.  E.g. for OS X is USE_OSX_NATIVE_MENU is
-    //  enabled, then this menu will get an entry on the OS X native toolbar.
-    //  For phones it will slide in from the left.
-    //For desktop style menus, you currently must still pass in a valid
-    //  WPushButton parent in order for the menu to be placed in the applicaiton
-    //  level menu role on OS X.  I'm not crazy about this somewhat ambigous
-    //  initialization, so how these menus are created should be re-visited.
+    //AppLevelMenu: application-level menus (e.g., File, View, Tools, Help).
+    //  On macOS with USE_OSX_NATIVE_MENU: gets native menu bar entry.
+    //  On phones: slides in from the left.
+    //  On desktop: uses stateless JS for instant display.
     AppLevelMenu,
-    
-    //TransientMenu: menu behaves as a popup, similar to WPopupMenu, but with
-    //  a few enhancments like poping up on mouse over the menuParent (if
-    //  specified).
-    //  XXX - specialization for phone not yet handled
+
+    //TransientMenu: popup/dropdown menu, similar to WPopupMenu, with a few
+    //  enhancements like auto-hide and z-index management.
     TransientMenu
   };//enum MenuType
-  
-  //PopupDivMenu constructor: if a menuParent is non null, then clicking on, or
-  //  mouseing over the button will cause activation of this PopupDivMenu.
-  PopupDivMenu( Wt::WPushButton *menuParent, const MenuType menutype );
-  
-  //~PopupDivMenu(): currently a no-op function
+
+  /** Construct a PopupDivMenu.  Does not wire up any button - call one of the
+   setup methods after construction, or use makeAppLevelMenu()/makePopupMenu().
+   */
+  PopupDivMenu( const MenuType menutype = TransientMenu );
+
   virtual ~PopupDivMenu();
+
+  /** Wire this menu as a transient popup on a button.
+   Does NOT transfer ownership - caller manages lifetime (e.g., via addChild).
+   Connects button click to popup() and sets up auto-hide and z-index fixing.
+   */
+  void setupAsTransientMenu( Wt::WPushButton *button );
+
+  /** Wire this menu to a button using standard Wt4 setMenu() ownership.
+   The button takes ownership of the menu.  Caller must NOT also addChild().
+   Returns raw pointer to the menu (owned by button).
+   */
+  static PopupDivMenu *setupAsButtonOwnedMenu( std::unique_ptr<PopupDivMenu> menu,
+                                                Wt::WPushButton *button );
+
+  /** Wire this menu as a desktop app-level menu on a button.
+   Sets up stateless JS click/hover/keyboard nav.
+   Also handles USE_OSX_NATIVE_MENU if enabled.
+   Caller manages lifetime (e.g., via addChild).
+   */
+  void setupAsAppMenu( Wt::WPushButton *button );
+
+  /** Wire this menu as a mobile slide-in menu on a button.
+   Sets up slide-in animation, back/close buttons, and overlay dismiss.
+   Caller manages lifetime.
+   */
+  void setupAsMobileMenu( Wt::WPushButton *button );
   
     
 #if( APP_MENU_STATELESS_FIX )
@@ -107,6 +193,14 @@ public:
   bool removeSeperator( Wt::WMenuItem *sepertor );
   
   
+#if( USING_ELECTRON_NATIVE_MENU )
+  /** Tags this app-level menu with the part it plays in the native menu bar - "edit" or "help".
+   \sa setElectronMenuRole
+   */
+  void setNativeMenuRole( const char *role );
+  
+#endif
+
   virtual void setHidden( bool hidden,
                           const Wt::WAnimation &animation = Wt::WAnimation() );
   
@@ -139,15 +233,16 @@ public:
   //  be closed, but parent menu wont be.
   PopupDivMenuItem *addPhoneBackItem( PopupDivMenu *parent );
   
-  //isHidden(): for m_mobile==true, this functions always returns true.  Else
-  //  it returns WPopupMenu::isHidden().
-  //  This is a hack to keep WPopupMenu from hiding this menu as soon as
-  //  a submenu is opened (we want the sub-menu to open over the current one).
-  //  This does create the issue where we have to manually close the menues
-  //  on item activation though.
-  virtual bool isHidden() const;
-  
-  
+  //Note: there used to be an `isHidden()` override here that returned true unconditionally when
+  //  m_mobile, to keep WPopupMenu from hiding this menu as soon as a submenu was opened (we want the
+  //  sub-menu to open over the current one).  `WPopupMenu::done()` starts with
+  //  `if( isHidden() ) return;`, so that hack also silently disabled aboutToHide(), the menu-level
+  //  triggered(), cancel(), and every isHidden() query on a phone menu - which leaked a popup menu
+  //  per right-click, among other things.  `setHideOnSelect(false)` in the constructor now provides
+  //  the sub-menu behaviour instead; we still close menus ourselves on item activation, via
+  //  mobileHideMenuAndParents().
+
+
   //parentItem(): if this PopupDivMenu is a sub menu of another PopupDivMenu,
   //  and was created by calling addPopupMenuItem(...) on the parent, then
   //  parentItem() will return its cooresponding WMenuItem in its parent,
@@ -155,25 +250,19 @@ public:
   //  if the parent has been deleteed, or this widget reomved from it.
   Wt::WMenuItem *parentItem();
 
-  //
   void showMobile();
-  
-  
-  void setupDesktopMenuStuff();
-  
-  void parentClicked();
 
+  void parentClicked();
   void parentMouseWentOver();
-  
   void parentTouchStarted();
-  
+
   bool isMobile() const;
-  
+
   Wt::WPushButton *parentButton();
   
 protected:
+  void setupDesktopMenuStuff();
   void desktopDoHide();
-
   void mobileDoHide();
   void mobileHideMenuAndParents();
   
@@ -183,6 +272,14 @@ protected:
   
 #if( USE_OSX_NATIVE_MENU )
   void *m_nsmenu;
+  friend class PopupDivMenuItem;
+#endif
+
+#if( USING_ELECTRON_NATIVE_MENU )
+  /** Handle of this menu's counterpart in Electron's native Menu; empty if it has none.
+   The handle is just this widget's id() - see target/electron/NativeMenu.h.
+   */
+  std::string m_electronMenu;
   friend class PopupDivMenuItem;
 #endif
 
@@ -228,18 +325,66 @@ public:
   //  happen if the anchor is clicked), we will call WMenuItem::select().
   void nonAnchorClickHack();
   
+  /** Keyboard accelerator for this item, in Electron's format (e.g. "CmdOrCtrl+O").
+   
+   Only used when the item is mirrored into a native menu; ignored by the HTML menus, so call sites
+   do not need to be guarded.  May be called before or after the item is added to a menu.
+   */
+  void setNativeAccelerator( const std::string &accelerator );
+  const std::string &nativeAccelerator() const;
+  
+  /** Changes the item's text, keeping any native counterpart in sync.
+   
+   `WMenuItem::setText()` is not virtual, so this cannot be done by an override; use this instead of
+   setText() for items whose label changes at runtime.  (The macOS native menu cannot follow label
+   changes at all - see the limitations above.)
+   */
+  void setMenuText( const Wt::WString &text );
+  
 #if( USE_OSX_NATIVE_MENU )
   void *getNsMenuItem();
   virtual void setHidden( bool hidden,
                           const Wt::WAnimation &animation = Wt::WAnimation() );
+  // Keep the native menu item's cached enabled state (read by validateMenuItem on the AppKit
+  //  thread) in sync with this widget's enabled state.
+  virtual void setDisabled( bool disabled ) override;
+#endif
+  
+#if( USING_ELECTRON_NATIVE_MENU )
+  /** Handle of this item's counterpart in Electron's native menu; empty if it has none. */
+  const std::string &nativeMenuItemId() const;
+  
+  // Keep the native menu item in sync with this widget's hidden/enabled state.
+  virtual void setHidden( bool hidden,
+                          const Wt::WAnimation &animation = Wt::WAnimation() ) override;
+  virtual void setDisabled( bool disabled ) override;
 #endif
   
 protected:
 #if( USE_OSX_NATIVE_MENU )
+  // Keep the native cache synchronized when an ancestor widget enables/disables this item.
+  virtual void propagateSetEnabled( bool enabled ) override;
+
   void *m_nsmenu;
   void *m_nsmenuitem;
+  // Opaque, thread-safe bridge retained by both this item and the native NSMenuItem. Keeping it
+  //  separately lets the Wt session thread invalidate/update state without messaging AppKit.
+  void *m_nsmenuitemtarget;
   friend class PopupDivMenu;
 #endif
+  
+#if( USING_ELECTRON_NATIVE_MENU )
+  virtual void propagateSetEnabled( bool enabled ) override;
+  
+  /** Handle of the menu this item was inserted into, and of the item itself (which is just this
+   widget's id()); both empty if the item has no native counterpart.
+   */
+  std::string m_electronMenu;
+  std::string m_electronItem;
+  friend class PopupDivMenu;
+#endif
+  
+  std::string m_accelerator;
 };//class PopupDivMenuItem
 
 #endif //PopupDiv_h

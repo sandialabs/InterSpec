@@ -23,6 +23,7 @@
   
   <!-- Checkboxes -->
   <message id="raagn-fit-age">Fit Age</message>
+  <message id="raagn-force-profile">Profile</message>
   
   <!-- Buttons -->
   <message id="raagn-add-constraint">Add Constraint</message>
@@ -31,7 +32,12 @@
   <message id="raagn-nuclide-tt">ex. <b>U235</b>, <b>235 Uranium</b>, <b>U-235m</b> (meta stable state), <b>Cs137</b>, Pb, Fe(n,n), etc.</message>
   <message id="raagn-remove-constraint-tt">Remove this constraint</message>
   <message id="raagn-add-constraint-tt">Add a constraint to this nuclide</message>
+  <message id="raagn-force-profile-tt">Always compute bounded profile-likelihood intervals for this nuclide's mass fraction, even when the local covariance appears reliable.  For the only modeled isotope of its element (whose mass fraction is identically one), the relative activity is profiled instead.</message>
+  <message id="raagn-force-profile-ineligible-tt">This quantity cannot be profiled for the current configuration: {1}</message>
   
+  <!-- Result summary -->
+  <message id="raagn-result-pending">relative activity pending calculation update</message>
+
   <!-- User messages -->
   <message id="raagn-invalid-nuclide">{1} is not a valid nuclide, x-ray, or reaction.</message>
   <message id="raagn-stable-nuclide">{1} is a stable nuclide.</message>

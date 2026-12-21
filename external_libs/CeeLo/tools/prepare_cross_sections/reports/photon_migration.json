@@ -1,0 +1,260 @@
+{
+  "attenuation_energies_keV": [
+    20.0,
+    50.0,
+    100.0,
+    500.0,
+    1000.0,
+    3000.0,
+    10000.0
+  ],
+  "attenuation_materials": [
+    "Ge",
+    "NaI",
+    "CsI",
+    "CZT",
+    "Al",
+    "SS304",
+    "Pb"
+  ],
+  "contribution_weighted_total_attenuation": {
+    "away_from_edges": {
+      "count": 49,
+      "median_percent": 0.10225655594160443,
+      "p95_percent": 0.712338536828721,
+      "worst_case": {
+        "Z": 26,
+        "difference_percent": 1.6581667949777668,
+        "energy_keV": 50.0
+      },
+      "worst_percent": 1.6581667949777668
+    },
+    "away_from_edges_by_material": {
+      "Al": {
+        "count": 7,
+        "median_percent": 0.10507389781182486,
+        "p95_percent": 0.7681135156149219,
+        "worst_case": {
+          "Z": 13,
+          "difference_percent": 0.8850302101987007,
+          "energy_keV": 50.0
+        },
+        "worst_percent": 0.8850302101987007
+      },
+      "CZT": {
+        "count": 7,
+        "median_percent": 0.09851410394812188,
+        "p95_percent": 0.4234068907320052,
+        "worst_case": {
+          "Z": 48,
+          "difference_percent": 0.5241827713033054,
+          "energy_keV": 100.0
+        },
+        "worst_percent": 0.5241827713033054
+      },
+      "CsI": {
+        "count": 7,
+        "median_percent": 0.08336824034851364,
+        "p95_percent": 0.3893804003856703,
+        "worst_case": {
+          "Z": 55,
+          "difference_percent": 0.461722649140639,
+          "energy_keV": 100.0
+        },
+        "worst_percent": 0.461722649140639
+      },
+      "Ge": {
+        "count": 7,
+        "median_percent": 0.1670110699273364,
+        "p95_percent": 0.7191163923568487,
+        "worst_case": {
+          "Z": 32,
+          "difference_percent": 0.8377757138456676,
+          "energy_keV": 20.0
+        },
+        "worst_percent": 0.8377757138456676
+      },
+      "NaI": {
+        "count": 7,
+        "median_percent": 0.08955642621109039,
+        "p95_percent": 0.40472785958685065,
+        "worst_case": {
+          "Z": 11,
+          "difference_percent": 0.49351870059251013,
+          "energy_keV": 100.0
+        },
+        "worst_percent": 0.49351870059251013
+      },
+      "Pb": {
+        "count": 7,
+        "median_percent": 0.059609125434967325,
+        "p95_percent": 0.22784482524451194,
+        "worst_case": {
+          "Z": 82,
+          "difference_percent": 0.24519616340281658,
+          "energy_keV": 100.0
+        },
+        "worst_percent": 0.24519616340281658
+      },
+      "SS304": {
+        "count": 7,
+        "median_percent": 0.14100732906854319,
+        "p95_percent": 1.2922579674015169,
+        "worst_case": {
+          "Z": 26,
+          "difference_percent": 1.6581667949777668,
+          "energy_keV": 50.0
+        },
+        "worst_percent": 1.6581667949777668
+      }
+    },
+    "edge_neighborhoods_reported_separately": {
+      "count": 0,
+      "median_percent": 0.0,
+      "p95_percent": 0.0,
+      "worst_case": null,
+      "worst_percent": 0.0
+    },
+    "gate_percent": {
+      "p95": 0.5,
+      "worst": 2.0
+    },
+    "passed": false
+  },
+  "edge_definition": "Both nodes of historical adjacent flank pairs separated by at most 0.05% in energy, plus every historical interpolation interval that contains a greater-than-10% photoelectric rise in either the historical or direct EPICS curve; the full smeared discontinuity interval is reported separately.",
+  "historical_baseline_ref": "ab03e48",
+  "historical_comparison_elements": [
+    1,
+    92
+  ],
+  "historical_comparison_range_keV": [
+    10.0,
+    10000.0
+  ],
+  "historical_input": "transient git object; raw columns are not emitted",
+  "passed": false,
+  "processes": {
+    "compton": {
+      "away_from_edges": {
+        "count": 4240,
+        "median_percent": 0.036462872353248965,
+        "p95_percent": 0.10971263480275548,
+        "worst_case": {
+          "Z": 35,
+          "difference_percent": 0.17246936937580504,
+          "energy_keV": 37.29437784
+        },
+        "worst_percent": 0.17246936937580504
+      },
+      "edge_neighborhoods_reported_separately": {
+        "count": 338,
+        "median_percent": 0.08106818940691873,
+        "p95_percent": 0.1589708719313654,
+        "worst_case": {
+          "Z": 79,
+          "difference_percent": 0.19169430702917767,
+          "energy_keV": 11.9169122
+        },
+        "worst_percent": 0.19169430702917767
+      },
+      "gate_percent": {
+        "p95": 0.25,
+        "worst": 0.3
+      },
+      "passed": true
+    },
+    "pair_production": {
+      "away_from_edges": {
+        "count": 1288,
+        "median_percent": 0.014222654470025242,
+        "p95_percent": 0.040080836812569874,
+        "worst_case": {
+          "Z": 3,
+          "difference_percent": 0.056825649489333774,
+          "energy_keV": 2591.822914
+        },
+        "worst_percent": 0.056825649489333774
+      },
+      "edge_neighborhoods_reported_separately": {
+        "count": 0,
+        "median_percent": 0.0,
+        "p95_percent": 0.0,
+        "worst_case": null,
+        "worst_percent": 0.0
+      },
+      "gate_percent": {
+        "p95": 0.05,
+        "worst": 0.1
+      },
+      "passed": true
+    },
+    "photoelectric": {
+      "away_from_edges": {
+        "count": 4240,
+        "median_percent": 0.166773111115881,
+        "p95_percent": 1.1060991441065402,
+        "worst_case": {
+          "Z": 3,
+          "difference_percent": 3.575560981892789,
+          "energy_keV": 1671.312019
+        },
+        "worst_percent": 3.575560981892789
+      },
+      "edge_neighborhoods_reported_separately": {
+        "count": 338,
+        "median_percent": 0.0064597992123660575,
+        "p95_percent": 0.10482120163432379,
+        "worst_case": {
+          "Z": 31,
+          "difference_percent": 1.1031874067742864,
+          "energy_keV": 11.57486487
+        },
+        "worst_percent": 1.1031874067742864
+      },
+      "gate_percent": {
+        "p95": 1.25,
+        "worst": 4.0
+      },
+      "passed": true
+    },
+    "rayleigh": {
+      "away_from_edges": {
+        "count": 4240,
+        "median_percent": 0.2456337524028407,
+        "p95_percent": 0.6357297573897488,
+        "worst_case": {
+          "Z": 92,
+          "difference_percent": 6.035470540072807,
+          "energy_keV": 600.40739
+        },
+        "worst_percent": 6.035470540072807
+      },
+      "edge_neighborhoods_reported_separately": {
+        "count": 338,
+        "median_percent": 0.036286958842068895,
+        "p95_percent": 0.16197983175452382,
+        "worst_case": {
+          "Z": 39,
+          "difference_percent": 0.5339155501319803,
+          "energy_keV": 17.94996964
+        },
+        "worst_percent": 0.5339155501319803
+      },
+      "gate_percent": {
+        "p95": 0.75,
+        "worst": 6.5
+      },
+      "passed": true
+    }
+  },
+  "runtime_photon_elements": [
+    1,
+    98
+  ],
+  "runtime_photon_range_keV": [
+    10.0,
+    20000.0
+  ],
+  "schema_version": 1,
+  "source_lock_sha256": "6e3f7af063f6bd0e9eb45cdd5027bfdbe6af4b3f012f3e22eafa9d626fbc059f"
+}

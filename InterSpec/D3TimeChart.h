@@ -5,18 +5,21 @@
 
 #include <map>
 #include <memory>
+#include <string>
 #include <vector>
 #include <utility>
+#include <functional>
 
 //#include <boost/optional.hpp>
 
-#include <Wt/WColor>
-#include <Wt/WEvent>
-#include <Wt/WSignal>
-#include <Wt/WContainerWidget>
+#include <Wt/WColor.h>
+#include <Wt/WEvent.h>
+#include <Wt/WSignal.h>
+#include <Wt/WContainerWidget.h>
 
 #include "SpecUtils/SpecFile.h"
-#include "InterSpec/SpectrumChart.h"
+
+#include "InterSpec/SpectrumChartImage.h"
 
 
 //Forward declarations
@@ -25,6 +28,7 @@ struct ColorTheme;
 namespace Wt
 {
   class WCssTextRule;
+  class WMemoryResource;
 }//namespace Wt
 
 namespace SpecUtils
@@ -60,7 +64,7 @@ class D3TimeChartFilters; //defined in D3TimeChart.cpp
 class D3TimeChart : public Wt::WContainerWidget
 {
 public:
-  D3TimeChart( Wt::WContainerWidget *parent = nullptr );
+  D3TimeChart();
   virtual ~D3TimeChart();
   
 #if( OPTIMIZE_D3TimeChart_HIDDEN_LOAD )
@@ -81,7 +85,19 @@ public:
   void setHighlightedIntervals( const std::set<int> &sample_numbers,
                                 const SpecUtils::SpectrumType type );
   
-  void saveChartToPng( const std::string &filename );
+  void saveChartToImg( const std::string &filename, const bool asPng );
+
+  /** Captures the chart as an image, in the browser, as D3SpectrumDisplayDiv::captureChartImage()
+   does (through `ClientImageRasterizer`, so captures of either chart are made one at a time).
+   @param format "png", "jpeg", or "svg"
+   @param maxLongestSide Maximum dimension in pixels (0 = no resizing; always capped at
+                         ClientImageRasterizer::sm_max_side_px / sm_max_pixels)
+   @param callback Called exactly once, on the session thread (possibly before this returns), with
+                   the image or why there is none.
+   @throws std::runtime_error if the chart is not rendered.
+   */
+  void captureChartImage( const std::string &format, int maxLongestSide,
+                          SpectrumChartImage::ImageCallback callback );
 
   /** Signal when the user clicks on the chart.
    Gives the sample numebr user clicked on and a bitwise or of Wt::KeyboardModifiers.
@@ -346,7 +362,13 @@ protected:
   /** We will track the displayed sample number range, as well as real-time range, for undo/redo purposes. */
   std::array<int,2> m_displayedSampleNumbers;
   std::array<double,2> m_displayedTimes;
-  
+
+  /** Resource for serving chart image downloads (WResource-based for wxWidgets compatibility). */
+  Wt::WMemoryResource *m_downloadResource;
+
+  /** Handles downloading an image captured by captureChartImage, for saveChartToImg. */
+  void handleChartImageForDownload( const std::string &filename, SpectrumChartImage::ImageResult image );
+
   friend class D3TimeChartFilters;
 };//class D3TimeChart_h
 

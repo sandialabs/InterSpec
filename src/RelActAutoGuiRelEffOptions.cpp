@@ -25,15 +25,16 @@
 #include "InterSpec_config.h"
 
 #include <map>
+#include <set>
 #include <string>
 #include <iostream>
 
-#include <Wt/WLabel>
-#include <Wt/WCheckBox>
-#include <Wt/WComboBox>
-#include <Wt/WPushButton>
-#include <Wt/WInPlaceEdit>
-#include <Wt/WContainerWidget>
+#include <Wt/WLabel.h>
+#include <Wt/WCheckBox.h>
+#include <Wt/WComboBox.h>
+#include <Wt/WPushButton.h>
+#include <Wt/WInPlaceEdit.h>
+#include <Wt/WContainerWidget.h>
 
 #include "SandiaDecay/SandiaDecay.h"
 
@@ -46,8 +47,6 @@
 #include "InterSpec/RelActAutoGui.h"
 #include "InterSpec/RelActCalcAuto.h"
 #include "InterSpec/UserPreferences.h"
-#include "InterSpec/SpecMeasManager.h"
-#include "InterSpec/SpectraFileModel.h"
 #include "InterSpec/RelEffShieldWidget.h"
 #include "InterSpec/RelActAutoGuiRelEffOptions.h"
 
@@ -55,8 +54,8 @@
 using namespace Wt;
 using namespace std;
 
-RelActAutoGuiRelEffOptions::RelActAutoGuiRelEffOptions(RelActAutoGui *gui, Wt::WString name, Wt::WContainerWidget *parent)
-    : Wt::WContainerWidget(parent),
+RelActAutoGuiRelEffOptions::RelActAutoGuiRelEffOptions(RelActAutoGui *gui, Wt::WString name)
+    : Wt::WContainerWidget(),
       m_gui(gui),
       m_rel_eff_eqn_form(nullptr),
       m_eqn_order_div(nullptr),
@@ -70,22 +69,28 @@ RelActAutoGuiRelEffOptions::RelActAutoGuiRelEffOptions(RelActAutoGui *gui, Wt::W
       m_phys_model_shields(nullptr),
       m_phys_model_self_atten(nullptr),
       m_phys_ext_attens(nullptr),
+      m_phys_model_corr_fcn(nullptr),
+      m_phys_model_corr_fcn_div(nullptr),
+      m_phys_model_corr_fcn_label(nullptr),
       m_phys_model_use_hoerl(nullptr),
-      m_phys_model_same_hoerl_on_all_curves(nullptr),
+      m_phys_model_same_corr_fcn_on_all_curves(nullptr),
       m_phys_model_same_ext_shield_all_curves(nullptr),
       m_phys_model_shielded_by_other_curves(nullptr),
+      m_shielding_curves_div(nullptr),
+      m_shielding_curve_cbs(),
       m_eqn_txt(nullptr),
       m_add_del_rel_eff_div(nullptr),
       m_add_rel_eff_btn(nullptr),
       m_del_rel_eff_btn(nullptr),
-      m_add_rel_eff_curve_signal(this),
-      m_del_rel_eff_curve_signal(this),
-      m_name_changed_signal(this),
-      m_eqn_form_changed(this),
-      m_same_hoerl_on_all_curves(this),
-      m_same_ext_shield_on_all_curves(this),
-      m_shielded_by_other_curves(this),
-      m_options_changed_signal(this),
+      m_add_rel_eff_curve_signal(),
+      m_del_rel_eff_curve_signal(),
+      m_name_changed_signal(),
+      m_eqn_form_changed(),
+      m_same_corr_fcn_on_all_curves(),
+      m_same_ext_shield_on_all_curves(),
+      m_shielded_by_other_curves(),
+      m_shielding_curve_toggled(),
+      m_options_changed_signal(),
       m_has_multiple_phys_models(false)
 {
   InterSpecApp *app = dynamic_cast<InterSpecApp *>( WApplication::instance() );
@@ -96,20 +101,19 @@ RelActAutoGuiRelEffOptions::RelActAutoGuiRelEffOptions(RelActAutoGui *gui, Wt::W
   InterSpec * const viewer = InterSpec::instance();
   const bool showToolTips = UserPreferences::preferenceValue<bool>( "ShowTooltips", viewer );
 
-  m_rel_eff_curve_name = new WInPlaceEdit( this );
+  m_rel_eff_curve_name = addNew<WInPlaceEdit>();
   m_rel_eff_curve_name->setStyleClass( "RelEffCurveName" );
   m_rel_eff_curve_name->setPlaceholderText( WString::tr("raageo-curve-name") );
-  m_rel_eff_curve_name->setEmptyText( WString::tr("raageo-curve-name") );
   m_rel_eff_curve_name->setButtonsEnabled( false );
   m_rel_eff_curve_name->setText( name );
   m_rel_eff_curve_name->valueChanged().connect( this, &RelActAutoGuiRelEffOptions::emitNameChanged );
 
-  WContainerWidget *eqnTypeDiv = new WContainerWidget( this );
+  WContainerWidget *eqnTypeDiv = addNew<WContainerWidget>();
   eqnTypeDiv->addStyleClass( "EqnTypeDiv" );
-  
-  WLabel *label = new WLabel( WString::tr("raageo-eqn-type"), eqnTypeDiv );
-  
-  m_rel_eff_eqn_form = new WComboBox( eqnTypeDiv );
+
+  WLabel *label = eqnTypeDiv->addNew<WLabel>( WString::tr("raageo-eqn-type") );
+
+  m_rel_eff_eqn_form = eqnTypeDiv->addNew<WComboBox>();
   m_rel_eff_eqn_form->addStyleClass( "GridSecondCol GridFirstRow" );
   label->setBuddy( m_rel_eff_eqn_form );
   m_rel_eff_eqn_form->activated().connect( this, &RelActAutoGuiRelEffOptions::handleRelEffEqnTypeChanged );
@@ -161,11 +165,11 @@ RelActAutoGuiRelEffOptions::RelActAutoGuiRelEffOptions(RelActAutoGui *gui, Wt::W
   
   m_rel_eff_eqn_form->setCurrentIndex( static_cast<int>(RelActCalc::RelEffEqnForm::LnX) );
   
-  m_eqn_order_div = new WContainerWidget( this );
+  m_eqn_order_div = addNew<WContainerWidget>();
   m_eqn_order_div->addStyleClass( "EqnOrderDiv" );
-  
-  label = new WLabel( WString::tr("raageo-eqn-order"), m_eqn_order_div );
-  m_rel_eff_eqn_order = new WComboBox( m_eqn_order_div );
+
+  label = m_eqn_order_div->addNew<WLabel>( WString::tr("raageo-eqn-order") );
+  m_rel_eff_eqn_order = m_eqn_order_div->addNew<WComboBox>();
   label->setBuddy( m_rel_eff_eqn_order );
   m_rel_eff_eqn_order->activated().connect( m_gui, &RelActAutoGui::handleRelEffEqnOrderChanged );
   
@@ -180,11 +184,11 @@ RelActAutoGuiRelEffOptions::RelActAutoGuiRelEffOptions(RelActAutoGui *gui, Wt::W
   
   HelpSystem::attachToolTipOn( {m_eqn_order_div}, WString::tr("raageo-eqn-order-tt"), showToolTips );
 
-  m_pu_corr_div = new WContainerWidget( this );
+  m_pu_corr_div = addNew<WContainerWidget>();
   m_pu_corr_div->addStyleClass( "PuCorrDiv" );
-  
-  label = new WLabel( WString::tr("raageo-pu242-corr"), m_pu_corr_div );
-  m_pu_corr_method = new WComboBox( m_pu_corr_div );
+
+  label = m_pu_corr_div->addNew<WLabel>( WString::tr("raageo-pu242-corr") );
+  m_pu_corr_method = m_pu_corr_div->addNew<WComboBox>();
   label->setBuddy( m_pu_corr_method );
   m_pu_corr_method->activated().connect( m_gui, &RelActAutoGui::handlePuByCorrelationChanged );
   HelpSystem::attachToolTipOn( {m_pu_corr_div}, WString::tr("raageo-pu242-corr-tt"), showToolTips );
@@ -193,37 +197,63 @@ RelActAutoGuiRelEffOptions::RelActAutoGuiRelEffOptions(RelActAutoGui *gui, Wt::W
 
   
     
-  m_phys_model_opts = new WContainerWidget( this );
+  m_phys_model_opts = addNew<WContainerWidget>();
   m_phys_model_opts->addStyleClass( "PhysicalModelOpts" );
 
-  // We will pu the Use 
-  WContainerWidget *phys_opt_row = new WContainerWidget( m_phys_model_opts );
+  // We will pu the Use
+  WContainerWidget *phys_opt_row = m_phys_model_opts->addNew<WContainerWidget>();
   phys_opt_row->setStyleClass( "PhysicalModelOptRow" );
 
-  SpecMeasManager *spec_manager = viewer->fileManager();
-  SpectraFileModel *spec_model = spec_manager ? spec_manager->model() : nullptr;
-  DetectorDisplay *det_disp = new DetectorDisplay( viewer, spec_model, phys_opt_row );
+  DetectorDisplay *det_disp = phys_opt_row->addNew<DetectorDisplay>( viewer );
 
-  WContainerWidget *phys_opt_cb_row = new WContainerWidget( phys_opt_row );
+  WContainerWidget *phys_opt_cb_row = phys_opt_row->addNew<WContainerWidget>();
   phys_opt_cb_row->addStyleClass( "PhysOptionCbDiv" );
-  m_phys_model_use_hoerl = new WCheckBox( WString::tr("raageo-use-corr-fcn"), phys_opt_cb_row );
+
+  // Correction function selector.  By default users only see the simple "Hoerl Corr." checkbox (None/Hoerl);
+  //  the full None/Hoerl/Chebyshev drop-down is only revealed when a Chebyshev correction is loaded (see
+  //  `updateCorrFcnWidgetVisibility`).  The drop-down `m_phys_model_corr_fcn` stays the source of truth
+  //  (combo index == PhysModelCorrFcn enum value), so all read/solve/save paths are unchanged.
+  //  The label and drop-down share one grid cell with the checkbox (the two are never visible at once).
+  m_phys_model_corr_fcn_div = phys_opt_cb_row->addNew<WContainerWidget>();
+  m_phys_model_corr_fcn_div->addStyleClass( "CorrFcnDiv PhysOptionCb GridFirstRow GridFirstCol" );
+  m_phys_model_corr_fcn_label = m_phys_model_corr_fcn_div->addNew<WLabel>( WString::tr("raageo-corr-fcn") );
+  m_phys_model_corr_fcn = m_phys_model_corr_fcn_div->addNew<WComboBox>();
+  m_phys_model_corr_fcn->addStyleClass( "CorrFcnCombo" );
+  m_phys_model_corr_fcn_label->setBuddy( m_phys_model_corr_fcn );
+  m_phys_model_corr_fcn->addItem( WString::tr("raageo-corr-none") );       // None (index 0)
+  m_phys_model_corr_fcn->addItem( WString::tr("raageo-corr-hoerl") );      // Hoerl (index 1)
+  m_phys_model_corr_fcn->addItem( WString::tr("raageo-corr-chebyshev") );  // Chebyshev (index 2)
+  m_phys_model_corr_fcn->setCurrentIndex( static_cast<int>(RelActCalc::PhysModelCorrFcn::Hoerl) );
+  m_phys_model_corr_fcn->activated().connect( this, &RelActAutoGuiRelEffOptions::handlePhysModelCorrFcnChanged );
+  HelpSystem::attachToolTipOn( {m_phys_model_corr_fcn}, WString::tr("raageo-corr-fcn-tt"), showToolTips );
+
+  // The simple checkbox shown to users by default; it occupies the same grid cell as the drop-down and its label
+  //  (the two are never visible at once).  Checked => Hoerl, unchecked => None.
+  m_phys_model_use_hoerl = phys_opt_cb_row->addNew<WCheckBox>( WString::tr("raageo-use-hoerl-corr") );
   m_phys_model_use_hoerl->addStyleClass( "UseCorrFcnCb CbNoLineBreak PhysOptionCb GridFirstRow GridFirstCol" );
   m_phys_model_use_hoerl->setChecked( true );
-  m_phys_model_use_hoerl->checked().connect( this, &RelActAutoGuiRelEffOptions::emitOptionsChanged );
-  m_phys_model_use_hoerl->unChecked().connect( this, &RelActAutoGuiRelEffOptions::emitOptionsChanged );
+  m_phys_model_use_hoerl->checked().connect( this, &RelActAutoGuiRelEffOptions::handleUseHoerlCheckboxChanged );
+  m_phys_model_use_hoerl->unChecked().connect( this, &RelActAutoGuiRelEffOptions::handleUseHoerlCheckboxChanged );
+  HelpSystem::attachToolTipOn( {m_phys_model_use_hoerl}, WString::tr("raageo-use-hoerl-corr-tt"), showToolTips );
+
+  // Default to the checkbox; the drop-down only appears for Chebyshev.
+  updateCorrFcnWidgetVisibility();
+
+  // The self-/external-attenuation areal-density biasing is set per-shield via each RelEffShieldWidget's
+  //  own "Bias AD" checkbox (see `setArealDensityBiasVisible`).
 
   // Add the new checkboxes for shared settings
-  m_phys_model_same_hoerl_on_all_curves = new WCheckBox( WString::tr("raageo-share-corr-fcn"), phys_opt_cb_row );
-  m_phys_model_same_hoerl_on_all_curves->addStyleClass( "SameHoerlAllCurvesCb CbNoLineBreak PhysOptionCb GridFirstRow GridSecondCol" );
-  m_phys_model_same_hoerl_on_all_curves->setChecked( false );
-  m_phys_model_same_hoerl_on_all_curves->checked().connect( this, &RelActAutoGuiRelEffOptions::handleSameHoerlOnAllCurvesChanged );
-  m_phys_model_same_hoerl_on_all_curves->unChecked().connect( this, &RelActAutoGuiRelEffOptions::handleSameHoerlOnAllCurvesChanged );
-  m_phys_model_same_hoerl_on_all_curves->hide();
+  m_phys_model_same_corr_fcn_on_all_curves = phys_opt_cb_row->addNew<WCheckBox>( WString::tr("raageo-share-corr-fcn") );
+  m_phys_model_same_corr_fcn_on_all_curves->addStyleClass( "SameHoerlAllCurvesCb CbNoLineBreak PhysOptionCb GridFirstRow GridSecondCol" );
+  m_phys_model_same_corr_fcn_on_all_curves->setChecked( false );
+  m_phys_model_same_corr_fcn_on_all_curves->checked().connect( this, &RelActAutoGuiRelEffOptions::handleSameCorrFcnOnAllCurvesChanged );
+  m_phys_model_same_corr_fcn_on_all_curves->unChecked().connect( this, &RelActAutoGuiRelEffOptions::handleSameCorrFcnOnAllCurvesChanged );
+  m_phys_model_same_corr_fcn_on_all_curves->hide();
   
-  HelpSystem::attachToolTipOn( {m_phys_model_same_hoerl_on_all_curves}, WString::tr("raageo-share-corr-fcn-tt"), showToolTips );
+  HelpSystem::attachToolTipOn( {m_phys_model_same_corr_fcn_on_all_curves}, WString::tr("raageo-share-corr-fcn-tt"), showToolTips );
 
 
-  m_phys_model_same_ext_shield_all_curves = new WCheckBox( WString::tr("raageo-share-ext-atten"), phys_opt_cb_row );
+  m_phys_model_same_ext_shield_all_curves = phys_opt_cb_row->addNew<WCheckBox>( WString::tr("raageo-share-ext-atten") );
   m_phys_model_same_ext_shield_all_curves->addStyleClass( "SameExtShieldAllCurvesCb PhysOptionCb GridSecondRow GridFirstCol" );
   m_phys_model_same_ext_shield_all_curves->setChecked( false );
   m_phys_model_same_ext_shield_all_curves->checked().connect( this, &RelActAutoGuiRelEffOptions::handleSameExternalShieldingChanged );
@@ -232,7 +262,7 @@ RelActAutoGuiRelEffOptions::RelActAutoGuiRelEffOptions(RelActAutoGui *gui, Wt::W
   
   HelpSystem::attachToolTipOn( {m_phys_model_same_ext_shield_all_curves}, WString::tr("raageo-share-ext-atten-tt"), showToolTips );
 
-  m_phys_model_shielded_by_other_curves = new WCheckBox( WString::tr("raageo-shielded-by-other-curves"), phys_opt_cb_row );
+  m_phys_model_shielded_by_other_curves = phys_opt_cb_row->addNew<WCheckBox>( WString::tr("raageo-shielded-by-other-curves") );
   m_phys_model_shielded_by_other_curves->addStyleClass( "ShieldedByOtherCurvesCb PhysOptionCb GridSecondRow GridSecondCol" );
   m_phys_model_shielded_by_other_curves->setChecked( false );
   m_phys_model_shielded_by_other_curves->checked().connect( this, &RelActAutoGuiRelEffOptions::handleShieldedByOtherCurvesChanged );
@@ -241,22 +271,28 @@ RelActAutoGuiRelEffOptions::RelActAutoGuiRelEffOptions(RelActAutoGui *gui, Wt::W
 
   HelpSystem::attachToolTipOn( {m_phys_model_shielded_by_other_curves}, WString::tr("raageo-shielded-by-other-curves-tt"), showToolTips );
 
-  m_phys_model_shields = new WContainerWidget( m_phys_model_opts );
+  // The per-curve checkboxes get filled out by `setOtherPhysModelCurves(...)`
+  m_shielding_curves_div = phys_opt_cb_row->addNew<WContainerWidget>();
+  m_shielding_curves_div->addStyleClass( "ShieldingCurvesDiv PhysOptionCb GridThirdRow GridFirstCol GridSpanTwoCol" );
+  m_shielding_curves_div->hide();
+
+  m_phys_model_shields = m_phys_model_opts->addNew<WContainerWidget>();
   m_phys_model_shields->addStyleClass( "PhysicalModelShields" );
-    
-  m_phys_ext_attens = new WContainerWidget( m_phys_model_shields );
+
+  m_phys_ext_attens = m_phys_model_shields->addNew<WContainerWidget>();
   m_phys_model_opts->hide();
 
   //WContainerWidget *spacer = new WContainerWidget( this );
   //spacer->addStyleClass( "RelActAutoSpacer" );
 
-  m_eqn_txt = new WText( this );
+  m_eqn_txt = addNew<WText>();
   m_eqn_txt->addStyleClass( "RelEffEqnTxt" );
+  m_eqn_txt->addStyleClass( "SelectAllTxt" );
 
-  m_add_del_rel_eff_div = new WContainerWidget( this );
+  m_add_del_rel_eff_div = addNew<WContainerWidget>();
   m_add_del_rel_eff_div->addStyleClass( "AddDelRelEffDiv" );
 
-  m_del_rel_eff_btn = new WPushButton( m_add_del_rel_eff_div );
+  m_del_rel_eff_btn = m_add_del_rel_eff_div->addNew<WPushButton>();
   m_del_rel_eff_btn->setIcon( Wt::WLink( "InterSpec_resources/images/minus_min_black.svg" ) );
   m_del_rel_eff_btn->setStyleClass( "Wt-icon DelRelEffCurve" );
   m_del_rel_eff_btn->clicked().connect( this, &RelActAutoGuiRelEffOptions::emitDelRelEffCurve );
@@ -264,7 +300,7 @@ RelActAutoGuiRelEffOptions::RelActAutoGuiRelEffOptions(RelActAutoGui *gui, Wt::W
   
   HelpSystem::attachToolTipOn( {m_del_rel_eff_btn}, WString::tr("raageo-del-rel-eff-curve-tt"), showToolTips );
 
-  m_add_rel_eff_btn = new WPushButton( m_add_del_rel_eff_div );
+  m_add_rel_eff_btn = m_add_del_rel_eff_div->addNew<WPushButton>();
   m_add_rel_eff_btn->setIcon( Wt::WLink( "InterSpec_resources/images/plus_min_black.svg" ) );
   m_add_rel_eff_btn->setStyleClass( "Wt-icon AddRelEffCurve" );
   m_add_rel_eff_btn->clicked().connect( this, &RelActAutoGuiRelEffOptions::emitAddRelEffCurve );
@@ -284,21 +320,26 @@ void RelActAutoGuiRelEffOptions::showAndHideOptionsForEqnType()
   
   m_eqn_order_div->setHidden( is_physical );
   m_phys_model_opts->setHidden( !is_physical );
-  
+
+  // When showing the physical-model options, pick the right correction control (checkbox vs. drop-down).
+  if( is_physical )
+    updateCorrFcnWidgetVisibility();
+
   // Hide multi-curve options if not a physical model
   if( !is_physical )
   {
-    m_phys_model_same_hoerl_on_all_curves->hide();
+    m_phys_model_same_corr_fcn_on_all_curves->hide();
     m_phys_model_same_ext_shield_all_curves->hide();
     m_phys_model_shielded_by_other_curves->hide();
   }else
   {
     // Show multi-curve options only if there are multiple physical models
     const bool show_shared_options = (m_has_multiple_phys_models && is_physical);
-    m_phys_model_same_hoerl_on_all_curves->setHidden(!show_shared_options);
+    m_phys_model_same_corr_fcn_on_all_curves->setHidden(!show_shared_options);
     m_phys_model_same_ext_shield_all_curves->setHidden(!show_shared_options);
     m_phys_model_shielded_by_other_curves->setHidden(!show_shared_options);
   }
+  updateShieldingCurvesVisibility();
   
   if( is_physical && !m_phys_model_self_atten )
     initPhysModelShields();
@@ -314,20 +355,21 @@ void RelActAutoGuiRelEffOptions::setHasMultiplePhysicalModels(const bool has_mul
     const bool is_physical = (rel_eff_eqn_form() == RelActCalc::RelEffEqnForm::FramPhysicalModel);
     const bool show_shared_options = (m_has_multiple_phys_models && is_physical);
 
-    m_phys_model_same_hoerl_on_all_curves->setHidden(!show_shared_options);
+    m_phys_model_same_corr_fcn_on_all_curves->setHidden(!show_shared_options);
     m_phys_model_same_ext_shield_all_curves->setHidden(!show_shared_options);
     m_phys_model_shielded_by_other_curves->setHidden(!show_shared_options);
+    updateShieldingCurvesVisibility();
   }
 }
 
-bool RelActAutoGuiRelEffOptions::physModelSameHoerlOnAllCurves() const
+bool RelActAutoGuiRelEffOptions::physModelSameCorrFcnOnAllCurves() const
 {
-  return m_phys_model_same_hoerl_on_all_curves->isChecked();
+  return m_phys_model_same_corr_fcn_on_all_curves->isChecked();
 }
 
-void RelActAutoGuiRelEffOptions::setPhysModelSameHoerlOnAllCurves(const bool same_hoerl_all_curves)
+void RelActAutoGuiRelEffOptions::setPhysModelSameCorrFcnOnAllCurves(const bool same_corr_fcn_all_curves)
 {
-  m_phys_model_same_hoerl_on_all_curves->setChecked(same_hoerl_all_curves);
+  m_phys_model_same_corr_fcn_on_all_curves->setChecked(same_corr_fcn_all_curves);
 }
 
 bool RelActAutoGuiRelEffOptions::physModelSameExtShieldAllCurves() const
@@ -340,7 +382,10 @@ void RelActAutoGuiRelEffOptions::setPhysModelSameExtShieldAllCurves(const bool s
   m_phys_model_same_ext_shield_all_curves->setChecked(same_ext_shield_all_curves);
 
   if( same_ext_shield_all_curves )
+  {
     m_phys_model_shielded_by_other_curves->setChecked( false );
+    updateShieldingCurvesVisibility();
+  }
 }
 
 
@@ -355,7 +400,105 @@ void RelActAutoGuiRelEffOptions::setPhysModelShieldedByOtherCurves( const bool s
   m_phys_model_shielded_by_other_curves->setChecked( shielded_by_others );
   if( shielded_by_others )
     m_phys_model_same_ext_shield_all_curves->setChecked( false );
+  updateShieldingCurvesVisibility();
 }
+
+
+void RelActAutoGuiRelEffOptions::setOtherPhysModelCurves( const vector<pair<const RelActAutoGuiRelEffOptions *,WString>> &curves )
+{
+  // Keep the current selection, for the curves that are still present
+  set<const RelActAutoGuiRelEffOptions *> previously_checked;
+  for( const pair<const RelActAutoGuiRelEffOptions *,WCheckBox *> &curve_cb : m_shielding_curve_cbs )
+  {
+    if( curve_cb.second->isChecked() )
+      previously_checked.insert( curve_cb.first );
+  }
+
+  m_shielding_curve_cbs.clear();
+  m_shielding_curves_div->clear();
+  m_shielding_curves_div->addNew<WLabel>( WString::tr("raageo-shielded-by-label") );
+
+  InterSpec * const viewer = InterSpec::instance();
+  const bool showToolTips = UserPreferences::preferenceValue<bool>( "ShowTooltips", viewer );
+
+  bool any_checked = false;
+  for( const pair<const RelActAutoGuiRelEffOptions *,WString> &curve : curves )
+  {
+    const RelActAutoGuiRelEffOptions * const other_curve = curve.first;
+    assert( other_curve && (other_curve != this) );
+
+    WCheckBox *cb = m_shielding_curves_div->addNew<WCheckBox>( curve.second );
+    cb->addStyleClass( "CbNoLineBreak" );
+    cb->setChecked( previously_checked.count(other_curve) != 0 );
+    any_checked = (any_checked || cb->isChecked());
+    HelpSystem::attachToolTipOn( {cb}, WString::tr("raageo-shielded-by-curve-tt"), showToolTips );
+
+    cb->checked().connect( this, [this,other_curve](){
+      m_shielding_curve_toggled.emit( this, other_curve, true );
+    } );
+    cb->unChecked().connect( this, [this,other_curve](){
+      m_shielding_curve_toggled.emit( this, other_curve, false );
+    } );
+
+    m_shielding_curve_cbs.emplace_back( other_curve, cb );
+  }//for( const auto &curve : curves )
+
+  // If the curves shielding this one were removed, or are no longer physical models, this curve is no longer shielded
+  if( !any_checked )
+    m_phys_model_shielded_by_other_curves->setChecked( false );
+
+  updateShieldingCurvesVisibility();
+}//void setOtherPhysModelCurves(...)
+
+
+set<const RelActAutoGuiRelEffOptions *> RelActAutoGuiRelEffOptions::shieldingCurves() const
+{
+  set<const RelActAutoGuiRelEffOptions *> answer;
+  if( (rel_eff_eqn_form() != RelActCalc::RelEffEqnForm::FramPhysicalModel)
+     || !m_phys_model_shielded_by_other_curves->isChecked() )
+  {
+    return answer;
+  }
+
+  for( const pair<const RelActAutoGuiRelEffOptions *,WCheckBox *> &curve_cb : m_shielding_curve_cbs )
+  {
+    if( curve_cb.second->isChecked() )
+      answer.insert( curve_cb.first );
+  }
+
+  return answer;
+}//shieldingCurves()
+
+
+void RelActAutoGuiRelEffOptions::setShieldingCurves( const set<const RelActAutoGuiRelEffOptions *> &curves )
+{
+  bool any_checked = false;
+  for( const pair<const RelActAutoGuiRelEffOptions *,WCheckBox *> &curve_cb : m_shielding_curve_cbs )
+  {
+    const bool checked = (curves.count( curve_cb.first ) != 0);
+    curve_cb.second->setChecked( checked );
+    any_checked = (any_checked || checked);
+  }
+
+  setPhysModelShieldedByOtherCurves( any_checked );
+}//void setShieldingCurves(...)
+
+
+bool RelActAutoGuiRelEffOptions::isShowingShieldingCurves() const
+{
+  return !m_shielding_curves_div->isHidden();
+}
+
+
+void RelActAutoGuiRelEffOptions::updateShieldingCurvesVisibility()
+{
+  // With only one other physical model curve, the "Shielded by other curves" checkbox is the whole choice
+  const bool show = ((rel_eff_eqn_form() == RelActCalc::RelEffEqnForm::FramPhysicalModel)
+                     && m_has_multiple_phys_models
+                     && m_phys_model_shielded_by_other_curves->isChecked()
+                     && (m_shielding_curve_cbs.size() > 1));
+  m_shielding_curves_div->setHidden( !show );
+}//void updateShieldingCurvesVisibility()
 
 void RelActAutoGuiRelEffOptions::handleRelEffEqnTypeChanged()
 {
@@ -363,9 +506,9 @@ void RelActAutoGuiRelEffOptions::handleRelEffEqnTypeChanged()
   m_eqn_form_changed.emit( this );
 }//void handleRelEffEqnTypeChanged()
 
-void RelActAutoGuiRelEffOptions::handleSameHoerlOnAllCurvesChanged()
+void RelActAutoGuiRelEffOptions::handleSameCorrFcnOnAllCurvesChanged()
 {
-  m_same_hoerl_on_all_curves.emit(this);
+  m_same_corr_fcn_on_all_curves.emit(this);
 }
 
 
@@ -376,6 +519,7 @@ void RelActAutoGuiRelEffOptions::handleSameExternalShieldingChanged()
 
 void RelActAutoGuiRelEffOptions::handleShieldedByOtherCurvesChanged()
 {
+  updateShieldingCurvesVisibility();
   m_shielded_by_other_curves.emit(this);
 }
 
@@ -386,8 +530,8 @@ void RelActAutoGuiRelEffOptions::initPhysModelShields()
     m_phys_model_self_atten->resetState();
   }else
   {
-    m_phys_model_self_atten = new RelEffShieldWidget( RelEffShieldWidget::ShieldType::SelfAtten );
-    m_phys_model_shields->insertWidget( 0, m_phys_model_self_atten );
+    m_phys_model_self_atten = m_phys_model_shields->insertWidget( 0, std::make_unique<RelEffShieldWidget>( RelEffShieldWidget::ShieldType::SelfAtten ) );
+    m_phys_model_self_atten->setArealDensityBiasVisible( true );
     m_phys_model_self_atten->changed().connect( this, &RelActAutoGuiRelEffOptions::emitOptionsChanged );
   }
   
@@ -403,14 +547,14 @@ void RelActAutoGuiRelEffOptions::initPhysModelShields()
   
   if( starting_ext_shields.empty() )
   {
-    RelEffShieldWidget *sw = new RelEffShieldWidget( RelEffShieldWidget::ShieldType::ExternalAtten,
-                                                     m_phys_ext_attens );
+    RelEffShieldWidget *sw = m_phys_ext_attens->addNew<RelEffShieldWidget>( RelEffShieldWidget::ShieldType::ExternalAtten );
+    sw->setArealDensityBiasVisible( true );
     sw->changed().connect( this, &RelActAutoGuiRelEffOptions::emitOptionsChanged );
   }else
   {
     starting_ext_shields[0]->resetState();
     for( size_t i = 1; i < starting_ext_shields.size(); ++i )
-      delete starting_ext_shields[i];
+      m_phys_ext_attens->removeWidget( starting_ext_shields[i] ); // unique_ptr goes out of scope, deleting widget
   }//if( starting_ext_shields.empty() )
 }
 
@@ -434,9 +578,9 @@ Wt::Signal<RelActAutoGuiRelEffOptions *> &RelActAutoGuiRelEffOptions::equationTy
   return m_eqn_form_changed;
 }
 
-Wt::Signal<RelActAutoGuiRelEffOptions *> &RelActAutoGuiRelEffOptions::sameHoerlOnAllCurvesChanged()
+Wt::Signal<RelActAutoGuiRelEffOptions *> &RelActAutoGuiRelEffOptions::sameCorrFcnOnAllCurvesChanged()
 {
-  return m_same_hoerl_on_all_curves;
+  return m_same_corr_fcn_on_all_curves;
 }
 
 Wt::Signal<RelActAutoGuiRelEffOptions *> &RelActAutoGuiRelEffOptions::sameExternalShieldingChanged()
@@ -447,6 +591,11 @@ Wt::Signal<RelActAutoGuiRelEffOptions *> &RelActAutoGuiRelEffOptions::sameExtern
 Wt::Signal<RelActAutoGuiRelEffOptions *> &RelActAutoGuiRelEffOptions::shieldedByOtherCurvesChanged()
 {
   return m_shielded_by_other_curves;
+}
+
+Wt::Signal<RelActAutoGuiRelEffOptions *, const RelActAutoGuiRelEffOptions *, bool> &RelActAutoGuiRelEffOptions::shieldingCurveToggled()
+{
+  return m_shielding_curve_toggled;
 }
 
 Wt::Signal<RelActAutoGuiRelEffOptions *> &RelActAutoGuiRelEffOptions::optionsChanged()
@@ -506,7 +655,7 @@ void RelActAutoGuiRelEffOptions::setRelEffCurveInput( const RelActCalcAuto::RelE
 
   if( rel_eff.rel_eff_eqn_type == RelActCalc::RelEffEqnForm::FramPhysicalModel )
   {
-    m_phys_model_use_hoerl->setChecked( rel_eff.phys_model_use_hoerl );
+    setPhysModelCorr( rel_eff.phys_model_corr );
     initPhysModelShields();
     assert( m_phys_model_self_atten );
     
@@ -523,9 +672,11 @@ void RelActAutoGuiRelEffOptions::setRelEffCurveInput( const RelActCalcAuto::RelE
     const size_t num_ext_atten = std::max( size_t(1), rel_eff.phys_model_external_atten.size() );
 
     // Remove any extra external attenuation widgets
+    // Wt4: m_phys_ext_attens owns these children via unique_ptr - `delete` would double-free.
+    //  (iterating a copy of children(), so mutating the live container in the loop is safe)
     const vector<WWidget *> starting_ext_atten_widgets = m_phys_ext_attens->children();
     for( size_t i = num_ext_atten; i < starting_ext_atten_widgets.size(); ++i )
-      delete starting_ext_atten_widgets[i];
+      m_phys_ext_attens->removeWidget( starting_ext_atten_widgets[i] );
 
     // Reset the state of any remaining external attenuation widgets (JIC - probably dont really need to do this)
     for( int i = 0; i < m_phys_ext_attens->children().size(); ++i )
@@ -539,8 +690,8 @@ void RelActAutoGuiRelEffOptions::setRelEffCurveInput( const RelActCalcAuto::RelE
     // Add any new external attenuation widgets
     while( m_phys_ext_attens->children().size() < num_ext_atten )
     {
-      RelEffShieldWidget *sw = new RelEffShieldWidget( RelEffShieldWidget::ShieldType::ExternalAtten,
-                                                     m_phys_ext_attens );
+      RelEffShieldWidget *sw = m_phys_ext_attens->addNew<RelEffShieldWidget>( RelEffShieldWidget::ShieldType::ExternalAtten );
+      sw->setArealDensityBiasVisible( true );
       sw->changed().connect( this, &RelActAutoGuiRelEffOptions::emitOptionsChanged );
     }
 
@@ -564,7 +715,8 @@ void RelActAutoGuiRelEffOptions::setRelEffCurveInput( const RelActCalcAuto::RelE
       }
     }//for( size_t i = 0; i < std::min(num_ext_atten, m_phys_ext_attens->children().size()); ++i )
 
-    m_phys_model_shielded_by_other_curves->setChecked( !rel_eff.shielded_by_other_phys_model_curve_shieldings.empty() );
+    // `rel_eff.shielded_by_other_phys_model_curve_shieldings` refers to other curves, so is set by the owning
+    //  `RelActAutoGui`, via `setShieldingCurves(...)`.
   }else
   {
     const int eqn_order = std::max( 0, std::min(m_rel_eff_eqn_order->count() - 1, static_cast<int>(rel_eff.rel_eff_eqn_order) ) );
@@ -669,7 +821,7 @@ void RelActAutoGuiRelEffOptions::update_shield_widget(
   if( !w )
     return;
       
-  const Material * const widget_mat = w->material();
+  const std::shared_ptr<const Material> widget_mat = w->material();
   assert( (!!shield.material) == (!!widget_mat) );
   assert( !widget_mat || !shield.material || (widget_mat->name == shield.material->name) );
       
@@ -745,13 +897,13 @@ void RelActAutoGuiRelEffOptions::update_external_atten_shield_widget(
   const size_t num_ext_atten = std::max( size_t(1), ext_shields.size() );
   while( m_phys_ext_attens->children().size() > num_ext_atten )
   {
-    delete m_phys_ext_attens->children().back();
+    m_phys_ext_attens->removeWidget( m_phys_ext_attens->children().back() ); // unique_ptr goes out of scope, deleting widget
   }
 
   while( m_phys_ext_attens->children().size() < num_ext_atten )
   {
-    RelEffShieldWidget *sw = new RelEffShieldWidget( RelEffShieldWidget::ShieldType::ExternalAtten,
-                                                     m_phys_ext_attens );
+    RelEffShieldWidget *sw = m_phys_ext_attens->addNew<RelEffShieldWidget>( RelEffShieldWidget::ShieldType::ExternalAtten );
+    sw->setArealDensityBiasVisible( true );
     sw->changed().connect( this, &RelActAutoGuiRelEffOptions::emitOptionsChanged );
   }
 
@@ -808,13 +960,13 @@ void RelActAutoGuiRelEffOptions::update_external_atten_shield_widget( const std:
   const size_t num_ext_atten = std::max( size_t(1), ext_shields.size() );
   while( m_phys_ext_attens->children().size() > num_ext_atten )
   {
-    delete m_phys_ext_attens->children().back();
+    m_phys_ext_attens->removeWidget( m_phys_ext_attens->children().back() ); // unique_ptr goes out of scope, deleting widget
   }
-  
+
   while( m_phys_ext_attens->children().size() < num_ext_atten )
   {
-    RelEffShieldWidget *sw = new RelEffShieldWidget( RelEffShieldWidget::ShieldType::ExternalAtten,
-                                                    m_phys_ext_attens );
+    RelEffShieldWidget *sw = m_phys_ext_attens->addNew<RelEffShieldWidget>( RelEffShieldWidget::ShieldType::ExternalAtten );
+    sw->setArealDensityBiasVisible( true );
     sw->changed().connect( this, &RelActAutoGuiRelEffOptions::emitOptionsChanged );
   }
   
@@ -919,17 +1071,66 @@ vector<shared_ptr<const RelActCalc::PhysicalModelShieldInput>> RelActAutoGuiRelE
   return answer;
 }
 
-bool RelActAutoGuiRelEffOptions::phys_model_use_hoerl() const
+RelActCalcAuto::RelEffCurveInput::PhysModelCorrInput RelActAutoGuiRelEffOptions::phys_model_corr() const
 {
+  RelActCalcAuto::RelEffCurveInput::PhysModelCorrInput corr;
+
   const RelActCalc::RelEffEqnForm form = rel_eff_eqn_form();
   if( form != RelActCalc::RelEffEqnForm::FramPhysicalModel )
-    return false;
-  return m_phys_model_use_hoerl->isChecked();
+  {
+    corr.corr_fcn = RelActCalc::PhysModelCorrFcn::None;
+    return corr;
+  }
+
+  // Combo index maps directly to the enum (0=None, 1=Hoerl, 2=Chebyshev).
+  corr.corr_fcn = static_cast<RelActCalc::PhysModelCorrFcn>( m_phys_model_corr_fcn->currentIndex() );
+
+  // The self-/external-attenuation AD biasing lives on each RelEffShieldWidget's own "Bias AD" checkbox
+  //  (flows into each shield's `PhysicalModelShieldInput::ad_bias`), not here.
+
+  return corr;
 }
 
-void RelActAutoGuiRelEffOptions::setPhysModelUseHoerl( const bool use_hoerl )
+void RelActAutoGuiRelEffOptions::setPhysModelCorr( const RelActCalcAuto::RelEffCurveInput::PhysModelCorrInput &corr )
 {
-  m_phys_model_use_hoerl->setChecked( use_hoerl );
+  // Combo index maps directly to the enum (0=None, 1=Hoerl, 2=Chebyshev); the combo is the source of truth.
+  m_phys_model_corr_fcn->setCurrentIndex( static_cast<int>( corr.corr_fcn ) );
+  // Keep the simple checkbox consistent, and show it (or the drop-down, for Chebyshev) as appropriate.
+  m_phys_model_use_hoerl->setChecked( corr.corr_fcn == RelActCalc::PhysModelCorrFcn::Hoerl );
+  updateCorrFcnWidgetVisibility();
+  // The per-shield AD biasing is restored on each RelEffShieldWidget from its shield's `ad_bias`.
+}
+
+
+void RelActAutoGuiRelEffOptions::handlePhysModelCorrFcnChanged()
+{
+  // Keep the (currently hidden) checkbox consistent, in case we later revert to the simple display.
+  //  Visibility is intentionally left unchanged here so the drop-down stays put while the user edits it.
+  m_phys_model_use_hoerl->setChecked( m_phys_model_corr_fcn->currentIndex()
+                                      == static_cast<int>(RelActCalc::PhysModelCorrFcn::Hoerl) );
+  emitOptionsChanged();
+}
+
+
+void RelActAutoGuiRelEffOptions::handleUseHoerlCheckboxChanged()
+{
+  // The drop-down is the source of truth: checked => Hoerl, unchecked => None.
+  m_phys_model_corr_fcn->setCurrentIndex( static_cast<int>( m_phys_model_use_hoerl->isChecked()
+                                            ? RelActCalc::PhysModelCorrFcn::Hoerl
+                                            : RelActCalc::PhysModelCorrFcn::None ) );
+  emitOptionsChanged();
+}
+
+
+void RelActAutoGuiRelEffOptions::updateCorrFcnWidgetVisibility()
+{
+  // Default UI is the simple "Hoerl Corr." checkbox; only expose the full None/Hoerl/Chebyshev drop-down
+  //  when a Chebyshev correction is actually selected (e.g. loaded from an XML config), so Cheby stays
+  //  visible/editable/round-trippable without confusing normal users.
+  const bool is_cheby = (m_phys_model_corr_fcn->currentIndex()
+                         == static_cast<int>(RelActCalc::PhysModelCorrFcn::Chebyshev));
+  m_phys_model_use_hoerl->setHidden( is_cheby );
+  m_phys_model_corr_fcn_div->setHidden( !is_cheby );
 }
 
 RelActCalc::PuCorrMethod RelActAutoGuiRelEffOptions::pu242_correlation_method() const

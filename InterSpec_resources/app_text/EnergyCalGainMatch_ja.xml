@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<messages>
+  <!-- ecgm- is short for EnergyCalGainMatch -->
+  <message id="ecgm-mode-within">ファイル内の検出器間で一致</message>
+  <message id="ecgm-mode-between">表示中のスペクトル間で一致</message>
+  <message id="ecgm-energy-range">エネルギー範囲:</message>
+  <message id="ecgm-to">〜</message>
+  <message id="ecgm-kev">keV</message>
+  <message id="ecgm-no-limit">制限なし</message>
+  <message id="ecgm-fit-offset">オフセットもフィット</message>
+  <message id="ecgm-refine-peaks">ピークで精密化</message>
+  <message id="ecgm-fit-order">フィット:</message>
+  <message id="ecgm-order-linear">オフセット + ゲイン</message>
+  <message id="ecgm-order-quadratic">+ 二次</message>
+  <message id="ecgm-order-cubic">+ 三次</message>
+  <message id="ecgm-finding-peaks">共通ピークを探索中&#8230;</message>
+  <message id="ecgm-num-shared-peaks">共通ピーク {1} 個</message>
+  <message id="ecgm-no-shared-peaks">この範囲では検出器間で共通するピークが見つかりませんでした。</message>
+  <message id="ecgm-peak-found-in">({1}/{2} 台で検出)</message>
+  <message id="ecgm-status-refined">ピークで精密化済</message>
+  <message id="ecgm-apply-all-samples">ファイル内の全サンプルに適用</message>
+  <message id="ecgm-show-original">変更前を表示</message>
+  <message id="ecgm-col-use">使用</message>
+  <message id="ecgm-col-ref">基準</message>
+  <message id="ecgm-col-spectrum">スペクトル</message>
+  <message id="ecgm-col-gain">ゲイン</message>
+  <message id="ecgm-col-offset">オフセット (keV)</message>
+  <message id="ecgm-col-status">状態</message>
+  <message id="ecgm-ref-label">基準</message>
+  <message id="ecgm-status-ok">一致</message>
+  <message id="ecgm-warn-low-stats">範囲内のカウント不足</message>
+  <message id="ecgm-warn-weak-corr">相関が弱い</message>
+  <message id="ecgm-warn-corr-edge">探索範囲の限界</message>
+  <message id="ecgm-warn-peak-fit-failed">ピークフィット失敗</message>
+  <message id="ecgm-warn-ambiguous">一致が曖昧</message>
+  <message id="ecgm-warn-match-failed">一致失敗</message>
+  <message id="ecgm-err-calc">ゲインマッチできません: {1}</message>
+  <message id="ecgm-match-range">一致範囲</message>
+  <message id="ecgm-note-refit-peaks">フィット済みのピークは調整されていません。この変更後にピークを再フィットすることをお勧めします。</message>
+  <message id="ecgm-applied-toast">ゲインマッチのため、{1}個のスペクトルのエネルギー校正を更新しました。</message>
+  <message id="ecgm-err-apply">ゲインマッチの適用エラー: {1}</message>
+  <message id="ecgm-file-changed">このダイアログを開いた後に表示スペクトルが変更されました - ツールを閉じて開き直してください。</message>
+  <message id="ecgm-toast-msg">このスペクトルの{1}台の検出器は最大{2} keVの校正ずれがあるようです。ゲインマッチによりピークが鋭くなる可能性があります。</message>
+  <message id="ecgm-toast-accept">検出器をゲインマッチ</message>
+  <message id="ecgm-toast-open">調整&#8230;</message>
+</messages>

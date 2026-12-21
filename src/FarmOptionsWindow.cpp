@@ -23,22 +23,23 @@
 
 #include "InterSpec_config.h"
 
-#include <Wt/WText>
-#include <Wt/WLabel>
-#include <Wt/WCheckBox>
-#include <Wt/WLineEdit>
-#include <Wt/WGridLayout>
-#include <Wt/WPushButton>
-#include <Wt/WApplication>
-#include <Wt/WContainerWidget>
-#include <Wt/WHBoxLayout>
-#include <Wt/WRadioButton>
-#include <Wt/WButtonGroup>
+#include <Wt/WText.h>
+#include <Wt/WLabel.h>
+#include <Wt/WCheckBox.h>
+#include <Wt/WLineEdit.h>
+#include <Wt/WGridLayout.h>
+#include <Wt/WPushButton.h>
+#include <Wt/WApplication.h>
+#include <Wt/WContainerWidget.h>
+#include <Wt/WHBoxLayout.h>
+#include <Wt/WRadioButton.h>
+#include <Wt/WButtonGroup.h>
 
 #include "SpecUtils/Filesystem.h"
 
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/HelpSystem.h"
+#include "InterSpec/WidgetUtils.h"
 #include "InterSpec/UserPreferences.h"
 #include "InterSpec/FarmOptionsWindow.h"
 
@@ -80,137 +81,116 @@ void FarmOptionsWindow::init()
 {
   WContainerWidget *content = contents();
 
-  WGridLayout *layout = new WGridLayout();
-  content->setLayout( layout );
+  WGridLayout *layout = content->setLayout( std::make_unique<WGridLayout>() );
 
   int row = 0;
 
   // Master enable checkbox
-  m_enableFarm = new WCheckBox( WString::tr("fow-enable-farm") );
-  layout->addWidget( m_enableFarm, row, 0, 1, 2 );
+  m_enableFarm = layout->addWidget( std::make_unique<WCheckBox>( WString::tr("fow-enable-farm") ), row, 0, 1, 2 );
   m_enableFarm->changed().connect( this, &FarmOptionsWindow::handleEnableChanged );
   HelpSystem::attachToolTipOn( m_enableFarm, WString::tr("fow-tt-enable-farm"), true );
   row++;
 
   // Separator
-  WText *sep1 = new WText( "<hr />" );
-  sep1->setTextFormat( Wt::XHTMLText );
-  layout->addWidget( sep1, row, 0, 1, 2 );
+  WText *sep1 = layout->addWidget( std::make_unique<WText>( "<hr />" ), row, 0, 1, 2 );
+  sep1->setTextFormat( Wt::TextFormat::XHTML );
   row++;
 
   // GADRAS section header
-  WText *gadrasHeader = new WText( WString::tr("fow-gadras-header") );
+  WText *gadrasHeader = layout->addWidget( std::make_unique<WText>( WString::tr("fow-gadras-header") ), row, 0, 1, 2 );
   gadrasHeader->addStyleClass( "FarmSectionHeader" );
-  layout->addWidget( gadrasHeader, row, 0, 1, 2 );
   row++;
 
   // GADRAS enable checkbox
-  m_enableGadras = new WCheckBox( WString::tr("fow-enable-gadras") );
-  layout->addWidget( m_enableGadras, row, 0, 1, 2 );
+  m_enableGadras = layout->addWidget( std::make_unique<WCheckBox>( WString::tr("fow-enable-gadras") ), row, 0, 1, 2 );
   m_enableGadras->changed().connect( this, &FarmOptionsWindow::handleEnableChanged );
   HelpSystem::attachToolTipOn( m_enableGadras, WString::tr("fow-tt-enable-gadras"), true );
   row++;
 
   // GADRAS Full Spectrum exe path
-  WLabel *gadrasLabel = new WLabel( WString::tr("fow-gadras-path") );
-  layout->addWidget( gadrasLabel, row, 0 );
-  m_gadrasExePath = new WLineEdit();
+  layout->addWidget( std::make_unique<WLabel>( WString::tr("fow-gadras-path") ), row, 0 );
+  m_gadrasExePath = layout->addWidget( std::make_unique<WLineEdit>(), row, 1 );
   m_gadrasExePath->addStyleClass( "DirectorySelectorPathTxt" );
   m_gadrasExePath->setPlaceholderText( WString::tr("fow-gadras-path-placeholder") );
   m_gadrasExePath->changed().connect( this, &FarmOptionsWindow::validatePathInputs );
   m_gadrasExePath->keyPressed().connect( this, &FarmOptionsWindow::validatePathInputs );
-  layout->addWidget( m_gadrasExePath, row, 1 );
   row++;
 
   // Synthesize background checkbox
-  m_synthesizeBackground = new WCheckBox( WString::tr("fow-synthesize-background") );
-  layout->addWidget( m_synthesizeBackground, row, 0, 1, 2 );
+  m_synthesizeBackground = layout->addWidget( std::make_unique<WCheckBox>( WString::tr("fow-synthesize-background") ), row, 0, 1, 2 );
   HelpSystem::attachToolTipOn( m_synthesizeBackground, WString::tr("fow-tt-synthesize-background"), true );
   row++;
 
   // RelActCalcAuto section header
-  WText *relactHeader = new WText( WString::tr("fow-relact-header") );
+  WText *relactHeader = layout->addWidget( std::make_unique<WText>( WString::tr("fow-relact-header") ), row, 0, 1, 2 );
   relactHeader->addStyleClass( "FarmSectionHeader" );
-  layout->addWidget( relactHeader, row, 0, 1, 2 );
   row++;
 
   // RelActCalcAuto enable checkbox
-  m_enableRelAct = new WCheckBox( WString::tr("fow-enable-relact") );
-  layout->addWidget( m_enableRelAct, row, 0, 1, 2 );
+  m_enableRelAct = layout->addWidget( std::make_unique<WCheckBox>( WString::tr("fow-enable-relact") ), row, 0, 1, 2 );
   HelpSystem::attachToolTipOn( m_enableRelAct, WString::tr("fow-tt-enable-relact"), true );
   row++;
 
   // FRAM section header
-  WText *framHeader = new WText( WString::tr("fow-fram-header") );
+  WText *framHeader = layout->addWidget( std::make_unique<WText>( WString::tr("fow-fram-header") ), row, 0, 1, 2 );
   framHeader->addStyleClass( "FarmSectionHeader" );
-  layout->addWidget( framHeader, row, 0, 1, 2 );
   row++;
 
   // FRAM enable checkbox + version radio buttons on same row
-  m_enableFram = new WCheckBox( WString::tr("fow-enable-fram") );
+  m_enableFram = layout->addWidget( std::make_unique<WCheckBox>( WString::tr("fow-enable-fram") ), row, 0 );
   m_enableFram->changed().connect( this, &FarmOptionsWindow::handleEnableChanged );
   HelpSystem::attachToolTipOn( m_enableFram, WString::tr("fow-tt-enable-fram"), true );
-  layout->addWidget( m_enableFram, row, 0 );
-  m_framVersionGroup = new WButtonGroup( this );
-  m_v6Fram = new WRadioButton( WString::tr("fow-v6-fram") );
-  m_v7Fram = new WRadioButton( WString::tr("fow-v7-fram") );
-  m_framVersionGroup->checkedChanged().connect( this, &FarmOptionsWindow::onFramVersionToggled );
-  m_framVersionGroup->addButton( m_v6Fram );
-  m_framVersionGroup->addButton( m_v7Fram );
-  // Pick a default
-  m_v7Fram->setChecked( true );
-  WContainerWidget *framVersionsContainer = new WContainerWidget();
-  WHBoxLayout *framVersionsLayout = new WHBoxLayout();
-  framVersionsContainer->setLayout( framVersionsLayout );
+
+  WContainerWidget *framVersionsContainer = layout->addWidget( std::make_unique<WContainerWidget>(), row, 1 );
+  WHBoxLayout *framVersionsLayout = framVersionsContainer->setLayout( std::make_unique<WHBoxLayout>() );
   framVersionsLayout->setContentsMargins( 0, 0, 0, 0 );
   framVersionsLayout->setSpacing( 20 );
-  framVersionsLayout->addWidget( m_v6Fram );
-  framVersionsLayout->addWidget( m_v7Fram );
+  m_v6Fram = framVersionsLayout->addWidget( std::make_unique<WRadioButton>( WString::tr("fow-v6-fram") ) );
+  m_v7Fram = framVersionsLayout->addWidget( std::make_unique<WRadioButton>( WString::tr("fow-v7-fram") ) );
   framVersionsLayout->addStretch( 1 );
-  layout->addWidget( framVersionsContainer, row, 1 );
+
+  // Button ids are the index added in: 0 for v6, 1 for v7 - see onFramVersionToggled(...)
+  m_framVersionGroup = std::make_shared<WButtonGroup>();
+  m_framVersionGroup->addButton( m_v6Fram, 0 );
+  m_framVersionGroup->addButton( m_v7Fram, 1 );
+  m_framVersionGroup->checkedChanged().connect( this, &FarmOptionsWindow::onFramVersionToggled );
+  // Pick a default
+  m_v7Fram->setChecked( true );
   row++;
 
   // FRAM exe path
-  WLabel *framLabel = new WLabel( WString::tr("fow-fram-path") );
-  layout->addWidget( framLabel, row, 0 );
-  m_framExePath = new WLineEdit();
+  layout->addWidget( std::make_unique<WLabel>( WString::tr("fow-fram-path") ), row, 0 );
+  m_framExePath = layout->addWidget( std::make_unique<WLineEdit>(), row, 1 );
   m_framExePath->addStyleClass( "DirectorySelectorPathTxt" );
   m_framExePath->setPlaceholderText( WString::tr("fow-fram-path-placeholder") );
   m_framExePath->changed().connect( this, &FarmOptionsWindow::validatePathInputs );
   m_framExePath->keyPressed().connect( this, &FarmOptionsWindow::validatePathInputs );
-  layout->addWidget( m_framExePath, row, 1 );
   row++;
 
   // FRAM output path
-  WLabel *framOutLabel = new WLabel( WString::tr("fow-fram-output-path") );
-  layout->addWidget( framOutLabel, row, 0 );
-  m_framOutputPath = new WLineEdit();
+  layout->addWidget( std::make_unique<WLabel>( WString::tr("fow-fram-output-path") ), row, 0 );
+  m_framOutputPath = layout->addWidget( std::make_unique<WLineEdit>(), row, 1 );
   m_framOutputPath->addStyleClass( "DirectorySelectorPathTxt" );
   m_framOutputPath->setPlaceholderText( WString::tr("fow-fram-output-placeholder") );
   m_framOutputPath->changed().connect( this, &FarmOptionsWindow::validatePathInputs );
   m_framOutputPath->keyPressed().connect( this, &FarmOptionsWindow::validatePathInputs );
-  layout->addWidget( m_framOutputPath, row, 1 );
   row++;
 
   // Output section header
-  WText *outputHeader = new WText( WString::tr("fow-output-header") );
+  WText *outputHeader = layout->addWidget( std::make_unique<WText>( WString::tr("fow-output-header") ), row, 0, 1, 2 );
   outputHeader->addStyleClass( "FarmSectionHeader" );
-  layout->addWidget( outputHeader, row, 0, 1, 2 );
   row++;
 
   // Write fertilized N42 checkbox
-  m_writeFertilized = new WCheckBox( WString::tr("fow-write-fertilized") );
-  layout->addWidget( m_writeFertilized, row, 0, 1, 2 );
+  m_writeFertilized = layout->addWidget( std::make_unique<WCheckBox>( WString::tr("fow-write-fertilized") ), row, 0, 1, 2 );
   HelpSystem::attachToolTipOn( m_writeFertilized, WString::tr("fow-tt-write-fertilized"), true );
   row++;
 
   // Footer buttons
-  WContainerWidget *buttonDiv = footer();
-
-  WPushButton *cancelBtn = new WPushButton( WString::tr("Cancel"), buttonDiv );
+  WPushButton *cancelBtn = addFooterButton( WString::tr("Cancel"), WidgetUtils::ButtonRole::Dismiss );
   cancelBtn->clicked().connect( this, &FarmOptionsWindow::hide );
 
-  WPushButton *saveBtn = new WPushButton( WString::tr("Save"), buttonDiv );
+  WPushButton *saveBtn = addFooterButton( WString::tr("Save"), WidgetUtils::ButtonRole::Affirm );
   saveBtn->clicked().connect( this, &FarmOptionsWindow::closeAndSave );
 
   // Initialize enable/disable states
@@ -453,16 +433,21 @@ std::optional<std::filesystem::path> FarmOptionsWindow::findLatestFramOutputDir(
 
 void FarmOptionsWindow::onFramVersionToggled(Wt::WRadioButton* button) 
 {
-  if (button) 
-  {
-    int id = m_framVersionGroup->id(button);
+  if( !button )
+    return;
 
-    std::filesystem::path exePath = findLatestFramExe(id+6).value();
-    std::string exePathStr = exePath.string();
-    m_framExePath->setText(exePathStr);
+  const int id = m_framVersionGroup->id(button);
+  if( id < 0 )
+    return;
 
-    std::filesystem::path outPath = findLatestFramOutputDir(id+6).value();
-    std::string outPathStr = outPath.string();
-    m_framOutputPath->setText(outPathStr);
-  }
-}
+  // FRAM may not be installed (or we may not be on Windows), in which case leave the paths alone.
+  const std::optional<std::filesystem::path> exePath = findLatestFramExe( id + 6 );
+  if( exePath )
+    m_framExePath->setText( WString::fromUTF8( exePath->string() ) );
+
+  const std::optional<std::filesystem::path> outPath = findLatestFramOutputDir( id + 6 );
+  if( outPath )
+    m_framOutputPath->setText( WString::fromUTF8( outPath->string() ) );
+
+  validatePathInputs();
+}//void onFramVersionToggled(Wt::WRadioButton* button)

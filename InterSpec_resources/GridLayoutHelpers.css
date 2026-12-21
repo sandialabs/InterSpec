@@ -13,7 +13,7 @@
   justify-self: stretch;
 }
 
-.GridJustifyCenter, .GridHorCenter
+.GridJustifyCenter
 {
   justify-self: center;
 }
@@ -58,20 +58,6 @@
   grid-column-start: 8; 
 }
 
-.GridNinthCol
-{
-  grid-column-start: 9;
-}
-
-.GridTenthCol
-{
-  grid-column-start: 10;
-}
-
-.GridEleventhCol
-{
-  grid-column-start: 11;
-}
 
 
 .GridFirstRow
@@ -121,7 +107,7 @@
 
 .GridTenthRow
 {
-  grid-row-start: 9;
+  grid-row-start: 10;
 }
 
 .GridSpanTwoCol
@@ -148,12 +134,6 @@
 {
   grid-row-end: span 2;
 }
-
-.GridSpanThreeRows
-{
-  grid-row-end: span 3;
-}
-
 
 .GridVertCenter
 {

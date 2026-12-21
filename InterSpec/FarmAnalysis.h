@@ -11,8 +11,8 @@
 
 // Forward declarations
 class PeakDef;
-class MaterialDB;
 class DetectorPeakResponse;
+struct PeakFitDetPrefs;
 struct SpecFileInfoToQuery;
 
 namespace SpecUtils { class Measurement; class SpecFile; enum class DetectorType : int; }
@@ -25,13 +25,14 @@ namespace Farm
 
  @param foreground The foreground spectrum to search for peaks in
  @param drf Optional detector response function (can be nullptr)
- @param is_hpge Whether this is an HPGe detector (affects peak filtering)
+ @param fit_prefs Peak fit preferences - mainly the coarse detector resolution type (which affects
+        peak filtering); may be nullptr, in which case the type is guessed from the spectrum.
  @param info The SpecFileInfoToQuery to store results in (farm_peaks_json field)
  */
 std::vector<std::shared_ptr<const PeakDef>> perform_peak_search(
     const std::shared_ptr<const SpecUtils::Measurement> &foreground,
     const std::shared_ptr<const DetectorPeakResponse> &drf,
-    const bool is_hpge,
+    const std::shared_ptr<const PeakFitDetPrefs> &fit_prefs,
     SpecFileInfoToQuery &info );
 
 
@@ -77,6 +78,8 @@ bool should_do_plutonium_isotopics( const std::string &peaks_json );
  @param peaks Peaks to use (can be empty for auto-detection)
  @param options_xml_path Full path to the RelActCalcAuto options XML file
  @param drf Detector response function (can be nullptr for auto-detection)
+ @param fit_prefs Peak fit preferences, including the coarse detector resolution type; may be
+        nullptr, in which case the type is guessed from the spectrum.
  @returns EnrichmentResults struct (check warnings for errors)
  */
 EnrichmentResults run_relact_isotopics(
@@ -85,7 +88,7 @@ EnrichmentResults run_relact_isotopics(
     const std::vector<std::shared_ptr<const PeakDef>> &peaks,
     const std::string &options_xml_path,
     const std::shared_ptr<const DetectorPeakResponse> &drf,
-    MaterialDB *materialDB );
+    const std::shared_ptr<const PeakFitDetPrefs> &fit_prefs );
 
 
 /** Run FRAM executable for isotopics analysis.

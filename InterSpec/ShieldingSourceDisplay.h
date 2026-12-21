@@ -27,6 +27,7 @@
 
 #include <map>
 #include <mutex>
+#include <future>
 #include <utility>
 #include <string>
 #include <vector>
@@ -38,10 +39,12 @@
 #include <boost/optional.hpp>
 #endif
 
-#include <Wt/WModelIndex>
-#include <Wt/WContainerWidget>
-#include <Wt/WAbstractItemModel>
+#include <Wt/WModelIndex.h>
+#include <Wt/WContainerWidget.h>
+#include <Wt/WAbstractItemModel.h>
+#include <Wt/Core/observing_ptr.hpp>
 
+#include "InterSpec/InterSpecUser.h"
 #include "InterSpec/DetectorPeakResponse.h"
 #include "InterSpec/ShieldingSourceFitPlot.h"
 #include "InterSpec/ShieldingSourceFitCalc.h"
@@ -51,15 +54,15 @@ class PeakDef;
 struct Material;
 class PeakModel;
 class AuxWindow;
+class GroupBox;
 class InjaLogDialog;
 class ShieldingDiagramDialog;
 class MaterialDB;
-class ColorTheme;
+struct ColorTheme;
 class PopupDivMenu;
 class SwitchCheckbox;
 class DetectorDisplay;
 class PopupDivMenuItem;
-struct ShieldingSourceModel;
 #if( INCLUDE_ANALYSIS_TEST_SUITE )
 class SpectrumViewerTester;
 #endif
@@ -69,14 +72,6 @@ namespace SandiaDecay
   struct Nuclide;
   struct Element;
 }//namespace SandiaDecay
-
-namespace ROOT
-{
-  namespace Minuit2
-  {
-    class MnUserParameters;
-  }//namespace Minuit2
-}//namespace ROOT
 
 //A Forward declaration
 namespace rapidxml
@@ -88,13 +83,19 @@ namespace rapidxml
 namespace Wt
 {
   class WText;
+  class WTimer;
   class WLabel;
+  class WMenuItem;
+  class WAnchor;
+  class WResource;
   class WCheckBox;
   class WLineEdit;
   class WTreeView;
   class WComboBox;
   class WGridLayout;
   class WFileUpload;
+  class WPushButton;
+  class WSplitButton;
   class WSelectionBox;
   class WSuggestionPopup;
 }//namespace Wt
@@ -110,11 +111,19 @@ namespace GammaInteractionCalc
   struct ShieldSourceConfig;
 }//namespace GammaInteractionCalc
 
+namespace ShieldSourcePullTrend
+{
+  struct TrendResult;
+}//namespace ShieldSourcePullTrend
+
+namespace CeeLoUtils{ struct McUseNeeds; }
+
 class InterSpec;
 class SourceFitModel;
 class ShieldingSelect;
 class NativeFloatSpinBox;
 class ShieldingSourceDisplay;
+class SourceFitNuclideDisplay;
 
 
 /*
@@ -154,12 +163,11 @@ public:
   };//enum Columns
 
 
-  //SourceFitModel constructor: the peakModel pointer must be valid.
+  //SourceFitModel constructor: the peakModel must be valid.
   //  'sameAgeIsotopes' specifies whether isotopes of the same element should be
   //  forced to have the same age.
-  SourceFitModel( PeakModel *peakModel,
-                  const bool sameAgeIsotopes,
-                  Wt::WObject *parent = 0 );
+  SourceFitModel( std::shared_ptr<PeakModel> peakModel,
+                  const bool sameAgeIsotopes );
   virtual ~SourceFitModel();
 
   //numNuclides(): returns same as rowCount()
@@ -234,8 +242,6 @@ public:
    fit this quantity will become non-visible, as the ShieldingSelect controls this option via fitting for thickness and/or trace activity.
    */
   void setSourceType( const SandiaDecay::Nuclide *nuc, ShieldingSourceFitCalc::ModelSourceType type );
-  
-  void makeActivityNonEditable( const SandiaDecay::Nuclide *nuc );
 
   void peakModelRowsInsertedCallback( Wt::WModelIndex index,
                                       int firstRow, int lastRow );
@@ -272,18 +278,20 @@ public:
   virtual int rowCount( const Wt::WModelIndex &p = Wt::WModelIndex() ) const;
   virtual Wt::WFlags<Wt::ItemFlag> flags( const Wt::WModelIndex &index ) const;
   virtual Wt::WModelIndex parent( const Wt::WModelIndex &index ) const;
-  virtual boost::any data( const Wt::WModelIndex &index,
-                           int role = Wt::DisplayRole ) const;
-  boost::any headerData( int section,
-                         Wt::Orientation orientation, int role ) const;
+  virtual Wt::cpp17::any data( const Wt::WModelIndex &index,
+                           Wt::ItemDataRole role = Wt::ItemDataRole::Display ) const;
+  Wt::cpp17::any headerData( int section,
+                         Wt::Orientation orientation,
+                         Wt::ItemDataRole role = Wt::ItemDataRole::Display ) const;
   virtual Wt::WModelIndex index( int row, int column,
                       const Wt::WModelIndex &parent = Wt::WModelIndex() ) const;
 
   //setData(...) note that if activity or age is set, then the associated
   //  uncertainty for that quantity will be reset as well.
   virtual bool setData( const Wt::WModelIndex &index,
-                        const boost::any &value, int role = Wt::EditRole );
-  virtual void sort( int column, Wt::SortOrder order = Wt::AscendingOrder );
+                        const Wt::cpp17::any &value,
+                        Wt::ItemDataRole role = Wt::ItemDataRole::Edit );
+  virtual void sort( int column, Wt::SortOrder order = Wt::SortOrder::Ascending );
 
 
   //compare(...): function to compare SourceFitDef according to relevant Column;
@@ -293,7 +301,11 @@ public:
                        Columns sortColumn, Wt::SortOrder order );
 
   void displayUnitsChanged( bool displayBq );
-  
+
+  /** Whether activities are currently displayed in curies (true) or becquerel (false).
+   Used by the custom nuclide-card display to format derived quantities consistently. */
+  bool displayCuries() const{ return m_displayCuries; }
+
   const std::vector<ShieldingSourceFitCalc::SourceFitDef> &underlyingData() const;
   
   void setUnderlyingData( const std::vector<ShieldingSourceFitCalc::SourceFitDef> &data );
@@ -307,7 +319,7 @@ protected:
   Wt::SortOrder m_sortOrder;
   Columns m_sortColumn;
   bool m_displayCuries;
-  PeakModel *m_peakModel;
+  std::shared_ptr<PeakModel> m_peakModel;
   std::vector<ShieldingSourceFitCalc::SourceFitDef> m_nuclides;
   bool m_sameAgeForIsotopes;
   DetectorPeakResponse::EffGeometryType m_det_type;
@@ -324,12 +336,16 @@ protected:
 class ShieldingSourceDisplay : public Wt::WContainerWidget
 {
 public:
-  ShieldingSourceDisplay( PeakModel *peakModel,
-                          InterSpec *specViewer,
-                          Wt::WSuggestionPopup *materialSuggest,
-                          MaterialDB *materialDB,
-                          Wt::WContainerWidget *parent = 0 );
+  ShieldingSourceDisplay( std::shared_ptr<PeakModel> peakModel,
+                          InterSpec *specViewer );
   
+  /** The widest #createWindow will open the window at, in pixels.
+
+   Only the initial size is capped; the user can still resize the window wider.  On a wide monitor
+   the previous purely proportional size stranded the tool's content across the dialog.
+   */
+  static const double sm_maxInitialWindowWidth;
+
   /** Creates a AuxWindow with a ShieldingSourceDisplay in it.
    
    @returns the created ShieldingSourceDisplay and AuxWindow. If for some reason there was an issue
@@ -416,8 +432,28 @@ public:
             if fitting is being performed in the background, the returned object will be updated as
             fitting is being performed (use m_mutex to ensure safe access).
    */
-  std::shared_ptr<ShieldingSourceFitCalc::ModelFitResults> doModelFit( const bool fitInBackground );
-  
+  std::shared_ptr<ShieldingSourceFitCalc::ModelFitResults> doModelFit( const bool fitInBackground,
+                                                                      const bool checkForMissingBackPeaks,
+                                                                      const bool autoTriggered = false );
+
+  /** Returns whether "live"/auto-fit mode is enabled (the app-level AutoActShieldFit preference). */
+  bool autoFitEnabled() const;
+
+  /** Single entry point called whenever the user changes something that affects the fit result.
+   In auto mode it (re)starts the debounced auto-fit; in manual mode it flags the fit button as
+   needing an update. */
+  void markModelChanged();
+
+  /** Debounce-timer slot: cancels any in-flight fit and launches a fresh auto-triggered fit. */
+  void startAutoFit();
+
+  /** Updates the fit split-button's text/style for the current mode + fit state (manual
+   "Perform Model Fit"/needs-update, or auto "Up to date"/"Updating…"). */
+  void updateFitButtonState();
+
+  /** Reacts to the AutoActShieldFit preference changing (menu selection or elsewhere). */
+  void handleAutoFitPrefChanged( bool enabled );
+
   /** Cancels the current model fit happening */
   void cancelModelFit();
   
@@ -438,12 +474,25 @@ public:
       that updates the GUI with the fit results.
    */
   void updateGuiWithModelFitResults( std::shared_ptr<ShieldingSourceFitCalc::ModelFitResults> results );
-  
-  //updateCalcLogWithFitResults(): adds in fit for values and their
-  //  uncertainties in the calculation log.
-  static void updateCalcLogWithFitResults( std::shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn> chi2,
-                                    std::shared_ptr<ShieldingSourceFitCalc::ModelFitResults> results,
-                                    std::vector<std::string> &calcLog );
+
+  /** Writes the best-so-far values of the running fit (sources, fit dimensions, trace activities, and
+   the chi chart) into the GUI, styled as in-progress.  Remembers what they replaced (see
+   #m_provisional), so #restorePreFitValues can put it back.
+   */
+  void showProvisionalFitValues( const std::shared_ptr<const ShieldingSourceFitCalc::ModelFitResults> &prov );
+
+  /** Puts back the values #showProvisionalFitValues replaced - each only if it still shows the value
+   written, so user edits survive - and removes the in-progress styling.  Called before any fit
+   result is applied, and before a new fit reads the GUI, so in-progress values never become fit
+   inputs or undo states.  No-op if none are shown.
+   */
+  void restorePreFitValues();
+
+  /** The user clicked, typed or focused in the tool (not the chi chart) while in-progress values were
+   shown: puts the original values back, and shows no more for this fit, so the edit and its undo
+   step see real values.  The fit keeps running, and its results are applied as usual.
+   */
+  void stopProvisionalDisplay();
   
   //initialSizeHint(...) gives the initial hint about the size so which widgets
   //  should be shown can be decided on.  Furthermore, calling this function
@@ -454,7 +503,46 @@ public:
   void initialSizeHint( int width, int height );
   
   void handleUserDistanceChange();
-  
+
+  /** Handles the user changing one of the source off-axis offset fields; validates
+   (offsets may be negative), adds an undo/redo step, and updates the chi2 chart.
+   */
+  void handleUserOffsetChange();
+
+  /** Handles the user toggling the "Offset" checkbox: shows/hides the offset
+   input row(s), adds an undo/redo step, and updates the chi2 chart.
+   */
+  void handleOffsetCheckChange();
+
+  /** Description of one offset input field for a given geometry: the label and
+   tool-tip to show.  Returned in display order; entry 0 corresponds to
+   #m_offsetEdit1 (source_offsets[0]) and entry 1 to #m_offsetEdit2 (source_offsets[1]).
+   */
+  struct OffsetFieldSpec
+  {
+    Wt::WString label;     //!< label text (already localized)
+    const char *toolTip;   //!< i18n key for the tool-tip
+  };
+
+  /** Returns the 1 or 2 offset fields used for `geom`, in display (and slot) order:
+   Spherical -> {Offset}; CylinderEndOn -> {Radial}; CylinderSideOn -> {Radial, Axial};
+   Rectangular -> {Width, Height}.  A 1-element result means source_offsets[1] is unused.
+   */
+  std::vector<OffsetFieldSpec> offsetFieldsForGeometry( GammaInteractionCalc::GeometryType geom ) const;
+
+  /** Sets the per-geometry labels/tool-tips on the offset edits and shows/hides
+   the offset checkbox and row(s) according to fixed-geometry, the checkbox state,
+   and the current geometry's field count.  The single place offset visibility is set.
+   */
+  void updateOffsetVisibility();
+
+  /** The current source off-axis offsets, parsed from the GUI, in the
+   source_offsets[2] convention (dx==source_offsets[0], dy==source_offsets[1]).
+   Returns {0,0} when the offset checkbox is unchecked or geometry is fixed.
+   For 1-field geometries the unused slot is zero.
+   */
+  void sourceOffsets( double &dx, double &dy ) const;
+
   GammaInteractionCalc::GeometryType geometry() const;
   void handleGeometryTypeChange();
   
@@ -489,13 +577,33 @@ public:
 
   /** Callback for when the user toggles between Chi and Mult display modes in the chart */
   void handleChi2ChartDisplayModeChanged( bool showChi );
+
+  /** Callback for when the user clicks a data point in the chart; toggles whether the peak with
+   that mean is used in the fit (see SHIELD_SOURCE_FIT_SHOW_UNUSED_SRC_PEAKS).
+   */
+  void handleChi2ChartPeakClicked( const double peak_mean );
   
+  /** Kind of message shown in the dedicated inline message area (#m_fitMessage). */
+  enum class FitMsgType{ None, Info, Warning, Error };
+
+  /** Shows a message in the dedicated inline area above "Perform Model Fit"
+   (replaces toast-style notifications for this tool).  Passing FitMsgType::None
+   or an empty message hides the area. */
+  void setFitMessage( const Wt::WString &msg, const FitMsgType type );
+
+  /** Convenience: hides the inline message area. */
+  void clearFitMessage();
+
   void showCalcLog();
   void closeCalcLogWindow();
 
   void showShieldSourceDiagram();
   void closeShieldSourceDiagram();
   void handleShieldSourceDiagramClosed();
+
+  /** Answers the diagram's request for integration lines at `energy` (keV; <= 0 for the default),
+   from a fit function built for the current model. */
+  void handleDiagramLinesRequested( const double energy );
   
   /** Returns the inner ShieldingSelect of the one passed in; e.g., returns the ShieldingSelect that is contained by the one passed in.
    
@@ -546,7 +654,18 @@ public:
     
     ShieldingSourceDisplayState();
     ::rapidxml::xml_node<char> *serialize( ::rapidxml::xml_node<char> *parent_node ) const;
-    void deSerialize( const ::rapidxml::xml_node<char> *base_node, MaterialDB *materialDb );
+    void deSerialize( const ::rapidxml::xml_node<char> *base_node );
+
+    /** Creates the state representing the results of a model fit, so it can be serialized to XML,
+     and for example stored into a `SpecMeas` using `SpecMeas::setToolState(...)`, all
+     without needing a GUI (e.g., from batch analysis).
+
+     The fitted values (activities, ages, shielding dimensions, mass fractions) become the models
+     current values - i.e., equivalent to what the GUI holds after `updateGuiWithModelFitResults(...)`,
+     and then serializes.  Note that shielding dimension uncertainties are not represented in the
+     XML, although activity and age uncertainties are - see `SourceFitDef::serialize(...)`.
+     */
+    static ShieldingSourceDisplayState fromFitResults( const ShieldingSourceFitCalc::ModelFitResults &results );
 
     bool operator==( const ShieldingSourceDisplayState &rhs ) const;
   };
@@ -586,6 +705,28 @@ public:
   void deSerializeShieldings( const std::vector<ShieldingSourceFitCalc::ShieldingInfo> &shieldings );
   
   void startModelUpload();
+
+  /** Lists the setups the footer "Preset" menu offers - the user's own (`act_shield_setups/` in the
+   user data folder), those from installed packages, and those saved in the database - and hides the
+   menu when there are none.
+   */
+  void refreshPresets();
+
+  /** Loads the setup chosen in the "Preset" menu (an undo/redo step). */
+  void presetSelected();
+
+  /** Asks for a name, and saves the current setup as `<user data>/act_shield_setups/<name>.act.shield.xml`. */
+  void startSavePreset();
+
+  /** Writes the current setup to a preset file; asks first (when `overwrite` is false) if one of that
+   name exists.
+   */
+  void savePreset( const std::string &name, const bool overwrite );
+
+  /** Loads a setup from an XML file, as an upload does; an undo/redo step.  On error the setup is
+   left as it was, and the user told.  Returns success.
+   */
+  bool loadModelFromFile( const std::string &path, const std::string &undo_label );
   void modelUploadError( const ::int64_t size_tried );
   void finishModelUpload( Wt::WFileUpload *upload );
   void closeModelUploadWindow();
@@ -638,16 +779,22 @@ public:
   //reset(): removes all shielding and sources; removes all peaks from fit
   void reset( const bool set_use_peaks_false );
 
-  //newForegroundSet(): call this function to reset the 'm_modifiedThisForeground'
-  //  variable, so we can kinda track if the current state of this model should
-  //  be associated with the current foregorund.
+  /** Resets per-foreground transient state (e.g., the background-peak check), for when a new
+   foreground file is loaded.
+   */
   void newForegroundSet();
   
-  //userChangedDuringCurrentForeground(): lets you know if the user has changed
-  //  this foreground at all by adding or removing shielding, fitting for
-  //  shielding, uploading a model, or if they modified a shielding since the
-  //  last time newForegroundSet() has been called.
-  bool userChangedDuringCurrentForeground() const;
+  /** Returns if the user has changed the model (an edit, an explicit fit, or loading a
+   model/preset) since #markStateSaved was last called.  Automatic fits, and peaks changing because
+   other sample numbers are displayed, do not count.
+
+   Used so the model is only saved to the foreground `SpecMeas`, for the displayed sample numbers,
+   when the user actually did something with it; see `InterSpec::saveShieldingSourceModelToForegroundSpecMeas()`.
+   */
+  bool stateNeedsSaving() const;
+
+  /** Marks the current model as saved to (or just loaded from) the foreground `SpecMeas`. */
+  void markStateSaved();
   
   //addSourceIsotopesToShieldings(): called _after_ an isotope is added to
   //  m_sourceModel
@@ -663,13 +810,114 @@ public:
   void clusterWidthChanged();
   void attenuateForAirChanged();
   void backgroundPeakSubChanged();
+
+  /** Checks if background spectrum is missing peaks at energies where
+   foreground fit-peaks exist but auto-search suggests real background peaks.
+   Shows a dialog if missing peaks are found - see
+   PeakSearchGuiUtils::prompt_to_add_missing_background_peaks.
+
+   @param triggeredFromFit If true, the model fit should proceed after dialog
+          interaction completes.
+   @returns true if a dialog was shown (caller should not proceed), false
+            if no missing peaks found (caller can continue).
+   */
+  bool checkForMissingBackgroundPeaks( const bool triggeredFromFit );
+  
+  void setSkipBackgroundPeakCheckAndOrDoFit( const std::optional<bool> setSkip, const std::optional<bool> diFit );
+
   void sameIsotopesAgeChanged();
   void decayCorrectChanged();
+  /** Handler for the detector-efficiency-uncertainty method combo (None / ErrorPropagation /
+   Likelihood); records undo/redo and refits the chart. */
+  void drfUncertMethodChanged();
+  /** Handler for the "include assumed" efficiency-uncertainty checkbox; records undo/redo and refits
+   the chart. */
+  void drfUncertAssumedChanged();
+  void correctForCascadeChanged();
+
+  /** Handler for the volumetric-efficiency method combo; records undo/redo and refits the chart. */
+  void volEffMethodChanged();
+
+  /** Handler for the random-summing row (checkbox, resolving time, "fit"): reads the widgets into
+   #m_randomSumSpec, records undo/redo, and re-fits the chart. */
+  void randomSumInputChanged();
+
+  /** Sets #m_randomSumSpec and the random-summing widgets to `spec`; does not add an undo/redo step. */
+  void setRandomSumSpec( const ShieldingSourceFitCalc::RandomSumSpec &spec );
+
+  /** Updates the random-summing row: which widgets are enabled, the status text (how many sum peaks
+   are marked for the fit, or the fit result), and whether to offer marking likely sum peaks. */
+  void updateRandomSumDisplay();
+
+  /** Marks the peaks SumPeakUtils::find_sum_peaks finds, among those with no source, as sum peaks;
+   with undo/redo. */
+  void assignSumPeaks();
+
+  /** Handler for the "Back decay" checkbox and value entry: reads the widgets into #m_backDecaySpec,
+   records undo/redo, and updates the shown back-decay values.  Does not re-fit, as back-decay does
+   not affect the fit. */
+  void backDecayInputChanged();
+
+  /** Handler for the back-decay mode combo; converts the entered value to the new mode when it can
+   (e.g., a duration to the date/time it corresponds to), then as #backDecayInputChanged. */
+  void backDecayModeChanged();
+
+  /** Sets #m_backDecaySpec and the back-decay widgets to `spec`, and updates what is shown; does
+   not add an undo/redo step. */
+  void setBackDecaySpec( const ShieldingSourceFitCalc::BackDecaySpec &spec );
+
+  /** Updates the back-decay widgets visibility and status text, the nuclide cards act(T_ref), and
+   the back-decay results of #m_lastFitResults (so the calc log reflects the current setting). */
+  void updateBackDecayDisplay();
+
+  /** Back-decay results for the sources as currently in the model (so they reflect manual edits);
+   nullptr when back-decay is not enabled, or the entered value is not valid. */
+  std::shared_ptr<const ShieldingSourceFitCalc::BackDecayResults> currentBackDecayResults() const;
+
+  /** A back-decay duration as (localized) text, e.g. "3.5 d" - without the trailing zeros
+   PhysicalUnitsLocalized::printToBestTimeUnits pads to its number of decimals. */
+  static std::string backDecayDurationText( const double duration );
+
+  /** Enables the volumetric-efficiency method combo only when a volumetric (trace / self-attenuating)
+   source exists and the DRF is not fixed-geometry; enables the MC / EFFTRAN items per-DRF, and sets
+   the status text to the resolved active method.  Called on detector / geometry / source changes. */
+  void updateVolEffMethodAvailability();
+
+  /** Sets #m_volEffMethodCombo to a VolumetricEffMethod index, listing the on-demand
+   "Imported efficiency grid" item first if needed (undo/redo and state restore). */
+  void setVolEffMethodIndex( const int index );
+
+  /** Updates the detector-efficiency-uncertainty row against the current DRF and distance (via
+   DrfModifyCalc::uncertSummary): shows the "include assumed" checkbox only when what the DRF reports
+   is assumed, and sets the status text to what the fit will use.  On the first invocation, if the DRF has no uncertainty, defaults
+   the selection to `None` (see #m_drfUncertMethodDefaultApplied).  Called from #updateChi2Chart and
+   on state restore. */
+  void updateDrfUncertMethodAvailability();
+
+  /** "Create MC Eff" (link beside the "Shielding" caption): runs CeeLo over the current scene
+   (worker thread) and switches to the resulting fixed-geometry DRF, which
+   embeds the scene (displayed read-only afterwards).  Only available when no
+   shielding dimension is being fit and the DRF has a CeeLo detector model.
+   */
+  void computeFixedGeomDrfRequested();
+  void updateFixedGeomMcAvailability();
+
+  /** Why "Create MC Eff" can't run right now (the link is then hidden), as an i18n key; empty if it can.
+   The single rule both #updateFixedGeomMcAvailability and #computeFixedGeomDrfRequested use. */
+  std::string fixedGeomMcBlockReason() const;
+
+  /** Enables/disables the cascade-summing checkbox: enabled when the DRF has
+   usable total-efficiency info AND the predicted maximum summing magnitude
+   (solid angle x total intrinsic efficiency) is at least ~0.3% (always
+   enabled for fixed-geometry DRFs with the info).  Disabling unchecks it.
+   Called on detector / distance / geometry changes.
+   */
+  void updateCascadeAvailability();
   void showGraphicTypeChanged();
   
 
   std::pair<std::shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn>,
-            ROOT::Minuit2::MnUserParameters> shieldingFitnessFcn();
+            ShieldingSourceFitCalc::FitParameters> shieldingFitnessFcn();
   
 
   //toggle checkbox/chart
@@ -682,9 +930,19 @@ public:
   SourceFitModel *sourceFitModel();
   
   ShieldingSourceFitCalc::ShieldingSourceFitOptions fitOptions() const;
+
+  /** What the fit, as currently entered, asks of the detector's Monte-Carlo characterization
+   (GammaInteractionCalc::detector_use_needs, from the distance, offsets and material shieldings):
+   so the Detector Response Modify dialog can offer what the detector lacks.  Total efficiency when
+   correcting for cascade summing.  No needs for a fixed geometry or a distance that does not parse.
+   */
+  CeeLoUtils::McUseNeeds detectorUseNeeds() const;
 protected:
-  /** Disables fit button and other elements, and hides some stuff, etc. */
-  void setWidgetStateForFitStarting();
+  /** Sets the widget state for a fit that is starting (shows progress/cancel, sets the fit
+   button to its "Updating…" state).  When `autoTriggered` is false (manual fit) the rest of
+   the UI is disabled; when true (auto/live fit) the UI stays interactive so the user can keep
+   editing (which will cancel-and-relaunch the fit). */
+  void setWidgetStateForFitStarting( const bool autoTriggered );
   
   /** Undoes the changes from #setWidgetStateForFitStarting */
   void setWidgetStateForFitBeingDone();
@@ -696,6 +954,15 @@ protected:
    take a lock on it before calling this function
    */
   void updateChi2ChartActual( std::shared_ptr<const ShieldingSourceFitCalc::ModelFitResults> results );
+
+  /** Updates the passive `m_trendTxt` from a pull-trend result; hides it when there is no
+   conclusion (or when `from_completed_fit` is false, i.e. the model is stale / mid-edit and the
+   interpretation would be misleading).  The reports get the same conclusion from
+   `ModelFitResults::pull_trend`, via `BatchInfoLog::shield_src_fit_results_to_json(...)`.
+   */
+  void updateTrendMessage( const std::shared_ptr<const ShieldSourcePullTrend::TrendResult> &trend,
+                           const bool from_completed_fit );
+
   virtual void layoutSizeChanged( int width, int height ) override;
   
 protected:
@@ -705,18 +972,18 @@ protected:
   
   int m_width, m_height, m_nResizeSinceHint;
 
-  //m_modifiedThisForeground: tracks if the user has modified this
-  //  ShieldingSourceDisplay for the current foreground.
-  //As of 20140706 it hasnt been tested that this state is actually properly
-  //  tracked.
-  bool m_modifiedThisForeground;
+  /** If the user has changed the model since it was last saved to, or loaded from, the foreground
+   `SpecMeas`; see #stateNeedsSaving.
+   */
+  bool m_stateNeedsSaving;
 
-  PeakModel *m_peakModel;       //belongs to m_specViewer, not *this
+  std::shared_ptr<PeakModel> m_peakModel;       //the main model owned by m_specViewer; co-owned here
   InterSpec *m_specViewer;
   SourceFitModel *m_sourceModel;
 
   Wt::WTreeView *m_peakView;
-  Wt::WTreeView *m_sourceView;
+  /** Custom per-nuclide card display (replaces the old MVC tree-view of m_sourceModel). */
+  SourceFitNuclideDisplay *m_nuclideDisplay;
 
   DetectorDisplay *m_detectorDisplay;
   
@@ -727,19 +994,64 @@ protected:
   std::string m_prevDistStr;
   Wt::WLineEdit *m_distanceEdit;
 
-  Wt::WPushButton *m_addMaterialShielding;
-  Wt::WPushButton *m_addGenericShielding;
-  
+  /** Off-axis source offsets - see #GammaInteractionCalc::ShieldSourceConfig::source_offsets.
+   The whole offset row(s) are gated behind #m_useOffsetCheck; the number of edits
+   shown and their labels depend on geometry (see #offsetFieldsForGeometry):
+   Spherical/CylEndOn use only #m_offsetEdit1; CylSideOn/Rectangular use both.
+   #m_offsetEdit1 and #m_offsetEdit2 always map to source_offsets[0] and [1]
+   respectively, except the display order/labels are set per geometry.
+   */
+  Wt::WCheckBox *m_useOffsetCheck;
+  Wt::WLabel *m_offsetLabel1;
+  Wt::WLabel *m_offsetLabel2;
+  std::string m_prevOffset1Str;
+  std::string m_prevOffset2Str;
+  Wt::WLineEdit *m_offsetEdit1;
+  Wt::WLineEdit *m_offsetEdit2;
+
+  /** "+" add-shielding button (always adds material; the user can toggle to generic).
+   Replaces the old separate Material/Generic push-buttons. */
+  Wt::WPushButton *m_addShieldingBtn;
+  /** "Show Diagram" link in the shielding add-footer; only shown when there is >=1 shielding. */
+  Wt::WPushButton *m_showDiagramBtn;
+
   Wt::WGridLayout *m_layout;
-  PopupDivMenu *m_addItemMenu;
-  
+
+  /** Footer model import/export controls + the download resource they link to
+   (replaces the old upper-right "..." menu's Import/Export items). */
+  Wt::WPushButton *m_importModelBtn;
+  Wt::WInteractWidget *m_exportModelBtn;  ///< a button, or on macOS/iOS an anchor (their web views need one to download)
+  /** The XML model download resource (the concrete type is file-local in the .cpp, so it
+   is held here as its Wt::WResource base; the footer "Export Model" link uses its url()). */
+  Wt::WResource *m_xmlDownloadResource;
+
 #if( USE_DB_TO_STORE_SPECTRA )
+  /** Footer database button + menu (Open / Save / Clone): only where there is no user data folder
+   for preset files (e.g., web deployments); elsewhere setups are saved as presets (#m_presetSelect).
+   */
+  Wt::WPushButton *m_dbButton;
+  PopupDivMenu *m_dbMenu;
   PopupDivMenuItem *m_saveAsNewModelInDb;
 #endif
-  
+
+  /** Footer "Save as preset..." button; null where there is no user data folder. */
+  Wt::WPushButton *m_savePresetBtn;
+
+  /** Footer "Preset" label + menu; hidden when there are no presets. */
+  Wt::WContainerWidget *m_presetRow;
+  Wt::WComboBox *m_presetSelect;
+
+  /** What each #m_presetSelect entry loads (index 0 is the "choose" placeholder): a file, or a setup
+   saved in the database (`dbId`; read until a database upgrade writes them out as files).
+   */
+  struct PresetChoice
+  {
+    std::string path;
+    long long dbId = -1;
+  };
+  std::vector<PresetChoice> m_presetChoices;
+
   Wt::Dbo::ptr<ShieldingSourceModel> m_modelInDb;
-  
-  Wt::WSuggestionPopup *m_materialSuggest;
 
   //m_shieldingSelects: contains objects of class ShieldingSelect
   Wt::WContainerWidget *m_shieldingSelects;
@@ -752,7 +1064,12 @@ protected:
   
   Wt::WText *m_showChi2Text;
   ShieldingSourceFitPlot *m_chi2Plot;
-  
+
+  /** Passive text under the chart giving the pull-trend interpretation (too much/little
+   shielding, wrong effective atomic number).  Hidden when there is no conclusion.
+   */
+  Wt::WText *m_trendTxt;
+
 
   Wt::WCheckBox  *m_multiIsoPerPeak;
   NativeFloatSpinBox *m_clusterWidth;
@@ -760,41 +1077,217 @@ protected:
   Wt::WCheckBox  *m_backgroundPeakSub;
   Wt::WCheckBox  *m_sameIsotopesAge;
   Wt::WCheckBox  *m_decayCorrect;
+  Wt::WCheckBox  *m_correctForCascade = nullptr;
+
+  /** How the detector-efficiency uncertainty is used by the fit: None / ErrorPropagation (default) /
+   Likelihood; index maps 1:1 onto ShieldingSourceFitCalc::DrfUncertaintyMethod.  Kept in its own row
+   (#m_drfUncertMethodRow), always visible and enabled - #m_drfUncertStatus says what is used. */
+  Wt::WComboBox *m_drfUncertMethodCombo = nullptr;
+
+  /** ShieldingSourceFitOptions::drf_uncert_include_assumed; only shown for a DRF that states no
+   efficiency uncertainty of its own, but reports an assumed one. */
+  Wt::WCheckBox *m_drfUncertAssumedCb = nullptr;
+
+  /** Says what efficiency uncertainty the fit will use - see #updateDrfUncertMethodAvailability. */
+  Wt::WText *m_drfUncertStatus = nullptr;
+
+  /** The row holding #m_drfUncertMethodCombo, #m_drfUncertAssumedCb and #m_drfUncertStatus. */
+  Wt::WContainerWidget *m_drfUncertMethodRow = nullptr;
+
+  /** The combo index before the most recent #drfUncertMethodChanged, for undo/redo. */
+  int m_lastDrfUncertMethodIndex = 1;
+
+  /** Set once #handleDetectorChanged has applied the first-load default (None when the initial DRF
+   carries no efficiency uncertainty); guards against clobbering the user's selection on later DRF
+   swaps. */
+  bool m_drfUncertMethodDefaultApplied = false;
+
+  /** Volumetric-source detector-efficiency method override (Auto / Monte Carlo / EFFTRAN /
+   Flat-disk / Imported efficiency grid); the last is listed per-DRF by #updateVolEffMethodAvailability.  Maps to
+   ShieldingSourceFitOptions::volumetric_eff_method. */
+  Wt::WComboBox *m_volEffMethodCombo = nullptr;
+
+  /** Shows the resolved active method for volumetric sources (e.g. "Auto -> EFFTRAN"); reflects
+   what the fit will actually use, given the current DRF. */
+  Wt::WText *m_volEffMethodStatus = nullptr;
+
+  /** The combo index before the most recent #volEffMethodChanged, for undo/redo. */
+  int m_lastVolEffMethodIndex = 0;
+
+  /** The "Back decay" option row: enable checkbox, mode (duration before meas. or date/time), the
+   value entry, and a status text saying what is wrong with the entered value (on phones, also what
+   it means; on desktop the nuclides' footer shows that - see SourceFitNuclideDisplay). */
+  Wt::WCheckBox *m_backDecayCb = nullptr;
+  Wt::WComboBox *m_backDecayMode = nullptr;
+  Wt::WLineEdit *m_backDecayEdit = nullptr;
+  Wt::WText *m_backDecayStatus = nullptr;
+
+  /** The back-decay option; the source of truth for #fitOptions.  Holds the last valid entered
+   values, so an invalid entry does not lose them. */
+  ShieldingSourceFitCalc::BackDecaySpec m_backDecaySpec;
+
+  /** Non-empty when the value currently in #m_backDecayEdit could not be used; shown as the status. */
+  Wt::WString m_backDecayInputError;
+
+  /** The random-summing (pile-up) option row: enable checkbox, the resolving time (us), whether to
+   fit it, a status text, and a button to mark likely sum peaks. */
+  Wt::WCheckBox *m_randomSumCb = nullptr;
+  Wt::WLineEdit *m_randomSumTimeEdit = nullptr;
+  Wt::WCheckBox *m_randomSumFitCb = nullptr;
+  Wt::WText *m_randomSumStatus = nullptr;
+  Wt::WPushButton *m_randomSumAssignBtn = nullptr;
+
+  /** The random-summing option; the source of truth for #fitOptions. */
+  ShieldingSourceFitCalc::RandomSumSpec m_randomSumSpec;
+
+  /** What the last fit found for random summing (e.g., "fit 0.62 +- 0.01 us, 1.0% loss"), shown in
+   #m_randomSumStatus until the option is changed; empty if the last fit did not use it. */
+  Wt::WString m_randomSumLastResultTxt;
+
+  /** Set when the peaks change, so the random-summing row (whose likely-sum-peak search is not
+   cheap) is updated once, at the next render, rather than on every peak-model signal. */
+  bool m_randomSumDisplayNeedsUpdate = false;
+
+  /** Whether random summing is on and a sum peak marked for the fit may be partly a cascade sum
+   (see #updateRandomSumDisplay), which keeps cascade summing correction available. */
+  bool m_randomSumCascadePeaks = false;
+
+  Wt::WPushButton *m_fixedGeomMcBtn = nullptr;
+  Wt::WText *m_fixedGeomLockedNote;
+
+  /** The scene (MakeFixedGeomResponse::Setup XML) embedded in the current fixed-geometry DRF, or
+   empty.  While set, no shielding layers are in #m_shieldingSelects (the scene is already in the
+   DRF's curves; it is only summarized in #m_fixedGeomLockedNote), and switching to a non-fixed DRF
+   restores the scene from it.
+   */
+  std::string m_embeddedSetupXml;
   SwitchCheckbox *m_showChiOnChart;
-  Wt::WContainerWidget *m_optionsDiv;
+  GroupBox *m_optionsDiv;
   /** This variable should be set to the same value as `m_clusterWidth`, but is around for undo/redo support. */
   double m_photopeak_cluster_sigma;
   bool m_multithread_computation;
-  
-  PopupDivMenuItem *m_showLog;
+
+  /** When true, skip the check for missing background peaks when the user
+   checks the background-subtract checkbox or clicks "Perform Model Fit".
+   Reset to false when foreground changes or background-subtract is unchecked.
+   */
+  bool m_skipBackgroundPeakCheck;
+
+  /** "calc. log" link shown to the left of the Perform Model Fit button; only
+   visible once a fit has produced results.  (Was a menu item.) */
+  Wt::WPushButton *m_showLog;
 
   InjaLogDialog *m_logDiv;
   ShieldingDiagramDialog *m_diagramDialog;
-  std::vector<std::string> m_calcLog;
-  std::unique_ptr<const std::vector<GammaInteractionCalc::PeakDetail>> m_peakCalcLogInfo;
   std::shared_ptr<ShieldingSourceFitCalc::ModelFitResults> m_lastFitResults;
   
-  AuxWindow *m_modelUploadWindow;
+  Wt::Core::observing_ptr<AuxWindow> m_modelUploadWindow;
 #if( USE_DB_TO_STORE_SPECTRA )
-  AuxWindow *m_modelDbBrowseWindow;
-  AuxWindow *m_modelDbSaveWindow;
+  Wt::Core::observing_ptr<AuxWindow> m_modelDbBrowseWindow;
+  Wt::Core::observing_ptr<AuxWindow> m_modelDbSaveWindow;
 #endif
   
-  //m_materialDB: not owned by this object, but passed in at construction.
-  MaterialDB *m_materialDB;
 
 
+  /** Dedicated inline message area shown above "Perform Model Fit"; replaces the
+   transient toast for this tool's own fit warnings/errors.  Hidden when empty. */
+  Wt::WText *m_fitMessage;
+
+  /** Informational notice produced by checkDistanceAndThicknessConsistent() (currently only that
+   shielding was scaled to fit inside the detector distance).  Set on each call to that function
+   (cleared if nothing to report) and surfaced by callers in #m_fitMessage / the end-of-fit
+   warnings, rather than as a toast.  UTF-8 (joins the English worker warnings list). */
+  std::string m_dimConsistencyMsg;
+
+  /** The fit control is a split button: the action half performs/shows the fit; the dropdown
+   half opens a menu to choose Live (auto) vs Manual fitting.  m_fitModelButton is kept pointing
+   at the action half so existing call-sites (clicked(), show/hide) still work. */
+  Wt::WSplitButton *m_fitSplitButton;
   Wt::WPushButton *m_fitModelButton;
+  /** Checkable "Live (auto-update)" / "Manual update" items in the split-button's WPopupMenu. */
+  Wt::WMenuItem *m_autoFitItem;
+  Wt::WMenuItem *m_manualFitItem;
   Wt::WText *m_fitProgressTxt;
   Wt::WPushButton *m_cancelfitModelButton;
-  
+
+  // ---- Phone-only bottom status/fit bar (built in the isPhone() layout branch) ----
+  /** The sticky bottom bar; null on desktop. */
+  Wt::WContainerWidget *m_phoneFitBar;
+  /** Tappable distance chip (left); jumps to the Physical tab + focuses #m_distanceEdit. */
+  Wt::WPushButton *m_phoneDistChip;
+  /** Horizontally-scrollable strip of fitted-activity chips (tap -> results sheet); stays visible
+   during a fit (the footer split-button shows the "working" state). */
+  Wt::WContainerWidget *m_phoneActStrip;
+  /** Amber "N ⚠" warning pill, shown when the last fit had warnings or a large deviation. */
+  Wt::WPushButton *m_phoneWarnPill;
+  /** The phone tab strip, so the distance chip can switch to the Physical tab. */
+  Wt::WTabWidget *m_phoneTabs;
+  /** Index of the Physical tab within #m_phoneTabs (the distance chip targets it). */
+  int m_phonePhysicalTabIndex;
+
+  /** Builds the sticky bottom status/fit bar used in the phone layout and returns it (the caller
+   adds it to the layout).  Wires the distance chip, activity strip, warning pill, and Live/Fit
+   control to their handlers. */
+  Wt::WContainerWidget *createPhoneFitBar();
+
+  /** Refreshes the phone bottom bar (distance chip, activity strip, spinner, warning pill,
+   Live/Fit control) from current state.  No-op on desktop. */
+  void updatePhoneFitBar();
+  /** Shows the phone fit-results sheet (a table of nuclide / activity±uncert / age + warnings). */
+  void showPhoneFitResults();
+  /** Switches to the Physical tab and focuses the distance input (phone distance-chip tap). */
+  void showPhoneDistanceInput();
+
+  /** Debounce timer for live/auto fitting (single-shot; restarted on each change). */
+  Wt::WTimer *m_autoFitTimer;
+  /** Bumped on every fit launch; a background fit's result is discarded if the epoch has moved
+   on (i.e., a newer fit superseded it) - prevents stale results clobbering newer user edits. */
+  std::size_t m_autoFitEpoch;
+  /** True while a fit is running (drives the split-button "Updating…" state). */
+  bool m_fitInProgress;
+  /** (Manual mode) true when the model changed since the last fit, so the button hints a re-fit. */
+  bool m_modelNeedsFit;
+  /** Guard: true while applying fit results (so the resulting setData()'s don't re-trigger auto-fit). */
+  bool m_applyingFitResults;
+  /** False during construction/deserialization so programmatic changes don't trigger auto-fit. */
+  bool m_autoFitArmed;
+  /** Whether the in-flight fit was auto-triggered (used to suppress its undo/redo step). */
+  bool m_lastFitWasAuto;
+
+  /** The in-progress values written into the GUI, and what they replaced; null if none shown. */
+  struct ProvisionalFitDisplay;
+  std::unique_ptr<ProvisionalFitDisplay> m_provisional;
+
+  /** Set when the user changes the model while a fit runs; that fit then shows no more in-progress
+   values, and for a live fit its results are not applied, as a relaunch is already pending. */
+  bool m_modelChangedDuringFit;
+
+  /** Set by #stopProvisionalDisplay; reset when a fit starts. */
+  bool m_provisionalStopped;
+
+  /** Emitted from the client at the first user interaction while in-progress values are shown. */
+  std::unique_ptr<Wt::JSignal<>> m_provisionalInteractionJS;
+
   std::mutex m_currentFitFcnMutex;  //protects the shared_ptr only, not the object it points to
   std::shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn> m_currentFitFcn;
+
+  /** Set when a fit is launched in a background thread so the destructor (and other
+   teardown paths) can wait for the worker on `WServer::ioService()` to fully
+   return before this widget's memory is freed.  Without this, `cancelFit()`
+   only signals the chi2 function to throw at its next `DoEval` - the worker
+   thread itself may still be unwinding the fit call stack and posting
+   completion callbacks when `~ShieldingSourceDisplay` returns, which can
+   keep `WServer::stop()` from draining on shutdown.
+   */
+  std::shared_future<void> m_currentFitFuture;
   
   //A class to draw the chi2 distribution of the fit to activity/shielding.
   static const int sm_xmlSerializationMajorVersion;
   static const int sm_xmlSerializationMinorVersion;
-  
+
+  /** The minor version written when the XML does not use back-decay (i.e., the version before it). */
+  static const int sm_preBackDecayMinorVersion;
+
 #if( INCLUDE_ANALYSIS_TEST_SUITE )
   // So the tester can call updateChi2ChartActual
   friend class SpectrumViewerTester;

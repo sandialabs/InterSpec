@@ -49,8 +49,30 @@ CSS variables InterSpec will define for colors:
   fill: var(--d3spec-text-color, black);
 }
 
-.ShieldingSourceFitPlot circle {
+/* Data points can be clicked to toggle use of their peak in the fit (when enabled) */
+.ShieldingSourceFitPlot .clickable {
   cursor: pointer;
+}
+
+/* A peak not used in the fit: hollow and faint (its stroke takes the peak's color, inline, if it has one) */
+.ShieldingSourceFitPlot circle.unused,
+.ShieldingSourceFitPlot path.offscale-marker {
+  fill: var(--d3spec-chart-area-color, var(--d3spec-background-color, var(--interspec-background-color, white)));
+  stroke: var(--d3spec-text-color, black);
+  stroke-width: 1.5px;
+  opacity: 0.55;
+}
+
+.ShieldingSourceFitPlot .errorbar.unused {
+  opacity: 0.35;
+}
+
+/* A not-used peak off the y-axis: a triangle at the plot's edge, pointing out, with its value */
+.ShieldingSourceFitPlot .offscale-label {
+  fill: var(--d3spec-text-color, black);
+  font-size: 10px;
+  opacity: 0.7;
+  pointer-events: none;
 }
 
 .ShieldingSourceFitPlot .yaxisarea {
@@ -59,11 +81,12 @@ CSS variables InterSpec will define for colors:
 
 .ShieldingSourceFitPlot .errorbar {
   fill: none;
+  stroke: var(--d3spec-text-color, black);
   stroke-width: 1;
 }
 
 .ShieldingSourceFitPlot .refline {
-  stroke: grey;
+  stroke: var(--interspec-fainter-text-color, #6e6e6e);
   stroke-width: 1;
   stroke-dasharray: 5,5;
   fill: none;
@@ -71,15 +94,27 @@ CSS variables InterSpec will define for colors:
 
 .ShieldingSourceFitPlot .devtext {
   fill: var(--d3spec-text-color, black);
+  /* The average deviation is a result the user may want to copy. */
+  -webkit-user-select: text;
+  -moz-user-select: text;
+  user-select: text;
+  cursor: text;
+}
+
+.ShieldingSourceFitPlot .trendline {
+  fill: none;
+  stroke-width: 1.5;
+  stroke-dasharray: 6,3;
+  opacity: 0.75;
 }
 
 div.ShieldingSourceFitPlotTooltip {
   position: fixed;
   padding: 6px;
   font: 12px sans-serif;
-  background: #ffffcc;
+  background: var(--interspec-tooltip-background, #FFFFA3);
   border: 0px;
   border-radius: 8px;
   pointer-events: none;
-  color: #444422;
+  color: var(--interspec-tooltip-text-color, #555555);
 }

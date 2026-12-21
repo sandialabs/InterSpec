@@ -28,10 +28,10 @@
 #include <string>
 #include <functional>
 
-#include <Wt/WString>
-#include <Wt/WMenuItem>
-#include <Wt/WContainerWidget>
-#include <Wt/WMessageResourceBundle>
+#include <Wt/WString.h>
+#include <Wt/WMenuItem.h>
+#include <Wt/WContainerWidget.h>
+#include <Wt/WMessageResourceBundle.h>
 
 #include "InterSpec/AuxWindow.h"
 
@@ -52,7 +52,7 @@ namespace DataBaseUtils{ class DbSession; }
 class SideMenuItem : public Wt::WMenuItem
 {
 public:
-  SideMenuItem( const Wt::WString &text, Wt::WWidget *contents );
+  SideMenuItem( const Wt::WString &text, std::unique_ptr<Wt::WWidget> contents );
   
 protected:
   virtual Wt::SignalBase& activateSignal();
@@ -61,26 +61,21 @@ protected:
 
 class UseInfoWindow : public AuxWindow
 {
+  friend class AuxWindow;
   //UseInfoWindow:
   //  When user clicks closed, or finished, the window will be hidden and the
   //  finsished signal emitted, but not deleted
 public:
-  UseInfoWindow(std::function<void(bool)> showAgainCallback, InterSpec* viewer );
   ~UseInfoWindow();
   
 protected:
-  struct VideoInformation
-  {
-    std::string key, fileMP4, fileOGV;
-    Wt::WString title;
-  };
-  
+  // Constructor is protected; use AuxWindow::make<UseInfoWindow>() to create.
+  UseInfoWindow( std::function<void(bool)> showAgainCallback, InterSpec *viewer );
+
 protected:
 
-  void initVideoInfoMap();
-  void itemCreator( const std::string &resource, Wt::WContainerWidget *parent, Wt::WString title );
+  void itemCreator( const std::string &resource, Wt::WContainerWidget *parent );
   void right_select_item(Wt::WMenuItem *item );
-  void tab_select_item(Wt::WMenuItem *item);
   SideMenuItem * makeItem( const Wt::WString &title, const std::string &resource);
   
   /** Lazily makes a menu-item, whose contents are from a  #Wt::WMessageResourceBundle file.
@@ -129,18 +124,12 @@ protected:
   
   //Sample
   RowStretchTreeView                                  *m_tableSample;
-  Wt::WStandardItemModel                              *m_messageModelSample;
+  std::shared_ptr<Wt::WStandardItemModel> m_messageModelSample;
   
   InterSpec                                           *m_viewer;
 
-  std::map<std::string, Wt::WMediaPlayer *>            m_players;
   Wt::WMessageResourceBundle                           m_resourceBundle;
   Wt::WMenu                                           *m_menu;
-  std::map<std::string,std::vector<VideoInformation> > m_videoInfos;
-  
-  //m_videoTab isnt currently being but its use is left commented out everywhere
-  //  incase I ever get around to making videos that would be useful...
-  //Wt::WTabWidget                                      *m_videoTab;
 }; //class UseInfoWindow : public AuxWindow
 
 
@@ -178,9 +167,9 @@ private:
 
 
 template <typename Function>
-DeferredWidget<Function> *deferCreate( Function f )
+std::unique_ptr<DeferredWidget<Function>> deferCreate( Function f )
 {
-  return new DeferredWidget<Function>( f );
+  return std::make_unique<DeferredWidget<Function>>( f );
 }
 
 

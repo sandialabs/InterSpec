@@ -23,18 +23,19 @@
 
 #include "InterSpec_config.h"
 
+#include <deque>
 #include <string>
 #include <limits>
 
-#include <Wt/WText>
-#include <Wt/WLabel>
-#include <Wt/WTable>
-#include <Wt/WString>
-#include <Wt/WCheckBox>
-#include <Wt/WComboBox>
-#include <Wt/WSvgImage>
-#include <Wt/WTableCell>
-#include <Wt/WPushButton>
+#include <Wt/WText.h>
+#include <Wt/WLabel.h>
+#include <Wt/WTable.h>
+#include <Wt/WString.h>
+#include <Wt/WCheckBox.h>
+#include <Wt/WComboBox.h>
+#include <Wt/WSvgImage.h>
+#include <Wt/WTableCell.h>
+#include <Wt/WPushButton.h>
 
 #include "SandiaDecay/SandiaDecay.h"
 
@@ -49,8 +50,10 @@
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/HelpSystem.h"
 #include "InterSpec/PeakFitUtils.h"
+#include "InterSpec/PeakRoiPolicy.h"
 #include "InterSpec/ReactionGamma.h"
 #include "InterSpec/WarningWidget.h"
+#include "InterSpec/PeakFitDetPrefs.h"
 #include "InterSpec/UndoRedoManager.h"
 #include "InterSpec/AddNewPeakDialog.h"
 #include "InterSpec/ReferenceLineInfo.h"
@@ -73,7 +76,7 @@ AddNewPeakDialog::AddNewPeakDialog( const float initialEnergy, const std::string
             (AuxWindowProperties::IsModal
              | AuxWindowProperties::TabletNotFullScreen
              | AuxWindowProperties::DisableCollapse) ),
-m_renderFlags( 0 ),
+m_renderFlags(),
 m_viewer( InterSpec::instance() ),
 m_peakModel( m_viewer->peakModel() ),
 m_isPhone( m_viewer->isPhone() ),
@@ -96,7 +99,27 @@ m_chart( nullptr )
   
   if( !m_peakModel || !m_meas || m_meas->num_gamma_channels() < 7 )
   {
-    passMessage( WString::tr("anpd-err-no-foreground"), WarningWidget::WarningMsgHigh );
+    // Not an expected path, but a reachable one (the spectrum right-click menu does not pre-check).
+    //  We must not simply return: the AuxWindow base ctor has already show()n us, and our property
+    //  set has no SetCloseable, so there is no title-bar X - and returning would skip the close
+    //  button and `rejectWhenEscapePressed()` at the end of this function, leaving a modal cover the
+    //  user cannot dismiss.  So show a plain, dismissable "cant do this" dialog and return.
+    //  Everything below is left null, which is safe: the close button is the only thing wired up,
+    //  and render() does no work unless UpdatePreview has been requested.
+    setWindowTitle( WString::tr("anpd-err-no-foreground-1") );
+
+    WText *msg = contents()->addNew<WText>( WString::tr("anpd-err-no-foreground") );
+    msg->setInline( false );
+
+    WPushButton *closeButton = addCloseButtonToFooter( WString::tr("Close") );
+    closeButton->clicked().connect( this, &AuxWindow::hide );
+
+    rejectWhenEscapePressed();
+
+    show();
+    resizeToFitOnScreen();
+    centerWindowHeavyHanded();
+
     return;
   }//if( we dont have a valid foreground )
   
@@ -109,21 +132,67 @@ m_chart( nullptr )
   m_candidatePeak = make_shared<PeakDef>(initialEnergy,initialFWHM/2.35482,initialArea);
   
   const bool isHPGe = PeakFitUtils::is_likely_high_res( m_viewer );
-  
+
   size_t roi_lower_channel, roi_upper_channel;
   estimatePeakFitRange( *m_candidatePeak, m_meas, isHPGe, roi_lower_channel, roi_upper_channel );
   //I think we are garunteed the bins to be in range, but we'll enforce this JIC
   roi_upper_channel = std::min( roi_upper_channel, m_meas->num_gamma_channels()-1 );
-  
-  const double initialRoiLower = m_meas->gamma_channel_lower( roi_lower_channel );
-  const double initialRoiUpper = m_meas->gamma_channel_upper( roi_upper_channel );
+
+  double initialRoiLower = m_meas->gamma_channel_lower( roi_lower_channel );
+  double initialRoiUpper = m_meas->gamma_channel_upper( roi_upper_channel );
+  PeakContinuum::OffsetType initialContinuum = PeakContinuum::OffsetType::Linear;
+
+  // Unless the spectrum uses the legacy rules, the default ROI and continuum come from the same policy
+  //  as every other peak fit; the peak gets a ROI of its own, so existing ROIs bound it.
+  const shared_ptr<const SpecMeas> foreground = m_viewer->measurment( SpecUtils::SpectrumType::Foreground );
+  shared_ptr<const PeakFitDetPrefs> fitPrefs = foreground ? foreground->peakFitDetPrefs() : nullptr;
+  if( !fitPrefs && foreground && foreground->detector() )
+    fitPrefs = foreground->detector()->peakFitDetPrefs();
+
+  if( !PeakFitDetPrefs::legacy_roi_rules( fitPrefs ) )
+  {
+    const shared_ptr<const DetectorPeakResponse> drf = foreground ? foreground->detector() : nullptr;
+    PeakRoiPolicy policy( m_meas, fitPrefs, drf, initialEnergy, initialFWHM );
+
+    vector<shared_ptr<const PeakDef>> existing;
+    double lower_limit = -std::numeric_limits<double>::infinity();
+    double upper_limit = std::numeric_limits<double>::infinity();
+    const shared_ptr<const deque<PeakModel::PeakShrdPtr>> peaks = m_peakModel->peaks();
+    if( peaks )
+    {
+      for( const PeakModel::PeakShrdPtr &p : *peaks )
+      {
+        if( !p )
+          continue;
+        existing.push_back( p );
+
+        // A ROI the peak lands inside does not bound it - it will overlap that ROI, as it always has.
+        const double lx = p->lowerX(), ux = p->upperX();
+        if( (ux <= initialEnergy) && (ux > lower_limit) )
+          lower_limit = ux;
+        if( (lx >= initialEnergy) && (lx < upper_limit) )
+          upper_limit = lx;
+      }//for( loop over existing peaks )
+    }//if( peaks )
+
+    policy.set_obstacles( existing );
+    const PeakRoiPolicy::RoiChoice choice
+                = policy.choose_new_roi( {policy.line_at(initialEnergy)}, lower_limit, upper_limit );
+    if( choice.valid )
+    {
+      initialRoiLower = choice.lower;
+      initialRoiUpper = choice.upper;
+      initialContinuum = choice.continuum;
+    }
+  }//if( !legacy rules )
+
   m_candidatePeak->continuum()->setRange( initialRoiLower, initialRoiUpper );
   
   const float minEnergy = m_meas->gamma_channel_lower(0);
   const float maxEnergy = m_meas->gamma_channel_upper(nbin-1);
   
   
-  WTable *table = new WTable( contents() );
+  WTable *table = contents()->addNew<WTable>();
   table->addStyleClass( "AddPeakTbl" );
   table->setHeaderCount( 1, Wt::Orientation::Vertical );
   
@@ -134,63 +203,51 @@ m_chart( nullptr )
     wApp->styleSheet().addRule( ".AddPeakTbl", "width: 100%; margin: 10px;", "AddPeakTblMbl" );
   
   
-  WLabel *label = new WLabel( WString::tr("anpd-peak-mean") );
-  table->elementAt(0,0)->addWidget( label );
-  
+  table->elementAt(0,0)->addNew<WLabel>( WString::tr("anpd-peak-mean") );
+
   const WLength inputWidth( 75, WLength::Unit::Pixel );
-  
-  m_energySB = new NativeFloatSpinBox();
+
+  m_energySB = table->elementAt(0,1)->addNew<NativeFloatSpinBox>();
   m_energySB->setWidth( inputWidth );
-  table->elementAt(0,1)->addWidget( m_energySB );
   m_energySB->setRange( minEnergy, maxEnergy );
   m_energySB->setSpinnerHidden( true );
   m_energySB->setValue( initialEnergy );
-  
-  
-  label = new WLabel( WString::tr("anpd-peak-fwhm") );
-  table->elementAt(1,0)->addWidget( label );
-  
-  m_fwhmSB = new NativeFloatSpinBox();
+
+
+  table->elementAt(1,0)->addNew<WLabel>( WString::tr("anpd-peak-fwhm") );
+
+  m_fwhmSB = table->elementAt(1,1)->addNew<NativeFloatSpinBox>();
   m_fwhmSB->setWidth( inputWidth );
-  table->elementAt(1,1)->addWidget( m_fwhmSB );
   m_fwhmSB->setRange( m_meas->gamma_channel_lower(0), m_meas->gamma_channel_upper(nbin-1) );
   m_fwhmSB->setRange( m_minfwhm, m_maxfwhm );
   m_fwhmSB->setSpinnerHidden( true );
   m_fwhmSB->setValue( initialFWHM );
-  
-  
-  label = new WLabel( WString::tr("anpd-peak-amp") );
-  table->elementAt(2,0)->addWidget( label );
-  m_areaSB = new NativeFloatSpinBox();
+
+
+  table->elementAt(2,0)->addNew<WLabel>( WString::tr("anpd-peak-amp") );
+  m_areaSB = table->elementAt(2,1)->addNew<NativeFloatSpinBox>();
   m_areaSB->setWidth( inputWidth );
-  table->elementAt(2,1)->addWidget( m_areaSB );
   m_areaSB->setRange( 0, m_meas->gamma_channels_sum(0, nbin-1) );
   m_areaSB->setSpinnerHidden( true );
   m_areaSB->setValue( initialArea );
-  
-  label = new WLabel( WString::tr("anpd-roi-lower") );
-  table->elementAt(3,0)->addWidget( label );
-  m_roiLowerSB = new NativeFloatSpinBox();
+
+  table->elementAt(3,0)->addNew<WLabel>( WString::tr("anpd-roi-lower") );
+  m_roiLowerSB = table->elementAt(3,1)->addNew<NativeFloatSpinBox>();
   m_roiLowerSB->setWidth( inputWidth );
-  table->elementAt(3,1)->addWidget( m_roiLowerSB );
   m_roiLowerSB->setRange( minEnergy, maxEnergy );
   m_roiLowerSB->setSpinnerHidden( true );
   m_roiLowerSB->setValue( initialRoiLower );
-  
-  label = new WLabel( WString::tr("anpd-roi-upper") );
-  table->elementAt(4,0)->addWidget( label );
-  m_roiUpperSB = new NativeFloatSpinBox();
+
+  table->elementAt(4,0)->addNew<WLabel>( WString::tr("anpd-roi-upper") );
+  m_roiUpperSB = table->elementAt(4,1)->addNew<NativeFloatSpinBox>();
   m_roiUpperSB->setWidth( inputWidth );
-  table->elementAt(4,1)->addWidget( m_roiUpperSB );
   m_roiUpperSB->setRange( minEnergy, maxEnergy );
   m_roiUpperSB->setSpinnerHidden( true );
   m_roiUpperSB->setValue( initialRoiUpper );
-  
-  
-  label = new WLabel( WString::tr("Continuum") );
-  table->elementAt(5,0)->addWidget( label );
-  m_continuumType = new WComboBox();
-  table->elementAt(5,1)->addWidget( m_continuumType );
+
+
+  table->elementAt(5,0)->addNew<WLabel>( WString::tr("Continuum") );
+  m_continuumType = table->elementAt(5,1)->addNew<WComboBox>();
   //layout->addWidget( m_continuumType, 5, 1 );
   m_continuumType->addItem( WString::tr("pct-none") );
   m_continuumType->addItem( WString::tr("pct-constant") );
@@ -200,25 +257,38 @@ m_chart( nullptr )
   m_continuumType->addItem( WString::tr("pct-flat-step") );
   m_continuumType->addItem( WString::tr("pct-linear-step") );
   m_continuumType->addItem( WString::tr("pct-bilinear-step") );
+  m_continuumType->addItem( WString::tr("pct-flat-step-cdf") );
+  m_continuumType->addItem( WString::tr("pct-linear-step-cdf") );
+  m_continuumType->addItem( WString::tr("pct-bilinear-step-cdf") );
   m_continuumType->addItem( WString::tr("pct-global") );
   m_continuumType->setCurrentIndex( 2 );
+
+  // Select the item for the default continuum; its key is the one `roiTypeChanged()` maps back.
+  {
+    const std::string initial_key = PeakContinuum::offset_type_label_tr( initialContinuum );
+    for( int i = 0; i < m_continuumType->count(); ++i )
+    {
+      if( m_continuumType->itemText(i).key() == initial_key )
+        m_continuumType->setCurrentIndex( i );
+    }
+  }
   
-  auto fitCell = table->elementAt(6,0);
+  WTableCell *fitCell = table->elementAt(6,0);
   fitCell->setColumnSpan( 2 );
-  fitCell->setVerticalAlignment( Wt::AlignmentFlag::AlignBottom );
+  fitCell->setVerticalAlignment( Wt::AlignmentFlag::Bottom );
   //layout->addWidget( fitDiv, 0, 6, 1, 2 );
-  m_fitBtn = new WPushButton( WString::tr("Fit"), fitCell );
-  m_fitEnergy = new WCheckBox( WString::tr("Energy"), fitCell );
-  m_fitFWHM = new WCheckBox( WString::tr("FWHM"), fitCell );
-  m_fitAmplitude = new WCheckBox( WString::tr("Amp."), fitCell );
-  m_associateWithNuclide = new WCheckBox( WString::tr("anpd-associate-with").arg("N/A"), fitCell );
-  m_fitEnergy->setMargin(3,Wt::Left);
-  m_fitFWHM->setMargin(3,Wt::Left);
-  m_fitAmplitude->setMargin(3,Wt::Left);
-  m_associateWithNuclide->setMargin(3,Wt::Left);
+  m_fitBtn = fitCell->addNew<WPushButton>( WString::tr("Fit") );
+  m_fitEnergy = fitCell->addNew<WCheckBox>( WString::tr("Energy") );
+  m_fitFWHM = fitCell->addNew<WCheckBox>( WString::tr("FWHM") );
+  m_fitAmplitude = fitCell->addNew<WCheckBox>( WString::tr("Amp.") );
+  m_associateWithNuclide = fitCell->addNew<WCheckBox>( WString::tr("anpd-associate-with").arg("N/A") );
+  m_fitEnergy->setMargin(3,Wt::Side::Left);
+  m_fitFWHM->setMargin(3,Wt::Side::Left);
+  m_fitAmplitude->setMargin(3,Wt::Side::Left);
+  m_associateWithNuclide->setMargin(3,Wt::Side::Left);
   
   WFont fitCbFont;
-  fitCbFont.setWeight( WFont::Weight::NormalWeight );
+  fitCbFont.setWeight( WFont::Weight::Normal );
   fitCbFont.setSize( WFont::Size::Smaller );
   
   m_fitEnergy->decorationStyle().setFont( fitCbFont );
@@ -231,46 +301,48 @@ m_chart( nullptr )
   m_fitFWHM->setChecked( true );
   m_fitAmplitude->setChecked( true );
   
-  m_chart = new WText( "", Wt::XHTMLUnsafeText );
-  m_chart->setInline( false );
-  
   const bool narrowLayout = (m_isPhone && (m_viewer->renderedWidth() < m_viewer->renderedHeight()));
-  
+
   if( narrowLayout )
   {
     // Narrow vertical phone layout
     WTableCell *cell = table->elementAt(7,0);
-    cell->addWidget( m_chart );
+    m_chart = cell->addNew<WText>( "", Wt::TextFormat::UnsafeXHTML );
+    m_chart->setInline( false );
     cell->setRowSpan( 7 );
     cell->setColumnSpan( table->columnCount() );
-    cell->setVerticalAlignment( Wt::AlignmentFlag::AlignMiddle );
-    cell->setContentAlignment( Wt::AlignmentFlag::AlignCenter );
+    cell->setVerticalAlignment( Wt::AlignmentFlag::Middle );
+    cell->setContentAlignment( Wt::AlignmentFlag::Center );
   }else
   {
     // Normal wide Layout
     WTableCell *cell = table->elementAt(0,2);
-    cell->addWidget( m_chart );
+    m_chart = cell->addNew<WText>( "", Wt::TextFormat::UnsafeXHTML );
+    m_chart->setInline( false );
     cell->setRowSpan( 7 );
-    
+
     if( m_isPhone )
     {
-      cell->setVerticalAlignment( Wt::AlignmentFlag::AlignMiddle );
-      cell->setContentAlignment( Wt::AlignmentFlag::AlignCenter );
+      cell->setVerticalAlignment( Wt::AlignmentFlag::Middle );
+      cell->setContentAlignment( Wt::AlignmentFlag::Center );
     }
   }//if( vertical phone ) / else
-  
-  
-  WText *msg = new WText( WString::tr("anpd-tt-more-adv") );
-  msg->decorationStyle().setFont( fitCbFont );
-  if( m_isPhone )
+
+
   {
-    WTableCell *cell = table->elementAt(table->rowCount(),0);
-    cell->addWidget( msg );
-    cell->setColumnSpan( table->columnCount() );
-  }else
-  {
-    footer()->addWidget( msg );
-    msg->setFloatSide( Wt::Side::Left );
+    auto msgOwner = std::make_unique<WText>( WString::tr("anpd-tt-more-adv") );
+    WText *msg = msgOwner.get();
+    msg->decorationStyle().setFont( fitCbFont );
+    if( m_isPhone )
+    {
+      WTableCell *cell = table->elementAt(table->rowCount(),0);
+      cell->addWidget( std::move(msgOwner) );
+      cell->setColumnSpan( table->columnCount() );
+    }else
+    {
+      footer()->addWidget( std::move(msgOwner) );
+      msg->setFloatSide( Wt::Side::Left );
+    }
   }
   
   
@@ -286,13 +358,14 @@ m_chart( nullptr )
   
   WPushButton *closeButton = addCloseButtonToFooter(WString::tr("Cancel"));
   closeButton->clicked().connect( this, &AuxWindow::hide );
-  WPushButton *doAdd = new WPushButton( WString::tr("Add"), footer() );
+  WPushButton *doAdd = footer()->addNew<WPushButton>( WString::tr("Add") );
+  WidgetUtils::applyButtonRole( doAdd, WidgetUtils::ButtonRole::Affirm );
   
-  doAdd->clicked().connect( std::bind( [this](){
+  doAdd->clicked().connect( this, [this](){
     UndoRedoManager::PeakModelChange peak_undo_creator;
     m_viewer->addPeak( *m_candidatePeak, false, SpecUtils::SpectrumType::Foreground );
     this->hide();
-  }) );
+  } );
   
   
   roiTypeChanged();
@@ -309,7 +382,7 @@ m_chart( nullptr )
 
 void AddNewPeakDialog::render( Wt::WFlags<Wt::RenderFlag> flags )
 {
-  if( m_renderFlags.testFlag(RenderActions::UpdatePreview) )
+  if( m_renderFlags.test(RenderActions::UpdatePreview) )
   {
     updateCandidatePeakPreview();
     updateAssociateWithCb();
@@ -317,7 +390,7 @@ void AddNewPeakDialog::render( Wt::WFlags<Wt::RenderFlag> flags )
   
   AuxWindow::render( flags );
   
-  m_renderFlags = 0;
+  m_renderFlags = WFlags<RenderActions>();
 }//void render( Wt::WFlags<Wt::RenderFlag> flags )
 
 
@@ -407,9 +480,17 @@ void AddNewPeakDialog::updateAssociateWithCb()
     else if( line->m_reaction )
       src = line->m_reaction->name();
     
-    char buffer[32] = { '\0' };
-    snprintf( buffer, sizeof(buffer), " %.1f keV", line->m_energy );
-    src += buffer + line->particlestr();
+    char buffer[64] = { '\0' };
+    if( (line->m_sum_energies[0] > 0.0f) && (line->m_sum_energies[1] > 0.0f) )
+    {
+      // Associating with a sum line makes the peak a sum peak, so say so
+      snprintf( buffer, sizeof(buffer), " sum %.1f+%.1f keV", line->m_sum_energies[0], line->m_sum_energies[1] );
+      src += buffer;
+    }else
+    {
+      snprintf( buffer, sizeof(buffer), " %.1f keV", line->m_energy );
+      src += buffer + line->particlestr();
+    }
     
     m_associateWithNuclide->setText( WString::tr("anpd-associate-with").arg(src) );
   }else
@@ -453,6 +534,12 @@ void AddNewPeakDialog::roiTypeChanged()
     offset = PeakContinuum::OffsetType::LinearStep;
   else if( txt.key() == "pct-bilinear-step" )
     offset = PeakContinuum::OffsetType::BiLinearStep;
+  else if( txt.key() == "pct-flat-step-cdf" )
+    offset = PeakContinuum::OffsetType::FlatStepCDF;
+  else if( txt.key() == "pct-linear-step-cdf" )
+    offset = PeakContinuum::OffsetType::LinearStepCDF;
+  else if( txt.key() == "pct-bilinear-step-cdf" )
+    offset = PeakContinuum::OffsetType::BiLinearStepCDF;
   else if( txt.key() == "pct-global" )
     offset = PeakContinuum::OffsetType::External;
   else
@@ -475,10 +562,13 @@ void AddNewPeakDialog::roiTypeChanged()
     case PeakContinuum::OffsetType::FlatStep:
     case PeakContinuum::OffsetType::LinearStep:
     case PeakContinuum::OffsetType::BiLinearStep:
+    case PeakContinuum::OffsetType::FlatStepCDF:
+    case PeakContinuum::OffsetType::LinearStepCDF:
+    case PeakContinuum::OffsetType::BiLinearStepCDF:
       m_candidatePeak->continuum()->calc_linear_continuum_eqn( meas, ref_energy, roi_lower, roi_upper, 5, 5 );
       m_candidatePeak->continuum()->setType( offset );
       break;
-      
+
     case PeakContinuum::OffsetType::External:
     {
       auto gcontinuum = m_candidatePeak->continuum()->externalContinuum();
@@ -626,13 +716,28 @@ void AddNewPeakDialog::setRefLineSrcToPeak()
         
       case ReferenceLineInfo::RefLine::RefGammaType::CoincidenceSumPeak:
       case ReferenceLineInfo::RefLine::RefGammaType::SumGammaPeak:
-        line = nullptr; //Setting this realtion in peaks not supported yet...
+        // A sum of two photons marks the peak as their sum; a sum of three can not be.
+        src_type = PeakDef::SourceGammaType::SumPeak;
+        if( !(line->m_sum_energies[0] > 0.0f) || !(line->m_sum_energies[1] > 0.0f) )
+          line = nullptr;
         break;
     }//switch( line->m_source_type )
   }//if( nearby_ref_line.first && (nearby_ref_line.second < static_cast<int>(nearby_ref_line.first->m_ref_lines.size())) )
   
   
-  if( asscociate && (line && (line->m_parent_nuclide || line->m_element || line->m_reaction)) )
+  if( asscociate && line && (src_type == PeakDef::SourceGammaType::SumPeak) )
+  {
+    m_candidatePeak->setSumPeak( line->m_sum_energies[0], line->m_sum_energies[1], line->m_parent_nuclide );
+    m_candidatePeak->useForShieldingSourceFit( true );
+
+    Wt::WColor color;
+    ReferencePhotopeakDisplay * const refTool = m_viewer->referenceLinesWidget();
+    if( line->m_parent_nuclide && refTool )
+      color = refTool->suggestColorForSource( line->m_parent_nuclide->symbol );
+    if( color.isDefault() )
+      color = line->m_color;
+    m_candidatePeak->setLineColor( color );
+  }else if( asscociate && (line && (line->m_parent_nuclide || line->m_element || line->m_reaction)) )
   {
     if( line->m_parent_nuclide )
     {
@@ -695,20 +800,32 @@ void AddNewPeakDialog::doFit()
   m_candidatePeak->setFitFor( PeakDef::CoefficientType::Sigma, m_fitFWHM->isChecked() );
   m_candidatePeak->setFitFor( PeakDef::CoefficientType::GaussAmplitude, m_fitAmplitude->isChecked() );
   
-  const bool isHPGe = PeakFitUtils::is_likely_high_res( m_viewer ); //Or we could use the current peaks FWHM to estimate this...
+  // Determine the detector resolution the same way the other GUI peak-fit entry points do
+  //  (see `findPeaksInUserRange`), so a file carrying no detector metadata doesnt fall back
+  //  to generic low-resolution defaults.
+  const shared_ptr<const SpecMeas> foreground
+                     = m_viewer->measurment( SpecUtils::SpectrumType::Foreground );
+  shared_ptr<const PeakFitDetPrefs> fitPrefs = foreground ? foreground->peakFitDetPrefs() : nullptr;
+  if( !fitPrefs && foreground && foreground->detector() )
+    fitPrefs = foreground->detector()->peakFitDetPrefs();
   
-  vector<PeakDef> input_peaks( 1, *m_candidatePeak ), results;
-  const double stat_threshold  = 0.0, hypothesis_threshold = 0.0;
+  const PeakFitUtils::CoarseResolutionType det_type
+                     = PeakFitUtils::effective_det_type( fitPrefs, meas, foreground );
   
-  Wt::WFlags<PeakFitLM::PeakFitLMOptions> fit_options;
-  fitPeaks( input_peaks, stat_threshold, hypothesis_threshold, meas, results, fit_options, isHPGe );
+  const vector<shared_ptr<const PeakDef>> input_peaks( 1, make_shared<PeakDef>(*m_candidatePeak) );
+  vector<shared_ptr<const PeakDef>> results;
+  const double stat_threshold = 0.0, hypothesis_threshold = 0.0;
+  const Wt::WFlags<PeakFitLM::PeakFitLMOptions> fit_options;
+  
+  PeakFitLM::fit_peaks_LM( results, input_peaks, meas, stat_threshold, hypothesis_threshold,
+                          fit_options, det_type );
   
   if( results.empty() )
   {
     passMessage( WString::tr("anpd-err-fit-failed"), WarningWidget::WarningMsgLow );
   }else
   {
-    *m_candidatePeak = results[0];
+    *m_candidatePeak = *results[0];
     m_energySB->setValue( m_candidatePeak->mean() );
     m_fwhmSB->setValue( m_candidatePeak->fwhm() );
     m_areaSB->setValue( m_candidatePeak->amplitude() );

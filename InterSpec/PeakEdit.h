@@ -25,9 +25,10 @@
 
 #include "InterSpec_config.h"
 
-#include <Wt/WString>
-#include <Wt/WModelIndex>
-#include <Wt/WContainerWidget>
+#include <Wt/WString.h>
+#include <Wt/WModelIndex.h>
+#include <Wt/WContainerWidget.h>
+#include <Wt/Core/observing_ptr.hpp>
 
 #include "InterSpec/PeakDef.h"
 #include "InterSpec/AuxWindow.h"
@@ -47,6 +48,7 @@ namespace Wt
   class WComboBox;
   class WCheckBox;
   class WLineEdit;
+  class WPopupMenu;
   class WPushButton;
   class WSplitButton;
   class WSuggestionPopup;
@@ -54,13 +56,18 @@ namespace Wt
 
 class PeakEditWindow : public AuxWindow
 {
+  friend class AuxWindow;
+
 public:
-  PeakEditWindow( const double energy,
-                  PeakModel *peakmodel,
-                  InterSpec *viewer );
   PeakEdit *peakEditor();
   Wt::Signal<> &editingDone();
+
 protected:
+  // Constructor is protected; use AuxWindow::make<PeakEditWindow>() to create.
+  PeakEditWindow( const double energy,
+                  std::shared_ptr<PeakModel> peakmodel,
+                  InterSpec *viewer );
+
   PeakEdit *m_edit;
 };//class PeakEditWindow
 
@@ -83,6 +90,8 @@ public:
     SkewPar1,
     SkewPar2,
     SkewPar3,
+    SkewPar4,
+    SkewPar5,
     Chi2DOF,
     RangeStartEnergy,
     RangeEndEnergy,
@@ -105,7 +114,7 @@ public:
   
 public:
   PeakEdit( const double energy,
-            PeakModel *peakModel,
+            std::shared_ptr<PeakModel> peakModel,
             InterSpec *viewer,
             AuxWindow* aux = 0 );
   virtual ~PeakEdit();
@@ -194,7 +203,7 @@ protected:
   void estimateLinearContinuumFromData();
 protected:
   double m_energy;
-  PeakModel *m_peakModel;
+  std::shared_ptr<PeakModel> m_peakModel;
   InterSpec *m_viewer;
   
   Wt::WModelIndex m_peakIndex;
@@ -223,8 +232,8 @@ protected:
   
   //I have temporarily switched from the preffered PeakIsotopeNameFilterModel
   //  to IsotopeNameFilterModel, to allow entry of reactions and xrays.
-//  PeakIsotopeNameFilterModel *m_filterModel;
-  IsotopeNameFilterModel *m_filterModel;
+//  Peakstd::shared_ptr<IsotopeNameFilterModel> m_filterModel;
+  std::shared_ptr<IsotopeNameFilterModel> m_filterModel;
   Wt::WComboBox *m_photoPeakEnergy;
 
   Wt::WLineEdit *m_userLabel;
@@ -240,7 +249,9 @@ protected:
   Wt::WPushButton *m_accept;
   Wt::WPushButton *m_cancel;
   Wt::WSplitButton *m_refit;
-  
+  /** The refit-options menu attached to m_refit; owned by the session domRoot (not this
+      widget), so it must be manually deleted in the destructor. */
+
   Wt::WContainerWidget *m_otherPeaksDiv;
   Wt::WText *m_otherPeakTxt;
   Wt::WPushButton *m_prevPeakInRoi;
@@ -250,7 +261,7 @@ protected:
   
   Wt::Signal<> m_doneSignal;
   Wt::WContainerWidget *m_footer;
-  AuxWindow *m_aux;
+  Wt::Core::observing_ptr<AuxWindow> m_aux;
 };//class PeakEdit
 
 

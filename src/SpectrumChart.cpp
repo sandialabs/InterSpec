@@ -23,59 +23,47 @@
 
 #include "InterSpec_config.h"
 
-#include <set>
 #include <map>
+#include <set>
+#include <cmath>
+#include <regex>
+#include <tuple>
+#include <limits>
 #include <string>
+#include <cstring>
+#include <cwctype>
+#include <optional>
 #include <algorithm>
+#include <functional>
 
-#include <boost/any.hpp>
 #include <boost/functional/hash.hpp>
 
-#include <Wt/WFont>
-#include <Wt/Utils>
-#include <Wt/WText>
-#include <Wt/WBreak>
-#include <Wt/WLineF>
-#include <Wt/WPoint>
-#include <Wt/WRectF>
-#include <Wt/WEvent>
-#include <Wt/WLength>
-#include <Wt/WPainter>
-#include <Wt/WIconPair>
-#include <Wt/WPopupMenu>
-#include <Wt/WPushButton>
-#include <Wt/WCircleArea>
-#include <Wt/WApplication>
-#include <Wt/WPainterPath>
-#include <Wt/Chart/WAxis>
-#include <Wt/WRadioButton>
-#include <Wt/WButtonGroup>
-#include <Wt/WPaintDevice>
-#include <Wt/WFontMetrics>
-#include <Wt/Chart/WDataSeries>
-#include <Wt/Chart/WCartesianChart>
-#if( WT_VERSION >= 0x3030600 )
-#include <Wt/Chart/WStandardChartProxyModel>
-#endif
+#include <Wt/WAny.h>
+#include <Wt/WFont.h>
+#include <Wt/WRectF.h>
+#include <Wt/WLength.h>
+#include <Wt/WPainter.h>
+#include <Wt/Chart/WAxis.h>
+#include <Wt/WApplication.h>
+#include <Wt/WPaintDevice.h>
+#include <Wt/WPainterPath.h>
+#include <Wt/Chart/WDataSeries.h>
+#include <Wt/Chart/WCartesianChart.h>
+#include <Wt/Chart/WStandardChartProxyModel.h>
 
+#include "SpecUtils/SpecFile.h"
+#include "SpecUtils/StringAlgo.h"
 
-typedef Wt::Chart::WCartesianChart ChartRenderHelper_t;
+#include "SandiaDecay/SandiaDecay.h"
 
 #include "InterSpec/PeakDef.h"
-#include "InterSpec/PeakFit.h"
-#include "SpecUtils/SpecFile.h"
-#include "InterSpec/SpecMeas.h"
-#include "InterSpec/InterSpec.h"
 #include "InterSpec/PeakModel.h"
-#include "InterSpec/AuxWindow.h"
-#include "SpecUtils/StringAlgo.h"
-#include "InterSpec/InterSpecApp.h"
-#include "SandiaDecay/SandiaDecay.h"
 #include "InterSpec/SpectrumChart.h"
-#include "InterSpec/SpectrumDataModel.h"
 #include "InterSpec/ReferenceLineInfo.h"
+#include "InterSpec/SpectrumDataModel.h"
+#include "InterSpec/SpectrumChartImage.h"
 
-#include "js/SpectrumChart.js"
+#include "src/js_inline/SpectrumChart.js"
 
 using namespace std;
 using namespace Wt;
@@ -85,8 +73,18 @@ using SpecUtils::Measurement;
 namespace
 {
   const WColor ns_defaultTimeHighlightColors[3] = { {255,255,0,155}, {0,255,255,75}, {0,128,0,75} };
-  const WColor ns_default_peakFillColor( 0, 51, 255, 155 );
+  const WColor ns_default_peakFillColor( 0, 51, 255 );
   const WColor ns_default_occupiedTimeColor( 128, 128, 128, 75 );
+
+  // Appearance constants of SpectrumChartD3.js (and its CSS)
+  const int ns_major_tick_length = 7;
+  const int ns_minor_tick_length = 4;
+  const double ns_peak_fill_opacity = 0.6;
+  const double ns_ref_line_top_pad = 30.0;
+  const WColor ns_major_grid_color( 179, 179, 179 );
+  const WColor ns_minor_grid_color( 230, 230, 230 );
+  const WColor ns_legend_fill_color( 245, 245, 245, 128 );
+  const WColor ns_legend_stroke_color( 185, 185, 185, 204 );
   
 struct MyTickLabel
 {
@@ -100,125 +98,439 @@ struct MyTickLabel
   : u(v), tickLength(length), label(l)
   { }
 };//struct MyTickLabel
-  
+
+
+/** Returns if an axis' labels have been hidden, by setting a blank label format (e.g., " "). */
+bool labels_hidden( const Chart::WAxis &axis )
+{
+  return SpecUtils::trim_copy( axis.labelFormat().toUTF8() ).empty();
+}
+
+
+/** JavaScript's `Number.toPrecision(precision)`; e.g., (1500,3) gives "1.50e+3", and (0.05,3) gives "0.0500". */
+std::string js_to_precision( const double v, const int precision )
+{
+  if( IsNan(v) || IsInf(v) )
+    return IsNan(v) ? "NaN" : ((v > 0) ? "Infinity" : "-Infinity");
+
+  char buffer[64] = { '\0' };
+  if( v == 0.0 )
+  {
+    snprintf( buffer, sizeof(buffer), "%.*f", std::max(precision - 1, 0), 0.0 );
+    return buffer;
+  }
+
+  // The exponent, after rounding to `precision` significant digits
+  snprintf( buffer, sizeof(buffer), "%.*e", std::max(precision - 1, 0), v );
+  const char * const epos = strchr( buffer, 'e' );
+  const int exponent = epos ? atoi( epos + 1 ) : 0;
+
+  if( epos && ((exponent < -6) || (exponent >= precision)) )
+    return string( buffer, static_cast<size_t>(epos - buffer) ) + "e" + ((exponent < 0) ? "-" : "+") + std::to_string( std::abs(exponent) );
+
+  snprintf( buffer, sizeof(buffer), "%.*f", std::max( precision - 1 - exponent, 0 ), v );
+  return buffer;
+}//std::string js_to_precision( const double v, const int precision )
+
+
+/** A formatted number without trailing zeros after its decimal point (before any exponent), as
+ SpectrumChartD3.js's `trimZeros`; e.g., "0.8000" gives "0.8", "300.0" gives "300", and "1.20e+4" gives "1.2e+4".
+ */
+std::string trim_zeros( const std::string &t )
+{
+  if( t.find( '.' ) == string::npos )
+    return t;
+
+  const size_t epos = t.find_first_of( "eE" );
+  string mantissa = t.substr( 0, epos );
+  mantissa.erase( mantissa.find_last_not_of( '0' ) + 1 );  // stops at the '.', at the latest
+  if( mantissa.back() == '.' )
+    mantissa.pop_back();
+  return mantissa + ((epos == string::npos) ? string() : t.substr( epos ));
+}//std::string trim_zeros( const std::string &t )
+
+
+/** `js_to_precision(...)` without trailing zeros after the decimal point, as SpectrumChartD3.js's
+ `toTrimmedPrecision`; e.g., (0.8,4) gives "0.8" (not "0.8000"), (300,4) gives "300", and (12000,3) gives "1.2e+4".
+ */
+std::string trimmed_precision( const double v, const int precision )
+{
+  return trim_zeros( js_to_precision( v, precision ) );
+}//std::string trimmed_precision( const double v, const int precision )
+
+
+/** `val` with `ndig` decimals in exponential notation, without trailing zeros, and with an exponent like "E6" or
+ "E-3" (not "e+06" or "e-03"); e.g., (2621142,3) gives "2.621E6", and (0.0052,1) gives "5.2E-3".
+ */
+std::string trimmed_exponential( const double val, const int ndig )
+{
+  char buffer[64] = { '\0' };
+  snprintf( buffer, sizeof(buffer), "%.*e", ndig, val );
+  const string t = buffer;
+  const size_t epos = t.find( 'e' );
+  if( epos == string::npos )  // "inf" or "nan"
+    return t;
+  return trim_zeros( t.substr( 0, epos ) ) + "E" + std::to_string( std::atoi( t.c_str() + epos + 1 ) );
+}//std::string trimmed_exponential( const double val, const int ndig )
+
+
+/** A number of counts, as SpectrumChartD3.js's `compactCounts(...)` formats it: to 4 significant figures without
+ trailing zeros or digit grouping, using an exponent at 10000 or more; e.g., "523", "52.35", "2.621E6".
+ */
+std::string compact_counts( const double val )
+{
+  const double a = std::fabs( val );
+  if( (a > 0.0) && !IsInf(a) && ((a >= 9999.5) || (a < 0.001)) )
+    return trimmed_exponential( val, 3 );
+  return trimmed_precision( val, 4 );
+}//std::string compact_counts( const double val )
+
+
+/** A count rate, as SpectrumChartD3.js's `compactRate(...)` formats it: to at most two or three significant
+ figures, followed by `unit`; e.g., "5.2E-3 cps", "0.52 cps", "45 cps", "456 cps", "3.2 kcps", "14.1E6 cps".
+ */
+std::string compact_rate( const double val, const std::string &unit )
+{
+  const auto fmt = []( const double v ) -> string {
+    char buffer[64] = { '\0' };
+    snprintf( buffer, sizeof(buffer), "%.*f", ((std::fabs( v ) < 99.95) ? 1 : 0), v );
+    return trim_zeros( buffer );
+  };
+
+  const double a = std::fabs( val );
+  string num;
+  if( !(a > 0.0) || IsInf(a) )
+    num = trimmed_precision( val, 2 );
+  else if( a < 0.00995 )
+    num = trimmed_exponential( val, 1 );
+  else if( a < 0.995 )
+    num = trimmed_precision( val, 2 );
+  else if( a < 999.5 )
+    num = fmt( val );
+  else if( a < 999.5E3 )
+    return fmt( val / 1000.0 ) + " k" + unit;
+  else
+  {
+    int exponent = 3 * static_cast<int>( std::floor( std::log10( a ) / 3.0 ) );
+    if( (a / std::pow( 10.0, exponent )) >= 999.5 )
+      exponent += 3;
+    num = fmt( val / std::pow( 10.0, exponent ) ) + "E" + std::to_string( exponent );
+  }
+
+  return num + " " + unit;
+}//std::string compact_rate( const double val, const std::string &unit )
+
+
+/** Formats a y-axis number as SpectrumChartD3.js's `formatYNumber` does; e.g., 1000 gives "1e+3",
+ 1500 gives "1.5e+3", 0.5 gives "0.5", and 500 gives "500".
+ */
+std::string format_y_number( const double v )
+{
+  if( (v >= 1000.0) || (v < 0.1) )
+  {
+    static const std::regex zeros_before_e( "\\.0+e" ), trailing_zeros( "\\.0+$" ), zeros_e( "0+e" );
+
+    string t = js_to_precision( v, 3 );
+    t = std::regex_replace( t, zeros_before_e, "e" );
+    t = std::regex_replace( t, trailing_zeros, "" );
+    if( t.find('.') != string::npos )
+      t = std::regex_replace( t, zeros_e, "e" );
+    return t;
+  }//if( v >= 1000.0 || v < 0.1 )
+
+  char buffer[64] = { '\0' };
+  const int ndecimal = std::max( 0, 2 - static_cast<int>( std::floor( std::log10(v) ) ) );
+  snprintf( buffer, sizeof(buffer), "%.*f", ndecimal, v );
+  string t = buffer;
+  if( t.find('.') != string::npos )
+  {
+    while( !t.empty() && (t.back() == '0') )
+      t.pop_back();
+  }
+  if( !t.empty() && (t.back() == '.') )
+    t.pop_back();
+  return t;
+}//format_y_number(...)
+
+
+/** Formats a rate to about `ndig` significant digits, as SpectrumChartD3.js's legend does. */
+std::string legend_rate_str( const double val, const int ndig )
+{
+  char buffer[64] = { '\0' };
+  const double powTen = std::floor( std::log10( std::fabs(val) ) );
+
+  if( (val == std::floor(val)) || IsNan(powTen) || IsInf(powTen) )
+    snprintf( buffer, sizeof(buffer), "%.0f", val );
+  else if( (powTen < -4) || (powTen > ndig) )
+  {
+    // As JavaScript's `toExponential(ndig)`; e.g., "6.096e-6", not "6.096e-06"
+    static const std::regex exponent_zeros( "e([+-])0+([0-9])" );
+    snprintf( buffer, sizeof(buffer), "%.*e", ndig, val );
+    return std::regex_replace( string(buffer), exponent_zeros, "e$1$2" );
+  }
+  else if( powTen < 3 )
+    snprintf( buffer, sizeof(buffer), "%.*f", static_cast<int>( ndig - powTen ), val );
+  else
+    snprintf( buffer, sizeof(buffer), "%.0f", val );
+
+  return buffer;
+}//std::string legend_rate_str( const double val, const int ndig )
+
+
+/** `text` (e.g., a title from a spectrum file) with invalid UTF-8 and control characters replaced or removed
+ (tabs and line breaks become spaces), so it can't make an SVG invalid.
+ */
+std::string printable_text( const std::string &text )
+{
+  const std::u32string chars = WString::fromUTF8( text, true ).toUTF32();
+  std::u32string answer;
+  answer.reserve( chars.size() );
+  for( const char32_t c : chars )
+  {
+    if( (c == U'\t') || (c == U'\n') || (c == U'\r') )
+      answer += U' ';
+    else if( (c >= 0x20) && !((c >= 0x7F) && (c <= 0x9F)) && !((c >= 0xD800) && (c <= 0xDFFF))
+             && (c != 0xFFFE) && (c != 0xFFFF) )
+      answer += c;
+  }
+  return WString( answer ).toUTF8();
+}//std::string printable_text( const std::string &text )
+
+
+/** If `c` is white space, as JavaScript's `trim()` sees it (`std::iswspace` varies by platform, and on Windows
+ `wint_t` is only 16 bits).
+ */
+bool is_space( const char32_t c )
+{
+  return ((c >= 0x09) && (c <= 0x0D)) || (c == 0x20) || (c == 0xA0) || (c == 0x1680)
+         || ((c >= 0x2000) && (c <= 0x200A)) || (c == 0x2028) || (c == 0x2029) || (c == 0x202F)
+         || (c == 0x205F) || (c == 0x3000) || (c == 0xFEFF);
+}//bool is_space( const char32_t c )
+
+
+/** If `c` attaches to the character before it - a combining mark, variation selector, or zero-width joiner -
+ so text shouldn't be cut just before it.  Covers the general combining-mark blocks, and the signs and vowel
+ signs of the Indic scripts (Devanagari to Malayalam, e.g. Hindi and Bengali); not a full Unicode table.
+ */
+bool is_extending( const char32_t c )
+{
+  if( ((c >= 0x0300) && (c <= 0x036F)) || ((c >= 0x1AB0) && (c <= 0x1AFF)) || ((c >= 0x1DC0) && (c <= 0x1DFF))
+      || ((c >= 0x20D0) && (c <= 0x20FF)) || ((c >= 0xFE00) && (c <= 0xFE0F)) || ((c >= 0xFE20) && (c <= 0xFE2F))
+      || (c == 0x200C) || (c == 0x200D) || ((c >= 0x1F3FB) && (c <= 0x1F3FF)) || ((c >= 0xE0100) && (c <= 0xE01EF)) )
+    return true;
+
+  // The Indic blocks share a layout: signs at the start, then (after the letters) vowel signs and virama
+  if( (c >= 0x0900) && (c <= 0x0D7F) )
+  {
+    const char32_t off = (c - 0x0900) % 0x80;
+    return (off <= 0x03) || ((off >= 0x3A) && (off <= 0x3C)) || ((off >= 0x3E) && (off <= 0x4F))
+           || ((off >= 0x51) && (off <= 0x57)) || (off == 0x62) || (off == 0x63);
+  }
+
+  return false;
+}//bool is_extending( const char32_t c )
+
+
+/** `text`, with characters removed from its middle (replaced by "…") as needed so it is at most `max_width` px
+ wide, as SpectrumChartD3.js's `_fitTextMiddle(...)` does: about a third of the kept characters are from the end
+ of the text, so a file extension or sample numbers survive.  Cuts are not made inside a character's combining
+ marks or a zero-width-joined sequence.
+ */
+std::string fit_text_middle( WPainter &painter, const std::string &text, const double max_width )
+{
+  if( SpectrumChartImage::textWidth( painter, WString::fromUTF8( text ) ) <= max_width )
+    return text;
+
+  const std::u32string chars = WString::fromUTF8( text ).toUTF32();
+
+  // If text can be cut just before `chars[i]`
+  const auto can_cut_at = [&chars]( const size_t i ) -> bool {
+    return (i == 0) || (i >= chars.size()) || (!is_extending( chars[i] ) && (chars[i - 1] != 0x200D));
+  };
+
+  const auto trial = [&chars,&can_cut_at]( const size_t nkeep ) -> std::u32string {
+    const size_t ntail = nkeep / 3;
+    size_t head_end = nkeep - ntail, tail_start = chars.size() - ntail;
+    while( !can_cut_at( head_end ) )
+      --head_end;
+    while( !can_cut_at( tail_start ) )
+      ++tail_start;
+
+    std::u32string head = chars.substr( 0, head_end ), tail = chars.substr( tail_start );
+    while( !head.empty() && is_space( head.back() ) )
+      head.pop_back();
+    while( !tail.empty() && is_space( tail.front() ) )
+      tail.erase( 0, 1 );
+    return head + U"\u2026" + tail;
+  };
+
+  // Binary search for the most characters we can keep
+  std::u32string best = U"\u2026";
+  size_t lo = 1, hi = (chars.size() > 1) ? (chars.size() - 1) : 0;
+  while( lo <= hi )
+  {
+    const size_t mid = (lo + hi) / 2;
+    const std::u32string str = trial( mid );
+    if( SpectrumChartImage::textWidth( painter, WString( str ) ) <= max_width )
+    {
+      best = str;
+      lo = mid + 1;
+    }else
+    {
+      hi = mid - 1;
+    }
+  }//while( binary search )
+
+  return WString( best ).toUTF8();
+}//std::string fit_text_middle(...)
+
+
+/** The number of decimals d3's `scale.tickFormat(20, "f")` uses for an axis spanning `span`, which is
+ how SpectrumChartD3.js formats x-axis labels.
+ */
+int d3_tick_precision( const double span )
+{
+  if( !(span > 0.0) || IsInf(span) )
+    return 0;
+
+  const double m = 20.0;
+  double step = std::pow( 10.0, std::floor( std::log10( span / m ) ) );
+  const double err = m / span * step;
+  if( err <= 0.15 )
+    step *= 10.0;
+  else if( err <= 0.35 )
+    step *= 5.0;
+  else if( err <= 0.75 )
+    step *= 2.0;
+
+  const double p = -std::floor( std::log10( step ) + 0.01 );
+  return (IsNan(p) || IsInf(p)) ? 0 : static_cast<int>( std::clamp( p, 0.0, 20.0 ) );
+}//int d3_tick_precision( const double span )
+
+
+/** "Nice" linear ticks from `rmin` to `rmax`, about `nlabel` of them labeled; a port of
+ `_linearTicks` in SpectrumChartD3.js.  `format(value, interval)` gives the label of a major tick,
+ where `interval` is the spacing of major ticks.
+ */
+void linear_ticks( const double rmin, const double rmax, const double nlabel, const int max_iter,
+                   const std::function<WString(double,double)> &format,
+                   std::vector<MyTickLabel> &ticks )
+{
+  const double EPSILON = 1.0E-3;
+  const double range = rmax - rmin;
+  const double n = std::pow( 10.0, std::floor( std::log10( range/nlabel ) ) );
+  const double msd = range / (n * nlabel);
+
+  if( IsNan(n) || IsInf(n) || !(nlabel > 0.0) || (n <= 0.0) || IsNan(msd) )
+    return;
+
+  int subdashes = 0;
+  double interval = 0.0;
+  if( msd < 1.5 )
+  {
+    subdashes = 2;
+    interval = 0.5*n;
+  }else if( msd < 3.3 )
+  {
+    subdashes = 5;
+    interval = 0.5*n;
+  }else if( msd < 7 )
+  {
+    subdashes = 5;
+    interval = n;
+  }else
+  {
+    subdashes = 10;
+    interval = n;
+  }
+
+  const double biginterval = subdashes * interval;
+  double start = biginterval * std::floor( (rmin + 1.0E-15) / biginterval );
+  if( start < (rmin - EPSILON*interval) )
+    start += biginterval;
+
+  for( int i = -static_cast<int>( std::floor( std::floor(start - rmin) / interval ) ); ; ++i )
+  {
+    if( i > max_iter )  //JIC
+      break;
+
+    const double v = start + interval * i;
+    if( (v - rmax) > EPSILON * interval )
+      break;
+
+    const bool major = ((i % subdashes) == 0);
+    const WString label = (major && (i >= 0)) ? format( v, biginterval ) : WString();
+    ticks.push_back( MyTickLabel( v, major ? MyTickLabel::Long : MyTickLabel::Short, label ) );
+  }//for( intervals to draw ticks for )
+}//void linear_ticks(...)
+
+
 void getXAxisLabelTicks( const SpectrumChart *chart,
                          const Chart::WAxis& axis,
                          std::vector<MyTickLabel>& ticks )
 {
-  //This function equivalentish to WAxis::getLabelTicks(...) but makes it so
-  //  the x axis labels (hopefully) always line up nicely where we want them
-  //  e.g. kinda like multiple of 5, 10, 25, 50, 100, etc.
-  static double EPSILON = 1E-3;
-    
-  //  int rc = 0;
-  //  if (axis.chart()->model())
-  //    rc = axis.chart()->model()->rowCount();
-    
-  if( axis.scale() != Chart::LinearScale )
-    throw runtime_error( "getXAxisLabelTicks called for wrong type of graphs" );
-    
+  // The ticks fall on "nice" values (multiples of 5, 10, 25, 50, 100, etc.), with labels formatted
+  //  like SpectrumChartD3.js does - but always with enough decimals to tell labels apart.
+  if( axis.scale() != Chart::AxisScale::Linear )
+    throw runtime_error( "getXAxisLabelTicks called for wrong type of graphs");
+
   const double rendermin = axis.minimum();
   const double rendermax = axis.maximum();
-    
+
   const double minxpx = chart->mapToDevice(rendermin,0).x();
   const double maxxpx = chart->mapToDevice(rendermax,0).x();
   const double widthpx = maxxpx - minxpx;
-  const int nlabel = widthpx / 50;
-    
-  const double range = rendermax - rendermin;
-  double renderInterval;// = range / 10.0;
-  const double n = std::pow(10, std::floor(std::log10(range/nlabel)));
-  const double msd = range / nlabel / n;
-    
-    
-  if( IsNan(n) || IsInf(n) || nlabel<=0 || n<=0.0 )  //JIC
+
+  const bool hide_labels = labels_hidden( axis );
+  const int d3_precision = d3_tick_precision( rendermax - rendermin );
+
+  const auto format = [=]( const double value, const double interval ) -> WString {
+    if( hide_labels )
+      return WString();
+
+    int ndecimal = 0;
+    while( (ndecimal < 6)
+           && (std::fabs( interval*std::pow(10.0,ndecimal) - std::round(interval*std::pow(10.0,ndecimal)) ) > 1.0E-6) )
+      ++ndecimal;
+
+    char buffer[64] = { '\0' };
+    snprintf( buffer, sizeof(buffer), "%.*f", std::max( ndecimal, d3_precision ), value );
+    if( std::string(buffer).find_first_not_of( "-0." ) == string::npos )
+      return WString::fromUTF8( "0" );  //Avoid "-0"
+    return WString::fromUTF8( buffer );
+  };//format
+
+  // Labels are at least `xAxisMinimumLabelSpacing()` apart, and further if they are wide enough
+  //  to otherwise run into each other (as SpectrumChartD3.js allows more room for more digits).
+  const double font_px = axis.labelFont().sizeLength( 12 ).toPixels();
+  double nlabel = std::floor( widthpx / chart->xAxisMinimumLabelSpacing() );
+  for( int iteration = 0; iteration < 5; ++iteration )
   {
     ticks.clear();
-    return;
-  }
-    
-  int subdashes = 0;
-    
-  if (msd < 1.5)
-  {
-    subdashes = 2;
-    renderInterval = 0.5*n;
-  }else if (msd < 3.3)
-  {
-    subdashes = 5;
-    renderInterval = 0.5*n;
-  }else if (msd < 7)
-  {
-    subdashes = 5;
-    renderInterval = n;
-  }else
-  {
-    subdashes = 10;
-    renderInterval = n;
-  }
-  
-  
-  //Should set axis label format here based on range and number of labels.
-  //Right now it is based on only range (see setXAxisRange(...)), and in
-  //  situations where there is only one digit after the deicmal place, multiple
-  //  labels in a row can be exactly the same.
-  
-  const double biginterval = subdashes * renderInterval;
-  double startEnergy = biginterval * std::floor((rendermin + std::numeric_limits<double>::epsilon()) / biginterval);
-    
-  if( startEnergy < (rendermin-EPSILON*renderInterval) )
-    startEnergy += biginterval;
-    
-  for( int i = -int(floor(startEnergy-rendermin)/renderInterval); ; ++i)
-  {
-    if( i > 5000 )  //JIC
-      break;
-      
-    double v = startEnergy + renderInterval * i;
-      
-    if( (v - rendermax) > EPSILON * renderInterval )
-      break;
-      
-    WString t;
-    
-    if( i>=0 && ((i % subdashes) == 0) )
+    linear_ticks( rendermin, rendermax, nlabel, 5000, format, ticks );
+
+    // Estimated (never measured) widths: this is called from both renderGridLines() and
+    //  renderXAxis(), which must get the same ticks.
+    double max_label_px = 0.0;
+    double label_spacing_px = widthpx;
+    std::optional<double> prev_label_px;
+    for( const MyTickLabel &tick : ticks )
     {
-      if( renderInterval < 1.0 )
-      {
-        //If x-range is more than 10, but we have more than 10 labels, then labelFormat flag is
-        //  "%.0f", meaining no decimals, but we need decimals or else multiple ticks will have same
-        //  label - so here we will .
-        //  The intervals should almost always be something like 0.1, 0.2, etc, but because I didnt
-        //  go through the logic totally yet to make sure, I'll leave in a default catchall that
-        //  will print to four places, and then just remove trailing zeros.
-        const char *fmtflag = "%.4f";
-        bool removetrail = false;
-        if( renderInterval == 0.1 || renderInterval == 0.2 || renderInterval == 0.5 )
-          fmtflag = "%.1f";
-        else if( renderInterval == 0.25 )
-          fmtflag = "%.2f";
-        else
-          removetrail = true;
-        
-        char buffer[32] = { '\0' };
-        int nchar = snprintf( buffer, sizeof(buffer), fmtflag, v );
-        
-        //Remove trailing zeros
-        if( removetrail && (--nchar > 0) && (nchar < static_cast<int>(sizeof(buffer))) )
-        {
-          while( (nchar > 0) && ((buffer[nchar] == '0') || (buffer[nchar] == '.')) )
-            buffer[nchar--] = '\0';
-        }
-        
-        t = buffer;
-      }else
-      {
-        t = axis.label(v);
-      }
-    }//If( a major tick )
-    
-    ticks.push_back(MyTickLabel(v, i % subdashes == 0 ? MyTickLabel::Long : MyTickLabel::Short, t));
-  }//for( intervals to draw ticks for )
+      if( tick.label.empty() )
+        continue;
+      max_label_px = std::max( max_label_px, SpectrumChartImage::estimatedTextWidth( tick.label, font_px ) );
+      const double px = chart->mapToDevice( tick.u, 0 ).x();
+      if( prev_label_px )
+        label_spacing_px = std::min( label_spacing_px, px - *prev_label_px );
+      prev_label_px = px;
+    }//for( const MyTickLabel &tick : ticks )
+
+    const double needed_px = max_label_px + font_px;
+    if( (max_label_px <= 0.0) || (label_spacing_px >= needed_px) || (nlabel <= 1.0) )
+      break;
+
+    nlabel = std::max( 1.0, std::floor( nlabel * label_spacing_px / needed_px ) );
+  }//for( iterations to get labels spaced far enough apart )
 }//getXAxisLabelTicks(...)
   
   
@@ -226,329 +538,246 @@ void getYAxisLabelTicks( const SpectrumChart *chart,
                          const Chart::WAxis& axis,
                          std::vector<MyTickLabel> &ticks )
 {
-  //This function equivalentish to WAxis::getLabelTicks(...) but makes it so
-  //  the y axis labels (hopefully) always line up nicely where we want them
-  //  e.g. kinda like multiple of 5, 10, 25, 50, 100, etc.
+  // A port of SpectrumChartD3.js's `yticks()`: ticks fall on "nice" values, and on a log axis, at
+  //  each decade, with minor ticks at 2 through 9 times the decade, when there is room.
   const double EPSILON = 1.0E-3;
-    
+
   const double renderymin = axis.minimum();
   const double renderymax = axis.maximum();
   const double minypx = chart->mapToDevice(0.0,renderymax,axis.id()).y();
   const double maxypx = chart->mapToDevice(0.0,renderymin,axis.id()).y();
   const double heightpx = maxypx - minypx;
-  
-  //note that maxypx actually cooresponds to the smalles y-values
-  const double range = renderymax - renderymin;
-    
+
+  const bool hide_labels = labels_hidden( axis );
+  const auto label = [hide_labels]( const double v ) -> WString {
+    return hide_labels ? WString() : WString::fromUTF8( format_y_number( v ) );
+  };
+
   switch( axis.scale() )
   {
-    case Chart::CategoryScale: case Chart::DateScale: case Chart::DateTimeScale:
+    case Chart::AxisScale::Discrete: case Chart::AxisScale::Date: case Chart::AxisScale::DateTime:
+      throw runtime_error( "getYAxisLabelTicks() for SpectrumChart can only handle linear and log scales");
+
+    case Chart::AxisScale::Linear:
     {
-      throw runtime_error( "getYAxisLabelTicks() for SpectrumChart can only"
-                          " handle linear and log scales");
+      linear_ticks( renderymin, renderymax, heightpx / 50.0, 500,
+                    [&label]( const double v, const double ){ return label( v ); }, ticks );
       break;
-    }//case: unsupported scale type
-        
-    case Chart::LinearScale:
+    }//case Chart::AxisScale::Linear:
+
+    case Chart::AxisScale::Log:
     {
-      //px_per_div: pixels between major and/or minor labels.
-      const int px_per_div = 50;
-        
-      //nlabel: approx number of major + minor labels we would like to have.
-      const int nlabel = heightpx / px_per_div;
-        
-      //renderInterval: Inverse of how many large labels to place between powers
-      //  of 10 (1 is none, 0.5 is is one).
-      double renderInterval;
-        
-      //n: approx how many labels will be used
-      const double n = std::pow(10, std::floor(std::log10(range/nlabel)));
-        
-      //msd: approx how many sub dashes we would expect there to have to be
-      //     to satisfy the spacing of labels we want with the given range.
-      const double msd = range / nlabel / n;
-        
-        
-      if( IsNan(n) || IsInf(n) || nlabel<=0 || n<=0.0 )  //JIC
-      {
-        ticks.clear();
-        return;
-      }
-        
-      int subdashes = 0;
-        
-      if( msd < 1.5 )
-      {
-        subdashes = 2;
-        renderInterval = 0.5*n;
-      }else if (msd < 3.3)
-      {
-        subdashes = 5;
-        renderInterval = 0.5*n;
-      }else if (msd < 7)
-      {
-        subdashes = 5;
-        renderInterval = n;
-      }else
-      {
-        subdashes = 10;
-        renderInterval = n;
-      }
-        
-      const double biginterval = subdashes * renderInterval;
-      double starty = biginterval * std::floor((renderymin + std::numeric_limits<double>::epsilon()) / biginterval);
-        
-      if( starty < (renderymin-EPSILON*renderInterval) )
-        starty += biginterval;
-        
-      for( int i = -int(floor(starty-renderymin)/renderInterval); ; ++i)
-      {
-        if( i > 500 )  //JIC
-          break;
-          
-        const double v = starty + renderInterval * i;
-          
-        if( (v - renderymax) > EPSILON * renderInterval )
-          break;
-          
-        WString t;
-        if( i>=0 && ((i % subdashes) == 0) )
-          t = axis.label(v);
-        MyTickLabel::TickLength len = ((i % subdashes) == 0) ? MyTickLabel::Long : MyTickLabel::Short;
-          
-        ticks.push_back( MyTickLabel(v, len, t) );
-      }//for( intervals to draw ticks for )
-        
-      break;
-    }//case Chart::LinearScale:
-        
-    case Chart::LogScale:
-    {
+      const int yMinPrefPow = -1;  // i.e., floor( log10(logYAxisMin=0.1) )
+
       //Get the power of 10 just below or equal to rendermin.
-      int minpower = (renderymin > 0.0) ? (int)floor( log10(renderymin) ) : -1;
-        
+      int minpower = (renderymin > 0.0) ? static_cast<int>( std::floor( log10(renderymin) ) ) : yMinPrefPow;
+
       //Get the power of 10 just above or equal to renderymax.  If renderymax
       //  is less than or equal to 0, set power to be 0.
-      int maxpower = (renderymax > 0.0) ? (int)ceil( log10(renderymax) ): 0;
-        
+      int maxpower = (renderymax > 0.0) ? static_cast<int>( std::ceil( log10(renderymax) ) ) : 0;
+
       //Adjust minpower and maxpower
       if( maxpower == minpower )
       {
         //Happens when renderymin==renderymax which is a power of 10
         ++maxpower;
         --minpower;
-      }else if( maxpower > 2 && minpower < -1)
+      }else if( (maxpower > 2) && (minpower < yMinPrefPow) )
       {
         //We had a tiny value (possibly a fraction of a count), as well as a
         //  large value (>1000).
-        minpower = -1;
-      }else if( maxpower >= 0 && minpower < -1 && (maxpower-minpower) > 6 )
+        minpower = yMinPrefPow;
+      }else if( (maxpower >= 0) && (minpower < yMinPrefPow) && ((maxpower - minpower) > 6) )
       {
         //we had a tiny power (1.0E-5), as well as one between 1 and 999,
         //  so we will only show the most significant decades
         minpower = maxpower - 5;
       }//if( minpower == maxpower ) / else / else
-        
-        
+
       //numdecades: number of decades the data covers, including the decade
       //  above and below the data.
       const int numdecades = maxpower - minpower + 1;
-        
+
       //minpxdecade: minimum number of pixels we need per decade.
-      const int minpxdecade = 25;
-        
-      //labeldelta: the number of decades between successive labeled large ticks
+      const double minpxdecade = 25.0;
+
+      //labeldelta: the number of decades between successive labeled large ticks;
       //  each decade will have a large tick regardless
       int labeldelta = 1;
-        
+
       //nticksperdecade: number of small+large ticks per decade
       int nticksperdecade = 10;
-        
-        
-      if( (heightpx / minpxdecade) < numdecades )
+
+      if( std::floor( heightpx / minpxdecade ) < numdecades )
       {
-        labeldelta = numdecades / (heightpx / minpxdecade);
+        labeldelta = static_cast<int>( std::round( numdecades / (heightpx / minpxdecade) ) );
+        labeldelta = std::max( labeldelta, 1 );
         nticksperdecade = 1;
-//        if( labeldelta < 3 )
-//          nticksperdecade = 10;
-//        else if( labeldelta < 4 )
-//          nticksperdecade = 5;
-//        else
-//          nticksperdecade = 3;
-      }//if( (heightpx / minpxdecade) < numdecades )
-        
-        
-      int nticks = 0;
+      }
+
       int nmajorticks = 0;
-        
+
       for( int decade = minpower; decade <= maxpower; ++decade )
       {
         const double startcounts = std::pow( 10.0, decade );
         const double deltacounts = 10.0 * startcounts / nticksperdecade;
         const double eps = deltacounts * EPSILON;
-          
-        if( (startcounts - renderymin) > -eps && (startcounts - renderymax) < eps )
+
+        if( ((startcounts - renderymin) > -eps) && ((startcounts - renderymax) < eps) )
         {
-          const WString t = ((decade%labeldelta)==0) ? axis.label(startcounts)
-          : WString("");
-          ++nticks;
           ++nmajorticks;
-          ticks.push_back( MyTickLabel(startcounts, MyTickLabel::Long, t) );
-        }//if( startcounts >= renderymin && startcounts <= renderymax )
-          
-          
-        for( int i = 1; i < (nticksperdecade-1); ++i )
+          const WString t = ((decade % labeldelta) == 0) ? label( startcounts ) : WString();
+          ticks.push_back( MyTickLabel( startcounts, MyTickLabel::Long, t ) );
+        }
+
+        for( int i = 1; i < (nticksperdecade - 1); ++i )
         {
           const double y = startcounts + i*deltacounts;
-          const WString t = axis.label(y);
-            
-          if( (y - renderymin) > -eps && (y - renderymax) < eps )
-          {
-            ++nticks;
-            ticks.push_back( MyTickLabel(y, MyTickLabel::Short, t) );
-          }
-        }//for( int i = 1; i < nticksperdecade; ++i )
+          if( ((y - renderymin) > -eps) && ((y - renderymax) < eps) )
+            ticks.push_back( MyTickLabel( y, MyTickLabel::Short ) );
+        }
       }//for( int decade = minpower; decade <= maxpower; ++decade )
-        
-      //If we have a decent number of (sub) labels, the user can orient
-      //  themselves okay, so well get rid of the minor labels.
-      if( (nticks > 8 || (heightpx/nticks) < 25 || nmajorticks > 1) && nmajorticks > 0 )
+
+      // Only decades are labeled; if none are in range, we'll label the first and last ticks.
+      if( (nmajorticks < 1) && !ticks.empty() )
       {
-        for( size_t i = 0; i < ticks.size(); ++i )
-          if( ticks[i].tickLength == MyTickLabel::Short )
-            ticks[i].label = "";
+        ticks.front().label = label( ticks.front().u );
+        ticks.back().label = label( ticks.back().u );
       }
-        
+
       if( ticks.empty() )
       {
-        cerr << "Forcing a single axis point in" << endl;
-        const double y = 0.5*(renderymin+renderymax);
-        const WString t = axis.label(y);
-        ticks.push_back( MyTickLabel(y, MyTickLabel::Long, t) );
+        const double y = 0.5*(renderymin + renderymax);
+        ticks.push_back( MyTickLabel( y, MyTickLabel::Long, label( y ) ) );
       }
-    }//case Chart::LogScale:
-  }//switch( axis.scale() )
-    
-}//getYAxisLabelTicks(...)
-  
-  
-/** Places all peaks that share a ROI into contiguous order, where the contigous
-   peaks are sorted by the mean of their first peak, and within the ROI the
-   peaks are sorted as well.
- */
-void prepare_gaus_peaks_for_iterating( std::vector< PeakModel::PeakShrdPtr > &gauspeaks )
-{
-  if( gauspeaks.size() < 2 )
-    return;
-  
-  std::sort( begin(gauspeaks), end(gauspeaks), &PeakDef::lessThanByMeanShrdPtr );
-  
-  //We will almost never need to re-group the peaks (only if there is a peak
-  //  in a ROI energy range, that doesnt share the ROI with the other peaks - a
-  //  very rare thing to happen), so we will do a check that is hopefully a
-  //  little faster than doing the grouping to detect this condition.
-  bool need_to_group = false;
-  set<const PeakContinuum *> roiptrsset;
-  const PeakContinuum *last_cont = nullptr;
-  for( size_t i = 0; !need_to_group && (i < gauspeaks.size()); ++i )
-  {
-    const PeakContinuum * const cont = gauspeaks[i]->continuum().get();
-    if( cont != last_cont )
-    {
-      need_to_group = roiptrsset.count( cont );
-      roiptrsset.insert( cont );
-      last_cont = cont;
-    }
-  }
-  if( !need_to_group )
-    return;
-  
-  //We need to do the grouping.
-  std::vector< std::pair<const PeakContinuum *,std::vector<uint16_t> > > roi_to_index;
-  for( size_t i = 0; i < gauspeaks.size(); ++i )
-  {
-    const uint16_t peak_index = static_cast<uint16_t>(i);
-    const PeakContinuum * const cont = gauspeaks[i]->continuum().get();
-    
-    //Find index to this PeakContinuum in the vector
-    const size_t num_index = roi_to_index.size();
-    size_t index = roi_to_index.size();
-    for( size_t i = num_index; (index==num_index) && (i > 0); --i )
-    {
-      if( roi_to_index[i-1].first == cont )
-        index = i-1;
-    }
-    
-    //If we didnt find an index, add an entry into the vector
-    if( index == num_index )
-    {
-      roi_to_index.resize(num_index + 1);
-      roi_to_index.back().first = cont;
-    }
-    
-    roi_to_index[index].second.push_back( peak_index );
-  }//for( size_t i = 0; i < gauspeaks.size(); ++i )
-  
-  /*
-   //If we hadnt already detected if we needed needed to do the grouping, we
-   //  could with this block of code (leaving in to test against a little more).
-  bool all_sequential = true;
-  for( const auto &roi_p : roi_to_index )
-  {
-    for( size_t i = 1; all_sequential && (i < roi_p.second.size()); ++i )
-      all_sequential = ((roi_p.second[i-1] + 1) == roi_p.second[i]);
-    if( !all_sequential )
-      break;
-  }//for( const auto &roi_p : roi_to_index )
-  
-  if( all_sequential )
-    return;
-   */
-  
-  std::vector< PeakModel::PeakShrdPtr > newpeaks;
-  newpeaks.reserve( gauspeaks.size() );
-  for( const auto &roi_pind : roi_to_index )
-  {
-    for( auto ind : roi_pind.second )
-      newpeaks.push_back( gauspeaks[ind] );
-  }
-  
-  assert( newpeaks.size() == gauspeaks.size() );
-  
-  newpeaks.swap( gauspeaks );
-}//void prepare_gaus_peaks_for_iterating(...)
-  
-  
-std::vector<std::shared_ptr<const PeakDef> >::const_iterator next_gaus_peaks(
-   std::vector<std::shared_ptr<const PeakDef> >::const_iterator peak_start,
-   std::vector<std::shared_ptr<const PeakDef> >::const_iterator peak_end,
-   std::vector<std::shared_ptr<const PeakDef> > &peaks,
-   std::shared_ptr<const Measurement> data )
-{
-  peaks.clear();
-  
-  if( peak_start == peak_end )
-    return peak_end;
-  
-  std::shared_ptr<const PeakDef> first_peak = *peak_start;
 
-  peaks.push_back( first_peak );
-  
-  for( auto iter = peak_start + 1; iter != peak_end; ++iter )
+      break;
+    }//case Chart::AxisScale::Log:
+  }//switch( axis.scale() )
+}//getYAxisLabelTicks(...)
+
+
+/** Appends the pixel points `i0` through `i1` (in reverse, if `rev`) to `path`, leaving out points
+ within 0.1 px (vertically) of the line drawn past them; a port of `coords` in SpectrumChartD3.js.
+ The first point is moved to, if `move_to`, or else a line is drawn to it.
+ */
+void append_thinned( WPainterPath &path, const std::vector<double> &xpx,
+                     const std::function<double(size_t)> &ypx,
+                     const size_t i0, const size_t i1, const bool rev, const bool move_to )
+{
+  double ax = 0.0, ay = 0.0, px = 0.0, py = 0.0;
+  double lo = 0.0, hi = 0.0;  // The range of slopes, from the last point drawn, of a line within 0.1 px of all points since
+  bool first = true;
+
+  const auto draw = [&]( const double x, const double y ){
+    if( first && move_to )
+      path.moveTo( x, y );
+    else
+      path.lineTo( x, y );
+    first = false;
+    ax = x;
+    ay = y;
+    lo = -std::numeric_limits<double>::infinity();
+    hi = std::numeric_limits<double>::infinity();
+  };//draw
+
+  for( size_t j = i0; j <= i1; ++j )
   {
-    std::shared_ptr<const PeakDef> peak = *iter;
-    if( peak->continuum() == first_peak->continuum() )
+    const size_t i = rev ? (i0 + i1 - j) : j;
+    const double x = xpx[i], y = ypx(i);
+
+    if( j == i0 )
     {
-      peaks.push_back( peak );
+      draw( x, y );
     }else
     {
-      return iter;
+      double u = std::fabs( x - ax );
+      const double slope = (y - ay) / u;
+      if( !(slope >= lo) || !(slope <= hi) )
+      {
+        draw( px, py );
+        u = std::fabs( x - ax );
+      }
+
+      if( u > 0.0 )
+      {
+        lo = std::max( lo, (y - ay - 0.1) / u );
+        hi = std::min( hi, (y - ay + 0.1) / u );
+      }
+    }//if( j == i0 ) / else
+
+    px = x;
+    py = y;
+  }//for( size_t j = i0; j <= i1; ++j )
+
+  if( i1 > i0 )
+    draw( px, py );
+}//void append_thinned(...)
+
+
+/** Adds a vertical line, from `y0` to `y1` at `x`, to `path` - dashed by the given pattern of
+ alternating dash and gap lengths (as SVG `stroke-dasharray`), or solid if it is empty.
+
+ Dashes are drawn as separate segments, so any pattern works with every paint device.
+ */
+void add_dashed_vline( WPainterPath &path, const double x, const double y0, const double y1,
+                       const std::vector<double> &pattern )
+{
+  const double len = std::fabs( y1 - y0 );
+  const double dir = (y1 >= y0) ? 1.0 : -1.0;
+
+  double total = 0.0;
+  for( const double d : pattern )
+    total += d;
+
+  if( pattern.empty() || !(total > 0.0) )
+  {
+    path.moveTo( x, y0 );
+    path.lineTo( x, y1 );
+    return;
+  }
+
+  // An odd number of entries is repeated to make it even, as SVG does.
+  std::vector<double> dashes = pattern;
+  if( dashes.size() % 2 )
+    dashes.insert( end(dashes), begin(pattern), end(pattern) );
+
+  double pos = 0.0;
+  for( size_t i = 0; pos < len; i = (i + 1) % dashes.size() )
+  {
+    const double next = std::min( len, pos + dashes[i] );
+    if( (i % 2) == 0 )
+    {
+      path.moveTo( x, y0 + dir*pos );
+      path.lineTo( x, y0 + dir*next );
     }
-  }//for( iter = peak_start; iter != peak_end; ++iter )
-  
-  return peak_end;
-}//next_gaus_peaks(...)
-  
+    pos = next;
+  }//for( loop over dashes )
+}//void add_dashed_vline(...)
+
+
+/** Returns if two colors have the same RGBA values. */
+bool same_color( const WColor &lhs, const WColor &rhs )
+{
+  return (lhs.red() == rhs.red()) && (lhs.green() == rhs.green())
+         && (lhs.blue() == rhs.blue()) && (lhs.alpha() == rhs.alpha());
+}
+
+
+/** Returns `color` with its alpha multiplied by `frac`. */
+WColor with_alpha( const WColor &color, const double frac )
+{
+  const int alpha = static_cast<int>( std::round( frac * color.alpha() ) );
+  return WColor( color.red(), color.green(), color.blue(), std::clamp( alpha, 0, 255 ) );
+}
+
+
+/** Returns the SpectrumDataModel powering `chart`, or nullptr. */
+SpectrumDataModel *spectrum_model( const Chart::WCartesianChart &chart )
+{
+  auto proxyModel = dynamic_cast<Wt::Chart::WStandardChartProxyModel *>( chart.model().get() );
+  return dynamic_cast<SpectrumDataModel *>( proxyModel ? proxyModel->sourceModel().get() : nullptr );
+}
 }//namespace
 
 
@@ -598,12 +827,12 @@ protected:
 class SpectrumRenderIterator : public Chart::SeriesIterator
 {
 public:
-  SpectrumRenderIterator( const SpectrumChart &chart, Wt::WPainter &painter );
+  SpectrumRenderIterator( const SpectrumChart &chart, Wt::WPainter &painter);
   virtual void startSegment(int currentXSegment, int currentYSegment,
                             const WRectF& currentSegmentArea);
   virtual void endSegment();
   virtual bool startSeries( const Chart::WDataSeries& series, double groupWidth,
-                           int , int );
+                           int , int);
   virtual void endSeries();
   virtual void newValue(const Chart::WDataSeries& series, double x, double y,
                         double stackY,
@@ -637,20 +866,20 @@ public:
                 const WModelIndex &xIndex, const WModelIndex &yIndex)
   {
     WPointF p = chart_.map( x, y, series_.axis(),
-                           it_.currentXSegment(), it_.currentYSegment() );
+                           it_.currentXSegment(), it_.currentYSegment());
     
     if( curveLength_ == 0 )
     {
       curve_.moveTo(hv(p));
       
-      if (series_.fillRange() != Chart::NoFill
-          && series_.brush() != NoBrush) {
+      if (series_.fillRange() != Chart::FillRangeType::None
+          && series_.brush().style() != BrushStyle::None) {
         fill_.moveTo(hv(fillOtherPoint(x)));
         fill_.lineTo(hv(p));
       }
     }else
     {
-      if (series_.type() == Chart::LineSeries) {
+      if (series_.type() == Chart::SeriesType::Line) {
         curve_.lineTo(hv(p));
         fill_.lineTo(hv(p));
       } else {
@@ -684,7 +913,7 @@ public:
     
     if( curveLength_ > 1 )
     {
-      if( series_.type() == Wt::Chart::CurveSeries )
+      if( series_.type() == Wt::Chart::SeriesType::Curve )
       {
         WPointF c1;
         computeC(p0, p_1, c1);
@@ -692,15 +921,15 @@ public:
         fill_.cubicTo(hv(c_), hv(c1), hv(p0));
       }
       
-      if (series_.fillRange() != Chart::NoFill
-          && series_.brush() != NoBrush) {
+      if (series_.fillRange() != Chart::FillRangeType::None
+          && series_.brush().style() != BrushStyle::None) {
         fill_.lineTo(hv(fillOtherPoint(lastX_)));
         fill_.closeSubPath();
         painter_.setShadow(series_.shadow());
         painter_.fillPath(fill_, series_.brush());
       }
       
-      if (series_.fillRange() == Chart::NoFill)
+      if (series_.fillRange() == Chart::FillRangeType::None)
         painter_.setShadow(series_.shadow());
       else
         painter_.setShadow(WShadow());
@@ -725,7 +954,7 @@ private:
   {
     double dx = p2.x() - p1.x();
     double dy = p2.y() - p1.y();
-    return std::sqrt( dx*dx + dy*dy );
+    return std::sqrt( dx*dx + dy*dy);
   }
   
   static void computeC( const WPointF &p, const WPointF &p1, WPointF &c )
@@ -763,17 +992,17 @@ private:
     
     switch( fr )
     {
-      case Chart::MinimumValueFill:
+      case Chart::FillRangeType::MinimumValue:
         return WPointF(chart_.map(x, 0, series_.axis(),
                                   it_.currentXSegment(),
                                   it_.currentYSegment()).x(),
                        chart_.chartArea().bottom());
-      case Chart::MaximumValueFill:
+      case Chart::FillRangeType::MaximumValue:
         return WPointF(chart_.map(x, 0, series_.axis(),
                                   it_.currentXSegment(),
                                   it_.currentYSegment()).x(),
                        chart_.chartArea().top());
-      case Chart::ZeroValueFill:
+      case Chart::FillRangeType::ZeroValue:
         return WPointF(chart_.map(x, 0, series_.axis(),
                                   it_.currentXSegment(),
                                   it_.currentYSegment()));
@@ -823,7 +1052,7 @@ void SpectrumRenderIterator::endSegment()
 bool SpectrumRenderIterator::startSeries( const Chart::WDataSeries& series, double groupWidth,
                            int , int )
 {
-  seriesRenderer_ = new SpectrumSeriesRenderer( chart_, painter_, series, *this );
+  seriesRenderer_ = new SpectrumSeriesRenderer( chart_, painter_, series, *this);
   series_ = &series;
   painter_.save();
 
@@ -848,7 +1077,7 @@ void SpectrumRenderIterator::newValue(const Chart::WDataSeries& series, double x
   if( IsNan(x) || IsNan(y) )
     seriesRenderer_->paint();
   else
-    seriesRenderer_->addValue( x, y, stackY, xIndex, yIndex );
+    seriesRenderer_->addValue( x, y, stackY, xIndex, yIndex);
 }
 
 
@@ -873,55 +1102,38 @@ void SpectrumChart::calcRenderRectangle( const Wt::WRectF &rectangle ) const
     h = static_cast<int>( height().toPixels());
   }else
   {
-    w = static_cast<int>( rectangle.width() );
-    h = static_cast<int>( rectangle.height() );
+    w = static_cast<int>( rectangle.width());
+    h = static_cast<int>( rectangle.height());
   }
   
-  const int padLeft = plotAreaPadding(Left);
-  const int padRight = plotAreaPadding(Right);
-  const int padTop = plotAreaPadding(Top);
-  const int padBottom = plotAreaPadding(Bottom);
+  const int padLeft = plotAreaPadding(Side::Left);
+  const int padRight = plotAreaPadding(Side::Right);
+  const int padTop = plotAreaPadding(Side::Top);
+  const int padBottom = plotAreaPadding(Side::Bottom);
   
-  if( orientation() == Vertical )
+  if( orientation() == Orientation::Vertical )
     m_renderRectangle = WRectF( padLeft, padTop,
                   std::max(10, w - padLeft - padRight),
-                  std::max(10, h - padTop - padBottom) );
+                  std::max(10, h - padTop - padBottom));
   else
     m_renderRectangle = WRectF( padTop, padRight,
                   std::max(10, w - padTop - padBottom),
-                  std::max(10, h - padRight - padLeft) );
+                  std::max(10, h - padRight - padLeft));
   
 }//void calcRenderRectangle( const Wt::WRectF &rectangle )
 
 
-void SpectrumChart::labelRender( Wt::WPainter& painter, const Wt::WString& text,
-                                const Wt::WPointF& p, const Wt::WColor& color,
-                                Wt::WFlags<Wt::AlignmentFlag> flags,
-                                double angle, int margin) const
-{
-  const WPen oldpen = painter.pen();
-  painter.setPen( WPen(color) );
-  renderLabel( painter, text, p, /*color,*/ flags, angle, margin );
-  painter.setPen( oldpen );
-}//void labelRender(...)
-
-
 void SpectrumChart::render(	Wt::WPainter &painter, const Wt::WRectF &rectangle ) const
 {
-  calcRenderRectangle( rectangle );
+  calcRenderRectangle( rectangle);
   
+  // Grid lines, if enabled, are drawn by `paint(...)` over the spectrum and peaks, as in
+  //  SpectrumChartD3.js
   if( initLayout( rectangle, painter.device() ) )
   {
     renderChartBackground(painter, rectangle);
-    renderGridLines(painter, Chart::XAxis);
-    renderGridLines(painter, Chart::Y1Axis);
-    renderGridLines(painter, Chart::Y2Axis);
     renderSeries(painter);
-    
-//    if( axis(Chart::Y2Axis).isVisible() )
-//      axis(Chart::Y2Axis).setTitle( "Neutron CPS" ); //
-    
-    renderAxes(painter, Chart::Line | Chart::Labels);
+    renderAxes(painter, Chart::AxisProperty::Line | Chart::AxisProperty::Labels);
     renderLegend(painter);
   }//if( initLayout(rectangle) )
 }//void render(...)
@@ -943,44 +1155,39 @@ void SpectrumChart::renderChartBackground( Wt::WPainter &painter, const Wt::WRec
     const double rw = m_renderRectangle.width();
     const double rh = m_renderRectangle.height();
     if( ry > 0 )  //Top strip
-      painter.fillRect( hv(WRectF(rx,0,rw,ry)), m_chartMarginBrush );
+      painter.fillRect( hv(WRectF(rx,0,rw,ry)), m_chartMarginBrush);
     if( (ry+rh) < rectangle.height() ) //Bottom strip
-      painter.fillRect( hv(WRectF(rx,ry+rh,rw,rectangle.height()-ry)), m_chartMarginBrush );
+      painter.fillRect( hv(WRectF(rx,ry+rh,rw,rectangle.height()-ry)), m_chartMarginBrush);
     if( rx > 0 )
-      painter.fillRect( hv(WRectF(0,0,rx,rectangle.height())), m_chartMarginBrush );
+      painter.fillRect( hv(WRectF(0,0,rx,rectangle.height())), m_chartMarginBrush);
     if( (rx+rw) < rectangle.width() )
-      painter.fillRect( hv(WRectF(rx+rw,0,rectangle.width()-rw-rx,rectangle.height())), m_chartMarginBrush );
+      painter.fillRect( hv(WRectF(rx+rw,0,rectangle.width()-rw-rx,rectangle.height())), m_chartMarginBrush);
   };
   
-  if( background().style() != NoBrush && m_chartMarginBrush.style() != NoBrush )
+  if( background().style() != BrushStyle::None && m_chartMarginBrush.style() != BrushStyle::None )
   {
     paintMargins();
-    painter.fillRect( hv(chartArea()), background() );
-  }else if( background().style() != NoBrush )
+    painter.fillRect( hv(chartArea()), background());
+  }else if( background().style() != BrushStyle::None )
   {
-    painter.fillRect( hv(rectangle), background() );
-  }else if( m_chartMarginBrush.style() != NoBrush )
+    painter.fillRect( hv(rectangle), background());
+  }else if( m_chartMarginBrush.style() != BrushStyle::None )
   {
     paintMargins();
   }
   
   
-#if( WT_VERSION < 0x3030600 )
-  SpectrumDataModel *specModel = dynamic_cast<SpectrumDataModel *>( model() );
-#else
-  auto proxyModel = dynamic_cast<Wt::Chart::WStandardChartProxyModel *>( model() );
-  SpectrumDataModel *specModel = dynamic_cast<SpectrumDataModel *>( proxyModel ? proxyModel->sourceModel() : nullptr );
+  SpectrumDataModel * const specModel = spectrum_model( *this );
   assert( specModel );
-#endif
 
   
   if( textInMiddleOfChart().empty()
      && specModel && !specModel->histUsedForXAxis() )
   {
-    const double renderxmin = axis(Chart::XAxis).minimum();
-    const double renderxmax = axis(Chart::XAxis).maximum();
-    const double renderymin = axis(Chart::YAxis).minimum();
-    const double renderymax = axis(Chart::YAxis).maximum();
+    const double renderxmin = axis(Chart::Axis::X).minimum();
+    const double renderxmax = axis(Chart::Axis::X).maximum();
+    const double renderymin = axis(Chart::Axis::Y1).minimum();
+    const double renderymax = axis(Chart::Axis::Y1).maximum();
     const WPointF upperLeft = mapToDevice(renderxmin,renderymax);
     const WPointF lowerRight = mapToDevice(renderxmax,renderymin);
     
@@ -992,7 +1199,7 @@ void SpectrumChart::renderChartBackground( Wt::WPainter &painter, const Wt::WRec
     const double yrange = maxypx - minypx;
     
     //ToDo: Get SVG version of logo
-    WPainter::Image snllogo( "InterSpec_resources/images/SNL_Stacked_Black_Blue.png", 688, 265 );  //17 kb
+    WPainter::Image snllogo( "InterSpec_resources/images/SNL_Stacked_Black_Blue.png", 688, 265);  //17 kb
     
     //Lets draw the Sandia logo to take up about 1/4th the height of the screen
     const double logo_scale = 0.25 * yrange / snllogo.height();
@@ -1003,24 +1210,24 @@ void SpectrumChart::renderChartBackground( Wt::WPainter &painter, const Wt::WRec
     const double middle_px_y = 0.5*(minypx + maxypx);
     
     //Try to Make "InterSpec" be about the same width as the SNL logo
-    const int font_size = static_cast<int>( logo_width / 4 );
+    const int font_size = static_cast<int>( logo_width / 4);
     
-    WRectF snlrect( middle_px_x - 0.5*logo_width, middle_px_y - 0.5*logo_height - font_size, logo_width, logo_height );
-    painter.drawImage( snlrect, snllogo );
+    WRectF snlrect( middle_px_x - 0.5*logo_width, middle_px_y - 0.5*logo_height - font_size, logo_width, logo_height);
+    painter.drawImage( snlrect, snllogo);
     
     painter.save();
-    WFont font( WFont::Monospace );
-    font.setSize( font_size );
-    font.setWeight( WFont::Weight::NormalWeight );
-    font.setVariant( WFont::SmallCaps );
-    painter.setFont( font );
-    painter.setPen( m_textPen );
+    WFont font( FontFamily::Monospace);
+    font.setSize( font_size);
+    font.setWeight( FontWeight::Normal);
+    font.setVariant( FontVariant::SmallCaps);
+    painter.setFont( font);
+    painter.setPen( m_textPen);
     double texty = middle_px_y + 0.5*logo_height - 1.05*font_size;
-    painter.drawText( minxpx, texty, xrange, 1.05*font_size, AlignCenter, "InterSpec" );
+    painter.drawText( minxpx, texty, xrange, 1.05*font_size, AlignmentFlag::Center, "InterSpec");
     painter.restore();
   }//if( specModel && !specModel->histUsedForXAxis() )
   
-  painter.setFont( oldFont );
+  painter.setFont( oldFont);
 }//void renderChartBackground( Wt::WPainter &painter ) const;
 
 
@@ -1037,15 +1244,15 @@ void SpectrumChart::renderGridLines( Wt::WPainter &painter,
   
   switch( axistype )
   {
-    case Wt::Chart::XAxis:
+    case Wt::Chart::Axis::X:
       vertical = true;
-      getXAxisLabelTicks( this, axis, ticks );
+      getXAxisLabelTicks( this, axis, ticks);
     break;
     
-    case Wt::Chart::YAxis: case Wt::Chart::Y2Axis:
-//    case Wt::Chart::Y1Axis: case Wt::Chart::OrdinateAxis:
+    case Wt::Chart::Axis::Y1: case Wt::Chart::Axis::Y2:
+//    case Wt::Chart::Axis::Y1: case Wt::Chart::Axis::Ordinate:
       vertical = false;
-      getYAxisLabelTicks( this, axis, ticks );
+      getYAxisLabelTicks( this, axis, ticks);
     break;
       
     default:
@@ -1053,54 +1260,45 @@ void SpectrumChart::renderGridLines( Wt::WPainter &painter,
       break;
   }//switch( axistype )
   
-  const Chart::WAxis &yaxis = WCartesianChart::axis(Chart::Y1Axis);
-  const Chart::WAxis &xaxis = WCartesianChart::axis(Chart::XAxis);
-  
-  const double ymin = yaxis.minimum();
-  const double ymax = yaxis.maximum();
-  const double xmin = xaxis.minimum();
-  const double xmax = xaxis.maximum();
-  
-  
+  // As SpectrumChartD3.js: a line at every tick, lighter for minor ticks.  If the axis' grid pen
+  //  was set (i.e., isnt Wt's default), it is used; otherwise the D3 charts colors are (which it
+  //  uses for every color theme).
+  const bool default_pen = (axis.gridLinesPen() == WPen( StandardColor::Gray ));
+  const WPen major_pen = default_pen ? WPen( ns_major_grid_color ) : axis.gridLinesPen();
+  WPen minor_pen = major_pen;
+  minor_pen.setColor( default_pen ? ns_minor_grid_color : with_alpha( major_pen.color(), 0.45 ) );
+  const Chart::Axis yaxis_id = vertical ? Chart::Axis::Y1 : axistype;
+  const WRectF &area = chartArea();
+
   WPainterPath majorGridPath, minorGridPath;
-  
-  for( size_t i = 0; i < ticks.size(); ++i )
+  majorGridPath.setOpenSubPathsEnabled( true );
+  minorGridPath.setOpenSubPathsEnabled( true );
+
+  for( const MyTickLabel &tick : ticks )
   {
-    const double d = ticks[i].u;
-    
-    const double x0 = vertical ? d : xmin;
-    const double x1 = vertical ? d : xmax;
-    const double y0 = vertical ? ymin : d;
-    const double y1 = vertical ? ymax : d;
-    
-    if( ticks[i].tickLength == MyTickLabel::Long )
+    if( tick.tickLength == MyTickLabel::Zero )
+      continue;
+
+    WPainterPath &path = (tick.tickLength == MyTickLabel::Long) ? majorGridPath : minorGridPath;
+    if( vertical )
     {
-      majorGridPath.moveTo( hv(mapToDevice(x0,y0)) );
-      majorGridPath.lineTo( hv(mapToDevice(x1,y1)) );
-    }else if( ticks[i].tickLength == MyTickLabel::Short )
+      const double x = std::floor( mapToDevice( tick.u, 0.0 ).x() ) + 0.5;
+      path.moveTo( x, area.top() );
+      path.lineTo( x, area.bottom() );
+    }else
     {
-      minorGridPath.moveTo( hv(mapToDevice(x0,y0)) );
-      minorGridPath.lineTo( hv(mapToDevice(x1,y1)) );
+      const double y = std::floor( mapToDevice( 0.0, tick.u, yaxis_id ).y() ) + 0.5;
+      path.moveTo( area.left(), y );
+      path.lineTo( area.right(), y );
     }
-  }//for( size_t i = 0; i < ticks.size(); ++i )
-  
-  if( !majorGridPath.isEmpty() )
-    painter.strokePath(majorGridPath, axis.gridLinesPen());
-  
-  WPen minorpen = axis.gridLinesPen();
-  
-  WColor minorColor = minorpen.color();
-  if( minorColor.name().empty() )
-  {
-    minorColor.setRgb( minorColor.red(), minorColor.green(), minorColor.blue(), 40 );
-    minorpen.setColor( minorColor );
-  }//if( minorColor.name().empty() )
-  
-  minorpen.setWidth( 1 );
-  
+  }//for( const MyTickLabel &tick : ticks )
+
   if( !minorGridPath.isEmpty() )
-    painter.strokePath(minorGridPath, minorpen );
-}//void renderXGrid( Wt::WPainter &painter, const Wt::WAxis &axis ) const
+    painter.strokePath( minorGridPath, minor_pen );
+
+  if( !majorGridPath.isEmpty() )
+    painter.strokePath( majorGridPath, major_pen );
+}//void renderGridLines( Wt::WPainter &painter, const Wt::WAxis &axis ) const
 
 
 
@@ -1108,16 +1306,16 @@ void SpectrumChart::renderSeries( Wt::WPainter &painter ) const
 {
   if( !isLargeEnough( painter ) )
   {
-    const double height = static_cast<double>( painter.viewPort().height() );
-    const double width = static_cast<double>( painter.viewPort().width() );
+    const double height = static_cast<double>( painter.viewPort().height());
+    const double width = static_cast<double>( painter.viewPort().width());
     painter.drawText( 0.0, 0.5*height - 8.0, width, 20.0,
-                       AlignCenter, "Enlarge to view chart" );
+                       AlignmentFlag::Center, "Enlarge to view chart");
     return;
   }//if( !isLargeEnough() )
   
   {
-    SpectrumRenderIterator iterator( *this, painter );
-    iterateSpectrum( &iterator, painter );
+    SpectrumRenderIterator iterator( *this, painter);
+    iterateSpectrum( &iterator, painter);
   }
   
   //Label and marker iterator code removed 20150224 since they were causing a
@@ -1125,11 +1323,11 @@ void SpectrumChart::renderSeries( Wt::WPainter &painter ) const
   // no matter the x-range), and we arent currently using them anyway.
 //  {
 //    LabelRenderIterator iterator(*this, painter);
-//    iterateSeries( &iterator, &painter );
+//    iterateSeries( &iterator, &painter);
 //  }
 //  {
 //    MarkerRenderIterator iterator(*this, painter);
-//    iterateSeries( &iterator, &painter );
+//    iterateSeries( &iterator, &painter);
 //  }
 }//void renderSeries( Wt::WPainter &painter ) const;
 
@@ -1140,24 +1338,19 @@ void SpectrumChart::renderAxes( Wt::WPainter &painter,
   if( !isLargeEnough(painter) )
     return;
   
-#if( WT_VERSION < 0x3030600 )
-  SpectrumDataModel *m = dynamic_cast<SpectrumDataModel *>( model() );
-#else
-  auto proxyModel = dynamic_cast<Wt::Chart::WStandardChartProxyModel *>( model() );
-  SpectrumDataModel *m = dynamic_cast<SpectrumDataModel *>( proxyModel ? proxyModel->sourceModel() : nullptr );
+  SpectrumDataModel * const m = spectrum_model( *this );
   assert( m );
-#endif
   
   if( m )
   {
-    renderXAxis( painter, axis(Chart::XAxis), properties );
-    renderYAxis( painter, axis(Chart::Y1Axis), properties );
-    renderYAxis( painter, axis(Chart::Y2Axis), properties );
+    renderXAxis( painter, axis(Chart::Axis::X), properties);
+    renderYAxis( painter, axis(Chart::Axis::Y1), properties);
+    renderYAxis( painter, axis(Chart::Axis::Y2), properties);
   }else
   {
-    renderAxis( painter, axis(Chart::XAxis), properties );
-    renderAxis( painter, axis(Chart::Y1Axis), properties );
-    renderAxis( painter, axis(Chart::Y2Axis), properties );
+    renderAxis( painter, axis(Chart::Axis::X), properties);
+    renderAxis( painter, axis(Chart::Axis::Y1), properties);
+    renderAxis( painter, axis(Chart::Axis::Y2), properties);
   }//if( m ) / else
 }//void renderAxes(...) const;
 
@@ -1173,139 +1366,124 @@ void SpectrumChart::renderYAxis( Wt::WPainter &painter,
     return;
 
   WPointF axisStart, axisEnd;
-  AlignmentFlag labelHFlag = AlignCenter;
-  
+
   axisStart.setY(chartArea().bottom() + 0.5);
   axisEnd.setY(chartArea().top() + 0.5);
-  
+
   enum { Left = 0x1, Right = 0x2, Both = 0x3 } tickPos = Left;
-  
-  const int TICK_LENGTH = 5;
+
   Chart::AxisValue location = yaxis.location();
-  if( yaxis.id() == Chart::Y2Axis )
-    location = Chart::MaximumValue;
-  
+  if( yaxis.id() == Chart::Axis::Y2 )
+    location = Chart::AxisValue::Maximum;
+
   switch( location )
   {
-    case Chart::MinimumValue:
+    case Chart::AxisValue::Minimum:
     {
       const double x = chartArea().left() - yaxis.margin() + 0.5;
-      axisStart.setX( x );
-      axisEnd.setX( x );
-      labelHFlag = AlignRight;
+      axisStart.setX( x);
+      axisEnd.setX( x);
       tickPos = Left;
-      
+
       break;
-    }//case Chart::MinimumValue:
-      
-    case Chart::MaximumValue:
+    }//case Chart::AxisValue::Minimum:
+
+    case Chart::AxisValue::Maximum:
     {
       double x = chartArea().right() + yaxis.margin() + 0.5;
       axisStart.setX(x);
       axisEnd.setX(x);
-      labelHFlag = AlignLeft;
       tickPos = Right;
-      
+
       break;
-    }//case Chart::MaximumValue:
-    
-    case Chart::ZeroValue:
+    }//case Chart::AxisValue::Maximum:
+
+    case Chart::AxisValue::Zero:
     {
-      double x = std::floor(map(0, 0, Chart::YAxis).x()) + 0.5;
+      double x = std::floor(map(0, 0, Chart::Axis::Y1).x()) + 0.5;
       axisStart.setX(x);
       axisEnd.setX(x);
-      labelHFlag = AlignRight;
       tickPos = Both;
-      
-      break;
-    }//case Chart::ZeroValue:
-      
-      
-    case Wt::Chart::BothSides:
-    {
-      throw runtime_error( "SpectrumChart::renderYAxis(...): Wt::Chart::BothSides not implemented." );
-      break;
-    }//case Wt::Chart::BothSides:
-  }//switch( location )
-  
-  
-  //Render Title
-  if( (properties & Chart::Labels) && !yaxis.title().empty() )
-  {
-/*
-     WFont oldFont2 = painter.font();
-     painter.setFont( axis.titleFont() );
-     
-     const double u = axisStart.x();
-     const double x = u + (labelHFlag == AlignRight ? 15 : -15);
-     const double y = chartArea().top() - 8;
-     const WFlags<AlignmentFlag> flag = labelHFlag | AlignBottom;
-     labelRender( painter, axis.title(), WPointF(x,y), black, flag, 0, 0);
-     painter.setFont(oldFont2);
-*/
-    
-    //XXX - wont work for Y2Axis
-    const WPen oldPen = painter.pen();
-    const WFont oldFont = painter.font();
-    const WBrush oldBrush = painter.brush();
-    
-    painter.save();
-    painter.rotate( -90 );
-    painter.setPen( m_textPen ); //axis(Chart::YAxis).titleFont()
-    painter.setBrush( WBrush() );
-    painter.setFont( yaxis.titleFont() );
 
+      break;
+    }//case Chart::AxisValue::Zero:
+
+
+    case Chart::AxisValue::Both:
+    {
+      throw runtime_error( "SpectrumChart::renderYAxis(...): Chart::AxisValue::Both not implemented.");
+      break;
+    }//case Chart::AxisValue::Both:
+  }//switch( location )
+
+
+  //Render Title, rotated, along the left edge of the image (or the right edge, for Y2)
+  if( properties.test(Chart::AxisProperty::Labels) && !yaxis.title().empty() )
+  {
     const double h = axisStart.y() - axisEnd.y();
-    
-    const WString ytitle = axis(Chart::YAxis).title();
-    if( !ytitle.empty() )
-      painter.drawText( -axisStart.y(), 1.0, h, 20,
-                        AlignCenter | AlignTop, ytitle );
+    const double fontheight = yaxis.titleFont().sizeLength().toPixels();
+
+    painter.save();
+    painter.setPen( m_textPen);
+    painter.setBrush( WBrush());
+    painter.setFont( yaxis.titleFont());
+
+    if( yaxis.id() == Chart::Axis::Y2 )
+    {
+      // Reading downwards, against the right edge
+      const double right = painter.window().width();
+      painter.translate( right, axisEnd.y() );
+      painter.rotate( 90 );
+      painter.drawText( 0.0, 1.0, h, fontheight + 6, AlignmentFlag::Center | AlignmentFlag::Top, yaxis.title() );
+    }else
+    {
+      painter.rotate( -90);
+      painter.drawText( -axisStart.y(), 1.0, h, fontheight + 6,
+                        AlignmentFlag::Center | AlignmentFlag::Top, yaxis.title() );
+    }
     painter.restore();
-    painter.setPen( oldPen );
-    painter.setFont( oldFont );
-    painter.setBrush( oldBrush );
   }//if( draw labels and there is a title )
   
   
   //If paint the chart line
-  if( properties & Chart::Line )
+  if( properties.test(Chart::AxisProperty::Line) )
   {
     const WPen oldPen = painter.pen();
-    painter.setPen( yaxis.pen() );
-    painter.drawLine( hv(axisStart), hv(axisEnd) );
-    painter.setPen( oldPen );
-  }//if( properties & Chart::Line )
+    painter.setPen( yaxis.pen());
+    painter.drawLine( hv(axisStart), hv(axisEnd));
+    painter.setPen( oldPen);
+  }//if( properties.test(Chart::AxisProperty::Line) )
   
   
   //Draw the labels
   std::vector<MyTickLabel> ticks;
-  getYAxisLabelTicks( this, yaxis, ticks );
-  const size_t nticks = std::min( int(ticks.size()), 1000 );
+  getYAxisLabelTicks( this, yaxis, ticks);
+  const size_t nticks = std::min( int(ticks.size()), 1000);
   
   WPainterPath ticksPath;
+  ticksPath.setOpenSubPathsEnabled( true );
   
   painter.save();
   const WFont oldFont = painter.font();
   const WPen oldPen = painter.pen();
   WFont labelFont = yaxis.labelFont();
-  painter.setFont( labelFont );
+  painter.setFont( labelFont);
   
   for( size_t i = 0; i < nticks; ++i )
   {
     const double yval = ticks[i].u;
     const double ypx = std::floor(mapToDevice(1.0,yval,yaxis.id()).y()) + 0.5;
     
-    const int tickLength = ticks[i].tickLength == MyTickLabel::Long
-                            ? TICK_LENGTH : TICK_LENGTH / 2;
-    
+    const int tickLength = (ticks[i].tickLength == MyTickLabel::Long)
+                            ? ns_major_tick_length : ns_minor_tick_length;
+
     if( ticks[i].tickLength != MyTickLabel::Zero )
     {
       double x = axisStart.x() + (tickPos & Right ? +tickLength : 0);
       const double y = hv(x,ypx).y();
-      ticksPath.moveTo( x, y );
+      ticksPath.moveTo( x, y);
       x = axisStart.x() + (tickPos & Left ? -tickLength : 0);
-      ticksPath.lineTo( x, y );
+      ticksPath.lineTo( x, y);
     }//if( non zero tick length )
     
     const int txtwidth = 200;
@@ -1317,42 +1495,42 @@ void SpectrumChart::renderYAxis( Wt::WPainter &painter,
     
     switch( location )
     {
-      case Wt::Chart::MinimumValue:
-      case Wt::Chart::ZeroValue:
+      case Chart::AxisValue::Minimum:
+      case Chart::AxisValue::Zero:
         labelxpx = axisStart.x() + (tickPos & Left ? -tickLength : 0) - txtwidth - txtPadding;
         labelypx = ypx - txtheight/2;
-        labelAlignFlags = AlignRight | AlignMiddle;
+        labelAlignFlags = AlignmentFlag::Right | AlignmentFlag::Middle;
       break;
         
-      case Wt::Chart::MaximumValue:
+      case Chart::AxisValue::Maximum:
         labelxpx = axisStart.x() + (tickPos & Right ? +tickLength : 0);
         labelypx = ypx - txtheight/2;
-        labelAlignFlags = AlignLeft | AlignMiddle;
+        labelAlignFlags = AlignmentFlag::Left | AlignmentFlag::Middle;
       break;
         
-      case Wt::Chart::BothSides:
+      case Chart::AxisValue::Both:
       {
-        throw runtime_error( "SpectrumChart::renderYAxis(...): Wt::Chart::BothSides not implemented." );
+        throw runtime_error( "SpectrumChart::renderYAxis(...): Chart::AxisValue::Both not implemented.");
         break;
-      }//case Wt::Chart::BothSides:
+      }//case Chart::AxisValue::Both:
     }//switch( location )
     
-    if( (properties & Chart::Labels) && !ticks[i].label.empty() )
+    if( properties.test(Chart::AxisProperty::Labels) && !ticks[i].label.empty() )
     {   
-      painter.setPen( m_textPen );
-      painter.setFont( labelFont );
+      painter.setPen( m_textPen);
+      painter.setFont( labelFont);
       painter.drawText( WRectF(labelxpx, labelypx, txtwidth, txtheight),
                         labelAlignFlags, ticks[i].label);
-      painter.setPen( oldPen );
+      painter.setPen( oldPen);
     }
   }//for( size_t i = 0; i < nticks; ++i )
   
   painter.restore();
-  painter.setFont( oldFont );
-  painter.setPen( oldPen );
+  painter.setFont( oldFont);
+  painter.setPen( oldPen);
   
-  if ((properties & Chart::Line) && !ticksPath.isEmpty() )
-    painter.strokePath( ticksPath, yaxis.pen() );
+  if ((properties.test(Chart::AxisProperty::Line)) && !ticksPath.isEmpty() )
+    painter.strokePath( ticksPath, yaxis.pen());
 }//void renderYAxis(...)
 
 
@@ -1366,38 +1544,39 @@ void SpectrumChart::renderXAxis( Wt::WPainter &painter,
   
   //This function adapted from WChart2DRenderer::renderAxis(...) in order to
   //  make x axis labels always line up nice
+  const WPen oldPen = painter.pen();
   WFont oldFont1 = painter.font();
   WFont labelFont = axis.labelFont();
   painter.setFont(labelFont);
   
   double lineypx = 0;
   enum { Left = 0x1, Right = 0x2, Both = 0x3 } tickPos = Left;
-  AlignmentFlag labelHFlag = AlignLeft;
+  AlignmentFlag labelHFlag = AlignmentFlag::Left;
   
   Chart::AxisValue location = axis.location();
   
   switch( location )
   {
-    case Chart::MinimumValue:
+    case Chart::AxisValue::Minimum:
       tickPos = Left;
-      labelHFlag = AlignTop;
+      labelHFlag = AlignmentFlag::Top;
       lineypx = chartArea().bottom() + 0.5 + axis.margin();
       break;
       
-    case Chart::MaximumValue:
+    case Chart::AxisValue::Maximum:
       tickPos = Right;
-      labelHFlag = AlignBottom;
+      labelHFlag = AlignmentFlag::Bottom;
       lineypx = chartArea().top() - 0.5 - axis.margin();
       break;
       
-    case Chart::ZeroValue:
+    case Chart::AxisValue::Zero:
       tickPos = Both;
-      labelHFlag = AlignTop;
-      lineypx = std::floor(map(0, 0, Chart::YAxis).y()) + 0.5;
+      labelHFlag = AlignmentFlag::Top;
+      lineypx = std::floor(map(0, 0, Chart::Axis::Y1).y()) + 0.5;
       break;
       
-    case Wt::Chart::BothSides:
-      throw runtime_error( "SpectrumChart::renderXAxis(...): Wt::Chart::BothSides not implemented." );
+    case Chart::AxisValue::Both:
+      throw runtime_error( "SpectrumChart::renderXAxis(...): Chart::AxisValue::Both not implemented.");
       break;
   }//switch( location_[axis.id()] )
   
@@ -1420,33 +1599,38 @@ void SpectrumChart::renderXAxis( Wt::WPainter &painter,
   double maxxpx = mapToDevice(axis.maximum(),0).x();
   
   {
-    if( properties & Chart::Line )
+    if( properties.test(Chart::AxisProperty::Line) )
     {
-      painter.setPen( axis.pen() );
-      const WPointF begin = hv( minxpx, lineypx );
-      const WPointF end = hv( maxxpx, lineypx );
+      painter.setPen( axis.pen());
+      const WPointF begin = hv( minxpx, lineypx);
+      const WPointF end = hv( maxxpx, lineypx);
       painter.drawLine(begin, end);
     }
     
-    const double titlewidthpx = 10.0*axis.title().narrow().size();
-    
+    // (A few pixels of slack: a measured width can be a little short of what the browser draws.)
+    const double titlewidthpx = SpectrumChartImage::textWidth( painter, axis.title(), axis.titleFont() ) + 4.0;
+
     WPainterPath ticksPath;
-    
+    ticksPath.setOpenSubPathsEnabled( true );
+
     std::vector<MyTickLabel> ticks;
-    getXAxisLabelTicks( this, axis, ticks );
-    
-    const int TICK_LENGTH = 5;
-    
-    const size_t nticks = std::min( int(ticks.size()), 1000 );
-    
+    getXAxisLabelTicks( this, axis, ticks);
+
+    const size_t nticks = std::min( int(ticks.size()), 1000);
+
+    // The last label is left off if it would run past the right of the chart, as in SpectrumChartD3.js
+    size_t last_label_index = nticks;
+    for( size_t i = 0; i < nticks; ++i )
+      last_label_index = ticks[i].label.empty() ? last_label_index : i;
+
     for( size_t i = 0; i < nticks; ++i )
     {
       const double d = ticks[i].u;
       const double dd = std::floor(mapToDevice(d,0).x()) + 0.5;
-      
-      const int tickLength = ticks[i].tickLength == MyTickLabel::Long
-      ? TICK_LENGTH : TICK_LENGTH / 2;
-      
+
+      const int tickLength = (ticks[i].tickLength == MyTickLabel::Long)
+                              ? ns_major_tick_length : ns_minor_tick_length;
+
       const Chart::AxisValue location = axis.location();
       
       if( ticks[i].tickLength != MyTickLabel::Zero )
@@ -1458,30 +1642,30 @@ void SpectrumChart::renderXAxis( Wt::WPainter &painter,
       WPointF labelPos;
       switch( location )
       {
-        case Wt::Chart::MinimumValue:
-        case Wt::Chart::ZeroValue:
+        case Chart::AxisValue::Minimum:
+        case Chart::AxisValue::Zero:
           labelPos = WPointF(dd, lineypx + tickLength);
           break;
           
-        case Wt::Chart::MaximumValue:
+        case Chart::AxisValue::Maximum:
           labelPos = WPointF(dd, lineypx - tickLength);
           break;
           
-        case Wt::Chart::BothSides:
-          throw runtime_error( "SpectrumChart::renderXAxis(...): Wt::Chart::BothSides not implemented." );
+        case Chart::AxisValue::Both:
+          throw runtime_error( "SpectrumChart::renderXAxis(...): Chart::AxisValue::Both not implemented.");
           break;
       }//switch( location )
       
-      if( (properties & Chart::Labels) && !ticks[i].label.empty() )
+      if( properties.test(Chart::AxisProperty::Labels) && !ticks[i].label.empty() )
       {
         WFlags<AlignmentFlag> labelFlags = labelHFlag;
         
         if (axis.labelAngle() == 0)
-          labelFlags |= AlignCenter;
+          labelFlags |= AlignmentFlag::Center;
         else if (axis.labelAngle() > 0)
-          labelFlags |= AlignRight;
+          labelFlags |= AlignmentFlag::Right;
         else
-          labelFlags |= AlignLeft;
+          labelFlags |= AlignmentFlag::Left;
         
         bool drawText = true;
         
@@ -1489,58 +1673,85 @@ void SpectrumChart::renderXAxis( Wt::WPainter &painter,
         if( m_compactAxis )
         {
           const double titlestartpx = (chartArea().right() - titlewidthpx);
-          const double labelwidthpx = 10.0*ticks[i].label.toUTF8().size();
-          const double labelendpx = labelPos.x() + 0.5*labelwidthpx;
+          const double labelwidthpx = SpectrumChartImage::textWidth( painter, ticks[i].label, axis.labelFont() );
+          const double labelendpx = labelPos.x() + 0.5*labelwidthpx + 4.0;
           drawText = (labelendpx < titlestartpx);
-        }//if( m_compactAxis )
+        }else if( i == last_label_index )
+        {
+          const double labelendpx = labelPos.x()
+                       + 0.5*SpectrumChartImage::textWidth( painter, ticks[i].label, axis.labelFont() );
+          drawText = ((labelendpx - 10.0) <= chartArea().right());
+        }//if( m_compactAxis ) / else
         
         if( drawText )
         {
           const int margin = m_compactAxis ? 0 : 3;
-          labelRender( painter, ticks[i].label,
-                      labelPos, black, labelFlags, axis.labelAngle(), margin );
-        }//if( labelRender )
+          renderLabel( painter, ticks[i].label, labelPos, labelFlags, axis.labelAngle(), margin );
+        }//if( drawText )
       }//if( draw label text )
     }//for( size_t i = 0; i < nticks; ++i )
     
-    if( properties & Chart::Line )
+    if( properties.test(Chart::AxisProperty::Line) )
+    {
       painter.strokePath(ticksPath, axis.pen());
-    
-    if( (properties & Chart::Labels) && !axis.title().empty() )
+
+      // An arrow at the right end of the axis, when there is more data to the right, as
+      //  SpectrumChartD3.js does
+      const SpectrumDataModel * const m = spectrum_model( *this );
+      const shared_ptr<const Measurement> xhist = m ? m->histUsedForXAxis() : nullptr;
+      const double data_max = (xhist && xhist->num_gamma_channels()) ? xhist->gamma_energy_max() : 0.0;
+      if( (location == Chart::AxisValue::Minimum) && (plotAreaPadding(Side::Right) >= 9)
+          && (data_max > (axis.maximum() + 1.0E-6*fabs(data_max))) )
+      {
+        WPainterPath arrow;
+        arrow.moveTo( maxxpx + 2.0, lineypx - 3.0 );
+        arrow.lineTo( maxxpx + 2.0, lineypx + 8.0 );
+        arrow.lineTo( maxxpx + 8.0, lineypx + 2.0 );
+        arrow.closeSubPath();
+        painter.save();
+        painter.setPen( axis.pen() );
+        painter.setBrush( WBrush( axis.pen().color() ) );
+        painter.drawPath( arrow );
+        painter.restore();
+      }//if( there is data past the right of the chart )
+    }//if( properties.test(Chart::AxisProperty::Line) )
+
+    if( properties.test(Chart::AxisProperty::Labels) && !axis.title().empty() )
     {
       WFont oldFont2 = painter.font();
       WFont titleFont = axis.titleFont();
       painter.setFont(titleFont);
-      
+
       //Normal mode is vertical
-      const bool vertical = orientation() == Vertical;
-      
+      const bool vertical = orientation() == Orientation::Vertical;
+
       if( m_compactAxis && vertical )
       {
         const WPen oldpen = painter.pen();
         const WBrush oldbrush = painter.brush();
-        painter.setBrush( m_chartMarginBrush );
-        painter.setPen( WPen(Wt::GlobalColor::transparent) );
+        painter.setBrush( m_chartMarginBrush);
+        painter.setPen( WPen(Wt::StandardColor::Transparent));
         const double fontheight = titleFont.sizeLength().toPixels();
         const WString &title = axis.title();
-        const WPointF pos(chartArea().right() - titlewidthpx, lineypx + TICK_LENGTH );
+        const WPointF pos(chartArea().right() - titlewidthpx, lineypx + ns_major_tick_length);
+
+        const double x = pos.x(), y = lineypx + ns_major_tick_length, h = fontheight + 1;
+        painter.drawRect( x, y, titlewidthpx, h);
+        painter.setPen( oldpen);
+        painter.setBrush( oldbrush);
         
-        const double x = pos.x(), y = lineypx + TICK_LENGTH, h = fontheight + 1;
-        painter.drawRect( x, y, titlewidthpx, h );
-        painter.setPen( oldpen );
-        painter.setBrush( oldbrush );
-        
-        labelRender( painter, title, pos, m_textPen.color(), AlignTop | AlignLeft, 0, 0 );
+        renderLabel( painter, title, pos, AlignmentFlag::Top | AlignmentFlag::Left, 0, 0 );
       }else
       {
+        // Just below the tick labels
+        const double label_height = axis.labelFont().sizeLength( 12 ).toPixels();
+        const double title_y = lineypx + ns_major_tick_length + 3 + label_height + 2;
         if( vertical )
-          labelRender( painter, axis.title(),
-                      WPointF(chartArea().center().x(), lineypx + 22),
-                      m_textPen.color(), AlignTop | AlignCenter, 0, 0 );
+          renderLabel( painter, axis.title(), WPointF(chartArea().center().x(), title_y),
+                       AlignmentFlag::Top | AlignmentFlag::Center, 0, 0 );
         else
-          labelRender( painter, axis.title(),
-                      WPointF(chartArea().right(), lineypx),
-                      m_textPen.color(), AlignTop | AlignLeft, 0, 8 );
+          renderLabel( painter, axis.title(), WPointF(chartArea().right(), lineypx),
+                       AlignmentFlag::Top | AlignmentFlag::Left, 0, 8 );
       }
       
       painter.setFont(oldFont2);
@@ -1548,6 +1759,7 @@ void SpectrumChart::renderXAxis( Wt::WPainter &painter,
   }
   
   painter.setFont(oldFont1);
+  painter.setPen( oldPen );
 }//void renderXAxis(...)
 
 
@@ -1562,10 +1774,10 @@ bool SpectrumChart::isLargeEnough( Wt::WPainter &painter ) const
 {
   const double width  = painter.viewPort().width();
   const double height = painter.viewPort().height();
-  const int wpadding  = plotAreaPadding(Left)
-                        + plotAreaPadding(Right);
-  const int hpadding  = plotAreaPadding(Top)
-                        + plotAreaPadding(Bottom);
+  const int wpadding  = plotAreaPadding(Side::Left)
+                        + plotAreaPadding(Side::Right);
+  const int hpadding  = plotAreaPadding(Side::Top)
+                        + plotAreaPadding(Side::Bottom);
  
   if( (height-hpadding) < 50 )
     return false;
@@ -1581,57 +1793,37 @@ void SpectrumChart::iterateSpectrum( SpectrumRenderIterator *iterator,
                                      WPainter &painter ) const
 {
   using namespace Wt::Chart;
-#if( WT_VERSION >= 0x3030800 )
-  const vector<WDataSeries*> seriesv = series();
-  series();
-#else
-  const std::vector<WDataSeries> &seriesv = series();
-#endif
+  const auto &seriesv = series();
   //  unsigned rows = m_model ? m_model->rowCount() : 0;
   
   
-#if( WT_VERSION < 0x3030600 )
-  SpectrumDataModel *m = dynamic_cast<SpectrumDataModel *>( model() );
-#else
-  auto proxyModel = dynamic_cast<Wt::Chart::WStandardChartProxyModel *>( model() );
-  SpectrumDataModel *m = dynamic_cast<SpectrumDataModel *>( proxyModel ? proxyModel->sourceModel() : nullptr );
-  assert( m );
-#endif
-  
-  
-  const int nrow = (!!m ? m->rowCount() : 0);
-  
+  SpectrumDataModel * const m = spectrum_model( *this );
+  assert( m);
+
+
+  if( !m )
+    return;
+
+  const int nrow = m->rowCount();
+
   for( unsigned g = 0; g < seriesv.size(); ++g )
   {
-#if( WT_VERSION >= 0x3030800 )
     if( seriesv[g]->isHidden() )
       continue;
-#else
-    if( seriesv[g].isHidden() )
-      continue;
-#endif
-    
+
     const int endSeries = g, startSeries = g;
     int i = startSeries;
-    
+
     for( ; ; )
     {
-#if( WT_VERSION >= 0x3030800 )
       WDataSeries &series = *seriesv[i];
-#else
-      const WDataSeries &series = seriesv[i];
-#endif
-     
-      bool doSeries = iterator->startSeries( series, 0.0, 1, 0 );
-      
-      
-      
-      //should consider if (pxPerBin > 3*penWidth)
-      
+
+      const bool doSeries = iterator->startSeries( series, 0.0, 1, 0);
+
       if( doSeries )
       {
         for( int currentXSegment = 0;
-            currentXSegment < axis(XAxis).segmentCount();
+            currentXSegment < axis(Chart::Axis::X).segmentCount();
             ++currentXSegment)
         {
           for( int currentYSegment = 0;
@@ -1646,25 +1838,13 @@ void SpectrumChart::iterateSpectrum( SpectrumRenderIterator *iterator,
             const double minx = mapFromDevice( WPointF(minXPx,0.0) ).x();
             const double maxx = mapFromDevice( WPointF(maxXPx,0.0) ).x();
             
-            int minRow = (!!m ? m->findRow( minx ) : 0);
-            int maxRow = (!!m ? m->findRow( maxx ) : 0);
-            
-            if( minRow == maxRow )
+            // The rows in view (even if just part of one row is)
+            const int minRow = std::max( m->findRow( minx ), 0 );
+            const int maxRow = std::min( m->findRow( maxx ), nrow - 1 );
+            if( (nrow < 1) || (minRow > maxRow) )
               continue;
-            
-            minRow = std::max( minRow, 0 );
-            maxRow = std::min( maxRow, nrow-1 );
-            
-            const double pxPerBin = ((maxXPx-minXPx) / (maxRow - minRow));
-            const double penWidth = series.pen().width().toPixels();
-#if( IOS || ANDROID )
-            const bool drawHist = (pxPerBin > 2.0*penWidth);
-#else
-            const bool drawHist = (pxPerBin > penWidth);
-#endif
-//            cerr << "pxPerBin=" << pxPerBin << ", penWidth=" << penWidth << endl;
-            
-            iterator->startSegment( currentXSegment, currentYSegment, csa );
+
+            iterator->startSegment( currentXSegment, currentYSegment, csa);
             
             painter.save();
             WPainterPath clipPath;
@@ -1678,26 +1858,20 @@ void SpectrumChart::iterateSpectrum( SpectrumRenderIterator *iterator,
               if( c == -1 )
                 c = XSeriesColumn();
               const int column = series.modelColumn();
-              const WModelIndex xIndex = m->index( row, c );
-              const WModelIndex yIndex = m->index( row, column );
+              const WModelIndex xIndex = m->index( row, c);
+              const WModelIndex yIndex = m->index( row, column);
               
               if( !yIndex.isValid() || !xIndex.isValid() )
                 continue;
               
-              const double y = asNumber( m->data(yIndex) );
-              
-              if( !drawHist )
-              {
-                const double x = asNumber( m->data(xIndex) );
-                iterator->newValue( series, x, y, 0, xIndex, yIndex );
-              }else
-              {
-                //should consider if (pxPerBin > 3*penWidth)
-                const double x_start = m->rowLowEdge( xIndex.row() );
-                const double x_end = x_start + m->rowWidth( xIndex.row() );
-                iterator->newValue( series, x_start, y, 0, xIndex, yIndex );
-                iterator->newValue( series, x_end, y, 0, xIndex, yIndex );
-              }//if( pxPerBin < 3.0 )
+              const double y = asNumber( m->data(yIndex));
+
+              // Drawn as a histogram (stair steps), as SpectrumChartD3.js does; the rebin
+              //  factor should keep channels at least a pixel wide (see displayRebinFactor(...)).
+              const double x_start = m->rowLowEdge( xIndex.row());
+              const double x_end = x_start + m->rowWidth( xIndex.row());
+              iterator->newValue( series, x_start, y, 0, xIndex, yIndex);
+              iterator->newValue( series, x_end, y, 0, xIndex, yIndex);
             }//for( unsigned row = 0; row < rows; ++row )
             
             iterator->endSegment();
@@ -1733,84 +1907,52 @@ void SpectrumChart::iterateSpectrum( SpectrumRenderIterator *iterator,
 
 
 
-/*
- * See also: http://www.webtoolkit.eu/wt/blog/2010/03/02/javascript_that_is_c__
- */
-#define INLINE_JAVASCRIPT(...) #__VA_ARGS__
-
-SpectrumChart::SpectrumChart( Wt::WContainerWidget *parent )
-: Wt::Chart::WCartesianChart( parent ),
+SpectrumChart::SpectrumChart()
+: Wt::Chart::WCartesianChart(),
   m_widthInPixels( 0 ),
   m_heightInPixels ( 0 ),
-  m_peakModel( NULL ),
+  m_peakModel( nullptr ),
   m_defaultPeakColor( ns_default_peakFillColor ),
   m_occupiedMarkerColor( ns_default_occupiedTimeColor ),
   m_timeHighlightColors{ ns_defaultTimeHighlightColors[0], ns_defaultTimeHighlightColors[1], ns_defaultTimeHighlightColors[2] },
-  m_legend( NULL ),
   m_legendType( SpectrumChart::NoLegend ),
-  m_legendNeedsRender( true ),
-  m_paintedLegendWidth(-100.0f),
+  m_legendShowsTitles( false ),
+  m_legendTitles{},
+  m_compactLegend( false ),
   m_xAxisUnits( SpectrumChart::kUndefinedUnits ),
   m_compactAxis( false ),
+  m_xAxisMinLabelSpacing( 50.0 ),
   m_textInMiddleOfChart(),
   m_verticalLinesShowing( false ),
   m_horizontalLinesShowing( false )
 {
-  addStyleClass( "SpectrumChart" );
+  addStyleClass( "SpectrumChart");
   
   //Using ScatterPlot instead of CategoryChart since the value of the templates
   //  are reported as the sum of the templates of lower series index than,
   //  and including itself (Chart::ScatterPlot does not support stackings)
-  setType( Chart::ScatterPlot );
-  //m_chart->axis(Chart::XAxis).setLabelFormat( "%.2f" );
-  axis(Chart::XAxis).setScale( Chart::LinearScale );
-  axis(Chart::YAxis).setLabelFormat( "%.3g" );
+  setType( Chart::ChartType::Scatter);
+  //m_chart->axis(Chart::Axis::X).setLabelFormat( "%.2f");
+  axis(Chart::Axis::X).setScale( Chart::AxisScale::Linear);
   
-  for( PeakLabels label = PeakLabels(0);
-       label < kNumPeakLabels; label = PeakLabels(label+1) )
+  for( int label = 0; label < static_cast<int>(PeakLabelType::NumPeakLabels); ++label )
   {
     m_peakLabelsToShow[label] = false;
-    m_peakLabelsColors[label] = (0xFF << 24);  //black with alpha=255
+    m_peakLabelsColors[label] = 0;  //i.e., use the text color
   }//for( loop over all labels )
   
-//  setLayoutSizeAware( false );
+//  setLayoutSizeAware( false);
   
-  axis(Chart::XAxis).setMinimum( 0.0 );
-  axis(Chart::XAxis).setMaximum( 3000.0 );
+  axis(Chart::Axis::X).setMinimum( 0.0);
+  axis(Chart::Axis::X).setMaximum( 3000.0);
 }//SpectrumChart( constructor )
 
 
-//void SpectrumChart::handleClick( Wt::WMouseEvent e )
-//{
-//  cerr << "Was clicked" << endl;
-  //Wt-popup PopupDivMenu wt-no-reparent Wt-popupmenu Wt-outset
-  //Wt-popup Wt-popupmenu Wt-outset
-//  WPoint p( e.window().x, e.window().y );
-//  m_rightClickMenu->setHidden( false );
-//  m_rightClickMenu->popup( p );
-  
-//  string js = INLINE_JAVASCRIPT(
-//  var fcn = function(id,x,y){
-//    var e = Wt.WT.getElement(id);
-//    e.style['left'] = x + 'px';
-//    e.style['top'] = y + 'px';
-//  }; );
-//  js += " fcn('" + m_rightClickMenu->id() + "',"
-//        + std::to_string(e.window().x) + ","
-//        + std::to_string(e.window().y) + ");";
-//  doJavaScript( js );
-//}
-
 SpectrumChart::~SpectrumChart()
 {
-  if( m_legend )
-  {
-    delete m_legend;
-    m_legend = 0;
-  }
 }//~SpectrumChart()
 
-void SpectrumChart::setPeakLabelColor( SpectrumChart::PeakLabels label,
+void SpectrumChart::setPeakLabelColor( PeakLabelType label,
                                        uint32_t red, uint32_t green,
                                        uint32_t blue, uint32_t alpha )
 {
@@ -1823,19 +1965,19 @@ void SpectrumChart::setPeakLabelColor( SpectrumChart::PeakLabels label,
   blue  = (blue << 16);
   alpha = (alpha << 24);
   
-  m_peakLabelsColors[label] = (red | green | blue | alpha);
+  m_peakLabelsColors[static_cast<int>(label)] = (red | green | blue | alpha);
 }//void setPeakLabelColor(...)
 
 
-void SpectrumChart::setShowPeakLabel( SpectrumChart::PeakLabels label, bool show )
+void SpectrumChart::setShowPeakLabel( PeakLabelType label, bool show )
 {
-  m_peakLabelsToShow[label] = show;
+  m_peakLabelsToShow[static_cast<int>(label)] = show;
 }//void setShowPeakLabel(...)
 
 
-bool SpectrumChart::showingPeakLabel( SpectrumChart::PeakLabels label ) const
+bool SpectrumChart::showingPeakLabel( PeakLabelType label ) const
 {
-  return m_peakLabelsToShow[label];
+  return m_peakLabelsToShow[static_cast<int>(label)];
 }
 
 void SpectrumChart::peakModelDataChanged( const WModelIndex &topLeft,
@@ -1849,41 +1991,49 @@ void SpectrumChart::peakModelDataChanged( const WModelIndex &topLeft,
       || left >= PeakModel::kUserLabel
       || right >= PeakModel::kUserLabel )
   {
-    update( WFlags<PaintFlag>(0) );
+    update( Wt::WFlags<PaintFlag>{});
   }else if( left <= PeakModel::kPhotoPeakEnergy )
   {
   }
-  else if( (left == PeakModel::kUserLabel && m_peakLabelsToShow[kShowPeakUserLabel])
-          || (left == PeakModel::kIsotope && m_peakLabelsToShow[kShowPeakNuclideLabel])
-          || (left == PeakModel::kPhotoPeakEnergy && m_peakLabelsToShow[kShowPeakNuclideEnergies])  )
+  else if( (left == PeakModel::kUserLabel && showingPeakLabel( PeakLabelType::ShowPeakUserLabel ))
+          || (left == PeakModel::kIsotope && showingPeakLabel( PeakLabelType::ShowPeakNuclideLabel ))
+          || (left == PeakModel::kPhotoPeakEnergy && showingPeakLabel( PeakLabelType::ShowPeakNuclideEnergies ))  )
   {
     //This next statment is poorly formed, and only catches if a single data thingy
     //  is changed - I'll fix this at some point when I'm not so tired
-    update( WFlags<PaintFlag>(0) );
+    update( Wt::WFlags<PaintFlag>{});
   }
 }//void peakModelDataChanged(...)
 
 
-void SpectrumChart::setPeakModel( PeakModel *model )
+void SpectrumChart::setPeakModel( std::shared_ptr<PeakModel> model )
 {
   if( m_peakModel )
     throw runtime_error( "SpectrumChart::setPeakModel(...): a model has "
-                         "already been set" );
-  
+                         "already been set");
+
   if( !model )
-    throw runtime_error( "SpectrumChart::setPeakModel(...): invalid input model" );
-  
-  m_peakModel = model;
-  
+    throw runtime_error( "SpectrumChart::setPeakModel(...): invalid input model");
+
+  // Co-own the model for as long as this chart references it (no dangling `PeakModel*`).
+  m_peakModel = std::move( model );
+
   //Note that if you first remove rows from m_peakModel, then add some, then
   //  modify some data, all within one server callback, this will all only
   //  cause one update to be pushed to the user
-  m_peakModel->dataChanged().connect( boost::bind( &SpectrumChart::peakModelDataChanged, this,
-                                                  boost::placeholders::_1,
-                                                  boost::placeholders::_2 ) );
-  m_peakModel->rowsRemoved().connect( boost::bind( &SpectrumChart::update, this, WFlags<PaintFlag>(0) ) );
-  m_peakModel->rowsInserted().connect( boost::bind( &SpectrumChart::update, this, WFlags<PaintFlag>(0) ) );
-}//void setPeakModel( PeakModel *model )
+  m_peakModel->dataChanged().connect( this, [this]( const Wt::WModelIndex &a1, const Wt::WModelIndex &a2 ){
+    peakModelDataChanged( a1, a2);
+  });
+  m_peakModel->rowsRemoved().connect( this, [this]( const Wt::WModelIndex &, int, int ){ update(); } );
+  m_peakModel->rowsInserted().connect( this, [this]( const Wt::WModelIndex &, int, int ){ update(); } );
+}//void setPeakModel( std::shared_ptr<PeakModel> model )
+
+
+void SpectrumChart::setPeaks( std::shared_ptr<const std::deque<std::shared_ptr<const PeakDef>>> peaks )
+{
+  m_peaks = std::move( peaks );
+  update();
+}//void setPeaks(...)
 
 
 void SpectrumChart::setXAxisUnits( SpectrumChart::XAxisUnits units )
@@ -1899,21 +2049,21 @@ SpectrumChart::XAxisUnits SpectrumChart::xAxisUnits() const
 
 void SpectrumChart::showGridLines( const bool draw )
 {
-  Chart::WCartesianChart::axis(Chart::XAxis).setGridLinesEnabled( draw );
-  Chart::WCartesianChart::axis(Chart::YAxis).setGridLinesEnabled( draw );
+  Chart::WCartesianChart::axis(Chart::Axis::X).setGridLinesEnabled( draw);
+  Chart::WCartesianChart::axis(Chart::Axis::Y1).setGridLinesEnabled( draw);
   update(); //force re-render
 }//void showGridLines( const bool draw )
 
 void SpectrumChart::showVerticalLines( const bool draw )
 {
-  Chart::WCartesianChart::axis(Chart::XAxis).setGridLinesEnabled( draw );
+  Chart::WCartesianChart::axis(Chart::Axis::X).setGridLinesEnabled( draw);
   update(); //force re-render
   m_verticalLinesShowing = draw;
 }
 
 void SpectrumChart::showHorizontalLines( const bool draw )
 {
-  Chart::WCartesianChart::axis(Chart::YAxis).setGridLinesEnabled( draw );
+  Chart::WCartesianChart::axis(Chart::Axis::Y1).setGridLinesEnabled( draw);
   update(); //force re-render
   m_horizontalLinesShowing = draw;
 }
@@ -1931,14 +2081,14 @@ bool SpectrumChart::horizontalLinesShowing() const
 
 Wt::WLength SpectrumChart::paintedHeight() const
 {
-  return WLength( m_heightInPixels, WLength::Pixel );
+  return WLength( m_heightInPixels, WLength::Unit::Pixel);
 }//Wt::WLength paintedHeight() const
 
 
 
 Wt::WLength SpectrumChart::paintedWidth() const
 {
-  return WLength( m_widthInPixels, WLength::Pixel );
+  return WLength( m_widthInPixels, WLength::Unit::Pixel);
 }//Wt::WLength paintedWidth() const
 
 
@@ -1958,12 +2108,24 @@ void SpectrumChart::setCompactAxis( const bool compact )
   if( m_compactAxis == compact )
     return;
   
-  const int old_pad = plotAreaPadding(Wt::Bottom);
+  const int old_pad = plotAreaPadding(Side::Bottom);
   const int new_pad = std::max(old_pad + (compact ? -1 : 1)*17, 0);
   
   m_compactAxis = compact;
-  setPlotAreaPadding( new_pad, Bottom );
+  setPlotAreaPadding( new_pad, Side::Bottom);
 }
+
+void SpectrumChart::setXAxisMinimumLabelSpacing( const double pixels )
+{
+  m_xAxisMinLabelSpacing = std::max( pixels, 1.0 );
+}
+
+
+double SpectrumChart::xAxisMinimumLabelSpacing() const
+{
+  return m_xAxisMinLabelSpacing;
+}
+
 
 bool SpectrumChart::isAxisCompacted() const
 {
@@ -1986,19 +2148,19 @@ void SpectrumChart::setTimeHighLightRegions( const vector< pair<double,double> >
   vector< HighlightRegion > tokeep;
   for( size_t i = 0; i < m_highlights.size(); ++i )
     if( m_highlights[i].hash != size_t(type) )
-      tokeep.push_back( m_highlights[i] );
+      tokeep.push_back( m_highlights[i]);
   
   for( size_t i = 0; i < p.size(); ++i )
   {
     HighlightRegion region;
-    region.lowerx = static_cast<float>( p[i].first );
-    region.upperx = static_cast<float>( p[i].second );
+    region.lowerx = static_cast<float>( p[i].first);
+    region.upperx = static_cast<float>( p[i].second);
     region.color = color;
     region.hash = size_t(type);
-    tokeep.push_back( region );
+    tokeep.push_back( region);
   }
   
-  tokeep.swap( m_highlights );
+  tokeep.swap( m_highlights);
 }//void setTimeHighLightRegions( vector< pair<double,double> > )
 
 
@@ -2015,11 +2177,11 @@ void SpectrumChart::setOccupancyRegions( const std::vector< std::pair<double,dou
   for( const auto &pe : p )
   {
     HighlightRegion region;
-    region.lowerx = static_cast<float>( pe.first );
-    region.upperx = static_cast<float>( pe.second );
+    region.lowerx = static_cast<float>( pe.first);
+    region.upperx = static_cast<float>( pe.second);
     region.color = m_occupiedMarkerColor;
     region.hash = 0;//size_t(type);
-    m_occupancy_regions.push_back( region );
+    m_occupancy_regions.push_back( region);
   }
 }//void setOccupancyRegions(...)
 
@@ -2034,7 +2196,7 @@ bool SpectrumChart::removeDecorativeHighlightRegion( size_t hash )
   {
     if( m_highlights[i].hash == hash )
     {
-      m_highlights.erase( m_highlights.begin() + i );
+      m_highlights.erase( m_highlights.begin() + i);
       return true;
     }
   }
@@ -2052,19 +2214,19 @@ size_t SpectrumChart::addDecorativeHighlightRegion( const float lowerx,
   region.upperx = upperx;
   region.color = color;
   region.hash = 0;
-  boost::hash_combine( region.hash, lowerx );
-  boost::hash_combine( region.hash, upperx );
-  boost::hash_combine( region.hash, color.red() );
-  boost::hash_combine( region.hash, color.green() );
-  boost::hash_combine( region.hash, color.blue() );
-  boost::hash_combine( region.hash, color.alpha() );
+  boost::hash_combine( region.hash, lowerx);
+  boost::hash_combine( region.hash, upperx);
+  boost::hash_combine( region.hash, color.red());
+  boost::hash_combine( region.hash, color.green());
+  boost::hash_combine( region.hash, color.blue());
+  boost::hash_combine( region.hash, color.alpha());
   
   if( region.hash <= 2 )
     region.hash += 3;
   
   //should in principle check for collision, but whatever
   
-  m_highlights.push_back( region );
+  m_highlights.push_back( region);
   
   return region.hash;
 }//void addDecorativeHighlightRegion(...)
@@ -2073,23 +2235,14 @@ size_t SpectrumChart::addDecorativeHighlightRegion( const float lowerx,
 
 void SpectrumChart::setXAxisRange( const double x1, const double x2 )
 {
-  const double xrange = x2 - x1;
-  
-  axis(Chart::XAxis).setRange( x1, x2 );
-  
-  //These labels dont
-  if( xrange < 1.0 )
-    axis(Chart::XAxis).setLabelFormat( "%.2f" );
-  else if( xrange < 10.0 )
-    axis(Chart::XAxis).setLabelFormat( "%.1f" );
-  else
-    axis(Chart::XAxis).setLabelFormat( "%.0f" );
+  // (labels are formatted according to the range; see getXAxisLabelTicks(...))
+  axis(Chart::Axis::X).setRange( x1, x2);
 }//void setXAxisRange()
 
 
 void SpectrumChart::setYAxisRange( const double y1, const double y2 )
 {
-  axis(Chart::OrdinateAxis).setRange( y1, y2 );
+  axis(Chart::Axis::Ordinate).setRange( y1, y2);
 }//void setYAxisRange()
 
 
@@ -2098,37 +2251,32 @@ void SpectrumChart::setYAxisRange( const double y1, const double y2 )
 //      range), therefore you should call setAutoYAxisRange()
 void SpectrumChart::setAutoXAxisRange()
 {
-//  axis(Chart::XAxis).setAutoLimits( Chart::MinimumValue | Chart::MaximumValue );
+//  axis(Chart::Axis::X).setAutoLimits( Chart::AxisValue::Minimum | Chart::AxisValue::Maximum);
   //XXX
   //  WAxis doesnt immediately recalculate X and Y axis ranges when
   //  setAutoXAxisRange() and setAutoYAxisRange() are called, therefore
   //  we will set our own limits as an approximation, so
-  //  that any function that calls axis(Chart::XAxis).minimum()/maximum()
+  //  that any function that calls axis(Chart::Axis::X).minimum()/maximum()
   //  before the range is computer by Wt, will at least approximately get
   //  the correct range...  you probably want to call setAutoYAxisRange()
   //  as well.
   //  Doing this means it's neccasary to re-call setAutoXAxisRange()
   //  whenever you load new data
-#if( WT_VERSION < 0x3030600 )
-  SpectrumDataModel *theModel = dynamic_cast<SpectrumDataModel *>( model() );
-#else
-  auto proxyModel = dynamic_cast<Wt::Chart::WStandardChartProxyModel *>( model() );
-  SpectrumDataModel *theModel = dynamic_cast<SpectrumDataModel *>( proxyModel ? proxyModel->sourceModel() : nullptr );
+  SpectrumDataModel * const theModel = spectrum_model( *this );
   assert( theModel );
-#endif
   
   if( theModel )
   {
     std::shared_ptr<const Measurement> axisH = theModel->histUsedForXAxis();
     if( axisH )
     {
-      float xmin = min( 0.0f, axisH->gamma_energy_min() );
+      float xmin = min( 0.0f, axisH->gamma_energy_min());
       float xmax = axisH->gamma_energy_max();
-      setXAxisRange( xmin, xmax );
+      setXAxisRange( xmin, xmax);
     }//if( axisH )
   }else
   {
-    axis(Chart::XAxis).setAutoLimits( Chart::MinimumValue | Chart::MaximumValue );
+    axis(Chart::Axis::X).setAutoLimits( Chart::AxisValue::Minimum | Chart::AxisValue::Maximum);
   }//if( theModel is a SpectrumDataModel ) / else
 }//void setAutoXAxisRange()
 
@@ -2137,26 +2285,27 @@ void SpectrumChart::yAxisRangeFromXRange( const double x0, const double x1,
                                           double &y0, double &y1 )
 {
   y0 = y1 = 0.0;
-#if( WT_VERSION < 0x3030600 )
-  SpectrumDataModel *theModel = dynamic_cast<SpectrumDataModel *>( model() );
-#else
-  auto proxyModel = dynamic_cast<Wt::Chart::WStandardChartProxyModel *>( model() );
-  SpectrumDataModel *theModel = dynamic_cast<SpectrumDataModel *>( proxyModel ? proxyModel->sourceModel() : nullptr );
+  SpectrumDataModel * const theModel = spectrum_model( *this );
   assert( theModel );
-#endif
   
   if( !theModel )
     throw runtime_error( "SpectrumChart::setAutoXAxisRange(): warning, you "
                          "should only use the SpectrumChart class with a "
-                         "SpectrumChart!" );
+                         "SpectrumChart!");
   
-  theModel->yRangeInXRange( x0, x1, y0, y1 );
+  double min_non_zero = 0.0;
+  theModel->yRangeInXRange( x0, x1, y0, y1, &min_non_zero );
     
-  if( axis(Chart::OrdinateAxis).scale() == Chart::LogScale )
+  if( axis(Chart::Axis::Ordinate).scale() == Chart::AxisScale::Log )
   {
     //Specify the (approx) fraction of the chart that the scale should extend
     //  past where the data where hit.
     const double yfractop = 0.05, yfracbottom = 0.025;
+
+    // As SpectrumChartD3.js: if the data never reaches 1.0, base the minimum on the smallest
+    //  non-zero value, rather than always going down to 0.1.
+    if( (y0 <= 0.0) && (min_non_zero > 0.0) && (min_non_zero < 0.1) && (y1 < 1.0) )
+      y0 = 0.5*min_non_zero;
     
     const double y0Intitial = ((y0<=0.0) ? 0.1 : y0);
     double y1Intitial = ((y1<=0.0) ? 1.0 : y1);
@@ -2169,12 +2318,12 @@ void SpectrumChart::yAxisRangeFromXRange( const double x0, const double x1,
     const double logLowerY = ((y0<=0.0) ? -1.0 : (logY0 - yfracbottom*(logY1-logY0)));
     const double logUpperY = logY1 + yfractop*(logY1-logY0);
     
-    const double ylower = std::pow( 10.0, logLowerY );
-    const double yupper = std::pow( 10.0, logUpperY );
+    const double ylower = std::pow( 10.0, logLowerY);
+    const double yupper = std::pow( 10.0, logUpperY);
     
     y0 = ((y0<=0.0) ? 0.1 : ylower);
     y1 = ((y1<=0.0) ? 1.0 : yupper);
-  }else //if( axis(Chart::YAxis).scale() == Chart::LinearScale )
+  }else //if( axis(Chart::Axis::Y1).scale() == Chart::AxisScale::Linear )
   {
     y0 = ((y0 <= 0.0) ? 1.1*y0 : 0.9*y0);
     y1 = 1.1*y1;
@@ -2185,15 +2334,15 @@ void SpectrumChart::yAxisRangeFromXRange( const double x0, const double x1,
 void SpectrumChart::setAutoYAxisRange()
 {
   double y0=0.0, y1=0.0;
-  const double x0 = axis(Chart::XAxis).minimum();
-  const double x1 = axis(Chart::XAxis).maximum();
+  const double x0 = axis(Chart::Axis::X).minimum();
+  const double x1 = axis(Chart::Axis::X).maximum();
 
-  yAxisRangeFromXRange( x0, x1, y0, y1 );
+  yAxisRangeFromXRange( x0, x1, y0, y1);
 
   if( y0 == y1 )
-    axis(Chart::OrdinateAxis).setAutoLimits( Chart::MinimumValue | Chart::MaximumValue );
+    axis(Chart::Axis::Ordinate).setAutoLimits( Chart::AxisValue::Minimum | Chart::AxisValue::Maximum);
   else
-    setYAxisRange( y0, y1 );
+    setYAxisRange( y0, y1);
 }//void setAutoYAxisRange()
 
 
@@ -2205,38 +2354,38 @@ void SpectrumChart::paintTextInMiddleOfChart( WPainter &painter ) const
   painter.save();
   const WFont oldFont = painter.font();
   WFont txtFont = painter.font();
-  //    txtFont.setSize( WFont::XLarge );
-  txtFont.setSize( WLength(32) );
-  painter.setFont( txtFont );
-  const int left_padding = plotAreaPadding(Left);
-  const int right_padding = plotAreaPadding(Right);
-  const int top_padding = plotAreaPadding(Top);
+  //    txtFont.setSize( WFont::XLarge);
+  txtFont.setSize( WLength(32));
+  painter.setFont( txtFont);
+  const int left_padding = plotAreaPadding(Side::Left);
+  const int right_padding = plotAreaPadding(Side::Right);
+  const int top_padding = plotAreaPadding(Side::Top);
   const int width = painter.window().width() - left_padding - right_padding;
-  const int height = painter.window().height()-plotAreaPadding(Top)-plotAreaPadding(Bottom);
+  const int height = painter.window().height()-plotAreaPadding(Side::Top)-plotAreaPadding(Side::Bottom);
   
   try
   {
     //TextWordWrap not supported by all painters
-    WRectF textArea( left_padding, top_padding, width, height );
-    painter.drawText( textArea, AlignCenter|AlignMiddle,
-                     TextWordWrap, m_textInMiddleOfChart );
+    WRectF textArea( left_padding, top_padding, width, height);
+    painter.drawText( textArea, AlignmentFlag::Center | AlignmentFlag::Middle,
+                     TextFlag::WordWrap, m_textInMiddleOfChart);
   }catch(...)
   {
     const double lineHeight = 40.0;
     const double fontlen = txtFont.sizeLength().toPixels();
-    const size_t ncharacters = static_cast<size_t>( 2.0 * width / fontlen );
+    const size_t ncharacters = static_cast<size_t>( 2.0 * width / fontlen);
     string text = m_textInMiddleOfChart.narrow();
     
     if( text.size() < ncharacters )
     {
       const double fromTop = top_padding + 0.5*height - 0.5*lineHeight;
-      WRectF textArea( left_padding, fromTop, width, lineHeight );
-      painter.drawText( textArea, AlignCenter|AlignMiddle, m_textInMiddleOfChart );
+      WRectF textArea( left_padding, fromTop, width, lineHeight);
+      painter.drawText( textArea, AlignmentFlag::Center | AlignmentFlag::Middle, m_textInMiddleOfChart);
     }else
     {
       text = m_textInMiddleOfChart.toUTF8();
       vector<string> words, lines;
-      SpecUtils::split( words, text, " \t" );
+      SpecUtils::split( words, text, " \t");
       string line;
       for( const string &word : words )
       {
@@ -2247,73 +2396,100 @@ void SpectrumChart::paintTextInMiddleOfChart( WPainter &painter ) const
           line += word;
         }else
         {
-          lines.push_back( line );
+          lines.push_back( line);
           line = word;
         }//if( theres room for this word ) / else
       }//for( const string &word : words )
       
       if( !line.empty() )
-        lines.push_back( line );
+        lines.push_back( line);
       
       const double initialHeight = top_padding + 0.5*height
       - 0.5*lineHeight*lines.size();
       for( size_t i = 0; i < lines.size(); ++i )
       {
         const double fromTop = initialHeight + lineHeight*i;
-        //          WRectF textArea( left_padding + 20.0, fromTop, width, lineHeight );
-        //          painter.drawText( textArea, AlignLeft|AlignMiddle, lines[i] );
-        WRectF textArea( left_padding, fromTop, width, lineHeight );
-        painter.drawText( textArea, AlignCenter|AlignMiddle, lines[i] );
+        //          WRectF textArea( left_padding + 20.0, fromTop, width, lineHeight);
+        //          painter.drawText( textArea, AlignmentFlag::Left | AlignmentFlag::Middle, lines[i]);
+        WRectF textArea( left_padding, fromTop, width, lineHeight);
+        painter.drawText( textArea, AlignmentFlag::Center | AlignmentFlag::Middle, lines[i]);
       }//for( size_t i = 0; i < lines.size(); ++i )
     }//if( text.size() < ncharacters ) / else
   }//try / catch
   
   painter.restore();
-  painter.setFont( oldFont );
+  painter.setFont( oldFont);
 }//void paintTextInMiddleOfChart(...)
 
 
 
 void SpectrumChart::paint( WPainter &painter, const WRectF &rectangle ) const
 {
-  //This function is called after (or maybye from within) SpectrumChart::paintEvent(...)
-  Chart::WCartesianChart::paint( painter, rectangle );
+  // WCartesianChart only sets this from paintEvent(...); without it, SVGs get jagged curves.
+  painter.setRenderHint( RenderHint::Antialiasing, true );
+
+  // Draws the background, spectra, and axes (see render(...))
+  Chart::WCartesianChart::paint( painter, rectangle);
   
-  paintTextInMiddleOfChart( painter );
+  paintTextInMiddleOfChart( painter);
   
   //Check if data is both positive and negative, and if so, draw a grey line at
   //  y==0; this is mostly for looking at second derivatives in comparison to
   //  to the spectrum (a development feature).
-  if( axis(Chart::YAxis).scale() == Chart::LinearScale )
+  if( axis(Chart::Axis::Y1).scale() == Chart::AxisScale::Linear )
   {
-    const double ymin = axis(Chart::YAxis).minimum();
-    const double ymax = axis(Chart::YAxis).maximum();
+    const double ymin = axis(Chart::Axis::Y1).minimum();
+    const double ymax = axis(Chart::Axis::Y1).maximum();
     if( ymax > 0.0 && ymin < -0.05*ymax )
     {
-      const WPen oldPen = painter.pen();
-      
-      const double x_min = axis(Chart::XAxis).minimum();
-      const double x_max = axis(Chart::XAxis).maximum();
-      const WPointF leftpoint = mapToDevice( x_min, 0.0 );
-      const WPointF rightpoint = mapToDevice( x_max, 0.0 );
+      const double x_min = axis(Chart::Axis::X).minimum();
+      const double x_max = axis(Chart::Axis::X).maximum();
+      const WPointF leftpoint = mapToDevice( x_min, 0.0);
+      const WPointF rightpoint = mapToDevice( x_max, 0.0);
       
       painter.save();
-      painter.setPen( WPen(Wt::gray) );
-      painter.drawLine( leftpoint, rightpoint );
+      painter.setPen( WPen(Wt::StandardColor::Gray));
+      painter.drawLine( leftpoint, rightpoint);
       painter.restore();
-      painter.setPen( oldPen );
     }//if( ymax > 0.0 && ymin < -0.01*ymax )
-  }//if( axis(Chart::YAxis).scale() == Chart::LinearScale )
+  }//if( axis(Chart::Axis::Y1).scale() == Chart::AxisScale::Linear )
   
-  
-  paintHighlightRegions( painter );
+  paintHighlightRegions( painter);
 
-  paintPeaks( painter );
-  
-  paintOnChartLegend( painter );
-  
-  renderReferncePhotoPeakLines( painter );
+  paintPeaks( painter);
+
+  // Same stacking order as SpectrumChartD3.js: grid over the spectrum and peaks, then reference
+  //  lines, and the legend on top.
+  renderGridLines( painter, Chart::Axis::X );
+  renderGridLines( painter, Chart::Axis::Y1 );
+  renderGridLines( painter, Chart::Axis::Y2 );
+
+  renderReferncePhotoPeakLines( painter);
+
+  paintOnChartLegend( painter);
+
+  paintTitle( painter );
 }//paint( ... )
+
+
+void SpectrumChart::paintTitle( Wt::WPainter &painter ) const
+{
+  // Wt draws the title from `renderLegend(...)`, which we override, so we draw it here.
+  if( title().empty() )
+    return;
+
+  const WFont font = titleFont();
+  const double fontheight = font.sizeLength( 16 ).toPixels();
+  const double height = std::max( chartArea().top(), fontheight );
+
+  painter.save();
+  painter.setFont( font );
+  painter.setPen( m_textPen );
+  painter.setBrush( WBrush() );
+  painter.drawText( WRectF( 0.0, 0.0, painter.window().width(), height ),
+                    AlignmentFlag::Center | AlignmentFlag::Middle, title() );
+  painter.restore();
+}//void paintTitle( Wt::WPainter &painter ) const
 
 
 void SpectrumChart::paintHighlightRegions( Wt::WPainter &painter ) const
@@ -2325,1677 +2501,769 @@ void SpectrumChart::paintHighlightRegions( Wt::WPainter &painter ) const
   for( size_t i = 0; i < m_highlights.size(); ++i )
   {
     const HighlightRegion &reg = m_highlights[i];
-    const double y_min = axis(Chart::YAxis).minimum();
-    const double y_max = axis(Chart::YAxis).maximum();
+    const double y_min = axis(Chart::Axis::Y1).minimum();
+    const double y_max = axis(Chart::Axis::Y1).maximum();
     
-    const WPointF topLeft = mapToDevice( reg.lowerx, y_max );
-    WPointF bottomRight = mapToDevice( reg.upperx, y_min );
+    const WPointF topLeft = mapToDevice( reg.lowerx, y_max);
+    WPointF bottomRight = mapToDevice( reg.upperx, y_min);
     
     if( fabs(bottomRight.x()-topLeft.x()) < 2.0 )
     {
       const double mult = (reg.lowerx>reg.upperx) ? -1.0 : 1.0;
-      bottomRight.setX( bottomRight.x() + mult*2.0 );
+      bottomRight.setX( bottomRight.x() + mult*2.0);
     }
     
-    painter.fillRect( WRectF(topLeft, bottomRight), WBrush(reg.color) );
+    painter.fillRect( WRectF(topLeft, bottomRight), WBrush(reg.color));
   }//for( size_t i = 0; i < m_highlights.size(); ++i )
   
   for( const auto &reg : m_occupancy_regions )
   {
-    const double y_min_counts = axis(Chart::YAxis).minimum();
-    WPointF bottomLeft = mapToDevice( reg.lowerx, y_min_counts );
-    WPointF bottomRight = mapToDevice( reg.upperx, y_min_counts );
+    const double y_min_counts = axis(Chart::Axis::Y1).minimum();
+    WPointF bottomLeft = mapToDevice( reg.lowerx, y_min_counts);
+    WPointF bottomRight = mapToDevice( reg.upperx, y_min_counts);
     
     const double bottomPx = chartArea().bottom() + 0.5;// + axis.margin();
     const double topPx = chartArea().top();// + axis.margin();
     
     //If we wanted to shade in the x-axis
-    //bottomLeft.setY( bottomPx );
-    //bottomRight.setY( bottomPx + 5 );
-    //painter.fillRect( WRectF(bottomLeft, bottomRight), WBrush(reg.color) );
+    //bottomLeft.setY( bottomPx);
+    //bottomRight.setY( bottomPx + 5);
+    //painter.fillRect( WRectF(bottomLeft, bottomRight), WBrush(reg.color));
     
-    painter.setPen( WPen(reg.color) );
-    painter.setBrush( WBrush(reg.color) );
+    painter.setPen( WPen(reg.color));
+    painter.setBrush( WBrush(reg.color));
     
     const float leftPx = bottomLeft.x();
     const float rightPx = bottomRight.x();
-    painter.drawLine( WPointF(leftPx,bottomPx), WPointF(leftPx,topPx) );
-    painter.drawLine( WPointF(rightPx,bottomPx), WPointF(rightPx,topPx) );
+    painter.drawLine( WPointF(leftPx,bottomPx), WPointF(leftPx,topPx));
+    painter.drawLine( WPointF(rightPx,bottomPx), WPointF(rightPx,topPx));
     
     if( fabs(rightPx - leftPx) > 50 )
     {
-      WFont font( WFont::Default );
-      font.setSize( 8 );
-      painter.setFont( font );
-      painter.drawText(leftPx+2, topPx, 30, 10.0, Wt::AlignmentFlag::AlignLeft, "occ. start");
-      painter.drawText(rightPx-2-30, topPx, 30, 10.0, Wt::AlignmentFlag::AlignRight,  "occ. end");
+      WFont font( FontFamily::Default);
+      font.setSize( 8);
+      painter.setFont( font);
+      painter.drawText(leftPx+2, topPx, 30, 10.0, AlignmentFlag::Left, "occ. start");
+      painter.drawText(rightPx-2-30, topPx, 30, 10.0, AlignmentFlag::Right,  "occ. end");
     }
   }//for( const auto region : m_underlines )
   
-  painter.setPen( oldPen );
-  painter.setFont( oldFont );
-  painter.setBrush( oldBrush );
+  painter.setPen( oldPen);
+  painter.setFont( oldFont);
+  painter.setBrush( oldBrush);
 }//void paintHighlightRegions( Wt::WPainter& painter ) const
 
 
-
-
-void SpectrumChart::paintNonGausPeak( const PeakDef &peak, Wt::WPainter& painter ) const
+bool SpectrumChart::roiCurves( const std::vector<std::shared_ptr<const PeakDef>> &roi_peaks,
+                               const std::shared_ptr<const SpecUtils::Measurement> &data,
+                               const std::vector<double> &edges,
+                               const std::vector<double> &counts,
+                               const std::vector<double> *background,
+                               const double xmin, const double xmax, const double px_per_kev,
+                               RoiCurves &curves )
 {
-  using boost::any_cast;
+  // A port of `roiGeometry` in SpectrumChartD3.js; see the comments there too.
+  curves = RoiCurves();
 
-  if( peak.type() != PeakDef::DataDefined )
-    return;
+  const size_t npts = counts.size();
+  if( roi_peaks.empty() || !roi_peaks.front() || (npts < 2) || (edges.size() != (npts + 1))
+     || !(px_per_kev > 0.0) || (background && (background->size() != npts)) )
+    return false;
 
-#if( WT_VERSION < 0x3030600 )
-  const SpectrumDataModel *th1Model = dynamic_cast<const SpectrumDataModel *>( model() );
-#else
-  auto proxyModel = dynamic_cast<const Wt::Chart::WStandardChartProxyModel *>( model() );
-  const SpectrumDataModel *th1Model = dynamic_cast<const SpectrumDataModel *>( proxyModel ? proxyModel->sourceModel() : nullptr );
-  assert( th1Model );
-#endif
-  
-  if( !th1Model )
-    throw runtime_error( "SpectrumChart::paintNonGausPeak(...): stupid programmer error"
-                         ", SpectrumChart may only be powered by a SpectrumDataModel." );
+  const shared_ptr<const PeakContinuum> continuum = roi_peaks.front()->continuum();
+  if( !continuum )
+    return false;
 
-  const std::shared_ptr<const Measurement> data = th1Model->getData();
-  if( !data )
+  const double xa = std::max( roi_peaks.front()->lowerX(), xmin );
+  const double xb = std::min( roi_peaks.back()->upperX(), xmax );
+  if( !(xb > xa) )
+    return false;
+
+  // The energy range each peak is drawn over: Gaussians out to an amplitude-dependent number of
+  //  sigma, and skewed peaks until their tails are negligible.
+  const size_t npeaks = roi_peaks.size();
+  const double inf = std::numeric_limits<double>::infinity();
+  vector<pair<double,double>> extents( npeaks, {-inf, inf} );
+  double min_sigma = inf;
+  for( size_t j = 0; j < npeaks; ++j )
   {
-    cerr << "SpectrumChart::paint: No data histogram defined" << endl;
-    return;
-  }//if( !data )
-
-  std::shared_ptr<const PeakContinuum> continuum = peak.continuum();
-  
-  const double minDispX = axis(Chart::XAxis).minimum();
-  const double maxDispX = axis(Chart::XAxis).maximum();
-  const double minDispY = axis(Chart::YAxis).minimum();
-
-  const WPointF minXDev = mapToDevice( minDispX, minDispY, Chart::XAxis );
-  const WPointF maxXDev = mapToDevice( maxDispX, minDispY, Chart::XAxis );
-  
-  const double axisMinX = mapFromDevice( minXDev ).x();
-  const double axisMaxX = mapFromDevice( maxXDev ).x();
-  
-  const float lowerx = static_cast<float>( std::max( peak.lowerX(), axisMinX ) );
-  const float upperx = static_cast<float>( std::min( peak.upperX(), axisMaxX ) );
-  
-  if( lowerx > upperx )
-    return;
-  
-  const int lowerrow = th1Model->findRow( lowerx );
-  const int upperrow = th1Model->findRow( upperx );
-  
-  //First, draw the continuum
-  
-  WPen pen( peak.lineColor().isDefault() ? m_defaultPeakColor : peak.lineColor() );
-  pen.setWidth( 2 );
-  painter.setPen( pen );
-  switch( continuum->type() )
-  {
-    case PeakContinuum::NoOffset:
-    break;
-      
-    case PeakContinuum::Constant:     case PeakContinuum::Linear:
-    case PeakContinuum::Quadratic:    case PeakContinuum::Cubic:
-    case PeakContinuum::FlatStep:     case PeakContinuum::LinearStep:
-    case PeakContinuum::BiLinearStep: case PeakContinuum::External:
-    {
-      vector<WPointF> path;
-      for( int row = lowerrow; row <= upperrow; ++row )
-      {
-        const double rowLowX = th1Model->rowLowEdge( row );
-        const double rowUpperX = rowLowX + th1Model->rowWidth( row );
-        const double lowerx = std::max( rowLowX, axisMinX );
-        const double upperx = std::min( rowUpperX, axisMaxX );
-        const double contheight = continuum->offset_integral( rowLowX, rowUpperX, data );
-      
-        const WPointF startPoint = mapToDevice( lowerx, contheight );
-        const WPointF endPoint = mapToDevice( upperx, contheight );
-      
-        if( fabs(startPoint.x() - endPoint.x()) < 2.0 )
-        {
-          WPointF point( 0.5*(startPoint.x() + endPoint.x()), endPoint.y() );
-          path.push_back( point );
-        }else
-        {
-          path.push_back( startPoint );
-          path.push_back( endPoint );
-        }
-      }//for( int row = lowerrow; row <= upperrow; ++row )
-      
-      painter.drawLines( path );
-      break;
-    }//case external or polynomial continuum
-  }//switch( continuum->type() )
-  
-  //Now draw the areas of data above the continuum
-  WPointF startpoint;
-  std::unique_ptr<WPainterPath> drawpath;
-  vector<WPointF> continuumvalues;
-  
-  for( int row = lowerrow; row <= upperrow; ++row )
-  {
-    const double rowLowX = th1Model->rowLowEdge( row );
-    const double rowUpperX = rowLowX + th1Model->rowWidth( row );
-    
-    const double lowerx = std::max( rowLowX, axisMinX );
-    const double upperx = std::min( rowUpperX, axisMaxX );
-    const boost::any dataheightany = th1Model->displayBinValue( row, SpectrumDataModel::DATA_COLUMN );
-    const double contheight = continuum->offset_integral( rowLowX, rowUpperX, data );
-    const double dataheight = asNumber( dataheightany );
-    
-    if( dataheightany.empty() )
+    const PeakDef &peak = *roi_peaks[j];
+    if( !peak.gausPeak() )
       continue;
-    
-    if( dataheight > contheight )
-    {
-      WPointF startPoint = mapToDevice( lowerx, contheight );
-      WPointF endPoint = mapToDevice( upperx, contheight );
-      
-      const bool isnarrow = (fabs(startPoint.x() - endPoint.x()) < 2.0);
-      
-      if( isnarrow )
-        startPoint = WPointF( 0.5*(startPoint.x() + endPoint.x()), endPoint.y() );
-      continuumvalues.push_back( startPoint );
-      if( !isnarrow )
-        continuumvalues.push_back( endPoint );
-      
-      startPoint = mapToDevice( lowerx, dataheight );
-      endPoint = mapToDevice( upperx, dataheight );
-     
-      if( isnarrow )
-        startPoint = WPointF( 0.5*(startPoint.x() + endPoint.x()), endPoint.y() );
-      
-      if( !drawpath )
-      {
-        startpoint = startPoint;
-        drawpath.reset( new WPainterPath() );
-      }
-      
-      drawpath->lineTo( startPoint );
-      if( !isnarrow )
-        drawpath->lineTo( endPoint );
-    }//if( dataheight > contheight )
-    
-    if( (contheight >= dataheight) || (row == upperrow) )
-    {
-      if( !!drawpath )
-      {
-        for( auto iter = continuumvalues.rbegin(); iter != continuumvalues.rend(); ++iter )
-          drawpath->lineTo( *iter );
-        
-        drawpath->lineTo( startpoint );
-        
-        painter.fillPath( *drawpath, WBrush( (peak.lineColor().isDefault() ? m_defaultPeakColor : peak.lineColor()) ) );
-        //painter.fillPath( *drawpath, WBrush(m_defaultPeakColor) );
-        
-        drawpath.reset();
-        continuumvalues.clear();
-      }//if( !!drawpath )
-    }//if( (contheight >= dataheight) || (row == upperrow) )
-  }//for( int row = lowerrow; row <= upperrow; ++row )
-}//void paintNonGausPeak( const Peak &peak )
 
-
-double SpectrumChart::peakBackgroundVal( const int row, const PeakDef &peak,
-                    const SpectrumDataModel *th1Model,
-                    std::shared_ptr<const PeakDef> prevPeak,
-                    std::shared_ptr<const PeakDef> nextPeak )
-{
-  const double bin_x_min = th1Model->rowLowEdge( row );
-  const double bin_x_max = bin_x_min + th1Model->rowWidth( row );
-  
-  
-  double yval = 0.0;
-  
-  switch( peak.continuum()->type() )
-  {
-    case PeakContinuum::NoOffset:     case PeakContinuum::Constant:
-    case PeakContinuum::Linear:       case PeakContinuum::Quadratic:
-    case PeakContinuum::Cubic:        case PeakContinuum::External:
-      yval = peak.offset_integral( bin_x_min, bin_x_max, nullptr );
-      break;
-    
-    case PeakContinuum::FlatStep:     case PeakContinuum::LinearStep:
-    case PeakContinuum::BiLinearStep:
+    if( peak.skewType() == PeakDef::NoSkew )
     {
-      shared_ptr<const SpecUtils::Measurement> data = th1Model->getData();
-      if( data )
-        yval = peak.offset_integral( bin_x_min, bin_x_max, data );
-      break;
+      const double amp = std::max( 1.0, std::fabs( peak.amplitude() ) );
+      const double nsigma = std::max( 4.0, std::sqrt( 2.0*std::log( 4.0E3*amp ) ) );
+      extents[j] = { peak.mean() - nsigma*peak.sigma(), peak.mean() + nsigma*peak.sigma() };
+    }else if( const optional<pair<double,double>> range = peak.visRange() )
+    {
+      extents[j] = *range;
     }
-  }//switch( peak.continuum()->type() )
-  
-  if( th1Model->backgroundSubtract() && (th1Model->backgroundColumn() >= 0) )
-    yval -= th1Model->data( row, th1Model->backgroundColumn() );
 
-  return yval;
-  
-//  double distToPrev = std::numeric_limits<double>::infinity();
-//  double distToNext = std::numeric_limits<double>::infinity();
-//  const double distToCurrent = fabs( peak.mean() - bin_x_min );
-//  if( prevPeak )
-//    distToPrev = fabs( prevPeak->mean() - bin_x_min );
-//  if( nextPeak )
-//    distToNext = fabs( nextPeak->mean() - bin_x_min );
-//  
-//  if( (distToCurrent<=distToPrev) && (distToCurrent<=distToNext) )
-//  {
-//    if( peak.offsetType() >= PeakDef::Constant )
-//      ystart += peak.offset_integral( bin_x_min, bin_x_max );
-//  }else if( prevPeak && (distToPrev<=distToNext) )
-//  {
-//    if( peak.offsetType() >= PeakDef::Constant )
-//      ystart += prevPeak->offset_integral( bin_x_min, bin_x_max );
-//  }else if( nextPeak )  //the if( nextPeak ) shouldnt be necessary
-//  {
-//    ystart += nextPeak->offset_integral( bin_x_min, bin_x_max );
-//  }
+    if( (extents[j].first <= xb) && (extents[j].second >= xa) )
+      min_sigma = std::min( min_sigma, peak.sigma() );
+  }//for( size_t j = 0; j < npeaks; ++j )
 
-//  return ystart;
-}//double peakBackgroundVal(...)
+  // Samples are spaced about a pixel apart, but no closer than sigma/16 of the narrowest peak.
+  const double step_px = std::min( 20.0, std::max( 1.0, min_sigma*px_per_kev/16.0 ) );
 
+  const auto bin_width = [&edges]( const size_t k ) -> double { return edges[k+1] - edges[k]; };
+  const auto bin_at = [&]( const double x ) -> size_t {
+    const ptrdiff_t k = (std::upper_bound( begin(edges), begin(edges) + npts, x ) - begin(edges)) - 1;
+    return static_cast<size_t>( std::clamp( k, ptrdiff_t(0), static_cast<ptrdiff_t>(npts - 1) ) );
+  };
 
-double SpectrumChart::peakYVal( const int row, const PeakDef &peak,
-                                const SpectrumDataModel *th1Model,
-                               std::shared_ptr<const PeakDef> prevPeak,
-                               std::shared_ptr<const PeakDef> nextPeak )
-{
-  double bin_x_min = th1Model->rowLowEdge( row );
-  double bin_width = th1Model->rowWidth( row );
-  double bin_x_max = bin_x_min + bin_width;
-
-  double ystart = 0.0;
-  ystart += peak.gauss_integral( bin_x_min, bin_x_max );
-  ystart += peakBackgroundVal( row, peak, th1Model, prevPeak, nextPeak );
-  
-  return ystart;
-}//double peakYVal(...)
-
-
-void SpectrumChart::visibleRange( double &axisMinX, double &axisMaxX,
-                                  double &axisMinY, double &axisMaxY ) const
-{
-  axisMinX = axis(Chart::XAxis).minimum();
-  axisMaxX = axis(Chart::XAxis).maximum();
-  axisMinY = axis(Chart::YAxis).minimum();
-  axisMaxY = axis(Chart::YAxis).maximum();
-  
-  
-  //Wt::Chart draws about 5 pixels to the left of axisMinX, so lets
-  //  compensate for this.
-  //Note that for newer versions of Wt, a function axisPadding() may be
-  //  available rather than hard-coding in this 5.0
-  // XXX - below might not be completely working
-  WPointF minPoint = mapToDevice( axisMinX, axisMinY, Chart::XAxis );
-  minPoint.setX( minPoint.x() - axisPadding() );
-  minPoint = mapFromDevice( minPoint, Chart::XAxis );
-  axisMinX = minPoint.x();
-  
-  WPointF maxPoint = mapToDevice( axisMaxX, axisMaxY, Chart::XAxis );
-  maxPoint.setX( maxPoint.x() + axisPadding() );
-  maxPoint = mapFromDevice( maxPoint, Chart::XAxis );
-  axisMaxX = maxPoint.x();
-}//void visibleXRange(...) const
-
-
-float SpectrumChart::xUnitsPerPixel() const
-{
-  const double yValMin = axis(Chart::YAxis).minimum();
-  const double xValMin = axis(Chart::XAxis).minimum();
-  const double xValMax = axis(Chart::XAxis).maximum();
-  
-  const WPointF minpx = mapToDevice( xValMin, yValMin, Chart::XAxis );
-  const WPointF maxpx = mapToDevice( xValMax, yValMin, Chart::XAxis );
-  
-  return static_cast<float>( (xValMax - xValMin) / (maxpx.x() - minpx.x()) );
-}//float xUnitsPerPixel() const
-
-
-bool SpectrumChart::gausPeakDrawRange( int &minrow, int &maxrow,
-                                       const PeakDef &peak,
-                                       const double axisMinX,
-                                       const double axisMaxX ) const
-{
-  if( !peak.gausPeak() )
-    return false;
-  
-#if( WT_VERSION < 0x3030600 )
-  const SpectrumDataModel *th1Model = dynamic_cast<const SpectrumDataModel *>( model() );
-#else
-  auto proxyModel = dynamic_cast<const Wt::Chart::WStandardChartProxyModel *>( model() );
-  const SpectrumDataModel *th1Model = dynamic_cast<const SpectrumDataModel *>( proxyModel ? proxyModel->sourceModel() : nullptr );
-#endif
-  
-  assert( th1Model );
-
-  double minx = peak.lowerX();
-  double maxx = peak.upperX();
-  
-  std::shared_ptr<const Measurement> dataH = th1Model->getData();
-  if( dataH )
+  // Sample energies `xs`, and the displayed channel width at each, `ws`.  Samples are anchored to
+  //  channels (an odd number per channel, so its center is included), with the last sample at or
+  //  before xa, and the first at or after xb, kept so the curves can be clipped to [xa, xb].
+  vector<double> &xs = curves.energies;
+  vector<double> ws;
+  xs.push_back( xa );
+  ws.push_back( bin_width( bin_at(xa) ) );
+  bool done = false;
+  for( size_t k = (bin_at(xa) > 0) ? (bin_at(xa) - 1) : 0; !done && (k < npts); ++k )
   {
-    const size_t lower_channel = dataH->find_gamma_channel( peak.lowerX() );
-    const size_t upper_channel = dataH->find_gamma_channel( peak.upperX() );
-    minx = dataH->gamma_channel_lower(lower_channel) + 0.001;
-    maxx = dataH->gamma_channel_upper(upper_channel);
-  }//if( dataH )
+    const double lo = edges[k], w = bin_width(k);
+    if( !(w > 0.0) )
+      continue;
 
-  
-  try
-  {
-    minrow = th1Model->findRow( minx );
-    maxrow = th1Model->findRow( maxx );
-    if( maxrow >= th1Model->rowCount() )
-      maxrow = th1Model->rowCount() - 1;
-    
-    if( minx>maxx )
-      return false;
-
-    double bin_x_min = th1Model->rowLowEdge( minrow );
-    double bin_width = th1Model->rowWidth( minrow );
-    double bin_x_max = bin_x_min + bin_width;
-  
-    //Lets not draw the part of the peak than might less than the minimum X of
-    //  the x-axis
-    while( (bin_x_max < axisMinX) && (minrow < maxrow) )
+    // (just the center, for channels too wide to resolve the peaks)
+    const size_t m = (w > 2.0*min_sigma) ? 1 : (1 + 2*static_cast<size_t>( std::floor( 0.5*w*px_per_kev/step_px ) ));
+    const double dx = w / m;
+    const double s0 = std::min( m - 1.0, std::max( 0.0, std::floor( (xa - lo)/dx - 0.5 ) ) );
+    for( size_t s = static_cast<size_t>( s0 ); !done && (s < m); ++s )
     {
-      ++minrow;
-      bin_x_min = th1Model->rowLowEdge( minrow );
-      bin_width = th1Model->rowWidth( minrow );
-      bin_x_max = bin_x_min + bin_width;
-    }//while( (xstart < axisMinX) && (minrow < maxrow) )
-    
-    bin_x_min = th1Model->rowLowEdge( maxrow );
-    while( (bin_x_min > axisMaxX) && (maxrow > minrow) )
-    {
-      --maxrow;
-      bin_x_min = th1Model->rowLowEdge( maxrow );
-    }//while( (xstart < axisMinX) && (minrow < maxrow) )
-    
-    return (minrow < maxrow);
-  }catch(...)
+      const double x = lo + (s + 0.5)*dx;
+      if( x <= xa )
+      {
+        xs[0] = x;
+        ws[0] = w;
+      }else
+      {
+        xs.push_back( x );
+        ws.push_back( w );
+        done = (x >= xb);
+      }
+    }//for( loop over samples in this channel )
+  }//for( loop over displayed channels )
+
+  if( !done )
   {
-    cerr << "Shouldnt have caught errror in SpectrumChart::gausPeakDrawRange(...)" << endl;
-    return false;
+    xs.push_back( xb );
+    ws.push_back( bin_width( bin_at(xb) ) );
   }
-    
+
+  const size_t n = xs.size();
+  assert( n >= 2 );
+
+  // Each samples window, [x - w/2, x + w/2]
+  vector<double> win_lo( n ), win_hi( n );
+  for( size_t i = 0; i < n; ++i )
+  {
+    win_lo[i] = xs[i] - 0.5*ws[i];
+    win_hi[i] = xs[i] + 0.5*ws[i];
+  }
+
+  // The end samples get moved onto xa and xb, along the line to their neighbor.
+  const double fa = (xa - xs[0]) / (xs[1] - xs[0]);
+  const double fb = (xb - xs[n-2]) / (xs[n-1] - xs[n-2]);
+  xs[0] = xa;
+  xs[n-1] = xb;
+
+  // Sets out[d0..d1] to the counts in each samples window, for samples i0 through i1 (zero for
+  //  others), with the end samples moved onto xa and xb.
+  const auto window_counts = [&]( const std::function<double(double,double)> &integral, vector<double> &out,
+                                  const size_t d0, const size_t d1, const size_t i0, const size_t i1 ){
+    for( size_t i = d0; i <= d1; ++i )
+      out[i] = ((i < i0) || (i > i1)) ? 0.0 : std::max( 0.0, integral( win_lo[i], win_hi[i] ) );
+    const double v0 = out[0], v1 = out[1], vm = out[n-2], vn = out[n-1];
+    if( d0 == 0 )
+      out[0] = v0 + fa*(v1 - v0);
+    if( d1 == (n - 1) )
+      out[n-1] = vm + fb*(vn - vm);
+  };//window_counts
+
+  // Content of displayed channels at energy x, linearly interpolated between channel centers.
+  const auto hist_at = [&]( const double x, const vector<double> &values ) -> double {
+    const auto center = [&edges]( const size_t k ){ return 0.5*(edges[k] + edges[k+1]); };
+    size_t k = bin_at( x );
+    if( (k > 0) && (x < center(k)) )
+      --k;
+    if( k == (npts - 1) )
+      return values[k];
+    const double frac = std::clamp( (x - center(k)) / (center(k+1) - center(k)), 0.0, 1.0 );
+    return values[k] + frac*(values[k+1] - values[k]);
+  };//hist_at
+
+  // The background is taken at channel centers, the same way the background-subtracted data is.
+  const auto bg_at = [&]( const double x ) -> double {
+    return background ? hist_at( x, *background ) : 0.0;
+  };
+
+  // The continuum: step and External continua are defined channel-by-channel, so are drawn from
+  //  the cumulative sum of their channel counts; polynomials are integrated directly.
+  std::function<double(double,double)> continuum_integral;
+  vector<float> cont_energies;
+  vector<double> cont_cumulative;
+  if( PeakDef::continuum_channel_counts( roi_peaks, data, cont_energies, cont_cumulative ) )
+  {
+    const size_t nchan = cont_cumulative.size();
+    cont_cumulative.insert( begin(cont_cumulative), 0.0 );
+    for( size_t i = 1; i <= nchan; ++i )
+      cont_cumulative[i] += cont_cumulative[i-1];
+
+    const auto cdf = [nchan, &cont_energies, &cont_cumulative]( const double x ) -> double {
+      const ptrdiff_t k = (std::upper_bound( begin(cont_energies), end(cont_energies), x ) - begin(cont_energies)) - 1;
+      const size_t i = static_cast<size_t>( std::clamp( k, ptrdiff_t(0), static_cast<ptrdiff_t>(nchan - 1) ) );
+      const double density = (cont_cumulative[i+1] - cont_cumulative[i]) / (cont_energies[i+1] - cont_energies[i]);
+      return cont_cumulative[i] + (x - cont_energies[i])*density;
+    };
+    continuum_integral = [cdf]( const double x0, const double x1 ){ return cdf(x1) - cdf(x0); };
+  }else if( continuum->isPolynomial() && !PeakContinuum::is_step_continuum( continuum->type() ) )
+  {
+    continuum_integral = [continuum]( const double x0, const double x1 ){
+      return continuum->offset_integral( x0, x1, nullptr, nullptr, 0 );
+    };
+  }//if( step or External continuum ) / else if( polynomial )
+
+  // The continuum `c`, minus the background
+  vector<double> &c = curves.continuum;
+  c.assign( n, 0.0 );
+  if( continuum_integral )
+    window_counts( continuum_integral, c, 0, n - 1, 0, n - 1 );
+  for( size_t i = 0; i < n; ++i )
+    c[i] -= bg_at( xs[i] );
+
+  // First sample index for which `pred(i)` is true, for a `pred` that is false and then true.
+  const auto first_true = [n]( const std::function<bool(size_t)> &pred ) -> size_t {
+    size_t lo = 0, hi = n;
+    while( lo < hi )
+    {
+      const size_t mid = (lo + hi) / 2;
+      if( pred(mid) )
+        hi = mid;
+      else
+        lo = mid + 1;
+    }
+    return lo;
+  };//first_true
+
+  curves.peaks.resize( npeaks );
+  for( size_t j = 0; j < npeaks; ++j )
+  {
+    const PeakDef &peak = *roi_peaks[j];
+    RoiCurves::PeakCurve &curve = curves.peaks[j];
+
+    // The samples whose windows the peak is in (the only peak in a ROI is drawn across the whole
+    //  ROI); its fill and outline span one more sample each side, to start and end on what it
+    //  sits on.
+    const bool whole = (!peak.gausPeak() || (npeaks == 1));
+    const double lo = extents[j].first, hi = extents[j].second;
+    const size_t i0 = whole ? 0 : first_true( [&]( size_t i ){ return win_hi[i] >= lo; } );
+    const size_t i1_end = whole ? n : first_true( [&]( size_t i ){ return win_lo[i] > hi; } );
+    if( (i1_end == 0) || (i0 > (i1_end - 1)) )
+      continue;
+    const size_t i1 = i1_end - 1;
+
+    curve.first = (i0 > 0) ? (i0 - 1) : size_t(0);
+    curve.last = std::min( n - 1, i1 + 1 );
+    curve.counts.assign( n, 0.0 );
+
+    if( peak.gausPeak() )
+    {
+      window_counts( [&peak]( const double x0, const double x1 ){ return peak.gauss_integral( x0, x1 ); },
+                     curve.counts, curve.first, curve.last, i0, i1 );
+    }else
+    {
+      // A data-defined peak is the data above the continuum
+      for( size_t i = 0; i < n; ++i )
+        curve.counts[i] = std::max( 0.0, hist_at( xs[i], counts ) - bg_at( xs[i] ) - c[i] );
+    }
+  }//for( size_t j = 0; j < npeaks; ++j )
+
   return true;
-}//bool gausPeakDrawRange(...)
+}//bool roiCurves(...)
 
 
-
-
-
-void SpectrumChart::gausPeakBinValue( double &bin_center, double &y,
-                       const PeakDef &peak, const int row,
-                       const SpectrumDataModel *th1Model,
-                       const double axisMinX, const double axisMaxX,
-                       const double axisMinY, const double axisMaxY,
-                       std::shared_ptr<const PeakDef> prevPeak,
-                       std::shared_ptr<const PeakDef> nextPeak ) const 
+int SpectrumChart::displayRebinFactor( const std::shared_ptr<const SpecUtils::Measurement> &meas,
+                                       const double xmin, const double xmax,
+                                       const double plot_width_px, const double line_width )
 {
-  y = 0.0;
-  
-  bin_center = th1Model->rowCenter( row );
-    
-  y = peakYVal( row, peak, th1Model, prevPeak, nextPeak );
-  
-  if( bin_center < axisMinX && row>1 )
-  {
-    double prevMid = th1Model->rowCenter( row - 1 );
-    const double prevYVal = peakYVal( row-1, peak,
-                                      th1Model, prevPeak, nextPeak );
-    const double dist = (axisMinX - prevMid) / (bin_center - prevMid);
-    y = prevYVal + dist * (y - prevYVal);
-    bin_center = axisMinX;
-  }//if( xstart < axisMinX )
-    
-  if( bin_center > axisMaxX && row>1 )
-  {
-    double prevMid = th1Model->rowCenter( row - 1 );
-    const double prevYVal = peakYVal( row-1, peak, th1Model,
-                                      prevPeak, nextPeak );
-    const double dist = (axisMaxX - prevMid) / (bin_center - prevMid);
-    y = prevYVal + dist * (y - prevYVal);
-    bin_center = axisMaxX;
-  }//if( xstart < axisMinX )
-    
-  y = std::max( y, axisMinY );
-  y = std::min( y, axisMaxY );
-  
-  bin_center = std::max( bin_center, axisMinX );
-  bin_center = std::min( bin_center, axisMaxX );
-}//gausPeakBinValue
+  const size_t nchannel = meas ? meas->num_gamma_channels() : size_t(0);
+  if( (nchannel < 2) || !(plot_width_px > 2.0) || !(xmax > xmin) )
+    return 1;
+
+  const size_t first = meas->find_gamma_channel( static_cast<float>( xmin ) );
+  const size_t last = meas->find_gamma_channel( static_cast<float>( xmax ) );
+  const double nvisible = (last > first) ? static_cast<double>( last - first ) : 1.0;
+  const double factor = std::ceil( std::max( line_width, 0.0 ) * nvisible / plot_width_px );
+
+  return std::max( 1, static_cast<int>( std::min( factor, 0.5*nchannel ) ) );
+}//int displayRebinFactor(...)
 
 
-
-void SpectrumChart::drawIndependantGausPeak( const PeakDef &peak,
-                                         Wt::WPainter& painter,
-                                         const bool doFill,
-                                         const double xstart,
-                                         const double xend ) const
+void SpectrumChart::paintPeaks( Wt::WPainter& painter ) const
 {
-  double axisMinX, axisMaxX, axisMinY, axisMaxY;
-  visibleRange( axisMinX, axisMaxX, axisMinY, axisMaxY );
-  
-  if( xstart != xend )
-  {
-    if( !IsInf(xstart) && !IsNan(xstart) && xstart>axisMinX )
-      axisMinX = xstart;
-    if( !IsInf(xend) && !IsNan(xend) && xend<axisMaxX )
-      axisMaxX = xend;
-  }//if( xstart != xend )
-  
-  
-#if( WT_VERSION < 0x3030600 )
-  const SpectrumDataModel *th1Model = dynamic_cast<const SpectrumDataModel *>( model() );
-#else
-  auto proxyModel = dynamic_cast<const Wt::Chart::WStandardChartProxyModel *>( model() );
-  const SpectrumDataModel *th1Model = dynamic_cast<const SpectrumDataModel *>( proxyModel ? proxyModel->sourceModel() : nullptr );
-#endif
-
-  assert( th1Model );
-  
-  std::shared_ptr<const PeakDef> prevPeak, nextPeak;
-  
-  int minrow, maxrow;
-  bool visible = gausPeakDrawRange( minrow, maxrow, peak, axisMinX, axisMaxX );
-  
-  if( !visible )
+  const shared_ptr<const deque<shared_ptr<const PeakDef>>> peaks = m_peakModel ? m_peakModel->peaks() : m_peaks;
+  const SpectrumDataModel * const model = spectrum_model( *this );
+  if( !peaks || peaks->empty() || !model )
     return;
-  
-  //Decide if we should draw peaks to the center of the bins on either end of the ROI, or
-  //  if we should explicitly go to the min/max of the left/right-most bins.
-  //  Drawing to the extremes is probably more correct, but for some reason it
-  //  still has some very minor artifacts
-#define DRAW_PEAKS_TO_BIN_EXTREMES 0
-  
-  
-  WPointF start_point(0.0, 0.0), peakMaxInPx( 999999.9, 999999.9 );
 
-  try
+  const shared_ptr<const Measurement> data = model->getData();
+  const int nrow = model->rowCount();
+  if( !data || (nrow < 2) )
+    return;
+
+  const Chart::WAxis &yaxis = axis( Chart::Axis::Y1 );
+  const double xmin = axis( Chart::Axis::X ).minimum();
+  const double xmax = axis( Chart::Axis::X ).maximum();
+  const double ymin = yaxis.minimum();
+  if( !(xmax > xmin) || !(yaxis.maximum() > ymin) )
+    return;
+
+  // Group the peaks into ROIs (by continuum), ordered by energy
+  vector<vector<shared_ptr<const PeakDef>>> rois;
   {
-    double bin_center, y;
-    gausPeakBinValue( bin_center, y, peak, minrow, th1Model,
-                     axisMinX, axisMaxX, axisMinY, axisMaxY,
-                     prevPeak, nextPeak );
-#if( DRAW_PEAKS_TO_BIN_EXTREMES )
-    double lower_y = y;
-    if( minrow > 1 )
-      gausPeakBinValue( bin_center, lower_y, peak, minrow-1, th1Model,
-                       axisMinX, axisMaxX, axisMinY, axisMaxY,
-                       prevPeak, nextPeak );
-    const double lowx = std::max( axisMinX, std::min(axisMaxX,th1Model->rowLowEdge(minrow)) );
-    lower_y = std::max( axisMinY, std::min(axisMaxY,0.5*(y+lower_y)) );
-    start_point = mapToDevice( lowx, lower_y );
-#else
-    start_point = mapToDevice( bin_center, y );
-#endif
-  }catch( std::exception &e )
-  {
-    cerr << "Caught exception: SpectrumChart::drawIndependantGausPeak(...)" << "\n\t" << e.what() << endl;
-  }
-  
-  
-  
-  WPainterPath path( start_point );
-  
-  for( int row = minrow; row <= maxrow; ++row )
-  {
-    try
+    vector<shared_ptr<const PeakDef>> sorted;
+    for( const shared_ptr<const PeakDef> &peak : *peaks )
     {
-      double bin_center, y;
-      gausPeakBinValue( bin_center, y, peak, row, th1Model,
-                       axisMinX, axisMaxX, axisMinY, axisMaxY,
-                       prevPeak, nextPeak );
-      
-      const WPointF pointInPx = mapToDevice( bin_center, y );
-      path.lineTo( pointInPx );
-      
-#if( DRAW_PEAKS_TO_BIN_EXTREMES )
-      //For right-most point, draw a line to the very right edge of bin
-      if( row == maxrow )
-      {
-        double upper_y = y;
-        if( (row+1) < th1Model->rowCount() )
-          gausPeakBinValue( bin_center, upper_y, peak, row+1, th1Model,
-                            axisMinX, axisMaxX, axisMinY, axisMaxY,
-                             prevPeak, nextPeak );
-        const double bin_x_min = th1Model->rowLowEdge( row );
-        const double bin_width = th1Model->rowWidth( row );
-        const double bin_x_max = bin_x_min + bin_width;
-        const double upperx = std::max( axisMinX, std::min(axisMaxX,bin_x_max) );
-        upper_y = std::max( axisMinY, std::min(axisMaxY,0.5*(y+upper_y)) );
-        
-        path.lineTo( mapToDevice(upperx, upper_y) );
-      }//if( left most bin ) else if (right most bin )
-#endif
-      
-      if( pointInPx.y() < peakMaxInPx.y() )
-        peakMaxInPx = pointInPx;
-    }catch(...){}
-  }//for( int row = minrow; row <= maxrow; ++row )
-  
-  
-  for( int row = maxrow; row >= minrow; --row )
-  {
-    try
+      if( peak && peak->continuum() )
+        sorted.push_back( peak );
+    }
+    std::sort( begin(sorted), end(sorted), &PeakDef::lessThanByMeanShrdPtr );
+
+    std::map<const PeakContinuum *, size_t> roi_index;
+    for( const shared_ptr<const PeakDef> &peak : sorted )
     {
-      const double bin_x_min = th1Model->rowLowEdge( row );
-      const double bin_width = th1Model->rowWidth( row );
-      const double bin_center = std::max(axisMinX, std::min(axisMaxX, bin_x_min+0.5*bin_width) );
-      
-      double val = peakBackgroundVal( row, peak, th1Model, prevPeak, nextPeak );
-      val = std::min( axisMaxY, std::max(axisMinY, val) );
-      
-#if( DRAW_PEAKS_TO_BIN_EXTREMES )
-      //For right most bin, need to extend to right side of bin
-      if( row == maxrow )
-      {
-        try
-        {
-          double upper_y = val;
-          if( (row+1) < th1Model->rowCount() )
-            upper_y = peakBackgroundVal( row+1, peak, th1Model, prevPeak, nextPeak );
-          const double upperx = std::max( axisMinX, std::min(axisMaxX,bin_x_min + bin_width) );
-          upper_y = std::max( axisMinY, std::min(axisMaxY,0.5*(val+upper_y)) );
-          path.lineTo( mapToDevice(upperx, upper_y) );
-        }catch(...){}
-      }//if( right most bin )
-#endif
-      
-      const WPointF pointInPx = mapToDevice( bin_center, val );
-      path.lineTo( pointInPx );
-      
-      if( pointInPx.y() < peakMaxInPx.y() )
-        peakMaxInPx = pointInPx;
-    
-#if( DRAW_PEAKS_TO_BIN_EXTREMES )
-      //For left-most bins,  we actually need to start at very left edge of bin,
-      //  to match what we did in the loop above
-      if( row == minrow )
-      {
-        try
-        {
-          double lower_y = val;
-          if( row > 1 )
-            lower_y = peakBackgroundVal( row-1, peak, th1Model, prevPeak, nextPeak );
-          const double lowx = std::max( axisMinX, std::min(axisMaxX,bin_x_min) );
-          lower_y = std::max( axisMinY, std::min(axisMaxY,0.5*(val+lower_y)) );
-          path.lineTo( mapToDevice(lowx, lower_y) );
-        }catch(...){}
-      }//if( left most bin )
-#endif
-    }catch(...){}
-  }//for( int row = maxrow; row >= minrow; --row )
-  
-  path.lineTo( start_point );
-  
-  const WPen oldPen = painter.pen();
-  const WBrush oldBrush = painter.brush();
-  
-  WColor color = peak.lineColor().isDefault() ? m_defaultPeakColor : peak.lineColor();
-  
-  if( doFill )
-  {
-    color.setRgb( color.red(), color.green(), color.blue(), (155.0/255.0)*color.alpha() );
-    painter.setBrush( WBrush(color) );
-    painter.setPen( WPen(WColor(color.red(),color.green(),color.blue())) );
-    painter.drawPath( path );
-    //painter.fillPath( path, WBrush(color) );
-  }else
-  {
-    painter.setPen( WPen(color) );
-    painter.drawPath( path );
+      const auto pos = roi_index.emplace( peak->continuum().get(), rois.size() );
+      if( pos.second )
+        rois.emplace_back();
+      rois[pos.first->second].push_back( peak );
+    }
+
+    std::sort( begin(rois), end(rois), []( const auto &lhs, const auto &rhs ){
+      return lhs.front()->lowerX() < rhs.front()->lowerX();
+    } );
   }
-  
-  painter.setPen( oldPen );
-  painter.setBrush( oldBrush );
-  
-  drawPeakText( peak, painter, peakMaxInPx );
-}//void drawIndependantGausPeak(...)
+
+  // The displayed channels, from one before the chart to one past it
+  const int row0 = std::clamp( model->findRow( xmin ) - 1, 0, nrow - 1 );
+  const int row1 = std::clamp( model->findRow( xmax ) + 1, 0, nrow - 1 );
+  const bool subtract = (model->backgroundSubtract() && model->getBackground());
+  const auto value_of = [model]( const int row, const SpectrumDataModel::ColumnType column ) -> double {
+    const double value = asNumber( model->displayBinValue( row, column ) );
+    return (IsNan(value) || IsInf(value)) ? 0.0 : value;
+  };
+
+  vector<double> edges, counts, background;
+  for( int row = row0; row <= row1; ++row )
+  {
+    edges.push_back( model->rowLowEdge( row ) );
+    counts.push_back( value_of( row, SpectrumDataModel::DATA_COLUMN ) );
+    if( subtract )
+      background.push_back( value_of( row, SpectrumDataModel::BACKGROUND_COLUMN ) );
+  }
+  edges.push_back( model->rowLowEdge( row1 ) + model->rowWidth( row1 ) );
+
+  // Mapping to pixels: on a log axis, values off the chart go to its edges (as d3's clamped log
+  //  scale does), and on a linear axis values are kept within reach of the chart (for the paint
+  //  devices' sake; it is clipped anyway).
+  const WRectF &area = chartArea();
+  const double x0px = mapToDevice( xmin, ymin ).x();
+  const double px_per_kev = (mapToDevice( xmax, ymin ).x() - x0px) / (xmax - xmin);
+  const double ymargin = (yaxis.scale() == Chart::AxisScale::Log) ? 0.0 : area.height();
+  const auto ypx = [&]( const double y ) -> double {
+    const double py = mapToDevice( xmin, y ).y();
+    if( IsNan(py) || IsInf(py) )
+      return area.bottom();
+    return std::clamp( py, area.top() - ymargin, area.bottom() + ymargin );
+  };
+
+  const auto peak_pen = []( const WColor &color ) -> WPen {
+    WPen pen( color );
+    pen.setWidth( WLength(1.0) );
+    pen.setCapStyle( PenCapStyle::Flat );
+    pen.setJoinStyle( PenJoinStyle::Miter );
+    return pen;
+  };
+
+  const bool showlabels = (showingPeakLabel( PeakLabelType::ShowPeakUserLabel )
+                           || showingPeakLabel( PeakLabelType::ShowPeakEnergyLabel )
+                           || showingPeakLabel( PeakLabelType::ShowPeakNuclideLabel ));
+  vector<pair<shared_ptr<const PeakDef>,WPointF>> labels;
+
+  painter.save();
+  WPainterPath clip;
+  clip.addRect( area );
+  painter.setClipPath( clip );
+  painter.setClipping( true );
+
+  for( const vector<shared_ptr<const PeakDef>> &roi : rois )
+  {
+    RoiCurves curves;
+    if( !roiCurves( roi, data, edges, counts, subtract ? &background : nullptr,
+                    xmin, xmax, px_per_kev, curves ) )
+      continue;
+
+    const size_t n = curves.energies.size();
+    const vector<double> &c = curves.continuum;
+
+    vector<double> xpx( n ), cpx( n );
+    for( size_t i = 0; i < n; ++i )
+    {
+      xpx[i] = x0px + px_per_kev*(curves.energies[i] - xmin);
+      cpx[i] = ypx( c[i] );
+    }
+
+    // Peaks are stacked in ROI order: each peaks fill sits on top of the continuum plus the earlier
+    //  peaks, while (in multi-peak ROIs) each peaks outline sits on just the continuum.
+    vector<double> stack = c, stack_px = cpx, top_px( n );
+    vector<pair<WPainterPath,WColor>> fills, outlines;
+    const bool multi = (roi.size() > 1);
+
+    for( size_t j = 0; j < roi.size(); ++j )
+    {
+      const RoiCurves::PeakCurve &curve = curves.peaks[j];
+      if( curve.first > curve.last )
+        continue;
+
+      const PeakDef &peak = *roi[j];
+      const vector<double> &p = curve.counts;
+      const size_t d0 = curve.first, d1 = curve.last;
+      const WColor color = peak.lineColor().isDefault() ? m_defaultPeakColor : peak.lineColor();
+
+      for( size_t i = d0; i <= d1; ++i )
+        top_px[i] = ypx( stack[i] + p[i] );
+
+      WPainterPath fill;
+      append_thinned( fill, xpx, [&stack_px]( size_t i ){ return stack_px[i]; }, d0, d1, false, true );
+      append_thinned( fill, xpx, [&top_px]( size_t i ){ return top_px[i]; }, d0, d1, true, false );
+      fill.closeSubPath();
+      fills.emplace_back( fill, color );
+
+      if( multi )
+      {
+        WPainterPath outline;
+        append_thinned( outline, xpx, [&cpx]( size_t i ){ return cpx[i]; }, d0, d0, false, true );
+        append_thinned( outline, xpx, [&]( size_t i ){ return ypx( c[i] + p[i] ); }, d0, d1, false, false );
+        append_thinned( outline, xpx, [&cpx]( size_t i ){ return cpx[i]; }, d1, d1, false, false );
+        outlines.emplace_back( outline, color );
+      }//if( multi )
+
+      for( size_t i = d0; i <= d1; ++i )
+      {
+        stack[i] += p[i];
+        stack_px[i] = top_px[i];
+      }
+
+      // Labels are placed above the continuum plus this peak, at its centroid
+      const double mean = peak.mean();
+      if( showlabels && (mean >= curves.energies.front()) && (mean <= curves.energies.back()) )
+      {
+        const size_t i = std::max( size_t(1), static_cast<size_t>(
+                            std::lower_bound( begin(curves.energies), end(curves.energies), mean ) - begin(curves.energies) ) );
+        const double f = (mean - curves.energies[i-1]) / (curves.energies[i] - curves.energies[i-1]);
+        const double cont = c[i-1] + f*(c[i] - c[i-1]);
+        const double pk = p[i-1] + f*(p[i] - p[i-1]);
+        labels.emplace_back( roi[j], WPointF( x0px + px_per_kev*(mean - xmin), ypx( cont + pk ) ) );
+      }
+    }//for( size_t j = 0; j < roi.size(); ++j )
+
+    for( const pair<WPainterPath,WColor> &fill : fills )
+    {
+      painter.setPen( peak_pen( fill.second ) );
+      painter.setBrush( WBrush( with_alpha( fill.second, ns_peak_fill_opacity ) ) );
+      painter.drawPath( fill.first );
+    }
+
+    for( const pair<WPainterPath,WColor> &outline : outlines )
+      painter.strokePath( outline.first, peak_pen( outline.second ) );
+
+    // The continuum line - unless a single peak's fill outline already draws it.
+    if( multi || (fills.size() != 1) || !same_color( fills.front().second, m_defaultPeakColor ) )
+    {
+      WPainterPath line;
+      append_thinned( line, xpx, [&cpx]( size_t i ){ return cpx[i]; }, 0, n - 1, false, true );
+      painter.strokePath( line, peak_pen( m_defaultPeakColor ) );
+    }
+  }//for( const vector<shared_ptr<const PeakDef>> &roi : rois )
+
+  for( const auto &label : labels )
+    drawPeakText( *label.first, painter, label.second );
+
+  painter.restore();
+}//void paintPeaks( Wt::WPainter& painter ) const
 
 
 void SpectrumChart::drawPeakText( const PeakDef &peak, Wt::WPainter &painter,
                                   Wt::WPointF peakTip ) const
 {
-  int numLabels = 0, labelnum = 0;
-  for( PeakLabels i = PeakLabels(0); i < kNumPeakLabels; i = PeakLabels(i+1) )
-  {
-    if( !m_peakLabelsToShow[i] )
-      continue;
-    
-    switch ( i )
-    {
-      case kShowPeakUserLabel: numLabels += !peak.userLabel().empty(); break;
-      case kShowPeakEnergyLabel: ++numLabels; break;
-      case kShowPeakNuclideLabel:
-        numLabels += (peak.parentNuclide() || peak.reaction() || peak.xrayElement());
-      break;
-      case kShowPeakNuclideEnergies:
-      case kNumPeakLabels:
-      break;
-    }//switch ( i )
-  }//for( PeakLabels i = PeakLabels(0); i < kNumPeakLabels; i = PeakLabels(i+1) )
-  
-  if( numLabels )
-  {
-    for( PeakLabels i = PeakLabels(0); i < kNumPeakLabels; i=PeakLabels(i+1) )
-    {
-      if( !m_peakLabelsToShow[i] || i==kShowPeakNuclideEnergies )
-        continue;
-   
-      const int red   = (m_peakLabelsColors[i] & 0xFF);
-      const int green = ((m_peakLabelsColors[i]>>8) & 0xFF);
-      const int blue  = ((m_peakLabelsColors[i]>>16) & 0xFF);
-      const int alpha = ((m_peakLabelsColors[i]>>24) & 0xFF);
+  // The rows of text, as SpectrumChartD3.js has them
+  vector<pair<string,PeakLabelType>> rows;
+  char buffer[64] = { '\0' };
 
-      WString txt;
-      char buffer[32];
-      switch ( i )
-      {
-        case kShowPeakUserLabel:
-          txt = WString::fromUTF8( peak.userLabel() );
-          break;
-        case kShowPeakEnergyLabel:
-          snprintf( buffer, sizeof(buffer), "%.2f keV", (peak.mean()/SandiaDecay::keV) );
-          txt = buffer;
-          break;
-        case kShowPeakNuclideLabel:
-          if( peak.parentNuclide() )
-          {
-            txt = peak.parentNuclide()->symbol;
-            if( m_peakLabelsToShow[kShowPeakNuclideEnergies] )
-            {
-              try
-              {
-                const float energy = peak.gammaParticleEnergy();
-                snprintf( buffer, sizeof(buffer), ", %.2f keV", (energy/SandiaDecay::keV) );
-                txt += buffer;
-              }catch(...){}
-            }
-          }else if( peak.reaction() )
-          {
-            txt = peak.reaction()->name();
-            if( m_peakLabelsToShow[kShowPeakNuclideEnergies] )
-            {
-              snprintf( buffer, sizeof(buffer), ", %.2f keV", (peak.reactionEnergy()/SandiaDecay::keV) );
-              txt += buffer;
-            }
-          }else if( peak.xrayElement() )
-          {
-            txt = peak.xrayElement()->symbol + " xray";
-            if( m_peakLabelsToShow[kShowPeakNuclideEnergies] )
-            {
-              snprintf( buffer, sizeof(buffer), ", %.2f keV", (peak.xrayEnergy()/SandiaDecay::keV) );
-              txt += buffer;
-            }
-          }//if( peak.parentNuclide() ) / if else ...
-          break;
-          
-        case kShowPeakNuclideEnergies:
-        case kNumPeakLabels:
-          break;
-      }//switch ( i )
-      
+  if( showingPeakLabel( PeakLabelType::ShowPeakUserLabel ) && !peak.userLabel().empty() )
+    rows.emplace_back( peak.userLabel(), PeakLabelType::ShowPeakUserLabel );
+
+  if( showingPeakLabel( PeakLabelType::ShowPeakEnergyLabel ) )
+  {
+    snprintf( buffer, sizeof(buffer), "%.2f keV", peak.mean() );
+    rows.emplace_back( buffer, PeakLabelType::ShowPeakEnergyLabel );
+  }
+
+  if( showingPeakLabel( PeakLabelType::ShowPeakNuclideLabel ) )
+  {
+    string txt;
+    double energy = 0.0;
+    // The energies are of the source gamma (e.g., not 511 keV less, for a single escape peak), as
+    //  `PeakDef::gaus_peaks_to_json(...)` gives them to the D3 chart.
+    bool have_energy = true;
+    if( peak.parentNuclide() )
+    {
+      txt = peak.parentNuclide()->symbol;
+      const SandiaDecay::RadParticle * const particle = peak.decayParticle();
+      if( peak.sourceGammaType() == PeakDef::AnnihilationGamma )
+        energy = 510.9989;
+      else if( particle )
+        energy = particle->energy;
+      else
+        have_energy = false;
+    }else if( peak.xrayElement() )
+    {
+      txt = peak.xrayElement()->name;
+      energy = peak.xrayEnergy();
+    }else if( peak.reaction() )
+    {
+      txt = peak.reaction()->name();
+      energy = peak.reactionEnergy();
+    }else if( peak.isSumPeak() )
+    {
+      txt = peak.sourceName();
       if( txt.empty() )
-        continue;
-      
-      const WFont  oldFont  = painter.font();
-      const WPen   oldPen   = painter.pen();
-      const WBrush oldBrush = painter.brush();
-      
-      const int npixelx = 12 * static_cast<int>(txt.toUTF8().length());
-      const double txt_yval = peakTip.y() - 15.0*(numLabels-labelnum) - 5;
-      const double txt_xval = peakTip.x() - 0.5*npixelx;
-      WFont font( WFont::Default );
-      font.setSize( 12 );
-      painter.setPen( WPen(WColor(red,green,blue,alpha)) );
-      painter.setFont( font );
-      painter.drawText(txt_xval, txt_yval, npixelx, 20.0, AlignCenter, txt);
-      ++labelnum;
-      
-      painter.setPen( oldPen );
-      painter.setBrush( oldBrush );
-      painter.setFont( oldFont );
-    }//for( loop over PeakLabels )
-  }//if( we have to write at least one label )
+        txt = "Sum";
+      energy = peak.gammaParticleEnergy();
+    }
+
+    if( !txt.empty() && have_energy && showingPeakLabel( PeakLabelType::ShowPeakNuclideEnergies ) )
+    {
+      const char *type = "";
+      switch( peak.sourceGammaType() )
+      {
+        case PeakDef::NormalGamma:       type = "";        break;
+        case PeakDef::AnnihilationGamma: type = " annih."; break;
+        case PeakDef::XrayGamma:         type = " x-ray";  break;
+        case PeakDef::DoubleEscapeGamma: type = " D.E.";   break;
+        case PeakDef::SingleEscapeGamma: type = " S.E.";   break;
+        case PeakDef::SumPeak:           type = " sum";    break;
+      }//switch( peak.sourceGammaType() )
+
+      snprintf( buffer, sizeof(buffer), ", %.2f keV%s", energy, type );
+      txt += buffer;
+    }//if( show nuclide energies )
+
+    if( !txt.empty() )
+      rows.emplace_back( txt, PeakLabelType::ShowPeakNuclideLabel );
+  }//if( showing nuclide labels )
+
+  if( rows.empty() )
+    return;
+
+  // The rows are centered on the peak, the last ending 10 px above it
+  const WFont font = axis( Chart::Axis::Y1 ).labelFont();
+  const double fontheight = font.sizeLength( 12 ).toPixels();
+
+  painter.save();
+  painter.setFont( font );
+  painter.setBrush( WBrush() );
+  for( size_t i = 0; i < rows.size(); ++i )
+  {
+    const uint32_t c = m_peakLabelsColors[static_cast<int>(rows[i].second)];
+    painter.setPen( c ? WPen( WColor( c & 0xFF, (c >> 8) & 0xFF, (c >> 16) & 0xFF, (c >> 24) & 0xFF ) ) : m_textPen );
+
+    const double bottom = peakTip.y() - 10.0 - (rows.size() - 1 - i)*fontheight;
+    painter.drawText( WRectF( peakTip.x() - 500.0, bottom - 1.5*fontheight, 1000.0, 1.5*fontheight ),
+                      AlignmentFlag::Center | AlignmentFlag::Bottom, WString::fromUTF8( rows[i].first ) );
+  }//for( size_t i = 0; i < rows.size(); ++i )
+  painter.restore();
 }//void drawPeakText(...)
 
 
 
-void SpectrumChart::paintGausPeaks( const vector<std::shared_ptr<const PeakDef> > &peaks,
-                                    Wt::WPainter& painter ) const
-{
-  //XXX - this function is a mess!  Probably because I dont know what I want.
-  
-  //ToDo 20190421: Changed it so that all `peaks` should have the
-  //  same continuum (before this, this function was called with all peaks that
-  //  had ROIs that overlapped in energy, but I think parts of this function
-  //  assumed shared ROI, but other parts didnt assume this), which means we can
-  //  simplify and cleanup this function a bit; notably get rid of
-  //  `continuumToPeaks` and logic around it.
-  
-  const bool outline = (peaks.size() > 1);
-
-  typedef std::map<int,pair<double,double> > IntToDPairMap;
-  std::map<int,pair<double,double> > peaksSum, continuumVals;
-
-  double axisMinX, axisMaxX, axisMinY, axisMaxY;
-  visibleRange( axisMinX, axisMaxX, axisMinY, axisMaxY );
-  
-#if( WT_VERSION < 0x3030600 )
-  const SpectrumDataModel *th1Model = dynamic_cast<const SpectrumDataModel *>( model() );
-#else
-  auto proxyModel = dynamic_cast<const Wt::Chart::WStandardChartProxyModel *>( model() );
-  const SpectrumDataModel *th1Model = dynamic_cast<const SpectrumDataModel *>( proxyModel ? proxyModel->sourceModel() : nullptr );
-#endif
-  
-  assert( th1Model );
-  assert( std::is_sorted( begin(peaks), end(peaks), &PeakDef::lessThanByMeanShrdPtr ) );
-  
-  std::shared_ptr<const Measurement> data = th1Model->getData();
-  
-  bool hadGlobalCont = false;
-  const bool sharedContinuum = (peaks.size()>1);
-  
-  ////////////////////////////////////////////////////////////////////////////
-  //(Begin experimental code for multicolored peaks)
-  //  If peaks are all the same color, this code results in something that
-  //  looks about the same as the old way of doing things, but probably
-  //  slightly larger JS since there are more paths to draw
-  std::set<string> lineColors;
-  for( const auto &p : peaks )
-    lineColors.insert( p->lineColor().cssText(false) );
-  
-  if( lineColors.size() > 1 )
-  {
-    //Find bin limits we are workging with
-    int minrow = std::numeric_limits<int>::max(), maxrow = -std::numeric_limits<int>::max();
-    vector<pair<int,int>> peak_bin_ranges;
-    //Looping throw all the peaks may be a bit overkill; most of the time just
-    //  looking at the left and right most peaks would be sufficient
-    for( const auto &p : peaks )
-    {
-      int minrowlocal, maxrowlocal;
-      if( gausPeakDrawRange(minrowlocal, maxrowlocal, *p, axisMinX, axisMaxX) )
-      {
-        minrow = std::min(minrow,minrowlocal);
-        maxrow = std::max(maxrow,maxrowlocal);
-        peak_bin_ranges.push_back( {minrowlocal,maxrowlocal} );
-      }else
-      {
-        peak_bin_ranges.push_back( {-999,-999} );
-      }
-    }//for( const auto &p : peaks )
-    
-    //Sanity check
-    if( maxrow < 0 || maxrow < minrow || ((maxrow-minrow) > 16384) )
-      return;
-    
-    const int nrows = 1 + maxrow - minrow;
-    
-    vector<double> xvalues(nrows, 0.0);
-    //peak_yval: Zeroeth entry is continuum_y
-    //  Each entry, j, after that is the sum of the continuum, and all peaks
-    //  up to j.  The idea is that to draw the peaks left to right stacking on
-    //  top of eachother, we can walk through j, and have peak_yval[j]
-    //  give the height of all peaks, up to and including j, and then j-1
-    //  will give the lower level of that peak.
-    vector<vector<double>> peak_yval( 1 + peaks.size(), vector<double>(nrows,0.0) ); //zeroth entry is continuum_y
-    
-    //Go through and get xvalues and continuum y values.
-    std::shared_ptr<const PeakContinuum> continuum = peaks[0]->continuum();
-    
-    assert( continuum );  //should always be true
-    
-    for( int row = minrow; row <= maxrow; ++row )
-    {
-      const double bin_x_min = th1Model->rowLowEdge( row );
-      const double bin_width = th1Model->rowWidth( row );
-      const double bin_x_max = bin_x_min + bin_width;
-      const double bin_center = bin_x_min + 0.5*bin_width;
-      
-      double cont_y = 0.0;
-      
-      switch( peaks[0]->continuum()->type() )
-      {
-        case PeakContinuum::NoOffset:     case PeakContinuum::Constant:
-        case PeakContinuum::Linear:       case PeakContinuum::Quadratic:
-        case PeakContinuum::Cubic:        case PeakContinuum::External:
-          cont_y = peaks[0]->offset_integral( bin_x_min, bin_x_max, data );
-          break;
-          
-        case PeakContinuum::FlatStep:     case PeakContinuum::LinearStep:
-        case PeakContinuum::BiLinearStep:
-        {
-          if( data )
-            cont_y = peaks[0]->offset_integral( bin_x_min, bin_x_max, data );
-          break;
-        }
-      }//switch( peak.continuum()->type() )
-      
-      
-      if( th1Model->backgroundSubtract() && (th1Model->backgroundColumn() >= 0) )
-        cont_y -= th1Model->data( row, th1Model->backgroundColumn() );
-      cont_y = std::min( std::max(cont_y, axisMinY), axisMaxY );
-      
-      for( size_t i = 0; i < peak_yval.size(); ++i )
-        peak_yval[i][row-minrow] = cont_y;
-      
-      xvalues[row-minrow] = std::max( std::min(bin_center, axisMaxX), axisMinX );
-      
-      assert( peak_bin_ranges.size() == peaks.size() );
-      
-      for( size_t i = 0; i < peaks.size(); ++i )
-      {
-        const PeakDef &peak = *(peaks[i]);
-        const auto &peak_bin_range = peak_bin_ranges[i];
-        if( row < peak_bin_range.first || row > peak_bin_range.second )
-          continue;
-        try
-        {
-          double y = peak.gauss_integral( bin_x_min, bin_x_max );
-          for( size_t j = i+1; j < peak_yval.size(); ++j )
-            peak_yval[j][row-minrow] += y;
-        }catch(...)
-        {
-          cerr << "Caught exception: SpectrumChart::paintGausPeaks(...)" << endl;  //I dont think this will happen, but JIC
-        }
-      }//for( size_t i = 0; i < peaks.size(); ++i )
-    }//for( int row = minrow; row <= maxrow; ++row )
-    
-    for( size_t j = 1; j < peak_yval.size(); ++j )
-    {
-      const auto &peak = peaks[j-1];
-      int firstbin = peak_bin_ranges[j-1].first;
-      int lastbin = peak_bin_ranges[j-1].second;
-      if( lastbin == -999 )
-        continue;
-      
-      //Try to constrain how much will need to get drawn, by requiring at
-      //  least half a pixel height from the peak fill area before drawing
-      //  (for example set of peaks in Ba133 spectrum at 80keV: go from 53->18
-      //   bins, and 53->21 bins)
-      const double px_threshold = 0.5;
-      double diff = 0.0;
-      do
-      {
-        const auto l = mapToDevice( xvalues[firstbin-minrow], peak_yval[j-1][firstbin-minrow] );
-        const auto u = mapToDevice( xvalues[firstbin-minrow], peak_yval[j][firstbin-minrow] );
-        diff = (l.y() - u.y());
-        if( diff < px_threshold )
-          ++firstbin;
-      }while( (diff < px_threshold) && (firstbin < lastbin) );
-      
-      do
-      {
-        const auto l = mapToDevice( xvalues[lastbin-minrow], peak_yval[j-1][lastbin-minrow] );
-        const auto u = mapToDevice( xvalues[lastbin-minrow], peak_yval[j][lastbin-minrow] );
-        diff = (l.y() - u.y());
-        if( diff < px_threshold )
-          --lastbin;
-      }while( (diff < px_threshold) && (firstbin < lastbin) );
-      
-      //Note: we are going to bin center here, and not the left/right side
-      //      of bins on the left and right side of drawing range; this is
-      //      inconsistent with how drawIndependantGausPeak(...) does it,
-      //      if the DRAW_PEAKS_TO_BIN_EXTREMES preprocessor variable is set
-      //      to true.
-      
-      const double y_start = std::min(std::max( peak_yval[j][firstbin-minrow],axisMinY), axisMaxY);
-      WPointF start_point( mapToDevice( xvalues[firstbin-minrow], y_start ) );
-      
-      WPainterPath path( start_point );
-      for( int bin = firstbin+1; bin <= lastbin; ++bin )
-      {
-        const double y = std::min(std::max( peak_yval[j][bin-minrow],axisMinY), axisMaxY);
-        try{ path.lineTo( mapToDevice( xvalues[bin-minrow], y ) ); }catch(...){}
-      }
-      
-      for( int bin = lastbin; bin >= firstbin; --bin )
-      {
-        const double y = std::min(std::max( peak_yval[j-1][bin-minrow],axisMinY), axisMaxY);
-        try{ path.lineTo( mapToDevice( xvalues[bin-minrow], y ) ); }catch(...){}
-      }
-      
-      path.lineTo( start_point );
-      
-      WColor color = peak->lineColor().isDefault() ? m_defaultPeakColor : peak->lineColor();
-      color.setRgb( color.red(), color.green(), color.blue(), (155.0/255.0)*color.alpha() );
-      
-      painter.fillPath( path, WBrush(color) );
-    }//for( size_t j = 1; j < peak_yval.size(); ++j )
-    
-    //Now draw the outlines for the peaks.
-    //  Right now this results in the continuum being colored by the peak
-    //  farthest to the right - eh, should implement a custom solution here.
-    for( const auto &p : peaks  )
-      drawIndependantGausPeak( *p, painter, false );
-    
-    //(End experimental code for multicolored peaks)
-    ////////////////////////////////////////////////////////////////////////////
-  }else //if( lineColors.size() > 1 )
-  {
-    for( size_t i = 0; i < peaks.size(); ++i )
-    {
-      const PeakDef peak = *(peaks[i]);
-      std::shared_ptr<const PeakContinuum> continuum = peak.continuum();
-      
-      hadGlobalCont |= (continuum->type()==PeakContinuum::External);
-      
-      std::shared_ptr<const PeakDef> prevPeak, nextPeak;
-      if( i )
-        prevPeak = peaks[i-1];
-      if( i < (peaks.size()-1) )
-        nextPeak = peaks[i+1];
-      
-      //      if( independantContinuum && continuum->isPolynomial() )
-      if( !sharedContinuum && continuum->isPolynomial() )
-      {
-        //drawIndependantGausPeak( peak, painter, false );
-        drawIndependantGausPeak( peak, painter, true );
-        continue;
-      }//if( independantContinuum && peak.continuum().isPolynomial() )
-      
-      
-      //If we are here, we are drawing multiple peaks that share a continuum
-      int minrow, maxrow;
-      bool visible = gausPeakDrawRange(minrow, maxrow, peak, axisMinX,axisMaxX);
-      
-      if( !visible )
-        continue;
-      
-      //now limit minrow and maxrow for visible region.
-      
-      if( outline )
-        drawIndependantGausPeak( peak, painter, false );
-      
-      WPointF start_point(0.0, 0.0);
-      try
-      {
-        double xstart, ystart;
-        gausPeakBinValue( xstart, ystart, peak, minrow, th1Model,
-                         axisMinX, axisMaxX, axisMinY, axisMaxY,
-                         prevPeak, nextPeak );
-        xstart = max( th1Model->rowLowEdge( minrow ), axisMinX );
-        start_point = mapToDevice( xstart, ystart );
-      }catch(...)
-      {
-        cerr << "Caught exception: in SpectrumChart::paintGausPeaks() from gausPeakBinValue" << endl;
-      }
-      
-      WPainterPath path( start_point );
-      
-      for( int row = minrow; row <= maxrow; ++row )
-      {
-        try
-        {
-          double bin_center, y;
-          gausPeakBinValue( bin_center, y, peak, row, th1Model,
-                           axisMinX, axisMaxX, axisMinY, axisMaxY,
-                           prevPeak, nextPeak );
-          if( outline )
-          {
-            if( peaksSum.find(row) == peaksSum.end() )
-              peaksSum[row] = make_pair(0.0,0.0);
-            
-            pair<double,double> &peakval = peaksSum[row];
-            
-            const double backHeight = peakBackgroundVal( row, peak,
-                                                        th1Model, prevPeak, nextPeak );
-            peakval.first = bin_center;
-            peakval.second += (y - backHeight);
-          }//if( outline )
-          
-          path.lineTo( mapToDevice( bin_center, y ) );
-        }catch(...){}
-      }//for( int row = minrow; row <= maxrow; ++row )
-      
-      
-      bool hasDrawnOne = false;
-      WPointF peakTip( 999999.9, 999999.9 );
-      
-      for( int row = maxrow; row >= minrow; --row )
-      {
-        try
-        {
-          const double bin_x_min = th1Model->rowLowEdge( row );
-          const double bin_width = th1Model->rowWidth( row );
-          const double bin_x_max = bin_x_min + bin_width;
-          
-          bool shouldBeLast = (row==minrow);
-          if( bin_x_max < axisMinX )
-            shouldBeLast = true;
-          
-          double bin_center = th1Model->rowCenter( row );
-          
-          if( !hasDrawnOne )
-          {
-            hasDrawnOne = true;
-            bin_center = bin_x_max;
-          }//if( hasDrawnOne )
-          
-          if( shouldBeLast )
-            bin_center = bin_x_min;
-          
-          bin_center = std::min( bin_center, axisMaxX );
-          bin_center = std::max( bin_center, axisMinX );
-          
-          double val = peakBackgroundVal( row, peak, th1Model,
-                                         std::shared_ptr<const PeakDef>(),
-                                         std::shared_ptr<const PeakDef>() );
-          
-          val = std::max( val, axisMinY );
-          val = std::min( val, axisMaxY );
-          
-          const WPointF pointInPx = mapToDevice( bin_center, val );
-          path.lineTo( pointInPx );
-          
-          if( pointInPx.y() < peakTip.y() )
-            peakTip = pointInPx;
-          
-          //          if( outline )
-          {
-            val = peakBackgroundVal( row, peak, th1Model,
-                                    prevPeak, nextPeak );
-            val = std::max( val, axisMinY );
-            val = std::min( val, axisMaxY );
-            continuumVals[row] = make_pair(bin_center,val);
-          }
-          
-          if( shouldBeLast )
-            row = minrow;  //same as a break;
-        }catch(...){}
-      }//for( int row = maxrow; row >= minrow; --row )
-      
-      path.lineTo( start_point );
-      
-      if( !outline )
-      {
-        WColor color = peak.lineColor().isDefault() ? m_defaultPeakColor : peak.lineColor();
-        color.setRgb( color.red(), color.green(), color.blue(), (155.0/255.0)*color.alpha() );
-        
-        //if( lineColors.size() > 1 )
-        //{
-        //}else
-        //{
-        //}//if( lineColors.size() > 1 ) / else
-        
-        painter.fillPath( path, WBrush(color) );
-      }else
-      {
-        const WPen oldPen = painter.pen();
-        WColor color( peak.lineColor().isDefault() ? m_defaultPeakColor : peak.lineColor() );
-        
-        painter.setPen( WPen(color) );
-        painter.drawPath( path );
-        painter.setPen( oldPen );
-      }//if( outline )
-      
-      drawPeakText( peak, painter, peakTip );
-    }//for( size_t i = 0; i < peaks.size(); ++i )
-    
-  }//if( lineColors.size() > 1 ) / else
-    
-
-  if( outline )
-  {
-    //If we're here, all we did was draw the outlines of the individual peaks
-    //  Now we need to draw the filled region of all the sums of paths
-    std::unique_ptr<WPainterPath> path;
-
-    //first draw the peaks from left to right
-    for( const IntToDPairMap::value_type &vt : peaksSum )
-    {
-      const int bin = vt.first;
-      const double bin_center = vt.second.first;
-      double val = vt.second.second;
-
-      if( continuumVals.find(bin) != continuumVals.end() )
-        val += continuumVals[bin].second;
-
-      const WPointF point = mapToDevice( bin_center, val );
-
-      if( !path )
-        path.reset( new WPainterPath( point ) );
-      else
-        path->lineTo( point );
-    }//for( int bin : bins )
-
-    //assert( peaksSum.empty() == !path );
-    
-    if( path )
-    {
-      //ToDo 20190421: empirically (because the mess of logic that is this
-      //  function is not straightforward to follow) it seems we only get here
-      //  if all the peaks in the ROI are the same color - should probably
-      //  verify this
-      
-      //draw the continuum, from right to left
-      for( auto iter = continuumVals.rbegin(); iter != continuumVals.rend(); ++iter )
-        path->lineTo( mapToDevice( iter->second.first, iter->second.second ) );
-     
-      WColor color = peaks.front()->lineColor().isDefault() ? m_defaultPeakColor : peaks.front()->lineColor();
-      color.setRgb( color.red(), color.green(), color.blue(), (155.0/255.0)*color.alpha() );
-      painter.fillPath( *path, WBrush(color) );
-    }//if( path )
-  }else if( hadGlobalCont && continuumVals.size()>2 )
-  {
-    WPainterPath path;
-    std::map<int,pair<double,double> >::const_iterator vt = continuumVals.begin();
-    const WPointF start = mapToDevice( vt->second.first, vt->second.second );
-    path.moveTo( start );
-    for( vt++; vt != continuumVals.end(); ++vt )
-      path.lineTo( mapToDevice( vt->second.first, vt->second.second ) );
-
-    WPen pen( m_defaultPeakColor );
-    //WPen pen( peak.lineColor().empty() ? m_defaultPeakColor : WColor(WString(peak.lineColor())) );
-    
-    pen.setWidth( 2 );
-    painter.strokePath( path, pen );
-  }//if( outline ) / else if( draw global continuum )
-}//void paintGausPeak( const PeakDef &peak, Wt::WPainter& painter ) const
-
-
-
-
-void SpectrumChart::paintPeaks( Wt::WPainter& painter ) const
-{
-  using boost::any_cast;
-  
-  if( !m_peakModel )
-    return;
-  
-#if( WT_VERSION < 0x3030600 )
-  const SpectrumDataModel *th1Model = dynamic_cast<const SpectrumDataModel *>( model() );
-#else
-  auto proxyModel = dynamic_cast<const Wt::Chart::WStandardChartProxyModel *>( model() );
-  const SpectrumDataModel *th1Model = dynamic_cast<const SpectrumDataModel *>( proxyModel ? proxyModel->sourceModel() : nullptr );
-  assert( th1Model );
-#endif
-
-  
-  if( !th1Model )
-    throw runtime_error( "SpectrumChart::paintPeaks(...): stupid programmer"
-                         " error, SpectrumChart may only be powered by a"
-                         " SpectrumDataModel." );
-
-  const double minx = axis(Chart::XAxis).minimum();
-  const double maxx = axis(Chart::XAxis).maximum();
-
-  std::shared_ptr<const Measurement> dataH = th1Model->getData();
-  
-  std::vector< PeakModel::PeakShrdPtr > gauspeaks, nongauspeaks;
-  std::shared_ptr<const deque< PeakModel::PeakShrdPtr > > peaksDeque = m_peakModel->peaks();
-
-  if( peaksDeque )
-  {
-    for( const PeakModel::PeakShrdPtr &ptr : *peaksDeque )
-    {
-      const double lowx = ptr->lowerX();
-      const double upperx = ptr->upperX();
-      
-      if( !ptr || lowx>maxx || upperx<minx )
-        continue;
-
-      if( ptr->gausPeak() )
-        gauspeaks.push_back( ptr );
-      else
-        nongauspeaks.push_back( ptr );
-    }//for( const PeakModel::PeakShrdPtr &ptr : *peaksDeque )
-  }//if( peaksDeque )
-
-  prepare_gaus_peaks_for_iterating( gauspeaks );
-  std::vector<std::shared_ptr<const PeakDef> >::const_iterator iter = gauspeaks.begin();
-  while( iter != gauspeaks.end() )
-  {
-    vector<std::shared_ptr<const PeakDef> > peaks_to_draw;
-    iter = next_gaus_peaks( iter, gauspeaks.end(), peaks_to_draw, dataH );
-    paintGausPeaks( peaks_to_draw, painter );
-  }//while( iter != gauspeaks.end() )
-
-  for( const PeakModel::PeakShrdPtr &ptr : nongauspeaks )
-    paintNonGausPeak( *ptr, painter );
-}//paint( ... )
-
-
-void SpectrumChart::renderFloatingLegend()
-{
-  if( m_legendType != FloatingLegend )
-    return;
-  
-  char buffer[64];
-  
-#if( WT_VERSION < 0x3030600 )
-  SpectrumDataModel *m = dynamic_cast<SpectrumDataModel *>( model() );
-#else
-  auto proxyModel = dynamic_cast<Wt::Chart::WStandardChartProxyModel *>( model() );
-  SpectrumDataModel *m = dynamic_cast<SpectrumDataModel *>( proxyModel ? proxyModel->sourceModel() : nullptr );
-  assert( m );
-#endif
-
-  
-  if( !m )
-    return;
-  
-  int nhists = (!!m->getData() + !!m->getSecondData() + !!m->getBackground());
-
-  //Dont draw legend text if theres no spectrum on the chart, or for
-  //  time series data, dont show the legend for gamma only data
-  if( nhists < 1 )
-  {
-    if( m_legend )
-    {
-      delete m_legend;
-      m_legend = 0;
-    }//if( m_legend )
-    
-    return;
-  }//if( dont show legend )
-  
-  bool needRender = m_legendNeedsRender;
-  
-  if( !m_legend )
-  {
-    m_legend = new AuxWindow( "" );
-    m_legend->setResizable( false );
-    m_legend->show();
-    m_legend->disableCollapse();
-    m_legend->addStyleClass( "legend" );
-    m_legend->finished().connect( this, &SpectrumChart::disableLegend );
-    m_legend->expanded().connect( this, &SpectrumChart::legendExpandedCallback );
-    
-    //Set the offsets so
-    const string jsthis = "$('#" + id() + "')";
-    stringstream moveJs;
-    
-    //WRT == Widget Relative To
-    //LTM == Legend Top Margin
-    //LRM == Legend Right Margin
-    moveJs << "var s=" << jsthis << ";"
-    << "if(!s.data('LTM'))s.data('LTM'," << plotAreaPadding(Top)+5 << ");"
-    << "if(!s.data('LRM'))s.data('LRM'," << plotAreaPadding(Right)+5 << ");"
-    << jsthis  << ".data('legid','" << m_legend->id() << "');"
-    << "Wt.WT.AlignLegend('" << id() << "');";
-    doJavaScript( moveJs.str() );
-    
-    WContainerWidget *legendContents = m_legend->contents();
-    WContainerWidget *titleBar = m_legend->titleBar();
-    
-    titleBar->addStyleClass( "legend-title" );
-    legendContents->addStyleClass( "legend-body" );
-    
-    m_legend->show();
-    needRender = true;
-  }//if( !m_legend )
-
-  if( !needRender )
-    return;
-
-  m_legendNeedsRender = false;
-  
-  WContainerWidget *content = m_legend->contents();
-  content->clear();
-
-  
-  for( int index = 1; index < model()->columnCount(); ++index )
-  {
-    // Skip this one if it's not an active data field.
-    if( !m->columnHasData( index ) )
-      continue;
-
-    WWidget *legendItem = createLegendItemWidget( index );
-    content->addWidget( legendItem );
-
-    
-    std::shared_ptr<const Measurement> hist;
-    
-    if( index == m->dataColumn() )
-    {
-      hist = m->getData();
-      
-      // place a box to contain live time, dead time, and neutron counts
-      WContainerWidget *statsBox = new WContainerWidget( content );
-      statsBox->setAttributeValue(
-          "style", "margin-left:5ex;margin-top:-0.5em;margin-bottom:0.5em;" );
-
-      const float dataLiveTime = m->dataLiveTime();
-      if( dataLiveTime > 0.0f )
-      {
-        snprintf( buffer, sizeof( buffer ), "Live Time %.1f", dataLiveTime );
-        WText *txt = new WText( buffer, statsBox );
-        txt->setInline( false );
-      }//if( dataLiveTime > 0.0 )
-
-      const float dataRealTime = m->dataRealTime();
-      if( dataRealTime > 0.0f )
-      {
-        snprintf( buffer, sizeof( buffer ), "Real Time %.1f", dataRealTime );
-        WText *txt = new WText( buffer, statsBox );
-        txt->setInline( false );
-      }//if( dataRealTime > 0.0 )
-
-      const float dataNeutronCounts = m->dataNeutronCounts();
-      if( (hist && hist->contained_neutron()) || (dataNeutronCounts > 0.0f) )
-      {
-        snprintf( buffer, sizeof( buffer ), "Neutron Count %.1f",
-                  dataNeutronCounts );
-        WText *txt = new WText( buffer, statsBox );
-        txt->setInline( false );
-      }//if( dataNeutronCounts > 0.0 )
-    }else if( index == m->secondDataColumn() ||
-              index == m->backgroundColumn() )
-    {
-      float scaledBy, neutronCount;
-      if( index == m->secondDataColumn() )
-      {
-        hist = m->getSecondData();
-        scaledBy = m->secondDataScaledBy();
-        neutronCount = m->dataRealTime() *
-                       m->secondDataNeutronCounts() /
-                       m->secondDataRealTime();
-      }else
-      {
-        hist = m->getBackground();
-        scaledBy = m->backgroundScaledBy();
-        neutronCount = m->dataRealTime() *
-                       m->backgroundNeutronCounts() /
-                       m->backgroundRealTime();
-      }// if( index == m->secondDataColumn() ) / else( index ==
-        // m->backgroundColumn() )
-
-      const bool isScaled = (scaledBy > 0.0 && scaledBy != 1.0);
-      const bool hasNeutron =
-          ( !IsNan( neutronCount ) && !IsInf( neutronCount ) &&
-             (neutronCount > 1.0E-3 || (hist && hist->contained_neutron())) );
-
-      WContainerWidget *statsBox = new WContainerWidget( content );
-      statsBox->setAttributeValue(
-          "style", "margin-left:5ex;margin-top:-0.5em;margin-bottom:0.5em;" );
-
-      const float thislt = (index == m->secondDataColumn())
-                               ? m->secondDataLiveTime()
-                               : m->backgroundLiveTime();
-
-      if( thislt > 0.0 )
-      {
-        snprintf( buffer, sizeof( buffer ), "Live Time %.1f", thislt );
-        WText *txt = new WText( buffer, statsBox );
-        txt->setInline( false );
-
-        if( hasNeutron )
-        {
-          snprintf( buffer, sizeof( buffer ), "Neutron Count %.1f",
-                    neutronCount );
-          txt = new WText( buffer, statsBox );
-          txt->setToolTip( "Neutron count is scaled for real time to be "
-                           "equivalent cps to main data" );
-          txt->setInline( false );
-        }//if( hasNeutron )
-
-
-        if( isScaled )
-        {
-          const float datalt = m->dataLiveTime();
-          const float ltscale = datalt / thislt;
-          const bool isltscale = ( fabs( scaledBy - ltscale ) < 0.001 );
-
-          string frmt = "Scaled by %.";
-          frmt += ( scaledBy >= 0.1 ) ? "2f" : "1E";
-          if( isltscale )
-            frmt += " for LT";
-          snprintf( buffer, sizeof( buffer ), frmt.c_str(), scaledBy );
-          txt = new WText( buffer, statsBox );
-          txt->setInline( false );
-        }// if( isScaled )
-      }//if( thislt > 0.0 )
-    }//if( index == m->dataColumn() ) / else background or second
-  }//for( int index = 0; index < ; ++index )
-
-  wApp->doJavaScript( "Wt.WT.AlignLegend('" + id() + "');" );
-}//void renderFloatingLegend()
-
-
 void SpectrumChart::paintOnChartLegend( Wt::WPainter &painter ) const
 {
-  //I havent perfected how I'de like the legend to be rendered, but its pretty
-  //  close.
+  // A port of SpectrumChartD3.js's legend (`updateLegend()`): a translucent box in the upper right,
+  //  with each spectrum's line, title and counts, live and real times, scale factor, and neutrons.
   if( m_legendType != OnChartLegend )
     return;
-  
-#if( WT_VERSION < 0x3030600 )
-  SpectrumDataModel *mdl = dynamic_cast<SpectrumDataModel *>( model() );
-#else
-  auto proxyModel = dynamic_cast<Wt::Chart::WStandardChartProxyModel *>( model() );
-  SpectrumDataModel *mdl = dynamic_cast<SpectrumDataModel *>( proxyModel ? proxyModel->sourceModel() : nullptr );
-  assert( mdl );
-#endif
-  
+
+  const SpectrumDataModel * const mdl = spectrum_model( *this );
   if( !mdl )
     return;
-  
-  const int nhists = (!!mdl->getData() + !!mdl->getSecondData() + !!mdl->getBackground());
-  
-  //Dont draw legend text if theres no spectrum on the chart
-  if( nhists < 1 )
-    return;
-  
-  //For time series data, dont show the legend for gamma only data
-  if( (m_xAxisUnits == XAxisUnits::kSeconds) && (nhists < 2) )
-    return;
-  
-  char buffer[64];
-  const double y_min = axis(Chart::YAxis).minimum();
-  const double y_max = axis(Chart::YAxis).maximum();
-  const double x_min = axis(Chart::XAxis).minimum();
-  const double x_max = axis(Chart::XAxis).maximum();
-  
-  const WPointF topLeft = mapToDevice( x_min, y_max );
-  const WPointF bottomRight = mapToDevice( x_max, y_min );
-  
-  painter.save();
-  
-  WFont font( WFont::Default );
-  font.setSize( 12 );
 
-  const double rowheight = 20.0;
-  double width = m_paintedLegendWidth + (nhists>1 ? 10.0 : 0.0);
-  
-  if( width <= 10.1 )
+  const int nhists = (!!mdl->getData() + !!mdl->getSecondData() + !!mdl->getBackground());
+
+  //For time series data, dont show the legend for gamma only data
+  if( (nhists < 1) || ((m_xAxisUnits == XAxisUnits::kSeconds) && (nhists < 2)) )
+    return;
+
+  struct Entry
   {
-//    if( painter.device()->features().testFlag(WPaintDevice::HasFontMetrics) )
-//    {
-//      WFontMetrics meteric = painter.device()->fontMetrics();
-//      meteric...
-//    }
-    width = 13.0*font.sizeLength().toPixels();
-  }//if we dont have font metrix
-  
-  double ystart = topLeft.y();
-  const double xstart = bottomRight.x() - width;
-  
-  for( int index = 1; index < mdl->columnCount(); ++index )
-  {
-    if( !mdl->columnHasData( index ) )
-      continue;
-    
-    std::shared_ptr<const Measurement> hist;
-    const Chart::WDataSeries &serie = series(index);
-    
-    WString title = asString(mdl->headerData(index));
-    float lt = 0.0f, rt = 0.0f, neutron = 0.0f, sf = 1.0f;
-    
-    if( index == mdl->dataColumn() )
+    WPen pen;
+    vector<WString> rows;  // The first row is the title
+  };//struct Entry
+
+  vector<Entry> entries;
+
+  painter.save();
+
+  const WFont font = axis( Chart::Axis::Y1 ).labelFont();
+  painter.setFont( font );
+
+  // As the D3 chart: spectra are labeled by their legend titles (without their counts, which the D3 chart
+  //  shows on hover), if any spectrum has one; and the first line of an entry is at most about 30% of the chart.
+  const bool title_mode = m_legendShowsTitles
+                          && std::any_of( std::begin(m_legendTitles), std::end(m_legendTitles),
+                                          []( const string &t ){ return !t.empty(); } );
+  const double max_line_width = std::max( 100.0, std::min( 0.3*chartArea().width(), 320.0 ) );
+
+  const auto add_entry = [&]( const shared_ptr<const Measurement> &hist, const int column,
+                              const double sf, const string &legend_title, const char *default_title ){
+    if( !hist )
+      return;
+
+    Entry entry;
+    try
     {
-      hist = mdl->getData();
-      if( title.empty() )
-        title = "Foreground";
-      lt = mdl->dataLiveTime();
-      rt = mdl->dataRealTime();
-      neutron = mdl->dataNeutronCounts();
-    }else if( index == mdl->backgroundColumn() )
+      entry.pen = series( column ).pen();
+    }catch( std::exception & )
     {
-      hist = mdl->getBackground();
-      if( title.empty() )
-        title = "Background";
-      lt = mdl->backgroundLiveTime();
-      rt = mdl->backgroundRealTime();
-      sf = mdl->backgroundScaledBy();
-      neutron = mdl->backgroundNeutronCounts();
-      neutron *= mdl->dataRealTime() / rt;
-    }else if( index == mdl->secondDataColumn() )
-    {
-      hist = mdl->getSecondData();
-      if( title.empty() )
-        title = "Second";
-      lt = mdl->secondDataLiveTime();
-      rt = mdl->secondDataRealTime();
-      sf = mdl->secondDataScaledBy();
-      neutron = mdl->secondDataNeutronCounts();
-      neutron *= mdl->dataRealTime() / rt;
-    }else
-    {
-      continue;
     }
-    
-    WRectF textArea;
-    
-    const WFont oldFont = painter.font();
-    const WPen oldPen = painter.pen();
-    const WBrush oldBrush = painter.brush();
-    
-    if( nhists > 1 )
+
+    // The first row: the label, then (unless showing titles) the counts, or the count rate for a compact
+    //  legend; a compact legend also gives the scale factor, as it has no other rows.
+    const double nsum = sf * hist->gamma_count_sum();
+    const double live_time = hist->live_time();
+    string suffix;
+    if( !title_mode && m_compactLegend && (live_time > 0.0) )
+      suffix = " (" + compact_rate( hist->gamma_count_sum() / live_time, "cps" ) + ")";
+    else if( !title_mode )
+      suffix = " (" + compact_counts( nsum ) + " counts)";
+    if( m_compactLegend && (std::fabs( sf - 1.0 ) > 1.0E-6) )
+      suffix += " \xC3\x97" + trimmed_precision( sf, 3 );  // "×"
+
+    const string label = printable_text( (title_mode && !legend_title.empty())
+                                         ? legend_title
+                                         : (hist->title().empty() ? string( default_title ) : hist->title()) );
+    const double suffix_width = SpectrumChartImage::textWidth( painter, WString::fromUTF8( suffix ) );
+    const double label_max_width = std::max( 60.0, max_line_width - 15.0 - suffix_width );
+    entry.rows.push_back( WString::fromUTF8( fit_text_middle( painter, label, label_max_width ) + suffix ) );
+
+    if( m_compactLegend )
     {
-      const double x = xstart - 20.0;
-      const double y = ystart+0.25*rowheight;
-    
-      painter.setPen( serie.pen() );
-      painter.drawLine( x, y, x+16.0, y );
-      
-//      textArea = WRectF( xstart, ystart, width, rowheight );
-//      painter.drawText( textArea, AlignLeft|AlignTop, title );
-//      ystart += rowheight;
-    }//if( nhists > 1 )
-    
-    painter.setPen( m_textPen );
-    painter.setFont( font );
-    
-    bool wroteText = false;
-    
-    //display live time
+      entries.push_back( entry );
+      return;
+    }
+
+    const double lt = hist->live_time(), rt = hist->real_time();
     if( lt > 0.0 )
+      entry.rows.push_back( WString::fromUTF8( "Live Time: " + trimmed_precision( sf*lt, 4 ) + " s" ) );
+    if( rt > 0.0 )
+      entry.rows.push_back( WString::fromUTF8( "Real Time: " + trimmed_precision( sf*rt, 4 ) + " s" ) );
+    if( std::fabs( sf - 1.0 ) > 1.0E-6 )
+      entry.rows.push_back( WString::fromUTF8( "Scaled by " + trimmed_precision( sf, 4 ) ) );
+
+    if( hist->contained_neutron() )
     {
-      snprintf( buffer, sizeof(buffer), "Live Time %.1f s", lt );
-      textArea = WRectF( xstart, ystart, width, rowheight );
-      painter.drawText( textArea, AlignLeft|AlignTop, buffer );
-      ystart += rowheight;
-      wroteText = true;
-    }//if( lt > 0.0 )
-    
-    
-    if( index == mdl->dataColumn() )
+      const double nrt = (hist->neutron_live_time() > 0.0f) ? hist->neutron_live_time()
+                                                             : ((rt > 1.0E-6) ? rt : lt);
+      const double neutrons = hist->neutron_counts_sum();
+      if( nrt > 0.0 )
+        entry.rows.push_back( WString::fromUTF8( "Neutrons: " + legend_rate_str( neutrons/nrt, 3 ) + " cps" ) );
+      else
+        entry.rows.push_back( WString::fromUTF8( "Neutrons: " + legend_rate_str( sf*neutrons, 3 ) ) );
+    }//if( hist->contained_neutron() )
+
+    entries.push_back( entry );
+  };//add_entry
+
+  // In the same order as SpectrumChartD3.js
+  add_entry( mdl->getData(), mdl->dataColumn(), 1.0, m_legendTitles[0], "Foreground" );
+  add_entry( mdl->getSecondData(), mdl->secondDataColumn(), mdl->secondDataScaledBy(), m_legendTitles[1], "Secondary" );
+  add_entry( mdl->getBackground(), mdl->backgroundColumn(), mdl->backgroundScaledBy(), m_legendTitles[2], "Background" );
+
+  if( entries.empty() )
+  {
+    painter.restore();
+    return;
+  }
+
+  const double fontheight = font.sizeLength( 12 ).toPixels();
+  const double rowheight = 1.2*fontheight;
+  const double entry_spacing = 5.0;
+
+  // The body: title rows start 15 px in, the rest 20 px
+  double body_width = 0.0, body_height = 0.0;
+  for( const Entry &entry : entries )
+  {
+    for( size_t i = 0; i < entry.rows.size(); ++i )
+      body_width = std::max( body_width, (i ? 20.0 : 15.0) + SpectrumChartImage::textWidth( painter, entry.rows[i] ) );
+    body_height += rowheight*entry.rows.size();
+  }
+  body_height += entry_spacing*(entries.size() - 1);
+
+  // The box is 30 px in from the right of the image, and 10 px below the top of the chart
+  const double box_width = body_width + 15.0, box_height = body_height + 10.0;
+  const double image_width = painter.window().width();
+  const double box_x = std::max( chartArea().left(), image_width - 30.0 - box_width );
+  const double box_y = chartArea().top() + 10.0;
+
+  // A rounded rectangle (using quadratic curves, which every paint device supports)
+  const double r = 5.0;
+  WPainterPath box;
+  box.moveTo( box_x + r, box_y );
+  box.lineTo( box_x + box_width - r, box_y );
+  box.quadTo( box_x + box_width, box_y, box_x + box_width, box_y + r );
+  box.lineTo( box_x + box_width, box_y + box_height - r );
+  box.quadTo( box_x + box_width, box_y + box_height, box_x + box_width - r, box_y + box_height );
+  box.lineTo( box_x + r, box_y + box_height );
+  box.quadTo( box_x, box_y + box_height, box_x, box_y + box_height - r );
+  box.lineTo( box_x, box_y + r );
+  box.quadTo( box_x, box_y, box_x + r, box_y );
+  box.closeSubPath();
+
+  const WBrush &chart_brush = background();
+  const WColor fill = ((chart_brush.style() == BrushStyle::Solid) && !chart_brush.color().isDefault())
+                      ? with_alpha( chart_brush.color(), 0.5 )
+                      : ns_legend_fill_color;
+  painter.setPen( WPen( ns_legend_stroke_color ) );
+  painter.setBrush( WBrush( fill ) );
+  painter.drawPath( box );
+
+  // The entries
+  painter.setBrush( WBrush() );
+  double y = box_y + 6.0;
+  const double x = box_x + 8.0;
+  for( const Entry &entry : entries )
+  {
+    WPen swatch_pen = entry.pen;
+    swatch_pen.setCapStyle( PenCapStyle::Flat );
+    painter.setPen( swatch_pen );
+    painter.drawLine( x, y + 0.5*rowheight - 1.0, x + 12.0, y + 0.5*rowheight - 1.0 );
+
+    painter.setPen( m_textPen );
+    for( size_t i = 0; i < entry.rows.size(); ++i )
     {
-      //display live time
-      if( rt > 0.0 )
-      {
-        snprintf( buffer, sizeof(buffer), "Real Time %.1f s", rt );
-        textArea = WRectF( xstart, ystart, width, rowheight );
-        painter.drawText( textArea, AlignLeft|AlignTop, buffer );
-        ystart += rowheight;
-        wroteText = true;
-      }//if( rt > 0.0 )
-    }//if( data column )
-    
-    //display neutrons
-    const bool hasNeut = (!IsNan(neutron) && !IsInf(neutron)
-                           && (neutron>1.0E-4 || (hist && hist->contained_neutron())));
-    if( hasNeut )
-    {
-      snprintf( buffer, sizeof(buffer), "%.1f Neutrons", neutron );
-      textArea = WRectF( xstart, ystart, width, rowheight );
-      painter.drawText( textArea, AlignLeft|AlignTop, buffer );
-      ystart += rowheight;
-      wroteText = true;
-    }//if( hasNeut )
-    
-    if( index != mdl->dataColumn() )
-    {
-      //display scale factor
-      const bool isScaled = (sf>0.0 && fabs(sf-1.0)>1.0e-3 );
-      
-      if( isScaled )
-      {
-        const float datalt = mdl->dataLiveTime();
-        const float ltscale = datalt / lt;
-        const bool isltscale = (fabs(sf-ltscale) < 1.0e-3);
-        
-        string frmt = "Scaled %.";
-        frmt += (sf >= 0.1) ? "2f" : "1E";
-        if( isltscale )
-          frmt += " for LT";
-        snprintf( buffer, sizeof( buffer ), frmt.c_str(), sf );
-        textArea = WRectF( xstart, ystart, width, rowheight );
-        painter.drawText( textArea, AlignLeft|AlignTop, buffer );
-        ystart += rowheight;
-        wroteText = true;
-      } // if( isScaled )
-    }//if( not data column )
-    
-    InterSpecApp *app = dynamic_cast<InterSpecApp *>( wApp );
-    std::shared_ptr<SpecMeas> meas = ((app && app->viewer()) ? app->viewer()->measurment( SpecUtils::SpectrumType::Foreground ) : std::shared_ptr<SpecMeas>());
-      
-    if( meas && meas->sample_numbers().size() > 1 )
-    {
-        const std::set<int> total_sample_nums = meas->sample_numbers();
-        const std::set<int> &currentSamples = app->viewer()->displayedSamples( SpecUtils::SpectrumType::Foreground );
-        int currentSample = -1;
-        
-        if( currentSamples.empty() && total_sample_nums.size() )
-            currentSample = *(total_sample_nums.begin());
-        else if( currentSamples.size() > 1 )
-            currentSample = *(currentSamples.rbegin());
-        else if( currentSamples.size() )
-            currentSample = *(currentSamples.begin());
-        
-        snprintf( buffer, sizeof(buffer), "Sample: %d/%zu", currentSample , total_sample_nums.size());
-        textArea = WRectF( xstart, ystart, width, rowheight );
-        painter.drawText( textArea, AlignLeft|AlignTop, buffer );
-        ystart += rowheight;
-        wroteText = true;
+      const double left = x + (i ? 20.0 : 15.0);
+      painter.drawText( WRectF( left, y, image_width, rowheight ),
+                        AlignmentFlag::Left | AlignmentFlag::Middle, entry.rows[i] );
+      y += rowheight;
     }
-      
-      
-    if( !wroteText )
-    {
-      if( !title.empty() )
-      {
-        textArea = WRectF( xstart, ystart, width, rowheight );
-        painter.drawText( textArea, AlignLeft|AlignTop, title );
-      }//if( !title.empty() )
-      
-      ystart += rowheight;
-    }//if( !wroteText )
-    
-    painter.setPen( oldPen );
-    painter.setBrush( oldBrush );
-    painter.setFont( oldFont );
-    
-    ystart += 5.0;
-  }//for( int index = 1; index < mdl->columnCount(); ++index )
-  
+    y += entry_spacing;
+  }//for( const Entry &entry : entries )
+
   painter.restore();
 }//void paintOnChartLegend()
-
-
-void SpectrumChart::legendTextSizeCallback( const float legendwidth )
-{
-  m_paintedLegendWidth = legendwidth;
-  m_legendTextMetric.reset();
-}//void legendTextSizeCallback(...)
 
 
 void SpectrumChart::paintEvent( WPaintDevice *paintDevice )
@@ -4008,72 +3276,38 @@ void SpectrumChart::paintEvent( WPaintDevice *paintDevice )
   {
     const double w = paintDevice->width().toPixels();
     const double h = paintDevice->height().toPixels();
-    const int status = setLeftYAxisPadding( w, h, paintDevice );
+    const int status = setLeftYAxisPadding( w, h, paintDevice);
     if( status < 0 )
       cerr << "SpectrumChart::paintEvent() warning: failed to adjust left axis"
            << endl;
   }
 #endif
-  
-  renderFloatingLegend();
-  
-  //When we are drawinging the legend on the chart, and its a <cavnas> element,
-  //  we dont have server side font metrics, so we will call to the client side
-  //  to get them, but only if we havent done this before, and the chart is
-  //  actually rendered.
-  //Has to be done from this function since the chart wont be rendered to the
-  //  client side by the time enableLegend() has been called, and this all must
-  //  be done from a non const member function.
-  if( wApp
-     && (m_legendType == OnChartLegend)
-     && (preferredMethod() == WPaintedWidget::HtmlCanvas)
-     && (m_widthInPixels>1.0)
-     && (m_heightInPixels>1.0)
-     && (m_paintedLegendWidth<=-10.0f) )
-  {
-    //m_paintedLegendWidth is -100 if we have never made it here, so lets
-    //  indicate we have made it here
-    m_paintedLegendWidth = -1.0f;
-    LOAD_JAVASCRIPT(wApp, "js/SpectrumChart.js", "SpectrumChart", wtjsDrawnLegendTextMetric);
-    
-    m_legendTextMetric.reset( new JSignal<float>( this, "LegendTextMetric" ) );
-    m_legendTextMetric->connect( boost::bind(&SpectrumChart::legendTextSizeCallback, this,
-                                             boost::placeholders::_1) );
-    
-    wApp->doJavaScript( "Wt.WT.DrawnLegendTextMetric('"+id()+"');" );
-  }//if( preferredMethod() == WPaintedWidget::HtmlCanvas )
 
-  
   //paint the chart
-  Wt::Chart::WCartesianChart::paintEvent( paintDevice );
+  Wt::Chart::WCartesianChart::paintEvent( paintDevice);
 }//void paintEvent( WPaintDevice *paintDevice )
 
 
 void SpectrumChart::clearTimeHighlightRegions( const HighlightRegionType region )
 {
-  setTimeHighLightRegions( vector< pair<double,double> >(), region );
+  setTimeHighLightRegions( vector< pair<double,double> >(), region);
 }//void clearTimeHighlightRegions()
 
 
 void SpectrumChart::setYAxisScale( Wt::Chart::AxisScale scale )
 {
-  axis( Chart::YAxis ).setScale( scale );
+  axis( Chart::Axis::Y1 ).setScale( scale);
 }//void setYAxisScale( Wt::Chart::AxisScale scale )
 
 
 void SpectrumChart::showHistogramIntegralsInLegend( const bool show )
 {
-#if( WT_VERSION < 0x3030600 )
-  SpectrumDataModel *the_model = dynamic_cast<SpectrumDataModel *>( model() );
-#else
-  auto proxyModel = dynamic_cast<Wt::Chart::WStandardChartProxyModel *>( model() );
-  SpectrumDataModel *the_model = dynamic_cast<SpectrumDataModel *>( proxyModel ? proxyModel->sourceModel() : nullptr );
+  SpectrumDataModel * const the_model = spectrum_model( *this );
   assert( the_model );
-#endif
   
   if( the_model )
-    the_model->addIntegralOfHistogramToLegend( show );
-}//void showHistogramIntegralsInLegend( const bool show = true );
+    the_model->addIntegralOfHistogramToLegend( show);
+}//void showHistogramIntegralsInLegend( const bool show = true);
 
 
 bool SpectrumChart::legendIsEnabled() const
@@ -4086,104 +3320,73 @@ void SpectrumChart::disableLegend()
 {
   if( m_legendType == NoLegend )
     return;
-  
-  const bool rerender = (m_legendType == OnChartLegend);
-  
+
   m_legendType = NoLegend;
-  
-  if( m_legend )
-  {
-    delete m_legend;
-    m_legend = 0;
-    
-    if( wApp )
-      doJavaScript( "$('#" + id() + "').data('legid',null);" );
-  }//if( m_legend )
-  
-  if( rerender )
-    update();
+  update();
 }//void disableLegend()
 
 
-void SpectrumChart::legendExpandedCallback()
+void SpectrumChart::enableLegend()
 {
-  if( !m_legend )
-    return;
-  
-  wApp->doJavaScript( "Wt.WT.AlignLegend('" + id() + "');" );
-}//void SpectrumChart::legendExpandedCallback()
-
-
-void SpectrumChart::enableLegend( const bool forceMobileStyle )
-{  
   if( m_legendType != NoLegend )
     return;
 
-  auto wtapp = wApp;
-  InterSpecApp *app = dynamic_cast<InterSpecApp *>( wtapp );
-  if( forceMobileStyle || (app && app->isMobile()) )
-  {
-    m_legendType = OnChartLegend;
-    update(); //force a re-draw
-    return;
-  }
-  
-  if( wtapp )
-  {
-    LOAD_JAVASCRIPT(wtapp, "js/SpectrumChart.js", "SpectrumChart", wtjsAlignLegend);
-  }
-  
-  m_legendType = FloatingLegend;
-  renderFloatingLegend();
+  m_legendType = OnChartLegend;
+  update();
 }//void enableLegend()
 
 
-
-void SpectrumChart::setHidden( bool hidden, const Wt::WAnimation &animation )
+void SpectrumChart::setLegendTitles( const bool show, const std::string &foreground,
+                                     const std::string &secondary, const std::string &background )
 {
-  WCartesianChart::setHidden( hidden, animation );
+  m_legendShowsTitles = show;
+  m_legendTitles[0] = foreground;
+  m_legendTitles[1] = secondary;
+  m_legendTitles[2] = background;
+  update();
+}//void setLegendTitles(...)
 
-  if( m_legend )
-  {
-    delete m_legend;
-    m_legend = 0;
-  }//if( m_legend )
-}//void setHidden( bool hidden, const Wt::WAnimation &animation )
+
+void SpectrumChart::setCompactLegend( const bool compact )
+{
+  m_compactLegend = compact;
+  update();
+}//void setCompactLegend( const bool compact )
 
 
 #if(DYNAMICALLY_ADJUST_LEFT_CHART_PADDING)
 int SpectrumChart::setLeftYAxisPadding( double width, double height, Wt::WPaintDevice *paintDevice )
 {
-  const int oldleft = plotAreaPadding(Wt::Left);
+  const int oldleft = plotAreaPadding(Side::Left);
   
 //  if( chartArea().width() > 5 && chartArea().height() > 5 )
 //  {
-//    width = chartArea().width() + plotAreaPadding(Left) + plotAreaPadding(Right);
-//    height = chartArea().height() + plotAreaPadding(Top) + plotAreaPadding(Bottom);
+//    width = chartArea().width() + plotAreaPadding(Side::Left) + plotAreaPadding(Side::Right);
+//    height = chartArea().height() + plotAreaPadding(Side::Top) + plotAreaPadding(Side::Bottom);
 //  }
   
-  const bool inited = initLayout( WRectF(0.0, 0.0, width, height ), paintDevice );
+  const bool inited = initLayout( WRectF(0.0, 0.0, width, height ), paintDevice);
   if( !inited )
     return -1;
   
-  Chart::WAxis &yaxis = axis(Chart::OrdinateAxis);
+  Chart::WAxis &yaxis = axis(Chart::Axis::Ordinate);
   
   vector<MyTickLabel> ticks;
-  getYAxisLabelTicks( this, yaxis, ticks );
+  getYAxisLabelTicks( this, yaxis, ticks);
   
 /*
-  if( axis(Chart::YAxis).autoLimits() || ticks.empty() )
+  if( axis(Chart::Axis::Y1).autoLimits() || ticks.empty() )
   {
     double ymin = yaxis.minimum();
     double ymax = yaxis.maximum();
 
     //I dont thing this section of the code will get called anymore.
  #if( WT_VERSION < 0x3030600 )
-    SpectrumDataModel *theModel = dynamic_cast<SpectrumDataModel *>( model() );
+    SpectrumDataModel *theModel = dynamic_cast<SpectrumDataModel *>( model().get());
  #else
-    auto proxyModel = dynamic_cast<Wt::Chart::WStandardChartProxyModel *>( model() );
-    SpectrumDataModel *theModel = dynamic_cast<SpectrumDataModel *>( proxyModel ? proxyModel->sourceModel() : nullptr );
-    assert( theModel );
+    auto proxyModel = dynamic_cast<Wt::Chart::WStandardChartProxyModel *>( model().get());
+    SpectrumDataModel *theModel = dynamic_cast<SpectrumDataModel *>( proxyModel ? proxyModel->sourceModel().get() : nullptr);
+    assert( theModel);
  #endif
 
     if( !theModel )
@@ -4191,30 +3394,30 @@ int SpectrumChart::setLeftYAxisPadding( double width, double height, Wt::WPaintD
     
     const int nbin = theModel->rowCount();
     
-    double x0 = axis(Chart::XAxis).minimum();
-    double x1 = axis(Chart::XAxis).maximum();
+    double x0 = axis(Chart::Axis::X).minimum();
+    double x1 = axis(Chart::Axis::X).maximum();
     
-    if( axis(Chart::XAxis).autoLimits() )
+    if( axis(Chart::Axis::X).autoLimits() )
     {      
       x0 = theModel->rowLowEdge(0);
       x1 = theModel->rowLowEdge(nbin-1) + theModel->rowWidth(nbin-1);
-    }//if( axis(Chart::XAxis).autoLimits() )
+    }//if( axis(Chart::Axis::X).autoLimits() )
   
-    yAxisRangeFromXRange( x0, x1, ymin, ymax );
+    yAxisRangeFromXRange( x0, x1, ymin, ymax);
     
-    getYAxisLabelTicks( this, yaxis, ticks, ymin, ymax );
+    getYAxisLabelTicks( this, yaxis, ticks, ymin, ymax);
   }
 */
   
   size_t nchars = 2;
   for( size_t i = 0; i < ticks.size(); ++i )
-    nchars = std::max( nchars, ticks[i].label.narrow().size() );
+    nchars = std::max( nchars, ticks[i].label.narrow().size());
   
   //A better solution would be to use a WPdfImage paint device to measure the
   //  label width...
 //  WPdfImage *img = new WPdfImage(100, 100);
 //  WPainter *painter = new WPainter(img);
-//  painter->setFont( yaxis.labelFont() );
+//  painter->setFont( yaxis.labelFont());
 //  const double maxWidth = -1;
 //  const bool wordWrap = false;
 //  WTextItem t = painter->device()->measureText("MyLabel", maxWidth, wordWrap);
@@ -4231,7 +3434,7 @@ int SpectrumChart::setLeftYAxisPadding( double width, double height, Wt::WPaintD
   if( left == oldleft )
     return 0;
     
-  setPlotAreaPadding( left, Wt::Left );
+  setPlotAreaPadding( left, Side::Left);
   
   return 1;
 }//setLeftYAxisPadding()
@@ -4246,35 +3449,35 @@ void SpectrumChart::setDefaultPeakColor( const Wt::WColor &color )
 void SpectrumChart::setOccupiedTimeSamplesColor( const Wt::WColor &color )
 {
   m_occupiedMarkerColor = color.isDefault() ? ns_default_occupiedTimeColor : color;
-  m_occupiedMarkerColor.setRgb( m_occupiedMarkerColor.red(), m_occupiedMarkerColor.green(), m_occupiedMarkerColor.blue(), 75 );
+  m_occupiedMarkerColor.setRgb( m_occupiedMarkerColor.red(), m_occupiedMarkerColor.green(), m_occupiedMarkerColor.blue(), 75);
 }
 
 void SpectrumChart::setForegroundHighlightColor( const Wt::WColor &color )
 {
   auto &c = m_timeHighlightColors[0];
   c = color.isDefault() ? ns_defaultTimeHighlightColors[0] : color;
-  c.setRgb( c.red(), c.green(), c.blue(), 155 );
+  c.setRgb( c.red(), c.green(), c.blue(), 155);
 }
 
 void SpectrumChart::setBackgroundHighlightColor( const Wt::WColor &color )
 {
   auto &c = m_timeHighlightColors[1];
   c = color.isDefault() ? ns_defaultTimeHighlightColors[1] : color;
-  c.setRgb( c.red(), c.green(), c.blue(), 75 );
+  c.setRgb( c.red(), c.green(), c.blue(), 75);
 }
 
 void SpectrumChart::setSecondaryHighlightColor( const Wt::WColor &color )
 {
   auto &c = m_timeHighlightColors[2];
   c = color.isDefault() ? ns_defaultTimeHighlightColors[2] : color;
-  c.setRgb( c.red(), c.green(), c.blue(), 75 );
+  c.setRgb( c.red(), c.green(), c.blue(), 75);
 }//void setSecondaryHighlightColor( const Wt::WColor &color )
 
 void SpectrumChart::setAxisLineColor( const Wt::WColor &color )
 {
-  WPen pen( color );
-  axis(Chart::XAxis).setPen( pen );
-  axis(Chart::YAxis).setPen( pen );
+  WPen pen( color);
+  axis(Chart::Axis::X).setPen( pen);
+  axis(Chart::Axis::Y1).setPen( pen);
 }//void setAxisLineColor( const Wt::WColor &color )
 
 void SpectrumChart::setChartMarginColor( const Wt::WColor &color )
@@ -4282,30 +3485,30 @@ void SpectrumChart::setChartMarginColor( const Wt::WColor &color )
   if( color.isDefault() )
     m_chartMarginBrush = WBrush();
   else
-    m_chartMarginBrush = WBrush( color );
+    m_chartMarginBrush = WBrush( color);
 }//void setChartMarginColor( const Wt::WColor &color )
 
 void SpectrumChart::setChartBackgroundColor( const Wt::WColor &color )
 {
   if( color.isDefault() )
-    setBackground( WBrush() );
+    setBackground( WBrush());
   else
-    setBackground( WBrush(color) );
+    setBackground( WBrush(color));
 }//void setChartBackgroundColor( const Wt::WColor &color )
 
 void SpectrumChart::setTextColor( const Wt::WColor &color )
 {
   if( color.isDefault() )
-    m_textPen = WPen( WColor(GlobalColor::black) );
+    m_textPen = WPen( WColor(StandardColor::Black));
   else
-    m_textPen = WPen( color );
-  setTextPen( m_textPen );
+    m_textPen = WPen( color);
+  setTextPen( m_textPen);
 }//void setTextColor( const Wt::WColor &color )
 
 
 void SpectrumChart::saveChartToPng( const std::string &filename )
 {
-  LOAD_JAVASCRIPT(wApp, "js/SpectrumChart.js", "SpectrumChart", wtjsCanvasToPngDownload);
+  LOAD_JAVASCRIPT(wApp, "src/js_inline/SpectrumChart.js", "SpectrumChart", wtjsCanvasToPngDownload);
   
   doJavaScript( "Wt.WT.CanvasToPngDownload('" + id() + "','" + filename +"');" );
 }//void saveChartToPng( const std::string &name )
@@ -4314,7 +3517,7 @@ void SpectrumChart::saveChartToPng( const std::string &filename )
 void SpectrumChart::setReferncePhotoPeakLines( const ReferenceLineInfo &nuc )
 {
   m_referencePhotoPeakLines = nuc;
-  update( WFlags<PaintFlag>(0) );
+  update( Wt::WFlags<PaintFlag>{});
 }//void setReferncePhotoPeakLines( const ReferenceLineInfo &nuc )
 
 
@@ -4335,11 +3538,11 @@ void SpectrumChart::persistCurrentReferncePhotoPeakLines()
   if( prev_line )
     *prev_line = m_referencePhotoPeakLines;
   else if( m_referencePhotoPeakLines.m_validity == ReferenceLineInfo::InputValidity::Valid )
-    m_persistedPhotoPeakLines.push_back( m_referencePhotoPeakLines );
+    m_persistedPhotoPeakLines.push_back( m_referencePhotoPeakLines);
   
   m_referencePhotoPeakLines.reset();
   
-  update( WFlags<PaintFlag>(0) );
+  update( Wt::WFlags<PaintFlag>{});
 }//void persistCurrentReferncePhotoPeakLines()
 
 
@@ -4348,114 +3551,166 @@ void SpectrumChart::clearAllReferncePhotoPeakLines()
   m_referencePhotoPeakLines.reset();
   m_persistedPhotoPeakLines.clear();
   
-  update( WFlags<PaintFlag>(0) );
+  update( Wt::WFlags<PaintFlag>{});
 }//void clearAllReferncePhotoPeakLines()
 
 
 void SpectrumChart::renderReferncePhotoPeakLines( Wt::WPainter &painter,
                             const ReferenceLineInfo &nuc ) const
 {
-  painter.save();
-  
-  const double minx = axis(Chart::XAxis).minimum();
-  const double maxx = axis(Chart::XAxis).maximum();
-  const double miny = axis(Chart::YAxis).minimum();
-  const double maxy = axis(Chart::YAxis).maximum();
-  
-  double max_amp = -1.0;
-  
-  for( size_t i = 0; i < nuc.m_ref_lines.size(); ++i )
-  {
-    const ReferenceLineInfo::RefLine &line = nuc.m_ref_lines[i];
-    if( (line.m_energy >= minx) && (line.m_energy <= maxx) )
-    {
-#if(DRAW_GAMMA_LINES_LOG_AND_LIN)
-      max_amp = std::max( max_amp, miny + yrange*line.m_normalized_intensity )
-#else
-      max_amp = std::max( line.m_normalized_intensity, max_amp );
-#endif
-    }
-  }//for( size_t i = startindex; i < endindex; ++i )
-  
-  if( max_amp <= 0.0 )
-    return;
-  
-  const bool isValidColor = !nuc.m_input.m_color.isDefault();
-  const WColor color( isValidColor ? nuc.m_input.m_color : WColor("#0000FF") );
-  
-  for( size_t i = 0; i < nuc.m_ref_lines.size(); ++i )
-  {
-    const ReferenceLineInfo::RefLine &line = nuc.m_ref_lines[i];
-    if( (line.m_energy < minx) || (line.m_energy > maxx) || (line.m_normalized_intensity <= 0.0) )
-      continue;
-    
-#if( DRAW_GAMMA_LINES_LOG_AND_LIN )
-    cerr << "renderReferncePhotoPeakLines() Not tested for DRAW_GAMMA_LINES_LOG_AND_LIN=true!" << endl;
-    const double yrange = maxy - miny;
-    const double yval = miny + yrange*(miny + yrange*line.m_normalized_intensity)/max_amp;
-    WPointF lower = mapToDevice( line.m_energy, miny );
-    WPointF upper = mapToDevice( line.m_energy, yval );
-#else
-    WPointF lower = mapToDevice( line.m_energy, miny );
-    WPointF upper = mapToDevice( line.m_energy, maxy );
-    lower.setY( lower.y() + axisPadding() );
-    const double yvalpx = upper.y() + (1.0 - line.m_normalized_intensity/max_amp)*(lower.y()-upper.y());
-    upper.setY( yvalpx );
-#endif
+  // A port of SpectrumChartD3.js's `drawRefGammaLines()`, with lines at the same energy (to 10 eV)
+  //  combined, as `ReferenceLineInfo::toJson(...)` does for the JS.
+  const double minx = axis(Chart::Axis::X).minimum();
+  const double maxx = axis(Chart::Axis::X).maximum();
+  const double miny = axis(Chart::Axis::Y1).minimum();
 
-    //Lets make sure the line is at least visible
-    if( (lower.y() - upper.y()) < 2.0 )
-      upper.setY( lower.y() - 2.0 );
-    
-    WPen pen;
-    pen.setColor( color );
-    pen.setWidth( 1 );
-    if( line.m_particle_type != ReferenceLineInfo::RefLine::Particle::Gamma )
-      pen.setStyle( Wt::DashLine );
-    painter.setPen( pen );
-        
-    painter.drawLine( lower, upper );
-  }//for( size_t i = startindex; i < endindex; ++i )
-  
-  painter.restore();
+  struct DrawnLine
+  {
+    double energy = 0.0, h = 0.0, hu = 0.0;  // hu is the height without cascade summing
+    std::set<std::string> particles;
+    bool major = false;
+    WColor color;
+  };//struct DrawnLine
+
+  vector<const ReferenceLineInfo::RefLine *> sorted;
+  for( const ReferenceLineInfo::RefLine &line : nuc.m_ref_lines )
+  {
+    if( line.m_normalized_intensity > std::numeric_limits<float>::min() )
+      sorted.push_back( &line );
+  }
+  std::stable_sort( begin(sorted), end(sorted), []( const auto *lhs, const auto *rhs ){
+    return lhs->m_energy < rhs->m_energy;
+  } );
+
+  const auto round_energy = []( const double e ) -> double { return std::round(100.0*e)/100.0; };
+
+  vector<DrawnLine> lines;
+  for( const ReferenceLineInfo::RefLine *line : sorted )
+  {
+    const double energy = round_energy( line->m_energy );
+    if( (energy < minx) || (energy > maxx) )
+      continue;
+
+    if( lines.empty() || (lines.back().energy != energy) )
+    {
+      lines.emplace_back();
+      lines.back().energy = energy;
+      lines.back().color = line->m_color;
+    }
+
+    DrawnLine &drawn = lines.back();
+    drawn.h += line->m_normalized_intensity;
+    drawn.hu += line->m_uncorrected_intensity;
+    drawn.particles.insert( line->particlestr() );
+    drawn.major = (drawn.major || line->m_major_line);
+  }//for( const ReferenceLineInfo::RefLine *line : sorted )
+
+  // The uncorrected height is only used if cascade summing changed the height
+  for( DrawnLine &line : lines )
+  {
+    if( IsNan(line.hu) || IsInf(line.hu) || (std::fabs(line.hu - line.h) <= 0.0001*line.h) )
+      line.hu = line.h;
+  }
+
+  double max_amp = 0.0;
+  for( const DrawnLine &line : lines )
+    max_amp = std::max( max_amp, std::max( line.h, line.hu ) );
+
+  if( !(max_amp > 0.0) )
+    return;
+
+  const WColor source_color = nuc.m_input.m_color.isDefault() ? WColor( "#0000FF" ) : nuc.m_input.m_color;
+
+  // Heights are linear in intensity, with the largest line in view reaching 30 px below the top
+  const WRectF &area = chartArea();
+  const double h = area.height();
+  const double top_pad = std::min( h, ns_ref_line_top_pad );
+  const auto ypx = [&]( const double amp ) -> double {
+    return area.top() + std::min( h - (h - top_pad)*amp/max_amp, h - 2.0 );
+  };
+
+  const auto dashes_for = []( const std::set<std::string> &particles ) -> vector<double> {
+    if( particles.size() != 1 )
+      return {};
+    const std::string &particle = *particles.begin();
+    if( particle == "xray" )
+      return { 3.0, 3.0 };
+    if( particle == "beta" )
+      return { 1.0, 1.0 };
+    if( particle == "alpha" )
+      return { 3.0, 2.0, 1.0 };
+    if( particle == "positron" )
+      return { 3.0, 1.0 };
+    if( (particle == "electronCapture") || (particle == "cascade-sum") )
+      return { 6.0, 6.0 };
+    if( (particle == "S.E.") || (particle == "D.E.") )
+      return { 4.0, 1.0 };
+    return {};
+  };//dashes_for
+
+  // Lines are collected into a path for each color and opacity, and then drawn
+  vector<tuple<WColor,double,WPainterPath>> paths;
+  const auto path_for = [&paths]( const WColor &color, const double opacity ) -> WPainterPath & {
+    for( auto &entry : paths )
+    {
+      if( same_color( std::get<0>(entry), color ) && (std::get<1>(entry) == opacity) )
+        return std::get<2>(entry);
+    }
+    paths.emplace_back( color, opacity, WPainterPath() );
+    std::get<2>(paths.back()).setOpenSubPathsEnabled( true );
+    return std::get<2>(paths.back());
+  };//path_for
+
+  const double threshold = 1.0E-4 * max_amp;
+  for( const DrawnLine &line : lines )
+  {
+    if( (std::max( line.h, line.hu ) < threshold) && !line.major )
+      continue;
+
+    const WColor color = line.color.isDefault() ? source_color : line.color;
+    const double x = mapToDevice( line.energy, miny ).x();
+    const bool gain = (line.h > 1.0001*line.hu);  // summing-in made the line taller
+    const bool loss = (line.hu > 1.0001*line.h);  // summing-out made the line shorter
+
+    add_dashed_vline( path_for( color, 1.0 ), x, area.bottom(), ypx( gain ? line.hu : line.h ),
+                      dashes_for( line.particles ) );
+
+    // Summing-out: a translucent segment shows the amplitude lost, up to the no-summing height.
+    // Summing-in: a dashed segment shows the amplitude gained, above the no-summing height.
+    if( loss )
+      add_dashed_vline( path_for( color, 0.35 ), x, ypx( line.hu ), ypx( line.h ), {} );
+    else if( gain )
+      add_dashed_vline( path_for( color, 1.0 ), x, ypx( line.hu ), ypx( line.h ), { 3.0, 2.0 } );
+  }//for( const DrawnLine &line : lines )
+
+  for( const auto &entry : paths )
+  {
+    WPen pen( with_alpha( std::get<0>(entry), std::get<1>(entry) ) );
+    pen.setWidth( WLength(1.0) );
+    pen.setCapStyle( PenCapStyle::Flat );
+    painter.strokePath( std::get<2>(entry), pen );
+  }
 }//void renderReferncePhotoPeakLines(...)
 
 
 void SpectrumChart::renderReferncePhotoPeakLines( Wt::WPainter &painter ) const
 {
   for( auto iter = m_persistedPhotoPeakLines.rbegin(); iter != m_persistedPhotoPeakLines.rend(); ++iter )
-    renderReferncePhotoPeakLines( painter, *iter );
+    renderReferncePhotoPeakLines( painter, *iter);
   
   if( m_referencePhotoPeakLines.m_validity == ReferenceLineInfo::InputValidity::Valid )
-    renderReferncePhotoPeakLines( painter, m_referencePhotoPeakLines );
-}//void renderReferncePhotoPeakLines( Wt::WPainter &painter );
+    renderReferncePhotoPeakLines( painter, m_referencePhotoPeakLines);
+}//void renderReferncePhotoPeakLines( Wt::WPainter &painter);
 
 
 void SpectrumChart::modelChanged()
 {
-  m_legendNeedsRender = true;
   Wt::Chart::WCartesianChart::modelChanged();
-  
-#if( WT_VERSION < 0x3030600 )
-  SpectrumDataModel *m = dynamic_cast<SpectrumDataModel *>( model() );
-#else
-  auto proxyModel = dynamic_cast<Wt::Chart::WStandardChartProxyModel *>( model() );
-  SpectrumDataModel *m = dynamic_cast<SpectrumDataModel *>( proxyModel ? proxyModel->sourceModel() : nullptr );
-  assert( m );
-#endif
-  
+
+  SpectrumDataModel * const m = spectrum_model( *this );
   if( !m && model() )
-    throw runtime_error( "SpectrumChart can only be used with SpectrumDataModel models" );
-  
-  if( m )
-    m->dataSet().connect( this, &SpectrumChart::setLegendNeedsRendered );
+    throw runtime_error( "SpectrumChart can only be used with SpectrumDataModel models");
 }//void modelChanged()
-
-
-void SpectrumChart::setLegendNeedsRendered()
-{
-  m_legendNeedsRender = true;
-}//void setLegendNeedsRenderd();
 
 
 

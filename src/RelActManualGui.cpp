@@ -28,32 +28,31 @@
 
 #include <boost/math/distributions/chi_squared.hpp>
 
-#include <Wt/WMenu>
-#include <Wt/WLabel>
-#include <Wt/WPanel>
-#include <Wt/WTable>
-#include <Wt/WLabel>
-#include <Wt/WServer>
-#include <Wt/WComboBox>
-#include <Wt/WGroupBox>
-#include <Wt/WLineEdit>
-#include <Wt/WMenuItem>
-#include <Wt/WResource>
-#include <Wt/WTableRow>
-#include <Wt/WCheckBox>
-#include <Wt/WIOService>
-#include <Wt/WTableCell>
-#include <Wt/WGridLayout>
-#include <Wt/WPushButton>
-#include <Wt/WGridLayout>
-#include <Wt/Http/Request>
-#include <Wt/WApplication>
-#include <Wt/Http/Response>
-#include <Wt/WItemDelegate>
-#include <Wt/WStackedWidget>
-#include <Wt/WContainerWidget>
-#include <Wt/WRegExpValidator>
-#include <Wt/WSuggestionPopup>
+#include <Wt/WMenu.h>
+#include <Wt/WLabel.h>
+#include <Wt/WPanel.h>
+#include <Wt/WTable.h>
+#include <Wt/WLabel.h>
+#include <Wt/WServer.h>
+#include <Wt/WComboBox.h>
+#include <Wt/WLineEdit.h>
+#include <Wt/WMenuItem.h>
+#include <Wt/WResource.h>
+#include <Wt/WTableRow.h>
+#include <Wt/WCheckBox.h>
+#include <Wt/WIOService.h>
+#include <Wt/WTableCell.h>
+#include <Wt/WGridLayout.h>
+#include <Wt/WPushButton.h>
+#include <Wt/WGridLayout.h>
+#include <Wt/Http/Request.h>
+#include <Wt/WApplication.h>
+#include <Wt/Http/Response.h>
+#include <Wt/WItemDelegate.h>
+#include <Wt/WStackedWidget.h>
+#include <Wt/WContainerWidget.h>
+#include <Wt/WRegExpValidator.h>
+#include <Wt/WSuggestionPopup.h>
 
 #include "SandiaDecay/SandiaDecay.h"
 
@@ -92,16 +91,14 @@
 using namespace Wt;
 using namespace std;
 
-#if( ANDROID )
-// Defined in target/android/android.cpp
-extern void android_download_workaround( Wt::WResource *resource, std::string description );
-#endif
-
 const int RelActManualGui::sm_xmlSerializationMajorVersion = 0;
 const int RelActManualGui::sm_xmlSerializationMinorVersion = 1;
 
 namespace
 {
+
+const double s_back_sub_nsigma_near = 1.0; // Fairly arbitrary.  TODO: have this be a user settable value?
+
 struct DoWorkOnDestruct
 {
   std::function<void()> m_worker;
@@ -117,8 +114,8 @@ class RelActManualReportResource : public Wt::WResource
   RelActManualGui *m_tool;
   
 public:
-  RelActManualReportResource( RelActManualGui *tool, InterSpec *viewer, WObject* parent = nullptr )
-  : WResource( parent ), m_app( WApplication::instance() ), m_interspec( viewer ), m_tool( tool )
+  RelActManualReportResource( RelActManualGui *tool, InterSpec *viewer )
+  : WResource(), m_app( WApplication::instance() ), m_interspec( viewer ), m_tool( tool )
   {
     assert( m_app );
     assert( m_tool );
@@ -166,7 +163,7 @@ public:
           *it = ' ';
       }
       
-      suggestFileName( filename, WResource::Attachment );
+      suggestFileName( filename, ContentDisposition::Attachment );
       response.setMimeType( "application/octet-stream" );
       
       const shared_ptr<const RelActCalcManual::RelEffSolution> solution = m_tool->currentSolution();
@@ -186,36 +183,74 @@ public:
       }//if( !solution )
       
       
-      PeakModel *peakModel = m_interspec->peakModel();
-      deque<PeakModel::PeakShrdPtr> all_peaks;
-      if( peakModel && peakModel->peaks() )
-        all_peaks = *peakModel->peaks();
-      
-      vector<shared_ptr<const PeakDef>> display_peaks;
-      
-      for( const shared_ptr<const PeakDef> &p : all_peaks )
+      const std::shared_ptr<PeakModel> peakModel = m_interspec->peakModel();
+      shared_ptr<const SpecUtils::Measurement> background = m_interspec->displayedHistogram(SpecUtils::SpectrumType::Background);
+      double back_sf = m_interspec->displayScaleFactor(SpecUtils::SpectrumType::Background);
+
+      std::unique_ptr<RelActManualGui::RelActCalcRawInput> raw_input;
+      try
       {
-        bool use_peak = false;
-        for( const auto &r : solution->m_input.peaks )
-        {
-          if( fabs(p->mean() - r.m_mean) < 1.0 )
-            use_peak = true;
-        }
-        
-        if( use_peak )
+        RelActManualGui::RelActCalcRawInput raw_info = m_tool->get_raw_info_for_calc_input();
+        raw_input = std::make_unique<RelActManualGui::RelActCalcRawInput>( std::move(raw_info) );
+      }catch( std::exception &e )
+      {
+        // SHouldnt happen, but could
+      }
+
+      // Lets get foregorund and maybe background peaks
+      vector<shared_ptr<const PeakDef>> display_peaks, back_peaks;
+      if( raw_input )
+      {
+        for( const auto &p : raw_input->peaks )
           display_peaks.push_back( p );
-      }//for( const shared_ptr<const PeakDef> &p : all_peaks )
-        
+
+        for( const auto &p : raw_input->background_peaks )
+          back_peaks.push_back( p );
+      }else
+      {
+        deque<PeakModel::PeakShrdPtr> all_peaks, all_background_peaks;
+        if( peakModel && peakModel->peaks() )
+          all_peaks = *peakModel->peaks();
+        if( peakModel && peakModel->peaks(SpecUtils::SpectrumType::Background) )
+          all_background_peaks = *peakModel->peaks(SpecUtils::SpectrumType::Background);
+
+        for( const shared_ptr<const PeakDef> &p : all_peaks )
+        {
+          bool use_peak = false, background_subtract = false;
+          for( size_t i = 0; !use_peak && (i < solution->m_input.peaks.size()); ++i )
+          {
+            use_peak = (fabs(p->mean() - solution->m_input.peaks[i].m_mean) < 1.0);
+            if( use_peak )
+              background_subtract = (fabs(p->amplitude() - solution->m_input.peaks[i].m_counts) > 1.0); //I dont think we have any other way to tell if we background subtracted or not
+          }//
+
+          if( !use_peak )
+            continue;
+
+          display_peaks.push_back( p );
+
+          if( background_subtract )
+          {
+            const double sigma = p->gausPeak() ? p->sigma() : 0.25*p->roiWidth();
+            for( const shared_ptr<const PeakDef> &back_peak : all_background_peaks )
+            {
+              if( (fabs(back_peak->mean() - p->mean()) < (s_back_sub_nsigma_near * sigma))
+                 && (std::find(begin(back_peaks), end(back_peaks), back_peak) == end(back_peaks)) )
+              {
+                back_peaks.push_back( back_peak );
+              }//if( fabs(backPeak.mean()-peak.mean()) < sigma )
+            }//for( const PeakDef &peak : backPeaks )
+          }//if( background_ubtract )
+        }//for( const shared_ptr<const PeakDef> &p : all_peaks )
+      }// if( raw_input ) / else (to get peaks )
       
       string title;
       if( foreground && (foreground->title().length() > 0) )
         title = foreground->title();
       else
         title = orig_file_name;
-      
-      auto background = m_interspec->displayedHistogram(SpecUtils::SpectrumType::Background);
-      const double back_sf = m_interspec->displayScaleFactor(SpecUtils::SpectrumType::Background);
-      solution->print_html_report( response.out(), title, foreground, display_peaks, background, back_sf );
+
+      solution->print_html_report( response.out(), title, foreground, display_peaks, background, back_sf, back_peaks );
     }catch( std::exception &e )
     {
       cerr << "Error handling request for RelActManualReportResource: " << e.what() << endl;
@@ -237,40 +272,51 @@ class ManRelEffNucDisp : public Wt::WPanel
 public:
   const SandiaDecay::Nuclide * const m_nuc;
   const ReactionGamma::Reaction * const m_reaction;
+  /** Set for an element's fluorescence x-rays. */
+  const SandiaDecay::Element * const m_element;
   double m_current_age;
   const bool m_age_is_settable;
   Wt::WTable *m_nucContentTable;
   Wt::WLineEdit *m_age_edit_tmp;
   Wt::WTableRow *m_age_row;
   Wt::WCheckBox *m_decay_during_meas;
-  
+  Wt::WCheckBox *m_profile_uncert;
+
   Wt::Signal<> m_updated;
   
   
 public:
+  /** Exactly one of `nuc`, `reaction`, or `element` should be non-null. */
   ManRelEffNucDisp( const SandiaDecay::Nuclide * const nuc,
                    const ReactionGamma::Reaction * const reaction,
-                   double age, const float meas_time,
-                   WContainerWidget *parent = nullptr )
-  : WPanel( parent ),
+                   const SandiaDecay::Element * const element,
+                   double age, const float meas_time )
+  : WPanel(),
    m_nuc( nuc ),
    m_reaction( reaction ),
+   m_element( element ),
    m_current_age( (nuc && (age < 0.0)) ? PeakDef::defaultDecayTime(nuc) : age ),
    m_age_is_settable( nuc ? !PeakDef::ageFitNotAllowed(nuc) : false ),
    m_nucContentTable( nullptr ),
    m_age_edit_tmp( nullptr ),
    m_age_row( nullptr ),
    m_decay_during_meas( nullptr ),
-   m_updated( this )
+   m_profile_uncert( nullptr ),
+   m_updated()
   {
-    assert( m_nuc || m_reaction );
+    assert( (!!m_nuc + !!m_reaction + !!m_element) == 1 );
     
-    if( !m_nuc && !m_reaction )
-      throw runtime_error( "ManRelEffNucDisp: null nuclide and reaction" );
+    if( !m_nuc && !m_reaction && !m_element )
+      throw runtime_error( "ManRelEffNucDisp: null nuclide, reaction, and element" );
     
     addStyleClass( "ManRelEffNucDisp" );
     
-    setTitle( m_nuc ? m_nuc->symbol : m_reaction->name() );
+    if( m_nuc )
+      setTitle( m_nuc->symbol );
+    else if( m_element )
+      setTitle( WString::tr("mrend-xrays-title").arg( m_element->symbol ) );
+    else
+      setTitle( m_reaction->name() );
     setCollapsible( true );
     setCollapsed( true );
     //setAnimation( { WAnimation::AnimationEffect::SlideInFromTop,
@@ -278,12 +324,13 @@ public:
     
     if( m_nuc )
     {
-      m_nucContentTable = new WTable();
+      auto nucContentTableOwner = std::make_unique<WTable>();
+      m_nucContentTable = nucContentTableOwner.get();
       m_nucContentTable->addStyleClass( "NucInfoTable" );
-      setCentralWidget( m_nucContentTable );
-      
+      setCentralWidget( std::move(nucContentTableOwner) );
+
       WTableCell *cell = m_nucContentTable->elementAt(0, 0);
-      WLabel *label = new WLabel( WString::tr("Age"), cell );
+      WLabel *label = cell->addNew<WLabel>( WString::tr("Age") );
       
       m_age_row = m_nucContentTable->rowAt(0);
       
@@ -301,16 +348,15 @@ public:
       
       if( m_age_is_settable )
       {
-        m_age_edit_tmp = new WLineEdit( agestr, cell );
-        
-        WRegExpValidator *validator = new WRegExpValidator( PhysicalUnitsLocalized::timeDurationHalfLiveOptionalRegex(), m_age_edit_tmp );
-        validator->setFlags(Wt::MatchCaseInsensitive);
+        m_age_edit_tmp = cell->addNew<WLineEdit>( agestr );
+
+        auto validator = std::make_shared<WRegExpValidator>( PhysicalUnitsLocalized::timeDurationHalfLiveOptionalRegex() );
+        validator->setFlags(Wt::RegExpFlag::MatchCaseInsensitive);
         m_age_edit_tmp->setValidator(validator);
         label->setBuddy( m_age_edit_tmp );
         m_age_edit_tmp->addStyleClass( "AgeEdit" );
         
         m_age_edit_tmp->setAutoComplete( false );
-        m_age_edit_tmp->setAttributeValue( "ondragstart", "return false" );
 #if( BUILD_AS_OSX_APP || IOS )
         m_age_edit_tmp->setAttributeValue( "autocorrect", "off" );
         m_age_edit_tmp->setAttributeValue( "spellcheck", "off" );
@@ -321,26 +367,26 @@ public:
         m_age_edit_tmp->enterPressed().connect( this, &ManRelEffNucDisp::handleAgeChange );
       }else
       {
-        label = new WLabel( agestr, cell );
+        label = cell->addNew<WLabel>( agestr );
         label->addStyleClass( "FixedAge" );
       }//if( m_age_is_settable ) / else
-      
-      
+
+
       cell = m_nucContentTable->elementAt(1, 0);
       //label = new WLabel( "Half Life", cell );
-      label = new WLabel( WString("<span style=\"font-size: small;\">{1}</span>").arg(WString::tr("T1/2")), cell );
-      
+      label = cell->addNew<WLabel>( WString("<span style=\"font-size: small;\">{1}</span>").arg(WString::tr("T1/2")) );
+
       cell = m_nucContentTable->elementAt(1, 1);
-      WText *txt = new WText( PhysicalUnitsLocalized::printToBestTimeUnits(nuc->halfLife), cell );
-      
+      WText *txt = cell->addNew<WText>( PhysicalUnitsLocalized::printToBestTimeUnits(nuc->halfLife) );
+
       cell = m_nucContentTable->elementAt(2, 0);
-      label = new WLabel( WString::tr("mrend-spec-act"), cell );
+      label = cell->addNew<WLabel>( WString::tr("mrend-spec-act") );
       
       cell = m_nucContentTable->elementAt(2, 1);
       const bool useCurie = !UserPreferences::preferenceValue<bool>( "DisplayBecquerel", InterSpec::instance() );
       const double specificActivity = nuc->activityPerGram() / PhysicalUnits::gram;
       const string sa = PhysicalUnits::printToBestSpecificActivityUnits( specificActivity, 3, useCurie );
-      txt = new WText( sa, cell );
+      txt = cell->addNew<WText>( sa );
       
       if( meas_time > 0.005*m_nuc->halfLife ) //0.005 times HL is arbitrary
       {
@@ -349,6 +395,13 @@ public:
       }
       
       // We could maybe list which gammas are currently being used
+    }else if( m_element )
+    {
+      auto contentOwner = std::make_unique<WText>( WString::tr("mrend-fluor-xrays").arg( m_element->symbol )
+                                                                   .arg( SpecUtils::printCompact( RelActCalc::ns_fluorescence_depth_min_span_kev, 3 ) ) );
+      contentOwner->setInline( false );
+      contentOwner->addStyleClass( "NucInfoTable" );
+      setCentralWidget( std::move(contentOwner) );
     }else
     {
       string target;
@@ -370,11 +423,11 @@ public:
         case NumReactionType:         infostr = WString::tr("mrend-unknown-rxctn");      break;
       }//switch( m_reaction->type )
       
-      WText *content = new WText( infostr );
-      content->setInline( false );
-      content->addStyleClass( "NucInfoTable" );
-      setCentralWidget( content );
-    }//if( m_nuc ) / else ( m_reaction )
+      auto contentOwner = std::make_unique<WText>( infostr );
+      contentOwner->setInline( false );
+      contentOwner->addStyleClass( "NucInfoTable" );
+      setCentralWidget( std::move(contentOwner) );
+    }//if( m_nuc ) / else if( m_element ) / else ( m_reaction )
   }//ManRelEffNucDisp(...)
   
   
@@ -395,7 +448,7 @@ public:
     
     WTableCell *cell = m_nucContentTable->elementAt(3, 0);
     cell->setColumnSpan( 2 );
-    m_decay_during_meas = new WCheckBox( WString::tr("mrend-cb-decay-during-meas"), cell );
+    m_decay_during_meas = cell->addNew<WCheckBox>( WString::tr("mrend-cb-decay-during-meas") );
     m_decay_during_meas->addStyleClass( "CbNoLineBreak" );
     m_decay_during_meas->checked().connect( this, &ManRelEffNucDisp::handleDecayDuringMeasurementChanged );
     m_decay_during_meas->unChecked().connect( this, &ManRelEffNucDisp::handleDecayDuringMeasurementChanged );
@@ -426,12 +479,79 @@ public:
   {
     return (m_nuc && m_decay_during_meas && m_decay_during_meas->isChecked());
   }
-  
+
+
+  void handleProfileUncertChanged()
+  {
+    m_updated.emit();
+  }
+
+
+  void showProfileUncertCb()
+  {
+    if( m_profile_uncert || !m_nuc || !m_nucContentTable )
+      return;
+
+    // Checkbox to compute this nuclides mass-fraction uncertainty with a profile-likelihood
+    //  scan (re-solving with the fraction fixed at trial values): gives an asymmetric interval
+    //  that stays valid near the physical bounds, at the cost of extra solve time.  This same
+    //  explanation lives in the "mrend-tt-profile-uncert" tooltip - keep the two in sync.
+    WTableCell *cell = m_nucContentTable->elementAt(4, 0);
+    cell->setColumnSpan( 2 );
+    m_profile_uncert = cell->addNew<WCheckBox>( WString::tr("mrend-cb-profile-uncert") );
+    m_profile_uncert->addStyleClass( "CbNoLineBreak" );
+    m_profile_uncert->checked().connect( this, &ManRelEffNucDisp::handleProfileUncertChanged );
+    m_profile_uncert->unChecked().connect( this, &ManRelEffNucDisp::handleProfileUncertChanged );
+
+    const bool showToolTips = UserPreferences::preferenceValue<bool>( "ShowTooltips", InterSpec::instance() );
+
+    HelpSystem::attachToolTipOn( m_profile_uncert, WString::tr("mrend-tt-profile-uncert"),
+                                showToolTips );
+  }//void showProfileUncertCb()
+
+
+  /** Shows (creating, if needed) or hides the "Profile uncert." checkbox; the parent widget
+   shows it only for nuclides whose element has at least two isotopes in the problem (the
+   element-relative fraction of a lone isotope is 1.0 by definition).
+   */
+  void setProfileUncertVisible( const bool visible )
+  {
+    if( visible )
+      showProfileUncertCb();
+
+    if( m_profile_uncert )
+      m_profile_uncert->setHidden( !visible );
+  }//void setProfileUncertVisible( const bool visible )
+
+
+  /** Programmatic setter - does not emit m_updated (see the AddUndoRedoStep asserts in
+   RelActManualGui::setGuiState for why it must not).
+   */
+  void setProfileUncert( const bool profile )
+  {
+    if( !m_nuc || !m_nucContentTable )
+      return;
+
+    const bool prev = (m_profile_uncert && m_profile_uncert->isChecked());
+    if( prev == profile )
+      return;
+
+    showProfileUncertCb();
+    if( m_profile_uncert )
+      m_profile_uncert->setChecked( profile );
+  }//void setProfileUncert( const bool profile )
+
+
+  bool profileUncert() const
+  {
+    return (m_nuc && m_profile_uncert && !m_profile_uncert->isHidden() && m_profile_uncert->isChecked());
+  }
+
   void handleAgeChange()
   {
-    assert( m_age_edit_tmp || m_reaction );
+    assert( m_age_edit_tmp || !m_nuc );
    
-    if( m_reaction )
+    if( !m_nuc )
       return;
     
     assert( m_nuc );
@@ -466,7 +586,7 @@ public:
   
   void setAgeHidden( const bool hidden )
   {
-    assert( m_age_row || m_reaction );
+    assert( m_age_row || !m_nuc );
     
     if( m_age_row )
       m_age_row->setHidden( hidden );
@@ -488,9 +608,9 @@ public:
 }//namespace
 
 
-RelActManualGui::RelActManualGui( InterSpec *viewer, Wt::WContainerWidget *parent )
-: WContainerWidget( parent ),
-  m_renderFlags( 0 ),
+RelActManualGui::RelActManualGui( InterSpec *viewer )
+: WContainerWidget(),
+  m_renderFlags(),
   m_currentSolution{},
   m_interspec( viewer ),
   m_layout( nullptr ),
@@ -515,10 +635,14 @@ RelActManualGui::RelActManualGui( InterSpec *viewer, Wt::WContainerWidget *paren
   m_extAttenShields( nullptr ),
   m_nucAge{},
   m_nucDecayCorrect{},
+  m_nucProfileUncert{},
   m_resultMenu( nullptr ),
   m_chart( nullptr ),
   m_results( nullptr ),
-  m_defaultDetector( nullptr )
+  m_defaultDetector( nullptr ),
+  m_currentGuiState{},
+  m_stateNeedsSaving( false ),
+  m_pendingEditSaved( false )
 {
   assert( m_interspec && m_peakModel );
   if( !m_interspec || !m_peakModel )
@@ -533,7 +657,7 @@ RelActManualGui::RelActManualGui( InterSpec *viewer, Wt::WContainerWidget *paren
   //  set the vertical overflow to hidden, a useless horizantal scrollbar will show up on the
   //  entire bottom of the widget (but it only will ever scroll for like 5 px - probably just
   //  padding somewhere), even though each column will also get scrollbars or be squeezed.
-  setOverflow( Overflow::OverflowHidden, Wt::Orientation::Horizontal );
+  setOverflow( Wt::Overflow::Hidden, Wt::Orientation::Horizontal );
   
   init();
 }//RelActManualGui constructor
@@ -548,45 +672,41 @@ void RelActManualGui::init()
   m_renderFlags |= RenderActions::UpdateNuclides;
   scheduleRender();
   
-  if( m_layout )
-    delete m_layout;
-  
-  m_layout = new WGridLayout( this );
+  m_layout = setLayout( std::make_unique<WGridLayout>() );
   const bool showToolTips = UserPreferences::preferenceValue<bool>( "ShowTooltips", m_interspec );
-  
+
   m_layout->setContentsMargins( 0, 0, 0, 0 );
   m_layout->setVerticalSpacing( 0 );
   m_layout->setHorizontalSpacing( 0 );
-  
+
   //Create the options column
-  m_optionsColumn = new WContainerWidget();
+  auto optionsColumnOwner = std::make_unique<WContainerWidget>();
+  m_optionsColumn = optionsColumnOwner.get();
   m_optionsColumn->addStyleClass( "ToolTabTitledColumn OptionsCol" );
-  m_layout->addWidget( m_optionsColumn, 0, 0 );
-  
-  WGridLayout *collayout = new WGridLayout( m_optionsColumn );
+  m_layout->addWidget( std::move(optionsColumnOwner), 0, 0 );
+
+  WGridLayout *collayout = m_optionsColumn->setLayout( std::make_unique<WGridLayout>() );
   collayout->setContentsMargins( 0, 0, 0, 0 );
   collayout->setVerticalSpacing( 0 );
   collayout->setHorizontalSpacing( 0 );
   collayout->setRowStretch( 1, 1 );
-  
-  WText *header = new WText( WString::tr("ramg-options-label") );
+
+  WText *header = collayout->addWidget( std::make_unique<WText>( WString::tr("ramg-options-label") ), 0, 0 );
   header->addStyleClass( "ToolTabColumnTitle" );
-  collayout->addWidget( header, 0, 0 );
-  
+
   //We will put the apply-to list inside a div so we can style consistently with other rows
   // (a <ul> element doesnt accept same css as <div>, apparently).
-  WContainerWidget *optionsDiv = new WContainerWidget();
+  WContainerWidget *optionsDiv = collayout->addWidget( std::make_unique<WContainerWidget>(), 1, 0 );
   optionsDiv->addStyleClass( "ToolTabTitledColumnContent OptionsColContent" );
-  collayout->addWidget( optionsDiv, 1, 0 );
   collayout->setRowStretch( 1, 1 );
-  
-  WTable *optionsList = new WTable( optionsDiv );
+
+  WTable *optionsList = optionsDiv->addNew<WTable>();
   optionsList->addStyleClass( "OptionsList" );
   int row = optionsList->rowCount();
-  WLabel *label = new WLabel( WString::tr("ramg-eqn-form-label"), optionsList->elementAt(row, 0) );
-  
-  m_relEffEqnForm = new WComboBox( optionsList->elementAt(row, 1) );
-  m_relEffEqnForm->activated().connect( boost::bind(&RelActManualGui::relEffEqnFormChanged, this, true) );
+  WLabel *label = optionsList->elementAt(row, 0)->addNew<WLabel>( WString::tr("ramg-eqn-form-label") );
+
+  m_relEffEqnForm = optionsList->elementAt(row, 1)->addNew<WComboBox>();
+  m_relEffEqnForm->activated().connect( this, [this](){ relEffEqnFormChanged( true ); } );
   
   HelpSystem::attachToolTipOn( {optionsList->elementAt(row,0), optionsList->elementAt(row,1)},
                               WString::tr("ramg-tt-eqn-form"), showToolTips );
@@ -638,9 +758,9 @@ void RelActManualGui::init()
   m_relEffEqnForm->setCurrentIndex( static_cast<int>(RelActCalc::RelEffEqnForm::LnX) );
   
   row = optionsList->rowCount();
-  label = new WLabel( WString::tr("ramg-eqn-order-label"), optionsList->elementAt(row, 0) );
-  
-  m_relEffEqnOrder = new WComboBox( optionsList->elementAt(row, 1) );
+  label = optionsList->elementAt(row, 0)->addNew<WLabel>( WString::tr("ramg-eqn-order-label") );
+
+  m_relEffEqnOrder = optionsList->elementAt(row, 1)->addNew<WComboBox>();
   m_relEffEqnOrder->activated().connect( this, &RelActManualGui::relEffEqnOrderChanged );
   
   m_relEffEqnOrder->addItem( "0" );
@@ -658,7 +778,7 @@ void RelActManualGui::init()
   m_relEffEqnOrderHolder = optionsList->rowAt(row);
 
   row = optionsList->rowCount();
-  m_physModelUseHoerl = new WCheckBox( WString::tr("ramg-phys-model-use-hoerl"), optionsList->elementAt(row, 0) );
+  m_physModelUseHoerl = optionsList->elementAt(row, 0)->addNew<WCheckBox>( WString::tr("ramg-phys-model-use-hoerl") );
   m_physModelUseHoerl->setChecked( true );
   m_physModelUseHoerl->checked().connect( this, &RelActManualGui::physModelUseHoerlChanged );
   m_physModelUseHoerl->unChecked().connect( this, &RelActManualGui::physModelUseHoerlChanged );
@@ -667,10 +787,11 @@ void RelActManualGui::init()
                               WString::tr("ramg-tt-phys-model-use-hoerl"), showToolTips );
   m_physModelUseHoerl->addStyleClass( "PhysModelUseHoerl" );
   m_physModelUseHoerlHolder = optionsList->rowAt(row);
+  m_physModelUseHoerlHolder->hide(); //Default eqn form is LnX, so hide the Hoerl row at construction; relEffEqnFormChanged() keeps it in sync after that.
 
   row = optionsList->rowCount();
-  label = new WLabel( WString::tr("ramg-yield-info-label"), optionsList->elementAt(row, 0) );
-  m_nucDataSrc = new WComboBox( optionsList->elementAt(row, 1) );
+  label = optionsList->elementAt(row, 0)->addNew<WLabel>( WString::tr("ramg-yield-info-label") );
+  m_nucDataSrc = optionsList->elementAt(row, 1)->addNew<WComboBox>();
   label->setBuddy( m_nucDataSrc );
   m_nucDataSrc->activated().connect( this, &RelActManualGui::nucDataSrcChanged );
   
@@ -699,24 +820,24 @@ void RelActManualGui::init()
   m_nucDataSrcHolder = optionsList->rowAt(row);
 
   row = optionsList->rowCount();
-  label = new WLabel( WString::tr("ramg-match-tol-label"), optionsList->elementAt(row, 0) ); //(FWHM)
-  m_matchTolerance = new NativeFloatSpinBox( optionsList->elementAt(row, 1) );
+  label = optionsList->elementAt(row, 0)->addNew<WLabel>( WString::tr("ramg-match-tol-label") ); //(FWHM)
+  m_matchTolerance = optionsList->elementAt(row, 1)->addNew<NativeFloatSpinBox>();
   label->setBuddy( m_matchTolerance );
   m_matchTolerance->setSpinnerHidden();
   m_matchTolerance->setWidth( 35 );
   m_matchTolerance->setRange( 0, 5 );
-  m_matchTolerance->setValue( 0.5 ); //Other places we use 1.25/2.355 = 0.530786
-  label = new WLabel( WString("&nbsp;{1}").arg(WString::tr("FWHM")), optionsList->elementAt(row, 1) );
+  m_matchTolerance->setValue( 0.65 ); //Other places we use 1.25/2.355 = 0.530786
+  label = optionsList->elementAt(row, 1)->addNew<WLabel>( WString("&nbsp;{1}").arg(WString::tr("FWHM")) );
   label->setBuddy( m_matchTolerance );
   m_matchTolerance->valueChanged().connect( this, &RelActManualGui::matchToleranceChanged );
-  
-  
+
+
   HelpSystem::attachToolTipOn( {optionsList->elementAt(row, 0),optionsList->elementAt(row, 1)},
                               WString::tr("ramg-tt-match-tol"), showToolTips );
-  
+
   row = optionsList->rowCount();
-  label = new WLabel( WString::tr("ramg-add-uncert-label"), optionsList->elementAt(row, 0) );
-  m_addUncertainty = new WComboBox( optionsList->elementAt(row, 1) );
+  label = optionsList->elementAt(row, 0)->addNew<WLabel>( WString::tr("ramg-add-uncert-label") );
+  m_addUncertainty = optionsList->elementAt(row, 1)->addNew<WComboBox>();
   label->setBuddy( m_addUncertainty );
   
   HelpSystem::attachToolTipOn( {optionsList->elementAt(row, 0),optionsList->elementAt(row, 1)},
@@ -731,6 +852,8 @@ void RelActManualGui::init()
     {
       case AddUncert::Unweighted:         uncert_txt = WString::tr("ramg-unweighted-label"); break;
       case AddUncert::StatOnly:           uncert_txt = WString::tr("ramg-stat-only-label");  break;
+      case AddUncert::AutoEstimate:       uncert_txt = WString::tr("ramg-auto-uncert-label");  break;
+      case AddUncert::StatOnlyNoWidening: uncert_txt = WString::tr("ramg-stat-only-nowiden-label"); break;
       case AddUncert::OnePercent:         uncert_txt = WString::fromUTF8("1%");              break;
       case AddUncert::FivePercent:        uncert_txt = WString::fromUTF8("5%");              break;
       case AddUncert::TenPercent:         uncert_txt = WString::fromUTF8("10%");             break;
@@ -744,10 +867,15 @@ void RelActManualGui::init()
     m_addUncertainty->addItem( uncert_txt );
   }//for( loop over AddUncert )
   
+  // Default stays "Stat. Only".  Validated 20260816 against the reference materials we have
+  //  (IAEA IDB spec184 at 12.9543 wt%, and CBNM295/CBNM446 at 2.9463/4.4649 wt%): adding a
+  //  fractional per-peak uncertainty - by hand OR auto-estimated - biases the enrichment LOW in
+  //  every case, while statistics-only weighting lands closest to truth and, with the robust
+  //  covariance inflation, still covers it.  See the AddUncert::AutoEstimate notes.
   m_addUncertainty->setCurrentIndex( static_cast<int>(AddUncert::StatOnly) );
-  
+
   row = optionsList->rowCount();
-  m_backgroundSubtract = new WCheckBox( WString::tr("ramg-back-sub-cb"), optionsList->elementAt(row, 0) );
+  m_backgroundSubtract = optionsList->elementAt(row, 0)->addNew<WCheckBox>( WString::tr("ramg-back-sub-cb") );
   m_backgroundSubtract->addStyleClass( "BackSub CbNoLineBreak" );
   optionsList->elementAt(row, 0)->setColumnSpan( 2 );
   m_backgroundSubtractHolder = optionsList->rowAt(row);
@@ -755,86 +883,84 @@ void RelActManualGui::init()
   m_backgroundSubtract->checked().connect( this, &RelActManualGui::backgroundSubtractChanged );
   m_backgroundSubtract->unChecked().connect( this, &RelActManualGui::backgroundSubtractChanged );
 
-  
-  WContainerWidget *btndiv = new WContainerWidget();
+
+  WContainerWidget *btndiv = collayout->addWidget( std::make_unique<WContainerWidget>(), 2, 0 );
   btndiv->addStyleClass( "BtmBtnDiv" );
-  collayout->addWidget( btndiv, 2, 0 );
-  
-  auto helpBtn = new WContainerWidget( btndiv );
+
+  WContainerWidget *helpBtn = btndiv->addNew<WContainerWidget>();
   helpBtn->addStyleClass( "Wt-icon ContentHelpBtn" );
-  helpBtn->clicked().connect( boost::bind( &HelpSystem::createHelpWindow, "rel-act-manual" ) );
-  
-  m_htmlResource = new RelActManualReportResource( this, m_interspec, btndiv );
-  
+  helpBtn->clicked().connect( this, [](){ HelpSystem::createHelpWindow( "rel-act-manual" ); } );
+
+  m_htmlResource = std::make_shared<RelActManualReportResource>( this, m_interspec );
+
 #if( BUILD_AS_OSX_APP || IOS )
-  m_downloadHtmlReport = new WAnchor( WLink(m_htmlResource), btndiv );
-  m_downloadHtmlReport->setTarget( AnchorTarget::TargetNewWindow );
-  m_downloadHtmlReport->setStyleClass( "LinkBtn DownloadLink CALp" );
+  {
+    WLink lnk( m_htmlResource );
+    lnk.setTarget( LinkTarget::NewWindow );
+    m_downloadHtmlReport = btndiv->addNew<WAnchor>( lnk );
+    m_downloadHtmlReport->setStyleClass( "LinkBtn DownloadLink CALp" );
+  }
 #else
-  m_downloadHtmlReport = new WPushButton( btndiv );
+  m_downloadHtmlReport = btndiv->addNew<WPushButton>();
   m_downloadHtmlReport->setIcon( "InterSpec_resources/images/download_small.svg" );
-  m_downloadHtmlReport->setLink( WLink( m_htmlResource ) );
-  m_downloadHtmlReport->setLinkTarget( Wt::TargetNewWindow );
+  {
+    WLink lnk( m_htmlResource );
+    lnk.setTarget( LinkTarget::NewWindow );
+    m_downloadHtmlReport->setLink( lnk );
+  }
   m_downloadHtmlReport->setStyleClass( "LinkBtn DownloadBtn CALp" );
- 
-#if( ANDROID )
-  // Using hacked saving to temporary file in Android, instead of via network download of file.
-  m_downloadHtmlReport->clicked().connect( std::bind([this](){
-    android_download_workaround( m_htmlResource, "rel_eff.html");
-  }) );
-#endif //ANDROID
 #endif
   
   m_downloadHtmlReport->setText( WString::tr("ramg-html-export-label") );
 
-  WContainerWidget *nucCol = new WContainerWidget();
+  auto nucColOwner = std::make_unique<WContainerWidget>();
+  WContainerWidget *nucCol = nucColOwner.get();
   nucCol->addStyleClass( "ToolTabTitledColumn RelActNucCol" );
-  
-  collayout = new WGridLayout( nucCol );
+
+  collayout = nucCol->setLayout( std::make_unique<WGridLayout>() );
   collayout->setContentsMargins( 0, 0, 0, 0 );
   collayout->setVerticalSpacing( 0 );
   collayout->setHorizontalSpacing( 0 );
   collayout->setRowStretch( 1, 1 );
 
-  header = new WText( WString::tr("ramg-nucs-label") );
+  header = collayout->addWidget( std::make_unique<WText>( WString::tr("ramg-nucs-label") ), 0, 0 );
   header->addStyleClass( "ToolTabColumnTitle" );
-  collayout->addWidget( header, 0, 0 );
   m_nucColumnTitle = header;
-  
-  m_nuclidesDisp = new WContainerWidget();
+
+  m_nuclidesDisp = collayout->addWidget( std::make_unique<WContainerWidget>(), 1, 0 );
   m_nuclidesDisp->addStyleClass( "ToolTabTitledColumnContent" );
-  collayout->addWidget( m_nuclidesDisp, 1, 0 );
   collayout->setRowStretch( 1, 1 );
-  m_layout->addWidget( nucCol, 0, 1 );
+  m_layout->addWidget( std::move(nucColOwner), 0, 1 );
 
 
-  m_physicalModelShields = new WContainerWidget( m_nuclidesDisp );
+  m_physicalModelShields = m_nuclidesDisp->addNew<WContainerWidget>();
   m_physicalModelShields->addStyleClass( "PhysicalModelShields" );
   m_selfAttenShield = nullptr; //We wont create it until we need it
-  m_extAttenShields = new WContainerWidget( m_physicalModelShields );
+  m_extAttenShields = m_physicalModelShields->addNew<WContainerWidget>();
   m_physicalModelShields->hide();
 
 
   // Create the "Peaks to Use" table
-  m_peakTableColumn = new WContainerWidget();
+  auto peakTableColumnOwner = std::make_unique<WContainerWidget>();
+  m_peakTableColumn = peakTableColumnOwner.get();
   m_peakTableColumn->addStyleClass( "ToolTabTitledColumn PeakTableCol" );
-  m_layout->addWidget( m_peakTableColumn, 0, 2 );
+  m_layout->addWidget( std::move(peakTableColumnOwner), 0, 2 );
   //m_layout->setColumnStretch( 2, 1 );
-  
-  
-  collayout = new WGridLayout( m_peakTableColumn );
+
+
+  collayout = m_peakTableColumn->setLayout( std::make_unique<WGridLayout>() );
   collayout->setContentsMargins( 0, 0, 0, 0 );
   collayout->setVerticalSpacing( 0 );
   collayout->setHorizontalSpacing( 0 );
   collayout->setRowStretch( 1, 1 );
-  
-  header = new WText( WString::tr("ramg-peaks-to-use-label") );
+
+  header = collayout->addWidget( std::make_unique<WText>( WString::tr("ramg-peaks-to-use-label") ), 0, 0 );
   header->addStyleClass( "ToolTabColumnTitle" );
-  collayout->addWidget( header, 0, 0 );
-  
-  m_peakTable = new RowStretchTreeView();
+
+  auto peakTableOwner = std::make_unique<RowStretchTreeView>();
+  m_peakTable = peakTableOwner.get();
   m_peakTable->addStyleClass( "ToolTabTitledColumnContent PeakTable" );
-  collayout->addWidget( m_peakTable, 1, 0 );
+  collayout->addWidget( std::move(peakTableOwner), 1, 0 );
   collayout->setRowStretch( 1, 1 );
   
   m_peakTable->setRootIsDecorated( false ); //makes the tree look like a table! :)
@@ -846,9 +972,9 @@ void RelActManualGui::init()
   m_peakTable->setSortingEnabled( true );
   m_peakTable->setAlternatingRowColors( true );
   m_peakTable->setSelectable( true );
-  m_peakTable->setSelectionMode( SingleSelection );
-  m_peakTable->setEditTriggers( WAbstractItemView::SingleClicked
-                               | WAbstractItemView::DoubleClicked );
+  m_peakTable->setSelectionMode( Wt::SelectionMode::Single );
+  m_peakTable->setEditTriggers( Wt::EditTrigger::SingleClicked
+                               | Wt::EditTrigger::DoubleClicked );
   
   m_peakTable->setColumnHidden( PeakModel::kUseForManualRelEff, false );
   m_peakTable->setColumnHidden( PeakModel::kMean, false );
@@ -866,15 +992,15 @@ void RelActManualGui::init()
   m_peakTable->setColumnWidth( PeakModel::kPhotoPeakEnergy, 94 );
 
   
-  WItemDelegate *dblDelagate = new WItemDelegate( m_peakTable );
+  auto dblDelagate = std::make_shared<WItemDelegate>();
   dblDelagate->setTextFormat( "%.2f" );
   m_peakTable->setItemDelegateForColumn( PeakModel::kMean, dblDelagate );
-  
-  PhotopeakDelegate *nuclideDelegate = new PhotopeakDelegate( PhotopeakDelegate::NuclideDelegate, true, m_peakTable );
-  m_peakTable->setItemDelegateForColumn( PeakModel::kIsotope, nuclideDelegate );
-  
-  PhotopeakDelegate *photopeakDelegate = new PhotopeakDelegate( PhotopeakDelegate::GammaEnergyDelegate, true, m_peakTable );
-  m_peakTable->setItemDelegateForColumn( PeakModel::kPhotoPeakEnergy, photopeakDelegate );
+
+  m_peakTable->setItemDelegateForColumn( PeakModel::kIsotope,
+    std::make_shared<PhotopeakDelegate>( PhotopeakDelegate::NuclideDelegate, true ) );
+
+  m_peakTable->setItemDelegateForColumn( PeakModel::kPhotoPeakEnergy,
+    std::make_shared<PhotopeakDelegate>( PhotopeakDelegate::GammaEnergyDelegate, true ) );
   
   m_peakModel->dataChanged().connect( this, &RelActManualGui::handlePeaksChanged );
   m_peakModel->rowsRemoved().connect( this, &RelActManualGui::handlePeaksChanged );
@@ -886,69 +1012,67 @@ void RelActManualGui::init()
   
   
   // Create the results column
-  WContainerWidget *resCol = new WContainerWidget();
+  auto resColOwner = std::make_unique<WContainerWidget>();
+  WContainerWidget *resCol = resColOwner.get();
   resCol->addStyleClass( "ToolTabTitledColumn RelActResCol" );
-  
-  collayout = new WGridLayout( resCol );
+
+  collayout = resCol->setLayout( std::make_unique<WGridLayout>() );
   collayout->setContentsMargins( 0, 0, 0, 0 );
   collayout->setVerticalSpacing( 0 );
   collayout->setHorizontalSpacing( 0 );
-  
-  header = new WText( WString::tr("ramg-results-label") );
+
+  header = collayout->addWidget( std::make_unique<WText>( WString::tr("ramg-results-label") ), 0, 0 );
   header->addStyleClass( "ToolTabColumnTitle" );
-  collayout->addWidget( header, 0, 0 );
-  
-  
-  
-  WContainerWidget *resultContent = new WContainerWidget();
+
+
+  WContainerWidget *resultContent = collayout->addWidget( std::make_unique<WContainerWidget>(), 1, 0 );
   resultContent->addStyleClass( "ToolTabTitledColumnContent ResultColumnContent" );
   resultContent->setMinimumSize(350, WLength::Auto );
-  collayout->addWidget( resultContent, 1, 0 );
   collayout->setRowStretch( 1, 1 );
-  m_layout->addWidget( resCol, 0, 3 );
+  m_layout->addWidget( std::move(resColOwner), 0, 3 );
   m_layout->setColumnStretch( 3, 1 );
-  
-  WGridLayout *resultsLayout = new WGridLayout( resultContent );
-  
-  
-  WStackedWidget *stack = new WStackedWidget();
+
+  WGridLayout *resultsLayout = resultContent->setLayout( std::make_unique<WGridLayout>() );
+
+
+  auto stackOwner = std::make_unique<WStackedWidget>();
+  WStackedWidget *stack = stackOwner.get();
   stack->addStyleClass( "ResultStack" );
-  stack->setOverflow( WContainerWidget::OverflowHidden, Wt::Orientation::Horizontal );
-  stack->setOverflow( WContainerWidget::OverflowAuto, Wt::Orientation::Vertical );
-  
-  WAnimation animation(Wt::WAnimation::Fade, Wt::WAnimation::Linear, 200);
+  stack->setOverflow( Wt::Overflow::Hidden, Wt::Orientation::Horizontal );
+  stack->setOverflow( Wt::Overflow::Auto, Wt::Orientation::Vertical );
+
+  WAnimation animation(Wt::AnimationEffect::Fade, Wt::TimingFunction::Linear, 200);
   stack->setTransitionAnimation( animation, true );
-  
-  m_resultMenu = new WMenu( stack, Wt::Vertical );
+
+  m_resultMenu = resultsLayout->addWidget( std::make_unique<WMenu>( stack ), 0, 0 );
   m_resultMenu->addStyleClass( "ResultMenu LightNavMenu" );
-  
-  
-  resultsLayout->addWidget( m_resultMenu, 0, 0 );
-  resultsLayout->addWidget( stack, 0, 1 );
+
+  resultsLayout->addWidget( std::move(stackOwner), 0, 1 );
   resultsLayout->setColumnStretch( 1, 1 );
-  
-  m_results = new WContainerWidget();
+
+  auto resultsOwner = std::make_unique<WContainerWidget>();
+  m_results = resultsOwner.get();
   m_results->addStyleClass( "ResultsTxt" );
-  WMenuItem *item = new WMenuItem( WString::tr("ramg-mi-results"), m_results );
-  m_resultMenu->addItem( item );
-  
+  m_results->addStyleClass( "SelectableTxt" );
+  WMenuItem *item = m_resultMenu->addItem( WString::tr("ramg-mi-results"), std::move(resultsOwner) );
+
   // When outside the link area is clicked, the item doesnt get selected, so we'll work around this.
-  item->clicked().connect( std::bind([this,item](){
+  item->clicked().connect( this, [this,item](){
     m_resultMenu->select( item );
     item->triggered().emit( item );
-  }) );
+  } );
   // We wont have an undo/redo for changing results tabs, because sometimes we programmatically
   //  set to a specific tab, like if there is an error, and this can create an infinite cycle
   //  that will block previous undo/redo's
   //item->triggered().connect( this, &RelActManualGui::resultTabChanged );
-  
-  m_chart = new RelEffChart();
-  item = new WMenuItem( WString::tr("ramg-mi-chart"), m_chart );
-  m_resultMenu->addItem( item );
-  item->clicked().connect( std::bind([this,item](){
+
+  auto chartOwner = std::make_unique<RelEffChart>();
+  m_chart = chartOwner.get();
+  item = m_resultMenu->addItem( WString::tr("ramg-mi-chart"), std::move(chartOwner) );
+  item->clicked().connect( this, [this,item](){
     m_resultMenu->select( item );
     item->triggered().emit( item );
-  }) );
+  } );
   //item->triggered().connect( this, &RelActManualGui::resultTabChanged );
   
   displayedSpectrumChanged();
@@ -972,7 +1096,8 @@ shared_ptr<const RelActManualGui::GuiState> RelActManualGui::getGuiState() const
                                    && m_backgroundSubtract->isChecked());
     state->nucAge = m_nucAge;
     state->nucDecayCorrect = m_nucDecayCorrect;
-    
+    state->nucProfileUncert = m_nucProfileUncert;
+
     for( auto w : m_nuclidesDisp->children() )
     {
       const ManRelEffNucDisp *rr = dynamic_cast<const ManRelEffNucDisp *>(w);
@@ -980,13 +1105,18 @@ shared_ptr<const RelActManualGui::GuiState> RelActManualGui::getGuiState() const
       {
         //state->m_nucAgesAndDecayCorrect.emplace_back( rr->m_nuc->symbol, rr->m_current_age,
         //                                                rr->decayDuringMeasurement() );
-        
+
         state->nucAge[rr->m_nuc->symbol] = rr->m_current_age;
-        
+
         if( rr->m_decay_during_meas )
           state->nucDecayCorrect[rr->m_nuc->symbol] = rr->m_decay_during_meas->isChecked();
         else
           state->nucDecayCorrect.erase( rr->m_nuc->symbol );
+
+        if( rr->m_profile_uncert )
+          state->nucProfileUncert[rr->m_nuc->symbol] = rr->m_profile_uncert->isChecked();
+        else
+          state->nucProfileUncert.erase( rr->m_nuc->symbol );
       }
     }//for( auto w : m_nuclidesDisp->children() )
     
@@ -1019,7 +1149,7 @@ shared_ptr<const RelActManualGui::GuiState> RelActManualGui::getGuiState() const
 
 void RelActManualGui::setGuiState( const RelActManualGui::GuiState &state )
 {
-  assert( !m_renderFlags.testFlag(RenderActions::AddUndoRedoStep) );
+  assert( !m_renderFlags.test(RenderActions::AddUndoRedoStep) );
   
   bool updateCalc = false;
   const auto eqn_form = RelActCalc::RelEffEqnForm( state.m_relEffEqnFormIndex );
@@ -1031,7 +1161,7 @@ void RelActManualGui::setGuiState( const RelActManualGui::GuiState &state )
     relEffEqnFormChanged( false );
   }
   
-  assert( !m_renderFlags.testFlag(RenderActions::AddUndoRedoStep) );
+  assert( !m_renderFlags.test(RenderActions::AddUndoRedoStep) );
   
   if( m_relEffEqnOrder->currentIndex() != state.m_relEffEqnOrderIndex )
   {
@@ -1039,7 +1169,7 @@ void RelActManualGui::setGuiState( const RelActManualGui::GuiState &state )
     m_relEffEqnOrder->setCurrentIndex( state.m_relEffEqnOrderIndex );
   }
   
-  assert( !m_renderFlags.testFlag(RenderActions::AddUndoRedoStep) );
+  assert( !m_renderFlags.test(RenderActions::AddUndoRedoStep) );
   
   if( m_physModelUseHoerl->isChecked() != state.m_physModelUseHoerl )
   {
@@ -1047,7 +1177,7 @@ void RelActManualGui::setGuiState( const RelActManualGui::GuiState &state )
     m_physModelUseHoerl->setChecked( state.m_physModelUseHoerl );
   }
 
-  assert( !m_renderFlags.testFlag(RenderActions::AddUndoRedoStep) );
+  assert( !m_renderFlags.test(RenderActions::AddUndoRedoStep) );
   
   if( m_nucDataSrc->currentIndex() != static_cast<int>(state.m_nucDataSrcIndex) )
   {
@@ -1055,7 +1185,7 @@ void RelActManualGui::setGuiState( const RelActManualGui::GuiState &state )
     m_nucDataSrc->setCurrentIndex( static_cast<int>(state.m_nucDataSrcIndex) );
   }
 
-  assert( !m_renderFlags.testFlag(RenderActions::AddUndoRedoStep) );
+  assert( !m_renderFlags.test(RenderActions::AddUndoRedoStep) );
   
   if( m_matchTolerance->value() != state.m_matchToleranceValue )
   {
@@ -1063,7 +1193,7 @@ void RelActManualGui::setGuiState( const RelActManualGui::GuiState &state )
     m_matchTolerance->setValue( state.m_matchToleranceValue );
   }
   
-  assert( !m_renderFlags.testFlag(RenderActions::AddUndoRedoStep) );
+  assert( !m_renderFlags.test(RenderActions::AddUndoRedoStep) );
   
   if( m_addUncertainty->currentIndex() != static_cast<int>(state.m_addUncertIndex) )
   {
@@ -1071,7 +1201,7 @@ void RelActManualGui::setGuiState( const RelActManualGui::GuiState &state )
     m_addUncertainty->setCurrentIndex( static_cast<int>(state.m_addUncertIndex) );
   }
   
-  assert( !m_renderFlags.testFlag(RenderActions::AddUndoRedoStep) );
+  assert( !m_renderFlags.test(RenderActions::AddUndoRedoStep) );
   
   if( m_backgroundSubtract->isChecked() != state.m_backgroundSubtract )
   {
@@ -1079,22 +1209,23 @@ void RelActManualGui::setGuiState( const RelActManualGui::GuiState &state )
     m_backgroundSubtract->setChecked( state.m_backgroundSubtract );
   }
   
-  assert( !m_renderFlags.testFlag(RenderActions::AddUndoRedoStep) );
+  assert( !m_renderFlags.test(RenderActions::AddUndoRedoStep) );
   
   if( m_resultMenu->currentIndex() != state.m_resultTab )
     m_resultMenu->select( state.m_resultTab );
   
-  assert( !m_renderFlags.testFlag(RenderActions::AddUndoRedoStep) );
+  assert( !m_renderFlags.test(RenderActions::AddUndoRedoStep) );
   
   m_nucAge = state.nucAge;
   m_nucDecayCorrect = state.nucDecayCorrect;
-  
+  m_nucProfileUncert = state.nucProfileUncert;
+
   for( auto w : m_nuclidesDisp->children() )
   {
     ManRelEffNucDisp *rr = dynamic_cast<ManRelEffNucDisp *>(w);
     if( !rr || !rr->m_nuc )
       continue;
-    
+
     const auto age_pos = state.nucAge.find( rr->m_nuc->symbol );
     if( (age_pos != end(state.nucAge)) && (age_pos->second != rr->m_current_age) )
     {
@@ -1102,7 +1233,7 @@ void RelActManualGui::setGuiState( const RelActManualGui::GuiState &state )
       m_renderFlags |= RenderActions::UpdateNuclides;
       updateCalc = true;
     }//
-    
+
     const bool decayCorr = rr->decayDuringMeasurement();
     const auto correct_pos = state.nucDecayCorrect.find( rr->m_nuc->symbol );
     if( (correct_pos != end(state.nucDecayCorrect)) && (decayCorr != correct_pos->second) )
@@ -1111,9 +1242,18 @@ void RelActManualGui::setGuiState( const RelActManualGui::GuiState &state )
       m_renderFlags |= RenderActions::UpdateNuclides;
       updateCalc = true;
     }
+
+    const bool profileUncert = (rr->m_profile_uncert && rr->m_profile_uncert->isChecked());
+    const auto profile_pos = state.nucProfileUncert.find( rr->m_nuc->symbol );
+    if( (profile_pos != end(state.nucProfileUncert)) && (profileUncert != profile_pos->second) )
+    {
+      rr->setProfileUncert( profile_pos->second );
+      m_renderFlags |= RenderActions::UpdateNuclides;
+      updateCalc = true;
+    }
   }//for( auto w : m_nuclidesDisp->children() )
   
-  assert( !m_renderFlags.testFlag(RenderActions::AddUndoRedoStep) );
+  assert( !m_renderFlags.test(RenderActions::AddUndoRedoStep) );
   
   if( eqn_form == RelActCalc::RelEffEqnForm::FramPhysicalModel )
   {
@@ -1131,7 +1271,7 @@ void RelActManualGui::setGuiState( const RelActManualGui::GuiState &state )
         m_selfAttenShield->resetState();
     }//if( state.m_selfAttenShield )
 
-    assert( !m_renderFlags.testFlag(RenderActions::AddUndoRedoStep) );
+    assert( !m_renderFlags.test(RenderActions::AddUndoRedoStep) );
     
     assert( m_extAttenShields );
     
@@ -1158,7 +1298,7 @@ void RelActManualGui::setGuiState( const RelActManualGui::GuiState &state )
       
       if( i >= existing_external.size() )
       {
-        RelEffShieldWidget *rr = new RelEffShieldWidget( RelEffShieldWidget::ShieldType::ExternalAtten, m_extAttenShields );
+        RelEffShieldWidget *rr = m_extAttenShields->addNew<RelEffShieldWidget>( RelEffShieldWidget::ShieldType::ExternalAtten );
         rr->changed().connect( this, &RelActManualGui::handlePhysicalModelShieldChanged );
         existing_external.push_back( rr );
       }
@@ -1175,7 +1315,7 @@ void RelActManualGui::setGuiState( const RelActManualGui::GuiState &state )
       existing_external.front()->resetState();
     }
   
-    assert( !m_renderFlags.testFlag(RenderActions::AddUndoRedoStep) );
+    assert( !m_renderFlags.test(RenderActions::AddUndoRedoStep) );
     
     m_physModelUseHoerlHolder->setHidden( false );
     m_relEffEqnOrderHolder->setHidden( true );
@@ -1191,7 +1331,7 @@ void RelActManualGui::setGuiState( const RelActManualGui::GuiState &state )
     scheduleRender();
   }
   
-  assert( !m_renderFlags.testFlag(RenderActions::AddUndoRedoStep) );
+  assert( !m_renderFlags.test(RenderActions::AddUndoRedoStep) );
 }//void setGuiState( const GuiState &state )
 
 
@@ -1206,18 +1346,25 @@ void RelActManualGui::addUndoRedoStep( const shared_ptr<const RelActManualGui::G
   
   const shared_ptr<const GuiState> prev_state = m_currentGuiState;
   
+  // Undoing/redoing is a user change to the options, so they should be saved for the displayed samples.
   auto undo = [prev_state](){
     InterSpec *viewer = InterSpec::instance();
     RelActManualGui *gui = viewer->createRelActManualWidget();
     if( gui && prev_state )
+    {
       gui->setGuiState( *prev_state );
+      gui->m_stateNeedsSaving = true;
+    }
   };//undo
     
   auto redo = [state](){
     InterSpec *viewer = InterSpec::instance();
     RelActManualGui *gui = viewer->createRelActManualWidget();
     if( gui && state )
+    {
       gui->setGuiState( *state );
+      gui->m_stateNeedsSaving = true;
+    }
   };//redo
     
   undoRedo->addUndoRedoStep( std::move(undo), std::move(redo), "Isotopics from peaks change." );
@@ -1230,36 +1377,41 @@ void RelActManualGui::render( Wt::WFlags<Wt::RenderFlag> flags )
   //if( renderFull )
   //  defineJavaScript();
   
-  if( m_renderFlags.testFlag(RelActManualGui::RenderActions::UpdateSpectrumOptions) )
+  if( m_renderFlags.test(RelActManualGui::RenderActions::UpdateSpectrumOptions) )
   {
     updateSpectrumBasedOptions();
     m_renderFlags |= RelActManualGui::RenderActions::UpdateCalc; //just to make sure
   }
     
   
-  if( m_renderFlags.testFlag(RelActManualGui::RenderActions::UpdateNuclides) )
+  if( m_renderFlags.test(RelActManualGui::RenderActions::UpdateNuclides) )
   {
     updateNuclides();
     m_renderFlags |= RelActManualGui::RenderActions::UpdateCalc; //just to make sure
   }
   
   
-  if( m_renderFlags.testFlag(RelActManualGui::RenderActions::UpdateCalc) )
+  if( m_renderFlags.test(RelActManualGui::RenderActions::UpdateCalc) )
   {
     calculateSolution();
   }
   
   
   const shared_ptr<const GuiState> current_gui_state = getGuiState();
-  if( current_gui_state && m_renderFlags.testFlag(RelActManualGui::RenderActions::AddUndoRedoStep ) )
+  if( current_gui_state && m_renderFlags.test(RelActManualGui::RenderActions::AddUndoRedoStep ) )
   {
+    // A user edit - whether or not the undo/redo manager is accepting steps right now.
+    if( !m_pendingEditSaved && m_currentGuiState && !((*current_gui_state) == (*m_currentGuiState)) )
+      m_stateNeedsSaving = true;
+
     addUndoRedoStep( current_gui_state );
   }
   if( current_gui_state )
     m_currentGuiState = current_gui_state;
   
   
-  m_renderFlags = 0;
+  m_renderFlags = Wt::WFlags<RenderActions>();
+  m_pendingEditSaved = false;
   
   WContainerWidget::render( flags );
 }//render( Wt::WFlags<Wt::RenderFlag> )
@@ -1289,28 +1441,39 @@ RelActManualGui::RelActCalcRawInput RelActManualGui::get_raw_info_for_calc_input
   const shared_ptr<const deque<shared_ptr<const PeakDef>>> peaks = m_peakModel->peaks();
   if( !peaks )
     throw runtime_error( "No foreground peaks not set/" );
-  
-  setup_input.peaks = *peaks;
-  
+
+  shared_ptr<const deque<shared_ptr<const PeakDef>>> background_peaks = m_peakModel->peaks(SpecUtils::SpectrumType::Background);
+
+  for( const shared_ptr<const PeakDef> &p : *peaks )
+  {
+    if( !p || !(p->parentNuclide() || p->reaction() || p->xrayElement()) || !p->useForManualRelEff() )
+      continue;
+
+    setup_input.peaks.push_back( p );
+
+    if( setup_input.state && setup_input.state->m_backgroundSubtract && background_peaks && !background_peaks->empty() )
+    {
+      const double sigma = p->gausPeak() ? p->sigma() : 0.25*p->roiWidth();
+
+      for( const shared_ptr<const PeakDef> &back_peak : *background_peaks )
+      {
+        // Check we havent already included this background peak
+        const auto pos = std::find( begin(setup_input.background_peaks), end(setup_input.background_peaks), back_peak );
+        if( pos != end(setup_input.background_peaks) )
+          continue;
+
+        if( fabs(back_peak->mean() - p->mean()) < (s_back_sub_nsigma_near * sigma) )
+          setup_input.background_peaks.push_back( back_peak );
+      }//for( const PeakDef &peak : backPeaks )
+    }//if( setup_input.state && setup_input.state->m_backgroundSubtract )
+  }//for( const shared_ptr<const PeakDef> &p : *peaks )
+
   setup_input.fore_spec = viewer->displayedHistogram(SpecUtils::SpectrumType::Foreground);
   setup_input.back_spec = viewer->displayedHistogram(SpecUtils::SpectrumType::Background);
-  
-  const float background_live_time = setup_input.back_spec ? setup_input.back_spec->live_time() : 1.0f;
-  
-  const std::shared_ptr<const SpecMeas> back_meas = viewer->measurment(SpecUtils::SpectrumType::Background);
-  
-  
-  if( setup_input.state->m_backgroundSubtract
-     && setup_input.back_spec
-     && back_meas
-     && (background_live_time > 0.0) )
-  {
-    const auto &displayed = viewer->displayedSamples(SpecUtils::SpectrumType::Background);
-    shared_ptr<const deque<shared_ptr<const PeakDef>>> backpeaks = back_meas->peaks( displayed );
-    if( backpeaks )
-      setup_input.background_peaks = *backpeaks;
-  }//if( background_sub && back_spec && back_meas )
-  
+
+  if( setup_input.state->m_backgroundSubtract && !setup_input.background_peaks.empty() )
+    setup_input.background_scale = viewer->displayScaleFactor(SpecUtils::SpectrumType::Background);
+
   const auto fore = m_interspec->measurment(SpecUtils::SpectrumType::Foreground);
   if( fore )
     setup_input.detector = fore->detector();
@@ -1346,7 +1509,6 @@ RelActManualGui::RelActCalcRawInput RelActManualGui::get_raw_info_for_calc_input
 
 
 void RelActManualGui::prepare_calc_input( const RelActCalcRawInput &setup_input,
-                                         MaterialDB *materialDB,
                                          RelActCalcManual::RelEffInput &setup_output )
 {
   const shared_ptr<const GuiState> &state = setup_input.state;
@@ -1362,14 +1524,19 @@ void RelActManualGui::prepare_calc_input( const RelActCalcRawInput &setup_input,
   
   const deque<shared_ptr<const PeakDef>> &peaks = setup_input.peaks;
   const deque<shared_ptr<const PeakDef>> &background_peaks = setup_input.background_peaks;
-  
+
   vector<GenericPeakInfo> peak_infos;
-  
-  const double back_sub_nsigma_near = 1.0; // Fairly arbitrary.  TODO: have this be a user settable value?
+
   const float foreground_live_time = fore_spec ? fore_spec->live_time() : 1.0f;
   const float background_live_time = back_spec ? back_spec->live_time() : 1.0f;
   const bool background_sub = state->m_backgroundSubtract;
-  
+
+  double background_scale = setup_input.background_scale;
+  if( !background_peaks.empty() && ((background_scale <= 0.0) || IsInf(background_scale) || IsNan(background_scale)) )
+    background_scale = foreground_live_time / background_live_time;
+  if( !background_peaks.empty() && ((background_scale <= 0.0) || IsInf(background_scale) || IsNan(background_scale)) )
+    background_scale = 1.0;
+
   double addUncert = -2.0;
   
   const AddUncert addUncertType = state->m_addUncertIndex;
@@ -1377,6 +1544,8 @@ void RelActManualGui::prepare_calc_input( const RelActCalcRawInput &setup_input,
   {
     case AddUncert::Unweighted:         addUncert = -1.0; break;
     case AddUncert::StatOnly:           addUncert = 0.0;  break;
+    case AddUncert::AutoEstimate:       addUncert = 0.0;  break; //solver estimates it; see below
+    case AddUncert::StatOnlyNoWidening: addUncert = 0.0;  break; //see widen_uncerts_for_scatter below
     case AddUncert::OnePercent:         addUncert = 0.01; break;
     case AddUncert::FivePercent:        addUncert = 0.05; break;
     case AddUncert::TenPercent:         addUncert = 0.1;  break;
@@ -1389,6 +1558,14 @@ void RelActManualGui::prepare_calc_input( const RelActCalcRawInput &setup_input,
   
   if( addUncert < -1.0 )
     throw runtime_error( "Invalid add. uncert. selected." );
+
+  // For "Auto" the solver estimates the additional per-peak fractional uncertainty from the
+  //  scatter of the peaks about the fitted model, and overwrites each peak's value with it.
+  setup_output.auto_estimate_add_uncert = (addUncertType == AddUncert::AutoEstimate);
+
+  // Only this one option asks for the raw statistical uncertainty; everything else lets the
+  //  reported uncertainties be widened when the peaks scatter beyond what they allow.
+  setup_output.widen_uncerts_for_scatter = (addUncertType != AddUncert::StatOnlyNoWidening);
     
   const double match_tol_sigma = 2.35482 * state->m_matchToleranceValue;
   
@@ -1422,7 +1599,10 @@ void RelActManualGui::prepare_calc_input( const RelActCalcRawInput &setup_input,
   set<int> src_atomic_numbers;
   for( const PeakModel::PeakShrdPtr &p : peaks )
   {
-    if( p && (p->parentNuclide() || p->reaction()) && p->useForManualRelEff() )
+    // `get_raw_info_for_calc_input()` should have already filtered peaks correctly to only include peaks that we want
+    assert( p && (p->parentNuclide() || p->reaction() || p->xrayElement()) && p->useForManualRelEff() );
+
+    if( p && (p->parentNuclide() || p->reaction() || p->xrayElement()) && p->useForManualRelEff() )
     {
       GenericPeakInfo peak;
       peak.m_mean = peak.m_energy = p->mean();
@@ -1436,20 +1616,14 @@ void RelActManualGui::prepare_calc_input( const RelActCalcRawInput &setup_input,
       if( background_sub )
       {
         const double sigma = p->gausPeak() ? p->sigma() : 0.25*p->roiWidth();
-        const double scale = foreground_live_time / background_live_time;
-        
+
         double back_counts = 0.0, back_uncert_2 = 0.0;
         for( const shared_ptr<const PeakDef> &back_peak : background_peaks )
         {
-          // In principle the peak shouldnt need to be a gaussian peak - but this has yet to be
-          //  tested
-          //if( !back_peak->gausPeak() )
-          //  continue;
-          
-          if( fabs(back_peak->mean() - p->mean()) < (back_sub_nsigma_near * sigma) )
+          if( fabs(back_peak->mean() - p->mean()) < (s_back_sub_nsigma_near * sigma) )
           {
-            back_counts += scale * back_peak->peakArea();
-            back_uncert_2 += scale * scale * back_peak->peakAreaUncert() * back_peak->peakAreaUncert();
+            back_counts += background_scale * back_peak->peakArea();
+            back_uncert_2 += background_scale * background_scale * back_peak->peakAreaUncert() * back_peak->peakAreaUncert();
           }//if( fabs(backPeak.mean()-peak.mean()) < sigma )
         }//for( const PeakDef &peak : backPeaks )
         
@@ -1490,7 +1664,8 @@ void RelActManualGui::prepare_calc_input( const RelActCalcRawInput &setup_input,
       for( const auto &existing : nuclides_to_match_to )
       {
         if( (p->parentNuclide() && (existing.nuclide == p->parentNuclide()))
-           || (p->reaction() && (existing.reaction == p->reaction())) )
+           || (p->reaction() && (existing.reaction == p->reaction()))
+           || (p->xrayElement() && (existing.element == p->xrayElement())) )
         {
           nuc = existing;
           hadNuclide = true;
@@ -1524,13 +1699,17 @@ void RelActManualGui::prepare_calc_input( const RelActCalcRawInput &setup_input,
           
           if( decay_corr_pos != end(decay_correct_during_meas) )
             nuc.correct_for_decay_during_meas = decay_corr_pos->second;
+        }else if( p->xrayElement() )
+        {
+          // Fluorescence x-rays: the element gets its own, freely fit, activity.
+          nuc.element = p->xrayElement();
         }else
         {
           has_reaction = true;
           nuc.reaction = p->reaction();
         }
         
-        assert( nuc.nuclide || nuc.reaction );
+        assert( nuc.nuclide || nuc.reaction || nuc.element );
         
         nuclides_to_match_to.push_back( nuc );
       }//if( !hadNuclide )
@@ -1572,6 +1751,13 @@ void RelActManualGui::prepare_calc_input( const RelActCalcRawInput &setup_input,
         
         unique_isotopes.insert( p->parentNuclide()->symbol );
         src_atomic_numbers.insert( p->parentNuclide()->atomicNumber );
+      }else if( p->xrayElement() )
+      {
+        has_U_or_Pu |= (p->xrayElement()->atomicNumber == 92);
+        has_U_or_Pu |= (p->xrayElement()->atomicNumber == 94);
+
+        unique_isotopes.insert( p->xrayElement()->symbol );
+        src_atomic_numbers.insert( p->xrayElement()->atomicNumber );
       }else
       {
         assert( p->reaction() );
@@ -1659,10 +1845,12 @@ void RelActManualGui::prepare_calc_input( const RelActCalcRawInput &setup_input,
     vector<RelActCalcManual::PeakCsvInput::NucAndAge> isotopes;
     for( const auto &n : nuclides_to_match_to )
     {
-      assert( n.nuclide || n.reaction );
+      assert( n.nuclide || n.reaction || n.element );
       
       if( n.nuclide )
         isotopes.emplace_back( n.nuclide->symbol, n.age, n.correct_for_decay_during_meas );
+      else if( n.element )
+        isotopes.emplace_back( n.element->symbol, -1.0, false );
       else
         isotopes.emplace_back( n.reaction->name(), -1.0, false );
     }//for( const auto &n : nuclides_to_match_to )
@@ -1722,9 +1910,23 @@ void RelActManualGui::prepare_calc_input( const RelActCalcRawInput &setup_input,
   setup_output.peaks = peak_infos;
   setup_output.eqn_form = eqn_form;
   setup_output.eqn_order = eqn_order;
-  // We will only use Ceres to fit equation parameters when we have to; using matrix math (i.e.
-  //  Eigen) looks to be at least about twice as fast.
-  setup_output.use_ceres_to_fit_eqn = (eqn_form == RelActCalc::RelEffEqnForm::FramPhysicalModel);
+  // Which forms need Ceres to fit the equation coefficients (rather than the inner
+  //  linear-least-squares fit)?
+  //
+  //  LnX is fit un-transformed, and there the inner LLS is an EXACT variable projection: its
+  //  weighted residual (C/S - f)/(sigma/S) is algebraically the counts-space residual
+  //  (C - f*S)/sigma that the outer fit minimizes.  Both routes therefore reach the same
+  //  solution (measured on spec184 20260816: chi2 97.9018 vs 97.9019, U235 10.8459% vs
+  //  10.8464%), and LLS is a bit quicker, so LnX keeps using it.
+  //
+  //  The exponential forms are fit by the inner LLS in LOG space, which is a different (only
+  //  approximate) criterion - so Ceres, which minimizes the counts-space objective over the
+  //  coefficients directly, always does at least as well.  Measured on spec184: chi2
+  //  99.90->98.59 (LnY), 97.81->95.60 (LnXLnY), 99.75->98.10 (FRAM Empirical), moving U235 by
+  //  about +0.1 percentage points.  The cost is ~1-2.5 ms per solve in a release build, so the
+  //  accuracy is worth taking.  (Ceres is seeded from an LLS fit of the coefficients - see
+  //  `solve_relative_efficiency` - so this is "LLS for the starting values, Ceres to finish".)
+  setup_output.use_ceres_to_fit_eqn = (eqn_form != RelActCalc::RelEffEqnForm::LnX);
 
   if( eqn_form == RelActCalc::RelEffEqnForm::FramPhysicalModel )
   {
@@ -1734,17 +1936,56 @@ void RelActManualGui::prepare_calc_input( const RelActCalcRawInput &setup_input,
 
     if( state->m_selfAttenShield )
     {
-      setup_output.phys_model_self_atten = state->m_selfAttenShield->fitInput(materialDB);
+      setup_output.phys_model_self_atten = state->m_selfAttenShield->fitInput();
       assert( setup_output.phys_model_self_atten );
     }
 
     for( const unique_ptr<RelEffShieldState> &w : state->m_externalShields )
     {
-      shared_ptr<const RelActCalc::PhysicalModelShieldInput> rr = w ? w->fitInput(materialDB) : nullptr;
+      shared_ptr<const RelActCalc::PhysicalModelShieldInput> rr = w ? w->fitInput() : nullptr;
       assert( rr );
       if( rr )
         setup_output.phys_model_external_attens.push_back( rr );
     }//for( auto w : m_extAttenShields->children() )
+
+    // Fluorescence x-rays of an element in the self-attenuating material get the same source-depth
+    //  correction RelActCalcAuto uses.
+    const double meas_duration = fore_spec ? fore_spec->real_time() : -1.0;
+    RelActCalcManual::add_fluorescence_depth_models( setup_output, nuclides_to_match_to, meas_duration );
+
+    // Fluorescence induced in an external shielding is not modelled: its x-rays are treated as if from
+    //  the source, which is only reasonable for thin shielding.  (A generic external shielding is
+    //  compared at its current atomic number, even if that is being fit.)
+    const auto shield_has_element = []( const RelActCalc::PhysicalModelShieldInput *shield,
+                                        const SandiaDecay::Element *el ) -> bool {
+      if( !shield || !el )
+        return false;
+      if( !shield->material )
+        return (fabs(shield->atomic_number - el->atomicNumber) < 0.5);
+
+      bool has_el = false;
+      for( const Material::ElementFractionPair &ef : shield->material->elements )
+        has_el |= (ef.first && (ef.first->atomicNumber == el->atomicNumber));
+      for( const Material::NuclideFractionPair &nf : shield->material->nuclides )
+        has_el |= (nf.first && (nf.first->atomicNumber == el->atomicNumber));
+      return has_el;
+    };//shield_has_element(...)
+
+    for( const SandiaDecayNuc &n : nuclides_to_match_to )
+    {
+      if( !n.element )
+        continue;
+
+      for( const shared_ptr<const RelActCalc::PhysicalModelShieldInput> &ext : setup_output.phys_model_external_attens )
+      {
+        if( shield_has_element( ext.get(), n.element ) )
+        {
+          setup_output.prep_warnings.push_back(
+                          WString::tr("ramg-warn-ext-shield-fluor").arg( n.element->symbol ).toUTF8() );
+          break;
+        }
+      }//for( loop over external shieldings )
+    }//for( loop over sources )
   }//if( eqn_form == RelActCalc::RelEffEqnForm::FramPhysicalModel )
 
 
@@ -1820,23 +2061,71 @@ void RelActManualGui::calculateSolution()
     const RelActCalcRawInput raw_info = get_raw_info_for_calc_input();
 
     const string sessionId = wApp->sessionId();
+    // Wt4: the post-back below runs on the session thread later; this tool may have been closed by
+    //  then.  Re-resolve via findById() instead of capturing a raw `this` -> avoids use-after-free.
+    const string thisid = id();
     auto solution = make_shared<RelActCalcManual::RelEffSolution>();
-    auto updater = wApp->bind( boost::bind( &RelActManualGui::updateGuiWithResults, this, solution ) );
-    
+    std::function<void()> updater = [thisid, solution](){
+      RelActManualGui *self = dynamic_cast<RelActManualGui *>( wApp->domRoot() ? wApp->domRoot()->findById(thisid) : nullptr );
+      if( self )
+        self->updateGuiWithResults( solution );
+    };
+
     auto errmsg = make_shared<WString>();
-    auto err_updater = wApp->bind( boost::bind( &RelActManualGui::updateGuiWithError, this, errmsg ) );
-    
-    InterSpec *interspec = InterSpec::instance();
-    std::shared_ptr<MaterialDB> materialdb = interspec ? interspec->materialDataBaseShared() : nullptr;
+    std::function<void()> err_updater = [thisid, errmsg](){
+      RelActManualGui *self = dynamic_cast<RelActManualGui *>( wApp->domRoot() ? wApp->domRoot()->findById(thisid) : nullptr );
+      if( self )
+        self->updateGuiWithError( errmsg );
+    };
     
     // We could almost call `prepare_calc_input(...)` off the GUI thread, and I think the only
     //  impact would be warning messages wouldnt be localized.
     RelActCalcManual::RelEffInput setup_output;
-    prepare_calc_input( raw_info, materialdb.get(), setup_output );
-    
+    prepare_calc_input( raw_info, setup_output );
 
-    WServer::instance()->ioService().boost::asio::io_service::post( std::bind(
-      [setup_output, materialdb, sessionId, solution, updater, errmsg, err_updater](){
+    // The nuclides whose "Profile uncert." checkbox is checked (GUI thread only); the solver runs
+    //  the scans itself, after the nominal solve, reusing that solve's basin.
+    //
+    //  Profile the element-relative mass fraction when the element has more than one isotope in
+    //  the problem - that is the number the user is after - and the relative activity otherwise
+    //  (see ProfileTarget::Type::RelativeActivity for what that means for the empirical forms).
+    //  Count isotopes from the PEAKS the solver will actually see, not from the displayed nuclide
+    //  widgets: `prepare_calc_input` can drop a peak (background subtraction zeroing its counts),
+    //  and then the widget count says "two isotopes, profile the mass fraction" while the solver's
+    //  roster has one and refuses the target outright - where a relative-activity profile would
+    //  have worked.
+    const SandiaDecay::SandiaDecayDataBase * const decay_db = DecayDataBaseServer::database();
+    std::map<int,int> num_isotopes_of_element;
+    {
+      std::set<std::string> fit_isotopes;
+      for( const RelActCalcManual::GenericPeakInfo &peak : setup_output.peaks )
+        for( const RelActCalcManual::GenericLineInfo &line : peak.m_source_gammas )
+          fit_isotopes.insert( line.m_isotope );
+
+      for( const std::string &iso : fit_isotopes )
+      {
+        const SandiaDecay::Nuclide * const nuc = decay_db ? decay_db->nuclide(iso) : nullptr;
+        if( nuc )
+          num_isotopes_of_element[nuc->atomicNumber] += 1;
+      }
+    }
+
+    for( auto w : m_nuclidesDisp->children() )
+    {
+      const ManRelEffNucDisp *rr = dynamic_cast<const ManRelEffNucDisp *>(w);
+      if( rr && rr->m_nuc && rr->profileUncert() )
+      {
+        RelActCalcManual::ProfileTarget target;
+        target.m_type = (num_isotopes_of_element[rr->m_nuc->atomicNumber] > 1)
+                        ? RelActCalcManual::ProfileTarget::Type::MassFraction
+                        : RelActCalcManual::ProfileTarget::Type::RelativeActivity;
+        target.m_nuclide = rr->m_nuc->symbol;
+        setup_output.profile_targets.push_back( target );
+      }
+    }//for( auto w : m_nuclidesDisp->children() )
+
+    boost::asio::post( WServer::instance()->ioService(), std::bind(
+      [setup_output, sessionId, solution, updater, errmsg, err_updater](){
         try
         {
           *solution = solve_relative_efficiency( setup_output );
@@ -1875,7 +2164,7 @@ void RelActManualGui::updateGuiWithError( std::shared_ptr<Wt::WString> error_msg
   if( !error_msg )
     return;
   
-  WText *error = new WText( *error_msg, m_results );
+  WText *error = m_results->addNew<WText>( *error_msg );
   error->setInline( false );
   error->addStyleClass( "CalcError" );
   m_resultMenu->select( 0 );
@@ -1903,7 +2192,7 @@ void RelActManualGui::updateGuiWithResults( shared_ptr<RelActCalcManual::RelEffS
   
   if( !m_currentSolution )
   {
-    WText *txt = new WText( WString::tr("ramg-no-results-available") );
+    WText *txt = m_results->addNew<WText>( WString::tr("ramg-no-results-available") );
     txt->setInline( false );
     txt->addStyleClass( "NoCalcResults" );
     return;
@@ -1929,7 +2218,7 @@ void RelActManualGui::updateGuiWithResults( shared_ptr<RelActCalcManual::RelEffS
   
   if( !solution.m_error_message.empty() )
   {
-    WText *errtxt = new WText( WString::tr("ramg-result-error-msg").arg(solution.m_error_message), m_results );
+    WText *errtxt = m_results->addNew<WText>( WString::tr("ramg-result-error-msg").arg(solution.m_error_message) );
     errtxt->setInline( false );
     errtxt->addStyleClass( "CalcError" );
     m_resultMenu->select( 0 );
@@ -1938,7 +2227,7 @@ void RelActManualGui::updateGuiWithResults( shared_ptr<RelActCalcManual::RelEffS
   
   for( string warning : solution.m_warnings )
   {
-    WText *warntxt = new WText( WString::tr("ramg-result-warn-msg").arg(warning), m_results );
+    WText *warntxt = m_results->addNew<WText>( WString::tr("ramg-result-warn-msg").arg(warning) );
     warntxt->setInline( false );
     warntxt->addStyleClass( "CalcWarning" );
   }
@@ -1947,9 +2236,19 @@ void RelActManualGui::updateGuiWithResults( shared_ptr<RelActCalcManual::RelEffS
   if( solution.m_status != RelActCalcManual::ManualSolutionStatus::Success )
     return;
   
-  // We'll first update the chart
-  string relEffEqn = solution.rel_eff_eqn_js_function();
-  string relEffEqnUncert = solution.rel_eff_eqn_js_uncert_fcn();
+  // We'll first update the chart.  For a physical model these throw if an areal density evaluates < 0;
+  //  on failure leave the strings empty - RelEffChart serializes an empty equation as JS `null`, so the
+  //  chart shows the data points without a fit line / uncertainty band rather than letting the exception
+  //  escape this GUI update.
+  string relEffEqn, relEffEqnUncert;
+  try
+  {
+    relEffEqn = solution.rel_eff_eqn_js_function();
+    relEffEqnUncert = solution.rel_eff_eqn_js_uncert_fcn();
+  }catch( const std::exception &e )
+  {
+    cerr << "RelActManualGui: failed to build rel-eff equation JS: " << e.what() << endl;
+  }
   if( solution.m_input.eqn_form == RelActCalc::RelEffEqnForm::FramPhysicalModel )
   {
     // Update shield widgets
@@ -2061,7 +2360,7 @@ void RelActManualGui::updateGuiWithResults( shared_ptr<RelActCalcManual::RelEffS
     // We shouldnt need to add any more shields, but we'll go ahead and implement doing this
     while( ext_shields.size() < solution.m_phys_model_external_atten_shields.size() )
     {
-      auto shield = new RelEffShieldWidget( RelEffShieldWidget::ShieldType::ExternalAtten, m_extAttenShields );
+      RelEffShieldWidget *shield = m_extAttenShields->addNew<RelEffShieldWidget>( RelEffShieldWidget::ShieldType::ExternalAtten );
       shield->changed().connect( this, &RelActManualGui::handlePhysicalModelShieldChanged );
       ext_shields.push_back( shield );
     }
@@ -2076,6 +2375,16 @@ void RelActManualGui::updateGuiWithResults( shared_ptr<RelActCalcManual::RelEffS
         ext_shields[i]->resetMaterialEntryState();
         continue;
       }
+
+      // solution and input external shields should be 1:1; guard the input access defensively so a
+      //  size mismatch can't read out of bounds.
+      assert( i < input.phys_model_external_attens.size() );
+      if( i >= input.phys_model_external_attens.size() )
+      {
+        ext_shields[i]->resetMaterialEntryState();
+        continue;
+      }
+
       const auto &fit_val = solution.m_phys_model_external_atten_shields[i];
       const shared_ptr<const RelActCalc::PhysicalModelShieldInput> in_shield = input.phys_model_external_attens[i];
 
@@ -2086,14 +2395,15 @@ void RelActManualGui::updateGuiWithResults( shared_ptr<RelActCalcManual::RelEffS
 
     for( size_t i = (solution.m_phys_model_external_atten_shields.size() + 1); i < ext_shields.size(); ++i )
     {
-      delete ext_shields[i];
+      // Remove and delete the widget (unique_ptr returned by removeWidget auto-deletes)
+      { auto p = m_extAttenShields->removeWidget( ext_shields[i] ); }
       ext_shields[i] = nullptr;
     }
 
     ext_kids = m_extAttenShields ? m_extAttenShields->children() : vector<WWidget *>{};
     if( ext_kids.empty() )
     {
-      auto shield = new RelEffShieldWidget( RelEffShieldWidget::ShieldType::ExternalAtten, m_extAttenShields );
+      RelEffShieldWidget *shield = m_extAttenShields->addNew<RelEffShieldWidget>( RelEffShieldWidget::ShieldType::ExternalAtten );
       shield->changed().connect( this, &RelActManualGui::handlePhysicalModelShieldChanged );
     }
   }//if( !FramPhysicalModel ) / else
@@ -2110,9 +2420,13 @@ void RelActManualGui::updateGuiWithResults( shared_ptr<RelActCalcManual::RelEffS
     string color;
     for( const auto &p : displayed_peaks )
     {
-      if( p && p->parentNuclide()
-         && (p->parentNuclide()->symbol == act.m_isotope)
-         && !p->lineColor().isDefault() )
+      if( !p || p->lineColor().isDefault() )
+        continue;
+
+      const bool is_src = (p->parentNuclide() && (p->parentNuclide()->symbol == act.m_isotope))
+                          || (p->xrayElement() && (p->xrayElement()->symbol == act.m_isotope))
+                          || (p->reaction() && (p->reaction()->name() == act.m_isotope));
+      if( is_src )
       {
         color = p->lineColor().cssText();
         break;
@@ -2143,23 +2457,52 @@ void RelActManualGui::updateGuiWithResults( shared_ptr<RelActCalcManual::RelEffS
   
   // If we have U or Pu, we'll give the enrichment, or if we have two nuclides we'll
   //  give their ratio.  If we have U and Pu, we wont give enrichment.
+  const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
   set<string> isotopes;
+  size_t num_nuclides = 0;
   for( const auto &relact : solution.m_rel_activities )
+  {
     isotopes.insert( relact.m_isotope );
+    num_nuclides += (db && db->nuclide( relact.m_isotope )) ? 1 : 0;
+  }
   if( (isotopes.count("U235") && isotopes.count("U238") && !isotopes.count("Pu239"))
      || (isotopes.count("Pu239") && isotopes.count("Pu240") && !isotopes.count("U235")) )
   {
     string enrich;
     const string iso = isotopes.count("U235") ? "U235" : "Pu239";
-    
+
+    // Prefer a profile-likelihood interval when the user requested one for this nuclide - it is
+    //  asymmetric and stays valid near the physical bounds; fall back to the (symmetrized)
+    //  covariance-based uncertainty otherwise.
+    const RelActCalcManual::ProfileResult *profile = nullptr;
+    for( const RelActCalcManual::ProfileResult &p : solution.m_profile_results )
+    {
+      if( (p.target.m_type == RelActCalcManual::ProfileTarget::Type::MassFraction)
+          && (p.target.m_nuclide == iso) && !p.intervals.empty() )
+        profile = &p;
+    }
+
     try
     {
-      const double nominal = solution.mass_fraction(iso);
-      const double plus = solution.mass_fraction( iso, 1.0 );
-      const double minus = solution.mass_fraction( iso, -1.0 );
-      const double error = 0.5*( fabs(plus - nominal) + fabs(nominal - minus) );
-      enrich = ", " + PhysicalUnits::printValueWithUncertainty(100.0*nominal, 100.0*error, 4)
-               + "% "+ iso;
+      if( profile )
+      {
+        const RelActCalcManual::ProfileInterval &interval = profile->intervals.front();
+        const double plus = (std::max)( 0.0, interval.upper_value - profile->nominal_value );
+        const double minus = (std::max)( 0.0, profile->nominal_value - interval.lower_value );
+        enrich = ", " + SpecUtils::printCompact(100.0*profile->nominal_value, 4)
+                 + " (+" + SpecUtils::printCompact(100.0*plus, 3)
+                 + "/-" + SpecUtils::printCompact(100.0*minus, 3) + ")% " + iso;
+        if( interval.lower_at_bound || interval.upper_at_bound )
+          enrich += " (limit)";
+      }else
+      {
+        const double nominal = solution.mass_fraction(iso);
+        const double plus = solution.mass_fraction( iso, 1.0 );
+        const double minus = solution.mass_fraction( iso, -1.0 );
+        const double error = 0.5*( fabs(plus - nominal) + fabs(nominal - minus) );
+        enrich = ", " + PhysicalUnits::printValueWithUncertainty(100.0*nominal, 100.0*error, 4)
+                 + "% "+ iso;
+      }
     }catch( std::exception & )
     {
       // We dont have the covariance matrix required to get mass fraction errors
@@ -2176,30 +2519,38 @@ void RelActManualGui::updateGuiWithResults( shared_ptr<RelActCalcManual::RelEffS
     }//try / catch
     
     chi2_title.arg( enrich );
-  }else if( isotopes.size() == 2 )
+  }else if( (isotopes.size() == 2) && (num_nuclides == 2) )
   {
+    // (A ratio with a reaction or an x-ray element's free activity is not meaningful.)
     const vector<RelActCalcManual::IsotopeRelativeActivity> &rel_acts = solution.m_rel_activities;
     const int num_index = (rel_acts[0].m_rel_activity > rel_acts[1].m_rel_activity) ? 1 : 0;
     const int denom_index = (num_index ? 0 : 1);
     const string num_nuc = rel_acts[num_index].m_isotope;
     const string den_nuc = rel_acts[denom_index].m_isotope;
     const double ratio = solution.activity_ratio(num_nuc, den_nuc);
-    const double uncert = solution.activity_ratio_uncert(num_nuc, den_nuc);
-    
-    string ratio_txt = ", act(" + num_nuc + "/" + den_nuc + ")="
-                   + PhysicalUnits::printValueWithUncertainty(ratio, uncert, 4);
+
+    string ratio_txt;
+    try
+    {
+      // Will throw if the covariance was not successfully computed
+      const double uncert = solution.activity_ratio_uncert(num_nuc, den_nuc);
+      ratio_txt = ", act(" + num_nuc + "/" + den_nuc + ")="
+                     + PhysicalUnits::printValueWithUncertainty(ratio, uncert, 4);
+    }catch( std::exception & )
+    {
+      ratio_txt = ", act(" + num_nuc + "/" + den_nuc + ")=" + SpecUtils::printCompact(ratio, 4);
+    }
     chi2_title.arg( ratio_txt );
   }else
   {
     chi2_title.arg( "" );
   }
   
-  m_chart->setData( solution.m_input.peaks, relActsColors, relEffEqn, chi2_title, relEffEqnUncert );
+  m_chart->setData( solution.peaks_with_effective_yields(), relActsColors, relEffEqn, chi2_title, relEffEqnUncert );
   
   
   // Now update the text
   // TODO: refactor getting these tables from the solution...
-  const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
   char buffer[2048] = {'\0'};
   stringstream results_html;
   
@@ -2212,11 +2563,18 @@ void RelActManualGui::updateGuiWithResults( shared_ptr<RelActCalcManual::RelEffS
   results_html << solution.rel_eff_eqn_txt(true);
 
   results_html << "</div>\n";
-  
+
+  solution.get_phys_model_shield_text( results_html );
+
   results_html << "<br /> <div>&chi;<sup>2</sup>=" << SpecUtils::printCompact( solution.m_chi2, 4)
   << " " << WString::tr("ramg-and-there-were").toUTF8() << " " << solution.m_dof
-  << " DOF (&chi;<sup>2</sup>/<sub>" << WString::tr("ramg-dof").toUTF8() << "</sub>="
-  << SpecUtils::printCompact(solution.m_chi2/solution.m_dof, 4) << ")</div>\n";
+  << " DOF";
+  if( solution.m_dof > 0 ) //m_dof can legitimately be zero
+  {
+    results_html << " (&chi;<sup>2</sup>/<sub>" << WString::tr("ramg-dof").toUTF8() << "</sub>="
+                 << SpecUtils::printCompact(solution.m_chi2/solution.m_dof, 4) << ")";
+  }
+  results_html << "</div>\n";
   
   
   results_html << "<div class=\"ToolAlphaWarning\">";
@@ -2230,6 +2588,25 @@ void RelActManualGui::updateGuiWithResults( shared_ptr<RelActCalcManual::RelEffS
     case AddUncert::StatOnly:
       results_html << WString::tr("ramg-fit-stat-only").toUTF8();
       break;
+
+    case AddUncert::StatOnlyNoWidening:
+      results_html << WString::tr("ramg-fit-stat-only-nowiden").toUTF8();
+      break;
+
+    case AddUncert::AutoEstimate:
+    {
+      if( solution.m_auto_stat_uncert_multiple >= 0.0 )
+      {
+        WString msg = WString::tr("ramg-fit-auto-stat-mult");
+        msg.arg( SpecUtils::printCompact(solution.m_auto_stat_uncert_multiple, 3) );
+        results_html << msg.toUTF8();
+      }else
+      {
+        results_html << WString::tr("ramg-fit-stat-only").toUTF8();
+      }
+      break;
+    }
+
       
     case AddUncert::OnePercent:
     case AddUncert::FivePercent:
@@ -2249,7 +2626,7 @@ void RelActManualGui::updateGuiWithResults( shared_ptr<RelActCalcManual::RelEffS
   results_html << "</div>\n";
   
   
-  new WText( WString::fromUTF8(results_html.str()), m_results );
+  m_results->addNew<WText>( WString::fromUTF8(results_html.str()) );
 }//void updateGuiWithResults( const RelActCalcManual::RelEffSolution &solution );
 
 
@@ -2346,17 +2723,18 @@ void RelActManualGui::initPhysicalModelAttenShieldWidgets()
   {
     m_selfAttenShield->resetState();
   }else
-  {      
-    m_selfAttenShield = new RelEffShieldWidget( RelEffShieldWidget::ShieldType::SelfAtten );
+  {
+    auto selfAttenOwner = std::make_unique<RelEffShieldWidget>( RelEffShieldWidget::ShieldType::SelfAtten );
+    m_selfAttenShield = selfAttenOwner.get();
     m_selfAttenShield->changed().connect( this, &RelActManualGui::handlePhysicalModelShieldChanged );
-    m_physicalModelShields->insertWidget( 0, m_selfAttenShield );
+    m_physicalModelShields->insertWidget( 0, std::move(selfAttenOwner) );
   }
-  
+
   assert( m_extAttenShields );
   if( m_extAttenShields )
   {
     m_extAttenShields->clear();
-    auto shield = new RelEffShieldWidget( RelEffShieldWidget::ShieldType::ExternalAtten, m_extAttenShields );
+    RelEffShieldWidget *shield = m_extAttenShields->addNew<RelEffShieldWidget>( RelEffShieldWidget::ShieldType::ExternalAtten );
     shield->changed().connect( this, &RelActManualGui::handlePhysicalModelShieldChanged );
   }//if( m_extAttenShields )
 }//void initPhysicalModelAttenShieldWidgets()
@@ -2397,17 +2775,21 @@ void RelActManualGui::updateNuclides()
   
   map<const SandiaDecay::Nuclide *,ManRelEffNucDisp *> current_nucs;
   map<const ReactionGamma::Reaction *,ManRelEffNucDisp *> current_rctns;
+  map<const SandiaDecay::Element *,ManRelEffNucDisp *> current_elements;
   
   for( auto w : m_nuclidesDisp->children() )
   {
     ManRelEffNucDisp *rr = dynamic_cast<ManRelEffNucDisp *>(w);
     if( !rr )
       continue; // Shielding inputs for Physical Model
-    assert( rr && (rr->m_nuc || rr->m_reaction) && !current_nucs.count(rr->m_nuc) && !current_rctns.count(rr->m_reaction) );
-    if( rr && rr->m_nuc )
+    assert( (rr->m_nuc || rr->m_reaction || rr->m_element) && !current_nucs.count(rr->m_nuc)
+            && !current_rctns.count(rr->m_reaction) && !current_elements.count(rr->m_element) );
+    if( rr->m_nuc )
       current_nucs[rr->m_nuc] = rr;
-    else if( rr && rr->m_reaction )
+    else if( rr->m_reaction )
       current_rctns[rr->m_reaction] = rr;
+    else if( rr->m_element )
+      current_elements[rr->m_element] = rr;
   }//for( auto w : m_nuclidesDisp->children() )
   
   shared_ptr<const SpecUtils::Measurement> foreground = m_interspec->displayedHistogram(SpecUtils::SpectrumType::Foreground);
@@ -2415,7 +2797,8 @@ void RelActManualGui::updateNuclides()
   
   set<const SandiaDecay::Nuclide *> nucs_in_peaks;
   set<const ReactionGamma::Reaction *> reactions_in_peaks;
-  PeakModel *peakModel = m_interspec->peakModel();
+  set<const SandiaDecay::Element *> elements_in_peaks;
+  const std::shared_ptr<PeakModel> peakModel = m_interspec->peakModel();
   const auto peaks = peakModel ? peakModel->peaks() : nullptr;
   if( peaks )
   {
@@ -2427,6 +2810,8 @@ void RelActManualGui::updateNuclides()
           nucs_in_peaks.insert( p->parentNuclide() );
         else if( p->reaction() )
           reactions_in_peaks.insert( p->reaction() );
+        else if( p->xrayElement() )
+          elements_in_peaks.insert( p->xrayElement() );
       }//if( p->useForManualRelEff() )
     }//for( const auto &p : *peaks )
   }//if( peaks )
@@ -2472,17 +2857,22 @@ void RelActManualGui::updateNuclides()
       }
     }//for( loop over existing displays to find position )
     
-    ManRelEffNucDisp *rr = new ManRelEffNucDisp( nuc, nullptr, age, meas_time );
+    auto rrOwner = std::make_unique<ManRelEffNucDisp>( nuc, nullptr, nullptr, age, meas_time );
+    ManRelEffNucDisp *rr = rrOwner.get();
     rr->updated().connect( this, &RelActManualGui::handlePeaksChanged );
-    
+
     const auto decay_corr_pos = m_nucDecayCorrect.find(nuc->symbol);
     if( decay_corr_pos != end(m_nucDecayCorrect) )
     {
       if( rr->m_decay_during_meas )
         rr->setDecayDuringMeasurement( decay_corr_pos->second );
     }//if( we cached if we should decay correct this nuclide )
-    
-    m_nuclidesDisp->insertWidget( insert_index, rr );
+
+    const auto profile_pos = m_nucProfileUncert.find(nuc->symbol);
+    if( profile_pos != end(m_nucProfileUncert) )
+      rr->setProfileUncert( profile_pos->second ); //visibility is set at the end of this function
+
+    m_nuclidesDisp->insertWidget( insert_index, std::move(rrOwner) );
   }//for( loop over to add displays for new nuclides )
   
   
@@ -2506,7 +2896,7 @@ void RelActManualGui::updateNuclides()
     for( size_t index = 0; index < kids.size(); ++index )
     {
       ManRelEffNucDisp *prev = dynamic_cast<ManRelEffNucDisp *>( kids[index] );
-      assert( prev );
+      assert( prev || kids[index]->hasStyleClass("PhysicalModelShields") );
       if( !prev || !prev->m_reaction )
       {
         if( kids[index] && kids[index]->hasStyleClass("PhysicalModelShields") )
@@ -2539,13 +2929,35 @@ void RelActManualGui::updateNuclides()
       insert_index = static_cast<int>( index + 1 );
     }//for( loop over existing displays to find position )
     
-    ManRelEffNucDisp *rr = new ManRelEffNucDisp( nullptr, reaction, 0.0, meas_time );
+    auto rrOwner = std::make_unique<ManRelEffNucDisp>( nullptr, reaction, nullptr, 0.0, meas_time );
+    ManRelEffNucDisp *rr = rrOwner.get();
     //ManRelEffNucDisp::updated() is only emitted for age changes; not relevant for reactions,
     //  but we'll connect up JIC for the future.
     rr->updated().connect( this, &RelActManualGui::handlePeaksChanged );
-    
-    m_nuclidesDisp->insertWidget( insert_index, rr );
+
+    m_nuclidesDisp->insertWidget( insert_index, std::move(rrOwner) );
   }//for( loop over to add displays for new nuclides )
+
+
+  // Add displays for new fluorescence x-ray elements; these go after the nuclides and reactions, by atomic number.
+  for( const SandiaDecay::Element *el : elements_in_peaks )
+  {
+    if( current_elements.count( el ) )
+      continue;
+
+    int insert_index = 0;
+    const auto kids = m_nuclidesDisp->children();
+    for( size_t index = 0; index < kids.size(); ++index )
+    {
+      const ManRelEffNucDisp * const prev = dynamic_cast<const ManRelEffNucDisp *>( kids[index] );
+      if( prev && prev->m_element && (prev->m_element->atomicNumber > el->atomicNumber) )
+        break;
+      insert_index = static_cast<int>( index + 1 );
+    }//for( loop over existing displays to find position )
+
+    auto rrOwner = std::make_unique<ManRelEffNucDisp>( nullptr, nullptr, el, 0.0, meas_time );
+    m_nuclidesDisp->insertWidget( insert_index, std::move(rrOwner) );
+  }//for( loop over to add displays for new elements )
   
   
   // Loop over and remove displays for any nuclides we no longer need
@@ -2555,7 +2967,7 @@ void RelActManualGui::updateNuclides()
       continue;
     
     m_nucAge[nuc_widget.first->symbol] = nuc_widget.second->m_current_age;
-    
+
     if( nuc_widget.second->m_decay_during_meas )
     {
       m_nucDecayCorrect[nuc_widget.first->symbol] = nuc_widget.second->decayDuringMeasurement();
@@ -2565,21 +2977,34 @@ void RelActManualGui::updateNuclides()
       if( decay_corr_pos != end(m_nucDecayCorrect) )
         m_nucDecayCorrect.erase( decay_corr_pos );
     }
-    
-    delete nuc_widget.second;
+
+    if( nuc_widget.second->m_profile_uncert )
+      m_nucProfileUncert[nuc_widget.first->symbol] = nuc_widget.second->m_profile_uncert->isChecked();
+    else
+      m_nucProfileUncert.erase( nuc_widget.first->symbol );
+
+    { auto p = m_nuclidesDisp->removeWidget( nuc_widget.second ); } // auto-deletes
   }//for( loop over to remove any nuclides )
-  
+
   // Loop over and remove displays for any reaction we no longer need
   for( const auto nuc_widget : current_rctns )
   {
     if( !reactions_in_peaks.count(nuc_widget.first) )
-      delete nuc_widget.second;
+    { auto p = m_nuclidesDisp->removeWidget( nuc_widget.second ); } // auto-deletes
   }//for( loop over to remove any nuclides )
+
+  // Loop over and remove displays for any x-ray element we no longer need
+  for( const auto el_widget : current_elements )
+  {
+    if( !elements_in_peaks.count(el_widget.first) )
+    { auto p = m_nuclidesDisp->removeWidget( el_widget.second ); } // auto-deletes
+  }//for( loop over to remove any elements )
   
-  // We may have deleted some of current_nucs or current_rctns, so lets clear it,
-  //  just to make sure we dont access
+  // We may have deleted some of current_nucs, current_rctns, or current_elements, so lets clear
+  //  them, just to make sure we dont access
   current_nucs.clear();
   current_rctns.clear();
+  current_elements.clear();
   
   bool has_uranium = false;
   for( auto w : m_nuclidesDisp->children() )
@@ -2591,9 +3016,15 @@ void RelActManualGui::updateNuclides()
       const bool isU = (rr->m_nuc->atomicNumber == 92);
       has_uranium |= isU;
       rr->setAgeHidden( isU ? !showAge : false );
+
+      // Always offered: what gets profiled is the element-relative mass fraction when the element
+      //  has at least two isotopes in the problem, and the nuclides relative activity otherwise
+      //  (a lone isotopes element-relative fraction is 1.0 by definition, so there is nothing to
+      //  profile there).  See `calculateSolution`, which picks between them the same way.
+      rr->setProfileUncertVisible( true );
     }
   }//for( auto w : m_nuclidesDisp->children() )
-  
+
   m_nucDataSrcHolder->setHidden( !has_uranium );
 }//void updateNuclides()
 
@@ -2632,6 +3063,10 @@ void RelActManualGui::updateSpectrumBasedOptions()
 
 void RelActManualGui::displayedSpectrumChanged()
 {
+  // The peaks changing because a different spectrum is displayed (which `handlePeaksChanged()`
+  //  marked as an undo step) is not a change the user made to this tool.
+  m_renderFlags.clear( RenderActions::AddUndoRedoStep );
+
   m_renderFlags |= RenderActions::UpdateCalc;
   m_renderFlags |= RenderActions::UpdateNuclides;
   m_renderFlags |= RenderActions::UpdateSpectrumOptions;
@@ -2705,7 +3140,7 @@ size_t RelActManualGui::relEffEqnOrder() const
     return 0;
 
   const int orderIndex = m_relEffEqnOrder->currentIndex();
-  if( (orderIndex < 0) || (orderIndex > 7) )
+  if( (orderIndex < 0) || (orderIndex > 6) )
     throw runtime_error( "Invalid RelEffEqnOrder" );
   
   return static_cast<size_t>(orderIndex);
@@ -2740,7 +3175,7 @@ RelActCalcManual::PeakCsvInput::NucDataSrc RelActManualGui::nucDataSrc() const
   
   if( srcData != RelActCalcManual::PeakCsvInput::NucDataSrc::SandiaDecay )
   {
-    PeakModel *peakModel = m_interspec->peakModel();
+    const std::shared_ptr<PeakModel> peakModel = m_interspec->peakModel();
     const auto peaks = peakModel ? peakModel->peaks() : nullptr;
     if( peaks )
     {
@@ -2776,12 +3211,30 @@ shared_ptr<const RelActCalcManual::RelEffSolution> RelActManualGui::currentSolut
 }//serialize(...)
 
 
+bool RelActManualGui::stateNeedsSaving() const
+{
+  // An edit sets AddUndoRedoStep right away, but is only compared to the previous state in render().
+  const bool pending_edit = m_renderFlags.test( RenderActions::AddUndoRedoStep ) && !m_pendingEditSaved;
+  return m_stateNeedsSaving || pending_edit;
+}
+
+
+void RelActManualGui::markStateSaved()
+{
+  m_stateNeedsSaving = false;
+  m_pendingEditSaved = m_renderFlags.test( RenderActions::AddUndoRedoStep );
+}
+
+
 void RelActManualGui::deSerialize( const ::rapidxml::xml_node<char> *base_node )
 {
   // Clear out any existing nuclides
   GuiState state;
   state.deSerialize( base_node );
   
+  // Loading a state is not a user edit (e.g., peaks changing as other samples were displayed may
+  //  have left an undo step pending); the render this schedules re-baselines `m_currentGuiState`.
+  m_renderFlags.clear( RenderActions::AddUndoRedoStep );
   setGuiState( state );
 }//deSerialize(...)
 
@@ -2792,6 +3245,8 @@ const char *RelActManualGui::to_str( const RelActManualGui::AddUncert val )
   {
     case AddUncert::Unweighted:         return "Unweighted";
     case AddUncert::StatOnly:           return "StatOnly";
+    case AddUncert::AutoEstimate:       return "AutoEstimate";
+    case AddUncert::StatOnlyNoWidening: return "StatOnlyNoWidening";
     case AddUncert::OnePercent:         return "OnePercent";
     case AddUncert::FivePercent:        return "FivePercent";
     case AddUncert::TenPercent:         return "TenPercent";
@@ -2879,6 +3334,15 @@ const char *RelActManualGui::to_str( const RelActManualGui::AddUncert val )
       value = decay_corr_pos->second ? "true" : "false";
       ::rapidxml::xml_node<char> *corr_node = doc->allocate_node( ::rapidxml::node_element, "DecayDuringMeasurement", value );
       nuc_node->append_node(corr_node);
+    }
+
+    // Optional node (like DecayDuringMeasurement) - older app versions just ignore it.
+    const auto profile_pos = state.nucProfileUncert.find(n.first);
+    if( profile_pos != end(state.nucProfileUncert) )
+    {
+      value = profile_pos->second ? "true" : "false";
+      ::rapidxml::xml_node<char> *profile_node = doc->allocate_node( ::rapidxml::node_element, "ProfileUncertainty", value );
+      nuc_node->append_node(profile_node);
     }
   }//for( const auto &n : nuc_age_cache )
   
@@ -3070,6 +3534,13 @@ void RelActManualGui::GuiState::deSerialize( const ::rapidxml::xml_node<char> *b
       const string decay_corr = SpecUtils::xml_value_str(decay_corr_node);
       state.nucDecayCorrect[nuc] = ((decay_corr == "true") || (decay_corr == "1"));
     }
+
+    ::rapidxml::xml_node<char> *profile_node = XML_FIRST_NODE(nuc_node, "ProfileUncertainty");
+    if( profile_node )
+    {
+      const string profile_str = SpecUtils::xml_value_str(profile_node);
+      state.nucProfileUncert[nuc] = ((profile_str == "true") || (profile_str == "1"));
+    }
   }//for( loop over <Nuclide> nodes )
     
   if( PhysicalModelShields_node )
@@ -3110,5 +3581,6 @@ bool RelActManualGui::GuiState::operator==( const RelActManualGui::GuiState &rhs
     //&& (m_nucAgesAndDecayCorrect == rhs.m_nucAgesAndDecayCorrect)
     && (nucAge == rhs.nucAge)
     && (nucDecayCorrect == rhs.nucDecayCorrect)
+    && (nucProfileUncert == rhs.nucProfileUncert)
   ;
 }//RelActManualGui::GuiState::GuiState::operator==

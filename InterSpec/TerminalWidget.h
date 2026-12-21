@@ -31,14 +31,13 @@
 #include <sstream>
 #include <iostream>
 
-#include <Wt/WSignal>
-#include <Wt/WTextArea>
-#include <Wt/WPopupMenu>
-#include <Wt/WPushButton>
-#include <Wt/WContainerWidget>
+#include <Wt/WSignal.h>
+#include <Wt/WTextArea.h>
+#include <Wt/WPopupMenu.h>
+#include <Wt/WPushButton.h>
+#include <Wt/WContainerWidget.h>
 
 #include "InterSpec/PopupDiv.h"
-#include "InterSpec/AuxWindow.h"
 #include "InterSpec/TerminalModel.h"
 
 //Forward declarations
@@ -54,7 +53,7 @@ namespace Wt
 class TerminalWidget : public Wt::WContainerWidget
 {
   public:
-  TerminalWidget( InterSpec *viewer, Wt::WContainerWidget *parent = 0 );
+  TerminalWidget( InterSpec *viewer );
   void focusText();
   
   void chartClicked( float energy, float counts, int pageX, int pageY);
@@ -83,7 +82,7 @@ class TerminalWidget : public Wt::WContainerWidget
   void addHeaderToCommandSearchList( Wt::WMenuItem* header );
     
   private:
-  TerminalModel *m_model;
+  std::shared_ptr<TerminalModel> m_model;
   bool m_darkenState = false;
 
   std::vector< MenuItemTuple > m_commandMenuItems;

@@ -16,6 +16,7 @@
   <message id="Apply">Appliquer</message>
   <message id="Accept">Accepter</message>
   <message id="Okay">D'accord</message>
+  <message id="Reject">Rejeter</message>
   <message id="Foreground">Premier plan</message>
   <message id="Background">Arrière-plan</message>
   <message id="Secondary">Secondaire</message>
@@ -56,7 +57,6 @@
   <message id="Title">Titre</message>
   <message id="Fit">Ajuster</message>
   <message id="Use">Utiliser</message>
-  <message id="Energy">Énergie</message>
   <message id="Mean">Moyenne</message>
   <message id="FWHM">FWHM</message>
   <message id="Amp.">Amp.</message>
@@ -83,6 +83,7 @@
   <message id="x-ray">rayon X</message>
   <message id="Live Time">Temps actif</message>
   <message id="Real Time">Temps réel</message>
+  <message id="Speed">Vitesse</message>
   <message id="Geometry">Géométrie</message>
   <message id="Load">Charger</message>
   <message id="Mass">Masse</message>
@@ -93,7 +94,6 @@
   <message id="Min.">Min.</message>
   <message id="Max.">Max.</message>
   <message id="QR Code">Code QR</message>
-  <message id="Accept">Accepter</message>
   <message id="Dose">Dose</message>
   <message id="Shielding">Blindage</message>
   <message id="app-qr-err">Erreur lors de la création du code QR : {1}</message>
@@ -158,7 +158,7 @@
   <message id="window-title-select-det-eff-fcn">Sélection de fonction de réponse détecteur</message>
   <message id="window-title-add-fwhm">Ajouter FWHM à la fonction de réponse détecteur</message>
   <message id="window-title-create-drf">Créer une fonction de réponse détecteur</message>
-  <message id="window-title-file-parameters">Paramètres de fichier</message>
+  <message id="window-title-file-meta-info">Méta-informations du fichier</message>
   <message id="window-title-energy-range-sum">Somme de plage d'énergie</message>
   <message id="window-title-external-rid">RID externe</message>
   <message id="window-title-license-credit">Avis de non-responsabilité, licences, crédits et contact</message>
@@ -264,6 +264,14 @@
   <message id="app-mi-view-compact-x">Axe X compact</message>
   <message id="app-mi-view-normal-x">Axe X normal</message>
   <message id="app-mi-view-show-leg">Afficher légende spectre</message>
+  <message id="app-mi-view-leg-titles">Légende : afficher les titres des spectres</message>
+  <message id="app-mi-view-leg-types">Légende : afficher premier plan/arrière-plan</message>
+  <message id="app-mi-view-leg-compact">Légende compacte</message>
+  <message id="app-mi-view-leg-full">Légende détaillée</message>
+  <message id="legend-tt-title">Titre : {1}</message>
+  <message id="legend-tt-file">Fichier : {1}</message>
+  <message id="legend-tt-samples">Échantillons : {1}</message>
+  <message id="legend-tt-dets">Détecteurs : {1}</message>
   <message id="app-mi-view-show-slider">Afficher curseur énergie</message>
   <message id="app-mi-view-hide-slider">Masquer curseur énergie</message>
   <message id="app-mi-view-show-scaler">Afficher échelles axe Y</message>
@@ -279,6 +287,8 @@
   <message id="app-mi-tt-view-rid">Affiche les résultats d'analyse d'identification du détecteur inclus dans le fichier de spectre.</message>
   <message id="app-mi-view-img">Afficher images</message>
   <message id="app-mi-tt-view-img">Affiche les images incluses dans le fichier de spectre.</message>
+  <message id="app-mi-view-file-meta">Méta-informations du fichier</message>
+  <message id="app-mi-tt-view-file-meta">Afficher les méta-informations du fichier de spectre (instrument, temps de mesure, positions, remarques, avertissements de lecture et résultats d'identification de l'instrument) et, éventuellement, les modifier.</message>
   <message id="app-mi-view-feature-markers">Marqueurs de caractéristiques...</message>
   <message id="app-mi-view-hide-feature-markers">Masquer marqueurs de caractéristiques</message>
   <message id="app-mi-view-enable-dynamic-ref-lines">Afficher lignes de référence dynamiques</message>
@@ -299,8 +309,8 @@
   <message id="app-mi-view-lbl-nuc-en">Afficher énergies de nucléides</message>
 
   <!-- Le sous-menu Détecteurs sous Affichage -->
-  <message id="app-mi-det-no-name">Dét. {1} ({2})</message>
-  <message id="app-mi-det-with-name">Dét. {1}</message>
+  <message id="app-mi-det-no-name">Dét. {1}</message>
+  <message id="app-mi-det-with-name">Dét. {1} ({2})</message>
 
   
   <!-- Éléments dans le menu "Outils" -->
@@ -342,8 +352,6 @@
   <message id="app-mi-tt-tools-select-drf">Permet à l'utilisateur de changer la fonction de réponse du détecteur.</message>
   <message id="app-mi-tools-make-drf">Créer réponse détecteur</message>
   <message id="app-mi-tt-tools-make-drf">Créer une fonction de réponse détecteur à partir de données de caractérisation.</message>
-  <message id="app-mi-tools-file-par">Paramètres de fichier</message>
-  <message id="app-mi-tt-tools-file-par">Permet à l'utilisateur de voir/modifier les paramètres de fichier. Si jamais l'application est incapable de rendre le calcul d'activité, utilisez cet outil pour fournir les paramètres que le fichier original n'a pas fournis ; <code>InterSpec</code> a besoin de tous les paramètres pour le calcul d'activité.</message>
   <message id="app-mi-tools-en-sum">Somme de plage d'énergie</message>
   <message id="app-mi-tt-tools-en-sum">Somme le nombre de gammas dans la région d'intérêt (ROI). Peut également être accédé en glissant avec clic gauche sur la ROI en maintenant les touches <kbd><b>ALT</b></kbd> et <kbd><b>SHIFT</b></kbd>.</message>
   <message id="app-mi-tools-query">Outil de requête de fichier</message>
@@ -365,6 +373,7 @@
   <message id="app-mi-help-pref-show-tt"> Afficher les infobulles</message>
   <message id="app-mi-help-pref-prop-peak"> Demander de propager les pics</message>
   <message id="app-mi-help-pref-preserve-ene-cal"> Demander de conserver l'étal. d'énergie.</message>
+  <message id="app-mi-help-pref-auto-accept-fit-sources"> Accepter automatiquement les résultats d'ajustement</message>
   <message id="app-mi-help-pref-disp-bq"> Afficher en becquerel</message>
   <message id="app-mi-help-pref-def-drfs"> Utiliser DRF par défaut</message>
   <message id="app-mi-help-pref-desktop"> Interface bureau</message>
@@ -393,6 +402,7 @@
     du nouveau fichier est différent de l'ancien fichier, demander si l'étalonnage d'énergie de l'ancien fichier doit
     être appliqué au nouveau fichier.
   </message>
+  <message id="app-mi-tt-help-pref-auto-accept-fit-sources">Lors de l'ajustement de pics à partir de lignes de photopic de référence, ajouter automatiquement les pics ajustés sans afficher de dialogue de confirmation.</message>
   <message id="app-mi-tt-help-pref-disp-bq">Afficher l'activité en unités de becquerel, plutôt qu'en curie.</message>
   <message id="app-mi-tt-help-def-drfs">Quand un spectre est chargé, et vous n'avez pas précédemment
     associé une fonction de réponse détecteur avec le modèle de
@@ -487,6 +497,9 @@
   <message id="pct-flat-step">Marche plate</message>
   <message id="pct-linear-step">Marche linéaire</message>
   <message id="pct-bilinear-step">Marche bi-linéaire</message>
+  <message id="pct-flat-step-cdf">Flat Step (CDF)</message>
+  <message id="pct-linear-step-cdf">Linear Step (CDF)</message>
+  <message id="pct-bilinear-step-cdf">Marche bilinéaire (CDF)</message>
   <message id="pct-global">Cont. global</message>
 
   <!-- populateNuclideSelects() dans PeakSearchGuiUtils.cpp -->
@@ -581,8 +594,6 @@
 
   <!-- L'affichage du détecteur. Défini ici pour que nous n'ayons pas à charger un tout nouveau fichier XML pour juste ces quelques entrées. -->
   <message id="app-tt-det-disp">Le détecteur actuellement sélectionné. Cliquez pour sélectionner un détecteur différent, ou modifier celui-ci.</message>
-  <message id="app-det-select-txt">cliquer pour sélectionner</message>
-  <message id="app-det-select-txt-mobile">toucher pour sélectionner</message>
   <message id="app-default-manual-det-name">Détecteur défini par l'utilisateur</message>
 
 
@@ -599,6 +610,8 @@
   <message id="lang-de">Deutsch</message>
   <message id="lang-ja">日本語</message>
   <message id="lang-zh">中文</message>
+  <message id="lang-hi">हिन्दी</message>
+  <message id="lang-bn">বাংলা</message>
   <message id="lang-pt">Português</message>
   <message id="lang-ru">Русский</message>
   <message id="lang-it">Italiano</message>
@@ -606,6 +619,8 @@
   <message id="lang-vi">Tiếng Việt</message>
   <message id="lang-tr">Türkçe</message>
   <message id="lang-ar">العربية</message>
+  <message id="lang-hu">Magyar</message>
+  <message id="lang-id">Bahasa Indonesia</message>
 
 
   <!-- Une liste incomplète de pays possibles - correspondant le code à deux lettres que nous recevons comme partie de
@@ -622,6 +637,9 @@
   <message id="country-JP">Japon</message>
   <message id="country-CN">Chine</message>
   <message id="country-TW">Taïwan</message>
+  <message id="country-IN">भारत</message>
+  <message id="country-BD">বাংলাদেশ</message>
+  <message id="country-ID">Indonesia</message>
   <message id="country-BR">Brésil</message>
   <message id="country-PT">Portugal</message>
   <message id="country-RU">Russie</message>

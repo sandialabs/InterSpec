@@ -28,13 +28,19 @@
 #include <map>
 #include <string>
 #include <memory>
+#include <vector>
+#include <cstdint>
+#include <variant>
 
 // Forward declarations
 class InterSpec;
 class DetectorPeakResponse;
 class LlmConfig;
+struct LlmInteraction;
+class LlmConversationHistory;
 
 #include "InterSpec/LlmConfig.h"  // For AgentType enum
+#include "InterSpec/LlmConversationHistory.h"  // For LlmToolCall::ImageContent
 #include "external_libs/SpecUtils/3rdparty/nlohmann/json.hpp"
 
 static_assert( USE_LLM_INTERFACE, "You should not include this library unless USE_LLM_INTERFACE is enabled" );
@@ -47,15 +53,133 @@ namespace LlmTools {
  */
 struct SharedTool {
     std::string name;
-    std::string description;  // Default description
-    nlohmann::json parameters_schema;
-    // The executor takes parameters and InterSpec instance, returns result as JSON
-    std::function<nlohmann::json(const nlohmann::json&, InterSpec*)> executor;
+    std::string description;  // Default description (agent surface), rendered for the active model
+    std::string mcpDescription;  // Default description rendered for the MCP surface (see LlmPromptTemplate)
+    nlohmann::json parameters_schema;  // Its "description"s rendered for the agent surface
+    nlohmann::json mcpParametersSchema;  // ... and for the MCP surface; null if not built (then use parameters_schema)
+    // The executor takes parameters, InterSpec instance, optionally the current LlmInteraction conversation,
+    // and optionally the LlmConversationHistory (for data that persists across conversations, like peak checkpoints)
+    std::function<nlohmann::json(const nlohmann::json&, InterSpec*, std::shared_ptr<LlmInteraction>, LlmConversationHistory*)> executor;
+
+    // Callback for async tool results: JSON for success, string for error message.
+    using AsyncCallback = std::function<void( std::variant<nlohmann::json, std::string> )>;
+
+    // Callback for streaming progress updates (called 0+ times before the completion callback).
+    using AsyncProgressFn = std::function<void( const nlohmann::json& )>;
+
+    // Optional async executor for tools that are too slow for the GUI thread.
+    // When set, the tool runs its expensive work in a background thread and calls
+    // the AsyncCallback exactly once on the GUI thread with either a result JSON or error string.
+    // (A tool whose pending call outlives the session's state may answer it, with an error, from a
+    //  server thread as that state is destroyed - `drf_generate_mc_response` does - so a callback
+    //  must be safe to call from one.)
+    // When asyncExecutor is set, `executor` is ignored.
+    std::function<void(const nlohmann::json&, InterSpec*,
+        std::shared_ptr<LlmInteraction>, LlmConversationHistory*,
+        AsyncCallback)> asyncExecutor;
+
+    // Optional streaming async executor: like asyncExecutor but also receives a progress callback
+    // that can be called multiple times with intermediate results before the final completion.
+    // When set, preferred over asyncExecutor for SSE-capable clients.
+    std::function<void(const nlohmann::json&, InterSpec*,
+        std::shared_ptr<LlmInteraction>, LlmConversationHistory*,
+        AsyncCallback, AsyncProgressFn)> asyncStreamingExecutor;
+
+    /** How long the consumer should wait for asyncExecutor's callback before giving up and reporting a
+     tool error, in milliseconds; 0 means use `sm_default_async_timeout_ms`.  Set a short value for
+     tools whose work is a browser round-trip rather than computation, so a lost round-trip is
+     recovered from quickly.  Resolve via `effective_async_timeout_ms()` rather than reading directly.
+     */
+    int asyncTimeoutMs = 0;
+
+    /** True if the tool only works with a browser attached to the session (e.g., it captures a chart
+     drawn by the browser); such tools are not offered by a server with no browser (stdio MCP).
+     */
+    bool requiresBrowser = false;
+
+    /** True if the tool's result is an image (see the `_image` result convention); such tools are
+     not offered to an agent whose model can not take images.
+     */
+    bool returnsImage = false;
+
+    bool isAsync() const { return static_cast<bool>( asyncExecutor ) || static_cast<bool>( asyncStreamingExecutor ); }
+    bool isStreaming() const { return static_cast<bool>( asyncStreamingExecutor ); }
 
     // Agent-specific configurations
     std::vector<AgentType> availableForAgents;  // List of agent types that can use this tool (empty = all agents)
     std::map<AgentType, std::string> roleDescriptions;  // Role-specific descriptions (AgentType -> description)
 };
+
+
+/** A count rate (or its uncertainty) for tool-result JSON: at least two significant figures, plus any
+ further digits that take no extra characters - e.g., 0.0027, 3.1, 909, 1234, 1.2e-05.  Rates of 10 or
+ more are given as integers; non-finite values become null.
+ */
+InterSpec_API nlohmann::json compact_rate( const double value );
+
+
+/** `val` rounded to `n` significant figures, as a double that serializes to JSON without spurious
+ trailing digits (e.g., "1.66", not "1.6600000000000001"); zero stays zero.
+ */
+InterSpec_API double round_to_sig_figs( const double val, const int n );
+
+/** `val` rounded to `n` decimal places; serializes cleanly, like `round_to_sig_figs(...)`. */
+InterSpec_API double round_to_decimal_places( const double val, const int n );
+
+
+/** Runs a `run_javascript` call where there is no browser sandbox; the stdio MCP server sets one,
+ using QuickJS.  Called in the session, and must call `callback` exactly once, in the session.
+ */
+using JavaScriptRunner = std::function<void( const nlohmann::json &params, SharedTool::AsyncCallback callback )>;
+
+InterSpec_API void setJavaScriptRunner( JavaScriptRunner runner );
+
+
+/** Deadline applied to an async tool call whose `SharedTool::asyncTimeoutMs` is 0.
+
+ Generous enough for a slow peak fit, but well under LlmInterface::sm_watchdog_timeout_ms so a stuck
+ async tool is reported as a tool error - and the conversation continues - long before the watchdog
+ would fail the whole turn.
+ */
+constexpr int sm_default_async_timeout_ms = 300000;  // 5 minutes
+
+/** The deadline a consumer should apply when waiting on `tool`s async callback: the tools own
+ `asyncTimeoutMs`, or `sm_default_async_timeout_ms` when it does not set one.
+
+ Every consumer of `asyncExecutor` (LlmInterface's deferred-round sweep, the MCP resource) resolves
+ its deadline through here, so there is one timeout policy rather than one per transport.
+ */
+int effective_async_timeout_ms( const SharedTool &tool );
+
+/** The error message reported when an async tool blew its deadline.
+
+ Steers the model rather than just stating the failure: a bare "abandoned" reads as transient and
+ invites an immediate retry of a tool that is not responding.  Also warns about the divergence this
+ creates - we stopped waiting, but the tool was not cancelled, so a mutating tool (e.g. a peak fit)
+ may still land and leave the model believing state it can see.
+ */
+std::string async_timeout_error_message( const std::string &toolName, const int timeoutMs );
+
+/** Resolves a file path given by a client (an MCP client, or the LLM) for a tool to read.
+
+ When InterSpec runs as an MCP agent server, the path must be relative to the calling session's
+ directory (e.g., "input/spectrum.n42"), and is resolved inside it (see
+ `McpSessionManager::resolveSessionPath`); otherwise the path is returned unchanged.
+ Must be called from the session's thread.
+
+ @throws std::runtime_error, with a generic message, if the path is not allowed.
+ */
+std::string resolve_client_file_path( const std::string &path );
+
+/** Reads the `images` parameter of an MCP prompt: an array of `{path | base64Data, mimeType,
+ caption}`, where `path` is resolved with `resolve_client_file_path`.  Images must be PNG, JPEG, GIF,
+ or WebP (checked from their content), and at most `max_bytes` each.
+
+ @throws std::runtime_error describing the first problem found.
+ */
+std::vector<LlmToolCall::ImageContent> images_from_mcp_param( const nlohmann::json &images,
+                                                             const uint64_t max_bytes );
+
 
 /** Central registry for LLM tools that can be shared between LlmInterface and LlmMcpResource.
  
@@ -82,9 +206,19 @@ public:
 
   /** Get tools available for a specific agent.
    @param agentType The type of the agent
-   @return Map of tool name to SharedTool struct, filtered for the agent
+   @return Map of tool name to (non-owning) pointer into the registry's tools, filtered for the agent.
+           The pointers stay valid for the lifetime of this ToolRegistry (tools are not mutated after
+           construction).  Returns pointers rather than copies to avoid duplicating the heavy SharedTool
+           structs (schema + executors) on this per-request path.
    */
-  std::map<std::string, SharedTool> getToolsForAgent( AgentType agentType ) const;
+  std::map<std::string, const SharedTool*> getToolsForAgent( AgentType agentType ) const;
+
+  /** Get tools suitable for the MCP server.
+   Excludes agent invocation tools (invoke_*), KnowledgeBase tools,
+   and agent-only tools (those with non-empty availableForAgents).
+   @return Map of tool name to (non-owning) pointer into the registry's tools, filtered for MCP.
+   */
+  std::map<std::string, const SharedTool*> getToolsForMcp() const;
 
   /** Get the description for a tool for a specific agent role.
    @param toolName The name of the tool
@@ -106,9 +240,11 @@ public:
    @return JSON result from the tool execution.
    @throws std::runtime_error if tool not found or execution fails.
    */
-  nlohmann::json executeTool(const std::string& toolName, 
-                           const nlohmann::json& parameters, 
-                           InterSpec* interspec) const;
+  nlohmann::json executeTool(const std::string& toolName,
+                           const nlohmann::json& parameters,
+                           InterSpec* interspec,
+                           std::shared_ptr<LlmInteraction> conversation = nullptr,
+                           LlmConversationHistory* history = nullptr) const;
   
   /** Clear all registered tools (mainly for testing). */
   void clearTools();
@@ -122,6 +258,10 @@ private:
   
   std::map<std::string, SharedTool> m_tools;
 
+  /** Whether the LLM supports images. When false, image-producing tools (e.g., get_spectrum_image)
+   are excluded from agent tool lists, but remain available for MCP clients. */
+  bool m_supportsImages;
+
   /** Factory function to create a SharedTool with executor based on tool name.
    *  Returns a tool with only the name and executor set - description and schema
    *  will be populated from the ToolConfig.
@@ -134,6 +274,7 @@ private:
   //  - Use "source", and not "nuclide" everywhere - to be consistent and inclusive of flourescent x-rays and reactions,
   //    unless it really is a nuclide-only thing, like decay chain.
   static nlohmann::json executePeakDetection(const nlohmann::json& params, InterSpec* interspec);
+  static nlohmann::json executeGetPeaks(const nlohmann::json& params, InterSpec* interspec);
   static nlohmann::json executeGetSpectrumInfo(const nlohmann::json& params, InterSpec* interspec);
   static nlohmann::json executePeakFit(const nlohmann::json& params, InterSpec* interspec);
   static nlohmann::json executeGetUserPeaks(const nlohmann::json& params, InterSpec* interspec);
@@ -141,7 +282,19 @@ private:
   static nlohmann::json executeGetUnidentifiedDetectedPeaks(const nlohmann::json& params, InterSpec* interspec);
   static nlohmann::json executeGetCharacteristicGammasForSource( const nlohmann::json& params );
   static nlohmann::json executeGetNuclidesWithCharacteristicsInEnergyRange( const nlohmann::json& params, InterSpec* interspec );
+  static nlohmann::json executeGetSourcesWithGammasNearEnergy( const nlohmann::json& params, InterSpec* interspec );
   static nlohmann::json executeGetLoadedSpectra(const nlohmann::json& params, InterSpec* interspec);
+// To keep the tool-calling surface small (which helps smaller LLMs pick correctly), the
+// "primary_gammas_for_source" tool is merged into "source_photons" (as its prominent_energies_keV
+// field), and the "sources_with_primary_gammas_in_energy_range"/"sources_with_primary_gammas_near_energy"
+// pair is merged into the single "sources_with_gammas_near_energy" tool.  Set this to 0 (and swap the
+// commented-out tool definitions in llm_tools_config.xml) to restore the original separate tools.
+#define CONSOLIDATED_GAMMA_LINE_TOOLS 1
+
+// Similarly, the "get_detected_peaks", "get_analysis_peaks", and "get_unidentified_peaks" tools are
+// merged into the single "get_peaks" tool (with a 'filter' parameter).  Set this to 0 (and swap the
+// commented-out tool definitions in llm_tools_config.xml) to restore the original separate tools.
+#define CONSOLIDATED_PEAK_READOUT_TOOLS 1
 // I read that you should minimize the number of tool calls - so this next define makes it so the
 // "analyst_notes_for_source" and "sources_associated_with_source" tool calls will not be defined, but rather this info
 // is included with the "source_info" tool call
@@ -167,11 +320,45 @@ private:
   static nlohmann::json executePhotopeakDetectionCalc(nlohmann::json params, InterSpec* interspec);
   static nlohmann::json executeSearchSourcesByEnergy(nlohmann::json params, InterSpec* interspec);
   static nlohmann::json executeEditAnalysisPeak(const nlohmann::json& params, InterSpec* interspec);
+  static nlohmann::json executeComptonPeakCheck(const nlohmann::json& params, InterSpec* interspec);
   static nlohmann::json executeEscapePeakCheck(const nlohmann::json& params, InterSpec* interspec);
   static nlohmann::json executeSumPeakCheck(const nlohmann::json& params, InterSpec* interspec);
+  static nlohmann::json executeBetaContinuumCheck(const nlohmann::json& params, InterSpec* interspec);
 
   // Workflow State Tool (for agents with state machines)
   static nlohmann::json executeSetWorkflowState(const nlohmann::json& params, InterSpec* interspec);
+
+  // Peak checkpoint tools
+  static nlohmann::json executeCreatePeakCheckpoint(const nlohmann::json& params, InterSpec* interspec, LlmConversationHistory* history);
+  static nlohmann::json executeRestorePeaksToCheckpoint(const nlohmann::json& params, InterSpec* interspec, LlmConversationHistory* history);
+
+  // Energy calibration tools
+  static nlohmann::json executeFitEnergyCalibration(const nlohmann::json& params, InterSpec* interspec);
+  static nlohmann::json executeSaveEnergyCalCheckpoint(const nlohmann::json& params, InterSpec* interspec, LlmConversationHistory* history);
+  static nlohmann::json executeRestoreEnergyCalCheckpoint(const nlohmann::json& params, InterSpec* interspec, LlmConversationHistory* history);
+
+  // Decay calculator tool
+  static nlohmann::json executeDecayCalculator(const nlohmann::json& params);
+
+  // Spectrum file loading (MCP-only)
+  static nlohmann::json executeLoadSpectrumFile(const nlohmann::json& params, InterSpec* interspec);
+
+  // Spectrum image capture
+  static void executeGetSpectrumImageAsync(const nlohmann::json& params, InterSpec* interspec,
+      std::shared_ptr<LlmInteraction>, LlmConversationHistory*,
+      SharedTool::AsyncCallback callback);
+
+  // Time-history tools
+  static nlohmann::json executeGetTimeHistoryCountRates(const nlohmann::json& params, InterSpec* interspec);
+  static nlohmann::json executeSetDisplayedTimeRanges(const nlohmann::json& params, InterSpec* interspec);
+  static nlohmann::json executeGetDisplayedTimeRanges(const nlohmann::json& params, InterSpec* interspec);
+  static void executeGetTimeChartImageAsync(const nlohmann::json& params, InterSpec* interspec,
+      std::shared_ptr<LlmInteraction>, LlmConversationHistory*,
+      SharedTool::AsyncCallback callback);
+
+public:
+  /** Builds a JSON summary of a loaded DetectorPeakResponse, shared by load and info tools. */
+  static nlohmann::json buildDrfInfoJson( const std::shared_ptr<DetectorPeakResponse> &drf );
 
   /** Helper function to find and load a detector by identifier.
    @param identifier The detector identifier (name, path, or URI)

@@ -25,14 +25,16 @@
 
 #include "InterSpec_config.h"
 
+#include <map>
 #include <deque>
 #include <memory>
 #include <string>
 #include <vector>
 
-#include <Wt/WColor>
-#include <Wt/WContainerWidget>
-#include <Wt/WAbstractItemModel>
+#include <Wt/WColor.h>
+#include <Wt/WContainerWidget.h>
+#include <Wt/WAbstractItemModel.h>
+#include <Wt/Core/observing_ptr.hpp>
 
 #include "SandiaDecay/SandiaDecay.h"
 
@@ -44,6 +46,7 @@ class SpectrumChart;
 class ShieldingSelect;
 class FeatureMarkerWidget;
 class MoreNuclideInfoWindow;
+class SimpleDialog;
 
 namespace SandiaDecay
 {
@@ -68,13 +71,17 @@ namespace Wt
   class WCheckBox;
   class WComboBox;
   class WLineEdit;
+  class WContainerWidget;
   class WTreeView;
   class WGridLayout;
+  class WPopupMenu;
   class WPushButton;
   class WDoubleSpinBox;
+  class WSplitButton;
   class WSuggestionPopup;
 }//namespace Wt
 
+class PeakDef;
 class InterSpec;
 class ColorSelect;
 class DetectorDisplay;
@@ -100,6 +107,7 @@ public:
     static const int ReactionToGammaMode;
     static const int NormGammaDecayMode;
     static const int CascadeSumMode;
+    static const int RandomSumMode;
 
     float energy, branchRatio;
     int decayMode;
@@ -110,22 +118,22 @@ public:
   static bool less_than( const RowData &lhs, const RowData &rhs,
                          const Column r, const Wt::SortOrder order );
 
-  DecayParticleModel( Wt::WObject *parent = 0 );
+  DecayParticleModel();
   virtual ~DecayParticleModel();
 
   virtual Wt::WFlags<Wt::ItemFlag> flags( const Wt::WModelIndex &index ) const;
-  virtual boost::any data( const Wt::WModelIndex &index,
-                                            int role = Wt::DisplayRole ) const;
-  boost::any headerData( int section,
-                         Wt::Orientation orientation = Wt::Horizontal,
-                         int role = Wt::DisplayRole ) const;
+  virtual Wt::cpp17::any data( const Wt::WModelIndex &index,
+                                            Wt::ItemDataRole role = Wt::ItemDataRole::Display ) const;
+  Wt::cpp17::any headerData( int section,
+                         Wt::Orientation orientation = Wt::Orientation::Horizontal,
+                         Wt::ItemDataRole role = Wt::ItemDataRole::Display ) const;
   virtual int columnCount( const Wt::WModelIndex &parent
                                                     = Wt::WModelIndex() ) const;
   virtual int rowCount( const Wt::WModelIndex &parent = Wt::WModelIndex() ) const;
   virtual Wt::WModelIndex parent( const Wt::WModelIndex &index) const;
   virtual Wt::WModelIndex index( int row, int column,
                       const Wt::WModelIndex &parent = Wt::WModelIndex() ) const;
-  virtual void sort( int column, Wt::SortOrder order = Wt::AscendingOrder );
+  virtual void sort( int column, Wt::SortOrder order = Wt::SortOrder::Ascending );
   void clear();
   virtual void setRowData( const std::vector<RowData> &newData );
 
@@ -142,12 +150,8 @@ protected:
 class ReferencePhotopeakDisplay : public Wt::WContainerWidget
 {
 public:
-  ReferencePhotopeakDisplay(
-                        D3SpectrumDisplayDiv *chart,
-                        MaterialDB *materialDB,
-                        Wt::WSuggestionPopup *materialSuggest,
-                        InterSpec *specViewer,
-                        Wt::WContainerWidget *parent = 0 );
+  ReferencePhotopeakDisplay( D3SpectrumDisplayDiv *chart,
+                             InterSpec *specViewer );
   virtual ~ReferencePhotopeakDisplay();
 
   void setFocusToIsotopeEdit();
@@ -279,7 +283,7 @@ public:
   Wt::Signal<> &nuclidesCleared();
   
   /** Return the material database this widget uses */
-  const MaterialDB *materialDB() const;
+  std::shared_ptr<const MaterialDB> materialDB() const;
   
   /** Returns a shared pointer to `m_undo_redo_sentry` - as long as there are any shared ptrs to
    the sentry alive, an undo/redo step wont be inserted.
@@ -339,9 +343,37 @@ public:
    */
   Wt::WColor suggestColorForSource( const std::string &src ) const;
   
-  /** Returns the next color that would be given to a source that doesnt already have a defined color. */
-  Wt::WColor nextGenericSourceColor() const;
-  
+  /** Returns the next color that would be given to a source that doesnt already have a defined color.
+
+   @param also_avoid Additional colors to not use (e.g., colors picked for peaks not yet in the PeakModel).
+   */
+  Wt::WColor nextGenericSourceColor( const std::vector<Wt::WColor> &also_avoid = {} ) const;
+
+  /** Returns the first color of `palette` whose RGB isn't in `used`; if all are used, returns
+   `palette[fallback_index % palette.size()]`.  Returns a default color if `palette` is empty.
+   */
+  static Wt::WColor firstUnusedColor( const std::vector<Wt::WColor> &palette,
+                                      const std::vector<Wt::WColor> &used,
+                                      const size_t fallback_index );
+
+  /** Returns the color for a peak being added with a source assigned, chosen the way showing
+   reference lines for that source would, so each source gets its own color.
+
+   In order: the color already chosen for the source in `pending`; the color of existing peaks of
+   the source; the color of displayed (current, then persisted) reference lines for the source; the
+   color previously used for the source, if no other source now uses it; the color theme's color for
+   the source; the next palette color not used by peaks, displayed reference lines, or `pending`.
+   The returned color is added to `pending`, and a newly picked palette color is cached (see
+   `updateColorCacheForSource(...)`) so later reference lines of the source match it.
+
+   Returns a default color if the peak has no source, or the color theme says peaks don't take on
+   reference line colors.
+
+   @param pending Source to color picks for peaks not yet in the PeakModel (e.g., earlier peaks of
+          the same batch being added); updated by this call.
+   */
+  Wt::WColor colorForNewPeak( const PeakDef &peak, std::map<std::string,Wt::WColor> &pending );
+
   /** Updates `m_previouslyPickedSourceColors` for the specified source.
    
    If source string is empty, no action is taken.
@@ -367,9 +399,20 @@ public:
   
   bool showingBetaLines() const;
   void setShowBetaLines( const bool show );
-  
+
+  /** Enables or disables the fit sources button.
+
+   Used by FitPeaksForNuclidesGui to prevent repeated clicks during async operations.
+   Safe to call even if the button has not been created yet.
+   */
+  void setFitSourcesButtonEnabled( bool enabled );
+
 protected:
   virtual void render( Wt::WFlags<Wt::RenderFlag> flags );
+  
+  void updateFitSourcesButtonState();
+  void showFitSourcesAdvancedDialog();
+  void programmaticallyCloseFitSourcesAdvancedDialog();
   
   
   void addUndoRedoPoint( const ReferenceLineInfo &starting_showing,
@@ -382,6 +425,19 @@ protected:
   void updateDisplayFromInput( RefLineInput user_input );
  
   RefLineInput userInput() const;
+
+  /** Fills in the cascade (true-coincidence) summing members of `input` -
+   #RefLineInput::m_summing_fep_eff, #m_summing_total_eff, #m_summing_det_source and
+   #m_do_cascade_summing - from the currently loaded detector and the distance
+   already resolved into #RefLineInput::m_cascade_distance.
+
+   Called both when reading the widgets (#userInput) and when restoring a saved
+   state (#deSerialize), since those functions cannot be serialized and a restored
+   state would otherwise show the option enabled while computing nothing.
+
+   A no-op when #RefLineInput::m_showCascades is false.
+   */
+  void setCascadeSummingFcns( RefLineInput &input ) const;
 
   static std::vector<DecayParticleModel::RowData> createTableRows( const ReferenceLineInfo &refLine );
   
@@ -453,6 +509,14 @@ protected:
   Wt::WPushButton *m_persistLines;
   Wt::WPushButton *m_clearLines;
   //Wt::WPushButton *m_fitPeaks;
+  
+  Wt::WSplitButton *m_fitSourcesBtn;
+  /** NOTE: master carried an `m_fitSourcesMenu` member here purely so its destructor could
+   `delete` the fit-sources menu, which in Wt 3 was parented to the session domRoot rather than to
+   `m_fitSourcesBtn`.  On this branch the menu is handed to `WSplitButton::setMenu(unique_ptr)`,
+   which owns it, so the member (and the manual delete, which would double-free) are unnecessary.
+   */
+  Wt::Core::observing_ptr<SimpleDialog> m_fitSourcesAdvancedDialog;
 
   Wt::WPushButton *m_options_icon;
   Wt::WContainerWidget *m_options;
@@ -463,7 +527,19 @@ protected:
   Wt::WCheckBox *m_showAlphas;
   Wt::WCheckBox *m_showBetas;
   Wt::WCheckBox *m_showCascadeSums;
-  Wt::WText* m_cascadeWarn;
+
+  /** Shows the random (pile-up) only sums of a nuclide's lines - see RefLineInput::m_showRandomSums. */
+  Wt::WCheckBox *m_showRandomSums;
+
+  /** Compact "Dist:" row + input shown under the Cascade Sums checkbox, letting the
+   user set the assumed source-to-detector distance used for coincidence summing. */
+  Wt::WContainerWidget *m_cascadeDistanceRow;
+  Wt::WLineEdit *m_cascadeDistance;
+
+  /** Warning shown under the cascade options when summing is using a default/example
+   detector efficiency (no DRF loaded, or the total efficiency is approximated). */
+  Wt::WText *m_cascadeWarn;
+
   Wt::WCheckBox *m_showEscapes;
   Wt::WCheckBox *m_showRiidNucs;
   Wt::WCheckBox *m_showPrevNucs;
@@ -485,8 +561,6 @@ protected:
   Wt::WContainerWidget *m_featureMarkerColumn;
   
   DetectorDisplay *m_detectorDisplay;
-  MaterialDB *m_materialDB;                 //not owned by this object
-  Wt::WSuggestionPopup *m_materialSuggest;  //not owned by this object
   ShieldingSelect *m_shieldingSelect;
 
   Wt::WTreeView *m_particleView;
@@ -502,8 +576,8 @@ protected:
    */
   bool m_userHasPickedColor;
   
-  /** Only effects how colors are chosen for reference line, does not influence
-      coloring of peaks.
+  /** Effects how colors are chosen for reference lines, and whether `colorForNewPeak(...)` gives
+   peaks a color; it does not change the colors of existing peaks.
    */
   bool m_peaksGetAssignedRefLineColor;
   

@@ -34,19 +34,19 @@
 #include <string>
 #include <sstream>
 
-#include <boost/any.hpp>
+#include <Wt/WAny.h>
 
-#include <Wt/WString>
-#include <Wt/Dbo/Dbo>
-#include <Wt/Dbo/ptr>
-#include <Wt/WDateTime>
-#include <Wt/WResource>
-#include <Wt/WDateTime>
-#include <Wt/WModelIndex>
-#include <Wt/Dbo/Session>
-#include <Wt/Dbo/WtSqlTraits>
-#include <Wt/WContainerWidget>
-#include <Wt/WAbstractItemModel>
+#include <Wt/WString.h>
+#include <Wt/Dbo/Dbo.h>
+#include <Wt/Dbo/ptr.h>
+#include <Wt/WDateTime.h>
+#include <Wt/WResource.h>
+#include <Wt/WDateTime.h>
+#include <Wt/WModelIndex.h>
+#include <Wt/Dbo/Session.h>
+#include <Wt/Dbo/WtSqlTraits.h>
+#include <Wt/WContainerWidget.h>
+#include <Wt/WAbstractItemModel.h>
 
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/AuxWindow.h"
@@ -98,6 +98,9 @@ public:
 
   float live_time;
   float real_time;
+  /** Live time of the records with gamma data, and the neutron live time; for count rates. */
+  float gamma_live_time_;
+  float neutron_live_time_;
   bool contained_neutron_;
   int  sample_number;
   double gamma_counts_;
@@ -107,6 +110,8 @@ public:
   std::vector<Wt::WString> detector_names;
   std::vector<int> detector_numbers_;
   std::string  remarks;
+  /** The first non-empty title of the samples records. */
+  std::string title;
   Wt::WDateTime start_time;
   bool is_derived_data;
 };//struct SpectraHeader
@@ -145,6 +150,14 @@ public:
   //setMeasurmentInfo(...) takes care of setting all the information,
   //  and serializing the the SpecMeas to a temporary location on file
   void setMeasurmentInfo( std::shared_ptr<SpecMeas> measurment );
+
+  /** Re-reads the cached display information (name, times, counts, per-sample info, RIID summary,
+   UUID) from `measurment`, e.g., after the user edited its meta-information.
+
+   Unlike #setMeasurmentInfo, does not change the upload time, database state, caching, or
+   temporary-file state.  Callers should use SpectraFileModel::refreshFileHeader so views update.
+   */
+  void refreshDisplayInfo( const std::shared_ptr<const SpecMeas> &measurment );
 
   //saveToFileSystem(...): If there is currently a file pointed to by
   //  m_fileSystemLocation, than it will be deleted.
@@ -199,6 +212,19 @@ public:
 
   std::shared_ptr<SpecMeas> measurementIfInMemory() const;
 
+  /** The database id of the saved state this file belongs to (see `SpecMeas::dbStateId()`), or -1; works
+   whether or not the file is currently in memory.
+   */
+  long long int dbStateId() const;
+
+  /** Sets the saved state this file belongs to (see `SpecMeas::setDbStateId(...)`), whether or not the file
+   is currently in memory; a value less than zero disconnects it.
+
+   If you hold the files `SpecMeas`, prefer setting the id on it directly, as a `SpecMeas` being destructed
+   (on another thread) as this is called, may write its old value back.
+   */
+  void setDbStateId( const long long int stateId );
+
 #if( USE_DB_TO_STORE_SPECTRA )
   //Experimental DB section
   //A lot more work hase to be done to this code, including:
@@ -224,6 +250,9 @@ public:
   
   //saveToDatabase(...): saves the SpecMeas to the database if it has been
   //  modified since last save, or never saved at all.
+  //  Never writes to (or deletes) a database entry that belongs to a saved state
+  //  (see UserFileInDb::isOwnedByState); if m_fileDbEntry is such an entry, this
+  //  object is disconnected from it, and a new standalone entry is created.
   //  Will throw runtime_error if spectrum is too large to save in database, or
   //  there are other issues with the database.
   //  A Wt::Dbo::StaleObjectException may be thrown if you are concurrently
@@ -241,6 +270,7 @@ public:
   
   //saveToDatabaseFromTempFile(): saves the SpecMeas to the database,
   //  essentially just coping the file to the UserFileInDbData object.
+  //  Like saveToDatabase(), never writes to an entry belonging to a saved state.
   //  This funtions is useful when the spectrum is no longer in memory, but you
   //  want to save it to the database.
   //  A Wt::Dbo::StaleObjectException may be thrown if you are concurrently
@@ -263,8 +293,9 @@ public:
   void setBasicFileInDbInfo( UserFileInDb *info ) const;
   
   //setDbEntry(...): deletes database entry represented by m_fileDbEntry (if it
-  //  exists and doesnt equal entry) and then associate the spectrum represented
-  //  by this object to 'entry' via setting m_fileDbEntry to `entry`.  Does not
+  //  exists, doesnt equal entry, and does not belong to a saved state) and then
+  //  associate the spectrum represented by this object to 'entry' via setting
+  //  m_fileDbEntry to `entry`.  Does not
   //  check that 'entry' is a correct UserFileInDb object, and does not
   //  serialize the SpecMeas object, nor mark it as modified.  May throw
   //  exception if 'entry' is invalid, or there are errors righting to database.
@@ -294,6 +325,14 @@ public:
   
   
 protected:
+#if( USE_DB_TO_STORE_SPECTRA )
+  /** Returns a fresh copy of `m_fileDbEntry`, if it is a database entry this object may write to (i.e., it is not
+   part of a saved state).  Otherwise clears `m_fileDbEntry` (without deleting the database entry) and returns
+   a null pointer; `wasStateRow` is set to true if the entry belonged to a saved state.
+   */
+  Wt::Dbo::ptr<UserFileInDb> writableDbEntry( bool &wasStateRow ) const;
+#endif
+  
   //initFile(): will return empty pointers in case of failure. Does not throw.
   std::shared_ptr<SpecMeas> initFile( const std::string &filename,
                                         const SpecUtils::ParserType parseTypeconst,
@@ -322,10 +361,20 @@ public:
   float m_totalRealTime;
   float m_totalGammaCounts;
   float m_totalNeutronCounts;
+  /** Sum of the records `neutron_live_time()`; for the neutron count rate. */
+  float m_totalNeutronLiveTime;
   int m_numDetectors;
   bool m_hasNeutronDetector;
   Wt::WDateTime m_spectrumTime;
   std::vector<SpectraHeader>     m_samples;
+  
+  /** The title for a single-sample file; for multiple samples, the title only if all records share it. */
+  std::string m_title;
+  /** Manufacturer and model, or if neither are known, the detector type. */
+  std::string m_instrument;
+  std::string m_serialNumber;
+  std::string m_locationName;
+  size_t m_numChannels;
   
   //m_modifiedSinceDecode: only updated when writing to file, or database, and
   //  exists to catch the edge case where the SpecMeas object has been written
@@ -363,21 +412,23 @@ public:
   std::string m_appId;
   mutable Wt::WApplication *m_app;
 
-  /** Keep a mapping of UserState database indexes, when files are removed from memory, and written back to disk.
-   This will be restored when the file is parsed back in.
+  /** Keeps the UserState database id (see #SpecMeas::dbStateId) when the file is removed from memory, and written
+   back to disk.  This will be restored when the file is parsed back in.
    
-   Values in this variable are only valid if the measurement is not in memory.
+   Value in this variable is only valid if the measurement is not in memory.
    
    This variable is only accessed or modified when there is a lock on `m_mutex`, and is mutable so that
-   it can be set and cleared in `saveToFileSystem(...)` and `parseFile()`, respectively.
+   it can be set and cleared in `saveToFileSystem(...)` / `saveToFileSystemImmediately(...)` and `parseFile()`.
    */
-  mutable std::map<std::set<int>,long long int> m_userStateDbIndexes;
+  mutable long long int m_userStateDbId;
+
+  /** Set when #setDbStateId set `m_userStateDbId` while the file was not in memory - possibly as its last
+   `SpecMeas` was being destructed (on another thread), so `saveToFileSystemImmediately(...)` must then not
+   overwrite it with that `SpecMeas`'s (old) value.  Only accessed under a lock on `m_mutex`.
+   */
+  mutable bool m_userStateDbIdSetDirectly;
   
-#ifdef WT_USE_BOOST_SIGNALS2
-  mutable boost::signals2::connection m_aboutToBeDeletedConnection;
-#else
-  mutable boost::signals::connection m_aboutToBeDeletedConnection;
-#endif
+  mutable Wt::Signals::connection m_aboutToBeDeletedConnection;
 };//class SpectraFileHeader
 
 
@@ -401,20 +452,40 @@ class SpectraFileModel : public Wt::WAbstractItemModel
   //
 
 public:
+  /** The table columns, in display order; `kDisplayName` must stay first, as it is the tree column. */
   enum DisplayFields
   {
     kDisplayName,
+    kTitle,
     kNumMeasurements,
     kLiveTime,
     kRealTime,
     kGammaCounts,
+    kGammaCps,
     kNeutronCounts,
+    kNeutronCps,
     kSpectrumTime,
     kNumDetectors,
+    kSourceType,
+    kNumChannels,
+    kInstrument,
+    kSerialNumber,
+    kLocationName,
     kRiidResult,
     kUploadTime,
     NumDisplayFields
   };//enum DisplayFields
+  
+  /** Stable (not translated) key for a column, used to store which columns the user wants shown. */
+  static const char *columnKey( const DisplayFields field );
+  
+  /** Parses the comma-separated column keys (see #columnKey) into which columns should be shown;
+   unknown keys are ignored.  `kDisplayName` is always shown.
+   */
+  static std::vector<bool> visibleColumnsFromString( const std::string &keys );
+  
+  /** Inverse of #visibleColumnsFromString; `kDisplayName` is never included. */
+  static std::string visibleColumnsToString( const std::vector<bool> &visible );
 
   enum Level
   {
@@ -424,13 +495,13 @@ public:
     InvalidLevel
   };
 
-  SpectraFileModel( Wt::WObject *parent = NULL );
+  SpectraFileModel();
   ~SpectraFileModel();
   
   virtual int columnCount( const Wt::WModelIndex &parent = Wt::WModelIndex() ) const;
   virtual int rowCount( const Wt::WModelIndex &parent = Wt::WModelIndex() ) const;
-  virtual boost::any data( const Wt::WModelIndex &index,
-                           int role = Wt::DisplayRole ) const;
+  virtual Wt::cpp17::any data( const Wt::WModelIndex &index,
+                           Wt::ItemDataRole role = Wt::ItemDataRole::Display ) const;
   std::shared_ptr<SpectraFileHeader> fileHeader( int row );
   Wt::WModelIndex index( std::shared_ptr<SpectraFileHeader> header ) const;
 
@@ -447,6 +518,20 @@ public:
   //Following fnct untested wcjohns 20120807
   Wt::WModelIndex index( std::shared_ptr<const SpecUtils::SpecFile> measinfo ) const;
 
+  /** After the meta-information of an in-memory file was edited (e.g., file name, or a record's
+   live time), re-reads the files cached display info, and emits layoutAboutToBeChanged() and
+   layoutChanged() so views (Spectrum Manager, Spectrum Files tab) update.
+
+   Does nothing if `meas` is not in this model.
+
+   TODO: SpectraFileHeader::refreshDisplayInfo rebuilds all of the per-sample entries, which is
+     relatively slow for large search-mode files - and this is called on every meta-info edit.
+     (Sample selections survive it as long as the number of samples doesnt change, since the
+     rebuilt entries then reuse the same addresses #toRawIndex gives out.)  Updating the existing
+     entries in place, when the samples are unchanged, would be better.
+   */
+  void refreshFileHeader( const std::shared_ptr<const SpecUtils::SpecFile> &meas );
+
   std::shared_ptr<const SpectraFileHeader> fileHeader( int row ) const;
   int addRow( std::shared_ptr<SpectraFileHeader> fileInfo );
   virtual bool removeRows( int row, int count,
@@ -458,14 +543,23 @@ public:
   virtual Wt::WModelIndex index( int row, int column,
                              const Wt::WModelIndex &parent = Wt::WModelIndex()
                                                              ) const;
-  virtual boost::any headerData( int section,
-                                 Wt::Orientation orientation = Wt::Horizontal,
-                                 int role = Wt::DisplayRole ) const;
-  virtual void sort( int column, Wt::SortOrder order = Wt::AscendingOrder );
+  virtual Wt::cpp17::any headerData( int section,
+                                 Wt::Orientation orientation = Wt::Orientation::Horizontal,
+                                 Wt::ItemDataRole role = Wt::ItemDataRole::Display ) const;
+  virtual void sort( int column, Wt::SortOrder order = Wt::SortOrder::Ascending );
   virtual void *toRawIndex( const Wt::WModelIndex &index ) const;
   virtual Wt::WModelIndex fromRawIndex( void *rawIndex ) const;
 
-  virtual Wt::WFlags<Wt::ItemFlag> flags( const Wt::WModelIndex &index ) const;  //should return ItemIsSelectable for SpectraFiles with one Measurement, or for SpectraHeaders
+  virtual Wt::WFlags<Wt::ItemFlag> flags( const Wt::WModelIndex &index ) const;
+  
+  /** Sets the file name (file-level `kDisplayName`), or a title (see #isEditable), via
+   `SpecMeasManager::setFileName(...)` / `SpecMeasManager::setSampleTitle(...)`, so the edit is undoable.
+   */
+  virtual bool setData( const Wt::WModelIndex &index, const Wt::cpp17::any &value,
+                        Wt::ItemDataRole role = Wt::ItemDataRole::Edit );
+  
+  /** If the user may edit the cell: a files name, the title of a single-sample file, or the title of a sample. */
+  bool isEditable( const Wt::WModelIndex &index ) const;
 
 protected:
   std::vector< std::shared_ptr<SpectraFileHeader> > m_spectra;

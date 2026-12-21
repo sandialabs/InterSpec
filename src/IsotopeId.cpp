@@ -27,8 +27,9 @@
 #include <mutex>
 #include <vector>
 #include <string>
+#include <fstream>
 
-#include <Wt/WServer>
+#include <Wt/WServer.h>
 
 #include "SandiaDecay/SandiaDecay.h"
 
@@ -36,11 +37,14 @@
 #include "InterSpec/PeakFit.h"
 #include "SpecUtils/SpecFile.h"
 #include "InterSpec/IsotopeId.h"
+#include "InterSpec/SumPeakUtils.h"
 #include "SpecUtils/Filesystem.h"
 #include "SpecUtils/ParseUtils.h"
 #include "SpecUtils/StringAlgo.h"
 #include "InterSpec/PeakFitUtils.h"
+#include "InterSpec/CeeLoUtils.h"
 #include "InterSpec/PhysicalUnits.h"
+#include "InterSpec/AnalystChecks.h"
 #include "SpecUtils/SpecUtilsAsync.h"
 #include "InterSpec/MassAttenuationTool.h"
 #include "InterSpec/DecayDataBaseServer.h"
@@ -506,7 +510,12 @@ double minDetectableCounts( std::shared_ptr<const PeakDef> peak, std::shared_ptr
   if( peak->continuum()->parametersProbablySet() )
   {
     const double lowx = peak->lowerX(), upperx = peak->upperX();
-    contArea = peak->offset_integral( lowx, upperx, data );
+    // Passes `peak` as the ROI's only peer; a peak-CDF step continuum shared with other peaks will
+    //  come back too small here, making the returned limit slightly optimistic.  The caller
+    //  (`fractionDetectedWeight`) does have the full peak list, so this is fixable by taking it as
+    //  an argument.
+    const PeakDef *peak_ptr = peak.get();
+    contArea = peak->continuum()->offset_integral( lowx, upperx, data, &peak_ptr, 1 );
   }else
   {
     const double lowerx = (peak->gausPeak() ? (peak->mean()-3.0*peak->sigma()) : peak->lowerX());
@@ -560,6 +569,9 @@ map<const SandiaDecay::Nuclide *, int> characteristics(
 
 
 
+const double sm_assumed_distance = 100.0*PhysicalUnits::cm;
+
+
 double fractionDetectedWeight( const std::vector<SandiaDecay::EnergyRatePair> &source_gammas, //normailization doent matter
                            std::shared_ptr<const DetectorPeakResponse> response,
                            double shielding_an,
@@ -580,7 +592,7 @@ double fractionDetectedWeight( const std::vector<SandiaDecay::EnergyRatePair> &s
   const double mean  = test_peak->mean();
   const double lowE  = (test_peak->gausPeak() ? (mean-1.5*fabs(test_peak->sigma())) : test_peak->lowerX());
   const double highE = (test_peak->gausPeak() ? (mean+1.5*fabs(test_peak->sigma())) : test_peak->upperX());
-  const double distance = 1.0*PhysicalUnits::m;
+  const double distance = IsotopeId::sm_assumed_distance;
   const bool hasResolutionResponse = (!!response && response->hasResolutionInfo());
   
   
@@ -609,9 +621,7 @@ double fractionDetectedWeight( const std::vector<SandiaDecay::EnergyRatePair> &s
   if( expectedAbund == 0.0 )
     throw runtime_error( "fractionDetectedWeight(...): Peak with no candidates" );
   
-  const double det_sf = (response ? (response->isFixedGeometry() ? response->intrinsicEfficiency(mean)
-                                                                 : response->efficiency( mean, distance ))
-                                  : 1.0);
+  const double det_sf = (response ? response->efficiency( mean, distance ) : 1.0);
   const double xs = MassAttenuation::massAttenuationCoefficientFracAN( shielding_an, mean );
   const double shielding_sf = exp( -shielding_ad * xs );
   const double sf = test_peak->peakArea() / shielding_sf / det_sf /expectedAbund;
@@ -633,9 +643,7 @@ double fractionDetectedWeight( const std::vector<SandiaDecay::EnergyRatePair> &s
       continue;
     
     const double exp_resolution = (hasResolutionResponse ? response->peakResolutionSigma( energy ) : float((highE-lowE)/3.0) );
-    const double det_eff = (response ? (response->isFixedGeometry() ? response->intrinsicEfficiency(energy)
-                                                                    : response->efficiency(energy, distance))
-                                     : 1.0);
+    const double det_eff = (response ? response->efficiency( energy, distance ) : 1.0);
     const double xs = MassAttenuation::massAttenuationCoefficientFracAN( shielding_an, energy );
     const double transmition = exp( -shielding_ad * xs );
     
@@ -650,7 +658,7 @@ double fractionDetectedWeight( const std::vector<SandiaDecay::EnergyRatePair> &s
       const double mean = peak->mean();
       const double sigma = (peak->gausPeak() ? peak->sigma() : 0.25*peak->roiWidth());
       const double dx = fabs(mean - energy);
-      if( (distance < min_dx) && (dx < 1.5*sigma) )
+      if( (dx < min_dx) && (dx < 1.5*sigma) )
       {
         min_dx = dx;
         nearest = iter;
@@ -796,6 +804,14 @@ void suggestNuclides(
   double max_hl = 0.0;
   
   vector<NuclideStatWeightPair> candidates;
+
+  // fractionDetectedWeight evaluates the detector efficiency once per gamma line of every
+  //  candidate nuclide, at one fixed distance - thousands of lookups.  On a DRF with a
+  //  Monte-Carlo response each of those would trace an aperture quadrature (~0.4 ms); one
+  //  snapshot makes them curve interpolations instead.  A DRF without a response comes back
+  //  unchanged, so there is nothing to branch on.
+  const shared_ptr<const DetectorPeakResponse> eff_response
+            = CeeLoUtils::flatDiskSnapshotAt( response, IsotopeId::sm_assumed_distance );
   
   //We may get duplicate isotopes back from gammasNearInEnergy(...) if there are
   //  multiple photopeaks
@@ -819,7 +835,7 @@ void suggestNuclides(
     nearNucs[i].weight = 0.0;
     for( int j = 0; j < 3; ++j )
     {
-      const double val = fractionDetectedWeight( gammas, response,
+      const double val = fractionDetectedWeight( gammas, eff_response,
                                            atomic_nums[j], areal_density[j],
                                            data, peak, peaks );
       nearNucs[i].weight = max( nearNucs[i].weight, val );
@@ -926,7 +942,8 @@ void findCandidates( vector<string> &suggestednucs,
                     std::shared_ptr<const PeakDef> peak,
                     std::shared_ptr<const std::deque< std::shared_ptr<const PeakDef> > > allpeaks,
                     std::shared_ptr<const DetectorPeakResponse> detector,
-                    std::shared_ptr<const SpecUtils::Measurement> data )
+                    std::shared_ptr<const SpecUtils::Measurement> data,
+                    const PeakFitUtils::CoarseResolutionType det_type )
 {
   if( !peak || !allpeaks || !data )
   {
@@ -947,15 +964,33 @@ void findCandidates( vector<string> &suggestednucs,
       detector = detPtr;
       
       const string basename = SpecUtils::append_path( dataDirectory(), "GenericGadrasDetectors" );
-      
-      string csvfilename = SpecUtils::append_path( basename, "HPGe 40%/Efficiency.csv" );
-      string datFilename = SpecUtils::append_path( basename, "HPGe 40%/Detector.dat" );
-      
-      if( !PeakFitUtils::is_high_res(data) )
+
+      string det_dir;
+      switch( det_type )
       {
-        csvfilename = SpecUtils::append_path( basename, "NaI 3x3/Efficiency.csv" );
-        datFilename = SpecUtils::append_path( basename, "NaI 3x3/Detector.dat" );
-      }//if( this is a NaI or other low resolution detector )
+        case PeakFitUtils::CoarseResolutionType::High:
+          det_dir = "HPGe 40%";
+          break;
+
+        case PeakFitUtils::CoarseResolutionType::LaBr:
+        case PeakFitUtils::CoarseResolutionType::MedRes:
+          // Use LaBr 10% if available, otherwise fall back to NaI 3x3
+          det_dir = "LaBr 10%";
+          if( !SpecUtils::is_directory( SpecUtils::append_path( basename, det_dir ) ) )
+            det_dir = "NaI 3x3";
+          break;
+
+        case PeakFitUtils::CoarseResolutionType::CZT:
+          // No CZT generic detector available; use NaI 3x3 as closest available
+        case PeakFitUtils::CoarseResolutionType::Low:
+        case PeakFitUtils::CoarseResolutionType::LowOrMedRes:
+        case PeakFitUtils::CoarseResolutionType::Unknown:
+          det_dir = "NaI 3x3";
+          break;
+      }//switch( det_type )
+
+      string csvfilename = SpecUtils::append_path( basename, det_dir + "/Efficiency.csv" );
+      string datFilename = SpecUtils::append_path( basename, det_dir + "/Detector.dat" );
       
 #ifdef _WIN32
       const std::wstring wcsvfilename = SpecUtils::convert_from_utf8_to_utf16(csvfilename);
@@ -1027,6 +1062,9 @@ void findCandidates( vector<string> &suggestednucs,
                      p.nuclide->symbol.c_str(),
                      transition->products[radparticleIndex].energy );
             break;
+
+          case PeakDef::SumPeak:   //findNearestPhotopeak(...) does not return this
+            continue;
         }//switch( sourceGammaType )
         
         suggestednucs.push_back( buffer );
@@ -1209,10 +1247,18 @@ void findCharacteristics( vector<string> &characteristicnucs,
 
 void isotopesFromOtherPeaks( vector<string> &otherpeaknucs,
                             std::shared_ptr<const PeakDef> peak,
-                            std::shared_ptr<const std::deque< std::shared_ptr<const PeakDef> > > allpeaks )
+                            std::shared_ptr<const std::deque< std::shared_ptr<const PeakDef> > > allpeaks,
+                            const PeakFitUtils::CoarseResolutionType det_type )
 {
   if( !peak || !allpeaks )
     return;
+
+  // Pair-production threshold: parent gamma must be above ~1022 keV (2 m_e c^2)
+  // for an escape peak to physically exist; for low-resolution detectors the
+  // escapes are not practically detectable until well above that, so use the
+  // empirical thresholds also used in RefLineDynamic.cpp and AnalystChecks.cpp.
+  const bool isHPGe = (det_type == PeakFitUtils::CoarseResolutionType::High);
+  const double pair_prod_thresh = isHPGe ? 1255.0 : 2585.0;
   
   const ReactionGamma *reactionDb = NULL;
   vector<const ReactionGamma::Reaction *> suggest_reactions;
@@ -1278,11 +1324,14 @@ void isotopesFromOtherPeaks( vector<string> &otherpeaknucs,
                        nuc->symbol.c_str(), candidateE );
               otherpeaknucs.push_back( buff );
             break;
+
+            case PeakDef::SumPeak:
+            break;
           }//switch( type )
         }//if( candidateE > minenergy && candidateE < maxenergy )
       }//if( trans )
       
-      if( mean > 510.99
+      if( ((mean + 510.99) > pair_prod_thresh)
           && (p->sourceGammaType() == PeakDef::NormalGamma
                || p->sourceGammaType() == PeakDef::SingleEscapeGamma) )
       {
@@ -1311,7 +1360,8 @@ void isotopesFromOtherPeaks( vector<string> &otherpeaknucs,
         }//if( trans )
       }//if( mean > 510.99 )
       
-      if( p->sourceGammaType() == PeakDef::NormalGamma )
+      if( ((mean + 2.0*510.99) > pair_prod_thresh)
+          && (p->sourceGammaType() == PeakDef::NormalGamma) )
       {
         PeakDef::findNearestPhotopeak( nuc, mean+2.0*510.99, sigma, false, -1.0, trans, index, type );
         if( trans )
@@ -1482,16 +1532,24 @@ void populateCandidateNuclides( std::shared_ptr<const SpecUtils::Measurement> da
                                std::shared_ptr<const std::deque< std::shared_ptr<const PeakDef> > > userpeaks,
                                const std::vector<ReferenceLineInfo> showingRefLines,
                                std::shared_ptr<const DetectorPeakResponse> detector,
+                               const PeakFitUtils::CoarseResolutionType det_type,
                                const std::string sessionid,
                                std::shared_ptr< vector<string> > candidates,
-                               boost::function<void(void)> doupdate )
+                               std::function<void(void)> doupdate )
 {
   //TODO: should probably add in some error logging or something
-  if( !data || !peak || !candidates || doupdate.empty() )
+  if( !data || !peak || !candidates || !doupdate )
     return;
-  
+
+  // Determine detector resolution once; used to gate escape-peak suggestions on
+  // the pair-production threshold (escapes can't physically exist when the
+  // proposed parent is below ~1022 keV, and on low-resolution detectors aren't
+  // practically detectable until well above that).
+  const bool isHPGe = (det_type == PeakFitUtils::CoarseResolutionType::High);
+  const double pair_prod_thresh = isHPGe ? 1255.0 : 2585.0;
+
   char buffer[128];
-  
+
   //we will use 'entries' to make sure we dont have duplicates
   set<string> entries;
   vector<string> suggestednucs, characteristicnucs, otherpeaksnucs;
@@ -1538,16 +1596,18 @@ void populateCandidateNuclides( std::shared_ptr<const SpecUtils::Measurement> da
   }//if( hintpeaks )
   
   
-  pool.post( boost::bind( &findCandidates,
-                         boost::ref(suggestednucs),
-                         peak, allpeaks, detector, data ) );
-  
-  pool.post( boost::bind( &findCharacteristics,
-                         boost::ref(characteristicnucs), peak ) );
-  
+  pool.post( [&suggestednucs, peak, allpeaks, detector, data, det_type](){
+    findCandidates( suggestednucs, peak, allpeaks, detector, data, det_type );
+  } );
+
+  pool.post( [&characteristicnucs, peak](){
+    findCharacteristics( characteristicnucs, peak );
+  } );
+
   if( userpeaks )
-    pool.post( boost::bind( &isotopesFromOtherPeaks,
-                           boost::ref(otherpeaksnucs), peak, userpeaks ) );
+    pool.post( [&otherpeaksnucs, peak, userpeaks, det_type](){
+      isotopesFromOtherPeaks( otherpeaksnucs, peak, userpeaks, det_type );
+    } );
   
   const char *modifier = "";
   switch( peak->sourceGammaType() )
@@ -1557,6 +1617,7 @@ void populateCandidateNuclides( std::shared_ptr<const SpecUtils::Measurement> da
     case PeakDef::SingleEscapeGamma: modifier = "S.E. "; break;
     case PeakDef::DoubleEscapeGamma: modifier = "D.E. "; break;
     case PeakDef::XrayGamma:         modifier = "xray "; break;
+    case PeakDef::SumPeak:           break;
   }//switch( peak->sourceGammaType() )
   
   if( peak->parentNuclide() && peak->decayParticle() )
@@ -1671,8 +1732,10 @@ void populateCandidateNuclides( std::shared_ptr<const SpecUtils::Measurement> da
     const bool singleEscape = (fabs((pmean-mean) - 510.99) < tolerance);
     const bool doubleEscape = (fabs((pmean-mean) - 2.*510.99) < tolerance);
     const bool normal = (p->sourceGammaType() == PeakDef::NormalGamma);
-    
-    if( normal && (singleEscape || doubleEscape) )
+
+    // Parent peak must be above the pair-production threshold for an escape
+    // peak to physically exist.
+    if( normal && (singleEscape || doubleEscape) && (pmean > pair_prod_thresh) )
     {
       char buffer[128];
       const char *prefix = singleEscape ? "S.E." : "D.E.";
@@ -1711,12 +1774,44 @@ void populateCandidateNuclides( std::shared_ptr<const SpecUtils::Measurement> da
     candidates->insert( candidates->end(), escapes.begin(), escapes.end() );
     candidates->push_back( "" );
   }//if( escapes.size() )
-  
-  
-  //Now look for possible sum peak combinations, and let the user know of the
-  //  possiblity (but selecting them wont do any good)
+
+  // Compton-scatter artifact check.  Uses the worker-safe overload so it can
+  // run on this background thread without touching InterSpec session state.
+  // The `(` ... `)` wrap matches the S.E./D.E./Sum convention above so the
+  // entry is disabled by updateRightClickNuclidesMenu(...).
+  {
+    const AnalystChecks::ComptonPeakCheckStatus compton
+                  = AnalystChecks::compton_peak_check( peak, allpeaks, data, detector );
+    if( compton.parentInfo
+        && (compton.confidence == AnalystChecks::ComptonScatterConfidence::Likely
+            || compton.confidence == AnalystChecks::ComptonScatterConfidence::VeryLikely)
+        && compton.parentInfo->userLabel.has_value() )
+    {
+      char compton_buf[192];
+      snprintf( compton_buf, sizeof(compton_buf), "(%s)",
+                compton.parentInfo->userLabel.value().c_str() );
+      if( !std::count( candidates->begin(), candidates->end(), compton_buf ) )
+      {
+        candidates->push_back( compton_buf );
+        entries.insert( compton_buf );
+        candidates->push_back( "" );
+      }
+    }
+  }
+
+  //Now look for possible sum peak combinations; selecting one marks the peak as their sum peak
+  //  (e.g., "Cs137 661.66+661.66 keV", or "Sum 661.66+1460.82 keV" for two sources).
   //TODO: Extend this to check for peaks of identified nuclides who are
   //  higher in energy than the detector when up to
+  const auto sum_entry = []( const PeakDef &a, const PeakDef &b ) -> string {
+    const string src_a = a.sourceName(), src_b = b.sourceName();
+    const string label = (!src_a.empty() && (src_a == src_b) && !a.isSumPeak() && !b.isSumPeak()) ? src_a : string("Sum");
+    const double ea = SumPeakUtils::peak_photon_energy( a ), eb = SumPeakUtils::peak_photon_energy( b );
+    char buffer[128];
+    snprintf( buffer, sizeof(buffer), "%s %.2f+%.2f keV", label.c_str(), std::min(ea,eb), std::max(ea,eb) );
+    return buffer;
+  };//sum_entry
+
   vector<string> summs;
   for( size_t i = 0; i < allpeaks->size(); ++i )
   {
@@ -1724,16 +1819,16 @@ void populateCandidateNuclides( std::shared_ptr<const SpecUtils::Measurement> da
     if( !peak->gausPeak() )
       continue;  //be lazy for the moment and not deal with this edge case
       
-    char buffer[128];
     std::shared_ptr<const PeakDef> rpeak = (*allpeaks)[i];
     
     const double rpeakAmp = rpeak->gausPeak() ? rpeak->amplitude() : rpeak->areaFromData(data);
     
-    if( fabs(2.0*rpeak->mean() - mean) < 2.0*sigma && (peakAmp < rpeakAmp) )
+    if( fabs(2.0*rpeak->mean() - mean) < 2.0*sigma && (peakAmp < rpeakAmp) && !rpeak->isSumPeak() )
     {
       //cerr << "Have sum for peak " << rpeak.get() << endl;
-      snprintf( buffer, sizeof(buffer), "(Sum from %.2f keV peak)", rpeak->mean() );
-      summs.push_back( buffer );
+      const string entry = sum_entry( *rpeak, *rpeak );
+      summs.push_back( entry );
+      entries.insert( entry );
     }
     
     for( size_t j = 0; j < i; ++j )
@@ -1745,14 +1840,15 @@ void populateCandidateNuclides( std::shared_ptr<const SpecUtils::Measurement> da
       if( !lpeak->gausPeak() )
         continue; //be lazy for the moment and not deal with this edge case
       
+      // A sum peak is smaller than both peaks it is the sum of
       if( fabs(lpeak->mean() + rpeak->mean() - mean) < 2.0*sigma
-          && ((rpeakAmp+lpeakAmp) > peakAmp) )
+          && (rpeakAmp > peakAmp) && (lpeakAmp > peakAmp)
+          && !lpeak->isSumPeak() && !rpeak->isSumPeak() )
       {
         //cerr << "Have double sum for peak " << rpeak.get() << " and " << lpeak.get() << endl;
-        snprintf( buffer, sizeof(buffer), "(Sum %.2f and %.2f peaks)",
-                  lpeak->mean(), rpeak->mean() );
-        summs.push_back( buffer );
-        entries.insert( buffer );
+        const string entry = sum_entry( *lpeak, *rpeak );
+        summs.push_back( entry );
+        entries.insert( entry );
       }
     }//for( size_t j = 0; j < i; ++j )
   }//for( size_t i = 0; i < allpeaks->size(); ++i )
@@ -1906,7 +2002,7 @@ void populateCandidateNuclides( std::shared_ptr<const SpecUtils::Measurement> da
         if( !peak )
           continue;
         
-        auto nearpeak = nearest_peak( peak->mean(), allpeaks );
+        auto nearpeak = nearest_peak( peak->mean(), answer );
         const double peak_sigma = peak->gausPeak() ? peak->sigma() : 0.25*peak->roiWidth();
         if( !nearpeak || (fabs(nearpeak->mean() - peak->mean()) > peak_sigma) )
           answer.push_back( peak );
@@ -1932,7 +2028,7 @@ void populateCandidateNuclides( std::shared_ptr<const SpecUtils::Measurement> da
     //Scale the yeilds for the detector response function and shielding specified
     for( auto &src : srcgammas )
     {
-      const double det_sf = (!!detector ? detector->intrinsicEfficiency(src.energy) : 1.0f);
+      const double det_sf = (!!detector ? detector->farFieldIntrinsicEfficiency(src.energy) : 1.0f);
       const double xs = MassAttenuation::massAttenuationCoefficientFracAN( shielding_an, src.energy );
       const double shielding_sf = exp( -shielding_ad * xs );
       

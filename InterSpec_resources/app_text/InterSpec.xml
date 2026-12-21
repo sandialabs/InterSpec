@@ -16,6 +16,7 @@
   <message id="Apply">Apply</message>
   <message id="Accept">Accept</message>
   <message id="Okay">Okay</message>
+  <message id="Reject">Reject</message>
   <message id="Foreground">Foreground</message>
   <message id="Background">Background</message>
   <message id="Secondary">Secondary</message>
@@ -35,6 +36,9 @@
   <message id="nuclide-label">Nuclide:</message>
   <message id="age-label">Age:</message>
   <message id="distance-label">Distance:</message>
+  <message id="app-tt-distance-from-face">Distance from the center of the source to the face of the
+    detector (the front of its endcap).  The detector response accounts for how far behind that face
+    the crystal sits.</message>
   <message id="activity-label">Activity:</message>
   <message id="dose-label">Dose:</message>
   <message id="shielding-label">Shielding:</message>
@@ -82,6 +86,7 @@
   <message id="x-ray">x-ray</message>
   <message id="Live Time">Live Time</message>
   <message id="Real Time">Real Time</message>
+  <message id="Speed">Speed</message>
   <message id="Geometry">Geometry</message>
   <message id="Load">Load</message>
   <message id="Mass">Mass</message>
@@ -94,6 +99,7 @@
   <message id="QR Code">QR Code</message>
   <message id="Dose">Dose</message>
   <message id="Shielding">Shielding</message>
+  <message id="app-drf-modify-already-open">The &quot;Modify Detector Response&quot; window is already open for another detector.  Close it first, then try again.</message>
   <message id="app-qr-err">Error creating QR code: {1}</message>
   <message id="intrinsic-activity">Intrinsic Activity</message>
   <message id="Calibration">Calibration</message>
@@ -155,8 +161,10 @@
   <message id="window-title-nuc-decay">Nuclide Decay Information</message>
   <message id="window-title-select-det-eff-fcn">Detector Response Function Select</message>
   <message id="window-title-add-fwhm">Add FWHM to Detector Response Function</message>
+  <message id="window-title-mc-response">Characterize Detector Response by Monte Carlo</message>
+  <message id="window-title-modify-drf">Modify Detector Response</message>
   <message id="window-title-create-drf">Create Detector Response Function</message>
-  <message id="window-title-file-parameters">File Parameters</message>
+  <message id="window-title-file-meta-info">File Meta-Info</message>
   <message id="window-title-energy-range-sum">Energy Range Sum</message>
   <message id="window-title-external-rid">External RID</message>
   <message id="window-title-license-credit">Disclaimers, Licenses, Credit, and Contact</message>
@@ -173,6 +181,7 @@
   <message id="app-tab-spec-files">Spectrum Files</message>
   <message id="app-tab-terminal">Terminal</message>
   <message id="app-tab-isotopics">Isotopics</message>
+  <message id="app-tab-llm-assistant">LLM Assistant</message>
 
   <message id="app-tab-tt-ref-photopeak">Allows user to display reference photopeak lines from x-rays,
     gammas, or nuclear reactions.  
@@ -197,6 +206,11 @@
   <message id="app-tab-tt-auto-search">Auto Peak Search</message>
   <message id="app-tab-tt-terminal">Numeric, algebraic, and text-based spectrum interaction terminal.</message>
   <message id="app-tab-tt-rel-eff">Relative Efficiency analysis, from peaks you have fit.</message>
+  <message id="app-tab-tt-llm-assistant">Chat with the Large Language Model assistant for spectrum analysis help.</message>
+  <message id="app-llm-side-to-tabs-tt">Move the assistant into the tool tabs, below the spectrum</message>
+  <message id="app-llm-side-to-window-tt">Move the assistant into its own window</message>
+  <message id="app-llm-side-to-full-tt">Make the assistant full-screen</message>
+  <message id="app-llm-side-close-tt">Close the assistant</message>
 
 
   <!-- App-level menu names -->
@@ -247,6 +261,8 @@
   <message id="app-mi-edit-redo">Redo</message>
   <message id="app-mi-edit-save-png">Save Spectrum as PNG</message>
   <message id="app-mi-edit-save-svg">Save Spectrum as SVG</message>
+  <message id="app-mi-edit-save-tc-png">Save Time Chart as PNG</message>
+  <message id="app-mi-edit-save-tc-svg">Save Time Chart as SVG</message>
   <message id="app-mi-edit-enter-url">Enter URL</message>
 
   <!-- Items in the "View" menu -->
@@ -262,6 +278,14 @@
   <message id="app-mi-view-compact-x">Compact X-Axis</message>
   <message id="app-mi-view-normal-x">Normal X-Axis</message>
   <message id="app-mi-view-show-leg">Show Spectrum Legend</message>
+  <message id="app-mi-view-leg-titles">Legend: Show Spectrum Titles</message>
+  <message id="app-mi-view-leg-types">Legend: Show Foreground/Background</message>
+  <message id="app-mi-view-leg-compact">Compact Legend</message>
+  <message id="app-mi-view-leg-full">Detailed Legend</message>
+  <message id="legend-tt-title">Title: {1}</message>
+  <message id="legend-tt-file">File: {1}</message>
+  <message id="legend-tt-samples">Samples: {1}</message>
+  <message id="legend-tt-dets">Detectors: {1}</message>
   <message id="app-mi-view-show-slider">Show Energy Slider</message>
   <message id="app-mi-view-hide-slider">Hide Energy Slider</message>
   <message id="app-mi-view-show-scaler">Show Y-Axis Scalers</message>
@@ -277,6 +301,8 @@
   <message id="app-mi-tt-view-rid">Shows the detectors ID analysis results included in the spectrum file.</message>
   <message id="app-mi-view-img">Show Images</message>
   <message id="app-mi-tt-view-img">Shows images included in the spectrum file.</message>
+  <message id="app-mi-view-file-meta">File Meta-Info</message>
+  <message id="app-mi-tt-view-file-meta">View the meta-information of the spectrum file - instrument, measurement times, positions, remarks, parse warnings, and instrument RID results - and, optionally, edit it.</message>
   <message id="app-mi-view-feature-markers">Feature Markers...</message>
   <message id="app-mi-view-hide-feature-markers">Hide Feature Markers</message>
   <message id="app-mi-view-enable-dynamic-ref-lines">Show Dynamic Reference Lines</message>
@@ -297,8 +323,8 @@
   <message id="app-mi-view-lbl-nuc-en">Show Nuclide Energies</message>
 
   <!-- The Detectors sub-menu under View -->
-  <message id="app-mi-det-no-name">Det. {1} ({2})</message>
-  <message id="app-mi-det-with-name">Det. {1}</message>
+  <message id="app-mi-det-no-name">Det. {1}</message>
+  <message id="app-mi-det-with-name">Det. {1} ({2})</message>
 
   
   <!-- Items in the "Tools" menu -->
@@ -340,9 +366,8 @@
   <message id="app-mi-tt-tools-select-drf">Allows user to change the detector response function.</message>
   <message id="app-mi-tools-make-drf">Make Detector Response</message>
   <message id="app-mi-tt-tools-make-drf">Create detector response function from characterization data.</message>
-  <message id="app-mi-tools-file-par">File Parameters</message>
-  <message id="app-mi-tt-tools-file-par">Allows user to view/edit the file parameters. If ever the application is unable to render activity calculation, use this tool to provide parameters the original file did not provide; <code>InterSpec</code> needs all parameters for activity calculation.</message>
   <message id="app-mi-tools-en-sum">Energy Range Sum</message>
+  <message id="app-mi-tt-tools-llm">Open the Large Language Model assistant for spectrum analysis help.</message>
   <message id="app-mi-tt-tools-en-sum">Sums the number of gammas in region of interest (ROI). Can also be accessed by left-click dragging over the ROI while holding both the <kbd><b>ALT</b></kbd> and <kbd><b>SHIFT</b></kbd> keys.</message>
   <message id="app-mi-tools-query">File Query Tool</message>
   <message id="app-mi-tt-tools-query">Searches through a directory (recursively) for spectrum files that match specified conditions.</message>
@@ -363,11 +388,15 @@
   <message id="app-mi-help-pref-show-tt"> Show tooltips</message>
   <message id="app-mi-help-pref-prop-peak"> Ask to Propagate Peaks</message>
   <message id="app-mi-help-pref-preserve-ene-cal"> Ask to keep energy cal.</message>
+  <message id="app-mi-help-pref-auto-accept-fit-sources"> Accept Fit Source result</message>
   <message id="app-mi-help-pref-disp-bq"> Display in Becquerel</message>
   <message id="app-mi-help-pref-def-drfs"> Use default DRFs</message>
+  <message id="app-mi-help-pref-auto-skew"> Detect skew on load</message>
   <message id="app-mi-help-pref-desktop"> Desktop Interface</message>
   <message id="app-mi-help-pref-auto-dark"> Auto apply "Dark" theme</message>
   <message id="app-mi-help-pref-theme">Color Themes...</message>
+  <message id="app-mi-help-pref-packages">Packages...</message>
+  <message id="app-mi-tt-help-pref-packages">Install, manage, and create packages of detector efficiencies, presets, report templates, and other data to share with others.</message>
   <message id="app-mi-help-pref-prompt-prev">Prompt to load prev state</message>
   <message id="app-mi-help-pref-load-prev">Load prev state on start</message>
   <message id="app-mi-help-language">Language</message>
@@ -391,11 +420,16 @@
     calibration of the new file is different than the old file, ask if the energy calibration of the old file should
     be applied to the new file.
   </message>
+  <message id="app-mi-tt-help-pref-auto-accept-fit-sources">When fitting peaks from reference photopeak lines, automatically add the fitted peaks without showing a confirmation dialog.</message>
   <message id="app-mi-tt-help-pref-disp-bq">Display activity in units of becquerel, rather than curie.</message>
   <message id="app-mi-tt-help-def-drfs">When a spectrum is loaded, and you have not previously
     associated a detector response function with the model of
     detector the spectrum is from, whether a default DRF should try
     to be found and loaded automatically.
+  </message>
+  <message id="app-mi-tt-help-pref-auto-skew">When an HPGe or CZT spectrum is opened and nothing else sets
+    its peak skew (you, its detector response, or the file), find the skew from the spectrum's own strong
+    peaks, and use it if it clearly improves their fits.  Applies to spectra opened after the change.
   </message>
   <message id="app-mi-tt-help-desktop">Selects to use either a more mobile or desktop style
     application interface.  The primary difference is use of a
@@ -452,6 +486,7 @@
     <p style="font-size: x-small;">{1}</p>
   </message>
   <message id="err-save-to-large-for-db">File is larger than allowed to be saved to database (is {1} kb, allowed {2} kb).</message>
+  <message id="err-save-file-to-large-for-db">The file '{1}' is larger than allowed to be saved to database (is {2} kb, allowed {3} kb).</message>
   <message id="err-no-roi-to-add-peak">There was no ROI to add peak to.</message>
   <message id="err-no-add-peak-to-data-roi">Sorry, cant add peaks to a ROI with a data defined peak.</message>
   <message id="err-add-peak-no-improve">Adding a peak did not improve overall ROI fit - not adding one.</message>
@@ -463,7 +498,12 @@
   <!-- Messages for saving/updating/deleting from internal state DB -->
   <message id="db-new-tag">Created new tag '{1}' under snapshot '{2}'.</message>
   <message id="db-new-snapshot">Created new snapshot '{1}'.</message>
+  <message id="db-updated-state">Stored current work to '{1}'.</message>
   <message id="db-error-no-name">You must specify a name</message>
+  <message id="db-newer-auto-saved-work">This state has more recent unsaved work, auto-saved {1}.</message>
+  <message id="db-load-auto-saved-work">Load auto-saved work</message>
+  <message id="db-no-auto-saved-work">The auto-saved work is no longer available.</message>
+  <message id="db-err-loading-auto-saved-work">Failed to load the auto-saved work.</message>
   <message id="db-name-empty-txt">(Name to store under)</message>
   <message id="db-dec-empty-txt">(Optional description)</message>
   <message id="db-dec-export-msg">
@@ -472,6 +512,14 @@
     as a separate file, use the &quot;Export File&quot; menu option
   </message>
   <message id="db-Tag">Tag</message>
+  <message id="db-save-other-files-cb">Also save other open files ({1})</message>
+  <message id="db-save-other-files-tt">Saves the selected spectrum files, that are open but not displayed, with the state too; loading the state brings them back as open (but not displayed) files.</message>
+  <message id="db-other-files-all">All</message>
+  <message id="db-other-files-none">None</message>
+  <message id="db-other-file-label">{1} ({2} samples)</message>
+  <message id="db-err-other-file-unreadable">Could not read the file '{1}' to save it with the state.</message>
+  <message id="db-err-too-many-other-files">A state can hold at most {1} spectrum files.</message>
+  <message id="db-err-loading-other-files">Could not load these files of the state: {1}</message>
   <message id="db-saved-state-msg">Saved state '{1}'</message>
 
 
@@ -485,6 +533,9 @@
   <message id="pct-flat-step">Flat Step</message>
   <message id="pct-linear-step">Linear Step</message>
   <message id="pct-bilinear-step">Bi-linear Step</message>
+  <message id="pct-flat-step-cdf">Flat Step (CDF)</message>
+  <message id="pct-linear-step-cdf">Linear Step (CDF)</message>
+  <message id="pct-bilinear-step-cdf">Bi-linear Step (CDF)</message>
   <message id="pct-global">Global Cont.</message>
 
   <!-- populateNuclideSelects() in PeakSearchGuiUtils.cpp -->
@@ -580,8 +631,7 @@
 
   <!-- The detector display.  Defined here so we dont have to load a whole new XML file for just these few entries. -->
   <message id="app-tt-det-disp">The currently selected detector.  Click to select a different detector, or modify this one.</message>
-  <message id="app-det-select-txt">click to select</message>
-  <message id="app-det-select-txt-mobile">tap to select</message>
+  <message id="app-det-none">No detector efficiency – select…</message>
   <message id="app-default-manual-det-name">User Defined Detector</message>
 
 

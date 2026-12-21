@@ -29,13 +29,14 @@
 #include <string>
 #include <type_traits>
 
-#include <Wt/WObject>
-#include <Wt/WSignal>
-#include <Wt/Dbo/ptr>
+#include <Wt/WObject.h>
+#include <Wt/WSignal.h>
+#include <Wt/Dbo/ptr.h>
 
 class InterSpec;
 class UserOption;
 class InterSpecUser;
+enum class InterSpecDeviceType : int;  //InterSpecUser.h
 namespace rapidxml{ template<class Ch> class xml_node; }
 
 
@@ -74,7 +75,7 @@ public:
    and then finally gets the default value from the XML file, and both adds it to the database,
    and returns that answer.
   */
-  static boost::any preferenceValueAny( const std::string &name, InterSpec *viewer );
+  static Wt::cpp17::any preferenceValueAny( const std::string &name, InterSpec *viewer );
   
   /** Convenience function to call for #preferenceValueAny */
   template<typename T>
@@ -131,6 +132,22 @@ public:
    */
   template<class T>
   void addCallbackWhenChanged( const std::string &name,
+                               const T &fcn );
+
+  /** Adds a function to callback when the preference changes, tying the callback's lifetime to
+   `target` - i.e. Wt disconnects it when `target` is destroyed, exactly as for the member-function
+   variant above.
+
+   Use this instead of the plain functor variant whenever the callback touches a widget: it is then
+   safe for `fcn` to capture `target`, and callbacks do not accumulate on the session-lifetime
+   signal each time a dialog is re-opened.
+
+   This function must be called from the application thread such that InterSpec::instance() will be
+   non-void.
+   */
+  template<class T>
+  void addCallbackWhenChanged( const std::string &name,
+                               const Wt::WObject *target,
                                const T &fcn );
 
   /** Adds a function to callback when an integer preference changes.
@@ -224,22 +241,23 @@ protected:
   
 protected:
   InterSpec *m_interspec;
+
+  /** The device this session is on; picks the defaults of device-specific preferences (e.g., a phone gets
+   "LlmSidePanelPct_phone"'s) when a preference is first stored.
+   */
+  InterSpecDeviceType m_deviceType;
+
   std::map<std::string,Wt::Dbo::ptr<UserOption>> m_options;
   
   /** Holds callbacks set from #addCallbackWhenChanged, for boolean preferences.
-   
-   I believe using a Wt::Signals::signal allows makes it so we can connect widget slots (function
-   calls), and then the connection will automatically get deleted when the widget is deleted, making
-   things safe.
-   
-   Note that these function may be "safe" for widgets getting deleted (e.g., signals automatically
-   disconnected), if the signal is connected to an object deriving from Wt::WObject.
+
+   Connections to WObject-derived targets are automatically disconnected when the target is destroyed.
    */
-  std::map<std::string,std::shared_ptr<Wt::Signals::signal<void(bool)>>> m_onBoolChangeSignals;
+  std::map<std::string,std::shared_ptr<Wt::Signal<bool>>> m_onBoolChangeSignals;
 
   /** Holds callbacks set from #addCallbackWhenChanged, for integer preferences.
    */
-  std::map<std::string,std::shared_ptr<Wt::Signals::signal<void(int)>>> m_onIntChangeSignals;
+  std::map<std::string,std::shared_ptr<Wt::Signal<int>>> m_onIntChangeSignals;
 };//class UserPreferences
 
 
@@ -248,8 +266,8 @@ template<typename T>
 T UserPreferences::preferenceValue( const std::string &name,
                                   InterSpec *viewer )
 {
-  boost::any value = UserPreferences::preferenceValueAny( name, viewer );
-  return boost::any_cast<T>( value );
+  Wt::cpp17::any value = UserPreferences::preferenceValueAny( name, viewer );
+  return Wt::cpp17::any_cast<T>( value );
 }//preferenceValue(...)
 
 
@@ -270,11 +288,25 @@ void UserPreferences::addCallbackWhenChanged( const std::string &name, const T &
 {
   //Make sure a valid bool preference
   preferenceValue<bool>( name, m_interspec );
-  
-  std::shared_ptr<Wt::Signals::signal<void(bool)>> &signal = m_onBoolChangeSignals[name];
+
+  std::shared_ptr<Wt::Signal<bool>> &signal = m_onBoolChangeSignals[name];
   if( !signal )
-    signal = std::make_shared<Wt::Signals::signal<void(bool)>>();
+    signal = std::make_shared<Wt::Signal<bool>>();
   signal->connect( fcn );
+}//addCallbackWhenChanged(...)
+
+
+template<class T>
+void UserPreferences::addCallbackWhenChanged( const std::string &name,
+                                              const Wt::WObject *target, const T &fcn )
+{
+  //Make sure a valid bool preference
+  preferenceValue<bool>( name, m_interspec );
+
+  std::shared_ptr<Wt::Signal<bool>> &signal = m_onBoolChangeSignals[name];
+  if( !signal )
+    signal = std::make_shared<Wt::Signal<bool>>();
+  signal->connect( target, fcn );
 }//addCallbackWhenChanged(...)
 
 
@@ -284,13 +316,13 @@ void UserPreferences::addCallbackWhenChanged( const std::string &name,
 {
   //Make sure a valid bool preference
   preferenceValue<bool>( name, m_interspec );
-  
+
   // Retrieve (or create) the signal, and connect things up
-  std::shared_ptr<Wt::Signals::signal<void(bool)>> &signal = m_onBoolChangeSignals[name];
+  std::shared_ptr<Wt::Signal<bool>> &signal = m_onBoolChangeSignals[name];
   if( !signal )
-    signal = std::make_shared<Wt::Signals::signal<void(bool)>>();
-  
-  signal->connect( boost::bind(method, target, boost::placeholders::_1) );
+    signal = std::make_shared<Wt::Signal<bool>>();
+
+  signal->connect( target, method );
 }//addCallbackWhenChanged(...)
 
 
@@ -299,10 +331,10 @@ void UserPreferences::addIntCallbackWhenChanged( const std::string &name, const 
 {
   //Make sure a valid int preference
   preferenceValue<int>( name, m_interspec );
-  
-  std::shared_ptr<Wt::Signals::signal<void(int)>> &signal = m_onIntChangeSignals[name];
+
+  std::shared_ptr<Wt::Signal<int>> &signal = m_onIntChangeSignals[name];
   if( !signal )
-    signal = std::make_shared<Wt::Signals::signal<void(int)>>();
+    signal = std::make_shared<Wt::Signal<int>>();
   signal->connect( fcn );
 }//addIntCallbackWhenChanged(...)
 
@@ -313,13 +345,13 @@ void UserPreferences::addIntCallbackWhenChanged( const std::string &name,
 {
   //Make sure a valid int preference
   preferenceValue<int>( name, m_interspec );
-  
+
   // Retrieve (or create) the signal, and connect things up
-  std::shared_ptr<Wt::Signals::signal<void(int)>> &signal = m_onIntChangeSignals[name];
+  std::shared_ptr<Wt::Signal<int>> &signal = m_onIntChangeSignals[name];
   if( !signal )
-    signal = std::make_shared<Wt::Signals::signal<void(int)>>();
-  
-  signal->connect( boost::bind(method, target, boost::placeholders::_1) );
+    signal = std::make_shared<Wt::Signal<int>>();
+
+  signal->connect( target, method );
 }//addIntCallbackWhenChanged(...)
 
 #endif //UserPrefernces_h

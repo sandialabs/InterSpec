@@ -23,15 +23,25 @@
 
 #include "InterSpec_config.h"
 
+#include <map>
+#include <optional>
+#include <set>
+#include <array>
 #include <deque>
 #include <mutex>
 #include <tuple>
+#include <cmath>
+#include <limits>
 #include <vector>
 #include <string>
+#include <fstream>
+#include <sstream>
+#include <algorithm>
+#include <functional>
 #include <stdexcept>
 
-#include <Wt/WLocale>
-#include <Wt/WWebWidget>  //For quoting strings only
+#include <Wt/WLocale.h>
+#include <Wt/WWebWidget.h>  //For quoting strings only
 
 #include "rapidxml/rapidxml.hpp"
 #include "rapidxml/rapidxml_utils.hpp"
@@ -46,18 +56,36 @@
 #include "SpecUtils/SpecUtilsAsync.h"
 #include "SpecUtils/RapidXmlUtils.hpp"
 
+#include "io/DetectorResponse.h"
+#include "cascade/AnalyticCascade.h"
+#include "cascade/SandiaDecayCascade.h"
+
 #include "InterSpec/PeakDef.h"
-#include "InterSpec/Integrate.h"
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/MaterialDB.h"
+#include "InterSpec/SumPeakUtils.h"
 #include "InterSpec/ReactionGamma.h"
 #include "InterSpec/PhysicalUnits.h"
+#include "InterSpec/UserLibrary.h"
 #include "InterSpec/ReferenceLineInfo.h"
 #include "InterSpec/ReferenceLinePredef.h"
+#include "InterSpec/CascadeSummingCalc.h"
 #include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/DetectorPeakResponse.h"
 #include "InterSpec/MassAttenuationTool.h"
 #include "InterSpec/GammaInteractionCalc.h"
+
+// Pre-computing transport just prints out `integral_energies` and `integral_values` to stdout;
+//  only used during development to regenerate those arrays.  At file scope so the conditional
+//  include below is legal (a #include inside a function body is not).
+#define PRE_COMPUTE_BACKGROUND_TRANSPORT 0
+#define USE_PRE_COMPUTED_BACKGROUND_LINE_TRANSPORT 1
+
+// Only that developer-only path needs the volumetric calculator's definition, so this (large)
+//  template header is pulled in just for it rather than for every build.
+#if( PRE_COMPUTE_BACKGROUND_TRANSPORT || !USE_PRE_COMPUTED_BACKGROUND_LINE_TRANSPORT )
+#include "InterSpec/GammaInteractionCalc_imp.hpp"
+#endif
 #include "InterSpec/PhysicalUnitsLocalized.h"
 
 
@@ -68,6 +96,8 @@ using namespace std;
  version 2: implemented 20221220 serializes just RefLineInput - you can then use this to generate ReferenceLineInfo
  */
 const int RefLineInput::sm_xmlSerializationVersion = 2;
+
+const char * const RefLineInput::sm_default_cascade_distance = "2.54 cm";
 
 
 namespace
@@ -88,13 +118,35 @@ std::shared_ptr<const std::map<std::string,ReferenceLinePredef::NucMix>> sm_nuc_
 /** Also protected by `sm_nuc_mix_mutex`; is only created once, and never freed or changed until program termination. */
 std::shared_ptr<const std::map<std::string,ReferenceLinePredef::CustomSrcLines>> sm_custom_lines;
 
-/** RIght now we will only hold info about fission files in memory - we wont hold fission data in memory.
- Maybe once things are working fully, and useful, could it be useful to do this.
+/** Struct to hold info from each line of `data/fission_yields/u235_independent_fy.csv` and similar */
+struct NuclideYield
+{
+  const SandiaDecay::Nuclide *nuclide = nullptr;
+  double thermal_yield = 0.0;
+  double fast_yield = 0.0;
+  double fourteen_MeV_yield = 0.0;
+  double spontaneous_yield = 0.0;
+};//struct NuclideYield
+
+
+/** Holds info about a fission yield data file and lazily-loaded parsed data.
+
+ All fields except `cached_yields` are set on creation in `load_custom_nuc_mixes()`.
+ `cached_yields` is lazily populated on first access, protected by `sm_nuc_mix_mutex`.
  */
 struct FissionDataSrcFile
 {
-  const SandiaDecay::Nuclide *nuclide;
+  const SandiaDecay::Nuclide *nuclide = nullptr;
   std::string filepath;
+
+  // Set during load_custom_nuc_mixes() by reading just the CSV header
+  bool has_thermal = false;
+  bool has_fast = false;
+  bool has_14mev = false;
+  bool has_spontaneous = false;
+
+  // Lazily populated on first access; protected by sm_nuc_mix_mutex
+  std::shared_ptr<const std::vector<NuclideYield>> cached_yields;
 };//struct FissionDataSrcFile
 
 /** Also protected by `sm_nuc_mix_mutex`; is only created once, and never freed or changed until program termination. */
@@ -129,28 +181,57 @@ void load_custom_nuc_mixes()
   
   ReferenceLinePredef::load_ref_line_file( add_lines_path, *nuc_mixes, *custom_lines, nullptr );
   
-#if( BUILD_AS_ELECTRON_APP || IOS || ANDROID || BUILD_AS_OSX_APP || BUILD_AS_LOCAL_SERVER || BUILD_AS_WX_WIDGETS_APP || BUILD_AS_UNIT_TEST_SUITE )
-  
-  string user_data_dir;
-  
-  // `InterSpec::writableDataDirectory()` will throw if it hasnt been set.
-  //  - e.g., in testing or batch mode
+  // The user's and packages' sources over InterSpec's own (`ref_lines/*.xml`, and the older single
+  //  `add_ref_line.xml` in the user data folder): each name from the file UserLibrary::resolve picks
+  //  (the user's choice, else the user's own over a package's over InterSpec's).  Disabled files,
+  //  and package files needing a newer InterSpec, are left out by UserLibrary::items.
   try
   {
-    user_data_dir = InterSpec::writableDataDirectory();
-  }catch( std::exception & )
+    const vector<UserLibrary::Item> items = UserLibrary::items( "ref_lines" );
+    map<string,pair<map<string,ReferenceLinePredef::NucMix>,map<string,ReferenceLinePredef::CustomSrcLines>>> per_file;
+    map<string,string> names;  //the loader's (normalized) key -> the name as written, which UserLibrary uses
+    for( const UserLibrary::Item &item : items )
+    {
+      if( item.source.kind == UserLibrary::SourceKind::BuiltIn )
+        continue;
+      try
+      {
+        auto &file_maps = per_file[item.found.path];
+        ReferenceLinePredef::load_ref_line_file( item.found.path, file_maps.first, file_maps.second, nullptr );
+        for( const auto &m : file_maps.first )
+          names[m.first] = m.second.m_name.empty() ? m.first : m.second.m_name;
+        for( const auto &l : file_maps.second )
+          names[l.first] = l.second.m_name.empty() ? l.first : l.second.m_name;
+      }catch( std::exception &e )
+      {
+        cerr << "Failed to load reference lines from '" << item.found.path << "': " << e.what() << endl;
+        per_file.erase( item.found.path );
+      }
+    }//for( loop over reference-line files )
+
+    for( const pair<const string,string> &name : names )
+    {
+      const string &key = name.first;
+      const optional<UserLibrary::Item> chosen = UserLibrary::resolve( "ref_lines", name.second, items );
+      if( !chosen || (chosen->source.kind == UserLibrary::SourceKind::BuiltIn) )
+        continue;  //InterSpec's own, already loaded
+      const auto file_maps = per_file.find( chosen->found.path );
+      if( file_maps == end(per_file) )
+        continue;
+
+      nuc_mixes->erase( key );
+      custom_lines->erase( key );
+      const auto mix = file_maps->second.first.find( key );
+      if( mix != end(file_maps->second.first) )
+        (*nuc_mixes)[key] = mix->second;
+      const auto lines = file_maps->second.second.find( key );
+      if( lines != end(file_maps->second.second) )
+        (*custom_lines)[key] = lines->second;
+    }//for( loop over names )
+  }catch( std::exception &e )
   {
-  }//try / catch
-  
-  if( !user_data_dir.empty() )
-  {
-    const string custom_lines_path = SpecUtils::append_path( user_data_dir, "add_ref_line.xml" );
-    
-    // Any duplicate names, will overwrite what comes with InterSpec
-    if( SpecUtils::is_file( custom_lines_path ) )
-      ReferenceLinePredef::load_ref_line_file( custom_lines_path, *nuc_mixes, *custom_lines, nullptr );
-  }//if( !user_data_dir.empty() )
-#endif
+    cerr << "Failed to load user and package reference lines: " << e.what() << endl;
+  }
   
   // Look for fission data
   auto fission_products = make_shared<vector<FissionDataSrcFile>>();
@@ -177,9 +258,35 @@ void load_custom_nuc_mixes()
       assert( nuc ); //Not a coding problem necassarily, but perhaps an eroneously named file?
       if( nuc )
       {
+        // Scan just the CSV header to determine which yield types are available
+        bool has_thermal = false, has_fast = false, has_14mev = false, has_spontaneous = false;
+        {
+          ifstream header_input( name_path.c_str() );
+          string line;
+          while( SpecUtils::safe_get_line( header_input, line, 16384 ) )
+          {
+            SpecUtils::trim( line );
+            if( line.empty() || line[0] == '#' )
+              continue;
+
+            SpecUtils::to_lower_ascii( line );
+            SpecUtils::ireplace_all( line, "_", " " );
+
+            has_thermal = (line.find( "independent thermal fy" ) != string::npos);
+            has_fast = (line.find( "independent fast fy" ) != string::npos);
+            has_14mev = (line.find( "independent 14mev fy" ) != string::npos);
+            has_spontaneous = (line.find( "independent spontaneous fy" ) != string::npos);
+            break;
+          }//while( get header line )
+        }
+
         FissionDataSrcFile d;
         d.nuclide = nuc;
         d.filepath = name_path;
+        d.has_thermal = has_thermal;
+        d.has_fast = has_fast;
+        d.has_14mev = has_14mev;
+        d.has_spontaneous = has_spontaneous;
         fission_products->push_back( std::move(d) );
       }else
       {
@@ -259,81 +366,69 @@ double ns_double_escape_sf( const double x )
 
 
 
-/** Struct to hold info from each line of `data/fission_yields/u235_independent_fy.csv` and simial */
-struct NuclideYield
-{
-  const SandiaDecay::Nuclide *nuclide = nullptr;
-  double thermal_yield = 0.0;
-  double fast_yield = 0.0;
-  double fourteen_MeV_yield = 0.0;
-};//struct NuclideYield
-
 shared_ptr<const vector<NuclideYield>> fission_nuclide_info( const SandiaDecay::Nuclide *nuclide )
 {
   const SandiaDecay::SandiaDecayDataBase *db = DecayDataBaseServer::database();
   if( !db )
     throw runtime_error( "Couldnt open decay database" );
-  
+
   if( !nuclide )
     throw runtime_error( "No nuclide specified to get fission product info for." );
-  
-  static std::mutex s_cached_yields_mutex;
-  static std::map<const SandiaDecay::Nuclide *,shared_ptr<const vector<NuclideYield>>> s_cached_yields;
-  
-  {// Begin lock on `s_cached_yields_mutex`
-    std::lock_guard<std::mutex> lock( s_cached_yields_mutex );
-    
-    auto pos = s_cached_yields.find( nuclide );
-    if( (pos != end(s_cached_yields)) && pos->second )
-      return pos->second;
-  }// End lock on `s_cached_yields_mutex`
-  
-  
-  // Now find the filename for the datafile, from where we had cached this in memory
+
+  // Find the FissionDataSrcFile entry and check/return cached data, all under sm_nuc_mix_mutex
   string filename;
+  FissionDataSrcFile *src_entry = nullptr;
+
   {// begin lock on sm_nuc_mix_mutex
     std::lock_guard<std::mutex> lock( sm_nuc_mix_mutex );
-    
-    if( !sm_have_tried_init ) // If we havent cahced to memory yet, do it now
+
+    if( !sm_have_tried_init )
       load_custom_nuc_mixes();
-    
+
     assert( sm_fission_products );
-    
+
     if( !sm_fission_products )
       throw runtime_error( "Fission products not initialized" ); //shouldnt happen
-    
-    for( const FissionDataSrcFile &src : *sm_fission_products )
+
+    for( FissionDataSrcFile &src : *sm_fission_products )
     {
       if( src.nuclide == nuclide )
+      {
+        if( src.cached_yields )
+          return src.cached_yields;
+
+        src_entry = &src;
         filename = src.filepath;
+        break;
+      }
     }
   }// end lock on sm_nuc_mix_mutex
-  
+
   if( filename.empty() )
     throw runtime_error( "Could not find fission product data for " + nuclide->symbol + "." );
-  
+
 #ifdef _WIN32
   const std::wstring wfilename = SpecUtils::convert_from_utf8_to_utf16(filename);
   ifstream input( filename.c_str() );
 #else
   ifstream input( filename.c_str() );
 #endif
-  
+
   if( !input.is_open() )
     throw runtime_error( "Unable to open fission yield file '" + filename + "'" );
-  
+
   auto fission_yields = make_shared<vector<NuclideYield>>();
-  
+
   try
   {
     string line;
     int line_num = 0;
     int progeny_el_index = -1, progeny_A_index = -1, progeny_level_index = -1;
-    int fy_thermal_index = -1, fy_fast_index = -1, fy_14MeV_index = -1;
-    
-    
+    int fy_thermal_index = -1, fy_fast_index = -1, fy_14MeV_index = -1, fy_spont_index = -1;
+
+
     const double min_halflife = 60*SandiaDecay::second;
-    
+
     while( SpecUtils::safe_get_line(input, line, 16384) )
     {
       if( line.size() > 16380 )
@@ -342,80 +437,131 @@ shared_ptr<const vector<NuclideYield>> fission_nuclide_info( const SandiaDecay::
                             + " is longer than max allowed length of 16380 characters;"
                             " not reading in file." );
       }
-      
+
       ++line_num;
-      
+
       SpecUtils::trim( line );
       if( line.empty() || line[0]=='#' )
         continue;
-      
+
       vector<string> fields;
       SpecUtils::split_no_delim_compress( fields, line, "," );
-      
+
       if( fields.size() < 2 )
         continue;
-      
+
       for( string &field : fields )
       {
         SpecUtils::trim( field );
         SpecUtils::to_lower_ascii( field );
         SpecUtils::ireplace_all( field, "_", " " );
       }
-      
+
       if( progeny_el_index < 0 )
       {
-        auto index_of_field = [&fields,&line]( string val ) -> int {
+        auto index_of_field = [&fields,&line]( const string &val ) -> int {
           auto pos = std::find( begin(fields), end(fields), val );
           if( pos == end(fields) )
             throw runtime_error( "Failed to find header value '" + val + "', in line '" + line + "'" );
-          
+
           return static_cast<int>( pos - begin(fields) );
         };//index_of_field(...)
-        
+
+        auto optional_index_of_field = [&fields]( const string &val ) -> int {
+          auto pos = std::find( begin(fields), end(fields), val );
+          return (pos == end(fields)) ? -1 : static_cast<int>( pos - begin(fields) );
+        };//optional_index_of_field(...)
+
         progeny_el_index = index_of_field( "element daughter" );
         progeny_A_index = index_of_field( "a daughter" );
         progeny_level_index = index_of_field( "daughter level idx" );
-        fy_thermal_index = index_of_field( "independent thermal fy" );
-        fy_fast_index = index_of_field( "independent fast fy" );
-        fy_14MeV_index = index_of_field( "independent 14mev fy" );
-        
+        fy_thermal_index = optional_index_of_field( "independent thermal fy" );
+        fy_fast_index = optional_index_of_field( "independent fast fy" );
+        fy_14MeV_index = optional_index_of_field( "independent 14mev fy" );
+        fy_spont_index = optional_index_of_field( "independent spontaneous fy" );
+
+        if( (fy_thermal_index < 0) && (fy_fast_index < 0)
+           && (fy_14MeV_index < 0) && (fy_spont_index < 0) )
+        {
+          throw runtime_error( "Did not find any independent fission-yield columns in header line '" + line + "'" );
+        }
+
         continue;
       }//if( progeny_el_index < 0 )
-      
-      
-      if( (fields.size() < progeny_el_index) || (fields.size() < progeny_A_index)
-         || (fields.size() < progeny_level_index) || (fields.size() < fy_thermal_index)
-         || (fields.size() < fy_fast_index) || (fields.size() < fy_14MeV_index) )
+
+
+      auto field_missing = [&fields]( const int index ) -> bool {
+        return (index >= 0) && (static_cast<size_t>(index) >= fields.size());
+      };
+
+      if( field_missing(progeny_el_index) || field_missing(progeny_A_index)
+         || field_missing(progeny_level_index) || field_missing(fy_thermal_index)
+         || field_missing(fy_fast_index) || field_missing(fy_14MeV_index)
+         || field_missing(fy_spont_index) )
       {
         throw runtime_error( "Fewer fields (" + std::to_string(fields.size()) + ")"
                             " than expected on line " + std::to_string(line_num) );
       }
-      
+
       string label = fields[progeny_el_index] + fields[progeny_A_index];
       int level = 0;
       if( !(stringstream(fields[progeny_level_index]) >> level) )
       {
         cout << "Failed to convert level '" << fields[progeny_level_index] << "' to int." << endl;
       }
-      
+
       // TODO: figure out exactly what level corresponded to, in terms of meta-stable state.
       if( level > 0 )
       {
         label += "m";
-        if( level > 1 )
-          cout << label << " has level=" << level << endl;
+#if PERFORM_DEVELOPER_CHECKS
+        //if( level > 1 )
+        //  cout << label << " has level=" << level << endl;
+#endif
       }//if( level > 0 )
-      
+
       const SandiaDecay::Nuclide * const nuc = db->nuclide(label);
       if( !nuc )
       {
-        cerr << "Failed to get nuc '" << label << "' from decay database - skipping." << endl;
+#if PERFORM_DEVELOPER_CHECKS
+        // Isotopes that are known to be missing from the SandiaDecay database
+        const std::string known_missing_isotopes[] = {
+          "ag124m", "ag131", "ag132", "ag133", "as74m", "as84m", "as93", "as94",
+          "ba153", "ba154", "ba155", "ba156", "br100", "br86m", "br99", "cd129m",
+          "cd133", "cd134", "cd135", "cd136", "ce156", "ce157", "ce158", "ce159",
+          "ce160", "ce161", "ce162", "co77", "co78", "co79", "cr67", "cr69", "cr70",
+          "cr71", "cs152", "cs153", "cs154", "cu83", "cu84", "dy171", "dy172",
+          "dy173", "er176", "er177", "eu166", "eu167", "eu168", "eu169", "eu170",
+          "eu171", "eu172", "fe75", "fe76", "ga72m", "ga88", "ga89", "gd167",
+          "gd168", "gd169", "gd170", "gd171", "gd172", "ge91", "ge92", "ho173",
+          "ho174", "ho175", "i143", "i146", "i147", "i148", "i149", "in133m",
+          "in136", "in137", "in138", "in139", "kr102", "la154", "la155", "la156",
+          "la157", "la158", "la159", "lu179m", "mn62m", "mn71", "mn72", "mn73",
+          "mo117", "mo118", "nd159", "nd160", "nd161", "nd162", "nd163", "nd164",
+          "nd165", "nd166", "ni69m", "ni80", "ni81", "ni82", "pd125", "pd127",
+          "pd129", "pd130", "pd131", "pm160", "pm161", "pm162", "pm163", "pm164",
+          "pm165", "pm166", "pm167", "pm168", "pr156", "pr157", "pr158", "pr159",
+          "pr160", "pr161", "pr162", "pr163", "rb104", "rb105", "rb83m", "rh109m",
+          "rh125", "ru109m", "sb141", "sb142", "sb143", "sb144", "se85m", "se95",
+          "se96", "se97", "sm163", "sm164", "sm165", "sm166", "sm167", "sm168",
+          "sm169", "sm170", "sm171", "sn139", "sn140", "sn141", "sr108", "sr109",
+          "tb162m", "tb169", "tb170", "tb171", "tb172", "tc121", "te141", "te144",
+          "te145", "te146", "tm166m", "tm178", "tm179", "v67", "v68", "xe143m",
+          "xe149", "xe150", "xe151", "y110", "y111", "yb181", "zn85", "zn86",
+          "zn87", "zr113"
+        };
+
+        const std::string *begin = std::begin( known_missing_isotopes );
+        const std::string *end = std::end( known_missing_isotopes );
+        if( std::find( begin, end, label ) == end )
+          cerr << "Failed to get nuc '" << label << "' from decay database - skipping." << endl;
+#endif
         continue;
       }
-      
+
       if( nuc->isStable() )
         continue;
-      
+
       const vector<const SandiaDecay::Nuclide *> kids = nuc->descendants();
       double max_hl = nuc->halfLife;
       for( const SandiaDecay::Nuclide *kid : kids )
@@ -423,68 +569,66 @@ shared_ptr<const vector<NuclideYield>> fission_nuclide_info( const SandiaDecay::
         if( !kid->isStable() )
           max_hl = std::max( max_hl, kid->halfLife );
       }
-      
+
       if( max_hl < min_halflife )
         continue;
-      
+
       NuclideYield yield;
       yield.nuclide = nuc;
-      
+
       auto get_yield = [&line_num]( const string &strval, double &val ){
         if( !strval.empty() && !SpecUtils::parse_double(strval.c_str(), strval.size(), val ) )
           throw runtime_error( "Failed to convert '" + strval
                               + "' to fission yield; line " + std::to_string(line_num) );
       };//get_yield lambda
-      
-      get_yield( fields[fy_thermal_index], yield.thermal_yield );
-      get_yield( fields[fy_fast_index], yield.fast_yield );
-      get_yield( fields[fy_14MeV_index], yield.fourteen_MeV_yield );
-      
-      const double max_yield = std::max( yield.fourteen_MeV_yield,
-                                        std::max(yield.thermal_yield, yield.fast_yield) );
+
+      if( fy_thermal_index >= 0 )
+        get_yield( fields[fy_thermal_index], yield.thermal_yield );
+      if( fy_fast_index >= 0 )
+        get_yield( fields[fy_fast_index], yield.fast_yield );
+      if( fy_14MeV_index >= 0 )
+        get_yield( fields[fy_14MeV_index], yield.fourteen_MeV_yield );
+      if( fy_spont_index >= 0 )
+        get_yield( fields[fy_spont_index], yield.spontaneous_yield );
+
+      const double max_yield = std::max( yield.spontaneous_yield,
+                                        std::max( yield.fourteen_MeV_yield,
+                                                 std::max(yield.thermal_yield, yield.fast_yield) ) );
       if( max_yield <= 0.0 )
         continue;
-      
+
       fission_yields->emplace_back( std::move(yield) );
     }//while( SpecUtils::safe_get_line(input, line) )
   }catch( std::exception &e )
   {
     throw runtime_error( "Failed to parse fission file '" + filename + "': " + string(e.what()) );
   }//try / catch to parse file
-  
+
   std::sort( begin(*fission_yields), end(*fission_yields),
             []( const NuclideYield &lhs, const NuclideYield &rhs ) -> bool {
-    return lhs.fast_yield > rhs.fast_yield;
+    const double lhs_max = std::max( lhs.spontaneous_yield,
+                                    std::max( lhs.fourteen_MeV_yield,
+                                             std::max(lhs.thermal_yield, lhs.fast_yield) ) );
+    const double rhs_max = std::max( rhs.spontaneous_yield,
+                                    std::max( rhs.fourteen_MeV_yield,
+                                             std::max(rhs.thermal_yield, rhs.fast_yield) ) );
+    return lhs_max > rhs_max;
   } );
-  
-  
-  // Update our cache with these results.
+
+
+  // Cache results in the FissionDataSrcFile entry
   {
-    std::lock_guard<std::mutex> lock( s_cached_yields_mutex );
-    s_cached_yields[nuclide] = fission_yields;
+    std::lock_guard<std::mutex> lock( sm_nuc_mix_mutex );
+    if( src_entry )
+      src_entry->cached_yields = fission_yields;
   }
-  
+
   return fission_yields;
 }//vector<NuclideYield> fission_nuclide_info( const SandiaDecay::Nuclide *nuclide )
 
 
-/** Holds information for a sinlge gamma/x-ray line, resulting from the fission decay chain. */
-struct FissionLine
-{
-  const SandiaDecay::Nuclide *parent = nullptr;
-  const SandiaDecay::Transition * transition = nullptr;
-  SandiaDecay::ProductType particle_type;
-  double energy;
-  double relative_amplitude;
-};//struct FissionLine
+}//namespace (closed temporarily so fission_photons(...) has external linkage)
 
-
-enum class FissionType
-{
-  Thermal,
-  FourteenMeV,
-  Fast
-};
 
 std::shared_ptr<const vector<FissionLine>> fission_photons( const SandiaDecay::Nuclide *nuc, const FissionType type,
                                                              const double irradiation_time_seconds, const double cool_off_time )
@@ -514,218 +658,257 @@ std::shared_ptr<const vector<FissionLine>> fission_photons( const SandiaDecay::N
   if( !fission_yields )
     throw std::logic_error( "fission_nuclide_info returned nullptr." );
   
-  // We will have the max-buildup nuclide, buildup by ~1 uCi per second (about 86mCi per day,
-  //  or 31 Ci per year)
-  double num_atoms_mult_cs137 = std::numeric_limits<double>::max();
-  double num_atoms_mult_all = std::numeric_limits<double>::max();
+  auto fission_yield_for_type = [type]( const NuclideYield &n ) -> double {
+    switch( type )
+    {
+      case FissionType::Thermal:     return n.thermal_yield;
+      case FissionType::FourteenMeV: return n.fourteen_MeV_yield;
+      case FissionType::Fast:        return n.fast_yield;
+      case FissionType::Spontaneous: return n.spontaneous_yield;
+    }//switch( type )
+    
+    assert( 0 );
+    return 0.0;
+  };//fission_yield_for_type(...)
   
-  const SandiaDecay::SandiaDecayDataBase *db = DecayDataBaseServer::database();
-  const SandiaDecay::Nuclide *cs137 = db->nuclide( "Cs137" );
-  assert( cs137 );
+  auto fission_type_str = [type]() -> const char * {
+    switch( type )
+    {
+      case FissionType::Thermal:     return "thermal";
+      case FissionType::FourteenMeV: return "14 MeV";
+      case FissionType::Fast:        return "fast";
+      case FissionType::Spontaneous: return "spontaneous";
+    }
+    
+    assert( 0 );
+    return "unknown";
+  };//fission_type_str(...)
   
   size_t num_nucs_with_yield = 0.0;
   for( const NuclideYield &n : *fission_yields )
   {
-    double yield = 0.0;
-    switch( type )
-    {
-      case FissionType::Thermal:     yield = n.thermal_yield;      break;
-      case FissionType::FourteenMeV: yield = n.fourteen_MeV_yield; break;
-      case FissionType::Fast:        yield = n.fast_yield;         break;
-    }
+    const double yield = fission_yield_for_type( n );
     
     assert( yield >= 0.0 );
     assert( !IsInf(yield) && !IsNan(yield) );
     
     if( (yield <= 0) || IsInf(yield) || IsNan(yield) )
       continue;
-    
-    if( n.nuclide && (n.nuclide == cs137) )
-    {
-      const double num_atoms_in_uCi = n.nuclide->activityToNumAtoms( 1.0E-6*SandiaDecay::Ci );
-      num_atoms_mult_cs137 = num_atoms_in_uCi / yield;
-    }
-    
-    if( n.nuclide->halfLife > 60*SandiaDecay::second )
-    {
-      const double num_atoms_in_uCi = n.nuclide->activityToNumAtoms( 1.0E-6*SandiaDecay::Ci );
-      num_atoms_mult_all = std::min( num_atoms_mult_all, num_atoms_in_uCi / yield );
-    }
-    
+
     num_nucs_with_yield += 1;
   }//for( const NuclideYield &n : fission_yields )
   
   
   if( !num_nucs_with_yield )
   {
-    string error_msg = nuc->symbol + " does not have any ";
-    switch( type )
-    {
-      case FissionType::Thermal:     error_msg += "thermal"; break;
-      case FissionType::FourteenMeV: error_msg += "14 MeV";  break;
-      case FissionType::Fast:        error_msg += "fast";    break;
-    }
-    error_msg += " fission yields.";
-    throw runtime_error( error_msg );
+    throw runtime_error( nuc->symbol + " does not have any "
+                         + string(fission_type_str()) + " fission yields." );
   }//if( !num_nucs_with_yield )
   
   
-  assert( num_atoms_mult_all != std::numeric_limits<double>::max() );
-  assert( num_atoms_mult_cs137 != std::numeric_limits<double>::max() );
-  assert( num_atoms_mult_all > 0.0 );
-  assert( num_atoms_mult_cs137 > 0.0 );
-  if( (num_atoms_mult_cs137 == std::numeric_limits<double>::max())
-     || (num_atoms_mult_cs137 <= 0.0)
-     || IsInf(num_atoms_mult_cs137)
-     || IsNan(num_atoms_mult_cs137) )
-  {
-    num_atoms_mult_cs137 = num_atoms_mult_all;
-  }
+  vector<SandiaDecay::NuclideActivityPair> final_activities;
+  double activity_norm_divisor = 1.0;
   
-  SandiaDecay::NuclideMixture ager;
-  for( const auto &n : *fission_yields )
+  if( type == FissionType::Spontaneous )
   {
-    double yield = 0.0;
-    switch( type )
+    double sf_branch_ratio = 0.0;
+    for( const SandiaDecay::Transition * const trans : nuc->decaysToChildren )
     {
-      case FissionType::Thermal:     yield = n.thermal_yield;      break;
-      case FissionType::FourteenMeV: yield = n.fourteen_MeV_yield; break;
-      case FissionType::Fast:        yield = n.fast_yield;         break;
+      if( trans && (trans->mode == SandiaDecay::DecayMode::SpontaneousFissionDecay) )
+        sf_branch_ratio += trans->branchRatio;
     }
     
-    ager.addAgedNuclideByNumAtoms(n.nuclide, yield*num_atoms_mult_cs137, 0.0 );
-  }//for( const auto &n : *fission_yields )
-  
-  // Now we will crate a mixture that will represent, for its t=0, the end of
-  //  build up, and after the looping over all the time steps, it will have
-  //  all the information we want.
-  SandiaDecay::NuclideMixture mixture;
-  
-  // This integration is very niave, and could be greatly improved.
-  //  However, informal checks show for irradiation time of months, and common
-  //  neutron activation products in metals, accuracy and numeric error didn't
-  //  become notable issues (checked smaller time deltas, as well as using 128 bit,
-  //  instead of 64 bit internal precisions in SandiaDecay, as well as exact
-  //  expectations).
-  auto do_integrate = [&mixture, &ager, irradiation_time_seconds]( double start_time,
-                                                                  const double end_integration_time, const double dt ) {
-    for( ; start_time < end_integration_time; start_time += dt )
+    if( sf_branch_ratio <= 0.0 )
+      throw runtime_error( nuc->symbol + " does not have a spontaneous fission branch in decay data." );
+    
+    const double source_age = std::max( 0.0, cool_off_time );
+    const double lambda = nuc->decayConstant();
+    const double initial_parent_activity = 1.0 * SandiaDecay::becquerel;
+    
+    SandiaDecay::NuclideMixture ager;
+    for( const NuclideYield &n : *fission_yields )
     {
-      const double end_time = std::min( start_time + dt, end_integration_time );
-      const double this_dt = end_time - start_time;
-      const double mid_time = 0.5*(start_time + end_time);
-      const double time_until_irad_end = irradiation_time_seconds - mid_time;
+      const double yield = fission_yield_for_type( n );
+      if( (yield <= 0.0) || IsInf(yield) || IsNan(yield) )
+        continue;
       
-      // Get the number of atoms, for all activation products, and their progeny, we expect
-      //  at the end of buildup time.
-      const vector<SandiaDecay::NuclideNumAtomsPair> num_atoms = ager.numAtoms( time_until_irad_end );
-      for( size_t index = 0; index < num_atoms.size(); ++index )
+      ager.addAgedNuclideByNumAtoms( n.nuclide, yield, 0.0 );
+    }//for( const NuclideYield &n : *fission_yields )
+    
+    SandiaDecay::NuclideMixture mixture;
+    if( source_age > 0.0 )
+    {
+      // Integrate with non-uniform timesteps: coarser for old fissions and finer near "now",
+      // where short-lived products can dominate the observed spectrum.
+      // Each interval uses a 2-point Gauss-Legendre rule for better accuracy than midpoint.
+      // Note: the calculates gamma intensities are for at the end of the aging interval (i.e., when the spectrum was taken)
+      const double min_dt = 0.1 * PhysicalUnits::second;
+      const double frac_step = 0.06; //fraction of remaining time-until-now per interval
+      const size_t max_steps = 1200;
+      size_t num_steps = 0;
+      
+      double tau_hi = source_age; // "time until now" at start of interval
+      while( (tau_hi > 0.0) && (num_steps < max_steps) )
       {
-        const SandiaDecay::NuclideNumAtomsPair &nuc_num = num_atoms[index];
-        mixture.addNuclideByAbundance( nuc_num.nuclide, (this_dt / irradiation_time_seconds)*nuc_num.numAtoms );
-      }
-    }//for( loop over buildup time )
-  };//do_integrate lambda
-  
-  // Define how many seconds each time-step should be.
-  //  A smaller time step should be more accurate, but you should take into account the
-  //  half-lives of the nuclides you care about are.
-  const int num_irad_steps = 200; //chosen arbitrarily
-  const double time_delta = irradiation_time_seconds / num_irad_steps;
-  
-  // We do a very niave integration at the half-poin of each time integral - but if that
-  //  half-timestep is compible to the half-lives we care about, as indicated by cool off time,
-  //  then we can do a finer-stepped integration the last little bit of the integral, so the
-  //  answer will be more accurate, especially for short-lived isotope
-  //  TODO: this is only a very niave decision of what interval to use for finer integration - should revist
-  double initial_end_time = irradiation_time_seconds;
-  if( cool_off_time > 0.0 && cool_off_time < time_delta )
-    initial_end_time -= cool_off_time;
-  else if( cool_off_time < 5*time_delta )
-    initial_end_time -= 5*time_delta;
-  
-  do_integrate( 0.0, initial_end_time, time_delta );
-  if( initial_end_time != irradiation_time_seconds )
+        const double dt = std::max( min_dt, frac_step * tau_hi );
+        const double tau_lo = std::max( 0.0, tau_hi - dt );
+        
+        const double start_time = source_age - tau_hi;
+        const double end_time = source_age - tau_lo;
+        const double this_dt = end_time - start_time;
+        const double mid_time = 0.5 * (start_time + end_time);
+        const double gl_offset = (0.5 * this_dt) / std::sqrt( 3.0 );
+        const double sample_times[2] = { mid_time - gl_offset, mid_time + gl_offset };
+        
+        for( size_t sample_index = 0; sample_index < 2; ++sample_index )
+        {
+          const double sample_time = sample_times[sample_index];
+          const double time_until_now = source_age - sample_time;
+          const double parent_activity = initial_parent_activity * std::exp( -lambda * sample_time );
+          const double fission_rate = sf_branch_ratio * parent_activity;
+          const double sample_weight = 0.5 * this_dt; // (b-a)/2 for each GL2 sample
+          
+          const vector<SandiaDecay::NuclideNumAtomsPair> num_atoms = ager.numAtoms( time_until_now );
+          for( const SandiaDecay::NuclideNumAtomsPair &nuc_num : num_atoms )
+            mixture.addNuclideByAbundance( nuc_num.nuclide, sample_weight * fission_rate * nuc_num.numAtoms );
+        }//for( size_t sample_index = 0; sample_index < 2; ++sample_index )
+        
+        tau_hi = tau_lo;
+        ++num_steps;
+      }//while( (tau_hi > 0.0) && (num_steps < max_steps) )
+      
+      if( tau_hi > 0.0 )
+      {
+        // Safety fallback for extremely large ages: do one final midpoint step.
+        const double this_dt = tau_hi;
+        const double mid_time = source_age - 0.5 * tau_hi;
+        const double time_until_now = source_age - mid_time;
+        const double parent_activity = initial_parent_activity * std::exp( -lambda * mid_time );
+        const double fission_rate = sf_branch_ratio * parent_activity;
+        const vector<SandiaDecay::NuclideNumAtomsPair> num_atoms = ager.numAtoms( time_until_now );
+        for( const SandiaDecay::NuclideNumAtomsPair &nuc_num : num_atoms )
+          mixture.addNuclideByAbundance( nuc_num.nuclide, this_dt * fission_rate * nuc_num.numAtoms );
+      }//if( tau_hi > 0.0 )
+    }//if( source_age > 0.0 )
+    
+    final_activities = mixture.activity( 0.0 );
+    const double parent_activity_now = initial_parent_activity * std::exp( -lambda * source_age );
+    activity_norm_divisor = std::max( parent_activity_now, 1.0E-24 * SandiaDecay::becquerel );
+  }else
   {
-    const double fine_time_delta = (irradiation_time_seconds - initial_end_time) / num_irad_steps;
-    do_integrate( initial_end_time, irradiation_time_seconds, fine_time_delta );
-  }
+    // We will have the max-buildup nuclide, buildup by ~1 uCi per second (about 86mCi per day,
+    //  or 31 Ci per year)
+    double num_atoms_mult_cs137 = std::numeric_limits<double>::max();
+    double num_atoms_mult_all = std::numeric_limits<double>::max();
+    
+    const SandiaDecay::SandiaDecayDataBase *db = DecayDataBaseServer::database();
+    const SandiaDecay::Nuclide *cs137 = db->nuclide( "Cs137" );
+    assert( cs137 );
+    
+    for( const NuclideYield &n : *fission_yields )
+    {
+      const double yield = fission_yield_for_type( n );
+      if( (yield <= 0.0) || IsInf(yield) || IsNan(yield) )
+        continue;
+      
+      if( n.nuclide && (n.nuclide == cs137) )
+      {
+        const double num_atoms_in_uCi = n.nuclide->activityToNumAtoms( 1.0E-6*SandiaDecay::Ci );
+        num_atoms_mult_cs137 = num_atoms_in_uCi / yield;
+      }
+      
+      if( n.nuclide->halfLife > 60*SandiaDecay::second )
+      {
+        const double num_atoms_in_uCi = n.nuclide->activityToNumAtoms( 1.0E-6*SandiaDecay::Ci );
+        num_atoms_mult_all = std::min( num_atoms_mult_all, num_atoms_in_uCi / yield );
+      }
+    }//for( const NuclideYield &n : *fission_yields )
+    
+    assert( num_atoms_mult_all != std::numeric_limits<double>::max() );
+    assert( num_atoms_mult_cs137 != std::numeric_limits<double>::max() );
+    assert( num_atoms_mult_all > 0.0 );
+    assert( num_atoms_mult_cs137 > 0.0 );
+    if( (num_atoms_mult_cs137 == std::numeric_limits<double>::max())
+       || (num_atoms_mult_cs137 <= 0.0)
+       || IsInf(num_atoms_mult_cs137)
+       || IsNan(num_atoms_mult_cs137) )
+    {
+      num_atoms_mult_cs137 = num_atoms_mult_all;
+    }
+    
+    SandiaDecay::NuclideMixture ager;
+    for( const NuclideYield &n : *fission_yields )
+    {
+      const double yield = fission_yield_for_type( n );
+      if( (yield <= 0.0) || IsInf(yield) || IsNan(yield) )
+        continue;
+      
+      ager.addAgedNuclideByNumAtoms( n.nuclide, yield*num_atoms_mult_cs137, 0.0 );
+    }//for( const NuclideYield &n : *fission_yields )
+    
+    // Now we will crate a mixture that will represent, for its t=0, the end of
+    //  build up, and after the looping over all the time steps, it will have
+    //  all the information we want.
+    SandiaDecay::NuclideMixture mixture;
+    
+    // This integration is very niave, and could be greatly improved.
+    //  However, informal checks show for irradiation time of months, and common
+    //  neutron activation products in metals, accuracy and numeric error didn't
+    //  become notable issues (checked smaller time deltas, as well as using 128 bit,
+    //  instead of 64 bit internal precisions in SandiaDecay, as well as exact
+    //  expectations).
+    auto do_integrate = [&mixture, &ager, irradiation_time_seconds]( double start_time,
+                                                                    const double end_integration_time, const double dt ) {
+      for( ; start_time < end_integration_time; start_time += dt )
+      {
+        const double end_time = std::min( start_time + dt, end_integration_time );
+        const double this_dt = end_time - start_time;
+        const double mid_time = 0.5*(start_time + end_time);
+        const double time_until_irad_end = irradiation_time_seconds - mid_time;
+        
+        // Get the number of atoms, for all activation products, and their progeny, we expect
+        //  at the end of buildup time.
+        const vector<SandiaDecay::NuclideNumAtomsPair> num_atoms = ager.numAtoms( time_until_irad_end );
+        for( const SandiaDecay::NuclideNumAtomsPair &nuc_num : num_atoms )
+          mixture.addNuclideByAbundance( nuc_num.nuclide, (this_dt / irradiation_time_seconds)*nuc_num.numAtoms );
+      }//for( loop over buildup time )
+    };//do_integrate lambda
+    
+    // Define how many seconds each time-step should be.
+    //  A smaller time step should be more accurate, but you should take into account the
+    //  half-lives of the nuclides you care about are.
+    const int num_irad_steps = 200; //chosen arbitrarily
+    const double time_delta = irradiation_time_seconds / num_irad_steps;
+    
+    // We do a very niave integration at the half-poin of each time integral - but if that
+    //  half-timestep is compible to the half-lives we care about, as indicated by cool off time,
+    //  then we can do a finer-stepped integration the last little bit of the integral, so the
+    //  answer will be more accurate, especially for short-lived isotope
+    //  TODO: this is only a very niave decision of what interval to use for finer integration - should revist
+    double initial_end_time = irradiation_time_seconds;
+    if( cool_off_time > 0.0 && cool_off_time < time_delta )
+      initial_end_time -= cool_off_time;
+    else if( cool_off_time < 5*time_delta )
+      initial_end_time -= 5*time_delta;
+    
+    do_integrate( 0.0, initial_end_time, time_delta );
+    if( initial_end_time != irradiation_time_seconds )
+    {
+      const double fine_time_delta = (irradiation_time_seconds - initial_end_time) / num_irad_steps;
+      do_integrate( initial_end_time, irradiation_time_seconds, fine_time_delta );
+    }
+    
+    final_activities = mixture.activity( cool_off_time );
+    activity_norm_divisor = 1.0;
+  }//if( type == FissionType::Spontaneous ) / else
   
-  
-  /*
-   vector<SandiaDecay::NuclideActivityPair> irrad_end_activities = mixture.activity( cool_off_time );
-   std::sort( begin(irrad_end_activities), end(irrad_end_activities),
-   []( const SandiaDecay::NuclideActivityPair &lhs, const SandiaDecay::NuclideActivityPair &rhs ) -> bool {
-   return lhs.activity > rhs.activity;
-   });
-   
-   cout << "At the end of irradiation, the activities are:\n";
-   for( size_t index = 0; index < irrad_end_activities.size() && (index < 100); ++index )
-   cout << "\t" << irrad_end_activities[index].nuclide->symbol
-   << ": " << irrad_end_activities[index].activity << " bq" << endl;
-   
-   vector<SandiaDecay::NuclideActivityPair> after_cool_off_activities = mixture.activity( cool_off_time );
-   std::sort( begin(after_cool_off_activities), end(after_cool_off_activities),
-   []( const SandiaDecay::NuclideActivityPair &lhs, const SandiaDecay::NuclideActivityPair &rhs ) -> bool {
-   return lhs.activity > rhs.activity;
-   });
-   
-   // Get the Cs137 activity
-   double cs137_act = 0.0;
-   const auto cs137 = db->nuclide( "Cs137" );
-   for( const SandiaDecay::NuclideActivityPair &nap : after_cool_off_activities )
-   {
-   if( nap.nuclide == cs137 )
-   {
-   cs137_act = nap.activity;
-   break;
-   }
-   }
-   assert( cs137_act != 0.0 );
-   
-   cout << "\n\nAfter cooling off for " << cool_off_time << " seconds the activities, relative to Cs137 are:\n";
-   for( size_t index = 0; index < after_cool_off_activities.size() && (index < 100); ++index )
-   {
-   cout << "\t" << after_cool_off_activities[index].nuclide->symbol
-   << ": " << after_cool_off_activities[index].activity/cs137_act << endl;
-   }
-   */
-  
-  // We expect A = A_0 * (1 - exp(-lamda * t_activation), so lets check things, but
-  //  please note that this is only a valid check if no other activation products
-  //  decay through the activation nuclide of interest.
-  /*
-   cout << endl << endl;
-   for( size_t index = 0; index < irrad_end_activities.size() && (index < 100); ++index )
-   {
-   const SandiaDecay::Nuclide * const output_nuc = irrad_end_activities[index].nuclide;
-   const double out_act = irrad_end_activities[index].activity;
-   for( size_t input_index = 0; input_index < nuclides_rates.size(); ++input_index )
-   {
-   const SandiaDecay::Nuclide * const input_nuc = nuclides_rates[input_index].first;
-   const double input_rate = nuclides_rates[input_index].second;
-   if( input_nuc != output_nuc )
-   continue;
-   
-   const double lambda = input_nuc->decayConstant();
-   const double expected_act = input_rate * (1.0 - exp( -lambda * irradiation_time_seconds) );
-   cout << "For " << input_nuc->symbol << " analytically expected " << expected_act
-   << " bq; our calculation is " << out_act << " bq" << endl;
-   }//for( loop over input nuclides )
-   }//for( loop over output nuclides )
-   */
-  
-  const vector<SandiaDecay::NuclideActivityPair> after_cool_off_activities
-  = mixture.activity( cool_off_time );
-  
-  double max_rel_amp = 0.0;
   vector<FissionLine> all_lines;
   
-  for( const auto &nap : after_cool_off_activities )
+  for( const SandiaDecay::NuclideActivityPair &nap : final_activities )
   {
-    const SandiaDecay::Nuclide * const nuc = nap.nuclide;
-    assert( nuc );
-    for( const SandiaDecay::Transition * const trans : nuc->decaysToChildren )
+    const SandiaDecay::Nuclide * const act_nuc = nap.nuclide;
+    assert( act_nuc );
+    for( const SandiaDecay::Transition * const trans : act_nuc->decaysToChildren )
     {
       for( const SandiaDecay::RadParticle &part : trans->products )
       {
@@ -741,15 +924,15 @@ std::shared_ptr<const vector<FissionLine>> fission_photons( const SandiaDecay::N
           case SandiaDecay::PositronParticle:
           {
             FissionLine line;
-            line.parent = nuc;
+            line.parent = act_nuc;
             line.transition = trans;
             line.particle_type = part.type;
             line.energy = part.energy;
-            line.relative_amplitude = part.intensity * trans->branchRatio * nap.activity;
+            line.relative_amplitude = part.intensity * trans->branchRatio
+                                    * nap.activity / activity_norm_divisor;
             if( part.type == SandiaDecay::PositronParticle )
               line.relative_amplitude *= 2.0;
             
-            max_rel_amp = std::max( max_rel_amp, line.relative_amplitude );
             all_lines.push_back( std::move(line) );
             break;
           }
@@ -816,6 +999,1053 @@ std::shared_ptr<const vector<FissionLine>> fission_photons( const SandiaDecay::N
   
   return keeper_lines;
 }//shared_ptr<vector<FissionLine>> fission_photons(...)
+
+
+bool parse_fission_source_text( const std::string &text, const SandiaDecay::Nuclide *&nuc_out,
+                                FissionType &type_out, double &buildup_out )
+{
+  // Input can be:
+  //   "Fission U238 Thermal, 1d buildup"    (induced-fission)
+  //   "Cf252 + Spontaneous Fission"          (spontaneous fission)
+  //   "Fission Cf252 Spontaneous"            (also supported)
+  if( !SpecUtils::icontains( text, "Fission" ) )
+    return false;
+
+  const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
+  if( !db )
+    return false;
+
+  string input_txt = text;
+  SpecUtils::ireplace_all( input_txt, "Fission", " " );
+  SpecUtils::ireplace_all( input_txt, "+", " " );
+  SpecUtils::ireplace_all( input_txt, "  ", " " );
+  SpecUtils::trim( input_txt );
+
+  FissionType type = FissionType::Thermal;
+  if( SpecUtils::icontains(input_txt, "Thermal") )
+  {
+    type = FissionType::Thermal;
+    SpecUtils::ireplace_all( input_txt, "Thermal", "" );
+  }else if( SpecUtils::icontains(input_txt, "Fast") )
+  {
+    type = FissionType::Fast;
+    SpecUtils::ireplace_all( input_txt, "Fast", "" );
+  }else if( SpecUtils::icontains(input_txt, "14 MeV")
+           || SpecUtils::icontains(input_txt, "14MeV")
+           || SpecUtils::icontains(input_txt, "14-MeV") )
+  {
+    type = FissionType::FourteenMeV;
+    SpecUtils::ireplace_all( input_txt, "14MeV", "" );
+    SpecUtils::ireplace_all( input_txt, "14 MeV", "" );
+    SpecUtils::ireplace_all( input_txt, "14-MeV", "" );
+  }else if( SpecUtils::icontains(input_txt, "Spontaneous") )
+  {
+    type = FissionType::Spontaneous;
+    SpecUtils::ireplace_all( input_txt, "Spontaneous", "" );
+  }else
+  {
+    return false;
+  }
+
+  SpecUtils::ireplace_all( input_txt, "buildup", "" );
+  SpecUtils::ireplace_all( input_txt, "build-up", "" );
+  SpecUtils::ireplace_all( input_txt, "  ", " " );
+  SpecUtils::trim( input_txt );
+
+  // Find the fissioning nuclide; it may be the whole remaining text, or one or two of its fields
+  vector<string> fields;
+  SpecUtils::split( fields, input_txt, ", " );
+
+  const SandiaDecay::Nuclide *nuc = db->nuclide( input_txt );
+  size_t nuc_field_end = 0;  //index one past the field(s) that made up the nuclide
+  for( size_t i = 0; !nuc && (i < fields.size()); ++i )
+  {
+    nuc = db->nuclide( fields[i] );
+    nuc_field_end = i + 1;
+    if( !nuc && ((i + 1) < fields.size()) )
+    {
+      nuc = db->nuclide( fields[i] + fields[i+1] );
+      nuc_field_end = i + 2;
+    }
+  }//for( loop over fields to find nuclide )
+
+  if( !nuc || (nuc->isomerNumber > 0) )
+    return false;
+
+  // Look for a buildup time in the remaining fields (e.g., "1d", "1 y", "3 days")
+  double buildup = 0.0;
+  if( type != FissionType::Spontaneous )
+  {
+    bool found_buildup = false;
+    for( size_t i = 0; !found_buildup && (i < fields.size()); ++i )
+    {
+      if( i < nuc_field_end )  //skip the field(s) that made up the nuclide (e.g., "Pu", "239")
+        continue;
+
+      const string &field = fields[i];
+      const char c = field.empty() ? ' ' : field[0];
+      if( field.empty() || (((c < '0') || (c > '9')) && (c != '.')) )
+        continue;
+
+      // Try two fields first (e.g., "3", "days"), since a bare number would be interpreted as seconds
+      for( const size_t nfields : {size_t(2), size_t(1)} )
+      {
+        if( found_buildup || ((i + nfields) > fields.size()) )
+          continue;
+
+        const string candidate = (nfields == 1) ? field : (field + fields[i+1]);
+        try
+        {
+          const double t = PhysicalUnits::stringToTimeDuration( candidate );
+          if( t >= 1.0*PhysicalUnits::second )
+          {
+            buildup = t;
+            found_buildup = true;
+          }
+        }catch( std::exception & )
+        {
+        }
+      }//for( try one or two fields )
+    }//for( loop over fields )
+  }//if( not spontaneous )
+
+  nuc_out = nuc;
+  type_out = type;
+  buildup_out = buildup;
+  return true;
+}//bool parse_fission_source_text(...)
+
+
+namespace
+{
+
+
+// A pure coincidence-sum reference line.  `e_c` is 0 for a two-photon sum.
+// `rate` is the absolute per-parent-decay detected rate (already activity weighted).
+ReferenceLineInfo::RefLine make_sum_ref_line( const SandiaDecay::Nuclide * const nuc,
+                                             const double e_a, const double e_b,
+                                             const double e_c, const double rate )
+{
+  ReferenceLineInfo::RefLine line;
+  line.m_energy = e_a + e_b + e_c;
+  line.m_decay_intensity = rate;
+  line.m_parent_nuclide = nuc;
+  line.m_particle_type = ReferenceLineInfo::RefLine::Particle::Gamma;
+  line.m_source_type = ReferenceLineInfo::RefLine::RefGammaType::CoincidenceSumPeak;
+  if( e_c <= 0.0 )
+  {
+    line.m_sum_energies[0] = static_cast<float>( std::min( e_a, e_b ) );
+    line.m_sum_energies[1] = static_cast<float>( std::max( e_a, e_b ) );
+  }
+
+  char buffer[128] = { '\0' };
+  if( e_c > 0.0 )
+    snprintf( buffer, sizeof(buffer), "Cascade sum %s (%.1f + %.1f + %.1f keV)",
+              nuc->symbol.c_str(), e_a, e_b, e_c );
+  else
+    snprintf( buffer, sizeof(buffer), "Cascade sum %s (%.1f + %.1f keV)",
+              nuc->symbol.c_str(), e_a, e_b );
+  line.m_decaystr = buffer;
+
+  return line;
+}//make_sum_ref_line(...)
+
+
+// ===================== True-coincidence (cascade) summing ====================
+//
+// Covers both halves of true-coincidence summing, for gamma-gamma, gamma-xray and
+// xray-xray coincidences plus gamma triples:
+//
+//   - summing-OUT, the loss from a real photopeak when a coincident photon also
+//     deposits, comes from the CeeLo engine (ceelo::compute_cascade_analytic),
+//     which is asked for one energy window per (cluster of) displayed line; and
+//   - summing-IN, the gain where coincident photons land together, is enumerated
+//     here from the cascade coincidence links.  A sum that falls on a displayed
+//     line makes that line taller; one that falls clear of every line becomes a
+//     peak of its own.
+//
+// Summing-IN is enumerated here rather than taken from the engine because the
+// engine only does so for a branch carrying a daughter level scheme, and the
+// x-ray model this uses rules that out for every branch - see the CascadeOptions
+// below for why that trade is made.  If the display can ever afford the vacancy
+// model, the engine's own (exact) summing-IN becomes available and this
+// enumeration can go away.
+//
+// The caller supplies bare absolute FEP/total efficiency functors
+// (RefLineInput::m_summing_fep_eff / m_summing_total_eff) at the user's assumed
+// distance; the shielding is folded in here - uncollided transmission for FEP,
+// transmission plus GADRAS down-scatter for total.
+//
+// The intent is to show WHERE summing effects are, not to be rigorously correct
+// in amplitude.
+//
+// Fills cnet_map[(nuclide, round(energy))] with the summing-OUT survival for each
+// real line, sum_in_map with the absolute rate folded onto a real line, and
+// appends pure sum peaks to `sum_peaks` (m_decay_intensity = absolute
+// per-parent-decay detected rate, already scaled by the caller's activity-fraction
+// `weight`).
+void compute_cascade_summing_for_nuclide(
+        const SandiaDecay::Nuclide * const nuc,
+        const double age,
+        const double weight,
+        const RefLineInput &input,
+        const std::vector<std::pair<double,double>> &real_lines,
+        std::map<std::pair<const SandiaDecay::Nuclide *,long long>,double> &cnet_map,
+        std::map<std::pair<const SandiaDecay::Nuclide *,long long>,double> &sum_in_map,
+        std::vector<ReferenceLineInfo::RefLine> &sum_peaks )
+{
+  if( !nuc || !input.m_summing_fep_eff || (weight <= 0.0) )
+    return;
+
+  auto energy_key = []( const double e ) -> long long {
+    return static_cast<long long>( std::llround( e * 10.0 ) );  //0.1 keV buckets
+  };
+
+  // 1) Build the correlated decay cascades (handles progeny in-growth at `age`).
+  std::vector<ceelo::DecayCascade> cascades;
+  try
+  {
+    ceelo::cascade_adapter::CascadeOptions copt;
+    copt.age_seconds = age / PhysicalUnits::second;
+    // Match the displayed real-line progeny basis: prompt-only sources use prompt
+    //  equilibrium; otherwise progeny grow in over `age` (like addNuclideByActivity),
+    //  so decay-chain daughter summing sits on the same activity scale as the
+    //  daughter's own displayed lines.
+    copt.prompt_equilibrium = input.m_promptLinesOnly;
+    // Use the transition-group x-ray model (flat x-ray members carrying coincidence
+    //  links) rather than the vacancy-level model.  This is a deliberate speed
+    //  trade: the vacancy model is what lets the adapter build a daughter level
+    //  scheme, which in turn lets the engine do exact summing-IN, but it expands
+    //  every converting transition into ~25 x-ray line occurrences and the engine's
+    //  pair enumeration then costs (measured, Release, at contact) 36-78 ms per
+    //  energy window for Eu-152 and 0.36-0.85 s for Am-241, against 0.01-0.06 ms
+    //  with flat members - seconds to minutes for one update of a display that has
+    //  to redraw on every option change.  With flat members the engine still gives
+    //  the per-line summing-OUT (its pairwise model for a branch with no level
+    //  scheme), and the coincidence sums are enumerated below, which is also what
+    //  keeps gamma-xray and xray-xray sums available (CeeLo links each K x-ray to
+    //  the other K lines, and to itself via CascadeMember::self_pair_prob, from the
+    //  two-vacancy law, so e.g. Pb-203's Tl Ka1+Ka2 = 143.7 keV appears).
+    copt.include_xrays = true;
+    copt.vacancy_xray_model = false;
+    cascades = ceelo::cascade_adapter::build_cascades( nuc, copt );
+  }catch( std::exception & )
+  {
+    return;
+  }
+  if( cascades.empty() )
+    return;
+
+  const std::function<double(float)> &Tfcn = input.m_shielding_att;
+  const std::function<double(double)> &fepFcn = input.m_summing_fep_eff;
+  const std::function<double(double)> &totFcn = input.m_summing_total_eff;
+  auto trans = [&Tfcn]( const double e ) -> double { return Tfcn ? Tfcn( static_cast<float>(e) ) : 1.0; };
+
+  // The absolute FEP/total efficiency functors dispatch to the (relatively
+  //  expensive) Monte-Carlo detector response; the same emission energies are
+  //  queried many times (enumeration + the analytic engine's partner lookups),
+  //  so memoize by 0.1 keV bucket.  This is single-threaded (session thread).
+  std::map<long long,double> fep_cache, tot_cache;
+  auto cached_fep = [&fepFcn,&fep_cache]( const double e ) -> double {
+    const long long k = static_cast<long long>( std::llround( e * 10.0 ) );
+    const auto pos = fep_cache.find( k );
+    if( pos != end(fep_cache) )
+      return pos->second;
+    const double v = fepFcn ? fepFcn( e ) : 0.0;
+    fep_cache.emplace( k, v );
+    return v;
+  };
+  auto cached_tot = [&totFcn,&tot_cache]( const double e ) -> double {
+    const long long k = static_cast<long long>( std::llround( e * 10.0 ) );
+    const auto pos = tot_cache.find( k );
+    if( pos != end(tot_cache) )
+      return pos->second;
+    const double v = totFcn ? totFcn( e ) : 0.0;
+    tot_cache.emplace( k, v );
+    return v;
+  };
+
+  // Half-width of the energy windows handed to the engine.  It decides (a) which
+  //  emitted lines the engine groups into one "peak" (sharing one summing factor),
+  //  and (b) which coincidence SUMS count as landing on that peak.  We keep it
+  //  tight (0.25 keV, resolvable on HPGe) rather than CeeLo's NaI-scale 1.5 keV
+  //  default: only a sum essentially on top of a real line (e.g. Ra-226
+  //  1120.3+609.3 = 1729.60 vs the 1729.595 gamma) folds into it and makes it
+  //  taller; a resolvable sum (e.g. Ba-133 276.4+81 = 357.4, next to the 356
+  //  gamma) stays a separate sum peak.
+  const double match_tol = 0.25;  //keV
+
+  // Sorted displayed-line energies for O(log n) nearest-line lookup.  Returns the
+  //  nearest real line within match_tol, or NaN if none.
+  std::vector<double> sorted_real;
+  sorted_real.reserve( real_lines.size() );
+  for( const std::pair<double,double> &rl : real_lines )
+    sorted_real.push_back( rl.first );
+  std::sort( begin(sorted_real), end(sorted_real) );
+  auto nearest_real = [&sorted_real,match_tol]( const double e ) -> double {
+    if( sorted_real.empty() )
+      return std::numeric_limits<double>::quiet_NaN();
+    const auto it = std::lower_bound( begin(sorted_real), end(sorted_real), e );
+    double best = std::numeric_limits<double>::quiet_NaN(), bestd = match_tol;
+    if( (it != end(sorted_real)) && (std::fabs(*it - e) <= bestd) ){ bestd = std::fabs(*it - e); best = *it; }
+    if( it != begin(sorted_real) ){ const double v = *(it-1); if( std::fabs(v - e) <= bestd ) best = v; }
+    return best;
+  };
+
+  // GADRAS shield-scatter augmentation of the total efficiency (only when shielded).
+  GammaInteractionCalc::ShieldScatterAugment scatter;
+  if( (input.m_summing_shield_ad > 0.0f) && totFcn )
+  {
+    try
+    {
+      std::set<double> part_e;
+      for( const ceelo::DecayCascade &dc : cascades )
+        for( const ceelo::CascadeMember &m : dc.members )
+          if( m.energy_keV >= 5.0 )
+            part_e.insert( m.energy_keV );
+      const std::vector<double> part_e_vec( begin(part_e), end(part_e) );
+      const std::function<double(double)> eps_totint = [&cached_tot]( double e ){ return cached_tot(e); };
+      scatter.build( part_e_vec, eps_totint, input.m_summing_shield_fracH,
+                     InterSpec::staticDataDirectory() );
+    }catch( std::exception & )
+    {
+      //leave the augment invalid -> transmission-only summing-out
+    }
+  }//if( shielding present )
+
+  const double shield_an = input.m_summing_shield_an;
+  const double shield_ad = input.m_summing_shield_ad;
+  auto eps_fep_sh = [&cached_fep,&trans]( const double e ) -> double { return cached_fep(e) * trans(e); };
+
+  // Direction moments for the gamma-gamma angular correlation - the same detector and distance as
+  //  the efficiencies (collinear, i.e. the W(0) limit, where the geometry is unknown) - memoized by
+  //  0.1 keV bucket like them.  The engine (summing-out) gets them through its provider below, so
+  //  the coincidence sums here and the engine's corrections use one correlation model.
+  const std::function<bool(double,bool,ceelo::DirectionMoments &)> &momentsFcn = input.m_summing_direction_moments;
+  std::map<std::pair<long long,bool>,std::pair<bool,ceelo::DirectionMoments>> moments_cache;
+  auto cached_moments = [&momentsFcn,&moments_cache]( const double e, const bool fep,
+                                                      ceelo::DirectionMoments &out ) -> bool {
+    const std::pair<long long,bool> key( static_cast<long long>( std::llround( e * 10.0 ) ), fep );
+    const auto pos = moments_cache.find( key );
+    if( pos != end(moments_cache) )
+    {
+      out = pos->second.second;
+      return pos->second.first;
+    }
+    const bool ok = momentsFcn && momentsFcn( e, fep, out );
+    if( !ok )
+      out = ceelo::DirectionMoments::collinear();
+    moments_cache.emplace( key, std::make_pair( ok, out ) );
+    return ok;
+  };
+
+  //The angular-correlation factor of two coincident photons, both full-energy detected.
+  auto pair_angular_g = [&cached_moments]( const ceelo::CoincidenceLink &lnk, const double ea,
+                                           const double eb ) -> double {
+    if( !lnk.has_correlation )
+      return 1.0;
+    ceelo::DirectionMoments ma, mb;
+    cached_moments( ea, true, ma );
+    cached_moments( eb, true, mb );
+    return ceelo::angular_correlation_factor( lnk.a2, lnk.a4, ma, mb );
+  };
+  auto eps_tot_sh = [&cached_tot,&trans,&scatter,shield_an,shield_ad]( const double e ) -> double {
+    double shield = trans(e);
+    if( scatter.valid() )
+      shield += scatter.evaluate( e, shield_an, shield_ad );
+    return cached_tot(e) * shield;
+  };
+
+  //Brightest line: the scale everything below is judged against.  The chart
+  //  normalizes photon amplitudes to the strongest line, so a rate far below this
+  //  can never be seen no matter what summing does to it.  The user can hide the
+  //  real lines and keep the sums, in which case there is nothing displayed to
+  //  measure against and the brightest emission of the cascades is used instead.
+  //
+  //  The passed-in line intensities are already scaled by the caller's activity
+  //  fraction, while the coincidence gains below are per parent decay (`weight` is
+  //  applied to them at the end), so divide it back out here - otherwise every
+  //  threshold is off by `weight` for a nuclide-mixture component.
+  double max_line_rate = 0.0;
+  for( const std::pair<double,double> &rl : real_lines )
+    max_line_rate = std::max( max_line_rate, (rl.second/weight) * eps_fep_sh(rl.first) );
+
+  if( max_line_rate <= 0.0 )
+  {
+    for( const ceelo::DecayCascade &dc : cascades )
+    {
+      for( const ceelo::CascadeMember &m : dc.members )
+      {
+        if( m.energy_keV >= 5.0 )
+          max_line_rate = std::max( max_line_rate,
+                                    dc.branch_weight * m.intensity * eps_fep_sh(m.energy_keV) );
+      }
+    }
+  }//if( no displayed lines to measure against )
+
+  if( max_line_rate <= 0.0 )
+    return;
+
+  //The faintest coincidence sum worth carrying, relative to the strongest line the
+  //  chart normalizes to.  The SAME floor decides whether a sum is drawn as its own
+  //  peak and whether a sum folded onto a faint line is kept, so that nudging a sum
+  //  energy across a real line cannot make it appear or vanish.
+  const double min_cand_rate = 1.0E-7 * max_line_rate;
+  //A third coincident photon costs another efficiency factor (~1e-2 at contact,
+  //  smaller further out), so only a pair already this bright can seed a visible
+  //  triple - which keeps the triple search off the dense, weak part of a chain.
+  const double min_triple_seed = 100.0 * min_cand_rate;
+
+  // --- Coincidence sums, from the cascade coincidence links ---
+  //  Each coincident pair (and each mutually-coincident triple, and each line that
+  //  can be emitted twice in one decay - two K x-rays of the same line) contributes
+  //  the joint probability that all of its photons are emitted and each fully
+  //  detected, reduced by the chance some OTHER photon of the same decay also
+  //  deposits and pushes the event out of the peak.  Sums that land on a
+  //  displayed line make that line taller; the rest become their own peaks.
+  //
+  //  `gain` is the drawn rate, and doubles as the ranking key for which sums are
+  //  worth showing at all.
+  //
+  //  The engine is not asked for these: it enumerates summing-IN only for a branch
+  //  carrying a daughter level scheme, and the x-ray model chosen above rules that
+  //  out for every branch (see the CascadeOptions note).
+  struct SumCand
+  {
+    double gain = 0.0;                       //summed rate at this energy
+    double e_a = 0.0, e_b = 0.0, e_c = 0.0;  //strongest contributing components (e_c==0 -> a pair)
+    double best = 0.0;                       //gain of the components recorded above
+  };
+  std::map<long long,SumCand> sum_cands;      //sums NOT on a real line -> their own peaks
+  std::map<long long,double> fold_onto_line;  //sums that land on a real line -> make it taller
+
+  //Only the strongest few gammas of a branch can make a visible triple, and the
+  // triple search is over pairs x links, so cap how many members it considers.
+  const size_t max_triple_members = 12;
+
+  for( const ceelo::DecayCascade &dc : cascades )
+  {
+    const size_t nmem = dc.members.size();
+
+    //A pair that sums into a peak is itself knocked out of that peak if any OTHER
+    //  coincident photon of the same decay also deposits - the near-field term a
+    //  bare product of full-energy efficiencies misses (at contact it removes tens
+    //  of percent).  The branch-wide survival is computed once and the pair's own
+    //  two factors divided back out, which keeps this O(1) per pair.
+    double branch_survival = 1.0;
+    std::vector<double> member_survival( nmem, 1.0 );
+    for( size_t m = 0; m < nmem; ++m )
+    {
+      const double e = dc.members[m].energy_keV;
+      if( (e < 5.0) || (dc.members[m].type == ceelo::CascadeParticleType::Annih511) )
+        continue;
+      const double dep = std::min( 1.0, dc.members[m].intensity ) * eps_tot_sh(e);
+      if( dep <= 1.0E-6 )
+        continue;   //cannot matter, and keeps the divide below well conditioned
+      member_survival[m] = std::max( 1.0E-6, 1.0 - dep );
+      branch_survival *= member_survival[m];
+    }
+
+    //Coincident partners of each member, kept only for the pairs strong enough to
+    //  seed a triple (the full link set of a decay chain is far too dense to walk).
+    std::map<uint16_t,std::set<uint16_t>> links;
+    struct TripleSeed { uint16_t a = 0, b = 0; double pair_gain = 0.0, pair_g = 1.0; };
+    std::vector<TripleSeed> triple_seeds;
+    std::set<std::pair<uint16_t,uint16_t>> seen_pairs;
+
+    //Record one candidate (pair or triple) at `esum`.
+    auto add_cand = [&]( const double esum, const double gain, const double ea,
+                         const double eb, const double ec ) {
+      if( (gain <= 0.0) || IsNan(gain) || IsInf(gain) )
+        return;
+      const double rl = nearest_real( esum );
+      if( !IsNan(rl) )
+      {
+        //Lands on a displayed line: it makes that line taller rather than
+        //  appearing as a peak of its own.
+        fold_onto_line[ energy_key(rl) ] += gain;
+        return;
+      }
+
+      SumCand &cand = sum_cands[ energy_key(esum) ];
+      cand.gain += gain;
+      if( gain > cand.best )
+      {
+        cand.best = gain;
+        cand.e_a = ea;
+        cand.e_b = eb;
+        cand.e_c = ec;
+      }
+    };//add_cand(...)
+
+    for( size_t a = 0; a < nmem; ++a )
+    {
+      const double ea = dc.members[a].energy_keV;
+      if( ea < 5.0 )
+        continue;
+
+      for( const ceelo::CoincidenceLink &lnk : dc.members[a].coincident )
+      {
+        if( lnk.partner >= nmem )
+          continue;
+        const uint16_t ai = static_cast<uint16_t>(a), bi = lnk.partner;
+        const double eb = dc.members[bi].energy_keV;
+        if( eb < 5.0 )
+          continue;
+
+        if( !seen_pairs.insert( std::make_pair( std::min(ai,bi), std::max(ai,bi) ) ).second )
+          continue;
+
+        // Weighted by the gamma-gamma angular correlation averaged over the detector's solid
+        //  angle, 1 + a2 <P2> + a4 <P4> (ceelo::angular_correlation_factor, as the engine does);
+        //  x-ray and uncorrelated links are isotropic.
+        const double pair_g = pair_angular_g( lnk, ea, eb );
+        double gain = dc.branch_weight * dc.members[a].intensity * lnk.prob
+                      * eps_fep_sh(ea) * eps_fep_sh(eb) * pair_g;
+
+        //Survival of the summed pair against every other coincident photon.
+        gain *= branch_survival / (member_survival[a] * member_survival[bi]);
+
+        if( gain <= min_cand_rate )
+          continue;
+
+        add_cand( ea + eb, gain, ea, eb, 0.0 );
+
+        //No triple is seeded from two x-rays (which are then never both in one): two
+        //  K x-rays need two K vacancies, and the flat x-ray model's x-ray-gamma links
+        //  cannot condition a third photon on that - e.g., Pb-203's K-K pair needs its
+        //  279 keV transition converted, so that gamma cannot be the third photon.
+        const bool both_xray = (dc.members[ai].type == ceelo::CascadeParticleType::Xray)
+                               && (dc.members[bi].type == ceelo::CascadeParticleType::Xray);
+        if( (gain > min_triple_seed) && !both_xray )
+        {
+          links[ai].insert( bi );
+          links[bi].insert( ai );
+          TripleSeed seed;
+          seed.a = ai;
+          seed.b = bi;
+          seed.pair_gain = gain;
+          seed.pair_g = pair_g;
+          triple_seeds.push_back( seed );
+        }
+      }//for( coincidence links )
+
+      //Two photons of member a's own line - two K vacancies of one decay both filled
+      //  by it (e.g., Pb-203 Tl Ka1 + Ka1 = 145.7 keV).  Both photons are member a,
+      //  so only its own survival factor is divided out.
+      const double self_pair = dc.members[a].self_pair_prob;
+      if( self_pair > 0.0 )
+      {
+        const double gain = dc.branch_weight * self_pair * eps_fep_sh(ea) * eps_fep_sh(ea)
+                            * branch_survival / member_survival[a];
+        if( gain > min_cand_rate )
+          add_cand( 2.0*ea, gain, ea, ea, 0.0 );
+      }//if( member a can pair with itself )
+    }//for( members a )
+
+    //Triples: three mutually-coincident members.  Only the strongest members are
+    //  considered (a triple is eps^3-small, so a weak third partner cannot show).
+    if( links.size() > 1 )
+    {
+      std::vector<uint16_t> strong;
+      strong.reserve( links.size() );
+      for( const std::pair<const uint16_t,std::set<uint16_t>> &lp : links )
+        strong.push_back( lp.first );
+      std::sort( begin(strong), end(strong), [&dc]( uint16_t l, uint16_t r ){
+        return dc.members[l].intensity > dc.members[r].intensity; } );
+      if( strong.size() > max_triple_members )
+        strong.resize( max_triple_members );
+      const std::set<uint16_t> considered( begin(strong), end(strong) );
+
+      //P(to emitted | from emitted).  Most coincidence links are stored in one
+      //  direction only (K x-ray pairs are in both), so when the forward link is
+      //  missing invert the reverse one: P(to|from) = P(from|to) * I_to / I_from.
+      auto link_prob = [&dc]( const uint16_t from, const uint16_t to ) -> double {
+        for( const ceelo::CoincidenceLink &lnk : dc.members[from].coincident )
+        {
+          if( lnk.partner == to )
+            return lnk.prob;
+        }
+        return 0.0;
+      };
+
+      auto cond_prob = [&dc,&link_prob]( const uint16_t from, const uint16_t to ) -> double {
+        const double fwd = link_prob( from, to );
+        if( fwd > 0.0 )
+          return fwd;
+
+        const double rev = link_prob( to, from );
+        const double i_from = dc.members[from].intensity;
+        const double i_to = dc.members[to].intensity;
+        if( (rev > 0.0) && (i_from > 0.0) )
+          return std::min( 1.0, rev * i_to / i_from );
+        return 0.0;
+      };
+
+      //A triple can be reached from any of its three pairs, but only the pairs
+      //  bright enough to seed are available, so it must not be tied to one of
+      //  them: dedupe on the member set instead of on index order.
+      std::set<std::array<uint16_t,3>> seen_triples;
+
+      for( const TripleSeed &pr : triple_seeds )
+      {
+        if( !considered.count(pr.a) || !considered.count(pr.b) )
+          continue;
+        const std::set<uint16_t> &la = links[pr.a];
+        const std::set<uint16_t> &lb = links[pr.b];
+        for( const uint16_t ci : la )
+        {
+          if( (ci == pr.a) || (ci == pr.b) || !considered.count(ci) || !lb.count(ci) )
+            continue;
+
+          std::array<uint16_t,3> tri = { pr.a, pr.b, ci };
+          std::sort( begin(tri), end(tri) );
+          if( !seen_triples.insert( tri ).second )
+            continue;
+
+          const double e0 = dc.members[pr.a].energy_keV;
+          const double e1 = dc.members[pr.b].energy_keV;
+          const double e2 = dc.members[ci].energy_keV;
+          if( (e0 < 5.0) || (e1 < 5.0) || (e2 < 5.0) )
+            continue;
+
+          //Extend the pair's joint rate by the third photon, conditioned on the
+          //  pair rather than assumed independent of it: multiply by P(c|b), its
+          //  full-energy efficiency, and its share of the coincident survival
+          //  (which the pair's gain already divided out for its own two members).
+          const double p_c = std::max( cond_prob(pr.b, ci), cond_prob(pr.a, ci) );
+          if( p_c <= 0.0 )
+            continue;
+
+          //The angular correlation to first order in a2/a4, as the engine's triples: the three
+          //  pair terms add, replacing the seed pair's own factor.
+          double g3 = 1.0 + (pr.pair_g - 1.0);
+          for( const uint16_t other : { pr.a, pr.b } )
+          {
+            for( const std::pair<uint16_t,uint16_t> &ends : { std::make_pair(other, ci), std::make_pair(ci, other) } )
+            {
+              const auto &links_from = dc.members[ends.first].coincident;
+              const auto lpos = std::find_if( begin(links_from), end(links_from),
+                  [&ends]( const ceelo::CoincidenceLink &l ){ return (l.partner == ends.second) && l.has_correlation; } );
+              if( lpos != end(links_from) )
+              {
+                g3 += pair_angular_g( *lpos, dc.members[other].energy_keV, e2 ) - 1.0;
+                break;
+              }
+            }
+          }//for( the third photon's two pairs )
+          g3 = std::max( 0.0, g3 );
+          if( pr.pair_g <= 0.0 )
+            continue;
+
+          const double gain = (pr.pair_gain / pr.pair_g) * g3 * p_c * eps_fep_sh(e2) / member_survival[ci];
+          add_cand( e0 + e1 + e2, gain, e0, e1, e2 );
+        }//for( third member )
+      }//for( pairs )
+    }//if( links.size() > 1 )
+  }//for( cascades )
+
+
+  // --- Windows: the real lines worth correcting, plus the candidate sum peaks ---
+  //  Feeding every emitted line to the engine is the dominant cost for a decay
+  //  chain (U-238 has ~1000 displayed lines, nearly all of them invisibly weak), so
+  //  only lines that could actually be seen get a window; the rest keep c_out = 1,
+  //  which can misdraw them by at most their own (invisible) height.  A line that
+  //  RECEIVES a coincidence sum always gets a window, however weak, since that is
+  //  where summing can make a faint line grow.
+  //A line fainter than this is not worth a summing-OUT correction: the correction
+  //  can only shrink it, and it is already far below anything visible.
+  const double min_line_rate = 1.0E-6 * max_line_rate;
+
+  //But a faint line DOES earn a window when a coincidence sum lands on it, which is
+  //  how a faint line gets lifted into view (Ra-226's 1729.6 keV nearly doubles).
+  //  Same floor as a free-standing sum peak, so the two stay consistent.
+  const double min_fold_rate = min_cand_rate;
+
+  //Lines to give a window to, sorted by energy.
+  std::vector<std::pair<double,double>> kept;   //(energy, rate)
+  kept.reserve( real_lines.size() );
+  for( const std::pair<double,double> &rl : real_lines )
+  {
+    const double rate = (rl.second/weight) * eps_fep_sh(rl.first);
+    bool keep = (rate > min_line_rate);
+    if( !keep )
+    {
+      const std::map<long long,double>::const_iterator pos
+            = fold_onto_line.find( energy_key(rl.first) );
+      keep = (pos != end(fold_onto_line)) && (pos->second > min_fold_rate);
+    }
+    if( keep )
+      kept.emplace_back( rl.first, rate );
+  }
+  std::sort( begin(kept), end(kept) );
+
+  //Cluster lines within match_tol; the window sits on the strongest of a cluster,
+  //  and every line of the cluster shares its summing-OUT factor.
+  struct RealWindow { double energy = 0.0; std::vector<double> members; };
+  std::vector<RealWindow> real_windows;
+  for( const std::pair<double,double> &kl : kept )
+  {
+    if( !real_windows.empty()
+       && (std::fabs(kl.first - real_windows.back().members.front()) <= match_tol) )
+    {
+      RealWindow &w = real_windows.back();
+      w.members.push_back( kl.first );
+      continue;
+    }
+    RealWindow w;
+    w.energy = kl.first;
+    w.members.push_back( kl.first );
+    real_windows.push_back( w );
+  }
+  //Put each window on its strongest member (so a fold lands on the visible line).
+  {
+    std::map<long long,double> rate_of;
+    for( const std::pair<double,double> &kl : kept )
+      rate_of[ energy_key(kl.first) ] = kl.second;
+    for( RealWindow &w : real_windows )
+    {
+      double best_rate = -1.0;
+      for( const double e : w.members )
+      {
+        const double r = rate_of[ energy_key(e) ];
+        if( r > best_rate ){ best_rate = r; w.energy = e; }
+      }
+    }
+  }
+
+  //Rank the sums and cap how many are drawn.  A little headroom is kept while
+  //  accepting, so that near-duplicates merging into an accepted peak (below) do
+  //  not cost a slot that a distinct, weaker sum could have used.
+  const size_t max_sum_peaks = 300;
+  const size_t max_candidates = 2*max_sum_peaks;
+  std::vector<std::pair<long long,SumCand>> ranked( begin(sum_cands), end(sum_cands) );
+  std::sort( begin(ranked), end(ranked),
+      []( const std::pair<long long,SumCand> &l, const std::pair<long long,SumCand> &r ){
+        return l.second.gain > r.second.gain; } );
+
+  std::vector<SumCand> accepted;
+  std::vector<double> accepted_energies;
+  for( const std::pair<long long,SumCand> &rc : ranked )
+  {
+    if( rc.second.gain <= min_cand_rate )
+      break;  //ranked descending: everything after this is fainter still
+
+    //Sums from neighbouring energy buckets are one peak on screen, so fold a close
+    //  candidate into the one already accepted rather than dropping its rate.
+    //  Checked before the cap, so a merge never costs a slot.
+    const double esum = rc.second.e_a + rc.second.e_b + rc.second.e_c;
+    size_t existing = accepted.size();
+    for( size_t i = 0; i < accepted_energies.size(); ++i )
+    {
+      if( std::fabs(accepted_energies[i] - esum) <= match_tol )
+      {
+        existing = i;
+        break;
+      }
+    }
+
+    if( existing < accepted.size() )
+    {
+      accepted[existing].gain += rc.second.gain;   //ranked descending, so the
+      continue;                                    // components already recorded are the stronger
+    }
+
+    if( accepted.size() >= max_candidates )
+      continue;   //no room for a new peak, but a later candidate may still merge
+
+    accepted.push_back( rc.second );
+    accepted_energies.push_back( esum );
+  }//for( ranked candidates )
+
+
+  // --- Ask the engine for the summing-OUT survival of each displayed line ---
+  std::vector<ceelo::PeakWindow> windows;
+  windows.reserve( real_windows.size() );
+  for( const RealWindow &w : real_windows )
+  {
+    ceelo::PeakWindow pw;
+    pw.energy_keV = w.energy;
+    pw.tolerance_keV = match_tol;
+    windows.push_back( pw );
+  }
+
+  std::vector<ceelo::AnalyticPeakResult> results;
+  if( !windows.empty() )
+  {
+    struct Provider : public ceelo::EfficiencyProvider
+    {
+      std::function<double(double)> fep_fn, tot_fn;
+      std::function<bool(double,bool,ceelo::DirectionMoments &)> moments_fn;
+      double fep( double e ) const override { return fep_fn ? std::max(0.0, fep_fn(e)) : 0.0; }
+      double total( double e ) const override { return tot_fn ? std::max(0.0, tot_fn(e)) : 0.0; }
+      bool has( double ) const override { return true; }
+      bool direction_moments( double e, bool fep, ceelo::DirectionMoments &out ) const override
+      {
+        return moments_fn && moments_fn( e, fep, out );
+      }
+    } provider;
+    provider.fep_fn = [&eps_fep_sh]( double e ){ return eps_fep_sh(e); };
+    provider.tot_fn = [&eps_tot_sh]( double e ){ return eps_tot_sh(e); };
+    provider.moments_fn = cached_moments;
+
+    try
+    {
+      const ceelo::AnalyticCascadeOptions opts;  //defaults: triples + finite-solid-angle angular correlation on
+      results = ceelo::compute_cascade_analytic( cascades, windows, provider, opts );
+    }catch( std::exception & )
+    {
+      results.clear();
+    }
+  }//if( !windows.empty() )
+
+  //A window the engine could not answer for just keeps c_out = 1; the coincidence
+  //  sums are ours and are applied either way.
+  const bool have_results = (results.size() == windows.size());
+
+  for( size_t i = 0; i < real_windows.size(); ++i )
+  {
+    const RealWindow &w = real_windows[i];
+
+    if( have_results )
+    {
+      const ceelo::AnalyticPeakResult &res = results[i];
+      if( res.found && !IsNan(res.c_out) && !IsInf(res.c_out) )
+      {
+        //Summing-OUT survival, shared by every line of the cluster.
+        const double c_out = std::max( 0.0, res.c_out );
+        for( const double e : w.members )
+          cnet_map[ std::make_pair(nuc, energy_key(e)) ] = c_out;
+      }
+    }//if( have_results )
+
+    //Rate of the coincidence sums that land on this line.  A window can cover
+    //  more than one displayed line and a sum may have landed on any of them, so
+    //  collect the fold from every member.
+    double gain = 0.0;
+    std::set<long long> counted;
+    for( const double e : w.members )
+    {
+      //Two transitions can emit the same energy, so the same map entry can be
+      //  reached twice through one cluster - take it once.
+      if( !counted.insert( energy_key(e) ).second )
+        continue;
+      const std::map<long long,double>::const_iterator fpos
+            = fold_onto_line.find( energy_key(e) );
+      if( fpos != end(fold_onto_line) )
+        gain += fpos->second;
+    }
+
+    if( gain > 0.0 )
+      sum_in_map[ std::make_pair(nuc, energy_key(w.energy)) ] += gain * weight;
+  }//for( real-line windows )
+
+  //Draw the strongest sums as their own peaks.
+  std::vector<std::pair<double,size_t>> by_rate;   //(rate, index into accepted)
+  by_rate.reserve( accepted.size() );
+  for( size_t i = 0; i < accepted.size(); ++i )
+  {
+    const double gain = accepted[i].gain;
+    if( (gain > min_cand_rate) && !IsNan(gain) && !IsInf(gain) )
+      by_rate.emplace_back( gain, i );
+  }
+
+  if( by_rate.size() > max_sum_peaks )
+  {
+    std::partial_sort( begin(by_rate), begin(by_rate) + max_sum_peaks, end(by_rate),
+                       std::greater<std::pair<double,size_t>>() );
+    by_rate.resize( max_sum_peaks );
+  }
+
+  for( const std::pair<double,size_t> &br : by_rate )
+  {
+    const SumCand &sc = accepted[br.second];
+    sum_peaks.push_back( make_sum_ref_line( nuc, sc.e_a, sc.e_b, sc.e_c, br.first*weight ) );
+  }//for( kept sum peaks )
+}//compute_cascade_summing_for_nuclide(...)
+
+
+/** Appends the random (pile-up) sums of `nuc`'s strongest displayed photon lines that its decays
+ never emit together, so only pile-up can make them: no decay cascade has that pair, and no
+ cascade pair of the strongest lines sums to the same energy.  E.g., Eu-152's 121.8 + 344.3 keV
+ (one line from its EC branch, one from its beta- branch), or Cs-137's 661.7 + 661.7 keV.
+
+ A pair's pile-up rate is proportional to the product of the two lines' detected rates (twice that
+ for two different lines), so the already-normalized line amplitudes give the sums' relative sizes.
+ Their size relative to the real lines depends on the resolving time and count rate, which are not
+ known here, so the largest sum is drawn at a fixed fraction of the tallest line.
+
+ `extra_eff`, if set, multiplies each line's amplitude: an efficiency for lines that carry none.
+ */
+void add_random_sum_lines( const SandiaDecay::Nuclide * const nuc, const double age,
+                           std::vector<ReferenceLineInfo::RefLine> &lines,
+                           const std::function<double(double)> &extra_eff )
+{
+  using RefLine = ReferenceLineInfo::RefLine;
+
+  const size_t max_constituents = 16;       //strongest lines that pair up
+  const size_t max_sums = 30;               //sums drawn at most
+  const double min_rel_size = 0.01;         //of the largest sum
+  const double drawn_height = 0.1;          //of the tallest line, for the largest sum
+  const double energy_tol = 0.5;            //keV, matching lines to cascade members
+  // How far (keV) a random sum must be from a cascade sum to count as pile-up only, or from a real
+  //  line to not be noted as on it: about an HPGe FWHM, so the peaks could be told apart.
+  const auto clearance = []( const double energy ) -> double { return std::max( 1.5, 0.0015*energy ); };
+  const double merge_tol = 0.3;             //keV; sums closer than this are drawn as one
+
+  if( !nuc )
+    return;
+
+  // The strongest photon lines; the same energy from several transitions counts once
+  struct Constituent { double energy, amplitude, intensity; };  //intensity: photons per decay
+  vector<Constituent> constituents;
+  for( const RefLine &line : lines )
+  {
+    if( ((line.m_particle_type != RefLine::Particle::Gamma) && (line.m_particle_type != RefLine::Particle::Xray))
+       || ((line.m_source_type != RefLine::RefGammaType::Normal)
+           && (line.m_source_type != RefLine::RefGammaType::Annihilation))
+       || !(line.m_normalized_intensity > 0.0) )
+      continue;
+
+    const double amp = line.m_normalized_intensity * (extra_eff ? std::max( 0.0, extra_eff( line.m_energy ) ) : 1.0);
+    if( !(amp > 0.0) )
+      continue;
+
+    bool merged = false;
+    for( Constituent &c : constituents )
+    {
+      if( fabs( c.energy - line.m_energy ) < 0.1 )
+      {
+        c.amplitude += amp;
+        c.intensity += std::max( 0.0, line.m_decay_intensity );
+        merged = true;
+        break;
+      }
+    }
+    if( !merged )
+      constituents.push_back( { line.m_energy, amp, std::max( 0.0, line.m_decay_intensity ) } );
+  }//for( const RefLine &line : lines )
+
+  if( constituents.empty() )
+    return;
+
+  std::sort( begin(constituents), end(constituents),
+             []( const Constituent &a, const Constituent &b ){ return a.amplitude > b.amplitude; } );
+  if( constituents.size() > max_constituents )
+    constituents.resize( max_constituents );
+
+  SumPeakUtils::NuclideCascades cascades;
+  try
+  {
+    cascades = SumPeakUtils::nuclide_cascades( nuc, age / PhysicalUnits::second );
+  }catch( std::exception & )
+  {
+  }
+
+  // A pair emitted together with a probability per decay under this fraction of the product of the
+  //  two lines' intensities is counted as random: at any count rate where pile-up matters (resolving
+  //  time times activity of 0.01 or more), its pile-up sum is the larger.  (E.g., Am-241's 59.5 keV
+  //  with itself, which a rare 98.97 keV + L x-ray cascade would otherwise rule out.)
+  const double negligible_cascade_frac = 0.01;
+
+  struct RandomSum { double energy, size, e_a, e_b, i_a, i_b; };
+  vector<RandomSum> sums;
+  vector<pair<double,double>> cascade_sums;  //{energy, probability per decay}
+  for( size_t i = 0; i < constituents.size(); ++i )
+  {
+    for( size_t j = i; j < constituents.size(); ++j )
+    {
+      const Constituent &a = constituents[i], &b = constituents[j];
+      const double prob = SumPeakUtils::cascade_pair_probability( cascades, a.energy, energy_tol, b.energy, energy_tol );
+      if( prob > 0.0 )
+        cascade_sums.emplace_back( a.energy + b.energy, prob );
+      if( prob > negligible_cascade_frac * a.intensity * b.intensity )
+        continue;
+
+      const double size = ((i == j) ? 1.0 : 2.0) * a.amplitude * b.amplitude;
+      sums.push_back( { a.energy + b.energy, size, std::min(a.energy, b.energy), std::max(a.energy, b.energy),
+                        a.intensity, b.intensity } );
+    }//for( size_t j = i; j < constituents.size(); ++j )
+  }//for( size_t i = 0; i < constituents.size(); ++i )
+
+  // Drop sums a (non-negligible) cascade pair also lands on: those peaks are not pile-up only
+  sums.erase( std::remove_if( begin(sums), end(sums), [&]( const RandomSum &rs ){
+    for( const pair<double,double> &cs : cascade_sums )
+    {
+      if( (fabs( cs.first - rs.energy ) < clearance( rs.energy ))
+          && (cs.second > negligible_cascade_frac * rs.i_a * rs.i_b) )
+        return true;
+    }
+    return false;
+  } ), end(sums) );
+
+  // Largest first, merging sums too close to tell apart into the larger one
+  std::sort( begin(sums), end(sums), []( const RandomSum &a, const RandomSum &b ){ return a.size > b.size; } );
+  vector<RandomSum> kept;
+  for( const RandomSum &rs : sums )
+  {
+    bool merged = false;
+    for( RandomSum &k : kept )
+    {
+      if( fabs( k.energy - rs.energy ) < merge_tol )
+      {
+        k.size += rs.size;
+        merged = true;
+        break;
+      }
+    }
+    if( !merged )
+      kept.push_back( rs );
+  }//for( const RandomSum &rs : sums )
+
+  // A sum on one of the nuclide's real lines is left out: that peak is mostly the line (at
+  //  ordinary count rates), so it can not tell the resolving time, and drawing it would invite
+  //  labelling the line's peak a sum peak.
+  kept.erase( std::remove_if( begin(kept), end(kept), [&]( const RandomSum &rs ){
+    for( const RefLine &line : lines )
+    {
+      if( ((line.m_particle_type == RefLine::Particle::Gamma) || (line.m_particle_type == RefLine::Particle::Xray))
+         && (line.m_source_type == RefLine::RefGammaType::Normal)
+         && (line.m_normalized_intensity > 1.0E-4)
+         && (fabs( line.m_energy - rs.energy ) < clearance( rs.energy )) )
+        return true;
+    }
+    return false;
+  } ), end(kept) );
+
+  if( kept.empty() || !(kept.front().size > 0.0) )
+    return;
+
+  const double max_size = kept.front().size;
+  for( size_t i = 0; (i < kept.size()) && (i < max_sums); ++i )
+  {
+    const RandomSum &rs = kept[i];
+    const double rel_size = rs.size / max_size;
+    if( rel_size < min_rel_size )
+      break;
+
+    char buffer[160];
+    snprintf( buffer, sizeof(buffer), "Random sum %s (%.1f + %.1f keV)", nuc->symbol.c_str(), rs.e_a, rs.e_b );
+    const string desc = buffer;
+
+    RefLine line;
+    line.m_energy = rs.energy;
+    line.m_normalized_intensity = drawn_height * rel_size;
+    line.m_uncorrected_intensity = line.m_normalized_intensity;
+    line.m_decay_intensity = 0.0;  //not a per-decay quantity (the table would show it as a B.R.)
+    line.m_particle_sf_applied = 1.0;
+    line.m_parent_nuclide = nuc;
+    line.m_particle_type = RefLine::Particle::Gamma;
+    line.m_source_type = RefLine::RefGammaType::SumGammaPeak;
+    //m_attenuation_applies keeps its default, like the cascade sums: the constituents' amplitudes
+    //  already hold the efficiency, and `false` would mark every random sum a major line
+    line.m_sum_energies[0] = static_cast<float>( rs.e_a );
+    line.m_sum_energies[1] = static_cast<float>( rs.e_b );
+    line.m_decaystr = desc;
+    lines.push_back( std::move(line) );
+  }//for( loop over kept sums )
+}//add_random_sum_lines(...)
+
 }//namespace
 
 
@@ -858,22 +2088,16 @@ const vector<OtherRefLine> &getBackgroundRefLines()
     
     const char *soil_chem_formula = "H0.022019C0.009009O0.593577Al0.066067Si0.272289K0.01001Fe0.027029 d=1.6";
     
-    const Material soilobj = MaterialDB::materialFromChemicalFormula( soil_chem_formula, db );
-    const Material * const soil = &soilobj;
+    const std::shared_ptr<const Material> soilptr = MaterialDB::materialFromChemicalFormula( soil_chem_formula, db );
+    const Material * const soil = soilptr.get();
     
-    assert( soilobj.elements.size() == 7 );
-    assert( fabs(soilobj.density - 1.6*PhysicalUnits::g/PhysicalUnits::cm3) < 0.001*soilobj.density );
+    assert( soil->elements.size() == 7 );
+    assert( fabs(soil->density - 1.6*PhysicalUnits::g/PhysicalUnits::cm3) < 0.001*soil->density );
     
     vector<OtherRefLine> prelim_answer;
     prelim_answer.resize( 3000 ); //we actually need 2890
     answer.reserve( 2100 ); //we actaully need 2062, when rel_threshold==1.0E-17;
     
-    
-// Pre-computing transport just prints out `integral_energies` and `integral_values` to stdout
-//  Only used for development purposes to get the aformentioned arrays.
-#define PRE_COMPUTE_BACKGROUND_TRANSPORT 0
-    
-#define USE_PRE_COMPUTED_BACKGROUND_LINE_TRANSPORT 1
     
     //const double start_wall = SpecUtils::get_wall_time();
     //const double start_cpu = SpecUtils::get_cpu_time();
@@ -889,22 +2113,25 @@ const vector<OtherRefLine> &getBackgroundRefLines()
     //
     // - Using precomputed transport, and single thread: wall=0.010582, cpu=0.009713
     
-    DistributedSrcCalc soil_sphere;
+    // Uses the same templated volumetric calculator the Act/Shield fit does; there is no longer a
+    //  separate double-only one to reach for.
+    GammaInteractionCalc::DistributedSrcCalcT<double> soil_sphere;
     soil_sphere.m_geometry = GeometryType::Spherical;
     soil_sphere.m_materialIndex = 0;
     soil_sphere.m_attenuateForAir = false;
     soil_sphere.m_airTransLenCoef = 0.0;
     soil_sphere.m_isInSituExponential = false;
     soil_sphere.m_inSituRelaxationLength = 0.0;
-    soil_sphere.m_detectorRadius  = 5.0 * PhysicalUnits::cm;
-    soil_sphere.m_observationDist = 200.0 * PhysicalUnits::cm;
-    
+    soil_sphere.m_detector = GammaInteractionCalc::detector_geom_from_config<double>( GeometryType::Spherical,
+                                                                200.0 * PhysicalUnits::cm,
+                                                                5.0 * PhysicalUnits::cm, 0.0 );
+
     const double sphereRad = 100.0 * PhysicalUnits::cm;
-    soil_sphere.m_dimensionsTransLenAndType.push_back( {
-      {sphereRad,0.0,0.0},
-      0.0,
-      DistributedSrcCalc::ShellType::Material
-    } );
+    GammaInteractionCalc::DistributedSrcCalcT<double>::ShellInfo soil_shell;
+    soil_shell.dims = { sphereRad, 0.0, 0.0 };
+    soil_shell.trans_len_coef = 0.0;   //set per-energy below
+    soil_shell.type = GammaInteractionCalc::ShellType::Material;
+    soil_sphere.m_shells.push_back( soil_shell );
 #endif // !USE_PRE_COMPUTED_BACKGROUND_LINE_TRANSPORT
   
 #if( USE_PRE_COMPUTED_BACKGROUND_LINE_TRANSPORT )
@@ -975,22 +2202,12 @@ const vector<OtherRefLine> &getBackgroundRefLines()
     vector<double> energies(1,0.0), integrals(1,0.0), errors(1,0.0);
     for( double energy = 5; energy < 3500; energy += (energy < 200 ? 1 : 5) )
     {
-      DistributedSrcCalc sphere = soil_sphere;
-      double transLenCoef = GammaInteractionCalc::transmition_length_coefficient( soil, energy );
-      get<1>( sphere.m_dimensionsTransLenAndType[0] ) = transLenCoef;
-      
-      int nregions, neval, fail;
-      double integral, error, prob;
-      void *userdata = (void *)&sphere;
-      
-      const int ndim = 2;  //the number of dimensions of the integral.
-      const double epsrel = 1e-8, epsabs = -1.0; //the requested relative and absolute accuracies
-      const int mineval = 0, maxeval = 5000000;   //the min and (approx) max number of integrand evaluations allowed.
-      
-      
-      Integrate::CuhreIntegrate( ndim, DistributedSrcCalc_integrand_spherical, userdata, epsrel, epsabs,
-                                Integrate::LastImportanceFcnt, mineval, maxeval, nregions, neval,
-                                fail, integral, error, prob );
+      GammaInteractionCalc::DistributedSrcCalcT<double> sphere = soil_sphere;
+      sphere.m_shells[0].trans_len_coef
+                    = GammaInteractionCalc::transmition_length_coefficient( soil, energy );
+
+      GammaInteractionCalc::self_shielding_integration_imp<double>( sphere, 1.0E-8, 5000000 );
+      const double integral = sphere.integral;
       
       if( fabs(integral - prev_integral) > allowed_error_fraction*prev_integral )
       {
@@ -1105,11 +2322,11 @@ const vector<OtherRefLine> &getBackgroundRefLines()
           const SandiaDecay::ProductType part_type = particle.type;
           
 #if( !USE_PRE_COMPUTED_BACKGROUND_LINE_TRANSPORT )
-          // Creating a `DistributedSrcCalc` here doesnt seem any slower than trying to share them
+          // Creating a calculator here doesnt seem any slower than trying to share them
           //  between threads and such; so we'll just make a copy for each thread.
-          DistributedSrcCalc sphere = soil_sphere;
-          const double transLenCoef = GammaInteractionCalc::transmition_length_coefficient( soil, energy );
-          get<1>( sphere.m_dimensionsTransLenAndType[0] ) = transLenCoef;
+          GammaInteractionCalc::DistributedSrcCalcT<double> sphere = soil_sphere;
+          sphere.m_shells[0].trans_len_coef
+                    = GammaInteractionCalc::transmition_length_coefficient( soil, energy );
 #endif
           
           auto do_calc = [soil, energy, calc_index, transition, part_type, br,
@@ -1130,18 +2347,9 @@ const vector<OtherRefLine> &getBackgroundRefLines()
 //            << (index >= integral_energies.size() ? integral_energies[index-1] : integral_energies[index])
 //            << "] keV, with value integral=" << integral << endl;
 #else
-            int nregions, neval, fail;
-            double integral, error, prob;
-            void *userdata = (void *)&sphere;
-            
-            // Some constants for integration
-            const int ndim = 2;  //the number of dimensions of the integral.
-            const double epsrel = 1e-4, epsabs = -1.0; //the requested relative and absolute accuracies
-            const int mineval = 0, maxeval = 500000;   //the min and (approx) max number of integrand evaluations allowed.
-            
-            Integrate::CuhreIntegrate( ndim, DistributedSrcCalc_integrand_spherical, userdata, epsrel, epsabs,
-                                      Integrate::LastImportanceFcnt, mineval, maxeval, nregions, neval,
-                                      fail, integral, error, prob );
+            GammaInteractionCalc::DistributedSrcCalcT<double> local_sphere = sphere;
+            GammaInteractionCalc::self_shielding_integration_imp<double>( local_sphere, 1.0E-4, 500000 );
+            const double integral = local_sphere.integral;
             //printf("%s: %.1f keV -> br=%.4f.\n", nuc->symbol.c_str(), energy, br*integral );
 #endif // USE_PRE_COMPUTED_BACKGROUND_LINE_TRANSPORT / else
             
@@ -1319,6 +2527,7 @@ RefLineInput::RefLineInput()
   m_showBetas( false ),
   m_showCascades( false ),
   m_showEscapes( false ),
+  m_showRandomSums( false ),
   m_detector_name(),
   m_det_intrinsic_eff(),
   m_shielding_name(),
@@ -1348,6 +2557,8 @@ bool RefLineInput::operator==(const RefLineInput &rhs) const
   && (m_showBetas == rhs.m_showBetas)
   && (m_showCascades == rhs.m_showCascades)
   && (m_showEscapes == rhs.m_showEscapes)
+  && (m_showRandomSums == rhs.m_showRandomSums)
+  && (m_cascade_distance == rhs.m_cascade_distance)
   && (m_detector_name == rhs.m_detector_name)
   //&& (m_det_intrinsic_eff == rhs.)
   && (m_shielding_name == rhs.m_shielding_name)
@@ -1362,6 +2573,7 @@ bool RefLineInput::operator==(const RefLineInput &rhs) const
 ReferenceLineInfo::RefLine::RefLine()
   : m_energy( 0.0 ),
   m_normalized_intensity( 0.0 ),
+  m_uncorrected_intensity( 0.0 ),
   m_drf_factor( 1.0f ),
   m_shield_atten( 1.0f ),
   m_particle_sf_applied( 1.0f ),
@@ -1436,7 +2648,8 @@ void ReferenceLineInfo::reset()
   m_nuclide = nullptr;
   m_element = nullptr;
   m_reactions.clear();
-}//void ReferenceLineInfo::reset()	  
+  m_nuc_mix = nullptr;
+}//void ReferenceLineInfo::reset()
 
 
 bool ReferenceLineInfo::operator==(const ReferenceLineInfo &rhs) const
@@ -1464,8 +2677,8 @@ void ReferenceLineInfo::toJson( string &json ) const
   vector<string> decay_strs;
   map<string,size_t> decay_str_indexs;
   
-  jsons << "{\"color\":\"" << (m_input.m_color.isDefault() ? "#0000FF" : m_input.m_color.cssText(false)) << "\","
-  << "\"parent\":\"" << m_input.m_input_txt << "\",";
+  jsons << "{\"color\":" << jsQuote( m_input.m_color.isDefault() ? string("#0000FF") : m_input.m_color.cssText(false) ) << ","
+  << "\"parent\":" << jsQuote( m_input.m_input_txt ) << ",";
   
   if( m_input.m_promptLinesOnly )
     jsons << "\"prompt\":true,";
@@ -1543,6 +2756,7 @@ void ReferenceLineInfo::toJson( string &json ) const
     if( next_gamma_close )
     {
       double intensity = 0.0;
+      double uncorrected = 0.0;   //for the cascade summing-out "lost" shading
       size_t num_combined = 0;
       map<const SandiaDecay::Nuclide *,double> nuc_to_frac;
       // TODO: be a little more efficient than allocating strings in these sets...
@@ -1564,6 +2778,7 @@ void ReferenceLineInfo::toJson( string &json ) const
         }
         
         intensity += inner_line.m_normalized_intensity;
+        uncorrected += inner_line.m_uncorrected_intensity;  //no-summing height (may be < or > corrected)
         particles.insert( inner_line.particlestr() );
         if( !inner_line.m_decaystr.empty() )
         {
@@ -1607,6 +2822,16 @@ void ReferenceLineInfo::toJson( string &json ) const
       };//combine_particle_strs lambda
       
       jsons << (printed ? "," : "") << "{\"e\":" << energy << ",\"h\":" << intensity_buffer;
+      // "hu" = the no-summing height, emitted whenever cascade summing changed the
+      //  displayed height - either direction, so the chart can shade amplitude LOST
+      //  to summing-out (hu>h) or highlight amplitude GAINED by summing-in (h>hu).
+      if( !IsNan(uncorrected) && !IsInf(uncorrected)
+         && (std::fabs(uncorrected - intensity) > intensity*0.0001) )
+      {
+        char hu_buffer[32];
+        snprintf( hu_buffer, sizeof(hu_buffer), "%.3g", uncorrected );
+        jsons << ",\"hu\":" << hu_buffer;
+      }
       if( !particles.empty() )
         jsons << ",\"particle\":" << jsQuote(combine_particle_strs(particles));
       
@@ -1695,6 +2920,16 @@ void ReferenceLineInfo::toJson( string &json ) const
         snprintf( intensity_buffer, sizeof(intensity_buffer), "%.3g", line.m_normalized_intensity );
       
       jsons << (printed ? "," : "") << "{\"e\":" << energy << ",\"h\":" << intensity_buffer;
+      // "hu" = no-summing height (see combined-line branch above); emitted in
+      //  either direction (summing-out loss or summing-in gain).
+      if( !IsNan(line.m_uncorrected_intensity) && !IsInf(line.m_uncorrected_intensity)
+         && (std::fabs(line.m_uncorrected_intensity - line.m_normalized_intensity)
+             > line.m_normalized_intensity*0.0001) )
+      {
+        char hu_buffer[32];
+        snprintf( hu_buffer, sizeof(hu_buffer), "%.3g", line.m_uncorrected_intensity );
+        jsons << ",\"hu\":" << hu_buffer;
+      }
       jsons << ",\"particle\":" << jsQuote( line.particlestr() );
       
       if( !line.m_decaystr.empty() )
@@ -1829,11 +3064,11 @@ void ReferenceLineInfo::markMajorLines()
       {
         const double energy_kev = line->m_energy;
         if( (generic_detector->lowerEnergy() > 10.0) && (energy_kev < generic_detector->lowerEnergy()) )
-          line->m_normalized_intensity *= generic_detector->intrinsicEfficiency( generic_detector->lowerEnergy() );
+          line->m_normalized_intensity *= generic_detector->farFieldIntrinsicEfficiency( generic_detector->lowerEnergy() );
         else if( (generic_detector->upperEnergy() > 10.0) && (energy_kev > generic_detector->upperEnergy()) )
-          line->m_normalized_intensity *= generic_detector->intrinsicEfficiency( generic_detector->upperEnergy() );
+          line->m_normalized_intensity *= generic_detector->farFieldIntrinsicEfficiency( generic_detector->upperEnergy() );
         else
-          line->m_normalized_intensity *= generic_detector->intrinsicEfficiency( energy_kev );
+          line->m_normalized_intensity *= generic_detector->farFieldIntrinsicEfficiency( energy_kev );
       }
     }catch( const std::exception &e )
     {
@@ -1889,7 +3124,7 @@ void ReferenceLineInfo::markMajorLines()
   if( no_shielding )
   {
     // Apply 0.5cm Pb shielding (AN=82, AD=11.34 g/cm2) by default
-    float atomic_number = 82;
+    double atomic_number = 82;
     double areal_density = 0.5*11.34 * (PhysicalUnits::gram / PhysicalUnits::cm2);
     
     // But if ref-lines only go up to say 200 keV (totally arbitrary!), use 0.5 cm Fe
@@ -1979,7 +3214,26 @@ void RefLineInput::deSerialize( const rapidxml::xml_node<char> *base_node )
   
   node = base_node->first_node("ShowEscapes", 11);
   input.m_showEscapes = node && node->value_size() && (node->value()[0] == '1');
-  
+
+  node = base_node->first_node( "ShowRandomSums", 14 );
+  input.m_showRandomSums = node && node->value_size() && (node->value()[0] == '1');
+
+  // Cascade-summing distance; any parse/validation problem falls back to the default.
+  input.m_cascade_distance = RefLineInput::sm_default_cascade_distance;
+  node = base_node->first_node( "CascadeDistance", 15 );
+  if( node && node->value_size() )
+  {
+    const string diststr = SpecUtils::trim_copy( string( node->value(), node->value() + node->value_size() ) );
+    try
+    {
+      if( !diststr.empty() && (PhysicalUnits::stringToDistance( diststr ) > 0.0) )
+        input.m_cascade_distance = diststr;
+    }catch( std::exception & )
+    {
+      //keep the default
+    }
+  }//if( CascadeDistance node )
+
   //node = base_node->first_node( "ShowLines", 9 );
   //if( node && node->value_size() )
   //  showLines = (node->value()[0] == '1');
@@ -2229,7 +3483,21 @@ void RefLineInput::serialize( rapidxml::xml_node<char> *parent_node ) const
   value = (m_showEscapes ? "1" : "0");
   node = doc->allocate_node(rapidxml::node_element, name, value);
   base_node->append_node(node);
-  
+
+  if( m_showRandomSums )
+  {
+    node = doc->allocate_node( rapidxml::node_element, "ShowRandomSums", "1" );
+    base_node->append_node( node );
+  }
+
+  if( !m_cascade_distance.empty() )
+  {
+    name = "CascadeDistance";
+    value = doc->allocate_string( m_cascade_distance.c_str() );
+    node = doc->allocate_node( rapidxml::node_element, name, value );
+    base_node->append_node( node );
+  }
+
   name = "PromptLinesOnly";
   value = (m_promptLinesOnly ? "1" : "0");
   node = doc->allocate_node( rapidxml::node_element, name, value );
@@ -2312,7 +3580,7 @@ void RefLineInput::serialize( rapidxml::xml_node<char> *parent_node ) const
 }//void ReferenceLineInfo::serialize( rapidxml::xml_node<char> *parent_node )
 
 
-void RefLineInput::setShieldingAttFcn( const MaterialDB *db )
+void RefLineInput::setShieldingAttFcn()
 {
   // Check for generic shielding
   if( !m_shielding_an.empty() && !m_shielding_ad.empty() )
@@ -2362,14 +3630,13 @@ void RefLineInput::setShieldingAttFcn( const MaterialDB *db )
     return;
   }//if( m_shielding_name.empty() )
   
+  const std::shared_ptr<const MaterialDB> db = MaterialDB::instance();
   if( !db )
-    throw runtime_error( "No MaterialDB passed in." );
-  
-  const Material * const material_raw = db->material(m_shielding_name);
-  if( !material_raw )
+    throw runtime_error( "MaterialDB not available." );
+
+  const std::shared_ptr<const Material> material = db->material( m_shielding_name );
+  if( !material )
     throw runtime_error( "No material named '" + m_shielding_name + "' available." );
-  
-  const auto material = make_shared<Material>(*material_raw);
   const double thickness = PhysicalUnits::stringToDistance( m_shielding_thickness );
   if( thickness < 0.0 )
     throw runtime_error( "Distance '" + m_shielding_thickness + "' is negative." );
@@ -2378,7 +3645,7 @@ void RefLineInput::setShieldingAttFcn( const MaterialDB *db )
     const double att_coef = GammaInteractionCalc::transmition_coefficient_material( material.get(), energy, thickness );
     return exp( -1.0 * att_coef );
   };
-}//void ReferenceLineInfo::setShieldingAttFcn( const MaterialDB *db )
+}//void RefLineInput::setShieldingAttFcn()
 
 
 std::shared_ptr<ReferenceLineInfo> ReferenceLineInfo::generateRefLineInfo( RefLineInput input )
@@ -2483,6 +3750,18 @@ std::shared_ptr<ReferenceLineInfo> ReferenceLineInfo::generateRefLineInfo( RefLi
     el = db->element( elstr );
   }//
   
+  if( el && el->xrays.empty() )
+  {
+    // The decay data deliberately carries no fluorescence x-rays below 10 keV - so many elements dont have any lines
+    answer.m_validity = ReferenceLineInfo::InputValidity::InvalidSource;
+    answer.m_input_warnings.push_back( el->symbol + " has no fluorescence x-rays in the data; only"
+                                       " x-rays at or above 10 keV are included, and " + el->symbol
+                                       + "'s are all below that." );
+    answer_ptr->m_input = input;
+
+    return answer_ptr;
+  }//if( el && el->xrays.empty() )
+
   if( el )
   {
     input.m_input_txt = el->symbol;
@@ -2620,140 +3899,41 @@ std::shared_ptr<ReferenceLineInfo> ReferenceLineInfo::generateRefLineInfo( RefLi
   
   
   // Check if Fission product spectrum, and if so, parse out all the information.
-  //  Should probably move all this information parsing to a seperate function (its
-  //  length has grown quite a bit over initial imp).
   bool fission_src = false;
+  bool sf_parent_lines_added = false;  //true once a spontaneous-fission parent nuclide's lines are added
   FissionType fission_type = FissionType::Thermal;
   const SandiaDecay::Nuclide *fission_nuclide = nullptr;
   double fission_buildup_time = 0.0;
   if( !nuc && !el && rctn_gammas.empty() && !is_background && !is_custom_energy
      && SpecUtils::icontains( input.m_input_txt, "Fission" ) )
   {
-    //Input is of the form "Fission U238 Thermal, 1d buildup"
-    //  But we should make it a little more robust to formatting,
-    //  so we'll kinda go through it searching for things
-    string input_txt = input.m_input_txt;
-    SpecUtils::ireplace_all( input_txt, "Fission", "" );
-    SpecUtils::ireplace_all( input_txt, "  ", " " );
-    SpecUtils::trim( input_txt );
-    
-    bool found_neut_type = true;
-    if( SpecUtils::icontains(input_txt, "Thermal") )
+    if( !parse_fission_source_text( input.m_input_txt, fission_nuclide, fission_type, fission_buildup_time ) )
     {
-      fission_type = FissionType::Thermal;
-      SpecUtils::ireplace_all( input_txt, "Thermal", "" );
-    }else if( SpecUtils::icontains(input_txt, "Fast") )
+      fission_nuclide = nullptr;
+      answer.m_input_warnings.push_back( "Could not interpret fission source; expected input like"
+                                         " 'Fission U235 Thermal, 1d buildup' or 'Cf252 + Spontaneous Fission'." );
+    }else if( fission_type == FissionType::Spontaneous )
     {
-      fission_type = FissionType::Fast;
-      SpecUtils::ireplace_all( input_txt, "Fast", "" );
-    }else if( SpecUtils::icontains(input_txt, "14 MeV")
-             || SpecUtils::icontains(input_txt, "14MeV")
-             || SpecUtils::icontains(input_txt, "14-MeV"))
+      fission_buildup_time = 0.0;
+      input.m_input_txt = fission_nuclide->symbol + " + Spontaneous Fission";
+    }else if( fission_buildup_time <= 0.0 )
     {
-      fission_type = FissionType::FourteenMeV;
-      SpecUtils::ireplace_all( input_txt, "14MeV", "" );
-      SpecUtils::ireplace_all( input_txt, "14 MeV", "" );
-      SpecUtils::ireplace_all( input_txt, "14-MeV", "" );
-    }else
-    {
-      found_neut_type = false;
-      
-      // Maybe we should just assume thermal? E.g.:
-      //fission_type = FissionType::Thermal;
-      //answer.m_input_warnings.push_back( "Count not interpret a neutron energy type"
-      //                               " - assuming thermal (fast and 14MeV are other options)." );
-    }
-    
-    if( found_neut_type )
-    {
-      fission_nuclide = db->nuclide( input_txt );
-      if( !fission_nuclide )
+      cerr << "Failed to interpret buildup time in '" << input.m_input_txt << "', - using 1 day." << endl;
+
+      fission_buildup_time = 24*2600*PhysicalUnits::second;
+      input.m_input_txt = "Fission " + fission_nuclide->symbol + " ";
+      switch( fission_type )
       {
-        vector<string> remaining_fields;
-        SpecUtils::split( remaining_fields, input_txt, ", " );
-        for( size_t i = 0; !fission_nuclide && (i < remaining_fields.size()); ++i )
-        {
-          fission_nuclide = db->nuclide( remaining_fields[i] );
-          if( !fission_nuclide && ((i + 1) < remaining_fields.size()) )
-            fission_nuclide = db->nuclide( remaining_fields[i] + remaining_fields[i+1] );
-        }
-      }//if( !fission_nuclide )
-      
-      //We want to remove the text that led to this nuclide from the string, but we dont know it
-      //  here, so we'll do a bit of a work around, and delete the numbers from the nuclide
-      //  and just assume a meta-stable state should be here
-      if( fission_nuclide && (fission_nuclide->isomerNumber > 0) )
-        fission_nuclide = nullptr;
-      
-      if( fission_nuclide )
-      {
-        const string numstr = std::to_string(static_cast<int>(fission_nuclide->massNumber));
-        auto pos = input_txt.find( numstr );
-        assert( pos != string::npos );
-        if( pos != string::npos )
-          input_txt.erase(pos, pos + numstr.size());
-      }//if( fission_nuclide )
-    }//if( found_neut_type )
-    
-    if( fission_nuclide )
-    {
-      bool found_buildup = false;
-      vector<string> remaining_fields;
-      SpecUtils::split( remaining_fields, input_txt, ", " );
-      for( size_t i = 0; !found_buildup && (i < remaining_fields.size()); ++i )
-      {
-        const string &field = remaining_fields[i];
-        const char c = field.empty() ? ' ' : field[0];
-        if( field.empty() || (((c < '0') || (c > '9')) && (c != '.')) )
-          continue;
-        
-        try
-        {
-          fission_buildup_time = PhysicalUnits::stringToTimeDuration( field );
-          if( fission_buildup_time < 1*PhysicalUnits::second )
-            throw runtime_error( "Buildup must be 1 second or greator" );
-          found_buildup = true;
-          break;
-        }catch( std::exception &e )
-        {
-          
-        }
-        
-        if( ((i + 1) < remaining_fields.size()) )
-        {
-          try
-          {
-            fission_buildup_time = PhysicalUnits::stringToTimeDuration( field + remaining_fields[i+1] );
-            if( fission_buildup_time < 1*PhysicalUnits::second )
-              throw runtime_error( "Buildup must be 1 second or greator" );
-            found_buildup = true;
-            break;
-          }catch( std::exception &e )
-          {
-            
-          }
-        }//if( !found_buildup )
-      }//for( size_t i = 0; i < remaining_fields.size(); ++i )
-      
-      if( !found_buildup )
-      {
-        cerr << "Failed to interpret buildup time in '" << input.m_input_txt
-        << "', - using 1 day." << endl;
-        
-        fission_buildup_time = 24*2600*PhysicalUnits::second;
-        input.m_input_txt = "Fission " + fission_nuclide->symbol + " ";
-        switch( fission_type )
-        {
-          case FissionType::Thermal:     input.m_input_txt += "Thermal"; break;
-          case FissionType::FourteenMeV: input.m_input_txt += "14 MeV";  break;
-          case FissionType::Fast:        input.m_input_txt += "Fast";    break;
-        }//switch( fission_type )
-        
-        input.m_input_txt += " 1d buildup";
-        answer.m_input_warnings.push_back( "Could not interpret buildup time; using 1 day." );
-      }//try / catch to
-    }//if( fission_nuclide && (fields.size() > 3) )
-    
+        case FissionType::Thermal:     input.m_input_txt += "Thermal"; break;
+        case FissionType::FourteenMeV: input.m_input_txt += "14 MeV";  break;
+        case FissionType::Fast:        input.m_input_txt += "Fast";    break;
+        case FissionType::Spontaneous: input.m_input_txt += "Spontaneous"; break;
+      }//switch( fission_type )
+
+      input.m_input_txt += " 1d buildup";
+      answer.m_input_warnings.push_back( "Could not interpret buildup time; using 1 day." );
+    }//if( !parse ) / else if( spontaneous ) / else if( no buildup )
+
     if( fission_nuclide )
     {
       // We'll do a quick check that we have fission data file for this nuclide - we could still run
@@ -2858,19 +4038,19 @@ std::shared_ptr<ReferenceLineInfo> ReferenceLineInfo::generateRefLineInfo( RefLi
   
   
   vector<ReferenceLineInfo::RefLine> lines;
-  
-  //transition, first gamma BR, first gamma energy, second gamma energy, coincidence fraction, second gamma BR (just for debug)
-  typedef tuple<const SandiaDecay::Transition *, double, float, float, float, double> coincidence_info_t;
-  vector<coincidence_info_t> gamma_coincidences;
-  
+
   /** The `m_decay_intensity` value returned are normalized to 1 bq of the parent nuclide, at the specified age.
+
+   True-coincidence (cascade) summing is handled separately, after all lines are built, by the
+   analytic CeeLo engine (see below) - which understands gamma-gamma, gamma-xray, and xray-xray
+   coincidences, plus summing-out.  Here we only flag whether the nuclide has *any* coincidences,
+   so the GUI knows whether to offer the cascade-sum option.
    */
   auto make_nuc_lines = [use_particle,lower_photon_energy]( const SandiaDecay::Nuclide *nuc, double age, const RefLineInput &input )
-              -> tuple<vector<ReferenceLineInfo::RefLine>,vector<coincidence_info_t>,bool> {
-    
-                
+              -> pair<vector<ReferenceLineInfo::RefLine>,bool> {
+
+
     vector<ReferenceLineInfo::RefLine> nuc_lines;
-    vector<coincidence_info_t> nuc_gamma_coincidences;
     bool has_coincidences = false;
                 
     SandiaDecay::NuclideMixture mixture;
@@ -2887,9 +4067,11 @@ std::shared_ptr<ReferenceLineInfo> ReferenceLineInfo::generateRefLineInfo( RefLi
     
     const vector<SandiaDecay::NuclideActivityPair> activities = mixture.activity( age );
     
-    // x-rays are slightly problematic - we can *almost* treat them like gammas, but for
-    //  some decays they essentially get duplicated - so instead we'll be a little inefficient
-    //  and track them separately.
+    // The same x-ray energies show up on several transitions: a parent's branches to each isomer of
+    //  one daughter each carry that daughter element's lines, and chain members feeding the same
+    //  element repeat them too.  Rather than one reference line per transition, we take the
+    //  per-energy totals from NuclideMixture::xrays(...), and attach each total to the first
+    //  transition (below) that emits that energy.
     vector<SandiaDecay::EnergyRatePair> xrays = use_particle[SandiaDecay::ProductType::XrayParticle]
                                                 ? mixture.xrays( age )
                                                 : vector<SandiaDecay::EnergyRatePair>{};
@@ -2917,7 +4099,25 @@ std::shared_ptr<ReferenceLineInfo> ReferenceLineInfo::generateRefLineInfo( RefLi
         for( const SandiaDecay::RadParticle &particle : transition->products )
         {
           assert( particle.type <= SandiaDecay::ProductType::XrayParticle );
-          
+
+          // Whether the "Cascade Sums" option is offered at all.  Checked before any
+          //  of the skips below, and for x-rays as well as gammas: the summing engine
+          //  handles gamma-xray and xray-xray coincidences, so an electron-capture
+          //  emitter whose coincidences all involve x-rays still qualifies.
+          if( !has_coincidences && !particle.coincidences.empty()
+             && ((particle.type == SandiaDecay::GammaParticle)
+                 || (particle.type == SandiaDecay::XrayParticle)) )
+            has_coincidences = true;
+
+          // A positron's annihilation photons come with the transition's gammas (e.g., Na-22's
+          //  511 + 1274.5 keV), which the summing engine pairs, but SandiaDecay lists no
+          //  coincidences for them, so the check above misses them.
+          if( !has_coincidences && (particle.type == SandiaDecay::PositronParticle) )
+          {
+            for( const SandiaDecay::RadParticle &other : transition->products )
+              has_coincidences = has_coincidences || (other.type == SandiaDecay::GammaParticle);
+          }
+
           if( !use_particle[particle.type] )
             continue;
           
@@ -2964,43 +4164,20 @@ std::shared_ptr<ReferenceLineInfo> ReferenceLineInfo::generateRefLineInfo( RefLi
               
               nuc_lines.push_back( line );
               
-              // Erase this x-ray so we dont double-count it
+              // This energy's total is now on a line; erase it so later transitions emitting the
+              //  same energy dont add it again.
               xrays.erase( begin( xrays ) + index );
             } else
             {
-              // We've already accounted for this energy.
+              // This energy's total is already on a line from an earlier transition.
             }
             
             continue;
           }//if( particle.type == SandiaDecay::XrayParticle )
           
           
-          if( !has_coincidences && (particle.type == SandiaDecay::GammaParticle) )
-            has_coincidences = !particle.coincidences.empty();
-          
           const double br = activity * particle.intensity * transition->branchRatio / parent_activity;
-          
-          if( input.m_showCascades && (particle.type == SandiaDecay::GammaParticle) )
-          {
-            for( size_t coinc_index = 0; coinc_index < particle.coincidences.size(); ++coinc_index )
-            {
-              const unsigned short int part_ind = particle.coincidences[coinc_index].first;
-              const float fraction = particle.coincidences[coinc_index].second;
-              assert( part_ind < transition->products.size() );
-              if( part_ind < transition->products.size() )
-              {
-                const SandiaDecay::RadParticle &coinc_part = transition->products[part_ind];
-                
-                // The BR of second gamma is just for debugging
-                const double second_br = activity * coinc_part.intensity
-                * transition->branchRatio / parent_activity;
-                
-                if( coinc_part.type == SandiaDecay::ProductType::GammaParticle )
-                  nuc_gamma_coincidences.emplace_back( transition, br, particle.energy, coinc_part.energy, fraction, second_br );
-              }//if (part_ind < transition->products.size())
-            }//for( loop over coincidences )
-          }//if( show cascade gammas )
-          
+
           line.m_decay_intensity = br;
           line.m_source_type = ReferenceLineInfo::RefLine::RefGammaType::Normal;
           
@@ -3065,33 +4242,32 @@ std::shared_ptr<ReferenceLineInfo> ReferenceLineInfo::generateRefLineInfo( RefLi
     
     if( positron_line.m_decay_intensity > 0.0 )
       nuc_lines.push_back( positron_line );
-                
-    return { nuc_lines, nuc_gamma_coincidences, has_coincidences };
+
+    return { nuc_lines, has_coincidences };
   };//make_nuc_lines lambda
-  
+
   if( nuc )
   {
-    tuple<vector<ReferenceLineInfo::RefLine>,vector<coincidence_info_t>,bool> nuc_line_info
-                                                                = make_nuc_lines( nuc, age, input );
-    
-    lines = std::move( std::get<0>(nuc_line_info) );
-    gamma_coincidences = std::move( std::get<1>(nuc_line_info) );
-    answer.m_has_coincidences = std::get<2>(nuc_line_info);
+    pair<vector<ReferenceLineInfo::RefLine>,bool> nuc_line_info = make_nuc_lines( nuc, age, input );
+
+    lines = std::move( nuc_line_info.first );
+    answer.m_has_coincidences = nuc_line_info.second;
   }//if( nuc )
   
   
   if( nuc_mix )
   {
+    answer.m_nuc_mix = nuc_mix;
+    
     for( const ReferenceLinePredef::NucMixComp &comp : nuc_mix->m_components )
     {
       assert( comp.m_nuclide );
       const double nuc_age = std::max( 0.0, age - comp.m_age_offset ); //Make sure age is at least zero
-      tuple<vector<ReferenceLineInfo::RefLine>,vector<coincidence_info_t>,bool> nuc_line_info
+      pair<vector<ReferenceLineInfo::RefLine>,bool> nuc_line_info
                                 = make_nuc_lines( comp.m_nuclide, nuc_age, input );
-      
-      vector<ReferenceLineInfo::RefLine> &these_lines = get<0>(nuc_line_info);
-      vector<coincidence_info_t> &these_coinc = get<1>(nuc_line_info);
-      
+
+      vector<ReferenceLineInfo::RefLine> &these_lines = nuc_line_info.first;
+
       // Correct BR of line to account for fraction of parent nuclide
       //
       // The `m_decay_intensity` value returned are normalized to 1 bq of the parent nuclide, at
@@ -3113,29 +4289,22 @@ std::shared_ptr<ReferenceLineInfo> ReferenceLineInfo::generateRefLineInfo( RefLi
       
       for( ReferenceLineInfo::RefLine &this_line : these_lines )
         this_line.m_decay_intensity *= correction_factor;
-      
-      for( coincidence_info_t &this_coinc : these_coinc )
-      {
-        get<1>(this_coinc) *= correction_factor; // first gamma BR
-        get<5>(this_coinc) *= correction_factor; // second gamma BR (just for debug)
-      }
-      
+
       if( !comp.m_color.isDefault() )
       {
         for( ReferenceLineInfo::RefLine &this_line : these_lines )
           this_line.m_color = comp.m_color;
       }
-      
+
       lines.insert( end(lines), begin(these_lines), end(these_lines) );
-      gamma_coincidences.insert( end(gamma_coincidences), begin(these_coinc), end(these_coinc) );
-      
+
       //combine 511 lines
       //positron_line.m_energy = 510.9989 * PhysicalUnits::keV;
       //positron_line.m_parent_nuclide = nuc;
       //positron_line.m_particle_type = ReferenceLineInfo::RefLine::Particle::Gamma;
       //positron_line.m_source_type = ReferenceLineInfo::RefLine::RefGammaType::Annihilation;
-      
-      answer.m_has_coincidences |= std::get<2>(nuc_line_info);
+
+      answer.m_has_coincidences |= nuc_line_info.second;
     }//for( const NucMixComp &comp : nuc_mix->m_components )
       
     // We will limit the total number of gammas/x-rays, according to intensity
@@ -3183,6 +4352,10 @@ std::shared_ptr<ReferenceLineInfo> ReferenceLineInfo::generateRefLineInfo( RefLi
   // Update showing cascades based on if there are actually any present
   input.m_showCascades = (answer.m_has_coincidences && input.m_showCascades);
   answer.m_input.m_showCascades = (answer.m_has_coincidences && input.m_showCascades);
+
+  // Random sums are only made for a single nuclide
+  input.m_showRandomSums = (nuc && input.m_showRandomSums);
+  answer.m_input.m_showRandomSums = input.m_showRandomSums;
   
   
   
@@ -3294,7 +4467,29 @@ std::shared_ptr<ReferenceLineInfo> ReferenceLineInfo::generateRefLineInfo( RefLi
           line.m_particle_type = ReferenceLineInfo::RefLine::Particle::Xray;
           vector<string> parts;
           SpecUtils::split( parts, std::get<2>( bl ), " " );
-          if( !parts.empty() )
+          
+          // Background x-rays are labeled by the decaying nuclide (ex., "Pb214 x-ray"), but the
+          //  x-rays are of the daughter atom (ex., Bi), so find the decay that gives this x-ray.
+          const SandiaDecay::Nuclide * const xray_nuc = parts.empty() ? nullptr : db->nuclide( parts[0] );
+          for( size_t i = 0; xray_nuc && !line.m_element && (i < xray_nuc->decaysToChildren.size()); ++i )
+          {
+            const SandiaDecay::Transition * const trans = xray_nuc->decaysToChildren[i];
+            if( !trans->child )
+              continue;
+            
+            for( const SandiaDecay::RadParticle &particle : trans->products )
+            {
+              if( (particle.type == SandiaDecay::ProductType::XrayParticle)
+                 && (fabs(particle.energy - line.m_energy) < 0.01) )
+              {
+                line.m_element = db->element( trans->child->atomicNumber );
+                break;
+              }
+            }//for( loop over decay products )
+          }//for( loop over decays of xray_nuc )
+          
+          // Otherwise label may be an element, like "Pb xray"
+          if( !line.m_element && !xray_nuc && !parts.empty() )
             line.m_element = db->element( parts[0] );
           // TODO: set a color here
           break;
@@ -3319,6 +4514,18 @@ std::shared_ptr<ReferenceLineInfo> ReferenceLineInfo::generateRefLineInfo( RefLi
             if( pos != string::npos )
               line.m_parent_nuclide = db->nuclide( nucstr.substr(0,pos) ); // Make like "Th232"
           }//if( !line.m_parent_nuclide )
+          
+          // The background annihilation line isnt from any one nuclide, so associate it with the
+          //  annihilation "reaction", so peaks can be assigned to it.
+          if( !line.m_parent_nuclide && is_background && (fabs(line.m_energy - 510.9989) < 0.01) )
+          {
+            const ReactionGamma * const rctnDb = ReactionGammaServer::database();
+            vector<ReactionGamma::ReactionPhotopeak> annih_gammas;
+            if( rctnDb )
+              rctnDb->gammas( "Annihilation", annih_gammas );
+            if( !annih_gammas.empty() )
+              line.m_reaction = annih_gammas[0].reaction;
+          }//if( background annihilation line )
           
           
           // TODO: try to get reaction if didnt get nuclide - also, nuclide list may be CSV, could split that
@@ -3354,11 +4561,9 @@ std::shared_ptr<ReferenceLineInfo> ReferenceLineInfo::generateRefLineInfo( RefLi
   assert( !fission_src || ((!fission_src) == (!fission_nuclide)) );
   if( fission_src && fission_nuclide )
   {
-    // At least for the moment, we'll avoid trying to deal with coincidences.
-    answer.m_has_coincidences = false;
-    
     try
     {
+      const bool spontaneous_fission = (fission_type == FissionType::Spontaneous);
       const shared_ptr<const vector<FissionLine>> fission_lines
                = fission_photons( fission_nuclide, fission_type, fission_buildup_time, age );
       
@@ -3366,12 +4571,19 @@ std::shared_ptr<ReferenceLineInfo> ReferenceLineInfo::generateRefLineInfo( RefLi
       if( !fission_lines )
         throw logic_error( "Unexpected nullptr from fission_photons." );
       
-      double max_amp = 0.0;
-      for( const FissionLine &info : *fission_lines )
-        max_amp = std::max( max_amp, info.relative_amplitude );
-      assert( !IsNan(max_amp) && !IsInf(max_amp) && (max_amp > 0.0) );
-      if( IsNan(max_amp) || IsInf(max_amp) || (max_amp <= 0.0) )
-        max_amp = 1.0; //good luck
+      // For neutron-induced fission reference lines normalize to strongest fission line before later display scaling.
+      double fission_line_sf = 0.0;
+      if( spontaneous_fission )
+      {
+        fission_line_sf = 1.0;
+      }else
+      {
+        for( const FissionLine &info : *fission_lines )
+          fission_line_sf = std::max( fission_line_sf, info.relative_amplitude );
+        assert( !IsNan(fission_line_sf) && !IsInf(fission_line_sf) && (fission_line_sf > 0.0) );
+        if( IsNan(fission_line_sf) || IsInf(fission_line_sf) || (fission_line_sf <= 0.0) )
+          fission_line_sf = 1.0; //good luck
+      }
       
       for( const FissionLine &info : *fission_lines )
       {
@@ -3383,14 +4595,55 @@ std::shared_ptr<ReferenceLineInfo> ReferenceLineInfo::generateRefLineInfo( RefLi
         
         ReferenceLineInfo::RefLine line;
         line.m_energy = info.energy;
-        line.m_decay_intensity = info.relative_amplitude / max_amp;
-        line.m_particle_type = ReferenceLineInfo::RefLine::Particle::Gamma;
-        line.m_source_type = ReferenceLineInfo::RefLine::RefGammaType::Normal;
+        line.m_decay_intensity = spontaneous_fission
+                                 ? info.relative_amplitude
+                                 : (info.relative_amplitude / fission_line_sf);
         line.m_parent_nuclide = info.parent;
         line.m_transition = info.transition;
         
+        switch( info.particle_type )
+        {
+          case SandiaDecay::ProductType::GammaParticle:
+            line.m_particle_type = ReferenceLineInfo::RefLine::Particle::Gamma;
+            line.m_source_type = ReferenceLineInfo::RefLine::RefGammaType::Normal;
+            break;
+            
+          case SandiaDecay::ProductType::XrayParticle:
+            line.m_particle_type = ReferenceLineInfo::RefLine::Particle::Xray;
+            line.m_source_type = ReferenceLineInfo::RefLine::RefGammaType::Normal;
+            break;
+            
+          case SandiaDecay::ProductType::PositronParticle:
+            line.m_particle_type = ReferenceLineInfo::RefLine::Particle::Gamma;
+            line.m_source_type = ReferenceLineInfo::RefLine::RefGammaType::Annihilation;
+            break;
+            
+          case SandiaDecay::ProductType::BetaParticle:
+          case SandiaDecay::ProductType::AlphaParticle:
+          case SandiaDecay::ProductType::CaptureElectronParticle:
+            assert( 0 );
+            continue;
+        }//switch( info.particle_type )
+        
         lines.push_back( std::move(line) );
       }//for( const FissionLine &info : *fission_lines )
+      
+      if( spontaneous_fission )
+      {
+        // Add parent Cf252 and progeny lines, normalized consistently by source age.
+        pair<vector<ReferenceLineInfo::RefLine>,bool> nuc_line_info
+                                                                = make_nuc_lines( fission_nuclide, age, input );
+
+        vector<ReferenceLineInfo::RefLine> nuc_lines = std::move( nuc_line_info.first );
+        lines.insert( end(lines), begin(nuc_lines), end(nuc_lines) );
+
+        answer.m_has_coincidences = answer.m_has_coincidences || nuc_line_info.second;
+        sf_parent_lines_added = true;
+      }else
+      {
+        // At least for the moment, we'll avoid trying to deal with coincidences.
+        answer.m_has_coincidences = false;
+      }
     }catch( std::exception &e )
     {
       answer.m_input_warnings.push_back( "Error computing fission products: " + std::string(e.what()) );
@@ -3400,60 +4653,203 @@ std::shared_ptr<ReferenceLineInfo> ReferenceLineInfo::generateRefLineInfo( RefLi
     
   }//if( fission_src )
   
-  // Now calc detector response and shielding
-  //  Up to now, we shouldnt have any escape or sum gammas in answer.m_ref_lines
+  // ===== True-coincidence (cascade) summing =====
+  //  Corrects real photopeak amplitudes (summing-out shrinks a line, summing-in
+  //  grows it) and adds pure sum peaks, using the analytic CeeLo engine.  Only
+  //  applies to nuclide / nuclide-mixture / spontaneous-fission-parent sources.
+  //  When active, photon amplitudes switch to an absolute (solid-angle-included)
+  //  per-decay basis so real lines and sum peaks share one scale.
+  std::map<std::pair<const SandiaDecay::Nuclide *,long long>,double> cnet_map;   //summing-OUT survival factor per real line
+  std::map<std::pair<const SandiaDecay::Nuclide *,long long>,double> sum_in_map; //absolute summing-IN gain folded onto a real line
+  const bool do_summing = input.m_do_cascade_summing && input.m_summing_fep_eff
+                          && (nuc || nuc_mix || sf_parent_lines_added);
+  auto photon_energy_key = []( const double e ) -> long long {
+    return static_cast<long long>( std::llround( e * 10.0 ) );
+  };
+  if( do_summing )
+  {
+    // (nuclide, age, activity-fraction weight)
+    vector<tuple<const SandiaDecay::Nuclide*,double,double>> nuc_ages;
+    if( nuc )
+      nuc_ages.emplace_back( nuc, age, 1.0 );
+    if( sf_parent_lines_added && fission_nuclide )
+      nuc_ages.emplace_back( fission_nuclide, age, 1.0 );
+    if( nuc_mix )
+    {
+      for( const ReferenceLinePredef::NucMixComp &comp : nuc_mix->m_components )
+      {
+        if( !comp.m_nuclide )
+          continue;
+        const double nuc_age = std::max( 0.0, age - comp.m_age_offset );
+        double comp_weight = comp.m_rel_act;
+        if( !nuc_mix->m_fixed_act_fractions )
+          comp_weight *= exp( -age * comp.m_nuclide->decayConstant() );
+        nuc_ages.emplace_back( comp.m_nuclide, nuc_age, comp_weight );
+      }
+    }//if( nuc_mix )
+
+    vector<ReferenceLineInfo::RefLine> sum_peaks;
+    for( const tuple<const SandiaDecay::Nuclide*,double,double> &na : nuc_ages )
+    {
+      const SandiaDecay::Nuclide * const cnuc = std::get<0>(na);
+
+      //(energy, per-decay intensity) of this nuclide's displayed photon lines.  A
+      //  zero-intensity record (e.g., Pb-214's 181.5 keV) emits nothing, so a sum
+      //  landing on it must not be folded into it and drawn under its label.
+      vector<pair<double,double>> real_lines;
+      for( const ReferenceLineInfo::RefLine &line : lines )
+      {
+        if( (line.m_parent_nuclide == cnuc)
+           && (line.m_decay_intensity > 0.0)
+           && (line.m_source_type == ReferenceLineInfo::RefLine::RefGammaType::Normal)
+           && ((line.m_particle_type == ReferenceLineInfo::RefLine::Particle::Gamma)
+               || (line.m_particle_type == ReferenceLineInfo::RefLine::Particle::Xray)) )
+        {
+          real_lines.emplace_back( line.m_energy, line.m_decay_intensity );
+        }
+      }//for( lines )
+
+      compute_cascade_summing_for_nuclide( cnuc, std::get<1>(na), std::get<2>(na),
+                                           input, real_lines, cnet_map, sum_in_map, sum_peaks );
+    }//for( nuclides )
+
+    lines.insert( end(lines), begin(sum_peaks), end(sum_peaks) );
+  }//if( do_summing )
+
+
+  // Now calc detector response and shielding.  Up to now, the only escape/sum
+  //  gammas present are the cascade sum peaks just added above.
+  //  For each photon line we compute both the uncorrected amplitude and (when
+  //  summing) the net-corrected amplitude; both feed the normalization max so a
+  //  shrunk line's uncorrected top stays on-scale for the "lost" shading.
+  //A nuclide can emit the same energy from more than one transition, so several
+  //  displayed lines can share a summing-map key.  The mapped summing-IN is a
+  //  single absolute rate for that energy, so give it to exactly one of them -
+  //  the strongest, which is the line the user sees - rather than to each.  (At
+  //  one energy the amplitude is proportional to the emission intensity, so the
+  //  strongest intensity is the strongest line.)  Only the photon lines the
+  //  summing calculation was given are eligible.
+  std::map<std::pair<const SandiaDecay::Nuclide *,long long>,const ReferenceLineInfo::RefLine *> fold_target;
+  if( do_summing )
+  {
+    for( const ReferenceLineInfo::RefLine &line : lines )
+    {
+      if( !line.m_parent_nuclide
+         || (line.m_source_type != ReferenceLineInfo::RefLine::RefGammaType::Normal)
+         || ((line.m_particle_type != ReferenceLineInfo::RefLine::Particle::Gamma)
+             && (line.m_particle_type != ReferenceLineInfo::RefLine::Particle::Xray)) )
+        continue;
+
+      const std::pair<const SandiaDecay::Nuclide *,long long> key( line.m_parent_nuclide,
+                                                       photon_energy_key(line.m_energy) );
+      const ReferenceLineInfo::RefLine * &best = fold_target[key];
+      if( !best || (line.m_decay_intensity > best->m_decay_intensity) )
+        best = &line;
+    }
+  }//if( do_summing )
+
   double max_alpha_br = 0.0, max_beta_br = 0.0, max_photon_br = 0.0;
   for( ReferenceLineInfo::RefLine &line : lines )
   {
     assert( (line.m_source_type == ReferenceLineInfo::RefLine::RefGammaType::Normal)
            || (line.m_source_type == ReferenceLineInfo::RefLine::RefGammaType::Annihilation)
            || (line.m_source_type == ReferenceLineInfo::RefLine::RefGammaType::SingleEscape)
-           || (line.m_source_type == ReferenceLineInfo::RefLine::RefGammaType::DoubleEscape) );
-    
+           || (line.m_source_type == ReferenceLineInfo::RefLine::RefGammaType::DoubleEscape)
+           || (line.m_source_type == ReferenceLineInfo::RefLine::RefGammaType::CoincidenceSumPeak) );
+
     switch( line.m_particle_type )
     {
       case ReferenceLineInfo::RefLine::Particle::Alpha:
         max_alpha_br = std::max( max_alpha_br, line.m_decay_intensity );
+        line.m_normalized_intensity = line.m_decay_intensity;   //raw; scaled below
+        line.m_uncorrected_intensity = line.m_normalized_intensity;
         break;
-        
+
       case ReferenceLineInfo::RefLine::Particle::Beta:
         max_beta_br = std::max( max_beta_br, line.m_decay_intensity );
+        line.m_normalized_intensity = line.m_decay_intensity;   //raw; scaled below
+        line.m_uncorrected_intensity = line.m_normalized_intensity;
         break;
-        
+
       case ReferenceLineInfo::RefLine::Particle::Gamma:
       case ReferenceLineInfo::RefLine::Particle::Xray:
       {
+        // Cascade sum peaks carry an absolute per-decay detected gain directly
+        //  in m_decay_intensity (efficiency and shielding already folded in).
+        if( line.m_source_type == ReferenceLineInfo::RefLine::RefGammaType::CoincidenceSumPeak )
+        {
+          line.m_normalized_intensity = line.m_decay_intensity;   //raw; scaled below
+          line.m_uncorrected_intensity = line.m_normalized_intensity;
+          max_photon_br = std::max( max_photon_br, line.m_decay_intensity );
+          break;
+        }
+
         double energy = line.m_energy;
         switch( line.m_source_type )
         {
           case ReferenceLineInfo::RefLine::RefGammaType::Normal:
           case ReferenceLineInfo::RefLine::RefGammaType::Annihilation:
             break;
-            
+
           case ReferenceLineInfo::RefLine::RefGammaType::SingleEscape:
             // TODO: Need to put in S.E. DRF factor here
             energy += 510.998950;
             break;
-            
+
           case ReferenceLineInfo::RefLine::RefGammaType::DoubleEscape:
             // TODO: Need to put in D.E. DRF factor here
             energy += 2.0*510.998950;
             break;
-            
+
           case ReferenceLineInfo::RefLine::RefGammaType::CoincidenceSumPeak:
           case ReferenceLineInfo::RefLine::RefGammaType::SumGammaPeak:
             assert( 0 );
             break;
         }//switch( line.m_source_type )
-        
+
         if( input.m_det_intrinsic_eff && line.m_attenuation_applies )
           line.m_drf_factor = input.m_det_intrinsic_eff( energy );
-        
+
         if( input.m_shielding_att && line.m_attenuation_applies )
           line.m_shield_atten = input.m_shielding_att( energy );
-        
-        const double intensity = line.m_decay_intensity * line.m_drf_factor * line.m_shield_atten;
-        max_photon_br = std::max( max_photon_br, intensity );
+
+        // Uncorrected amplitude.  When summing, use absolute FEP efficiency (so
+        //  real lines and sum peaks share one solid-angle-consistent scale);
+        //  otherwise the legacy intrinsic-efficiency basis.
+        double uncorrected;
+        if( do_summing && line.m_attenuation_applies )
+        {
+          const double eps = input.m_summing_fep_eff( energy );
+          const double shield = input.m_shielding_att ? input.m_shielding_att( energy ) : 1.0;
+          uncorrected = line.m_decay_intensity * eps * shield;
+        }else
+        {
+          uncorrected = line.m_decay_intensity * line.m_drf_factor * line.m_shield_atten;
+        }
+
+        // Summing correction: summing-OUT survival (cnet, <=1) applied to the
+        //  line's own emission, plus any summing-IN gain folded onto this energy
+        //  (a coincidence sum that lands on top of the line makes it taller).
+        double cnet = 1.0, sum_in = 0.0;
+        if( do_summing && line.m_parent_nuclide
+           && (line.m_source_type == ReferenceLineInfo::RefLine::RefGammaType::Normal) )
+        {
+          const std::pair<const SandiaDecay::Nuclide *,long long> key( line.m_parent_nuclide, photon_energy_key(energy) );
+          const auto pos = cnet_map.find( key );
+          if( pos != end(cnet_map) )
+            cnet = pos->second;
+          const std::map<std::pair<const SandiaDecay::Nuclide *,long long>,
+                         const ReferenceLineInfo::RefLine *>::const_iterator tgt
+                = fold_target.find( key );
+          const auto sin = sum_in_map.find( key );
+          if( (sin != end(sum_in_map)) && (tgt != end(fold_target)) && (tgt->second == &line) )
+            sum_in = sin->second;
+        }
+
+        const double corrected = uncorrected * cnet + sum_in;
+        line.m_uncorrected_intensity = uncorrected;   //raw; scaled below
+        line.m_normalized_intensity = corrected;       //raw; scaled below
+        max_photon_br = std::max( max_photon_br, std::max( uncorrected, corrected ) );
         break;
       }
     }//switch( line.m_particle_type )
@@ -3470,18 +4866,23 @@ std::shared_ptr<ReferenceLineInfo> ReferenceLineInfo::generateRefLineInfo( RefLi
     {
       case ReferenceLineInfo::RefLine::Particle::Alpha:
         line.m_particle_sf_applied = alpha_sf;
-        line.m_normalized_intensity = line.m_decay_intensity * alpha_sf;
+        line.m_normalized_intensity *= alpha_sf;
+        line.m_uncorrected_intensity *= alpha_sf;
         break;
-        
+
       case ReferenceLineInfo::RefLine::Particle::Beta:
         line.m_particle_sf_applied = beta_sf;
-        line.m_normalized_intensity = line.m_decay_intensity * beta_sf;
+        line.m_normalized_intensity *= beta_sf;
+        line.m_uncorrected_intensity *= beta_sf;
         break;
-        
+
       case ReferenceLineInfo::RefLine::Particle::Gamma:
       case ReferenceLineInfo::RefLine::Particle::Xray:
+        // The raw (pre-scale) uncorrected and net-corrected amplitudes were
+        //  computed in the loop above; here we just apply the shared photon scale.
         line.m_particle_sf_applied = photon_sf;
-        line.m_normalized_intensity = photon_sf * line.m_decay_intensity * line.m_drf_factor * line.m_shield_atten;
+        line.m_normalized_intensity *= photon_sf;
+        line.m_uncorrected_intensity *= photon_sf;
         break;
     }//switch( line.m_particle_type )
     
@@ -3568,107 +4969,58 @@ std::shared_ptr<ReferenceLineInfo> ReferenceLineInfo::generateRefLineInfo( RefLi
   
   
   // If we add in escape peaks - we could put them in here
-  
-  // Add in coincident gammas
-  if( !gamma_coincidences.empty() )
-  {
-    double max_coincidence_br = 0.0;
-    vector<ReferenceLineInfo::RefLine> coinc_ref_lines;
-    for( const auto &casc : gamma_coincidences )
-    {
-      const SandiaDecay::Transition *const &trans = get<0>( casc );
-      const double &first_br = get<1>( casc );
-      const float &first_energy = get<2>( casc );
-      const float &second_energy = get<3>( casc );
-      const float &coinc_frac = get<4>( casc );
-      //const double &second_br = get<5>( casc );
 
-      const float energy = first_energy + second_energy;
-      
-      ReferenceLineInfo::RefLine line;
-      line.m_energy = energy;
-      line.m_decay_intensity = first_br * coinc_frac;
-      line.m_parent_nuclide = nuc;
-      line.m_transition = trans;
-      line.m_particle_type = ReferenceLineInfo::RefLine::Particle::Gamma;
-      line.m_source_type = ReferenceLineInfo::RefLine::RefGammaType::CoincidenceSumPeak;
-      
-      if( input.m_det_intrinsic_eff )
-        line.m_drf_factor = input.m_det_intrinsic_eff( first_energy ) * input.m_det_intrinsic_eff( second_energy );
-      
-      if( input.m_shielding_att )
-        line.m_shield_atten = input.m_shielding_att( first_energy ) * input.m_shielding_att( second_energy );
-      
-      const double amp = line.m_decay_intensity * line.m_drf_factor * line.m_shield_atten;
-      assert( !IsNan( amp ) && !IsInf( amp ) );
-      if( IsNan( amp ) || IsInf( amp ) )
-      {
-        cerr << "Unexpected NaN or Inf coincidence amp." << endl;
-        continue;
-      }
-      
-      line.m_decaystr = "Cascade sum";
-      if( trans && trans->parent )
-        line.m_decaystr += " " + trans->parent->symbol;
-      if( trans && trans->child )
-        line.m_decaystr += " to " + trans->child->symbol;
-      
-      char buffer[128];
-      snprintf( buffer, sizeof( buffer ),
-               " (%.1f + %.1f keV, coinc=%.3g)",
-               first_energy, second_energy, coinc_frac );
-      
-      line.m_decaystr += buffer;
-      
-      coinc_ref_lines.push_back( std::move( line ) );
-      
-      max_coincidence_br = std::max( max_coincidence_br, amp );
-    }//for( loop over cascades )
-    
-    assert( coinc_ref_lines.empty()
-           || ((max_coincidence_br > 0.0) && !IsNan( max_coincidence_br )) );
-    
-    // Scale the coincidence line amplitudes to be between 0
-    for( ReferenceLineInfo::RefLine &line : coinc_ref_lines )
+  if( input.m_showRandomSums && nuc )
+  {
+    // The sums are of all the nuclide's photon lines, whichever kinds of lines are shown: from the
+    //  lines here when gammas and x-rays are both shown, else from the photon lines alone, made
+    //  with the same options (without cascade summing, which only reweights them a little).
+    vector<ReferenceLineInfo::RefLine> photon_lines;
+    bool lines_have_eff = (input.m_det_intrinsic_eff || do_summing);
+    if( input.m_showGammas && input.m_showXrays )
     {
-      const double sf = 1.0 / max_coincidence_br;
-      line.m_particle_sf_applied = sf;
-      const double amp = line.m_decay_intensity * line.m_drf_factor * line.m_shield_atten * sf;
-      line.m_normalized_intensity = amp;
-    }//for( ReferenceLineInfo::RefLine &line : coinc_ref_lines )
-    
-    // There can be tons of cascade sums (4834 for U238), we'll limit the number
-    //   we draw to an arbitrary 350, because this is even more than I expect to
-    //   be relevant (although I didnt actually check this).
-    //  TODO: limit based on importance, and not a flat limit, e.g., use something like
-    //        yield(i)*sqrt(energy(i))/sum(yield*sqrt(energy))
-    const size_t max_cascade_sums = 350;
-    if( coinc_ref_lines.size() > max_cascade_sums )
+      photon_lines = answer.m_ref_lines;
+    }else
     {
-      std::sort( begin( coinc_ref_lines ), end( coinc_ref_lines ),
-                []( const ReferenceLineInfo::RefLine &lhs, const ReferenceLineInfo::RefLine &rhs ) -> bool {
-        if( lhs.m_normalized_intensity == rhs.m_normalized_intensity )
-          return lhs.m_energy > rhs.m_energy;
-        return lhs.m_normalized_intensity > rhs.m_normalized_intensity;
-      } );
-      
-      cout << "Resizing cascade sums from " << coinc_ref_lines.size() << " to " << max_cascade_sums << endl;
-      coinc_ref_lines.resize( max_cascade_sums );
-    }//if( coinc_ref_lines.size() > 350 )
-    
-    answer.m_ref_lines.reserve( answer.m_ref_lines.size() + coinc_ref_lines.size() );
-    
-    for( const ReferenceLineInfo::RefLine &line : coinc_ref_lines )
+      RefLineInput photon_input = input;
+      photon_input.m_showGammas = photon_input.m_showXrays = true;
+      photon_input.m_showRandomSums = photon_input.m_showCascades = photon_input.m_showEscapes = false;
+      photon_input.m_showAlphas = photon_input.m_showBetas = false;
+      photon_input.m_do_cascade_summing = false;
+      const shared_ptr<ReferenceLineInfo> photons = generateRefLineInfo( photon_input );
+      if( photons )
+        photon_lines = photons->m_ref_lines;
+      lines_have_eff = !!input.m_det_intrinsic_eff;
+    }//if( gammas and x-rays shown ) / else
+
+    // The lines carry the detector's efficiency when one is loaded (or cascade summing used one);
+    //  otherwise weight the sums by the example HPGe's, so low-energy lines that no real detector
+    //  sees well do not make the largest sums.
+    std::function<double(double)> eff;
+    if( !lines_have_eff && do_summing )
     {
-      const double &amp = line.m_normalized_intensity;
-      if( !IsNan( amp ) && !IsInf( amp )
-         && (amp >= std::numeric_limits<float>::min()) // numeric_limits<float>::min()==1.17549e-38
-         && (amp > input.m_lower_br_cutt_off)
-         )
-        answer.m_ref_lines.push_back( line );
-    }//for( ReferenceLineInfo::RefLine &line : coinc_ref_lines )
-  }//if( !gamma_coincidences.empty() )
-  
+      eff = input.m_summing_fep_eff;
+    }else if( !lines_have_eff )
+    {
+      const std::shared_ptr<const DetectorPeakResponse> example = exampleDetector();
+      if( example )
+        eff = [example]( const double energy ) -> double {
+          try
+          {
+            return example->efficiency( static_cast<float>(energy), 25.0*PhysicalUnits::cm );
+          }catch( std::exception & )
+          {
+            return 0.0;
+          }
+        };
+    }//if( no efficiency in the lines )
+
+    const size_t num_photon_lines = photon_lines.size();
+    add_random_sum_lines( nuc, age, photon_lines, eff );
+    answer.m_ref_lines.insert( end(answer.m_ref_lines), begin(photon_lines) + num_photon_lines,
+                               end(photon_lines) );
+  }//if( input.m_showRandomSums && nuc )
+
   // Mark the major lines before sorting
   answer.markMajorLines();
   
@@ -3680,53 +5032,131 @@ std::shared_ptr<ReferenceLineInfo> ReferenceLineInfo::generateRefLineInfo( RefLi
 }//std::shared_ptr<ReferenceLineInfo> generateRefLineInfo()
 
 
+std::shared_ptr<const DetectorPeakResponse> ReferenceLineInfo::exampleDetector()
+{
+  // The cascade-summing calculation's own cached copy, so the file is read (and a failure judged) once.
+  return GammaInteractionCalc::CascadeSummingCalc::exampleDetector();
+}//ReferenceLineInfo::exampleDetector()
+
+
 vector<string> ReferenceLineInfo::additional_ref_line_sources()
 {
   vector<string> answer;
-  
-  std::lock_guard<std::mutex> lock( sm_nuc_mix_mutex );
-  
-  if( !sm_have_tried_init )
-    load_custom_nuc_mixes();
-  
-  if( sm_nuc_mixes )
+
   {
-    for( const auto &n : *sm_nuc_mixes )
-      answer.push_back( n.second.m_name );
-  }//if( sm_nuc_mixes )
-  
-  if( sm_custom_lines )
-  {
-    for( const auto &n : *sm_custom_lines )
-      answer.push_back( n.second.m_name );
-  }//if( sm_custom_lines )
-  
-  if( sm_fission_products )
-  {
-    for( const FissionDataSrcFile &src : *sm_fission_products )
+    std::lock_guard<std::mutex> lock( sm_nuc_mix_mutex );
+
+    if( !sm_have_tried_init )
+      load_custom_nuc_mixes();
+
+    if( sm_nuc_mixes )
     {
-      assert( src.nuclide );
-      
-      // U238 doesnt have any thermal fission - so lets not suggest it (probably other nuclides too)
-      const bool has_thermal = (src.nuclide->symbol != "U238");
-      
-      if( has_thermal )
-        answer.push_back( "Fission " + src.nuclide->symbol + " Thermal, 1d buildup" );
-      answer.push_back( "Fission " + src.nuclide->symbol + " Fast, 1d buildup" );
-      answer.push_back( "Fission " + src.nuclide->symbol + " 14 MeV, 1d buildup" );
-      
-      if( has_thermal )
-        answer.push_back( "Fission " + src.nuclide->symbol + " Thermal, 30d buildup" );
-      answer.push_back( "Fission " + src.nuclide->symbol + " Fast, 30d buildup" );
-      answer.push_back( "Fission " + src.nuclide->symbol + " 14MeV, 30d buildup" );
-      
-      if( has_thermal )
-        answer.push_back( "Fission " + src.nuclide->symbol + " Thermal, 1y buildup" );
-      answer.push_back( "Fission " + src.nuclide->symbol + " Fast, 1y buildup" );
-      answer.push_back( "Fission " + src.nuclide->symbol + " 14 MeV, 1y buildup" );
-    }//for( const FissionDataSrcFile &src : *sm_fission_products )
-  }//if( sm_fission_products )
-  
+      for( const auto &n : *sm_nuc_mixes )
+        answer.push_back( n.second.m_name );
+    }//if( sm_nuc_mixes )
+
+    if( sm_custom_lines )
+    {
+      for( const auto &n : *sm_custom_lines )
+        answer.push_back( n.second.m_name );
+    }//if( sm_custom_lines )
+
+    if( sm_fission_products )
+    {
+      for( const FissionDataSrcFile &src : *sm_fission_products )
+      {
+        assert( src.nuclide );
+        if( !src.nuclide )
+          continue;
+
+        if( src.has_thermal )
+        {
+          answer.push_back( "Fission " + src.nuclide->symbol + " Thermal, 1d buildup" );
+          answer.push_back( "Fission " + src.nuclide->symbol + " Thermal, 30d buildup" );
+          answer.push_back( "Fission " + src.nuclide->symbol + " Thermal, 1y buildup" );
+        }
+
+        if( src.has_fast )
+        {
+          answer.push_back( "Fission " + src.nuclide->symbol + " Fast, 1d buildup" );
+          answer.push_back( "Fission " + src.nuclide->symbol + " Fast, 30d buildup" );
+          answer.push_back( "Fission " + src.nuclide->symbol + " Fast, 1y buildup" );
+        }
+
+        if( src.has_14mev )
+        {
+          answer.push_back( "Fission " + src.nuclide->symbol + " 14 MeV, 1d buildup" );
+          answer.push_back( "Fission " + src.nuclide->symbol + " 14MeV, 30d buildup" );
+          answer.push_back( "Fission " + src.nuclide->symbol + " 14 MeV, 1y buildup" );
+        }
+
+        if( src.has_spontaneous )
+        {
+          answer.push_back( src.nuclide->symbol + " + Spontaneous Fission" );
+        }
+      }//for( const FissionDataSrcFile &src : *sm_fission_products )
+    }//if( sm_fission_products )
+  }
+
+#if( PERFORM_DEVELOPER_CHECKS )
+  // Verify header-based flags match the full CSV parse results.
+  // We need to collect info under the lock, then call fission_nuclide_info outside it
+  //  (since fission_nuclide_info also locks sm_nuc_mix_mutex).
+  {
+    struct FissionCheck { const SandiaDecay::Nuclide *nuc; bool hT, hF, h14, hS; };
+    vector<FissionCheck> checks;
+    {
+      std::lock_guard<std::mutex> lock( sm_nuc_mix_mutex );
+      if( sm_fission_products )
+      {
+        for( const FissionDataSrcFile &src : *sm_fission_products )
+        {
+          if( src.nuclide )
+            checks.push_back( { src.nuclide, src.has_thermal, src.has_fast, src.has_14mev, src.has_spontaneous } );
+        }
+      }
+    }
+
+    for( const FissionCheck &chk : checks )
+    {
+      bool parsed_thermal = false, parsed_fast = false, parsed_14mev = false, parsed_spont = false;
+      try
+      {
+        const shared_ptr<const vector<NuclideYield>> yields = fission_nuclide_info( chk.nuc );
+        if( yields )
+        {
+          for( const NuclideYield &n : *yields )
+          {
+            parsed_thermal = parsed_thermal || ((n.thermal_yield > 0.0) && !IsInf(n.thermal_yield) && !IsNan(n.thermal_yield));
+            parsed_fast = parsed_fast || ((n.fast_yield > 0.0) && !IsInf(n.fast_yield) && !IsNan(n.fast_yield));
+            parsed_14mev = parsed_14mev || ((n.fourteen_MeV_yield > 0.0) && !IsInf(n.fourteen_MeV_yield) && !IsNan(n.fourteen_MeV_yield));
+            parsed_spont = parsed_spont || ((n.spontaneous_yield > 0.0) && !IsInf(n.spontaneous_yield) && !IsNan(n.spontaneous_yield));
+            if( parsed_thermal && parsed_fast && parsed_14mev && parsed_spont )
+              break;
+          }
+        }//if( yields )
+      }catch( std::exception &e )
+      {
+        cerr << "Developer check: fission_nuclide_info threw for " << chk.nuc->symbol
+             << ": " << e.what() << endl;
+        continue;
+      }
+
+      if( (chk.hT != parsed_thermal) || (chk.hF != parsed_fast)
+         || (chk.h14 != parsed_14mev) || (chk.hS != parsed_spont) )
+      {
+        cerr << "Developer check FAILED for " << chk.nuc->symbol << ":"
+             << " header(T=" << chk.hT << ",F=" << chk.hF
+             << ",14=" << chk.h14 << ",S=" << chk.hS << ")"
+             << " vs parsed(T=" << parsed_thermal << ",F=" << parsed_fast
+             << ",14=" << parsed_14mev << ",S=" << parsed_spont << ")" << endl;
+        assert( 0 && "Fission header flags do not match parsed data!" );
+      }
+    }//for( const FissionCheck &chk : checks )
+    //cout << "Developer check: all fission header flags match parsed data." << endl;
+  }
+#endif // PERFORM_DEVELOPER_CHECKS
+
   return answer;
 }//vector<string> additional_ref_line_sources()
 

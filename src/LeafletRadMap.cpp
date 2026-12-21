@@ -23,24 +23,26 @@
 
 #include "InterSpec_config.h"
 
+#include <map>
+#include <cmath>
 #include <string>
 #include <iostream>
 #include <algorithm>
 
-#include <Wt/WText>
-#include <Wt/WLabel>
-#include <Wt/WComboBox>
-#include <Wt/WCheckBox>
-#include <Wt/WGridLayout>
-#include <Wt/WPushButton>
-#include <Wt/WApplication>
-#include <Wt/WContainerWidget>
-#include <Wt/WImage>
+#include <Wt/WText.h>
+#include <Wt/WLabel.h>
+#include <Wt/WComboBox.h>
+#include <Wt/WCheckBox.h>
+#include <Wt/WGridLayout.h>
+#include <Wt/WPushButton.h>
+#include <Wt/WApplication.h>
+#include <Wt/WContainerWidget.h>
+#include <Wt/WImage.h>
 
-#include <Wt/Json/Array>
-#include <Wt/Json/Value>
-#include <Wt/Json/Object>
-#include <Wt/Json/Parser>
+#include <Wt/Json/Array.h>
+#include <Wt/Json/Value.h>
+#include <Wt/Json/Object.h>
+#include <Wt/Json/Parser.h>
 
 #include "SpecUtils/DateTime.h"
 #include "SpecUtils/SpecFile.h"
@@ -48,6 +50,7 @@
 #include "SpecUtils/StringAlgo.h"
 
 #include "InterSpec/PeakDef.h"
+#include "InterSpec/GpsSpeed.h"
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/AuxWindow.h"
 #include "InterSpec/InterSpec.h"
@@ -60,7 +63,7 @@
 #include "InterSpec/HelpSystem.h"
 
 #if( BUILD_AS_ELECTRON_APP || IOS || ANDROID || BUILD_AS_OSX_APP || BUILD_AS_LOCAL_SERVER || BUILD_AS_WX_WIDGETS_APP )
-#include <Wt/Utils>
+#include <Wt/Utils.h>
 #include "SpecUtils/Filesystem.h"
 #include "InterSpec/InterSpecServer.h"
 #endif
@@ -80,7 +83,7 @@ namespace
                      const vector<string> &detector_names,
                      std::function<void(LeafletRadMapWindow *)> on_create )
   {
-    LeafletRadMapWindow *window = new LeafletRadMapWindow();
+    LeafletRadMapWindow *window = AuxWindow::make<LeafletRadMapWindow>();
     
     LeafletRadMap *gpsmap = window->map();
     gpsmap->displayMeasurementOnMap( meas, sample_numbers, detector_names );
@@ -124,29 +127,32 @@ SimpleDialog *LeafletRadMap::showForMeasurement( const std::shared_ptr<const Spe
     msg.arg( "" );
   }
   
-  SimpleDialog *dialog = new SimpleDialog( WString::tr("lrm-pre-warn-title") );
+  SimpleDialog *dialog = SimpleDialog::make( WString::tr("lrm-pre-warn-title") );
   dialog->setWidth( 400 );
   
-  WText *message = new WText( msg, dialog->contents() );
+  WText *message = dialog->contents()->addNew<WText>( msg );
   message->addStyleClass( "content" );
   message->setInline( false );
-  
-  WCheckBox *cb = new WCheckBox( WString::tr("lrm-pre-warn-dont-ask"), dialog->contents() );
+
+  WCheckBox *cb = dialog->contents()->addNew<WCheckBox>( WString::tr("lrm-pre-warn-dont-ask") );
+  cb->addStyleClass( "DialogOptions" );
   cb->setInline( false );
-  cb->checked().connect( std::bind([cb](){
+  cb->checked().connect( cb, [cb](){
     InterSpec *viewer = InterSpec::instance();
     if( viewer )
       UserPreferences::setPreferenceValue("ShowMapDataWarning", !cb->isChecked(), viewer);
-  }) );
+  } );
   
-  WPushButton *accept = dialog->addButton( WString::tr("lrm-pre-warn-proceed-btn") );
-  accept->clicked().connect( boost::bind( &showMapWindow, meas, sample_numbers, detector_names, on_create) );
-  WPushButton *cancel = dialog->addButton( WString::tr("Cancel") );
-  cancel->clicked().connect( std::bind([](){
+  WPushButton *accept = dialog->addButton( WString::tr("lrm-pre-warn-proceed-btn"), WidgetUtils::ButtonRole::Affirm );
+  accept->clicked().connect( accept, [meas, sample_numbers, detector_names, on_create](){
+    showMapWindow( meas, sample_numbers, detector_names, on_create );
+  } );
+  WPushButton *cancel = dialog->addButton( WString::tr("Cancel"), WidgetUtils::ButtonRole::Dismiss );
+  cancel->clicked().connect( cancel, [](){
     InterSpec *viewer = InterSpec::instance();
     if( viewer )
       UserPreferences::setPreferenceValue("ShowMapDataWarning", true, viewer);
-  }) );
+  } );
   accept->setFocus();
   
   return dialog;
@@ -158,20 +164,23 @@ LeafletRadMapWindow::LeafletRadMapWindow()
             (Wt::WFlags<AuxWindowProperties>(AuxWindowProperties::TabletNotFullScreen)
              | AuxWindowProperties::SetCloseable
              | AuxWindowProperties::EnableResize) ),
-  m_map( nullptr )
+  m_map( nullptr ),
+  m_tileLoadWarningBtn( nullptr )
 {
   InterSpec *viewer = InterSpec::instance();
   viewer->useMessageResourceBundle( "LeafletRadMap" );
-  
-  m_map = new LeafletRadMap( contents() );
-  m_map->setHeight( WLength(100,WLength::Percentage) );
-  
+
+  m_map = contents()->addNew<LeafletRadMap>();
+  m_map->setHeight( WLength(100,WLength::Unit::Percentage) );
+
+  m_map->tileLoadFailed().connect( this, &LeafletRadMapWindow::handleTileLoadFailed );
+
   AuxWindow::addHelpInFooter( footer(), "leaflet-rad-map" );
-  
+
   WPushButton *closeButton = addCloseButtonToFooter();
   closeButton->clicked().connect( this, &AuxWindow::hide );
-  
-  finished().connect( boost::bind( &AuxWindow::deleteAuxWindow, this ) );
+
+  finished().connect( this, [this](){ AuxWindow::deleteAuxWindow( this ); } );
   
   resizeScaledWindow( 0.8, 0.8 );
   
@@ -208,8 +217,23 @@ LeafletRadMap *LeafletRadMapWindow::map()
 }
 
 
-LeafletRadMap::LeafletRadMap( Wt::WContainerWidget *parent )
- : Wt::WContainerWidget( parent ),
+void LeafletRadMapWindow::handleTileLoadFailed()
+{
+  if( m_tileLoadWarningBtn )
+    return;
+
+  m_tileLoadWarningBtn = footer()->insertWidget( 0, std::make_unique<WPushButton>( WString::tr( "lrm-tile-load-btn" ) ) );
+
+  m_tileLoadWarningBtn->clicked().connect( m_tileLoadWarningBtn, [](){
+    SimpleDialog *dialog = SimpleDialog::make( WString::tr( "lrm-tile-load-dialog-title"),
+                                            WString::tr( "lrm-tile-load-dialog-content" ) );
+    dialog->addButton( WString::tr( "Okay" ), WidgetUtils::ButtonRole::Affirm );
+  } );
+}//void LeafletRadMapWindow::handleTileLoadFailed()
+
+
+LeafletRadMap::LeafletRadMap()
+ : Wt::WContainerWidget(),
   m_meas(),
   m_map_holder( nullptr ),
   m_energy_range_row( nullptr ),
@@ -218,8 +242,10 @@ LeafletRadMap::LeafletRadMap( Wt::WContainerWidget *parent )
   m_filter_lower_energy( nullptr ),
   m_filter_upper_energy_grp( nullptr ),
   m_filter_upper_energy( nullptr ),
-  m_displaySamples( this, "loadSamples", false),
-  m_loadSelected( this )
+  // Attach signal to InterSpec instance, to avoid signal not being exposed when we should this in a AuxWindow
+  m_displaySamples( /* this */ InterSpec::instance(), "loadSamples", false ),
+  m_tileLoadFailed( InterSpec::instance(), "tileLoadFailed", false ),
+  m_loadSelected()
 {
   //addStyleClass( "LeafletRadMap" );
   addStyleClass( "LeafletRadMapWidget" );
@@ -260,47 +286,54 @@ LeafletRadMap::LeafletRadMap( Wt::WContainerWidget *parent )
   wApp->require( "InterSpec_resources/LeafletRadMap.js" );
 
   
-  m_displaySamples.connect( boost::bind( &LeafletRadMap::handleLoadSamples, this,
-                                        boost::placeholders::_1, boost::placeholders::_2 ) );
-  
+  m_displaySamples.connect( this, [this]( const std::string &s1, const std::string &s2 ){
+    handleLoadSamples( s1, s2 );
+  } );
+
   InterSpec *viewer = InterSpec::instance();
   assert( viewer );
   if( viewer )
   {
     viewer->useMessageResourceBundle( "LeafletRadMap" );
-    viewer->displayedSpectrumChanged().connect( boost::bind(&LeafletRadMap::handleDisplayedSpectrumChanged, this,
-                                                            boost::placeholders::_1, boost::placeholders::_2) );
+    viewer->displayedSpectrumChanged().connect( this, &LeafletRadMap::handleDisplayedSpectrumChanged );
   }
 
-  m_map_holder = new WContainerWidget();
+  WGridLayout *grid = setLayout( std::make_unique<WGridLayout>() );
+  grid->setContentsMargins(0, 0, 0, 0);
+  grid->setVerticalSpacing( 0 );
+  grid->setHorizontalSpacing( 0 );
+  grid->setRowStretch( 0, 1 );
+  grid->setColumnStretch( 0, 1 );
+
+  m_map_holder = grid->addWidget( std::make_unique<WContainerWidget>(), 0, 0 );
   m_map_holder->addStyleClass( "LeafletRadMap" );
-  m_energy_range_row = new WContainerWidget();
+
+  m_energy_range_row = grid->addWidget( std::make_unique<WContainerWidget>(), 1, 0 );
   m_energy_range_row->addStyleClass( "EnergyRangeRow" );
 
-  WContainerWidget *ene_grp = new WContainerWidget( m_energy_range_row );
+  WContainerWidget *ene_grp = m_energy_range_row->addNew<WContainerWidget>();
   ene_grp->addStyleClass( "EnergyRangeGrp" );
-  WLabel *label = new WLabel( WString::tr("lrm-filter-label"), ene_grp );
-  m_filter_type = new WComboBox( ene_grp );
+  WLabel *label = ene_grp->addNew<WLabel>( WString::tr("lrm-filter-label") );
+  m_filter_type = ene_grp->addNew<WComboBox>();
   label->setBuddy( m_filter_type );
   m_filter_type->addItem( WString::tr("lrm-filter-none") );
   m_filter_type->addItem( WString::tr("lrm-filter-energy-range") );
   m_filter_type->addItem( WString::tr("lrm-filter-peaks-in-range") );
   m_filter_type->activated().connect( this, &LeafletRadMap::handleEnergyFilterChange );
 
-
-  m_filter_lower_energy_grp = new WContainerWidget( m_energy_range_row );
+  m_filter_lower_energy_grp = m_energy_range_row->addNew<WContainerWidget>();
   m_filter_lower_energy_grp->addStyleClass( "EnergyRangeGrp" );
-  label = new WLabel( WString::tr("lrm-lower-energy"), m_filter_lower_energy_grp );
-  m_filter_lower_energy = new NativeFloatSpinBox( m_filter_lower_energy_grp );
+  label = m_filter_lower_energy_grp->addNew<WLabel>( WString::tr("lrm-lower-energy") );
+  m_filter_lower_energy = m_filter_lower_energy_grp->addNew<NativeFloatSpinBox>();
   m_filter_lower_energy->setSpinnerHidden();
   m_filter_lower_energy->setWidth( 45 );
   m_filter_lower_energy->valueChanged().connect( this, &LeafletRadMap::handleEnergyFilterChange );
   m_filter_lower_energy->setValue( 0.0f );
 
-  m_filter_upper_energy_grp = new WContainerWidget( m_energy_range_row );
+  m_filter_upper_energy_grp = m_energy_range_row->addNew<WContainerWidget>();
   m_filter_upper_energy_grp->addStyleClass( "EnergyRangeGrp" );
-  label = new WLabel( WString::tr("lrm-upper-energy"), m_filter_upper_energy_grp );
-  m_filter_upper_energy = new NativeFloatSpinBox( m_filter_upper_energy_grp );
+  label = m_filter_upper_energy_grp->addNew<WLabel>( WString::tr("lrm-upper-energy") );
+  m_filter_upper_energy = m_filter_upper_energy_grp->addNew<NativeFloatSpinBox>();
   m_filter_upper_energy->setSpinnerHidden();
   m_filter_upper_energy->setWidth( 45 );
   m_filter_upper_energy->valueChanged().connect( this, &LeafletRadMap::handleEnergyFilterChange );
@@ -311,30 +344,18 @@ LeafletRadMap::LeafletRadMap( Wt::WContainerWidget *parent )
   m_filter_upper_energy_grp->hide();
 
   // Add spacer div to push help icon to the right
-  WContainerWidget *spacer = new WContainerWidget( m_energy_range_row );
+  WContainerWidget *spacer = m_energy_range_row->addNew<WContainerWidget>();
   spacer->addStyleClass( "EnergyFilterSpacer" );
-  
+
   // Add help icon
-  WString tt = WString::tr("lrm-energy-filter-help");
-  WImage *img = new WImage( m_energy_range_row );
+  const WString tt = WString::tr("lrm-energy-filter-help");
+  WImage *img = m_energy_range_row->addNew<WImage>();
   img->setImageLink(Wt::WLink("InterSpec_resources/images/help_minimal.svg") );
   img->setStyleClass("Wt-icon EnergyFilterHelp");
-  img->decorationStyle().setCursor( Wt::Cursor::WhatsThisCursor );
-  
-  HelpSystem::attachToolTipOn( img, tt, true, HelpSystem::ToolTipPosition::Right,
-                              HelpSystem::ToolTipPrefOverride::InstantAlways );
+  img->decorationStyle().setCursor( Wt::Cursor::WhatsThis );
 
-  WGridLayout *grid = new WGridLayout();
-  setLayout( grid );
-  grid->setContentsMargins(0, 0, 0, 0);
-  grid->setVerticalSpacing( 0 );
-  grid->setHorizontalSpacing( 0 );
-
-  grid->addWidget( m_map_holder, 0, 0  );
-  grid->addWidget( m_energy_range_row, 1, 0  );
-
-  grid->setRowStretch( 0, 1 );
-  grid->setColumnStretch( 0, 1 );
+  HelpSystem::attachToolTipOn( img, tt, true,
+                              HelpSystem::ToolTipPrefOverride::AlwaysShow );
 
   m_energy_range_row->hide();
 }//LeafletRadMap
@@ -343,7 +364,13 @@ LeafletRadMap::LeafletRadMap( Wt::WContainerWidget *parent )
 LeafletRadMap::~LeafletRadMap()
 {
 }//~LeafletRadMap()
-  
+
+
+Wt::JSignal<> &LeafletRadMap::tileLoadFailed()
+{
+  return m_tileLoadFailed;
+}//tileLoadFailed()
+
 
 #if( BUILD_AS_ELECTRON_APP || IOS || ANDROID || BUILD_AS_OSX_APP || BUILD_AS_LOCAL_SERVER || BUILD_AS_WX_WIDGETS_APP )
 std::string LeafletRadMap::get_user_arcgis_key()
@@ -450,6 +477,12 @@ void LeafletRadMap::defineJavaScript()
     ", loadTxtShort: '" + WString::tr("lrm-load-meas-as-short").toUTF8() + "'"
     ", realTimeTxt: '" + WString::tr("Real Time").toUTF8() + "'"
     ", liveTimeTxt: '" + WString::tr("Live Time").toUTF8() + "'"
+    ", speedTxt: " + WString::tr("Speed").jsStringLiteral() +
+    ", copyGoogleMapsTxt: '" + WString::tr("lrm-copy-google-maps").toUTF8() + "'"
+    ", copyBingMapsTxt: '" + WString::tr("lrm-copy-bing-maps").toUTF8() + "'"
+    ", copyUrlSuccessTxt: '" + WString::tr("lrm-copy-url-success").toUTF8() + "'"
+    ", copyUrlFailTxt: '" + WString::tr("lrm-copy-url-fail").toUTF8() + "'"
+    ", copyUrlNoGpsTxt: '" + WString::tr("lrm-copy-url-no-gps").toUTF8() + "'"
   "}";
   
   setJavaScriptMember( "map", "new LeafletRadMap(" + m_map_holder->jsRef() + "," + options + ");");
@@ -472,7 +505,7 @@ void LeafletRadMap::doJavaScript( const std::string& js )
 
 void LeafletRadMap::render( Wt::WFlags<Wt::RenderFlag> flags )
 {
-  const bool renderFull = (flags & Wt::RenderFlag::RenderFull);
+  const bool renderFull = flags.test( Wt::RenderFlag::Full );
   
   WContainerWidget::render( flags );
   
@@ -547,6 +580,9 @@ std::string LeafletRadMap::createGeoLocationJson( const std::shared_ptr<const Sp
         effective_upper_energy = gamma_max;
     }
   }
+  
+  // Speed (m/s) for samples where the file records it, or it can be estimated from the GPS track
+  const map<int,float> sample_speeds = GpsSpeed::sample_speeds( *meas );
   
   // Create sample sets to iterate over based on filter type
   std::set<std::set<int>> sample_sets_to_iterate;
@@ -681,24 +717,31 @@ std::string LeafletRadMap::createGeoLocationJson( const std::shared_ptr<const Sp
               for( const auto &m : meass )
                 gammaCounts += m->gamma_integral( lower_x, upper_x );
 
-              switch( peak->continuum()->type() )
+              // Group this peak's ROI peers for offset_integral
+              vector<const PeakDef *> roi_peer_ptrs;
+              for( const shared_ptr<const PeakDef> &p : *peaks )
               {
-                case PeakContinuum::NoOffset:
-                case PeakContinuum::Constant:
-                case PeakContinuum::Linear:
-                case PeakContinuum::Quadratic:
-                case PeakContinuum::Cubic:
-                case PeakContinuum::External:
-                  gammaCounts -= peak->continuum()->offset_integral(lower_x, upper_x, nullptr);
-                  break;
+                if( p->continuum() == peak->continuum() )
+                  roi_peer_ptrs.push_back( p.get() );
+              }
 
-                case PeakContinuum::FlatStep:
-                case PeakContinuum::LinearStep:
-                case PeakContinuum::BiLinearStep:
-                  // TODO: we need to sum all `meass` and then pass that into offset_integral(...). For now we'll just ignore the continuum, since I cant imagine anyone using data-defined peaks with step continua (I think you could... but its not really a reasonable thing to do)
-                  cerr << "Not accounting for stepped continua on data-defined peaks" << endl;
-                  break;
-              }//switch( peak->continuum()->type() )
+              // For step types that need data, sum the measurement spectra
+              std::shared_ptr<const SpecUtils::Measurement> step_data;
+              if( PeakContinuum::is_step_continuum( peak->continuum()->type() ) )
+              {
+                if( meass.size() == 1 )
+                {
+                  step_data = meass[0];
+                }else
+                {
+                  // TODO: sum all `meass` for step continua; for now use nullptr and
+                  //  accept that step continuum subtraction wont be correct for multi-meas
+                  cerr << "Not accounting for stepped continua on data-defined peaks with multiple meass" << endl;
+                }
+              }//if( step type )
+
+              gammaCounts -= peak->continuum()->offset_integral( lower_x, upper_x, step_data,
+                                                                 roi_peer_ptrs.data(), roi_peer_ptrs.size() );
             }//if( meass.size() == 1 ) / else
           }//if( peak->gausPeak() ) / else
         }//for( const auto &peak : *peaks )
@@ -848,6 +891,26 @@ std::string LeafletRadMap::createGeoLocationJson( const std::shared_ptr<const Sp
     gps.push_back(latitude);
     gps.push_back(longitude);
     sample_json["gps"] = gps;
+    
+    // Real-time weighted mean speed of the samples in this set that have one, as the time chart does
+    double speed_sum = 0.0, speed_weight = 0.0;
+    for( const int sample : sample_set )
+    {
+      const map<int,float>::const_iterator speed_iter = sample_speeds.find( sample );
+      if( speed_iter == end(sample_speeds) )
+        continue;
+      
+      float sample_real_time = 0.0f;
+      for( const shared_ptr<const SpecUtils::Measurement> &m : meas->sample_measurements(sample) )
+        sample_real_time = std::max( sample_real_time, m ? m->real_time() : 0.0f );
+      
+      const double weight = (sample_real_time > 0.0f) ? static_cast<double>(sample_real_time) : 1.0;
+      speed_sum += weight * speed_iter->second;
+      speed_weight += weight;
+    }//for( const int sample : sample_set )
+    
+    if( speed_weight > 0.0 )
+      sample_json["spd"] = std::round( 100.0 * speed_sum / speed_weight ) / 100.0;
     
     // For single sample, use the sample number directly
     // For multiple samples, use the first sample number as representative and add samples array
@@ -1096,6 +1159,7 @@ void LeafletRadMap::showOrHideEnergyRangeFilter()
   }//for( const auto &m : meass )
 
   const bool show_energy_countrate = ((unique_lats.size() > 1) || (unique_longs.size() > 1));
+
   if( show_energy_countrate == m_energy_range_row->isHidden() )
     m_energy_range_row->setHidden( !show_energy_countrate );
 

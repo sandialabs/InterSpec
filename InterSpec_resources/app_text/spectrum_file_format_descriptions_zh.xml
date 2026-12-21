@@ -67,6 +67,14 @@
     此格式最常用于将数据导入GADRAS。
   </message>
 
+  <message id="ASC">
+    ASC格式是GADRAS PCF格式的文本等效格式，其写入方式与GADRAS相同。
+
+    一个文件中可以写入多个谱。能量刻度（不含偏差对）、前景/本底、活时间和实时间、开始时间、标题（最多128个字符）、中子计数和道计数将被保留，同时保留GADRAS所保存的仪器信息。所有其他信息，包括偏差对、GPS以及InterSpec特定信息（DRF、拟合的峰、拟合的活度等）都将丢失。
+
+    此格式最常用于将数据导入GADRAS。
+  </message>
+
   <message id="CNF">
     Mirion/Canberra CNF文件是二进制单谱文件。
 

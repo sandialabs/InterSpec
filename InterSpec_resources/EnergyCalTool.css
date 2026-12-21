@@ -55,7 +55,7 @@
 
 .EnergyCalTool .PeakTable
 {
-  border: 1px solid #e1e1e1;
+  border: 1px solid var(--interspec-border-color);
 }
 
 
@@ -124,6 +124,28 @@
 .CalCoefsBtnDiv .Spacer
 {
   flex: 1 1 auto;
+  min-width: 0;
+  position: relative;
+}
+
+/* Short explanation of why the "Fit Coeffs" button is disabled, shown to its left.
+   Absolutely positioned to fill the flex spacer, so the text wraps to the available space
+   without ever affecting the column width or the buttons position.
+   Muted via opacity so the color follows the current color-theme. */
+.CalCoefsBtnDiv .FitCoefHint
+{
+  /* Note: Wt writes an inline "display:" style when un-hiding, so dont rely on a display value
+     here - the top:50%/translateY(-50%) centering works regardless. */
+  position: absolute;
+  top: 50%;
+  left: 4px;
+  right: 4px;
+  transform: translateY(-50%);
+  text-align: right;
+  line-height: 1.15;
+  color: var(--interspec-text-color);
+  opacity: 0.65;
+  font-size: 66%;
 }
 
 
@@ -142,11 +164,17 @@
 {
 }
 
+/* CALp downloads put the icon (the ::before pseudo-element, see InterSpec.css) on the right. */
 a.DownloadLink.CALp > span
 {
-  padding-right: 24px;
-  background-position: bottom 0px right 0px;
   margin-top: 7px;
+}
+
+a.DownloadLink.CALp > span::before
+{
+  float: right;
+  margin-left: 4px;
+  margin-right: 0px;
 }
 
 
@@ -200,7 +228,7 @@ color: #E0F5FF;
   list-style: none;
   list-style-type: none;
   background: none;
-  border-bottom: 1px solid #e1e1e1;
+  border-bottom: 1px solid var(--interspec-border-color);
 }
 
 .EnergyCalTool .CalSpecMenu li {
@@ -221,9 +249,9 @@ color: #E0F5FF;
 
 .EnergyCalTool .CalSpecMenu .itemselected a, .EnergyCalTool .CalSpecMenu .itemselected a:hover {
   background-position: 0%;
-  /* If the parent background isnt white, then the below will have a white line in it... TODO: fix */
+  /* Mask the tab bar's bottom border using the current theme background. */
   background-color: inherit;
-  border-color: #e1e1e1 #e1e1e1 #EEEEEE #e1e1e1;
+  border-color: var(--interspec-border-color) var(--interspec-border-color) var(--interspec-background-color) var(--interspec-border-color);
 }
 
 .EnergyCalTool .CalSpecMenu a {
@@ -231,7 +259,7 @@ color: #E0F5FF;
   background: none;
   white-space: nowrap;
   padding: 3px 4px 2px 4px;
-  color: black;
+  color: var(--interspec-text-color);
   border: 1px solid transparent;
   -moz-border-top-left-radius: .25rem;
   -webkit-border-top-left-radius: .25rem;
@@ -252,9 +280,9 @@ color: #E0F5FF;
 }
 
 
-.EnergyCalTool .CalSpecMenu .itemselected a:focus, .Wt-tabs .itemselected a:hover {
+.EnergyCalTool .CalSpecMenu .itemselected a:focus, .EnergyCalTool .CalSpecMenu .itemselected a:hover {
   /* Get rid of line on selected tab when you mouse over it */
-  border-bottom: 1px solid white;
+  border-bottom: 1px solid var(--interspec-background-color);
 }
 
 
@@ -396,7 +424,7 @@ color: #E0F5FF;
 
 .DevPairDisplay
 {
-  border: 1px solid #e1e1e1;
+  border: 1px solid var(--interspec-border-color);
   
   display: flex;
   flex-direction: column;
@@ -434,7 +462,7 @@ color: #E0F5FF;
 
 .DevPairsFooter
 {
-  border-top: 1px solid #e1e1e1;
+  border-top: 1px solid var(--interspec-border-color);
   bottom: 0px;
   width: 100%;
   flex-shrink: 0;
@@ -452,28 +480,11 @@ color: #E0F5FF;
 .DevPairTitle, .CalDisplay .CalType, .DetHdr
 {
   font-weight:bold;
-  background:#EEEEEE;
+  background:var(--interspec-header-background);
   white-space:nowrap;
   text-align: center;
   height: 20px;
   margin-bottom: 2px;
-}
-
-
-.DevPairHeader
-{
-  border-bottom: 1px solid #e1e1e1;
-  flex-shrink: 0;
-}
-
-
-.DevPairEnergyHeader, .DevPairOffsetHeader
-{
-  /* font-weight:bold; */
-  font-size: smaller;
-  width: 45%;
-  display: inline-block;
-  padding-left: 5px;
 }
 
 
@@ -489,13 +500,6 @@ color: #E0F5FF;
   margin-left:10px;
   margin-right:4px;
 }
-
-/*
-.DevPairEnergyHeader
-{
-  border-right: 1px solid #e1e1e1;
-}
-*/
 
 .DeleteDevPair
 {
@@ -537,8 +541,7 @@ color: #E0F5FF;
 
 .InvalidDevPairs
 {
-  background: red;
+  background: var(--interspec-error-background);
 }
-
 
 

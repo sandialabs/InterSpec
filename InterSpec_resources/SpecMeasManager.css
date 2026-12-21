@@ -11,7 +11,7 @@
   cursor: crosshair;
   text-align: left;
   margin: 0;
-  background-color: #e1e1e1;
+  background-color: var(--interspec-header-background);
   padding-top: 0.4em;
   user-select: none;
   -o-user-select: none;
@@ -23,7 +23,7 @@
 
 .treeDiv
 {
-  border: 1px solid #e1e1e1;
+  border: 1px solid var(--interspec-border-color);
   margin-bottom: 8px;
 /*  border: 2px solid blue;*/
 }
@@ -43,22 +43,45 @@
 }
 
 
-.QuickSaveAsDialog
-{
-}
-
 .uploadDiv {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   margin-bottom: 5px;
 }
 
-.PreviousDbDialogContents
-{
+/* Hamburger at the right of the upload row, to choose which table columns are shown */
+.uploadDiv > .SpecMgrColumnsBtn, .uploadDiv > .SpecMgrColumnsBtn:hover {
+  margin-left: auto;
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  padding: 0;
+  border: none;
+  background: url(images/hamburger-menu.svg) center / contain no-repeat;
+  filter: var(--interspec-icon-filter);
+  opacity: 0.6;
+  cursor: pointer;
 }
 
+.uploadDiv > .SpecMgrColumnsBtn:hover {
+  opacity: 0.9;
+}
+
+/* Check mark for the columns shown; the space is reserved so the labels line up */
+.SpecMgrColumnsMenu li > a::before {
+  content: '';
+  display: inline-block;
+  width: 1.3em;
+}
+
+.SpecMgrColumnsMenu li.ColShown > a::before {
+  content: '\2713';
+}
 
 .FilesInZipTable
 {
-  border: 2px solid #e1e1e1;
+  border: 2px solid var(--interspec-border-color);
 }
 
 
@@ -72,11 +95,6 @@
 .ShowPrevSpecFileUses .PrefCb
 {
   margin-left: 20px;
-}
-
-.SaveSpecTagLabel
-{
-  font-weight: bold;
 }
 
 .NonSpecDialogBody
@@ -129,43 +147,3 @@ button.LinkBtn.NonSpecQrCodeBtn.Wt-btn.with-label
 {
   display: block;
 }
-
-.simple-dialog.EccDrfDialog
-{
-  max-width: 85vw;
-}
-
-.simple-dialog.EccDrfDialog .body.NonSpecDialogBody
-{
-  padding-bottom: 8px;
-}
-
-.simple-dialog.EccDrfDialog .HowToUseGrp
-{
-  display: flex;
-  flex-direction: row;
-  gap: 10px;
-}
-
-.simple-dialog.EccDrfDialog table.FarFieldOptTbl
-{
-  margin-left: 40px;
-  margin-top: 10px;
-
-}
-
-.simple-dialog.EccDrfDialog table.FarFieldOptTbl td
-{
-  vertical-align: middle;
-  padding-left: 5px;
-  padding-bottom: 2px;
-  padding-top: 2px;
-}
-
-.simple-dialog.EccDrfDialog .EccDrfTypeBtn
-{
-  display: block;
-  margin-bottom: 5px;
-}
-
-

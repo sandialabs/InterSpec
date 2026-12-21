@@ -7,6 +7,8 @@
   <message id="ecaa-convert-frf-title">フルレンジ分数校正への変換</message>
   <message id="ecaa-convert-poly-title">多項式校正への変換</message>
   <message id="ecaa-multi-file-title">マルチファイル校正</message>
+  <message id="ecaa-gain-match-title">検出器ゲインマッチング</message>
+  <message id="ecaa-guess-gain-title">エネルギー校正の推定</message>
   
   <!-- Conversion messages -->
   <message id="ecaa-conversion-no-effect">変換はスペクトラムに影響しません；「変更を適用する」基準をもっと選択してください。</message>
@@ -33,12 +35,12 @@
   <message id="ecaa-first-channel-note">最初のチャネルがチャネル0であることに注意してください。</message>
   
   <!-- ConvertCalTypeTool radio button options -->
-  <message id="ecaa-linearize-rebin-counts">Linearize, rebinning counts to match new widths</message>
-  <message id="ecaa-linearize-same-counts">Linearize, leaving counts in channels the same</message>
-  <message id="ecaa-fit-quadratic">Fit channel energies to quadratic equation.</message>
-  <message id="ecaa-fit-cubic">Fit channel energies to cubic equation.</message>
+  <message id="ecaa-linearize-rebin-counts">線形化（新しい幅に合わせてカウントを再ビン化）</message>
+  <message id="ecaa-linearize-same-counts">線形化（各チャネルのカウントはそのまま）</message>
+  <message id="ecaa-fit-quadratic">チャネルエネルギーを二次式にフィットします。</message>
+  <message id="ecaa-fit-cubic">チャネルエネルギーを三次式にフィットします。</message>
   
   <!-- ConvertCalTypeTool tooltips -->
-  <message id="ecaa-tt-linearize-rebin">The channels in the resulting spectra will all have the same width, but counts in each channel will not be integer; this option preserves spectral shape (counts per keV).</message>
-  <message id="ecaa-tt-linearize-same">The channel energies will be reassigned so that each channel will have same width, without taking into account the channels original width; i.e., the counts in each channel will remain the same, but spectral shape (counts per keV) will be changed.</message>
+  <message id="ecaa-tt-linearize-rebin">変換後のスペクトラムのチャネルはすべて同じ幅になりますが、各チャネルのカウントは整数になりません。このオプションはスペクトル形状（keVあたりのカウント）を保持します。</message>
+  <message id="ecaa-tt-linearize-same">元のチャネル幅を考慮せずに、各チャネルが同じ幅になるようチャネルエネルギーを再割り当てします。つまり、各チャネルのカウントは変わりませんが、スペクトル形状（keVあたりのカウント）は変化します。</message>
 </messages>

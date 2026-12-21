@@ -42,20 +42,22 @@
 #undef max
 #endif 
 
-#include <Wt/WText>
-#include <Wt/WTimer>
-#include <Wt/WServer>
-#include <Wt/WGridLayout>
-#include <Wt/WApplication>
-#include <Wt/WEnvironment>
-#include <Wt/WCssStyleSheet>
-#include <Wt/WContainerWidget>
+#include <Wt/WText.h>
+#include <Wt/Utils.h>
+#include <Wt/WTimer.h>
+#include <Wt/WServer.h>
+#include <Wt/WGridLayout.h>
+#include <Wt/WApplication.h>
+#include <Wt/WEnvironment.h>
+#include <Wt/WCssStyleSheet.h>
+#include <Wt/WContainerWidget.h>
 
-#if( PROMPT_USER_BEFORE_LOADING_PREVIOUS_STATE )
-#include <Wt/WLabel>
-#include <Wt/WCheckBox>
-#include <Wt/WPushButton>
-#endif
+// Only used by the PROMPT_USER_BEFORE_LOADING_PREVIOUS_STATE dialog, but included unconditionally:
+//  that flag is defined in InterSpec/InterSpecApp.h, which is included further down, so an `#if` on
+//  it here always read 0 and the dialog could not compile once enabled.
+#include <Wt/WLabel.h>
+#include <Wt/WCheckBox.h>
+#include <Wt/WPushButton.h>
 
 #include "SpecUtils/DateTime.h"
 #include "SpecUtils/SpecFile.h"
@@ -68,6 +70,7 @@
 #include "InterSpec/InterSpecUser.h"
 #include "InterSpec/DataBaseUtils.h"
 #include "InterSpec/WarningWidget.h"
+#include "InterSpec/UndoRedoManager.h"
 #include "InterSpec/UserPreferences.h"
 
 #if( BUILD_AS_ELECTRON_APP )
@@ -75,7 +78,7 @@
 #endif
 
 #if( BUILD_AS_OSX_APP )
-#include "target/osx/macOsUtils.h"
+#include "target/macos/macOsUtils.h"
 #endif
 
 #if( !BUILD_FOR_WEB_DEPLOYMENT )
@@ -84,6 +87,10 @@
 
 #if( USE_REMOTE_RID )
 #include "InterSpec/RemoteRid.h"
+#endif
+
+#if( BUILD_AS_MCP_HTTP_SERVER )
+#include "target/mcp_http/McpSessionManager.h"
 #endif
 
 
@@ -95,6 +102,24 @@ using namespace Wt;
 #if(IOS || ANDROID)
 static_assert( !PERFORM_DEVELOPER_CHECKS, "PERFORM_DEVELOPER_CHECKS should not be on for iOS or Android builds" );
 #endif//IOS || ANDROID
+
+// InterSpec is developed and tested against Wt 4.15; it builds against Wt 4.12.2 or newer (e.g., a
+//  distribution's Wt), with `#if( WT_VERSION ... )` fallbacks for the newer APIs it uses.  Older
+//  Wt also lacks some fixes (e.g., 4.13.3's grid-layout resize-handle spacing - see
+//  WidgetUtils::compensateRowHandleLeak()), so prefer 4.15 for releases.
+static_assert( WT_VERSION >= 0x040C0200, "InterSpec requires Wt 4.12.2 or newer" );
+
+// data/config/wt_config_*.xml turn <cache-form-data> off to work around a Wt race that can drop
+//  edits (see the comment there); 4.13.3 (#14513) and 4.13.4 (#14630) narrowed it, and 4.15.0
+//  (#14822) removed its usual trigger, but the race itself is still there in 4.15.0 - so re-check
+//  on upgrade.
+#if( WT_VERSION > 0x040F0000 )
+#ifdef _MSC_VER
+#pragma message( "Wt is newer than 4.15.0: check whether its form-data race is fixed (see <cache-form-data> in data/config/wt_config_*.xml); if so, set <cache-form-data> back to true there and update this check in InterSpecApp.cpp" )
+#else
+#warning "Wt is newer than 4.15.0: check whether its form-data race is fixed (see <cache-form-data> in data/config/wt_config_*.xml); if so, set <cache-form-data> back to true there and update this check in InterSpecApp.cpp"
+#endif
+#endif
 
 #if( BUILD_AS_ELECTRON_APP )
 WT_DECLARE_WT_MEMBER
@@ -118,6 +143,11 @@ namespace
   std::mutex ns_js_err_handler_mutex;
   std::function<void(std::string, std::string)> ns_js_err_handler;
 #endif
+
+#if( !BUILD_FOR_WEB_DEPLOYMENT )
+  std::mutex ns_native_file_save_mutex;
+  std::function<void(std::string, std::string)> ns_native_file_save_handler;
+#endif
 }//namespace
 
 
@@ -125,6 +155,7 @@ InterSpecApp::InterSpecApp( const WEnvironment &env )
   :  WApplication( env ),
     m_viewer( 0 ),
     m_layout( nullptr ),
+    m_invalidate_undo_sentry( false ),
     m_startTime( std::chrono::steady_clock::now() ),
     m_lastAccessTime( m_startTime ),
     m_activeTimeInSession{ std::chrono::seconds(0) },
@@ -135,14 +166,33 @@ InterSpecApp::InterSpecApp( const WEnvironment &env )
     , m_safeAreas{ 0.0f }
 #endif
 {
+#if( BUILD_AS_MCP_HTTP_SERVER )
+  // Only the server's own headless browser opens sessions, and anyone else knowing a session's
+  //  handle (e.g., from its exchange directory name) must not be able to take it, or end it.
+  const std::string client_address = environment().clientAddress();
+  if( (client_address != "127.0.0.1") && (client_address != "::1")
+      && (client_address != "::ffff:127.0.0.1") )
+  {
+    setTitle( "Error loading" );
+    WApplication::quit( "Sessions of this server are not opened from a browser" );
+    return;
+  }
+#endif
+
 #if( !BUILD_FOR_WEB_DEPLOYMENT )
   if( !checkExternalTokenFromUrl() )
   {
+#if( BUILD_AS_MCP_HTTP_SERVER )
+    // The token may belong to a live session (this is then a duplicate), which the destructor
+    //  must not mark as ended.
+    m_externalToken.clear();
+#endif
     setTitle( "Error loading" );
-    new WText( "Invalid 'apptoken' specified, not loading", root() );
+    root()->addNew<WText>( "Invalid 'apptoken' specified, not loading" );
     WApplication::quit( "InterSpec is configured to not allow arbitrary sessions" );
     return;
   }//if( !checkExternalTokenFromUrl() )
+
 #endif
  
   setupDomEnvironment();
@@ -159,6 +209,14 @@ InterSpecApp::~InterSpecApp()
 #if( !BUILD_FOR_WEB_DEPLOYMENT )
   if( !m_externalToken.empty() )
     InterSpecServer::set_session_destructing( m_externalToken.c_str() );
+#endif
+
+#if( BUILD_AS_MCP_HTTP_SERVER )
+  {
+    const std::shared_ptr<McpSessionManager> manager = McpSessionManager::instance();
+    if( manager && !m_externalToken.empty() )
+      manager->appEnded( m_externalToken, sessionId() );
+  }
 #endif
 
 #if( !BUILD_FOR_WEB_DEPLOYMENT )
@@ -184,8 +242,6 @@ bool InterSpecApp::checkExternalTokenFromUrl()
        && !p.second.empty() )
     {
       m_externalToken = p.second.front();
-      
-      InterSpecServer::add_allowed_session_token( m_externalToken.c_str(), InterSpecServer::SessionType::PrimaryAppInstance );
       
       const int status = InterSpecServer::set_session_loaded( m_externalToken.c_str() );
       
@@ -219,18 +275,13 @@ bool InterSpecApp::checkExternalTokenFromUrl()
 void InterSpecApp::setupDomEnvironment()
 {
 #if( BUILD_AS_ELECTRON_APP )
+  // Wt.WT.IsElectronInstance() is still used by AppHtmlMenu.js to tell the Electron build apart
+  //  from the wxWidgets/browser ones.
   LOAD_JAVASCRIPT(wApp, "InterSpecApp.cpp", "InterSpecApp", wtjsIsElectronInstance);
-  
-  //To make nodeIntegration=true work:
-  //  https://stackoverflow.com/questions/32621988/electron-jquery-is-not-defined
-  const char *fixElectronJs =
-  "if( Wt.WT.IsElectronInstance() )"
-    "if (typeof module === 'object') {window.module = module; module = undefined;}";
-  doJavaScript( fixElectronJs, false );
 #endif //BUILD_AS_ELECTRON_APP
   
-  // Use newer version of jQuery than Wt uses by default
-  requireJQuery("InterSpec_resources/assets/js/jquery-3.6.0.min.js");
+  // Global state object for cross-file JS communication
+  doJavaScript( "window._IS = window._IS || {};", false );
   
   enableUpdates( true );
   
@@ -254,38 +305,37 @@ void InterSpecApp::setupDomEnvironment()
   
   setCssTheme( "default" );  //"polished" is the other option
   
-  //for qTip2
-  useStyleSheet( "InterSpec_resources/assets/js/qTip2-3.0.3/jquery.qtip.min.css" );
-  require("InterSpec_resources/assets/js/qTip2-3.0.3/jquery.qtip.min.js");
-  
-  //qTip2 has a dependancy on the imagesloaded plugin, but from a quick and niave test, it doesnt seem to be compulsory.
-  //Leaving next line commented out as a reminder, for the moment, that we may need it
-  //require("InterSpec_resources/assets/js/imagesloaded.pkg.min.js");
-  
-  // For older browsers (primarily the WkWebView for macOS Mojave (10.14) and older).
-  require("InterSpec_resources/assets/js/resize-observer-polyfill/ResizeObserver.js", "ResizeObserver");
-  
+  // The colour tokens every other stylesheet consumes; must come first so the cascade in
+  //  themes/default/default.css (base) -> themes/<name>/<name>.css -> user overrides holds.
+  useStyleSheet( "InterSpec_resources/themes/default/default.css" );
   useStyleSheet( "InterSpec_resources/InterSpec.css" );
+  useStyleSheet( "InterSpec_resources/InterSpecToast.css" );
+  require( "InterSpec_resources/InterSpecToast.js" );
   doJavaScript( "if(typeof console==='undefined'){console={log:function(){}};}" );
   
   styleSheet().addRule( "input[type=\"text\"]", "font-size:0.95em;" );
   styleSheet().addRule( "button[type=\"button\"]", "font-size:0.9em;" );
   
-  //This is needed to fix keyboard hiding in iOS
-#if(IOS || ANDROID)
-  //TODO: this can be added to wt_config.xml instead
-  const char *fix_ios_js = INLINE_JAVASCRIPT(
-    var t=document.createElement('meta');
-    t.name = "viewport";
-    t.content = "initial-scale=1.0, maximum-scale=1.0, user-scalable=no, height=device-height, width=device-width, viewport-fit=cover";
-    document.getElementsByTagName('head')[0].appendChild(t);
-    $(document).on('blur', 'input, textarea', function() {
-      setTimeout(function(){ window.scrollTo(document.body.scrollLeft, document.body.scrollTop); }, 0);
-    });
-  );
-  
-  doJavaScript( fix_ios_js );
-#endif
+  // Inject a phone-appropriate viewport meta tag (and iOS keyboard-hiding fix) for any
+  // mobile session. isMobile() covers iOS/Android builds, mobile-UA hits to a desktop build,
+  // and ?isphone=1 / ?istablet=1 URL overrides used for emulating phones from desktop browsers.
+  // Without the viewport meta, mobile browsers render at the legacy 980 CSS px fallback width.
+  if( isMobile() )
+  {
+    //TODO: this can be added to wt_config.xml instead
+    const char *fix_mobile_js = INLINE_JAVASCRIPT(
+      var t=document.createElement('meta');
+      t.name = "viewport";
+      t.content = "initial-scale=1.0, maximum-scale=1.0, user-scalable=no, height=device-height, width=device-width, viewport-fit=cover";
+      document.getElementsByTagName('head')[0].appendChild(t);
+      document.addEventListener('blur', function(ev) {
+        if( ev.target && (ev.target.matches('input') || ev.target.matches('textarea')) )
+          setTimeout(function(){ window.scrollTo(document.body.scrollLeft, document.body.scrollTop); }, 0);
+      }, true);
+    );
+
+    doJavaScript( fix_mobile_js );
+  }
   
 #if( BUILD_AS_OSX_APP && !PERFORM_DEVELOPER_CHECKS )
   domRoot()->setAttributeValue( "oncontextmenu", "return false;" );
@@ -315,10 +365,40 @@ void InterSpecApp::setupDomEnvironment()
   if (isPrimaryWindowInstance())
   {
 #if(  BUILD_AS_WX_WIDGETS_APP )
+    // Called on a left-button mousedown in the title bar; asks the wx app to move the window.
+#if( !defined(_WIN32) && !defined(__APPLE__) )
+    // GTK: hands the move to the window manager, which then owns the pointer until the button is
+    //  released; so, like a native GTK title bar, only ask once the pointer has moved a few pixels
+    //  with the button down, leaving clicks and double-clicks (maximize) to the page.
+    declareJavaScriptFunction("StartWindowDrag",
+      "function(evt){"
+        "if(!window.wx) return;"
+        "const x0 = evt.screenX, y0 = evt.screenY;"
+        "const done = function(){"
+          "document.removeEventListener('mousemove', move, true);"
+          "document.removeEventListener('mouseup', done, true);"
+        "};"
+        "const move = function(e){"
+          "if( !(e.buttons & 1) ){ done(); return; }"
+          "if( Math.abs(e.screenX - x0) + Math.abs(e.screenY - y0) > 3 ){"
+            "done();"
+            "window.wx.postMessage('MouseDownInTitleBar');"
+          "}"
+        "};"
+        "document.addEventListener('mousemove', move, true);"
+        "document.addEventListener('mouseup', done, true);"
+      "}"
+    );
+#else
+    declareJavaScriptFunction("StartWindowDrag",
+      "function(evt){ if(window.wx) window.wx.postMessage('MouseDownInTitleBar'); }"
+    );
+#endif
+
     declareJavaScriptFunction("MouseDownOnDialogCover",
       "function(el, evt) {"
         "if( (evt.button!==0) || (el.id !== evt.target.id) || evt.pageY > 30) return;"
-        "if(window.wx) window.wx.postMessage('MouseDownInTitleBar');"
+        + javaScriptClass() + ".StartWindowDrag(evt);"
         "evt.stopPropagation();"
         "evt.preventDefault();"
       "}"
@@ -332,8 +412,12 @@ void InterSpecApp::setupDomEnvironment()
     declareJavaScriptFunction("RaiseWinCntrlsAboveCover",
       "function(){ "
         "setTimeout(function(){"
-          "const z = $('.Wt-dialogcover').css('z-index');"
-          "if(z) $('.window-controls-container').css('z-index',z+1);"
+          "var dc = document.querySelector('.Wt-dialogcover');"
+          "if( dc ){"
+            "var z = parseInt(getComputedStyle(dc).zIndex) || 0;"
+            "var wcc = document.querySelector('.window-controls-container');"
+            "if( wcc ) wcc.style.zIndex = z + 1;"
+          "}"
         "},250);"
       "}"
     );
@@ -355,45 +439,95 @@ void InterSpecApp::setupDomEnvironment()
     //  Note, at least on mac: ctrl+shift+z gives e.key=='Z', where meta+shift+z gives e.key=='z'.
     if( !e || !e.key || e.altKey || (e.shiftKey && ((e.key != 'Z') && (e.key != 'z'))) || (typeof e.keyCode === 'undefined') )
       return;
-    
+
+    // Whether a modal dialog is showing; the cover is position:fixed, so its offsetParent is
+    //  always null, and we must check its size instead.
+    function dialogCoverShowing(){
+      var dc = document.querySelector('.Wt-dialogcover');
+      return !!dc && (dc.offsetWidth > 0);
+    }
+
+    // Activate menu bar for keyboard browsing (Ctrl/Cmd+I or F10)
+    function activateMenuBar(){
+      if( dialogCoverShowing() )
+        return;
+      var firstBtn = document.querySelector('.MenuLabel.PopupMenuParentButton');
+      if( !firstBtn )
+        return;
+      var menuId = firstBtn.getAttribute('data-menu-id');
+      if( !menuId )
+        return;
+      if( !Wt.WT || typeof Wt.WT.ParentClicked !== 'function' )
+        return;
+      e.preventDefault();
+      e.stopPropagation();
+      Wt.WT.ParentClicked( menuId, firstBtn.id, Wt.WT );
+      setTimeout(function(){
+        if( Wt.WT && typeof Wt.WT.MenuArrowNav === 'function' )
+          Wt.WT.MenuArrowNav( 40, Wt.WT );
+      }, 50);
+    }
+
     let code = 0;
     if( e.ctrlKey || e.metaKey )
     {
+      // A held key auto-repeating is not a shortcut (except undo/redo), so holding S and then pressing
+      //  Ctrl, to Ctrl-drag a peak fit in the secondary spectrum, will not Store
+      if( e.repeat && (e.key !== 'z') && (e.key !== 'Z') )
+        return;
+
       switch( e.key ){
         case '1': case '2': case '3': case '4': case '5': case '6': case '7': //Shortcuts to switch to the various tabs
         case 'h': // Help dialog
-        case 'i': // Info about InterSpec
         case 'k': // Clear showing reference photopeak lines
         case 's': // Store
         case 'l': // Log/Linear
-        case 'f': case 'F': // Show FAQs - for development only
         case 'e': case 'E': // Export file dialog
-          if( $(".Wt-dialogcover").is(':visible') ) // Dont do shortcut when there is a blocking-dialog showing
+          if( dialogCoverShowing() ) // Dont do shortcut when there is a blocking-dialog showing
             return;
           code = e.key.charCodeAt(0);
           break;
+        case 'i': case 'I': // Activate InterSpec menu bar for keyboard browsing
+          activateMenuBar();
+          return;
         case 'z': case 'Z': //undo/redo
           code = (e.shiftKey ? 'Z' : 'z').charCodeAt(0);
           break;
-          
+
         default:  //Unused - nothing to see here - let the event propagate up
           return;
       }//switch( e.key )
-    }else{
-      switch( e.key ){
-        case "Left":  case "ArrowLeft":  code = 37; break;
-        case "Up":    case "ArrowUp":    code = 38; break;
-        case "Right": case "ArrowRight": code = 39; break;
-        case "Down":  case "ArrowDown":  code = 40; break;
-        default:  //Unused - nothing to see here - let the event propagate up
-          return;
-      }//switch( e.key )
-    
-      // No menus are active - dont send the signal
-      if( $(".MenuLabel.PopupMenuParentButton.active").length === 0 )
+    }else
+    {
+      if( e.key === 'F10' ){ // F10 also activates menu bar (standard desktop convention)
+        activateMenuBar();
         return;
+      }
+
+      var arrowCode = 0;
+      switch( e.key ){
+        case "Left":  case "ArrowLeft":  arrowCode = 37; break;
+        case "Up":    case "ArrowUp":    arrowCode = 38; break;
+        case "Right": case "ArrowRight": arrowCode = 39; break;
+        case "Down":  case "ArrowDown":  arrowCode = 40; break;
+        case "Enter":                    arrowCode = 13; break;
+        case " ":                        arrowCode = 32; break;
+        default:  //Unused - nothing to see here - let the event propagate up
+          return;
+      }//switch( e.key )
+
+      // No menus are active - dont handle
+      if( !document.querySelector('.MenuLabel.PopupMenuParentButton.active') )
+        return;
+
+      // Handle menu keyboard navigation entirely in JS (no server round-trip)
+      e.preventDefault();
+      e.stopPropagation();
+      if( Wt.WT && typeof Wt.WT.MenuArrowNav === 'function' )
+        Wt.WT.MenuArrowNav( arrowCode, Wt.WT );
+      return;
     }//if( e.ctrlKey ) / else
-    
+
     e.preventDefault();
     e.stopPropagation();
     Wt.emit( id, {name:'hotkey'}, code );
@@ -406,7 +540,9 @@ void InterSpecApp::setupDomEnvironment()
   //"const root = document.querySelector('.Wt-domRoot');"
   //"root.id"
   
-  const string jsfcn = "document.addEventListener('keydown'," + wApp->javaScriptClass() + ".appKeyDown);";
+  // Use capture phase so menu keyboard navigation (arrows, Enter, Space) takes priority
+  //  over any focused input elements when a menu is open.
+  const string jsfcn = "document.addEventListener('keydown'," + wApp->javaScriptClass() + ".appKeyDown,true);";
   doJavaScript( jsfcn );
   
   
@@ -424,34 +560,22 @@ void InterSpecApp::setupDomEnvironment()
     
     //Prevent mobile from showing spinner
     const char *prevent_spinner_js = INLINE_JAVASCRIPT(
-      $("<style>").prop("type", "text/css")
-                  .html(".Wt-spinbox {background-image: inherit !important; \
-                         background-repeat: inherit  !important; \
-                         background-position: inherit  !important; \
-                         padding-right: inherit  !important; }")
-                  .appendTo("head");
+      var s = document.createElement('style');
+      s.textContent = '.Wt-spinbox {background-image: inherit !important; '
+        + 'background-repeat: inherit !important; '
+        + 'background-position: inherit !important; '
+        + 'padding-right: inherit !important; }';
+      document.head.appendChild(s);
     );
-    
-    //Prevent mobile from hovering white
-    const char *prevent_hovering_white = INLINE_JAVASCRIPT(
-      $("<style>").prop("type", "text/css")
-                  .html("ul.Wt-popupmenu > li > a > span > span:hover {color: black !important;}")
-                  .appendTo("head");
-    );
-    
+
     doJavaScript( prevent_spinner_js );
-    doJavaScript( prevent_hovering_white );
   }//if( isMobile() )
 
-  
-#if( BUILD_AS_ELECTRON_APP )
-  doJavaScript( "if (window.module) module = window.module;", false );
-#endif
   
   // Pre-load some CSS we will likely encounter anyway; avoids some glitching when loading new
   //  widgets, especially if they are in a AuxWindow.
   //  (The CSS wont be re-loaded later, so maybe we dont hurt anything doing it here too - maybe)
-  WServer::instance()->schedule( 500, sessionId(), [](){
+  WServer::instance()->schedule( std::chrono::milliseconds(500), sessionId(), [](){
     wApp->useStyleSheet( "InterSpec_resources/DrfSelect.css" );
     wApp->useStyleSheet( "InterSpec_resources/SimpleDialog.css" );
     wApp->useStyleSheet( "InterSpec_resources/DbFileBrowser.css" );
@@ -463,6 +587,7 @@ void InterSpecApp::setupDomEnvironment()
     wApp->useStyleSheet( "InterSpec_resources/BatchGuiInputFile.css" );
     wApp->useStyleSheet( "InterSpec_resources/GridLayoutHelpers.css" );
     wApp->useStyleSheet( "InterSpec_resources/MoreNuclideInfoDisplay.css" );
+    wApp->useStyleSheet( "InterSpec_resources/OneOverR2Calc.css" );
     // anything else relevant?
     wApp->triggerUpdate();
   } );
@@ -511,15 +636,20 @@ void InterSpecApp::setupWidgets( const bool attemptStateLoad  )
 {
   if( m_viewer )
   {
-    //for some reason calling 'delete m_layout' doesnt cause m_viewer to
-    //  destruct?
-    delete m_viewer;
+    // In Wt4, m_viewer is owned by the layout; removing from layout destroys it.
+    // clear() will delete all children including m_viewer via ownership.
     m_viewer = nullptr;
+
+    // We are tearing down the current InterSpec (and with it the UndoRedoManager) part-way through
+    //  a `notify(...)` event loop (e.g. "Clear Session...").  The in-scope `EventLoopSentry`
+    //  incremented the manager we are about to destroy, so flag `notify(...)` to invalidate it and
+    //  keep it from decrementing the freshly created manager.  \sa notify
+    m_invalidate_undo_sentry = true;
   }
 
   if( m_layout )
   {
-    delete m_layout;
+    m_layout = nullptr;
     root()->clear();
   }
 
@@ -538,19 +668,21 @@ void InterSpecApp::setupWidgets( const bool attemptStateLoad  )
 #endif // #if( BUILD_AS_OSX_APP )
 
 
+  std::unique_ptr<InterSpec> viewerOwner;
   try
   {
-    m_viewer = new InterSpec();
+    viewerOwner = std::make_unique<InterSpec>();
+    m_viewer = viewerOwner.get();
   }catch( std::exception &e )
   {
 #if( BUILD_AS_UNIT_TEST_SUITE )
     throw e;
 #endif //#if( BUILD_AS_UNIT_TEST_SUITE )
-    
+
     Wt::log("error") << "There was an exception initializing a InterSpec: " << e.what();
-    
+
     string msg = "There was a problem initializing a necessary resource for InterSpec";
-    WText *errorText = new WText( msg, root() );
+    WText *errorText = root()->addNew<WText>( msg );
     errorText->setInline( false );
     errorText->setAttributeValue( "style",
                                  "width:100%;"
@@ -558,19 +690,23 @@ void InterSpecApp::setupWidgets( const bool attemptStateLoad  )
                                  "font-size:150%;"
                                  "font-family:\"Courier New\", Courier, monospace;" );
     msg = "error:";
-    errorText = new WText( msg, root() );
+    errorText = root()->addNew<WText>( msg );
     errorText->setAttributeValue( "style", "font-family:\"Courier New\", Courier, monospace;" );
-    
-    WContainerWidget *errorDiv = new WContainerWidget( root() );
-    errorText = new WText( e.what(), errorDiv );
+
+    WContainerWidget *errorDiv = root()->addNew<WContainerWidget>();
+    errorText = errorDiv->addNew<WText>( e.what() );
     errorText->setAttributeValue( "style", "font-family:\"Times New Roman\", Times, serif;" );
-    
+
     msg = "<br />Please contact wcjohns@sandia.gov and/or interspec@sandia.gov to fix this error.";
-    errorText = new WText( msg, root() );
-    errorText->setAttributeValue( "style", "font-family:Courier New; color: blue;" );
+    errorText = root()->addNew<WText>( msg );
+    errorText->addStyleClass( "InfoTxt" );
+    errorText->setAttributeValue( "style", "font-family:Courier New;" );
     WApplication::quit();
     return;
-  }//try / catch to create a InterSpec object
+  }//try / catch to create InterSpec object
+  
+  // Keep from adding any undo/redo while we finish initial rendering
+  UndoRedoManager::BlockUndoRedoInserts undo_blocker;
   
   root()->addStyleClass( "specviewer" );
   
@@ -582,6 +718,16 @@ void InterSpecApp::setupWidgets( const bool attemptStateLoad  )
     domRoot()->addStyleClass( "IsTablet" );
   if( isMobile() )
     domRoot()->addStyleClass( "IsMobile" );
+
+  // Windows puts the affirming button first in a dialog footer; see the `.DialogFooter` rules.
+  if( isWindows() )
+    domRoot()->addStyleClass( "IsWindows" );
+
+#if( WT_VERSION < 0x040D0300 )
+  // Wt < 4.13.3 grid layouts leak 5px at resize handles; see WidgetUtils::compensateRowHandleLeak()
+  //  and the `.WtGridHandleLeak` rule in LlmToolGui.css.
+  domRoot()->addStyleClass( "WtGridHandleLeak" );
+#endif
   
   if( !m_miscSignal )
   {
@@ -589,14 +735,12 @@ void InterSpecApp::setupWidgets( const bool attemptStateLoad  )
     m_miscSignal->connect( this, &InterSpecApp::miscSignalHandler );
   }
   
-  m_layout = new WGridLayout();
-  root()->setLayout( m_layout );
+  m_layout = root()->setLayout( std::make_unique<WGridLayout>() );
   m_layout->setContentsMargins( 0, 0, 0, 0 );
   m_layout->setHorizontalSpacing( 0 );
   m_layout->setVerticalSpacing( 0 );
-  
-  
-  m_layout->addWidget( m_viewer, 0, 0, 1, 1 );
+
+  m_layout->addWidget( std::move(viewerOwner), 0, 0, 1, 1 );
   m_layout->setRowStretch( 0, 10 );
   
   // TODO: It seems sometimes when closing a AuxWindow that is modal, the grey background doesnt actually get hidden... not totally sure why, but we *could* maybe help this with the below - but I havent tested it doesnt have odd side-effects, so not currently enabling, but should consider
@@ -653,6 +797,7 @@ void InterSpecApp::setupWidgets( const bool attemptStateLoad  )
   if( !loadedSpecFile
      && (SpecUtils::istarts_with(internal_path, "/G0/")
          || SpecUtils::istarts_with(internal_path, "/decay/")
+         || SpecUtils::istarts_with(internal_path, "/decaybatch/")
          || SpecUtils::istarts_with(internal_path, "/dose/")
          || SpecUtils::istarts_with(internal_path, "/gammaxs/")
          || SpecUtils::istarts_with(internal_path, "/1overr2/")
@@ -728,20 +873,18 @@ void InterSpecApp::setupWidgets( const bool attemptStateLoad  )
         if( promptLoad )
         {
           //Create a dialog asking if the user wants to pick up
-          AuxWindow *loadStateDialog = new AuxWindow( "Load previous state?", (AuxWindowProperties::IsModal | AuxWindowProperties::TabletNotFullScreen) );
+          AuxWindow *loadStateDialog = AuxWindow::make( "Load previous state?", (AuxWindowProperties::IsModal | AuxWindowProperties::TabletNotFullScreen) );
         
           WContainerWidget *dialogDiv = loadStateDialog->contents();
           
-          WLabel *text = new WLabel( "Would you like to pick up where you left off last time?" );
+          WLabel *text = dialogDiv->addNew<WLabel>( "Would you like to pick up where you left off last time?" );
           text->setInline( false );
           text->setMargin( 15 );
-          dialogDiv->addWidget( text );
-          
-          WCheckBox *cb = new WCheckBox( "Dont ask again" );
+
+          WCheckBox *cb = dialogDiv->addNew<WCheckBox>( "Dont ask again" );
           cb->setInline( false );
-          cb->setMargin( 30, Wt::Left );
-          cb->setMargin( 10, Wt::Bottom );
-          dialogDiv->addWidget( cb );
+          cb->setMargin( 30, Wt::Side::Left );
+          cb->setMargin( 10, Wt::Side::Bottom );
           auto changePromptPref = [this](bool dont_ask ){
             try {
               UserPreferences::setPreferenceValue<bool>( "PromptStateLoadOnStart", dont_ask, m_viewer );
@@ -759,37 +902,36 @@ void InterSpecApp::setupWidgets( const bool attemptStateLoad  )
           };
         
           
-          cb->unChecked().connect( std::bind([changePromptPref](){ changePromptPref(false); }) );
-          cb->checked().connect( std::bind([changePromptPref](){ changePromptPref(true); }) );
+          cb->unChecked().connect( cb, [changePromptPref](){ changePromptPref(false); } );
+          cb->checked().connect( cb, [changePromptPref](){ changePromptPref(true); } );
           
           WPushButton *nobutton = loadStateDialog->addCloseButtonToFooter("No");
           
-          nobutton->clicked().connect( std::bind([this,cb,loadStateDialog,changeDoLoadPref](){
+          nobutton->clicked().connect( this, [this,cb,loadStateDialog,changeDoLoadPref](){
             if( cb->isChecked() )
               changeDoLoadPref(false);
             AuxWindow::deleteAuxWindow(loadStateDialog);
-          }) );
+          } );
            
         
-          WPushButton *yesbutton = loadStateDialog->addCloseButtonToFooter("Yes");
+          WPushButton *yesbutton = loadStateDialog->addCloseButtonToFooter("Yes", WidgetUtils::ButtonRole::Affirm );
           
-          yesbutton->clicked().connect( std::bind([this,cb,state,loadStateDialog,changeDoLoadPref](){
+          yesbutton->clicked().connect( this, [this,cb,state,loadStateDialog,changeDoLoadPref](){
             if( cb->isChecked() )
               changeDoLoadPref(true);
             m_viewer->loadStateFromDb( state );
             AuxWindow::deleteAuxWindow(loadStateDialog);
-          }));
+          } );
            
         
-          if( loadPrev )
-            yesbutton->setFocus();
-          else
-            nobutton->setFocus();
+          // "No" is the default whatever the preference says: an accidental Enter should leave the
+          //  user in a fresh session, not replace it with the previous one.
+          nobutton->setFocus();
           
           loadStateDialog->centerWindow();
           loadStateDialog->disableCollapse();
           loadStateDialog->rejectWhenEscapePressed();
-          loadStateDialog->finished().connect( boost::bind( &AuxWindow::deleteAuxWindow, loadStateDialog ) );
+          loadStateDialog->finished().connect( loadStateDialog, [loadStateDialog](){ AuxWindow::deleteAuxWindow(loadStateDialog); } );
           loadStateDialog->show();
         }else
         {
@@ -797,11 +939,11 @@ void InterSpecApp::setupWidgets( const bool attemptStateLoad  )
         m_viewer->loadStateFromDb( state );
           
         WStringStream js;
-        js << "Resuming where you left off on " << state->name.toUTF8()
+        js << "Resuming where you left off on "
+           << Wt::Utils::htmlEncode( state->name ).toUTF8()
            << "<div onclick="
-        "\"Wt.emit( $('.specviewer').attr('id'), {name:'miscSignal'}, 'clearSession');"
-        //"$('.qtip.jgrowl:visible:last').remove();"
-        "try{$(this.parentElement.parentElement).remove();}catch(e){}"
+        "\"Wt.emit( document.querySelector('.specviewer').id, {name:'miscSignal'}, 'clearSession');"
+        "try{this.parentElement.parentElement.remove();}catch(e){}"
         "return false;\" "
         "class=\"clearsession\"><span class=\"clearsessiontxt\">Start Fresh Session</span></div>";
         
@@ -870,7 +1012,7 @@ void InterSpecApp::setupWidgets( const bool attemptStateLoad  )
     //Using WTimer as a workaround for iOS so screen size and safe-area and
     //  such can all get setup before creating a AuxWindow; otherwise size of
     //  window will be all messed up.
-    WTimer::singleShot( 25, boost::bind( &InterSpec::showWelcomeDialog, m_viewer, false) );
+    WTimer::singleShot( std::chrono::milliseconds(25), [this](){ m_viewer->showWelcomeDialog( false ); } );
     
 #if( IOS || ANDROID )
     //For iPhoneX* devices we should trigger a resize once
@@ -878,10 +1020,12 @@ void InterSpecApp::setupWidgets( const bool attemptStateLoad  )
 #endif
   };//auto showWelcomeCallback
   
+#if( !NO_INTERACTIVE_GUI_USER )  // An MCP session has no one to welcome
   if( !loadedSpecFile )
   {
     showWelcomeCallback();
   }//if( specfile.empty() )
+#endif
   
   //Only display warning message on navigation away from current session if in
   //  a browser environment, and not this isnt a developers build
@@ -907,14 +1051,14 @@ void InterSpecApp::setupWidgets( const bool attemptStateLoad  )
        e.returnValue = txt;
      //    console.log( 'User tried navigating, refreshing, or closing' );
      //       window.onunload();
-     Wt.emit( $(document).data('AppId'),{name:'ThinkOfLeave'} );
+     Wt.emit( window._IS.AppId,{name:'ThinkOfLeave'} );
      console.log( "" );
      window.onunload();
-     //       Wt._p_.update( $(document).data('AppId'), 'ThinkOfLeave', {name:'ThinkOfLeave'}, false ); //doesnt seem to help, but I really dont know how to call it
+     //       Wt._p_.update( window._IS.AppId, 'ThinkOfLeave', {name:'ThinkOfLeave'}, false ); //doesnt seem to help, but I really dont know how to call it
      return txt;
    }
    );
-  doJavaScript( "$(document).data('AppId', '" + id() + "');" );
+  doJavaScript( "window._IS.AppId = '" + id() + "';" );
   doJavaScript( closejs );
 #endif
 #endif
@@ -931,17 +1075,41 @@ void InterSpecApp::setupWidgets( const bool attemptStateLoad  )
     AppInstances.insert( this );
   }
 #endif
+
+#if( BUILD_AS_MCP_HTTP_SERVER )
+  {
+    // Charts the assistant's tools may show are otherwise loaded when first used - from an update
+    //  the server pushes, where Wt can send a chart's JavaScript ahead of its script, and a
+    //  JavaScript error ends the session; so load them with the page.
+    require( "InterSpec_resources/d3.v3.min.js", "d3.v3.js" );
+    for( const char * const script : { "RelEffPlot.js", "ShieldingSourceFitPlot.js", "Shielding2DView.js",
+                                        "DetectorPeakResponseJS.js", "DrfChart.js", "DecayChainChart.js",
+                                        "DetectionLimitTool.js" } )
+      require( std::string("InterSpec_resources/") + script );
+
+    // The assistant is what the session is for; with it created up front, a conversation saved in
+    //  a file the client loads is restored into it (see InterSpec::setSpectrum).
+    m_viewer->createLlmTool();
+
+    const std::shared_ptr<McpSessionManager> manager = McpSessionManager::instance();
+    if( manager )
+      manager->appStarted( m_externalToken, sessionId() );
+  }
+#endif
   
   if( m_viewer->user() )
     Wt::log("debug") << "Have started session " << sessionId() << " for user "
     << m_viewer->user()->userName() << ".";
   
 #if( BUILD_AS_ELECTRON_APP || BUILD_AS_OSX_APP || ANDROID || BUILD_AS_WX_WIDGETS_APP  )
-  // TODO 20220405: in macOS app I see the error "Wt: decodeSignal(): signal 'of7g69f.SucessfullyLoadedConf' not exposed"
-  //                Not sure how to fix this, atm
-  m_sucessfullyLoadedSignal.reset( new Wt::JSignal<>( m_viewer, "SucessfullyLoadedConf", false ) );
+  // Owned by the application, not a widget: Wt drops events from widgets outside a modal dialog
+  //  ("decodeSignal(): signal ... not exposed"), and the Welcome dialog is often up by the time
+  //  this fires - so the parent process was never told the session loaded.  The old signal goes
+  //  first, since the new one has the same name and destroying the old would unregister it.
+  m_sucessfullyLoadedSignal.reset();
+  m_sucessfullyLoadedSignal.reset( new Wt::JSignal<>( this, "SucessfullyLoadedConf", false ) );
   m_sucessfullyLoadedSignal->connect( this, &InterSpecApp::loadSuccesfullCallback );
-  doJavaScript( "setTimeout(function(){" + m_sucessfullyLoadedSignal->createCall() + "}, 250);" );
+  doJavaScript( "setTimeout(function(){" + m_sucessfullyLoadedSignal->createCall({}) + "}, 250);" );
 #endif
   
   // The user can override the mobile setting for tablets, so we'll fix-up what CSS we load here.
@@ -980,10 +1148,19 @@ void InterSpecApp::setupWidgets( const bool attemptStateLoad  )
 
 std::string InterSpecApp::getUserNameFromEnvironment() const
 {
+#if( BUILD_AS_MCP_HTTP_SERVER )
+  // Each agent session gets its own user (preferences, DRF history, ...), so nothing one client
+  //  does is seen by another; the handle itself is not put in the database.
+  char buffer[32];
+  snprintf( buffer, sizeof(buffer), "mcp-%016llx",
+            static_cast<unsigned long long>( std::hash<std::string>()( m_externalToken ) ) );
+  return buffer;
+#else
   string remoteUser = environment().getCgiValue( "REMOTE_USER" );
   SpecUtils::ireplace_all( remoteUser, " ", "" );
   SpecUtils::to_lower_ascii( remoteUser );
   return remoteUser;
+#endif
 }//std::string getUserNameFromEnvironment() const
 
 
@@ -1028,6 +1205,21 @@ void InterSpecApp::setJavascriptErrorHandler( std::function<void(std::string, st
   ns_js_err_handler = fctn;
 }
 #endif //#if(  BUILD_AS_WX_WIDGETS_APP )
+
+
+#if( !BUILD_FOR_WEB_DEPLOYMENT )
+void InterSpecApp::setNativeFileSaveHandler( std::function<void(std::string, std::string)> handler )
+{
+  std::lock_guard<std::mutex> lock( ns_native_file_save_mutex );
+  ns_native_file_save_handler = std::move( handler );
+}
+
+std::function<void(std::string, std::string)> InterSpecApp::nativeFileSaveHandler()
+{
+  std::lock_guard<std::mutex> lock( ns_native_file_save_mutex );
+  return ns_native_file_save_handler;
+}
+#endif //#if( !BUILD_FOR_WEB_DEPLOYMENT )
 
 
 std::string InterSpecApp::userNameFromOS()
@@ -1112,6 +1304,17 @@ bool InterSpecApp::isPrimaryWindowInstance()
   return (((status == 1) || (status == 2))
            && (session_type.first && session_type.second == InterSpecServer::SessionType::PrimaryAppInstance));
 }//bool isPrimaryWindowInstance()
+
+
+bool InterSpecApp::clientWindowClosed() const
+{
+  if( m_externalToken.empty() )
+    return false;
+
+  // 3: NoLongerAuthorized, 4: Dead; 0 (an unknown token) and the "authorized" states are live.
+  const int status = InterSpecServer::session_status( m_externalToken.c_str() );
+  return (status == 3) || (status == 4);
+}//bool clientWindowClosed() const
 
 
 InterSpecApp *InterSpecApp::instanceFromExtenalToken( const std::string &idstr )
@@ -1223,11 +1426,16 @@ void InterSpecApp::getSafeAreaInsets( InterSpecApp::DeviceOrientation &orientati
 
 void InterSpecApp::notify( const Wt::WEvent& event )
 {
+  // Coalesce every undo/redo step generated during this event loop (event handling AND the
+  //  subsequent render pass) into a single combined step.  Declared outside the unit-test guard so it
+  //  applies in both build configurations; flushes on scope exit, even if an exception is caught below.
+  UndoRedoManager::EventLoopSentry undo_event_sentry;
+
 #if( !BUILD_AS_UNIT_TEST_SUITE )
   try
   {
 #endif
-    const bool userEvent = (event.eventType() == Wt::UserEvent);
+    const bool userEvent = (event.eventType() == Wt::EventType::User);
     if( userEvent )
     {
       const auto thistime = std::chrono::steady_clock::now();
@@ -1244,7 +1452,7 @@ void InterSpecApp::notify( const Wt::WEvent& event )
       // In debug-build, looks to only take 30 to 100 micro-seconds to make the post
       if( m_activeTimeSinceDbUpdate > std::chrono::seconds(30) )
       {
-        WServer::instance()->schedule( 100, sessionId(), [this](){
+        WServer::instance()->schedule( std::chrono::milliseconds(100), sessionId(), [this](){
           WApplication::UpdateLock lock( this );
           if( lock )
             updateUsageTimeToDb();
@@ -1259,15 +1467,25 @@ void InterSpecApp::notify( const Wt::WEvent& event )
     string msg = "There was an unexpected error, application state may be suspect: ";
     msg += e.what();
     svlog( msg, WarningWidget::WarningMsgHigh );
-    
+
     char message[512];
     snprintf( message, sizeof(message), "Uncaught exception in event loop: '%s'.", e.what() );
     Wt::log("error") << message;
+
 #if( PERFORM_DEVELOPER_CHECKS )
     log_developer_error( __func__, message );
 #endif
   }//try/catch
 #endif //#if( !BUILD_AS_UNIT_TEST_SUITE )
+
+  // If this event tore down the InterSpec/UndoRedoManager (e.g. "Clear Session..." -> setupWidgets),
+  //  the manager `undo_event_sentry` incremented no longer exists; invalidate the sentry so its
+  //  destructor doesnt try to decrement the freshly created manager.  \sa setupWidgets
+  if( m_invalidate_undo_sentry )
+  {
+    undo_event_sentry.invalidate();
+    m_invalidate_undo_sentry = false;
+  }
 }//void notify( const Wt::WEvent& event )
 
 
@@ -1321,6 +1539,8 @@ void InterSpecApp::prepareForEndOfSession()
   << m_viewer->user()->userName();
   
 #if( USE_DB_TO_STORE_SPECTRA )
+  static_assert( !BUILD_AS_MCP_HTTP_SERVER, "An MCP agent session's spectra belong to its client, and are not kept" );
+
   try
   {
     // Neither of these functions should throw, but jic
@@ -1376,7 +1596,7 @@ void InterSpecApp::handleJavaScriptError( const std::string &errorText )
 void InterSpecApp::clearSession()
 {
   // Just in case there are any modal dialogs showing - the cover thing can be a little sticky
-  doJavaScript( "$('.Wt-dialogcover').hide();" );
+  doJavaScript( "document.querySelectorAll('.Wt-dialogcover').forEach(function(e){e.style.display='none';});" );
   
 #if( USE_DB_TO_STORE_SPECTRA )
   try
@@ -1410,7 +1630,7 @@ void InterSpecApp::clearSession()
   // Set it so drag-n-drop of file will only allow loading foreground again,
   //  until you load a foreground (the previous set value wont have been updated
   //  when we do the reset).
-  doJavaScript( "$('.Wt-domRoot').data('HasForeground',0);" );
+  doJavaScript( "window._IS.HasForeground = 0;" );
 }//void clearSession()
 
 
@@ -1421,7 +1641,21 @@ void InterSpecApp::miscSignalHandler( const std::string &signal )
     clearSession();
     return;
   }//if( signal == "clearSession" )
-  
+
+  if( signal == "gainMatchAccept" )
+  {
+    if( m_viewer )
+      m_viewer->acceptDetectorGainMatchSuggestion();
+    return;
+  }//if( signal == "gainMatchAccept" )
+
+  if( signal == "gainMatchOpen" )
+  {
+    if( m_viewer )
+      m_viewer->showDetectorGainMatchTool();
+    return;
+  }//if( signal == "gainMatchOpen" )
+
   if( SpecUtils::istarts_with( signal, "showRiidAna" ) )
   {
     SpecUtils::SpectrumType type = SpecUtils::SpectrumType::Foreground;
@@ -1492,6 +1726,25 @@ void InterSpecApp::miscSignalHandler( const std::string &signal )
   }//if( signal == "showRemoteRidRefLines-" )
 #endif
   
+#if( USE_DB_TO_STORE_SPECTRA )
+  if( SpecUtils::istarts_with( signal, "loadAutoSavedState-" ) )
+  {
+    // From the notification posted by `InterSpec::notifyOfAutoSavedWork(...)`
+    try
+    {
+      const string prefix = "loadAutoSavedState-";
+      const long long int stateId = std::stoll( signal.substr( prefix.size() ) );
+      if( m_viewer )
+        m_viewer->loadNewestAutoSavedWork( stateId );
+    }catch( std::exception &e )
+    {
+      Wt::log("error") << "Invalid loadAutoSavedState signal '" << signal << "': " << e.what();
+    }//try / catch
+    
+    return;
+  }//if( SpecUtils::istarts_with( signal, "loadAutoSavedState-" ) )
+#endif
+  
   if( SpecUtils::istarts_with( signal, "showMultimedia-" ) )
   {
     SpecUtils::SpectrumType type = SpecUtils::SpectrumType::Foreground;
@@ -1510,7 +1763,7 @@ void InterSpecApp::miscSignalHandler( const std::string &signal )
   {
     string msg = signal.substr(12);
     WarningWidget::WarningMsgLevel level = WarningWidget::WarningMsgLevel::WarningMsgInfo;
-  
+
     if( SpecUtils::istarts_with( msg, "success-" ) )
     {
       msg = msg.substr(8);
@@ -1520,13 +1773,38 @@ void InterSpecApp::miscSignalHandler( const std::string &signal )
       msg = msg.substr(6);
       level = WarningWidget::WarningMsgLevel::WarningMsgHigh;
     }
-    
+
     passMessage( msg, level );
     return;
   }//if( SpecUtils::istarts_with( signal, "showMultimedia" ) )
-  
-  
-  
+
+
+  if( signal == "fitSrcUndo" )
+  {
+    UndoRedoManager *urm = UndoRedoManager::instance();
+    if( urm && urm->canUndo() )
+      urm->executeUndo();
+    return;
+  }//if( signal == "fitSrcUndo" )
+
+
+  if( signal == "fitSrcNoAutoAccept" )
+  {
+    if( m_viewer )
+    {
+      m_viewer->useMessageResourceBundle( "FitPeaksForNuclidesGui" );
+      try
+      {
+        UserPreferences::setPreferenceValue<bool>( "AutoAcceptFitSourcesPeaks", false, m_viewer );
+        passMessage( Wt::WString::tr("fpn-noautoaccept-confirm"), WarningWidget::WarningMsgInfo );
+      }catch( const std::exception & )
+      {
+      }
+    }
+    return;
+  }//if( signal == "fitSrcNoAutoAccept" )
+
+
   // shouldnt ever make it here..
   const string errmsg = "InterSpecApp::miscSignalHandler: unhandled signal '" + signal + "'";
   passMessage( errmsg, WarningWidget::WarningMsgHigh );
@@ -1668,6 +1946,29 @@ bool InterSpecApp::removeGlobalCssRule( const std::string &rulename )
 }//bool removeGlobalCssRule(...)
 
 
+#if( USING_ELECTRON_NATIVE_MENU )
+void InterSpecApp::registerElectronMenuItem( const std::string &id, PopupDivMenuItem *item )
+{
+  assert( item && !id.empty() );
+  if( item && !id.empty() )
+    m_electronMenuItems[id] = item;
+}//void registerElectronMenuItem(...)
+
+
+void InterSpecApp::unregisterElectronMenuItem( const std::string &id )
+{
+  m_electronMenuItems.erase( id );
+}//void unregisterElectronMenuItem(...)
+
+
+PopupDivMenuItem *InterSpecApp::electronMenuItem( const std::string &id ) const
+{
+  const auto pos = m_electronMenuItems.find( id );
+  return (pos == std::end(m_electronMenuItems)) ? nullptr : pos->second;
+}//PopupDivMenuItem *electronMenuItem(...)
+#endif //USING_ELECTRON_NATIVE_MENU
+
+
 void InterSpecApp::finalize()
 {
   prepareForEndOfSession();
@@ -1704,13 +2005,24 @@ bool InterSpecApp::isMobile() const
   return true;
 #endif
 
+  // Honor URL-param overrides so forcing phone/tablet also implies mobile.
+  {
+    const Http::ParameterMap &parmap = environment().getParameterMap();
+    Http::ParameterMap::const_iterator iter = parmap.find( "isphone" );
+    if( (iter != parmap.end()) && iter->second.size() && (iter->second[0] == "1") )
+      return true;
+    iter = parmap.find( "istablet" );
+    if( (iter != parmap.end()) && iter->second.size() && (iter->second[0] == "1") )
+      return true;
+  }
+
   const WEnvironment &env = environment();
   const bool isMob = (   env.agentIsMobileWebKit()
                       || env.agentIsIEMobile()
                       || env.agentIsMobileWebKit()
-                      || env.agent()==WEnvironment::MobileWebKitiPhone
-                      || env.agent()==WEnvironment::MobileWebKitAndroid
-                      || env.agent()==WEnvironment::MobileWebKit
+                      || env.agent()==Wt::UserAgent::MobileWebKitiPhone
+                      || env.agent()==Wt::UserAgent::MobileWebKitAndroid
+                      || env.agent()==Wt::UserAgent::MobileWebKit
                       || env.userAgent().find("Opera Mobi") != std::string::npos
                       || env.userAgent().find("Android") != std::string::npos
                       || env.userAgent().find("RIM ") != std::string::npos
@@ -1731,7 +2043,7 @@ bool InterSpecApp::isAndroid() const
 #endif
   
   const WEnvironment &env = environment();
-  const bool isDroid = ( env.agent()==WEnvironment::MobileWebKitAndroid
+  const bool isDroid = ( env.agent()==Wt::UserAgent::MobileWebKitAndroid
                       || env.userAgent().find("Android") != std::string::npos
                       || env.userAgent().find("RIM ") != std::string::npos
                       );
@@ -1739,18 +2051,37 @@ bool InterSpecApp::isAndroid() const
 }
 
 
+bool InterSpecApp::isWindows() const
+{
+#if( ANDROID || IOS || BUILD_AS_OSX_APP )
+  return false;
+#elif( defined(_WIN32) && (BUILD_AS_ELECTRON_APP || BUILD_AS_WX_WIDGETS_APP) )
+  // A packaged Windows build only ever serves the machine it runs on.
+  return true;
+#else
+
+  // For browser, local-server and web-deployment clients the compiling host is not the client, so
+  //  sniff the user agent - the same approach GammaCountDialog uses to pick its modifier-key label.
+  const string &agent = environment().userAgent();
+
+  return ( SpecUtils::icontains( agent, "windows" )
+          || SpecUtils::icontains( agent, "win64" )
+          || SpecUtils::icontains( agent, "wow64" ) );
+#endif
+}//bool InterSpecApp::isWindows() const
+
+
 bool InterSpecApp::isPhone() const
 {
   const WEnvironment &env = environment();
-  
-#if( IOS )
-  // TODO: we could enable this for all builds, to help with testing; if we do, add this equiv code to isMobile()
+
+  // Allow forcing phone mode via URL param on any build (useful for testing the mobile layout
+  // from a desktop browser). Forcing tablet should also propagate through isMobile() below.
   const Http::ParameterMap &parmap = environment().getParameterMap();
   const Http::ParameterMap::const_iterator iter = parmap.find( "isphone" );
   if( (iter != parmap.end()) && iter->second.size() && (iter->second[0] == "1") )
     return true;
-#endif
-  
+
   return ( env.userAgent().find("iPhone") != std::string::npos
            || env.userAgent().find("iPod") != std::string::npos
            || (env.userAgent().find("Android") != std::string::npos
@@ -1762,14 +2093,11 @@ bool InterSpecApp::isPhone() const
 bool InterSpecApp::isTablet() const
 {
   const WEnvironment &env = environment();
-  
-#if( IOS )
-  // TODO: we could enable this for all builds, to help with testing; if we do, add this equiv code to isMobile()
+
   const Http::ParameterMap &parmap = environment().getParameterMap();
   const Http::ParameterMap::const_iterator iter = parmap.find( "istablet" );
   if( (iter != parmap.end()) && iter->second.size() && (iter->second[0] == "1") )
     return true;
-#endif
   
   const string &agent = env.userAgent();
     
@@ -1790,8 +2118,10 @@ void InterSpecApp::loadSuccesfullCallback()
   if( InterSpecApp::isPrimaryWindowInstance() )
   {
 #if( BUILD_AS_ELECTRON_APP )
+    // Sends "SessionFinishedLoading" to main.js; note this must only be sent once - a duplicate
+    //  gets delivered while node is already tearing the session down, and main.js then has no
+    //  window to match it to.
     ElectronUtils::notifyNodeJsOfNewSessionLoad();
-    ElectronUtils::send_nodejs_message( "SessionFinishedLoading", "" );
 #elif( BUILD_AS_OSX_APP )
     macOsUtils::sessionSuccessfullyLoaded();
 #elif( ANDROID )

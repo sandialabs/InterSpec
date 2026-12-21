@@ -36,6 +36,25 @@
   display: grid;
 }
 
+.DetectionLimitTool .ScaleEntryDiv
+{
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  column-gap: 5px;
+  /* Let the cell shrink to its grid columns so the flex child can compute its width. */
+  min-width: 0;
+}
+
+.DetectionLimitTool .ScaleEntryDiv input[type="text"]
+{
+  /* Fill the remaining space alongside the checkbox + help icon; min-width:0 lets
+     the input shrink below its intrinsic content width so nothing overflows. */
+  flex: 1 1 auto;
+  min-width: 0;
+  width: auto;
+}
+
 
 .DetectionLimitTool .MdaResults
 {
@@ -82,28 +101,24 @@
 }
 
 
-.DetectionLimitTool .UserInputTable td
-{
-  padding-top:5px;
-  padding-bottom:5px;
-  padding-right:10px;
-}
-
-.DetectionLimitTool .UserInputTable td:first-child
-{
-  padding-left:15px;
-}
-
 .MdaErrMsg
 {
-  color: red;
+  color: var(--interspec-error-color);
+}
+
+/* A warning qualifies a limit that WAS produced; an error means there is no limit.  Amber rather
+   than red so a qualified answer does not read as a failure.
+   Both themes' values come from the --interspec-warning-color token. */
+.MdaWarnMsg
+{
+  color: var(--interspec-warning-color);
 }
 
 .DetectionLimitTool button.MdaFitFwhm.Wt-btn.with-label.LightButton
 {
   align-self: center;
-  color: red;
-  border: 1px solid red;
+  color: var(--interspec-error-color);
+  border: 1px solid var(--interspec-error-color);
 }
 
 .DetectionLimitTool .MdaChartLogLin
@@ -118,7 +133,7 @@
   flex-direction: column;
   justify-content: flex-start;
   
-  border: 1px solid #d1d1d1;
+  border: 1px solid var(--interspec-border-color);
   overflow: hidden;
 }
 
@@ -127,7 +142,7 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  border-bottom: 1px solid #d1d1d1;
+  border-bottom: 1px solid var(--interspec-border-color);
   
   padding-left: 5px;
   padding-right: 2px;
@@ -170,7 +185,7 @@
   
   justify-content: space-around;
   
-  border: 1px solid #d1d1d1;
+  border: 1px solid var(--interspec-border-color);
 }
 
 .MdaRowSettings .MdaRoiInput
@@ -189,7 +204,7 @@
   flex-direction: column;
   padding: 3px;
   margin: 5px;
-  border: 1px solid #d1d1d1;
+  border: 1px solid var(--interspec-border-color);
   row-gap: 2.5px;
   font-size: smaller;
 }
@@ -256,7 +271,7 @@
   margin-bottom: 0px;
   padding: 0px;
   padding-top: 0px;
-  border: 1px solid #d1d1d1;
+  border: 1px solid var(--interspec-border-color);
 }
 
 .MdaResultTxt
@@ -278,4 +293,13 @@
   width: 100%;
   height: 200px;
   margin-bottom: 15px;
+}
+
+/* Whether a limit includes the detector-efficiency uncertainty: informational, so de-emphasized. */
+.MdaDrfUncertTxt
+{
+  display: block;
+  font-size: smaller;
+  font-style: italic;
+  opacity: 0.8;
 }

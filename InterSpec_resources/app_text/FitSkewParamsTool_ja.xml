@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<messages>
+  <!-- fsw is short for FitSkewParamsWindow/Tool -->
+
+  <message id="fsw-title">歪みパラメータのフィット</message>
+
+  <message id="fsw-skew-type-label">歪みタイプ:</message>
+  <message id="fsw-fit-btn">フィット</message>
+  <message id="fsw-accept-btn">承認</message>
+  <message id="fsw-cancel-btn">キャンセル</message>
+  <message id="fsw-update-peaks-cb">承認時に解析ピークを更新</message>
+  <message id="fsw-refit-drf-peaks-cb">承認時にDRFスペクトルのピークを再フィット</message>
+
+  <!-- When fitting across the spectra of the "Create Detector Response Function" tool -->
+  <message id="fsw-spectrum-label">表示スペクトル:</message>
+  <message id="fsw-spectrum-item">{1} ({2} ピーク)</message>
+  <message id="fsw-only-char-peaks-cb">特性評価ピークのみ</message>
+  <message id="fsw-only-char-peaks-tt">チェックすると、検出器応答関数ツールで使用するよう選択されたピーク（およびそれらのROI内の他のピーク）のみをフィットします。チェックを外すと、スペクトルの全ピークをフィットします。</message>
+  <message id="fsw-only-displayed-cb">表示スペクトルのみ</message>
+  <message id="fsw-only-displayed-tt">チェックを外すと、検出器応答関数の作成元である全ての（バックグラウンド以外の）スペクトルにわたって歪みをフィットします。チェックすると、表示中のスペクトルのみをフィットします。</message>
+
+  <!-- Description of what will be fit; {1} is the number of peaks, {2} the number of spectra -->
+  <message id="fsw-desc-char-peaks">{2}個のスペクトルから、特性評価用に選択された{1}個のピークを使用します。</message>
+  <message id="fsw-desc-all-peaks">{2}個のスペクトルの全{1}個のピークを使用します。</message>
+  <message id="fsw-desc-char-peaks-displayed">表示中のスペクトルのみから、特性評価用に選択された{1}個のピークを使用します。</message>
+  <message id="fsw-desc-all-peaks-displayed">表示中のスペクトルのみから、全{1}個のピークを使用します。</message>
+  <message id="fsw-desc-bkg-excluded">バックグラウンドスペクトルは使用しません。</message>
+  <message id="fsw-desc-refit-drf">承認時に、{1}個全てのDRFスペクトルのピークを再フィットします。</message>
+  <message id="fsw-desc-foreground">フォアグラウンドで見つかった{1}個のピークを使用します。</message>
+  <message id="fsw-desc-refit-foreground">承認時に、フォアグラウンドの解析ピークを再フィットします。</message>
+
+  <!-- Status messages -->
+  <message id="fsw-fitting">フィット中...</message>
+  <message id="fsw-fit-success">{1}個のピークをフィット</message>
+  <message id="fsw-fit-success-multi">{2}個のスペクトルで{1}個のピークをフィット</message>
+  <message id="fsw-no-selected-peaks">DRFツールで使用するよう選択されたピークがありません。</message>
+  <message id="fsw-fit-chi2">、&lt;χ²/自由度&gt; = {1}</message>
+  <message id="fsw-fit-failed">フィット失敗: {1}</message>
+
+  <!-- Right-click context menu -->
+  <message id="fsw-rclick-change-cont">連続成分変更</message>
+  <message id="fsw-rclick-delete-peak">ピーク削除</message>
+</messages>

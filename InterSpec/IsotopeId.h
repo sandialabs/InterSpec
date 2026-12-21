@@ -29,6 +29,7 @@
 #include <string>
 #include <vector>
 
+#include "InterSpec/PeakFitUtils.h"
 #include "InterSpec/ReferenceLineInfo.h"
 
 //Forward Declarations
@@ -98,9 +99,26 @@ double minDetectableCounts( double energy, double det_sigma, std::shared_ptr<con
 double minDetectableCounts( std::shared_ptr<const PeakDef> peak, std::shared_ptr<const SpecUtils::Measurement> data );
   
 
+/** The standoff IsotopeId assumes when it needs a detector efficiency.
+
+ Nuclide identification never knows the real source distance, and does not need it: the
+ weights it computes depend only on the RATIO of efficiencies between gamma lines, which a
+ far-field-ish standoff fixes.  Naming it here lets suggestNuclides() take a
+ CeeLoUtils::flatDiskSnapshotAt snapshot at exactly the distance fractionDetectedWeight
+ will ask for - a snapshot queried at any other distance is wrong.
+ */
+extern const double sm_assumed_distance;
+
+
 //fractionDetectedWeight(...): used by suggestNuclides() to determine the
 //  fraction of peaks detected, that would be expected for a given nuclide,
 //  detector, observed data, and shielding configuration.
+//
+//  Efficiency is evaluated at sm_assumed_distance (1 m) - only the ratio between gamma
+//  lines matters to the weight, so the absolute standoff does not.  suggestNuclides()
+//  hands in a CeeLoUtils::flatDiskSnapshotAt snapshot taken at that distance, so the
+//  per-line lookups are curve interpolations rather than Monte-Carlo queries; passing the
+//  raw DRF still gives the same numbers, just slower.
 double fractionDetectedWeight( const std::vector<SandiaDecay::EnergyRatePair> &source_gammas,  //normalization doesnt matter
                            std::shared_ptr<const DetectorPeakResponse> response,
                            double shielding_an,
@@ -124,9 +142,10 @@ void populateCandidateNuclides( std::shared_ptr<const SpecUtils::Measurement> da
                                std::shared_ptr<const std::deque< std::shared_ptr<const PeakDef> > > userpeaks,
                                const std::vector<ReferenceLineInfo> showingRefLines,
                                std::shared_ptr<const DetectorPeakResponse> detector,
+                               const PeakFitUtils::CoarseResolutionType det_type,
                                const std::string sessionid,
                                std::shared_ptr< std::vector<std::string> > candidates,
-                               boost::function<void(void)> doupdate );
+                               std::function<void(void)> doupdate );
 
   
 //isotopesFromOtherPeaks(): looks at peaks other than 'peak' and places
@@ -135,7 +154,8 @@ void populateCandidateNuclides( std::shared_ptr<const SpecUtils::Measurement> da
 //Called from populateCandidateNuclides(...).
 void isotopesFromOtherPeaks( std::vector<std::string> &otherpeaknucs,
                             std::shared_ptr<const PeakDef> peak,
-                            std::shared_ptr<const std::deque< std::shared_ptr<const PeakDef> > > allpeaks );
+                            std::shared_ptr<const std::deque< std::shared_ptr<const PeakDef> > > allpeaks,
+                            const PeakFitUtils::CoarseResolutionType det_type );
 
   
 //findCharacteristics(): Looks for gamma lines near 'peak' in
@@ -153,7 +173,8 @@ void findCandidates( std::vector<std::string> &suggestednucs,
                      std::shared_ptr<const PeakDef> peak,
                      std::shared_ptr<const std::deque< std::shared_ptr<const PeakDef> > > allpeaks,
                      std::shared_ptr<const DetectorPeakResponse> detector,
-                     std::shared_ptr<const SpecUtils::Measurement> data );
+                     std::shared_ptr<const SpecUtils::Measurement> data,
+                     const PeakFitUtils::CoarseResolutionType det_type );
 
   /** A first attempt to guess which nuclide most closely matches the searched
    energy ranges, using the "profile" of the spectrum, represented by the

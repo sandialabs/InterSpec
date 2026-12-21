@@ -18,6 +18,11 @@
   <!-- Clone theme -->
   <message id="ctw-cloned-name">{1} (複製)</message>
   
+  <!-- Note shown above the editor when a built-in theme, or one from a package or file, is selected -->
+  <message id="ctw-builtin-readonly">組み込みテーマは編集できません。</message>
+  <message id="ctw-file-readonly">パッケージまたはファイル由来のテーマはここでは編集できません。</message>
+  <message id="ctw-make-copy-btn">編集可能なコピーを作成</message>
+  
   <!-- Delete confirmation dialog -->
   <message id="ctw-delete-confirm-title">{1}を削除？</message>
   <message id="ctw-delete-confirm-text"><![CDATA[<span style="white-space: nowrap;"><em>{1}</em>を削除してもよろしいですか？</span>]]></message>
@@ -31,9 +36,14 @@
   <message id="ctw-upload-error-json">無効なJSON、または必要な情報がありません。</message>
   <message id="ctw-upload-too-large">ファイルが大きすぎます。</message>
   <message id="ctw-import-confirm"><![CDATA[<em>{1}</em>をインポートしますか？]]></message>
+  <message id="ctw-import-title">カラーテーマのインポート</message>
+  <message id="ctw-imported-name">{1} (インポート)</message>
+  <message id="ctw-imported-name-n">{1} (インポート {2})</message>
   
   <!-- Save changes dialog -->
   <message id="ctw-save-changes-title">変更を保存？</message>
   <message id="ctw-save-changes-text"><![CDATA[<span style="white-space: nowrap;"><em>{1}</em>への変更を保存？</span>]]></message>
   <message id="ctw-discard-btn">破棄</message>
+  <message id="ctw-theme-from-package">{1} ({2})</message>
+  <message id="ctw-theme-from-file">{1} (ファイル)</message>
 </messages>

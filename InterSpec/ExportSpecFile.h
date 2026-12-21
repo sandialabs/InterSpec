@@ -30,9 +30,11 @@
 #include <vector>
 #include <memory>
 #include <cstdint>
+#include <iosfwd>
 
-#include <Wt/WContainerWidget>
+#include <Wt/WContainerWidget.h>
 
+#include "SpecUtils/CAMIO.h"
 #include "InterSpec/SimpleDialog.h"
 
 class SpecMeas;
@@ -62,18 +64,126 @@ namespace ExportSpecFileTool_imp
   class DownloadSpectrumResource;
 }
 
+namespace ExportSpecFileCAM
+{
+  class GenieCnfOptionsWidget;
+}
+
+#if( SpecUtils_ENABLE_D3_CHART )
+/** Writes the currently displayed spectra (foreground, secondary, and background) and their peaks
+ as a standalone, interactive D3 HTML page - what the "HTML" export format produces.
+
+ Must be called from the session's thread (it reads the displayed state of `viewer`).
+ */
+void write_displayed_spectra_d3_html( std::ostream &output, InterSpec *viewer );
+#endif
+
 /**
  TODO:
   - Add a checkbox for excluding serial number, or other sensitive info
   - Fix up displaying for undersized displays
-  - Peaks aren't re-fit if background subtracted is selected - skeleton code is in there for this.
+  - Peaks aren't re-fit if background subtracted is selected - skeleton code is in there for
+    this.  Similarly, peaks carried onto summed records (sum-all, sum per sample/detector)
+    keep their original amplitudes/continua, so they wont match the summed data.
+  - HTML (D3) export writes the currently displayed spectra directly, ignoring all the
+    export options; it should be routed through `generate_file_to_save(...)`.
  */
 
 class ExportSpecFileTool : public Wt::WContainerWidget
 {
 public:
+  /** UI-independent snapshot of the displayed-spectra state that export generation needs;
+   filled from the `InterSpec` instance by `currentDisplayState()`, or constructed directly
+   in unit tests.
+   */
+  struct DisplayStateInfo
+  {
+    /** Sample numbers currently displayed for each spectrum type. */
+    std::set<int> fore_samples, back_samples, seco_samples;
+    /** Detector names currently displayed for each spectrum type. */
+    std::vector<std::string> fore_dets, back_dets, seco_dets;
+    /** Live-time display scale factors (used for background subtraction). */
+    double fore_scale_factor = 1.0, back_scale_factor = 1.0, seco_scale_factor = 1.0;
+    /** Whether the file being exported is the loaded foreground/background/secondary. */
+    bool spec_is_fore = false, spec_is_back = false, spec_is_seco = false;
+  };//struct DisplayStateInfo
+
+  /** UI-independent description of the export options the user has selected;
+   filled from the widget state by `currentExportOptions()`, or constructed directly
+   in unit tests.  See `generate_file_to_save(...)`.
+   */
+  struct ExportOptions
+  {
+    /** Sample selection - at most one of the following ways of choosing samples applies;
+     they are resolved in the order used by `selected_samples(...)`.
+     */
+    bool fore_plus_back = false;
+    bool use_disp_fore = false, use_disp_back = false, use_disp_seco = false;
+    bool all_samples = false;
+    bool custom_samples = false;
+    std::set<int> custom_sample_nums;
+
+    /** If true, only the detectors named in `detectors` are included (even if that is
+     none); if false, all detectors are included and `detectors` is ignored.
+     */
+    bool filter_detectors = false;
+    std::vector<std::string> detectors;
+
+    bool sum_all_to_single_record = false;
+    bool fore_to_single_record = false, back_to_single_record = false, seco_to_single_record = false;
+    bool back_sub_fore = false;
+    bool sum_dets_per_sample = false, sum_samples_per_det = false;
+    bool remove_interspec_info = false, remove_gps = false;
+  };//struct ExportOptions
+
+  /** Which export options may sensibly be offered to the user for the given file, save
+   format, display state, and currently selected options.  Single source of truth for
+   the option checkbox visibilities in the GUI (see `refreshSampleAndDetectorOptions()`).
+   */
+  struct ExportOptionsAvailability
+  {
+    bool disp_fore = false, disp_back = false, disp_seco = false;
+    bool all_samples = false, custom_samples = false;
+    bool filter_detectors = false;
+    bool sum_all = false, sum_fore = false, sum_back = false, sum_seco = false;
+    bool back_sub = false;
+    bool sum_dets_per_sample = false, sum_samples_per_det = false;
+    bool exclude_interspec = false, exclude_gps = false;
+  };//struct ExportOptionsAvailability
+
+  /** Resolves the sample numbers of `spec` that the given options select. */
+  static std::set<int> selected_samples( const std::shared_ptr<const SpecMeas> &spec,
+                                         const DisplayStateInfo &display,
+                                         const ExportOptions &options );
+
+  /** Resolves the detector names of `spec` that the given options select. */
+  static std::vector<std::string> selected_detectors( const std::shared_ptr<const SpecMeas> &spec,
+                                                      const ExportOptions &options );
+
+  /** Computes which options are applicable; pure function of its inputs. */
+  static ExportOptionsAvailability applicable_export_options(
+                                         const std::shared_ptr<const SpecMeas> &spec,
+                                         const SpecUtils::SaveSpectrumAsType save_type,
+                                         const DisplayStateInfo &display,
+                                         const ExportOptions &options );
+
+  /** UI-independent implementation of `generateFileToSave()`: produces the SpecMeas that
+   will be written out for the given file, save format, display state, and options.
+
+   Any user-facing warnings generated (e.g., peak continuum re-fit failures during
+   background subtraction) are appended to `warnings`, if provided.
+
+   Throws exception if there is an issue generating the file.
+   */
+  static std::shared_ptr<const SpecMeas> generate_file_to_save(
+                                         const std::shared_ptr<const SpecMeas> &spec,
+                                         const SpecUtils::SaveSpectrumAsType save_type,
+                                         const DisplayStateInfo &display,
+                                         const ExportOptions &options,
+                                         std::vector<Wt::WString> *warnings = nullptr );
+
   /** Constructor to create tool to select from any currently loaded spectrum files. */
-  ExportSpecFileTool( InterSpec *viewer, Wt::WContainerWidget *parent );
+  ExportSpecFileTool( InterSpec *viewer );
   
   /** Constructor to create tool to export only the spectrum file passed in.
    
@@ -84,8 +194,7 @@ public:
   ExportSpecFileTool( const std::shared_ptr<const SpecMeas> &spectrum,
                       const std::set<int> &samples,
                       const std::vector<std::string> &detectors,
-                      InterSpec *viewer,
-                      Wt::WContainerWidget *parent );
+                      InterSpec *viewer );
   
   Wt::Signal<bool> &done();
   
@@ -121,14 +230,29 @@ public:
    most info, but if we are saving to N42, then we'll be a bit more careful and remove more at export time.
    */
   bool removeInterSpecInfo() const;
-  
+
+  /** Returns the GENIE nuclide-library/FWHM/efficiency/energy-cal data the user has configured
+   in the CNF-only options panel; returns a default-constructed (empty) `CnfGenieExtras` unless
+   the CNF format is currently selected.
+   */
+  CAMInputOutput::CnfGenieExtras currentGenieExtras() const;
+
   /** Generates the final spectrums file, ready to be given to the user.
-   
+
    E.g., if user selected, all detectors will be summed, or samples numbers, etc.
-   
+
+   Thin wrapper around the static `generate_file_to_save(...)`, using the current
+   GUI state; any warnings are shown to the user via `passMessage(...)`.
+
    Throws exception if there is issue generating the file.
    */
   std::shared_ptr<const SpecMeas> generateFileToSave();
+
+  /** Snapshot of the InterSpec display state needed by the static logic functions. */
+  DisplayStateInfo currentDisplayState() const;
+
+  /** Snapshot of the currently selected export options, as reflected by the GUI state. */
+  ExportOptions currentExportOptions() const;
   
   
   /** Handles receiving a "deep-link" url starting with "interspec://specexport/...".
@@ -178,6 +302,7 @@ protected:
   void handleSumDetPerSampleChanged();
   void handleSumSamplesPerDetChanged();
   void handleIncludeInterSpecInfoChanged();
+  void handleExcludeGpsInfoChanged();
   
 #if( USE_QR_CODES )
   void handleGenerateQrCode();
@@ -219,6 +344,7 @@ protected:
   Wt::WContainerWidget *m_detectorFilterCbs;
   
   Wt::WContainerWidget *m_optionsHolder;
+  ExportSpecFileCAM::GenieCnfOptionsWidget *m_genieCnfOptions;
   Wt::WCheckBox *m_sumAllToSingleRecord;
   Wt::WCheckBox *m_sumForeToSingleRecord;
   Wt::WCheckBox *m_sumBackToSingleRecord;
@@ -242,9 +368,10 @@ protected:
   
 #if( USE_QR_CODES )
   Wt::WPushButton *m_show_qr_btn;
+  Wt::WCheckBox *m_lossless_qr_cb;
 #endif
   
-  ExportSpecFileTool_imp::DownloadSpectrumResource *m_resource;
+  std::shared_ptr<ExportSpecFileTool_imp::DownloadSpectrumResource> m_resource;
   
   /** For undo/redo purposes, we will keep track of last state as a URL. */
   std::shared_ptr<const std::string> m_last_state_uri;
@@ -253,14 +380,8 @@ protected:
 
 class ExportSpecFileWindow : public SimpleDialog
 {
+  friend class SimpleDialog;
 public:
-  ExportSpecFileWindow( InterSpec *viewer );
-  
-  ExportSpecFileWindow( const std::shared_ptr<const SpecMeas> &spectrum,
-                       const std::set<int> &samples,
-                       const std::vector<std::string> &detectors,
-                       InterSpec *viewer );
-  
   void setSpecificSpectrum( const std::shared_ptr<const SpecMeas> &spectrum,
                            const std::set<int> &samples,
                            const std::vector<std::string> &detectors,
@@ -270,8 +391,16 @@ public:
   std::string encodeStateToUrl() const;
   
   void scheduleDelete();
+
 protected:
-  
+  // Constructor is protected; use SimpleDialog::make<ExportSpecFileWindow>() to create.
+  ExportSpecFileWindow( InterSpec *viewer );
+
+  ExportSpecFileWindow( const std::shared_ptr<const SpecMeas> &spectrum,
+                       const std::set<int> &samples,
+                       const std::vector<std::string> &detectors,
+                       InterSpec *viewer );
+
   ExportSpecFileTool *m_tool;
 };//class MoreNuclideInfoWindow
 

@@ -1,5 +1,9 @@
 cmake_minimum_required(VERSION 3.20 FATAL_ERROR)
 
+if(POLICY CMP0167)
+  cmake_policy(SET CMP0167 NEW)
+endif()
+
 project( InterSpec_batch )
 
 
@@ -9,7 +13,7 @@ get_directory_property(hasParent PARENT_DIRECTORY)
 
 if( NOT hasParent )
   # These options have not been tested
-  set(CMAKE_CXX_STANDARD 17)
+  set(CMAKE_CXX_STANDARD 20)
   set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
   set( BUILD_AS_WX_WIDGETS_APP ON CACHE BOOL "Set to build wxWidget target" )
@@ -20,7 +24,7 @@ if( NOT hasParent )
 
   if(MSVC)
     add_definitions(-DBOOST_ALL_NO_LIB) #Prevent boost auto-linking, which seems to call in vc141 boost libs instead of vc142
-    add_definitions(-D _WIN32_WINNT=0x0601 -D WINVER=0x0601 -D _SCL_SECURE_NO_WARNINGS ) #0x0601==Win7
+    add_definitions(-D _WIN32_WINNT=0x0A00 -D WINVER=0x0A00 -D _SCL_SECURE_NO_WARNINGS ) #0x0A00==Win10
     option(${PROJECT_NAME}_USE_MSVC_MultiThreadDLL "Use dynamically-link runtime library." OFF)
 
     if( ${PROJECT_NAME}_USE_MSVC_MultiThreadDLL)
@@ -36,12 +40,12 @@ if( NOT hasParent )
   add_subdirectory( ${CMAKE_CURRENT_SOURCE_DIR}/../.. ${CMAKE_CURRENT_BINARY_DIR}/LibInterSpec )
 endif( NOT hasParent )
 
-set( sources batch_main.cpp )
+set( sources batch_main.cpp BatchMain.cpp BatchMain.h )
 
 add_executable( InterSpec_batch ${sources} )
 
 target_link_libraries( InterSpec_batch PUBLIC InterSpecLib )
-set_target_properties( InterSpec_batch PROPERTIES CXX_STANDARD 14 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO )
+set_target_properties( InterSpec_batch PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED YES CXX_EXTENSIONS NO )
 set_target_properties( InterSpec_batch PROPERTIES OUTPUT_NAME "InterSpec_batch" )
 
 # Turn off "note: The practice of declaring the Bind placeholders (_1, _2, ...) in the global namespace is deprecated...."

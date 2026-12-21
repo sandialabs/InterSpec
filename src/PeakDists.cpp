@@ -23,6 +23,8 @@
 
 #include "InterSpec_config.h"
 
+#include <atomic>
+#include <limits>
 #include <memory>
 #include <iostream>
 
@@ -320,24 +322,32 @@ template void photopeak_function_integral<double>( const double, const double,co
    */
   double bortel_pdf( const double mean, const double sigma, const double skew_low, const double x )
   {
-    // 32-bit floats have a normalized range of 1E-38 to 1E38; 64bit floats 1E-308 to 1E308
-    // We could use the proper functions up to ~1E308, but to be conservative, but to be
-    // a little conservative, we'll switch to using a gaussian when the exp() and erfc()
-    // functions start returning values with limits near 1E-38 or 1E38.
-    // Although difference between the methods will start out ar ~30% and increase to >100%,
-    // the function values are so small, they dont really matter.
-    // TODO: try expanding the function, around (or above) `mean` to see if there can be a better approximation
-    
-    const double exp_arg = ((x - mean)/skew_low) + (sigma*sigma/(2*skew_low*skew_low));
-    const double erfc_arg = 0.7071067812*(((x - mean)/sigma) + (sigma/skew_low));
-    
-    if( (skew_low <= 0.0) || (exp_arg > 87.0) || (erfc_arg > 10.0) )
+    if( skew_low <= 0.0 )   // degenerate Bortel == pure Gaussian
     {
+      const double root_two_pi = boost::math::constants::root_two_pi<double>(); //2.50662827463100050
       const double a = (x-mean)/sigma;
-      return (1.0/(sigma*2.5066282746)) * std::exp( -0.5 * a*a );
+      return (1.0/(sigma*root_two_pi)) * std::exp( -0.5 * a*a );
     }
-    
-    return (0.5/skew_low)*std::exp( exp_arg ) * boost_erfc_imp( erfc_arg );
+
+    const double one_div_root_two = boost::math::constants::one_div_root_two<double>(); //0.707106781186547524
+
+    // The Bortel PDF tail is (0.5/skew)*exp(exp_arg)*erfc(erfc_arg).  Like
+    // `bortel_indefinite_integral` (review item A23), in the exp_arg>87 || erfc_arg>10 region the
+    // direct product overflows/underflows -- the old code dropped it to a Gaussian there -- so use
+    // the identity exp_arg - erfc_arg^2 == -t^2/2 to evaluate it as the overflow-free
+    // erfcx(erfc_arg)*exp(-t^2/2)  (that region always has erfc_arg>0).  Elsewhere keep the fast
+    // direct product; the two forms agree and are smooth at the switch.
+    const double t = (x - mean)/sigma;
+    const double exp_arg = ((x - mean)/skew_low) + (sigma*sigma/(2*skew_low*skew_low));
+    const double erfc_arg = one_div_root_two*(t + (sigma/skew_low));
+
+    double tail;  // exp(exp_arg)*erfc(erfc_arg)
+    if( (exp_arg > 87.0) || (erfc_arg > 10.0) )
+      tail = FaddeevaT::erfcx_real( erfc_arg ) * std::exp( -0.5*t*t );
+    else
+      tail = std::exp( exp_arg ) * boost_erfc_imp( erfc_arg );
+
+    return (0.5/skew_low) * tail;
   }//double bortel_pdf(...)
 
 
@@ -379,13 +389,16 @@ template void photopeak_function_integral<double>( const double, const double,co
         return answer;
       };
       
-      auto term_condition = [p]( const double left, const double right ) -> bool {
-        return fabs(left - right) < 0.01*p;
+      auto term_condition = [p, sigma]( const double left, const double right ) -> bool {
+        return fabs(left - right) < 1.0E-4*p*sigma;  // (so the area beyond is within 0.01% of p/2)
       };
       
+      // The exponential tail is on the low side, so at least half the area is below the mean; and
+      //  below `mean - 50*sigma - tau*ln(4/p)` there is at most the Gaussian's area beyond 50 sigma,
+      //  plus the exponential's beyond `tau*ln(4/p)` (which is p/4) - so the limit is between them.
       boost::uintmax_t max_iter = 100;
-      const double low_low_limit = mean - 50*sigma;  //50 sigma is arbitrary
-      const double low_up_limit = mean - skew*sigma;
+      const double low_low_limit = mean - 50*sigma - std::max( skew, 0.0 )*std::log( 4.0/p );
+      const double low_up_limit = mean;
       const pair<double,double> lower_val = boost::math::tools::bisect( tail_cdf, low_low_limit,
                                                           low_up_limit, term_condition, max_iter );
       const double lower_x = 0.5*(lower_val.first + lower_val.second);
@@ -397,7 +410,9 @@ template void photopeak_function_integral<double>( const double, const double,co
       };
        
       max_iter = 100;
-      const double up_low_limit = mean;
+      // (with a tail long against the width, the upper limit can be below the mean; it is not below
+      //  the lower one)
+      const double up_low_limit = lower_val.first;
       const double up_up_limit = mean + 7*sigma;
       const pair<double,double> upper_val = boost::math::tools::bisect( upper_cdf, up_low_limit,
                                                           up_up_limit, term_condition, max_iter );
@@ -529,6 +544,260 @@ template void photopeak_function_integral<double>( const double, const double,co
   
   
   
+  double crystal_ball_tail_frac_beyond( const double alpha, const double n, const double nsigma )
+  {
+    if( (alpha <= 0.0) || (n <= 1.0) || (nsigma < 0.0) )
+      throw runtime_error( "crystal_ball_tail_frac_beyond: invalid alpha/n/nsigma" );
+    
+    const double one_div_root_two = boost::math::constants::one_div_root_two<double>();
+    const double root_half_pi = boost::math::constants::root_half_pi<double>();
+    
+    // Same C/D decomposition as `crystal_ball_norm(...)`: C is the (non-normalized) power-law tail
+    //  area, D the rest, so the tail holds C/(C+D) of the distribution.
+    const double C = (n / alpha) * (1.0/(n - 1.0)) * std::exp( -0.5*alpha*alpha );
+    const double D = root_half_pi * (1.0 + boost_erf_imp( one_div_root_two * alpha ));
+    
+    if( nsigma >= alpha )
+    {
+      // Normalized tail indefinite integral is (C/(C+D))*t_1^(1-n); t_1 == 1 at t == -alpha.
+      const double t_1 = 1.0 + alpha*(nsigma - alpha)/n;
+      return (C / (C + D)) * std::pow( t_1, 1.0 - n );
+    }
+    
+    // `nsigma` is inside the Gaussian core, so add the core area between -alpha and -nsigma.
+    const double core = root_half_pi * ( boost_erf_imp( one_div_root_two * alpha )
+                                        - boost_erf_imp( one_div_root_two * nsigma ) );
+    return (C + core) / (C + D);
+  }//crystal_ball_tail_frac_beyond(...)
+  
+  
+  double crystal_ball_tail_frac_beyond_dn( const double alpha, const double n, const double nsigma )
+  {
+    if( (alpha <= 0.0) || (n <= 1.0) || (nsigma < alpha) )
+      throw runtime_error( "crystal_ball_tail_frac_beyond_dn: invalid alpha/n/nsigma" );
+    
+    const double one_div_root_two = boost::math::constants::one_div_root_two<double>();
+    const double root_half_pi = boost::math::constants::root_half_pi<double>();
+    
+    const double C = (n / alpha) * (1.0/(n - 1.0)) * std::exp( -0.5*alpha*alpha );
+    const double D = root_half_pi * (1.0 + boost_erf_imp( one_div_root_two * alpha ));
+    const double t_1 = 1.0 + alpha*(nsigma - alpha)/n;
+    const double B = (C / (C + D)) * std::pow( t_1, 1.0 - n );
+    
+    // d(ln B)/dn has three pieces: the tail's share of the normalization shrinking with n, the
+    //  explicit (1-n) exponent, and t_1 itself depending on n.  See the header for the derivation.
+    return B * ( -D/(n*(n - 1.0)*(C + D))
+                - std::log(t_1)
+                + (n - 1.0)*alpha*(nsigma - alpha)/(n*n*t_1) );
+  }//crystal_ball_tail_frac_beyond_dn(...)
+  
+  
+
+  
+  
+  double dscb_tail_frac_beyond( const double alpha, const double n,
+                                const double other_alpha, const double other_n,
+                                const double nsigma )
+  {
+    if( (alpha <= 0.0) || (n <= 1.0) || (other_alpha <= 0.0) || (other_n <= 1.0) || (nsigma < 0.0) )
+      throw runtime_error( "dscb_tail_frac_beyond: invalid alpha/n/nsigma" );
+    
+    const double one_div_root_two = boost::math::constants::one_div_root_two<double>();
+    const double root_half_pi = boost::math::constants::root_half_pi<double>();
+    
+    // Non-normalized areas; their sum is 1/DSCB_norm(...) - see `double_sided_crystal_ball_coverage_limits`.
+    const double this_tail = n*std::exp(-0.5*alpha*alpha) / ((n - 1.0)*alpha);
+    const double other_tail = other_n*std::exp(-0.5*other_alpha*other_alpha) / ((other_n - 1.0)*other_alpha);
+    const double gaus = root_half_pi*( boost_erf_imp( one_div_root_two*alpha )
+                                      + boost_erf_imp( one_div_root_two*other_alpha ) );
+    const double total = this_tail + other_tail + gaus;
+    
+    if( nsigma >= alpha )
+    {
+      const double t_1 = 1.0 + alpha*(nsigma - alpha)/n;
+      return (this_tail/total) * std::pow( t_1, 1.0 - n );
+    }
+    
+    const double core = root_half_pi*( boost_erf_imp( one_div_root_two*alpha )
+                                      - boost_erf_imp( one_div_root_two*nsigma ) );
+    return (this_tail + core)/total;
+  }//dscb_tail_frac_beyond(...)
+  
+  
+  namespace
+  {
+    /** Shared bisection for the two `*_n_from_tail_frac(...)` inverses.
+     
+     `frac_for_n` is monotonically decreasing in `n`, so a plain bisection on log(n-1) is both
+     unconditionally safe and well-conditioned right down to the n->1 pole.
+     */
+    template<class Fcn>
+    double n_from_tail_frac_impl( const Fcn &frac_for_n, const double frac )
+    {
+      const double n_lo = sk_cb_n_solve_min, n_hi = sk_cb_n_solve_max;
+      
+      if( (frac < 0.0) || (frac > 1.0) )
+        throw runtime_error( "n_from_tail_frac: fraction must be in [0,1]" );
+      
+      if( frac >= frac_for_n(n_lo) )
+        return n_lo;
+      if( frac <= frac_for_n(n_hi) )
+        return n_hi;
+      
+      double u_lo = std::log(n_lo - 1.0), u_hi = std::log(n_hi - 1.0);
+      for( size_t i = 0; i < 100; ++i )
+      {
+        const double u_mid = 0.5*(u_lo + u_hi);
+        if( frac_for_n( 1.0 + std::exp(u_mid) ) > frac )
+          u_lo = u_mid;   //too much area out in the tail - need a larger n
+        else
+          u_hi = u_mid;
+      }
+      
+      return 1.0 + std::exp( 0.5*(u_lo + u_hi) );
+    }//n_from_tail_frac_impl(...)
+  }//namespace
+  
+  
+  double crystal_ball_n_from_tail_frac( const double alpha, const double frac, const double nsigma )
+  {
+    // This one is on the fit's hot path (every peak, every Ceres evaluation), so it uses a
+    //  safeguarded Newton on w = ln(n-1) rather than the generic bisection: with the analytic
+    //  `crystal_ball_tail_frac_beyond_dn` it converges in a handful of steps instead of ~100.
+    //  Solving in log-fraction / log-(n-1) space keeps it well conditioned across the nine decades
+    //  of tail fraction the coordinate spans, and the bracket is retained so a bad Newton step can
+    //  never leave the interval.
+    const double n_lo = sk_cb_n_solve_min, n_hi = sk_cb_n_solve_max;
+    
+    if( (frac < 0.0) || (frac > 1.0) )
+      throw runtime_error( "crystal_ball_n_from_tail_frac: fraction must be in [0,1]" );
+    
+    const double f_lo = crystal_ball_tail_frac_beyond( alpha, n_lo, nsigma );
+    const double f_hi = crystal_ball_tail_frac_beyond( alpha, n_hi, nsigma );
+    if( !(frac < f_lo) )
+      return n_lo;
+    if( !(frac > f_hi) )
+      return n_hi;
+    
+    const double ln_ten = boost::math::constants::ln_ten<double>();
+    const double target = std::log10( frac );
+    
+    double w_lo = std::log(n_lo - 1.0), w_hi = std::log(n_hi - 1.0);
+    double w = 0.5*(w_lo + w_hi);
+    
+    for( size_t iter = 0; iter < 60; ++iter )
+    {
+      const double n = 1.0 + std::exp(w);
+      const double f = crystal_ball_tail_frac_beyond( alpha, n, nsigma );
+      if( !(f > 0.0) )      //underflowed: we are far past the target, tighten from above
+      {
+        w_hi = w;
+        w = 0.5*(w_lo + w_hi);
+        continue;
+      }
+      
+      const double g = std::log10(f) - target;   //strictly decreasing in w
+      if( g > 0.0 ) w_lo = w; else w_hi = w;
+      if( std::fabs(g) < 1.0E-12 )
+        break;
+      
+      // dg/dw = (dB/dn)*(n-1)/(B*ln10)
+      const double dgdw = crystal_ball_tail_frac_beyond_dn( alpha, n, nsigma )
+                          * (n - 1.0) / (f * ln_ten);
+      
+      double w_next = ((dgdw < 0.0) ? (w - g/dgdw) : 0.5*(w_lo + w_hi));
+      if( !(w_next > w_lo) || !(w_next < w_hi) )   //also catches NaN
+        w_next = 0.5*(w_lo + w_hi);
+      
+      if( std::fabs(w_next - w) < 1.0E-13*(1.0 + std::fabs(w)) )
+      {
+        w = w_next;
+        break;
+      }
+      w = w_next;
+    }//for( safeguarded Newton )
+    
+    return 1.0 + std::exp(w);
+  }//crystal_ball_n_from_tail_frac(...)
+  
+  
+  double dscb_n_from_tail_frac( const double alpha, const double frac,
+                                const double other_alpha, const double other_n,
+                                const double nsigma )
+  {
+    return n_from_tail_frac_impl( [alpha,other_alpha,other_n,nsigma]( const double n ){
+      return dscb_tail_frac_beyond( alpha, n, other_alpha, other_n, nsigma );
+    }, frac );
+  }//dscb_n_from_tail_frac(...)
+  
+  
+  namespace
+  {
+    /** Thrown when a coverage limit exists mathematically but is too far from the mean to be usable.
+     
+     Derives from `std::runtime_error` so callers catching `std::exception` are unaffected, but is a
+     distinct type so the wrapping catch blocks in this file can rethrow it untouched - rewrapping
+     costs a second throw (~2.5 us of the ~11 us per call) and yields a doubled-up message.
+     */
+    struct UnreachableCoverageLimit : public std::runtime_error
+    {
+      explicit UnreachableCoverageLimit( const std::string &what ) : std::runtime_error( what ){}
+    };//struct UnreachableCoverageLimit
+    
+    
+    /** Reports a coverage limit that exists mathematically but is too far from the mean to be usable
+     (see `sk_max_coverage_limit_nsigma`), and throws.
+     
+     The diagnostic is rate-limited.  Before this path was bounded, a single Ceres fit that pinned a
+     power-law at its 1.05 bound wrote ~370k copies of the failure through `log_developer_error`,
+     which serialises every fit thread on a global mutex and flushes to disk inside it.
+     
+     @param tail_frac Fraction of the peak area beyond `sk_tail_frac_nsigma`; this, rather than the
+            failed search, is what actually tells you what went wrong.
+     @param limit_x The unusable limit, or NaN if even that could not be evaluated.
+     */
+    [[noreturn]] void throw_unreachable_coverage_limit( const char * const fcn,
+                                                        const char * const side,
+                                                        const double mean, const double sigma,
+                                                        const double alpha, const double n,
+                                                        const double tail_frac,
+                                                        const double p, const double limit_x )
+    {
+#if( PERFORM_DEVELOPER_CHECKS )
+      static std::atomic<size_t> ntimeshere{0};
+      const size_t nthis = ++ntimeshere;
+      if( (nthis < 25) || ((nthis % 1000) == 0) )
+      {
+        // Formatted only when we are actually going to log it - a single fit reaches here hundreds
+        //  of thousands of times, and `std::to_string` of a 1E47-magnitude double writes 48 digits.
+        string msg = string(fcn) + ": the " + side + " coverage limit for p=" + std::to_string(p)
+        + " is unreachable.  The power-law tail (alpha=" + std::to_string(alpha)
+        + ", n=" + std::to_string(n) + ") leaves " + std::to_string(100.0*tail_frac)
+        + "% of the peak area beyond " + std::to_string(sk_tail_frac_nsigma) + " sigma";
+        
+        if( !IsNan(limit_x) )
+          msg += ", putting the limit at x=" + std::to_string(limit_x);
+        
+        msg += " (mean=" + std::to_string(mean) + ", sigma=" + std::to_string(sigma) + ")."
+        "  An `n` this near 1 is not a physical detector tail - the distribution has no finite mean"
+        " below n=2 - so the fit is likely absorbing continuum into the skew."
+        "  (occurrence " + std::to_string(nthis) + ")";
+        
+        log_developer_error( __func__, msg.c_str() );
+      }//if( should log this occurrence )
+#else
+      (void)mean; (void)sigma; (void)alpha; (void)n; (void)tail_frac; (void)p; (void)limit_x;
+#endif
+      
+      // Deliberately does not format the parameters into the message: every caller catches this and
+      //  substitutes a window of its own, so nobody reads the text, while building it cost ~10 us
+      //  per call on the path that motivated this function.  The numbers are in the developer log.
+      throw UnreachableCoverageLimit( string(fcn) + ": " + side + " coverage limit is unreachable"
+                                     " (power-law tail exponent too near 1)" );
+    }//throw_unreachable_coverage_limit(...)
+  }//namespace
+  
+  
   std::pair<double,double> crystal_ball_coverage_limits( const double mean, const double sigma,
                                                         const double alpha,
                                                         const double n,
@@ -538,26 +807,28 @@ template void photopeak_function_integral<double>( const double, const double,co
     const double root_half_pi = boost::math::constants::root_half_pi<double>();
     const double sqrt_2pi = boost::math::constants::root_two_pi<double>();
     
-    const double A = std::pow(n/alpha, n) * std::exp( -0.5*alpha*alpha );
-    const double B = (n / alpha) - alpha;
+    // Cancellation-free form (never builds (n/alpha)^n): the tail's total area fraction is exactly
+    //  C/(C+D), and the normalized tail indefinite integral is (C/(C+D))*t_1^(1-n) with
+    //  t_1 = 1 - (alpha+t)*alpha/n.
     const double C = (n / alpha) * (1.0/(n - 1.0)) * std::exp( -0.5*alpha*alpha );
     const double D = root_half_pi * (1.0 + boost_erf_imp( one_div_root_two * alpha ));
-    const double N = 1.0 / (sigma * (C + D));
-    const double tail_norm = N * A * sigma / (n - 1.0);
+    const double coef = C / (C + D);
     const double gauss_indef_amp = 0.5 * sqrt_2pi / (C + D);
     const double gaus_indef_at_skew = gauss_indef_amp * boost_erf_imp( -alpha*one_div_root_two );
-    const double indefinite_of_tail = tail_norm * std::pow( B + alpha, 1.0 - n );
+    const double indefinite_of_tail = coef;  //tail indefinite at t = -alpha (t_1 = 1)
     
     if( (p <= 1.0E-11) || (p > 0.999)  ) // for gaussian, 7 sigma would be 1.279812544E-12
       throw runtime_error( "crystal_ball_coverage_limits: invalid p" );
     
     try
     {
-      auto x_from_eqn = [tail_norm,indefinite_of_tail,B,n,one_div_root_two,sigma,mean,
+      auto x_from_eqn = [coef,indefinite_of_tail,alpha,n,sigma,mean,
                          gauss_indef_amp,gaus_indef_at_skew]( const double prob ) -> double {
         if( prob < indefinite_of_tail )
         {
-          const double t_eqn = B - std::pow( prob/tail_norm, 1.0/(1.0 - n));
+          // invert prob = coef*t_1^(1-n): t_1 = (prob/coef)^(1/(1-n)), t = -alpha - (n/alpha)*(t_1-1)
+          const double t_1 = std::pow( prob/coef, 1.0/(1.0 - n) );
+          const double t_eqn = -alpha - (n/alpha)*(t_1 - 1.0);
           return t_eqn*sigma + mean;
         }
         
@@ -572,9 +843,25 @@ template void photopeak_function_integral<double>( const double, const double,co
       if( IsNan(lower_x) || IsInf(lower_x) || IsNan(upper_x) || IsInf(upper_x) )
         throw runtime_error( "got invalid answer" );
       
+      // The symbolic inverse never fails here, but for `n` near 1 the answer it gives is finite and
+      //  physically meaningless (it can be ~1E47 sigma out) - report that rather than handing the
+      //  caller a limit it cannot use.  In practice only the lower side can trip this (the upper
+      //  side is normally the Gaussian quantile), but both are checked so the guard does not depend
+      //  on which branch of `x_from_eqn` a given (alpha, n, p) happens to land in.
+      const double max_dx = sk_max_coverage_limit_nsigma * std::max( sigma, 0.1 );
+      if( ((mean - lower_x) > max_dx) || ((upper_x - mean) > max_dx) )
+        throw_unreachable_coverage_limit( "crystal_ball_coverage_limits",
+                                         (((mean - lower_x) > max_dx) ? "lower" : "upper"),
+                                         mean, sigma, alpha, n,
+                                         crystal_ball_tail_frac_beyond( alpha, n, sk_tail_frac_nsigma ),
+                                         p, (((mean - lower_x) > max_dx) ? lower_x : upper_x) );
+      
       assert( (1.0 - crystal_ball_integral(mean, sigma, alpha, n, lower_x, upper_x)) <= (p + 1.0E-6) );
       
       return pair<double,double>( lower_x, upper_x );
+    }catch( const UnreachableCoverageLimit & )
+    {
+      throw;   //already says exactly what went wrong; do not pay for a second throw
     }catch( std::exception &e )
     {
       throw runtime_error( "crystal_ball_coverage_limits: failed to find limit: " + string(e.what()) );
@@ -729,118 +1016,115 @@ template void photopeak_function_integral<double>( const double, const double,co
         return fabs(left - right) < 0.01*p;
       };
 
-      // TODO: if value is in right tail, we will fail, in which case we will resort to an iterative solution
-      double lower_x = -999, upper_x = -999;
+      // Anything further than this from the mean is not a limit anyone can use; see
+      //  `sk_max_coverage_limit_nsigma`.  The `max(sigma,0.1)` floor matches the one the bracket
+      //  search below starts from, so the cap is always a whole number of doublings away from it.
+      const double max_dx = sk_max_coverage_limit_nsigma * std::max( sigma, 0.1 );
+      
+      // Note: `have_lower`/`have_upper` rather than a sentinel value - the symbolic inverse can
+      //  legitimately return a large negative x, and a `lower_x < -998` test used to mistake that
+      //  for "not computed" and fall into the bracket search below for no reason.
+      double lower_x = 0.0, upper_x = 0.0;
+      bool have_lower = false, have_upper = false;
+      
       try
       {
         lower_x = x_from_eqn( 0.5*p );
+        have_lower = (!IsNan(lower_x) && !IsInf(lower_x));
       }catch( std::exception & )
       {
-        cout << "Failed to find lower answer by eqn from p=" << p << endl;
+        // Add a reminder here so we eventually fix not being able to get p-value from lower tail
+        static std::atomic<size_t> ntimeshere{0};
+        if( (++ntimeshere < 25) || ((ntimeshere%100) == 0) )
+          cerr << "Failed to find lower answer by eqn from p=" << p << endl;
       }
       
       try
       {
         upper_x = x_from_eqn( 1.0 - 0.5*p );
+        have_upper = (!IsNan(upper_x) && !IsInf(upper_x));
       }catch( std::exception & )
       {
         // Add a reminder here so we eventually fix not being able to get p-value from upper tail
-        static std::atomic<size_t> ntimeshere = 0;
+        static std::atomic<size_t> ntimeshere{0};
         if( (++ntimeshere < 25) || ((ntimeshere%100) == 0) )
           cerr << "Failed to find upper answer by eqn from p=" << p << endl;
       }
       
+      // Solving successfully is not enough: a power-law `n` near 1 gives an answer that is finite
+      //  but absurd, and no amount of searching improves it.
+      if( have_lower && ((mean - lower_x) > max_dx) )
+        throw_unreachable_coverage_limit( "double_sided_crystal_ball_coverage_limits", "lower",
+                                         mean, sigma, left_skew, left_n,
+                                         dscb_tail_frac_beyond( left_skew, left_n, right_skew,
+                                                               right_n, sk_tail_frac_nsigma ),
+                                         p, lower_x );
+      
+      if( have_upper && ((upper_x - mean) > max_dx) )
+        throw_unreachable_coverage_limit( "double_sided_crystal_ball_coverage_limits", "upper",
+                                         mean, sigma, right_skew, right_n,
+                                         dscb_tail_frac_beyond( right_skew, right_n, left_skew,
+                                                               left_n, sk_tail_frac_nsigma ),
+                                         p, upper_x );
+      
 
-      if( (lower_x < -998) || IsNan(lower_x) || IsInf(lower_x) )
+      if( !have_lower )
       {
         // With huge skew and/or small probabilities, the energy-value we are looking for can be
-        //  really far away from mean, so we will search by doubling the search range.
-        double low_low_limit;
+        //  really far away from mean, so we will search by doubling the search range - but only out
+        //  to `max_dx`; past there the answer is not usable, so searching for it just burns CDF
+        //  evaluations before an inevitable failure (this loop used to blindly double 40 times).
+        double low_low_limit = mean - 20.0*std::max(sigma, 0.1);
         bool found_lower = false;
-        const size_t max_range_doublings = 40;
-        double current_dx = 20.0 * std::max(sigma, 0.1); //20 sigma starting is arbitrary
-        for( size_t i = 0; !found_lower && (i < max_range_doublings); ++i, current_dx *= 2 )
+        for( double current_dx = 20.0*std::max(sigma, 0.1);  //20 sigma starting is arbitrary
+            !found_lower && (current_dx <= max_dx);
+            current_dx *= 2 )
         {
           low_low_limit = mean - current_dx;
-          const double y = lower_fcn( low_low_limit );
-          found_lower = (y < 0.0);
-          //if( (low_low_limit < 0.0) && (low_low_limit < (mean - 1000.0*sigma)) )
-          //  break;
+          found_lower = (lower_fcn( low_low_limit ) < 0.0);
         }//for( look for x where pdf has gone below limit )
         
-        // If we didnt find the lower limit, `boost::math::tools::bisect(...)` will throw exception
-        //assert( found_lower );
-        
-#if( PERFORM_DEVELOPER_CHECKS )
+        // Never hand `boost::math::tools::bisect(...)` a bracket we know has no sign change - it
+        //  would just throw after `max_iter` evaluations.
         if( !found_lower )
-        {
-          const string msg = "Failed to find lower limit by " + std::to_string(mean - current_dx)
-          + " for double_sided_crystal_ball_coverage_limits( "
-          + std::to_string(mean) + ", " + std::to_string(sigma) + ", " + std::to_string(left_skew)
-          + ", " + std::to_string(left_n) + ", " + std::to_string(right_skew) + ", "
-          + std::to_string(right_n) + ", " + std::to_string(p) + " )."
-          "  lower_fcn(" + std::to_string(low_low_limit) + ")=" + std::to_string( lower_fcn(low_low_limit) ) + ")";
-
-          log_developer_error( __func__, msg.c_str() );
-        }//if( !found_upper )
-#endif
+          throw_unreachable_coverage_limit( "double_sided_crystal_ball_coverage_limits", "lower",
+                                           mean, sigma, left_skew, left_n,
+                                           dscb_tail_frac_beyond( left_skew, left_n, right_skew,
+                                                                 right_n, sk_tail_frac_nsigma ),
+                                           p, std::numeric_limits<double>::quiet_NaN() );
         
         boost::uintmax_t max_iter = 1000;
         const pair<double,double> lower_val = boost::math::tools::bisect( lower_fcn, low_low_limit,
                                                                          mean, term_condition, max_iter );
         lower_x = 0.5*(lower_val.first + lower_val.second);
-      }//if( lower_x < 989 || IsNan(lower_x) || IsInf(lower_x) )
+      }//if( !have_lower )
       
        
-      if( (upper_x < -998) || IsNan(upper_x) || IsInf(upper_x) )
+      if( !have_upper )
       {
-        // With huge skew and/or small probabilities, the energy-value we are looking for can be
-        //  really huge, so we will search by doubling the search range.
-        double up_up_limit;
+        // See the note on the lower-side search above.
+        double up_up_limit = mean + 20.0*std::max(sigma, 0.1);
         bool found_upper = false;
-        const size_t max_range_doublings = 40;
-        double current_dx = 20.0 * std::max(sigma, 0.1);
-        for( size_t i = 0; !found_upper && (i < max_range_doublings); ++i, current_dx *= 2 )
+        for( double current_dx = 20.0*std::max(sigma, 0.1);
+            !found_upper && (current_dx <= max_dx);
+            current_dx *= 2 )
         {
           up_up_limit = mean + current_dx;
-          const double y = upper_fcn( up_up_limit );
-          found_upper = (y < 0.0);
+          found_upper = (upper_fcn( up_up_limit ) < 0.0);
         }//for( look for x where pdf has gone below limit )
         
-        // If we didnt find the upper limit, `boost::math::tools::bisect(...)` will throw exception
-        //assert( found_upper );
-        
-#if( PERFORM_DEVELOPER_CHECKS )
         if( !found_upper )
-        {
-          const double y_mean_2sigma = upper_fcn( mean + 2*sigma );
-          const double y_mean_5sigma = upper_fcn( mean + 5*sigma );
-          const double y_mean_10sigma = upper_fcn( mean + 10*sigma );
-          const double y_mean_20sigma = upper_fcn( mean + 20*sigma );
-          const double y_mean_40sigma = upper_fcn( mean + 40*sigma );
-          
-          const string msg = "Failed to find upper limit by " + std::to_string(mean + current_dx)
-          + " for\n"
-          "\tdouble_sided_crystal_ball_coverage_limits( mean="
-          + std::to_string(mean) + ", sigma=" + std::to_string(sigma) + ", lskew=" + std::to_string(left_skew)
-          + ", lpow=" + std::to_string(left_n) + ", rskew=" + std::to_string(right_skew) + ", rpow="
-          + std::to_string(right_n) + ", " + std::to_string(p) + " )"
-          + string("\n\ty(mean+2sigma) = ") + std::to_string(y_mean_2sigma)
-          + string("\n\ty(mean+5sigma) = ") + std::to_string(y_mean_5sigma)
-          + string("\n\ty(mean+10sigma) = ") + std::to_string(y_mean_10sigma)
-          + string("\n\ty(mean+20sigma) = ") + std::to_string(y_mean_20sigma)
-          + string("\n\ty(mean+40sigma) = ") + std::to_string(y_mean_40sigma)
-          ;
-          
-          log_developer_error( __func__, msg.c_str() );
-        }//if( !found_upper )
-#endif
+          throw_unreachable_coverage_limit( "double_sided_crystal_ball_coverage_limits", "upper",
+                                           mean, sigma, right_skew, right_n,
+                                           dscb_tail_frac_beyond( right_skew, right_n, left_skew,
+                                                                 left_n, sk_tail_frac_nsigma ),
+                                           p, std::numeric_limits<double>::quiet_NaN() );
 
         boost::uintmax_t max_iter = 1000;
         const pair<double,double> upper_val = boost::math::tools::bisect( upper_fcn, mean,
                                                                          up_up_limit, term_condition, max_iter );
         upper_x = 0.5*(upper_val.first + upper_val.second);
-      }//if( upper_x < 989 || IsNan(upper_x) || IsInf(upper_x) )
+      }//if( !have_upper )
         
       
       if( IsNan(lower_x) || IsInf(lower_x) || IsNan(upper_x) || IsInf(upper_x) )
@@ -848,6 +1132,9 @@ template void photopeak_function_integral<double>( const double, const double,co
       
       
       return pair<double,double>( lower_x, upper_x );
+    }catch( const UnreachableCoverageLimit & )
+    {
+      throw;   //already says exactly what went wrong; do not pay for a second throw
     }catch( std::exception &e )
     {
       const string excmsg = e.what();
@@ -890,14 +1177,15 @@ template void photopeak_function_integral<double>( const double, const double,co
     
     const double N = crystal_ball_norm( sigma, alpha, n );
     const double t = (x - mean) / sigma;
-    
+
     if( t <= -alpha )
     {
-      const double A = std::pow( n/alpha, n) * std::exp( -0.5*alpha*alpha );
-      const double B = (n / alpha) - alpha;
-      return N*A*std::pow( B - t, -n );
+      // N*A*(B-t)^(-n), with A=(n/alpha)^n*exp(-alpha^2/2) and B-t=(n/alpha)*t_1, reduces to
+      //  N*exp(-alpha^2/2)*t_1^(-n) (the (n/alpha)^n cancels) - avoids the overflow constant.
+      const double t_1 = 1.0 - ((alpha + t) * alpha / n);
+      return N * std::exp( -0.5*alpha*alpha ) * std::pow( t_1, -n );
     }
-    
+
     return N * std::exp( -0.5*t*t );
   }//crystal_ball_pdf
 
@@ -909,23 +1197,26 @@ template void photopeak_function_integral<double>( const double, const double,co
                                           const double n,
                                           const double t )
   {
-    // TODO: this is just a niave implementation - still needs to be optimized
-    // The CERN ROOT implementation switches to a log-version of this integral when `n` is
-    //  less than 1 + 1E-5 - which makes sense, but for the moment lets just avoid n approaching 1
+    // Indefinite integral of the unit-area power-law tail, written in the cancellation-free form
+    //  (C/(C+D))*t_1^(1-n) with t_1 = 1 - (alpha+t)*alpha/n.  This never forms the (n/alpha)^n
+    //  constant (which overflows for large n / small alpha): from B - t = (n/alpha)*t_1, the old
+    //  N*A*sigma*(B-t)^(1-n)/(n-1) reduces exactly to (C/(C+D))*t_1^(1-n) (and the explicit sigma
+    //  always cancelled the 1/sigma in N).  The 1/(n-1) pole in C is held off by the n >= 1.05 fit
+    //  bound (PeakDef::skew_parameter_range); CERN ROOT instead log-integrates for n within 1E-5
+    //  of 1, which we do not need.
     assert( t <= -alpha );
     assert( alpha > 0.0 );
     assert( n > 1.0 );
-    
+    (void)sigma; //unused: the tail indefinite of the unit-area distribution is sigma-independent
+
     const double one_div_root_two = boost::math::constants::one_div_root_two<double>(); //0.7071....
     const double root_half_pi = boost::math::constants::root_half_pi<double>();
-    
-    const double A = std::pow(n/alpha, n) * std::exp( -0.5*alpha*alpha );
-    const double B = (n / alpha) - alpha;
+
     const double C = (n / alpha) * (1.0/(n - 1.0)) * std::exp( -0.5*alpha*alpha );
     const double D = root_half_pi * (1.0 + boost_erf_imp( one_div_root_two * alpha ));
-    const double N = 1.0 / (sigma * (C + D));
-    
-    return N * A * sigma * std::pow( B - t, 1.0 - n ) / (n - 1.0);
+    const double t_1 = 1.0 - ((alpha + t) * alpha / n);
+
+    return (C / (C + D)) * std::pow( t_1, 1.0 - n );
   }//crystal_ball_tail_indefinite_t
 
   /*
@@ -1141,6 +1432,145 @@ template void photopeak_function_integral<double>( const double, const double,co
     return 0.5 * (boost_erf_imp(erfhigharg) - boost_erf_imp(erflowarg));
   }//double gaussian_integral(...)
 
+
+double peak_cdf( const double x, const double mean, const double sigma,
+                 const PeakDef::SkewType skew_type, const double *skew_pars )
+{
+  assert( sigma > 0.0 );
+
+  switch( skew_type )
+  {
+    case PeakDef::SkewType::NoSkew:
+    case PeakDef::SkewType::NumSkewType:
+    {
+      const double sqrt2 = boost::math::constants::root_two<double>();
+      return 0.5 * (1.0 + boost_erf_imp( (x - mean) / (sqrt2 * sigma) ));
+    }
+
+    case PeakDef::SkewType::Bortel:
+    {
+      assert( skew_pars );
+      return bortel_indefinite_integral( x, mean, sigma, skew_pars[0] );
+    }
+
+    case PeakDef::SkewType::GaussExp:
+    {
+      assert( skew_pars );
+      return gauss_exp_indefinite( mean, sigma, skew_pars[0], x );
+    }
+
+    case PeakDef::SkewType::ExpGaussExp:
+    {
+      assert( skew_pars );
+      return exp_gauss_exp_indefinite( mean, sigma, skew_pars[0], skew_pars[1], x );
+    }
+
+    case PeakDef::SkewType::CrystalBall:
+    {
+      assert( skew_pars );
+      // The CDF integrates from -infinity.  crystal_ball_tail_indefinite_t is anchored at -inf
+      //  (its value there is exactly 0: t_1 = 1-(alpha+t)*alpha/n -> +inf, and pow(t_1,1-n) -> 0
+      //  for n>1), so pass -inf as the lower limit instead of truncating at mean-50*sigma -- the
+      //  old 50-sigma cutoff badly under-counted the heavy power-law tail for small n (~1.05).
+      //  Relies on IEEE-754 pow(+inf, negative) == 0 (no NaN).
+      const double neg_inf = -std::numeric_limits<double>::infinity();
+      return crystal_ball_integral( mean, sigma, skew_pars[0], skew_pars[1], neg_inf, x );
+    }
+
+    case PeakDef::SkewType::DoubleSidedCrystalBall:
+    {
+      assert( skew_pars );
+      // CDF via non-normalized indefinite integrals
+      const double t = (x - mean) / sigma;
+      const double alpha_low = skew_pars[0], n_low = skew_pars[1];
+      const double alpha_high = skew_pars[2], n_high = skew_pars[3];
+      const double norm = DSCB_norm( alpha_low, n_low, alpha_high, n_high );
+
+      // Integrate from -infinity to t in the non-normalized space
+      // CDF = norm * [left_tail(-inf to min(t,-alpha_low)) + gauss(max(-alpha_low, ?) to ?) + right_tail]
+      // DSCB_left_tail_indefinite_non_norm_t is anchored at -inf (its value there is exactly 0:
+      //  t_1 -> +inf, t_1^(1-n) -> 0 for n>1), so there is NO far-point subtraction -- the old
+      //  -50-sigma cutoff biased the heavy power-law tail for small n (~1.05).
+      double answer = 0.0;
+
+      // Left tail from -inf to min(t, -alpha_low)
+      if( t <= -alpha_low )
+      {
+        // Only left tail contributes
+        answer = DSCB_left_tail_indefinite_non_norm_t( alpha_low, n_low, t );
+        return std::max( 0.0, std::min( 1.0, norm * answer ) );
+      }
+
+      // Full left tail from -inf to -alpha_low
+      answer += DSCB_left_tail_indefinite_non_norm_t( alpha_low, n_low, -alpha_low );
+
+      // Gaussian from -alpha_low to min(t, alpha_high)
+      const double t_gauss_upper = std::min( t, alpha_high );
+      answer += DSCB_gauss_indefinite_non_norm_t( t_gauss_upper )
+              - DSCB_gauss_indefinite_non_norm_t( -alpha_low );
+
+      // Right tail from alpha_high to t (if t > alpha_high)
+      if( t > alpha_high )
+      {
+        answer += DSCB_right_tail_indefinite_non_norm_t( alpha_high, n_high, t )
+                - DSCB_right_tail_indefinite_non_norm_t( alpha_high, n_high, alpha_high );
+      }
+
+      return std::max( 0.0, std::min( 1.0, norm * answer ) );
+    }
+
+    case PeakDef::SkewType::GaussPlusBortel:
+    {
+      assert( skew_pars );
+      // GaussPlusBortel = (1-R)*Gaussian + R*Bortel, so CDF is the same weighted mixture
+      const double R = skew_pars[0];
+      const double tau = skew_pars[1];
+      const double sqrt2 = boost::math::constants::root_two<double>();
+      const double gauss_cdf = 0.5 * (1.0 + boost_erf_imp( (x - mean) / (sqrt2 * sigma) ));
+      const double bortel_cdf = bortel_indefinite_integral( x, mean, sigma, tau );
+      return (1.0 - R) * gauss_cdf + R * bortel_cdf;
+    }
+
+    case PeakDef::SkewType::DoubleBortel:
+    {
+      assert( skew_pars );
+      // DoubleBortel = (1-eta)*Bortel(tau1) + eta*Bortel(tau2), where tau2 = tau1 + tau2_delta
+      const double tau1 = skew_pars[0];
+      const double tau2_delta = skew_pars[1];
+      const double eta = skew_pars[2];
+      const double tau2 = tau1 + tau2_delta;
+      const double bortel1_cdf = bortel_indefinite_integral( x, mean, sigma, tau1 );
+      const double bortel2_cdf = bortel_indefinite_integral( x, mean, sigma, tau2 );
+      return (1.0 - eta) * bortel1_cdf + eta * bortel2_cdf;
+    }
+
+    case PeakDef::SkewType::VoigtPlusBortel:
+    {
+      assert( skew_pars );
+      // No closed-form CDF; use numerical integration from far below the peak - past the Bortel
+      //  tail too (exp(-40) of it is left)
+      const double far_left = mean - 50.0 * sigma - 40.0 * std::max( skew_pars[2], 0.0 );
+      return voigt_exp_integral( mean, sigma, skew_pars[0], skew_pars[1], skew_pars[2], far_left, x );
+    }
+
+    case PeakDef::SkewType::GadrasGeneric:
+    case PeakDef::SkewType::GadrasCZT:
+    {
+      assert( skew_pars );
+      const GadrasMaterial mat = (skew_type == PeakDef::SkewType::GadrasCZT)
+                                 ? GadrasMaterial::CZT_CdTe : GadrasMaterial::Generic;
+      const GadrasPeakShape<double> shape = gadras_build_peak_shape( mean,
+                                        skew_pars[0], skew_pars[1], skew_pars[2],
+                                        skew_pars[3], skew_pars[4], skew_pars[5], mat );
+      return gadras_peak_shape_cdf<double>( (x - mean) / sigma, shape );
+    }
+  }//switch( skew_type )
+
+  assert( 0 );
+  return 0.5;
+}//double peak_cdf(...)
+
+
   // Explicit instantiation definition for the `double` version of `gaussian_integral(...)`
   template void gaussian_integral<double>(const double, const double, const double,
                                   const float * const, double *, const size_t);
@@ -1175,11 +1605,10 @@ template void photopeak_function_integral<double>( const double, const double,co
                                - crystal_ball_tail_indefinite_t(sigma,alpha,n,a_0));
     }
     
-    const double A = std::pow(n/alpha, n) * std::exp( -0.5*alpha*alpha );
-    //const double B = (n / alpha) - alpha;
+    // (Only the Gaussian-core amplitude is needed here; the tail pieces are delegated to
+    //  crystal_ball_tail_indefinite_t, so the old overflow-prone A=(n/alpha)^n is not formed.)
     const double C = (n / alpha) * (1.0/(n - 1.0)) * std::exp( -0.5*alpha*alpha );
     const double D = root_half_pi * (1.0 + boost_erf_imp( one_div_root_two * alpha ));
-    //const double N = 1.0 / (sigma * (C + D));
     
     const double sqrt_2pi = boost::math::constants::root_two_pi<double>();
     
@@ -1204,12 +1633,8 @@ template void photopeak_function_integral<double>( const double, const double,co
                                             const double n_high,
                                             const double x0, const double x1 )
   {
-#ifdef _MSC_VER
-#pragma message( "PeakDef::double_sided_crystal_ball_integral not tested/optimized - normalization for power law below 5 starts being off decently" )
-#else
-#warning "PeakDef::double_sided_crystal_ball_integral not tested/optimized - normalization for power law below 5 starts being off decently"
-#endif
-    
+    // (The area is one: checked 2026-11 against quadrature of the density, to 1E-12, for power laws
+    //  of 1.1 to 8; test_PeakDists' DoubleSidedCrystalBall case checks it at 2.5 and 3.5.)
     const double t0 = (x0 - peak_mean) / peak_sigma;
     const double t1 = (x1 - peak_mean) / peak_sigma;
     
@@ -1327,19 +1752,20 @@ std::pair<double,double> gauss_plus_bortel_coverage_limits( const double mean, c
       return cdf_func( x ) - (1.0 - 0.5 * p);
     };
 
-    auto term_condition = [p]( const double left, const double right ) -> bool {
-      return fabs( left - right ) < 0.01 * p;
+    auto term_condition = [p, sigma]( const double left, const double right ) -> bool {
+      return fabs( left - right ) < 1.0E-4 * p * sigma;  // (see `bortel_coverage_limits`)
     };
 
+    // (below `mean - 50*sigma - tau*ln(4/p)` is less than p/2 of the area; see `bortel_coverage_limits`)
     boost::uintmax_t max_iter = 100;
-    const double low_low_limit = mean - 50 * sigma;
+    const double low_low_limit = mean - 50 * sigma - std::max( tau, 0.0 ) * std::log( 4.0 / p );
     const double low_up_limit = mean;
     const pair<double, double> lower_val = boost::math::tools::bisect( lower_cdf, low_low_limit,
                                                                         low_up_limit, term_condition, max_iter );
     const double lower_x = 0.5 * ( lower_val.first + lower_val.second );
 
     max_iter = 100;
-    const double up_low_limit = mean;
+    const double up_low_limit = lower_val.first;  // (see `bortel_coverage_limits`)
     const double up_up_limit = mean + 10 * sigma;
     const pair<double, double> upper_val = boost::math::tools::bisect( upper_cdf, up_low_limit,
                                                                         up_up_limit, term_condition, max_iter );
@@ -1408,23 +1834,25 @@ std::pair<double,double> double_bortel_coverage_limits( const double mean, const
       return cdf_func( x ) - ( 1.0 - 0.5 * p );
     };
 
-    auto term_condition = [p]( const double left, const double right ) -> bool {
-      return fabs( left - right ) < 0.01 * p;
+    auto term_condition = [p, sigma]( const double left, const double right ) -> bool {
+      return fabs( left - right ) < 1.0E-4 * p * sigma;  // (see `bortel_coverage_limits`)
     };
 
-    // The tail with larger tau will extend further, so use max(tau1, tau2)
-    const double max_tau = std::max( tau1, tau2 );
-
+    // Use mean as the upper limit of the lower search, since cdf(mean) ~ 0.5 which is
+    //  always > 0.5*p, guaranteeing a sign change.  Using `mean - max_tau*sigma` can fail
+    //  when tau values are extreme (e.g., during optimization), collapsing the interval.
+    //  And below `mean - 50*sigma - max_tau*ln(4/p)` is less than p/2 of the area (see
+    //  `bortel_coverage_limits`).
     boost::uintmax_t max_iter = 100;
-    const double low_low_limit = mean - 50 * sigma;
-    const double low_up_limit = mean - max_tau * sigma;
+    const double low_low_limit = mean - 50.0 * sigma - std::max( std::max( tau1, tau2 ), 0.0 ) * std::log( 4.0 / p );
+    const double low_up_limit = mean;
     const pair<double, double> lower_val = boost::math::tools::bisect( lower_cdf, low_low_limit,
                                                                         low_up_limit, term_condition, max_iter );
     const double lower_x = 0.5 * ( lower_val.first + lower_val.second );
 
     max_iter = 100;
-    const double up_low_limit = mean;
-    const double up_up_limit = mean + 7 * sigma;
+    const double up_low_limit = lower_val.first;  // (see `bortel_coverage_limits`)
+    const double up_up_limit = mean + 7.0 * sigma;
     const pair<double, double> upper_val = boost::math::tools::bisect( upper_cdf, up_low_limit,
                                                                         up_up_limit, term_condition, max_iter );
     const double upper_x = 0.5 * ( upper_val.first + upper_val.second );
@@ -1436,6 +1864,133 @@ std::pair<double,double> double_bortel_coverage_limits( const double mean, const
     throw runtime_error( "double_bortel_coverage_limits: failed to find limit: " + string( e.what() ) );
   }
 }//double_bortel_coverage_limits(...)
+
+
+// ---- GADRAS peak shape (double) helpers; math lives in PeakDists_imp.hpp ----
+
+template void gadras_integral<double>( const double, const double, const double,
+                                       const double * const, const GadrasMaterial,
+                                       const float * const, double *, const size_t );
+
+std::pair<double,double> gadras_truncation_reach( const double * const skew )
+{
+  assert( skew );
+  return gadras_grid_reach<double>( skew[0], skew[1] );
+}
+
+
+double gadras_integral( const double mean, const double sigma,
+                        const double * const skew, const GadrasMaterial material,
+                        const double x0, const double x1 )
+{
+  if( sigma <= 0.0 )
+    return 0.0;
+
+  const GadrasPeakShape<double> shape = gadras_build_peak_shape( mean, skew[0], skew[1], skew[2],
+                                                         skew[3], skew[4], skew[5], material );
+  const double c0 = gadras_peak_shape_cdf<double>( (x0 - mean)/sigma, shape );
+  const double c1 = gadras_peak_shape_cdf<double>( (x1 - mean)/sigma, shape );
+  return c1 - c0;
+}//gadras_integral( single interval )
+
+
+std::pair<double,double> gadras_coverage_limits( const double mean, const double sigma,
+                                                 const double * const skew,
+                                                 const GadrasMaterial material, const double p )
+{
+  if( (p <= 0.0) || (p >= 1.0) || (sigma <= 0.0) )
+    throw runtime_error( "gadras_coverage_limits: invalid input" );
+
+  const GadrasPeakShape<double> shape = gadras_build_peak_shape( mean, skew[0], skew[1], skew[2],
+                                                         skew[3], skew[4], skew[5], material );
+
+  // Search window in zeta units (shape carries its own tail reach; the bisection below
+  //  expands further if needed).
+  double zlo = -8.0, zhi = 8.0;
+  if( shape.sum_skew > 0.0 )
+  {
+    zlo = std::min( zlo, -shape.low_reach_zeta );
+    zhi = std::max( zhi,  shape.high_reach_zeta );
+  }
+
+  auto find_z = [&]( const double target ) -> double {
+    double lo = zlo, hi = zhi;
+    double flo = gadras_peak_shape_cdf<double>( lo, shape ) - target;
+    double fhi = gadras_peak_shape_cdf<double>( hi, shape ) - target;
+    for( int it = 0; (flo > 0.0) && (it < 40); ++it ){ lo -= 4.0; flo = gadras_peak_shape_cdf<double>( lo, shape ) - target; }
+    for( int it = 0; (fhi < 0.0) && (it < 40); ++it ){ hi += 4.0; fhi = gadras_peak_shape_cdf<double>( hi, shape ) - target; }
+    for( int it = 0; it < 100; ++it )
+    {
+      const double mid = 0.5*(lo + hi);
+      const double fmid = gadras_peak_shape_cdf<double>( mid, shape ) - target;
+      if( (std::fabs(fmid) < 1.0e-9) || ((hi - lo) < 1.0e-7) )
+        return mid;
+      if( (flo < 0.0) == (fmid < 0.0) ) { lo = mid; flo = fmid; }
+      else { hi = mid; fhi = fmid; }
+    }
+    return 0.5*(lo + hi);
+  };
+
+  const double z_lower = find_z( 0.5*p );
+  const double z_upper = find_z( 1.0 - 0.5*p );
+  return { mean + z_lower*sigma, mean + z_upper*sigma };
+}//gadras_coverage_limits(...)
+
+
+std::pair<double,double> coverage_limits( const double p,
+                                          const PeakDef::SkewType skew_type,
+                                          const double mean,
+                                          const double sigma,
+                                          const double *skew_pars )
+{
+  switch( skew_type )
+  {
+    case PeakDef::SkewType::NumSkewType:
+      assert( 0 );
+      // Fall through to NoSkew for non-debug builds
+
+    case PeakDef::SkewType::NoSkew:
+    {
+      const double nsigma = boost::math::quantile( boost::math::normal_distribution<double>(0,1), 0.5*p );
+      return { mean + sigma*nsigma, mean - sigma*nsigma };
+    }
+
+    case PeakDef::SkewType::Bortel:
+      return bortel_coverage_limits( mean, sigma, skew_pars[0], p );
+
+    case PeakDef::SkewType::GaussExp:
+      return gauss_exp_coverage_limits( mean, sigma, skew_pars[0], p );
+
+    case PeakDef::SkewType::CrystalBall:
+      return crystal_ball_coverage_limits( mean, sigma, skew_pars[0], skew_pars[1], p );
+
+    case PeakDef::SkewType::ExpGaussExp:
+      return exp_gauss_exp_coverage_limits( mean, sigma, skew_pars[0], skew_pars[1], p );
+
+    case PeakDef::SkewType::DoubleSidedCrystalBall:
+      return double_sided_crystal_ball_coverage_limits( mean, sigma,
+                                                        skew_pars[0], skew_pars[1],
+                                                        skew_pars[2], skew_pars[3], p );
+
+    case PeakDef::SkewType::VoigtPlusBortel:
+      return voigt_exp_coverage_limits( mean, sigma, skew_pars[0], skew_pars[1], skew_pars[2], p );
+
+    case PeakDef::SkewType::GaussPlusBortel:
+      return gauss_plus_bortel_coverage_limits( mean, sigma, skew_pars[0], skew_pars[1], p );
+
+    case PeakDef::SkewType::DoubleBortel:
+      return double_bortel_coverage_limits( mean, sigma, skew_pars[0], skew_pars[1], skew_pars[2], p );
+
+    case PeakDef::SkewType::GadrasGeneric:
+      return gadras_coverage_limits( mean, sigma, skew_pars, GadrasMaterial::Generic, p );
+
+    case PeakDef::SkewType::GadrasCZT:
+      return gadras_coverage_limits( mean, sigma, skew_pars, GadrasMaterial::CZT_CdTe, p );
+  }//switch( skew_type )
+
+  assert( 0 );
+  throw std::runtime_error( "PeakDists::coverage_limits: invalid skew type" );
+}//coverage_limits(...)
 
 
   // Explicit instantiation definition for the `double` version of `gauss_exp_integral(...)`

@@ -27,9 +27,13 @@
   <message id="smm-zip-filename-hdr">ファイル名</message>
   <message id="smm-zip-kilobyte-hdr">kb</message>
   <message id="smm-zip-display-btn">表示</message>
+  <message id="smm-loaded-peak-fit-prefs">ファイルからピークフィット設定を読み込みました。</message>
+  <message id="smm-no-foreground-for-prefs">ピークフィット設定を適用する前に、フォアグラウンドスペクトルを読み込んでください。</message>
   <message id="smm-empty-file">おそらく空のファイルです - スペクトルファイルではありません。</message>
   <message id="smm-failed-reading-nonspec-file">非スペクトルファイルの読み取りに失敗。</message>
   <message id="smm-not-spec-file">スペクトルファイルではありません</message>
+  <message id="smm-llm-config-invalid-title">無効なLLM設定ファイル</message>
+  <message id="smm-llm-config-invalid-msg">このファイルはLLMアシスタントの設定ファイルのようですが、読み取れませんでした。形式が不正であるか、互換性のないバージョンのファイルである可能性があります。</message>
   <message id="smm-image-file">画像ファイル選択済み</message>
   <message id="smm-icd2">これは生スペクトルではなく分析結果を含むN42 ICD2ファイルのようです。
     <br />
@@ -48,15 +52,6 @@
   </message>
   <message id="smm-unsupported-document">このファイルは文書ファイルのようで、InterSpecではサポートされていません。</message>
   <message id="smm-invalid-peak-csv">アップロードファイルはピークCSVファイルのようでしたが、無効でした。</message>
-  <message id="smm-file-is-drf">
-    <p style="white-space: nowrap;">
-      このファイルは検出器応答関数のようです。
-    </p>
-    <p style="text-align: left; white-space: nowrap;">
-      名前: {1}
-    </p>
-   <p>このDRFを使用しますか？</p>
-  </message>
   <message id="smm-saved-drf-conf">
     '{1}'を後で使用するために保存しました。「<em>検出器応答関数選択</em>」ツールの「<em>相対効率</em>」部分で利用できます。
   </message>
@@ -120,20 +115,13 @@
   </message>
 
   <!-- Text for dialog that appears when user drag-n-drops a .ECC file onto InterSpec -->
-  <message id="smm-err-load-iso-by-nuc"><em>核種別同位体組成</em>XML設定ファイルの読み込みエラー: {1}</message>
+  <message id="smm-err-load-iso-by-nuc"><em>核種別同位体比</em>XML設定ファイルの読み込みエラー: {1}</message>
   <message id="smm-err-load-xml-iso-by-nuc">設定XMLの解析エラー: {1}{2}</message>
-  <message id="smm-err-iso-by-nuc-window-title">無効な<em>核種別同位体組成</em>XML設定ファイル。</message>
-  <message id="smm-ecc-curve">ISOCS効率較正曲線DRF</message>
-  <message id="smm-ecc-how-to-interpret">解釈方法</message>
-  <message id="smm-ecc-far-field">遠距離DRF</message>
-  <message id="smm-ecc-fix-geom-total-act">固定ジオメトリ - 総放射能</message>
-  <message id="smm-ecc-fix-geom-act-cm2">固定ジオメトリ - 放射能/cm2</message>
-  <message id="smm-ecc-fix-geom-act-m2">固定ジオメトリ - 放射能/m2</message>
-  <message id="smm-ecc-fix-geom-act-gram">固定ジオメトリ - 放射能/g</message>
-  <message id="smm-ecc-det-diam">検出器直径</message>
-  <message id="smm-ecc-dist">距離</message>
-  <message id="smm-ecc-use-drf">DRF使用</message>
-  <message id="smm-ecc-error">ECCからのDRF作成エラー: {1}</message>
+  <message id="smm-err-iso-by-nuc-window-title">無効な<em>核種別同位体比</em>XML設定ファイル。</message>
+
+  <!-- Text for dialog when user drag-n-drop an ANGLE .outx file onto app -->
+
+  <!-- Text for dialog when user drag-n-drop an efficiency CSV file onto app -->
 
   <!-- Text for dialog when user drag-n-drop the Activity/Shielding fit file onto app -->
   <message id="smm-act-shield-xml">放射能/遮蔽XML</message>
@@ -167,6 +155,9 @@
   </message>
   <message id="smm-failed-combine">ファイルの結合に失敗しました: {1}</message>
   <message id="smm-failed-sum">スペクトルの合計に失敗しました: {1}</message>
+  <message id="smm-nothing-to-sum">合算するスペクトルがありませんでした</message>
+  <message id="smm-select-single-file">1つのスペクトルファイルからレコードを選択してください。</message>
+  <message id="smm-err-export">選択したスペクトルのエクスポートエラー: {1}</message>
 
   <!-- URI entry -->
   <message id="smm-qr-no-meas">URL/QRコードにガンマ測定がありません</message>
@@ -196,6 +187,20 @@
     <div>{1}個のVDがあります。「すべて」または最初の5個のみ選択可能です。</div>
   </message>
   <message id="smm-vd-all-btn">すべて</message>
+
+  <!-- Detectors that are the sum of other detectors (e.g., RSI "VD3" = VD1 + VD2) -->
+  <message id="smm-det-sums-title">合算検出器</message>
+  <message id="smm-det-sums-msg">
+    <div>このファイル内の一部の検出器は、他の検出器の合計です：</div>
+    {1}
+    <div style="margin-top: 10px;">すべてを一緒に使用すると二重計数になります。</div>
+    <div>これは後で<b>表示</b>→<b>検出器</b>メニューで変更できます。</div>
+    <div style="margin-top: 20px; margin-bottom: 5px; white-space: nowrap; font-weight: bold;">
+      どの検出器を使用しますか？
+    </div>
+  </message>
+  <message id="smm-det-sums-individual-btn">個別</message>
+  <message id="smm-det-sums-sums-btn">合計</message>
 
   <!-- Derived data related text-->
   <message id="smm-derived-window-title">派生データを使用しますか？</message>
@@ -233,13 +238,13 @@
   <message id="smm-multi-cal-it">それ</message>
   <message id="smm-multi-cal-they">それら</message>
   <message id="smm-multi-spectra-using-back">ファイルに複数のスペクトルがあるため、バックグラウンドスペクトルのみが表示されています。</message>
+  <message id="smm-multi-spectra-using-fore-as-back">ファイルに複数のスペクトルがあるため、そのフォアグラウンドのレコードをバックグラウンドスペクトルとして使用しています。</message>
   <message id="smm-multi-spectra-using-first">アップロードファイルには{1}個のサンプルが含まれているため
     <br />
     最初のものを表示します。
     <br />
     <b>ファイルマネージャ</b>を使用してこれを変更してください。
   </message>
-
 
   <!-- The visual components of the Spectrum Measurement Manager GUI -->
   <message id="smm-selected-spec-label">選択されたスペクトル: </message>
@@ -253,7 +258,6 @@
   <message id="smm-export-btn">エクスポート...</message>
   <message id="smm-unload-btn">アンロード</message>
   <message id="smm-unassign-label">割り当て解除: </message>
-
 
   <message id="smm-prev-states-window-title">以前に保存された状態</message>
   <message id="smm-err-prev-state-unexpected">使用可能な保存状態の表示で予期しない問題: {1}</message>
@@ -313,9 +317,7 @@
   <message id="musd-err-decoding-url">URL復号化エラー: {1}</message>
   <message id="musd-received-urls-list">{2}のうち{1}のurlを受信しました。<p>さらなるURLs/QRコードを待機中</p></message>
 
-
   <message id="uid-qr-code-pic">QRコード画像</message>
-  <message id="uid-no-qr-found">QRコードが見つかりません ⓘ</message>
   <message id="uid-no-qr-found-title">QRコードが見つかりません</message>
   <message id="uid-no-qr-content">
     <p>
@@ -350,6 +352,7 @@
   <message id="uid-err-to-large">アップロードファイルが大きすぎて表示を試行できませんでした。</message>
   <message id="uid-err-reading-upload">アップロードファイルを読み取れませんでした。</message>
   <message id="uid-embed-image-btn">スペクトルファイルに画像を埋め込む</message>
+  <message id="uid-send-to-llm-btn">LLMアシスタントに送信</message>
   <message id="uid-no-qr-found">QRコードが見つかりません ⓘ</message>
   <message id="uid-looking-for-qr">QRコードを検索中。</message>
   <message id="uid-check-for-qr-btn">Qrコードをチェック</message>
@@ -376,4 +379,15 @@
   <message id="sfm-col-n-dets">検出器数</message>
   <message id="sfm-col-loaded">読込済</message>
   <message id="sfm-col-file-rid">ファイルRID</message>
+  <message id="sfm-col-title">タイトル</message>
+  <message id="sfm-col-gam-cps">γ CPS</message>
+  <message id="sfm-col-neut-cps">中性子 CPS</message>
+  <message id="sfm-col-src-type">スペクトル種別</message>
+  <message id="sfm-col-n-channels">チャンネル数</message>
+  <message id="sfm-col-instrument">測定器</message>
+  <message id="sfm-col-serial-num">シリアル番号</message>
+  <message id="sfm-col-location">場所</message>
+  <message id="smm-tt-columns-menu">表に表示する列を選択します。</message>
+  <message id="smm-undo-rename-file">スペクトルファイル名を変更</message>
+  <message id="smm-undo-set-title">スペクトルのタイトルを設定</message>
 </messages>

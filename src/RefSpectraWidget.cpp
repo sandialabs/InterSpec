@@ -23,24 +23,25 @@
 
 #include "InterSpec_config.h"
 
+#include <set>
 #include <fstream>
 #include <iostream>
 #include <filesystem>
 #include <algorithm>
 
-#include <Wt/WText>
-#include <Wt/WLabel>
-#include <Wt/WServer>
-#include <Wt/WCheckBox>
-#include <Wt/WComboBox>
-#include <Wt/WTreeView>
-#include <Wt/WLineEdit>
-#include <Wt/WMessageBox>
-#include <Wt/WGridLayout>
-#include <Wt/WPushButton>
-#include <Wt/WApplication>
-#include <Wt/WStackedWidget>
-#include <Wt/WContainerWidget>
+#include <Wt/WText.h>
+#include <Wt/WLabel.h>
+#include <Wt/WServer.h>
+#include <Wt/WCheckBox.h>
+#include <Wt/WComboBox.h>
+#include <Wt/WTreeView.h>
+#include <Wt/WLineEdit.h>
+#include <Wt/WMessageBox.h>
+#include <Wt/WGridLayout.h>
+#include <Wt/WPushButton.h>
+#include <Wt/WApplication.h>
+#include <Wt/WStackedWidget.h>
+#include <Wt/WContainerWidget.h>
 
 #include "SpecUtils/SpecFile.h"
 #include "SpecUtils/Filesystem.h"
@@ -50,6 +51,8 @@
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/HelpSystem.h"
+#include "InterSpec/UserLibrary.h"
+#include "InterSpec/WidgetUtils.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/WarningWidget.h"
 #include "InterSpec/RefSpectraModel.h"
@@ -66,7 +69,7 @@
 #endif
 
 #if BUILD_AS_OSX_APP
-#include "target/osx/macOsUtils.h"
+#include "target/macos/macOsUtils.h"
 #endif
 
 using namespace Wt;
@@ -110,23 +113,23 @@ RefSpectraDialog::RefSpectraDialog( const Wt::WString &title )
     m_loadBtn( nullptr )
 {
   addStyleClass( "RefSpectraDialog" );
+  setMaxWidth( WLength(99, WLength::Unit::ViewportWidth) );
 
-  WGridLayout *layout = new WGridLayout();
+  WGridLayout *layout = contents()->setLayout( std::make_unique<WGridLayout>() );
   layout->setVerticalSpacing( 0 );
   layout->setHorizontalSpacing( 0 );
   layout->setContentsMargins( 0, 0, 0, 0 );
 
-  contents()->setLayout( layout );
+  auto widgetOwner = std::make_unique<RefSpectraWidget>();
+  m_widget = widgetOwner.get();
+  layout->addWidget( std::move(widgetOwner), 0, 0 );
 
-  m_widget = new RefSpectraWidget();
-  layout->addWidget( m_widget, 0, 0 );
-
-  m_loadBtn = addButton( WString::tr("Load") );
+  m_loadBtn = addButton( WString::tr("Load"), WidgetUtils::ButtonRole::Affirm );
   m_loadBtn->clicked().connect( m_widget, &RefSpectraWidget::loadSelectedSpectrum );
   m_loadBtn->setDisabled( true );
-  m_widget->fileSelectionChangedSignal().connect( boost::bind( &RefSpectraDialog::handleSelectionChanged, this, boost::placeholders::_1 ) );
+  m_widget->fileSelectionChangedSignal().connect( this, [this]( RefSpectraWidgetSelectionType type ){ handleSelectionChanged( type ); } );
 
-  addButton( WString::tr("Cancel") );
+  addButton( WString::tr("Cancel"), WidgetUtils::ButtonRole::Dismiss );
   
   // Set dialog size based on screen size
   InterSpec *interspec = InterSpec::instance();
@@ -191,7 +194,7 @@ RefSpectraDialog *RefSpectraDialog::createDialog( const RefSpectraInitialBehavio
 {
   //WString title = WString::tr("rs-dialog-title");
   WString title;
-  RefSpectraDialog *dialog = new RefSpectraDialog( title );
+  RefSpectraDialog *dialog = SimpleDialog::make<RefSpectraDialog>( title );
   dialog->m_widget->setLoadSpectrumType( type );
 
   switch( initialBehaviour )
@@ -211,9 +214,9 @@ RefSpectraDialog *RefSpectraDialog::createDialog( const RefSpectraInitialBehavio
   return dialog;
 }
 
-RefSpectraWidget::RefSpectraWidget( Wt::WContainerWidget *parent )
-  : Wt::WContainerWidget( parent ),
-  m_treeModel( nullptr ),
+RefSpectraWidget::RefSpectraWidget()
+  : Wt::WContainerWidget(),
+  m_treeModel{},
   m_treeView( nullptr ),
   m_stack( nullptr ),
   m_spectrum( nullptr ),
@@ -228,7 +231,7 @@ RefSpectraWidget::RefSpectraWidget( Wt::WContainerWidget *parent )
 #endif // !IOS && !ANDROID && !BUILD_FOR_WEB_DEPLOYMENT
   m_showAsComboBox( nullptr ),
   m_baseDirectories{},
-  m_fileSelectionChangedSignal( this ),
+  m_fileSelectionChangedSignal(),
   m_lastCollapsedIndex{},
   m_lastExpandedIndex{},
   m_lastExpandTime{}
@@ -350,7 +353,7 @@ void RefSpectraWidget::setupUI()
                          && (interspec->renderedHeight() > 100)
                          && (interspec->renderedWidth() < 480));
 
-  WGridLayout *mainLayout = new WGridLayout();
+  WGridLayout *mainLayout = setLayout( std::make_unique<WGridLayout>() );
   mainLayout->setContentsMargins( 0, 0, 0, 0 );
   mainLayout->setVerticalSpacing( 0 );
   mainLayout->setHorizontalSpacing( 0 );
@@ -361,57 +364,56 @@ void RefSpectraWidget::setupUI()
     addStyleClass( "RefSpectraWidget-portrait" );
   else
     addStyleClass( "RefSpectraWidget-landscape" );
-
-  setLayout( mainLayout );
   
   // Tree view
-  m_treeModel = new RefSpectraModel( this );
-  m_treeView = new Wt::WTreeView();
+  m_treeModel = std::make_shared<RefSpectraModel>();
+
+  auto treeViewOwner = std::make_unique<Wt::WTreeView>();
+  m_treeView = treeViewOwner.get();
   m_treeView->addStyleClass( "RefSpectraTreeView" );
   //m_treeView->setMinimumSize( WLength(250), WLength::Auto );
   m_treeView->setModel( m_treeModel );
   m_treeView->selectionChanged().connect( this, &RefSpectraWidget::handleSelectionChanged );
-  m_treeView->collapsed().connect( boost::bind( &RefSpectraWidget::handleCollapsed, this, boost::placeholders::_1 ) );
-  m_treeView->expanded().connect( boost::bind( &RefSpectraWidget::handleExpanded, this, boost::placeholders::_1 ) );
+  m_treeView->collapsed().connect( this, [this]( const Wt::WModelIndex &index ){ handleCollapsed( index ); } );
+  m_treeView->expanded().connect( this, [this]( const Wt::WModelIndex &index ){ handleExpanded( index ); } );
   m_treeView->setSelectable( true );
-  m_treeView->setSelectionMode( Wt::SelectionMode::SingleSelection );
-  m_treeView->setColumnWidth( 0, WLength(250, WLength::Pixel) );
-  m_treeView->setWidth( WLength(275, WLength::Pixel) ); 
+  m_treeView->setSelectionMode( Wt::SelectionMode::Single );
+  m_treeView->setColumnWidth( 0, WLength(250, WLength::Unit::Pixel) );
+  m_treeView->setWidth( WLength(275, WLength::Unit::Pixel) );
   m_treeView->setColumnResizeEnabled( false );
   m_treeView->setSortingEnabled( false );
 
   m_treeModel->layoutAboutToBeChanged().connect( this, &RefSpectraWidget::handleLayoutAboutToBeChanged );
   m_treeModel->layoutChanged().connect( this, &RefSpectraWidget::handleLayoutChanged );
 
-  WContainerWidget *treeViewWrapper = new WContainerWidget();
+  auto treeViewWrapperOwner = std::make_unique<WContainerWidget>();
+  WContainerWidget *treeViewWrapper = treeViewWrapperOwner.get();
   treeViewWrapper->addStyleClass( "RefSpectraTreeViewWrapper" );
-  WGridLayout *treeViewLayout = new WGridLayout();
+  WGridLayout *treeViewLayout = treeViewWrapper->setLayout( std::make_unique<WGridLayout>() );
   treeViewLayout->setContentsMargins( 0, 0, 0, 0 );
   treeViewLayout->setVerticalSpacing( 0 );
   treeViewLayout->setHorizontalSpacing( 0 );
-  treeViewWrapper->setLayout( treeViewLayout );
-  treeViewLayout->addWidget( m_treeView, 0, 0 );
-  WContainerWidget *treeViewOptions = new WContainerWidget();
+  treeViewLayout->addWidget( std::move(treeViewOwner), 0, 0 );
+  WContainerWidget *treeViewOptions = treeViewLayout->addWidget( std::make_unique<WContainerWidget>(), 1, 0 );
   treeViewOptions->addStyleClass( "RefSpectraOptions" );
-  treeViewLayout->addWidget( treeViewOptions, 1, 0 );
   treeViewLayout->setRowStretch( 0, 1 );
 
 
-  mainLayout->addWidget( treeViewWrapper, 0, 0 );
+  mainLayout->addWidget( std::move(treeViewWrapperOwner), 0, 0 );
 
   // Stack that will either show intro txt, the spectrum of selected file, or a text box with the readme.txt or readme.xml
-  m_stack = new WStackedWidget();
+  auto stackOwner = std::make_unique<WStackedWidget>();
+  m_stack = stackOwner.get();
   m_stack->addStyleClass( "RefSpectraStack" );
 
   const char *directions_key = interspec->isMobile() ? "rs-no-dir-selected-mobile" : "rs-no-dir-selected-desktop";
-  WText *noDirSelected = new WText( WString::tr(directions_key) );
+  WText *noDirSelected = m_stack->addNew<WText>( WString::tr(directions_key) );
   noDirSelected->addStyleClass( "RefSpectraNoDirSelected" );
-  m_stack->addWidget( noDirSelected );
 
-  m_dirInfoContainer = new WContainerWidget();
-  m_stack->addWidget( m_dirInfoContainer );
+  m_dirInfoContainer = m_stack->addNew<WContainerWidget>();
 
-  m_spectrum = new D3SpectrumDisplayDiv();
+  auto spectrumOwner = std::make_unique<D3SpectrumDisplayDiv>();
+  m_spectrum = spectrumOwner.get();
 
   // Set up the spectrum display, making it compact, and match current color theme and log y setting
   const bool wasLogY = UserPreferences::preferenceValue<bool>( "LogY", interspec );
@@ -421,41 +423,40 @@ void RefSpectraWidget::setupUI()
   m_spectrum->disableLegend();
   m_spectrum->setYAxisLog( wasLogY );
   //m_spectrum->showYAxisScalers( true );
-  //m_spectrum->setShowPeakLabel( 0, true ); //SpectrumChart::PeakLabels::kShowPeakUserLabel
+  //m_spectrum->setShowPeakLabel( PeakLabelType::ShowPeakUserLabel, true );
   //m_spectrum->setReferncePhotoPeakLines( ReferenceLineInfo() );
 
-  m_stack->addWidget( m_spectrum );
-  
-  WContainerWidget *stackWrapper = new WContainerWidget();
+  m_stack->addWidget( std::move(spectrumOwner) );
+
+  auto stackWrapperOwner = std::make_unique<WContainerWidget>();
+  WContainerWidget *stackWrapper = stackWrapperOwner.get();
   stackWrapper->addStyleClass( "RefSpectraStackWrapper" );
-  WGridLayout *stackLayout = new WGridLayout();
+  WGridLayout *stackLayout = stackWrapper->setLayout( std::make_unique<WGridLayout>() );
   stackLayout->setContentsMargins( 0, 0, 0, 0 );
   stackLayout->setVerticalSpacing( 0 );
   stackLayout->setHorizontalSpacing( 0 );
-  stackWrapper->setLayout( stackLayout ); 
-  stackLayout->addWidget( m_stack, 0, 0 );
+  stackLayout->addWidget( std::move(stackOwner), 0, 0 );
 
-  WContainerWidget *stackOptions = new WContainerWidget();
+  WContainerWidget *stackOptions = stackLayout->addWidget( std::make_unique<WContainerWidget>(), 1, 0 );
   stackOptions->addStyleClass( "RefSpectraOptions RefSpecDispOptions" );
-  stackLayout->addWidget( stackOptions, 1, 0 );
   stackLayout->setRowStretch( 0, 1 );
 
 
   if( portrait )
-    mainLayout->addWidget( stackWrapper, 1, 0 );
+    mainLayout->addWidget( std::move(stackWrapperOwner), 1, 0 );
   else
-    mainLayout->addWidget( stackWrapper, 0, 1 );
+    mainLayout->addWidget( std::move(stackWrapperOwner), 0, 1 );
   
 #if( !IOS && !ANDROID && !BUILD_FOR_WEB_DEPLOYMENT )
   // Add directory button
-  m_addDirButton = new Wt::WContainerWidget( treeViewOptions );
+  m_addDirButton = treeViewOptions->addNew<Wt::WContainerWidget>();
   m_addDirButton->clicked().connect( this, &RefSpectraWidget::startAddDirectory );
   m_addDirButton->addStyleClass( "AddDirBtn" );
-  
+
   const bool showToolTips = UserPreferences::preferenceValue<bool>( "ShowTooltips", interspec );
   HelpSystem::attachToolTipOn( m_addDirButton, WString::tr("rs-tt-add-dir-btn"), showToolTips );
 
-  m_deleteDirButton = new Wt::WContainerWidget( treeViewOptions );
+  m_deleteDirButton = treeViewOptions->addNew<Wt::WContainerWidget>();
   m_deleteDirButton->clicked().connect( this, &RefSpectraWidget::removeCurrentlySelectedDirectory );
   m_deleteDirButton->addStyleClass( "DeleteDirBtn" );
   m_deleteDirButton->setHiddenKeepsGeometry( true );
@@ -463,17 +464,17 @@ void RefSpectraWidget::setupUI()
   HelpSystem::attachToolTipOn( m_deleteDirButton, WString::tr("rs-tt-delete-dir-btn"), showToolTips );
 #endif // !IOS && !ANDROID && !BUILD_FOR_WEB_DEPLOYMENT
 
-  m_showCurrentForeground = new Wt::WCheckBox( WString::tr(portrait ? "rs-show-foreground-portrait" : "rs-show-foreground"), stackOptions );
+  m_showCurrentForeground = stackOptions->addNew<Wt::WCheckBox>( WString::tr(portrait ? "rs-show-foreground-portrait" : "rs-show-foreground") );
   m_showCurrentForeground->addStyleClass( "CbNoLineBreak" );
   m_showCurrentForeground->changed().connect( this, &RefSpectraWidget::updatePreview );
-  
 
-  m_refBackground = new Wt::WCheckBox( WString::tr(portrait ? "rs-show-background-portrait" : "rs-show-background"), stackOptions );
+
+  m_refBackground = stackOptions->addNew<Wt::WCheckBox>( WString::tr(portrait ? "rs-show-background-portrait" : "rs-show-background") );
   m_refBackground->addStyleClass( "CbNoLineBreak" );
   m_refBackground->changed().connect( this, &RefSpectraWidget::updatePreview );
   m_refBackground->setHidden( true );
-  
-  m_loadBackground = new Wt::WCheckBox( WString::tr(portrait ? "rs-load-background-portrait" : "rs-load-background"), stackOptions );
+
+  m_loadBackground = stackOptions->addNew<Wt::WCheckBox>( WString::tr(portrait ? "rs-load-background-portrait" : "rs-load-background") );
   m_loadBackground->addStyleClass( "CbNoLineBreak" );
   m_loadBackground->changed().connect( this, &RefSpectraWidget::updatePreview );
   m_loadBackground->setHidden( true );
@@ -482,24 +483,24 @@ void RefSpectraWidget::setupUI()
   {
     //mainLayout->setRowStretch( 0, 1 );
     //mainLayout->setRowStretch( 1, 1 );
-    mainLayout->setRowResizable( 0, true, WLength(50,WLength::Percentage) ); //This is just to make the tree-view and chart-area split the heiht 50/50
+    mainLayout->setRowResizable( 0, true, WLength(50,WLength::Unit::Percentage) ); //This is just to make the tree-view and chart-area split the heiht 50/50
   }else
   {
     mainLayout->setRowStretch( 0, 1 );
   }
 
-  WContainerWidget *optionsSpacer = new WContainerWidget( treeViewOptions ); 
+  WContainerWidget *optionsSpacer = treeViewOptions->addNew<WContainerWidget>();
   optionsSpacer->addStyleClass( "RefSpectraOptionsSpacer" );
 
 #if( !IOS && !ANDROID && !BUILD_FOR_WEB_DEPLOYMENT )
   #ifdef _WIN32
-  const char *show_exlorer_key = "rs-show-in-explorer";
+  const char * const show_exlorer_key = "rs-show-in-explorer";
   #elif defined( __APPLE__ )
-  const char *show_exlorer_key = "rs-show-in-finder";
+  const char * const show_exlorer_key = "rs-show-in-finder";
   #else
-  const char *show_exlorer_key = "rs-show-in-linux-file-manager";
+  const char * const show_exlorer_key = "rs-show-in-linux-file-manager";
   #endif
-  m_showInExplorerButton = new Wt::WPushButton( WString::tr(show_exlorer_key), treeViewOptions );
+  m_showInExplorerButton = treeViewOptions->addNew<Wt::WPushButton>( WString::tr(show_exlorer_key) );
 
   m_showInExplorerButton->addStyleClass( "LinkBtn ShowInExplorerBtn" );
   m_showInExplorerButton->clicked().connect( this, &RefSpectraWidget::showInExplorer );
@@ -508,14 +509,14 @@ void RefSpectraWidget::setupUI()
 #endif // !IOS && !ANDROID && !BUILD_FOR_WEB_DEPLOYMENT
 
 
-  optionsSpacer = new WContainerWidget( stackOptions ); 
+  optionsSpacer = stackOptions->addNew<WContainerWidget>();
   optionsSpacer->addStyleClass( "RefSpectraOptionsSpacer" );
 
-  WContainerWidget *showAsGroup = new WContainerWidget(stackOptions);
+  WContainerWidget *showAsGroup = stackOptions->addNew<WContainerWidget>();
   showAsGroup->addStyleClass( "RefSpectraShowAsGroup" );
-  WLabel *showAsLabel = new WLabel( WString::tr("rs-show-as"), showAsGroup );
+  WLabel *showAsLabel = showAsGroup->addNew<WLabel>( WString::tr("rs-show-as") );
   showAsLabel->addStyleClass( "RefSpectraShowAsLabel" );
-  m_showAsComboBox = new WComboBox( showAsGroup );
+  m_showAsComboBox = showAsGroup->addNew<WComboBox>();
   m_showAsComboBox->addStyleClass( "RefSpectraShowAsComboBox" );
 
   for( const SpecUtils::SpectrumType type : ns_spectrum_types )
@@ -545,9 +546,9 @@ void RefSpectraWidget::setupUI()
 #if( !IOS && !ANDROID && !BUILD_FOR_WEB_DEPLOYMENT )
 void RefSpectraWidget::startAddDirectory()
 {
-  SimpleDialog *dialog = new SimpleDialog( WString::tr("rs-add-dir-dialog-title") );
-  WPushButton *okBtn = dialog->addButton( WString::tr("Save") );
-  WPushButton *cancelBtn = dialog->addButton( WString::tr("Cancel") );
+  SimpleDialog *dialog = SimpleDialog::make( WString::tr("rs-add-dir-dialog-title") );
+  WPushButton *okBtn = dialog->addButton( WString::tr("Save"), WidgetUtils::ButtonRole::Affirm );
+  WPushButton *cancelBtn = dialog->addButton( WString::tr("Cancel"), WidgetUtils::ButtonRole::Dismiss );
 
   dialog->addStyleClass( "RefSpectraAddDirDialog" );
 
@@ -555,17 +556,14 @@ void RefSpectraWidget::startAddDirectory()
   contents->addStyleClass( "RefSpectraAddDirDialogContents" );
   okBtn->disable();
 
-  DirectorySelector *dirSelector = new DirectorySelector( contents );
-  
-  dirSelector->pathValidityChanged().connect( 
-    boost::bind( &WPushButton::setDisabled, okBtn, 
-      boost::bind(std::logical_not<bool>(), boost::placeholders::_1) 
-  ) );
-  
-  okBtn->clicked().connect( std::bind([dirSelector, this](){
-    std::string path = dirSelector->path();
-    this->addDirectory( path );
-  }) );
+  DirectorySelector *dirSelector = contents->addNew<DirectorySelector>();
+
+  dirSelector->pathValidityChanged().connect( okBtn, [okBtn]( bool valid ){ okBtn->setDisabled( !valid ); } );
+
+  okBtn->clicked().connect( this, [dirSelector, this](){
+    const std::string path = dirSelector->path();
+    addDirectory( path );
+  } );
 
   dialog->show();
 }//void startAddDirectory()
@@ -880,9 +878,39 @@ void RefSpectraWidget::handleSelectionChanged()
   {
     // We'll auto-expand directories when selected, but we'll do it after the current
     //  event loop iteration, incase the user is collapsing the node (in which case we dont want to expand it)
-    boost::function<void()> do_expand = wApp->bind( boost::bind(&RefSpectraWidget::tryExpandNode, this, index) );
-    const auto doExpand = [do_expand](){ do_expand(); wApp->triggerUpdate(); };
-    WServer::instance()->post( wApp->sessionId(), doExpand );
+    // Wt4: this widget lives in a transient RefSpectraDialog, and `WServer::post` only guarantees
+    //  the *session* is alive when the task runs - so `this` may not be captured directly (nor an
+    //  observing_ptr, which would race `observable::observers_` when the std::function is copied
+    //  across threads).  Re-resolve by DOM id.
+    //
+    //  The WModelIndex may not be carried across either: it holds the model pointer plus a raw
+    //  `RefSpectraModel::Node*`, and `RefSpectraModel::refresh()` destroys every Node and rebuilds.
+    //  `WModelIndex::isValid()` is only `model_ != nullptr`, so it happily reports true for an index
+    //  whose node has been freed - it cannot be used as a guard.  Carry the row path instead and
+    //  rebuild the index against whatever the model holds now.
+    std::vector<int> rowpath;
+    for( WModelIndex idx = index; idx.isValid(); idx = idx.parent() )
+      rowpath.push_back( idx.row() );
+    std::reverse( begin(rowpath), end(rowpath) );
+
+    const std::string sessionId = wApp->sessionId();
+    const WidgetUtils::WidgetHandle self( this );
+    WServer::instance()->post( sessionId, [self, rowpath](){
+      RefSpectraWidget * const w = self.resolve_as<RefSpectraWidget>();
+      if( !w || !w->m_treeModel || rowpath.empty() )
+        return;
+
+      WModelIndex idx;
+      for( const int row : rowpath )
+      {
+        idx = w->m_treeModel->index( row, 0, idx );
+        if( !idx.isValid() )
+          return;   //tree changed under us; nothing to expand
+      }
+
+      w->tryExpandNode( idx );
+      wApp->triggerUpdate();
+    } );
     
 #if( !IOS && !ANDROID && !BUILD_FOR_WEB_DEPLOYMENT )
     int parent_levels = 0;
@@ -921,8 +949,8 @@ void RefSpectraWidget::handleSelectionChanged()
     //m_showAsComboBox->setHidden( true );
 
     m_stack->setCurrentIndex( 1 );
-    
-    Wt::WText *title_text = new Wt::WText( m_dirInfoContainer );
+
+    Wt::WText *title_text = m_dirInfoContainer->addNew<Wt::WText>();
     title_text->addStyleClass( "DirInfoTitle" );
 
     int num_spectra_files = 0, num_dirs = 0;
@@ -956,7 +984,14 @@ void RefSpectraWidget::handleSelectionChanged()
             }
           }//if( SpecUtils::file_size( file ) < 10*1024 )
           
-          Wt::WText *text = new Wt::WText( file_data, Wt::XHTMLText, m_dirInfoContainer );
+          // The readme file is from a user-selected directory and may contain untrusted
+          //  HTML/JS.  Wt::TextFormat::XHTML runs Wt::Utils::removeScript() at WText construction
+          //  (see WText::RichText::checkWellFormed in the Wt source), which strips bad
+          //  tags (script/iframe/object/embed/style/...) and bad attributes (on*, data*,
+          //  javascript:/vbscript:/data: URLs, ...).  If the file is not well-formed
+          //  XHTML (e.g. a plain-text readme with stray '<' characters), Wt falls back
+          //  to PlainText mode which HTML-escapes the content.  Either way, safe.
+          Wt::WText *text = m_dirInfoContainer->addNew<Wt::WText>( file_data, Wt::TextFormat::XHTML );
           text->addStyleClass( "DirReadmeText" );
         }else
         {
@@ -1115,8 +1150,8 @@ void RefSpectraWidget::updatePreview()
   if( !loaded )
   {
     m_stack->setCurrentIndex( 1 );
-    WString error_text = WString::tr("rs-error-invalid-file").arg( filename );
-    Wt::WText *text = new Wt::WText( error_text, m_dirInfoContainer );
+    const WString error_text = WString::tr("rs-error-invalid-file").arg( filename );
+    Wt::WText *text = m_dirInfoContainer->addNew<Wt::WText>( error_text );
     text->addStyleClass( "ErrorLoadingText" );
 
 #if( !IOS && !ANDROID && !BUILD_FOR_WEB_DEPLOYMENT )
@@ -1375,47 +1410,91 @@ void RefSpectraWidget::initBaseDirs()
   }//if( SpecUtils::is_directory( common_nucs_dir ) )
 
 
-#if( BUILD_AS_ELECTRON_APP || IOS || ANDROID || BUILD_AS_OSX_APP || BUILD_AS_LOCAL_SERVER || BUILD_AS_WX_WIDGETS_APP || BUILD_AS_UNIT_TEST_SUITE )
-  // Check for directories under reference_spectra in the "user_data" directory
-  const std::string user_dir = InterSpec::writableDataDirectory();
-  const std::string user_ref_spectra_dir = SpecUtils::append_path( user_dir, "reference_spectra" );
-  if( SpecUtils::is_directory( user_ref_spectra_dir ) ) 
+#if( USE_USER_LIBRARY )
+  // The user's own reference spectra (`reference_spectra` in the user data folder), then those from
+  //  user library packages - each set labelled with its package's name.  Disabled sets are left out.
+  try
   {
-    bool has_spectra_files_in_base = false;
-    vector<string> dirs_to_add;
-    try
-    {
-      for( const auto &entry : fs::directory_iterator( user_ref_spectra_dir ) )
-      {
-        const std::string entry_name = entry.path().filename().string();
-        if( entry_name.empty() || entry_name.front() == '.' )
-          continue;
-        
-        if( fs::is_directory( entry.path() ) )
-        {
-          // Only add the directory if it has spectra files, or children directories that have spectra files
-          if( has_spectra_files( entry.path() ) )
-            dirs_to_add.push_back( entry.path().string() );
-        }else{
-          if( !SpecUtils::likely_not_spec_file( entry.path().string() ) )
-            has_spectra_files_in_base = true;
-        }
-      }
-    }catch( std::exception &e )
-    {
-      cerr << "RefSpectraWidget::initBaseDirs(): caught exception iterating directories: " << e.what() << endl;
-    }//try / catc
+    const std::string user_dir = InterSpec::writableDataDirectory();
+    const std::string user_ref_spectra_dir = SpecUtils::append_path( user_dir, "reference_spectra" );
+    const std::set<std::string> disabled = UserLibrary::disabledPaths( "ref_spectra" );
 
-    // If base dir has spectra files in it, we'll just add base directory.
-    // Otherwise, we'll add the sub-directories that do have spectra files in them.
-    if( has_spectra_files_in_base )
+    if( SpecUtils::is_directory( user_ref_spectra_dir ) )
     {
-      m_treeModel->addBaseDirectory( ref_spectra_dir );
-    }else
+      bool has_spectra_files_in_base = false;
+      vector<string> dirs_to_add;
+      try
+      {
+        for( const auto &entry : fs::directory_iterator( user_ref_spectra_dir ) )
+        {
+          const std::string entry_name = entry.path().filename().string();
+          if( entry_name.empty() || entry_name.front() == '.' )
+            continue;
+
+          if( disabled.count( SpecUtils::lexically_normalize_path( entry.path().string() ) ) )
+            continue;
+
+          if( fs::is_directory( entry.path() ) )
+          {
+            // Only add the directory if it has spectra files, or children directories that have spectra files
+            if( has_spectra_files( entry.path() ) )
+              dirs_to_add.push_back( entry.path().string() );
+          }else{
+            if( !SpecUtils::likely_not_spec_file( entry.path().string() ) )
+              has_spectra_files_in_base = true;
+          }
+        }
+      }catch( std::exception &e )
+      {
+        cerr << "RefSpectraWidget::initBaseDirs(): caught exception iterating directories: " << e.what() << endl;
+      }//try / catc
+
+      // If base dir has spectra files in it, we'll just add base directory.
+      // Otherwise, we'll add the sub-directories that do have spectra files in them.
+      if( has_spectra_files_in_base )
+      {
+        m_treeModel->addBaseDirectory( user_ref_spectra_dir );
+      }else
+      {
+        for( const auto &dir : dirs_to_add )
+          m_treeModel->addBaseDirectory( dir );
+      }
+    }//if( SpecUtils::is_directory( user_ref_spectra_dir ) )
+
+    // Each package set as its own base folder.  A package with loose spectra too is listed once,
+    //  under the package's name, with its sets inside it (disabled ones hidden).
+    m_treeModel->setHiddenPaths( disabled );
+    const std::vector<UserLibrary::Item> ref_items = UserLibrary::items( "ref_spectra" );
+    std::set<std::string> packages_with_loose_files;
+    for( const UserLibrary::Item &item : ref_items )
     {
-      for( const auto &dir : dirs_to_add )
-        m_treeModel->addBaseDirectory( dir );
+      if( (item.source.kind == UserLibrary::SourceKind::Package) && !item.found.isFolder )
+        packages_with_loose_files.insert( item.source.packageId );
     }
+
+    std::set<std::string> package_roots_added;
+    for( const UserLibrary::Item &item : ref_items )
+    {
+      if( item.source.kind != UserLibrary::SourceKind::Package )
+        continue;
+
+      if( !packages_with_loose_files.count( item.source.packageId ) )
+      {
+        std::string name = SpecUtils::filename( item.found.path );
+        SpecUtils::ireplace_all( name, "_", " " );
+        const std::string label = WString::tr( "rs-package-set" ).arg( WString::fromUTF8( name ) )
+                                    .arg( WString::fromUTF8( item.source.label ) ).toUTF8();
+        m_treeModel->addBaseDirectory( item.found.path, label );
+      }else
+      {
+        const std::string root = SpecUtils::parent_path( item.found.path );  //the package's reference_spectra
+        if( package_roots_added.insert( root ).second )
+          m_treeModel->addBaseDirectory( root, item.source.label );
+      }
+    }//for( loop over reference-spectra items )
+  }catch( std::exception &e )
+  {
+    cerr << "RefSpectraWidget::initBaseDirs(): user and package reference spectra: " << e.what() << endl;
   }
 #endif
 
@@ -1484,7 +1563,7 @@ void RefSpectraWidget::initBaseDirs()
 #endif // !IOS && !ANDROID && !BUILD_FOR_WEB_DEPLOYMENT
 
   // Sort it so things are in alphabetical order
-  m_treeView->sortByColumn( 0, Wt::SortOrder::AscendingOrder );
+  m_treeView->sortByColumn( 0, Wt::SortOrder::Ascending );
 
 
   // Expand the "Common Field Nuclides" node

@@ -17,12 +17,10 @@
   height: 100%;
 }
 
-/* Menu icon positioned in upper-right corner */
-.LlmMenuIcon {
-  position: absolute;
-  top: 2px;
-  right: 2px;
-  z-index: 100;
+/* Details only of use when developing the assistant (raw JSON menus, full tool parameters, raw tool
+   results); LlmToolGui adds .LlmHideDebug to itself unless the user asked to see them. */
+.LlmHideDebug .LlmDebugOnly {
+  display: none !important;
 }
 
 /* Scroll area for conversations */
@@ -30,34 +28,174 @@
   width: 100%;
   height: 100%;
   overflow-y: auto;
-  background-color: #ffffff;
+  background-color: var(--interspec-background-color);
 }
 
-/* Container holding all interaction displays */
+/* Container holding all interaction displays.  The bottom padding keeps the last turn clear of the
+   floating input area; the setup JS overrides it with the live input height, this is the fallback. */
 .LlmConversationContainer {
   padding: 10px;
+  padding-bottom: 56px;
 }
 
-/* Input field styles */
+/* Drop the last turn's bottom margin so it doesn't add to the clearance below the last content;
+   the container's bottom padding alone clears the floating input. */
+.LlmConversationContainer > :last-child {
+  margin-bottom: 0;
+}
+
+/* ============================================ */
+/* Floating input area (overlays the scroll area) */
+/* ============================================ */
+
+/* Horizontal row pinned to the bottom of the scroll wrapper, floating over the conversation: the
+   conversation menu icon (unless it is in a header), the growing text-area column, and the icon
+   submit/stop button pinned bottom-right. */
+.LlmInputArea {
+  position: absolute;
+  left: 8px;
+  right: 22px;   /* leave room for the scrollbar */
+  bottom: 8px;
+  z-index: 50;
+  display: flex;
+  flex-direction: row;
+  align-items: flex-end;
+  gap: 6px;
+  padding: 6px;
+  background-color: var(--interspec-background-color);
+  border: 1px solid var(--interspec-border-color);
+  border-radius: 8px;
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.18);
+}
+
+/* The conversation menu icon leads the input bar (unless it is in the side panel's header); centered
+   against the 34px send button, as the row aligns its items to the bottom. */
+.LlmInputArea > button.LlmMenuIcon,
+.LlmInputArea > button.LlmMenuIcon:hover {
+  position: static;
+  flex-shrink: 0;
+  min-width: 24px;
+  margin: 0 0 5px 0;
+  padding: 0;
+}
+
+/* Auto-growing text area */
 .llm-input-edit {
   font-size: 14px;
+  width: 100%;
+  box-sizing: border-box;
+  resize: none;
+  overflow-y: hidden;   /* grow JS toggles to auto once the max height is reached */
+  line-height: 1.4;
+  padding: 6px 8px;
+  border: 1px solid var(--interspec-border-color);
+  border-radius: 6px;
+  background-color: var(--interspec-input-background);
+  color: var(--interspec-text-color);
 }
 
 .llm-input-edit.disabled {
   opacity: 0.6;
-  background-color: #f5f5f5;
+  background-color: var(--interspec-input-background);
   cursor: not-allowed;
 }
 
-/* Send button styles */
-.llm-send-button {
-  min-width: 80px;
+/* ============================================ */
+/* Icon submit / stop button                     */
+/* ============================================ */
+
+/* Square icon-only button (both the submit-arrow and stop states).  Transparent by default so it
+   shows the input-area background (white in the light theme, dark in the dark theme); a subtle tint
+   appears on hover.  Mirrors the PopupMenuParentButton pattern so it themes via --interspec-* vars.
+   The :hover selector is included so the global `button:hover { height:23px; padding:2px }` rule
+   (higher specificity than a bare class) can't shrink it on mouseover. */
+.llm-send-button,
+.llm-send-button:hover {
+  position: relative;   /* positions the .LlmWorkingRing */
+  flex-shrink: 0;
+  min-width: 0;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  box-shadow: none;
 }
 
-.llm-send-button.disabled {
-  opacity: 0.6;
-  background-color: #f5f5f5;
+/* Subtle hover tint (skipped while disabled). */
+.llm-send-button:hover:not([disabled]) {
+  background: var(--interspec-menubar-hover-color);
+}
+
+/* The icon <img> Wt renders inside the button (override the global .Wt-icon margin/padding, and
+   the theme's `.Wt-btn.with-label img` padding, as the ring markup counts as a label).
+   Dark themes invert just the glyph (like .InvertInDark), leaving the ring's colors alone. */
+.llm-send-button img,
+.llm-send-button.Wt-btn.with-label img {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  padding: 0;
+  filter: var(--interspec-icon-filter);
+}
+
+/* "Working" ring: a short dash travelling around the rounded-square stop icon, shown only while the
+   button is a Stop button.  Accent color while waiting on the LLM; warning color while only tools
+   are running.  The dash lengths are fractions of the rect's perimeter (~93.7). */
+.LlmWorkingRing {
+  display: none;
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  margin-left: -14px;   /* centered on the button (and so on the icon); the ring is 28x28 */
+  margin-top: -14px;
+  pointer-events: none;
+  overflow: visible;
+}
+
+.llm-send-button.llm-stop-button .LlmWorkingRing {
+  display: block;
+}
+
+.LlmWorkingRing rect {
+  fill: none;
+  stroke: var(--interspec-accent-color);
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-dasharray: 20 73.7;
+  animation: LlmWorkingRingTrace 1.6s linear infinite;
+}
+
+.llm-send-button.llm-tools-running .LlmWorkingRing rect {
+  stroke: var(--interspec-warning-color);
+}
+
+@keyframes LlmWorkingRingTrace {
+  from { stroke-dashoffset: 0; }
+  to   { stroke-dashoffset: -93.7; }
+}
+
+/* No motion: a solid, colored outline still shows the working state. */
+@media (prefers-reduced-motion: reduce) {
+  .LlmWorkingRing rect {
+    animation: none;
+    stroke-dasharray: none;
+  }
+}
+
+/* Disabled submit button (JS sets the native `disabled` attribute when there is nothing to send):
+   just dim the icon, keep the transparent background.  Scoped with .LlmToolGui so it outranks the
+   generic .LlmToolGui button[disabled] rule below. */
+.LlmToolGui .llm-send-button.disabled,
+.LlmToolGui .llm-send-button[disabled] {
+  opacity: 0.4;
   cursor: not-allowed;
+  background: transparent;
 }
 
 /* ============================================ */
@@ -66,17 +204,17 @@
 
 .LlmInteractionDisplay {
   margin-bottom: 15px;
-  border: 1px solid #d0d0d0;
+  border: 1px solid var(--interspec-border-color);
   border-radius: 6px;
-  background-color: #fafafa;
+  background-color: var(--interspec-input-background);
 }
 
 .LlmInteractionDisplay.Wt-panel > .titlebar {
-  background-color: #e8f4f8;
-  border-bottom: 1px solid #b8d4dc;
+  background-color: var(--interspec-input-background) !important;
+  border-bottom: 1px solid var(--interspec-border-color);
   padding: 10px 12px;
   font-weight: 600;
-  color: #2c3e50;
+  color: var(--interspec-text-color);
   display: flex;
   /* justify-content: space-between; */
   align-items: center;
@@ -87,6 +225,11 @@
   flex-shrink: 1;
 }
 
+/* The timer (the second status text) sits at the right, next to the menu icon. */
+.LlmInteractionDisplay.Wt-panel > .titlebar .LlmStatusIndicator + .LlmStatusIndicator {
+  flex: 0 0 auto;
+}
+
 .LlmInteractionDisplay.Wt-panel > .titlebar .RoundMenuIcon {
   margin-left: auto;
   flex-shrink: 0;
@@ -94,25 +237,32 @@
 
 .LlmInteractionDisplay.Wt-panel > .body {
   padding: 12px;
-  background-color: #ffffff;
+  background-color: var(--interspec-input-background);
 }
 
 /* Status indicator in title */
 .LlmStatusIndicator {
   font-weight: normal;
   font-size: 13px;
-  color: #666;
+  color: var(--interspec-label-color);
   margin-left: 8px;
 }
 
-/* Summary section at top of interaction */
+/* Summary section, after the turns; hidden while the conversation runs. */
 .LlmInteractionSummary {
   padding: 8px 12px;
-  background-color: #f8f9fa;
-  border-bottom: 1px solid #dee2e6;
+  background-color: var(--interspec-background-color);
+  border-bottom: 1px solid var(--interspec-border-color);
   font-size: 12px;
-  color: #6c757d;
+  color: var(--interspec-label-color);
+  margin-top: 10px;
   margin-bottom: 10px;
+}
+
+/* The gap below the last turn belongs to the summary, so a running conversation's newest turn isn't
+   followed by empty space. */
+.LlmTurnContainer > :last-child {
+  margin-bottom: 0;
 }
 
 .LlmSummaryItem {
@@ -120,11 +270,51 @@
   margin-right: 10px;
 }
 
-/* Sub-agent nesting indentation */
+/* Sub-agent nesting indentation (phones; see .LlmSubAgentFlat for desktop) */
 .LlmSubAgentNesting {
   margin-left: 20px;
   margin-top: 10px;
-  border-left: 3px solid #6c757d;
+  border-left: 3px solid var(--interspec-border-color);
+}
+
+/* Desktop: a sub-agent's conversation sits in its tool round's (blue-bordered) result item, which
+   already sets it apart, so it is not drawn as a panel of its own.  Its title bar (status, total
+   time, menu) is only shown with debug options on. */
+.LlmInteractionDisplay.LlmSubAgentFlat {
+  margin: 4px 0 0 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+}
+
+/* Grows to fit its text (InterSpec.css fixes .titlebar at 25px, which the other panels' padding
+   leaves room for), as the sub-agent's "question" usually wraps. */
+.LlmInteractionDisplay.LlmSubAgentFlat.Wt-panel > .titlebar {
+  height: auto;
+  min-height: 24px;
+  padding: 4px 0;
+  font-size: 13px;
+  border-bottom: none;
+  background-color: transparent !important;
+}
+
+.LlmInteractionDisplay.LlmSubAgentFlat.Wt-panel > .body {
+  padding: 0;
+  background-color: transparent;
+}
+
+/* A sub-agent's "question" is the whole task prompt it was given; limited to a few lines until
+   clicked. */
+.LlmSubAgentPrompt {
+  cursor: pointer;
+}
+
+.LlmSubAgentPrompt:not(.LlmExpanded) {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+  overflow: hidden;
 }
 
 .LlmUserQuestion {
@@ -158,16 +348,16 @@
 
 .LlmInteractionTurnDisplay {
   margin-bottom: 10px;
-  border: 1px solid #e0e0e0;
+  border: 1px solid var(--interspec-border-color);
   border-radius: 4px;
-  background-color: #ffffff;
+  background-color: var(--interspec-input-background);
 }
 
 .LlmInteractionTurnDisplay.Wt-panel > .titlebar {
-  background-color: #f5f5f5;
+  background-color: var(--interspec-background-color) !important;
   padding: 8px 10px;
   font-size: 14px;
-  color: #495057;
+  color: var(--interspec-text-color);
   display: flex;
   /* justify-content: space-between; */
   align-items: center;
@@ -186,6 +376,34 @@
   flex-shrink: 0;
 }
 
+/* A turn's title (e.g., the tools called) is limited to two lines, with an ellipsis, so it does not
+   overflow the title bar when the conversation is narrow (e.g., in the side panel). */
+.LlmInteractionTurnDisplay.Wt-panel > .titlebar .LlmTurnTitle {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: break-word;
+  min-width: 0;
+}
+
+/* Status at the right of a turn's title: a live "Pending LLM response... 5s" counter, or the call
+   duration once done.  It takes over the auto margin from the menu icon that follows it. */
+.LlmTurnStatus {
+  margin-left: auto;
+  padding: 0 8px;
+  flex-shrink: 0;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: normal;
+  color: var(--interspec-label-color);
+}
+
+.Wt-panel.LlmInteractionTurnDisplay .titlebar .LlmTurnStatus + .RoundMenuIcon {
+  margin-left: 0;
+}
+
 .LlmInteractionTurnDisplay.Wt-panel > .body {
   padding: 10px;
 }
@@ -195,24 +413,24 @@
 /* ============================================ */
 
 .LlmFinalResponseDisplay.Wt-panel > .titlebar {
-  background-color: #e7f3e7;
-  border-bottom: 1px solid #c3e6cb;
+  background-color: var(--interspec-background-color) !important;
+  border-bottom: 1px solid var(--interspec-border-color);
+  color: var(--interspec-text-color);
 }
 
 .LlmResponseContent {
-  white-space: pre-wrap;
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
   font-size: 14px;
   line-height: 1.6;
-  color: #212529;
+  color: var(--interspec-text-color);
   margin-bottom: 12px;
 }
 
 .LlmMetadata {
   font-size: 12px;
-  color: #6c757d;
+  color: var(--interspec-label-color);
   padding-top: 8px;
-  border-top: 1px solid #e9ecef;
+  border-top: 1px solid var(--interspec-border-color);
 }
 
 .LlmTimestamp, .LlmDuration, .LlmTokenUsage {
@@ -223,20 +441,21 @@
 .LlmThinkingContent {
   margin-top: 12px;
   padding: 10px;
-  background-color: #fff3cd;
-  border-left: 3px solid #ffc107;
+  background-color: var(--interspec-background-color);
+  border-left: 3px solid var(--interspec-warning-color);
   border-radius: 4px;
 }
 
 .LlmThinkingLabel {
   font-weight: 600;
-  color: #856404;
+  color: var(--interspec-text-color);
   display: block;
   margin-bottom: 6px;
 }
 
-.LlmThinkingContent > .Wt-text {
-  color: #856404;
+.LlmThinkingContent > .Wt-text,
+.LlmThinkingContent > .LlmMarkdownBody {
+  color: var(--interspec-text-color);
   font-size: 13px;
 }
 
@@ -245,27 +464,28 @@
 /* ============================================ */
 
 .LlmToolRequestDisplay.Wt-panel > .titlebar {
-  background-color: #e8f0fe;
-  border-bottom: 1px solid #c5d9f1;
+  background-color: var(--interspec-background-color) !important;
+  border-bottom: 1px solid var(--interspec-border-color);
+  color: var(--interspec-text-color);
 }
 
 .LlmToolCallItem {
   margin-bottom: 12px;
   padding: 10px;
-  background-color: #f8f9fa;
-  border-left: 3px solid #007bff;
+  background-color: var(--interspec-background-color);
+  border-left: 3px solid var(--interspec-link-color);
   border-radius: 4px;
 }
 
 .LlmToolName {
   font-size: 14px;
-  color: #0056b3;
+  color: var(--interspec-link-color);
   font-weight: 600;
 }
 
 .LlmInvocationId {
   font-size: 12px;
-  color: #6c757d;
+  color: var(--interspec-label-color);
   font-family: "Courier New", monospace;
 }
 
@@ -275,14 +495,15 @@
   margin-bottom: 4px;
   font-weight: 600;
   font-size: 13px;
-  color: #495057;
+  color: var(--interspec-text-color);
 }
 
 .LlmToolParams {
   font-family: "Courier New", monospace;
   font-size: 12px;
-  background-color: #ffffff;
-  border: 1px solid #ced4da;
+  background-color: var(--interspec-input-background);
+  border: 1px solid var(--interspec-border-color);
+  color: var(--interspec-text-color);
   padding: 8px;
   border-radius: 3px;
   width: 100%;
@@ -293,33 +514,149 @@
 /* ============================================ */
 
 .LlmToolResultsDisplay.Wt-panel > .titlebar {
-  background-color: #f0e8ff;
-  border-bottom: 1px solid #d4c5f1;
+  background-color: var(--interspec-background-color) !important;
+  border-bottom: 1px solid var(--interspec-border-color);
+  color: var(--interspec-text-color);
+}
+
+/* ============================================ */
+/* LlmToolRoundDisplay - a tool-call turn and its results, in one panel (it also has the
+   .LlmInteractionTurnDisplay class, for the common turn styling) */
+/* ============================================ */
+
+.LlmToolRoundDisplay.Wt-panel > .titlebar {
+  border-bottom: 1px solid var(--interspec-border-color);
+}
+
+.LlmToolRoundDisplay.LlmToolRoundError.Wt-panel > .titlebar .LlmTurnTitle {
+  color: var(--interspec-error-color);
+}
+
+/* The request and results panels inside: only debug options show their title bars (with their
+   menus), and the results are drawn flat, as part of the round. */
+.LlmToolRoundBody > .LlmInteractionTurnDisplay.Wt-panel > .titlebar {
+  padding: 4px 8px;
+  font-size: 13px;
+}
+
+.LlmToolRoundBody > .LlmToolRequestDisplay {
+  margin-bottom: 8px;
+}
+
+.LlmToolRoundBody > .LlmToolResultsDisplay {
+  margin-bottom: 0;
+  border: none;
+  background: transparent;
+}
+
+.LlmToolRoundBody > .LlmToolResultsDisplay.Wt-panel > .body {
+  padding: 0;
+}
+
+.LlmToolRoundBody .LlmToolResultItem:last-child {
+  margin-bottom: 0;
 }
 
 .LlmToolResultItem {
   margin-bottom: 12px;
   padding: 10px;
-  background-color: #f8f9fa;
-  border-left: 3px solid #6f42c1;
+  background-color: var(--interspec-background-color);
+  border-left: 3px solid var(--interspec-link-color);
   border-radius: 4px;
+}
+
+/* A tool call's header, "name{arguments} [status] (duration)".  With debug options on, it has all the
+   arguments in full (.LlmToolArgsFull), wrapping onto as many lines as needed, with the duration
+   (first in the DOM, so it can) floated to the right of the first line. */
+.LlmToolCallHeader {
+  display: flow-root;
+}
+
+.LlmToolCallHeader > * {
+  margin-left: 5px;
+}
+
+.LlmToolCallHeader > .LlmToolName,
+.LlmToolCallHeader > .LlmToolArgs,
+.LlmToolCallHeader > .LlmToolArgsFull {
+  margin-left: 0;
+}
+
+.LlmToolCallHeader > .LlmToolArgs {
+  display: none;
+}
+
+.LlmToolArgs, .LlmToolArgsFull {
+  font-size: 13px;
+  color: var(--interspec-label-color);
+}
+
+.LlmToolArgsFull {
+  overflow-wrap: break-word;
+  word-break: break-word;
+}
+
+/* Otherwise it is one line: only the arguments shrink, showing as many as fit (see LlmFitToolArgs),
+   or cut with an ellipsis. */
+.LlmHideDebug .LlmToolCallHeader {
+  display: flex;
+  align-items: baseline;
+  white-space: nowrap;
+  overflow: hidden;
+}
+
+.LlmHideDebug .LlmToolCallHeader > * {
+  flex: none;
+}
+
+.LlmHideDebug .LlmToolCallHeader > .LlmToolArgs {
+  display: block;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* Shown by LlmFitToolArgs, when not all the arguments fit. */
+.LlmToolArgs > .LlmArgMore {
+  display: none;
+}
+
+.LlmToolCallHeader > .LlmDuration {
+  float: right;
+  margin-left: 10px;
+  margin-right: 0;
+  font-size: 13px;
+  color: var(--interspec-label-color);
+}
+
+/* On the one line, the duration (and any invocation ID) is at the far right, after the arguments and
+   status; the padding keeps it apart from arguments cut short. */
+.LlmHideDebug .LlmToolCallHeader > .LlmDuration {
+  order: 1;
+  margin-left: auto;
+  padding-left: 10px;
+}
+
+.LlmHideDebug .LlmToolCallHeader > .LlmInvocationId {
+  order: 2;
 }
 
 /* Error state for tool results */
 .LlmToolResultItem.LlmToolResultError {
-  background-color: #fff5f5;
-  border-left: 3px solid #dc3545;
+  background-color: var(--interspec-background-color);
+  border-left: 3px solid var(--interspec-error-color);
 }
 
 /* Status indicators */
 .LlmToolStatusError {
-  color: #dc3545;
+  color: var(--interspec-error-color);
   font-weight: bold;
   font-size: 12px;
 }
 
 .LlmToolStatusPending {
-  color: #ffc107;
+  color: var(--interspec-warning-color);
   font-weight: bold;
   font-size: 12px;
 }
@@ -330,26 +667,79 @@
   margin-bottom: 4px;
   font-weight: 600;
   font-size: 13px;
-  color: #495057;
+  color: var(--interspec-text-color);
 }
 
 .LlmToolResult {
   font-family: "Courier New", monospace;
   font-size: 12px;
-  background-color: #ffffff;
-  border: 1px solid #ced4da;
+  background-color: var(--interspec-input-background);
+  border: 1px solid var(--interspec-border-color);
+  color: var(--interspec-text-color);
   padding: 8px;
   border-radius: 3px;
   width: 100%;
 }
 
+/* ============================================ */
+/* Visual Content in Tool Results               */
+/* ============================================ */
+
+.LlmToolVisual {
+  margin-top: 8px;
+  border: 1px solid var(--interspec-border-color);
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.LlmToolVisualTitle {
+  display: block;
+  font-weight: bold;
+  font-size: 0.85em;
+  padding: 4px 8px;
+  background: var(--interspec-background-color);
+  border-bottom: 1px solid var(--interspec-border-color);
+  color: var(--interspec-text-color);
+}
+
+.LlmToolVisualDesc {
+  display: block;
+  font-size: 0.8em;
+  padding: 2px 8px 4px 8px;
+  color: var(--interspec-label-color);
+  background: var(--interspec-background-color);
+  border-bottom: 1px solid var(--interspec-border-color);
+}
+
+.LlmToolVisualChart {
+  width: 500px;
+  max-width: 75vw;
+  min-height: 150px;
+  position: relative;
+}
+
+.LlmToolVisualReportBtn {
+  margin: 6px 8px;
+}
+
+/* Phones only; on desktop the sub-agent is in a tool-round panel titled "X agent". */
 .LlmSubAgentLabel {
   display: block;
   margin-top: 12px;
   margin-bottom: 6px;
   font-weight: 600;
   font-size: 13px;
-  color: #495057;
+  color: var(--interspec-text-color);
+}
+
+/* While a sub-agent runs, its result item is the newest content, so drop the margins stacked below
+   it; they return (with the result text) once it finishes.  Specific enough to beat the phone rules. */
+.LlmToolResultItem.LlmSubAgentRunning > .LlmInteractionDisplay {
+  margin-bottom: 0;
+}
+
+.LlmToolResultItem.LlmSubAgentRunning:last-child {
+  margin-bottom: 0;
 }
 
 /* ============================================ */
@@ -357,15 +747,15 @@
 /* ============================================ */
 
 .LlmErrorDisplay.Wt-panel > .titlebar {
-  background-color: #f8d7da;
-  border-bottom: 1px solid #f5c6cb;
-  color: #721c24;
+  background-color: var(--interspec-background-color) !important;
+  border-bottom: 1px solid var(--interspec-border-color);
+  color: var(--interspec-text-color);
 }
 
 .LlmErrorMessage {
-  color: #721c24;
-  background-color: #fff5f5;
-  border-left: 4px solid #dc3545;
+  color: var(--interspec-text-color);
+  background-color: var(--interspec-input-background);
+  border-left: 4px solid var(--interspec-error-color);
   border-radius: 4px;
   margin-bottom: 12px;
   white-space: pre-wrap;
@@ -378,41 +768,64 @@
 }
 
 .LlmRetryButton {
-  background-color: #dc3545;
-  color: white;
+  background-color: var(--interspec-error-color);
+  color: var(--interspec-background-color);
   cursor: pointer;
   margin-right: 8px;
 }
 
 .LlmRetryButton:hover {
-  background-color: #c82333;
+  background-color: var(--interspec-error-color);
 }
 
 .LlmContinueButton {
-  background-color: #6c757d;
-  color: white;
+  background-color: var(--interspec-button-background);
+  border-color: var(--interspec-button-border-color);
+  color: var(--interspec-button-text-color);
   cursor: pointer;
 }
 
 .LlmContinueButton:hover {
-  background-color: #5a6268;
+  background-color: var(--interspec-button-background);
 }
 
 .LlmErrorRetryInfo {
-  color: #856404;
-  background-color: #fff3cd;
+  color: var(--interspec-text-color);
+  background-color: var(--interspec-background-color);
   padding: 8px 10px;
-  border-left: 3px solid #ffc107;
+  border-left: 3px solid var(--interspec-warning-color);
   border-radius: 4px;
   margin-bottom: 10px;
   font-size: 13px;
 }
 
 .LlmErrorHelpText {
-  color: #6c757d;
+  color: var(--interspec-label-color);
   font-size: 13px;
   margin-top: 12px;
   font-style: italic;
+}
+
+/* A conversation cut off when the assistant, or InterSpec, was closed; see
+   LlmInteractionDisplay::showInterruptedPanel(). */
+.LlmInterruptedPanel {
+  color: var(--interspec-text-color);
+  background-color: var(--interspec-input-background);
+  border-left: 4px solid var(--interspec-warning-color);
+  border-radius: 4px;
+  padding: 8px 10px;
+  margin: 8px 0;
+}
+
+.LlmInterruptedMessage {
+  display: block;
+  margin-bottom: 8px;
+  font-size: 13px;
+}
+
+.LlmResumeButton {
+  margin-right: 8px;
+  cursor: pointer;
 }
 
 /* ============================================ */
@@ -423,8 +836,9 @@
   font-family: "Courier New", "Consolas", monospace;
   font-size: 12px;
   line-height: 1.4;
-  background-color: #f8f9fa;
-  border: 1px solid #ced4da;
+  background-color: var(--interspec-input-background);
+  border: 1px solid var(--interspec-border-color);
+  color: var(--interspec-text-color);
   padding: 10px;
   width: 100%;
   max-width: 800px;
@@ -435,57 +849,613 @@
 /* ============================================ */
 
 .LlmEmptyMessage {
-  color: #6c757d;
+  color: var(--interspec-label-color);
   font-style: italic;
   font-size: 13px;
 }
 
 /* ============================================ */
-/* Dark theme support */
+/* Welcome / getting-started panel               */
 /* ============================================ */
 
-/* Override for dark theme if needed */
-body.dark-theme .LlmInteractionDisplay {
-  background-color: #2d2d2d;
-  border-color: #444;
+/* Shown in the otherwise empty conversation area before the first message. */
+.LlmWelcome {
+  max-width: 640px;
+  margin: 24px auto;
+  padding: 4px 8px;
+  color: var(--interspec-text-color);
 }
 
-body.dark-theme .LlmInteractionDisplay.Wt-panel > .titlebar {
-  background-color: #3a3a3a;
-  border-bottom-color: #555;
-  color: #e0e0e0;
+.LlmWelcomeTitle {
+  display: block;
+  font-size: 18px;
+  font-weight: 600;
+  color: var(--interspec-text-color);
+  margin-bottom: 10px;
 }
 
-body.dark-theme .LlmInteractionDisplay.Wt-panel > .body {
-  background-color: #2a2a2a;
+.LlmWelcomeSummary {
+  display: block;
+  font-size: 14px;
+  line-height: 1.6;
+  margin-bottom: 12px;
 }
 
-body.dark-theme .LlmResponseContent {
-  color: #e0e0e0;
+.LlmWelcomeLearnMore {
+  font-size: 14px;
+  cursor: pointer;
+  color: var(--interspec-link-color);
 }
 
-body.dark-theme .LlmToolCallItem,
-body.dark-theme .LlmToolResultItem {
-  background-color: #333;
+/* ============================================ */
+/* Staged Image Preview Strip                    */
+/* ============================================ */
+
+/* Vertical container wrapping preview strip + input edit; takes the remaining row width. */
+.LlmInputColumn {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-width: 0;
 }
 
-body.dark-theme .LlmToolResultItem.LlmToolResultError {
-  background-color: #3d2020;
-  border-left-color: #dc3545;
+/* Optional per-provider banner (llm_config.xml <Banner>), above the text area.  Clamped to two
+   lines; the full text is in its tooltip. */
+.LlmInputBanner {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: break-word;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
+  padding: 2px 6px;
+  margin-bottom: 4px;
+  border-radius: 4px;
+  border-left: 3px solid var(--interspec-accent-color);
+  background: var(--interspec-highlight-background);
+  color: var(--interspec-text-color);
 }
 
-body.dark-theme .LlmToolStatusError {
-  color: #ff6b6b;
+/* Horizontal strip showing staged image thumbnails */
+.LlmStagedImagePreview {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  padding: 3px 4px;
+  gap: 4px;
+  background-color: var(--interspec-background-color);
+  border: 1px solid var(--interspec-border-color);
+  border-radius: 4px;
+  margin-bottom: 4px;
 }
 
-body.dark-theme .LlmToolStatusPending {
-  color: #ffd43b;
+/* Individual staged image entry (thumbnail + name + X) */
+.LlmStagedImageEntry {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  background-color: var(--interspec-input-background);
+  border-radius: 3px;
+  padding: 2px 4px;
 }
 
-body.dark-theme .LlmToolParams,
-body.dark-theme .LlmToolResult,
-body.dark-theme .LlmJsonDisplay {
-  background-color: #1e1e1e;
-  border-color: #555;
-  color: #e0e0e0;
+.LlmStagedImageThumb {
+  max-width: 40px;
+  max-height: 40px;
+  border-radius: 2px;
+  object-fit: cover;
+  border: 1px solid var(--interspec-border-color);
 }
+
+.LlmStagedImageName {
+  font-size: 11px;
+  color: var(--interspec-text-color);
+  max-width: 80px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.LlmStagedImageRemove {
+  background: none;
+  border: none;
+  color: var(--interspec-label-color);
+  font-size: 14px;
+  cursor: pointer;
+  padding: 0 3px;
+  line-height: 1;
+}
+
+.LlmStagedImageRemove:hover {
+  color: var(--interspec-error-color);
+}
+
+/* ============================================ */
+/* User Question Image Thumbnails               */
+/* ============================================ */
+
+/* Strip of image thumbnails shown in the user question area */
+.LlmUserQuestionImages {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.LlmUserQuestionImageThumb {
+  max-width: 120px;
+  max-height: 120px;
+  border-radius: 4px;
+  border: 1px solid var(--interspec-border-color);
+  object-fit: contain;
+  cursor: pointer;
+}
+
+/* ============================================ */
+/* Tool Result Image Preview                     */
+/* ============================================ */
+
+.LlmToolResultImageThumb {
+  display: block;
+  max-width: 300px;
+  max-height: 200px;
+  border-radius: 4px;
+  border: 1px solid var(--interspec-border-color);
+  object-fit: contain;
+  margin-top: 6px;
+  margin-bottom: 4px;
+}
+
+
+/* ============================================ */
+/* Rendered Markdown + LaTeX (see LlmMarkdown.js) */
+/* ============================================ */
+
+/* Applied to every div that LlmMarkdown.js renders into.  Sizes are kept modest because these sit
+   inside a chat panel, not on a page of their own. */
+.LlmMarkdownBody {
+  white-space: normal;
+  overflow-wrap: break-word;
+}
+
+/* The raw-Markdown state of the "Show Raw Text" toggle, and the fallback if rendering fails. */
+.LlmMarkdownBody.LlmMarkdownRaw {
+  white-space: pre-wrap;
+  font-family: Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: 12px;
+}
+
+/* Avoid a stray gap at the top/bottom of the panel body. */
+.LlmMarkdownBody > *:first-child { margin-top: 0; }
+.LlmMarkdownBody > *:last-child { margin-bottom: 0; }
+
+.LlmMarkdownBody h1,
+.LlmMarkdownBody h2,
+.LlmMarkdownBody h3,
+.LlmMarkdownBody h4,
+.LlmMarkdownBody h5,
+.LlmMarkdownBody h6 {
+  margin: 14px 0 6px 0;
+  font-weight: 600;
+  line-height: 1.3;
+  color: inherit;  /* the theme sets the surrounding text colour; do not pin one here */
+}
+
+.LlmMarkdownBody h1 { font-size: 1.3em; }
+.LlmMarkdownBody h2 { font-size: 1.2em; }
+.LlmMarkdownBody h3 { font-size: 1.1em; }
+.LlmMarkdownBody h4,
+.LlmMarkdownBody h5,
+.LlmMarkdownBody h6 { font-size: 1em; }
+
+.LlmMarkdownBody p { margin: 0 0 10px 0; }
+
+.LlmMarkdownBody ul,
+.LlmMarkdownBody ol {
+  margin: 0 0 10px 0;
+  padding-left: 1.5em;
+}
+
+.LlmMarkdownBody li { margin: 2px 0; }
+.LlmMarkdownBody li > ul,
+.LlmMarkdownBody li > ol { margin-bottom: 0; }
+
+/* Tables are common in assistant answers (peak lists, nuclide summaries), and are frequently wider
+   than the panel - scroll them rather than stretching the chat. */
+.LlmMarkdownBody table {
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  overflow-x: auto;
+  border-collapse: collapse;
+  margin: 0 0 10px 0;
+  font-size: 0.95em;
+}
+
+.LlmMarkdownBody th,
+.LlmMarkdownBody td {
+  border: 1px solid var(--interspec-border-color);
+  padding: 3px 8px;
+  text-align: left;
+  vertical-align: top;
+}
+
+.LlmMarkdownBody th {
+  font-weight: 600;
+  background-color: var(--interspec-alt-row-background);
+}
+
+.LlmMarkdownBody tbody tr:nth-child(even) {
+  background-color: var(--interspec-alt-row-background);
+}
+
+.LlmMarkdownBody code {
+  font-family: Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: 0.9em;
+  padding: 1px 4px;
+  border-radius: 3px;
+  background-color: var(--interspec-alt-row-background);
+}
+
+.LlmMarkdownBody pre {
+  margin: 0 0 10px 0;
+  padding: 8px 10px;
+  border: 1px solid rgba(128, 128, 128, 0.35);
+  border-radius: 4px;
+  background-color: rgba(128, 128, 128, 0.12);
+  overflow-x: auto;
+}
+
+.LlmMarkdownBody pre > code {
+  padding: 0;
+  background: none;
+  white-space: pre;
+}
+
+.LlmMarkdownBody blockquote {
+  margin: 0 0 10px 0;
+  padding: 2px 0 2px 10px;
+  border-left: 3px solid rgba(128, 128, 128, 0.5);
+  color: inherit;
+  opacity: 0.8;
+}
+
+.LlmMarkdownBody hr {
+  border: none;
+  border-top: 1px solid var(--interspec-border-color);
+  margin: 12px 0;
+}
+
+/* LlmMarkdown.js never emits an anchor; a URL the model wrote is shown as inert text instead. */
+.LlmMarkdownBody .LlmMarkdownUrl {
+  color: inherit;
+  opacity: 0.7;
+  font-size: 0.9em;
+  word-break: break-all;
+}
+
+/* Long display equations scroll inside the panel rather than widening it. */
+.LlmMarkdownBody .katex-display {
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 2px 0;
+}
+
+.LlmMarkdownBody .katex { color: inherit; }
+
+/* KaTeX marks a failed parse with an inline style="color:#cc0000", which no class rule can override
+   without !important, and which is hard to read on the dark theme.  Restate it in a tone that works
+   on either ground. */
+.LlmMarkdownBody .katex-error {
+  color: var(--interspec-error-color) !important;
+}
+
+
+/* ============================================ */
+/* Side panel (InterSpec's LlmSidePanel)        */
+/* ============================================ */
+
+/* The panel, right of the charts and tool tabs, with a draggable splitter to its left.  Opaque, as
+   Wt's full-width splitter between the charts and the tool tabs is underneath it. */
+.LlmSidePanel {
+  box-sizing: border-box;
+  background-color: var(--interspec-background-color);
+  border-left: 1px solid var(--interspec-border-color);
+}
+
+/* Wt < 4.13.3 (class set by InterSpecApp) leaves a 5px gap right of the panel (its layout reserves
+   10px for the splitter, but uses 5px); the gap shows the app background, same as the panel, so only
+   the header bar needs extending - with a shadow, as changing the panels size or position would
+   upset Wt's measuring of it. */
+.WtGridHandleLeak .LlmSidePanelHeader {
+  box-shadow: 5px 0 0 0 var(--interspec-titlebar-background);
+}
+
+/* Title, then the move-out-of-the-panel button, the conversation menu icon (desktop), and the close icon. */
+.LlmSidePanelHeader {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 24px;
+  padding: 0 6px 0 8px;
+  background: var(--interspec-titlebar-background);
+  color: var(--interspec-button-text-color);
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.LlmSidePanelTitle {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.LlmSidePanelHeader > button.LlmSidePanelBtn,
+.LlmSidePanelHeader > button.LlmSidePanelBtn:hover {
+  flex-shrink: 0;
+  width: 20px;
+  height: 20px;
+  min-width: 20px;
+  margin: 0;
+  padding: 0;
+  border: none;
+  background-color: transparent;
+  background-repeat: no-repeat;
+  background-position: center;
+  background-size: 18px 18px;
+  cursor: pointer;
+}
+
+.LlmSidePanelHeader > button.LlmSidePanelBtn { opacity: 0.7; }
+.LlmSidePanelHeader > button.LlmSidePanelBtn:hover { opacity: 1; }
+
+.LlmSidePanelHeader > button.LlmSidePanelBtn.LlmSideToTabs { background-image: url('images/llm_dock_bottom.svg'); }
+.LlmSidePanelHeader > button.LlmSidePanelBtn.LlmSideToWindow { background-image: url('images/llm_dock_window.svg'); }
+.LlmSidePanelHeader > button.LlmSidePanelBtn.LlmSideToFullScreen { background-image: url('images/llm_expand.svg'); }
+
+/* Desktop: the conversation menu icon, moved here from the input bar (LlmToolGui::setMenuIconHost). */
+.LlmSidePanelMenuSlot {
+  display: flex;
+  flex-shrink: 0;
+  align-items: center;
+}
+
+.LlmSidePanelMenuSlot:empty {
+  display: none;
+}
+
+.LlmSidePanelMenuSlot > button.LlmMenuIcon,
+.LlmSidePanelMenuSlot > button.LlmMenuIcon:hover {
+  width: 20px;
+  height: 20px;
+  min-width: 20px;
+  margin: 0;
+  padding: 0;
+  background-position: center;
+  background-size: 20px 20px;
+}
+
+/* The glyph is thin-stroked, so it needs more opacity than the other header buttons to match them. */
+.LlmSidePanelMenuSlot > button.LlmMenuIcon { opacity: 0.9; }
+.LlmSidePanelMenuSlot > button.LlmMenuIcon:hover { opacity: 1; }
+
+.LlmSidePanelHeader > .LlmSidePanelClose,
+.LlmSidePanelHeader > .LlmSidePanelClose:hover {
+  flex-shrink: 0;
+  margin: 0 0 0 2px;
+  cursor: pointer;
+}
+
+/* Phones (landscape): the panel header has the full-screen button, so the input rows one is not
+   needed.  As when docked in the tool tabs, the menu icon is only shown when full-screen. */
+.LlmSidePanel .LlmDocked .LlmExpandBtn,
+.LlmSidePanel .LlmDocked .LlmExpandBtn:hover {
+  display: none;
+}
+
+
+/* ============================================ */
+/* Phones (LlmToolGui adds .LlmPhone to itself)  */
+/* ============================================ */
+
+/* On phones, when full-screen, the dock button and conversation menu sit at the right of the windows
+   header bar (see LlmToolGui::setPhoneWindowHeader).  The generic phone-header button rules would
+   otherwise strip their icons (background:none). */
+.PhoneAuxWindowFooter > .LlmHeaderTools {
+  float: right;
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-right: 6px;
+}
+
+.LlmHeaderTools > button.LlmHeaderMenuIcon,
+.LlmHeaderTools > button.LlmHeaderMenuIcon:hover,
+.LlmHeaderTools > button.LlmDockBtn,
+.LlmHeaderTools > button.LlmDockBtn:hover {
+  position: static;
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  margin: 0;
+  padding: 0;
+  border: none;
+  background-color: transparent;
+  background-repeat: no-repeat;
+}
+
+.LlmHeaderTools > button.LlmHeaderMenuIcon,
+.LlmHeaderTools > button.LlmHeaderMenuIcon:hover {
+  background-image: url('images/more_menu_icon.svg');
+  background-position: 0.25px;
+}
+
+.LlmHeaderTools > button.LlmDockBtn,
+.LlmHeaderTools > button.LlmDockBtn:hover {
+  background-image: url('images/llm_shrink.svg');
+  background-position: center;
+  background-size: 20px 20px;
+  opacity: 0.7;
+}
+
+/* Phones, docked in the tools tab strip: an "expand to full-screen" button leads the input row (and
+   sits under the "not configured" message), and the menu icon is hidden (it is in the full-screen
+   windows header). */
+.LlmExpandBtn,
+.LlmExpandBtn:hover {
+  display: none;
+}
+
+.LlmDocked .LlmExpandBtn,
+.LlmDocked .LlmExpandBtn:hover {
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  box-sizing: border-box;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  box-shadow: none;
+}
+
+.LlmExpandBtn img {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  padding: 0;
+}
+
+.LlmDocked .LlmMenuIcon { display: none; }
+
+.LlmPhone .LlmConversationContainer {
+  padding: 4px;
+  padding-bottom: 56px;
+}
+
+.LlmPhone .LlmInputArea {
+  left: 4px;
+  right: 4px;
+  bottom: 4px;
+}
+
+/* iOS zooms the page in when a text input with a font smaller than 16px gets focus. */
+.LlmPhone .llm-input-edit { font-size: 16px; }
+
+.LlmPhone .LlmWelcome { margin: 12px auto; }
+
+.LlmPhone .LlmInteractionDisplay { margin-bottom: 10px; }
+
+.LlmPhone .LlmInteractionDisplay.Wt-panel > .titlebar,
+.LlmPhone .LlmInteractionTurnDisplay.Wt-panel > .titlebar {
+  padding: 6px 8px;
+}
+
+.LlmPhone .LlmInteractionDisplay.Wt-panel > .body,
+.LlmPhone .LlmInteractionTurnDisplay.Wt-panel > .body {
+  padding: 6px;
+}
+
+.LlmPhone .LlmInteractionSummary { padding: 6px 8px; }
+
+/* Panel title bars have a fixed height, so on a narrow screen long titles must be cut short, rather
+   than wrapping out of the bar.  For a question, the timer stays visible and the status text gives. */
+.LlmPhone .LlmInteractionTurnDisplay.Wt-panel > .titlebar > span:not(.Wt-collapse-button),
+.LlmPhone .LlmInteractionDisplay.Wt-panel > .titlebar > .LlmStatusIndicator {
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.LlmPhone .LlmInteractionDisplay.Wt-panel > .titlebar > .LlmStatusIndicator + .LlmStatusIndicator {
+  flex: 0 0 auto;
+}
+
+/* Sub-agents are already nested inside their parents' padding, so only a small extra indent. */
+.LlmPhone .LlmSubAgentNesting,
+.LlmPhone .LlmNestLevel1,
+.LlmPhone .LlmNestLevel2,
+.LlmPhone .LlmNestLevel3 {
+  margin-left: 4px;
+}
+
+/* The inline width a tool may suggest is capped to the screen. */
+.LlmPhone .LlmToolVisualChart {
+  width: 100%;
+  max-width: 100%;
+}
+
+.LlmPhone .LlmToolResultImageThumb { max-width: 100%; }
+
+/* The single row the tool-call/-result turns of a question are folded into. */
+.LlmPhoneToolSummary {
+  margin-bottom: 8px;
+  border: 1px solid var(--interspec-border-color);
+  border-radius: 4px;
+  background-color: var(--interspec-background-color);
+}
+
+.LlmPhoneToolSummary.Wt-panel > .titlebar {
+  background-color: var(--interspec-background-color) !important;
+  padding: 6px 8px;
+  font-size: 13px;
+  color: var(--interspec-label-color);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: flex;
+  align-items: center;
+}
+
+/* The tool names give way (ellipsized) to the status at the right. */
+.LlmPhoneToolSummary.Wt-panel > .titlebar > :not(.Wt-collapse-button):not(.LlmTurnStatus) {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.LlmPhoneToolSummary.Wt-panel > .titlebar > .LlmTurnStatus {
+  flex: 0 0 auto;
+}
+
+.LlmPhoneToolSummary.Wt-panel > .body {
+  padding: 4px 6px;
+  border-top: 1px solid var(--interspec-border-color);
+}
+
+/* A tool-results turn inside the summary row: just its per-tool lines. */
+.LlmPhoneCompact.LlmInteractionTurnDisplay {
+  margin-bottom: 0;
+  border: none;
+  background: transparent;
+}
+
+.LlmPhoneCompact.LlmInteractionTurnDisplay.Wt-panel > .body { padding: 0; }
+
+.LlmPhoneCompact .LlmToolResultItem {
+  margin-bottom: 4px;
+  padding: 4px 6px;
+}
+
+.LlmPhoneCompact .LlmToolName { font-size: 13px; }
+
+.LlmPhoneAutoReply {
+  display: block;
+  padding: 2px 6px 4px 6px;
+  font-size: 12px;
+  font-style: italic;
+  color: var(--interspec-label-color);
+}
+
+.LlmPhoneVisuals > .LlmToolVisual { margin: 0 0 8px 0; }

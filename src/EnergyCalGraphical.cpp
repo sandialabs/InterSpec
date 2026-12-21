@@ -25,16 +25,17 @@
 
 #include <map>
 #include <ctime>
+#include <memory>
 #include <string>
 
-#include <Wt/WText>
-#include <Wt/WLabel>
-#include <Wt/WTable>
-#include <Wt/WGroupBox>
-#include <Wt/WCheckBox>
-#include <Wt/WButtonGroup>
-#include <Wt/WRadioButton>
-#include <Wt/WPushButton>
+#include <Wt/WText.h>
+#include <Wt/WLabel.h>
+#include <Wt/WTable.h>
+#include <Wt/WCheckBox.h>
+#include <Wt/WButtonGroup.h>
+#include <Wt/WRadioButton.h>
+#include <Wt/WPushButton.h>
+#include <Wt/WContainerWidget.h>
 
 #include "SpecUtils/SpecFile.h"
 #include "SpecUtils/EnergyCalibration.h"
@@ -42,9 +43,11 @@
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/AuxWindow.h"
 #include "InterSpec/InterSpec.h"
+#include "InterSpec/EnergyCal.h"
 #include "InterSpec/HelpSystem.h"
 #include "InterSpec/EnergyCalTool.h"
 #include "InterSpec/UserPreferences.h"
+#include "InterSpec/GroupBox.h"
 #include "InterSpec/EnergyCalGraphical.h"
 #include "InterSpec/NativeFloatSpinBox.h"
 
@@ -81,25 +84,25 @@ EnergyCalGraphicalConfirm::EnergyCalGraphicalConfirm( double lowe, double highe,
                                                              : nullptr;
   
   if( !disp_meas || !energycal || !energycal->valid()
-      || (energycal->type() == SpecUtils::EnergyCalType::LowerChannelEdge) )
+      || (energycal->type() == SpecUtils::EnergyCalType::InvalidEquationType) )
   {
     throw runtime_error( "You must have a dispayed spectrum to do a recalibration" );
     return;
   }//if( !spectrum->m_interspec->displayedHistogram(SpectrumType::Foreground) )
   
-  WTable *table = new WTable( contents() );
+  WTable *table = contents()->addNew<WTable>();
   //    table->setHeaderCount( 1, Wt::Vertical );
-  new WLabel( "Original Energy", table->elementAt(0,0) );
-  m_startE = new NativeFloatSpinBox( table->elementAt(0,1) );
-  new WLabel( "Modified Energy", table->elementAt(1,0) );
-  m_finalE = new NativeFloatSpinBox( table->elementAt(1,1) );
+  table->elementAt(0,0)->addNew<WLabel>( "Original Energy" );
+  m_startE = table->elementAt(0,1)->addNew<NativeFloatSpinBox>();
+  table->elementAt(1,0)->addNew<WLabel>( "Modified Energy" );
+  m_finalE = table->elementAt(1,1)->addNew<NativeFloatSpinBox>();
   m_startE->setMaximum( 20000 );
   m_finalE->setMaximum( 20000 );
   setEnergies( lowe, highe );
   
   
-  m_typeButtons = new WButtonGroup( contents() );
-  WGroupBox *buttonBox = new WGroupBox( "Parameter to adjust", contents() );
+  m_typeButtons = std::make_shared<WButtonGroup>();
+  GroupBox *buttonBox = contents()->addNew<GroupBox>( "Parameter to adjust" );
   
   for( RecalTypes t = RecalTypes(0); t < NumRecalTypes; t = RecalTypes(t+1) )
   {
@@ -113,9 +116,15 @@ EnergyCalGraphicalConfirm::EnergyCalGraphicalConfirm( double lowe, double highe,
       case NumRecalTypes: txt = "";                   break;
     }//switch( t )
     
-    WRadioButton *button = new WRadioButton( txt, buttonBox );
+    WRadioButton *button = buttonBox->addNew<WRadioButton>( txt );
     button->setInline( false );
     m_typeButtons->addButton( button, t );
+
+    // Deviation pairs arent supported for lower-channel-energy calibrations (only {offset, gain}
+    //  adjustments, relative to the files original channel energies)
+    if( (t == kDeviation)
+        && (energycal->type() == SpecUtils::EnergyCalType::LowerChannelEdge) )
+      button->hide();
   }//for( loop over recal types )
   m_typeButtons->setSelectedButtonIndex( kLinear );
  
@@ -132,9 +141,9 @@ EnergyCalGraphicalConfirm::EnergyCalGraphicalConfirm( double lowe, double highe,
   {
     char msg[128];
     snprintf(msg, sizeof(msg), "Preserve %.1f keV Cal.", m_lastEnergy );
-    m_preserveLastCal = new WCheckBox( msg, contents() );
+    m_preserveLastCal = contents()->addNew<WCheckBox>( msg );
     m_preserveLastCal->setInline( false );
-    m_preserveLastCal->setStyleClass( "PreserveLastCalCb" );
+    m_preserveLastCal->setStyleClass( "PreserveLastCalCb DialogOptions" );
     
     const bool showToolTips = UserPreferences::preferenceValue<bool>( "ShowTooltips", viewer );
 
@@ -150,9 +159,10 @@ EnergyCalGraphicalConfirm::EnergyCalGraphicalConfirm( double lowe, double highe,
   const string applyToTxt = cal->applyToSummaryTxt();
   if( !applyToTxt.empty() )
   {
-    WText *t = new WText( "Changes will be applied to<br />" + applyToTxt, XHTMLText, contents() );
+    WText *t = contents()->addNew<WText>( "Changes will be applied to<br />" + applyToTxt, Wt::TextFormat::XHTML );
     t->setInline( false );
-    t->setAttributeValue( "style", "color: #737373; width: auto; text-align: center;" );
+    t->addStyleClass( "FainterTxt" );
+    t->setAttributeValue( "style", "width: auto; text-align: center;" );
   }
   
   
@@ -195,10 +205,12 @@ EnergyCalGraphicalConfirm::EnergyCalGraphicalConfirm( double lowe, double highe,
   AuxWindow::addHelpInFooter( footer(), "graphical-recal-dialog" );
   
   
-  WPushButton *button = new WPushButton( WString::tr("Cancel"), footer() );
+  WPushButton *button = footer()->addNew<WPushButton>( WString::tr("Cancel") );
+  WidgetUtils::applyButtonRole( button, WidgetUtils::ButtonRole::Dismiss );
   button->clicked().connect( this, &AuxWindow::hide );
-  
-  button = new WPushButton( WString::tr("Accept"), footer()  );
+
+  button = footer()->addNew<WPushButton>( WString::tr("Accept") );
+  WidgetUtils::applyButtonRole( button, WidgetUtils::ButtonRole::Affirm );
   button->setIcon( "InterSpec_resources/images/accept.png" );
   button->clicked().connect( this, &EnergyCalGraphicalConfirm::apply );
   
@@ -223,7 +235,7 @@ void EnergyCalGraphicalConfirm::apply()
   
   if( startE == finalE )
   {
-    finished().emit(WDialog::Accepted);
+    finished().emit(Wt::DialogCode::Accepted);
     return;
   }//if( startE == finalE )
   
@@ -238,20 +250,123 @@ void EnergyCalGraphicalConfirm::apply()
                                   = viewer->displayedHistogram(SpecUtils::SpectrumType::Foreground);
   if( !foreground || !displ_foreground )
   {
-    finished().emit(WDialog::Accepted);
+    finished().emit(Wt::DialogCode::Accepted);
     return;
   }
   
   shared_ptr<const SpecUtils::EnergyCalibration> energycal = displ_foreground->energy_calibration();
   if( !energycal || !energycal->valid()
-      || (energycal->type() == SpecUtils::EnergyCalType::LowerChannelEdge) )
+      || (energycal->type() == SpecUtils::EnergyCalType::InvalidEquationType) )
   {
-    finished().emit(WDialog::Accepted);
+    finished().emit(Wt::DialogCode::Accepted);
     return;
   }
-  
-  
+
+  // The change is relative to the displayed foreground, so only makes sense if it gets applied to
+  //  the foreground
+  const vector<MeasToApplyCoefChangeTo> scope = m_calibrator->measurementsToApplyCoeffChangeTo();
+  if( !m_calibrator->scopeIncludesDisplayedForeground( scope ) )
+  {
+    viewer->logMessage( WString::tr("ect-fore-not-selected"), 2 );
+    finished().emit(Wt::DialogCode::Accepted);
+    return;
+  }
+
+
   const float shift = finalE - startE;
+
+  if( energycal->type() == SpecUtils::EnergyCalType::LowerChannelEdge )
+  {
+    // For lower-channel-energy calibrations the adjustment is a cumulative {offset, gain},
+    //  relative to the sessions original channel energies (see
+    //  EnergyCal::adjust_lower_channel_energy_cal); we solve for the new cumulative values that
+    //  put `startE` at `finalE` (and, for the two-point case, keep the last calibration point
+    //  fixed).
+    try
+    {
+      const LowerChanCalOriginal previnfo = m_calibrator->lowerChannelOriginal( energycal );
+      assert( previnfo.original && previnfo.original->valid() );
+
+      const shared_ptr<const vector<float>> &orig_energies = previnfo.original->channel_energies();
+      if( !orig_energies || (orig_energies->size() < 2) )
+        throw runtime_error( "Unexpected invalid original channel energies" );
+
+      // The original energy of the channel currently displaying `energy`; the {offset, gain}
+      //  adjust energies as E_new = offset + gain*E_orig (gain dimensionless, nominal 1.0).
+      const auto orig_energy_at = [&]( const double energy ) -> double {
+        const double channel = energycal->channel_for_energy( energy );
+        return previnfo.original->energy_for_channel( channel );
+      };
+
+      double new_offset = previnfo.offset, new_gain = previnfo.gain;
+      bool isOffsetOnly = false;
+
+      const bool preserveLast = (m_preserveLastCal && m_preserveLastCal->isChecked()
+                                 && (m_lastEnergy != startE));
+      const RecalTypes lower_type = preserveLast ? NumRecalTypes : type;
+
+      if( preserveLast )
+      {
+        // Two-point: keep the point at m_lastEnergy fixed, move startE to finalE.  Solve
+        //  new_offset + new_gain*x = target at both points.
+        const double x1 = orig_energy_at( m_lastEnergy );
+        const double x2 = orig_energy_at( startE );
+
+        if( fabs(x2 - x1) < 1.0e-6 )
+          throw runtime_error( "The two calibration points are too close together in energy" );
+
+        new_gain = (finalE - m_lastEnergy) / (x2 - x1);
+        new_offset = m_lastEnergy - new_gain*x1;
+      }else
+      {
+        switch( lower_type )
+        {
+          case kOffset:
+            new_offset += shift;   //gain unchanged; E_new shifts uniformly by `shift`
+            isOffsetOnly = true;
+            break;
+
+          case kLinear:
+          {
+            // Keep the offset fixed, and solve the gain that puts startE at finalE
+            const double x = orig_energy_at( startE );
+            if( fabs(x) < 1.0e-6 )
+              throw runtime_error( "The calibration point is too close to zero energy to adjust"
+                                   " the gain" );
+
+            new_gain = (finalE - new_offset) / x;
+            break;
+          }//case kLinear:
+
+          case kDeviation:
+          case NumRecalTypes:
+            //Deviation pairs arent supported for lower channel energy cals (the radio button is
+            //  hidden), so we shouldnt be able to get here
+            throw runtime_error( "Deviation pairs cant be added to lower channel energy"
+                                 " defined calibrations" );
+        }//switch( lower_type )
+      }//if( preserveLast ) / else
+
+      LowerChanCalOriginal info = previnfo;
+      info.offset = new_offset;
+      info.gain = new_gain;
+
+      const auto adjusted = EnergyCal::adjust_lower_channel_energy_cal( info.original,
+                                                                      info.offset, info.gain );
+      m_calibrator->registerLowerChannelAdjustment( adjusted, info );
+
+      const vector<MeasToApplyCoefChangeTo> changemeas = m_calibrator->measurementsToApplyCoeffChangeTo();
+      m_calibrator->applyCalChange( energycal, adjusted, changemeas, isOffsetOnly );
+
+      m_calibrator->setWasGraphicalRecal( type, finalE );
+    }catch( std::exception &e )
+    {
+      viewer->logMessage( WString::fromUTF8(e.what()), 2 );
+    }//try / catch
+
+    finished().emit(Wt::DialogCode::Accepted);
+    return;
+  }//if( lower channel energy calibration )
   
   pair<float,float> added_dev_pair = {0.0f, 0.0f};
   const vector<pair<float,float>> orig_dev_pairs = energycal->deviation_pairs();
@@ -406,7 +521,7 @@ void EnergyCalGraphicalConfirm::apply()
            " Calibration not applied.";
     
     viewer->logMessage( WString::fromUTF8(msg), 3 );
-    finished().emit(WDialog::Accepted);
+    finished().emit(Wt::DialogCode::Accepted);
     return;
   }//try / catch
   
@@ -433,7 +548,7 @@ void EnergyCalGraphicalConfirm::apply()
     viewer->logMessage( e.what(), 2 );
   }//try / catch
   
-  finished().emit(WDialog::Accepted);
+  finished().emit(Wt::DialogCode::Accepted);
 }//void apply()
 
 

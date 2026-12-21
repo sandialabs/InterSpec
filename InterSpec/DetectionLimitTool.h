@@ -26,17 +26,23 @@
 #include "InterSpec_config.h"
 
 #include <tuple>
+#include <atomic>
+#include <memory>
 #include <vector>
+#include <functional>
 
-#include <Wt/Json/Object>
-#include <Wt/WContainerWidget>
+#include <Wt/Json/Object.h>
+#include <Wt/WContainerWidget.h>
 
 #include "InterSpec/AuxWindow.h"
+// Used in the interface below (DeconComputeInput, DeconLimitType, ProjectedLimit); this header used
+//  to rely on its includers pulling it in first, which broke whenever they were sorted differently.
+#include "InterSpec/DetectionLimitCalc.h"
 
 /** TODO:
  - [x] Every update seems to trigger a layout resize that causes the chart to grow.
  - [ ] The MdaPeakRow (i.e., each gamma) should probably be like a WPanel that has just the "Use for Likilihood" checkbox in the title, as well as the currie MDA summary text, but then can be expanded to show the other settings
- - [ ] Could allow entering a scale factor for spectrum; this is like you have a 5 minute background, but are interested in a 60s dwell
+ - [x] Could allow entering a scale factor for spectrum; this is like you have a 5 minute background, but are interested in a 60s dwell
  - [ ] Have a little pop-up window or something that gives full information for Curie calculation
  - [ ] Add in a Curie style MDA calculator where you enter limits, BR, and stuff and get out counts and such
  - [ ] The likelihood based estimate does not seem to be reliable yet
@@ -107,6 +113,7 @@ namespace DetectionLimitCalc
 namespace SpecUtils
 {
   class Measurement;
+  enum class SpectrumType : int;
 };//namespace SpecUtils
 
 namespace SandiaDecay
@@ -123,23 +130,21 @@ namespace Wt
   class WComboBox;
   class WPushButton;
   class WSuggestionPopup;
-  class WStandardItemModel;
-  namespace Chart
-  {
-    class WCartesianChart;
-  }
 }//namespace Wt
 
 class DetectionLimitWindow : public AuxWindow
 {
+  friend class AuxWindow;
+
 public:
-  DetectionLimitWindow( InterSpec *viewer,
-                             MaterialDB *materialDB,
-                             Wt::WSuggestionPopup *materialSuggest );
   virtual ~DetectionLimitWindow();
   
   DetectionLimitTool *tool();
+
 protected:
+  // Constructor is protected; use AuxWindow::make<DetectionLimitWindow>() to create.
+  DetectionLimitWindow( InterSpec *viewer );
+
   DetectionLimitTool *m_tool;
 };//class DetectionLimitWindow
 
@@ -155,14 +160,9 @@ public:
   };
   
 public:
-  DetectionLimitTool( InterSpec *viewer,
-                          MaterialDB *materialDB,
-                          Wt::WSuggestionPopup *materialSuggest,
-                          Wt::WContainerWidget *parent = 0 );
+  DetectionLimitTool( InterSpec *viewer );
   
   virtual ~DetectionLimitTool();
-  
-  void do_development();
   
   void setRefLinesAndGetLineInfo();
   
@@ -210,7 +210,7 @@ public:
    @param peaks Peaks to place on the plot; if empty, will create a peak using `gammas_per_bq`, and FWHM from drf
    */
   static void update_spectrum_for_currie_result( D3SpectrumDisplayDiv *chart,
-                                         PeakModel *pmodel,
+                                         const std::shared_ptr<PeakModel> &pmodel,
                                          const DetectionLimitCalc::CurrieMdaInput &input,
                                          const DetectionLimitCalc::CurrieMdaResult * const result,
                                          std::shared_ptr<const DetectorPeakResponse> drf,
@@ -240,6 +240,40 @@ public:
                                             double shield_transmission );
   
   static Wt::Json::Object generateChartJson( const DetectionLimitCalc::DeconActivityOrDistanceLimitResult &result, const bool is_dist_limit );
+
+  /** Builds the localized sentence describing a completed deconvolution scan.
+
+   `DeconActivityOrDistanceLimitResult::limitText` is hard-coded English, because the calculation
+   layer has no Wt dependency and batch mode never loads message bundles.  This is its GUI
+   counterpart; both are driven by the same `DetectionLimitCalc::DeconLimitTextKind`, so the two
+   cannot end up describing different things.
+
+   Static, and shared with `DetectionLimitSimple`, so the two tools word the same result the same
+   way.
+
+   @param result The completed scan.
+   @param format_quantity Formats a value of whatever is being limited - activity, counts, or
+          distance - including any units or geometry postfix.  Called at most twice.
+   */
+  static Wt::WString limitResultText(
+            const DetectionLimitCalc::DeconActivityOrDistanceLimitResult &result,
+            const std::function<Wt::WString(double)> &format_quantity );
+
+  /** Companion to #limitResultText for the "best fit" line; the localized equivalent of
+   `DeconActivityOrDistanceLimitResult::bestCh2Text`.
+   */
+  static Wt::WString bestStatisticText(
+            const DetectionLimitCalc::DeconActivityOrDistanceLimitResult &result,
+            const std::function<Wt::WString(double)> &format_quantity );
+
+  /** Tooltip naming the statistic behind the displayed "chi2", and saying that chi2/DOF is not a
+   goodness-of-fit measure.  Attach wherever a chi2 value or the chi2 axis is shown.
+
+   Reads `DeconComputeResults::statistic_name` when it is available, falling back to "Cash".
+   */
+  static Wt::WString statisticTooltip(
+            const DetectionLimitCalc::DeconActivityOrDistanceLimitResult &result );
+
 protected:
   virtual void render( Wt::WFlags<Wt::RenderFlag> flags );
   
@@ -298,7 +332,80 @@ protected:
   void handleFitFwhmRequested();
   
   void handleInputChange();
-  
+
+  /** Callback for the "DisplayBecquerel" preference changing, so the displayed activity units
+   update.  Exists (rather than a lambda) so it can go through the *tracked*
+   UserPreferences::addCallbackWhenChanged overload: the untracked one connects for the whole
+   session, and this tool lives in a DetectionLimitWindow the user can close.
+   */
+  void handleDisplayBecquerelChanged( const bool becquerel );
+
+  /** If the user-visible state has changed since the last call, registers a single undo/redo step
+   that restores the tool's state via #encodeStateToUrl / #handleAppUrl.  Called from
+   #scheduleCalcUpdate (the funnel for all input-driven recomputes - both the per-ROI MdaPeakRow
+   edits and the inputs routed through #handleInputChange).  No-op while an undo/redo is executing
+   or inserts are blocked.
+   */
+  void checkAddUndoRedoStep();
+
+  /** Sets the chart Y axis to log/linear and registers an undo/redo step for the toggle (the
+   log/lin state is not part of #encodeStateToUrl, so it needs its own step). */
+  void handleChartYAxisLogLinChange( const bool logY );
+
+  /** Connected to `InterSpec::displayedSpectrumChanged()`.  When the foreground
+   changes to a non-null spectrum, rebuilds `m_our_meas` / `m_origSpec` / chart
+   from the new foreground (mirroring the constructor's seed logic), refreshes
+   the Scale field housekeeping, and triggers a recompute.  When the new
+   foreground is null, the previous state is left in place so the user can
+   continue viewing what they had open. */
+  void handleForegroundChanged( const SpecUtils::SpectrumType type );
+
+  /** Rebuilds `m_our_meas`, `m_origSpec`, and the chart from the currently
+   displayed foreground.  Returns true if a new foreground was loaded. */
+  bool loadCurrentForeground();
+
+  /** Toggles enabled state of the planned-measurement-time input, repopulates the field with
+   `m_origSpec`'s real time when the checkbox is off OR the field is empty (so
+   the displayed value is always meaningful), refreshes the chart to show the
+   effective spectrum, and triggers a recompute. */
+  void handlePlanTimeChanged();
+
+  /** Shows or hides the planned-measurement-time control per the selected model, and rebuilds the
+   rows - the per-Bq yields depend on which measurement is being described. */
+  void handleMeasurementModelChanged();
+
+  /** Disables the measurement-model selector for a distance limit, and forces it back to
+   `CurrentSpectrum` if it was on a background reference.
+
+   A predicted sensitivity forces `foundLowerCl` false while a distance scan reports from its lower
+   crossing, so the combination cannot produce an answer at all.
+   \sa DetectionLimitCalc::decon_limit_text_kind
+   */
+  void updateMeasurementModelAvailability();
+
+  /** Retitles the confidence-level label to say which product the confidence applies to, and
+   schedules a recompute.  The row inputs do not depend on the limit type. */
+  void handleLimitTypeChanged();
+
+  DetectionLimitCalc::DeconMeasurementModel currentMeasurementModel() const;
+  DetectionLimitCalc::DeconLimitType currentLimitType() const;
+
+  /** The planned measurement time, in seconds, or zero when none was requested.
+
+   Zero when the control is hidden or unchecked, or the field is empty - all of which mean "not
+   asked for".  Throws only when the control is active and the field holds a non-empty but
+   unparseable or non-positive value.
+   */
+  double currentPlanTimeSeconds() const;
+
+  /** The spectra and exposure bookkeeping the current measurement model needs.
+
+   Thin wrapper over `DetectionLimitCalc::plan_measurement`, which is where the real subtlety
+   lives: under a background-reference model the deconvolution must see the UNSCALED spectrum, with
+   the planned time carried as an exposure instead, or the projection gets applied twice.
+   */
+  DetectionLimitCalc::PlannedMeasurement effectiveSpectra() const;
+
   /** Gets DRF from GUI widget, and if that isnt valid, gets it from the spectrum. */
   std::shared_ptr<const DetectorPeakResponse> detector();
   
@@ -358,7 +465,7 @@ protected:
   bool m_needsUpdate;
   
   D3SpectrumDisplayDiv *m_chart;
-  PeakModel *m_peakModel;
+  std::shared_ptr<PeakModel> m_peakModel;
   
   Wt::WLineEdit *m_nuclideEdit;
   Wt::WLineEdit *m_ageEdit;
@@ -385,8 +492,6 @@ protected:
   
   Wt::WLineEdit *m_activityForDistanceLimit;
   
-  MaterialDB *m_materialDB;                 //not owned by this object
-  Wt::WSuggestionPopup *m_materialSuggest;  //not owned by this object
   ShieldingSelect *m_shieldingSelect;
   
   NativeFloatSpinBox *m_minRelIntensity;
@@ -408,8 +513,26 @@ protected:
     FiveSigma,
     NumConfidenceLevel
   };
+  /** Retitled by #handleLimitTypeChanged to name which product the confidence applies to - a
+   one-sided bound and a central interval are different claims at the same number. */
+  Wt::WLabel *m_confidenceLevelLabel;
   Wt::WComboBox *m_confidenceLevel;
-  
+
+  /** Whether the limit describes the loaded spectrum or a future measurement predicted from it.
+
+   Tool-level rather than per-region: it is a statement about the whole calculation, and two
+   measurement models cannot meaningfully share one likelihood.
+   \sa DetectionLimitCalc::DeconMeasurementModel
+   */
+  Wt::WLabel *m_measurementModelLabel;
+  Wt::WComboBox *m_measurementModel;
+
+  /** Which quantity the profile scan reports; sets the threshold and how the result is worded.
+   \sa DetectionLimitCalc::DeconLimitType
+   */
+  Wt::WLabel *m_limitTypeLabel;
+  Wt::WComboBox *m_limitType;
+
   /** Holds m_chi2Chart, m_bestChi2Act, and m_upperLimit. */
   Wt::WContainerWidget *m_results;
   
@@ -417,14 +540,101 @@ protected:
   Wt::WContainerWidget *m_chi2Chart;
   Wt::WText *m_bestChi2Act;
   Wt::WText *m_upperLimit;
-  
+
+  /** Shows the predicted spread of a background-reference limit, beneath the limit itself.
+
+   Filled in by a background calculation started automatically once the limit is known - a few
+   hundred profile scans, which is far too slow to do on the GUI thread but fine off it.  Shows a
+   placeholder while that runs.  \sa startBandCalculation
+   */
+  Wt::WText *m_bandTxt;
+
+  /** Says the deconvolution limit does not include the detector efficiency uncertainty (when the
+   detector states one) - so it is plain either way. */
+  Wt::WText *m_drfUncertTxt = nullptr;
+
+  /** Everything `DetectionLimitCalc::decon_projected_limit` needs, captured on the GUI thread the
+   moment the limit is computed.
+
+   The worker runs on a background thread and must not touch a widget, so it gets a snapshot rather
+   than a pointer back into the tool.
+   */
+  struct BandCalcInput
+  {
+    std::shared_ptr<const DetectionLimitCalc::DeconComputeInput> input;
+    double wantedCl = 0.95;
+    double planned_real_time = 0.0;
+    double max_search_quantity = 0.0;
+    bool useCurie = true;
+    DetectionLimitCalc::DeconLimitType limit_type
+                       = DetectionLimitCalc::DeconLimitType::OneSidedUpperLimit;
+    bool valid = false;
+  };//struct BandCalcInput
+
+  BandCalcInput m_bandInput;
+
+  /** Which band calculation the displayed result belongs to.
+
+   Incremented every time one is started.  A result arriving from a superseded run carries the old
+   number and is dropped, so a slow calculation cannot overwrite the answer to a newer question.
+   Same guard `RelActAutoGui` uses.
+   */
+  size_t m_bandCalcNumber;
+
+  /** Set true to tell an in-flight band calculation to stop; also identifies the run, since a
+   result whose flag is not the current one is stale by definition.
+   */
+  std::shared_ptr<std::atomic_bool> m_bandCancel;
+
+  /** Starts the band calculation on a background thread.  Returns immediately. */
+  void startBandCalculation();
+
+  /** Stops any in-flight band calculation and clears what is shown; called whenever the inputs
+   change, so a band never sits beside a limit it was not computed for.
+   */
+  void cancelBandCalculation();
+
+  /** Applies a finished band to the GUI.  Only ever called on the GUI thread, via `wApp->bind`. */
+  void updateBandFromCalc( std::shared_ptr<DetectionLimitCalc::ProjectedLimit> result,
+                           std::shared_ptr<std::atomic_bool> cancel_flag,
+                           const size_t calc_number );
+
+  /** Reports a band calculation that threw.  Same staleness guard as the success path. */
+  void handleBandCalcError( std::shared_ptr<std::string> message,
+                            std::shared_ptr<std::atomic_bool> cancel_flag );
+
   Wt::WText *m_errorMsg;
-  
+
+  /** Notes that qualify a limit that WAS produced - overlapping regions of interest combined, a
+   profile crossing the threshold more than twice, and so on.
+
+   Separate from #m_errorMsg, which means "there is no result".  Sharing one red widget made a
+   qualified answer look like a failure, and let a warning survive as the last thing written into
+   the slot the next hard error needed.
+   */
+  Wt::WText *m_warningMsg;
+
   Wt::WPushButton *m_fitFwhmBtn;
   
   std::shared_ptr<SpecMeas> m_our_meas;
+
+  /** A copy of the foreground Measurement we were initialized with - kept around
+   so that the planned-measurement-time feature can compute a fresh scaled copy from a stable
+   source regardless of what is currently displayed on the chart. */
+  std::shared_ptr<const SpecUtils::Measurement> m_origSpec;
+
+  /** The planned measurement time (T_s) - the dwell being asked about.
+
+   Shown only under `DeconMeasurementModel::BackgroundReference`: this tool shows per-region Currie
+   limits next to the deconvolution scan, and projecting one but not the other would put two
+   different dwells on one screen.  \sa DetectionLimitCalc::plan_measurement
+   */
+  Wt::WCheckBox *m_planTimeCb;
+  Wt::WLineEdit *m_planTimeEdit;
+  Wt::WContainerWidget *m_planTimeDiv;
+
   Wt::WContainerWidget *m_peaks;
-  
+
 public:
   
   // We want to preserve user changes to ROIs across nuclide changes, so we'll cache all
@@ -465,12 +675,31 @@ public:
      */
     PeakContinuum::OffsetType decon_continuum_type;
     
+    /** Multiplies #counts_per_bq_into_4pi__ to give the yield in the measurement being *reported
+     on*, as opposed to the one that was loaded.
+
+     Exactly 1 except under `DetectionLimitCalc::DeconMeasurementModel::BackgroundReference`, where
+     #counts_per_bq_into_4pi__ is deliberately kept at the reference exposure - the deconvolution
+     calculation applies the projection itself, and would double-count a pre-scaled value - while
+     #measurement is the projected spectrum the Currie limit is computed from.  Display code that
+     pairs a Currie number with a per-Bq yield has to bring the two onto the same footing.
+
+     Derived from the current control state, so it must not be restored from a cached row.
+     \sa DetectionLimitCalc::PlannedMeasurement
+     */
+    double exposure_ratio = 1.0;
+
     std::shared_ptr<const DetectorPeakResponse> drf;
     std::shared_ptr<const SpecUtils::Measurement> measurement;
   };//struct MdaPeakRowInput
   
 protected:
   std::map<float,MdaPeakRowInput> m_previousRoiValues;
+
+  /** Baseline serialized state (from #encodeStateToUrl) used by #checkAddUndoRedoStep to detect
+   user-visible changes and capture undo/redo points.  Empty until the first #handleInputChange.
+   */
+  std::string m_stateUri;
 };//class DetectionLimitTool
 
 

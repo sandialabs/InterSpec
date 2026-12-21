@@ -36,6 +36,10 @@
   <message id="rpd-opt-alphas">显示阿尔法</message>
   <message id="rpd-opt-betas">显示贝塔</message>
   <message id="rpd-opt-cascade">级联和</message>
+  <message id="rpd-cascade-dist">距离:</message>
+  <message id="rpd-tt-cascade-dist">用于符合相加估算的假定源-探测器距离；距离越近，相加效应越强。请输入带单位的距离，例如 2.54 cm。</message>
+  <message id="rpd-warn-cascade-example-drf">无探测器；求和使用示例 HPGe 效率。</message>
+  <message id="rpd-warn-cascade-approx-drf">求和总效率来自示例探测器。</message>
   <message id="rpd-opt-escapes">逃逸峰</message>
   <message id="rpd-prev-nucs">先前核素</message>
   <message id="rpd-det-nucs">探测器RID核素</message>
@@ -60,7 +64,6 @@
   <message id="rpd-det-id">探测器ID</message>
   <message id="rpd-ext-rid">外部RID</message>
   <message id="rpd-prev">先前</message>
-  <message id="rpd-warn-cascade-xrays">X射线不包括在级联中</message>
 
   <!-- Values in the table on this tool -->
   <message id="rpd-tbl-iso">异构</message>  <!-- a.k.a meta-stable state of nuclide -->
@@ -82,7 +85,11 @@
   <message id="rpd-tbl-hdr-tt-trans">衰变产生此粒子的实际核素。</message>
   <message id="rpd-tbl-hdr-tt-trans-mode">产生此粒子的母体核素的衰变模式。</message>
   <message id="rpd-tbl-hdr-tt-type">产生的粒子类型</message>
-  <message id="rpd-tbl-hdr-tt-"></message>
 
+  <!-- Fit Sources (peak fitting from displayed reference lines) -->
+  <message id="rpd-fit-source">拟合源</message>
+  <message id="rpd-fit-sources">拟合源</message>
+  <message id="rpd-fit-sources-menu-auto">自动</message>
+  <message id="rpd-fit-sources-menu-advanced">高级</message>
 
 </messages>

@@ -24,7 +24,7 @@
 
 .ShieldingSelect
 {
-  border: 1px solid #e1e1e1;
+  border: 1px solid var(--interspec-border-color);
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
@@ -32,14 +32,192 @@
   column-gap: 5px;
 }
 
+/* Segmented material/generic type toggle (shield = material, atom = generic) */
+.ShieldingSelect .ShieldTypeToggle
+{
+  display: inline-flex;
+  flex: 0 0 auto;
+  background: var(--interspec-background-color);
+  border: 1px solid var(--interspec-border-color);
+  border-radius: 7px;
+  padding: 2px;
+  gap: 2px;
+}
 
+.ShieldingSelect .ShieldTypeToggle .TypeBtn,
+.ShieldingSelect .ShieldTypeToggle .TypeBtn:hover,
+.ShieldingSelect .ShieldTypeToggle .TypeBtn:active
+{
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  cursor: pointer;
+  padding: 2px 8px;
+  margin: 0;
+  min-width: 0;
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  opacity: 0.5;
+}
+
+.ShieldingSelect .ShieldTypeToggle .TypeBtn.on
+{
+  background: var(--interspec-input-background);
+  opacity: 1.0;
+  box-shadow: 0 1px 2px rgba(20,20,30,.14);
+}
+
+.ShieldingSelect .ShieldTypeToggle .TypeBtn:hover
+{
+  opacity: 0.85;
+}
+
+.ShieldingSelect .ShieldTypeToggle .TypeBtn img
+{
+  width: 15px;
+  height: 15px;
+  vertical-align: middle;
+  margin: 0;
+}
+
+.ShieldingSelect .DimDiv
+{
+  padding: 3px;
+}
+
+/* Generic shielding: AN + AD (+ both Fit checkboxes) laid out compactly on a SINGLE line */
+.ShieldingSelect .GenericMatRow
+{
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  flex-wrap: nowrap;   /* never wrap - keep both Fit checkboxes on the input line */
+  gap: 4px 6px;
+  padding: 4px 3px;
+}
+/* Number inputs (AN / AD) only - NOT the Fit checkboxes, whose <input type=checkbox> would
+   otherwise be forced to 34px wide and read as large padding around each checkbox. */
+.ShieldingSelect .GenericMatRow input:not([type="checkbox"])
+{
+  flex: 0 1 auto;      /* compact; may shrink slightly if the column gets narrow */
+  min-width: 34px;
+}
+/* AN/AD "Fit" checkboxes: keep the box its natural size and tight to its label so the whole
+   AN/AD row fits the available width. */
+.ShieldingSelect .GenericMatRow .CbNoLineBreak input[type="checkbox"]
+{
+  min-width: 0;
+  flex: 0 0 auto;
+  margin: 0 2px 0 0;
+}
+.ShieldingSelect .GenericMatRow label
+{
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+/* Extra space before the AD group so the AN / AD groupings read as distinct */
+.ShieldingSelect .GenericMatRow .AdGroupStart
+{
+  margin-left: 12px;
+}
+
+/* Geometry dimensions: one grid per geometry, so all rows share the label, input, and "Fit"
+   columns.  The Fit column keeps its width while any row's checkbox is shown (ShieldingSourceDisplay
+   hides ones that can't be fit). */
+.ShieldingSelect .DimGrid
+{
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 5px;
+}
+
+/* Pin labels to the first column, so a hidden Fit checkbox doesn't pull the next label up into its cell */
+.ShieldingSelect .DimGrid .DimLabel
+{
+  grid-column: 1;
+}
+
+.ShieldingSelect .DimGrid > input[type="text"]
+{
+  width: 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+
+/* Outside the fit tool there is only the thickness row, which the material summary shares; when
+   the row is too narrow to keep a usable thickness input, the summary wraps below, right aligned. */
+.ShieldingSelect .DimWrapRow
+{
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 5px;
+}
+
+.ShieldingSelect .DimWrapRow > input[type="text"]
+{
+  flex: 1 1 3.5em;
+  min-width: 3.5em;
+}
+
+.ShieldingSelect .DimWrapRow > .MaterialSummary
+{
+  flex: 0 0 auto;
+  margin-left: auto;
+}
+
+
+/* The material summary ("ρ=7.87 g/cm³", plus the effective atomic number when fitting).
+   The density is an <input> styled to look exactly like the surrounding text, so the user can
+   click it and type a different density; because it is always an input, and is sized to its
+   content in C++ (see ShieldingSelect::updateMaterialSummary), nothing moves when it is edited.
+ */
 .ShieldingSelect .MaterialSummary
 {
-  overflow-x: hidden;
   white-space: nowrap;
-  width: 95px;
+  vertical-align: middle;
+}
+
+/* Dark themes force borders onto every input with !important (see themes/dark/dark.css), so this
+   one needs !important too, to read as text until hovered or focused.
+ */
+.ShieldingSelect .MaterialSummary input.DensityEdit
+{
+  display: inline-block;
+  height: 1.3em;
+  line-height: 1.2em;
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0 1px;
+  background: transparent !important;
+  border: 1px solid transparent !important;
+  border-radius: 2px;
+  color: inherit;
+  font: inherit;
   text-align: right;
-  margin-right: 3px;
+  vertical-align: baseline;
+  -webkit-appearance: none;
+  -moz-appearance: textfield;
+}
+
+.ShieldingSelect .MaterialSummary:hover input.DensityEdit,
+.ShieldingSelect .MaterialSummary input.DensityEdit:focus
+{
+  border-color: var(--interspec-outline-color) !important;
+  background: var(--interspec-input-background) !important;
+  outline: none;
+}
+
+.ShieldingSelect .MaterialSummary.DensityOverridden input.DensityEdit
+{
+  font-style: italic;
+}
+
+.ShieldingSelect .MaterialSummary .InvalidMat
+{
+  font-style: italic;
 }
 
 .ShieldingSelect .SourceCheckbox 
@@ -79,9 +257,9 @@
 .ShieldingAsSourceCBDiv
 {
 /*background: #888888; color: #FFFFFF;*/
-  border-color: #E1E1E1;
+  border-color: var(--interspec-border-color);
   border-style: solid;
-  border:2px solid #e1e1e1;
+  border:2px solid var(--interspec-border-color);
 }
 
 .ShieldingSelect .LinkBtn.AddTrcSrcBtn
@@ -95,7 +273,7 @@
   
 .ShieldingSelect .warning
 {
-  color: red;
+  color: var(--interspec-error-color);
 }
 
 .TraceSrcContainer

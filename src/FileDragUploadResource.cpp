@@ -31,20 +31,20 @@
 #include <iostream>
 #include <iterator>
 
-#include <Wt/Utils>
-#include <Wt/WResource>
-#include <Wt/Json/Value>
-#include <Wt/Json/Parser>
-#include <Wt/Json/Object>
-#include <Wt/WJavaScript>
-#include <Wt/WApplication>
-#include <Wt/WPaintDevice>
-#include <Wt/Http/Request>
-#include <Wt/Http/Response>
-#include <Wt/WPaintedWidget>
-#include <Wt/WContainerWidget>
-#include <Wt/WCssDecorationStyle>
-#include <Wt/Chart/WAbstractChart>
+#include <Wt/Utils.h>
+#include <Wt/WResource.h>
+#include <Wt/Json/Value.h>
+#include <Wt/Json/Parser.h>
+#include <Wt/Json/Object.h>
+#include <Wt/WJavaScript.h>
+#include <Wt/WApplication.h>
+#include <Wt/WPaintDevice.h>
+#include <Wt/Http/Request.h>
+#include <Wt/Http/Response.h>
+#include <Wt/WPaintedWidget.h>
+#include <Wt/WContainerWidget.h>
+#include <Wt/WCssDecorationStyle.h>
+#include <Wt/Chart/WAbstractChart.h>
 
 
 #include "SpecUtils/Filesystem.h"
@@ -60,9 +60,8 @@ using namespace Wt;
 using namespace std;
 
 
-FileDragUploadResource::FileDragUploadResource( WObject *parent  )
-    : WResource( parent ),
-      m_fileDrop( this )
+FileDragUploadResource::FileDragUploadResource()
+    : WResource()
 {
   setUploadProgress( true );
 
@@ -143,17 +142,29 @@ void FileDragUploadResource::handleRequest( const Http::Request& request,
       if( clientAddress.find("127.0.0.1") == std::string::npos )
         throw runtime_error( "Opening via full path only allowed from localhost" );
 
+      // Limit the request body size to prevent memory exhaustion from huge requests
+      const size_t max_body_size = 64 * 1024; // 64KB is more than enough for a JSON path
       std::istreambuf_iterator<char> eos;
       string body(std::istreambuf_iterator<char>(request.in()), eos);
-      
+      if( body.size() > max_body_size )
+        throw runtime_error( "Request body too large" );
+
       Json::Object result;
       Json::parse( body, result );
       if( !result.contains("fullpath") )
         throw std::runtime_error( "Body JSON did not contain a 'fullpath' entry." );
       
       const WString wfullpath = result.get("fullpath");
-      const std::string fullpath = wfullpath.toUTF8();
-      
+      std::string fullpath = wfullpath.toUTF8();
+
+      // Resolve symlinks and ".." to prevent path traversal attacks
+      if( !SpecUtils::make_canonical_path( fullpath ) )
+        throw std::runtime_error( "Could not resolve file path" );
+
+      // Reject paths that contain ".." even after canonicalization, as a defense-in-depth measure
+      if( fullpath.find( ".." ) != std::string::npos )
+        throw std::runtime_error( "Invalid file path" );
+
       {// begin test if can read file
 #ifdef _WIN32
         const std::wstring wname = SpecUtils::convert_from_utf8_to_utf16( fullpath );

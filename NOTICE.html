@@ -31,7 +31,7 @@ of additional open-source libraries.
 
 
   <ul style="list-style-type: none; margin-left: 1em; margin-top: 0;padding: 0;">
-    <li><b><a href="http://www.webtoolkit.eu/wt" target="_blank">Wt</a></b> (version 3.7.1): a C++ library for web development.
+    <li><b><a href="http://www.webtoolkit.eu/wt" target="_blank">Wt</a></b> (version 4.15.0): a C++ library for web development.
       <div style="margin-left: 1em; font-size: small;">
         <b>InterSpec</b> uses <b>Wt</b> extensively to render the HTML based GUI, to
         facilitate user interactions, and for database object-relational mapping.
@@ -70,20 +70,6 @@ of additional open-source libraries.
     </li>
 
 
-    <li><b><a href="https://github.com/root-project/root/tree/master/math/minuit2" target="_blank">Minuit2</a></b> (version 5.28.00): Minimization Package.
-      <div style="margin-left: 1em; font-size: small;">
-        <b>Minuit2</b> is part <a href="https://root.cern/" target="_blank">Cern&apos;s ROOT</a> package, and is used to perform numerical optimizations for peak, energy calibration, and shielding/source-activity fitting.
-        <b>Minuit2</b> is licensed under the <a href="#lgpl21">LGPL v2.1 License</a>.
-      </div>
-    </li>
-
-    <li><b><a href="http://www.feynarts.de/cuba/" target="_blank">Cuba</a></b> (version 3.0): a library for multidimensional numerical integration
-      <div style="margin-left: 1em; font-size: small;">
-        <b>Cuba</b> is used to perform the numericall integration for self-attenuation sources in the shielding/source tool.
-        <b>Cuba</b> is licensed under the <a href="#lgpl30">LGPL v3 License</a>.
-      </div>
-    </li>
-
     <li><b><a href="https://github.com/beltoforion/muparserx/" target="_blank">muparserx</a></b> (version 4.0.7): c++ Math Parser Library.
       <div style="margin-left: 1em; font-size: small;">
         <b>muparserx</b> is used to evaluate user entered detector efficiencies, and to help evaluate expressions for the <em>TerminalWidget</em> (not all builds of <b>InterSpec</b> contain this tool).
@@ -91,7 +77,7 @@ of additional open-source libraries.
       </div>
     </li>
 
-    <li><b><a href="https://electronjs.org/" target="_blank">Electron</a></b> (version 13.6.9): Package based on the Chromium web browser to build cross platform desktop apps with JavaScript, HTML, and CSS.
+    <li><b><a href="https://electronjs.org/" target="_blank">Electron</a></b> (version 43): Package based on the Chromium web browser to build cross platform desktop apps with JavaScript, HTML, and CSS.
       <div style="margin-left: 1em; font-size: small;">
         <b>Electron</b> is used to display app contents for the Electron-based Windows and Linux versions of <b>InterSpec</b>.
         <b>Electron</b> is licensed under the <a href="#mit">MIT License</a>,
@@ -115,99 +101,118 @@ of additional open-source libraries.
       </div>
     </li>
 
-    <li><b><a href="https://www.sqlite.org/index.html" target="_blank">SQLite</a></b> (version 3.17.0): SQL database engine.
+    <li><b><a href="https://www.sqlite.org/index.html" target="_blank">SQLite</a></b> (version 3.35.5): SQL database engine.
       <div style="margin-left: 1em; font-size: small;">
         <b>SQLite</b> is used to save user preferences and application state. The version used is what is included in the Wt library.
         <b>SQLite</b> is <a href="https://en.wikipedia.org/wiki/Public_domain" target="_blank">Public Domain</a> software.
       </div>
     </li>
 
-    <li><b><a href="https://root.cern.ch/" target="_blank">ROOT</a>:</b> A modular scientific software framework.
-      <div style="margin-left: 1em; font-size: small;">
-        <b>InterSpec</b> uses a small amount of code derived from the <b>ROOT</b> <em>TSpectrum</em> class to 
-        estimate the continuum for a spectrum (both are deprecated features);
-        code used is marked and attributed within the <b>InterSpec</b> source code.
-        <b>ROOT</b> is licensed under the <a href="##lgpl21">LGPL v2.1 License</a>.
-      </div>
-    </li>
-
-    <li><b><a href="https://jquery.org/" target="_blank">jQuery</a></b> (version 3.6.0): javascript library.
-      <div style="margin-left: 1em; font-size: small;">
-        <b>jQuery</b> is used to help deal with cross-browser idiosyncrasies in the client-side java script.
-        <b>jQuery</b> is licensed under the <a href="#mit">MIT License</a>.
-      </div>
-    </li>
-    <li><b><a href="http://qtip2.com/" target="_blank">qTip2</a></b> (version 3.0.3): javascript library that provides tooltip and notification tools.
-      <div style="margin-left: 1em; font-size: small;">
-        <b>qTip2</b> is used to help make the content-rich tooltips, as well as the notifications within <b>InterSpec</b>.
-        <b>qTip2</b> is licensed under the <a href="#mit">MIT License</a>.
-      </div>
-    </li>
-
-    <li><b><a href="https://d3js.org/" target="_blank">d3.js</a></b> (version 3.5.15): a JavaScript charting library.
+    <li><b><a href="https://d3js.org/" target="_blank">d3.js</a></b> (version 3.5.17): a JavaScript charting library.
       <div style="margin-left: 1em; font-size: small;">
         <b>d3.js</b> powers rendering and interactions of the spectrum chart, gross-count time chart, and decay tool.
         <b>d3.js</b> is licensed under the <a href="#bsd3clause">BSD License</a>.
       </div>
     </li>
 
-    <li><b><a href="https://querybuilder.js.org/" target="_blank">jQuery QueryBuilder</a></b> (version 2.5.2): jQuery plugin for user friendly query/filter creator.
+    <li><b><a href="https://querybuilder.js.org/" target="_blank">QueryBuilder</a></b> (based on version 2.5.2, converted to vanilla JS): javascript library for user friendly query/filter creator.
       <div style="margin-left: 1em; font-size: small;">
        <b>QueryBuilder</b> is used to construct spectrum file queries.
-       <b>QueryBuilder</b> is <a href="#mit">MIT licensed</a> javascript library.
+       <b>QueryBuilder</b> is <a href="#mit">MIT licensed</a>.
+       Originally by Damien "Mistic" Sorel; converted from jQuery to vanilla JavaScript using AI,
+       removing jQuery/doT.js/jquery-extendext dependencies and stripping unused features.
        (Windows, Linux, macOS builds only)
       </div>
     </li>
 
-    <li><b><a href="https://bgrins.github.io/spectrum/" target="_blank">spectrum.js</a></b> (version 1.8.0): The No Hassle jQuery Colorpicker.
+    <li><b><a href="https://github.com/mdbassit/Coloris" target="_blank">Coloris</a></b> (version 0.25.0): A lightweight and elegant color picker.
       <div style="margin-left: 1em; font-size: small;">
-      <b>spectrum.js</b> is select colors throughout InterSpec when a native <code>HTML5</code> is not used.
-      <b>spectrum.js</b> is <a href="#mit">MIT licensed</a> javascript library.
+      <b>Coloris</b> is used to select colors throughout InterSpec.
+      <b>Coloris</b> is <a href="#mit">MIT licensed</a> javascript library.
       </div>
     </li>
 
-    <li><b><a href="https://github.com/que-etc/resize-observer-polyfill" target="_blank">resize-observer-polyfill</a></b> (version 1.5.1): A polyfill for the Resize Observer API.
-      <div style="margin-left: 1em; font-size: small;">
-        <b>resize-observer-polyfill</b> is used to support the JavaScript <code>ResizeObserver</code> functionality for older browsers that do not natively support API.
-        <b>resize-observer-polyfill</b> is <a href="#mit">MIT licensed</a> javascript library.
-      </div>
+    <li>The LLM Assistant renders the assistants replies as Markdown and LaTeX using three Javascript libraries.
+      All three are used entirely locally - no content is fetched from, or sent to, the network, and InterSpec
+      restricts what they may emit so that assistant replies can not reference off-machine resources:
+      <ul>
+        <li>
+          <b><a href="https://github.com/markedjs/marked" target="_blank">marked</a></b> (version 18.0.11): a
+          Markdown parser and compiler.  <b>marked</b> is used to render the LLM Assistants replies (headings,
+          lists, tables, code) as HTML.  <b>marked</b> is <a href="#mit">MIT licensed</a>.
+        </li>
+        <li>
+          <b><a href="https://katex.org/" target="_blank">KaTeX</a></b> (version 0.18.5): fast math typesetting
+          for the web.  <b>KaTeX</b> is used to typeset the LaTeX equations in the LLM Assistants replies.
+          <b>KaTeX</b> is <a href="#mit">MIT licensed</a>.
+        </li>
+        <li>
+          <b><a href="https://github.com/UziTech/marked-katex-extension" target="_blank">marked-katex-extension</a></b>
+          (version 5.1.12): a <b>marked</b> extension that hands math expressions to <b>KaTeX</b>.
+          <b>marked-katex-extension</b> is <a href="#mit">MIT licensed</a>.
+        </li>
+      </ul>
     </li>
-    <li><b><a href="https://zlib.net" target="_blank">zlib</a></b> (version 1.2.12): A Massively Spiffy Yet Delicately Unobtrusive Compression Library.
+
+    <li><b><a href="https://zlib.net" target="_blank">zlib</a></b> (version 1.2.13): A Massively Spiffy Yet Delicately Unobtrusive Compression Library.
       <div style="margin-left: 1em; font-size: small;">
         <b>zlib</b> is used to open user uploaded zip files that contain spectrum files.
         <b>zlib</b> is <a href="#zlib">ZLIB licensed</a> library.
       </div>
     </li>
     
-    <li><b><a href="https://github.com/libharu/libharu" target="_blank">libHaru</a></b> (version 2.3.0): free PDF library.
-      <div style="margin-left: 1em; font-size: small;">
-        <b>libHaru</b> is used for the macOS build to help provide the <em>Quick Look</em> preview of spectrum files inside the <em>Finder</em>. 
-        <b>libHaru</b> is <a href="#zlib">ZLIB licensed</a> library.
-      </div>
-    </li>
     <li><b><a href="https://www.nayuki.io/page/qr-code-generator-library" target="_blank">QR Code generator library</a></b> (version 1.8.0): Multiple programming language QR code generator.
       <div style="margin-left: 1em; font-size: small;">
       <b>QR Code generator library</b> is used to generate QR codes throughout InterSpec; notably to represent detector response functions.
       <b>QR Code generator library</b> is <a href="#mit">MIT licensed</a> library.
       </div>
     </li>
-    <li><b><a href="http://www.libpng.org/pub/png/libpng.html" target="_blank">libpng</a></b> (version 1.6.37): libpng is the official PNG reference library.
+    <li><b><a href="https://github.com/sammycage/plutovg" target="_blank">PlutoVG</a></b> (version 1.3.3): a 2D vector graphics library in C.
       <div style="margin-left: 1em; font-size: small;">
-      <b>libpng</b> is only on the macOS app build as part of rendering spectrum file previews in the Finder.
-      <b>libpng</b> is <a href="#png">PNG Reference Library License version 2</a> library.
+      <b>PlutoVG</b> is used only by the stand-alone stdio MCP server (<code>InterSpec-mcp-stdio</code>), to draw the spectrum and time-history chart images; it is <em>not</em> part of the desktop, web, or mobile builds of InterSpec.
+      <b>PlutoVG</b> is <a href="#mit">MIT licensed</a> library.
       </div>
     </li>
-    <li><b><a href="http://ceres-solver.org" target="_blank">Ceres Solver</a></b> (version 2.2.0): Ceres Solver is an open source C++ library for modeling and solving large, complicated optimization problems. 
+    <li><b><a href="https://github.com/quickjs-ng/quickjs" target="_blank">QuickJS-ng</a></b> (version 0.17.0): a small, embeddable JavaScript engine.
       <div style="margin-left: 1em; font-size: small;">
-      <b>Ceres Solver</b> is used, starting with InterSpec version 1.0.11, for the the <em>Relative Efficiency</em> tools (&quot;Isotopics by nuclides&quot; and &quot;Isotopics from peaks&quot;); it may be used for peak-fitting as well in the future.
+      <b>QuickJS-ng</b> is used only by the stand-alone stdio MCP server (<code>InterSpec-mcp-stdio</code>), to run the LLM assistant's JavaScript calculations; it is <em>not</em> part of the desktop, web, or mobile builds of InterSpec.
+      <b>QuickJS-ng</b> is <a href="#mit">MIT licensed</a> library.
+      </div>
+    </li>
+    <li><b><a href="https://dejavu-fonts.github.io" target="_blank">DejaVu Fonts</a></b> (version 2.37)
+      <div style="margin-left: 1em; font-size: small;">
+      <b>DejaVu Sans</b> is compiled into only the stand-alone stdio MCP server (<code>InterSpec-mcp-stdio</code>), for the text of its chart images; it is <em>not</em> part of the desktop, web, or mobile builds of InterSpec.
+      The DejaVu fonts are under the Bitstream Vera Fonts license (with the DejaVu changes in the public domain); the license accompanies that executable, as <code>DejaVuFonts-LICENSE.txt</code>.
+      </div>
+    </li>
+    <li><b><a href="http://ceres-solver.org" target="_blank">Ceres Solver</a></b>: Ceres Solver is an open source C++ library for modeling and solving large, complicated optimization problems.
+      <div style="margin-left: 1em; font-size: small;">
+      <b>Ceres Solver</b> is used for the the <em>Relative Efficiency</em> tools (&quot;Isotopics by nuclides&quot; and &quot;Isotopics from peaks&quot;); it may be used for peak-fitting as well in the future.
       <b>Ceres Solver</b> is <a href="#bsd3clause">BSD License</a> library.
       </div>
     </li>
-    <li><b><a href="https://eigen.tuxfamily.org/index.php" target="_blank">Eigen</a></b> (version 3.4.0): Eigen is a C++ template library for linear algebra: matrices, vectors, numerical solvers, and related algorithms. 
+    <li><b><a href="https://eigen.tuxfamily.org/index.php" target="_blank">Eigen</a></b> (version 5.0.1): Eigen is a C++ template library for linear algebra: matrices, vectors, numerical solvers, and related algorithms.
       <div style="margin-left: 1em; font-size: small;">
-      <b>Eigen</b> is used used by the <b>Ceres Solver</b> library, as well as a few places within the <em>Relative Efficiency</em> tools for some matrix operations.
+      <b>Eigen</b> is used by the <b>Ceres Solver</b> library, as well as a few places within the <em>Relative Efficiency</em> tools for some matrix operations.
       <b>Eigen</b> is <a href="#mozilla">Mozilla Public License Version 2.0</a> library. <br />
       “This Source Code Form is subject to the terms of the Mozilla Public License, v. 2.0.  If a copy of the MPL was not distributed with this file, You can obtain one at https://mozilla.org/MPL/2.0.”
+      </div>
+    </li>
+    <li><b><a href="https://abseil.io/" target="_blank">Abseil</a></b> (LTS 20260107.1): an open-source collection of C++ code designed to augment the C++ standard library.
+      <div style="margin-left: 1em; font-size: small;">
+      <b>Abseil</b> is used as a dependency of the <b>Ceres Solver</b> library.
+      <b>Abseil</b> is <a href="#Apache-2.0">Apache License 2.0</a> library.
+      </div>
+    </li>
+
+    <li><b><a href="http://ab-initio.mit.edu/faddeeva/" target="_blank">Faddeeva Package</a></b> (updated 12 May 2015): computation of the Faddeeva function w(z) and related complex error functions.
+      <div style="margin-left: 1em; font-size: small;">
+        Code by Steven G. Johnson (MIT), adapted within <b>InterSpec</b> into a templated form so it can be
+        evaluated with <b>Ceres Solver</b>'s automatic-differentiation types; it is used for the Voigt and
+        Bortel peak shapes.
+        The <b>Faddeeva Package</b> is licensed under the <a href="#mit">MIT License</a>.
+        The following copyright statement applies to this library: <br />
+        “Copyright (c) 2012 Massachusetts Institute of Technology.  Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the &quot;Software&quot;), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:  The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.”
       </div>
     </li>
 
@@ -221,14 +226,14 @@ of additional open-source libraries.
           <b><a href="https://github.com/Esri/esri-leaflet" target="_blank">Esri Leaflet</a></b> (version 3.1.10): Leaflet plugins for working with a handful of the most popular ArcGIS Service types. <b>Esri Leaflet</b> is <a href="#Apache-2.0">Apache License 2.0</a> library.
           <div style="font-size: small;">The following copyright statement applies to this library:</div>
           <div style="margin-left: 1em; font-size: x-small;">
-            “Copyright © 2014-2019 Esri.  Licensed under the Apache License, Version 2.0, you may not use this file except in compliance with the Apache License.  You may obtain a copy of the Apache License at http://www.apache.org/licenses/LICENSE-2.0.  Unless required by applicable law or agreed to in writing, software distributed under the Apache License is distributed on an “AS IS” BASIS, WITHOUT WARRENTIES OR CONDITIONS OF ANY KIND, either express or implied.  See the Apache License for the specific language governing permissions and limitations under the Apache License.”
+            “Copyright © 2014-2019 Esri.  Licensed under the Apache License, Version 2.0, you may not use this file except in compliance with the Apache License.  You may obtain a copy of the Apache License at http://www.apache.org/licenses/LICENSE-2.0.  Unless required by applicable law or agreed to in writing, software distributed under the Apache License is distributed on an “AS IS” BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.  See the Apache License for the specific language governing permissions and limitations under the Apache License.”
           </div>
         </li>
         <li>
           <b><a href="https://github.com/Esri/esri-leaflet-vector" target="_blank">Esri Leaflet Vector Tile Plugin</a></b> (version 4.0.0): A plugin for Esri Leaflet to visualize Vector tiles from ArcGIS Online. <b>Esri Leaflet Vector Tile Plugin</b> is <a href="#Apache-2.0">Apache License 2.0</a> library.<br />
           <div style="font-size: small;">The following copyright statement applies to this library:</div>
           <div style="margin-left: 1em; font-size: x-small;">
-            “Copyright © 2016-2020 Esri.  Licensed under the Apache License, Version 2.0, you may not use this file except in compliance with the Apache License.  You may obtain a copy of the Apache License at http://www.apache.org/licenses/LICENSE-2.0.  Unless required by applicable law or agreed to in writing, software distributed under the Apache License is distributed on an “AS IS” BASIS, WITHOUT WARRENTIES OR CONDITIONS OF ANY KIND, either express or implied.  See the Apache License for the specific language governing permissions and limitations under the Apache License.”
+            “Copyright © 2016-2020 Esri.  Licensed under the Apache License, Version 2.0, you may not use this file except in compliance with the Apache License.  You may obtain a copy of the Apache License at http://www.apache.org/licenses/LICENSE-2.0.  Unless required by applicable law or agreed to in writing, software distributed under the Apache License is distributed on an “AS IS” BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.  See the Apache License for the specific language governing permissions and limitations under the Apache License.”
           </div>
         </li>
         <li>
@@ -252,13 +257,13 @@ of additional open-source libraries.
       </ul>
     </li>
 
-    <li><b><a href="https://github.com/zxing-cpp/zxing-cpp" target="_blank">ZXing-C++</a></b> (git hash 720f62b): ZXing-C++ ("zebra crossing") is an open-source, multi-format linear/matrix barcode image processing library implemented in C++. 
+    <li><b><a href="https://github.com/zxing-cpp/zxing-cpp" target="_blank">ZXing-C++</a></b> (git hash 9ca0684): ZXing-C++ ("zebra crossing") is an open-source, multi-format linear/matrix barcode image processing library implemented in C++. 
       <div style="margin-left: 1em; font-size: small;">
       <b>ZXing-C++</b> is used to look for QR-codes in images that are opened in InterSpec.
       <b>ZXing-C++</b> is <a href="#Apache-2.0">Apache License 2.0</a> library.
       <div style="font-size: small;">The following copyright statement applies to this library:</div>
           <div style="margin-left: 1em; font-size: x-small;">
-            “Copyright © 2022 Axel Waggershauser.  Licensed under the Apache License, Version 2.0, you may not use this file except in compliance with the Apache License.  You may obtain a copy of the Apache License at http://www.apache.org/licenses/LICENSE-2.0.  Unless required by applicable law or agreed to in writing, software distributed under the Apache License is distributed on an “AS IS” BASIS, WITHOUT WARRENTIES OR CONDITIONS OF ANY KIND, either express or implied.  See the Apache License for the specific language governing permissions and limitations under the Apache License.”
+            “Copyright © 2022 Axel Waggershauser.  Licensed under the Apache License, Version 2.0, you may not use this file except in compliance with the Apache License.  You may obtain a copy of the Apache License at http://www.apache.org/licenses/LICENSE-2.0.  Unless required by applicable law or agreed to in writing, software distributed under the Apache License is distributed on an “AS IS” BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.  See the Apache License for the specific language governing permissions and limitations under the Apache License.”
       </div>
       </div>
     </li>
@@ -268,8 +273,9 @@ of additional open-source libraries.
     <li>In addition to the many libraries used within <b>InterSpec</b>, many open-source, or publicly available tools
         and resources are used to develop <b>InterSpec</b> including, but not limited to:
         <ul style="list-style-type: none; margin-left: 1em; padding: 0; font-size: small;">
-           <li><a href="https://www.nndc.bnl.gov/ensdf/" target="_blank">Evaluated Nuclear Structure Data File (ENSDF)</a>: used to derive nuclear decay information and gamma cross sections.</li>
-           <li><a href="http://geant4.web.cern.ch/" target="_blank">Geant4</a>: Used to extract gamma cross section data from ENSDF to a custom format for InterSpec.  Also used to validate physics calculations.</li>
+           <li><a href="https://www.nndc.bnl.gov/ensdf/" target="_blank">Evaluated Nuclear Structure Data File (ENSDF)</a>: used to derive nuclear decay information.</li>
+           <li><a href="https://www-nds.iaea.org/epics/" target="_blank">EPICS2023 Evaluated Photon Data Library (EPDL)</a>: photon interaction cross sections, used for gamma attenuation and detector response (via the CeeLo library).</li>
+           <li><a href="http://geant4.web.cern.ch/" target="_blank">Geant4</a>: used to validate physics calculations.</li>
            <li><b>X-ray atomic transition data</b> (used to generate <code>xray_widths.xml</code>):
              <ul style="margin-left: 1.5em; margin-top: 0.2em;">
                <li><a href="https://github.com/tschoonj/xraylib/wiki" target="_blank">xraylib: a library for interactions of X-rays with matter</a> (see Schoonjans et al., Spectrochimica Acta Part B 66 (2011) 776-784, DOI: <a href="https://doi.org/10.1016/j.sab.2011.09.011" target="_blank">10.1016/j.sab.2011.09.011</a>).</li>
@@ -1202,178 +1208,6 @@ That's all there is to it!
   </div>
 
 
-  <div>
-    <div id="lgpl30" class="license">
-    <pre>                   GNU LESSER GENERAL PUBLIC LICENSE
-      Version 3, 29 June 2007
-
-Copyright (C) 2007 Free Software Foundation, Inc. <http://fsf.org/>
-Everyone is permitted to copy and distribute verbatim copies
-of this license document, but changing it is not allowed.
-
-
-This version of the GNU Lesser General Public License incorporates
-the terms and conditions of version 3 of the GNU General Public
-License, supplemented by the additional permissions listed below.
-
-0. Additional Definitions.
-
-As used herein, "this License" refers to version 3 of the GNU Lesser
-General Public License, and the "GNU GPL" refers to version 3 of the GNU
-General Public License.
-
-"The Library" refers to a covered work governed by this License,
-other than an Application or a Combined Work as defined below.
-
-An "Application" is any work that makes use of an interface provided
-by the Library, but which is not otherwise based on the Library.
-Defining a subclass of a class defined by the Library is deemed a mode
-of using an interface provided by the Library.
-
-A "Combined Work" is a work produced by combining or linking an
-Application with the Library.  The particular version of the Library
-with which the Combined Work was made is also called the "Linked
-Version".
-
-The "Minimal Corresponding Source" for a Combined Work means the
-Corresponding Source for the Combined Work, excluding any source code
-for portions of the Combined Work that, considered in isolation, are
-based on the Application, and not on the Linked Version.
-
-The "Corresponding Application Code" for a Combined Work means the
-object code and/or source code for the Application, including any data
-and utility programs needed for reproducing the Combined Work from the
-Application, but excluding the System Libraries of the Combined Work.
-
-1. Exception to Section 3 of the GNU GPL.
-
-You may convey a covered work under sections 3 and 4 of this License
-without being bound by section 3 of the GNU GPL.
-
-2. Conveying Modified Versions.
-
-If you modify a copy of the Library, and, in your modifications, a
-facility refers to a function or data to be supplied by an Application
-that uses the facility (other than as an argument passed when the
-facility is invoked), then you may convey a copy of the modified
-version:
-
-a) under this License, provided that you make a good faith effort to
-ensure that, in the event an Application does not supply the
-function or data, the facility still operates, and performs
-whatever part of its purpose remains meaningful, or
-
-b) under the GNU GPL, with none of the additional permissions of
-this License applicable to that copy.
-
-3. Object Code Incorporating Material from Library Header Files.
-
-The object code form of an Application may incorporate material from
-a header file that is part of the Library.  You may convey such object
-code under terms of your choice, provided that, if the incorporated
-material is not limited to numerical parameters, data structure
-layouts and accessors, or small macros, inline functions and templates
-(ten or fewer lines in length), you do both of the following:
-
-a) Give prominent notice with each copy of the object code that the
-Library is used in it and that the Library and its use are
-covered by this License.
-
-b) Accompany the object code with a copy of the GNU GPL and this license
-document.
-
-4. Combined Works.
-
-You may convey a Combined Work under terms of your choice that,
-taken together, effectively do not restrict modification of the
-portions of the Library contained in the Combined Work and reverse
-engineering for debugging such modifications, if you also do each of
-the following:
-
-a) Give prominent notice with each copy of the Combined Work that
-the Library is used in it and that the Library and its use are
-covered by this License.
-
-b) Accompany the Combined Work with a copy of the GNU GPL and this license
-document.
-
-c) For a Combined Work that displays copyright notices during
-execution, include the copyright notice for the Library among
-these notices, as well as a reference directing the user to the
-copies of the GNU GPL and this license document.
-
-d) Do one of the following:
-
-0) Convey the Minimal Corresponding Source under the terms of this
-License, and the Corresponding Application Code in a form
-suitable for, and under terms that permit, the user to
-recombine or relink the Application with a modified version of
-the Linked Version to produce a modified Combined Work, in the
-manner specified by section 6 of the GNU GPL for conveying
-Corresponding Source.
-
-1) Use a suitable shared library mechanism for linking with the
-Library.  A suitable mechanism is one that (a) uses at run time
-a copy of the Library already present on the user's computer
-system, and (b) will operate properly with a modified version
-of the Library that is interface-compatible with the Linked
-Version.
-
-e) Provide Installation Information, but only if you would otherwise
-be required to provide such information under section 6 of the
-GNU GPL, and only to the extent that such information is
-necessary to install and execute a modified version of the
-Combined Work produced by recombining or relinking the
-Application with a modified version of the Linked Version. (If
-you use option 4d0, the Installation Information must accompany
-the Minimal Corresponding Source and Corresponding Application
-Code. If you use option 4d1, you must provide the Installation
-Information in the manner specified by section 6 of the GNU GPL
-for conveying Corresponding Source.)
-
-5. Combined Libraries.
-
-You may place library facilities that are a work based on the
-Library side by side in a single library together with other library
-facilities that are not Applications and are not covered by this
-License, and convey such a combined library under terms of your
-choice, if you do both of the following:
-
-a) Accompany the combined library with a copy of the same work based
-on the Library, uncombined with any other library facilities,
-conveyed under the terms of this License.
-
-b) Give prominent notice with the combined library that part of it
-is a work based on the Library, and explaining where to find the
-accompanying uncombined form of the same work.
-
-6. Revised Versions of the GNU Lesser General Public License.
-
-The Free Software Foundation may publish revised and/or new versions
-of the GNU Lesser General Public License from time to time. Such new
-versions will be similar in spirit to the present version, but may
-differ in detail to address new problems or concerns.
-
-Each version is given a distinguishing version number. If the
-Library as you received it specifies that a certain numbered version
-of the GNU Lesser General Public License "or any later version"
-applies to it, you have the option of following the terms and
-conditions either of that published version or of any later version
-published by the Free Software Foundation. If the Library as you
-received it does not specify a version number of the GNU Lesser
-General Public License, you may choose any version of the GNU Lesser
-General Public License ever published by the Free Software Foundation.
-
-If the Library as you received it specifies that a proxy can decide
-whether future versions of the GNU Lesser General Public License shall
-apply, that proxy's public statement of acceptance of any version is
-permanent authorization for you to choose that version for the
-Library.
-    </pre>
-    </div>
-    </div>
-
-
 <div>
 <div id="bsd3clause" class="license">
 <pre>                            BSD-3-Clause
@@ -1474,34 +1308,6 @@ to the following restrictions:
 
 
 <div>
-  <div id="png" class="license">
-  <pre>          PNG Reference Library License version 2
-    
-  Copyright (C) 1999-2006 Takeshi Kanno
-  Copyright (C) 2007-2009 Antony Dovgal
-  
-  This software is provided 'as-is', without any express or implied warranty.
-  
-  In no event will the authors be held liable for any damages arising from the 
-  use of this software.
-  
-  Permission is granted to anyone to use this software for any purpose,including 
-  commercial applications, and to alter it and redistribute it freely, subject 
-  to the following restrictions:
-  
-   1. The origin of this software must not be misrepresented; you must not claim 
-      that you wrote the original software. If you use this software in a 
-      product, an acknowledgment in the product documentation would be 
-      appreciated but is not required.
-   2. Altered source versions must be plainly marked as such, and must not be 
-      misrepresented as being the original software.
-   3. This notice may not be removed or altered from any source distribution.
-  </pre>
-  </div>
-  </div>
-
-
-  <div>
     <div id="mozilla" class="license" style="width: 528px">
         <h1 id="mozilla-public-license-version-2.0">Mozilla Public License<br>Version 2.0</h1>
         <h2 id="definitions">1. Definitions</h2>

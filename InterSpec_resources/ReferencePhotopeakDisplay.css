@@ -38,7 +38,7 @@
 
 .RoundMenuIcon.InvertInDark.Wt-btn.RefLinesOptMenu.non-default
 {
-  background-color: red;
+  background-color: var(--interspec-warning-color);
 }
 
 .RefLinesOptions.ToolTabSection.ToolTabTitledColumn {
@@ -53,10 +53,45 @@
 
 .CascadeGammaWarn
 {
-    font-size: smaller;
+    /* width:0 keeps this message OUT of the options column's shrink-to-fit width
+       calc, and min-width:100% then makes it fill (and wrap within) whatever width
+       the checkbox labels give the column - so it never widens the column. */
+    box-sizing: border-box;
+    width: 0;
+    min-width: 100%;
+    font-size: x-small;
     font-style: italic;
+    line-height: 1.1;
+    opacity: 0.85;
+    white-space: normal;
+    overflow-wrap: break-word;
+    word-break: break-word;
+}
+
+/* Compact one-line "Dist:" row under the Cascade Sums checkbox. */
+.CascadeDistRow
+{
+    box-sizing: border-box;
+    max-width: 100%;
+    display: flex;
+    align-items: center;
     margin-left: 20px;
-    width: 100px;
+    gap: 4px;
+    line-height: 1;
+}
+.CascadeDistRow > label
+{
+    font-size: x-small;
+    white-space: nowrap;
+}
+.CascadeDistRow input.CascadeDistEdit
+{
+    width: 48px;
+    font-size: x-small;
+    padding: 0px 2px;
+    height: auto;
+    line-height: 1.2;
+    box-sizing: border-box;
 }
 
 
@@ -106,10 +141,6 @@
     flex-direction: column;
 }
 
-.ReferencePhotopeakDisplay .OtherNucs .OtherNucsHeader {
-  flex: 0 0 content;
-}
-
 .ReferencePhotopeakDisplay .OtherNucs .OtherNucsContent {
   margin-top: 0px;
   flex: 1 0;
@@ -121,7 +152,7 @@
 
 .ReferencePhotopeakDisplay .OtherNucs .OtherNucTypeHeader {
   margin-top: 5px;
-  background: #EEEEEE;
+  background: var(--interspec-header-background);
   text-align: center;
 }
 
@@ -193,6 +224,26 @@
     bottom: 0px;
 }
 
+.RefGammaBottomRow {
+  position: relative;
+  height: 18px;
+}
+
+.RefGammaBottomRow .RefGammaFitSources.LightButton {
+  position: absolute;
+  left: 50%;
+  bottom: 0px;
+  transform: translateX(-50%);
+  
+  height: 18px;
+  font-size: 10px;
+}
+
+.RefGammaBottomRow .RefGammaFitSources button.Wt-btn.LightButton {
+  height: 18px;
+  font-size: 10px;
+}
+
 .RefGammaCsv
 {
   position: absolute;
@@ -209,3 +260,27 @@
 {
   margin-top: 2px;
 }
+
+.simple-dialog.FitSourcesResultDialog
+{
+  max-width: 85vw;
+}
+
+.simple-dialog.FitSourcesResultDialog .body.NonSpecDialogBody
+{
+  padding-bottom: 8px;
+  overflow-y: visible;
+}
+
+.simple-dialog.FitSourcesResultDialog .FitSourcesResultContents
+{
+  overflow-y: visible;
+  max-height: none;
+}
+
+.FitSourcesSummary
+{
+  font-weight: bold;
+  margin-bottom: 8px;
+}
+

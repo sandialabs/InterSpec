@@ -63,6 +63,14 @@ Shielding2DView = function(id, data, options) {
     .attr("height", "100%")
     .style("background-color", "var(--d3spec-background-color, none)");
 
+  // Tints a DRF's icon (a black silhouette; see DrfAppearance) in the theme's axis colour.  Kept
+  //  outside `g`, which every render clears.
+  this.tintId = "s2dDetTint_" + id;
+  var tint = this.svg.append("defs").append("filter").attr("id", this.tintId)
+    .attr("color-interpolation-filters", "sRGB");
+  tint.append("feFlood").attr("class", "detector-tint-flood");
+  tint.append("feComposite").attr("in2", "SourceAlpha").attr("operator", "in");
+
   this.g = this.svg.append("g");
   
   // Set initial data if provided
@@ -75,40 +83,6 @@ Shielding2DView = function(id, data, options) {
 Shielding2DView.prototype.setData = function(data) {
   this.data = data;
   this.processData();
-  
-  // Check if detector distance is more than 4x any outer dimension
-  // If so, automatically uncheck "Show Detector"
-  if (this.processedLayers && this.processedLayers.length > 0) {
-      var maxOuterDim = 0;
-      var geo = data.geometry;
-      
-      // Find the maximum outer dimension
-      for (var i = 0; i < this.processedLayers.length; i++) {
-          var layer = this.processedLayers[i];
-          if (geo === "Spherical") {
-              maxOuterDim = Math.max(maxOuterDim, layer.outerDims[0]);
-          } else if (geo === "CylinderEndOn" || geo === "CylinderSideOn") {
-              maxOuterDim = Math.max(maxOuterDim, layer.outerDims[0]); // radius
-              maxOuterDim = Math.max(maxOuterDim, 2 * layer.outerDims[1]); // full length
-          } else if (geo === "Rectangular") {
-              maxOuterDim = Math.max(maxOuterDim, layer.outerDims[0]); // width
-              maxOuterDim = Math.max(maxOuterDim, layer.outerDims[1]); // height
-              maxOuterDim = Math.max(maxOuterDim, layer.outerDims[2]); // depth
-          }
-      }
-      
-      // Check if detector distance > 4x max outer dimension
-      if (data.distance > 4 * maxOuterDim) {
-          this.showDetector = false;
-          // Update checkbox if container exists and checkbox is found
-          if (this.container) {
-              var chkDet = this.container.querySelector('input[type="checkbox"]');
-              if (chkDet) {
-                  chkDet.checked = false;
-              }
-          }
-      }
-  }
   
   this.render();
 };
@@ -296,11 +270,26 @@ Shielding2DView.prototype.processData = function() {
     maxY: bounds.maxY
   };
   
-  // Store detector info for bounds calculation
+  // Store detector info for bounds calculation.  sourceOffset0 is the in-plane
+  //  off-axis offset (source_offsets[0]); the second offset is out of this 2D
+  //  cross-section plane for every geometry, so it isn't drawn here (see the 3D view).
+  //  A detector more than 4x the shielding's size away would leave the shielding a speck if drawn
+  //  to scale, so it is then drawn at a fixed size beyond a break in the distance axis instead.
+  var maxOuterDim = 0;
+  for (var li = 0; li < layers.length; li++) {
+      var od = layers[li].outerDims;
+      if (data.geometry === "Spherical") maxOuterDim = Math.max(maxOuterDim, od[0]);
+      else if (data.geometry === "Rectangular") maxOuterDim = Math.max(maxOuterDim, od[0], od[1], od[2]);
+      else maxOuterDim = Math.max(maxOuterDim, od[0], 2 * od[1]);  // cylinder radius, full length
+  }
+
   this.detectorInfo = {
     distance: data.distance,
     diameter: (data.detectorDiameter !== undefined) ? data.detectorDiameter : (3.0 * 25.4),
-    geometry: data.geometry
+    geometry: data.geometry,
+    sourceOffset0: (data.sourceOffset0 !== undefined) ? data.sourceOffset0 : 0,
+    shape: Shielding2DView.detectorShape(data),
+    far: (layers.length > 0) && (data.distance > 4 * maxOuterDim)
   };
   
   // Calculate bounds with detector (will be recalculated in render() based on showDetector)
@@ -316,26 +305,83 @@ Shielding2DView.prototype.calculateBounds = function(shieldingBounds, detectorIn
     maxY: shieldingBounds.maxY
   };
   
-  if (includeDetector && detectorInfo) {
+  // A far detector is drawn outside these bounds, at a fixed size (see render()).
+  if (includeDetector && detectorInfo && !detectorInfo.far) {
     var detDist = detectorInfo.distance;
-    var detDiam = detectorInfo.diameter;
-    var detRad = detDiam / 2.0;
-    var detLen = detDiam; 
-    
+    var off = detectorInfo.sourceOffset0 || 0;  // in-plane off-axis offset
+    var lo = detectorInfo.shape.lo, hi = detectorInfo.shape.hi;  // detector frame, see detectorShape
+
     if (detectorInfo.geometry === "Spherical") {
-        // Top (-Y)
-        bounds.minY = Math.min(bounds.minY, -detDist - detLen);
-        bounds.maxX = Math.max(bounds.maxX, detRad);
-        bounds.minX = Math.min(bounds.minX, -detRad);
+        // Detector is above the source, looking down (line of sight = -Y); offset shifts it in X.
+        bounds.minX = Math.min(bounds.minX, off + lo[1]);
+        bounds.maxX = Math.max(bounds.maxX, off + hi[1]);
+        bounds.minY = Math.min(bounds.minY, -detDist - hi[0]);
+        bounds.maxY = Math.max(bounds.maxY, -detDist - lo[0]);
     } else {
-        // Right (+X)
-        bounds.maxX = Math.max(bounds.maxX, detDist + detLen);
-        bounds.maxY = Math.max(bounds.maxY, detRad);
-        bounds.minY = Math.min(bounds.minY, -detRad);
+        // Detector is to the right (line of sight = +X); offset shifts it in -Y.
+        bounds.minX = Math.min(bounds.minX, detDist + lo[0]);
+        bounds.maxX = Math.max(bounds.maxX, detDist + hi[0]);
+        bounds.minY = Math.min(bounds.minY, -off + lo[1]);
+        bounds.maxY = Math.max(bounds.maxY, -off + hi[1]);
     }
   }
   
   return bounds;
+};
+
+// The detector in its own frame - millimetres, origin at the centre of the detector face, +x into
+//  the detector (away from the source), +y toward the instrument's bottom (SVG's y is down) - which
+//  is the frame of a DRF's icon (see DrfAppearance).  Returns what to draw, and its box `lo`/`hi`:
+//  the icon, the crystal and its layers in cross-section, or (with neither) a box as long as the
+//  DRF is wide.
+Shielding2DView.detectorShape = function(data) {
+  var shape = { icon: null, regions: [], box: null };
+  var lo = [Infinity, Infinity], hi = [-Infinity, -Infinity];
+  function grow(x, y) {
+    lo[0] = Math.min(lo[0], x); hi[0] = Math.max(hi[0], x);
+    lo[1] = Math.min(lo[1], y); hi[1] = Math.max(hi[1], y);
+  }
+  function path(pts) {
+    return "M" + pts.map(function(p) { return p[0] + "," + p[1]; }).join("L") + "Z";
+  }
+  function flip(pts) { return pts.map(function(p) { return [p[0], -p[1]]; }); }
+
+  var icon = data.detectorIcon;
+  if (icon && icon.uri && icon.viewBox && (icon.viewBox.length === 4)) {
+    var vb = icon.viewBox;
+    shape.icon = { uri: icon.uri, x: vb[0], y: vb[1], w: vb[2], h: vb[3] };
+    grow(vb[0], vb[1]);
+    grow(vb[0] + vb[2], vb[1] + vb[3]);
+  }
+
+  // Polycone profiles [z, rmin, rmax] (cm) in the crystal frame, whose face is `endcapOffset`
+  //  behind the detector face; a box crystal (and each layer) is `boxDy` taller than it is wide.
+  var det = data.detector;
+  if (det && det.regions) {
+    var ec = det.endcapOffset || 0, dy = det.box ? (det.boxDy || 0) : 0;
+    det.regions.forEach(function(region) {
+      var prof = region.profile;
+      if (!prof || prof.length < 2) return;
+      var outer = prof.map(function(p) { return [10*(p[0] + ec), 10*(p[2] + dy)]; });
+      var inner = prof.map(function(p) { return [10*(p[0] + ec), (p[1] > 0) ? 10*(p[1] + dy) : 0]; });
+      var solid = prof.every(function(p) { return p[1] <= 0; });
+      var d = solid ? path(flip(outer).concat(outer.slice().reverse()))  // top edge out, bottom back
+                    : path(flip(outer).concat(flip(inner).reverse())) + path(outer.concat(inner.slice().reverse()));
+      outer.forEach(function(p) { grow(p[0], -p[1]); grow(p[0], p[1]); });
+      shape.regions.push({ kind: region.kind, d: d });
+    });
+  }
+
+  if (!shape.icon && !shape.regions.length) {
+    var diam = (data.detectorDiameter !== undefined) ? data.detectorDiameter : (3.0 * 25.4);
+    shape.box = { len: diam, diam: diam };
+    grow(0, -diam/2);
+    grow(diam, diam/2);
+  }
+
+  shape.lo = lo;
+  shape.hi = hi;
+  return shape;
 };
 
 // Render the graphic
@@ -354,11 +400,16 @@ Shielding2DView.prototype.render = function() {
   // Clear previous render
   this.g.selectAll("*").remove();
   
-  // Get container dimensions
+  // Drawing dimensions come from the SVG element itself, not the outer .Shielding2DView
+  //  container.  These differ on narrow screens where the controls stack above the SVG
+  //  (the SVG then gets the remaining flex height); measuring the SVG keeps scale/centering
+  //  correct in both the overlay (wide) and stacked (narrow) layouts.  `container` is still
+  //  used below for tooltip page-coordinate math.
   var container = this.svg.node().parentElement;
-  var width = container.clientWidth;
-  var height = container.clientHeight;
-  
+  var svgNode = this.svg.node();
+  var width = svgNode.clientWidth || container.clientWidth;
+  var height = svgNode.clientHeight || container.clientHeight;
+
   // Helper function to position tooltip within viewport
   function positionTooltip(tooltip, eventX, eventY, width, height) {
       var tooltipWidth = 200; // Approximate tooltip width
@@ -401,26 +452,32 @@ Shielding2DView.prototype.render = function() {
   function formatLength(length_mm, maxDecimals) {
       if (maxDecimals === undefined) maxDecimals = 2;
       if (length_mm === 0) return "0.00 mm";
-      
+
+      // Work in magnitude so negative values (e.g. off-axis offsets) pick the right
+      //  unit; re-apply the sign to the formatted number.
+      var sign = (length_mm < 0) ? "-" : "";
+      var mag = Math.abs(length_mm);
+      var fmt = function(v){ return sign + d3.format("." + maxDecimals + "f")(v); };
+
       // Convert mm to base units for comparison
-      var length_nm = length_mm * 1e6;
-      var length_um = length_mm * 1e3;
-      var length_cm = length_mm / 10;
-      var length_m = length_mm / 1000;
-      var length_km = length_mm / 1e6;
-      
+      var length_nm = mag * 1e6;
+      var length_um = mag * 1e3;
+      var length_cm = mag / 10;
+      var length_m = mag / 1000;
+      var length_km = mag / 1e6;
+
       if (length_nm < 1000) {
-          return d3.format("." + maxDecimals + "f")(length_nm) + " nm";
+          return fmt(length_nm) + " nm";
       } else if (length_um < 1000) {
-          return d3.format("." + maxDecimals + "f")(length_um) + " um";
-      } else if (length_mm < 10) {
-          return d3.format("." + maxDecimals + "f")(length_mm) + " mm";
+          return fmt(length_um) + " um";
+      } else if (mag < 10) {
+          return fmt(mag) + " mm";
       } else if (length_cm < 100) {
-          return d3.format("." + maxDecimals + "f")(length_cm) + " cm";
+          return fmt(length_cm) + " cm";
       } else if (length_m < 1000) {
-          return d3.format("." + maxDecimals + "f")(length_m) + " m";
+          return fmt(length_m) + " m";
       } else {
-          return d3.format("." + maxDecimals + "f")(length_km) + " km";
+          return fmt(length_km) + " km";
       }
   }
   
@@ -454,29 +511,64 @@ Shielding2DView.prototype.render = function() {
   var padRight = self.options.padding.right;
   var padBottom = self.options.padding.bottom;
   var padLeft = self.options.padding.left;
-  
-  var availableW = width - padLeft - padRight;
+
+  // Labels are drawn to the right of the geometry (at scaleX(shieldingMaxX)+20, then text),
+  //  and the detector/offset text can stick out past the geometry too.  None of that is in
+  //  `bounds`, so reserve a right-side band for it; otherwise the scale-to-fit centers only
+  //  the geometry and the labels/right text overflow the (narrow) container.
+  var labelReserve = self.estimateLabelBandWidth();   // px (0 when labels hidden)
+
+  // On a narrow container don't let the label band swallow the drawing: cap the reserve so
+  //  at least ~45% of the usable width is left for the geometry; labels then shrink-to-fit
+  //  against the right edge.
+  var usableW = width - padLeft - padRight;
+  if (usableW < 1) usableW = 1;
+  if (labelReserve > usableW * 0.55) labelReserve = usableW * 0.55;
+
+  var availableW = usableW - labelReserve;
   var availableH = height - padTop - padBottom;
-  
+  if (availableW < 1) availableW = 1;
+
+  // A far detector (see processData) gets a fixed-size spot beyond a stretch of broken axis: to the
+  //  right of the labels, or above the source for Spherical.  `k` is its px per mm.
+  var isSpherical = (data.geometry === "Spherical");
+  var detShape = (self.showDetector && self.detectorInfo) ? self.detectorInfo.shape : null;
+  var farDet = null;
+  if (detShape && self.detectorInfo.far) {
+      var farGapPx = 60;
+      var lenMm = detShape.hi[0] - detShape.lo[0], wideMm = detShape.hi[1] - detShape.lo[1];
+      var acrossPx = Math.max(40, Math.min(120, 0.35 * (isSpherical ? usableW : availableH)));
+      var k = acrossPx / wideMm;
+      var alongMax = 0.3 * (isSpherical ? availableH : usableW);
+      if (k * lenMm > alongMax) k = alongMax / lenMm;
+      farDet = { k: k, gap: farGapPx, along: k * lenMm };
+      if (isSpherical) availableH -= (farGapPx + farDet.along);
+      else availableW -= (farGapPx + farDet.along);
+      if (availableW < 1) availableW = 1;
+      if (availableH < 1) availableH = 1;
+  }
+
   var contentW = bounds.maxX - bounds.minX;
   var contentH = bounds.maxY - bounds.minY;
-  
+
   if (contentW <= 0) contentW = 1;
   if (contentH <= 0) contentH = 1;
-  
+
   var scaleX = availableW / contentW;
   var scaleY = availableH / contentH;
   var scale = Math.min(scaleX, scaleY);
-  
+
   if (scale <= 0) scale = 1;
-  
+
   var cx = (bounds.minX + bounds.maxX) / 2;
   var cy = (bounds.minY + bounds.maxY) / 2;
-  
-  // Store scale for manual coordinate scaling
+
+  // Store scale for manual coordinate scaling.  Center the geometry within the left region
+  //  [padLeft, padLeft+availableW]; the reserved band on the right holds the labels.
   this.currentScale = scale;
-  this.currentTx = (width / 2) - cx * scale;
-  this.currentTy = (height / 2) - cy * scale;
+  this.currentTx = padLeft + (availableW / 2) - cx * scale;
+  this.currentTy = (farDet && isSpherical) ? (height - padBottom - (availableH / 2) - cy * scale)
+                                           : ((height / 2) - cy * scale);
   
   // Helper functions to scale coordinates
   var scaleCoord = function(x) { return x * scale; };
@@ -756,7 +848,7 @@ Shielding2DView.prototype.render = function() {
           .attr("cy", scaleY(0))
           .attr("r", 3) // Fixed pixel radius
           .attr("fill", "red")
-          .attr("stroke", "black")
+          .attr("stroke", "var(--d3spec-axis-color, black)")
           .style("stroke-width", "1px") // Fixed pixel width
           .style("cursor", "pointer");
       
@@ -1034,61 +1126,144 @@ Shielding2DView.prototype.render = function() {
   }
   
   // Detector
-  if (self.showDetector) {
+  if (self.showDetector && detShape) {
       var detDist = data.distance;
-      var detDiam = (data.detectorDiameter !== undefined) ? data.detectorDiameter : (3.0 * 25.4);
-      var detRad = detDiam / 2.0;
-      var detLen = detDiam; 
       var detGroup = this.g.append("g").attr("class", "detector-group");
 
-      if (data.geometry === "Spherical") {
-          // Top (-Y) - scale coordinates
-          detGroup.append("rect")
-              .attr("class", "detector-shape detector-rect")
-              .attr("x", scaleX(-detRad))
-              .attr("y", scaleY(-detDist - detLen))
-              .attr("width", scaleX(detDiam))
-              .attr("height", scaleY(detLen))
-              .attr("fill", "#ccc")
-              .attr("stroke", "var(--d3spec-axis-color, black)")
-              .style("stroke-width", "1px"); // Fixed pixel width
-              
+      // In-plane off-axis offset (source_offsets[0]).  The second offset is out of
+      //  this cross-section plane for every geometry, so it isn't shown in 2D.
+      var off0 = (data.sourceOffset0 !== undefined) ? data.sourceOffset0 : 0;
+      var dlo = detShape.lo, dhi = detShape.hi;
+
+      // Where the detector face goes (in this.g's px), and the detector's px per mm.  To scale, the
+      //  face is at its distance (offset sideways by off0); far, it is at a fixed spot beyond the
+      //  shielding's labels (or above the source), on axis.  Spherical has the detector above the
+      //  source looking down, so its frame is turned -90 degrees.
+      var faceX, faceY, detK = farDet ? farDet.k : scale;
+      if (!farDet) {
+          faceX = isSpherical ? scaleX(off0) : scaleX(detDist);
+          faceY = isSpherical ? scaleY(-detDist) : scaleY(-off0);
+      } else if (isSpherical) {
+          faceX = 0;
+          faceY = padTop + detK * dhi[0] - this.currentTy;
+      } else {
+          faceX = padLeft + availableW + labelReserve + farDet.gap - detK * dlo[0] - this.currentTx;
+          faceY = 0;
+      }
+      // The face's distance as drawn (mm, along the axis) - what the hover guides measure to.
+      var drawnDist = isSpherical ? (-faceY / scale) : (faceX / scale);
+
+      var placement = "translate(" + faceX + "," + faceY + ") rotate(" + (isSpherical ? -90 : 0) + ")";
+
+      if (detShape.icon) {
+          // Sized in px rather than through the scale below: an icon's own CSS (e.g., hiding its
+          //  labels when drawn small) sees the size it is drawn at only this way.
+          var ic = detShape.icon;
+          detGroup.append("g").attr("transform", placement)
+            .append("image").attr("class", "detector-icon")
+              .attr("x", detK * ic.x).attr("y", detK * ic.y).attr("width", detK * ic.w).attr("height", detK * ic.h)
+              .attr("preserveAspectRatio", "none")
+              .attr("href", ic.uri).attr("xlink:href", ic.uri)
+              .attr("filter", "url(#" + self.tintId + ")");
+      }
+
+      var body = detGroup.append("g").attr("class", "detector-body")
+          .attr("transform", placement + " scale(" + detK + ")");
+
+      // The crystal and its layers, coloured as in the 3D view
+      var kindFill = { crystal: "rgb(115,168,230)", dead: "rgba(77,107,153,0.55)",
+                       layer: "rgba(150,155,165,0.45)", collimator: "rgba(77,79,87,0.6)" };
+      detShape.regions.forEach(function(region) {
+          body.append("path").attr("class", "detector-region")
+              .attr("d", region.d)
+              .attr("fill", kindFill[region.kind] || "rgba(150,150,150,0.4)");
+      });
+
+      // What the hover guides hang off: the plain box itself, else an invisible box around it all.
+      var hit = body.append("rect").attr("class", "detector-shape detector-rect")
+          .attr("x", dlo[0]).attr("y", dlo[1]).attr("width", dhi[0] - dlo[0]).attr("height", dhi[1] - dlo[1])
+          .attr("vector-effect", "non-scaling-stroke")
+          .style("stroke-width", "1px"); // Fixed pixel width
+      if (detShape.box) {
+          hit.attr("fill", "#ccc").attr("stroke", "var(--d3spec-axis-color, black)")
+             .attr("data-base-stroke", "var(--d3spec-axis-color, black)");
+
+          var boxCx = isSpherical ? faceX : (faceX + 0.5 * detK * detShape.box.len);
+          var boxCy = isSpherical ? (faceY - 0.5 * detK * detShape.box.len) : faceY;
           detGroup.append("text")
-              .attr("x", scaleX(0))
-              .attr("y", scaleY(-detDist - detLen/2))
+              .attr("x", boxCx)
+              .attr("y", boxCy)
               .attr("text-anchor", "middle")
               .attr("dy", "0.3em")
               .text("Detector")
-              .style("font-size", Math.min(scaleX(detDiam/4), scaleY(detLen/4), 12) + "px") // Scale with box size, but ensure it fits
-              .attr("fill", "black")
+              .style("font-size", Math.min(detK * detShape.box.diam / 4, 12) + "px") // Scale with box size, but ensure it fits
+              .attr("fill", "var(--d3spec-text-color, black)")
               .style("pointer-events", "none");
       } else {
-          // Right (+X) - scale coordinates
-          detGroup.append("rect")
-              .attr("class", "detector-shape detector-rect")
-              .attr("x", scaleX(detDist))
-              .attr("y", scaleY(-detRad))
-              .attr("width", scaleX(detLen))
-              .attr("height", scaleY(detDiam))
-              .attr("fill", "#ccc")
-              .attr("stroke", "var(--d3spec-axis-color, black)")
-              .style("stroke-width", "1px"); // Fixed pixel width
-
-          detGroup.append("text")
-              .attr("x", scaleX(detDist + detLen/2))
-              .attr("y", scaleY(0))
-              .attr("text-anchor", "middle")
-              .attr("dy", "0.3em")
-              .text("Detector")
-              .style("font-size", Math.min(scaleX(detLen/4), scaleY(detDiam/4), 12) + "px") // Scale with box size, but ensure it fits
-              .attr("fill", "black")
-              .style("pointer-events", "none");
+          hit.attr("fill", "transparent").attr("stroke", "none").attr("data-base-stroke", "none");
       }
-      
+
+      if (farDet) {
+          // The broken stretch of axis from the shielding to the detector, with the true distance.
+          var shieldEdge = isSpherical ? scaleY(self.processedBoundsShieldingOnly.minY)
+                                       : scaleX(self.processedBoundsShieldingOnly.maxX);
+          var detEdge = isSpherical ? (faceY - detK * dlo[0]) : (faceX + detK * dlo[0]);
+          var brk = isSpherical ? (detEdge + 0.5 * farDet.gap) : (detEdge - 0.5 * farDet.gap);
+          var axisColor = "var(--d3spec-axis-color, black)";
+          var line = function(x1, y1, x2, y2, width) {
+              return detGroup.append("line").attr("class", "detector-far-axis")
+                  .attr("x1", x1).attr("y1", y1).attr("x2", x2).attr("y2", y2)
+                  .attr("stroke", axisColor).style("stroke-width", width);
+          };
+          if (isSpherical) {
+              line(0, shieldEdge, 0, brk + 4, "1px");
+              line(0, brk - 4, 0, detEdge, "1px");
+              line(-6, brk + 1, 6, brk + 7, "1.5px");    // the break: two parallel slashes
+              line(-6, brk - 7, 6, brk - 1, "1.5px");
+          } else {
+              line(shieldEdge, 0, brk - 4, 0, "1px");
+              line(brk + 4, 0, detEdge, 0, "1px");
+              line(brk - 7, 6, brk - 1, -6, "1.5px");
+              line(brk + 1, 6, brk + 7, -6, "1.5px");
+          }
+          detGroup.append("text").attr("class", "detector-far-label")
+              .attr("x", isSpherical ? 10 : brk).attr("y", isSpherical ? brk : -10)
+              .attr("text-anchor", isSpherical ? "start" : "middle")
+              .attr("dy", isSpherical ? "0.3em" : "0")
+              .text(formatLength(detDist, 1) + (Math.abs(off0) > 1e-6 ? (", offset " + formatLength(off0, 1)) : ""))
+              .style("font-size", "11px")
+              .attr("fill", "var(--d3spec-text-color, black)")
+              .style("pointer-events", "none");
+      } else if (Math.abs(off0) > 1e-6) {
+          // Dashed indicator from the on-axis point to the offset detector center.
+          if (isSpherical) {
+              detGroup.append("line").attr("class", "offset-indicator")
+                  .attr("x1", scaleX(0)).attr("y1", scaleY(-detDist))
+                  .attr("x2", scaleX(off0)).attr("y2", scaleY(-detDist))
+                  .attr("stroke", "orange").style("stroke-width", "1.5px").style("stroke-dasharray", "4,3");
+              detGroup.append("text").attr("class", "offset-label")
+                  .attr("x", scaleX(off0/2)).attr("y", scaleY(-detDist)).attr("dy", "-0.4em")
+                  .attr("text-anchor", "middle")
+                  .text("Offset: " + formatLength(off0, 1))
+                  .style("font-size", "11px").attr("fill", "orange").style("pointer-events", "none");
+          } else {
+              detGroup.append("line").attr("class", "offset-indicator")
+                  .attr("x1", scaleX(detDist)).attr("y1", scaleY(0))
+                  .attr("x2", scaleX(detDist)).attr("y2", scaleY(-off0))
+                  .attr("stroke", "orange").style("stroke-width", "1.5px").style("stroke-dasharray", "4,3");
+              detGroup.append("text").attr("class", "offset-label")
+                  .attr("x", scaleX(detDist)).attr("y", scaleY(-off0/2)).attr("dx", "0.4em")
+                  .attr("text-anchor", "start")
+                  .text("Offset: " + formatLength(off0, 1))
+                  .style("font-size", "11px").attr("fill", "orange").style("pointer-events", "none");
+          }
+      }
+
       // Interaction
       detGroup.selectAll(".detector-shape")
           .on("mouseover", function() {
                d3.select(this).attr("stroke", "orange").style("stroke-width", "3px"); // Fixed pixel width
+               // (vector-effect keeps it 3px inside the scaled detector group)
                
                // Find Outer Shielding Dimension
                var outerDim = 0;
@@ -1097,30 +1272,30 @@ Shielding2DView.prototype.render = function() {
                        if (data.geometry === "Spherical") outerDim = Math.max(outerDim, l.outerDims[0]);
                        else if (data.geometry === "CylinderSideOn") outerDim = Math.max(outerDim, l.outerDims[0]);
                        else if (data.geometry === "CylinderEndOn") outerDim = Math.max(outerDim, l.outerDims[1]);
-                       else if (data.geometry === "Rectangular") outerDim = Math.max(outerDim, l.outerDims[1]);
+                       else if (data.geometry === "Rectangular") outerDim = Math.max(outerDim, l.outerDims[2]);  // half-depth, along the line of sight
                    });
                }
                
                var pFace = {x:0, y:0}, pCenter = {x:0, y:0}, pSurf = {x:0, y:0};
                
                if (data.geometry === "Spherical") {
-                   pFace = {x:0, y:-detDist};
+                   pFace = {x:0, y:-drawnDist};
                    pCenter = {x:0, y:0};
                    pSurf = {x:0, y:-outerDim};
                    
                    self.g.append("line").attr("class", "guide-line")
-                      .attr("x1", scaleX(-10)).attr("y1", scaleY(-outerDim))
-                      .attr("x2", scaleX(10)).attr("y2", scaleY(-outerDim))
+                      .attr("x1", -10).attr("y1", scaleY(-outerDim))
+                      .attr("x2", 10).attr("y2", scaleY(-outerDim))
                       .attr("stroke", "orange").style("stroke-width", "2px"); // Fixed pixel width
                       
                } else {
-                   pFace = {x:detDist, y:0};
+                   pFace = {x:drawnDist, y:0};
                    pCenter = {x:0, y:0};
                    pSurf = {x:outerDim, y:0};
                    
                    self.g.append("line").attr("class", "guide-line")
-                      .attr("x1", scaleX(outerDim)).attr("y1", scaleY(-10))
-                      .attr("x2", scaleX(outerDim)).attr("y2", scaleY(10))
+                      .attr("x1", scaleX(outerDim)).attr("y1", -10)
+                      .attr("x2", scaleX(outerDim)).attr("y2", 10)
                       .attr("stroke", "orange").style("stroke-width", "2px"); // Fixed pixel width
                }
                
@@ -1135,11 +1310,11 @@ Shielding2DView.prototype.render = function() {
                var pTxtC = {}, pTxtS = {};
                
                if (data.geometry === "Spherical") {
-                    pTxtC = { x: scaleX(txtOff), y: scaleY((pFace.y + pCenter.y)/2) };
-                    pTxtS = { x: scaleX(-txtOff), y: scaleY((pFace.y + pSurf.y)/2) };
+                    pTxtC = { x: txtOff, y: scaleY((pFace.y + pCenter.y)/2) };
+                    pTxtS = { x: -txtOff, y: scaleY((pFace.y + pSurf.y)/2) };
                } else {
-                    pTxtC = { x: scaleX((pFace.x + pCenter.x)/2), y: scaleY(-txtOff) };
-                    pTxtS = { x: scaleX((pFace.x + pSurf.x)/2), y: scaleY(txtOff) };
+                    pTxtC = { x: scaleX((pFace.x + pCenter.x)/2), y: -txtOff };
+                    pTxtS = { x: scaleX((pFace.x + pSurf.x)/2), y: txtOff };
                }
 
                var anchorC = (data.geometry === "Spherical") ? "start" : "middle";
@@ -1160,7 +1335,7 @@ Shielding2DView.prototype.render = function() {
                   .style("font-size", "11px").attr("fill", "orange"); // Fixed pixel font size
           })
           .on("mouseout", function() {
-               d3.select(this).attr("stroke", "var(--d3spec-axis-color, black)").style("stroke-width", "1px"); // Fixed pixel width
+               d3.select(this).attr("stroke", d3.select(this).attr("data-base-stroke")).style("stroke-width", "1px"); // Fixed pixel width
                self.g.selectAll(".guide-line").remove();
                self.g.selectAll(".guide-text").remove();
           });
@@ -1284,6 +1459,42 @@ Shielding2DView.prototype.render = function() {
               .text("Height");
       }
   }
+};
+
+// Estimate the pixel width of the right-side label band (longest material/density/OD line
+//  across all layers).  Used by render() to reserve room so labels aren't clipped and the
+//  geometry is centered in the remaining space.  Returns 0 when labels are hidden.
+//  This is an estimate (no DOM measurement) sized for the fixed 12px label font; render()
+//  caps it so it can never swallow the whole drawing on a narrow screen.
+Shielding2DView.prototype.estimateLabelBandWidth = function() {
+  if (!this.showLabels || !this.processedLayers || this.processedLayers.length === 0)
+    return 0;
+
+  var geo = this.data ? this.data.geometry : "";
+
+  // Rough mm->display string length without unit juggling: longest labels come from large
+  //  outer dimensions, so use a generous fixed estimate per number ("1234.5 cm" ~ 8 chars).
+  var numChars = 9;
+
+  var maxChars = 0;
+  for (var i = 0; i < this.processedLayers.length; i++) {
+    var layer = this.processedLayers[i];
+    var name = (layer.data && layer.data.material) ? layer.data.material : "";
+
+    // Density / AN-AD line, e.g. "AN=26.0, AD=12.3 g/cm2" or "ρ=7.87 g/cm3".
+    var line2 = layer.isGeneric ? (8 + numChars + 6) : (3 + numChars + 6);
+
+    // OD line: one number for spherical, two for cylinders, three for rectangular, plus a
+    //  prefix like "OD(WxHxD)=" and " x " separators.
+    var nNums = (geo === "Spherical") ? 1 : (geo === "Rectangular") ? 3 : 2;
+    var line3 = 10 + nNums * numChars + (nNums - 1) * 3;
+
+    maxChars = Math.max(maxChars, name.length, line2, line3);
+  }
+
+  // ~6.6 px per char at the 12px sans-serif label font, plus the 20px connector offset and
+  //  a small right gutter so text doesn't touch the edge.
+  return 20 + Math.ceil(maxChars * 6.6) + 6;
 };
 
 // Handle resize

@@ -177,10 +177,14 @@
       the option to background-subtract your background peaks from the foreground peaks.
     </p>
     <p>
-      The &quot;Activity/Shielding Fit&quot;, detector response function, &quot;Isotopics from peaks&quot;, 
-      &quot;Isotopics by nuclides&quot;, and a few other tools states are associated with the foreground spectrum 
-      file in memory.  That is, if you change which sample numbers are displayed as foreground in a spectrum
-      file, these tools states will not be changed.
+      The detector response function is associated with the foreground spectrum file, so it does not change if
+      you change which sample numbers are displayed as foreground.<br />
+      The setups of the &quot;Activity/Shielding Fit&quot;, &quot;Isotopics from peaks&quot;, and
+      &quot;Isotopics by nuclides&quot; tools are associated with the foreground <em>sample numbers</em>, similar
+      to peaks: when you change or fit a setup, it is saved for the displayed foreground sample numbers.
+      Sample numbers you have not yet worked on start from the setup you most recently used in that file, and
+      only get a setup of their own once you change something, or perform a fit, for them - so going back to the
+      original sample numbers brings back the original setup.
     </p>
     <p>These peak associations with <em>sample numbers</em>, as well as energy calibrations, will be preserved
       if you export a spectrum file in the <code>N42-2012</code> format; the various tool states will also be
@@ -431,6 +435,10 @@
         <td></td>
       </tr>
       <tr>
+        <td>ASC - GADRAS</td>
+        <td>The text equivalent of PCF files.</td>
+      </tr>
+      <tr>
         <td>CNF - Mirion</td>
         <td></td>
       </tr>
@@ -491,7 +499,7 @@
   <p>
     <code>InterSpec</code> can export spectra to the following formats: <code>N42-2012</code>, 
     <code>N42-2006</code>, <code>CHN</code>, <code>IAEA</code>, <code>SPE</code>, <code>CSV</code>, 
-    <code>TXT</code>, <code>PCF</code>, <code>CNF</code>, <code>SPC</code> (floating-point, integer, and ascii),
+    <code>TXT</code>, <code>PCF</code>, <code>ASC</code> (GADRAS text), <code>CNF</code>, <code>SPC</code> (floating-point, integer, and ascii),
      <code>TKA</code>, <code>EXPLORANIUM GR-130/135</code>, self-contained HTML file, QR-codes, and 
      <code>raddata://</code> URIs 
      (see <a target="_blank" href="https://sandialabs.github.io/InterSpec/tutorials/references/spectrum_in_a_qr_code_uur_latest.pdf">here</a>).
@@ -539,7 +547,8 @@
     response (at least for energies above around or above a couple hundred keV, lower energies would likely
     have larger errors).  
     But also please note that for very near measurements (i.e., sample less than ~10 cm from detector) cascade summing can become significant, leading 
-    to errors of up to 30% or so, just from this effect, which <code>InterSpec</code> does not currently account for.
+    to errors of up to 30% or so, just from this effect; the Activity/Shielding fit can correct for it (see the
+    &quot;Cascade summing&quot; FAQ).
   </p>
   </message>
 
@@ -768,12 +777,14 @@
 
   <message id="how-sum-peaks-handled" title="How are sum-peaks handled?">
     <p>
-    When fitting for activity, sum peaks (either random sum, or true-coincidence) are not currently
-    accounted for.
+    When fitting for activity, true-coincidence (a.k.a. cascade) summing is corrected for when the
+    &quot;Cascade summing corr.&quot; option of the Activity/Shielding fit is checked (see the
+    &quot;Cascade summing&quot; FAQ), and random (pile-up) summing when the &quot;Random summing corr.&quot;
+    option is; the resolving time random summing needs is fit from peaks marked as sum peaks in the
+    Peak Manager (e.g., &quot;Cs137 661.66+661.66 keV&quot;), or entered.
     </p>
-    <p> If this might be a problem, it is recommended to move the sample 10 cm or greater from the detector
-      where true-coincidence (a.k.a. cascade) summing becomes negligible, and/or to reduce dead-time for
-      random summing.
+    <p> If summing might be a problem, moving the sample 10 cm or greater from the detector makes
+      cascade summing negligible, and reducing dead-time reduces random summing.
     </p>
     <p> The &quot;Reference Photopeak&quot; tab does offer the option to show cascade sums, to help 
       detect these issues; see the circled options below:
@@ -848,9 +859,22 @@
 
   <message id="cascade-summing" title="Cascade summing">
     <p>
-    <code>InterSpec</code> does not currently account for cascade (e.g., true-coincidence) summing 
-    when fitting activities.  If these effects might become significant, it is recommended to 
-    measure the sample at 10 cm, or greater, from the detector, if possible.
+    The Activity/Shielding fit corrects for cascade (e.g., true-coincidence) summing when its
+    &quot;Cascade summing corr.&quot; option is checked.  This needs the detector response to have
+    total-efficiency information, e.g., from a Monte-Carlo characterization of the detector.
+    For volumetric sources the correction is applied throughout the source volume.
+    </p>
+    <p>
+    A fixed-geometry detector response only supports the correction if it was made with the
+    &quot;Create MC Eff&quot; link of the Activity/Shielding fit.  For a volumetric source it then uses
+    efficiencies averaged over the source, which under-corrects summing for thick samples right
+    at the detector (roughly 1-3% low activity for Co-60 in a several-cm thick sample on the endcap).
+    Fixed-geometry responses made from calibration-source measurements have the calibration
+    nuclide's own summing built into their efficiency curve.
+    </p>
+    <p>
+    Where possible, measuring the sample at 10 cm, or greater, from the detector makes these
+    effects negligible.
     </p>
     <p> The &quot;Reference Photopeak&quot; tab does offer the option to show cascade sums, to help 
       detect these issues; see the circled options below:
@@ -865,7 +889,7 @@
     All this information is accessed via the <code>SandiaDecay</code> 
     (<a target="_blank" href="https://github.com/sandialabs/SandiaDecay">https://github.com/sandialabs/SandiaDecay</a>)
     library.
-    Gamma/x-ray cross-sections also come from ENSDF.<br />
+    Gamma/x-ray attenuation cross-sections come from the EPICS2023 Evaluated Photon Data Library (EPDL), via the CeeLo library.<br />
     Reaction data comes from various places, including 
     &quot;<em>Atlas of Gamma-Ray Spectra from the Inelastic Scattering of Reactor Fast Neutrons</em>&quot; (A.M. Demidov <i>et al.</i>), 
     and the &quot;<em>IAEA Prompt Gamma Activation Analysis (PGAA) database</em>&quot;.
@@ -1141,7 +1165,7 @@
   </message>
 
   <message id="how-compile" title="How to compile &lt;code&gt;InterSpec&lt;/code&gt; from source">
-    The <a target="_blank" href="https://github.com/sandialabs/InterSpec/tree/master/target/patches">InterSpec/target/patches</a> 
+    The <a target="_blank" href="https://github.com/sandialabs/InterSpec/tree/master/target/dep_build">InterSpec/target/dep_build</a> 
     directory in the code (available at <a target="_blank" href="https://github.com/sandialabs/InterSpec">https://github.com/sandialabs/InterSpec</a>)
     provides instructions for this.
   </message>
@@ -1205,7 +1229,7 @@
   <message id="max-file-size" title="Maximum file size that can be opened">
     By default the largest spectrum file that can be opened in the Windows version of <code>InterSpec</code>
     is 512 MB.  However, if you need to open a larger file you can edit the &quot;max-memory-request-size&quot;
-    element of the <code>InterSpec\data\config\wt_config_wx.xml</code> file, to increase this
+    element of the <code>InterSpec\data\config\wt_config_desktop.xml</code> file, to increase this
     (there isn't really a hard limit on the size, but the parsing is done in-memory, so really large
     files will eat up your ram).<br />
     You could also try compressing the file into a zip file, and if that is below 512 MB, you can then open it in 
@@ -1218,7 +1242,13 @@
       <ul>
         <li>DRFs created using the &quot;Make Detector Response&quot;, in <code>CSV</code>, <code>XML</code>, <code>URI</code>, or <code>QR-code</code> form</li>
         <li>From <a target="_blank" href="https://rsicc.ornl.gov/PackageDetail.aspx?p=GADRAS-DRF-18.8.13&amp;id=P00610&amp;cpu=PCX86&amp;v=04&amp;t=Gamma%20Detector%20Response%20and%20Analysis%20Software–Detector%20Response%20Function.">GADRAS-DRF</a></li>
-        <li>In a couple <code>CSV</code>/<code>TSV</code> formats</li>
+        <li>In a couple <code>CSV</code>/<code>TSV</code> formats
+          <ul>
+            <li>Files with a variant of at least &quot;Energy&quot; and &quot;Efficiency&quot; header column</li>
+            <li>See <code>data/common_drfs.tsv</code> for a format that holds multiple detectors</li>
+          </ul>
+        </li>
+        <li><code>.outx</code> files produced by <a target="_blank" href="https://www.angle.me">Angle</a></li>
         <li><code>.ECC</code> files produced by
           <a target="_blank" href="https://www.mirion.com/products/technologies/spectroscopy-scientific-analysis/gamma-spectroscopy/gamma-spectroscopy-software/lab-applications/s573-isocs-calibration-software">Mirion ISOCS</a>
         </li>
@@ -1233,6 +1263,82 @@
     ...
   </message>
 -->
+  <message id="customize-ref-photopeak-sources" title="Adding your own sources to the Reference Photopeak tab">
+    <p>
+      The list of sources you can enter on the &quot;<b>Reference Photopeak</b>&quot; tab
+      is not limited to the built-in nuclides, x-rays, and reactions.  <code>InterSpec</code>
+      ships with a file
+      <a target="_blank" href="https://github.com/sandialabs/InterSpec/blob/master/data/add_ref_line.xml">data/add_ref_line.xml</a>
+      that defines additional named sources you can type directly into the &quot;<b>Nuclide</b>&quot;
+      field on that tab.  By default this includes useful entries such as
+      &quot;<b>Pu low burnup</b>&quot;, &quot;<b>Pu high burnup</b>&quot;,
+      &quot;<b>Pu heat source</b>&quot;, &quot;<b>U depleted</b>&quot;,
+      &quot;<b>U natural</b>&quot;, &quot;<b>U 3% enriched</b>&quot;,
+      &quot;<b>U 93.3% enriched</b>&quot;, &quot;<b>U-iso</b>&quot;, &quot;<b>Pu-iso</b>&quot;,
+      and others.
+    </p>
+    <p>
+      You can also define your own.  To do so, copy the shipped file into the apps user
+      data directory (see <b>Help</b>&rarr;<b>About InterSpec...</b>&rarr;<b>Data</b>
+      for this location), edit it, and restart <code>InterSpec</code>.  The user-data
+      copy is loaded <em>after</em> the built-in one, so your custom sources are added
+      to the existing list (rather than replacing it); using the same name as a built-in
+      source will override that built-in entry.
+    </p>
+    <p>
+      Two source types are supported:
+      <ul>
+        <li><code>SourceLines</code>: a named list of explicit energy and branching-ratio
+          pairs.  Individual lines may optionally be associated with a nuclide (so a peak
+          fit near the line is assigned that nuclide), given a per-line color, or marked
+          to ignore detector efficiency / shielding for the purposes of line display.
+        </li>
+        <li><code>NucMixture</code>: a named mixture of nuclides at specified relative
+          activities, with per-nuclide colors and optional age offsets.  When entered into
+          the &quot;<b>Reference Photopeak</b>&quot; tab the mixture's nuclide lines are
+          displayed, and peaks fit near them are associated with the underlying nuclide
+          (not the mixture name).
+        </li>
+      </ul>
+    </p>
+    <p>
+      For the full list of attributes (<em>default-age</em>, <em>reference-age</em>,
+      <em>age-offset</em>, <em>color</em>, <em>atten</em>, <em>info</em>, <em>nuc</em>,
+      etc.), and worked examples, see the comments in the shipped
+      <a target="_blank" href="https://github.com/sandialabs/InterSpec/blob/master/data/add_ref_line.xml">data/add_ref_line.xml</a>
+      file.
+    </p>
+  </message>
+
+  <message id="customize-dynamic-ref-lines" title="Customizing Dynamic Reference Lines">
+    <p>
+      In addition to the reference photopeak lines you enter explicitly on the
+      &quot;<b>Reference Photopeak</b>&quot; tab, <code>InterSpec</code> can also display
+      <em>Dynamic Reference Lines</em> that intelligently update as you move your mouse on the spectrum.  
+      These lines can be a great way to quickly identify peaks, especially when many sources are present.<br />
+      Toggle them via <b>Menu</b>&rarr;<b>View</b>&rarr;&quot;<b>Show Dynamic Reference Lines</b>&quot;
+      (and &quot;<b>Hide Dynamic Reference Lines</b>&quot; to turn off).
+    </p>
+    <p>
+      The set of sources used for the dynamic lines are partually defined by the file
+      <a target="_blank" href="https://github.com/sandialabs/InterSpec/blob/master/data/dynamic_ref_lines.xml">data/dynamic_ref_lines.xml</a>
+      that ships with <code>InterSpec</code>.  To customize this set - for example,
+      to add nuclides relevant to your work, change default ages, set per-source colors,
+      or define custom mixtures - copy the shipped file into the apps user data
+      directory (see <b>Help</b>&rarr;<b>About InterSpec...</b>&rarr;<b>Data</b> for this
+      location), edit it, and restart <code>InterSpec</code>.  If a copy is present in
+      the user data directory it is loaded in place of the built-in one, so your
+      customizations completely replace the default list.
+    </p>
+    <p>
+      For additional information on creating, <code>IndividualSource</code>, <code>SourceLines</code>, <code>NucMixture</code>,
+      and per-source attributes such as <em>default-age</em>, <em>color</em>,
+      <em>shield-material</em>, <em>shield-thickness</em>, <em>weight</em>, and
+      <em>is-background</em>, please see the
+      <a target="_blank" href="https://github.com/sandialabs/InterSpec/blob/master/data/add_ref_line.xml">data/add_ref_line.xml</a> file.
+    </p>
+  </message>
+
   <message id="multi-ref-lines" title="Showing multiple reference photopeak reference lines at once">
     You can show the reference photopeak lines for multiple nuclides and/or reaction at once, by first 
     inputting the first nuclide into the <b>Reference Photopeak</b> tab, then clicking the 
@@ -1294,6 +1400,163 @@
   </message>
 
   
+  <message id="customize-nuclide-search-categories" title="Customizing &quot;Nuclide Search&quot; categories">
+    <p>
+      The drop-down on the &quot;<b>Nuclide Search</b>&quot; tab that lets you restrict
+      results to a category - e.g. &quot;<b>Nuclides + X-rays</b>&quot;,
+      &quot;<b>Nuclides, X-rays, Reactions</b>&quot;, &quot;<b>Fluorescence x-rays</b>&quot;,
+      &quot;<b>Reactions</b>&quot;, &quot;<b>Medical Nuclides</b>&quot;,
+      &quot;<b>Industrial Nuclides</b>&quot;, &quot;<b>SNM</b>&quot;,
+      &quot;<b>NORM</b>&quot;, &quot;<b>Field Encountered Sources</b>&quot;, etc. -
+      is populated from the file
+      <a target="_blank" href="https://github.com/sandialabs/InterSpec/blob/master/data/NuclideSearchCatagories.xml">data/NuclideSearchCatagories.xml</a>
+      that ships with <code>InterSpec</code>.  (The first entry,
+      &quot;<b>Nuclides + X-rays</b>&quot;, is hard-coded into <code>InterSpec</code>
+      itself and is always present.)
+    </p>
+    <p>
+      You can add your own categories - for example, a &quot;<b>My Favorites</b>&quot;
+      list restricted to a handful of nuclides you care about, a category limited to a
+      specific set of reactions, or a tighter half-life / branching-ratio threshold.  To
+      do so, copy the shipped <code>XML</code> file into the apps user data directory (see
+      <b>Help</b>&rarr;<b>About InterSpec...</b>&rarr;<b>Data</b> for this location), edit
+      it, and restart <code>InterSpec</code>.  The user-data copy is loaded <em>after</em>
+      the built-in one, so your custom categories are <em>appended</em> to the existing
+      drop-down rather than replacing it.
+    </p>
+    <p>
+      Each <code>&lt;NucSearchCategory&gt;</code> entry can:
+      <ul>
+        <li>Choose what to search over: nuclide gammas / decay x-rays
+          (<code>AllowNucGammas</code>), element fluorescence x-rays
+          (<code>AllowFluorXrays</code>), nuclear reactions (<code>AllowReactions</code>),
+          alpha energies (<code>AllowAlphas</code>), or beta endpoints
+          (<code>AllowBetas</code>).
+        </li>
+        <li>Set a minimum relative branching ratio (<code>MinBr</code>) and/or minimum
+          half-life (<code>MinHl</code>).
+        </li>
+        <li>Restrict to a specific list of nuclides, elements, or reactions via the
+          <code>&lt;Nuclides&gt;</code>, <code>&lt;Elements&gt;</code>, and
+          <code>&lt;Reactions&gt;</code> sub-elements.  Use the same names you would type
+          into the &quot;Reference Photopeak&quot; tool.
+        </li>
+        <li>Optionally exclude progeny (<code>NoProgeny</code>), so only the parent
+          nuclide is considered.
+        </li>
+      </ul>
+    </p>
+    <p>
+      For full details and worked examples, see the comments in the shipped
+      <a target="_blank" href="https://github.com/sandialabs/InterSpec/blob/master/data/NuclideSearchCatagories.xml">data/NuclideSearchCatagories.xml</a>
+      file.
+    </p>
+  </message>
+
+  <message id="customize-rel-act-auto-presets" title="Adding your own &quot;Isotopics by nuclides&quot; presets">
+    <p>
+      The &quot;<b>Presets</b>&quot; drop-down at the top of the
+      &quot;<b>Isotopics by nuclides</b>&quot; tool is populated from the XML files
+      shipped in
+      <a target="_blank" href="https://github.com/sandialabs/InterSpec/tree/master/data/rel_act">data/rel_act/</a>
+      (for example
+      <a target="_blank" href="https://github.com/sandialabs/InterSpec/blob/master/data/rel_act/HPGe%20Pu%20(120-420%20keV).xml">HPGe Pu (120-420 keV).xml</a>).
+      The built-in entries cover HPGe plutonium and uranium analyses across a few
+      common energy ranges, each pre-configured with reasonable nuclides, ages,
+      energy ranges, and rel-eff / FWHM options.
+    </p>
+    <p>
+      You can add your own presets.  Create a sub-directory named
+      <code>rel_act</code> inside the apps user data directory
+      (see <b>Help</b>&rarr;<b>About InterSpec...</b>&rarr;<b>Data</b> for this
+      location), drop one or more <code>.xml</code> preset files into it, and
+      restart <code>InterSpec</code>.  Each file becomes an additional entry in
+      the &quot;<b>Presets</b>&quot; drop-down, prefixed with
+      &quot;<b>User:</b>&quot; followed by the file name.  User presets are loaded
+      <em>after</em> the built-in ones, so they are appended to the existing list
+      rather than replacing it.
+    </p>
+    <p>
+      The easiest way to produce one of these XML files is to configure the tool
+      the way you want it (rel-eff curve type, energy ranges, nuclides, ages,
+      FWHM form, options, etc.), and then click the
+      &quot;<b>XML Config</b>&quot; export button to save the current state.
+      You may also start from a copy of one of the shipped files in
+      <a target="_blank" href="https://github.com/sandialabs/InterSpec/tree/master/data/rel_act">data/rel_act/</a>
+      and edit it.  The optional top-level
+      <code>&lt;Description&gt;</code> element is shown to the user when the
+      preset is selected, so it is worth filling in with a short note about
+      what the preset is intended for and any constraints (e.g. detector type
+      or energy range required).
+    </p>
+  </message>
+
+
+  <message id="customize-report-templates" title="Customizing the output / report format">
+    <p>
+      The &quot;<b>Activity/Shielding Fit</b>&quot; tool's <em>Calculation Log</em> dialog, the
+      &quot;<b>Isotopics by nuclides</b>&quot; tool's <em>Export</em> menu, and the batch
+      command-line tools (<code>--batch-act-fit</code> and <code>--batch-peak-fit</code>) all
+      render their reports from <a target="_blank" href="https://github.com/pantor/inja">Inja</a>
+      templates that consume a JSON data model built from the fit results.  You can drop your
+      own template files alongside the built-ins to produce reports formatted exactly the way
+      you want &mdash; CSV columns in your preferred order, plain-text logs matching another
+      lab's house style, Markdown summaries for a report, HTML with custom branding, etc.
+    </p>
+
+    <p>
+      Where to put your custom template files (create the sub-directory if it does not
+      exist; you can find the parent &quot;user data directory&quot; via
+      <b>Help</b>&rarr;<b>About InterSpec...</b>&rarr;<b>Data</b>):
+    </p>
+    <ul>
+      <li>
+        For the &quot;<b>Activity/Shielding Fit</b>&quot; tool (and the batch peak-fit tool):
+        drop <code>.tmplt.*</code> files into
+        <code>&lt;user data&gt;/act_shield_fit_templates/</code>.  Files dropped here appear
+        automatically in the <em>Calculation Log</em> template dropdown the next time you
+        open the tool.  Recognised filename tokens are <code>tmplt.</code>,
+        <code>template.</code>, or <code>inja.</code> (e.g. <code>my_report.tmplt.csv</code>).
+      </li>
+      <li>
+        For the &quot;<b>Isotopics by nuclides</b>&quot; tool: drop <code>.tmplt.*</code> files
+        into <code>&lt;user data&gt;/IsotopicsByNuclidesReportTmplts/</code>.  These are
+        consumed by the batch CLI via <code>--file-report-template</code> and
+        <code>--summary-report-template</code>.
+      </li>
+    </ul>
+
+    <p>
+      Each template directory ships a <code>README.md</code> in the InterSpec repository
+      that documents the complete JSON data model, the Inja syntax that works (and the
+      gotchas that do not), the custom formatting callbacks, and several example templates:
+    </p>
+    <ul>
+      <li>
+        <a target="_blank" href="https://github.com/sandialabs/InterSpec/blob/master/InterSpec_resources/static_text/ShieldSourceFitLog/README.md"><code>InterSpec_resources/static_text/ShieldSourceFitLog/README.md</code></a>
+        &mdash; activity / shielding fit and batch peak-fit.
+      </li>
+      <li>
+        <a target="_blank" href="https://github.com/sandialabs/InterSpec/blob/master/InterSpec_resources/static_text/IsotopicsByNuclidesReportTmplts/README.md"><code>InterSpec_resources/static_text/IsotopicsByNuclidesReportTmplts/README.md</code></a>
+        &mdash; isotopics by nuclides (relative-efficiency / relative-activity).
+      </li>
+    </ul>
+
+    <p>
+      <b>Tip &mdash; using an AI chatbot.</b>  Both README files are written specifically
+      so you can give them to a web-based AI chatbot (ChatGPT, Claude, Gemini, etc.)
+      along with a plain-English description of the report you want, and have it produce a
+      complete, ready-to-use Inja template.  Save the chatbot's output into the appropriate
+      directory above and the next render will pick it up (the <b>Activity/Shielding Fit</b>
+      tool will show it in its template dropdown automatically; for batch CLI runs, pass
+      the filename to <code>--file-report-template</code>).  If the chatbot has web access,
+      pointing it at the README's GitHub URL above works equally well.  You can also start
+      from any of the bundled <code>*.tmplt.*</code> files shipped in each directory and
+      hand-edit them.
+    </p>
+  </message>
+
+
   <message id="search-profile" title="How the &quot;Profile&quot; ordering is defined when searching for nuclides">
     <p>
       On the &quot;Nuclide Search&quot; tab, when you search on an energy, by default the results

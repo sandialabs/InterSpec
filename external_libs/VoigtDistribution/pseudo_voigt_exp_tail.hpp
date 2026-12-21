@@ -1,7 +1,7 @@
 // Pseudo-Voigt-based Voigt+Exponential Tail implementation
 // This mirrors the API of voigt_exp_tail.hpp but uses the pseudo-Voigt
 // approximation (Gaussian/Lorentzian mixture) for speed and simplicity.
-// Only standard C++ (cmath) is used; no external deps.
+// Only standard C++ (cmath), and this library's Faddeeva.hpp (for erfcx), are used.
 
 #pragma once
 
@@ -9,6 +9,8 @@
 #include <vector>
 #include <algorithm>
 #include <stdexcept>
+
+#include "Faddeeva.hpp"
 
 namespace ceres
 {
@@ -54,6 +56,17 @@ inline T adl_erfc(const T& v) {
   using std::erfc;
   using namespace ceres;
   return erfc(v);
+}
+
+// exp(exp_arg) * erfc(erfc_arg), where exp_arg - erfc_arg^2 == -t^2/2.  Where exp_arg is large the direct
+//  product - and, for Jets, its derivatives - overflow (giving inf*0 = NaN), so there use the overflow-free
+//  equal form erfcx(erfc_arg)*exp(-t^2/2) (erfcx of a positive argument is in (0,1]).  Same switch as
+//  PeakDists' bortel_indefinite_integral; the two forms are equal, and smooth across the switch.
+template <typename T>
+inline T exp_times_erfc(const T& exp_arg, const T& erfc_arg, const T& t) {
+  if ((exp_arg > T(87)) || (erfc_arg > T(10)))
+    return FaddeevaT::erfcx_real(erfc_arg) * adl_exp(-T(0.5) * t * t);
+  return adl_exp(exp_arg) * adl_erfc(erfc_arg);
 }
 } // namespace pseudo_voigt_adl
 
@@ -103,7 +116,10 @@ template<typename T>
 inline PseudoVoigtParams<T> voigt_pseudo_params(const T sigma, const T gamma) {
     PseudoVoigtParams<T> out{};
 
-    if (gamma <= T(1e-12) * sigma) {
+    // A Lorentzian width of zero needs no special handling: the mixture below is then the pure
+    // Gaussian (eta == 0, sigma_p == sigma), and it carries the derivative with respect to gamma,
+    // which is not zero there - with it dropped, a fit could never move a gamma off of zero.
+    if (gamma < T(0)) {
         out.eta = T(0);
         out.sigma_p = sigma;
         out.gamma_p = gamma;
@@ -187,11 +203,10 @@ inline T gaussexp_pdf(const T x, const T mean, const T sigma, const T tau) {
     }
     const T lambda = T(1) / tau;
     const T lambda_sigma = lambda * sigma;
-    T arg = (mean - x) / (sigma * sqrt2) + lambda_sigma / sqrt2;
-    T erfc_val = pseudo_voigt_adl::adl_erfc(arg);
-    T exp_arg = lambda * (mean - x) + T(0.5) * lambda_sigma * lambda_sigma;
-    T exp_val = pseudo_voigt_adl::adl_exp(exp_arg);
-    return lambda * T(0.5) * exp_val * erfc_val;
+    const T t = (x - mean) / sigma;
+    const T arg = (lambda_sigma - t) / sqrt2;
+    const T exp_arg = -lambda_sigma * t + T(0.5) * lambda_sigma * lambda_sigma;
+    return lambda * T(0.5) * pseudo_voigt_adl::exp_times_erfc(exp_arg, arg, t);
 }
 
 template<typename T>
@@ -204,19 +219,13 @@ inline T gaussexp_cdf(const T x, const T mean, const T sigma, const T tau) {
     const T lambda = T(1) / tau;
     const T lambda_sigma = lambda * sigma;
 
-    T a = (mean - x) / sigma;
-    T phi_a = T(0.5) * (T(1) + pseudo_voigt_adl::adl_erf(a / sqrt2));
-    T phi_shift = T(0.5) * (T(1) + pseudo_voigt_adl::adl_erf((a - lambda_sigma) / sqrt2));
-    T exp_arg = -lambda * (mean - x) + T(0.5) * lambda_sigma * lambda_sigma;
-
-    if (exp_arg > T(700)) return T(1);
-    if (exp_arg < T(-700)) {
-        T res = T(1) - phi_a;
-        if (res < T(0)) res = T(0);
-        return res;
-    }
-    T exp_term = pseudo_voigt_adl::adl_exp(exp_arg);
-    T result = T(1) - phi_a + exp_term * phi_shift;
+    // F(x) = Phi(t) + exp(lambda*sigma*t + (lambda*sigma)^2/2) * Phi(-t - lambda*sigma),  t = (x - mean)/sigma,
+    //  with Phi(-t - lambda*sigma) = erfc((t + lambda*sigma)/sqrt2)/2.
+    const T t = (x - mean) / sigma;
+    const T phi_t = T(0.5) * (T(1) + pseudo_voigt_adl::adl_erf(t / sqrt2));
+    const T erfc_arg = (t + lambda_sigma) / sqrt2;
+    const T exp_arg = lambda_sigma * t + T(0.5) * lambda_sigma * lambda_sigma;
+    T result = phi_t + T(0.5) * pseudo_voigt_adl::exp_times_erfc(exp_arg, erfc_arg, t);
     if (result < T(0)) result = T(0);
     if (result > T(1)) result = T(1);
     return result;
@@ -254,7 +263,8 @@ inline void voigt_exp_integral(const T peak_mean, const T sigma_gauss,
                                const float * const energies, T *channels,
                                const size_t nchannel) {
     // Precompute pseudo-Voigt parameters once for this call
-    const bool use_gauss = (gamma_lor <= T(1e-10) * sigma_gauss);
+    // (a zero Lorentzian width is left to the mixture; see `voigt_pseudo_params`)
+    const bool use_gauss = (gamma_lor < T(0));
     const bool use_lorentz = (sigma_gauss <= T(1e-10) * gamma_lor);
     const auto p = voigt_pseudo_params(sigma_gauss, gamma_lor);
 
@@ -293,10 +303,12 @@ inline void voigt_exp_integral(const T peak_mean, const T sigma_gauss,
         T gaussexp_cdf_upper = gaussexp_cdf(x_upper, peak_mean, sigma_gauss, tail_slope);
         T current_cdf = (T(1) - tail_ratio) * voigt_cdf_upper + tail_ratio * gaussexp_cdf_upper;
 
-        // Compute bin content from CDF difference
-        T bin_content = (current_cdf - prev_cdf) * peak_amplitude;
-        if (bin_content < T(0)) bin_content = T(0);
-        channels[i] += bin_content;
+        // Compute bin content from CDF difference.  The CDF does not decrease, so a negative
+        // difference is rounding; it is the difference that is floored, not the bin content - a
+        // peak's amplitude may be negative, and then all its bin contents are.
+        T cdf_diff = current_cdf - prev_cdf;
+        if (cdf_diff < T(0)) cdf_diff = T(0);
+        channels[i] += cdf_diff * peak_amplitude;
 
         // Update previous CDF for next iteration
         prev_cdf = current_cdf;
@@ -316,34 +328,36 @@ inline std::pair<double, double> voigt_exp_coverage_limits(const double mean, co
     // Binary search for lower limit
     // Use a width that accounts for Gaussian, Lorentzian, and the exponential tail.
     // - Gaussian: ~20*sigma covers essentially all mass
-    // - Lorentzian: heavy tails decay slowly; derive width from desired tail probability p
-    //   For a Cauchy/Lorentzian, width to leave p/2 mass in each tail is:
-    //     width = gamma * cot(pi * p / 2) ≈ 2*gamma / (pi*p) for small p
-    // - Exponential tail: ~tail_slope * log(1/p) to include tail mass
-    double tail_extent = (tail_ratio > 0.0 && tail_slope > 0.0) ? tail_slope * std::log(1.0 / p) : 0.0;
+    // - Lorentzian: heavy tails decay slowly; derive width from desired tail probability p.  The
+    //   pseudo-Voigt's Lorentzian part is eta*L(gamma_p), with eta <= 1 and gamma_p >= gamma_lor, and
+    //   beyond gamma_p*cot(pi*p/4) (~ 4*gamma_p/(pi*p) for small p) a Lorentzian has p/4 on each side
+    // - Exponential tail: beyond tail_slope * log(4/p) it has at most p/4 of the area, whatever its
+    //   fraction; added to the core's width, as it extends it
+    double tail_extent = (tail_ratio > 0.0 && tail_slope > 0.0) ? tail_slope * std::log(4.0 / p) : 0.0;
 
     // Lorentzian-derived width for target p (guard small p with asymptotic)
     double lorentz_width = 0.0;
     if (gamma_lor > 0.0) {
+        const double gamma_p = std::max(gamma_lor, voigt_pseudo_params(sigma_gauss, gamma_lor).gamma_p);
         if (p > 0.0 && p < 1e-3) {
-            lorentz_width = (2.0 * gamma_lor) / (3.14159265358979323846264338327950288 * p); // asymptotic cot(pi*p/2)
+            lorentz_width = (4.0 * gamma_p) / (3.14159265358979323846264338327950288 * p); // asymptotic cot(pi*p/4)
         } else if (p > 0.0) {
-            lorentz_width = gamma_lor / std::tan(0.5 * 3.14159265358979323846264338327950288 * p);
+            lorentz_width = gamma_p / std::tan(0.25 * 3.14159265358979323846264338327950288 * p);
         } else { // p == 0: impossible; choose a large multiple of gamma
-            lorentz_width = 1e6 * gamma_lor;
+            lorentz_width = 1e6 * gamma_p;
         }
         // Ensure at least 20*gamma for moderate tails
-        lorentz_width = std::max(lorentz_width, 20.0 * gamma_lor);
+        lorentz_width = std::max(lorentz_width, 20.0 * gamma_p);
     }
 
-    double search_width = std::max({20.0 * sigma_gauss, lorentz_width, tail_extent});
+    double search_width = std::max(20.0 * sigma_gauss, lorentz_width) + tail_extent;
 
     double lower = mean - search_width;
     double upper = mean;
     for (int iter = 0; iter < 100; ++iter) {
         double mid = 0.5 * (lower + upper);
         double cdf_mid = voigt_exp_indefinite(mid, mean, sigma_gauss, gamma_lor, tail_ratio, tail_slope);
-        if (std::abs(cdf_mid - target_lower) < 1e-10) {
+        if (std::abs(cdf_mid - target_lower) < 1e-6 * target_lower) {
             lower = mid;
             break;
         }
@@ -355,12 +369,12 @@ inline std::pair<double, double> voigt_exp_coverage_limits(const double mean, co
     }
 
     // Binary search for upper limit
-    double lower2 = mean;
+    double lower2 = lower;  // (with a long tail, the upper limit can be below the mean)
     double upper2 = mean + search_width;  // consistent width for upper tail
     for (int iter = 0; iter < 100; ++iter) {
         double mid = 0.5 * (lower2 + upper2);
         double cdf_mid = voigt_exp_indefinite(mid, mean, sigma_gauss, gamma_lor, tail_ratio, tail_slope);
-        if (std::abs(cdf_mid - target_upper) < 1e-10) {
+        if (std::abs(cdf_mid - target_upper) < 1e-6 * (1.0 - target_upper)) {
             upper2 = mid;
             break;
         }

@@ -49,15 +49,6 @@
   </message>
   <message id="smm-unsupported-document">Este archivo parece ser un archivo de documento, y no es soportado por InterSpec.</message>
   <message id="smm-invalid-peak-csv">El archivo subido parecía ser un archivo CSV de picos, pero era inválido.</message>
-  <message id="smm-file-is-drf">
-    <p style="white-space: nowrap;">
-      Este archivo parece ser una función de respuesta del detector.
-    </p>
-    <p style="text-align: left; white-space: nowrap;">
-      Nombre: {1}
-    </p>
-   <p>¿Le gustaría usar este DRF?</p>
-  </message>
   <message id="smm-saved-drf-conf">
     Se guardó '{1}' para uso posterior, y estará disponible en la
     porción "<em>Ef. rel.</em>" de la herramienta "<em>Selección función respuesta detector</em>".
@@ -125,17 +116,10 @@
   <message id="smm-err-load-iso-by-nuc">Error cargando archivo de config XML <em>Isotópicos por nucleído</em>: {1}</message>
   <message id="smm-err-load-xml-iso-by-nuc">Error analizando XML de config: {1}{2}</message>
   <message id="smm-err-iso-by-nuc-window-title">Archivo de config XML <em>Isotópicos por nucleído</em> inválido.</message>
-  <message id="smm-ecc-curve">DRF curva calibración eficiencia ISOCS</message>
-  <message id="smm-ecc-how-to-interpret">Cómo interpretar</message>
-  <message id="smm-ecc-far-field">DRF campo lejano</message>
-  <message id="smm-ecc-fix-geom-total-act">Geometría fija - actividad total</message>
-  <message id="smm-ecc-fix-geom-act-cm2">Geometría fija - actividad por cm2</message>
-  <message id="smm-ecc-fix-geom-act-m2">Geometría fija - actividad por m2</message>
-  <message id="smm-ecc-fix-geom-act-gram">Geometría fija - actividad por gramo</message>
-  <message id="smm-ecc-det-diam">Diám. detector</message>
-  <message id="smm-ecc-dist">Distancia.</message>
-  <message id="smm-ecc-use-drf">Usar DRF</message>
-  <message id="smm-ecc-error">Error creando DRF de ECC: {1}</message>
+
+  <!-- Text for dialog when user drag-n-drop an ANGLE .outx file onto app -->
+
+  <!-- Text for dialog when user drag-n-drop an efficiency CSV file onto app -->
 
   <!-- Text for dialog when user drag-n-drop the Activity/Shielding fit file onto app -->
   <message id="smm-act-shield-xml">XML actividad/blindaje</message>
@@ -242,7 +226,6 @@
     Use el <b>Gestor archivos</b> para cambiar esto.
   </message>
 
-
   <!-- The visual components of the Spectrum Measurement Manager GUI -->
   <message id="smm-selected-spec-label">Espectro seleccionado: </message>
   <message id="smm-disp-as-btn">Mostrar como</message>
@@ -255,7 +238,6 @@
   <message id="smm-export-btn">Exportar...</message>
   <message id="smm-unload-btn">Descargar</message>
   <message id="smm-unassign-label">Desasignar: </message>
-
 
   <message id="smm-prev-states-window-title">Estados almacenados previamente</message>
   <message id="smm-err-prev-state-unexpected">Problema inesperado mostrando estados guardados disponibles: {1}</message>
@@ -315,9 +297,7 @@
   <message id="musd-err-decoding-url">Error decodificando URL: {1}</message>
   <message id="musd-received-urls-list">Se recibieron urls {1} de {2}.<p>Esperando más URL/códigos QR</p></message>
 
-
   <message id="uid-qr-code-pic">Imagen código QR</message>
-  <message id="uid-no-qr-found">No se encontraron códigos QR ⓘ</message>
   <message id="uid-no-qr-found-title">No se encontró código QR</message>
   <message id="uid-no-qr-content">
     <p>
@@ -378,6 +358,16 @@
   <message id="sfm-col-n-dets">N-Dets.</message>
   <message id="sfm-col-loaded">Cargado</message>
   <message id="sfm-col-file-rid">RID archivo</message>
+  <message id="sfm-col-title">Título</message>
+  <message id="sfm-col-gam-cps">CPS gam.</message>
+  <message id="sfm-col-neut-cps">CPS neut.</message>
+  <message id="sfm-col-src-type">Tipo espec.</message>
+  <message id="sfm-col-n-channels">Canales</message>
+  <message id="sfm-col-instrument">Instrumento</message>
+  <message id="sfm-col-serial-num">N.º de serie</message>
+  <message id="sfm-col-location">Ubicación</message>
+  <message id="smm-tt-columns-menu">Elija qué columnas muestra la tabla.</message>
+  <message id="smm-undo-rename-file">Renombrar archivo de espectro</message>
+  <message id="smm-undo-set-title">Establecer título del espectro</message>
 </messages>
-
 

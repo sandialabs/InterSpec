@@ -25,23 +25,28 @@
 
 #include "InterSpec_config.h"
 
+#include <map>
+#include <set>
 #include <deque>
 #include <mutex>
 #include <memory>
 #include <vector>
 #include <string>
+#include <fstream>
+#include <functional>
 
-#include <boost/any.hpp>
+#include <Wt/WAny.h>
 #include <boost/asio/deadline_timer.hpp>
 
-#include <Wt/WString>
-#include <Wt/WResource>
-#include <Wt/WDateTime>
-#include <Wt/WModelIndex>
-#include <Wt/Dbo/Session>
-#include <Wt/WContainerWidget>
-#include <Wt/Dbo/SqlConnection>
-#include <Wt/WAbstractItemModel>
+#include <Wt/WString.h>
+#include <Wt/WResource.h>
+#include <Wt/WDateTime.h>
+#include <Wt/WModelIndex.h>
+#include <Wt/Dbo/Session.h>
+#include <Wt/WContainerWidget.h>
+#include <Wt/Dbo/SqlConnection.h>
+#include <Wt/WAbstractItemModel.h>
+#include <Wt/Core/observing_ptr.hpp>
 
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/SpecMeas.h"
@@ -72,8 +77,10 @@ class PopupDivMenu;
 class SpectraHeader;
 class InterSpec;
 class SimpleDialog;
+class DbFileBrowser;
 class BatchGuiDialog;
 class SpecMeasManager;
+class DrfImportWidget;
 class SpectraFileModel;
 class PopupDivMenuItem;
 class SpectraFileHeader;
@@ -94,9 +101,14 @@ class SpecMeasManager : public Wt::WObject
 public:
   SpecMeasManager( InterSpec *viewer );
   void  startSpectrumManager();
+  
+  /** Closes the Spectrum Manager window, if open, keeping its table for the next time it opens. */
+  void deleteSpectrumManager();
+  
   virtual ~SpecMeasManager();
   SpectraFileModel *model();
   const SpectraFileModel *model() const;
+  std::shared_ptr<SpectraFileModel> modelShared();
   RowStretchTreeView *treeView();
   const RowStretchTreeView *treeView() const;
   const InterSpec *viewer() const;
@@ -115,6 +127,7 @@ public:
   //  it.  The measurment is not checked to see if its appropriate for
   //  displaying or working with; that is, conditions such as multiple
   //  calibrations are not checked for.
+  //  If the measurement is already in the file model, its existing header is returned.
   std::shared_ptr<SpectraFileHeader> addFile( const std::string &displayName,
                                       std::shared_ptr<SpecMeas> measurement );
 
@@ -137,7 +150,7 @@ public:
                     std::shared_ptr<SpecMeas> &meas_ptr );
   
   //loadFromFileSystem(...) loads a file from disk, as if it were uploaded.
-  //  Returns whether or not file was loaded
+  //  Returns whether or not file was loaded.
   bool loadFromFileSystem( const std::string &filename, SpecUtils::SpectrumType type,
                            SpecUtils::ParserType parseType = SpecUtils::ParserType::Auto );
   
@@ -145,12 +158,26 @@ public:
   void selectionChanged();
   void removeSelected();
   
+  /** Removes the file from the SpectraFileModel (and the in-memory cache).
+
+   If `undisplay` is true, the file is first un-displayed from every spectrum type (foreground,
+   background, secondary) showing it - a displayed file should always be in the model, so only pass
+   false for a file you know isnt displayed.  Also keeps the SpectraFileHeader from saving the file
+   to disk when the SpecMeas is destructed.  No-op if `header` isnt in the model.
+   */
+  void removeFile( const std::shared_ptr<SpectraFileHeader> &header, const bool undisplay );
+  
+  /** For each spectrum type `replaced` is displayed as, displays `replacement` instead - with the
+   same sample numbers if `replacement` has them all, or else its default ones.
+
+   For when a file is replaced by another version of itself (e.g., resuming previous work), so the
+   file can then be removed without un-displaying it from, e.g., the background.
+   */
+  void displayInPlaceOf( const std::shared_ptr<SpecMeas> &replaced,
+                         const std::shared_ptr<SpecMeas> &replacement );
+  
   //removeSpecMeas(): removes the entry cooresponding to the passed in SpecMeas
-  //  from the SpectraFileModel.   If 'undisplay' is specified, and the SpecMeas
-  //  was being displayed, then the SpecMeas will also be un-displayed from the
-  //  GUI.  Calling this function will also prevent the SpectraFileHeader
-  //  cooresponding to 'meas' from saving the file to disk from the destructor
-  //  of SpectraFileHeader
+  //  from the SpectraFileModel; see `removeFile(...)`.
   void removeSpecMeas( std::shared_ptr<const SpecMeas> meas,
                        const bool undisplay );
   
@@ -161,6 +188,22 @@ public:
   void newFileFromSelection();
   void sumSelectedSpectra();
   std::shared_ptr<SpecMeas> selectedToSpecMeas() const;
+  
+  /** Renames `meas` (i.e., sets `SpecFile::filename()`), with undo/redo, and refreshes the displays.
+   
+   Line breaks and leading/trailing whitespace are removed, and a name that only differs from the current one
+   by these counts as unchanged.  Returns false if the name is empty, unchanged, or could not be set.
+   */
+  bool setFileName( const std::shared_ptr<SpecMeas> &meas, const std::string &name );
+  
+  /** Sets the title of every record (i.e., all detectors) of sample number `sample` of `meas`, with undo/redo
+   (which restores each records own previous title), and refreshes the displays.
+   
+   Line breaks and leading/trailing whitespace are removed; an empty title clears it.  If the title equals
+   (by these rules) the samples first non-empty title - what the displays show - nothing is changed, so
+   leaving an editor without edits never rewrites the records.  Returns false if nothing was changed.
+   */
+  bool setSampleTitle( const std::shared_ptr<SpecMeas> &meas, const int sample, const std::string &title );
   void unDisplay( SpecUtils::SpectrumType type );
   
   //the loadSelected() with second argument helps keep from having to parse
@@ -235,9 +278,19 @@ public:
   /** Handles Source.lib files dropped onto the app. */
   bool handleSourceLibFile( std::istream &input, SimpleDialog *dialog );
   
-  /** Handles the user dropping a .ECC file produced from ISOCS. */
-  bool handleEccFile( std::istream &input, SimpleDialog *dialog );
-  
+  /** Shows the `DrfImportWidget` dialog for a dropped detector-efficiency file that has options to
+   choose (an ISOCS .ecc, ANGLE file, efficiency CSV, GADRAS Detector.dat, or a .par grid or its
+   DETECTOR.txt).  Returns false, without closing any open dialog, if it is not such a file.
+   */
+  bool openDrfImportDialog( const std::string &displayName, std::shared_ptr<const std::string> data,
+                            std::ifstream &infile, SpecUtils::SpectrumType type );
+
+  /** A file from #drfDragNDrop: added to the DRF import dialog if one is open (so both halves of
+   a dropped pair end up in it), else opens one; anything that is not a DRF file is handled as a
+   normal foreground drop.
+   */
+  void handleDrfFileDrop( const std::string &displayName, const std::string &spoolName );
+
   /** Some input files contain duplicate data - we will ask the user how they want to handle
    this, first handling "Derived Data", then "Multiple Energy Calibration Types", then
    "Multiple Virtual Detectors"
@@ -263,6 +316,13 @@ public:
      */
     DerivedDataAndMultiEnergyAndMultipleVirtualDets = 3
   };//enum class VariantChecksToDo
+
+  /** Load a file from disk, as the overload above does, but with `viewingChecks` selecting which
+   "how do you want to view this file" questions may be asked; `VariantChecksToDo::None` for when
+   there is no one to answer them (e.g., an unattended benchmark run).
+   */
+  bool loadFromFileSystem( const std::string &filename, SpecUtils::SpectrumType type,
+                           SpecUtils::ParserType parseType, VariantChecksToDo viewingChecks );
   
   // displayFile(...) displays the file passed in as specified type, if it can.
   //  --if kForground is specified and the measurment contains a background
@@ -305,8 +365,19 @@ public:
                     const VariantChecksToDo viewingChecks
                     );
 
-  std::shared_ptr<SpectraFileHeader> selectedFile() const; //returns first file selected (I think)
-  std::vector<std::shared_ptr<SpectraFileHeader> > getSelectedFiles() const; //returns all selected
+  /** Returns the file the Spectrum Manager selection is from; nullptr if nothing, or more than
+   one file, is selected.
+   */
+  std::shared_ptr<SpectraFileHeader> selectedFile() const;
+  
+  /** Returns the files with a file-level row selected in the Spectrum Manager (rows of only
+   individual records arent included).
+   */
+  std::vector<std::shared_ptr<SpectraFileHeader> > getSelectedFiles() const;
+  
+  /** The sample numbers selected in the Spectrum Manager, for when a single file is selected (see
+   `samplesForIndexes(...)` for how a selected file row is interpreted).
+   */
   std::set<int> selectedSampleNumbers() const;
   void setDisplayedToSelected();
 
@@ -354,7 +425,7 @@ public:
   //  last session with the spectrum.
   //The mutex and bool ptr are to avoid a race condition when this function is
   //  called from outside the event loop
-  //  (e.g. WServer::instance()->ioService().boost::asio::io_service::post(...) ),
+  //  (e.g. boost::asio::post( WServer::instance()->ioService(), ...) ),
   //  where the WApplication could get terminated while the function is executing.
   //  The bool indicates if SpecMeasManager has destructed, and if not the mutex
   //  will keep it from destructing.
@@ -381,7 +452,13 @@ public:
   void saveToDatabase( std::shared_ptr<const SpecMeas> meas ) const;
 
   
+  /** Shows the "Previously Stored States" window; an already open one is replaced, so the window
+   lists what is in the database now (e.g. states imported since it was opened).
+   */
   void browsePrevSpectraAndStatesDb();
+
+  /** Closes the "Previously Stored States" window, if it is open.  Idempotent. */
+  void closePrevSpectraAndStatesDb();
 #endif
   
   //Some resources to enable drag-n-drop of spectrum files to various widgets.
@@ -394,6 +471,12 @@ public:
 #if( USE_BATCH_GUI_TOOLS )
   FileDragUploadResource *batchDragNDrop();
 #endif
+
+  /** The upload target when the two halves of a detector definition (Detector.dat and
+   Efficiency.csv, or a .par and its DETECTOR.txt) are dropped onto the app together; see
+   `isDrfPair` in src/js_inline/InterSpec.js.
+   */
+  FileDragUploadResource *drfDragNDrop();
 
   //handleZippedFile:  presents the user with a dialog to extract and use one
   //  of the spectrum files in a zip archive.  Returns true if a valid zip file.
@@ -432,14 +515,35 @@ public:
                        const std::string &spoolName,
                        SpecUtils::SpectrumType type );
   
+  /** Parses + displays a dropped/uploaded spectrum file.
+
+   May run on the IO service worker thread (from `handleFileDrop`'s
+   large-file path), or directly on the session thread.  Always acquires a
+   `WApplication::UpdateLock` internally before touching session state.
+
+   `app` must be captured by the caller from the session thread — on the IO
+   service thread `WApplication::instance()` is null, so the worker cannot
+   obtain it itself.
+
+   The caller is responsible for any "please wait" UI feedback and for
+   dismissing it when this returns (see `handleFileDrop`).
+   */
   void handleFileDropWorker( const std::string &name,
                        const std::string &spoolName,
                        SpecUtils::SpectrumType type,
-                       SimpleDialog *dialog,
                        Wt::WApplication *app );
 
 #if( USE_BATCH_GUI_TOOLS )
+  /** Shows the batch analysis dialog; wired to the batch drag-n-drop resource. */
   void showBatchDialog();
+
+  /** Shows the batch analysis dialog with `meas` already in the "Input Files" area, and offering
+   the option of adding other files currently open in InterSpec.
+
+   If the dialog is already showing, `meas` is added to it (adding the same file twice is a no-op).
+   */
+  void showBatchDialogForFile( std::shared_ptr<SpecMeas> meas );
+
   void handleBatchDialogFinished();
 #endif
 
@@ -479,7 +583,13 @@ protected:
                            const bool checkIfPreviouslyOpened,
                            const bool doPreviousEnergyRangeCheck );
   
-  void selectVirtualDetectorChoice( const std::set<std::string> tokeep,
+  /** Displays the file, after the user chose which detectors to use: the detectors in `to_hide` are
+   removed from the file if `remove_data` is true (or if not displaying as the foreground), and
+   otherwise are just not displayed (see "View" -> "Detectors" menu).  An empty `to_hide` uses all
+   detectors.
+   */
+  void selectVirtualDetectorChoice( const std::set<std::string> to_hide,
+                           const bool remove_data,
                            std::shared_ptr<SpectraFileHeader> header,
                            std::shared_ptr<SpecMeas> meas,
                            const SpecUtils::SpectrumType type,
@@ -494,22 +604,216 @@ protected:
   
 private:
   Wt::WContainerWidget *createButtonBar();
-  void deleteSpectrumManager();
   Wt::WContainerWidget *createTreeViewDiv();
+  
+  /** Which table columns the user wants shown (the "SpecMgrColumns" preference), indexed by
+   `SpectraFileModel::DisplayFields`.
+   */
+  std::vector<bool> shownColumns() const;
+  
+  /** Shows or hides a table column, saving the choice to the "SpecMgrColumns" preference. */
+  void setColumnShown( const int column, const bool shown );
+  
+  /** Sets the table column widths, and hides the columns the user doesnt want shown. */
+  void updateColumnLayout();
   void closeNonSpecFileDialog();
+
+  /** Categorizes a file dropped on the app, when it could not be parsed as a spectrum file.
+
+   Classification is done from the first 1024 bytes of the file only; it never opens dialogs,
+   posts to the io_service, or reads past the header.  The dispatcher in `handleNonSpectrumFile`
+   uses the result to route to the appropriate handler, which may still ultimately reject the
+   file (e.g., header looks like XML, but `parseEccFile` then fails).
+   */
+  enum class NonSpecFileKind
+  {
+    Unknown,             ///< no match — caller should return false to indicate file not handled
+    Empty,               ///< <128 bytes; user has already been notified
+    ReadFailed,          ///< initial header read failed; user has already been notified
+    Icd2,                ///< N42 with ICD2 markers
+    ArchiveZip,          ///< zip / xlsx / docx / apk / etc
+    ArchiveOther,        ///< rar, tar, 7z, gz
+    Document,            ///< pdf, ps, tif
+    Image,               ///< gif, jpg, png, bmp, svg, heic
+    PeakCsvInterSpec,    ///< PeakEasy/InterSpec peak CSV
+    PeakCsvGadras,       ///< GADRAS peak CSV
+    PeakFitDetPrefsXml,
+    DrfRelEffCsv,        ///< single-DRF InterSpec rel-eff CSV
+    DrfXml,              ///< single <DetectorPeakResponse> XML
+    DrfMultipleCsv,      ///< multi-DRF rel-eff CSV
+    DrfGammaQuantCsv,
+    CalpFile,
+    RelActAutoXml,
+    DrfImportFile,       ///< DRF file with options: .ecc, ANGLE, eff. CSV, Detector.dat, .par, DETECTOR.txt
+    ShieldingSourceXml,
+    SourceLib,
+    BatchDecayCsv,       ///< nuclide/activity list for the Batch Decay tool (see DecayBatchCalc::parse_csv)
+    ColorThemeJson       ///< color theme exported from the "Color Themes" window (see ColorTheme::toJson)
+#if( USE_LLM_INTERFACE )
+    , LlmConfigXml       ///< `llm_config.xml` provider/MCP config for the LLM assistant
+#endif
+  };
+
+  struct NonSpecFileClassification
+  {
+    /** Ordered list of candidate kinds, most-likely first.  The dispatcher in
+     `handleNonSpectrumFile` tries each in turn until one returns "handled" (`true`).
+     Empty when the file isn't recognized.
+
+     Most real files match exactly one kind; the list form exists so that header-pattern
+     overlaps (e.g., a file that looks XML and also vaguely matches a CSV column pattern)
+     don't silently commit to the first guess.  If a handler returns `false`
+     ("this isn't actually my file type"), the dispatcher resets the stream and tries
+     the next candidate.
+     */
+    std::vector<NonSpecFileKind> candidates;
+
+    /** Set only when `Image` is among the candidates; static-storage MIME-type string. */
+    const char *imageMimeType = nullptr;
+  };
+
+  /** Classify a candidate non-spectrum file from its first \p headerLen bytes.
+
+   Pure content-based classification — no app state (foreground / open windows) is considered.
+   The dispatcher in `handleNonSpectrumFile` gates state-dependent kinds (peak CSV, CALp,
+   RelActAuto, Source.lib) after classification.
+
+   For binary/unambiguous formats (archives, images, documents, ICD2 N42), the result has
+   exactly one candidate.  For content-pattern formats (XML, CSV column patterns), every
+   matching pattern is appended in priority order so the dispatcher can fall through on
+   parse failure.
+
+   @param header   Pointer to a buffer holding the first \p headerLen bytes of the file.
+   @param headerLen Number of valid bytes in \p header (≤ 1024 by convention).
+   @param fileSize Full file size in bytes.
+   */
+  NonSpecFileClassification classifyNonSpecFileHeader(
+      const uint8_t *header, size_t headerLen, size_t fileSize ) const;
+
+  /** Creates an empty `SimpleDialog`, registers it as `m_nonSpecFileDialog` (replacing any
+   prior instance via `closeNonSpecFileDialog`), wires the `finished()` signal to clear the
+   member, and adds the standard Close button.  Returns the new dialog.
+
+   No title, body, or undo/redo step is added; callers do that.
+   */
+  SimpleDialog *createBareNonSpecDialog();
+
+  /** Creates (or replaces) `m_nonSpecFileDialog` with the standard "Not a spectrum file" title,
+   the supplied body text, and a Close button, and registers the undo/redo step that re-opens
+   the dialog on redo (memory-cached file data for files ≤10 MB).
+
+   \p infile is borrowed and only used synchronously within this call; the helper does not
+   retain a reference past return.
+   */
+  SimpleDialog *showNonSpecInfoDialog( const Wt::WString &bodyText,
+                                       const std::string &displayName,
+                                       size_t fileSize,
+                                       std::ifstream &infile,
+                                       SpecUtils::SpectrumType type );
+
+  /** Like \c showNonSpecInfoDialog but uses \c UploadedImgDisplay as the body. */
+  SimpleDialog *showImageDialog( const std::string &displayName,
+                                 const char *mimeType,
+                                 size_t fileSize,
+                                 std::ifstream &infile,
+                                 SpecUtils::SpectrumType type );
+
+  /** Creates an empty `SimpleDialog`, registers it as `m_nonSpecFileDialog`, and invokes
+   \p body with the new dialog.  If \p body returns true, the dialog is left in whatever state
+   the body set it to and an undo/redo step is registered when \p registerUndoRedoOnSuccess is
+   true.  If \p body returns false, the dialog is torn down cleanly via
+   `closeNonSpecFileDialog()` and this method returns false.
+
+   \p infile is borrowed and only used synchronously within this call; the helper does not
+   retain a reference past return.  The \p body callable is expected to do the same.
+   */
+  bool runWithNonSpecDialog( const std::string &displayName,
+                             size_t fileSize,
+                             std::ifstream &infile,
+                             SpecUtils::SpectrumType type,
+                             bool registerUndoRedoOnSuccess,
+                             std::function<bool(SimpleDialog *)> body );
+
+  /** Reads a CSV of candidate peaks (PeakEasy/InterSpec or GADRAS format) and queues a peak
+   fit against the current foreground.  No dialog is shown on success; on parse failure, the
+   standard info dialog is shown with the error text.
+
+   \p infile is borrowed and only used synchronously within this call.
+   */
+  bool tryFitPeaksFromCsv( NonSpecFileKind kind,
+                           std::ifstream &infile,
+                           const std::string &displayName,
+                           size_t fileSize,
+                           SpecUtils::SpectrumType type );
+
+  /** Reads a standalone `<PeakFitDetPrefs>` XML and applies it to the current foreground.
+   Returns true on success, false on parse failure (so the caller can fall through to other
+   classification candidates if any).  Resets the stream on failure.
+   */
+  bool tryLoadPeakFitDetPrefsXml( std::ifstream &infile );
+
+  /** Reads an InterSpec rel-eff CSV DRF or a `<DetectorPeakResponse>` XML and offers it to
+   the user as a DRF.  Returns true if a DRF was offered; false if parsing failed.
+   */
+  bool tryLoadSingleDrf( NonSpecFileKind kind,
+                         const std::string &fileLocation,
+                         std::ifstream &infile );
+
+  /** Opens the Batch Decay tool populated from a nuclide/activity CSV.  Returns false, having done
+   nothing, if the whole file does not parse as batch-decay input (so the next candidate is tried).
+   */
+  bool tryOpenBatchDecayCsv( std::ifstream &infile, size_t fileSize );
+
+  /** If the file parses as a color theme, opens the "Color Themes" window asking the user to import
+   it, and returns true; returns false (with nothing shown) otherwise.
+   */
+  bool tryImportColorThemeJson( std::ifstream &infile, size_t fileSize );
+
+  /** Registers an undo/redo step on the currently active `m_nonSpecFileDialog` such that
+   undo closes the dialog and redo re-opens it.  For files ≤10 MB, file data is cached in
+   memory so the redo can re-invoke `handleNonSpectrumFile` against a temporary file; for
+   files >64 KB, the cached data is dropped after 5 minutes to bound memory usage.
+
+   No-op if no `UndoRedoManager` is available.
+   */
+  void registerNonSpecDialogUndoRedo( SimpleDialog *dialog,
+                                      const std::string &displayName,
+                                      size_t fileSize,
+                                      std::ifstream &infile,
+                                      SpecUtils::SpectrumType type );
   
 protected:
-  AuxWindow *m_spectrumManagerWindow;
-  RowStretchTreeView    *m_treeView;
-  SpectraFileModel *m_fileModel;
+  /** Maps model indexes (file and/or record rows) to the files, and their sample numbers, they
+   select.  A file row means all of its records, unless any of its record rows are also in
+   `indexes`, in which case only those records are used (e.g., the user selected the file, then
+   de-selected some of its records).
+   */
+  std::map<std::shared_ptr<SpectraFileHeader>,std::set<int>>
+                               samplesForIndexes( const Wt::WModelIndexSet &indexes ) const;
+  
+  /** Connected to `InterSpec::displayedSpectrumChanged()`: makes sure a displayed spectrum file
+   is in the file model, adding it if not.  The "Spectrum Files" tab, swapping spectra, stepping
+   through samples, and saving states, all require a displayed file to be in the model.
+   */
+  void ensureInFileModel( const std::shared_ptr<SpecMeas> &meas );
+  
+  Wt::Core::observing_ptr<AuxWindow> m_spectrumManagerWindow;
+  
+  /** The Spectrum Manager table.  It is owned by `m_spectrumManagerWindow` while that is open,
+   and by `m_parkedTreeView` otherwise; it can only be null during session teardown.
+   */
+  Wt::Core::observing_ptr<RowStretchTreeView> m_treeView;
+  std::unique_ptr<Wt::WWidget> m_parkedTreeView;
+  
+  std::shared_ptr<SpectraFileModel> m_fileModel;
   Wt::WFileUpload  *m_fileUpload;
   InterSpec   *m_viewer;
   Wt::WContainerWidget *m_spectrumManagertreeDiv;
   
   Wt::WPushButton *m_setButton;
-  Wt::WPopupMenuItem  *m_setAsForeground;
-  Wt::WPopupMenuItem  *m_setAsBackground;
-  Wt::WPopupMenuItem  *m_setAsSecForeground;
+  Wt::WMenuItem  *m_setAsForeground;
+  Wt::WMenuItem  *m_setAsBackground;
+  Wt::WMenuItem  *m_setAsSecForeground;
   Wt::WPushButton *m_combineToNewFileButton;
   Wt::WPushButton *m_subsetOfMeasToNewFileButton;
   Wt::WPushButton *m_sumSpectraButton;
@@ -522,14 +826,20 @@ protected:
   Wt::WContainerWidget *m_infoHandler;
   std::vector< std::string > m_labelTags;
   
-  FileDragUploadResource *m_foregroundDragNDrop;
-  FileDragUploadResource *m_secondForegroundDragNDrop;
-  FileDragUploadResource *m_backgroundDragNDrop;
+  std::unique_ptr<FileDragUploadResource> m_foregroundDragNDrop;
+  std::unique_ptr<FileDragUploadResource> m_secondForegroundDragNDrop;
+  std::unique_ptr<FileDragUploadResource> m_backgroundDragNDrop;
 #if( USE_BATCH_GUI_TOOLS )
-  FileDragUploadResource *m_batchDragNDrop;
+  std::unique_ptr<FileDragUploadResource> m_batchDragNDrop;
 #endif
+
+  /** See #drfDragNDrop. */
+  std::unique_ptr<FileDragUploadResource> m_drfDragNDrop;
+
+  /** The widget of the open dialog from #openDrfImportDialog, if any. */
+  Wt::Core::observing_ptr<DrfImportWidget> m_drfImportWidget;
   
-  SimpleDialog *m_multiUrlSpectrumDialog;
+  Wt::Core::observing_ptr<SimpleDialog> m_multiUrlSpectrumDialog;
   
   //m_sql same as m_viewer->sql();
   std::shared_ptr<DataBaseUtils::DbSession> m_sql;
@@ -538,14 +848,19 @@ protected:
   std::shared_ptr<bool> m_destructed;
   
   /** Dialog shown when user loads a file that has been previously either explicitly saved state, or automatically saved. */
-  AuxWindow *m_previousStatesDialog;
+  Wt::Core::observing_ptr<AuxWindow> m_previousStatesDialog;
+
+#if( USE_DB_TO_STORE_SPECTRA )
+  /** The "Previously Stored States" window (File > Previous...); at most one is open. */
+  Wt::Core::observing_ptr<DbFileBrowser> m_dbFileBrowser;
+#endif
   
   /** Dialog created when a file is uploading, from `handleDataRecievedStatus()`, letting the user know that something is going on.
    On the client-side there is an upload status that is shown, but for large files the upload status in JS can be significantly off from what
    the server is seeing, leading to a potentially long gap between the client-side status, and when the file actually finishes uploading and
    is being parsed (which another dialog will be shown for parsing large files) - so this dialog covers this time gap to keep the user informed.
    */
-  SimpleDialog *m_processingUploadDialog;
+  Wt::Core::observing_ptr<SimpleDialog> m_processingUploadDialog;
   
   /** Timer used to make sure the dialog is destroyed, even if upload stalls-out; reset in every call to `handleDataRecievedStatus()`,
    with a timeout of 30 seconds.
@@ -557,7 +872,7 @@ protected:
   std::unique_ptr<boost::asio::deadline_timer> m_processingUploadTimer;
 
   /** Dialog created when a non-spectrum file is dropped on the app. */
-  SimpleDialog *m_nonSpecFileDialog;
+  Wt::Core::observing_ptr<SimpleDialog> m_nonSpecFileDialog;
 
 #if( USE_BATCH_GUI_TOOLS )
   /** Dialog created when a batch of files is dropped on the app. */

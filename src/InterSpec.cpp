@@ -27,13 +27,16 @@
 #pragma warning(disable:4244)
 #pragma warning(disable:4800)
 
+#include <map>
 #include <ctime>
 #include <tuple>
 #include <mutex>
+#include <thread>
 #include <locale>
 #include <vector>
 #include <string>
 #include <limits>
+#include <cstdlib>
 #include <sstream>
 #include <fstream>
 #include <iostream>
@@ -43,36 +46,37 @@
 
 #include <boost/ref.hpp>
 
-#include <Wt/WText>
-#include <Wt/Utils>
-#include <Wt/WLabel>
-#include <Wt/WImage>
-#include <Wt/WPoint>
-#include <Wt/WServer>
-#include <Wt/Dbo/Dbo>
-#include <Wt/WTextArea>
-#include <Wt/WCheckBox>
-#include <Wt/WIOService>
-#include <Wt/WTabWidget>
-#include <Wt/WPopupMenu>
-#include <Wt/WPushButton>
-#include <Wt/WGridLayout>
-#include <Wt/WJavaScript>
-#include <Wt/WApplication>
-#include <Wt/WEnvironment>
-#include <Wt/WBorderLayout>
-#include <Wt/WSelectionBox>
-#include <Wt/WSuggestionPopup>
-#include <Wt/WContainerWidget>
-#include <Wt/WDefaultLoadingIndicator>
-#include <Wt/WEvent>
+#include <Wt/WText.h>
+#include <Wt/Utils.h>
+#include <Wt/WLabel.h>
+#include <Wt/WImage.h>
+#include <Wt/WPoint.h>
+#include <Wt/WServer.h>
+#include <Wt/Dbo/Dbo.h>
+#include <Wt/WTextArea.h>
+#include <Wt/WCheckBox.h>
+#include <Wt/WIOService.h>
+#include <Wt/WTabWidget.h>
+#include <Wt/WPopupMenu.h>
+#include <Wt/Http/Cookie.h>
+#include <Wt/WPushButton.h>
+#include <Wt/WGridLayout.h>
+#include <Wt/WJavaScript.h>
+#include <Wt/WApplication.h>
+#include <Wt/WEnvironment.h>
+#include <Wt/WBorderLayout.h>
+#include <Wt/WSelectionBox.h>
+#include <Wt/WSuggestionPopup.h>
+#include <Wt/WContainerWidget.h>
+#include <Wt/WDefaultLoadingIndicator.h>
+#include <Wt/WEvent.h>
 
 
 #if( USE_DB_TO_STORE_SPECTRA )
-#include <Wt/Json/Array>
-#include <Wt/Json/Value>
-#include <Wt/Json/Object>
-#include <Wt/Json/Parser>
+#include <Wt/Json/Array.h>
+#include <Wt/Json/Value.h>
+#include <Wt/Json/Object.h>
+#include <Wt/Json/Parser.h>
 #endif
 
 #include "rapidxml/rapidxml.hpp"
@@ -86,6 +90,7 @@
 #include "SpecUtils/SpecUtilsAsync.h"
 
 #include "InterSpec/MakeDrf.h"
+#include "InterSpec/PeakDef.h"
 #include "InterSpec/PeakFit.h"
 #include "InterSpec/AppUtils.h"
 #include "InterSpec/FluxTool.h"
@@ -98,6 +103,7 @@
 #include "InterSpec/IsotopeId.h"
 #include "InterSpec/PeakModel.h"
 #include "InterSpec/ColorTheme.h"
+#include "InterSpec/EnergyCal.h"
 #include "InterSpec/GammaXsGui.h"
 #include "InterSpec/HelpSystem.h"
 #include "InterSpec/MaterialDB.h"
@@ -105,19 +111,26 @@
 #include "InterSpec/D3TimeChart.h"
 #include "InterSpec/DecayWindow.h"
 #include "InterSpec/InterSpecApp.h"
+#include "InterSpec/DecayBatchCalcWidget.h"
 #include "InterSpec/SimpleDialog.h"
+#include "InterSpec/WidgetUtils.h"
 #include "InterSpec/PeakFitUtils.h"
+#include "InterSpec/PeakFitDetPrefs.h"
+#include "InterSpec/PeakSkewDetect.h"
 #include "InterSpec/DataBaseUtils.h"
 #include "InterSpec/EnergyCalTool.h"
 #include "InterSpec/InterSpecUser.h"
+#include "InterSpec/EnergyCalGainMatch.h"
 #include "InterSpec/OneOverR2Calc.h"
 #include "InterSpec/PhysicalUnits.h"
-#include "InterSpec/SpectrumChart.h"
 #include "InterSpec/UseInfoWindow.h"
 #include "InterSpec/WarningWidget.h"
 #include "InterSpec/DoseCalcWidget.h"
 #include "InterSpec/ExportSpecFile.h"
 #include "InterSpec/MakeFwhmForDrf.h"
+#include "InterSpec/CeeLoUtils.h"
+#include "InterSpec/DrfModifyWidget.h"
+#include "InterSpec/MakeMcResponseForDrf.h"
 #include "InterSpec/RefLineDynamic.h"
 #include "InterSpec/PeakInfoDisplay.h"
 #include "InterSpec/SpecMeasManager.h"
@@ -126,19 +139,23 @@
 #include "InterSpec/UserPreferences.h"
 #include "InterSpec/AddNewPeakDialog.h"
 #include "InterSpec/ColorThemeWindow.h"
+#include "InterSpec/UserLibrary.h"
+#include "InterSpec/UserLibraryWindow.h"
+#include "InterSpec/UserLibraryPackage.h"
+#include "InterSpec/UserLibraryImportDialog.h"
 #include "InterSpec/GammaCountDialog.h"
 #include "InterSpec/RefSpectraWidget.h"
 #include "InterSpec/SpectraFileModel.h"
 #include "InterSpec/EnterAppUrlWindow.h"
 #include "InterSpec/ExternalRidResult.h"
 #include "InterSpec/LocalTimeDelegate.h"
+#include "InterSpec/FitSkewParamsTool.h"
 #include "InterSpec/MultimediaDisplay.h"
 #include "InterSpec/CompactFileManager.h"
 #include "InterSpec/PeakSearchGuiUtils.h"
 #include "InterSpec/UnitsConverterTool.h"
 #include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/FeatureMarkerWidget.h"
-#include "InterSpec/MassAttenuationTool.h"
 #include "InterSpec/D3SpectrumDisplayDiv.h"
 #include "InterSpec/DetectorPeakResponse.h"
 #include "InterSpec/IsotopeSearchByEnergy.h"
@@ -148,6 +165,9 @@
 #include "InterSpec/ShowRiidInstrumentsAna.h"
 #include "InterSpec/EnergyCalPreserveWindow.h"
 #include "InterSpec/ReferencePhotopeakDisplay.h"
+
+#include "InterSpec/SpectrumChartImage.h"
+#include "InterSpec/ClientImageRasterizer.h"
 #include "InterSpec/LicenseAndDisclaimersWindow.h"
 
 
@@ -192,11 +212,11 @@
 #endif
 
 #if( BUILD_AS_ELECTRON_APP || BUILD_AS_WX_WIDGETS_APP)
-#include "js/AppHtmlMenu.js"
+#include "src/js_inline/AppHtmlMenu.js"
 #endif
 
 #if( BUILD_AS_WX_WIDGETS_APP )
-#include "target/wxWidgets/InterSpecWxUtils.h"
+#include "target/wxwidgets/InterSpecWxUtils.h"
 #endif 
 
 #if( USE_REMOTE_RID )
@@ -213,7 +233,7 @@
 #include "InterSpec/LlmConversationHistory.h"
 #endif
 
-#include "js/InterSpec.js"
+#include "src/js_inline/InterSpec.js"
 
 #define INLINE_JAVASCRIPT(...) #__VA_ARGS__
 
@@ -221,16 +241,33 @@ using namespace Wt;
 using namespace std;
 
 
-#if( ANDROID )
-// Defined in target/android/android.cpp
-extern void android_download_workaround( Wt::WResource *resource, std::string description );
-#endif
-
 namespace
 {
   std::mutex ns_staticDataDirectoryMutex;
   bool sm_haveSetStaticDataDirectory = false;
   std::string ns_staticDataDirectory = "data";
+
+  /** Workaround for Wt 4.12.6 bug in WMenuItem::removeContents(): for ContentLoading::Eager
+   widgets, removeContents() resets oContents_ before contentsInStack() checks it, so the widget
+   is never removed from the internal WStackedWidget and removeTab() returns nullptr.
+   This helper ensures the widget is properly detached from its parent if removeTab() fails.
+
+   If `release` is true, the widget is left alive but orphaned (caller retains a separate reference).
+   If `release` is false, the returned unique_ptr (if non-null) will delete the widget when it
+   goes out of scope.
+   */
+  std::unique_ptr<Wt::WWidget> safeRemoveTab( Wt::WTabWidget *tabs, Wt::WWidget *w, const bool release )
+  {
+    assert( tabs && w );
+    std::unique_ptr<Wt::WWidget> result = tabs->removeTab( w );
+    if( !result && w && w->parent() )
+      result = w->parent()->removeWidget( w );
+
+    if( release )
+      result.release();
+
+    return result;
+  }//safeRemoveTab(...)
 
 #if( BUILD_AS_ELECTRON_APP || IOS || ANDROID || BUILD_AS_OSX_APP || BUILD_AS_LOCAL_SERVER || BUILD_AS_WX_WIDGETS_APP || BUILD_AS_UNIT_TEST_SUITE )
   std::mutex ns_writableDataDirectoryMutex;
@@ -255,7 +292,7 @@ static const string LlmAssistantTabTitleKey(   "app-tab-llm-assistant" );
 
   // The Reference Photopeak and/or the Search tab need thier widgets loaded,
   //  as other tools depend on thier functions
-  const WTabWidget::LoadPolicy TabLoadPolicy = WTabWidget::PreLoading;
+  const ContentLoading TabLoadPolicy = ContentLoading::Eager;
 
   void postSvlogHelper( const WString &msg, const int priority )
   {
@@ -319,16 +356,10 @@ static const string LlmAssistantTabTitleKey(   "app-tab-llm-assistant" );
   }//try_update_hint_peak(...)
   
   
-  template<class T>
-  void del_ptr_set_null( T * &ptr )
-  {
-    if( ptr )
-    {
-      delete ptr;
-      ptr = nullptr;
-    }
-  }//void del_ptr_set_null( T * &ptr )
-  
+  // del_ptr_set_null template removed — all member pointers now use observing_ptr,
+  //  unique_ptr, or addChild/removeChild for Wt 4 lifetime management.
+
+
 #if( InterSpec_PHONE_ROTATE_FOR_TABS )
     /** A simple wrapper for holding the tool-tabs.
      When/if the user resizes the tool-tabs height, this function will call back and let the
@@ -341,8 +372,8 @@ static const string LlmAssistantTabTitleKey(   "app-tab-llm-assistant" );
       InterSpec *m_interspec;
     
     public:
-      ToolTabContentWrapper( InterSpec *interspec, WContainerWidget *parent = nullptr )
-      : WContainerWidget( parent ),
+      ToolTabContentWrapper( InterSpec *interspec )
+      : WContainerWidget(),
       m_height( 0 ),
       m_interspec( interspec )
       {
@@ -361,21 +392,169 @@ static const string LlmAssistantTabTitleKey(   "app-tab-llm-assistant" );
       }
     };//class ToolTabContentWrapper
 #endif // InterSpec_PHONE_ROTATE_FOR_TABS
+
+
+#if( USE_LLM_INTERFACE )
+  /** Calls `fcn` with this sessions InterSpec on the next pass of the event loop - for requests
+   from widgets that `fcn` will delete.  Only the session and widget ids are captured; if the
+   InterSpec has since been replaced (e.g., "Clear Session..."), nothing is done.
+   */
+  void postToInterSpec( InterSpec *viewer, std::function<void(InterSpec *)> fcn )
+  {
+    assert( viewer && wApp );
+    const string sessionId = wApp->sessionId();
+    const string viewerId = viewer->id();
+    WServer::instance()->post( sessionId, [sessionId, viewerId, fcn](){
+      WApplication * const app = WApplication::instance();
+      InterSpec * const viewer = InterSpec::instance();
+      if( !app || (app->sessionId() != sessionId) || !viewer || (viewer->id() != viewerId) )
+        return;
+
+      fcn( viewer );
+      app->triggerUpdate();
+    } );
+  }//void postToInterSpec(...)
+#endif //USE_LLM_INTERFACE
+
+
+  /** The peak-fit prefs for a spectrum, when nothing more specific (file, DRF, or user) gives them:
+   the defaults for its detector type, or else the application defaults.
+   */
+  shared_ptr<const PeakFitDetPrefs> default_peak_fit_prefs( const SpecMeas &meas )
+  {
+    const shared_ptr<const PeakFitDetPrefs> prefs
+      = PeakFitDetPrefs::defaultForDetectorType( static_cast<int>( meas.detector_type() ),
+                                                 meas.manufacturer(), meas.instrument_model() );
+    if( prefs )
+      return prefs;
+
+    auto default_prefs = make_shared<PeakFitDetPrefs>();
+    default_prefs->m_source = PeakFitDetPrefs::LoadingSource::Default;
+    return default_prefs;
+  }//default_peak_fit_prefs(...)
+
+
+  /** If the user lets the peak skew be detected from the spectrum on load (the "AutoDetectPeakSkew"
+   preference, set in Help -> Options). */
+  bool auto_detect_peak_skew( InterSpec *viewer )
+  {
+    try
+    {
+      return viewer && UserPreferences::preferenceValue<bool>( "AutoDetectPeakSkew", viewer );
+    }catch( std::exception & )
+    {
+      return true;
+    }
+  }//auto_detect_peak_skew(...)
+
+
+#if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
+  /** `prefs`, with `m_legacy_roi_rules` set to the user preference (which follows the Peak Manager's
+   checkbox) - for prefs from a DRF or the defaults, not ones the spectrum already has. */
+  shared_ptr<const PeakFitDetPrefs> with_legacy_roi_pref( const shared_ptr<const PeakFitDetPrefs> &prefs,
+                                                          InterSpec *viewer )
+  {
+    bool use_legacy = false;
+    try
+    {
+      use_legacy = viewer && UserPreferences::preferenceValue<bool>( "LegacyRoiRules", viewer );
+    }catch( std::exception & )
+    {
+    }
+    
+    if( !prefs || (prefs->m_legacy_roi_rules == use_legacy) )
+      return prefs;
+    
+    const shared_ptr<PeakFitDetPrefs> updated = make_shared<PeakFitDetPrefs>( *prefs );
+    updated->m_legacy_roi_rules = use_legacy;
+    return updated;
+  }//with_legacy_roi_pref(...)
+#endif
+
+
+  /** Updates the spectrum's peak-fit prefs for a change of its DRF (unless the user set them in the
+   GUI): the DRF's prefs are used, or if the DRF has none, prefs that came from the previous DRF are
+   replaced by the defaults - so, e.g., a GADRAS detector's peak shape doesnt stay with the spectrum.
+   If the new prefs leave the detector type Unknown, the spectrum's current type is kept (unless a
+   previous DRF brought it), or else classified from the cached hint peaks of `samples` (fit to
+   `data`); with neither, it stays Unknown for the hint-peak search to classify when it finishes.
+   Returns if the spectrum's prefs changed.
+   */
+  bool update_peak_fit_prefs_for_drf( SpecMeas &meas, const DetectorPeakResponse *drf,
+                                      const set<int> &samples,
+                                      const shared_ptr<const SpecUtils::Measurement> &data )
+  {
+    const shared_ptr<const PeakFitDetPrefs> meas_prefs = meas.peakFitDetPrefs();
+    if( meas_prefs && (meas_prefs->m_source == PeakFitDetPrefs::LoadingSource::UserInputInGui) )
+      return false;
+
+    const shared_ptr<const PeakFitDetPrefs> drf_prefs = drf ? drf->peakFitDetPrefs() : nullptr;
+    shared_ptr<const PeakFitDetPrefs> prefs;
+    if( drf_prefs )
+    {
+      auto from_drf = make_shared<PeakFitDetPrefs>( *drf_prefs );
+      from_drf->m_source = PeakFitDetPrefs::LoadingSource::FromDetectorPeakResponse;
+      prefs = from_drf;
+    }else if( meas_prefs && (meas_prefs->m_source == PeakFitDetPrefs::LoadingSource::FromDetectorPeakResponse) )
+    {
+      prefs = default_peak_fit_prefs( meas );
+    }
+
+    if( prefs && (prefs->m_det_type == PeakFitUtils::CoarseResolutionType::Unknown) )
+    {
+      // Keep the spectrum's type unless a previous DRF brought it; but re-applying the same DRF prefs
+      //  (the DRF-changed signal can fire more than once) keeps the type found for them before.
+      PeakFitUtils::CoarseResolutionType det_type = PeakFitUtils::CoarseResolutionType::Unknown;
+      if( meas_prefs )
+      {
+        PeakFitDetPrefs untyped_meas_prefs = *meas_prefs;
+        untyped_meas_prefs.m_det_type = PeakFitUtils::CoarseResolutionType::Unknown;
+        if( (meas_prefs->m_source != PeakFitDetPrefs::LoadingSource::FromDetectorPeakResponse)
+           || (untyped_meas_prefs == *prefs) )
+          det_type = meas_prefs->m_det_type;
+      }//if( meas_prefs )
+
+      const shared_ptr<const SpecMeas::PeakDeque> hint_peaks = meas.automatedSearchPeaks( samples );
+      if( (det_type == PeakFitUtils::CoarseResolutionType::Unknown) && hint_peaks && !hint_peaks->empty() )
+        det_type = PeakFitUtils::coarse_resolution_from_peaks( *hint_peaks, data );
+
+      if( det_type != PeakFitUtils::CoarseResolutionType::Unknown )
+      {
+        const shared_ptr<PeakFitDetPrefs> classified = make_shared<PeakFitDetPrefs>( *prefs );
+        classified->m_det_type = det_type;
+        // Prefs from a DRF keep their source, so a later DRF without prefs still replaces them.
+        if( classified->m_source != PeakFitDetPrefs::LoadingSource::FromDetectorPeakResponse )
+          classified->m_source = PeakFitDetPrefs::LoadingSource::FromSpectralData;
+        prefs = classified;
+      }
+    }//if( new prefs leave the detector type Unknown )
+
+#if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
+    prefs = with_legacy_roi_pref( prefs, InterSpec::instance() );
+#endif
+
+    if( !prefs || (meas_prefs && (*meas_prefs == *prefs)) )
+      return false;
+
+    meas.setPeakFitDetPrefs( prefs );
+    return true;
+  }//bool update_peak_fit_prefs_for_drf(...)
 }//namespace
 
 
-InterSpec::InterSpec( WContainerWidget *parent )
-  : WContainerWidget( parent ),
+InterSpec::InterSpec()
+  : WContainerWidget(),
     m_user{},
     m_preferences( nullptr ),
-    m_peakModel( 0 ),
+    m_peakModel( nullptr ),
     m_spectrum( 0 ),
     m_timeSeries( 0 ),
+    m_clientImageRasterizer( nullptr ),
+    m_beingDestructed( false ),
     m_detectorToShowMenu( 0 ),
     m_mobileMenuButton(0),
     m_mobileBackButton(0),
     m_mobileForwardButton(0),
-    m_notificationDiv(0),
     m_warnings( 0 ),
     m_warningsWindow( 0 ),
     m_fileManager( 0 ),
@@ -387,7 +566,10 @@ InterSpec::InterSpec( WContainerWidget *parent )
     m_peakInfoDisplay( 0 ),
     m_peakInfoWindow( 0 ),
     m_peakEditWindow( 0 ),
+    m_addPeakDialog( nullptr ),
+    m_fitSkewParamsWindow( nullptr ),
     m_currentToolsTab( -1 ),
+    m_handlingToolTabChange( false ),
     m_toolsTabs( 0 ),
 #if( InterSpec_PHONE_ROTATE_FOR_TABS )
     m_toolsTabsContentHeight( 0 ),
@@ -396,7 +578,6 @@ InterSpec::InterSpec( WContainerWidget *parent )
     m_energyCalWindow( 0 ),
     m_gammaCountDialog( 0 ),
     m_specFileQueryDialog( 0 ),
-    m_shieldingSuggestion( 0 ),
     m_shieldingSourceFit( 0 ),
     m_shieldingSourceFitWindow( 0 ),
 #if( USE_REL_ACT_TOOL )
@@ -407,7 +588,6 @@ InterSpec::InterSpec( WContainerWidget *parent )
     m_relActManualWindow( nullptr ),
     m_relActManualMenuItem( nullptr ),
 #endif
-    m_materialDB( nullptr ),
     m_nuclideSearchWindow( 0 ),
     m_nuclideSearchContainer(0),
     m_nuclideSearch( 0 ),
@@ -422,7 +602,9 @@ InterSpec::InterSpec( WContainerWidget *parent )
     m_createTag( 0 ),
 #endif
     m_languagesSubMenu( nullptr ),
-    m_rightClickMenu( 0 ),
+    m_saveTimeChartPng( nullptr ),
+    m_saveTimeChartSvg( nullptr ),
+    m_rightClickMenu( nullptr ),
     m_rightClickEnergy( -DBL_MAX ),
     m_rightClickRefLineHint(),
     m_rightClickNuclideSuggestMenu( nullptr ),
@@ -439,6 +621,8 @@ InterSpec::InterSpec( WContainerWidget *parent )
   m_showXAxisSliderItems{ nullptr },
   m_showYAxisScalerItems{ nullptr },
   m_compactXAxisItems{ nullptr },
+  m_legendTitlesItems{ nullptr },
+  m_compactLegendItems{ nullptr },
   m_tabToolsMenuItems{0},
   m_featureMarkersShown{false},
   m_featureMarkersWindow( nullptr ),
@@ -477,6 +661,7 @@ InterSpec::InterSpec( WContainerWidget *parent )
   m_remoteRidMenuItem( nullptr ),
   m_remoteRid( nullptr ),
   m_remoteRidWindow( nullptr ),
+  m_remoteRidWarning( nullptr ),
 #endif
 #if( USE_DETECTION_LIMIT_TOOL )
   m_simpleMdaWindow( nullptr ),
@@ -489,13 +674,24 @@ InterSpec::InterSpec( WContainerWidget *parent )
   m_refLineDynamic( nullptr ),
   m_helpWindow( nullptr ),
   m_licenseWindow( nullptr ),
+  m_colorThemeWindow( nullptr ),
+#if( USE_USER_LIBRARY )
+  m_userLibraryWindow( nullptr ),
+#endif
+  m_userLibraryChanged(),
   m_useInfoWindow( 0 ),
   m_decayInfoWindow( nullptr ),
+  m_decayBatchCalc( nullptr ),
   m_addFwhmTool( nullptr ),
+  m_mcResponseTool( nullptr ),
   m_preserveCalibWindow( 0 ),
 #if( USE_LLM_INTERFACE )
   m_llmToolMenuItem( nullptr ),
   m_llmTool( nullptr ),
+  m_llmToolWindow( nullptr ),
+  m_llmSidePanel( nullptr ),
+  m_llmSidePanelWidth( 0 ),
+  m_llmSidePanelWidthGuessed( false ),
 #endif
 #if( USE_SEARCH_MODE_3D_CHART )
   m_3dViewWindow( nullptr ),
@@ -508,11 +704,9 @@ InterSpec::InterSpec( WContainerWidget *parent )
   m_colorPeaksBasedOnReferenceLines( true ),
   m_currentColorThemeCssFile(),
   m_colorTheme( nullptr ),
-  m_colorThemeChanged( this ),
-  m_findingHintPeaks( false ),
-  m_hintQueue{},
-  m_hintPeaksSet( this ),
-  m_externalRidResultsRecieved( this ),
+  m_colorThemeChanged(),
+  m_hintPeaksSet(),
+  m_externalRidResultsRecieved(),
   m_infoNotificationsMade{}
 {
   //Initialization of the app (this function) takes about 11ms on my 2.6 GHz
@@ -530,18 +724,13 @@ InterSpec::InterSpec( WContainerWidget *parent )
   //make it so InterSpec::instance() wont return nullptr for calls from within this constructor
   app->m_viewer = this;
     
-  //for notification div
-  m_notificationDiv = new WContainerWidget();
-  m_notificationDiv->setStyleClass("qtipDiv");
-  m_notificationDiv->setId("qtip-growl-container");
-  
+  // For electron/wxWidgets builds, mark the toast container to offset below the in-app titlebar.
+  // The container itself is created by InterSpecToast.js on first use.
 #if( BUILD_AS_ELECTRON_APP || BUILD_AS_WX_WIDGETS_APP )
-  m_notificationDiv->addStyleClass( "belowMenu" );
+  app->doJavaScript( "InterSpecToast.addContainerClass('belowMenu');" );
 #endif
   
-  app->domRoot()->addWidget( m_notificationDiv );
-  
-  app->hotkeySignal().connect( boost::bind( &InterSpec::hotKeyPressed, this, boost::placeholders::_1 ) );
+  app->hotkeySignal().connect( this, [this]( const unsigned int key ){ hotKeyPressed( key ); } );
   
   // Try to grab the username.
   string username = app->getUserNameFromEnvironment();
@@ -554,25 +743,31 @@ InterSpec::InterSpec( WContainerWidget *parent )
   //If they don't have a username, grab their stored UUID.
   if( username == "" )
   {
-    try
+    // In Wt4, getCookie returns const std::string* (null if not found), rather than throwing
+    const std::string *cookie_val = wApp->environment().getCookie( "SpectrumViewerUUID" );
+    if( cookie_val )
     {
-      username = wApp->environment().getCookie( "SpectrumViewerUUID" );
-    }catch(...)
+      username = *cookie_val;
+    }else
     {
       // We'll set the user name to be a combination of the initial time, and a hash of the
       //  Wt session ID to make sure its unique-enough, without bringing in anything heavyweight
       auto now = chrono::time_point_cast<chrono::microseconds>( chrono::system_clock::now() );
       username = "user-" + SpecUtils::to_iso_string(now)
                  + "-" + std::to_string( std::hash<std::string>{}(wApp->sessionId()) );
-      wApp->setCookie( "SpectrumViewerUUID", username, 3600*24*365 );
-    }//try / catch
+      const Wt::Http::Cookie cookie( "SpectrumViewerUUID", username, std::chrono::seconds(3600*24*365) );
+      wApp->setCookie( cookie );
+    }//if( cookie_val ) / else
   }//if( no username )
 
   
+#if( BUILD_FOR_WEB_DEPLOYMENT )
+  // Web deployments keep a user per device type (as all builds did before database schema 16).
   if( app->isPhone() )
     username += "_phone";
   else if( app->isTablet() )
     username += "_tablet";
+#endif
 
 // Set up the session; open the database.
   m_sql.reset( new DataBaseUtils::DbSession() );
@@ -581,25 +776,35 @@ InterSpec::InterSpec( WContainerWidget *parent )
   // Try to find the user in the database, if not, make a new entry
   {//begin interacting with DB
     DataBaseUtils::DbTransaction transaction( *m_sql );
+#if( BUILD_FOR_WEB_DEPLOYMENT )
     m_user = m_sql->session()->find< InterSpecUser >().where( "userName = ?" )
                          .bind( username ).limit(1).resultValue();
+#else
+    // One user for all device types; the database upgrade merged the "_phone"/"_tablet" users older
+    //  versions made, and if that has not happened, this picks the one last used.
+    m_user = InterSpecUser::findForLogin( *m_sql->session(), username );
+#endif
     
     if( m_user )
     {
       
     }else
     {
-      InterSpecUser::DeviceType type = InterSpecUser::Desktop;
+      // Only web deployments still make users per device type; elsewhere a user is for every device, so is
+      //  marked as a desktop one, so it is never taken for a per-device user older versions made (see
+      //  DataBaseVersionUpgrade::mergeDeviceSplitUsers).
+      InterSpecDeviceType type = InterSpecDeviceType::Desktop;
+#if( BUILD_FOR_WEB_DEPLOYMENT )
       if( app->isPhone() )
-        type = InterSpecUser::PhoneDevice;
+        type = InterSpecDeviceType::Phone;
       else if( app->isTablet() )
-        type = InterSpecUser::TabletDevice;
+        type = InterSpecDeviceType::Tablet;
+#endif
     
-      InterSpecUser *newuser = new InterSpecUser( username, type );
-      m_user = m_sql->session()->add( newuser );
+      m_user = m_sql->session()->add( std::make_unique<InterSpecUser>( username, type ) );
     }//if( m_user ) / else
   
-    m_preferences = new UserPreferences( this );
+    m_preferences = addChild( std::make_unique<UserPreferences>( this ) );
     
     m_user.modify()->startingNewSession();
     
@@ -624,11 +829,11 @@ InterSpec::InterSpec( WContainerWidget *parent )
       /* && !app->isPhone()
       && (!app->isTablet() || UserPreferences::preferenceValue<bool>("TabletUseDesktopMenus", this)) */ )
   {
-    m_undo = new UndoRedoManager( this );
+    m_undo = addChild( std::make_unique<UndoRedoManager>( this ) );
     undo_blocker = std::unique_ptr<UndoRedoManager::BlockUndoRedoInserts>();
   }//if( desktop interface )
     
-  m_peakModel = new PeakModel( this );
+  m_peakModel = PeakModel::create();
   m_spectrum   = new D3SpectrumDisplayDiv();
   m_timeSeries = new D3TimeChart();
   
@@ -638,7 +843,7 @@ InterSpec::InterSpec( WContainerWidget *parent )
     m_spectrum->setCompactAxis( true );
     m_timeSeries->setCompactAxis( true );
     
-    LOAD_JAVASCRIPT(wApp, "js/InterSpec.js", "InterSpec", wtjsDoOrientationChange);
+    LOAD_JAVASCRIPT(wApp, "src/js_inline/InterSpec.js", "InterSpec", wtjsDoOrientationChange);
     
     const char *js = INLINE_JAVASCRIPT(
       window.addEventListener("orientationchange", Wt.WT.DoOrientationChange );
@@ -654,28 +859,38 @@ InterSpec::InterSpec( WContainerWidget *parent )
   m_spectrum->existingRoiEdgeDragUpdate().connect( m_spectrum, &D3SpectrumDisplayDiv::performExistingRoiEdgeDragWork );
   m_spectrum->dragCreateRoiUpdate().connect( m_spectrum, &D3SpectrumDisplayDiv::performDragCreateRoiWork );
   
-  m_nuclideSearch = new IsotopeSearchByEnergy( this, m_spectrum );
+  m_nuclideSearch = addChild( std::make_unique<IsotopeSearchByEnergy>( this, m_spectrum ) );
   m_nuclideSearch->setLoadLaterWhenInvisible(true);
 
-  m_warnings = new WarningWidget( this );
+  m_warnings = addChild( std::make_unique<WarningWidget>( this ) );
 
   // Set up the energy calibration tool
-  m_energyCalTool = new EnergyCalTool( this, m_peakModel );
-  m_spectrum->rightMouseDragg().connect( m_energyCalTool, &EnergyCalTool::handleGraphicalRecalRequest );
-  displayedSpectrumChanged().connect( m_energyCalTool, &EnergyCalTool::displayedSpecChangedCallback );
-  m_fileManager = new SpecMeasManager( this );
-  
-  m_peakInfoDisplay = new PeakInfoDisplay( this, m_spectrum, m_peakModel );
+  m_energyCalTool = addChild( std::make_unique<EnergyCalTool>( this, m_peakModel ) );
+  m_spectrum->rightMouseDragg().connect( m_energyCalTool.get(), &EnergyCalTool::handleGraphicalRecalRequest );
+  displayedSpectrumChanged().connect( m_energyCalTool.get(), &EnergyCalTool::displayedSpecChangedCallback );
+  m_fileManager = addChild( std::make_unique<SpecMeasManager>( this ) );
 
-  initMaterialDbAndSuggestions();
-  
+  m_peakInfoDisplay = addChild( std::make_unique<PeakInfoDisplay>( this, m_spectrum, m_peakModel ) );
+
+  if( !MaterialDB::initialized() )
+  {
+    const string &err = MaterialDB::init_error();
+    if( !err.empty() )
+      passMessage( WString::fromUTF8( "Error initializing material database: " + err ),
+                   WarningWidget::WarningMsgHigh );
+  }
+
   // Check that the reaction database initialized, before we use it in RefLineDynamic
   if( !ReactionGammaServer::database() && ReactionGammaServer::init_error() )
     throw runtime_error( ReactionGammaServer::init_error() );
   
-  m_refLineDynamic = new RefLineDynamic( m_spectrum, this );
+  m_refLineDynamic = addChild( std::make_unique<RefLineDynamic>( m_spectrum, this ) );
   
-#if( BUILD_AS_ELECTRON_APP || BUILD_AS_WX_WIDGETS_APP )
+#if( ELECTRON_NATIVE_APP_MENU )
+  // The native menu bar comes with a real window frame, so InterSpec draws no titlebar of its own,
+  //  and its "File" menu becomes the application menu - just like the macOS app build.
+  const bool isAppTitlebar = false;
+#elif( BUILD_AS_ELECTRON_APP || BUILD_AS_WX_WIDGETS_APP )
   const bool isAppTitlebar = InterSpecApp::isPrimaryWindowInstance();
 #else
   const bool isAppTitlebar = false; // !isMobile()
@@ -686,7 +901,7 @@ InterSpec::InterSpec( WContainerWidget *parent )
     
   if( isMobile() )
   {
-    m_mobileMenuButton = new WPushButton( "", wApp->domRoot() );
+    m_mobileMenuButton = static_cast<WContainerWidget *>(wApp->domRoot())->addNew<WPushButton>( "" );
 
     m_mobileMenuButton->addStyleClass( "MobileMenuButton btn" );
     //Need to set z-index inline rather than in css so AuxWindows loaded before
@@ -694,7 +909,7 @@ InterSpec::InterSpec( WContainerWidget *parent )
     m_mobileMenuButton->setZIndex( 8388635 );
    
     //hamburger
-    PopupDivMenu *popup = new PopupDivMenu( m_mobileMenuButton, PopupDivMenu::AppLevelMenu );
+    PopupDivMenu *popup = makeAppLevelMenu( m_mobileMenuButton.get() );
     m_mobileMenuButton->removeStyleClass( "Wt-btn" );
     menuWidget = popup;
     
@@ -705,32 +920,30 @@ InterSpec::InterSpec( WContainerWidget *parent )
     //Add this transparent overlay when mobile left menu slides in, so that
     // we can capture the click to hide the menu.  If this is not there, the
     // canvas will take over and not propagate the event to close the menu down.
-    doJavaScript( "$('body').append('<div class=\"mobilePopupMenuOverlay\" style=\"display: none;\"></div>');" );
+    doJavaScript( "document.body.insertAdjacentHTML('beforeend','<div class=\"mobilePopupMenuOverlay\" style=\"display: none;\"></div>');" );
     
-    m_mobileBackButton = new WContainerWidget( wApp->domRoot() );
+    m_mobileBackButton = static_cast<WContainerWidget *>(wApp->domRoot())->addNew<WContainerWidget>();
     m_mobileBackButton->addStyleClass( "MobilePrevSample btn" );
     m_mobileBackButton->setZIndex( 8388635 );
-    m_mobileBackButton->clicked().connect( boost::bind(&InterSpec::handleUserIncrementSampleNum,
-                     this, SpecUtils::SpectrumType::Foreground, false) );
+    m_mobileBackButton->clicked().connect( this, [this](){ handleUserIncrementSampleNum( SpecUtils::SpectrumType::Foreground, false ); } );
     m_mobileBackButton->setHidden(true);
-      
-    m_mobileForwardButton = new WContainerWidget( wApp->domRoot() );
+
+    m_mobileForwardButton = static_cast<WContainerWidget *>(wApp->domRoot())->addNew<WContainerWidget>();
     m_mobileForwardButton->addStyleClass( "MobileNextSample btn" );
     m_mobileForwardButton->setZIndex( 8388635 );
-    m_mobileForwardButton->clicked().connect( boost::bind(&InterSpec::handleUserIncrementSampleNum,
-                     this, SpecUtils::SpectrumType::Foreground, true) );
+    m_mobileForwardButton->clicked().connect( this, [this](){ handleUserIncrementSampleNum( SpecUtils::SpectrumType::Foreground, true ); } );
     m_mobileForwardButton->setHidden(true);
   }else  //if( isMobile() )
   {
     m_menuDiv = new WContainerWidget();
     m_menuDiv->addStyleClass( "MenuBar" );
-    
+
     if( !isAppTitlebar )
     {
       menuWidget = m_menuDiv;
       m_menuDiv->addStyleClass( "WebMenuBar" );
       
-      WImage *snlLogo = new WImage( "InterSpec_resources/images/SNL_Stacked_Black_Blue_tiny.png", m_menuDiv );
+      WImage *snlLogo = m_menuDiv->addNew<WImage>( "InterSpec_resources/images/SNL_Stacked_Black_Blue_tiny.png" );
       snlLogo->addStyleClass("SnlWebMenuBarLogo");
     }else
     {
@@ -743,50 +956,50 @@ InterSpec::InterSpec( WContainerWidget *parent )
       m_menuDiv->addStyleClass( "app-titlebar" );
       m_menuDiv->setHeight( 30 );
       
-      WContainerWidget *dragRegion = new WContainerWidget( m_menuDiv );
+      WContainerWidget *dragRegion = m_menuDiv->addNew<WContainerWidget>();
       dragRegion->addStyleClass( "app-titlebar-drag-region" );
-      
+
       //Add InterSpec icon to left side of menubar
-      WContainerWidget *appIcon = new WContainerWidget( m_menuDiv );
+      WContainerWidget *appIcon = m_menuDiv->addNew<WContainerWidget>();
       appIcon->addStyleClass( "window-appicon" );
-      
-      menuWidget = new WContainerWidget( m_menuDiv );
+
+      menuWidget = m_menuDiv->addNew<WContainerWidget>();
       menuWidget->addStyleClass( "AppMenuBtns" );
       menuWidget->setAttributeValue( "role", "menubar" );
-      
-      WText *menuTitle = new WText( "InterSpec", m_menuDiv );
+
+      WText *menuTitle = m_menuDiv->addNew<WText>( "InterSpec" );
       menuTitle->setInline( false );
       menuTitle->addStyleClass( "window-title" );
-      
-      WContainerWidget *titleStretcher = new WContainerWidget( m_menuDiv );
+
+      WContainerWidget *titleStretcher = m_menuDiv->addNew<WContainerWidget>();
       titleStretcher->addStyleClass( "titlebar-stretcher" );
-      
-      WContainerWidget *windowControls = new WContainerWidget( m_menuDiv );
+
+      WContainerWidget *windowControls = m_menuDiv->addNew<WContainerWidget>();
       windowControls->addStyleClass( "window-controls-container" );
-      
-      WContainerWidget *iconDiv = new WContainerWidget( windowControls );
+
+      WContainerWidget *iconDiv = windowControls->addNew<WContainerWidget>();
       iconDiv->addStyleClass( "window-icon-bg" );
-      WContainerWidget *minimizeIcon = new WContainerWidget( iconDiv );
+      WContainerWidget *minimizeIcon = iconDiv->addNew<WContainerWidget>();
       minimizeIcon->addStyleClass( "window-icon window-minimize InvertInDark" );
-      
-      iconDiv = new WContainerWidget( windowControls );
+
+      iconDiv = windowControls->addNew<WContainerWidget>();
       iconDiv->addStyleClass( "window-icon-bg" );
-      WContainerWidget *maximizeIcon = new WContainerWidget( iconDiv );
+      WContainerWidget *maximizeIcon = iconDiv->addNew<WContainerWidget>();
       maximizeIcon->addStyleClass( "window-icon window-max-restore window-maximize InvertInDark" );
-      
-      iconDiv = new WContainerWidget( windowControls );
+
+      iconDiv = windowControls->addNew<WContainerWidget>();
       iconDiv->addStyleClass( "window-icon-bg" );
-      WContainerWidget *closeIcon = new WContainerWidget( iconDiv );
+      WContainerWidget *closeIcon = iconDiv->addNew<WContainerWidget>();
       closeIcon->addStyleClass( "window-icon window-close InvertInDark" );
-  
-      WContainerWidget *resizer = new WContainerWidget( m_menuDiv );
+
+      WContainerWidget *resizer = m_menuDiv->addNew<WContainerWidget>();
       resizer->addStyleClass( "resizer top" );
-      
-      resizer = new WContainerWidget( m_menuDiv );
+
+      resizer = m_menuDiv->addNew<WContainerWidget>();
       resizer->addStyleClass( "resizer left" );
       
-      LOAD_JAVASCRIPT(wApp, "js/AppHtmlMenu.js", "AppHtmlMenu", wtjsSetupAppTitleBar);
-      LOAD_JAVASCRIPT(wApp, "js/AppHtmlMenu.js", "AppHtmlMenu", wtjsTitleBarChangeMaximized);
+      LOAD_JAVASCRIPT(wApp, "src/js_inline/AppHtmlMenu.js", "AppHtmlMenu", wtjsSetupAppTitleBar);
+      LOAD_JAVASCRIPT(wApp, "src/js_inline/AppHtmlMenu.js", "AppHtmlMenu", wtjsTitleBarChangeMaximized);
       
       doJavaScript( "Wt.WT.SetupAppTitleBar();" );
       
@@ -795,10 +1008,10 @@ InterSpec::InterSpec( WContainerWidget *parent )
       {
         //The Edge WebView2 doesnt respect the "-webkit-app-region: drag" property, so we will
         //  do a workaround to have wxWidgets capture the mouse when titlebar is clicked on
-        const char* js = "function(el,evt){"
+        const string js = "function(el,evt){"
           // Make sure its left mouse button, and for `m_menuDiv`, make sure element clicked on was not a descendant (like a menu button)
           "if( (evt.button!==0) || (el.id !== evt.target.id)) return;"
-          "window.wx.postMessage('MouseDownInTitleBar');"
+          + wApp->javaScriptClass() + ".StartWindowDrag(evt);" // declared in InterSpecApp.cpp
           "evt.stopPropagation();"
           "evt.preventDefault();"
           "}";
@@ -822,18 +1035,24 @@ InterSpec::InterSpec( WContainerWidget *parent )
             ElectronUtils::send_nodejs_message("ToggleMaximizeWindow", "");
         };//doMaximize
 
-        maximizeIcon->clicked().connect(std::bind(toggleMaximize));
-        appIcon->doubleClicked().connect(std::bind(toggleMaximize));
-        dragRegion->doubleClicked().connect(std::bind(toggleMaximize));
-        menuTitle->doubleClicked().connect(std::bind(toggleMaximize));
+        maximizeIcon->clicked().connect( this, toggleMaximize );
+        appIcon->doubleClicked().connect( this, toggleMaximize );
+        dragRegion->doubleClicked().connect( this, toggleMaximize );
+        menuTitle->doubleClicked().connect( this, toggleMaximize );
 #elif( BUILD_AS_WX_WIDGETS_APP )
         const string js = "function(){window.wx.postMessage('ToggleMaximizeWindow');}";
         maximizeIcon->clicked().connect(js);
-        // None of the below double-click events seem to work
-        appIcon->doubleClicked().connect(js);
-        dragRegion->doubleClicked().connect(js);
-        menuTitle->doubleClicked().connect(js);
-        m_menuDiv->doubleClicked().connect(js);
+        // On Windows none of the below double-click events seem to work (the mouse capture on
+        //  mousedown eats them); on Linux they do, so only the element double-clicked on reacts -
+        //  otherwise the event bubbling up to m_menuDiv would toggle maximization a second time.
+        const string dblclick_js = "function(el,evt){"
+          "if(el.id !== evt.target.id) return;"
+          "window.wx.postMessage('ToggleMaximizeWindow');"
+        "}";
+        appIcon->doubleClicked().connect(dblclick_js);
+        dragRegion->doubleClicked().connect(dblclick_js);
+        menuTitle->doubleClicked().connect(dblclick_js);
+        m_menuDiv->doubleClicked().connect(dblclick_js);
 #endif
       }
       else
@@ -859,13 +1078,13 @@ InterSpec::InterSpec( WContainerWidget *parent )
 #endif
 
 #if( BUILD_AS_ELECTRON_APP )
-      minimizeIcon->clicked().connect( std::bind([](){
+      minimizeIcon->clicked().connect( this, [](){
         ElectronUtils::send_nodejs_message( "MinimizeWindow", "" );
-      }) );
-      
-      closeIcon->clicked().connect( std::bind([](){
+      } );
+
+      closeIcon->clicked().connect( this, [](){
         ElectronUtils::send_nodejs_message( "CloseWindow", "" );
-      }) );
+      } );
 #endif //BUILD_AS_ELECTRON_APP
 
 #if( BUILD_AS_WX_WIDGETS_APP )
@@ -888,36 +1107,48 @@ InterSpec::InterSpec( WContainerWidget *parent )
 
   
   /* Set the loading indicator so that it's the highest z-index, so always visible  */
-  WDefaultLoadingIndicator *indicator = new Wt::WDefaultLoadingIndicator();
+  auto indicator = std::make_unique<Wt::WDefaultLoadingIndicator>();
   indicator->addStyleClass( "LoadingIndicator" );
-  app->setLoadingIndicator( indicator );
+  app->setLoadingIndicator( std::move(indicator) );
    
   
   m_charts = new WContainerWidget();
-      
-      
-  m_charts->addWidget( m_spectrum );
+
+  m_charts->addWidget( std::unique_ptr<WWidget>(m_spectrum) );
   m_charts->addStyleClass( "charts" );
-  m_chartResizer = new WContainerWidget( m_charts );
+  m_chartResizer = m_charts->addNew<WContainerWidget>();
   m_chartResizer->addStyleClass( "Wt-hrh2" );
   m_chartResizer->setHeight( isMobile() ? 10 : 5 );
-  m_charts->addWidget( m_timeSeries );
+  m_charts->addWidget( std::unique_ptr<WWidget>(m_timeSeries) );
   
   m_chartResizer->setHidden( m_timeSeries->isHidden() );
   
-  LOAD_JAVASCRIPT(wApp, "js/InterSpec.js", "InterSpec", wtjsInitFlexResizer);
+  LOAD_JAVASCRIPT(wApp, "src/js_inline/InterSpec.js", "InterSpec", wtjsInitFlexResizer);
   m_charts->doJavaScript( "Wt.WT.InitFlexResizer('" + m_chartResizer->id() + "','" + m_timeSeries->id() + "');" );
+
+  // Wt (>= 4.14) anchors suggestion popups to their edit with CSS anchor positioning, but only in
+  //  browsers that support it (Chrome 125+, Safari/WKWebView 26+); in others (e.g., the macOS 12-15
+  //  WKWebView) it still re-parents a popup into the nearest scrolling panel, which then clips it
+  //  (see UnclipSuggestionPopups in js_inline/InterSpec.js).
+#if( WT_VERSION >= 0x040E0000 )
+  if( !app->environment().positionAnchorSupported() )
+#endif
+  {
+    LOAD_JAVASCRIPT(wApp, "src/js_inline/InterSpec.js", "InterSpec", wtjsUnclipSuggestionPopups);
+    doJavaScript( "Wt.WT.UnclipSuggestionPopups();" );
+  }
   
-  m_layout = new WGridLayout();
+  m_layout = setLayout( std::make_unique<WGridLayout>() );
   m_layout->setContentsMargins( 0, 0, 0, 0 );
   m_layout->setHorizontalSpacing( 0 );
   m_layout->setVerticalSpacing( 0 );
-  
-  setLayout( m_layout );
+
+  // Wt < 4.13.3 leaks 5px out of the bottom of the layout for the charts/tool-tabs splitter.
+  WidgetUtils::compensateRowHandleLeak( this );
 
   if( m_menuDiv )
-    m_layout->addWidget( m_menuDiv, m_layout->rowCount(), 0 );
-  m_layout->addWidget( m_charts, m_layout->rowCount(), 0 );
+    m_layout->addWidget( std::unique_ptr<WWidget>(m_menuDiv), m_layout->rowCount(), 0 );
+  m_layout->addWidget( std::unique_ptr<WWidget>(m_charts), m_layout->rowCount(), 0 );
   m_layout->setRowStretch( m_layout->rowCount() - 1, 1 );
   
   // No need to updated the default axis titles
@@ -945,7 +1176,7 @@ InterSpec::InterSpec( WContainerWidget *parent )
   m_spectrum->setRefLineVerbosity( static_cast<D3SpectrumDisplayDiv::RefLineVerbosity>(ref_line_verbosity) );
   
 //  m_spectrum->rightClicked().connect( boost::bind( &InterSpec::createPeakEdit, this, boost::placeholders::_1) );
-  m_rightClickMenu = new PopupDivMenu( nullptr, PopupDivMenu::TransientMenu );
+  m_rightClickMenu = std::make_unique<PopupDivMenu>();
   m_rightClickMenu->aboutToHide().connect( this, &InterSpec::rightClickMenuClosed );
   
   if( m_rightClickMenu->isMobile() )
@@ -953,7 +1184,7 @@ InterSpec::InterSpec( WContainerWidget *parent )
     m_rightClickMenu->addPhoneBackItem( nullptr );
   }else
   {
-    m_rightClickMenu->setPositionScheme( Wt::Absolute );
+    m_rightClickMenu->setPositionScheme( Wt::PositionScheme::Absolute );
     m_rightClickMenu->addStyleClass( " Wt-popupmenu Wt-outset" );
   }
   
@@ -968,12 +1199,12 @@ InterSpec::InterSpec( WContainerWidget *parent )
         break;
       case kRefitPeakStandard:
         m_rightClickMenutItems[i] = m_rightClickMenu->addMenuItem( WString::tr("rclick-mi-refit-peak") );
-        m_rightClickMenutItems[i]->triggered().connect( boost::bind( &InterSpec::refitPeakFromRightClick, this, PeakSearchGuiUtils::RefitPeakType::Standard ) );
+        m_rightClickMenutItems[i]->triggered().connect( this, [this](){ refitPeakFromRightClick( PeakSearchGuiUtils::RefitPeakType::Standard ); } );
         break;
       case kRefitPeakWithDrfFwhm:
         m_rightClickMenutItems[i] = m_rightClickMenu->addMenuItem( WString::tr("rclick-mi-use-drf-fwhm") );
         m_rightClickMenutItems[i]->setToolTip( WString::tr("rclick-mi-tt-use-drf-fwhm") );
-        m_rightClickMenutItems[i]->triggered().connect( boost::bind( &InterSpec::refitPeakFromRightClick, this, PeakSearchGuiUtils::RefitPeakType::WithDrfFwhm ) );
+        m_rightClickMenutItems[i]->triggered().connect( this, [this](){ refitPeakFromRightClick( PeakSearchGuiUtils::RefitPeakType::WithDrfFwhm ); } );
         break;
       case kSetMeanToNucOrRefLinePhotopeak:
         m_rightClickMenutItems[i] = m_rightClickMenu->addMenuItem( WString::tr("rclick-mi-fix-mean") );
@@ -983,12 +1214,12 @@ InterSpec::InterSpec( WContainerWidget *parent )
       case kRefitRoiStandard:
         m_rightClickMenutItems[i] = m_rightClickMenu->addMenuItem( WString::tr("rclick-mi-refit-roi") );
         m_rightClickMenutItems[i]->setToolTip( WString::tr("rclick-mi-tt-refit-roi") );
-        m_rightClickMenutItems[i]->triggered().connect( boost::bind( &InterSpec::refitPeakFromRightClick, this, PeakSearchGuiUtils::RefitPeakType::Standard ) );
+        m_rightClickMenutItems[i]->triggered().connect( this, [this](){ refitPeakFromRightClick( PeakSearchGuiUtils::RefitPeakType::Standard ); } );
         break;
       case kRefitRoiAgressive:
         m_rightClickMenutItems[i] = m_rightClickMenu->addMenuItem( WString::tr("rclick-mi-refit-roi-aggressive") );
         m_rightClickMenutItems[i]->setToolTip( WString::tr("rclick-mi-tt-refit-roi-aggressive") );
-        m_rightClickMenutItems[i]->triggered().connect( boost::bind( &InterSpec::refitPeakFromRightClick, this, PeakSearchGuiUtils::RefitPeakType::RoiAgressive ) );
+        m_rightClickMenutItems[i]->triggered().connect( this, [this](){ refitPeakFromRightClick( PeakSearchGuiUtils::RefitPeakType::RoiAgressive ); } );
         break;
       case kDeletePeak:
         m_rightClickMenutItems[i] = m_rightClickMenu->addMenuItem( WString::tr("rclick-mi-delete-peak") );
@@ -1007,7 +1238,7 @@ InterSpec::InterSpec( WContainerWidget *parent )
             type <= PeakContinuum::External; type = PeakContinuum::OffsetType(type+1) )
         {
           WMenuItem *item = m_rightClickChangeContinuumMenu->addItem( WString::tr( PeakContinuum::offset_type_label_tr(type) ) );
-          item->triggered().connect( boost::bind( &InterSpec::handleChangeContinuumTypeFromRightClick, this, type ) );
+          item->triggered().connect( this, [this, type](){ handleChangeContinuumTypeFromRightClick( type ); } );
         }//for( loop over PeakContinuum::OffsetTypes )
         break;
       }//case kChangeContinuum:
@@ -1019,8 +1250,7 @@ InterSpec::InterSpec( WContainerWidget *parent )
         for( auto type = PeakDef::SkewType(0); type < PeakDef::NumSkewType; type = PeakDef::SkewType(type+1) )
         {
           WMenuItem *item = m_rightClickChangeSkewMenu->addItem( PeakDef::to_label(type) );
-          item->triggered().connect( boost::bind( &InterSpec::handleChangeSkewTypeFromRightClick,
-                                                 this, static_cast<int>(type) ) );
+          item->triggered().connect( this, [this, type](){ handleChangeSkewTypeFromRightClick( static_cast<int>(type) ); } );
         }//for( loop over PeakDef::SkewType )
         break;
       }
@@ -1031,11 +1261,11 @@ InterSpec::InterSpec( WContainerWidget *parent )
         break;
       case kShareContinuumWithLeftPeak:
         m_rightClickMenutItems[i] = m_rightClickMenu->addMenuItem( WString::tr("rclick-mi-combine-cont-left") );
-        m_rightClickMenutItems[i]->triggered().connect( boost::bind( &InterSpec::shareContinuumWithNeighboringPeak, this, true ) );
+        m_rightClickMenutItems[i]->triggered().connect( this, [this](){ shareContinuumWithNeighboringPeak( true ); } );
         break;
       case kShareContinuumWithRightPeak:
         m_rightClickMenutItems[i] = m_rightClickMenu->addMenuItem( WString::tr("rclick-mi-combine-cont-right") );
-        m_rightClickMenutItems[i]->triggered().connect( boost::bind( &InterSpec::shareContinuumWithNeighboringPeak, this, false ) );
+        m_rightClickMenutItems[i]->triggered().connect( this, [this](){ shareContinuumWithNeighboringPeak( false ); } );
         break;
         
       case kMakeOwnContinuum:
@@ -1043,7 +1273,8 @@ InterSpec::InterSpec( WContainerWidget *parent )
         m_rightClickMenutItems[i]->triggered().connect( this, &InterSpec::makePeakFromRightClickHaveOwnContinuum );
         break;
         
-#if( USE_DETECTION_LIMIT_TOOL )
+      // The next three are no-peak items, but are general-purpose (fit/add/search) and
+      // are always built regardless of USE_DETECTION_LIMIT_TOOL.
       case kFitNewPeakNotInRoi:
         m_rightClickMenutItems[i] = m_rightClickMenu->addMenuItem( WString::tr("rclick-mi-fit-new-peak") );
         m_rightClickMenutItems[i]->triggered().connect( this, &InterSpec::fitNewPeakNotInRoiFromRightClick );
@@ -1056,6 +1287,8 @@ InterSpec::InterSpec( WContainerWidget *parent )
         m_rightClickMenutItems[i] = m_rightClickMenu->addMenuItem( WString::tr("rclick-mi-search-energy") );
         m_rightClickMenutItems[i]->triggered().connect( this, &InterSpec::searchOnEnergyFromRightClick );
       break;
+
+#if( USE_DETECTION_LIMIT_TOOL )
       case kSimpleMda:
         m_rightClickMenutItems[i] = m_rightClickMenu->addMenuItem( WString::tr("rclick-simple-mda") );
         m_rightClickMenutItems[i]->triggered().connect( this, &InterSpec::startSimpleMdaFromRightClick );
@@ -1071,56 +1304,63 @@ InterSpec::InterSpec( WContainerWidget *parent )
     }//switch( i )
   }//for( loop over right click menu items )
 
+  // Wt 4 workaround: add a hidden sentinel item at the end of the menu.
+  //  Without this, the last visible PopupDivMenuItem may not trigger its click signal,
+  //  possibly due to how WPopupMenu handles event delegation with hidden items.
+  {
+    PopupDivMenuItem *sentinel = m_rightClickMenu->addMenuItem( "" );
+    sentinel->setHidden( true );
+  }
+
   // For touch devices, give an obvious way to close the right-click menu since they cant simply
   //  leave with the mouse (although they could just tap somewhere).
   if( app && app->isMobile() && !m_rightClickMenu->isMobile() )
     m_rightClickMenu->addMenuItem( WString::tr("Cancel") );
     
-  m_spectrum->rightClicked().connect( boost::bind( &InterSpec::handleRightClick, this,
-                                                  boost::placeholders::_1, boost::placeholders::_2,
-                                                  boost::placeholders::_3, boost::placeholders::_4,
-                                                  boost::placeholders::_5 ) );
-  m_spectrum->chartClicked().connect( boost::bind( &InterSpec::handleLeftClick, this,
-                                                  boost::placeholders::_1, boost::placeholders::_2,
-                                                  boost::placeholders::_3, boost::placeholders::_4,
-                                                  boost::placeholders::_5 ) );
+  m_spectrum->rightClicked().connect( this, [this]( const double a1, const double a2, const int a3, const int a4, const std::string &a5 ){
+    handleRightClick( a1, a2, a3, a4, a5 );
+  } );
+  m_spectrum->chartClicked().connect( this, [this]( const double a1, const double a2, const int a3, const int a4, const std::string &a5 ){
+    handleLeftClick( a1, a2, a3, a4, a5 );
+  } );
   
-  m_spectrum->shiftKeyDragged().connect( boost::bind( &InterSpec::excludePeaksFromRange, this,
-                                                     boost::placeholders::_1,
-                                                     boost::placeholders::_2 ) );
-  m_spectrum->doubleLeftClick().connect( boost::bind( &InterSpec::searchForSinglePeak, this,
-                                                     boost::placeholders::_1, boost::placeholders::_3,
-                                                     boost::placeholders::_4 ) );
-  m_spectrum->xRangeChanged().connect( boost::bind( &InterSpec::handleSpectrumChartXRangeChange, this,
-                                                     boost::placeholders::_1,
-                                                   boost::placeholders::_2,
-                                                   boost::placeholders::_3,
-                                                   boost::placeholders::_4,
-                                                   boost::placeholders::_5) );
+  m_spectrum->shiftKeyDragged().connect( this, [this]( const double a1, const double a2, const SpecUtils::SpectrumType a3 ){
+    excludePeaksFromRange( a1, a2, a3 );
+  } );
+  m_spectrum->doubleLeftClick().connect( this, [this]( const double a1, const double /*a2*/,
+                                                const std::string &a3,
+                                                const Wt::WFlags<Wt::KeyboardModifier> a4 ){
+    searchForSinglePeak( a1, a3, a4 );
+  } );
+  m_spectrum->xRangeChanged().connect( this, [this]( const double a1, const double a2, const double a3,
+                                              const double a4, const bool a5 ){
+    handleSpectrumChartXRangeChange( a1, a2, a3, a4, a5 );
+  } );
       
-  m_spectrum->yAxisScaled().connect(
-          boost::bind( &InterSpec::handleDisplayScaleFactorChangeFromSpectrum, this,
-                      boost::placeholders::_1, boost::placeholders::_2, boost::placeholders::_3 ) );
+  m_spectrum->yAxisScaled().connect( this, [this]( const double a1, const double a2,
+                                            const SpecUtils::SpectrumType a3 ){
+    handleDisplayScaleFactorChangeFromSpectrum( a1, a2, a3 );
+  } );
     
-  m_spectrum->legendDisabled().connect( std::bind([this](){
+  m_spectrum->legendDisabled().connect( this, [this](){
     if( m_undo && !m_undo->isInUndoOrRedo() )
       m_undo->addUndoRedoStep( [this](){ m_spectrum->enableLegend(); },
                                [this](){ m_spectrum->disableLegend(); },
                               "Hide spectrum legend." );
-    } ) );
-    
-  m_spectrum->legendEnabled().connect( std::bind([this](){
+    } );
+
+  m_spectrum->legendEnabled().connect( this, [this](){
     if( m_undo && !m_undo->isInUndoOrRedo() )
       m_undo->addUndoRedoStep( [this](){ m_spectrum->disableLegend(); },
                                [this](){ m_spectrum->enableLegend(); },
                               "Show spectrum legend." );
-    } ) );
+    } );
     
     
   m_timeSeries->setHidden( true );
   m_chartResizer->setHidden( m_timeSeries->isHidden() );
   
-#if( USE_OSX_NATIVE_MENU )
+#if( USE_OSX_NATIVE_MENU || USING_ELECTRON_NATIVE_MENU )
   if( InterSpecApp::isPrimaryWindowInstance() )
     m_menuDiv->hide();
 #endif
@@ -1152,16 +1392,26 @@ InterSpec::InterSpec( WContainerWidget *parent )
 #if( APPLY_OS_COLOR_THEME_FROM_JS && !BUILD_AS_OSX_APP && !BUILD_AS_ELECTRON_APP )
   initOsColorThemeChangeDetect();
 #endif
-  
+
   applyColorTheme( nullptr );
-  
+
+#if( APPLY_OS_COLOR_THEME_FROM_JS && !BUILD_AS_OSX_APP && !BUILD_AS_ELECTRON_APP )
+  // Wt reports the browsers preferred color scheme when the session starts, so the dark theme can be
+  //  in the first render, instead of switched to once the page asks (see initOsColorThemeChangeDetect()).
+#if( WT_VERSION >= 0x040E0000 )
+  const string preferredScheme = app->environment().preferredColorScheme();
+  if( !preferredScheme.empty() )
+    osThemeChange( preferredScheme );
+#endif
+#endif
+
 #if( APP_MENU_STATELESS_FIX )
   // Make sure the menus get pre-loaded
-  PopupDivMenu::pre_render(m_fileMenuPopup);
-  PopupDivMenu::pre_render(m_editMenuPopup);
-  PopupDivMenu::pre_render(m_toolsMenuPopup);
-  PopupDivMenu::pre_render(m_helpMenuPopup);
-  PopupDivMenu::pre_render(m_displayOptionsPopupDiv);
+  PopupDivMenu::pre_render(m_fileMenuPopup.get());
+  PopupDivMenu::pre_render(m_editMenuPopup.get());
+  PopupDivMenu::pre_render(m_toolsMenuPopup.get());
+  PopupDivMenu::pre_render(m_helpMenuPopup.get());
+  PopupDivMenu::pre_render(m_displayOptionsPopupDiv.get());
 #endif
 }//InterSpec( constructor )
 
@@ -1185,11 +1435,6 @@ void InterSpec::setStaticDataDirectory( const std::string &dir )
   ns_staticDataDirectory = dir;
   sm_haveSetStaticDataDirectory = true;
 
-#ifdef _WIN32
-  MassAttenuation::set_data_directory( SpecUtils::convert_from_utf8_to_utf16(dir) );
-#else
-  MassAttenuation::set_data_directory( dir );
-#endif
   const string rctn_xml_file = SpecUtils::append_path( dir, "sandia.reactiongamma.xml" );
   if( !SpecUtils::is_file(rctn_xml_file) )
     throw runtime_error( "InterSpec::setStaticDataDirectory(): " + dir + " does not contain a sandia.reactiongamma.xml file." );
@@ -1259,10 +1504,33 @@ InterSpec::~InterSpec() noexcept(true)
 #if( !BUILD_AS_UNIT_TEST_SUITE )
   Wt::log("info") << "Destructing InterSpec from session '" << (wApp ? wApp->sessionId() : string("")) << "'";
 #endif
-  
+
+  // Fail any image requests in progress now, while the charts, LLM interface, etc. still exist, and
+  //  make sure no new rasterizer gets created by anything torn down below.
+  m_beingDestructed = true;
+  m_clientImageRasterizer.reset();
+
+  // Signal any in-flight automated peak search workers to abort.  The SpecMeas
+  //  objects may outlive this InterSpec (they're owned by SpecMeasManager and
+  //  by the worker), so we flip the cancel token here too rather than relying
+  //  solely on `~SpecMeas` to do it.  The Ceres `IterationCallback` and the
+  //  outer-loop check in `search_for_peaks_*` see the change within one LM
+  //  iteration, so the io_service drains promptly and `WServer::stop()` on
+  //  the wxWidgets shutdown path doesn't hang.
+  for( const shared_ptr<SpecMeas> &m : { m_dataMeasurement, m_secondDataMeasurement, m_backgroundMeasurement } )
+  {
+    if( m )
+      m->cancel_in_progress_peak_search();
+  }
+
   // Get rid of undo/redo, so we dont insert anything into them
-  del_ptr_set_null( m_undo );
-  del_ptr_set_null( m_licenseWindow );
+  if( m_undo )
+    removeChild( m_undo.get() );
+  AuxWindow::deleteAuxWindow( m_licenseWindow.get() );
+  AuxWindow::deleteAuxWindow( m_colorThemeWindow.get() );
+#if( USE_USER_LIBRARY )
+  closeUserLibrary();
+#endif
   
   try
   {
@@ -1280,72 +1548,229 @@ InterSpec::~InterSpec() noexcept(true)
 #endif
 
 
-  if( m_peakInfoDisplay )
-  {
-    if( m_toolsTabs && m_toolsTabs->indexOf(m_peakInfoDisplay)>=0 )
-        m_toolsTabs->removeTab( m_peakInfoDisplay );
-    if( m_peakInfoWindow )
-    {
-      const bool removed = m_peakInfoWindow->stretcher()->removeWidget( m_peakInfoDisplay );
-      assert( removed );
-    }
-    
-    del_ptr_set_null( m_peakInfoDisplay );
-  }//if( m_peakInfoDisplay )
+  // Moveable widgets may be in a widget parent (tabs, window, domRoot) or free-standing
+  //  (after .release()). If parented, removeFromParent deletes them. If free-standing,
+  //  delete directly. observing_ptr auto-nulls in both cases.
+  AuxWindow::deleteAuxWindow( m_peakInfoWindow.get() );
 
-  del_ptr_set_null( m_peakInfoWindow );
-  
-  if( m_energyCalTool )
-  {
-    if( m_toolsTabs && m_toolsTabs->indexOf(m_energyCalTool)>=0 )
-      m_toolsTabs->removeTab( m_energyCalTool );
-    
-    del_ptr_set_null( m_energyCalTool );
-  }//if( m_energyCalTool )
-  
-  del_ptr_set_null( m_energyCalWindow );
-  del_ptr_set_null( m_shieldingSourceFitWindow );
-  del_ptr_set_null( m_nuclideSearch );
-  del_ptr_set_null( m_nuclideSearchWindow );
+  AuxWindow::deleteAuxWindow( m_energyCalWindow.get() );
+  AuxWindow::deleteAuxWindow( m_shieldingSourceFitWindow.get() );
+
+  AuxWindow::deleteAuxWindow( m_nuclideSearchWindow.get() );
   
   if( m_referencePhotopeakLines )
   {
-    if( m_toolsTabs && m_toolsTabs->indexOf(m_referencePhotopeakLines)>=0 )
-      m_toolsTabs->removeTab( m_referencePhotopeakLines );
-    
     m_referencePhotopeakLines->clearAllLines();
-    del_ptr_set_null( m_referencePhotopeakLines );
+    if( m_toolsTabs && m_toolsTabs->indexOf(m_referencePhotopeakLines.get()) >= 0 )
+      safeRemoveTab( m_toolsTabs, m_referencePhotopeakLines.get(), false );
+    else
+    {
+      assert( m_referencePhotopeakLines->parent() );
+      m_referencePhotopeakLines->removeFromParent();
+    }
+    assert( !m_referencePhotopeakLines );
   }//if( m_referencePhotopeakLines )
-  
-  del_ptr_set_null( m_referencePhotopeakLinesWindow );
+
+  AuxWindow::deleteAuxWindow( m_referencePhotopeakLinesWindow.get() );
   
   handleWarningsWindowClose();
-  del_ptr_set_null( m_warnings ); //WarningWidget isnt necessarily parented, so we do have to manually delete it
-  
+
   deletePeakEdit();
+  closeFitSkewParamsWindow();
+  closeAddPeakDialog();
   deleteGammaCountDialog();
 
-  // The following may be parented by app->domRoot()
-  del_ptr_set_null( m_mobileMenuButton );
-  del_ptr_set_null( m_mobileBackButton );
-  del_ptr_set_null( m_mobileForwardButton );
-  del_ptr_set_null( m_notificationDiv );
-  del_ptr_set_null( m_fileManager );
-  del_ptr_set_null( m_displayOptionsPopupDiv );
-  del_ptr_set_null( m_fileMenuPopup );
-  del_ptr_set_null( m_editMenuPopup );
-  del_ptr_set_null( m_toolsMenuPopup );
-  del_ptr_set_null( m_helpMenuPopup );
-  del_ptr_set_null( m_menuDiv );
+  // Every remaining tool window/dialog.  These are *not* our children: `AuxWindow::make<T>()` and
+  //  `SimpleDialog::make<T>()` hand ownership to `wApp` (see AuxWindow.h / SimpleDialog.h), and
+  //  `WPopupWidget` parents them under `domRoot_` - neither of which `InterSpecApp::setupWidgets()`
+  //  touches when it does `root()->clear()` for "Clear Session...".  So anything not torn down here
+  //  stays on screen and clickable while holding a dangling `InterSpec*` (or a dangling pointer to a
+  //  tool inside us).  If you add a new tool window member, add it here too.
+  //
+  //  Use the raw `deleteAuxWindow`/`deleteSimpleDialog` primitives rather than the tools' usual
+  //  `closeXxx()` handlers: at this point we only want the window gone, and the handlers' side
+  //  effects are hazards - several register undo/redo steps (`m_undo` is already destroyed above),
+  //  some re-encode state off a dying InterSpec, and the `programmatically*Close*()`/`accept()`
+  //  paths call `done()`, which synchronously re-enters `finished()` handlers bound to `this`.
+  //  (Wt cuts those tracked connections in `~observable`, i.e. *after* this body runs.)
+  //  The exceptions are the tools that persist user state on close - handled above (shielding/
+  //  rel-act) or just below (LLM history).
+#if( USE_LLM_INTERFACE )
+  // In a tab or the side panel, the tool is in our layout, so goes with it; just save the
+  //  conversation (handleLlmToolClose() would also rearrange the layout, which, mid-teardown, gives
+  //  a client-side layout exception).
+  if( m_llmToolWindow )
+    closeLlmTool();   //syncs conversation history into the SpecMeas before deleting
+  else if( m_llmTool )
+    syncLlmHistoryToSpecMeas();
+#endif
+
+  AuxWindow::deleteAuxWindow( m_specFileQueryDialog.get() );
+  AuxWindow::deleteAuxWindow( m_featureMarkersWindow.get() );
+  AuxWindow::deleteAuxWindow( m_gammaXsToolWindow.get() );
+  AuxWindow::deleteAuxWindow( m_doseCalcWindow.get() );
+  AuxWindow::deleteAuxWindow( m_1overR2Calc.get() );
+  AuxWindow::deleteAuxWindow( m_unitsConverter.get() );
+  AuxWindow::deleteAuxWindow( m_fluxTool.get() );
+  AuxWindow::deleteAuxWindow( m_makeDrfTool.get() );
+  AuxWindow::deleteAuxWindow( m_fileMetaInfoWindow.get() );
+  AuxWindow::deleteAuxWindow( m_simpleActivityCalcWindow.get() );
+  AuxWindow::deleteAuxWindow( m_helpWindow.get() );
+  AuxWindow::deleteAuxWindow( m_useInfoWindow.get() );
+  AuxWindow::deleteAuxWindow( m_decayInfoWindow.get() );
+  AuxWindow::deleteAuxWindow( m_decayBatchCalc.get() );
+  AuxWindow::deleteAuxWindow( m_addFwhmTool.get() );
+  AuxWindow::deleteAuxWindow( m_preserveCalibWindow.get() );
+  AuxWindow::deleteAuxWindow( m_drfSelectWindow.get() );
+  AuxWindow::deleteAuxWindow( m_mcResponseTool.get() );
+  AuxWindow::deleteAuxWindow( m_drfModifyWindow.get() );
+
+  SimpleDialog::deleteSimpleDialog( m_exportSpecFileWindow.get() );
+  SimpleDialog::deleteSimpleDialog( m_multimedia.get() );
+  SimpleDialog::deleteSimpleDialog( m_enterUri.get() );
+  SimpleDialog::deleteSimpleDialog( m_riidDisplay.get() );
+
+#if( USE_LEAFLET_MAP )
+  SimpleDialog::deleteSimpleDialog( m_leafletWarning.get() );
+  AuxWindow::deleteAuxWindow( m_leafletWindow.get() );
+#endif
+
+#if( USE_TERMINAL_WIDGET )
+  AuxWindow::deleteAuxWindow( m_terminalWindow.get() );
+#endif
+
+#if( USE_REMOTE_RID )
+  SimpleDialog::deleteSimpleDialog( m_autoRemoteRidResultDialog.get() );
+  SimpleDialog::deleteSimpleDialog( m_remoteRidWarning.get() );
+  AuxWindow::deleteAuxWindow( m_remoteRidWindow.get() );
+#endif
+
+#if( USE_DETECTION_LIMIT_TOOL )
+  AuxWindow::deleteAuxWindow( m_simpleMdaWindow.get() );
+  AuxWindow::deleteAuxWindow( m_detectionLimitWindow.get() );
+#endif
+
+#if( USE_SEARCH_MODE_3D_CHART )
+  AuxWindow::deleteAuxWindow( m_3dViewWindow.get() );
+#endif
+
+  // The Spectrum Manager window holds the file managers table while open; this hands it back to
+  //  the file manager (no undo step is added, as `m_undo` is already gone).
+  if( m_fileManager )
+    m_fileManager->deleteSpectrumManager();
+
+  // Backstop for every dialog the named teardowns above do not cover.  Most tool dialogs are
+  //  created *locally* with no member holding them (the External RID warning, the Peak Editor,
+  //  ...), yet their handlers capture an `InterSpec *` just the same - and since `AuxWindow::make`
+  //  gives ownership to `wApp`, nothing else would ever destroy them.  Both factories register here
+  //  via `WidgetUtils::trackSessionDialog`, so this catches those, and any window added in future.
+  //
+  //  Swap the list out first: tearing a dialog down can, in principle, register another one, and we
+  //  do not want to invalidate the iteration (anything registered from here on has no owner to
+  //  outlive anyway).  Entries for dialogs already destroyed are null and skipped.
+  std::vector<Wt::Core::observing_ptr<Wt::WDialog>> tracked;
+  tracked.swap( m_trackedDialogs );
+
+  for( const Wt::Core::observing_ptr<Wt::WDialog> &dialog : tracked )
+  {
+    if( !dialog )
+      continue;
+
+#if( PERFORM_DEVELOPER_CHECKS )
+    // Not an assert: the dialogs that reach here are a known, non-empty set until each is given a
+    //  proper owner.  A log line keeps new ones visible without aborting the app.
+    log("info") << "~InterSpec: backstop tearing down an untracked-by-member dialog of type '"
+                << typeid(*dialog.get()).name() << "' - consider giving it an explicit owner.";
+#endif
+
+    if( AuxWindow * const window = dynamic_cast<AuxWindow *>( dialog.get() ) )
+      AuxWindow::deleteAuxWindow( window );
+    else if( SimpleDialog * const simple = dynamic_cast<SimpleDialog *>( dialog.get() ) )
+      SimpleDialog::deleteSimpleDialog( simple );
+    else if( WApplication * const app = WApplication::instance() )
+      app->removeChild( dialog.get() );   //shouldnt happen - only those two factories register
+  }//for( loop over tracked dialogs )
+
+  // The following are parented by app->domRoot()
+  if( m_mobileMenuButton )
+    m_mobileMenuButton->removeFromParent();
+  if( m_mobileBackButton )
+    m_mobileBackButton->removeFromParent();
+  if( m_mobileForwardButton )
+    m_mobileForwardButton->removeFromParent();
+  if( m_fileManager )
+    removeChild( m_fileManager.get() );
+  // Popup menus: on desktop path, registered via addChild → removeChild.
+  //  On mobile path, owned by parent menu → removeFromParent.
+  if( m_displayOptionsPopupDiv )
+  {
+    if( m_displayOptionsPopupDiv->parent() )
+      m_displayOptionsPopupDiv->removeFromParent();
+    else
+      removeChild( m_displayOptionsPopupDiv.get() );
+  }
+  if( m_fileMenuPopup )
+  {
+    if( m_fileMenuPopup->parent() )
+      m_fileMenuPopup->removeFromParent();
+    else
+      removeChild( m_fileMenuPopup.get() );
+  }
+  if( m_editMenuPopup )
+  {
+    if( m_editMenuPopup->parent() )
+      m_editMenuPopup->removeFromParent();
+    else
+      removeChild( m_editMenuPopup.get() );
+  }
+  if( m_toolsMenuPopup )
+  {
+    if( m_toolsMenuPopup->parent() )
+      m_toolsMenuPopup->removeFromParent();
+    else
+      removeChild( m_toolsMenuPopup.get() );
+  }
+  if( m_helpMenuPopup )
+  {
+    if( m_helpMenuPopup->parent() )
+      m_helpMenuPopup->removeFromParent();
+    else
+      removeChild( m_helpMenuPopup.get() );
+  }
+  if( m_menuDiv )
+    m_menuDiv->removeFromParent();
+  if( m_charts )
+    m_charts->removeFromParent();
   
+  // UserPreferences holds Dbo::ptr's into m_sql's session.  As a child WObject it would only be
+  //  deleted by ~WObject, after m_sql is released below - by when a worker still holding the
+  //  DbSession (e.g., loadDetectorResponseFunction, from setSpectrum) may be destroying the session
+  //  on another thread.  So release it, and m_user, while we still hold the session, under its lock.
   try
   {
+    std::unique_ptr<DataBaseUtils::DbTransaction> transaction;
+    if( m_sql )
+      transaction = std::make_unique<DataBaseUtils::DbTransaction>( *m_sql );
+
+    if( m_preferences )
+      removeChild( m_preferences.get() );
+
+#if( BUILD_AS_MCP_HTTP_SERVER )
+    // Each session has its own database user, which is never used again; remove it, and with it
+    //  (by cascade) its preferences and detector-response rows, or the database grows with every
+    //  session.
+    if( m_user )
+      m_user.remove();
+#endif
     m_user.reset();
+
+    if( transaction )
+      transaction->commit();
   }catch( ... )
   {
-    cerr << "Caught unexpected exception doing m_user.reset()" << endl;
+    cerr << "Caught unexpected exception releasing preferences and m_user" << endl;
   }
-  
+
   try
   {
     m_sql.reset();
@@ -1382,10 +1807,10 @@ D3SpectrumExport::D3SpectrumChartOptions InterSpec::getD3SpectrumOptions() const
   const bool showHorizontalGridLines = m_spectrum->horizontalLinesShowing();
   const bool legendEnabled = m_spectrum->legendIsEnabled();
   const bool compactXAxis = m_spectrum->isAxisCompacted();
-  const bool showPeakUserLabels = m_spectrum->showingPeakLabel( SpectrumChart::kShowPeakUserLabel );
-  const bool showPeakEnergyLabels = m_spectrum->showingPeakLabel( SpectrumChart::kShowPeakEnergyLabel );
-  const bool showPeakNuclideLabels = m_spectrum->showingPeakLabel( SpectrumChart::kShowPeakNuclideLabel );
-  const bool showPeakNuclideEnergyLabels = m_spectrum->showingPeakLabel( SpectrumChart::kShowPeakNuclideEnergies );
+  const bool showPeakUserLabels = m_spectrum->showingPeakLabel( PeakLabelType::ShowPeakUserLabel );
+  const bool showPeakEnergyLabels = m_spectrum->showingPeakLabel( PeakLabelType::ShowPeakEnergyLabel );
+  const bool showPeakNuclideLabels = m_spectrum->showingPeakLabel( PeakLabelType::ShowPeakNuclideLabel );
+  const bool showPeakNuclideEnergyLabels = m_spectrum->showingPeakLabel( PeakLabelType::ShowPeakNuclideEnergies );
   const bool showEscapePeakMarker = (m_featureMarkersWindow && m_featureMarkersShown[static_cast<int>(FeatureMarkerType::EscapePeakMarker)]);
   const bool showComptonPeakMarker = (m_featureMarkersWindow && m_featureMarkersShown[static_cast<int>(FeatureMarkerType::ComptonPeakMarker)]);
   const bool showComptonEdgeMarker = (m_featureMarkersWindow && m_featureMarkersShown[static_cast<int>(FeatureMarkerType::ComptonEdgeMarker)]);
@@ -1400,6 +1825,8 @@ D3SpectrumExport::D3SpectrumChartOptions InterSpec::getD3SpectrumOptions() const
       backgroundSubtract, xMin, xMax,
       referc_line_json
   );
+  options.m_legendShowsTitles = m_spectrum->legendShowsTitles();
+  options.m_compactLegend = m_spectrum->compactLegend();
   
 
   return options;
@@ -1412,7 +1839,7 @@ D3SpectrumExport::D3SpectrumChartOptions InterSpec::getD3SpectrumOptions() const
 void InterSpec::handleUserIncrementSampleNum( SpecUtils::SpectrumType type,
                                                       bool increment)
 {
-    CompactFileManager::handleUserIncrementSampleNum(type, increment, this, m_fileManager->model(), NULL);
+    CompactFileManager::handleUserIncrementSampleNum( type, increment, this, nullptr );
 }
 
 std::shared_ptr<DataBaseUtils::DbSession> InterSpec::sql()
@@ -1425,8 +1852,17 @@ void InterSpec::layoutSizeChanged( int w, int h )
 {
   m_renderedWidth = w;
   m_renderedHeight = h;
-  
-  
+
+#if( USE_LLM_INTERFACE )
+  // A side panel shown before we were laid out was sized from the screen width; now size it right.
+  if( m_llmSidePanel && m_llmSidePanelWidthGuessed && (w > 100) )
+  {
+    m_llmSidePanelWidth = llmSidePanelInitialWidth();
+    m_llmSidePanel->setWidth( WLength( m_llmSidePanelWidth, WLength::Unit::Pixel ) );
+    updateMobileButtonsForLlmSidePanel( true );
+  }
+#endif
+
 #if( InterSpec_PHONE_ROTATE_FOR_TABS )
   if( isPhone() )
   {
@@ -1476,7 +1912,7 @@ void InterSpec::layoutSizeChanged( int w, int h )
         if( m_fluxTool )
           deleteFluxTool();
         if( m_makeDrfTool )
-          handleCloseMakeDrfWindow( m_makeDrfTool );
+          handleCloseMakeDrfWindow( m_makeDrfTool.get() );
 #if( USE_LEAFLET_MAP )
         if( m_leafletWindow )
           programmaticallyCloseLeafletMap();
@@ -1498,26 +1934,42 @@ void InterSpec::layoutSizeChanged( int w, int h )
         if( m_detectionLimitWindow )
           handleDetectionLimitWindowClose();
 #endif
+        // The help window is kept open (it is often read alongside the app), just re-fit to the screen.
         if( m_helpWindow )
-          closeHelpWindow();
+          m_helpWindow->refitPhoneFullScreen();
+        if( m_fileMetaInfoWindow )
+          m_fileMetaInfoWindow->refitPhoneFullScreen();
         if( m_licenseWindow )
           deleteLicenseAndDisclaimersWindow();
         if( m_useInfoWindow )
           deleteWelcomeDialog( true );
         if( m_decayInfoWindow )
           deleteDecayInfoWindow();
+        if( m_decayBatchCalc )
+          deleteDecayBatchCalcWindow();
         if( m_addFwhmTool )
           deleteFwhmFromForegroundWindow();
+        if( m_mcResponseTool )
+          deleteMcResponseWindow();
         if( m_preserveCalibWindow )
           deleteEnergyCalPreserveWindow();
 #if( USE_SEARCH_MODE_3D_CHART )
         if( m_3dViewWindow )
-          handle3DSearchModeChartClose( m_3dViewWindow );
+          handle3DSearchModeChartClose( m_3dViewWindow.get() );
 #endif
         if( m_riidDisplay )
           programmaticallyCloseRiidResults();
         if( m_drfSelectWindow )
           closeDrfSelectWindow();
+
+#if( USE_LLM_INTERFACE )
+        // The assistant is deliberately kept open across rotation (closing it would drop any
+        //  request in flight); its full-screen windows just need re-fitting to the new screen.
+        if( m_llmToolWindow )
+          m_llmToolWindow->refitPhoneFullScreen();
+        if( m_llmTool )
+          m_llmTool->refitPhoneWindows();
+#endif
       }//if( we are changing orientation )
       
       setToolTabsVisible( isVertical );
@@ -1525,6 +1977,17 @@ void InterSpec::layoutSizeChanged( int w, int h )
   }//if( isPhone() )
 #endif
   
+  // A SimpleDialog limits its scrollable body to the window height from C++ (the value cannot come
+  //  from a stylesheet - see SimpleDialog::updateBodySizeForWindow), so the arithmetic has to be
+  //  redone every time the window changes size.  AuxWindows look after themselves in JavaScript.
+  for( const Wt::Core::observing_ptr<Wt::WDialog> &dialog : m_trackedDialogs )
+  {
+    SimpleDialog * const simpleDialog = dialog ? dynamic_cast<SimpleDialog *>( dialog.get() ) : nullptr;
+    if( simpleDialog )
+      simpleDialog->updateBodySizeForWindow();
+  }//for( each dialog we are tracking )
+
+
   const bool comactX = (h <= 420); //Apple iPhone 6+, 6s+, 7+, 8+
   if( (h > 20) && (comactX != m_spectrum->isAxisCompacted()) )
   {
@@ -1674,26 +2137,33 @@ void InterSpec::changeLocale( std::string languageCode )
     //  like `WString("{1}: ").arg(WString::tr("some-localized-str"))` that wont update.
     passMessage( WString::tr("warn-language-restart"), WarningWidget::WarningMsgHigh );
   }
+  
+  // The legend tooltips are made here, in the session's language
+  updateLegendInfo( SpecUtils::SpectrumType::Foreground );
+  updateLegendInfo( SpecUtils::SpectrumType::SecondForeground );
+  updateLegendInfo( SpecUtils::SpectrumType::Background );
 }//void changeLocale( std::string locale );
 
 
 void InterSpec::initDragNDrop()
 {
-  LOAD_JAVASCRIPT(wApp, "js/InterSpec.js", "InterSpec", wtjsFileUploadFcn);
+  LOAD_JAVASCRIPT(wApp, "src/js_inline/InterSpec.js", "InterSpec", wtjsFileUploadFcn);
   
-  doJavaScript( "$('.Wt-domRoot').data('ForegroundUpUrl','" +
-               m_fileManager->foregroundDragNDrop()->url() + "');" );
-  
-  doJavaScript( "$('.Wt-domRoot').data('BackgroundUpUrl','" +
-               m_fileManager->backgroundDragNDrop()->url() + "');" );
-  
-  doJavaScript( "$('.Wt-domRoot').data('SecondUpUrl','" +
-               m_fileManager->secondForegroundDragNDrop()->url() + "');" );
-  
+  doJavaScript( "window._IS.ForegroundUpUrl='" +
+               m_fileManager->foregroundDragNDrop()->url() + "';" );
+
+  doJavaScript( "window._IS.BackgroundUpUrl='" +
+               m_fileManager->backgroundDragNDrop()->url() + "';" );
+
+  doJavaScript( "window._IS.SecondUpUrl='" +
+               m_fileManager->secondForegroundDragNDrop()->url() + "';" );
+
+  doJavaScript( "window._IS.DrfUpUrl='" + m_fileManager->drfDragNDrop()->url() + "';" );
+
 #if( USE_BATCH_GUI_TOOLS )
-  doJavaScript( "$('.Wt-domRoot').data('BatchUploadEnabled', true);" );
-  doJavaScript( "$('.Wt-domRoot').data('BatchUpUrl','" +
-               m_fileManager->batchDragNDrop()->url() + "');" );
+  doJavaScript( "window._IS.BatchUploadEnabled=true;" );
+  doJavaScript( "window._IS.BatchUpUrl='" +
+               m_fileManager->batchDragNDrop()->url() + "';" );
 #endif
   doJavaScript( "Wt.WT.FileUploadFcn();" );
 }//void InterSpec::initDragNDrop()
@@ -1724,10 +2194,6 @@ void InterSpec::hotKeyPressed( const unsigned int value )
         HelpSystem::createHelpWindow( "getting-started" );
         break;
       
-      case 'i': case 'I':
-        showWelcomeDialog( true );
-        break;
-      
       case 'k': case 'K':
         // TODO: decide how to handle this if the current reference lines are from the
         //       "Nuclide Search" tool
@@ -1739,26 +2205,14 @@ void InterSpec::hotKeyPressed( const unsigned int value )
         setLogY( !m_spectrum->yAxisIsLog() );
         break;
         
+#if( USE_DB_TO_STORE_SPECTRA )
       case 's': case 'S':
         stateSave();
         break;
-        
+#endif
+
       case 'e': case 'E':
         createExportSpectrumFileDialog();
-        break;
-        
-    // Temporarily add shortcut for showing FAQ window during development
-      case 'f': case 'F':
-      {
-        showWelcomeDialog( true );
-        if( m_useInfoWindow )
-          m_useInfoWindow->showFaqTab();
-        break;
-      }
-        
-        
-      case 37: case 38: case 39: case 40:
-        arrowKeyPressed( value );
         break;
         
       case 'z':
@@ -1771,97 +2225,19 @@ void InterSpec::hotKeyPressed( const unsigned int value )
           m_undo->executeRedo();
         break;
     }//switch( value )
-  
-    
-    /*
-    if( expectedTxt.empty() )
-      return;
-  
-    for( int i = 0; i < m_toolsTabs->count(); ++i )
-    {
-      if( m_toolsTabs->tabText(i).toUTF8() == expectedTxt )
-      {
-        m_toolsTabs->setCurrentIndex( i );
-        handleToolTabChanged( i );
-        break;
-      }
-    }//for( int i = 0; i < m_toolsTabs->count(); ++i )
-     */
   }else
   {
     switch( value )
     {
-      case '1': showCompactFileManagerWindow(); break;
-      case '2': showPeakInfoWindow();           break;
-      case '3': showGammaLinesWindow();         break;
-      case '4': showEnergyCalWindow();          break;
-      case '5': showNuclideSearchWindow();      break;
-      case 'l':
-        setLogY( !m_spectrum->yAxisIsLog() );
-        break;
-      case 37: case 38: case 39: case 40:
-        arrowKeyPressed( value );
-        break;
+      case '1': showCompactFileManagerWindow();       break;
+      case '2': showPeakInfoWindow();                 break;
+      case '3': showGammaLinesWindow();               break;
+      case '4': showEnergyCalWindow();                break;
+      case '5': showNuclideSearchWindow();            break;
+      case 'l': setLogY( !m_spectrum->yAxisIsLog() ); break;
     }//switch( value )
   }//if( tool tabs visible ) / else
 }//void hotKeyPressed( const int value )
-
-
-void InterSpec::arrowKeyPressed( const unsigned int value )
-{
-#if( USE_OSX_NATIVE_MENU || IOS || ANDROID )
-  return;
-#endif
-  
-  if( m_mobileMenuButton )
-    return;
-  
-  const vector<PopupDivMenu *> menus{
-    m_fileMenuPopup, m_editMenuPopup, m_displayOptionsPopupDiv, m_toolsMenuPopup, m_helpMenuPopup
-  };
-  
-  bool foundActive = false;
-  size_t activeIndex = 0;
-  for( size_t i = 0; i < menus.size(); ++i )
-  {
-    if( menus[i] && menus[i]->isVisible() && menus[i]->parentButton() )
-    {
-      foundActive = true;
-      activeIndex = i;
-      break;
-    }
-  }
-  
-  if( !foundActive )
-    return;
-  
-  const bool leftArrow  = (value == 37);
-  const bool upArrow    = (value == 38);
-  const bool rightArrow = (value == 39);
-  const bool downArrow  = (value == 40);
-  
-  if( leftArrow || rightArrow )
-  {
-    size_t nextActiveIndex = activeIndex;
-    do
-    {
-      if( leftArrow )
-        nextActiveIndex = (nextActiveIndex == 0) ? (menus.size() - 1) : (nextActiveIndex - 1);
-      else
-        nextActiveIndex = ((nextActiveIndex + 1) % menus.size());
-    }while( !menus[nextActiveIndex] );
-    
-    menus[activeIndex]->hide();
-    menus[nextActiveIndex]->parentClicked();
-  }else if( upArrow || downArrow )
-  {
-    // TODO: Have the up/down arrow keys select different menu items in the menu
-    //   I havent gotten the up/down arrows working to select different menu items - maybe
-    //    it needs to be purely JS.
-    //    And once we do get the up/down arrows working, then need to listen for 'Enter' and
-    //    trigger, again probably all in JS
-  }//if( leftArrow || rightArrow ) / else if( upArrow || downArrow )
-}//void arrowKeyPressed( const unsigned int value )
 
 
 void InterSpec::rightClickMenuClosed()
@@ -2041,8 +2417,8 @@ void InterSpec::shareContinuumWithNeighboringPeak( const bool shareWithLeft )
   std::shared_ptr<const PeakDef> peaktoshare;
   deque<PeakModel::PeakShrdPtr >::const_iterator iter;
   
-//  boost::function<bool(const PeakModel::PeakShrdPtr &, const PeakModel::PeakShrdPtr &)> meansort;
-//  meansort = boost::bind( &PeakModel::compare, boost::placeholders::_1, boost::placeholders::_2, PeakModel::kMean, Wt::AscendingOrder );
+//  std::function<bool(const PeakModel::PeakShrdPtr &, const PeakModel::PeakShrdPtr &)> meansort;
+//  meansort = boost::bind( &PeakModel::compare, boost::placeholders::_1, boost::placeholders::_2, PeakModel::kMean, Wt::SortOrder::Ascending );
 //  iter = lower_bound( peaks->begin(), peaks->end(), peak, meansort );
   iter = std::find( peaks->begin(), peaks->end(), peak );
   
@@ -2171,7 +2547,7 @@ void InterSpec::setPeakNuclide( const std::shared_ptr<const PeakDef> peak,
   
   index = m_peakModel->index( index.row(), PeakModel::kIsotope );
   
-  m_peakModel->setData( index, boost::any(WString(nuclide)) );
+  m_peakModel->setData( index, Wt::cpp17::any(WString(nuclide)) );
   
   const PeakModel::PeakShrdPtr &p = m_peakModel->peak(index);
   
@@ -2194,7 +2570,7 @@ void InterSpec::setPeakNuclide( const std::shared_ptr<const PeakDef> peak,
       )
     {
       index = m_peakModel->index( index.row(), PeakModel::kPeakLineColor );
-      m_peakModel->setData( index, boost::any(WString(lines.m_input.m_color.cssText())) );
+      m_peakModel->setData( index, Wt::cpp17::any(WString(lines.m_input.m_color.cssText())) );
       
       return;
     }
@@ -2214,7 +2590,7 @@ void InterSpec::setPeakNuclide( const std::shared_ptr<const PeakDef> peak,
          )
       {
         index = m_peakModel->index( index.row(), PeakModel::kPeakLineColor );
-        m_peakModel->setData( index, boost::any(WString(lines.m_input.m_color.cssText())) );
+        m_peakModel->setData( index, Wt::cpp17::any(WString(lines.m_input.m_color.cssText())) );
         
         return;
       }
@@ -2235,11 +2611,18 @@ void InterSpec::updateRightClickNuclidesMenu(
   if( !peak || !nuclides || m_rightClickEnergy < 0.0 ||!menu )
     return;
   
-  for( WMenuItem *item : menu->items() )
+  // In Wt 4, we cant `delete` menu items directly; use removeItem() which returns
+  //  a unique_ptr that will auto-delete when it goes out of scope.
   {
-    if( !item->hasStyleClass("PhoneMenuBack") && !item->hasStyleClass("PhoneMenuClose") )
-      delete item;
-  }//for( WMenuItem *item : menu->items() )
+    vector<WMenuItem *> toRemove;
+    for( WMenuItem *item : menu->items() )
+    {
+      if( !item->hasStyleClass("PhoneMenuBack") && !item->hasStyleClass("PhoneMenuClose") )
+        toRemove.push_back( item );
+    }
+    for( WMenuItem *item : toRemove )
+      menu->removeItem( item );
+  }
 
   
   for( size_t i = 0; i < nuclides->size(); ++i )
@@ -2250,8 +2633,7 @@ void InterSpec::updateRightClickNuclidesMenu(
         && (peak->parentNuclide() || peak->reaction() || peak->xrayElement())  )
     {
       PopupDivMenuItem *item = menu->addMenuItem( nuc, "", true );
-      item->setAttributeValue("style", "background: grey; color: white;"
-                                       + item->attributeValue("style"));
+      item->addStyleClass( "PopupMenuHeaderItem" );
     }else if( nuc.size() )
     {
       PopupDivMenuItem *item = menu->addMenuItem( nuc, "", true );
@@ -2259,7 +2641,7 @@ void InterSpec::updateRightClickNuclidesMenu(
       if( nuc[0]=='(' && nuc[nuc.size()-1]==')' )
         item->disable();
       else
-        item->triggered().connect( boost::bind( &InterSpec::setPeakNuclide, this, peak, nuc ) );
+        item->triggered().connect( this, [this, peak, nuc](){ setPeakNuclide( peak, nuc ); } );
     }else if( i != (nuclides->size()-1) )
     {
       menu->addSeparator();
@@ -2289,8 +2671,7 @@ void InterSpec::updateRightClickNuclidesMenu(
   if( nuclides->empty() )
   {
     PopupDivMenuItem *item = menu->addMenuItem( WString::tr("rclick-mi-no-nuc-suggestions"), "", true );
-    item->setAttributeValue("style", "background: grey; color: white;"
-                            + item->attributeValue("style"));
+    item->addStyleClass( "PopupMenuHeaderItem" );
   }
   
   WApplication *app = wApp;
@@ -2319,13 +2700,13 @@ void InterSpec::handleLeftClick( double energy, double counts,
   
 #if( USE_TERMINAL_WIDGET )
   if( m_toolsTabs && m_terminal
-      && (m_toolsTabs->currentIndex() == m_toolsTabs->indexOf(m_terminal)) )
+      && (m_toolsTabs->currentIndex() == m_toolsTabs->indexOf(m_terminal.get())) )
   {
     m_terminal->chartClicked(energy,counts,pageX,pageY);
   }
 #endif
   
-  if( (m_toolsTabs && (m_currentToolsTab == m_toolsTabs->indexOf(m_peakInfoDisplay)))
+  if( (m_toolsTabs && (m_currentToolsTab == m_toolsTabs->indexOf(m_peakInfoDisplay.get())))
      || m_peakInfoWindow )
   {
     m_peakInfoDisplay->handleChartLeftClick( energy );
@@ -2349,10 +2730,11 @@ void InterSpec::handleRightClick( double energy, double counts,
   
   shared_ptr<const deque<shared_ptr<const PeakDef>>> peaks = m_peakModel->peaks();
 
-#if( !USE_DETECTION_LIMIT_TOOL )
-  if( !peaks || !peak )
+  // The no-peak menu items (kFitNewPeakNotInRoi, kAddPeakNotInRoi, kSearchEnergy) are
+  // always built; kSimpleMda/kSimpleActivityCalc are built only when USE_DETECTION_LIMIT_TOOL
+  // is on.  Bail only when there's truly nothing meaningful to show.
+  if( !peaks )
     return;
-#endif
   
   //We actually need to make a copy of peaks since we will post to outside the
   //  main thread where the deque is expected to remain constant, however, the
@@ -2451,12 +2833,18 @@ void InterSpec::handleRightClick( double energy, double counts,
         
         if( peak && m_rightClickNuclideSuggestMenu )
         {
-          for( WMenuItem *item : m_rightClickNuclideSuggestMenu->items() )
+          // In Wt 4, we cant `delete` menu items directly; use removeItem()
           {
-            if( !item->hasStyleClass("PhoneMenuBack")
-                && !item->hasStyleClass("PhoneMenuClose") )
-              delete item;
-          }//for( WMenuItem *item : m_rightClickNuclideSuggestMenu->items() )
+            vector<WMenuItem *> toRemove;
+            for( WMenuItem *item : m_rightClickNuclideSuggestMenu->items() )
+            {
+              if( !item->hasStyleClass("PhoneMenuBack")
+                  && !item->hasStyleClass("PhoneMenuClose") )
+                toRemove.push_back( item );
+            }
+            for( WMenuItem *item : toRemove )
+              m_rightClickNuclideSuggestMenu->removeItem( item );
+          }
           
           m_rightClickNuclideSuggestMenu->addMenuItem( WString::tr("rclick-mi-calc-status"),
                                                        "", false );
@@ -2468,9 +2856,15 @@ void InterSpec::handleRightClick( double energy, double counts,
             Wt::WIOService &io = server->ioService();
             std::shared_ptr< vector<string> > candidates
                                        = std::make_shared<vector<string> >();
-            boost::function<void(void)> updater = wApp->bind(
-                       boost::bind(&InterSpec::updateRightClickNuclidesMenu,
-                                   this, peak, candidates ) );
+            // populateCandidateNuclides runs on a worker, then posts `updater` to this session.
+            //  "Clear Session..." may have destroyed this InterSpec by then, so name it by widget id
+            //  (an inert string, safe to copy on the worker) rather than capturing `this`.
+            const WidgetUtils::WidgetHandle viewerHandle( this );
+            std::function<void(void)> updater = [viewerHandle, peak, candidates](){
+              InterSpec * const viewer = viewerHandle.resolve_as<InterSpec>();
+              if( viewer )
+                viewer->updateRightClickNuclidesMenu( peak, candidates );
+            };
             
             std::shared_ptr<const SpecUtils::Measurement> hist = displayedHistogram( SpecUtils::SpectrumType::Foreground );
             std::shared_ptr<const SpecMeas> meas = measurment( SpecUtils::SpectrumType::Foreground );
@@ -2510,13 +2904,18 @@ void InterSpec::handleRightClick( double energy, double counts,
             }//if( !ref_nuc.empty() )
             
             const string session_id = wApp->sessionId();
-            
-            boost::function<void(void)> worker = [=](){
+
+            const std::shared_ptr<const PeakFitDetPrefs> fitPrefs = meas ? meas->peakFitDetPrefs() : nullptr;
+            assert( fitPrefs );
+            const PeakFitUtils::CoarseResolutionType det_type
+              = PeakFitUtils::effective_det_type( fitPrefs, hist, meas );
+
+            std::function<void(void)> worker = [=](){
               IsotopeId::populateCandidateNuclides( hist, peak, hintpeaks,
-                      peaks, refLines, detector, session_id, candidates, updater );
+                      peaks, refLines, detector, det_type, session_id, candidates, updater );
             };
             
-            io.boost::asio::io_service::post( worker );
+            boost::asio::post( io, worker );
           }//if( server )
         }//if( peak && m_rightClickNuclideSuggestMenu )
         
@@ -2633,33 +3032,34 @@ void InterSpec::handleRightClick( double energy, double counts,
         break;
       }//kMakeOwnContinuum
         
-#if( USE_DETECTION_LIMIT_TOOL )
+      // General-purpose no-peak items (always built):
       case kFitNewPeakNotInRoi:
       {
         m_rightClickMenutItems[i]->setHidden( !!peak );
-        
+
         if( !peak )
           m_rightClickMenutItems[i]->setText( WString::tr("rclick-mi-fit-new-peak").arg(energy_str) );
-        
+
         break;
       }//case kFitNewPeakNotInRoi:
-        
+
       case kAddPeakNotInRoi:
       {
         m_rightClickMenutItems[i]->setHidden( !!peak ); //"Add peak..."
         break;
       }//case kAddPeakNotInRoi:
-      
+
       case kSearchEnergy:
       {
         m_rightClickMenutItems[i]->setHidden( !!peak );
-        
+
         if( !peak )
           m_rightClickMenutItems[i]->setText( WString::tr("rclick-mi-search-energy").arg(energy_str) ); //"Search near {1} keV"
-        
+
         break;
       }//case kSearchEnergy:
-        
+
+#if( USE_DETECTION_LIMIT_TOOL )
       case kSimpleMda:
       {
         m_rightClickMenutItems[i]->setHidden( !!peak );
@@ -2722,7 +3122,7 @@ void InterSpec::handleRightClick( double energy, double counts,
 void InterSpec::createPeakEdit( double energy )
 {
   auto create_editor = [this]( double ene ){
-    m_peakEditWindow = new PeakEditWindow( ene, m_peakModel, this );
+    m_peakEditWindow = AuxWindow::make<PeakEditWindow>( ene, m_peakModel, this );
     m_peakEditWindow->editingDone().connect( this, &InterSpec::deletePeakEdit );
     m_peakEditWindow->finished().connect( this, &InterSpec::deletePeakEdit );
     m_peakEditWindow->resizeToFitOnScreen();
@@ -2730,8 +3130,8 @@ void InterSpec::createPeakEdit( double energy )
     PeakEdit *editor = m_peakEditWindow->peakEditor();
     if( !editor->isEditingValidPeak() )
     {
-      delete m_peakEditWindow;
-      m_peakEditWindow = nullptr;
+      if( m_peakEditWindow ) AuxWindow::deleteAuxWindow( m_peakEditWindow.get() );
+      assert( !m_peakEditWindow );
       return;
     }//if( !editor->isEditingValidPeak() )
   };//
@@ -2766,8 +3166,8 @@ void InterSpec::createPeakEdit( double energy )
     auto undo = [this](){
       if( m_peakEditWindow )
       {
-        delete m_peakEditWindow;
-        m_peakEditWindow = nullptr;
+        AuxWindow::deleteAuxWindow( m_peakEditWindow.get() );
+        assert( !m_peakEditWindow );
       }
     };
     
@@ -2780,7 +3180,7 @@ void InterSpec::createPeakEdit( double energy )
 
 PeakEditWindow *InterSpec::peakEdit()
 {
-  return m_peakEditWindow;
+  return m_peakEditWindow.get();
 }
 
 
@@ -2797,7 +3197,7 @@ void InterSpec::deletePeakEdit()
     const double currentEnergy = editor ? editor->currentPeakEnergy() : 0.0;
     
     auto undo = [this, currentEnergy](){
-      m_peakEditWindow = new PeakEditWindow( currentEnergy, m_peakModel, this );
+      m_peakEditWindow = AuxWindow::make<PeakEditWindow>( currentEnergy, m_peakModel, this );
       m_peakEditWindow->editingDone().connect( this, &InterSpec::deletePeakEdit );
       m_peakEditWindow->finished().connect( this, &InterSpec::deletePeakEdit );
       m_peakEditWindow->resizeToFitOnScreen();
@@ -2810,10 +3210,132 @@ void InterSpec::deletePeakEdit()
     m_undo->addUndoRedoStep( undo, redo, "Close peak editor." );
   }//if( m_undo && m_undo->canAddUndoRedoNow() )
   
-  delete m_peakEditWindow;
-  m_peakEditWindow = nullptr;
+  if( m_peakEditWindow ) AuxWindow::deleteAuxWindow( m_peakEditWindow.get() );
+  assert( !m_peakEditWindow );
 }//void deletePeakEdit()
 
+
+void InterSpec::showFitSkewParamsWindow()
+{
+  // When the (modal) "Create Detector Response Function" tool is open, it is what opened us, so the
+  //  skew is fit across the spectra it is using.
+  vector<FitSkewSpectrumInput> drfSpectra;
+  if( m_makeDrfTool && m_makeDrfTool->tool() )
+    drfSpectra = m_makeDrfTool->tool()->skewFitSpectra();
+
+  if( m_fitSkewParamsWindow )
+  {
+    FitSkewParamsTool * const tool = m_fitSkewParamsWindow->tool();
+    if( tool && (tool->isDrfMode() == !drfSpectra.empty()) )
+    {
+      m_fitSkewParamsWindow->show();
+      return;
+    }
+
+    // Opened for the other mode - start over (without an undo step for closing it)
+    AuxWindow::deleteAuxWindow( m_fitSkewParamsWindow.get() );
+    assert( !m_fitSkewParamsWindow );
+  }//if( m_fitSkewParamsWindow )
+
+  m_fitSkewParamsWindow = AuxWindow::make<FitSkewParamsWindow>( this, std::move(drfSpectra) );
+
+  if( m_undo && m_undo->canAddUndoRedoNow() )
+  {
+    auto undo = [this](){ closeFitSkewParamsWindow(); };
+    auto redo = [this](){ showFitSkewParamsWindow(); };
+    m_undo->addUndoRedoStep( undo, redo, "Open fit skew params tool." );
+  }
+}//void showFitSkewParamsWindow()
+
+
+void InterSpec::closeFitSkewParamsWindow()
+{
+  if( !m_fitSkewParamsWindow )
+    return;
+
+  if( m_undo && m_undo->canAddUndoRedoNow() )
+  {
+    auto undo = [this](){ showFitSkewParamsWindow(); };
+    auto redo = [this](){ closeFitSkewParamsWindow(); };
+    m_undo->addUndoRedoStep( undo, redo, "Close fit skew params tool." );
+  }
+
+  if( m_fitSkewParamsWindow ) AuxWindow::deleteAuxWindow( m_fitSkewParamsWindow.get() );
+  assert( !m_fitSkewParamsWindow );
+}//void closeFitSkewParamsWindow()
+
+
+void InterSpec::acceptFitSkewParamsWindow()
+{
+  if( !m_fitSkewParamsWindow )
+    return;
+
+  FitSkewParamsTool *tool = m_fitSkewParamsWindow->tool();
+  if( !tool || !tool->canAccept() ) // e.g., an Accept click queued before the fit started
+    return;
+
+  // Capture old state for undo
+  shared_ptr<SpecMeas> meas = measurment( SpecUtils::SpectrumType::Foreground );
+  const shared_ptr<const PeakFitDetPrefs> oldPrefs = meas ? meas->peakFitDetPrefs() : nullptr;
+
+  const std::shared_ptr<PeakModel> pm = peakModel();
+  const shared_ptr<const deque<PeakModel::PeakShrdPtr>> oldPeaksDeque = pm ? pm->peaks() : nullptr;
+  vector<shared_ptr<const PeakDef>> oldPeaks;
+  if( oldPeaksDeque )
+    oldPeaks.assign( oldPeaksDeque->begin(), oldPeaksDeque->end() );
+
+  // Apply results, suppressing inner undo/redo steps so we can create a single combined step
+  {
+    UndoRedoManager::BlockUndoRedoInserts block;
+    tool->acceptResults();
+
+    // The DRF tool's peaks, refit with the new skew (the DRF tool blocks undo/redo while open)
+    if( !tool->drfPeakReplacements().empty() && m_makeDrfTool && m_makeDrfTool->tool() )
+      m_makeDrfTool->tool()->replacePeaks( tool->drfPeakReplacements() );
+  }
+
+  // Capture new state
+  const shared_ptr<const PeakFitDetPrefs> newPrefs = meas ? meas->peakFitDetPrefs() : nullptr;
+  vector<shared_ptr<const PeakDef>> newPeaks;
+  if( pm )
+  {
+    const shared_ptr<const deque<PeakModel::PeakShrdPtr>> newPeaksDeque = pm->peaks();
+    if( newPeaksDeque )
+      newPeaks.assign( newPeaksDeque->begin(), newPeaksDeque->end() );
+  }
+
+  // Create combined undo/redo step for both prefs and peak changes
+  if( m_undo && m_undo->canAddUndoRedoNow() )
+  {
+    weak_ptr<SpecMeas> weakMeas = meas;
+
+    auto doUndoOrRedo = make_shared<function<void(bool)>>(
+      [weakMeas, oldPrefs, newPrefs, oldPeaks, newPeaks]( const bool is_undo ){
+        shared_ptr<SpecMeas> m = weakMeas.lock();
+        if( m )
+          m->setPeakFitDetPrefs( is_undo ? oldPrefs : newPrefs );
+
+        InterSpec *viewer = InterSpec::instance();
+        if( viewer )
+        {
+          viewer->peakFitDetPrefsChanged().emit();
+          const std::shared_ptr<PeakModel> peakModel = viewer->peakModel();
+          if( peakModel )
+            peakModel->setPeaks( is_undo ? oldPeaks : newPeaks );
+        }
+      }
+    );
+
+    auto undo = [doUndoOrRedo](){ (*doUndoOrRedo)( true ); };
+    auto redo = [doUndoOrRedo](){ (*doUndoOrRedo)( false ); };
+
+    m_undo->addUndoRedoStep( undo, redo, "Accept fit skew params." );
+  }
+
+  // Close the window without adding another undo step
+  if( m_fitSkewParamsWindow ) AuxWindow::deleteAuxWindow( m_fitSkewParamsWindow.get() );
+  assert( !m_fitSkewParamsWindow );
+}//void acceptFitSkewParamsWindow()
 
 
 void InterSpec::setIsotopeSearchEnergy( double energy )
@@ -2954,7 +3476,7 @@ void InterSpec::displayFeatureMarkerWindow( const bool show )
       assert( m_toolsTabs );
       if( m_toolsTabs )
       {
-        const int index = m_toolsTabs->indexOf(m_referencePhotopeakLines);
+        const int index = m_toolsTabs->indexOf(m_referencePhotopeakLines.get());
         m_toolsTabs->setCurrentIndex( index );
         m_currentToolsTab = index;
       }
@@ -2968,8 +3490,8 @@ void InterSpec::displayFeatureMarkerWindow( const bool show )
   {
     if( m_featureMarkersWindow )
     {
-      AuxWindow::deleteAuxWindow( m_featureMarkersWindow );
-      m_featureMarkersWindow = nullptr;
+      AuxWindow::deleteAuxWindow( m_featureMarkersWindow.get() );
+      assert( !m_featureMarkersWindow );
     }else
     {
       assert( m_referencePhotopeakLines && m_referencePhotopeakLines->featureMarkerTool() );
@@ -2984,13 +3506,13 @@ void InterSpec::displayFeatureMarkerWindow( const bool show )
         m_spectrum->setFeatureMarkerOption( i, false );
     }
     
-    m_featureMarkerMenuItem->setText( WString::tr("app-mi-view-feature-markers") );
+    m_featureMarkerMenuItem->setMenuText( WString::tr("app-mi-view-feature-markers") );
     
     return;
   }//if( !show )
   
   
-  m_featureMarkerMenuItem->setText( WString::tr("app-mi-view-hide-feature-markers") );
+  m_featureMarkerMenuItem->setMenuText( WString::tr("app-mi-view-hide-feature-markers") );
   
   // Initing the feature marker tool can add some undo/redo steps, by calling into
   //  `InterSpec::setComptonPeakAngle(...)` or `InterSpec::displayFeatureMarkerWindow(bool)`
@@ -3003,12 +3525,12 @@ void InterSpec::displayFeatureMarkerWindow( const bool show )
     widget = m_referencePhotopeakLines->showFeatureMarkerTool();
     assert( m_toolsTabs );
     if( m_toolsTabs )
-      m_toolsTabs->setCurrentIndex( m_toolsTabs->indexOf(m_referencePhotopeakLines) );
+      m_toolsTabs->setCurrentIndex( m_toolsTabs->indexOf(m_referencePhotopeakLines.get()) );
     m_referencePhotopeakLines->emphasizeFeatureMarker();
   }else
   {
-    m_featureMarkersWindow = new FeatureMarkerWindow( this );
-    m_featureMarkersWindow->finished().connect( boost::bind(&InterSpec::displayFeatureMarkerWindow, this, false) );
+    m_featureMarkersWindow = AuxWindow::make<FeatureMarkerWindow>( this );
+    m_featureMarkersWindow->finished().connect( this, [this](){ displayFeatureMarkerWindow( false ); } );
     
     widget = m_featureMarkersWindow->tool();
   }//if( toolTabsVisible() && m_referencePhotopeakLines ) / else
@@ -3205,7 +3727,7 @@ WModelIndex InterSpec::addPeak( PeakDef peak,
     if( !peak.hasSourceGammaAssigned() )
     {
       PeakSearchGuiUtils::assign_nuclide_from_reference_lines( peak, m_peakModel,
-                                                               spectrum, m_referencePhotopeakLines,
+                                                               spectrum, m_referencePhotopeakLines.get(),
                                                               m_colorPeaksBasedOnReferenceLines, showingEscape );
     }//if( !peak.hasSourceGammaAssigned() )
   
@@ -3256,22 +3778,34 @@ void InterSpec::setPeaks( const SpecUtils::SpectrumType spectrum, std::shared_pt
   
   const set<int> &sample_nums = displayedSamples( spectrum );
   
-  std::shared_ptr<std::deque<std::shared_ptr<const PeakDef>>> orig_peaks = meas->peaks(sample_nums);
-  
-  if( orig_peaks.get() == peaks.get() )
+  const std::shared_ptr<std::deque<std::shared_ptr<const PeakDef>>> current_peaks = meas->peaks(sample_nums);
+
+  if( current_peaks.get() == peaks.get() )
     throw runtime_error( "InterSpec::setPeaks: peaks deque can not be same as current" );
-  
-  auto set_peaks = [this,&peaks,spectrum]( std::shared_ptr<const std::deque<std::shared_ptr<const PeakDef>>> new_peaks ){
+
+  // Snapshot the current peaks: `current_peaks` is the SpecMeas's own deque, which
+  //  PeakModel::setPeaks clears and refills in place, so holding it would leave undo nothing to go
+  //  back to.  (The PeakDefs themselves are const, so sharing them is fine.)
+  const auto orig_peaks = make_shared<const deque<shared_ptr<const PeakDef>>>(
+                            current_peaks ? *current_peaks : deque<shared_ptr<const PeakDef>>{} );
+
+  auto set_peaks = [spectrum]( const std::shared_ptr<const std::deque<std::shared_ptr<const PeakDef>>> &new_peaks ){
+    InterSpec *viewer = InterSpec::instance();
+    if( !viewer || !viewer->m_peakModel )
+      return;
     UndoRedoManager::BlockUndoRedoInserts undo_blocker;
-    m_peakModel->setPeaks( (peaks ? *peaks : deque<std::shared_ptr<const PeakDef>>{}), spectrum );
+    viewer->m_peakModel->setPeaks( (new_peaks ? *new_peaks : deque<std::shared_ptr<const PeakDef>>{}), spectrum );
   };
-  
-  set_peaks(peaks);
-  
+
+  {
+    UndoRedoManager::BlockUndoRedoInserts undo_blocker;
+    m_peakModel->setPeaks( *peaks, spectrum );
+  }
+
   if( m_undo && m_undo->canAddUndoRedoNow() )
   {
-    auto undo = [set_peaks,peaks,orig_peaks](){ set_peaks(orig_peaks); };
-    auto redo = [set_peaks,peaks,orig_peaks](){ set_peaks(peaks); };
+    auto undo = [set_peaks,orig_peaks](){ set_peaks(orig_peaks); };
+    auto redo = [set_peaks,peaks](){ set_peaks(peaks); };
     m_undo->addUndoRedoStep( undo, redo, "Set peaks." );
   }//if( m_undo && m_undo->canAddUndoRedoNow() )
 }//void setPeaks( const SpecUtils::SpectrumType spectrum, std::shared_ptr<std::deque<std::shared_ptr<const PeakDef>>> peaks );
@@ -3279,170 +3813,341 @@ void InterSpec::setPeaks( const SpecUtils::SpectrumType spectrum, std::shared_pt
 
 
 #if( USE_DB_TO_STORE_SPECTRA )
-void InterSpec::saveStateToDb( Wt::Dbo::ptr<UserState> entry )
+namespace
+{
+  /** After a failed database transaction, undoes the in-memory changes to `obj`, so they wont be
+   written by a later flush: `Wt::Dbo` rollbacks leave objects added (but not yet flushed) in the
+   session to be added later, and re-queue already persisted, modified, objects to be saved again.
+   */
+  template<class T>
+  void discardFailedDbChanges( Wt::Dbo::ptr<T> &obj )
+  {
+    if( !obj )
+      return;
+    
+    try
+    {
+      if( obj.isTransient() )
+        obj.remove();  //For an object not in the database, this just drops it from the session
+      else
+        obj.reread();  //Discards any changes, so it will be re-read from the database
+    }catch( std::exception &e )
+    {
+      Wt::log("error") << "discardFailedDbChanges: caught: " << e.what();
+    }
+  }//discardFailedDbChanges(...)
+}//namespace
+
+
+std::vector<std::shared_ptr<SpecMeas>> InterSpec::saveStateToDb( Wt::Dbo::ptr<UserState> entry,
+                                   const std::vector<std::shared_ptr<SpectraFileHeader>> &otherFileHeaders,
+                                   const bool skipUnstorableOtherFiles )
 {
   if( !entry || (entry->user != m_user) || !m_user.session() )
     throw runtime_error( "Invalid input to saveStateToDb()" );
 
+  // Only an explicitly stored, top-level, state has its spectrum files updated in place; tags,
+  //  auto-saved work, and end-of-session states always get their own new copies of the files.
+  //  A state never writes to a file row that belongs to another state.
+  const bool isHead = ((entry->stateType == UserState::kUserSaved) && !entry->snapshotTagParent);
+
+  // A spectrum file to write to the database for this state, along with its serialization.
+  struct FileToWrite
+  {
+    std::shared_ptr<const SpecMeas> meas;
+    std::unique_ptr<UserFileInDbData> data;
+    long long int rolePrevId = -1;  //This states previous row for the same role (fg/bg/sec), if any
+    bool isOther = false;           //An other (not displayed) file of the state
+    Dbo::ptr<UserFileInDb> row;     //The row written to
+  };//struct FileToWrite
+
+  // Serialize the spectra before changing anything in the database, as this is what is most likely
+  //  to fail (e.g., a file too large to store); `Wt::Dbo` doesnt cleanly undo changes to already
+  //  persisted objects when a transaction is rolled back.
+  const auto serialize = []( const std::shared_ptr<const SpecMeas> &meas ) -> std::unique_ptr<UserFileInDbData> {
+    std::unique_ptr<UserFileInDbData> data = std::make_unique<UserFileInDbData>();
+    data->setFileData( meas, UserFileInDbData::sm_defaultSerializationFormat ); //throws if file too large
+    return data;
+  };//serialize lambda
+
+  // The other files are prepared first (and so before any database changes), so the errors about them
+  //  reach the user as-is.  Files not in memory are read back in from their temporary files.
+  vector<std::shared_ptr<SpecMeas>> otherFiles;
+  vector<std::unique_ptr<UserFileInDbData>> otherData;
+  const size_t numDisplayed = set<std::shared_ptr<SpecMeas>>{ m_dataMeasurement, m_backgroundMeasurement,
+                                                            m_secondDataMeasurement, nullptr }.size() - 1;
+  for( const std::shared_ptr<SpectraFileHeader> &header : otherFileHeaders )
+  {
+    if( !header )
+      continue;
+
+    std::shared_ptr<SpecMeas> meas;
+    try
+    {
+      meas = header->parseFile();
+    }catch( std::exception &e )
+    {
+      Wt::log("error") << "saveStateToDb(): failed to read in '" << header->displayName().toUTF8() << "': " << e.what();
+      if( !skipUnstorableOtherFiles )
+        throw runtime_error( WString::tr("db-err-other-file-unreadable")
+                              .arg( Wt::Utils::htmlEncode( header->displayName().toUTF8() ) ).toUTF8() );
+      continue;
+    }//try / catch
+
+    if( !meas || (meas == m_dataMeasurement) || (meas == m_secondDataMeasurement)
+       || (meas == m_backgroundMeasurement)
+       || (std::find( begin(otherFiles), end(otherFiles), meas ) != end(otherFiles)) )
+      continue;
+
+    // The cap is on the total number of files of the state (so a displayed file becoming an other file, e.g.,
+    //  by no longer showing a background, doesnt push an existing state over it).
+    if( (otherFiles.size() + numDisplayed) >= (3 + UserState::sm_maxOtherFiles) )
+    {
+      if( !skipUnstorableOtherFiles )
+        throw runtime_error( WString::tr("db-err-too-many-other-files")
+                              .arg( static_cast<int>(3 + UserState::sm_maxOtherFiles) ).toUTF8() );
+      Wt::log("info") << "saveStateToDb(): only saving the first " << UserState::sm_maxOtherFiles
+                      << " other files with the state.";
+      break;
+    }//if( too many other files )
+
+    try
+    {
+      otherData.push_back( serialize( meas ) );
+      otherFiles.push_back( meas );
+    }catch( FileToLargeForDbException &e )
+    {
+      if( !skipUnstorableOtherFiles )
+        throw;
+      Wt::log("info") << "saveStateToDb(): not saving '" << meas->filename() << "' with the state: " << e.what();
+    }//try / catch
+  }//for( loop over other files )
+
+  // The file rows written to; if saving fails, we will discard our changes to these (and `entry`)
+  vector<Dbo::ptr<UserFileInDb>> touchedRows;
+  vector<Dbo::ptr<UserFileInDbData>> touchedData;
+
+  // The file rows this state used before, but no longer does; removed after the state is committed.
+  vector<long long int> unusedRowIds;
+
+  const auto discardChanges = [&](){
+    discardFailedDbChanges( entry );
+    for( Dbo::ptr<UserFileInDb> &row : touchedRows )
+      discardFailedDbChanges( row );
+    for( Dbo::ptr<UserFileInDbData> &data : touchedData )
+      discardFailedDbChanges( data );
+  };//discardChanges
+
   try
   {
-    saveShieldingSourceModelToForegroundSpecMeas();
-#if( USE_REL_ACT_TOOL )
-    saveRelActManualStateToForegroundSpecMeas();
-    saveRelActAutoStateToForegroundSpecMeas();
-#endif
-    
+    syncAllToolStateToForegroundSpecMeas();
+
+    const std::shared_ptr<const SpecMeas> foreground = measurment( SpecUtils::SpectrumType::Foreground );
+    const std::shared_ptr<const SpecMeas> second = measurment( SpecUtils::SpectrumType::SecondForeground );
+    const std::shared_ptr<const SpecMeas> background = measurment( SpecUtils::SpectrumType::Background );
+
+    // The files to write: each distinct displayed file once (the same file may fill more than one
+    //  role), then the other files.
+    vector<FileToWrite> toWrite;
+    const auto addDisplayed = [&]( const std::shared_ptr<const SpecMeas> &meas, const int rolePrevId ){
+      for( const FileToWrite &f : toWrite )
+      {
+        if( f.meas == meas )
+          return;
+      }
+      FileToWrite f;
+      f.meas = meas;
+      f.data = serialize( meas );
+      f.rolePrevId = rolePrevId;
+      toWrite.push_back( std::move(f) );
+    };//addDisplayed lambda
+
+    if( foreground )
+      addDisplayed( foreground, entry->foregroundId );
+    if( second )
+      addDisplayed( second, entry->secondForegroundId );
+    if( background )
+      addDisplayed( background, entry->backgroundId );
+
+    for( size_t i = 0; i < otherFiles.size(); ++i )
+    {
+      FileToWrite f;
+      f.meas = otherFiles[i];
+      f.data = std::move( otherData[i] );
+      f.isOther = true;
+      toWrite.push_back( std::move(f) );
+    }//for( size_t i = 0; i < otherFiles.size(); ++i )
+
     DataBaseUtils::DbTransaction transaction( *m_sql );
+    Wt::Dbo::Session &session = *m_sql->session();
+
+    // A new state (i.e., from "Store As...", "Tag...", or auto-saving) is only added to the database
+    //  now, after the spectra were successfully serialized.
+    if( !entry.session() )
+      entry = session.add( entry );
+
     entry.modify()->serializeTime = WDateTime::currentDateTime();
-    
+
     if( !entry->creationTime.isValid() )
       entry.modify()->creationTime = entry->serializeTime;
-    
-    const bool deepCopy = ((entry->stateType != UserState::kUserSaved) || !!entry->snapshotTagParent);
-    
-    std::shared_ptr<const SpecMeas> foreground = measurment( SpecUtils::SpectrumType::Foreground );
-    std::shared_ptr<const SpecMeas> second = measurment( SpecUtils::SpectrumType::SecondForeground );
-    std::shared_ptr<const SpecMeas> background = measurment( SpecUtils::SpectrumType::Background );
-    
-    const bool updateInDb = false; //We will update the file, or make a copy ourselves
-    Dbo::ptr<UserFileInDb> dbforeground, dbsecond, dbbackground;
-    dbforeground = measurementFromDb( SpecUtils::SpectrumType::Foreground, updateInDb );
-    if( foreground != second )
-      dbsecond = measurementFromDb( SpecUtils::SpectrumType::SecondForeground, updateInDb );
-    if( (background != foreground) && (background != second) )
-      dbbackground = measurementFromDb( SpecUtils::SpectrumType::Background, updateInDb );
-  
-    //JIC, make sure indices have all been assigned to everything.
-    m_sql->session()->flush();
-    
-    auto create_copy_or_update_in_db = [this, deepCopy, &entry]( Dbo::ptr<UserFileInDb> &dbfile,
-                      shared_ptr<const SpecMeas> &file, const SpecUtils::SpectrumType type ){
-      if( !file )
-        return;
-      
-      if( !dbfile )
+
+    session.flush(); //Make sure `entry` has been assigned an id
+
+    const string sessionId = wApp ? wApp->sessionId() : string();
+
+    // The rows this state used before: its displayed files, and its other files.
+    set<long long int> prevFileIds;
+    for( const int id : { entry->foregroundId, entry->backgroundId, entry->secondForegroundId } )
+    {
+      if( id >= 0 )
+        prevFileIds.insert( id );
+    }
+
+    {//begin get previous other files
+      // (Copied out, before any other queries are made, which could reset the collections statement.)
+      const vector<Dbo::ptr<UserFileInDb>> prevOther( entry->otherFiles.begin(), entry->otherFiles.end() );
+      for( const Dbo::ptr<UserFileInDb> &row : prevOther )
+        prevFileIds.insert( row.id() );
+    }//end get previous other files
+
+    // When explicitly storing a state, its previous rows (that only it uses) are rewritten in place: matched
+    //  to the files by UUID (as files may change roles; e.g., an other file is now the foreground), and
+    //  otherwise by role (e.g., a different file is now the background).  Everything else gets new rows.
+    set<long long int> keptIds; //Previous rows, of files that arent open, kept as they are
+    if( isHead )
+    {
+      vector<Dbo::ptr<UserFileInDb>> pool;
+      for( const long long int id : prevFileIds )
       {
-        // We seem to get here if we recently uploaded the foreground file, so it hasnt been saved
-        //  to the database yet.
-        Wt::Dbo::ptr<UserFileInDb> answer;
-        
-        SpectraFileModel *fileModel = m_fileManager->model();
-        assert( measurment(type) == file );
-        
-        //InterSpec::loadStateFromDb(Dbo::ptr<UserState>) has already called `m_fileManager->removeAllFiles()`
-        const WModelIndex index = fileModel->index( file );
-        assert( index.isValid() );
-        
-        if( !index.isValid() )
-          throw runtime_error( "Error saving " + string(SpecUtils::descriptionText(type))
-                      + " spectrum file to the database - unable to find in SpectraFileModel!?!" );
-          
-        shared_ptr<SpectraFileHeader> header = fileModel->fileHeader( index.row() );
-        assert( header );
-        if( !header )
-          throw runtime_error( "Error saving " + string(SpecUtils::descriptionText(type))
-               + " spectrum file to the database - no associated header in SpectraFileModel!?!." );
-        
-        try
+        const Dbo::ptr<UserFileInDb> row = session.find<UserFileInDb>().where( "id = ?" ).bind( id ).resultValue();
+
+        // Due to historical bugs, a row may be shared with another state; if so, we'll make a new row
+        if( row && (row->user == m_user) && (UserFileInDb::numStatesUsingFile( session, id, entry.id() ) == 0) )
+          pool.push_back( row );
+      }//for( const long long int id : prevFileIds )
+
+      for( FileToWrite &f : toWrite )
+      {
+        const string uuid = f.meas->uuid().substr( 0, UserFileInDb::sm_maxUuidLength );
+        for( auto iter = begin(pool); !uuid.empty() && (iter != end(pool)); ++iter )
         {
-          header->saveToDatabase( file );
-        }catch( std::exception &e )
+          if( (*iter)->uuid == uuid )
+          {
+            f.row = *iter;
+            pool.erase( iter );
+            break;
+          }
+        }//for( loop over previous rows )
+      }//for( FileToWrite &f : toWrite )
+
+      for( FileToWrite &f : toWrite )
+      {
+        for( auto iter = begin(pool); !f.row && (f.rolePrevId >= 0) && (iter != end(pool)); ++iter )
         {
-          throw runtime_error( "Error saving " + string(SpecUtils::descriptionText(type))
-          + " spectrum file to the database - call to write to db failed: " + string(e.what()) );
+          if( iter->id() == f.rolePrevId )
+          {
+            f.row = *iter;
+            pool.erase( iter );
+            break;
+          }
+        }//for( loop over previous rows )
+      }//for( FileToWrite &f : toWrite )
+
+      // The rows left are of this states files that are not open now.  Only those the user removed from the
+      //  file manager are dropped from the state; any others (e.g., a file that failed to load, or was left
+      //  out of the auto-saved work or end-of-session state it was resumed from) are kept as they were last
+      //  stored, as other files of the state.
+      const map<long long int,set<string>>::const_iterator removed_pos = m_removedStateFileUuids.find( entry.id() );
+      for( Dbo::ptr<UserFileInDb> &row : pool )
+      {
+        if( (removed_pos != end(m_removedStateFileUuids)) && removed_pos->second.count( row->uuid ) )
+          continue;
+
+        if( row->otherFileOfState != entry )
+        {
+          touchedRows.push_back( row );
+          row.modify()->otherFileOfState = entry;
         }
-        
-        dbfile = header->dbEntry();
-        assert( dbfile );
-        if( !dbfile )
-          throw runtime_error( "Error saving " + string(SpecUtils::descriptionText(type))
-              + " spectrum file to the database - unexpectedly missing reference in db!?!." );
-      }else if( deepCopy && (dbfile->isPartOfSaveState || dbfile->snapshotParent) )
+        keptIds.insert( row.id() );
+      }//for( Dbo::ptr<UserFileInDb> &row : pool )
+    }//if( isHead )
+
+    // Writes a file (already serialized) to the row picked for it, or a new row
+    const auto writeSpectrum = [&]( FileToWrite &f ){
+      assert( f.meas && f.data );
+      Dbo::ptr<UserFileInDb> row = f.row;
+      Dbo::ptr<UserFileInDbData> data;
+      if( row )
       {
-        // We dont need to make a copy of the file if it was not part of a save state, but now its
-        //  becoming part of one
-        dbfile = UserFileInDb::makeDeepCopyOfFileInDatabase( dbfile, *m_sql, true );
-        m_sql->session()->flush();
-      }
-      
-      dbfile.modify()->isPartOfSaveState = true;
-      
-      Dbo::ptr<UserFileInDbData> filedata;
-      for( auto iter = dbfile->filedata.begin(); iter != dbfile->filedata.end(); ++iter )
-      {
-        assert( !filedata );
-        if( filedata )
-          (*iter).remove();
-        else
-          filedata = *iter;
-      }
-      
-      //assert( filedata );
-      if( !filedata )
-      {
-        // We may get here if we've removed a state (i.e., a `UserState::kEndOfSessionTemp`) from
-        //  the database, but the pointer is still in memory.
-        UserFileInDbData *newdata = new UserFileInDbData();
-        filedata.reset( newdata );
-        newdata->fileInfo = dbfile;
-        m_sql->session()->add( filedata );
-      }
-      
-      // This next line will throw an exception if the file is too large to store in database
-      filedata.modify()->setFileData( file, UserFileInDbData::SerializedFileFormat::k2012N42 );
-    };//create_copy_or_update_in_db lambda
-    
-    create_copy_or_update_in_db( dbforeground, foreground, SpecUtils::SpectrumType::Foreground );
-    if( !dbforeground && foreground )
-      throw runtime_error( "Error saving foreground to the database" );  //not displayed to user, so not internationalized
-  
-    if( second )
-    {
-      if( second == foreground )
-      {
-        dbsecond = dbforeground;
+        // There should be exactly one `UserFileInDbData` per `UserFileInDb` (its id is the file row)
+        if( !row->filedata.empty() )
+          data = row->filedata.front();
       }else
       {
-        create_copy_or_update_in_db( dbsecond, second, SpecUtils::SpectrumType::SecondForeground );
-        if( !dbsecond )
-          throw runtime_error( "Error saving second foreground to the database" );
+        row = session.add( std::make_unique<UserFileInDb>() );
       }
-    }//if( second )
-    
-    if( background )
-    {
-      if( background == foreground )
+      touchedRows.push_back( row );
+
+      UserFileInDb * const rowobj = row.modify();
+      rowobj->setInfoForSaveState( *f.meas, m_user, sessionId );
+      if( f.isOther )
+        rowobj->otherFileOfState = entry;
+      else
+        rowobj->otherFileOfState.reset();
+
+      if( data )
       {
-        dbbackground = dbforeground;
-      }else if( background == second )
-      {
-        dbbackground = dbsecond;
+        UserFileInDbData *dataobj = data.modify();
+        dataobj->gzipCompressed = f.data->gzipCompressed;
+        dataobj->fileFormat = f.data->fileFormat;
+        dataobj->fileData = std::move( f.data->fileData );
       }else
       {
-        create_copy_or_update_in_db( dbbackground, background, SpecUtils::SpectrumType::Background );
-        if( !dbbackground )
-          throw runtime_error( "Error saving background to the database" );
+        f.data->fileInfo = row;
+        data = session.add( std::move(f.data) );
       }
-    }//if( background )
-    
-    //We need to make sure dbforeground, dbbackground, dbsecond will have been
-    //  written to the database, so there id()'s will be not -1.
-    m_sql->session()->flush();
-    
-    entry.modify()->foregroundId = static_cast<int>( dbforeground.id() );
-    entry.modify()->backgroundId = static_cast<int>( dbbackground.id() );
-    entry.modify()->secondForegroundId = static_cast<int>( dbsecond.id() );
-    
-    // If using is clicking save - remove any `kUserStateAutoSavedWork` states, as
-    //  they would now be behind the state the user is saving
-    if( entry->stateType == UserState::kUserSaved )
+      touchedData.push_back( data );
+
+      session.flush(); //So `row.id()` is valid
+      f.row = row;
+    };//writeSpectrum lambda
+
+    set<long long int> claimedIds; //The file rows written for this state
+    for( FileToWrite &f : toWrite )
     {
-      Dbo::collection<Dbo::ptr<UserState>> eosEntries = entry->snapshotTags.find()
-        .where( "StateType = ?" )
-        .bind(int(UserState::UserStateType::kUserStateAutoSavedWork));
-      for( auto iter = eosEntries.begin(); iter != eosEntries.end(); ++iter )
-        iter->remove();
-    }//if( remove `kUserStateAutoSavedWork` states )
+      writeSpectrum( f );
+      claimedIds.insert( f.row.id() );
+    }
+
+    const auto rowIdOf = [&toWrite]( const std::shared_ptr<const SpecMeas> &meas ) -> int {
+      for( const FileToWrite &f : toWrite )
+      {
+        if( meas && (f.meas == meas) )
+          return static_cast<int>( f.row.id() );
+      }
+      return -1;
+    };//rowIdOf lambda
+
+    entry.modify()->foregroundId = rowIdOf( foreground );
+    entry.modify()->backgroundId = rowIdOf( background );
+    entry.modify()->secondForegroundId = rowIdOf( second );
+
+    // File rows this state used to own, but no longer uses, will be removed once this state is committed;
+    //  a no-longer-used other file is unlinked from the state now, so the state wont keep it if that fails.
+    for( const long long int oldId : prevFileIds )
+    {
+      if( claimedIds.count(oldId) || keptIds.count(oldId) )
+        continue;
+
+      unusedRowIds.push_back( oldId );
+
+      Dbo::ptr<UserFileInDb> old = session.find<UserFileInDb>().where( "id = ?" ).bind( oldId ).resultValue();
+      if( old && (old->otherFileOfState == entry) )
+      {
+        touchedRows.push_back( old );
+        old.modify()->otherFileOfState.reset();
+      }
+    }//for( const long long int oldId : prevFileIds )
     
     
     {
@@ -3566,6 +4271,12 @@ void InterSpec::saveStateToDb( Wt::Dbo::ptr<UserState> entry )
       entry.modify()->shownDisplayFeatures |= UserState::kShowingNucDecayInfo;
       entry.modify()->nucDecayInfoUri = m_decayInfoWindow->encodeStateToUrl();
     }
+
+    if( m_decayBatchCalc )
+    {
+      entry.modify()->shownDisplayFeatures |= UserState::kShowingDecayBatch;
+      entry.modify()->decayBatchUri = m_decayBatchCalc->encodeStateToUrl();
+    }
     
     if( m_gammaCountDialog )
     {
@@ -3636,12 +4347,11 @@ void InterSpec::saveStateToDb( Wt::Dbo::ptr<UserState> entry )
         entry.modify()->disabledNotifications |= (0x1<<level);
     }
     
+    // A bit for each label showing, at the `PeakLabelType` value
     entry.modify()->showingPeakLabels = 0x0;
-    for( SpectrumChart::PeakLabels label = SpectrumChart::PeakLabels(0);
-         label < SpectrumChart::kNumPeakLabels;
-         label = SpectrumChart::PeakLabels(label+1) )
+    for( int label = 0; label < static_cast<int>(PeakLabelType::NumPeakLabels); ++label )
     {
-      if( m_spectrum->showingPeakLabel( label ) )
+      if( m_spectrum->showingPeakLabel( PeakLabelType(label) ) )
         entry.modify()->showingPeakLabels |= (0x1<<label);
     }
 
@@ -3690,7 +4400,7 @@ void InterSpec::saveStateToDb( Wt::Dbo::ptr<UserState> entry )
         iter != options.end(); ++iter )
     {
       Dbo::ptr<UserOption> option = *iter;
-      Json::Value val( Json::ObjectType );
+      Json::Value val( Json::Type::Object );
       Json::Object &obj = val;
       obj["type"]  = int(option->m_type);
       obj["name"]  = WString(option->m_name);
@@ -3730,6 +4440,14 @@ void InterSpec::saveStateToDb( Wt::Dbo::ptr<UserState> entry )
         theme = m_user->m_colorThemes.find().where( "id = ?" ).bind( colorThemIndex ).resultValue();
       if( theme )
         entry.modify()->colorThemeJson = theme->json_data;
+
+#if( USE_USER_LIBRARY )
+      // A theme from a file is in use instead.
+      const shared_ptr<ColorTheme> file_theme
+            = ColorThemeWindow::themeFromFile( UserPreferences::preferenceValue<string>( "ColorThemeFile", this ) );
+      if( file_theme )
+        entry.modify()->colorThemeJson = ColorTheme::toJson( *file_theme );
+#endif
     }catch(...)
     {
       //Probably shouldnt ever happen
@@ -3740,15 +4458,77 @@ void InterSpec::saveStateToDb( Wt::Dbo::ptr<UserState> entry )
   }catch( FileToLargeForDbException &e )
   {
     cerr << "Caught: " << e.what() << endl;
+    discardChanges();
     throw;
   }catch( std::exception &e )
   {
     cerr << "saveStateToDb(...) caught: " << e.what() << endl;
+    discardChanges();
     string errmsg = e.what();
     errmsg = Wt::Utils::htmlEncode( errmsg, WFlags<Wt::Utils::HtmlEncodingFlag>{} );
     throw runtime_error( WString::tr("err-save-sate-to-db").arg(errmsg).toUTF8() );
   }//try / catch
-}//void saveStateToDb( Wt::Dbo::ptr<UserState> entry )
+  
+  // Now that the state is committed, remove the file rows it no longer uses and, if the user explicitly
+  //  stored the state, its `kUserStateAutoSavedWork` states, as they would now be behind the state the
+  //  user is saving.  This is done separately so a failure here only leaves unneeded entries in the
+  //  database (`UserState::removeFromDatabase` will not remove rows used by another state).
+  if( !unusedRowIds.empty() || isHead )
+  {
+    try
+    {
+      DataBaseUtils::DbTransaction transaction( *m_sql );
+      Wt::Dbo::Session &session = *m_sql->session();
+      
+      for( const long long int oldId : unusedRowIds )
+      {
+        if( UserFileInDb::numStatesUsingFile( session, oldId ) > 0 )
+          continue;
+        
+        Dbo::ptr<UserFileInDb> old = session.find<UserFileInDb>().where( "id = ?" ).bind( oldId ).resultValue();
+        if( old && old->isPartOfSaveState && (old->user == m_user) )
+          old.remove();
+      }//for( const long long int oldId : unusedRowIds )
+      
+      if( isHead )
+      {
+        vector<Dbo::ptr<UserState>> autoSaved;
+        Dbo::collection<Dbo::ptr<UserState>> autoSavedQuery = session.find<UserState>()
+          .where( "SnapshotTagParent_id = ? AND StateType = ?" )
+          .bind( entry.id() )
+          .bind( int(UserState::UserStateType::kUserStateAutoSavedWork) );
+        std::copy( autoSavedQuery.begin(), autoSavedQuery.end(), std::back_inserter(autoSaved) );
+        
+        for( const Dbo::ptr<UserState> &autoSavedState : autoSaved )
+          UserState::removeFromDatabase( autoSavedState, *m_sql );
+      }//if( isHead )
+      
+      transaction.commit();
+    }catch( std::exception &e )
+    {
+      Wt::log("error") << "saveStateToDb(): error cleaning up after saving state: " << e.what();
+    }//try / catch
+  }//if( !unusedRowIds.empty() || isHead )
+  
+  // The user has explicitly saved their work, so the files no longer have un-saved changes
+  //  (this keeps a redundant `kUserStateAutoSavedWork` state from being created later).
+  if( isHead )
+  {
+    for( const std::shared_ptr<SpecMeas> &meas : { m_dataMeasurement, m_backgroundMeasurement, m_secondDataMeasurement } )
+    {
+      if( meas )
+        meas->reset_modified();
+    }
+
+    for( const std::shared_ptr<SpecMeas> &meas : otherFiles )
+      meas->reset_modified();
+
+    // The files the user removed are no longer part of the state
+    m_removedStateFileUuids.erase( entry.id() );
+  }//if( isHead )
+
+  return otherFiles;
+}//saveStateToDb(...)
 
 
 void InterSpec::loadStateFromDb( Wt::Dbo::ptr<UserState> entry )
@@ -3759,15 +4539,22 @@ void InterSpec::loadStateFromDb( Wt::Dbo::ptr<UserState> entry )
     throw runtime_error( "UserState was invalid" );
 
   UndoRedoManager::BlockUndoRedoInserts undo_blocker;
-  
+
+  // The states other (not displayed) files, once loaded; kept in memory until they are connected to the state.
+  vector<std::shared_ptr<SpecMeas>> otherFiles;
+
+  // Any files removed (by the user) from previously open states no longer matter.
+  m_removedStateFileUuids.clear();
+
   try
   {
-    // Store current state to the database (if applicable)
-    saveStateAtForegroundChange( false );
+    // Store current work to the database (if applicable).  We pass in `entry`, so if it is the
+    //  `kUserStateAutoSavedWork` state of the currently connected state, it wont get removed.
+    saveStateAtForegroundChange( false, entry.id() );
     
     // Disconnect ourselves from the state
     if( m_dataMeasurement )
-      m_dataMeasurement->clearAllDbStateId();
+      m_dataMeasurement->setDbStateId( -1 );
     
     // Reset the state of the app (mostly/essentually)
     closeShieldingSourceFit();
@@ -3788,9 +4575,9 @@ void InterSpec::loadStateFromDb( Wt::Dbo::ptr<UserState> entry )
     deleteGammaCountDialog();
     closeNuclideSearchWindow();
     
-    setSpectrum( nullptr, {}, SpecUtils::SpectrumType::Foreground, 0 );
-    setSpectrum( nullptr, {}, SpecUtils::SpectrumType::Background, 0 );
-    setSpectrum( nullptr, {}, SpecUtils::SpectrumType::SecondForeground, 0 );
+    setSpectrum( nullptr, {}, SpecUtils::SpectrumType::Foreground, {} );
+    setSpectrum( nullptr, {}, SpecUtils::SpectrumType::Background, {} );
+    setSpectrum( nullptr, {}, SpecUtils::SpectrumType::SecondForeground, {} );
     
     switch( entry->stateType )
     {
@@ -3804,30 +4591,35 @@ void InterSpec::loadStateFromDb( Wt::Dbo::ptr<UserState> entry )
 
     DataBaseUtils::DbTransaction transaction( *m_sql );
     
-    Wt::Dbo::ptr<UserState> parent = entry->snapshotTagParent;
-    while( parent && parent->snapshotTagParent )
-      parent = parent->snapshotTagParent;
+    // The state "Store" will update: the top-level user-saved state this entry is, or is a child of
+    //  (a tag, auto-saved work, or end-of-session state).  An end-of-session state that wasnt
+    //  connected to a user-saved state leaves us unconnected.
+    Wt::Dbo::ptr<UserState> linkState = entry;
+    while( linkState && linkState->snapshotTagParent )
+      linkState = linkState->snapshotTagParent;
+    if( linkState && ((linkState->stateType != UserState::kUserSaved) || (linkState->user != m_user)) )
+      linkState.reset();
+    
+    const auto findFile = [this]( const int id ) -> Dbo::ptr<UserFileInDb> {
+      if( id < 0 )
+        return Dbo::ptr<UserFileInDb>();
+      return m_sql->session()->find<UserFileInDb>().where( "id = ?" ).bind( id ).resultValue();
+    };//findFile lambda
     
     Dbo::ptr<UserFileInDb> dbforeground, dbsecond, dbbackground;
-    if( entry->foregroundId >= 0 )
-      dbforeground = m_sql->session()->find<UserFileInDb>().where( "id = ?" )
-                                      .bind( entry->foregroundId );
-    if( entry->backgroundId >= 0
-        && entry->backgroundId != entry->foregroundId )
-      dbbackground = m_sql->session()->find<UserFileInDb>().where( "id = ?" )
-                                      .bind( entry->backgroundId );
-    else if( entry->backgroundId == entry->foregroundId )
+    dbforeground = findFile( entry->foregroundId );
+    
+    if( (entry->backgroundId >= 0) && (entry->backgroundId == entry->foregroundId) )
       dbbackground = dbforeground;
-      
-    if( entry->secondForegroundId >= 0
-        && entry->secondForegroundId != entry->foregroundId
-        && entry->secondForegroundId != entry->backgroundId )
-      dbsecond = m_sql->session()->find<UserFileInDb>().where( "id = ?" )
-                                  .bind( entry->secondForegroundId );
-    else if( entry->secondForegroundId == entry->foregroundId )
+    else
+      dbbackground = findFile( entry->backgroundId );
+    
+    if( (entry->secondForegroundId >= 0) && (entry->secondForegroundId == entry->foregroundId) )
       dbsecond = dbforeground;
-    else if( entry->secondForegroundId == entry->backgroundId )
+    else if( (entry->secondForegroundId >= 0) && (entry->secondForegroundId == entry->backgroundId) )
       dbsecond = dbbackground;
+    else
+      dbsecond = findFile( entry->secondForegroundId );
 
     if( entry->foregroundId >= 0
         && (!dbforeground || !dbforeground->filedata.size()) )
@@ -3839,153 +4631,42 @@ void InterSpec::loadStateFromDb( Wt::Dbo::ptr<UserState> entry )
         && (!dbsecond || !dbsecond->filedata.size()) )
       throw runtime_error( "Unable to locate second foreground in database" );
     
-    
-    
-    //Now start reloading the state
+    // Load the spectra from this states own database entries.  The file headers will refer to these
+    //  entries, but `SpectraFileHeader` never writes to (or deletes) entries owned by a state, and
+    //  "Store" writes to the linked states own entries, so nothing here modifies the database.
     std::shared_ptr<SpecMeas> foreground, second, background;
-    std::shared_ptr<SpecMeas> snapforeground, snapsecond, snapbackground;
-    std::shared_ptr<SpectraFileHeader> foregroundheader, backgroundheader,
-                                          secondheader;
+    std::shared_ptr<SpectraFileHeader> header;
     
+    if( dbforeground )
+      m_fileManager->setDbEntry( dbforeground, header, foreground, false );
     
-    if( parent )
+    if( dbbackground )
     {
-      //If we are loading a snapshot, we actually want to associate the
-      //  foreground/second/background entries in the database with the parent
-      //  entries, but actually load the snapshots.  This is so when the user
-      //  saves changes, the parents saved state receives the changes, and the
-      //  snapshot doesnt get changed.
-      //All of this is really ugly and horrible, and should be improved!
-      
-      if( dbforeground && dbforeground->filedata.size() )
-        snapforeground = (*dbforeground->filedata.begin())->decodeSpectrum();
+      if( dbbackground == dbforeground )
+        background = foreground;
+      else
+        m_fileManager->setDbEntry( dbbackground, header, background, false );
+    }//if( dbbackground )
     
-      if( dbsecond && dbsecond->filedata.size() && dbsecond != dbforeground )
-        snapsecond = (*dbsecond->filedata.begin())->decodeSpectrum();
-      else if( dbsecond == dbforeground )
-        snapsecond = snapforeground;
+    if( dbsecond )
+    {
+      if( dbsecond == dbforeground )
+        second = foreground;
+      else if( dbsecond == dbbackground )
+        second = background;
+      else
+        m_fileManager->setDbEntry( dbsecond, header, second, false );
+    }//if( dbsecond )
     
-      if( dbbackground && dbbackground->filedata.size()
-          && dbbackground != dbforeground
-          && dbbackground != dbsecond  )
-        snapbackground = (*dbbackground->filedata.begin())->decodeSpectrum();
-      else if( dbbackground == dbforeground )
-        snapbackground = snapforeground;
-      else if( dbbackground == dbsecond )
-        snapbackground = snapsecond;
-      
-      
-      if( parent->foregroundId >= 0 )
-        dbforeground = m_sql->session()->find<UserFileInDb>().where( "id = ?" )
-                                        .bind( parent->foregroundId );
-      if( parent->backgroundId >= 0
-          && parent->backgroundId != parent->foregroundId )
-      {
-        dbbackground = m_sql->session()->find<UserFileInDb>().where( "id = ?" )
-                                        .bind( parent->backgroundId );
-      }else if( parent->backgroundId == parent->foregroundId )
-      {
-        dbbackground = dbforeground;
-      }else if( parent->backgroundId < 0 && entry->backgroundId >= 0 )
-      {
-        parent.modify()->backgroundId = entry->backgroundId;
-      }else
-      {
-        dbbackground.reset();
-      }
-      
-      if( parent->secondForegroundId >= 0
-         && parent->secondForegroundId != parent->foregroundId
-         && parent->secondForegroundId != parent->backgroundId )
-      {
-        dbsecond = m_sql->session()->find<UserFileInDb>().where( "id = ?" )
-                                    .bind( parent->secondForegroundId );
-      }else if( parent->secondForegroundId < 0
-                && entry->secondForegroundId >= 0 )
-      {
-        parent.modify()->secondForegroundId = entry->secondForegroundId;
-      }else if( parent->secondForegroundId == parent->foregroundId )
-      {
-        dbsecond = dbforeground;
-      }else if( parent->secondForegroundId == parent->backgroundId )
-      {
-        dbsecond = dbbackground;
-      }else
-      {
-        dbsecond.reset();
-      }
-    }//if( parent )
-    
-    auto csvToInts = []( const string &str ) -> set<int> {
-      set<int> samples;
-      stringstream strm( str );
-      std::copy( istream_iterator<int>( strm ), istream_iterator<int>(),
-                std::inserter( samples, end(samples) ) );
-      return samples;
+    const auto csvToInts = []( const string &str ) -> set<int> {
+      vector<int> values;
+      SpecUtils::split_to_ints( str.c_str(), str.size(), values );
+      return set<int>( begin(values), end(values) );
     }; //csvToInts lambda
     
     const set<int> foregroundNums = csvToInts( entry->foregroundSampleNumsCsvIds );
     const set<int> secondNums     = csvToInts( entry->secondForegroundSampleNumsCsvIds );
     const set<int> backgroundNums = csvToInts( entry->backgroundSampleNumsCsvIds );
-    const set<int> otherSamples   = csvToInts( entry->otherSpectraCsvIds );
-    
-    
-    if( dbforeground )
-      m_fileManager->setDbEntry( dbforeground, foregroundheader, foreground, 0);
-    
-    if( !parent || snapbackground )
-    {
-      if( dbbackground && dbbackground != dbforeground )
-        m_fileManager->setDbEntry( dbbackground, backgroundheader, background, 0);
-      else if( dbbackground == dbforeground )
-        background = foreground;
-    }//if( !parent || snapbackground )
-    
-    if( !parent || snapsecond )
-    {
-      if( dbsecond && dbsecond != dbforeground && dbsecond != dbbackground )
-        m_fileManager->setDbEntry( dbsecond, secondheader, second, 0);
-      else if( dbsecond == dbforeground )
-        second = foreground;
-      else if( dbsecond == dbbackground )
-        second = background;
-    }//if( !parent || snapsecond )
-    
-    if( parent )
-    {
-      if( foregroundheader && snapforeground )
-      {
-        foregroundheader->setMeasurmentInfo( snapforeground );
-        foreground = snapforeground;
-      }
-      
-      if( snapbackground != snapforeground )
-      {
-        if( backgroundheader && snapbackground )
-        {
-          backgroundheader->setMeasurmentInfo( snapbackground );
-          background = snapbackground;
-        }else if( snapbackground && dbbackground )
-        {
-          dbbackground = UserFileInDb::makeDeepCopyOfFileInDatabase( dbbackground, *m_sql, true );
-          m_fileManager->setDbEntry( dbbackground, backgroundheader, background, 0);
-        }
-      }//if( snapbackground != snapforeground )
-      
-      
-      if( (snapsecond != snapforeground) && (snapsecond != snapbackground) )
-      {
-        if( secondheader && snapsecond )
-        {
-          secondheader->setMeasurmentInfo( snapsecond );
-          second = snapsecond;
-        }else if( snapsecond && dbsecond )
-        {
-          dbsecond = UserFileInDb::makeDeepCopyOfFileInDatabase( dbsecond, *m_sql, true );
-          m_fileManager->setDbEntry( dbsecond, secondheader, second, 0);
-        }
-      }
-    }//if( parent )
     
     
 #if( InterSpec_PHONE_ROTATE_FOR_TABS )
@@ -4027,29 +4708,48 @@ void InterSpec::loadStateFromDb( Wt::Dbo::ptr<UserState> entry )
     }//if( foreground )
     
     
-    //Load the other spectra the user had opened.  Note that they were not
-    //  write protected so they may have been changed or removed
-    //...should check to make sure that they are lazily loaded, so as to not
-    //  waste to much CPU.
-    // TODO: this isnt currently saved when creating a state; should make it an option in the save-state dialog
-    for( const int id : otherSamples )
-    {
-      try
+    // Put the other files of the state (open, but not displayed, when it was saved) back into memory,
+    //  without displaying them.  A file that fails to load doesnt fail loading the state.
+    {//begin load other files
+      // (Copied out, before any other queries are made, which could reset the collections statement.)
+      Dbo::collection<Dbo::ptr<UserFileInDb>> otherQuery = entry->otherFiles.find().orderBy( "id" );
+      const vector<Dbo::ptr<UserFileInDb>> otherRows( otherQuery.begin(), otherQuery.end() );
+      
+      vector<string> failedFiles;
+      for( const Dbo::ptr<UserFileInDb> &dbfile : otherRows )
       {
-        Dbo::ptr<UserFileInDb> dbfile;
-        std::shared_ptr<SpecMeas> meas;
-        std::shared_ptr<SpectraFileHeader> header;
-        dbfile = m_sql->session()->find<UserFileInDb>().where( "id = ?" ).bind( id );
-        if( dbfile )
-          m_fileManager->setDbEntry( dbfile, header, meas, 0 );
-      }catch(...){}
-    }//for( const int id : otherSamples )
+        try
+        {
+          if( !dbfile || dbfile->filedata.empty() )
+            throw runtime_error( "missing from database" );
+          
+          std::shared_ptr<SpecMeas> meas;
+          std::shared_ptr<SpectraFileHeader> otherHeader;
+          m_fileManager->setDbEntry( dbfile, otherHeader, meas, false );
+          if( meas )
+            otherFiles.push_back( meas );
+        }catch( std::exception &e )
+        {
+          Wt::log("error") << "loadStateFromDb(): failed to load other file '"
+                           << (dbfile ? dbfile->filename : string()) << "': " << e.what();
+          failedFiles.push_back( dbfile ? dbfile->filename : string() );
+        }//try / catch
+      }//for( const Dbo::ptr<UserFileInDb> &dbfile : otherRows )
+      
+      if( !failedFiles.empty() )
+      {
+        string names;
+        for( const string &name : failedFiles )
+          names += (names.empty() ? "" : ", ") + Wt::Utils::htmlEncode( name );
+        passMessage( WString::tr("db-err-loading-other-files").arg( names ), WarningWidget::WarningMsgHigh );
+      }//if( !failedFiles.empty() )
+    }//end load other files
     
     //Load the ShieldingSourceModel
     //  20250303: for a long time (10 years?) we've just stored the ShieldingSourceModel as part of
     //            `SpecMeas`, and we arent doing a great job of actually loading the associated
     //            model, so lets just not.  I guess we could/should set `fitmodel->xmlData` to
-    //            `foreground->setShieldingSourceModel(...)`, but this would require testing I dont
+    //            `foreground->setToolState(...)`, but this would require testing I dont
     //            think I can do easily, so we'll just ignore this.
     //Dbo::ptr<ShieldingSourceModel> fitmodel;
     //if( entry->shieldSourceModelId >= 0 )
@@ -4087,7 +4787,7 @@ void InterSpec::loadStateFromDb( Wt::Dbo::ptr<UserState> entry )
     if( foreground )
     {
       const bool vertGridLines = (entry->shownDisplayFeatures & UserState::kVerticalGridLines);
-      const bool horizontalGridLines = (entry->shownDisplayFeatures & UserState::kVerticalGridLines);
+      const bool horizontalGridLines = (entry->shownDisplayFeatures & UserState::kHorizontalGridLines);
       m_spectrum->showVerticalLines( vertGridLines );
       m_spectrum->showHorizontalLines( horizontalGridLines );
       m_timeSeries->showVerticalLines( vertGridLines );
@@ -4102,7 +4802,7 @@ void InterSpec::loadStateFromDb( Wt::Dbo::ptr<UserState> entry )
       }
     }//if( foreground )
     
-//  SpectrumSubtractMode backgroundSubMode;
+    setBackgroundSub( m_backgroundMeasurement && (entry->backgroundSubMode == UserState::kBackgorundSubtract) );
     
     if( (entry->shownDisplayFeatures & UserState::kShowingShieldSourceFit) )
     {
@@ -4236,6 +4936,20 @@ void InterSpec::loadStateFromDb( Wt::Dbo::ptr<UserState> entry )
         cerr << "Failed to set decay info GUI state with error: " << e.what() << endl;
       }
     }//if( show nuclide decay window )
+
+    if( (entry->shownDisplayFeatures & UserState::kShowingDecayBatch)
+       && !entry->decayBatchUri.empty() )
+    {
+      try
+      {
+        DecayBatchCalcWindow *batch = createDecayBatchCalcWindow();
+        if( batch )
+          batch->handleAppUrl( entry->decayBatchUri );
+      }catch( std::exception &e )
+      {
+        cerr << "Failed to set batch decay GUI state with error: " << e.what() << endl;
+      }
+    }//if( show batch decay window )
     
     if( (entry->shownDisplayFeatures & UserState::kShowingEnergyRangeSum)
        && !entry->energyRangeSumUri.empty() )
@@ -4326,19 +5040,19 @@ void InterSpec::loadStateFromDb( Wt::Dbo::ptr<UserState> entry )
   #if( USE_TERMINAL_WIDGET )
           case UserState::kTerminalTab:
             if( m_terminal )
-              m_toolsTabs->setCurrentWidget( m_terminal );
+              m_toolsTabs->setCurrentWidget( m_terminal.get() );
             break;
   #endif
   #if( USE_REL_ACT_TOOL )
           case UserState::kRelActManualTab: 
             if( m_relActManualGui )
-              m_toolsTabs->setCurrentWidget( m_relActManualGui );
+              m_toolsTabs->setCurrentWidget( m_relActManualGui.get() );
             break;
   #endif
   #if( USE_LLM_INTERFACE )
           case UserState::kLlmAssistantTab:
-            if( m_llmTool )
-              m_toolsTabs->setCurrentWidget( m_llmTool );
+            if( m_llmTool && (m_toolsTabs->indexOf( m_llmTool.get() ) >= 0) )
+              m_toolsTabs->setCurrentWidget( m_llmTool.get() );
             break;
   #endif
           case UserState::kNoTabs:  
@@ -4419,12 +5133,10 @@ void InterSpec::loadStateFromDb( Wt::Dbo::ptr<UserState> entry )
       }
     }//if( m_nuclideSearch && entry->isotopeSearchEnergiesXml.size() )
 
-    for( SpectrumChart::PeakLabels label = SpectrumChart::PeakLabels(0);
-        label < SpectrumChart::kNumPeakLabels;
-        label = SpectrumChart::PeakLabels(label+1) )
+    for( int label = 0; label < static_cast<int>(PeakLabelType::NumPeakLabels); ++label )
     {
       const bool showing = (entry->showingPeakLabels & (0x1<<label));
-      m_spectrum->setShowPeakLabel( label, showing );
+      m_spectrum->setShowPeakLabel( PeakLabelType(label), showing );
     }//for( loop over peak labels )
 
     // We wont change user preferences if this state was an end of session state.
@@ -4437,7 +5149,14 @@ void InterSpec::loadStateFromDb( Wt::Dbo::ptr<UserState> entry )
     {
       try
       {
-        Json::Value userOptionsVal( Json::ArrayType );
+        // Cap at 256 KB - this blob holds a small number of named user prefs,
+        //  not arbitrary data, so legitimate sizes are well under 1 KB.  The
+        //  limit prevents a malicious or corrupted DB row from spinning the
+        //  JSON parser on a multi-MB string.
+        if( entry->userOptionsJson.size() > 256 * 1024 )
+          throw runtime_error( "userOptionsJson is too large to parse" );
+
+        Json::Value userOptionsVal( Json::Type::Array );
         Json::parse( entry->userOptionsJson, userOptionsVal );
         //cerr << "Parsed User Options, but not doing anything with them" << endl;
         
@@ -4453,16 +5172,31 @@ void InterSpec::loadStateFromDb( Wt::Dbo::ptr<UserState> entry )
           //  of the data, and are hopefully obvious
           static const std::string prefs_to_load[] = {
             "LogY", "ShowVerticalGridlines", "ShowHorizontalGridlines",
-            "ColorThemeIndex", "ShowXAxisSlider", "CompactXAxis",
-            "ShowYAxisScalers", "DisplayBecquerel"
+            "ColorThemeIndex", "ColorThemeFile", "ShowXAxisSlider", "CompactXAxis",
+            "ShowYAxisScalers", "DisplayBecquerel", "LegendShowsTitles", "CompactLegend"
           };
           
           if( std::find(begin(prefs_to_load), end(prefs_to_load), name) == end(prefs_to_load) )
             continue;
           
+          // Validate the int is a known UserOption::DataType before casting --
+          // out-of-range cast to an unscoped enum is UB.  The validation switch
+          // and the dispatch switch below both list every enumerator: if a new
+          // DataType is added, -Wswitch will flag the dispatch switch (since
+          // it has no default), and unknown values from the DB will be rejected
+          // here at load time.
           const int type = obj.get("type");
-          const UserOption::DataType datatype = UserOption::DataType( type );
-          
+          UserOption::DataType datatype;
+          switch( type )
+          {
+            case UserOption::String:  datatype = UserOption::String;  break;
+            case UserOption::Decimal: datatype = UserOption::Decimal; break;
+            case UserOption::Integer: datatype = UserOption::Integer; break;
+            case UserOption::Boolean: datatype = UserOption::Boolean; break;
+            default:
+              throw runtime_error( "invalid UserOption type " + std::to_string(type) );
+          }
+
           switch( datatype )
           {
             case UserOption::String:
@@ -4470,26 +5204,27 @@ void InterSpec::loadStateFromDb( Wt::Dbo::ptr<UserState> entry )
               const std::string value = obj.get("value");
               UserPreferences::setPreferenceValue( name, value, this );
               break;
-            }//case UserOption::Boolean:
-              
+            }//case UserOption::String:
+
             case UserOption::Decimal:
             {
               const double value = obj.get("value");
               UserPreferences::setPreferenceValue( name, value, this );
               break;
-            }//case UserOption::Boolean:
-              
+            }//case UserOption::Decimal:
+
             case UserOption::Integer:
             {
               const int value = obj.get("value");
               UserPreferences::setPreferenceValue( name, value, this );
               break;
-            }//case UserOption::Boolean:
-              
+            }//case UserOption::Integer:
+
             case UserOption::Boolean:
             {
               const bool value = obj.get("value");
               UserPreferences::setPreferenceValue( name, value, this );
+              break;
             }//case UserOption::Boolean:
           }//switch( datatype )
         }//for( size_t i = 0; i < userOptions.size(); ++i )
@@ -4521,15 +5256,27 @@ void InterSpec::loadStateFromDb( Wt::Dbo::ptr<UserState> entry )
     
     transaction.commit();
     
-    const long long int db_index = parent ? parent.id() : entry.id();
-    if( m_dataMeasurement && !m_displayedSamples.empty() )
-      m_dataMeasurement->setDbStateId( db_index, m_displayedSamples );
+    // Every file of the state (displayed, or not) belongs to the state "Store" will update.
+    const long long int linkId = linkState ? linkState.id() : -1;
+    for( const std::shared_ptr<SpecMeas> &meas : { foreground, background, second } )
+    {
+      if( meas )
+        meas->setDbStateId( linkId );
+    }
+    for( const std::shared_ptr<SpecMeas> &meas : otherFiles )
+      meas->setDbStateId( linkId );
     
     updateSaveWorkspaceMenu();
+    
+    // If this is a user-saved state, with more recent auto-saved work, let the user know.
+    if( linkState && (linkState == entry) )
+      notifyOfAutoSavedWork( entry );
   }catch( std::exception &e )
   {
     if( m_dataMeasurement )
-      m_dataMeasurement->setDbStateId( -1, m_displayedSamples );
+      m_dataMeasurement->setDbStateId( -1 );
+    for( const std::shared_ptr<SpecMeas> &meas : otherFiles )
+      meas->setDbStateId( -1 );
     
     updateSaveWorkspaceMenu();
     cerr << "\n\n\n\nloadStateFromDb(...) caught: " << e.what() << endl;
@@ -4538,67 +5285,244 @@ void InterSpec::loadStateFromDb( Wt::Dbo::ptr<UserState> entry )
 }//void loadStateFromDb( Wt::Dbo::ptr<UserState> entry )
 
 
-//Whenever `m_dataMeasurement->dbStateId(db_index, m_displayedSamples)` changes value,
-//  we need to update the menu!
+//Whenever `m_dataMeasurement->dbStateId()` changes value, or the foreground changes, we need to
+//  update the menu!
 void InterSpec::updateSaveWorkspaceMenu()
 {
   m_saveStateAs->setDisabled( !m_dataMeasurement );
   
-  //check if Save menu needs to be updated
-  
-  
-  const long long int db_index = (m_dataMeasurement && !m_displayedSamples.empty())
-                                    ? m_dataMeasurement->dbStateId(m_displayedSamples)
-                                    : static_cast<long long int>(-1);
-  
-  if( db_index >= 0 )
+  bool connected = false;
+  try
   {
-    try
-    {
-      DataBaseUtils::DbTransaction transaction( *m_sql );
-      Dbo::ptr<UserState> state = m_sql->session()
-                                       ->find<UserState>( "where id = ?" )
-                                       .bind( db_index );
-      transaction.commit();
-      
-      if( state && (state->stateType==UserState::kUserStateAutoSavedWork
-                    || state->stateType==UserState::kUserSaved) )
-      {
-        m_saveState->setDisabled(false);
-        m_createTag->setDisabled(false);
-      } //UserState exists
-      else
-      { //no UserState
-        m_saveState->setDisabled(true);
-        m_createTag->setDisabled(true);
-      } //no UserState
-      return;
-    }catch( std::exception &e )
-    {
-      cerr << "\nstartStoreStateInDb() caught: " << e.what() << endl;
-    }//try / catch
-  }
-
-  m_saveState->setDisabled(true);
-  m_createTag->setDisabled(true);
+    connected = !!connectedUserState();
+  }catch( std::exception &e )
+  {
+    Wt::log("error") << "updateSaveWorkspaceMenu() caught: " << e.what();
+  }//try / catch
+  
+  m_saveState->setDisabled( !connected );
+  m_createTag->setDisabled( !connected );
 }//void updateSaveWorkspaceMenu()
 
 
 long long int InterSpec::currentAppStateDbId()
 {
-  if( !m_dataMeasurement || m_displayedSamples.empty() )
-    return -1;
-  
-  return m_dataMeasurement->dbStateId(m_displayedSamples);
+  return m_dataMeasurement ? m_dataMeasurement->dbStateId() : static_cast<long long int>(-1);
 }//int currentAppStateDbId()
 
 
 void InterSpec::resetCurrentAppStateDbId()
 {
+  const long long int stateId = currentAppStateDbId();
   if( m_dataMeasurement )
-    m_dataMeasurement->setDbStateId( -1, m_displayedSamples );
-  updateSaveWorkspaceMenu();
+    m_dataMeasurement->setDbStateId( -1 );
+  disconnectFilesFromState( stateId ); //Also updates the menu
 }//void resetCurrentAppStateDbId()
+
+
+std::vector<std::shared_ptr<SpectraFileHeader>> InterSpec::nonDisplayedFiles()
+{
+  vector<std::shared_ptr<SpectraFileHeader>> answer;
+  SpectraFileModel * const model = m_fileManager ? m_fileManager->model() : nullptr;
+  if( !model )
+    return answer;
+  
+  const int nrows = model->rowCount();
+  for( int row = 0; row < nrows; ++row )
+  {
+    const std::shared_ptr<SpectraFileHeader> header = model->fileHeader( row );
+    if( !header )
+      continue;
+    
+    const std::shared_ptr<SpecMeas> meas = header->measurementIfInMemory();
+    if( meas && ((meas == m_dataMeasurement) || (meas == m_backgroundMeasurement)
+                 || (meas == m_secondDataMeasurement)) )
+      continue;
+    
+    answer.push_back( header );
+  }//for( int row = 0; row < nrows; ++row )
+  
+  return answer;
+}//nonDisplayedFiles()
+
+
+std::vector<std::shared_ptr<SpectraFileHeader>> InterSpec::stateMemberFiles( const long long int stateId )
+{
+  vector<std::shared_ptr<SpectraFileHeader>> answer;
+  if( stateId < 0 )
+    return answer;
+  
+  for( const std::shared_ptr<SpectraFileHeader> &header : nonDisplayedFiles() )
+  {
+    if( header->dbStateId() == stateId )
+      answer.push_back( header );
+  }
+  
+  return answer;
+}//stateMemberFiles(...)
+
+
+void InterSpec::disconnectFilesFromState( const long long int stateId )
+{
+  SpectraFileModel * const model = (m_fileManager && (stateId >= 0)) ? m_fileManager->model() : nullptr;
+  const int nrows = model ? model->rowCount() : 0;
+  for( int row = 0; row < nrows; ++row )
+  {
+    const std::shared_ptr<SpectraFileHeader> header = model->fileHeader( row );
+    if( header && (header->dbStateId() == stateId) )
+      header->setDbStateId( -1 );
+  }//for( int row = 0; row < nrows; ++row )
+  
+  for( const std::shared_ptr<SpecMeas> &meas : { m_dataMeasurement, m_backgroundMeasurement, m_secondDataMeasurement } )
+  {
+    if( meas && (stateId >= 0) && (meas->dbStateId() == stateId) )
+      meas->setDbStateId( -1 );
+  }
+  
+  updateSaveWorkspaceMenu();
+}//void disconnectFilesFromState( const long long int stateId )
+
+
+void InterSpec::stateFileRemoved( const std::shared_ptr<SpectraFileHeader> &header )
+{
+  const long long int stateId = header ? header->dbStateId() : -1;
+  if( (stateId >= 0) && !header->m_uuid.empty() )
+    m_removedStateFileUuids[stateId].insert( header->m_uuid );
+}//void stateFileRemoved( const std::shared_ptr<SpectraFileHeader> &header )
+
+
+void InterSpec::setStateMembership( const long long int stateId,
+                                    const std::vector<std::shared_ptr<SpecMeas>> &savedOtherFiles,
+                                    const long long int previousStateId )
+{
+  vector<std::shared_ptr<SpecMeas>> saved = savedOtherFiles;
+  for( const std::shared_ptr<SpecMeas> &meas : { m_dataMeasurement, m_backgroundMeasurement, m_secondDataMeasurement } )
+  {
+    if( meas )
+      saved.push_back( meas );
+  }
+  
+  // The states the files belonged to, before this save
+  set<long long int> formerStates;
+  if( previousStateId >= 0 )
+    formerStates.insert( previousStateId );
+  for( const std::shared_ptr<SpecMeas> &meas : saved )
+  {
+    if( meas->dbStateId() >= 0 )
+      formerStates.insert( meas->dbStateId() );
+  }
+  formerStates.erase( stateId );
+  
+  for( const std::shared_ptr<SpecMeas> &meas : saved )
+    meas->setDbStateId( stateId );
+  
+  if( !formerStates.empty() )
+  {
+    SpectraFileModel * const model = m_fileManager ? m_fileManager->model() : nullptr;
+    const int nrows = model ? model->rowCount() : 0;
+    for( int row = 0; row < nrows; ++row )
+    {
+      const std::shared_ptr<SpectraFileHeader> header = model->fileHeader( row );
+      if( header && formerStates.count( header->dbStateId() ) )
+        header->setDbStateId( -1 );
+    }//for( int row = 0; row < nrows; ++row )
+  }//if( !formerStates.empty() )
+  
+  updateSaveWorkspaceMenu();
+}//void setStateMembership(...)
+
+
+Wt::Dbo::ptr<UserState> InterSpec::connectedUserState()
+{
+  const long long int db_index = currentAppStateDbId();
+  if( db_index < 0 )
+    return Dbo::ptr<UserState>();
+  
+  DataBaseUtils::DbTransaction transaction( *m_sql );
+  Dbo::ptr<UserState> state = m_sql->session()->find<UserState>()
+                                  .where( "id = ?" ).bind( db_index ).resultValue();
+  transaction.commit();
+  
+  if( !state
+     || (state->stateType != UserState::kUserSaved)
+     || state->snapshotTagParent
+     || (state->user != m_user) )
+  {
+    return Dbo::ptr<UserState>();
+  }
+  
+  return state;
+}//Wt::Dbo::ptr<UserState> connectedUserState()
+
+
+Wt::Dbo::ptr<UserState> InterSpec::newestAutoSavedWork( const long long int stateId )
+{
+  if( stateId < 0 )
+    return Dbo::ptr<UserState>();
+  
+  DataBaseUtils::DbTransaction transaction( *m_sql );
+  Dbo::ptr<UserState> answer = m_sql->session()->find<UserState>()
+    .where( "SnapshotTagParent_id = ? AND StateType = ? AND InterSpecUser_id = ?" )
+    .bind( stateId )
+    .bind( int(UserState::kUserStateAutoSavedWork) )
+    .bind( m_user.id() )
+    .orderBy( "id desc" )
+    .limit( 1 )
+    .resultValue();
+  transaction.commit();
+  
+  return answer;
+}//Wt::Dbo::ptr<UserState> newestAutoSavedWork( const long long int stateId )
+
+
+void InterSpec::notifyOfAutoSavedWork( const Wt::Dbo::ptr<UserState> &state )
+{
+  try
+  {
+    const Dbo::ptr<UserState> autoSaved = state ? newestAutoSavedWork( state.id() ) : Dbo::ptr<UserState>();
+    if( !autoSaved )
+      return;
+    
+    const int secondsOffset = wApp ? 60*static_cast<int>( wApp->environment().timeZoneOffset().count() ) : 0;
+    const WString when = autoSaved->serializeTime.addSecs( secondsOffset ).toString( DATE_TIME_FORMAT_STR );
+    
+    // Note: the state id is looked up again when the user clicks the link, so we dont hold onto it here.
+    const WString msg = WString(
+      "{1}"
+      "<div onclick=\"Wt.emit( document.querySelector('.specviewer').id,{name:'miscSignal'}, 'loadAutoSavedState-{2}');"
+      "try{this.parentElement.parentElement.remove();}catch(e){} return false;\" class=\"clearsession\">"
+        "<span class=\"clearsessiontxt\">{3}</span>"
+      "</div>" )
+      .arg( WString::tr("db-newer-auto-saved-work").arg( when ) )
+      .arg( std::to_string( state.id() ) )
+      .arg( WString::tr("db-load-auto-saved-work") );
+    
+    m_warnings->addMessageUnsafe( msg, WarningWidget::WarningMsgInfo, 20000 );
+  }catch( std::exception &e )
+  {
+    Wt::log("error") << "notifyOfAutoSavedWork() caught: " << e.what();
+  }//try / catch
+}//void notifyOfAutoSavedWork( const Wt::Dbo::ptr<UserState> &state )
+
+
+void InterSpec::loadNewestAutoSavedWork( const long long int stateId )
+{
+  try
+  {
+    const Dbo::ptr<UserState> autoSaved = newestAutoSavedWork( stateId );
+    if( !autoSaved )
+    {
+      passMessage( WString::tr("db-no-auto-saved-work"), WarningWidget::WarningMsgMedium );
+      return;
+    }
+    
+    loadStateFromDb( autoSaved );
+  }catch( std::exception &e )
+  {
+    passMessage( WString::tr("db-err-loading-auto-saved-work"), WarningWidget::WarningMsgHigh );
+    Wt::log("error") << "loadNewestAutoSavedWork() caught: " << e.what();
+  }//try / catch
+}//void loadNewestAutoSavedWork( const long long int stateId )
 #endif //#if( USE_DB_TO_STORE_SPECTRA )
 
 
@@ -4608,6 +5532,22 @@ std::shared_ptr<const ColorTheme> InterSpec::getColorTheme()
     return m_colorTheme;
   
   auto theme = make_shared<ColorTheme>();
+
+#if( USE_USER_LIBRARY )
+  // A theme from a file (a package's, or in the user data folder), if one was chosen and is still there.
+  try
+  {
+    const shared_ptr<ColorTheme> file_theme
+          = ColorThemeWindow::themeFromFile( UserPreferences::preferenceValue<string>( "ColorThemeFile", this ) );
+    if( file_theme )
+    {
+      m_colorTheme = file_theme;
+      return file_theme;
+    }
+  }catch( std::exception & )
+  {
+  }
+#endif
   
   try
   {
@@ -4664,36 +5604,30 @@ void InterSpec::applyColorTheme( shared_ptr<const ColorTheme> theme )
 
   m_timeSeries->applyColorTheme( theme );
 
-  // Apply non-chart area colors via CSS variables
+  // Publish the theme's explicit app-colour overrides as CSS tokens.  The themes' own values
+  //  live in InterSpec_resources/themes/*/*.css; only what this theme explicitly sets goes here.
   InterSpecApp *app = dynamic_cast<InterSpecApp *>( wApp );
   if( app )
   {
-    auto setNonChartCssVar = [app]( const string &var_name, const WColor &color ) {
-      const string rulename = "global_interspec_" + var_name;
+    for( const ColorTheme::AppColorToken &token : ColorTheme::appColorTokens() )
+    {
+      const string rulename = "global_interspec_" + string(token.name);
+      const map<string,WColor>::const_iterator pos = theme->appColors.find( token.name );
 
-      if( color.isDefault() )
+      if( (pos == end(theme->appColors)) || pos->second.isDefault() )
       {
         app->removeGlobalCssRule( rulename );
       }else
       {
-        app->setGlobalCssRule(
-          rulename,
-          ":root",
-          "--interspec-" + var_name + ": " + color.cssText() + ";"
-        );
+        // Wt renders its internal stylesheet (where these rules live) before every linked
+        //  stylesheet, so a plain `:root` rule would lose to the `:root` token blocks in
+        //  themes/default/default.css and themes/<name>/<name>.css at equal specificity.
+        //  `html:root` is more specific, so the user's explicit colours always win.
+        app->setGlobalCssRule( rulename, "html:root",
+                          "--interspec-" + string(token.name) + ": " + pos->second.cssText() + ";" );
       }
-    };
-
-    setNonChartCssVar( "background-color", theme->appBackgroundColor );
-    setNonChartCssVar( "text-color", theme->appTextColor );
-    setNonChartCssVar( "border-color", theme->appBorderColor );
-    setNonChartCssVar( "link-color", theme->appLinkColor );
-    setNonChartCssVar( "label-color", theme->appLabelColor );
-    setNonChartCssVar( "input-background", theme->appInputBackground );
-    setNonChartCssVar( "button-background", theme->appButtonBackground );
-    setNonChartCssVar( "button-border-color", theme->appButtonBorderColor );
-    setNonChartCssVar( "button-text-color", theme->appButtonTextColor );
-  }
+    }//for( const ColorTheme::AppColorToken &token : ColorTheme::appColorTokens() )
+  }//if( app )
 
   setReferenceLineColors( theme );
   
@@ -4787,13 +5721,88 @@ void InterSpec::osThemeChange( std::string name )
 #endif
 
 
-void InterSpec::showColorThemeWindow()
+#if( USE_USER_LIBRARY )
+UserLibraryWindow *InterSpec::showUserLibrary()
 {
+  if( m_userLibraryWindow )
+  {
+    m_userLibraryWindow->show();
+    m_userLibraryWindow->centerWindowHeavyHanded();
+    return m_userLibraryWindow.get();
+  }
+
+  m_userLibraryWindow = AuxWindow::make<UserLibraryWindow>( this );
+  m_userLibraryWindow->finished().connect( this, &InterSpec::closeUserLibrary );
+
+  if( m_undo && m_undo->canAddUndoRedoNow() )
+  {
+    auto undo = [](){
+      InterSpec *viewer = InterSpec::instance();
+      if( viewer )
+        viewer->closeUserLibrary();
+    };
+    auto redo = [](){
+      InterSpec *viewer = InterSpec::instance();
+      if( viewer )
+        viewer->showUserLibrary();
+    };
+    m_undo->addUndoRedoStep( std::move(undo), std::move(redo), "Show Packages window." );
+  }//if( m_undo && m_undo->canAddUndoRedoNow() )
+
+  return m_userLibraryWindow.get();
+}//UserLibraryWindow *showUserLibrary()
+
+
+void InterSpec::closeUserLibrary()
+{
+  if( !m_userLibraryWindow )
+    return;
+
+  AuxWindow::deleteAuxWindow( m_userLibraryWindow.get() );
+  assert( !m_userLibraryWindow );
+
+  if( m_undo && m_undo->canAddUndoRedoNow() )
+  {
+    auto undo = [](){
+      InterSpec *viewer = InterSpec::instance();
+      if( viewer )
+        viewer->showUserLibrary();
+    };
+    auto redo = [](){
+      InterSpec *viewer = InterSpec::instance();
+      if( viewer )
+        viewer->closeUserLibrary();
+    };
+    m_undo->addUndoRedoStep( std::move(undo), std::move(redo), "Close Packages window." );
+  }//if( m_undo && m_undo->canAddUndoRedoNow() )
+}//void closeUserLibrary()
+#endif
+
+
+Wt::Signal<> &InterSpec::userLibraryChanged()
+{
+  return m_userLibraryChanged;
+}
+
+
+ColorThemeWindow *InterSpec::showColorThemeWindow()
+{
+  if( m_colorThemeWindow )
+  {
+    // It may be hidden, waiting on its "Save changes?" prompt from being closed.
+    m_colorThemeWindow->dismissSaveChangesPrompt();
+    m_colorThemeWindow->show();
+    m_colorThemeWindow->centerWindowHeavyHanded();
+    return m_colorThemeWindow.get();
+  }
+
   //Takes ~5ms (on the server) to create a ColorThemeWindow.
-	ColorThemeWindow *window = new ColorThemeWindow(this);
+  m_colorThemeWindow = AuxWindow::make<ColorThemeWindow>(this);
   
-  new UndoRedoManager::BlockGuiUndoRedo( window ); // BlockGuiUndoRedo is WObject, so this `new` doesnt leak
-}//void showColorThemeWindow()
+  m_colorThemeWindow->addChild( std::make_unique<UndoRedoManager::BlockGuiUndoRedo>() ); // BlockGuiUndoRedo is WObject, so this `new` doesnt leak
+
+  return m_colorThemeWindow.get();
+}//ColorThemeWindow *showColorThemeWindow()
 
 
 void InterSpec::showLicenseAndDisclaimersWindow()
@@ -4804,13 +5813,16 @@ void InterSpec::showLicenseAndDisclaimersWindow()
     return;
   }
   
-  m_licenseWindow = new LicenseAndDisclaimersWindow( this );
+  m_licenseWindow = AuxWindow::make<LicenseAndDisclaimersWindow>( this );
   
   m_licenseWindow->finished().connect( this, &InterSpec::deleteLicenseAndDisclaimersWindow );
   
   if( m_undo && m_undo->canAddUndoRedoNow() )
   {
-    auto undo = wApp->bind( boost::bind(&WDialog::accept, m_licenseWindow) );
+    // `m_licenseWindow` is an observing_ptr that auto-nulls on dialog destruction, so the
+    // undo must guard against it before dereferencing — the user can close the dialog
+    // before triggering undo.
+    auto undo = [this](){ if( m_licenseWindow ) m_licenseWindow->accept(); };
     // We wont have redo show the dialog again, because then the closer functionoid wont work, and
     //  it isnt worth making the SimpleDialog a member variable of the InterSpec class.
     m_undo->addUndoRedoStep( std::move(undo), nullptr, "Show disclaimers, credits, and contact window." );
@@ -4824,18 +5836,21 @@ void InterSpec::startClearSession()
   if( !app )
     return;
   
-  SimpleDialog *window = new SimpleDialog( WString::tr("clear-session"),
+  SimpleDialog *window = SimpleDialog::make( WString::tr("clear-session"),
                                            WString::tr("clear-session-msg") );
   
-  WPushButton *button = window->addButton( WString::tr("Yes") );
+  WPushButton *button = window->addButton( WString::tr("Yes"), WidgetUtils::ButtonRole::Affirm );
   button->clicked().connect( app, &InterSpecApp::clearSession );
   
-  button = window->addButton( WString::tr("No") );
+  button = window->addButton( WString::tr("No"), WidgetUtils::ButtonRole::Dismiss );
   button->setFocus();
   
   if( m_undo && m_undo->canAddUndoRedoNow() )
   {
-    auto closer = wApp->bind( boost::bind(&WDialog::accept, window) );
+    // Capture an observing_ptr so the undo is a no-op if the dialog has been dismissed
+    // (SimpleDialog self-destructs on `finished()` once any button is clicked).
+    Wt::Core::observing_ptr<SimpleDialog> win_obs( window );
+    auto closer = [win_obs](){ if( win_obs ) win_obs->accept(); };
     // We wont have redo show the dialog again, because then the closer functionoid wont work, and
     //  it isnt worth making the SimpleDialog a member variable of the InterSpec class.
     m_undo->addUndoRedoStep( closer, nullptr, "Show clear session dialog" );
@@ -4845,7 +5860,7 @@ void InterSpec::startClearSession()
 
 UserPreferences *InterSpec::preferences()
 {
-  return m_preferences;
+  return m_preferences.get();
 }
 
 
@@ -4864,8 +5879,8 @@ void InterSpec::deleteLicenseAndDisclaimersWindow()
   if( !m_licenseWindow )
     return;
   
-  AuxWindow::deleteAuxWindow( m_licenseWindow );
-  m_licenseWindow = nullptr;
+  AuxWindow::deleteAuxWindow( m_licenseWindow.get() );
+  assert( !m_licenseWindow );
   
   if( m_undo && m_undo->canAddUndoRedoNow() )
   {
@@ -4890,9 +5905,9 @@ void InterSpec::showWelcomeDialogWorker( const bool force )
     };
   }//if( !force )
   
-  m_useInfoWindow = new UseInfoWindow( dontShowAgainCallback , this );
+  m_useInfoWindow = AuxWindow::make<UseInfoWindow>( dontShowAgainCallback , this );
 
-  m_useInfoWindow->finished().connect( boost::bind( &InterSpec::deleteWelcomeDialog, this, force ) );
+  m_useInfoWindow->finished().connect( this, [this, force](){ deleteWelcomeDialog( force ); } );
   
   if( force && m_undo && m_undo->canAddUndoRedoNow() )
   {
@@ -4947,9 +5962,9 @@ void InterSpec::deleteWelcomeDialog( const bool addUndoRedoStep )
 {
   if( !m_useInfoWindow )
     return;
-  
-  AuxWindow::deleteAuxWindow( m_useInfoWindow );
-  m_useInfoWindow = nullptr;
+
+  AuxWindow::deleteAuxWindow( m_useInfoWindow.get() );
+  assert( !m_useInfoWindow );
   
   if( addUndoRedoStep && m_undo && m_undo->canAddUndoRedoNow() )
   {
@@ -4964,8 +5979,8 @@ void InterSpec::deleteEnergyCalPreserveWindow()
 {
   if( m_preserveCalibWindow )
   {
-    delete m_preserveCalibWindow;
-    m_preserveCalibWindow = nullptr;
+    if( m_preserveCalibWindow ) AuxWindow::deleteAuxWindow( m_preserveCalibWindow.get() );
+    assert( !m_preserveCalibWindow );
   }
 }//void deleteEnergyCalPreserveWindow()
 
@@ -4976,26 +5991,26 @@ ExportSpecFileWindow *InterSpec::createExportSpectrumFileDialog()
   assert( !m_exportSpecFileWindow || (m_undo && m_undo->isInUndoOrRedo()) );
   
   if( m_exportSpecFileWindow )
-    return m_exportSpecFileWindow;
-  
-  m_exportSpecFileWindow = new ExportSpecFileWindow( this );
+    return m_exportSpecFileWindow.get();
+
+  m_exportSpecFileWindow = SimpleDialog::make<ExportSpecFileWindow>( this );
   m_exportSpecFileWindow->finished().connect( this, &InterSpec::handleExportSpectrumFileDialogClose );
-  
+
   if( m_undo && m_undo->canAddUndoRedoNow() )
   {
     auto undo = [this](){
       if( m_exportSpecFileWindow )
         m_exportSpecFileWindow->accept();
     };
-    
+
     auto redo = [this](){
       createExportSpectrumFileDialog();
     };
-    
+
     m_undo->addUndoRedoStep( undo, redo, "Show spectrum file export tool." );
   }//if( m_undo && m_undo->canAddUndoRedoNow() )
-  
-  return m_exportSpecFileWindow;
+
+  return m_exportSpecFileWindow.get();
 }//void createExportSpectrumFileDialog()
 
 
@@ -5028,9 +6043,9 @@ void InterSpec::handleExportSpectrumFileDialogClose()
 GammaCountDialog *InterSpec::showGammaCountDialog()
 {
   if( m_gammaCountDialog )
-    return m_gammaCountDialog;
+    return m_gammaCountDialog.get();
 
-  m_gammaCountDialog = new GammaCountDialog( this );
+  m_gammaCountDialog = AuxWindow::make<GammaCountDialog>( this );
   m_gammaCountDialog->finished().connect( this, &InterSpec::deleteGammaCountDialog );
   
   if( m_undo && m_undo->canAddUndoRedoNow() )
@@ -5040,7 +6055,7 @@ GammaCountDialog *InterSpec::showGammaCountDialog()
                             "Show Energy Range Sum." );
   }//if( m_undo && m_undo->canAddUndoRedoNow() )
   
-  return m_gammaCountDialog;
+  return m_gammaCountDialog.get();
 }//GammaCountDialog *showGammaCountDialog()
 
 
@@ -5062,8 +6077,8 @@ void InterSpec::deleteGammaCountDialog()
     m_undo->addUndoRedoStep( std::move(undo), std::move(redo), "Close Energy Range Sum." );
   }//if( m_undo && m_undo->canAddUndoRedoNow() )
   
-  AuxWindow::deleteAuxWindow( m_gammaCountDialog );
-  m_gammaCountDialog = nullptr;
+  AuxWindow::deleteAuxWindow( m_gammaCountDialog.get() );
+  assert( !m_gammaCountDialog );
 }//void deleteGammaCountDialog()
 
 
@@ -5076,7 +6091,7 @@ void InterSpec::showFileQueryDialog()
     return;
   
   
-  m_specFileQueryDialog = new AuxWindow( WString::tr("window-title-spec-file-query"), 
+  m_specFileQueryDialog = AuxWindow::make( WString::tr("window-title-spec-file-query"), 
                                         AuxWindowProperties::TabletNotFullScreen | AuxWindowProperties::SetCloseable );
   //set min size so setResizable call before setResizable so Wt/Resizable.js wont cause the initial
   //  size to be the min-size
@@ -5087,13 +6102,13 @@ void InterSpec::showFileQueryDialog()
   SpecFileQueryWidget *qw = new SpecFileQueryWidget( this );
   
   WGridLayout *stretcher = m_specFileQueryDialog->stretcher();
-  stretcher->addWidget( qw, 0, 0 );
+  stretcher->addWidget( std::unique_ptr<WWidget>(qw), 0, 0 );
   stretcher->setContentsMargins( 0, 0, 0, 0 );
   stretcher->setVerticalSpacing( 0 );
   stretcher->setHorizontalSpacing( 0 );
   
-  WPushButton *closeButton = m_specFileQueryDialog->addCloseButtonToFooter( WString::tr("Close"), true );
-  closeButton->clicked().connect( boost::bind( &AuxWindow::hide, m_specFileQueryDialog ) );
+  WPushButton *closeButton = m_specFileQueryDialog->addCloseButtonToFooter( WString::tr("Close"));
+  closeButton->clicked().connect( this, [this](){ m_specFileQueryDialog->hide(); } );
   
   m_specFileQueryDialog->finished().connect( this, &InterSpec::deleteFileQueryDialog );
   
@@ -5105,7 +6120,7 @@ void InterSpec::showFileQueryDialog()
   
   AuxWindow::addHelpInFooter( m_specFileQueryDialog->footer(), "spectrum-file-query" );
   
-  new UndoRedoManager::BlockGuiUndoRedo( m_specFileQueryDialog ); // BlockGuiUndoRedo is WObject, so this `new` doesnt leak
+  m_specFileQueryDialog->addChild( std::make_unique<UndoRedoManager::BlockGuiUndoRedo>() ); // BlockGuiUndoRedo is WObject, so this `new` doesnt leak
 }//void showFileQueryDialog()
 
 
@@ -5113,7 +6128,7 @@ void InterSpec::deleteFileQueryDialog()
 {
   if( !m_specFileQueryDialog )
     return;
-  delete m_specFileQueryDialog;
+  if( m_specFileQueryDialog ) AuxWindow::deleteAuxWindow( m_specFileQueryDialog.get() );
   m_specFileQueryDialog = 0;
 }//void deleteFileQueryDialog()
 #endif
@@ -5123,7 +6138,7 @@ void InterSpec::deleteFileQueryDialog()
 
 PopupDivMenu * InterSpec::displayOptionsPopupDiv()
 {
-  return m_displayOptionsPopupDiv;
+  return m_displayOptionsPopupDiv.get();
 }//WContainerWidget *displayOptionsPopupDiv()
 
 
@@ -5158,7 +6173,7 @@ void InterSpec::logMessage( const Wt::WString& message, int priority )
 
 WarningWidget *InterSpec::warningWidget()
 {
-  return m_warnings;
+  return m_warnings.get();
 }
 
 Wt::Signal< Wt::WString, int > &InterSpec::messageLogged()
@@ -5179,29 +6194,32 @@ void InterSpec::showWarningsWindow()
   
   if( !m_warningsWindow )
   {
-    m_warningsWindow = new AuxWindow( WString::tr("window-title-notification-log"),
+    m_warningsWindow = AuxWindow::make( WString::tr("window-title-notification-log"),
                   (AuxWindowProperties::TabletNotFullScreen
                    | AuxWindowProperties::DisableCollapse
                    | AuxWindowProperties::EnableResize
                    | AuxWindowProperties::SetCloseable) );
-    m_warningsWindow->contents()->setOffsets( WLength(0, WLength::Pixel), Wt::Left | Wt::Top );
+    m_warningsWindow->contents()->setOffsets( WLength(0, WLength::Unit::Pixel), Wt::Side::Left | Wt::Side::Top );
     m_warningsWindow->rejectWhenEscapePressed();
-    m_warningsWindow->stretcher()->addWidget( m_warnings, 0, 0, 1, 1 );
+    std::unique_ptr<WarningWidget> warnings_taken = removeChild( m_warnings.get() );
+    assert( warnings_taken );
+    m_warningsWindow->stretcher()->addWidget( std::move(warnings_taken), 0, 0, 1, 1 );
+    m_warnings->setHidden( false );
     m_warningsWindow->stretcher()->setContentsMargins(0,0,0,0);
     //set min size so setResizable call before setResizable so Wt/Resizable.js wont cause the initial
     //  size to be the min-size
     m_warningsWindow->setMinimumSize( 640, 480 );
-    m_warningsWindow->finished().connect( boost::bind( &InterSpec::handleWarningsWindowClose, this ) );
+    m_warningsWindow->finished().connect( this, [this](){ handleWarningsWindowClose(); } );
         
       
-    WPushButton *clearButton = new WPushButton( WString::tr("notification-log-clear"),
-                                               m_warningsWindow->footer() );
-    clearButton->clicked().connect( boost::bind( &WarningWidget::clearMessages, m_warnings ) );
+    WPushButton *clearButton = m_warningsWindow->footer()->addNew<WPushButton>( WString::tr("notification-log-clear") );
+    WidgetUtils::applyButtonRole( clearButton, WidgetUtils::ButtonRole::Destructive );
+    clearButton->clicked().connect( this, [this](){ m_warnings->clearMessages(); } );
     clearButton->addStyleClass( "BinIcon" );
     if( isMobile() )
-      clearButton->setFloatSide( Right );
+      clearButton->setFloatSide( Wt::Side::Right );
     WPushButton *closeButton = m_warningsWindow->addCloseButtonToFooter();
-    closeButton->clicked().connect( boost::bind( &AuxWindow::hide, m_warningsWindow ) );
+    closeButton->clicked().connect( this, [this](){ m_warningsWindow->hide(); } );
   }//if( !m_warningsWindow )
   
   m_warningsWindow->show();
@@ -5221,9 +6239,9 @@ void InterSpec::handleWarningsWindowClose()
 {
   if( m_warningsWindow )
   {
-    m_warningsWindow->stretcher()->removeWidget( m_warnings );
-    AuxWindow::deleteAuxWindow( m_warningsWindow );
-    m_warningsWindow = nullptr;
+    addChild( m_warningsWindow->stretcher()->removeWidget( m_warnings.get() ) );
+    AuxWindow::deleteAuxWindow( m_warningsWindow.get() );
+    assert( !m_warningsWindow );
     
     if( m_undo && m_undo->canAddUndoRedoNow() )
     {
@@ -5240,32 +6258,36 @@ void InterSpec::showPeakInfoWindow()
   if( m_toolsTabs )
   {
     // We get here when user does hotkey (CNTRL, or Command)-2 (
-    m_toolsTabs->setCurrentWidget( m_peakInfoDisplay );
+    m_toolsTabs->setCurrentWidget( m_peakInfoDisplay.get() );
     m_currentToolsTab = m_toolsTabs->currentIndex();
     return;
   }//if( m_toolsTabs )
   
   if( !m_peakInfoWindow )
   {
-    m_peakInfoWindow = new AuxWindow( WString::tr("window-title-peak-manager"), AuxWindowProperties::SetCloseable );
+    m_peakInfoWindow = AuxWindow::make( WString::tr("window-title-peak-manager"), AuxWindowProperties::SetCloseable );
     m_peakInfoWindow->rejectWhenEscapePressed();
     WGridLayout *layout = m_peakInfoWindow->stretcher();
     layout->setContentsMargins( 0, 0, 0, 0 );
-    layout->addWidget( m_peakInfoDisplay, 0, 0 );
+    std::unique_ptr<PeakInfoDisplay> taken = removeChild( m_peakInfoDisplay.get() );
+    assert( taken );
+    layout->addWidget( std::move(taken), 0, 0 );
     // If the "Peak Manager" tab hasnt been explicitly shown yet, then `m_peakInfoDisplay` will
     //  be hidden, so we need to explicitly show it.
     m_peakInfoDisplay->show();
     WContainerWidget *footer = m_peakInfoWindow->footer();
-    WPushButton *closeButton = m_peakInfoWindow->addCloseButtonToFooter(WString::tr("Close"),true);
-    closeButton->clicked().connect( boost::bind( &AuxWindow::hide, m_peakInfoWindow ) );
+    WPushButton *closeButton = m_peakInfoWindow->addCloseButtonToFooter(WString::tr("Close"));
+    closeButton->clicked().connect( this, [this](){ m_peakInfoWindow->hide(); } );
     
-    WPushButton *b = new WPushButton( WString::tr(CalibrationTabTitleKey), footer );
+    WPushButton *b = footer->addNew<WPushButton>( WString::tr(CalibrationTabTitleKey) );
+    WidgetUtils::applyButtonRole( b, WidgetUtils::ButtonRole::Neutral );
     b->clicked().connect( this, &InterSpec::showEnergyCalWindow );
-    b->setFloatSide(Wt::Right);
-      
-    b = new WPushButton( WString::tr(GammaLinesTabTitleKey), footer );
+    b->setFloatSide(Wt::Side::Right);
+
+    b = footer->addNew<WPushButton>( WString::tr(GammaLinesTabTitleKey) );
+    WidgetUtils::applyButtonRole( b, WidgetUtils::ButtonRole::Neutral );
     b->clicked().connect( this, &InterSpec::showGammaLinesWindow );
-    b->setFloatSide(Wt::Right);
+    b->setFloatSide(Wt::Side::Right);
       
     AuxWindow::addHelpInFooter( footer, "peak-manager" );
       
@@ -5284,28 +6306,33 @@ void InterSpec::handlePeakInfoClose()
   if( !m_peakInfoWindow )
     return;
 
-  const bool removed = m_peakInfoWindow->stretcher()->removeWidget( m_peakInfoDisplay );
-  assert( removed );
-  
+  auto removed_ptr = m_peakInfoWindow->stretcher()->removeWidget( m_peakInfoDisplay.get() );
+  assert( removed_ptr != nullptr );
+
   if( m_toolsTabs )
   {
-    if( m_toolsTabs->indexOf(m_peakInfoDisplay) < 0 )
+    if( m_toolsTabs->indexOf(m_peakInfoDisplay.get()) < 0 )
     {
-      m_toolsTabs->addTab( m_peakInfoDisplay, WString::tr(PeakInfoTabTitleKey), TabLoadPolicy );
-      m_toolsTabs->setCurrentIndex( m_toolsTabs->indexOf(m_peakInfoDisplay) );
-    }//if( m_toolsTabs->indexOf(m_peakInfoDisplay) < 0 )
+      m_toolsTabs->addTab( std::move(removed_ptr), WString::tr(PeakInfoTabTitleKey), TabLoadPolicy );
+      m_toolsTabs->setCurrentIndex( m_toolsTabs->indexOf(m_peakInfoDisplay.get()) );
+    }//if( m_toolsTabs->indexOf(m_peakInfoDisplay.get()) < 0 )
     m_currentToolsTab = m_toolsTabs->currentIndex();
+  }else
+  {
+    // Park in domRoot when no tabs present
+    addChild( std::move(removed_ptr) );
   }//if( m_toolsTabs )
   
-  delete m_peakInfoWindow;
-  m_peakInfoWindow = nullptr;
+  if( m_peakInfoWindow ) AuxWindow::deleteAuxWindow( m_peakInfoWindow.get() );
+  assert( !m_peakInfoWindow );
 }//void handlePeakInfoClose()
 
 
 #if( USE_DB_TO_STORE_SPECTRA )
 void InterSpec::finishStoreStateInDb( const WString &name,
                                       const WString &desc,
-                                      Dbo::ptr<UserState> parent )
+                                      Dbo::ptr<UserState> parent,
+                                      const std::vector<std::shared_ptr<SpectraFileHeader>> &otherFiles )
 {
   if( name.empty() )
   {
@@ -5316,38 +6343,45 @@ void InterSpec::finishStoreStateInDb( const WString &name,
   
   Dbo::ptr<UserState> answer;
   
-  UserState *state = new UserState();
-  state->user = m_user;
-  state->stateType = UserState::kUserSaved;
-  state->creationTime = WDateTime::currentDateTime();
-  state->name = name;
-  state->description = desc;
-  
-  {//Begin interaction with database
-    DataBaseUtils::DbTransaction transaction( *m_sql );
-    if( parent )
-    {
-      //Making sure we get the main parent
-      while( parent->snapshotTagParent )
-        parent = parent->snapshotTagParent;
-      state->snapshotTagParent = parent;
-    }//parent
-    
-    answer = m_user.session()->add( state );
-    transaction.commit();
-  }//End interaction with database
+  // The state we were connected to before; for "Store As...", its files we dont save with the new state will
+  //  no longer belong to it (see #setStateMembership).
+  const long long int previousStateId = currentAppStateDbId();
+  vector<std::shared_ptr<SpecMeas>> savedOtherFiles;
   
   try
   {
-    saveStateToDb( answer );
+    {//Making sure we get the main parent
+      DataBaseUtils::DbTransaction transaction( *m_sql );
+      while( parent && parent->snapshotTagParent )
+        parent = parent->snapshotTagParent;
+      transaction.commit();
+    }
+    
+    // A tag gets the other open files of its parent state, so loading it gives the state as it was.
+    const vector<std::shared_ptr<SpectraFileHeader>> toSave = parent ? stateMemberFiles( parent.id() ) : otherFiles;
+    
+    std::unique_ptr<UserState> state = std::make_unique<UserState>();
+    state->user = m_user;
+    state->stateType = UserState::kUserSaved;
+    state->creationTime = WDateTime::currentDateTime();
+    state->name = name;
+    state->description = desc;
+    state->snapshotTagParent = parent;
+    
+    // `saveStateToDb` adds the state to the database only once everything has been successfully
+    //  serialized, and if saving fails, the state isnt left in the database.
+    answer = Dbo::ptr<UserState>( std::move(state) );
+    savedOtherFiles = saveStateToDb( answer, toSave, false );
   }catch( FileToLargeForDbException &e )
   {
     passMessage( e.message(), WarningWidget::WarningMsgHigh );
+    return;
   }catch( std::exception &e )
   {
     passMessage( e.what(), WarningWidget::WarningMsgHigh );
+    return;
   }
-   
+  
 #if( PERFORM_DEVELOPER_CHECKS )
   {// Begin check if we are leaving any orphaned spectra that were part of a user state
     DataBaseUtils::DbTransaction transaction( *m_sql );
@@ -5356,7 +6390,8 @@ void InterSpec::finishStoreStateInDb( const WString &name,
     const char *stateQueryTxt = "A.InterSpecUser_id = ? AND A.StateType = ? AND A.SnapshotTagParent_id IS NULL";
     query = m_sql->session()->query<Dbo::ptr<UserFileInDb>>(
               "SELECT ufd FROM UserFileInDb ufd"
-              " LEFT JOIN UserState us ON ufd.id IN (us.ForegroundId, us.BackgroundId, us.SecondForegroundId)"
+              " LEFT JOIN UserState us ON (ufd.id IN (us.ForegroundId, us.BackgroundId, us.SecondForegroundId)"
+              "                            OR us.id = ufd.OtherFileOfState_id)"
               " WHERE us.id IS NULL AND ufd.IsPartOfSaveState = 1 AND ufd.InterSpecUser_id = ?" ).bind( m_user.id() );
     
     const size_t num_dangling = query.size();
@@ -5384,18 +6419,22 @@ void InterSpec::finishStoreStateInDb( const WString &name,
   
   if( parent )
   {
+    // Names are user text, shown in an XHTML message: escape them (a '&' would otherwise not parse).
     WString msg = WString::tr("db-new-tag");
-    passMessage( msg.arg(name).arg(parent.get()->name), WarningWidget::WarningMsgInfo );
+    passMessage( msg.arg( Wt::Utils::htmlEncode(name) ).arg( Wt::Utils::htmlEncode(parent.get()->name) ),
+                 WarningWidget::WarningMsgInfo );
   }else
   {
     WString msg = WString::tr("db-new-snapshot");
-    passMessage( msg.arg(name), WarningWidget::WarningMsgSave );
+    passMessage( msg.arg( Wt::Utils::htmlEncode(name) ), WarningWidget::WarningMsgSave );
   }
   
-  const long long int db_index = parent ? parent.id() : answer.id();
-  if( m_dataMeasurement )
-    m_dataMeasurement->setDbStateId( db_index, m_displayedSamples );
-  updateSaveWorkspaceMenu();
+  // Connect to the new state; for a new tag, we stay connected to its parent state (and the files
+  //  belonging to it are unchanged).
+  if( parent )
+    updateSaveWorkspaceMenu();
+  else
+    setStateMembership( answer.id(), savedOtherFiles, previousStateId );
 }//void finishStoreStateInDb()
 
 
@@ -5413,9 +6452,8 @@ void InterSpec::storeTestStateToN42( const Wt::WString name, const Wt::WString d
     if( !SpecUtils::is_directory( filepath ) )
       throw runtime_error( "CWD didnt contain a 'analysis_tests' folder as expected" );
       
-    const int offset = wApp->environment().timeZoneOffset();
-    auto localtime = chrono::time_point_cast<chrono::microseconds>(chrono::system_clock::now());
-    localtime += std::chrono::seconds(60*offset);
+    auto localtime = chrono::time_point_cast<chrono::microseconds>( chrono::system_clock::now() );
+    localtime += wApp->environment().timeZoneOffset();
     
     string timestr = SpecUtils::to_iso_string( localtime );
     string::size_type period_pos = timestr.find_last_of( '.' );
@@ -5440,12 +6478,8 @@ void InterSpec::storeTestStateToN42( const Wt::WString name, const Wt::WString d
     if( !output.is_open() )
       throw runtime_error( "Couldnt open test file output '" + filepath + "'" );
     
-    saveShieldingSourceModelToForegroundSpecMeas();
-  #if( USE_REL_ACT_TOOL )
-    saveRelActManualStateToForegroundSpecMeas();
-    saveRelActAutoStateToForegroundSpecMeas();
-  #endif
-    
+    syncAllToolStateToForegroundSpecMeas();
+
     SpecMeas meas;
     meas.uniqueCopyContents( *m_dataMeasurement );
     
@@ -5582,10 +6616,11 @@ void InterSpec::loadTestStateFromN42( const std::string filename )
   {
     std::shared_ptr<SpecMeas> meas = std::make_shared<SpecMeas>();
     
-    // TODO: If we call load_from_N42_document(...), the sample numbers get all messed up and we
-    //       cant match peaks and displayed samples up right - I'm not sure why this is at the
-    //       moment, probably some virtual call issue or something, but for the moment will just
-    //       patch through it and re-parse the XML a second time.
+    // Note: we can't just call load_from_N42_document(...) on the XML parsed below, as that skips
+    //       SpecMeas::load_N42_from_doc(...), which marks the file as written by InterSpec (so its
+    //       sample numbers are kept) and reconciles the sample numbers with the ones the
+    //       <DHS:InterSpec> info is keyed by - without these, peaks and displayed samples may not
+    //       line up.  So we parse the file twice.
     //const bool loaded = meas->load_from_N42_document( doc_node );
     const bool loaded = meas->load_file( filename, SpecUtils::ParserType::N42_2012, ".n42" );
     
@@ -5674,8 +6709,8 @@ void InterSpec::loadTestStateFromN42( const std::string filename )
     
     
     std::shared_ptr<SpecMeas> dummy;
-    setSpectrum( dummy, {}, SpecUtils::SpectrumType::Background, 0 );
-    setSpectrum( dummy, {}, SpecUtils::SpectrumType::SecondForeground, 0 );
+    setSpectrum( dummy, {}, SpecUtils::SpectrumType::Background, {} );
+    setSpectrum( dummy, {}, SpecUtils::SpectrumType::SecondForeground, {} );
     
     string filename = meas->filename();
     if( name && name->value_size() )
@@ -5686,10 +6721,10 @@ void InterSpec::loadTestStateFromN42( const std::string filename )
     
     const std::set<int> &dispsamples = meas->displayedSampleNumbers();
     
-    setSpectrum( meas, dispsamples, SpecUtils::SpectrumType::Foreground, 0 );
-    
+    setSpectrum( meas, dispsamples, SpecUtils::SpectrumType::Foreground, {} );
+
     if( backgroundsamplenums.size() )
-      setSpectrum( meas, backgroundsamplenums, SpecUtils::SpectrumType::Background, 0 );
+      setSpectrum( meas, backgroundsamplenums, SpecUtils::SpectrumType::Background, {} );
     
     const xml_node<char> *sourcefit = InterSpecNode->first_node( "ShieldingSourceFit" );
     if( sourcefit )
@@ -5724,7 +6759,7 @@ namespace
     const string path_to_tests = SpecUtils::append_path( TEST_SUITE_BASE_DIR, "analysis_tests" );
     const string filename = SpecUtils::append_path( path_to_tests, filesbox->currentText().toUTF8() );
     viewer->loadTestStateFromN42( filename );
-    delete window;
+    if( window ) AuxWindow::deleteAuxWindow( window );
   }
 }
 
@@ -5740,33 +6775,33 @@ void InterSpec::startN42TestStates()
     return;
   }//if( files.empty() )
   
-  AuxWindow *window = new AuxWindow( "Test State N42 Files", 
+  AuxWindow *window = AuxWindow::make( "Test State N42 Files", 
                                     AuxWindowProperties::SetCloseable | AuxWindowProperties::DisableCollapse );
   window->resizeWindow( 450, 400 );
   
   WGridLayout *layout = window->stretcher();
   WSelectionBox *filesbox = new WSelectionBox();
-  layout->addWidget( filesbox, 0, 0, 1, 2 );
-  
+  layout->addWidget( std::unique_ptr<WWidget>(filesbox), 0, 0, 1, 2 );
+
   //Lets display files by alphabetical name
   vector<string> dispfiles;
   for( const string &p : files )
     dispfiles.push_back( SpecUtils::fs_relative( path_to_tests, p ) );
-    
+
   std::sort( begin(dispfiles), end(dispfiles) );
-  
+
   for( const string &name : dispfiles )
     filesbox->addItem( name );
-  
+
   WPushButton *button = new WPushButton( WString::tr("Cancel") );
-  layout->addWidget( button, 1, 0, AlignCenter );
-  button->clicked().connect( boost::bind(&AuxWindow::deleteAuxWindow, window) );
-  
+  layout->addWidget( std::unique_ptr<WWidget>(button), 1, 0, Wt::AlignmentFlag::Center );
+  button->clicked().connect( window, [window](){ AuxWindow::deleteAuxWindow( window ); } );
+
   button = new WPushButton( WString::tr("Load") );
   button->disable();
-  button->clicked().connect( boost::bind( &doTestStateLoad, filesbox, window, this ) );
-  
-  layout->addWidget( button, 1, 1, AlignCenter );
+  button->clicked().connect( this, [filesbox, window, this](){ doTestStateLoad( filesbox, window, this ); } );
+
+  layout->addWidget( std::unique_ptr<WWidget>(button), 1, 1, Wt::AlignmentFlag::Center );
   filesbox->activated().connect( button, &WPushButton::enable );
   
   layout->setRowStretch( 0, 1 );
@@ -5779,26 +6814,25 @@ void InterSpec::startN42TestStates()
 
 void InterSpec::startStoreTestState()
 {
-  AuxWindow *window = new AuxWindow( "Store app test state to N42",
+  AuxWindow *window = AuxWindow::make( "Store app test state to N42",
                                     (AuxWindowProperties::IsModal
                                      | AuxWindowProperties::TabletNotFullScreen
                                      | AuxWindowProperties::DisableCollapse) );
   window->rejectWhenEscapePressed();
-  window->finished().connect( boost::bind( &AuxWindow::deleteAuxWindow, window ) );
+  window->finished().connect( window, [window](){ AuxWindow::deleteAuxWindow( window ); } );
   window->setClosable( false );
   WGridLayout *layout = window->stretcher();
   WLineEdit *edit = new WLineEdit();
-  edit->setEmptyText( WString::tr("db-name-empty-txt") );
-  
-  edit->setAttributeValue( "ondragstart", "return false" );
+  edit->setPlaceholderText( WString::tr("db-name-empty-txt") );
+
 #if( BUILD_AS_OSX_APP || IOS )
   edit->setAttributeValue( "autocorrect", "off" );
   edit->setAttributeValue( "spellcheck", "off" );
 #endif
-  
+
   WLabel *label = new WLabel( WString::tr("Name") );
-  layout->addWidget( label, 0, 0 );
-  layout->addWidget( edit,  0, 1 );
+  layout->addWidget( std::unique_ptr<WWidget>(label), 0, 0 );
+  layout->addWidget( std::unique_ptr<WWidget>(edit), 0, 1 );
   label->setBuddy( edit );
 
   if( !!m_dataMeasurement && m_dataMeasurement->filename().size() )
@@ -5807,25 +6841,26 @@ void InterSpec::startStoreTestState()
   WTextArea *summary = new WTextArea();
   label = new WLabel( WString::tr("Desc.") );
   label->setBuddy( summary );
-  summary->setEmptyText( WString::tr("db-dec-empty-txt") );
-  layout->addWidget( label, 1, 0 );
-  layout->addWidget( summary, 1, 1 );
+  summary->setPlaceholderText( WString::tr("db-dec-empty-txt") );
+  layout->addWidget( std::unique_ptr<WWidget>(label), 1, 0 );
+  layout->addWidget( std::unique_ptr<WWidget>(summary), 1, 1 );
   layout->setColumnStretch( 1, 1 );
   layout->setRowStretch( 1, 1 );
   
   
-  WPushButton *closeButton = window->addCloseButtonToFooter( WString::tr("Cancel"), false);
-  closeButton->clicked().connect( boost::bind( &AuxWindow::deleteAuxWindow, window ) );
-  
-  WPushButton *save = new WPushButton( WString::tr("Create"), window->footer() );
+  WPushButton *closeButton = window->addCloseButtonToFooter( WString::tr("Cancel"));
+  closeButton->clicked().connect( window, [window](){ AuxWindow::deleteAuxWindow( window ); } );
+
+  WPushButton *save = window->footer()->addNew<WPushButton>( WString::tr("Create") );
+  WidgetUtils::applyButtonRole( save, WidgetUtils::ButtonRole::Affirm );
   save->setIcon( "InterSpec_resources/images/disk2.png" );
   
-  save->clicked().connect( std::bind( [this, edit, summary, window](){
+  save->clicked().connect( this, [this, edit, summary, window](){
     const WString name = edit ? edit->text() : WString();
     const WString sumtxt = summary ? summary->text() : WString();
     storeTestStateToN42( name, sumtxt );
     window->hide();
-  } ) );
+  } );
   
   window->setMinimumSize(WLength(450), WLength(250));
   
@@ -5838,109 +6873,168 @@ void InterSpec::startStoreTestState()
 void InterSpec::stateSave()
 {
   Dbo::ptr<UserState> state;
-  const long long int current_state_index = currentAppStateDbId();
-  if( current_state_index >= 0 )
+  try
   {
-    try
-    {
-      DataBaseUtils::DbTransaction transaction( *m_sql );
-      state = m_sql->session()->find<UserState>( "where id = ?" )
-        .bind( current_state_index );
-      
-      // find ultimate parent state
-      while( state && state->snapshotTagParent )
-        state = state->snapshotTagParent;
+    state = connectedUserState();
+  }catch( std::exception &e )
+  {
+    Wt::log("error") << "InterSpec::stateSave() caught: " << e.what();
+  }//try / catch
   
-      if( state && (state->stateType != UserState::kUserSaved) )
-        state.modify()->stateType = UserState::kUserSaved;
-      
-      transaction.commit();
-    }catch( std::exception &e )
-    {
-      assert( 0 );
-    }//try / catch
-  }//if( current_state_index >= 0 )
-    
-  
-  if( state )
+  if( !state )
   {
-    try
-    {
-      saveStateToDb( state );
-    }catch( FileToLargeForDbException &e )
-    {
-      passMessage( e.message(), WarningWidget::WarningMsgHigh );
-    }catch( std::exception &e )
-    {
-      passMessage( e.what(), WarningWidget::WarningMsgHigh );
-    }
-  }else //No currentStateID, so just save as new state
-  {
+    // We shouldnt get here, as the "Store" menu item should be disabled, but jic
+    resetCurrentAppStateDbId();
     stateSaveAs();
+    return;
+  }//if( !state )
+  
+  try
+  {
+    // Saves the states other files that are still open; any the user has closed are no longer part of it.
+    const vector<std::shared_ptr<SpecMeas>> saved = saveStateToDb( state, stateMemberFiles( state.id() ), false );
+    setStateMembership( state.id(), saved, state.id() );
+    passMessage( WString::tr("db-updated-state").arg( Wt::Utils::htmlEncode( state->name ) ), WarningWidget::WarningMsgSave );
+  }catch( FileToLargeForDbException &e )
+  {
+    passMessage( e.message(), WarningWidget::WarningMsgHigh );
+  }catch( std::exception &e )
+  {
+    passMessage( e.what(), WarningWidget::WarningMsgHigh );
   }
 }//void stateSave()
 
 
 void InterSpec::stateSaveAs()
 {
-  AuxWindow *window = new AuxWindow( WString::tr("window-title-store-state-as"),
+  AuxWindow *window = AuxWindow::make( WString::tr("window-title-store-state-as"),
     (AuxWindowProperties::IsModal
       | AuxWindowProperties::TabletNotFullScreen
       | AuxWindowProperties::DisableCollapse) );
   window->rejectWhenEscapePressed();
-  window->finished().connect( boost::bind( &AuxWindow::deleteAuxWindow, window ) );
+  window->finished().connect( window, [window](){ AuxWindow::deleteAuxWindow( window ); } );
   window->setClosable( false );
   window->disableCollapse(); //Not sure why the property flags dont get this
-  WGridLayout *layout = window->stretcher();
-    
-  WLineEdit *edit = new WLineEdit();
-  edit->setEmptyText( WString::tr("db-name-empty-txt") );
   
-  edit->setAttributeValue( "ondragstart", "return false" );
+  // The contents are laid out with CSS (not a WGridLayout), so the dialog grows when the list of other
+  //  files is shown.
+  WContainerWidget *contents = window->contents();
+  contents->addStyleClass( "StoreStateAs" );
+  
+  WContainerWidget *fields = contents->addNew<WContainerWidget>();
+  fields->addStyleClass( "StoreStateAsFields" );
+  
+  fields->addNew<WText>( WString::tr("Name") );
+  WLineEdit *edit = fields->addNew<WLineEdit>();
+  edit->setPlaceholderText( WString::tr("db-name-empty-txt") );
+  
 #if( BUILD_AS_OSX_APP || IOS )
   edit->setAttributeValue( "autocorrect", "off" );
   edit->setAttributeValue( "spellcheck", "off" );
 #endif
-
   
-  WText *label = new WText( WString::tr("Name") );
-  layout->addWidget( label, 2, 0 );
-  layout->addWidget( edit,  2, 1 );
-    
   if( !!m_dataMeasurement && m_dataMeasurement->filename().size() )
-      edit->setText( m_dataMeasurement->filename() );
-    
-  WTextArea *summary = new WTextArea();
-  label = new WText( WString::tr("Desc.") );
-  summary->setEmptyText( WString::tr("db-dec-empty-txt") );
-  layout->addWidget( label, 3, 0 );
-  layout->addWidget( summary, 3, 1 );
+    edit->setText( m_dataMeasurement->filename() );
   
-  layout->setColumnStretch( 1, 1 );
-  layout->setRowStretch( 3, 1 );
+  fields->addNew<WText>( WString::tr("Desc.") );
+  WTextArea *summary = fields->addNew<WTextArea>();
+  summary->setPlaceholderText( WString::tr("db-dec-empty-txt") );
   
-  label = new WText( WString::tr("db-dec-export-msg") );
+  WText *label = contents->addNew<WText>( WString::tr("db-dec-export-msg") );
   label->setInline( false );
-  label->setTextAlignment( Wt::AlignCenter );
-  layout->addWidget( label, 4, 1 );
+  label->addStyleClass( "StoreStateAsMsg" );
   
-  WPushButton *closeButton = window->addCloseButtonToFooter( WString::tr("Cancel"), false);
-  closeButton->clicked().connect( boost::bind( &AuxWindow::deleteAuxWindow, window ) );
+  // Optionally also save the other open (not displayed) files with the state.  If we are connected to a
+  //  state that has other files, start with exactly those selected, so storing keeps the group together;
+  //  otherwise the option starts off, with all files selected once it is turned on.
+  typedef std::pair<WCheckBox *, std::weak_ptr<SpectraFileHeader>> FileCheckBox_t;
+  auto fileCheckBoxes = std::make_shared<vector<FileCheckBox_t>>();
+  WCheckBox *saveOthersCb = nullptr;
+  
+  const vector<std::shared_ptr<SpectraFileHeader>> others = nonDisplayedFiles();
+  if( !others.empty() )
+  {
+    const vector<std::shared_ptr<SpectraFileHeader>> members = stateMemberFiles( currentAppStateDbId() );
     
-  WPushButton *save = new WPushButton( WString::tr("Save") , window->footer() );
+    saveOthersCb = contents->addNew<WCheckBox>( WString::tr("db-save-other-files-cb").arg( static_cast<int>(others.size()) ) );
+    saveOthersCb->setInline( false );
+    saveOthersCb->setToolTip( WString::tr("db-save-other-files-tt") );
+    saveOthersCb->setChecked( !members.empty() );
+    
+    WContainerWidget *filesDiv = contents->addNew<WContainerWidget>();
+    filesDiv->addStyleClass( "StoreOtherFiles" );
+    filesDiv->setHidden( members.empty() );
+    
+    if( others.size() > 1 )
+    {
+      WContainerWidget *btnsDiv = filesDiv->addNew<WContainerWidget>();
+      btnsDiv->addStyleClass( "StoreOtherFilesBtns" );
+      WPushButton *allBtn = btnsDiv->addNew<WPushButton>( WString::tr("db-other-files-all") );
+      allBtn->addStyleClass( "LinkBtn" );
+      WPushButton *noneBtn = btnsDiv->addNew<WPushButton>( WString::tr("db-other-files-none") );
+      noneBtn->addStyleClass( "LinkBtn" );
+      
+      const auto setAll = [fileCheckBoxes]( const bool checked ){
+        for( const FileCheckBox_t &cb : *fileCheckBoxes )
+          cb.first->setChecked( checked );
+      };
+      allBtn->clicked().connect( std::bind( setAll, true ) );
+      noneBtn->clicked().connect( std::bind( setAll, false ) );
+    }//if( others.size() > 1 )
+    
+    WContainerWidget *listDiv = filesDiv->addNew<WContainerWidget>();
+    listDiv->addStyleClass( "StoreOtherFilesList" );
+    for( const std::shared_ptr<SpectraFileHeader> &header : others )
+    {
+      const int nsamples = header->numSamples();
+      const WString txt = (nsamples > 1) ? WString::tr("db-other-file-label").arg( header->displayName() ).arg( nsamples )
+                                         : header->displayName();
+      WCheckBox *cb = listDiv->addNew<WCheckBox>( txt ); //Plain text, as the name is user data
+      cb->setInline( false );
+      cb->setChecked( members.empty()
+                      || (std::find( begin(members), end(members), header ) != end(members)) );
+      fileCheckBoxes->push_back( FileCheckBox_t{ cb, header } );
+    }//for( const std::shared_ptr<SpectraFileHeader> &header : others )
+    
+    saveOthersCb->changed().connect( [saveOthersCb, filesDiv, window](){
+      filesDiv->setHidden( !saveOthersCb->isChecked() );
+      window->resizeToFitOnScreen();
+    } );
+  }//if( !others.empty() )
+  
+  WPushButton *closeButton = window->addCloseButtonToFooter( WString::tr("Cancel"));
+  closeButton->clicked().connect( window, [window](){ AuxWindow::deleteAuxWindow( window ); } );
+
+  WPushButton *save = window->footer()->addNew<WPushButton>( WString::tr("Save") );
+  WidgetUtils::applyButtonRole( save, WidgetUtils::ButtonRole::Affirm );
   save->setIcon( "InterSpec_resources/images/disk2.png" );
-  
-  save->clicked().connect( boost::bind( &InterSpec::stateSaveAsFinish,
-                                        this, edit, summary, window ) );
+
+  save->clicked().connect( this, [this, edit, summary, window, saveOthersCb, fileCheckBoxes](){
+    vector<std::shared_ptr<SpectraFileHeader>> otherFiles;
+    if( saveOthersCb && saveOthersCb->isChecked() )
+    {
+      for( const FileCheckBox_t &cb : *fileCheckBoxes )
+      {
+        const std::shared_ptr<SpectraFileHeader> header = cb.second.lock();
+        if( header && cb.first->isChecked() )
+          otherFiles.push_back( header );
+      }
+    }//if( saving other files )
     
+    stateSaveAsFinish( edit, summary, window, otherFiles );
+  } );
+
   window->setMinimumSize(WLength(450), WLength(250));
-    
+
   window->centerWindow();
   window->show();
-  
+
   if( m_undo && m_undo->canAddUndoRedoNow() )
   {
-    auto closer = wApp->bind( boost::bind( &AuxWindow::hide, window ) );
+    // Capture an observing_ptr so the undo is a no-op if the dialog has already been
+    // closed (Cancel/Save both call `AuxWindow::deleteAuxWindow(window)`).
+    Wt::Core::observing_ptr<AuxWindow> win_obs( window );
+    auto closer = [win_obs](){ if( win_obs ) win_obs->hide(); };
     m_undo->addUndoRedoStep( closer, nullptr, "Show save-as dialog." );
   }//if( m_undo && m_undo->canAddUndoRedoNow() )
 }//void stateSaveAs()
@@ -5949,48 +7043,50 @@ void InterSpec::stateSaveAs()
 //New method to save tag for snapshot
 void InterSpec::stateSaveTag()
 {
-  AuxWindow *window = new AuxWindow( WString::tr("window-title-tag-state"),
+  AuxWindow *window = AuxWindow::make( WString::tr("window-title-tag-state"),
                                     (AuxWindowProperties::IsModal | AuxWindowProperties::TabletNotFullScreen) );
   window->rejectWhenEscapePressed();
-  window->finished().connect( boost::bind( &AuxWindow::deleteAuxWindow, window ) );
+  window->finished().connect( window, [window](){ AuxWindow::deleteAuxWindow( window ); } );
   window->setClosable( false );
   window->disableCollapse();
   WGridLayout *layout = window->stretcher();
-    
+
   WLineEdit *edit = new WLineEdit();
-  
-  edit->setAttributeValue( "ondragstart", "return false" );
+
 #if( BUILD_AS_OSX_APP || IOS )
   edit->setAttributeValue( "autocorrect", "off" );
   edit->setAttributeValue( "spellcheck", "off" );
 #endif
-  
+
   if( !isMobile() )
     edit->setFocus(true);
   WText *label = new WText( WString::tr("Name") );
-  layout->addWidget( label, 2, 0 );
-  layout->addWidget( edit,  2, 1 );
-    
+  layout->addWidget( std::unique_ptr<WWidget>(label), 2, 0 );
+  layout->addWidget( std::unique_ptr<WWidget>(edit), 2, 1 );
+
   layout->setColumnStretch( 1, 1 );
   layout->setRowStretch( 2, 1 );
-  
-  WPushButton *closeButton = window->addCloseButtonToFooter( WString::tr("Cancel"), false );
-  closeButton->clicked().connect( boost::bind( &AuxWindow::deleteAuxWindow, window ) );
-  
-  WPushButton *save = new WPushButton( WString::tr("db-Tag"), window->footer() );
+
+  WPushButton *closeButton = window->addCloseButtonToFooter( WString::tr("Cancel"));
+  closeButton->clicked().connect( window, [window](){ AuxWindow::deleteAuxWindow( window ); } );
+
+  WPushButton *save = window->footer()->addNew<WPushButton>( WString::tr("db-Tag") );
+  WidgetUtils::applyButtonRole( save, WidgetUtils::ButtonRole::Affirm );
   //save->setIcon( "InterSpec_resources/images/disk2.png" );
-    
-  save->clicked().connect( boost::bind( &InterSpec::stateSaveTagFinish,
-                                         this, edit, window ) );
-    
+
+  save->clicked().connect( this, [this, edit, window](){ stateSaveTagFinish( edit, window ); } );
+
   window->setMinimumSize(WLength(450), WLength::Auto);
-    
+
   window->centerWindow();
   window->show();
-  
+
   if( m_undo && m_undo->canAddUndoRedoNow() )
   {
-    auto closer = wApp->bind( boost::bind( &AuxWindow::hide, window ) );
+    // Capture an observing_ptr so the undo is a no-op if the dialog has already been
+    // closed (Cancel/Tag both call `AuxWindow::deleteAuxWindow(window)`).
+    Wt::Core::observing_ptr<AuxWindow> win_obs( window );
+    auto closer = [win_obs](){ if( win_obs ) win_obs->hide(); };
     m_undo->addUndoRedoStep( closer, nullptr, "Show save-tag dialog." );
   }//if( m_undo && m_undo->canAddUndoRedoNow() )
 }//void stateSaveTag()
@@ -5999,25 +7095,15 @@ void InterSpec::stateSaveTag()
 void InterSpec::stateSaveTagFinish( WLineEdit *nameedit, AuxWindow *window )
 {
   Dbo::ptr<UserState> state;
-    
-  const long long int current_state_index = currentAppStateDbId();
-  
-  if( current_state_index >= 0 )
+  try
   {
-    try
-    {
-      DataBaseUtils::DbTransaction transaction( *m_sql );
-      state = m_sql->session()->find<UserState>( "where id = ?" )
-                               .bind( current_state_index );
-      transaction.commit();
-    }catch( std::exception &e )
-    {
-      Wt::log("error") << "startStoreStateInDb() caught: " << e.what();
-    }//try / catch
-  }//if( current_state_index >= 0 )
+    state = connectedUserState();
+  }catch( std::exception &e )
+  {
+    Wt::log("error") << "stateSaveTagFinish() caught: " << e.what();
+  }//try / catch
     
   //Save Snapshot/environment
-  assert( state ); // Should always be able to get the state
   if( state )
   {
     WString name = nameedit ? nameedit->text() : WString();
@@ -6036,54 +7122,30 @@ void InterSpec::stateSaveTagFinish( WLineEdit *nameedit, AuxWindow *window )
 
 void InterSpec::stateSaveAsFinish( WLineEdit *nameedit,
                                       WTextArea *descriptionarea,
-                                      AuxWindow *window )
+                                      AuxWindow *window,
+                                      const std::vector<std::shared_ptr<SpectraFileHeader>> &otherFiles )
 {
-  // If the files in the DB are currently part of a saved-state, we need to duplicate
-  //  them, otherwise `finishStoreStateInDb` will just assume they are part of the measurement
-  //  and overwrite them - so in this case we'll just disconnect
-  //  Note that in this case `finishStoreStateInDb(...)` --> `saveStateToDb(...)` will
-  //  create a new entry in the database.
-  SpectraFileModel *filemodel = m_fileManager->model();
-  for( int i = 0; i < 3; i++ )
-  {
-    const SpecUtils::SpectrumType type = SpecUtils::SpectrumType(i);
-    auto m = measurment( type );
-    if( !m )
-      continue;
-    
-    shared_ptr<SpectraFileHeader> hdr = filemodel->fileHeader( m );
-    assert( hdr );
-    if( !hdr )
-      continue;
-    
-    Wt::Dbo::ptr<UserFileInDb> dbmeas = hdr->dbEntry();
-    
-    if( dbmeas && (dbmeas->isPartOfSaveState || dbmeas->snapshotParent) )
-      hdr->clearDbEntry();
-  }//for( int i = 0; i < 3; i++ )
+  // Note: `finishStoreStateInDb(...)` --> `saveStateToDb(...)` will create new database entries for
+  //  the spectrum files of the new state - it never writes to entries of other states.
   
   //Save Snapshot
   const WString name = nameedit->text();
   const WString description = descriptionarea ? descriptionarea->text() : WString();
   
-  finishStoreStateInDb( name, description, Dbo::ptr<UserState>() );
+  finishStoreStateInDb( name, description, Dbo::ptr<UserState>(), otherFiles );
     
   //close window
   AuxWindow::deleteAuxWindow(window);
 }//stateSaveAsFinish()
 
 
-void InterSpec::saveStateAtForegroundChange( const bool doAsync )
+void InterSpec::saveStateAtForegroundChange( const bool doAsync, const long long int keepStateId )
 {
   const bool saveState = UserPreferences::preferenceValue<bool>( "AutoSaveSpectraToDb", this );
   if( !saveState || !m_dataMeasurement )
   {
-    saveShieldingSourceModelToForegroundSpecMeas();
-  #if( USE_REL_ACT_TOOL )
-    saveRelActManualStateToForegroundSpecMeas();
-    saveRelActAutoStateToForegroundSpecMeas();
-  #endif
-    
+    syncAllToolStateToForegroundSpecMeas();
+
     return;
   }//if( !saveState || !m_dataMeasurement )
   
@@ -6093,40 +7155,61 @@ void InterSpec::saveStateAtForegroundChange( const bool doAsync )
   //        if( m_dataMeasurement->memmorysize() > UserFileInDb::sm_maxFileSizeBytes )
   //          return;
   
-  const int offset = wApp->environment().timeZoneOffset();
+  const chrono::minutes offset = wApp->environment().timeZoneOffset();
   WString desc = "Working Point";
-  const auto now = chrono::system_clock::now() + chrono::seconds( 60*offset );
+  const auto now = chrono::system_clock::now() + offset;
   WString name = SpecUtils::to_common_string( chrono::time_point_cast<chrono::microseconds>(now), true ); //"9-Sep-2014 15:02:15"
-  
-  DataBaseUtils::DbTransaction transaction( *m_sql );
   
   try
   {
-    const long long int current_state_index = currentAppStateDbId();
-    Wt::Dbo::ptr<UserState> parentState;
-    if( current_state_index >= 0 )
-    {
-      parentState = m_sql->session()->find<UserState>( "where id = ?" )
-            .bind( current_state_index );
-    }
+    const Wt::Dbo::ptr<UserState> parentState = connectedUserState();
     
-    // If we are connected to a state in the database, we'll save a `kUserStateAutoSavedWork` state,
-    //  otherwise, we'll save just the files to the database
+    // If we are connected to a user-saved state in the database, we'll save a
+    //  `kUserStateAutoSavedWork` state, otherwise, we'll save just the files to the database
     if( parentState )
     {
-      // Remove previous `kUserStateAutoSavedWork` states for this user-saved state - we will make a new one
-      Dbo::collection<Dbo::ptr<UserState>> prevEosStates
-        = parentState->snapshotTags.find()
-        .where( "StateType = ?" )
-        .bind( int(UserState::UserStateType::kUserStateAutoSavedWork) );
+      // Make sure tool states that only exist in the GUI (Act/Shield fit, Rel. Eff.) are in the
+      //  `SpecMeas`, so changes to them count as unsaved work.  These only mark the file as modified if
+      //  something actually changed.  (LLM history is synced when saving, but as its sync always marks
+      //  the file as modified, it isnt done here.)
+      saveShieldingSourceModelToForegroundSpecMeas();
+#if( USE_REL_ACT_TOOL )
+      saveRelActManualStateToForegroundSpecMeas();
+      saveRelActAutoStateToForegroundSpecMeas();
+#endif
       
-      for( auto iter = prevEosStates.begin(); iter != prevEosStates.end(); ++iter )
-        UserState::removeFromDatabase( *iter, *m_sql );
-      
-      // We will only save a state if the foreground file has been modified
-      if( m_dataMeasurement && m_dataMeasurement->modified() )
+      // The states other files that are open; work on them (e.g., while they were the foreground) is
+      //  saved with the state too.  (A file that was removed from memory, and read back in, no longer
+      //  knows it was modified - but its changes are saved whenever the foreground changes.)
+      const vector<std::shared_ptr<SpectraFileHeader>> members = stateMemberFiles( parentState.id() );
+      bool memberModified = false;
+      for( const std::shared_ptr<SpectraFileHeader> &header : members )
       {
-        UserState *state = new UserState();
+        const std::shared_ptr<SpecMeas> meas = header->measurementIfInMemory();
+        memberModified = memberModified || (meas && meas->modified());
+      }
+      
+      // We will only save a state if the foreground file (or other files of the state) has been modified
+      //  since it was stored, or last auto-saved; we wont remove any previous auto-saved work, until we
+      //  have saved newer work.
+      if( m_dataMeasurement->modified() || memberModified )
+      {
+        vector<Dbo::ptr<UserState>> prevAutoSaved;
+        {//begin interaction with database
+          DataBaseUtils::DbTransaction transaction( *m_sql );
+          Dbo::collection<Dbo::ptr<UserState>> prevAutoSavedQuery = m_sql->session()->find<UserState>()
+            .where( "SnapshotTagParent_id = ? AND StateType = ?" )
+            .bind( parentState.id() )
+            .bind( int(UserState::UserStateType::kUserStateAutoSavedWork) );
+          for( auto iter = prevAutoSavedQuery.begin(); iter != prevAutoSavedQuery.end(); ++iter )
+          {
+            if( iter->id() != keepStateId )
+              prevAutoSaved.push_back( *iter );
+          }
+          transaction.commit();
+        }//end interaction with database
+        
+        std::unique_ptr<UserState> state = std::make_unique<UserState>();
         state->user = m_user;
         state->stateType = UserState::kUserStateAutoSavedWork;
         state->creationTime = WDateTime::currentDateTime();
@@ -6134,9 +7217,34 @@ void InterSpec::saveStateAtForegroundChange( const bool doAsync )
         state->description = desc;
         state->snapshotTagParent = parentState;
         
-        Wt::Dbo::ptr<UserState> dbstate = m_sql->session()->add( state );
+        // Added to the database by `saveStateToDb`, only if saving succeeds (otherwise throws).  An other
+        //  file too large for the database is left out, rather than keeping all the work from being saved.
+        Wt::Dbo::ptr<UserState> dbstate( std::move(state) );
+        const vector<std::shared_ptr<SpecMeas>> savedMembers = saveStateToDb( dbstate, members, true );
         
-        saveStateToDb( dbstate );
+        // The current work is now saved in the database (as the auto-saved work of the connected
+        //  state), so mark the files as unmodified, so we wont save the same work again (e.g., when the
+        //  files are removed from memory, or at the end of the session).
+        for( const std::shared_ptr<SpecMeas> &meas : { m_dataMeasurement, m_backgroundMeasurement, m_secondDataMeasurement } )
+        {
+          if( meas )
+            meas->reset_modified();
+        }
+        for( const std::shared_ptr<SpecMeas> &meas : savedMembers )
+          meas->reset_modified();
+        
+        // Now that newer work is saved, remove the previous auto-saved work; a failure here just
+        //  leaves the older work in the database.
+        try
+        {
+          DataBaseUtils::DbTransaction transaction( *m_sql );
+          for( const Dbo::ptr<UserState> &prev : prevAutoSaved )
+            UserState::removeFromDatabase( prev, *m_sql );
+          transaction.commit();
+        }catch( std::exception &e )
+        {
+          Wt::log("error") << "saveStateAtForegroundChange(): error removing previous auto-saved work: " << e.what();
+        }
         
         Wt::log("debug") << "saveStateAtForegroundChange(): Saved kUserStateAutoSavedWork"
         " state to database";
@@ -6147,11 +7255,7 @@ void InterSpec::saveStateAtForegroundChange( const bool doAsync )
       }//if( we have done work we might want to save )
     }else
     {
-      saveShieldingSourceModelToForegroundSpecMeas();
-#if( USE_REL_ACT_TOOL )
-      saveRelActManualStateToForegroundSpecMeas();
-      saveRelActAutoStateToForegroundSpecMeas();
-#endif
+      syncAllToolStateToForegroundSpecMeas();
       
       // Get foreground/background/secondary files, and update them to the database..
       SpectraFileModel *filemodel = m_fileManager->model();
@@ -6189,7 +7293,7 @@ void InterSpec::saveStateAtForegroundChange( const bool doAsync )
         assert( wk_ptr.lock() );
         if( doAsync )
         {
-          WServer::instance()->schedule( 25, wApp->sessionId(), call_save, [](){
+          WServer::instance()->schedule( std::chrono::milliseconds(25), wApp->sessionId(), call_save, [](){
             cerr << "Failed to save spectrum to DB in worker (session dead?)." << endl;
             assert( 0 );
           } );
@@ -6213,18 +7317,15 @@ void InterSpec::saveStateAtForegroundChange( const bool doAsync )
       
       Wt::log("debug") << "saveStateAtForegroundChange(): Instead kUserStateAutoSavedWork state,"
       " saved spectrum files to database since not in a user save-state.";
-    }//if( current_state_index >= 0 ) / else
-    
-    transaction.commit();
+    }//if( parentState ) / else
   }catch( FileToLargeForDbException &e )
   {
-    // Expected problem - dont give an error message - but I dont think we ever end up here
+    // Expected problem (e.g., a file too large to store) - dont give an error message
+    //  (`saveStateToDb` has already discarded its changes)
     Wt::log("info") << "InterSpec::saveStateAtForegroundChange() Not saving state: " << e.what();
-    transaction.rollback();
   }catch( std::exception &e )
   {
     Wt::log("error") << "InterSpec::saveStateAtForegroundChange() error: " << e.what();
-    transaction.rollback();
   }
 }//void saveStateAtForegroundChange()
 
@@ -6234,9 +7335,9 @@ void InterSpec::saveStateForEndOfSession()
   const bool saveState = UserPreferences::preferenceValue<bool>( "AutoSaveSpectraToDb", this );
   Wt::log( "info" ) << "Will auto-save state for session-id: '" << wApp->sessionId() << "' at end of session.";
 
-  const int offset = wApp->environment().timeZoneOffset();
+  const chrono::minutes offset = wApp->environment().timeZoneOffset();
   WString desc = "End of Session";
-  const auto now = chrono::system_clock::now() + chrono::seconds( 60*offset );
+  const auto now = chrono::system_clock::now() + offset;
   WString name = SpecUtils::to_common_string( chrono::time_point_cast<chrono::microseconds>(now), true ); //"9-Sep-2014 15:02:15"
   
   
@@ -6271,18 +7372,10 @@ void InterSpec::saveStateForEndOfSession()
   
   try
   {
-    DataBaseUtils::DbTransaction transaction( *m_sql );
+    // Check if we are connected with a user-saved database state
+    const Wt::Dbo::ptr<UserState> parentState = connectedUserState();
     
-    // Check if we are connected with a database state
-    const long long int current_state_index = currentAppStateDbId();
-    Wt::Dbo::ptr<UserState> parentState;
-    if( current_state_index >= 0 )
-    {
-      parentState = m_sql->session()->find<UserState>( "where id = ?" )
-            .bind( current_state_index );
-    }
-    
-    UserState *state = new UserState();
+    std::unique_ptr<UserState> state = std::make_unique<UserState>();
     state->user = m_user;
     state->stateType = UserState::kEndOfSessionTemp;
     state->creationTime = WDateTime::currentDateTime();
@@ -6290,12 +7383,13 @@ void InterSpec::saveStateForEndOfSession()
     state->description = desc;
     state->snapshotTagParent = parentState;
     
-    Wt::Dbo::ptr<UserState> dbstate = m_sql->session()->add( state );
-    
-    saveStateToDb( dbstate );
-    
-    transaction.commit();
-    
+    // Added to the database by `saveStateToDb`, only if saving succeeds (otherwise throws).  When connected
+    //  to a state, its other open files are saved too (so resuming the session brings them back).
+    const vector<std::shared_ptr<SpectraFileHeader>> members = parentState ? stateMemberFiles( parentState.id() )
+                                                     : vector<std::shared_ptr<SpectraFileHeader>>{};
+    Wt::Dbo::ptr<UserState> dbstate( std::move(state) );
+    saveStateToDb( dbstate, members, true );
+
     Wt::log("debug") << "Saved end of session app state to database";
   }catch( std::exception &e )
   {
@@ -6308,7 +7402,7 @@ void InterSpec::saveStateForEndOfSession()
 #if( USE_DB_TO_STORE_SPECTRA && INCLUDE_ANALYSIS_TEST_SUITE )
 void InterSpec::startStateTester()
 {
-  new SpectrumViewerTesterWindow( this );
+  AuxWindow::make<SpectrumViewerTesterWindow>( this );
 }//void startStateTester()
 #endif  //#if( INCLUDE_ANALYSIS_TEST_SUITE )
 
@@ -6333,17 +7427,22 @@ void InterSpec::addFileMenu( WWidget *parent, const bool isAppTitlebar )
   
   if( menuDiv )
   {
-    WPushButton *button = new WPushButton( menuname, menuDiv );
+    WPushButton *button = menuDiv->addNew<WPushButton>( menuname );
     button->addStyleClass( "MenuLabel" );
-    m_fileMenuPopup = new PopupDivMenu( button, PopupDivMenu::AppLevelMenu );
+    m_fileMenuPopup = makeAppLevelMenu( button );
   }else
   {
     m_fileMenuPopup = parentMenu->addPopupMenuItem( menuname );
   }//if( menuDiv ) / else
 
+#if( ELECTRON_NATIVE_APP_MENU )
+  //This menu *is* the application menu; the main process appends the Services/Hide/Quit block.
+  m_fileMenuPopup->setNativeMenuRole( "app" );
+#endif
+
   PopupDivMenuItem *item = (PopupDivMenuItem *)0;
   
-#if( BUILD_AS_OSX_APP )
+#if( BUILD_AS_OSX_APP || ELECTRON_NATIVE_APP_MENU )
   if( InterSpecApp::isPrimaryWindowInstance() )
   {
     item = m_fileMenuPopup->addMenuItem( WString::tr("app-mi-file-about") );
@@ -6360,13 +7459,13 @@ void InterSpec::addFileMenu( WWidget *parent, const bool isAppTitlebar )
     {
       item = m_fileMenuPopup->addMenuItem( WString::tr("app-mi-file-open") );
 #if( ANDROID )
-      item->triggered().connect( std::bind([this](){
+      item->triggered().connect( this, [this](){
         doJavaScript( "window.interspecJava.startBrowseToOpenFile();" );
-      }) );
+      } );
 #else
-      item->triggered().connect( boost::bind ( &SpecMeasManager::startQuickUpload, m_fileManager ) );
+      item->triggered().connect( this, [this](){ m_fileManager->startQuickUpload(); } );
 #endif
-      
+
       item = m_fileMenuPopup->addMenuItem( WString::tr("app-mi-file-loaded-spec") );
       item->triggered().connect( this, &InterSpec::showCompactFileManagerWindow );
     }//if( mobile )
@@ -6375,25 +7474,26 @@ void InterSpec::addFileMenu( WWidget *parent, const bool isAppTitlebar )
     item = m_fileMenuPopup->addMenuItem( WString::tr("app-mi-file-manager"), "InterSpec_resources/images/file_manager_small.png" );
     HelpSystem::attachToolTipOn(item, WString::tr("app-mi-tt-file-manager"), showToolTips );
     
-    item->triggered().connect( m_fileManager, &SpecMeasManager::startSpectrumManager );
+    item->triggered().connect( m_fileManager.get(), &SpecMeasManager::startSpectrumManager );
     
     m_fileMenuPopup->addSeparator();
     
     // --- new save menu ---
     m_saveState = m_fileMenuPopup->addMenuItem( WString::tr("app-mi-file-store") );
-    m_saveState->triggered().connect( boost::bind( &InterSpec::stateSave, this ) );
+    m_saveState->setNativeAccelerator( "CmdOrCtrl+S" );
+    m_saveState->triggered().connect( this, [this](){ stateSave(); } );
     HelpSystem::attachToolTipOn(m_saveState, WString::tr("app-mi-tt-file-store"), showToolTips );
     
     
     // --- new save as menu ---
     m_saveStateAs = m_fileMenuPopup->addMenuItem( WString::tr("app-mi-file-store-as") );
-    m_saveStateAs->triggered().connect( boost::bind( &InterSpec::stateSaveAs, this ) );
+    m_saveStateAs->triggered().connect( this, [this](){ stateSaveAs(); } );
     HelpSystem::attachToolTipOn(m_saveStateAs, WString::tr("app-mi-tt-file-store-as"), showToolTips );
     m_saveStateAs->setDisabled( true );
     
     // --- new save tag menu ---
     m_createTag = m_fileMenuPopup->addMenuItem( WString::tr("app-mi-file-tag"), "InterSpec_resources/images/stop_time_small.png");
-    m_createTag->triggered().connect( boost::bind(&InterSpec::stateSaveTag, this ));
+    m_createTag->triggered().connect( this, [this](){ stateSaveTag(); } );
     
     HelpSystem::attachToolTipOn(m_createTag, WString::tr("app-mi-tt-file-tag"), showToolTips );
     
@@ -6410,7 +7510,7 @@ void InterSpec::addFileMenu( WWidget *parent, const bool isAppTitlebar )
     m_fileMenuPopup->addSeparator();
     
     item = m_fileMenuPopup->addMenuItem( WString::tr("app-mi-file-prev") , "InterSpec_resources/images/db_small.png");
-    item->triggered().connect( m_fileManager, &SpecMeasManager::browsePrevSpectraAndStatesDb );
+    item->triggered().connect( m_fileManager.get(), &SpecMeasManager::browsePrevSpectraAndStatesDb );
     HelpSystem::attachToolTipOn(item, WString::tr("app-mi-tt-file-prev"), showToolTips );
     
     m_fileMenuPopup->addSeparator();
@@ -6429,44 +7529,49 @@ void InterSpec::addFileMenu( WWidget *parent, const bool isAppTitlebar )
   const string docroot = wApp->docRoot();
   
   item = subPopup->addMenuItem( WString::tr("app-mi-samples-ba133") );
-  item->triggered().connect( boost::bind( &SpecMeasManager::loadFromFileSystem, m_fileManager,
-                                         SpecUtils::append_path(docroot, "example_spectra/ba133_source_640s_20100317.n42"),
-                                         SpecUtils::SpectrumType::Foreground, SpecUtils::ParserType::N42_2006 ) );
+  {
+    const string path = SpecUtils::append_path( docroot, "example_spectra/ba133_source_640s_20100317.n42" );
+    item->triggered().connect( this, [this, path](){ m_fileManager->loadFromFileSystem( path, SpecUtils::SpectrumType::Foreground, SpecUtils::ParserType::N42_2006 ); } );
+  }
   if( mobile )
     item = subPopup->addMenuItem( WString::tr("app-mi-samples-passthrough-mobile") );
   else
     item = subPopup->addMenuItem( WString::tr("app-mi-samples-passthrough") );
-  item->triggered().connect( boost::bind( &SpecMeasManager::loadFromFileSystem, m_fileManager,
-                                         SpecUtils::append_path(docroot, "example_spectra/passthrough.n42"),
-                                         SpecUtils::SpectrumType::Foreground, SpecUtils::ParserType::N42_2006 ) );
-  
+  {
+    const string path = SpecUtils::append_path( docroot, "example_spectra/passthrough.n42" );
+    item->triggered().connect( this, [this, path](){ m_fileManager->loadFromFileSystem( path, SpecUtils::SpectrumType::Foreground, SpecUtils::ParserType::N42_2006 ); } );
+  }
+
   item = subPopup->addMenuItem( WString::tr("app-mi-samples-background") );
-  item->triggered().connect( boost::bind( &SpecMeasManager::loadFromFileSystem, m_fileManager,
-                                         SpecUtils::append_path(docroot, "example_spectra/background_20100317.n42"),
-                                         SpecUtils::SpectrumType::Background, SpecUtils::ParserType::N42_2006 ) );
-  
+  {
+    const string path = SpecUtils::append_path( docroot, "example_spectra/background_20100317.n42" );
+    item->triggered().connect( this, [this, path](){ m_fileManager->loadFromFileSystem( path, SpecUtils::SpectrumType::Background, SpecUtils::ParserType::N42_2006 ); } );
+  }
+
   item = subPopup->addMenuItem( WString::tr("app-mi-samples-reference") );
-  item->triggered().connect( boost::bind( &RefSpectraDialog::createDialog, RefSpectraInitialBehaviour::LastUserSelectedSpectra, SpecUtils::SpectrumType::Foreground ) );
+  item->triggered().connect( this, [](){ RefSpectraDialog::createDialog( RefSpectraInitialBehaviour::LastUserSelectedSpectra, SpecUtils::SpectrumType::Foreground ); } );
   
   
   if( !mobile )
   { 
     item = m_fileMenuPopup->addMenuItem( WString::tr("app-mi-file-open") );
+    item->setNativeAccelerator( "CmdOrCtrl+O" );
     HelpSystem::attachToolTipOn( item, WString::tr("app-mi-tt-file-open"), showToolTips );
     
 #if( ANDROID )
-    item->triggered().connect( std::bind([this](){
+    item->triggered().connect( this, [this](){
       doJavaScript( "window.interspecJava.startBrowseToOpenFile();" );
-    }) );
+    } );
 #else
-    item->triggered().connect( boost::bind ( &SpecMeasManager::startQuickUpload, m_fileManager ) );
+    item->triggered().connect( this, [this](){ m_fileManager->startQuickUpload(); } );
 #endif
   }//if( !mobile )
   
   m_exportSpecFileMenu = m_fileMenuPopup->addMenuItem( WString::tr("app-mi-export-file") );
-  m_exportSpecFileMenu->triggered().connect( boost::bind( &InterSpec::createExportSpectrumFileDialog, this ) );
+  m_exportSpecFileMenu->setNativeAccelerator( "CmdOrCtrl+E" );
+  m_exportSpecFileMenu->triggered().connect( this, [this](){ createExportSpectrumFileDialog(); } );
   m_exportSpecFileMenu->disable();
-  
+
 #if( USE_DB_TO_STORE_SPECTRA )
   assert( !m_fileManager || m_saveStateAs );
   assert( !m_fileManager || m_saveState );
@@ -6477,18 +7582,18 @@ void InterSpec::addFileMenu( WWidget *parent, const bool isAppTitlebar )
   m_fileMenuPopup->addSeparator();
   PopupDivMenu* testing = m_fileMenuPopup->addPopupMenuItem( "Testing" , "InterSpec_resources/images/testing.png");
   item = testing->addMenuItem( "Store App Test State..." );
-  item->triggered().connect( boost::bind( &InterSpec::startStoreTestState, this ) );
+  item->triggered().connect( this, [this](){ startStoreTestState(); } );
   HelpSystem::attachToolTipOn(item,"Stores app state as part of the automated test suite", showToolTips );
   
   item = testing->addMenuItem( "Load N42 Test State..." );
-  item->triggered().connect( boost::bind(&InterSpec::startN42TestStates, this) );
+  item->triggered().connect( this, [this](){ startN42TestStates(); } );
   HelpSystem::attachToolTipOn(item, "Loads a InterSpec specific variant of a "
                                     "2012 N42 file that contains Foreground, "
                                     "Background, User Settings, and Shielding/"
                                     "Source model.", showToolTips );
   
   item = testing->addMenuItem( "Show Testing Widget..." );
-  item->triggered().connect( boost::bind(&InterSpec::startStateTester, this ) );
+  item->triggered().connect( this, [this](){ startStateTester(); } );
 #endif //#if( INCLUDE_ANALYSIS_TEST_SUITE )
 
 
@@ -6500,18 +7605,19 @@ void InterSpec::addFileMenu( WWidget *parent, const bool isAppTitlebar )
 #if( BUILD_AS_ELECTRON_APP || BUILD_AS_WX_WIDGETS_APP )
   if( InterSpecApp::isPrimaryWindowInstance() )
   {
-#if( BUILD_AS_ELECTRON_APP )
+//When the native menu bar has an application menu, Quit lives there instead of File->Exit.
+#if( BUILD_AS_ELECTRON_APP && !ELECTRON_NATIVE_APP_MENU )
   m_fileMenuPopup->addSeparator();
   PopupDivMenuItem *exitItem = m_fileMenuPopup->addMenuItem( WString::tr("Exit") );
-  exitItem->triggered().connect( std::bind( []{
+  exitItem->triggered().connect( this, []{
     ElectronUtils::send_nodejs_message( "CloseWindow", "" );
-  }) );
+  } );
 #elif(BUILD_AS_WX_WIDGETS_APP)
     m_fileMenuPopup->addSeparator();
     PopupDivMenuItem* exitItem = m_fileMenuPopup->addMenuItem( WString::tr("Exit") );
-    exitItem->triggered().connect(std::bind([] {
+    exitItem->triggered().connect( this, [] {
       wApp->doJavaScript("window.wx.postMessage('CloseWindow');");
-    }));
+    } );
 #endif
   }//if( InterSpecApp::isPrimaryWindowInstance() )
 #endif //  || BUILD_AS_WX_WIDGETS_APP
@@ -6530,9 +7636,13 @@ void InterSpec::addEditMenu( Wt::WWidget *parent )
   
   if( menuDiv )
   {
-    WPushButton *button = new WPushButton( menuname, menuDiv );
+    WPushButton *button = menuDiv->addNew<WPushButton>( menuname );
     button->addStyleClass( "MenuLabel" );
-    m_editMenuPopup = new PopupDivMenu( button, PopupDivMenu::AppLevelMenu );
+    m_editMenuPopup = makeAppLevelMenu( button );
+#if( USING_ELECTRON_NATIVE_MENU )
+    //The native menu bar supplies the cut/copy/paste items for this menu.
+    m_editMenuPopup->setNativeMenuRole( "edit" );
+#endif
   }else
   {
     m_editMenuPopup = parentMenu->addPopupMenuItem( menuname );
@@ -6547,8 +7657,9 @@ void InterSpec::addEditMenu( Wt::WWidget *parent )
 #endif
     
     PopupDivMenuItem *undoMenu = m_editMenuPopup->insertMenuItem( menuindex, WString::tr("app-mi-edit-undo"), "", true );
+    undoMenu->setNativeAccelerator( "CmdOrCtrl+Z" );
     undoMenu->setDisabled( true );
-    undoMenu->triggered().connect( m_undo, &UndoRedoManager::executeUndo );
+    undoMenu->triggered().connect( m_undo.get(), &UndoRedoManager::executeUndo );
 
 #if( BUILD_AS_OSX_APP )
   if( InterSpecApp::isPrimaryWindowInstance() )
@@ -6556,13 +7667,14 @@ void InterSpec::addEditMenu( Wt::WWidget *parent )
 #endif
     
     PopupDivMenuItem *redoMenu = m_editMenuPopup->insertMenuItem( menuindex, WString::tr("app-mi-edit-redo"), "", true );
+    redoMenu->setNativeAccelerator( "Shift+CmdOrCtrl+Z" );
     redoMenu->setDisabled( true );
-    redoMenu->triggered().connect( m_undo, &UndoRedoManager::executeRedo );
+    redoMenu->triggered().connect( m_undo.get(), &UndoRedoManager::executeRedo );
     
-    m_undo->undoMenuDisableUpdate().connect( boost::bind(&PopupDivMenuItem::setDisabled, undoMenu, boost::placeholders::_1) );
-    m_undo->redoMenuDisableUpdate().connect( boost::bind(&PopupDivMenuItem::setDisabled, redoMenu, boost::placeholders::_1) );
-    m_undo->undoMenuToolTipUpdate().connect( boost::bind(&PopupDivMenuItem::setToolTip, undoMenu, boost::placeholders::_1, TextFormat::PlainText) );
-    m_undo->redoMenuToolTipUpdate().connect( boost::bind(&PopupDivMenuItem::setToolTip, redoMenu, boost::placeholders::_1, TextFormat::PlainText) );
+    m_undo->undoMenuDisableUpdate().connect( undoMenu, [undoMenu]( const bool v ){ undoMenu->setDisabled( v ); } );
+    m_undo->redoMenuDisableUpdate().connect( redoMenu, [redoMenu]( const bool v ){ redoMenu->setDisabled( v ); } );
+    m_undo->undoMenuToolTipUpdate().connect( undoMenu, [undoMenu]( const WString &v ){ undoMenu->setToolTip( v, TextFormat::Plain ); } );
+    m_undo->redoMenuToolTipUpdate().connect( redoMenu, [redoMenu]( const WString &v ){ redoMenu->setToolTip( v, TextFormat::Plain ); } );
   }//if( m_undo )
   
 #if( !ANDROID )
@@ -6580,15 +7692,23 @@ void InterSpec::addEditMenu( Wt::WWidget *parent )
 #endif
   
   auto saveitem = m_editMenuPopup->insertMenuItem( (m_undo ? 3 : -1), WString::tr("app-mi-edit-save-png"), "", true );
-  saveitem->triggered().connect( boost::bind(&InterSpec::saveChartToImg, this, true, true) );
-  
+  saveitem->triggered().connect( this, [this](){ saveChartToImg( true, true ); } );
+
 #if( BUILD_AS_OSX_APP )
   if( InterSpecApp::isPrimaryWindowInstance() )
     menuindex = 4;
 #endif
-  
+
   saveitem = m_editMenuPopup->insertMenuItem( (m_undo ? 4 : -1), WString::tr("app-mi-edit-save-svg"), "", true );
-  saveitem->triggered().connect( boost::bind(&InterSpec::saveChartToImg, this, true, false) );
+  saveitem->triggered().connect( this, [this](){ saveChartToImg( true, false ); } );
+
+  m_saveTimeChartPng = m_editMenuPopup->addMenuItem( WString::tr("app-mi-edit-save-tc-png") );
+  m_saveTimeChartPng->triggered().connect( this, [this](){ saveChartToImg( false, true ); } );
+  m_saveTimeChartPng->setHidden( true );
+
+  m_saveTimeChartSvg = m_editMenuPopup->addMenuItem( WString::tr("app-mi-edit-save-tc-svg") );
+  m_saveTimeChartSvg->triggered().connect( this, [this](){ saveChartToImg( false, false ); } );
+  m_saveTimeChartSvg->setHidden( true );
 #endif
   
 #if( BUILD_AS_OSX_APP )
@@ -6603,7 +7723,7 @@ void InterSpec::addEditMenu( Wt::WWidget *parent )
 #endif
   
   PopupDivMenuItem *uriItem = m_editMenuPopup->insertMenuItem( (m_undo ? menuindex : -1), WString::tr("app-mi-edit-enter-url"), "", true );
-  uriItem->triggered().connect( boost::bind(&InterSpec::makeEnterAppUrlWindow, this) );
+  uriItem->triggered().connect( this, [this](){ makeEnterAppUrlWindow(); } );
   
 #if( BUILD_AS_OSX_APP )
   // All the macOS native menu stuff (copy/paste/select/etc) will be below our stuff
@@ -6652,8 +7772,8 @@ void InterSpec::addToolsTabToMenuItems()
   
   icon = "InterSpec_resources/images/reflines.svg";
   item = m_toolsMenuPopup->insertMenuItem( index_offest + 0, WString::tr(GammaLinesTabTitleKey), icon , true );
-  item->triggered().connect( boost::bind( &InterSpec::showGammaLinesWindow, this ) );
-  
+  item->triggered().connect( this, [this](){ showGammaLinesWindow(); } );
+
   tooltip = WString::tr("app-tab-tt-ref-photopeak");
   HelpSystem::attachToolTipOn( item, tooltip, showToolTips );
   m_tabToolsMenuItems[static_cast<int>(ToolTabMenuItems::RefPhotopeaks)] = item;
@@ -6681,7 +7801,7 @@ void InterSpec::addToolsTabToMenuItems()
 
   icon = "InterSpec_resources/images/auto_peak_search.png";
   item = m_toolsMenuPopup->insertMenuItem( index_offest + 4, WString::tr("app-tab-tt-auto-search"), icon, true );
-  item->triggered().connect( boost::bind( &PeakSearchGuiUtils::automated_search_for_peaks, this, true ) );
+  item->triggered().connect( this, [this](){ PeakSearchGuiUtils::automated_search_for_peaks( this, true ); } );
   m_tabToolsMenuItems[static_cast<int>(ToolTabMenuItems::AutoPeakSearch)] = item;  
   
   item = m_toolsMenuPopup->addSeparatorAt( index_offest + 5 );
@@ -6700,10 +7820,13 @@ void InterSpec::removeToolsTabToMenuItems()
     if( !m_tabToolsMenuItems[i] )
       continue;
  
+    // removeSeperator() removes *and destroys* the item, so the pointer is dangling afterwards -
+    //  only the non-separator items still need removeFromParent().
     if( m_tabToolsMenuItems[i]->isSeparator() )
       m_toolsMenuPopup->removeSeperator( m_tabToolsMenuItems[i] );
+    else
+      m_tabToolsMenuItems[i]->removeFromParent();
     
-    delete m_tabToolsMenuItems[i];
     m_tabToolsMenuItems[i] = nullptr;
   }
   
@@ -6754,23 +7877,31 @@ void InterSpec::setToolTabsVisible( bool showToolTabs )
 #if( InterSpec_PHONE_ROTATE_FOR_TABS )
     const bool phone = isPhone();
 #endif
-  
+
+#if( USE_LLM_INTERFACE )
+  // The LLM side panel is part of m_layout, which is about to be replaced; hold onto the panel until
+  //  the new layout is ready.
+  std::unique_ptr<WWidget> llmSidePanel;
+  if( m_llmSidePanel )
+  {
+    llmSidePanel = m_layout->removeWidget( m_llmSidePanel.get() );
+    assert( llmSidePanel );
+  }
+#endif
+
   if( showToolTabs )
   { //We are showing the tool tabs
     if( m_menuDiv )
-      m_layout->removeWidget( m_menuDiv );
-  
-    m_layout->removeWidget( m_charts );
-    m_layout->clear();
-    
+      m_layout->removeWidget( m_menuDiv ).release();
+
+    m_layout->removeWidget( m_charts ).release();
+    // No need to call clear() - setLayout(unique_ptr) below will destroy the old layout
+
     //We have to completely replace m_layout or else the vertical spacing
-    //  changes wont quite trigger.  Prob a Wt bug, so should investigate again
-    //  if we ever upgrade Wt.
-    delete m_layout;
-    m_layout = new WGridLayout();
+    //  changes wont quite trigger.  In Wt4, setLayout(unique_ptr) handles cleanup of old layout.
+    m_layout = setLayout( std::make_unique<WGridLayout>() );
     m_layout->setContentsMargins( 0, 0, 0, 0 );
     m_layout->setHorizontalSpacing( 0 );
-    setLayout( m_layout );
     
     const bool wasShowingPeakManager = !!m_peakInfoWindow;
     handlePeakInfoClose();
@@ -6778,9 +7909,9 @@ void InterSpec::setToolTabsVisible( bool showToolTabs )
     
     if( m_energyCalWindow )
     {
-      m_energyCalWindow->stretcher()->removeWidget( m_energyCalTool );
-      delete m_energyCalWindow;
-      m_energyCalWindow = nullptr;
+      addChild( m_energyCalWindow->stretcher()->removeWidget( m_energyCalTool.get() ) );
+      AuxWindow::deleteAuxWindow( m_energyCalWindow.get() );
+      assert( !m_energyCalWindow );
     }//if( m_energyCalWindow )
     
     m_toolsTabs = new WTabWidget();
@@ -6788,51 +7919,54 @@ void InterSpec::setToolTabsVisible( bool showToolTabs )
     
 #if( InterSpec_PHONE_ROTATE_FOR_TABS )
     const CompactFileManager::DisplayMode cfmDispMode = phone ? CompactFileManager::Tabbed : CompactFileManager::LeftToRight;
-    CompactFileManager *compact = new CompactFileManager( m_fileManager, this, cfmDispMode );
+    CompactFileManager *compact = new CompactFileManager( m_fileManager.get(), this, cfmDispMode );
     WString tabTitle = phone ? WString() : WString::tr(FileTabTitleKey);
-    WMenuItem *fileTab = m_toolsTabs->addTab( compact, tabTitle, TabLoadPolicy );
+    WMenuItem *fileTab = m_toolsTabs->addTab( std::unique_ptr<WWidget>(compact), tabTitle, TabLoadPolicy );
     if( phone )
       fileTab->setIcon( "InterSpec_resources/images/spec_files.svg" );
 #else
-    CompactFileManager *compact = new CompactFileManager( m_fileManager, this, CompactFileManager::LeftToRight );
-    m_toolsTabs->addTab( compact, WString::tr(FileTabTitleKey), TabLoadPolicy );
+    CompactFileManager *compact = new CompactFileManager( m_fileManager.get(), this, CompactFileManager::LeftToRight );
+    m_toolsTabs->addTab( std::unique_ptr<WWidget>(compact), WString::tr(FileTabTitleKey), TabLoadPolicy );
 #endif
     
-    m_spectrum->yAxisScaled().connect( boost::bind( &CompactFileManager::handleSpectrumScale, compact,
-                                                   boost::placeholders::_1,
-                                                   boost::placeholders::_2,
-                                                   boost::placeholders::_3 ) );
+    m_spectrum->yAxisScaled().connect( compact, [compact]( const double a1, const double a2,
+                                                  const SpecUtils::SpectrumType a3 ){
+      compact->handleSpectrumScale( a1, a2, a3 );
+    } );
 #if( InterSpec_PHONE_ROTATE_FOR_TABS )
     m_peakInfoDisplay->setNarrowPhoneLayout( phone );
     tabTitle = phone ? WString() : WString::tr(PeakInfoTabTitleKey);
-    WMenuItem *peakManTab = m_toolsTabs->addTab( m_peakInfoDisplay, tabTitle, TabLoadPolicy );
+    WMenuItem *peakManTab = m_toolsTabs->addTab( removeChild( m_peakInfoDisplay.get() ), tabTitle, TabLoadPolicy );
     if( phone )
       peakManTab->setIcon( "InterSpec_resources/images/peakmanager.svg" ); //
 #else
-    m_toolsTabs->addTab( m_peakInfoDisplay, WString::tr(PeakInfoTabTitleKey), TabLoadPolicy );
+    m_toolsTabs->addTab( removeChild( m_peakInfoDisplay.get() ), WString::tr(PeakInfoTabTitleKey), TabLoadPolicy );
 #endif
 //    WString tooltip = WString::tr("app-tab-tt-peak-manager");
-//    HelpSystem::attachToolTipOn( peakManTab, tooltip, showToolTips, HelpSystem::ToolTipPosition::Top );
+//    HelpSystem::attachToolTipOn( peakManTab, tooltip, showToolTips );
     
     if( m_referencePhotopeakLines )
     {
       m_referencePhotopeakLines->clearAllLines();
-      delete m_referencePhotopeakLines;
+      assert( m_referencePhotopeakLines->parent() );
+      m_referencePhotopeakLines->removeFromParent();
+      assert( !m_referencePhotopeakLines );
     }
-      
+
     if( m_referencePhotopeakLinesWindow )
-      delete m_referencePhotopeakLinesWindow;
-    m_referencePhotopeakLinesWindow = NULL;
-      
-    m_referencePhotopeakLines = new ReferencePhotopeakDisplay( m_spectrum,
-                                              m_materialDB.get(),
-                                              m_shieldingSuggestion,
-                                              this );
+      AuxWindow::deleteAuxWindow( m_referencePhotopeakLinesWindow.get() );
+    assert( !m_referencePhotopeakLinesWindow );
+
+    std::unique_ptr<ReferencePhotopeakDisplay> refLines
+      = std::make_unique<ReferencePhotopeakDisplay>( m_spectrum, this );
+    m_referencePhotopeakLines = refLines.get();
     setReferenceLineColors( nullptr );
-    
-    m_externalRidResultsRecieved.connect( boost::bind( &ReferencePhotopeakDisplay::setExternalRidResults,
-                                                      m_referencePhotopeakLines, boost::placeholders::_1 ));
-    
+
+    m_externalRidResultsRecieved.connect( this, [this]( std::shared_ptr<const ExternalRidResults> v ){
+      if( m_referencePhotopeakLines )
+        m_referencePhotopeakLines->setExternalRidResults( v );
+    } );
+
     //PreLoading is necessary on the m_referencePhotopeakLines widget, so that the
     //  "Isotope Search" widget will work properly when a nuclide is clicked
     //  on to display its photpeaks
@@ -6842,14 +7976,14 @@ void InterSpec::setToolTabsVisible( bool showToolTabs )
 #if( InterSpec_PHONE_ROTATE_FOR_TABS )
     m_referencePhotopeakLines->setNarrowPhoneLayout( phone );
     tabTitle = phone ? WString(): WString::tr(GammaLinesTabTitleKey);
-    WMenuItem *refPhotoTab = m_toolsTabs->addTab( m_referencePhotopeakLines, tabTitle, TabLoadPolicy );
+    WMenuItem *refPhotoTab = m_toolsTabs->addTab( std::move(refLines), tabTitle, TabLoadPolicy );
     if( phone )
       refPhotoTab->setIcon( "InterSpec_resources/images/reflines.svg" );
 #else
-    m_toolsTabs->addTab( m_referencePhotopeakLines, WString::tr(GammaLinesTabTitleKey), TabLoadPolicy );
+    m_toolsTabs->addTab( std::move(refLines), WString::tr(GammaLinesTabTitleKey), TabLoadPolicy );
 #endif
 //   WString tooltip = WString::tr("app-tab-tt-ref-photopeak");
-//      HelpSystem::attachToolTipOn( refPhotoTab, tooltip, showToolTips, HelpSystem::ToolTipPosition::Top );
+//      HelpSystem::attachToolTipOn( refPhotoTab, tooltip, showToolTips );
       
     m_toolsTabs->currentChanged().connect( this, &InterSpec::handleToolTabChanged );
     
@@ -6860,34 +7994,34 @@ void InterSpec::setToolTabsVisible( bool showToolTabs )
       m_energyCalTool->setWideLayout();
       
     tabTitle = phone ? WString() : WString::tr(CalibrationTabTitleKey);
-    WMenuItem *energyCalTab = m_toolsTabs->addTab( m_energyCalTool, tabTitle, TabLoadPolicy );
+    WMenuItem *energyCalTab = m_toolsTabs->addTab( removeChild( m_energyCalTool.get() ), tabTitle, TabLoadPolicy );
     if( phone )
       energyCalTab->setIcon( "InterSpec_resources/images/calibrate.svg" );
 #else
     m_energyCalTool->setWideLayout();
-    m_toolsTabs->addTab( m_energyCalTool, WString::tr(CalibrationTabTitleKey), TabLoadPolicy );
+    m_toolsTabs->addTab( removeChild( m_energyCalTool.get() ), WString::tr(CalibrationTabTitleKey), TabLoadPolicy );
 #endif
     
 //  WString tooltip = WString::tr("app-tab-tt-energy-cal");
-//  HelpSystem::attachToolTipOn( energyCalTab, tooltip, showToolTips, HelpSystem::ToolTipPosition::Top );
+//  HelpSystem::attachToolTipOn( energyCalTab, tooltip, showToolTips );
     
     m_toolsLayout = new WGridLayout();
     m_toolsLayout->setContentsMargins( 0, 0, 0, 0 );
     m_toolsLayout->setVerticalSpacing( 0 );
     m_toolsLayout->setHorizontalSpacing( 0 );
-    m_toolsLayout->addWidget( m_toolsTabs, 0, 0 );
-    
+    m_toolsLayout->addWidget( std::unique_ptr<WWidget>(m_toolsTabs), 0, 0 );
+
     int row = 0;
     if( m_menuDiv )
-      m_layout->addWidget( m_menuDiv,  row++, 0 );
-    
-    m_layout->addWidget( m_charts, row, 0 );
+      m_layout->addWidget( std::unique_ptr<WWidget>(m_menuDiv), row++, 0 );
+
+    m_layout->addWidget( std::unique_ptr<WWidget>(m_charts), row, 0 );
     m_layout->setRowResizable( row, true );
     m_layout->setRowStretch( row, 1 );
     
     m_layout->setVerticalSpacing( layoutVertSpacing );
     if( m_menuDiv && !m_menuDiv->isHidden() )  //get rid of a small amount of space between the menu bar and the chart
-      m_charts->setMargin( -layoutVertSpacing, Wt::Top );
+      m_charts->setMargin( -layoutVertSpacing, Wt::Side::Top );
     
 #if( OPTIMIZE_D3TimeChart_HIDDEN_LOAD )
     // With out this next line the time chart wont show if we hide tool tabs, and then show
@@ -6895,14 +8029,14 @@ void InterSpec::setToolTabsVisible( bool showToolTabs )
     //  of the DOM, and references lost.  Maybe.
     m_timeSeries->refreshJs();
 #endif
-    
+
     //Without using the wrapper below, the tabs widget will change height, even
     //  if it is explicitly set, when different tabs are clicked (unless a
     //  manual resize is performed by the user first)
     //m_layout->addLayout( toolsLayout,   ++row, 0 );
 #if( InterSpec_PHONE_ROTATE_FOR_TABS )
     WContainerWidget *toolsWrapper = new ToolTabContentWrapper( this );
-    toolsWrapper->setLayout( m_toolsLayout );
+    toolsWrapper->setLayout( std::unique_ptr<WLayout>(m_toolsLayout) );
     if( (m_toolsTabsContentHeight <= 100)  //No height set yet (e.g., app is just loading), or user made way to small
        || (m_renderedHeight < 100)         //App is loading
        || ((m_renderedHeight > 0) && (m_toolsTabsContentHeight > (m_renderedHeight/2))) ) //No more than half the screen
@@ -6925,24 +8059,33 @@ void InterSpec::setToolTabsVisible( bool showToolTabs )
     toolsWrapper->setHeight( 245 );
 #endif
     
-    m_layout->addWidget( toolsWrapper, ++row, 0 );
+    m_layout->addWidget( std::unique_ptr<WWidget>(toolsWrapper), ++row, 0 );
     m_layout->setRowStretch( row, 0 );
-    
+
+#if( USE_LLM_INTERFACE )
+    if( llmSidePanel )
+      addLlmSidePanelToLayout( std::move(llmSidePanel) );
+#endif
+
+    std::unique_ptr<WWidget> nuclide_search_widget;
     if( m_nuclideSearchWindow )
     {
       m_nuclideSearch->clearSearchEnergiesOnClient();
-      m_nuclideSearchWindow->stretcher()->removeWidget( m_nuclideSearch );
-      delete m_nuclideSearchWindow;
-      m_nuclideSearchWindow = 0;
+      nuclide_search_widget = m_nuclideSearchWindow->stretcher()->removeWidget( m_nuclideSearch.get() );
+      AuxWindow::deleteAuxWindow( m_nuclideSearchWindow.get() );
+      assert( !m_nuclideSearchWindow );
     }//if( m_nuclideSearchWindow )
-    
+
+    if( !nuclide_search_widget )
+      nuclide_search_widget = removeChild( m_nuclideSearch.get() );
+    assert( nuclide_search_widget );
+
     assert( !m_nuclideSearchContainer );
-    
+
     m_nuclideSearchContainer = new WContainerWidget();
-    WGridLayout *isoSearchLayout = new WGridLayout();
-    m_nuclideSearchContainer->setLayout( isoSearchLayout );
+    WGridLayout *isoSearchLayout = m_nuclideSearchContainer->setLayout( std::make_unique<WGridLayout>() );
     isoSearchLayout->setContentsMargins( 0, 0, 0, 0 );
-    isoSearchLayout->addWidget( m_nuclideSearch, 0, 0 );
+    isoSearchLayout->addWidget( std::move(nuclide_search_widget), 0, 0 );
     m_nuclideSearchContainer->setMargin( 0 );
     m_nuclideSearchContainer->setPadding( 0 );
     isoSearchLayout->setRowStretch( 0, 1 );
@@ -6951,28 +8094,59 @@ void InterSpec::setToolTabsVisible( bool showToolTabs )
 #if( InterSpec_PHONE_ROTATE_FOR_TABS )
     m_nuclideSearch->setNarrowPhoneLayout( phone );
     tabTitle = phone ? WString() : WString::tr(NuclideSearchTabTitleKey);
-    WMenuItem *nuclideTab = m_toolsTabs->addTab( m_nuclideSearchContainer, tabTitle, TabLoadPolicy );
+    WMenuItem *nuclideTab = m_toolsTabs->addTab( std::unique_ptr<WWidget>(m_nuclideSearchContainer), tabTitle, TabLoadPolicy );
     if( phone )
       nuclideTab->setIcon( "InterSpec_resources/images/magnifier_black.svg" );
 #else
-    m_toolsTabs->addTab( m_nuclideSearchContainer, WString::tr(NuclideSearchTabTitleKey), TabLoadPolicy );
+    m_toolsTabs->addTab( std::unique_ptr<WWidget>(m_nuclideSearchContainer), WString::tr(NuclideSearchTabTitleKey), TabLoadPolicy );
 #endif
 //  WString tooltip = WString::tr("app-tab-tt-nuc-search");
-//  HelpSystem::attachToolTipOn( nuclideTab, tooltip, showToolTips, HelpSystem::ToolTipPosition::Top );
+//  HelpSystem::attachToolTipOn( nuclideTab, tooltip, showToolTips );
     
-#if( USE_TERMINAL_WIDGET || USE_REL_ACT_TOOL )
-    // Handle when the user closes the tab for the Math/Command terminal and the Manual Relative
-    //  Activity tool
-    m_toolsTabs->tabClosed().connect( boost::bind( &InterSpec::handleToolTabClosed, this, boost::placeholders::_1 ) );
+#if( USE_TERMINAL_WIDGET || USE_REL_ACT_TOOL || USE_LLM_INTERFACE )
+    // Handle when the user closes the tab for the Math/Command terminal, the Manual Relative
+    //  Activity tool, or the LLM Assistant
+    m_toolsTabs->tabClosed().connect( this, [this]( const int a1 ){ handleToolTabClosed( a1 ); } );
+#endif
+
+#if( USE_TERMINAL_WIDGET )
+    // If terminal was open before hiding tabs, re-add it to the new tab widget.
+    //  When tabs are hidden m_terminal lives in m_terminalWindow's stretcher; take it back.
+    if( m_terminal )
+    {
+      std::unique_ptr<WWidget> terminal_widget;
+      if( m_terminalWindow )
+      {
+        terminal_widget = m_terminalWindow->stretcher()->removeWidget( m_terminal.get() );
+        AuxWindow::deleteAuxWindow( m_terminalWindow.get() );
+      }else
+      {
+        terminal_widget = removeChild( m_terminal.get() );
+      }
+      assert( terminal_widget );
+      WMenuItem *termTab = m_toolsTabs->addTab( std::move(terminal_widget),
+                                                 WString::tr(TerminalTabTitleKey), TabLoadPolicy );
+      termTab->setCloseable( true );
+    }
 #endif
     
+#if( USE_LLM_INTERFACE )
+    // If the assistant was showing in its own window (no tab strip), dock it back into the strip;
+    //  except on phones, where the tab strip is too short for a conversation, so it stays a
+    //  full-screen window - but if the phone was rotated to portrait with the assistant docked
+    //  beside the charts, it stays docked, now in the tab strip.  On desktop, the side panel stays.
+    const bool llmMovedFromSidePanel = (m_llmTool && isPhone() && m_llmSidePanel);
+    if( llmMovedFromSidePanel || (m_llmTool && !isPhone() && m_llmToolWindow) )
+      addLlmToolTab( detachLlmTool(), llmMovedFromSidePanel );
+#endif
+
 #if( InterSpec_PHONE_ROTATE_FOR_TABS )
     // If `m_currentToolsTab` is for `m_peakInfoDisplay`, and the floating peak info display
     //  window was showing when the user toggled to show tool tabs, then we get an exception:
     //    "Uncaught exception in event loop: 'WContainerWidget: error parsing: undefined'."
     //  Just switching to a different tab seems to fix this.  I dont really know why it happens.
-    if( wasShowingPeakManager && (m_currentToolsTab == m_toolsTabs->indexOf(m_peakInfoDisplay)) )
-      m_currentToolsTab = m_toolsTabs->indexOf(m_referencePhotopeakLines);
+    if( wasShowingPeakManager && (m_currentToolsTab == m_toolsTabs->indexOf(m_peakInfoDisplay.get())) )
+      m_currentToolsTab = m_toolsTabs->indexOf(m_referencePhotopeakLines.get());
        
     if( (m_currentToolsTab >= 0) && (m_currentToolsTab < m_toolsTabs->count()) )
     {
@@ -6981,52 +8155,76 @@ void InterSpec::setToolTabsVisible( bool showToolTabs )
     {
       //These next `setCurrentWidget(...)` lines will cause `handleToolTabChanged(...)` to be called
       if( phone || wasShowingPeakManager )
-        m_toolsTabs->setCurrentWidget( m_referencePhotopeakLines );
+        m_toolsTabs->setCurrentWidget( m_referencePhotopeakLines.get() );
       else
-        m_toolsTabs->setCurrentWidget( m_peakInfoDisplay );
+        m_toolsTabs->setCurrentWidget( m_peakInfoDisplay.get() );
     }
 #else
     //Make sure the current tab is the peak info display
-    m_toolsTabs->setCurrentWidget( m_peakInfoDisplay );
+    m_toolsTabs->setCurrentWidget( m_peakInfoDisplay.get() );
 #endif
-    
+
+#if( USE_LLM_INTERFACE )
+    // The user was just using the assistant, so keep it showing.
+    if( llmMovedFromSidePanel && m_llmTool )
+      m_toolsTabs->setCurrentWidget( m_llmTool.get() );
+#endif
+
     if( m_referencePhotopeakLines && refNucXmlState.size() )
       m_referencePhotopeakLines->deSerialize( refNucXmlState );
   }else
   {
     //We are hiding the tool tabs
-    m_layout->removeWidget( m_charts );
-    
+    m_layout->removeWidget( m_charts ).release();
+
     if( m_menuDiv )
-      m_layout->removeWidget( m_menuDiv );
-    m_toolsTabs->removeTab( m_peakInfoDisplay );
-    m_toolsTabs->removeTab( m_energyCalTool );
+      m_layout->removeWidget( m_menuDiv ).release();
+
+    addChild( safeRemoveTab( m_toolsTabs, m_peakInfoDisplay.get(), false ) );
+    addChild( safeRemoveTab( m_toolsTabs, m_energyCalTool.get(), false ) );
 
 #if( USE_REL_ACT_TOOL )
+    // Dont call handleRelActManualClose/handleRelActAutoClose during hide path — the Wt4
+    //  removeTab bug causes use-after-free if we try to delete tab contents here. Instead,
+    //  just re-enable menu items and let WTabWidget destruction clean up the widgets.
     if( m_relActManualGui )
     {
-      if( !m_relActManualWindow )
-        m_toolsTabs->removeTab( m_energyCalTool );
-      handleRelActManualClose();
+      if( !m_relActManualWindow && m_toolsTabs->indexOf(m_energyCalTool.get()) >= 0 )
+        addChild( safeRemoveTab( m_toolsTabs, m_energyCalTool.get(), false ) );
+      if( m_relActManualWindow )
+        handleRelActManualClose();
+      else if( m_relActManualMenuItem )
+        m_relActManualMenuItem->enable();
     }//if( m_relActManualGui )
-    
+
     if( m_relActAutoGui )
-      handleRelActAutoClose();
+      handleRelActAutoClose();  // Uses AuxWindow::deleteAuxWindow, not removeTab — safe
 #endif
-    
+
 #if( USE_TERMINAL_WIDGET )
     if( m_terminal )
     {
-      if( !m_terminalWindow )
-        m_toolsTabs->removeTab( m_terminal );
-      handleTerminalWindowClose();
+      safeRemoveTab( m_toolsTabs, m_terminal.get(), false );
+      if( m_terminalMenuItem )
+        m_terminalMenuItem->enable();
     }
 #endif
-    
+
+#if( USE_LLM_INTERFACE )
+    // If the assistant is in a tab, it moves beside the charts (once the new layout is made below),
+    //  so the conversation stays in view; on phones this is the user, having docked the assistant,
+    //  rotating to landscape.  It must be taken out now, else m_toolsTabs (and with it m_llmTool) is
+    //  destroyed by the setLayout() below.
+    std::unique_ptr<WWidget> llmToolFromTab;
+    if( m_llmTool && (m_toolsTabs->indexOf(m_llmTool.get()) >= 0) )
+      llmToolFromTab = safeRemoveTab( m_toolsTabs, m_llmTool.get(), false );
+#endif
+
     m_nuclideSearch->clearSearchEnergiesOnClient();
-    m_nuclideSearchContainer->layout()->removeWidget( m_nuclideSearch );
-    m_toolsTabs->removeTab( m_nuclideSearchContainer );
-    delete m_nuclideSearchContainer;
+    // Re-park m_nuclideSearch as a WObject child of InterSpec before destroying the container.
+    addChild( m_nuclideSearchContainer->layout()->removeWidget( m_nuclideSearch.get() ) );
+    // removeTab returns unique_ptr which deletes m_nuclideSearchContainer
+    safeRemoveTab( m_toolsTabs, m_nuclideSearchContainer, false );
     m_nuclideSearchContainer = nullptr;
     
     
@@ -7035,13 +8233,14 @@ void InterSpec::setToolTabsVisible( bool showToolTabs )
     if( m_referencePhotopeakLines )
     {
       m_referencePhotopeakLines->clearAllLines();
-      delete m_referencePhotopeakLines;
-      m_referencePhotopeakLines = nullptr;
+      assert( m_referencePhotopeakLines->parent() );
+      m_referencePhotopeakLines->removeFromParent();
+      assert( !m_referencePhotopeakLines );
     }
-    
+
     if( m_referencePhotopeakLinesWindow )
-      delete m_referencePhotopeakLinesWindow;
-    m_referencePhotopeakLinesWindow = nullptr;
+      AuxWindow::deleteAuxWindow( m_referencePhotopeakLinesWindow.get() );
+    assert( !m_referencePhotopeakLinesWindow );
     
     if( !refNucXmlState.empty() )
     {
@@ -7053,23 +8252,27 @@ void InterSpec::setToolTabsVisible( bool showToolTabs )
     }//if( !refNucXmlState.empty() )
     
     m_toolsLayout = nullptr;
-    
-    m_layout->clear();
-    
+
+    // No need to call clear() - setLayout(unique_ptr) below will destroy the old layout
+
     //We have to completely replace m_layout or else the vertical spacing
-    //  changes wont quite trigger.  Prob a Wt bug, so should investigate again
-    //  if we ever upgrade Wt.
-    //delete m_layout;
-    m_layout = new WGridLayout();
+    //  changes wont quite trigger.  In Wt4, setLayout(unique_ptr) handles cleanup.
+    m_layout = setLayout( std::make_unique<WGridLayout>() );
     m_layout->setContentsMargins( 0, 0, 0, 0 );
     m_layout->setHorizontalSpacing( 0 );
-    setLayout( m_layout );
-    
+
     int row = -1;
     if( m_menuDiv )
-      m_layout->addWidget( m_menuDiv, ++row, 0 );
-    m_layout->addWidget( m_charts, ++row, 0 );
+      m_layout->addWidget( std::unique_ptr<WWidget>(m_menuDiv), ++row, 0 );
+    m_layout->addWidget( std::unique_ptr<WWidget>(m_charts), ++row, 0 );
     m_layout->setRowStretch( row, 1 );
+
+#if( USE_LLM_INTERFACE )
+    if( llmSidePanel )
+      addLlmSidePanelToLayout( std::move(llmSidePanel) );
+    else if( llmToolFromTab )
+      showLlmToolInSidePanel( std::move(llmToolFromTab) );
+#endif
   }//if( showToolTabs ) / else
   
   
@@ -7130,7 +8333,7 @@ void InterSpec::setToolTabsVisible( bool showToolTabs )
   m_spectrum->scheduleUpdateSecondData();
   
   m_timeSeries->scheduleRenderAll();
-  
+
   // If we call `displayFeatureMarkerWindow(true);`, we'll get a JS exception - rather than
   //  figure this out, we'll just not re-open it.
   //if( showingFeatureMarkers )
@@ -7150,9 +8353,9 @@ void InterSpec::addViewMenu( WWidget *parent )
   
   if( menuDiv )
   {
-    WPushButton *button = new WPushButton( WString::tr("app-menu-view"), menuDiv );
+    WPushButton *button = menuDiv->addNew<WPushButton>( WString::tr("app-menu-view") );
     button->addStyleClass( "MenuLabel" );
-    m_displayOptionsPopupDiv = new PopupDivMenu( button, PopupDivMenu::AppLevelMenu );
+    m_displayOptionsPopupDiv = makeAppLevelMenu( button );
   }else
   {
     m_displayOptionsPopupDiv = parentMenu->addPopupMenuItem( WString::tr("app-menu-view") );
@@ -7162,8 +8365,8 @@ void InterSpec::addViewMenu( WWidget *parent )
                                                       "InterSpec_resources/images/dock_small.png" );
   m_toolTabsVisibleItems[1] = m_displayOptionsPopupDiv->addMenuItem( WString::tr("app-mi-view-hide-tabs"),
                                                     "InterSpec_resources/images/undock_small.png" );
-  m_toolTabsVisibleItems[0]->triggered().connect( boost::bind( &InterSpec::setToolTabsVisible, this, true ) );
-  m_toolTabsVisibleItems[1]->triggered().connect( boost::bind( &InterSpec::setToolTabsVisible, this, false ) );
+  m_toolTabsVisibleItems[0]->triggered().connect( this, [this](){ setToolTabsVisible( true ); } );
+  m_toolTabsVisibleItems[1]->triggered().connect( this, [this](){ setToolTabsVisible( false ); } );
 
   if( isPhone() )
   {
@@ -7175,7 +8378,7 @@ void InterSpec::addViewMenu( WWidget *parent )
   
   m_displayOptionsPopupDiv->addSeparator();
 
-  addDetectorMenu( m_displayOptionsPopupDiv );
+  addDetectorMenu( m_displayOptionsPopupDiv.get() );
   
   m_displayOptionsPopupDiv->addSeparator();
   
@@ -7189,10 +8392,10 @@ void InterSpec::addViewMenu( WWidget *parent )
   m_logYItems[1] = chartmenu->addMenuItem( WString::tr("app-mi-view-liny") );
   m_logYItems[0]->setHidden( logypref );
   m_logYItems[1]->setHidden( !logypref );
-  m_logYItems[0]->triggered().connect( boost::bind( &InterSpec::setLogY, this, true  ) );
-  m_logYItems[1]->triggered().connect( boost::bind( &InterSpec::setLogY, this, false ) );
+  m_logYItems[0]->triggered().connect( this, [this](){ setLogY( true ); } );
+  m_logYItems[1]->triggered().connect( this, [this](){ setLogY( false ); } );
   m_spectrum->setYAxisLog( logypref );
-  m_spectrum->yAxisLogLinChanged().connect( boost::bind(&InterSpec::setLogY, this, boost::placeholders::_1) );
+  m_spectrum->yAxisLogLinChanged().connect( this, [this]( const bool v ){ setLogY( v ); } );
   m_preferences->addCallbackWhenChanged( "LogY", this, &InterSpec::setLogY );
   
   const bool verticleLines = UserPreferences::preferenceValue<bool>( "ShowVerticalGridlines", this );
@@ -7200,8 +8403,8 @@ void InterSpec::addViewMenu( WWidget *parent )
                                           "InterSpec_resources/images/sc_togglegridvertical.png");
   m_verticalLinesItems[1] = chartmenu->addMenuItem( WString::tr("app-mi-view-hide-vert"),
                                           "InterSpec_resources/images/sc_togglegridvertical.png");
-  m_verticalLinesItems[0]->triggered().connect( boost::bind( &InterSpec::setVerticalLines, this, true ) );
-  m_verticalLinesItems[1]->triggered().connect( boost::bind( &InterSpec::setVerticalLines, this, false ) );
+  m_verticalLinesItems[0]->triggered().connect( this, [this](){ setVerticalLines( true ); } );
+  m_verticalLinesItems[1]->triggered().connect( this, [this](){ setVerticalLines( false ); } );
   m_verticalLinesItems[0]->setHidden( verticleLines );
   m_verticalLinesItems[1]->setHidden( !verticleLines );
   m_spectrum->showVerticalLines( verticleLines );
@@ -7213,8 +8416,8 @@ void InterSpec::addViewMenu( WWidget *parent )
                                           "InterSpec_resources/images/sc_togglegridhorizontal.png");
   m_horizantalLinesItems[1] = chartmenu->addMenuItem( WString::tr("app-mi-view-hide-horz"),
                                           "InterSpec_resources/images/sc_togglegridhorizontal.png");
-  m_horizantalLinesItems[0]->triggered().connect( boost::bind( &InterSpec::setHorizantalLines, this, true ) );
-  m_horizantalLinesItems[1]->triggered().connect( boost::bind( &InterSpec::setHorizantalLines, this, false ) );
+  m_horizantalLinesItems[0]->triggered().connect( this, [this](){ setHorizantalLines( true ); } );
+  m_horizantalLinesItems[1]->triggered().connect( this, [this](){ setHorizantalLines( false ); } );
   m_horizantalLinesItems[0]->setHidden( horizontalLines );
   m_horizantalLinesItems[1]->setHidden( !horizontalLines );
   m_spectrum->showHorizontalLines( horizontalLines );
@@ -7231,8 +8434,8 @@ void InterSpec::addViewMenu( WWidget *parent )
     m_spectrum->setCompactAxis( makeCompact );
     m_compactXAxisItems[0] = chartmenu->addMenuItem( WString::tr("app-mi-view-compact-x"), "");
     m_compactXAxisItems[1] = chartmenu->addMenuItem( WString::tr("app-mi-view-normal-x"), "");
-    m_compactXAxisItems[0]->triggered().connect( boost::bind( &InterSpec::setXAxisCompact, this, true ) );
-    m_compactXAxisItems[1]->triggered().connect( boost::bind( &InterSpec::setXAxisCompact, this, false ) );
+    m_compactXAxisItems[0]->triggered().connect( this, [this](){ setXAxisCompact( true ); } );
+    m_compactXAxisItems[1]->triggered().connect( this, [this](){ setXAxisCompact( false ); } );
     m_compactXAxisItems[0]->setHidden( makeCompact );
     m_compactXAxisItems[1]->setHidden( !makeCompact );
     m_preferences->addCallbackWhenChanged( "CompactXAxis", this, &InterSpec::setXAxisCompact );
@@ -7259,31 +8462,57 @@ void InterSpec::addViewMenu( WWidget *parent )
   m_spectrum->legendDisabled().connect( item, &PopupDivMenuItem::show );
   m_spectrum->legendEnabled().connect( item,  &PopupDivMenuItem::hide );
   
-  item->triggered().connect( boost::bind( &D3SpectrumDisplayDiv::enableLegend, m_spectrum ) );
+  item->triggered().connect( this, [this](){ m_spectrum->enableLegend(); } );
   
   item->hide(); //we are already showing the legend
   
-  addPeakLabelSubMenu( m_displayOptionsPopupDiv ); //add Peak menu
+  // If the legend labels spectra by their titles (or file names and sample numbers), or as "Foreground", etc
+  const bool legendTitles = UserPreferences::preferenceValue<bool>( "LegendShowsTitles", this );
+  m_legendTitlesItems[0] = chartmenu->addMenuItem( WString::tr("app-mi-view-leg-titles"), "" );
+  m_legendTitlesItems[1] = chartmenu->addMenuItem( WString::tr("app-mi-view-leg-types"), "" );
+  m_legendTitlesItems[0]->triggered().connect( this, [this](){ setLegendShowsTitles( true, true ); } );
+  m_legendTitlesItems[1]->triggered().connect( this, [this](){ setLegendShowsTitles( false, true ); } );
+  m_legendTitlesItems[0]->setHidden( legendTitles );
+  m_legendTitlesItems[1]->setHidden( !legendTitles );
+  m_spectrum->setLegendShowsTitles( legendTitles );
+  m_spectrum->legendShowsTitlesChanged().connect( this, [this]( const bool v ){ setLegendShowsTitles( v, true ); } );
+  m_preferences->addCallbackWhenChanged( "LegendShowsTitles", this,
+                                         [this]( const bool v ){ setLegendShowsTitles( v, false ); } );
+  
+  // A compact legend has one line per spectrum, with the details shown on hover
+  const bool compactLegend = UserPreferences::preferenceValue<bool>( "CompactLegend", this );
+  m_compactLegendItems[0] = chartmenu->addMenuItem( WString::tr("app-mi-view-leg-compact"), "" );
+  m_compactLegendItems[1] = chartmenu->addMenuItem( WString::tr("app-mi-view-leg-full"), "" );
+  m_compactLegendItems[0]->triggered().connect( this, [this](){ setCompactLegend( true, true ); } );
+  m_compactLegendItems[1]->triggered().connect( this, [this](){ setCompactLegend( false, true ); } );
+  m_compactLegendItems[0]->setHidden( compactLegend );
+  m_compactLegendItems[1]->setHidden( !compactLegend );
+  m_spectrum->setCompactLegend( compactLegend );
+  m_spectrum->compactLegendChanged().connect( this, [this]( const bool v ){ setCompactLegend( v, true ); } );
+  m_preferences->addCallbackWhenChanged( "CompactLegend", this,
+                                         [this]( const bool v ){ setCompactLegend( v, false ); } );
+  
+  addPeakLabelSubMenu( m_displayOptionsPopupDiv.get() ); //add Peak menu
   
   const bool showSlider = UserPreferences::preferenceValue<bool>( "ShowXAxisSlider", this );
   m_showXAxisSliderItems[0] = m_displayOptionsPopupDiv->addMenuItem( WString::tr("app-mi-view-show-slider"), "");
   m_showXAxisSliderItems[1] = m_displayOptionsPopupDiv->addMenuItem( WString::tr("app-mi-view-hide-slider"), "");
-  m_showXAxisSliderItems[0]->triggered().connect( boost::bind( &InterSpec::setXAxisSlider, this, true, true ) );
-  m_showXAxisSliderItems[1]->triggered().connect( boost::bind( &InterSpec::setXAxisSlider, this, false, true ) );
+  m_showXAxisSliderItems[0]->triggered().connect( this, [this](){ setXAxisSlider( true, true ); } );
+  m_showXAxisSliderItems[1]->triggered().connect( this, [this](){ setXAxisSlider( false, true ); } );
   m_showXAxisSliderItems[0]->setHidden( showSlider );
   m_showXAxisSliderItems[1]->setHidden( !showSlider );
-  
+
   m_spectrum->showXAxisSliderChart( showSlider );
-  m_spectrum->xAxisSliderShown().connect( boost::bind(&InterSpec::setXAxisSlider, this, boost::placeholders::_1, true) );
-  m_preferences->addCallbackWhenChanged( "ShowXAxisSlider", boost::bind( &InterSpec::setXAxisSlider, this, boost::placeholders::_1, false) );
+  m_spectrum->xAxisSliderShown().connect( this, [this]( const bool v ){ setXAxisSlider( v, true ); } );
+  m_preferences->addCallbackWhenChanged( "ShowXAxisSlider", [this]( const bool v ){ setXAxisSlider( v, false ); } );
   
   const bool showScalers = UserPreferences::preferenceValue<bool>( "ShowYAxisScalers", this );
   m_spectrum->showYAxisScalers( showScalers );
   
   m_showYAxisScalerItems[0] = m_displayOptionsPopupDiv->addMenuItem( WString::tr("app-mi-view-show-scaler"), "");
   m_showYAxisScalerItems[1] = m_displayOptionsPopupDiv->addMenuItem( WString::tr("app-mi-view-hide-scaler"), "");
-  m_showYAxisScalerItems[0]->triggered().connect( boost::bind( &InterSpec::setShowYAxisScalers, this, true ) );
-  m_showYAxisScalerItems[1]->triggered().connect( boost::bind( &InterSpec::setShowYAxisScalers, this, false ) );
+  m_showYAxisScalerItems[0]->triggered().connect( this, [this](){ setShowYAxisScalers( true ); } );
+  m_showYAxisScalerItems[1]->triggered().connect( this, [this](){ setShowYAxisScalers( false ); } );
   m_showYAxisScalerItems[0]->setHidden( showScalers );
   m_showYAxisScalerItems[1]->setHidden( !showScalers );
   m_preferences->addCallbackWhenChanged( "ShowYAxisScalers", this, &InterSpec::setShowYAxisScalers );
@@ -7292,8 +8521,8 @@ void InterSpec::addViewMenu( WWidget *parent )
   
   m_backgroundSubItems[0] = m_displayOptionsPopupDiv->addMenuItem( WString::tr("app-mi-view-back-sub") );
   m_backgroundSubItems[1] = m_displayOptionsPopupDiv->addMenuItem( WString::tr("app-mi-view-back-unsub") );
-  m_backgroundSubItems[0]->triggered().connect( boost::bind( &InterSpec::setBackgroundSub, this, true ) );
-  m_backgroundSubItems[1]->triggered().connect( boost::bind( &InterSpec::setBackgroundSub, this, false ) );
+  m_backgroundSubItems[0]->triggered().connect( this, [this](){ setBackgroundSub( true ); } );
+  m_backgroundSubItems[1]->triggered().connect( this, [this](){ setBackgroundSub( false ); } );
   m_backgroundSubItems[0]->disable();
   m_backgroundSubItems[1]->hide();
   
@@ -7306,8 +8535,7 @@ void InterSpec::addViewMenu( WWidget *parent )
 #if( USE_GOOGLE_MAP || USE_LEAFLET_MAP )
   m_mapMenuItem = m_displayOptionsPopupDiv->addMenuItem( WString::tr("app-mi-view-map"),
                                                       "InterSpec_resources/images/map_small.png" );
-  m_mapMenuItem->triggered().connect( boost::bind( &InterSpec::createMapWindow, this, 
-                                                  SpecUtils::SpectrumType::Foreground, false ) );
+  m_mapMenuItem->triggered().connect( this, [this](){ createMapWindow( SpecUtils::SpectrumType::Foreground, false ); } );
   m_mapMenuItem->disable();
   HelpSystem::attachToolTipOn( m_mapMenuItem, WString::tr("app-mi-tt-view-map"), showToolTips );
 #endif
@@ -7325,7 +8553,7 @@ void InterSpec::addViewMenu( WWidget *parent )
    
     if( dummyItem->anchor() )
     {
-      WServer::instance()->schedule( 100, wApp->sessionId(), [dummyItem](){
+      WServer::instance()->schedule( std::chrono::milliseconds(100), wApp->sessionId(), [dummyItem](){
         const string jsclick = "try{document.getElementById('"+ dummyItem->anchor()->id() + "').click();}catch(e){}";
         wApp->doJavaScript( jsclick );
         wApp->triggerUpdate();
@@ -7340,20 +8568,29 @@ void InterSpec::addViewMenu( WWidget *parent )
   
 #if( USE_SEARCH_MODE_3D_CHART )
   m_searchMode3DChart = m_displayOptionsPopupDiv->addMenuItem( WString::tr("app-mi-view-3d"),"" );
-  m_searchMode3DChart->triggered().connect( boost::bind( &InterSpec::create3DSearchModeChart, this ) );
+  m_searchMode3DChart->triggered().connect( this, [this](){ create3DSearchModeChart(); } );
   m_searchMode3DChart->disable();
   HelpSystem::attachToolTipOn( m_searchMode3DChart, WString::tr("app-mi-tt-view-3d"), showToolTips );
 #endif
   
   m_showRiidResults = m_displayOptionsPopupDiv->addMenuItem( WString::tr("app-mi-view-rid"),"" );
-  m_showRiidResults->triggered().connect( boost::bind( &InterSpec::showRiidResults, this, SpecUtils::SpectrumType::Foreground ) );
+  m_showRiidResults->triggered().connect( this, [this](){ showRiidResults( SpecUtils::SpectrumType::Foreground ); } );
   HelpSystem::attachToolTipOn( m_showRiidResults, WString::tr("app-mi-tt-view-rid"), showToolTips );
   m_showRiidResults->disable();
   
   m_showMultimedia = m_displayOptionsPopupDiv->addMenuItem( WString::tr("app-mi-view-img"),"" );
-  m_showMultimedia->triggered().connect( boost::bind( &InterSpec::showMultimedia, this, SpecUtils::SpectrumType::Foreground ) );
+  m_showMultimedia->triggered().connect( this, [this](){ showMultimedia( SpecUtils::SpectrumType::Foreground ); } );
   HelpSystem::attachToolTipOn( m_showMultimedia, WString::tr("app-mi-tt-view-img"), showToolTips );
   m_showMultimedia->disable();
+
+  PopupDivMenuItem *fileMetaItem = m_displayOptionsPopupDiv->addMenuItem( WString::tr("app-mi-view-file-meta"), "" );
+  fileMetaItem->triggered().connect( this, [this](){ showFileMetaInfoTool( SpecUtils::SpectrumType::Foreground ); } );
+  HelpSystem::attachToolTipOn( fileMetaItem, WString::tr("app-mi-tt-view-file-meta"), showToolTips );
+  fileMetaItem->setDisabled( !m_dataMeasurement );
+  displayedSpectrumChanged().connect( fileMetaItem, [this,fileMetaItem]( SpecUtils::SpectrumType,
+                                     std::shared_ptr<SpecMeas>, std::set<int>, std::vector<std::string> ){
+    fileMetaItem->setDisabled( !m_dataMeasurement );
+  } );
   
   m_featureMarkerMenuItem = m_displayOptionsPopupDiv->addMenuItem( WString::tr("app-mi-view-feature-markers"), "", true );
   HelpSystem::attachToolTipOn( m_featureMarkerMenuItem, WString::tr("app-mi-tt-view-feature-markers"),
@@ -7375,20 +8612,19 @@ void InterSpec::addViewMenu( WWidget *parent )
     };
     m_undo->addUndoRedoStep( toggle_kin_ref, toggle_kin_ref, "Toggle dynamic Reference Lines" );
   };
-  m_dynamicRefLineEnableMenuItem->triggered().connect( std::bind([=](){
+  m_dynamicRefLineEnableMenuItem->triggered().connect( this, [this,undo_redo_enable_kin_ref](){
     UserPreferences::setPreferenceValue<bool>("DynamicRefLine", true, this);
     undo_redo_enable_kin_ref();
-  }) );
-  m_dynamicRefLineDisableMenuItem->triggered().connect( std::bind([=](){
+  } );
+  m_dynamicRefLineDisableMenuItem->triggered().connect( this, [this,undo_redo_enable_kin_ref](){
     UserPreferences::setPreferenceValue<bool>("DynamicRefLine", false, this);
     undo_redo_enable_kin_ref();
-  }) );
+  } );
   m_preferences->addCallbackWhenChanged( "DynamicRefLine",
-    boost::bind( &Wt::WMenuItem::setHidden, m_dynamicRefLineEnableMenuItem, boost::placeholders::_1, Wt::WAnimation() )
+    [this]( const bool v ){ m_dynamicRefLineEnableMenuItem->setHidden( v, Wt::WAnimation() ); }
   );
   m_preferences->addCallbackWhenChanged( "DynamicRefLine",
-    boost::bind( &Wt::WMenuItem::setHidden, m_dynamicRefLineDisableMenuItem,
-                boost::bind(std::logical_not<bool>(), boost::placeholders::_1), Wt::WAnimation() )
+    [this]( const bool v ){ m_dynamicRefLineDisableMenuItem->setHidden( !v, Wt::WAnimation() ); }
   );
   
   
@@ -7399,23 +8635,23 @@ void InterSpec::addViewMenu( WWidget *parent )
 
 #if( BUILD_AS_ELECTRON_APP )
     auto newWindowItem = m_displayOptionsPopupDiv->addMenuItem( WString::tr("app-mi-view-new-win") );
-    newWindowItem->triggered().connect(std::bind([]() {
+    newWindowItem->triggered().connect( this, []() {
       ElectronUtils::send_nodejs_message("NewAppWindow", "");
-      }));
+      } );
 #endif
 
 #if( BUILD_AS_WX_WIDGETS_APP )
     auto newWindowItem = m_displayOptionsPopupDiv->addMenuItem( WString::tr("app-mi-view-new-win") );
-    newWindowItem->triggered().connect(std::bind([]() {
+    newWindowItem->triggered().connect( this, []() {
       wApp->doJavaScript("window.wx.postMessage('NewAppWindow');");
-      }));
+      } );
 #endif
 
     auto browserItem = m_displayOptionsPopupDiv->addMenuItem( WString::tr("app-mi-view-webbrowser") );
 #if( BUILD_AS_ELECTRON_APP )
-    browserItem->triggered().connect(std::bind([]() {
+    browserItem->triggered().connect( this, []() {
       ElectronUtils::send_nodejs_message("OpenInExternalBrowser", "");
-      }));
+      } );
 #endif
 
 #if( BUILD_AS_OSX_APP )
@@ -7431,18 +8667,18 @@ void InterSpec::addViewMenu( WWidget *parent )
     //    after calling the following c++
     //      browserItem->setLink( WLink("http://localhost:port?restore=no&primary=no") );
     //      browserItem->setLinkTarget( AnchorTarget::TargetNewWindow );
-    browserItem->triggered().connect(std::bind([=]() {
+    browserItem->triggered().connect( this, [=]() {
       doJavaScript("console.log('Will try to call back to obj-c');"
         "try{"
         "window.webkit.messageHandlers.interOp.postMessage({\"action\": \"ExternalInstance\"});"
         "}catch(error){"
         "console.warn('Failed to callback to the obj-c: ' + error );"
         "}");
-      }));
+      } );
 #endif //BUILD_AS_OSX_APP
 
 #if( BUILD_AS_WX_WIDGETS_APP )
-    browserItem->triggered().connect(std::bind([=]() {doJavaScript("window.wx.postMessage('OpenInExternalBrowser');"); }));
+    browserItem->triggered().connect( this, [=]() {doJavaScript("window.wx.postMessage('OpenInExternalBrowser');"); } );
 #endif
 
   }//if( useNativeMenu )
@@ -7453,40 +8689,70 @@ void InterSpec::addViewMenu( WWidget *parent )
   if (InterSpecApp::isPrimaryWindowInstance())
   {
     m_displayOptionsPopupDiv->addSeparator();
-    PopupDivMenuItem *fullScreenItem = m_displayOptionsPopupDiv->addMenuItem( WString::tr("app-mi-view-full") );  //F11
+    PopupDivMenuItem *fullScreenItem = m_displayOptionsPopupDiv->addMenuItem( WString::tr("app-mi-view-full") );
+#if( defined(__APPLE__) )
+    fullScreenItem->setNativeAccelerator( "Control+Command+F" );
+#else
+    fullScreenItem->setNativeAccelerator( "F11" );
+#endif
 #if( BUILD_AS_ELECTRON_APP )
     // Note: the triggered() signal a Wt::Signal, which is C++ only, so we cant just hook it up to
     //       javascript for it to run - we have to make the round-trip JS -> C++ -> JS
-    fullScreenItem->triggered().connect(std::bind([] {
-      ElectronUtils::send_nodejs_message("ToggleMaximizeWindow", "");
-    }));
+    fullScreenItem->triggered().connect( this, [] {
+      ElectronUtils::send_nodejs_message("ToggleFullScreen", "");
+    } );
 #else
-    fullScreenItem->triggered().connect(std::bind([] {
+    fullScreenItem->triggered().connect( this, [] {
       wApp->doJavaScript("window.wx.postMessage('ToggleMaximizeWindow');");
-    }));
+    } );
 #endif
   }//if (InterSpecApp::isPrimaryWindowInstance())
 
   m_displayOptionsPopupDiv->addSeparator();
-  PopupDivMenuItem *resetZoomItem = m_displayOptionsPopupDiv->addMenuItem( WString::tr("app-mi-view-act-size") ); //Ctrl+0
-  PopupDivMenuItem *zoomInItem = m_displayOptionsPopupDiv->addMenuItem( WString::tr("app-mi-view-zin") ); //Ctrl+Shift+=
-  PopupDivMenuItem *zoomOutItem = m_displayOptionsPopupDiv->addMenuItem( WString::tr("app-mi-view-zout") ); //Ctrl+-
+  PopupDivMenuItem *resetZoomItem = m_displayOptionsPopupDiv->addMenuItem( WString::tr("app-mi-view-act-size") );
+  PopupDivMenuItem *zoomInItem = m_displayOptionsPopupDiv->addMenuItem( WString::tr("app-mi-view-zin") );
+  PopupDivMenuItem *zoomOutItem = m_displayOptionsPopupDiv->addMenuItem( WString::tr("app-mi-view-zout") );
+  resetZoomItem->setNativeAccelerator( "CmdOrCtrl+0" );
+  zoomInItem->setNativeAccelerator( "CmdOrCtrl+Plus" );
+  zoomOutItem->setNativeAccelerator( "CmdOrCtrl+-" );
 
-  LOAD_JAVASCRIPT(wApp, "js/AppHtmlMenu.js", "AppHtmlMenu", wtjsResetPageZoom);
-  LOAD_JAVASCRIPT(wApp, "js/AppHtmlMenu.js", "AppHtmlMenu", wtjsIncreasePageZoom);
-  LOAD_JAVASCRIPT(wApp, "js/AppHtmlMenu.js", "AppHtmlMenu", wtjsDecreasePageZoom);
+  LOAD_JAVASCRIPT(wApp, "src/js_inline/AppHtmlMenu.js", "AppHtmlMenu", wtjsResetPageZoom);
+  LOAD_JAVASCRIPT(wApp, "src/js_inline/AppHtmlMenu.js", "AppHtmlMenu", wtjsIncreasePageZoom);
+  LOAD_JAVASCRIPT(wApp, "src/js_inline/AppHtmlMenu.js", "AppHtmlMenu", wtjsDecreasePageZoom);
   
-  resetZoomItem->triggered().connect( std::bind( []{
-    wApp->doJavaScript( "Wt.WT.ResetPageZoom();" );
-  }) );
-  
-  zoomInItem->triggered().connect( std::bind( []{
-    wApp->doJavaScript( "Wt.WT.IncreasePageZoom();" );
-  }) );
-  
-  zoomOutItem->triggered().connect( std::bind( []{
-    wApp->doJavaScript( "Wt.WT.DecreasePageZoom();" );
-  }) );
+#if( BUILD_AS_ELECTRON_APP )
+  // For the primary Electron window, real page zoom has to be done by the main process:
+  //  webFrame is not reachable from the renderer under contextIsolation, so we make the same
+  //  JS -> C++ -> JS round-trip the Full Screen item above does.  External-browser sessions of
+  //  the Electron build fall through to the CSS-zoom path.
+  if( InterSpecApp::isPrimaryWindowInstance() )
+  {
+    resetZoomItem->triggered().connect( this, []{
+      ElectronUtils::send_nodejs_message( "ResetPageZoom", "" );
+    } );
+
+    zoomInItem->triggered().connect( this, []{
+      ElectronUtils::send_nodejs_message( "IncreasePageZoom", "" );
+    } );
+
+    zoomOutItem->triggered().connect( this, []{
+      ElectronUtils::send_nodejs_message( "DecreasePageZoom", "" );
+    } );
+  }else
+#endif //BUILD_AS_ELECTRON_APP
+  {
+    resetZoomItem->triggered().connect( this, []{
+      wApp->doJavaScript( "Wt.WT.ResetPageZoom();" );
+    } );
+
+    zoomInItem->triggered().connect( this, []{
+      wApp->doJavaScript( "Wt.WT.IncreasePageZoom();" );
+    } );
+
+    zoomOutItem->triggered().connect( this, []{
+      wApp->doJavaScript( "Wt.WT.DecreasePageZoom();" );
+    } );
+  }
 
 #if( BUILD_AS_ELECTRON_APP )
 #if( PERFORM_DEVELOPER_CHECKS )
@@ -7494,9 +8760,14 @@ void InterSpec::addViewMenu( WWidget *parent )
   {
     m_displayOptionsPopupDiv->addSeparator();
     PopupDivMenuItem *devToolItem = m_displayOptionsPopupDiv->addMenuItem( WString::tr("app-mi-view-dev-tool") );
-    devToolItem->triggered().connect( std::bind( []{
+#if( defined(__APPLE__) )
+    devToolItem->setNativeAccelerator( "Alt+Command+I" );
+#else
+    devToolItem->setNativeAccelerator( "Ctrl+Shift+I" );
+#endif
+    devToolItem->triggered().connect( this, []{
       ElectronUtils::send_nodejs_message( "ToggleDevTools", "" );
-    }) );
+    } );
   }//if( InterSpecApp::isPrimaryWindowInstance() )
 #endif
 #endif
@@ -7521,9 +8792,9 @@ void InterSpec::addDetectorMenu( WWidget *menuWidget )
     if( !menuDiv )
       throw runtime_error( "addDetectorMenu: serious error" );
     
-    WPushButton *button = new WPushButton( WString::tr("app-mi-view-dets"), menuDiv );
+    WPushButton *button = menuDiv->addNew<WPushButton>( WString::tr("app-mi-view-dets") );
     button->addStyleClass( "MenuLabel" );
-    m_detectorToShowMenu = new PopupDivMenu( button, PopupDivMenu::AppLevelMenu );
+    m_detectorToShowMenu = makeAppLevelMenu( button );
   }//if( parentPopup )
   
   if( m_detectorToShowMenu->parentItem() )
@@ -7540,31 +8811,35 @@ void InterSpec::handEnergyCalWindowClose()
     return;
   
   WGridLayout *layout = m_energyCalWindow->stretcher();
-  layout->removeWidget( m_energyCalTool );
-  
-  AuxWindow::deleteAuxWindow( m_energyCalWindow );
-  m_energyCalWindow = nullptr;
-  
+  auto removed_cal = layout->removeWidget( m_energyCalTool.get() );
+
+  AuxWindow::deleteAuxWindow( m_energyCalWindow.get() );
+  assert( !m_energyCalWindow );
+
   if( m_toolsTabs )
   {
     m_energyCalTool->setWideLayout();
-    if( m_toolsTabs->indexOf(m_energyCalTool) < 0 )
-      m_toolsTabs->addTab( m_energyCalTool, WString::tr(CalibrationTabTitleKey), TabLoadPolicy );
-    
+    if( m_toolsTabs->indexOf(m_energyCalTool.get()) < 0 )
+      m_toolsTabs->addTab( std::move(removed_cal), WString::tr(CalibrationTabTitleKey), TabLoadPolicy );
+
     m_currentToolsTab = m_toolsTabs->currentIndex();
+  }else
+  {
+    // Park in domRoot when no tabs present
+    addChild( std::move(removed_cal) );
   }//if( m_toolsTabs )
 }//void handEnergyCalWindowClose()
 
 
 EnergyCalTool *InterSpec::energyCalTool()
 {
-  return m_energyCalTool;
+  return m_energyCalTool.get();
 }
 
 
 UndoRedoManager *InterSpec::undoRedoManager()
 {
-  return m_undo;
+  return m_undo.get();
 }//UndoRedoManager *undoRedoManager();
 
 
@@ -7576,26 +8851,31 @@ void InterSpec::showEnergyCalWindow()
     return;
   }
 
-  const int index = (m_toolsTabs ? m_toolsTabs->indexOf(m_energyCalTool) : -1);
-  
+  const int index = (m_toolsTabs ? m_toolsTabs->indexOf(m_energyCalTool.get()) : -1);
+
+  std::unique_ptr<WWidget> calToolPtr;
   if( index >= 0 )
-    m_toolsTabs->removeTab( m_energyCalTool );
-  
+    calToolPtr = safeRemoveTab( m_toolsTabs, m_energyCalTool.get(), false );
+
   if( m_energyCalWindow )
   {
-    m_energyCalWindow->stretcher()->removeWidget(m_energyCalTool);
-    delete m_energyCalWindow;
+    if( !calToolPtr )
+      calToolPtr = m_energyCalWindow->stretcher()->removeWidget( m_energyCalTool.get() );
+    if( m_energyCalWindow ) AuxWindow::deleteAuxWindow( m_energyCalWindow.get() );
   }
-    
-  m_energyCalWindow = new AuxWindow( WString("window-title-energy-cal"),
+
+  if( !calToolPtr )
+    calToolPtr = removeChild( m_energyCalTool.get() );
+
+  m_energyCalWindow = AuxWindow::make( WString::tr("window-title-energy-cal"),
                                     AuxWindowProperties::SetCloseable | AuxWindowProperties::TabletNotFullScreen );
   m_energyCalWindow->rejectWhenEscapePressed();
-  m_energyCalWindow->stretcher()->addWidget( m_energyCalTool, 0, 0 );
+  m_energyCalWindow->stretcher()->addWidget( std::move(calToolPtr), 0, 0 );
   m_energyCalTool->setTallLayout();
   m_energyCalTool->show();
    
   //m_energyCalWindow->finished().connect(boost::bind( &AuxWindow::deleteAuxWindow, m_energyCalWindow ) );
-  m_energyCalWindow->finished().connect( boost::bind( &InterSpec::handEnergyCalWindowClose, this ) );
+  m_energyCalWindow->finished().connect( this, [this](){ handEnergyCalWindowClose(); } );
 
   if( (m_renderedWidth > 100) && (m_renderedHeight > 100) )
     m_energyCalWindow->setMaximumSize( 0.8*m_renderedWidth, 0.8*m_renderedHeight );
@@ -7606,8 +8886,8 @@ void InterSpec::showEnergyCalWindow()
   m_energyCalWindow->centerWindow();
   
   AuxWindow::addHelpInFooter( m_energyCalWindow->footer(), "energy-calibration" );
-  Wt::WPushButton *closeButton = m_energyCalWindow->addCloseButtonToFooter("Close",true);
-  closeButton->clicked().connect( boost::bind( &InterSpec::handEnergyCalWindowClose, this ) );
+  Wt::WPushButton *closeButton = m_energyCalWindow->addCloseButtonToFooter("Close");
+  closeButton->clicked().connect( this, [this](){ handEnergyCalWindowClose(); } );
   
   
   if( m_toolsTabs )
@@ -7691,7 +8971,7 @@ void InterSpec::setHorizantalLines( bool show )
 
 void InterSpec::startHardBackgroundSub()
 {
-  SimpleDialog *dialog = new SimpleDialog( WString::tr("window-title-hard-back-sub"),
+  SimpleDialog *dialog = SimpleDialog::make( WString::tr("window-title-hard-back-sub"),
                                           WString::tr("window-content-hard-back-sub") );
   
   // For some reason on Windows Electron version, the dialog does not expand out very wide - so lets
@@ -7703,25 +8983,26 @@ void InterSpec::startHardBackgroundSub()
   auto truncate_neg = make_shared<bool>(false);
   auto round_counts = make_shared<bool>(false);
   
-  WContainerWidget *optionsDiv = new WContainerWidget( dialog->contents() );
-  optionsDiv->setPadding( 40, Wt::Side::Left );
-  optionsDiv->setPadding( 20, Wt::Side::Bottom );
-  
-  WCheckBox *cb = new WCheckBox( WString::tr("window-hard-back-sub-truncate"), optionsDiv );
+  // "DialogOptions" separates the option check boxes from the prose with a hairline; it supplies
+  //  the spacing, so no ad-hoc padding is needed here.
+  WContainerWidget *optionsDiv = dialog->contents()->addNew<WContainerWidget>();
+  optionsDiv->addStyleClass( "DialogOptions" );
+
+  WCheckBox *cb = optionsDiv->addNew<WCheckBox>( WString::tr("window-hard-back-sub-truncate") );
   cb->setInline( false );
-  cb->checked().connect( std::bind([=](){ *truncate_neg = true; } ) );
-  cb->unChecked().connect( std::bind([=](){ *truncate_neg = false; } ) );
-  
-  cb = new WCheckBox( WString::tr("window-hard-back-sub-round"), optionsDiv );
+  cb->checked().connect( this, [=](){ *truncate_neg = true; } );
+  cb->unChecked().connect( this, [=](){ *truncate_neg = false; } );
+
+  cb = optionsDiv->addNew<WCheckBox>( WString::tr("window-hard-back-sub-round") );
   cb->setInline( false );
-  cb->checked().connect( std::bind([=](){ *round_counts = true; } ) );
-  cb->unChecked().connect( std::bind([=](){ *round_counts = false; } ) );
+  cb->checked().connect( this, [=](){ *round_counts = true; } );
+  cb->unChecked().connect( this, [=](){ *round_counts = false; } );
   
   
-  WPushButton *button = dialog->addButton( WString::tr("Yes") );
+  WPushButton *button = dialog->addButton( WString::tr("Yes"), WidgetUtils::ButtonRole::Affirm );
   button->setFocus();
-  button->clicked().connect( boost::bind( &InterSpec::finishHardBackgroundSub, this, truncate_neg, round_counts ) );
-  dialog->addButton( WString::tr("No") );  //dont need to hook this to anything
+  button->clicked().connect( this, [this, truncate_neg, round_counts](){ finishHardBackgroundSub( truncate_neg, round_counts ); } );
+  dialog->addButton( WString::tr("No"), WidgetUtils::ButtonRole::Dismiss );  //dont need to hook this to anything
 }//void startHardBackgroundSub()
 
 
@@ -7799,6 +9080,17 @@ void InterSpec::finishHardBackgroundSub( std::shared_ptr<bool> truncate_neg, std
     newspec->set_remarks( remarks );
     newspec->set_sample_number( 1 );
     
+    // The displayed foreground is titled "Foreground"; give the result the file's title, if it has one
+    string title;
+    try
+    {
+      title = m_dataMeasurement->meaningfulTitle( displayedSamples( SpecUtils::SpectrumType::Foreground ),
+                                                  detectorsToDisplay( SpecUtils::SpectrumType::Foreground ) );
+    }catch( std::exception & )
+    {
+    }
+    newspec->set_title( title );
+    
     // Create a new spectrum file object, and set new background subtracted Measurement as its only
     //  record
     auto newmeas = make_shared<SpecMeas>();
@@ -7832,16 +9124,19 @@ void InterSpec::finishHardBackgroundSub( std::shared_ptr<bool> truncate_neg, std
         for( const auto &i : *orig_peaks )
           input_peaks.push_back( *i );
         
-        const auto res_type = PeakFitUtils::coarse_resolution_from_peaks( *orig_peaks );
-        const bool isHPGe = (res_type == PeakFitUtils::CoarseResolutionType::High);
-        
+        std::shared_ptr<const SpecMeas> fore = measurment( SpecUtils::SpectrumType::Foreground );
+        std::shared_ptr<const PeakFitDetPrefs> fitPrefs = fore ? fore->peakFitDetPrefs() : nullptr;
+        assert( fitPrefs );
+        const PeakFitUtils::CoarseResolutionType detType
+          = PeakFitUtils::effective_det_type( fitPrefs, newspec, fore );
+
         const double lowE = newspec->gamma_energy_min();
         const double upE = newspec->gamma_energy_max();
-      
+
         Wt::WFlags<PeakFitLM::PeakFitLMOptions> re_fit_options;
         //re_fit_options |= PeakFitLM::PeakFitLMOptions::MediumRefinementOnly;
-        
-        refit_peaks = fitPeaksInRange( lowE, upE, 0.0, 0.0, 0.0, input_peaks, newspec, re_fit_options, isHPGe );
+
+        refit_peaks = fitPeaksInRange( lowE, upE, 0.0, 0.0, 0.0, input_peaks, newspec, re_fit_options, detType );
         
         std::deque<std::shared_ptr<const PeakDef> > peakdeque;
         for( const auto &p : refit_peaks )
@@ -7854,9 +9149,21 @@ void InterSpec::finishHardBackgroundSub( std::shared_ptr<bool> truncate_neg, std
              << e.what() << endl;
       }//try / catch to fit peaks
     }//if( we need to refit peaks )
-    
+
+    // Carry over the analysis tool states the displayed foreground samples use (saving any changes
+    //  first), as the background subtracted spectrum continues the same analysis.
+    syncToolStatesToForegroundSpecMeas();
+    const set<int> &fore_samples = displayedSamples( SpecUtils::SpectrumType::Foreground );
+    for( int i = 0; i < static_cast<int>(SpecMeas::ToolState::NumToolStates); ++i )
+    {
+      const SpecMeas::ToolState type = static_cast<SpecMeas::ToolState>( i );
+      const shared_ptr<const rapidxml::xml_document<char>> state = m_dataMeasurement->toolState( type, fore_samples );
+      if( state && state->first_node() )
+        newmeas->setToolState( type, {newspec->sample_number()}, SampleKeyedToolStates::cloneToDoc( state->first_node() ) );
+    }//for( loop over tool types )
+
     // Get rid of the previously displayed background if there was one
-    setSpectrum( nullptr, {}, SpecUtils::SpectrumType::Background, 0 );
+    setSpectrum( nullptr, {}, SpecUtils::SpectrumType::Background, {} );
     
     
     auto header = m_fileManager->addFile( newmeas->filename(), newmeas );
@@ -7918,6 +9225,45 @@ void InterSpec::setXAxisSlider( const bool show, const bool addUndoRedo )
 }//void setXAxisSlider( bool show )
 
 
+void InterSpec::setLegendShowsTitles( const bool show, const bool addUndoRedo )
+{
+  // The preference, not the chart, since the chart's header button changes the chart before calling this
+  const bool wasShown = UserPreferences::preferenceValue<bool>( "LegendShowsTitles", this );
+  UserPreferences::setPreferenceValue( "LegendShowsTitles", show, this );
+  if( m_legendTitlesItems[0] )
+    m_legendTitlesItems[0]->setHidden( show );
+  if( m_legendTitlesItems[1] )
+    m_legendTitlesItems[1]->setHidden( !show );
+  m_spectrum->setLegendShowsTitles( show );
+  
+  if( addUndoRedo && m_undo && (wasShown != show) )
+  {
+    m_undo->addUndoRedoStep( [this,show](){ setLegendShowsTitles( !show, false ); },
+                             [this,show](){ setLegendShowsTitles( show, false ); },
+                             "Legend shows titles" );
+  }//if( addUndoRedo && m_undo )
+}//void setLegendShowsTitles( const bool show, const bool addUndoRedo )
+
+
+void InterSpec::setCompactLegend( const bool compact, const bool addUndoRedo )
+{
+  const bool wasCompact = UserPreferences::preferenceValue<bool>( "CompactLegend", this );
+  UserPreferences::setPreferenceValue( "CompactLegend", compact, this );
+  if( m_compactLegendItems[0] )
+    m_compactLegendItems[0]->setHidden( compact );
+  if( m_compactLegendItems[1] )
+    m_compactLegendItems[1]->setHidden( !compact );
+  m_spectrum->setCompactLegend( compact );
+  
+  if( addUndoRedo && m_undo && (wasCompact != compact) )
+  {
+    m_undo->addUndoRedoStep( [this,compact](){ setCompactLegend( !compact, false ); },
+                             [this,compact](){ setCompactLegend( compact, false ); },
+                             "Compact legend" );
+  }//if( addUndoRedo && m_undo )
+}//void setCompactLegend( const bool compact, const bool addUndoRedo )
+
+
 void InterSpec::setXAxisCompact( bool compact )
 {
   const bool wasCompact = m_spectrum->isAxisCompacted();
@@ -7975,18 +9321,18 @@ void InterSpec::setShowYAxisScalers( bool show )
 
 ReferencePhotopeakDisplay *InterSpec::referenceLinesWidget()
 {
-  return m_referencePhotopeakLines;
+  return m_referencePhotopeakLines.get();
 }
 
 IsotopeSearchByEnergy *InterSpec::nuclideSearch()
 {
-  return m_nuclideSearch;
+  return m_nuclideSearch.get();
 }//IsotopeSearchByEnergy *nuclideSearch();
 
 
 PeakInfoDisplay *InterSpec::peakInfoDisplay()
 {
-  return m_peakInfoDisplay;
+  return m_peakInfoDisplay.get();
 }//PeakInfoDisplay *peakInfoDisplay();
 
 
@@ -7996,15 +9342,15 @@ PeakInfoDisplay *InterSpec::peakInfoDisplay()
 void InterSpec::dragEventWithFileContentsStarted()
 {
   //Set JS variable to indicate that this isnt a normal file drop on the browser
-  doJavaScript( "$('.Wt-domRoot').data('DropFileContents',true);" );
+  doJavaScript( "window._IS.DropFileContents=true;" );
 }
 
 
 void InterSpec::dragEventWithFileContentsFinished()
 { 
-  doJavaScript( "$('.Wt-domRoot').data('DropFileContents',false);"
-	            "$('#Uploader').remove();"
-				"$('.Wt-domRoot').data('IsDragging',false);"); 
+  doJavaScript( "window._IS.DropFileContents=false;"
+               "var u=document.getElementById('Uploader'); if(u) u.remove();"
+               "window._IS.IsDragging=false;" );
 }
 
 #endif ///#if( defined(WIN32) && BUILD_AS_ELECTRON_APP )
@@ -8016,14 +9362,10 @@ void InterSpec::addPeakLabelSubMenu( PopupDivMenu *parentWidget )
                                                         "InterSpec_resources/images/tag.svg" );
   
   // Make a lamda to do work of connecting signals, and undo/redo
-  auto setupLabelCbCallbacks = [this]( const SpectrumChart::PeakLabels label, WCheckBox *cb ){
+  auto setupLabelCbCallbacks = [this]( const PeakLabelType label, WCheckBox *cb ){
     
-    cb->checked().connect( boost::bind( &D3SpectrumDisplayDiv::setShowPeakLabel,
-            m_spectrum, label, true
-    ) );
-    cb->unChecked().connect( boost::bind( &D3SpectrumDisplayDiv::setShowPeakLabel,
-            m_spectrum, label, false
-    ) );
+    cb->checked().connect( this, [this, label](){ m_spectrum->setShowPeakLabel( label, true ); } );
+    cb->unChecked().connect( this, [this, label](){ m_spectrum->setShowPeakLabel( label, false ); } );
     
     // FIXME: for some reason undoing things wont change the checkbox state, for first undo, but if you undo/redo/undo it does/  Not totally sure why.
     const auto set_checked = [this,label,cb](){
@@ -8047,37 +9389,45 @@ void InterSpec::addPeakLabelSubMenu( PopupDivMenu *parentWidget )
         m_undo->addUndoRedoStep( set_unchecked, set_checked, "Show peak label" );
     };
     
-    cb->checked().connect( std::bind( undo_check ) );
-    cb->unChecked().connect( std::bind( undo_uncheck ) );
+    cb->checked().connect( this, undo_check );
+    cb->unChecked().connect( this, undo_uncheck );
   };//auto setupLabelCbCallbacks
   
   WCheckBox *cb = new WCheckBox( WString::tr("app-mi-view-lbl-usr") );
-  cb->setChecked(false);
+  // We will show user labels by default.  Set before addWidget(), which is where a native menu
+  //  reads the initial state from - setChecked() afterwards emits nothing for it to notice.
+  cb->setChecked(true);
   PopupDivMenuItem *item = menu->addWidget( cb );
-  // We will show user labels by default
-  item->setChecked( true );
-  m_spectrum->setShowPeakLabel( SpectrumChart::PeakLabels::kShowPeakUserLabel, true );
-  setupLabelCbCallbacks( SpectrumChart::kShowPeakUserLabel, cb );
+  m_spectrum->setShowPeakLabel( PeakLabelType::ShowPeakUserLabel, true );
+  setupLabelCbCallbacks( PeakLabelType::ShowPeakUserLabel, cb );
   
   cb = new WCheckBox( WString::tr("app-mi-view-lbl-peak-en") );
   cb->setChecked(false);
   item = menu->addWidget( cb );
-  setupLabelCbCallbacks( SpectrumChart::kShowPeakEnergyLabel, cb );
+  setupLabelCbCallbacks( PeakLabelType::ShowPeakEnergyLabel, cb );
   
   cb = new WCheckBox( WString::tr("app-mi-view-lbl-nuc-nm") );
   cb->setChecked(false);
   item = menu->addWidget( cb );
-  setupLabelCbCallbacks( SpectrumChart::kShowPeakNuclideLabel, cb );
+  setupLabelCbCallbacks( PeakLabelType::ShowPeakNuclideLabel, cb );
   
   WCheckBox *nuc_energy_cb = new WCheckBox( WString::tr("app-mi-view-lbl-nuc-en") );
   nuc_energy_cb->setChecked(false);
+  nuc_energy_cb->disable();  //before addWidget(), for the same reason as the check state above
   item = menu->addWidget( nuc_energy_cb );
   
-  nuc_energy_cb->disable();
-  cb->checked().connect( nuc_energy_cb, &WCheckBox::enable );
-  cb->unChecked().connect( nuc_energy_cb, &WCheckBox::disable );
-  cb->unChecked().connect( nuc_energy_cb, &WCheckBox::setUnChecked );
-  setupLabelCbCallbacks( SpectrumChart::kShowPeakNuclideEnergies, nuc_energy_cb );
+  // enable()/disable()/setUnChecked() emit nothing, so a native menu item would not hear about any
+  //  of this - hence syncNativeMenuCheckBox() (a no-op for the HTML menus).
+  cb->checked().connect( nuc_energy_cb, [nuc_energy_cb](){
+    nuc_energy_cb->enable();
+    syncNativeMenuCheckBox( nuc_energy_cb );
+  } );
+  cb->unChecked().connect( nuc_energy_cb, [nuc_energy_cb](){
+    nuc_energy_cb->setUnChecked();
+    nuc_energy_cb->disable();
+    syncNativeMenuCheckBox( nuc_energy_cb );
+  } );
+  setupLabelCbCallbacks( PeakLabelType::ShowPeakNuclideEnergies, nuc_energy_cb );
 }//void addPeakLabelMenu( Wt::WContainerWidget *menuDiv )
 
 
@@ -8095,23 +9445,27 @@ void InterSpec::addAboutMenu( Wt::WWidget *parent )
 
   if( menuDiv )
   {
-    WPushButton *button = new WPushButton( WString::tr("app-menu-help"), menuDiv );
+    WPushButton *button = menuDiv->addNew<WPushButton>( WString::tr("app-menu-help") );
     button->addStyleClass( "MenuLabel" );
-    m_helpMenuPopup = new PopupDivMenu( button, PopupDivMenu::AppLevelMenu );
+    m_helpMenuPopup = makeAppLevelMenu( button );
+#if( USING_ELECTRON_NATIVE_MENU )
+    //The native menu bar puts its Window menu just before this one.
+    m_helpMenuPopup->setNativeMenuRole( "help" );
+#endif
   }else
   {
     m_helpMenuPopup = parentMenu->addPopupMenuItem( WString::tr("app-menu-help") );
   }//if( menuDiv ) / else
   
   PopupDivMenuItem *item = m_helpMenuPopup->addMenuItem( WString::tr("app-mi-help-welcome") );
-  item->triggered().connect( boost::bind( &InterSpec::showWelcomeDialog, this, true ) );
+  item->triggered().connect( this, [this](){ showWelcomeDialog( true ); } );
 
   m_helpMenuPopup->addSeparator();
   
   item = m_helpMenuPopup->addMenuItem( WString::tr("app-mi-help-contents"),
                                       "InterSpec_resources/images/help_minimal.svg");
   
-  item->triggered().connect( boost::bind( &HelpSystem::createHelpWindow, string("getting-started") ) );
+  item->triggered().connect( this, [](){ HelpSystem::createHelpWindow( string("getting-started") ); } );
 
   Wt::WMenuItem *notifications = m_helpMenuPopup->addMenuItem( WString::tr("app-mi-help-notif-log"),
                                                   "InterSpec_resources/images/log_file_small.png");
@@ -8144,31 +9498,36 @@ void InterSpec::addAboutMenu( Wt::WWidget *parent )
     UserPreferences::associateWidget( "ShowTooltips", checkbox, this );
     item = subPopup->addWidget( checkbox );
     HelpSystem::attachToolTipOn( item, WString::tr("app-mi-tt-help-pref-show-tt"),
-                                true, HelpSystem::ToolTipPosition::Right );
-    checkbox->checked().connect( boost::bind( &InterSpec::toggleToolTip, this, true ) );
-    checkbox->unChecked().connect( boost::bind( &InterSpec::toggleToolTip, this, false ) );
+                                true );
+    checkbox->checked().connect( this, [this](){ toggleToolTip( true ); } );
+    checkbox->unChecked().connect( this, [this](){ toggleToolTip( false ); } );
   }//if( !isMobile() )
-  
+
   {//begin add "AskPropagatePeaks" to menu
     WCheckBox *checkbox = new WCheckBox( WString::tr("app-mi-help-pref-prop-peak") );
     UserPreferences::associateWidget( "AskPropagatePeaks", checkbox, this );
     item = subPopup->addWidget( checkbox );
     HelpSystem::attachToolTipOn( item, WString::tr("app-mi-tt-help-pref-prop-peak"),
-                                 true, HelpSystem::ToolTipPosition::Right );
-    checkbox->checked().connect( boost::bind( &InterSpec::toggleToolTip, this, true ) );
-    checkbox->unChecked().connect( boost::bind( &InterSpec::toggleToolTip, this, false ) );
+                                 true );
   }//end add "AskPropagatePeaks" to menu
 
 
-  {//begin add "AskPropagatePeaks" to menu
+  {//begin add "AskPreserveEnergyCal" to menu
     WCheckBox *checkbox = new WCheckBox( WString::tr("app-mi-help-pref-preserve-ene-cal") );
     UserPreferences::associateWidget( "AskPreserveEnergyCal", checkbox, this );
     item = subPopup->addWidget( checkbox );
     HelpSystem::attachToolTipOn( item, WString::tr("app-mi-tt-help-pref-preserve-ene-cal"),
-                                 true, HelpSystem::ToolTipPosition::Right );
-    checkbox->checked().connect( boost::bind( &InterSpec::toggleToolTip, this, true ) );
-    checkbox->unChecked().connect( boost::bind( &InterSpec::toggleToolTip, this, false ) );
-  }//end add "AskPropagatePeaks" to menu
+                                 true );
+  }//end add "AskPreserveEnergyCal" to menu
+
+
+  {//begin add "AutoAcceptFitSourcesPeaks"
+    WCheckBox *checkbox = new WCheckBox( WString::tr("app-mi-help-pref-auto-accept-fit-sources") );
+    UserPreferences::associateWidget( "AutoAcceptFitSourcesPeaks", checkbox, this );
+    item = subPopup->addWidget( checkbox );
+    HelpSystem::attachToolTipOn( item, WString::tr("app-mi-tt-help-pref-auto-accept-fit-sources"),
+                                 showToolTips );
+  }//end add "AutoAcceptFitSourcesPeaks"
 
 
   {//begin add "DisplayBecquerel"
@@ -8176,7 +9535,7 @@ void InterSpec::addAboutMenu( Wt::WWidget *parent )
     UserPreferences::associateWidget( "DisplayBecquerel", checkbox, this );
     item = subPopup->addWidget( checkbox );
     HelpSystem::attachToolTipOn( item, WString::tr("app-mi-tt-help-pref-disp-bq"),
-                                 true, HelpSystem::ToolTipPosition::Right );
+                                 true );
   }//end add "DisplayBecquerel"
     
   {//begin add "LoadDefaultDrf"
@@ -8184,8 +9543,15 @@ void InterSpec::addAboutMenu( Wt::WWidget *parent )
     UserPreferences::associateWidget( "LoadDefaultDrf", checkbox, this );
     item = subPopup->addWidget( checkbox );
     HelpSystem::attachToolTipOn( item, WString::tr("app-mi-tt-help-def-drfs"),
-                                true, HelpSystem::ToolTipPosition::Right );
+                                true );
   }//end add "LoadDefaultDrf"
+
+  {//begin add "AutoDetectPeakSkew"
+    WCheckBox *checkbox = new WCheckBox( WString::tr("app-mi-help-pref-auto-skew") );
+    UserPreferences::associateWidget( "AutoDetectPeakSkew", checkbox, this );
+    item = subPopup->addWidget( checkbox );
+    HelpSystem::attachToolTipOn( item, WString::tr("app-mi-tt-help-pref-auto-skew"), true );
+  }//end add "AutoDetectPeakSkew"
   
   InterSpecApp *app = dynamic_cast<InterSpecApp *>(wApp);
   if( app && app->isTablet() )
@@ -8194,26 +9560,24 @@ void InterSpec::addAboutMenu( Wt::WWidget *parent )
     UserPreferences::associateWidget( "TabletUseDesktopMenus", checkbox, this );
     item = subPopup->addWidget( checkbox );
     HelpSystem::attachToolTipOn( item, WString::tr("app-mi-tt-help-desktop"),
-                                true, HelpSystem::ToolTipPosition::Right );
+                                true );
     
     const WString msg = WString("{1}"
-    "<div onclick=\"Wt.emit( $('.specviewer').attr('id'), {name:'miscSignal'}, 'clearSession');"
-    "try{$(this.parentElement.parentElement).remove();}catch(e){}return false;\" "
+    "<div onclick=\"Wt.emit( document.querySelector('.specviewer').id, {name:'miscSignal'}, 'clearSession');"
+    "try{this.parentElement.parentElement.remove();}catch(e){}return false;\" "
     "class=\"clearsession\"><span class=\"clearsessiontxt\">{2}</span></div>")
       .arg( WString::tr("warn-desktop-disp-switch") )
       .arg( WString::tr("warn-desktop-disp-switch-refresh") );
     
-    checkbox->checked().connect( boost::bind( &WarningWidget::addMessageUnsafe,
-      m_warnings, msg, WarningWidget::WarningMsgShowOnBoardRiid, 5000 ) );
-    checkbox->unChecked().connect( boost::bind( &WarningWidget::addMessageUnsafe,
-      m_warnings, msg, WarningWidget::WarningMsgShowOnBoardRiid, 5000 ) );
+    checkbox->checked().connect( this, [this, msg](){ m_warnings->addMessageUnsafe( msg, WarningWidget::WarningMsgShowOnBoardRiid, 5000 ); } );
+    checkbox->unChecked().connect( this, [this, msg](){ m_warnings->addMessageUnsafe( msg, WarningWidget::WarningMsgShowOnBoardRiid, 5000 ); } );
   }//if( is tablet )
   
   WCheckBox *autoDarkCb = new WCheckBox( WString::tr("app-mi-help-pref-auto-dark") );
   UserPreferences::associateWidget( "AutoDarkFromOs", autoDarkCb, this );
   item = subPopup->addWidget( autoDarkCb );
   HelpSystem::attachToolTipOn( item, WString::tr("app-mi-tt-help-auto-dark"),
-                              true, HelpSystem::ToolTipPosition::Right );
+                              true );
   
   m_preferences->addCallbackWhenChanged( "AutoDarkFromOs", std::bind([](){
     InterSpec *viewer = InterSpec::instance();
@@ -8223,7 +9587,18 @@ void InterSpec::addAboutMenu( Wt::WWidget *parent )
   }) );
   
 	item = subPopup->addMenuItem( WString::tr("app-mi-help-pref-theme") );
-	item->triggered().connect(boost::bind(&InterSpec::showColorThemeWindow, this));
+	item->triggered().connect( this, [this](){ showColorThemeWindow(); } );
+
+#if( USE_USER_LIBRARY )
+  // Packages of shared data (detector efficiencies, presets, templates, ...): not an everyday tool,
+  //  so it lives with the options rather than in the main menus.
+  if( UserLibrary::available() )
+  {
+    item = subPopup->addMenuItem( WString::tr("app-mi-help-pref-packages") );
+    HelpSystem::attachToolTipOn( item, WString::tr("app-mi-tt-help-pref-packages"), showToolTips );
+    item->triggered().connect( this, [this](){ showUserLibrary(); } );
+  }
+#endif
 
 #if( PROMPT_USER_BEFORE_LOADING_PREVIOUS_STATE )
   subPopup->addSeparator();
@@ -8250,7 +9625,7 @@ void InterSpec::addAboutMenu( Wt::WWidget *parent )
     item = m_languagesSubMenu->addMenuItem( WString::fromUTF8("Default") );
     if( langPref == "" )
       item->addStyleClass( "CurrentLanguage" );
-    item->triggered().connect( boost::bind( &InterSpec::changeLocale, this, "" ) );
+    item->triggered().connect( this, [this](){ changeLocale( "" ); } );
     
     
     for( const string &lang : languages )
@@ -8260,29 +9635,33 @@ void InterSpec::addAboutMenu( Wt::WWidget *parent )
       vector<string> parts;
       SpecUtils::split( parts, lang, "-" );
       
+      const WLocale &currentLocale = wApp->locale();
       const string &lang_code = !parts.empty() ? parts[0] : lang;
       if( !lang_code.empty() )
       {
-        string language;
-        if( wApp->messageResourceBundle().resolveKey( "lang-" + lang_code, language ) )
-          label = language;
+        const Wt::LocalizedString language
+                = wApp->messageResourceBundle().resolveKey( currentLocale, "lang-" + lang_code );
+        if( language.success )
+          label = language.value;
       }//if( !lang_code.empty() )
-      
+
       if( (parts.size() > 1) && !parts[1].empty() )
       {
-        string country;
-        if( wApp->messageResourceBundle().resolveKey( "country-" + parts[1], country ) )
-          label += ", " + country;
+        const Wt::LocalizedString country
+                = wApp->messageResourceBundle().resolveKey( currentLocale, "country-" + parts[1] );
+        if( country.success )
+          label += ", " + country.value;
       }//if( (parts.size() > 1) && !parts[1].empty() )
       
       item = m_languagesSubMenu->addMenuItem( label );
       if( langPref == lang )
         item->addStyleClass( "CurrentLanguage" );
-      item->triggered().connect( boost::bind( &InterSpec::changeLocale, this, lang ) );
+      item->triggered().connect( this, [this, lang](){ changeLocale( lang ); } );
     }//for( const string &lang : languages )
   }//if( languages.size() > 1 )
   
-#if( BUILD_AS_OSX_APP )
+#if( BUILD_AS_OSX_APP || ELECTRON_NATIVE_APP_MENU )
+  //When there is a native application menu, "About InterSpec" is in it instead.
   const bool addAboutInterSpec = !InterSpecApp::isPrimaryWindowInstance();
 #else
     const bool addAboutInterSpec = true;
@@ -8300,15 +9679,18 @@ void InterSpec::addAboutMenu( Wt::WWidget *parent )
 
 void InterSpec::toggleToolTip( const bool showToolTips )
 {
-  //update all existing qtips
-  if( showToolTips )
-  {
-    wApp->doJavaScript( "$('.qtip-rounded.canDisableTt').qtip('option', 'show.event', 'mouseenter');" );
-  }else
-  {
-    wApp->doJavaScript( "$('.qtip-rounded.canDisableTt').qtip('option', 'show.event', '');" );
-  }
-}//void toggleToolTip( const bool sticky )
+  // Toggle all RespectPreference tooltips via client-side JS.
+  // Widgets with 'canDisableTt' have Wt's ToolTip.js attached as el.toolTip;
+  // setVisibilityParams(forceShow, showOnHover) controls visibility without server round-trips.
+  wApp->doJavaScript(
+    "document.querySelectorAll('.canDisableTt').forEach(function(el){"
+      "if(el.toolTip){"
+        "el.toolTip.setVisibilityParams(false,"
+        + std::string( showToolTips ? "true" : "false" ) + ");"
+      "}"
+    "});"
+  );
+}//void toggleToolTip( const bool showToolTips )
 
 
 
@@ -8397,6 +9779,14 @@ Wt::Dbo::ptr<UserFileInDb> InterSpec::measurementFromDb( const SpecUtils::Spectr
     return answer;
   
   answer = header->dbEntry();
+  
+  // The entry may have been deleted from the database (e.g., the state it was part of was removed)
+  if( answer && answer.isTransient() )
+  {
+    header->clearDbEntry();
+    answer.reset();
+  }
+  
   if( answer && !meas->modified() )
     return answer;
     
@@ -8438,27 +9828,263 @@ void InterSpec::saveChartToImg( const bool spectrum, const bool asPng )
   if( !spectrum )
     filename += "_timechart";
   
-  const int offset = wApp->environment().timeZoneOffset();
   auto localtime = chrono::time_point_cast<chrono::microseconds>( chrono::system_clock::now() );
-  localtime += chrono::seconds(60*offset);
+  localtime += wApp->environment().timeZoneOffset();
   
   std::string timestr = SpecUtils::to_iso_string( localtime );
   auto ppos = timestr.find('.');
   if( ppos != string::npos )
     timestr = timestr.substr(0,ppos);
-  filename += "_" + timestr + ((!spectrum || asPng) ? ".png" : ".svg");
-  
+  filename += "_" + timestr + (asPng ? ".png" : ".svg");
+
+
   string illegal_chars = "\\/:?\"<>|";
   SpecUtils::erase_any_character( filename, illegal_chars.c_str() );
-  
+
   if( spectrum )
   {
     m_spectrum->saveChartToImg( filename, asPng );
   }else
   {
-    m_timeSeries->saveChartToPng( filename );
+    m_timeSeries->saveChartToImg( filename, asPng );
   }
 }//saveSpectrumToPng()
+
+
+namespace
+{
+  /** The developer switch documented at InterSpec::renderPaintedImage: "", "server", or "browser". */
+  std::string dev_chart_image_path()
+  {
+    const char * const value = std::getenv( "INTERSPEC_CHART_IMAGE_PATH" );
+    return value ? std::string( value ) : std::string();
+  }
+
+
+  /** If the chart captures should be drawn on the server rather than captured from the D3 charts:
+   always in builds with no browser, else only by the developer switch.
+   */
+  bool paint_chart_images()
+  {
+#if( NO_WT_HTTP_SERVER )
+    return true;
+#else
+    const std::string path = dev_chart_image_path();
+    return (path == "server") || (path == "browser");
+#endif
+  }//paint_chart_images()
+
+
+  /** The size of a server-drawn chart: about that of the chart in a desktop window, scaled down to
+   `maxLongestSide` (if positive).
+   */
+  std::pair<int,int> painted_chart_size( const int maxLongestSide )
+  {
+    int width = 1200, height = 600;
+    if( (maxLongestSide > 0) && (maxLongestSide < width) )
+    {
+      height = std::max( 1, (height * maxLongestSide) / width );
+      width = maxLongestSide;
+    }
+    return { width, height };
+  }//painted_chart_size(...)
+
+
+  /** The color around a server-drawn chart: the theme's chart margin color, else its chart
+   background, else white.
+   */
+  WColor chart_image_background( const ColorTheme *theme )
+  {
+    if( theme && !theme->spectrumChartMargins.isDefault() )
+      return theme->spectrumChartMargins;
+    if( theme && !theme->spectrumChartBackground.isDefault() )
+      return theme->spectrumChartBackground;
+    return WColor( 255, 255, 255 );
+  }//chart_image_background(...)
+}//namespace
+
+
+ClientImageRasterizer *InterSpec::clientImageRasterizer()
+{
+  if( m_beingDestructed )
+    return nullptr;
+
+  if( !m_clientImageRasterizer )
+    m_clientImageRasterizer = std::make_unique<ClientImageRasterizer>();
+  return m_clientImageRasterizer.get();
+}//clientImageRasterizer()
+
+
+void InterSpec::renderPaintedImage( const int width, const int height, const std::string &format,
+                                    const Wt::WColor &background,
+                                    std::function<void( Wt::WPaintDevice & )> paint,
+                                    SpectrumChartImage::ImageCallback callback )
+{
+  if( !callback )
+    throw std::logic_error( "renderPaintedImage: no callback" );
+
+  const auto fail = [&callback]( const std::string &message ){
+    SpectrumChartImage::ImageResult result;
+    result.error = message;
+    callback( std::move( result ) );
+  };
+
+  if( !paint || (width <= 0) || (height <= 0) )
+  {
+    fail( "Invalid image request." );
+    return;
+  }
+
+  // A raster renderer draws on the server, right here.  (The callback is called outside the try, so
+  //  an exception from it can not lead to a second call.)
+  const bool skip_renderer = (dev_chart_image_path() == "browser");
+  if( (format != "svg") && SpectrumChartImage::canRenderRaster() && !skip_renderer )
+  {
+    std::optional<SpectrumChartImage::ImageResult> rendered;
+    try
+    {
+      const std::string image = SpectrumChartImage::renderImage( width, height, format, paint, background );
+
+      rendered.emplace();
+      rendered->base64 = Wt::Utils::base64Encode( image, false );
+      rendered->mime_type = (format == "jpeg") ? "image/jpeg" : "image/png";
+      rendered->width = width;
+      rendered->height = height;
+    }catch( std::exception &e )
+    {
+      // E.g., Direct2D refusing to start on this thread; the browser may still be able to.
+      Wt::log("error") << "Rendering a " << format << " image on the server failed: " << e.what();
+      if( !ClientImageRasterizer::clientUnavailableReason().empty() )
+      {
+        fail( std::string( "Rendering the image failed: " ) + e.what() );
+        return;
+      }
+    }//try / catch
+
+    if( rendered )
+    {
+      callback( std::move( *rendered ) );
+      return;
+    }
+  }//if( the server can draw this )
+
+  // SVG, either as requested, or for the browser to rasterize; both go through the rasterizer, so
+  //  they get the same checks and font default (an "svg" result needs no browser).
+  ClientImageRasterizer * const rasterizer = clientImageRasterizer();
+  if( !rasterizer )
+  {
+    fail( "The session is ending." );
+    return;
+  }
+
+  std::string svg;
+  try
+  {
+    svg = SpectrumChartImage::renderImage( width, height, "svg", paint );
+  }catch( std::exception &e )
+  {
+    fail( std::string( "Drawing the image failed: " ) + e.what() );
+    return;
+  }
+
+  rasterizer->rasterizeSvg( std::move( svg ), format, width, height, background, std::move( callback ) );
+}//renderPaintedImage(...)
+
+
+void InterSpec::captureSpectrumImage( const std::string &format, int maxLongestSide,
+                                       std::optional<std::pair<double,double>> energyRange,
+                                       std::optional<bool> yAxisLog,
+                                       std::optional<bool> backgroundSubtract,
+                                       SpectrumChartImage::ImageCallback callback )
+{
+  if( !m_spectrum )
+    throw std::runtime_error( "captureSpectrumImage: no spectrum display available" );
+
+  if( !paint_chart_images() )
+  {
+    m_spectrum->captureChartImage( format, maxLongestSide, energyRange, yAxisLog,
+                                   backgroundSubtract, std::move( callback ) );
+    return;
+  }
+
+  // Draw what the browser's chart would show.
+  SpectrumChartImage::SpectrumOptions options;
+  options.foreground = displayedHistogram( SpecUtils::SpectrumType::Foreground );
+  options.background = displayedHistogram( SpecUtils::SpectrumType::Background );
+  options.secondary = displayedHistogram( SpecUtils::SpectrumType::SecondForeground );
+  options.background_scale = displayScaleFactor( SpecUtils::SpectrumType::Background );
+  options.secondary_scale = displayScaleFactor( SpecUtils::SpectrumType::SecondForeground );
+  options.peaks = m_peakModel ? m_peakModel->peaks() : nullptr;
+  if( m_referencePhotopeakLines )
+  {
+    for( const ReferenceLineInfo &lines : m_referencePhotopeakLines->showingNuclides() )
+      options.reference_lines.push_back( std::make_shared<ReferenceLineInfo>( lines ) );
+  }
+
+  if( energyRange )
+  {
+    options.energy_range = energyRange;
+  }else
+  {
+    double xmin = 0.0, xmax = 0.0, ymin = 0.0, ymax = 0.0;
+    displayedSpectrumRange( xmin, xmax, ymin, ymax );
+    if( xmax > xmin )
+      options.energy_range = std::make_pair( xmin, xmax );
+  }
+
+  options.log_y = yAxisLog.value_or( m_spectrum->yAxisIsLog() );
+  options.background_subtract = backgroundSubtract.value_or( m_spectrum->backgroundSubtract() );
+  options.theme = getColorTheme();
+
+  options.legend_shows_titles = m_spectrum->legendShowsTitles();
+  options.compact_legend = m_spectrum->compactLegend();
+  if( options.legend_shows_titles )
+  {
+    options.foreground_legend_title = spectrumLegendInfo( SpecUtils::SpectrumType::Foreground ).first;
+    options.background_legend_title = spectrumLegendInfo( SpecUtils::SpectrumType::Background ).first;
+    options.secondary_legend_title = spectrumLegendInfo( SpecUtils::SpectrumType::SecondForeground ).first;
+  }//if( options.legend_shows_titles )
+
+  const std::pair<int,int> size = painted_chart_size( maxLongestSide );
+  renderPaintedImage( size.first, size.second, format, chart_image_background( options.theme.get() ),
+                      [options]( Wt::WPaintDevice &device ){ SpectrumChartImage::paintSpectrum( device, options ); },
+                      std::move( callback ) );
+}//captureSpectrumImage(...)
+
+
+void InterSpec::captureTimeChartImage( const std::string &format, int maxLongestSide,
+                                       SpectrumChartImage::ImageCallback callback )
+{
+  if( !m_timeSeries )
+    throw std::runtime_error( "captureTimeChartImage: no time chart available" );
+
+  if( m_timeSeries->isHidden() )
+    throw std::runtime_error( "captureTimeChartImage: time chart is not visible" );
+
+  if( !paint_chart_images() )
+  {
+    m_timeSeries->captureChartImage( format, maxLongestSide, std::move( callback ) );
+    return;
+  }
+
+  // Draw what the browser's chart would show.
+  SpectrumChartImage::TimeSeriesOptions options;
+  options.meas = measurment( SpecUtils::SpectrumType::Foreground );
+  if( !options.meas )
+    throw std::runtime_error( "captureTimeChartImage: no foreground is loaded" );
+  options.detectors = detectorsToDisplay( SpecUtils::SpectrumType::Foreground );
+  options.foreground_samples = displayedSamples( SpecUtils::SpectrumType::Foreground );
+  if( measurment( SpecUtils::SpectrumType::Background ) == options.meas )
+    options.background_samples = displayedSamples( SpecUtils::SpectrumType::Background );
+  if( measurment( SpecUtils::SpectrumType::SecondForeground ) == options.meas )
+    options.secondary_samples = displayedSamples( SpecUtils::SpectrumType::SecondForeground );
+  options.theme = getColorTheme();
+
+  const std::pair<int,int> size = painted_chart_size( maxLongestSide );
+  renderPaintedImage( size.first, size.second, format, chart_image_background( options.theme.get() ),
+                      [options]( Wt::WPaintDevice &device ){ SpectrumChartImage::paintTimeSeries( device, options ); },
+                      std::move( callback ) );
+}//captureTimeChartImage(...)
 
 
 double InterSpec::displayScaleFactor( SpecUtils::SpectrumType spectrum_type ) const
@@ -8498,6 +10124,11 @@ void InterSpec::handleDisplayScaleFactorChangeFromSpectrum( const double sf, con
 {
   // This function is called when the user slides the slider on the spectrum, through the
   //  D3SpectrumDisplayDiv::yAxisScaled() signal.
+
+  // Tell the tools that show background-scaled numbers (Flux Tool, Energy Range Sum, ...).  The
+  //  CompactFileManager also emits this when it is around (it calls setDisplayScaleFactor), but it
+  //  isnt always - e.g., with the tool tabs hidden - and an extra emit is harmless.
+  m_spectrumScaleFactorChanged.emit( spec_type, sf );
   
   if( !m_undo || m_undo->isInUndoOrRedo() )
     return;
@@ -8551,8 +10182,8 @@ OneOverR2Calc *InterSpec::createOneOverR2Calculator()
 {
   if( !m_1overR2Calc )
   {
-    m_1overR2Calc = new OneOverR2Calc();
-    m_1overR2Calc->finished().connect( boost::bind( &InterSpec::deleteOneOverR2Calc, this ) );
+    m_1overR2Calc = AuxWindow::make<OneOverR2Calc>();
+    m_1overR2Calc->finished().connect( this, [this](){ deleteOneOverR2Calc(); } );
     
     if( m_undo && m_undo->canAddUndoRedoNow() )
     {
@@ -8566,7 +10197,7 @@ OneOverR2Calc *InterSpec::createOneOverR2Calculator()
   m_1overR2Calc->resizeToFitOnScreen();
   m_1overR2Calc->centerWindowHeavyHanded();
   
-  return m_1overR2Calc;
+  return m_1overR2Calc.get();
 }//void createOneOverR2Calculator()
 
 
@@ -8578,8 +10209,8 @@ void InterSpec::deleteOneOverR2Calc()
   const bool do_undo = (m_undo && m_undo->canAddUndoRedoNow());
   const string state_uri = do_undo ? m_1overR2Calc->encodeStateToUrl() : string();
   
-  AuxWindow::deleteAuxWindow( m_1overR2Calc );
-  m_1overR2Calc = nullptr;
+  AuxWindow::deleteAuxWindow( m_1overR2Calc.get() );
+  assert( !m_1overR2Calc );
   
   if( do_undo )
   {
@@ -8598,8 +10229,8 @@ UnitsConverterTool *InterSpec::createUnitsConverterTool()
 {
   if( !m_unitsConverter )
   {
-    m_unitsConverter = new UnitsConverterTool();
-    m_unitsConverter->finished().connect( boost::bind( &InterSpec::deleteUnitsConverterTool, this ) );
+    m_unitsConverter = AuxWindow::make<UnitsConverterTool>();
+    m_unitsConverter->finished().connect( this, [this](){ deleteUnitsConverterTool(); } );
     
     if( m_undo && m_undo->canAddUndoRedoNow() )
     {
@@ -8613,7 +10244,7 @@ UnitsConverterTool *InterSpec::createUnitsConverterTool()
   m_unitsConverter->resizeToFitOnScreen();
   m_unitsConverter->centerWindowHeavyHanded();
   
-  return m_unitsConverter;
+  return m_unitsConverter.get();
 }//void createUnitsConverterTool()
 
 
@@ -8625,8 +10256,8 @@ void InterSpec::deleteUnitsConverterTool()
   const bool do_undo = (m_undo && m_undo->canAddUndoRedoNow());
   const string state_uri = do_undo ? m_unitsConverter->encodeStateToUrl() : string();
   
-  AuxWindow::deleteAuxWindow( m_unitsConverter );
-  m_unitsConverter = nullptr;
+  AuxWindow::deleteAuxWindow( m_unitsConverter.get() );
+  assert( !m_unitsConverter );
   
   if( do_undo )
   {
@@ -8645,8 +10276,8 @@ FluxToolWindow *InterSpec::createFluxTool()
 {
   if( !m_fluxTool )
   {
-    m_fluxTool = new FluxToolWindow( this );
-    m_fluxTool->finished().connect( boost::bind( &InterSpec::deleteFluxTool, this ) );
+    m_fluxTool = AuxWindow::make<FluxToolWindow>( this );
+    m_fluxTool->finished().connect( this, [this](){ deleteFluxTool(); } );
   }
   
   m_fluxTool->show();
@@ -8660,7 +10291,7 @@ FluxToolWindow *InterSpec::createFluxTool()
     m_undo->addUndoRedoStep( std::move(undo), std::move(redo), "Show flux tool" );
   }//if( undo )
   
-  return m_fluxTool;
+  return m_fluxTool.get();
 }//void createFluxTool()
 
 
@@ -8672,8 +10303,8 @@ void InterSpec::deleteFluxTool()
   const bool do_undo = (m_undo && m_undo->canAddUndoRedoNow());
   const string state_uri = do_undo ? m_fluxTool->encodeStateToUrl() : string();
   
-  AuxWindow::deleteAuxWindow( m_fluxTool );
-  m_fluxTool = nullptr;
+  AuxWindow::deleteAuxWindow( m_fluxTool.get() );
+  assert( !m_fluxTool );
   
   if( do_undo )
   {
@@ -8695,10 +10326,11 @@ DecayWindow *InterSpec::createDecayInfoWindow()
   if( m_decayInfoWindow )
   {
     initial_uri = m_decayInfoWindow->encodeStateToUrl();
+    m_decayInfoWindow->show(); //Brings it to the front
   }else
   {
-    m_decayInfoWindow = new DecayWindow( this );
-    m_decayInfoWindow->finished().connect( boost::bind( &InterSpec::deleteDecayInfoWindow, this ) );
+    m_decayInfoWindow = AuxWindow::make<DecayWindow>( this );
+    m_decayInfoWindow->finished().connect( this, [this](){ deleteDecayInfoWindow(); } );
   }
   
   if( m_referencePhotopeakLines )
@@ -8724,7 +10356,7 @@ DecayWindow *InterSpec::createDecayInfoWindow()
       m_decayInfoWindow->addNuclide( nuc.m_nuclide->atomicNumber,
                          nuc.m_nuclide->massNumber,
                          nuc.m_nuclide->isomerNumber,
-                         1.0*PhysicalUnits::microCi, !useBq,
+                         act, !useBq,
                          0.0, actStr, 5.0*age );
     }//if( nuc.nuclide )
   }//if( m_referencePhotopeakLines )
@@ -8746,26 +10378,32 @@ DecayWindow *InterSpec::createDecayInfoWindow()
     m_undo->addUndoRedoStep( std::move(undo), std::move(redo), "Show decay tool" );
   }//if( undo )
   
-  return m_decayInfoWindow;
+  return m_decayInfoWindow.get();
 }//void createDecayInfoWindow()
 
 
 MakeFwhmForDrfWindow *InterSpec::fwhmFromForegroundWindow( const bool use_auto_fit_peaks )
 {
   if( m_addFwhmTool )
-    return m_addFwhmTool;
+    return m_addFwhmTool.get();
   
-  m_addFwhmTool = new MakeFwhmForDrfWindow( use_auto_fit_peaks );
-  m_addFwhmTool->tool()->updatedDrf().connect( m_addFwhmTool, &AuxWindow::hide );
-  m_addFwhmTool->finished().connect( boost::bind( &InterSpec::deleteFwhmFromForegroundWindow, this ) );
-  
-  if( m_drfSelectWindow )
-  {
-    m_addFwhmTool->tool()->updatedDrf().connect(
-        boost::bind( &DrfSelect::handleFitFwhmFinished,
-                    m_drfSelectWindow->widget(), boost::placeholders::_1
-    ) );
-  }//if( m_drfSelectWindow )
+  m_addFwhmTool = AuxWindow::make<MakeFwhmForDrfWindow>( use_auto_fit_peaks );
+  m_addFwhmTool->tool()->updatedDrf().connect( m_addFwhmTool.get(), &AuxWindow::hide );
+  m_addFwhmTool->finished().connect( this, [this](){ deleteFwhmFromForegroundWindow(); } );
+
+  // The tool applies the detector to the session itself; record it under Detector Select ->
+  //  "Previous" as well.  (Detector Select, when open, records it too - harmless: the row is keyed
+  //  on the hash, and a repeat only moves its last-used time.)
+  m_addFwhmTool->tool()->updatedDrf().connect( this, [this]( std::shared_ptr<DetectorPeakResponse> drf ){
+    if( drf )
+      DrfSelect::updateLastUsedTimeOrAddToDb( drf, user().id(), sql() );
+  } );
+
+  // Detector Select may be closed (or opened) while this tool is up, so look it up when it fires.
+  m_addFwhmTool->tool()->updatedDrf().connect( this, [this]( std::shared_ptr<DetectorPeakResponse> drf ){
+    if( m_drfSelectWindow )
+      m_drfSelectWindow->widget()->handleFitFwhmFinished( drf );
+  } );
   
   if( m_undo && m_undo->canAddUndoRedoNow() )
   {
@@ -8774,7 +10412,7 @@ MakeFwhmForDrfWindow *InterSpec::fwhmFromForegroundWindow( const bool use_auto_f
     m_undo->addUndoRedoStep( std::move(undo), std::move(redo), "Show fit FWHM from foreground tool" );
   }//if( undo )
   
-  return m_addFwhmTool;
+  return m_addFwhmTool.get();
 }//MakeFwhmForDrfWindow *fwhmFromForegroundWindow()
 
 
@@ -8785,8 +10423,8 @@ void InterSpec::deleteFwhmFromForegroundWindow()
   
   shared_ptr<MakeFwhmForDrf::ToolState> state = m_addFwhmTool->tool()->currentState();
   
-  AuxWindow::deleteAuxWindow( m_addFwhmTool );
-  m_addFwhmTool = nullptr;
+  AuxWindow::deleteAuxWindow( m_addFwhmTool.get() );
+  assert( !m_addFwhmTool );
   
   if( m_undo && m_undo->canAddUndoRedoNow() )
   {
@@ -8805,6 +10443,200 @@ void InterSpec::deleteFwhmFromForegroundWindow()
     m_undo->addUndoRedoStep( std::move(undo), std::move(redo), "Close fit FWHM from foreground tool" );
   }//if( do_undo )
 }//void deleteFwhmFromForegroundWindow()
+
+
+MakeMcResponseForDrfWindow *InterSpec::showMcResponseWindow(
+                          std::shared_ptr<const DetectorPeakResponse> seed_drf )
+{
+  // Stored: characterizing a Flat Disk detector starts from the shape it switched off.
+  const std::shared_ptr<const ceelo::GeometryDescriptor> geometry
+                                            = seed_drf ? seed_drf->storedGeometry() : nullptr;
+
+  if( m_mcResponseTool )
+  {
+    // Already open; re-seed its geometry when the DRF carries one (e.g. a fresh
+    //  ANGLE import) so the request isn't silently dropped.
+    if( geometry && m_mcResponseTool->tool() )
+      m_mcResponseTool->tool()->setGeometryFromDescriptor( *geometry );
+    m_mcResponseTool->show();
+    m_mcResponseTool->centerWindowHeavyHanded();
+    return m_mcResponseTool.get();
+  }//if( m_mcResponseTool )
+
+  m_mcResponseTool = AuxWindow::make<MakeMcResponseForDrfWindow>( seed_drf );
+  m_mcResponseTool->tool()->updatedDrf().connect( m_mcResponseTool.get(), &AuxWindow::hide );
+  m_mcResponseTool->finished().connect( this, [this](){ deleteMcResponseWindow(); } );
+
+  // As for the FWHM tool above: the tool applies the detector itself, so record it as a "Previous"
+  //  detector here.
+  m_mcResponseTool->tool()->updatedDrf().connect( this, [this]( std::shared_ptr<DetectorPeakResponse> drf ){
+    if( drf )
+      DrfSelect::updateLastUsedTimeOrAddToDb( drf, user().id(), sql() );
+  } );
+
+  m_mcResponseTool->tool()->updatedDrf().connect( this,
+                      [this]( std::shared_ptr<DetectorPeakResponse> drf ){
+    if( m_drfSelectWindow )
+      m_drfSelectWindow->widget()->handleMcResponseFinished( drf );
+  } );
+
+  if( m_undo && m_undo->canAddUndoRedoNow() )
+  {
+    auto undo = [this](){ deleteMcResponseWindow(); };
+    auto redo = [this,seed_drf](){ showMcResponseWindow( seed_drf ); };
+    m_undo->addUndoRedoStep( std::move(undo), std::move(redo), "Show characterize-by-MC tool" );
+  }//if( undo )
+
+  return m_mcResponseTool.get();
+}//MakeMcResponseForDrfWindow *showMcResponseWindow(...)
+
+
+void InterSpec::deleteMcResponseWindow()
+{
+  if( !m_mcResponseTool )
+    return;
+
+  AuxWindow::deleteAuxWindow( m_mcResponseTool.get() );
+  assert( !m_mcResponseTool );
+
+  if( m_undo && m_undo->canAddUndoRedoNow() )
+  {
+    auto undo = [this](){ showMcResponseWindow( nullptr ); };
+    auto redo = [this](){ deleteMcResponseWindow(); };
+    m_undo->addUndoRedoStep( std::move(undo), std::move(redo), "Close characterize-by-MC tool" );
+  }//if( undo )
+}//void deleteMcResponseWindow()
+
+
+DrfModifyWindow *InterSpec::showDrfModifyWindow( std::shared_ptr<DetectorPeakResponse> drf,
+                                                 const bool blank_if_null )
+{
+  if( m_drfModifyWindow )
+  {
+    // The open window is editing whatever DRF it was constructed with, and this function cannot
+    //  re-seat it - so a caller asking for a *different* detector must be refused rather than
+    //  silently handed the wrong one.  The app-URL import then drives
+    //  `DrfModifyWidget::startMcCharacterization` on what it is given, which would otherwise spend
+    //  minutes of Monte Carlo on a detector the user did not just import.
+    //  Refusing costs nothing: no window is created or destroyed, so no lifetime rule is touched.
+    //  Closing and reopening would be worse - it discards whatever the user had typed, and kills an
+    //  in-flight characterization, from a path they never associated with this dialog.
+    //  Checked before showing: a refused request must leave the window exactly as it was, rather
+    //  than pull an unrelated dialog to the front of whatever the user was doing.
+    const DrfModifyWidget * const open_tool = m_drfModifyWindow->tool();
+    const shared_ptr<const DetectorPeakResponse> open_drf = open_tool ? open_tool->originalDrf()
+                                                                      : nullptr;
+    if( drf && (drf != open_drf) )
+    {
+      // Several callers ignore the return value, so the message is what tells the user anything
+      //  happened at all.
+      passMessage( WString::tr("app-drf-modify-already-open"), WarningWidget::WarningMsgHigh );
+      return nullptr;
+    }
+
+    m_drfModifyWindow->show();
+    m_drfModifyWindow->centerWindowHeavyHanded();
+
+    return m_drfModifyWindow.get();
+  }//if( m_drfModifyWindow )
+
+  if( !drf && !blank_if_null )
+  {
+    const shared_ptr<SpecMeas> foreground = measurment( SpecUtils::SpectrumType::Foreground );
+    drf = foreground ? foreground->detector() : nullptr;
+  }
+
+  const std::shared_ptr<const DetectorPeakResponse> seed_drf = drf;
+
+  m_drfModifyWindow = AuxWindow::make<DrfModifyWindow>( this, drf );
+  m_drfModifyWindow->tool()->updatedDrf().connect( this,
+                          [this]( std::shared_ptr<DetectorPeakResponse> new_drf ){
+    if( !new_drf )
+      return;
+
+    const std::shared_ptr<SpecMeas> foreground = measurment( SpecUtils::SpectrumType::Foreground );
+    const std::shared_ptr<DetectorPeakResponse> prev_drf = foreground ? foreground->detector()
+                                                                      : nullptr;
+
+    // Record it under Detector Select -> "Previous" too, the same as accepting from that dialog
+    //  does; otherwise a detector finished here is gone the moment another one is chosen.
+    DrfSelect::updateLastUsedTimeOrAddToDb( new_drf, user().id(), sql(), true );
+    detectorChanged().emit( new_drf );
+
+    if( m_undo && m_undo->canAddUndoRedoNow() )
+    {
+      // Values only - the same shape `DrfSelect::emitChangedSignal` uses.
+      auto undo = [prev_drf](){ InterSpec::instance()->detectorChanged().emit( prev_drf ); };
+      auto redo = [new_drf](){ InterSpec::instance()->detectorChanged().emit( new_drf ); };
+      m_undo->addUndoRedoStep( std::move(undo), std::move(redo), "Modify DRF" );
+    }//if( undo )
+  } );
+  m_drfModifyWindow->tool()->updatedDrf().connect( m_drfModifyWindow.get(), &AuxWindow::hide );
+  m_drfModifyWindow->finished().connect( this, &InterSpec::deleteDrfModifyWindow );
+
+  if( m_undo && m_undo->canAddUndoRedoNow() )
+  {
+    auto undo = [this](){ programmaticallyCloseDrfModifyWindow(); };
+    // `blank_if_null` true: a null seed means this window was blank, not the foreground DRF.
+    auto redo = [this,seed_drf](){
+      showDrfModifyWindow( std::const_pointer_cast<DetectorPeakResponse>(seed_drf), true );
+    };
+    m_undo->addUndoRedoStep( std::move(undo), std::move(redo), "Show modify-DRF tool" );
+  }//if( undo )
+
+  return m_drfModifyWindow.get();
+}//DrfModifyWindow *showDrfModifyWindow(...)
+
+
+void InterSpec::deleteDrfModifyWindow()
+{
+  if( !m_drfModifyWindow )
+    return;
+
+  const std::shared_ptr<const DetectorPeakResponse> seed_drf
+                                                  = m_drfModifyWindow->tool()->originalDrf();
+
+  AuxWindow::deleteAuxWindow( m_drfModifyWindow.get() );
+  assert( !m_drfModifyWindow );
+
+  if( m_undo && m_undo->canAddUndoRedoNow() )
+  {
+    // `blank_if_null` true: a null seed means this window was blank, not the foreground DRF.
+    auto undo = [this,seed_drf](){
+      showDrfModifyWindow( std::const_pointer_cast<DetectorPeakResponse>(seed_drf), true );
+    };
+    auto redo = [this](){ programmaticallyCloseDrfModifyWindow(); };
+    m_undo->addUndoRedoStep( std::move(undo), std::move(redo), "Close modify-DRF tool" );
+  }//if( undo )
+}//void deleteDrfModifyWindow()
+
+
+void InterSpec::programmaticallyCloseDrfModifyWindow()
+{
+  if( !m_drfModifyWindow )
+    return;
+
+  // Null the member first, so `deleteDrfModifyWindow` (wired to `finished()`) early-returns rather
+  //  than adding a second, recursive undo step.
+  DrfModifyWindow *window = m_drfModifyWindow.get();
+  m_drfModifyWindow = nullptr;
+  AuxWindow::deleteAuxWindow( window );
+}//void programmaticallyCloseDrfModifyWindow()
+
+
+DrfModifyWidget *InterSpec::drfModifyWidget() const
+{
+  if( m_drfModifyWindow )
+    return m_drfModifyWindow->tool();
+
+  if( m_drfSelectWindow && m_drfSelectWindow->widget()
+     && m_drfSelectWindow->widget()->modifyWindow() )
+  {
+    return m_drfSelectWindow->widget()->modifyWindow()->tool();
+  }
+
+  return nullptr;
+}//DrfModifyWidget *drfModifyWidget() const
 
 
 #if( USE_DETECTION_LIMIT_TOOL )
@@ -8830,35 +10662,21 @@ DetectionLimitWindow *InterSpec::createDetectionLimitTool()
 {
   if( !m_detectionLimitWindow )
   {
-    m_detectionLimitWindow = new DetectionLimitWindow( this, m_materialDB.get(), m_shieldingSuggestion );
+    m_detectionLimitWindow = AuxWindow::make<DetectionLimitWindow>( this );
     m_detectionLimitWindow->finished().connect( this, &InterSpec::handleDetectionLimitWindowClose );
   }//if( !m_detectionLimitWindow )
   
-  return m_detectionLimitWindow;
+  return m_detectionLimitWindow.get();
 }//DetectionLimitWindow *createDetectionLimitTool()
 
      
 void InterSpec::handleDetectionLimitWindowClose()
 {
-  auto *caller = dynamic_cast<DetectionLimitWindow *>( WObject::sender() );
-  assert( caller );
-  assert( !m_detectionLimitWindow || (caller == m_detectionLimitWindow) );
-  
-  if( !m_detectionLimitWindow && !caller )
-    return;
-  
-  if( m_detectionLimitWindow && caller && (m_detectionLimitWindow != caller) )
-    return;
-    
-  auto dialog = m_detectionLimitWindow ? m_detectionLimitWindow : caller;
-  assert( caller );
-  
+  // In Wt4, WObject::sender() was removed; use m_detectionLimitWindow directly
   if( !m_detectionLimitWindow )
-  {
-    AuxWindow::deleteAuxWindow( dialog );
     return;
-  }
-  
+
+  DetectionLimitWindow * const dialog = m_detectionLimitWindow.get();
   m_detectionLimitWindow = nullptr;
   
   const bool canUndo = (m_undo && m_undo->canAddUndoRedoNow());
@@ -8889,7 +10707,7 @@ void InterSpec::programmaticallyCloseDetectionLimit()
   if( !m_detectionLimitWindow )
     return;
   
-  DetectionLimitWindow *dialog = m_detectionLimitWindow;
+  DetectionLimitWindow *dialog = m_detectionLimitWindow.get();
   m_detectionLimitWindow = nullptr; //Prevents undo/redo
   dialog->hide();
 }//void programmaticallyCloseDetectionLimit()
@@ -8898,12 +10716,12 @@ void InterSpec::programmaticallyCloseDetectionLimit()
 DetectionLimitSimpleWindow *InterSpec::showSimpleMdaWindow()
 {
   if( m_simpleMdaWindow )
-    return m_simpleMdaWindow;
-  
-  m_simpleMdaWindow = new DetectionLimitSimpleWindow( m_materialDB.get(), m_shieldingSuggestion, this );
+    return m_simpleMdaWindow.get();
+
+  m_simpleMdaWindow = AuxWindow::make<DetectionLimitSimpleWindow>( this );
   m_simpleMdaWindow->finished().connect( this, &InterSpec::handleSimpleMdaWindowClose );
-  
-  return m_simpleMdaWindow;
+
+  return m_simpleMdaWindow.get();
 }//DetectionLimitSimpleWindow *showSimpleMdaWindow()
 
 
@@ -8912,22 +10730,19 @@ void InterSpec::programmaticallyCloseSimpleMda()
   if( !m_simpleMdaWindow )
     return;
   
-  DetectionLimitSimpleWindow *dialog = m_simpleMdaWindow;
+  DetectionLimitSimpleWindow *dialog = m_simpleMdaWindow.get();
   m_simpleMdaWindow = nullptr; //Prevents undo/redo
-  dialog->done( WDialog::DialogCode::Accepted );
+  dialog->done( DialogCode::Accepted );
 }//void programmaticallyCloseSimpleMda()
 
 
 void InterSpec::handleSimpleMdaWindowClose()
 {
-  auto *caller = dynamic_cast<DetectionLimitSimpleWindow *>( WObject::sender() );
-  assert( caller );
-  assert( !m_simpleMdaWindow || (caller == m_simpleMdaWindow) );
-  
+  // In Wt4, WObject::sender() was removed; use m_simpleMdaWindow directly
   if( !m_simpleMdaWindow )
     return;
-  
-  auto dialog = m_simpleMdaWindow;
+
+  DetectionLimitSimpleWindow * const dialog = m_simpleMdaWindow.get();
   m_simpleMdaWindow = nullptr;
   
   const string state_uri = dialog->tool()->encodeStateToUrl();
@@ -8947,34 +10762,95 @@ void InterSpec::handleSimpleMdaWindowClose()
     m_undo->addUndoRedoStep( std::move(undo), std::move(redo), "Close Simple MDA" );
   }//if( dialog && m_undo && m_undo->canAddUndoRedoNow() )
 }//void handleSimpleMdaWindowClose()
+#endif //USE_DETECTION_LIMIT_TOOL
 
 
+// General-purpose right-click handlers — always available; do not depend on the
+// detection-limit tool being built.
 void InterSpec::fitNewPeakNotInRoiFromRightClick()
 {
-  searchForSinglePeak( m_rightClickEnergy, m_rightClickRefLineHint, 0 );
+  searchForSinglePeak( m_rightClickEnergy, m_rightClickRefLineHint, {} );
 }//void fitNewPeakNotInRoiFromRightClick()
 
 
 void InterSpec::startAddPeakFromRightClick()
 {
-  // TODO: add AddNewPeakDialog pointer to InterSpec class, like other tools, to fully support undo/redo, and everything.
-  const double energy = m_rightClickEnergy;
+  const float energy = m_rightClickEnergy;
   const string ref_line_hint = m_rightClickRefLineHint;
-  
-  AddNewPeakDialog *window = new AddNewPeakDialog( energy, ref_line_hint );
-  window->finished().connect( boost::bind( &AuxWindow::deleteAuxWindow, window ) );
-  
+
+  showAddPeakDialog( energy, ref_line_hint );
+
   if( m_undo && m_undo->canAddUndoRedoNow() )
   {
-    auto redo = [energy,ref_line_hint](){
-      AddNewPeakDialog *window = new AddNewPeakDialog( energy, ref_line_hint );
-      window->finished().connect( boost::bind( &AuxWindow::deleteAuxWindow, window ) );
+    // Look the dialog up at execution time via `closeAddPeakDialog` / `showAddPeakDialog` so
+    // undo/redo always addresses the *current* dialog.  Capturing the dialog pointer here would go
+    // stale across undo→redo→undo cycles, since `redo` creates a fresh instance.
+    auto undo = [](){
+      InterSpec *interspec = InterSpec::instance();
+      if( interspec )
+        interspec->closeAddPeakDialog();
     };
-    
-    auto closer = wApp->bind( boost::bind( &AuxWindow::deleteAuxWindow, window ) );
-    m_undo->addUndoRedoStep( closer, redo , "Start add peak dialog." );
+    auto redo = [energy, ref_line_hint](){
+      InterSpec *interspec = InterSpec::instance();
+      if( interspec )
+        interspec->showAddPeakDialog( energy, ref_line_hint );
+    };
+    m_undo->addUndoRedoStep( undo, redo, "Start add peak dialog." );
   }//if( undo )
 }//void startAddPeakFromRightClick()
+
+
+AddNewPeakDialog *InterSpec::showAddPeakDialog( const float energy, std::string ref_line_hint )
+{
+  // One dialog per session: close any prior instance and create a fresh one seeded at the
+  // requested energy.  We always recreate rather than re-use the existing dialog, so the seeded
+  // energy / reference-line hint take effect.
+  if( m_addPeakDialog )
+    closeAddPeakDialog();
+
+  // If there is no usable foreground the dialog puts up a message explaining that, instead of the
+  //  peak-editing controls; either way it is a normal dialog that closes through finished().
+  m_addPeakDialog = AuxWindow::make<AddNewPeakDialog>( energy, ref_line_hint );
+  m_addPeakDialog->finished().connect( this, &InterSpec::closeAddPeakDialog );
+  return m_addPeakDialog.get();
+}//AddNewPeakDialog *showAddPeakDialog(...)
+
+
+void InterSpec::closeAddPeakDialog()
+{
+  if( !m_addPeakDialog )
+    return;
+  AuxWindow::deleteAuxWindow( m_addPeakDialog.get() );
+  assert( !m_addPeakDialog );
+}//void closeAddPeakDialog()
+
+
+void InterSpec::trackToolDialog( Wt::WDialog *dialog )
+{
+  if( !dialog )
+    return;
+
+  // Drop entries whose dialogs have since been destroyed.  Sessions can stay open for weeks, so
+  //  without this the list would grow once per dialog ever opened; with it the size stays bounded by
+  //  ~64 plus however many dialogs are open at once (compacting leaves only the live ones, so the
+  //  next compaction is another ~64 registrations away).  Cheap either way: a dead entry is an
+  //  `observing_ptr` that nulled itself when its target was destroyed - it holds no back-reference
+  //  and costs nothing but its slot - so this is a plain scan, not a lifetime operation.
+  if( m_trackedDialogs.size() >= 64 )
+  {
+    const auto is_dead = []( const Wt::Core::observing_ptr<Wt::WDialog> &p ) -> bool { return !p; };
+    m_trackedDialogs.erase( std::remove_if( begin(m_trackedDialogs), end(m_trackedDialogs), is_dead ),
+                            end(m_trackedDialogs) );
+  }
+
+  m_trackedDialogs.emplace_back( dialog );
+}//void InterSpec::trackToolDialog( Wt::WDialog *dialog )
+
+
+void InterSpec::showNuclideSearch()
+{
+  searchOnEnergyFromRightClick();  //which just brings up the tool
+}//void showNuclideSearch()
 
 
 void InterSpec::searchOnEnergyFromRightClick()
@@ -9024,6 +10900,7 @@ void InterSpec::searchOnEnergyFromRightClick()
 }//void searchOnEnergyFromRightClick()
 
 
+#if( USE_DETECTION_LIMIT_TOOL )
 void InterSpec::startSimpleMdaFromRightClick()
 {
   string prevState;
@@ -9097,12 +10974,12 @@ void InterSpec::startSimpleMdaFromRightClick()
 SimpleActivityCalcWindow *InterSpec::showSimpleActivityCalcWindow()
 {
   if( m_simpleActivityCalcWindow )
-    return m_simpleActivityCalcWindow;
+    return m_simpleActivityCalcWindow.get();
   
-  m_simpleActivityCalcWindow = new SimpleActivityCalcWindow( m_materialDB.get(), m_shieldingSuggestion, this );
+  m_simpleActivityCalcWindow = AuxWindow::make<SimpleActivityCalcWindow>( this );
   m_simpleActivityCalcWindow->finished().connect( this, &InterSpec::handleSimpleActivityCalcWindowClose );
   
-  return m_simpleActivityCalcWindow;
+  return m_simpleActivityCalcWindow.get();
 }//SimpleActivityCalcWindow *showSimpleActivityCalcWindow()
 
 void InterSpec::programmaticallyCloseSimpleActivityCalc()
@@ -9110,21 +10987,18 @@ void InterSpec::programmaticallyCloseSimpleActivityCalc()
   if( !m_simpleActivityCalcWindow )
     return;
   
-  SimpleActivityCalcWindow *dialog = m_simpleActivityCalcWindow;
+  SimpleActivityCalcWindow *dialog = m_simpleActivityCalcWindow.get();
   m_simpleActivityCalcWindow = nullptr;
-  dialog->done( WDialog::DialogCode::Accepted );
+  dialog->done( DialogCode::Accepted );
 }//void programmaticallyCloseSimpleActivityCalc()
 
 void InterSpec::handleSimpleActivityCalcWindowClose()
 {
-  auto *caller = dynamic_cast<SimpleActivityCalcWindow *>( WObject::sender() );
-  assert( caller );
-  assert( !m_simpleActivityCalcWindow || (caller == m_simpleActivityCalcWindow) );
-  
+  // In Wt4, WObject::sender() was removed; use m_simpleActivityCalcWindow directly
   if( !m_simpleActivityCalcWindow )
     return;
-  
-  auto dialog = m_simpleActivityCalcWindow;
+
+  SimpleActivityCalcWindow * const dialog = m_simpleActivityCalcWindow.get();
   m_simpleActivityCalcWindow = nullptr;
   
   shared_ptr<const SimpleActivityCalcState> state = dialog->tool()->currentState();
@@ -9196,16 +11070,142 @@ void InterSpec::deleteDecayInfoWindow()
   
   
   if( m_decayInfoWindow )
-    AuxWindow::deleteAuxWindow( m_decayInfoWindow );
-  m_decayInfoWindow = nullptr;
+    AuxWindow::deleteAuxWindow( m_decayInfoWindow.get() );
+  assert( !m_decayInfoWindow );
 }//void deleteDecayInfoWindow()
 
 
-void InterSpec::createFileParameterWindow( const SpecUtils::SpectrumType type )
+DecayBatchCalcWindow *InterSpec::createDecayBatchCalcWindow()
 {
-  SpecFileSummary *window = new SpecFileSummary( type, this );
-  new UndoRedoManager::BlockGuiUndoRedo( window ); // BlockGuiUndoRedo is WObject, so this `new` doesnt leak
-}//void createFileParameterWindow()
+  string initial_uri;
+
+  if( m_decayBatchCalc )
+  {
+    initial_uri = m_decayBatchCalc->encodeStateToUrl();
+  }else
+  {
+    m_decayBatchCalc = AuxWindow::make<DecayBatchCalcWindow>( this );
+    m_decayBatchCalc->finished().connect( this, [this](){ deleteDecayBatchCalcWindow(); } );
+
+    // Only position/show when newly created; calling this to look the tool back up (e.g. an in-tool
+    //  undo/redo restore, which fires many times) must not re-center the already-open window.
+    m_decayBatchCalc->show();
+    m_decayBatchCalc->resizeToFitOnScreen();
+    m_decayBatchCalc->centerWindowHeavyHanded();
+  }
+
+  if( m_undo && m_undo->canAddUndoRedoNow() )
+  {
+    auto undo = [this,initial_uri](){
+      if( initial_uri.empty() )
+      {
+        deleteDecayBatchCalcWindow();
+      }else
+      {
+        DecayBatchCalcWindow *dialog = createDecayBatchCalcWindow();
+        if( dialog )
+          dialog->handleAppUrl( initial_uri );
+      }
+    };
+    auto redo = [this](){ createDecayBatchCalcWindow(); };
+    m_undo->addUndoRedoStep( std::move(undo), std::move(redo), "Show batch decay tool" );
+  }//if( undo )
+
+  return m_decayBatchCalc.get();
+}//DecayBatchCalcWindow *createDecayBatchCalcWindow()
+
+
+void InterSpec::deleteDecayBatchCalcWindow()
+{
+  if( m_decayBatchCalc && m_undo && m_undo->canAddUndoRedoNow() )
+  {
+    const string initial_uri = m_decayBatchCalc->encodeStateToUrl();
+
+    auto undo = [this,initial_uri](){
+      DecayBatchCalcWindow *dialog = createDecayBatchCalcWindow();
+      if( dialog )
+        dialog->handleAppUrl( initial_uri );
+    };
+    auto redo = [this](){ deleteDecayBatchCalcWindow(); };
+    m_undo->addUndoRedoStep( std::move(undo), std::move(redo), "Close batch decay tool" );
+  }//if( m_decayBatchCalc && m_undo && m_undo->canAddUndoRedoNow() )
+
+  if( m_decayBatchCalc )
+    AuxWindow::deleteAuxWindow( m_decayBatchCalc.get() );
+  assert( !m_decayBatchCalc );
+}//void deleteDecayBatchCalcWindow()
+
+
+SpecFileSummary *InterSpec::showFileMetaInfoTool( const SpecUtils::SpectrumType type )
+{
+  if( m_fileMetaInfoWindow )
+  {
+    m_fileMetaInfoWindow->setSpectrumType( type );
+    m_fileMetaInfoWindow->show();
+    m_fileMetaInfoWindow->centerWindowHeavyHanded();
+    return m_fileMetaInfoWindow.get();
+  }//if( m_fileMetaInfoWindow )
+
+  m_fileMetaInfoWindow = AuxWindow::make<SpecFileSummary>( type, this );
+  m_fileMetaInfoWindow->finished().connect( this, &InterSpec::closeFileMetaInfoTool );
+
+  if( m_undo && m_undo->canAddUndoRedoNow() )
+  {
+    auto undo = [](){
+      InterSpec *viewer = InterSpec::instance();
+      if( viewer )
+        viewer->closeFileMetaInfoTool();
+    };
+    auto redo = [type](){
+      InterSpec *viewer = InterSpec::instance();
+      if( viewer )
+        viewer->showFileMetaInfoTool( type );
+    };
+    m_undo->addUndoRedoStep( std::move(undo), std::move(redo), "Show File Meta-Info." );
+  }//if( m_undo && m_undo->canAddUndoRedoNow() )
+
+  return m_fileMetaInfoWindow.get();
+}//SpecFileSummary *showFileMetaInfoTool( const SpecUtils::SpectrumType type )
+
+
+void InterSpec::closeFileMetaInfoTool()
+{
+  if( !m_fileMetaInfoWindow )
+    return;
+
+  // Commit an edit the user may still have had focus in, so it isnt lost.
+  m_fileMetaInfoWindow->commitPendingEdits();
+
+  if( m_undo && m_undo->canAddUndoRedoNow() )
+  {
+    // Re-open showing the same measurement; the file is looked up when executed, and if it is no
+    //  longer displayed, the sample may not exist, in which case the tool shows its default.
+    const SpecUtils::SpectrumType type = m_fileMetaInfoWindow->spectrumType();
+    const int sampleNumber = m_fileMetaInfoWindow->sampleNumber();
+    const string detName = m_fileMetaInfoWindow->detectorName();
+    auto undo = [type, sampleNumber, detName](){
+      InterSpec *viewer = InterSpec::instance();
+      SpecFileSummary *tool = viewer ? viewer->showFileMetaInfoTool( type ) : nullptr;
+      if( tool )
+        tool->selectMeasurement( sampleNumber, detName );
+    };
+    auto redo = [](){
+      InterSpec *viewer = InterSpec::instance();
+      if( viewer )
+        viewer->closeFileMetaInfoTool();
+    };
+    m_undo->addUndoRedoStep( std::move(undo), std::move(redo), "Close File Meta-Info." );
+  }//if( m_undo && m_undo->canAddUndoRedoNow() )
+
+  AuxWindow::deleteAuxWindow( m_fileMetaInfoWindow.get() );
+  assert( !m_fileMetaInfoWindow );
+}//void closeFileMetaInfoTool()
+
+
+SpecFileSummary *InterSpec::fileMetaInfoTool()
+{
+  return m_fileMetaInfoWindow.get();
+}//SpecFileSummary *fileMetaInfoTool()
 
 
 #if( USE_GOOGLE_MAP )
@@ -9276,7 +11276,7 @@ void InterSpec::createMapWindow( SpecUtils::SpectrumType spectrum_type )
   
   const set<int> &samples = displayedSamples( spectrum_type );
   
-  AuxWindow *window = new AuxWindow( "Map", AuxWindowProperties::EnableResize | AuxWindowProperties::DisableCollapse );
+  AuxWindow *window = AuxWindow::make( "Map", AuxWindowProperties::EnableResize | AuxWindowProperties::DisableCollapse );
   
   int w = 0.66*renderedWidth();
   int h = 0.8*renderedHeight();
@@ -9289,15 +11289,15 @@ void InterSpec::createMapWindow( SpecUtils::SpectrumType spectrum_type )
     case SpecUtils::SpectrumType::Background:       label = "Background";        break;
   }//switch( spectrum_type )
   
-  window->finished().connect( boost::bind( &AuxWindow::deleteAuxWindow, window ) );
+  window->finished().connect( window, [window](){ AuxWindow::deleteAuxWindow( window ); } );
   //window->footer()->setStyleClass( "modal-footer" );
-  
+
   const bool enableLoadingVisible = (meas->sample_numbers().size() > 1);
 
   GoogleMap *googlemap = new GoogleMap( enableLoadingVisible );
   WGridLayout *layout = window->stretcher();
   googlemap->addMeasurment( meas, label, samples );
-  layout->addWidget( googlemap, 0, 0 );
+  layout->addWidget( std::unique_ptr<WWidget>(googlemap), 0, 0 );
   layout->setContentsMargins( 0, 0, 0, 0 );
   layout->setVerticalSpacing( 0 );
   layout->setHorizontalSpacing( 0 );
@@ -9310,14 +11310,17 @@ void InterSpec::createMapWindow( SpecUtils::SpectrumType spectrum_type )
   {
     WPushButton *button = new WPushButton( "Load Visible Points...", window->footer() );
     WPopupMenu *menu = new WPopupMenu();
+    // A WPopupMenu is owned by the session domRoot, not `button`, so hand its lifetime to the
+    //  (transient) window via addChild() - otherwise it leaks each time the map window is opened.
+    window->addChild( menu );
     menu->setAutoHide( true );
     button->setMenu( menu );
     WMenuItem *item = menu->addItem( "As Foreground" );
-    item->triggered().connect( boost::bind( &InterSpec::displayOnlySamplesWithinView, this, googlemap, SpecUtils::SpectrumType::Foreground, spectrum_type ) );
+    item->triggered().connect( this, [this, googlemap, spectrum_type](){ displayOnlySamplesWithinView( googlemap, SpecUtils::SpectrumType::Foreground, spectrum_type ); } );
     item = menu->addItem( "As Background" );
-    item->triggered().connect( boost::bind( &InterSpec::displayOnlySamplesWithinView, this, googlemap, SpecUtils::SpectrumType::Background, spectrum_type ) );
+    item->triggered().connect( this, [this, googlemap, spectrum_type](){ displayOnlySamplesWithinView( googlemap, SpecUtils::SpectrumType::Background, spectrum_type ); } );
     item = menu->addItem( "As Secondary" );
-    item->triggered().connect( boost::bind( &InterSpec::displayOnlySamplesWithinView, this, googlemap, SpecUtils::SpectrumType::SecondForeground, spectrum_type ) );
+    item->triggered().connect( this, [this, googlemap, spectrum_type](){ displayOnlySamplesWithinView( googlemap, SpecUtils::SpectrumType::SecondForeground, spectrum_type ); } );
   }//if( meas->measurements().size() > 10 )
   
   
@@ -9347,15 +11350,15 @@ void InterSpec::createMapWindow( const SpecUtils::SpectrumType spectrum_type, co
   if( m_leafletWindow )
     programmaticallyCloseLeafletMap();
   
-  auto onMapCreate = boost::bind( &InterSpec::handleLeafletMapOpen, this, boost::placeholders::_1 );
+  auto onMapCreate = [this]( LeafletRadMapWindow *w ){ handleLeafletMapOpen( w ); };
   
   m_leafletWarning = LeafletRadMap::showForMeasurement( meas, {}, detectors, onMapCreate, noWarning );
     
   if( !m_leafletWarning )
     return;
     
-  m_leafletWarning->finished().connect( this, &InterSpec::handleLeafletWarningWindowClose );
-    
+  // m_leafletWarning is an observing_ptr, so it auto-nulls when the dialog is destroyed.
+
   if( m_undo && m_undo->canAddUndoRedoNow() )
   {
     // Note: If the user clicks cancel on the warning screen, hitting undo will then be a blank
@@ -9370,24 +11373,16 @@ void InterSpec::createMapWindow( const SpecUtils::SpectrumType spectrum_type, co
 }//void createMapWindow( SpecUtils::SpectrumType spectrum_type )
 
 
-void InterSpec::handleLeafletWarningWindowClose()
-{
-  WObject *signalSender = WObject::sender();
-  SimpleDialog *dialogSender = dynamic_cast<SimpleDialog *>( signalSender );
-  assert( dialogSender );
-  assert( !m_leafletWarning || (dialogSender == m_leafletWarning) );
-  
-  if( dialogSender == m_leafletWarning )
-    m_leafletWarning = nullptr;
-}//void handleLeafletWarningWindowClose()
+// handleLeafletWarningWindowClose() removed — m_leafletWarning is an observing_ptr
+//  that auto-nulls when the dialog is destroyed.
 
 
 void InterSpec::handleLeafletMapOpen( LeafletRadMapWindow *window )
 {
   if( m_leafletWindow )
   {
-    AuxWindow::deleteAuxWindow( m_leafletWindow );
-    m_leafletWindow = nullptr;
+    AuxWindow::deleteAuxWindow( m_leafletWindow.get() );
+    assert( !m_leafletWindow );
   }
   
   m_leafletWindow = window;
@@ -9422,7 +11417,7 @@ void InterSpec::programmaticallyCloseLeafletMap()
   if( !m_leafletWindow )
     return;
   
-  LeafletRadMapWindow *dialog = m_leafletWindow;
+  LeafletRadMapWindow *dialog = m_leafletWindow.get();
   m_leafletWindow = nullptr;
   AuxWindow::deleteAuxWindow( dialog );
 }//void programmaticallyCloseLeafletMap();
@@ -9433,21 +11428,17 @@ void InterSpec::programmaticallyCloseLeafletWarning()
   if( !m_leafletWarning )
     return;
   
-  SimpleDialog *dialog = m_leafletWarning;
+  SimpleDialog *dialog = m_leafletWarning.get();
   m_leafletWarning = nullptr;
-  dialog->done( WDialog::DialogCode::Accepted );
+  dialog->done( DialogCode::Accepted );
 }//void programmaticallyCloseLeafletWarning();
 
 
 void InterSpec::handleLeafletMapClosed()
 {
-  WObject *signalSender = WObject::sender();
-  LeafletRadMapWindow *mapSender = dynamic_cast<LeafletRadMapWindow *>( signalSender );
-  
-  assert( mapSender );
-  assert( !m_leafletWindow || (m_leafletWindow == mapSender) );
-  
-  if( m_leafletWindow && (mapSender == m_leafletWindow) && m_undo && m_undo->canAddUndoRedoNow() )
+  // In Wt4, WObject::sender() was removed; this handler is only connected to
+  //  m_leafletWindow->finished(), so we use m_leafletWindow directly.
+  if( m_leafletWindow && m_undo && m_undo->canAddUndoRedoNow() )
   {
     using SpecUtils::SpectrumType;
     const shared_ptr<const SpecMeas> meas = m_leafletWindow->map()->measurement();
@@ -9485,7 +11476,7 @@ void InterSpec::create3DSearchModeChart()
   if( m_3dViewWindow )
     programmaticallyClose3DSearchModeChart();
   
-  m_3dViewWindow = new AuxWindow( WString::tr("window-title-3d"),
+  m_3dViewWindow = AuxWindow::make( WString::tr("window-title-3d"),
                                  (AuxWindowProperties::SetCloseable
                                   | AuxWindowProperties::EnableResize
                                   | AuxWindowProperties::TabletNotFullScreen) );
@@ -9501,17 +11492,17 @@ void InterSpec::create3DSearchModeChart()
   layout->setVerticalSpacing( 0 );
   layout->setContentsMargins( 0, 0, 0, 0 );
   SearchMode3DChart *chart = new SearchMode3DChart( this );
-  layout->addWidget( chart, 0, 0 );
+  layout->addWidget( std::unique_ptr<WWidget>(chart), 0, 0 );
   
-  Wt::WPushButton *closeButton = m_3dViewWindow->addCloseButtonToFooter( WString::tr("Close"),true);
-  closeButton->clicked().connect( m_3dViewWindow, &AuxWindow::hide );
+  Wt::WPushButton *closeButton = m_3dViewWindow->addCloseButtonToFooter( WString::tr("Close"));
+  closeButton->clicked().connect( m_3dViewWindow.get(), &AuxWindow::hide );
   
   m_3dViewWindow->show();
   m_3dViewWindow->setClosable( true );
   m_3dViewWindow->resizeScaledWindow( 0.7, 0.9 );
   m_3dViewWindow->centerWindow();
   m_3dViewWindow->setResizable( true );
-  m_3dViewWindow->finished().connect( boost::bind( &InterSpec::handle3DSearchModeChartClose, this, m_3dViewWindow ) );
+  m_3dViewWindow->finished().connect( this, [this]( ){ handle3DSearchModeChartClose( m_3dViewWindow.get() ); } );
   
   if( m_undo && m_undo->canAddUndoRedoNow() )
   {
@@ -9527,7 +11518,7 @@ void InterSpec::programmaticallyClose3DSearchModeChart()
   if( !m_3dViewWindow )
     return;
   
-  AuxWindow *dialog = m_3dViewWindow;
+  AuxWindow *dialog = m_3dViewWindow.get();
   m_3dViewWindow = nullptr;
   AuxWindow::deleteAuxWindow( dialog );
 }//void programmaticallyClose3DSearchModeChart()
@@ -9535,14 +11526,14 @@ void InterSpec::programmaticallyClose3DSearchModeChart()
 
 void InterSpec::handle3DSearchModeChartClose( AuxWindow *window )
 {
-  assert( window == m_3dViewWindow );
-  if( (window == m_3dViewWindow) && window )
+  assert( window == m_3dViewWindow.get() );
+  if( (window == m_3dViewWindow.get()) && window )
   {
     m_3dViewWindow = nullptr;
     AuxWindow::deleteAuxWindow( window );
   }
-  
-  m_3dViewWindow = nullptr;
+
+  assert( !m_3dViewWindow );
   
   if( m_undo && m_undo->canAddUndoRedoNow() )
   {
@@ -9573,11 +11564,10 @@ void InterSpec::showRiidResults( const SpecUtils::SpectrumType type )
 
 void InterSpec::handleRiidResultsClose()
 {
-  SimpleDialog *caller = dynamic_cast<SimpleDialog *>( WObject::sender() );
-  
-  if( !m_riidDisplay || (caller != m_riidDisplay) )
+  // In Wt4, WObject::sender() was removed; use m_riidDisplay directly
+  if( !m_riidDisplay )
     return;
-  
+
   m_riidDisplay = nullptr;
   
   if( m_undo && m_undo->canAddUndoRedoNow() )
@@ -9595,9 +11585,9 @@ void InterSpec::programmaticallyCloseRiidResults()
   if( !m_riidDisplay )
     return;
   
-  SimpleDialog *dialog = m_riidDisplay;
+  SimpleDialog *dialog = m_riidDisplay.get();
   m_riidDisplay = nullptr;
-  dialog->done( WDialog::DialogCode::Accepted );
+  dialog->done( DialogCode::Accepted );
 }//void programmaticallyCloseRiidResults()
 
 
@@ -9607,7 +11597,7 @@ void InterSpec::showMultimedia( const SpecUtils::SpectrumType type )
     programmaticallyCloseMultimediaWindow();
   
   m_multimedia = displayMultimedia( measurment(type) );
-  m_multimedia->finished().connect( boost::bind( &InterSpec::handleMultimediaClose, this, m_multimedia ) );
+  m_multimedia->finished().connect( this, [this](){ handleMultimediaClose( m_multimedia.get() ); } );
   
   if( m_undo && m_undo->canAddUndoRedoNow() )
   {
@@ -9620,7 +11610,7 @@ void InterSpec::showMultimedia( const SpecUtils::SpectrumType type )
 
 void InterSpec::handleMultimediaClose( SimpleDialog *dialog )
 {
-  if( dialog != m_multimedia )
+  if( dialog != m_multimedia.get() )
   {
     cerr << "InterSpec::handleMultimediaClose: dialog being closed is not m_multimedia; not doing anything" << endl;
     assert( !m_multimedia );
@@ -9641,10 +11631,10 @@ void InterSpec::handleMultimediaClose( SimpleDialog *dialog )
 
 void InterSpec::programmaticallyCloseMultimediaWindow()
 {
-  SimpleDialog *dialog = m_multimedia;
+  SimpleDialog *dialog = m_multimedia.get();
   m_multimedia = nullptr; //Set m_multimedia to nullptr so #handleMultimediaClose wont add undo/redo step
   if( dialog )
-    dialog->done( Wt::WDialog::DialogCode::Accepted );
+    dialog->done( Wt::DialogCode::Accepted );
 }//void programmaticallyCloseMultimediaWindow()
 
 
@@ -9654,31 +11644,32 @@ void InterSpec::createTerminalWidget()
   if( m_terminal )
     return;
   
-  m_terminal = new TerminalWidget( this );
+  std::unique_ptr<TerminalWidget> terminal = std::make_unique<TerminalWidget>( this );
+  m_terminal = terminal.get();
   m_terminal->focusText();
-  
+
   if( m_toolsTabs )
   {
-    WMenuItem *item = m_toolsTabs->addTab( m_terminal, WString::tr(TerminalTabTitleKey) );
+    WMenuItem *item = m_toolsTabs->addTab( std::move(terminal), WString::tr(TerminalTabTitleKey) );
     item->setCloseable( true );
-    m_toolsTabs->setCurrentWidget( m_terminal );
+    m_toolsTabs->setCurrentWidget( m_terminal.get() );
     const int index = m_toolsTabs->currentIndex();
     m_toolsTabs->setTabToolTip( index, WString::tr("app-tab-tt-terminal") );
-    
+
     // Note that the m_toolsTabs->tabClosed() signal has already been hooked up to call
     //  handleToolTabClosed(), which will delete m_terminal when the user closes the tab.
   }else
   {
-    m_terminalWindow = new AuxWindow( WString::tr(TerminalTabTitleKey),
+    m_terminalWindow = AuxWindow::make( WString::tr(TerminalTabTitleKey),
                                      (AuxWindowProperties::SetCloseable
                                       | AuxWindowProperties::EnableResize
                                       | AuxWindowProperties::TabletNotFullScreen) );
-    
+
     WPushButton *closeButton = m_terminalWindow->addCloseButtonToFooter();
-    closeButton->clicked().connect(m_terminalWindow, &AuxWindow::hide);
-    
+    closeButton->clicked().connect(m_terminalWindow.get(), &AuxWindow::hide);
+
     AuxWindow::addHelpInFooter( m_terminalWindow->footer(), "terminal-dialog" );
-    
+
     m_terminalWindow->rejectWhenEscapePressed();
     m_terminalWindow->finished().connect( this, &InterSpec::handleTerminalWindowClose );
 
@@ -9688,8 +11679,8 @@ void InterSpec::createTerminalWidget()
       m_terminalWindow->resizeWindow( 0.95*m_renderedWidth, 0.25*m_renderedHeight );
       m_terminalWindow->centerWindow();
     }
-    
-    m_terminalWindow->stretcher()->addWidget( m_terminal, 0, 0 );
+
+    m_terminalWindow->stretcher()->addWidget( std::move(terminal), 0, 0 );
     
     // We shouldnt block undo/redo any time the terminal window is open
     //new UndoRedoManager::BlockGuiUndoRedo( m_terminalWindow ); // BlockGuiUndoRedo is WObject, so this `new` doesnt leak
@@ -9703,21 +11694,23 @@ void InterSpec::handleTerminalWindowClose()
 {
   if( !m_terminal )
     return;
- 
+
   m_terminalMenuItem->enable();
-  
+
   if( m_terminalWindow )
   {
-    AuxWindow::deleteAuxWindow( m_terminalWindow );
+    AuxWindow::deleteAuxWindow( m_terminalWindow.get() );
   }else
   {
-    delete m_terminal;
-    if( m_toolsTabs )
+    if( m_toolsTabs && m_toolsTabs->indexOf(m_terminal.get()) >= 0 )
+    {
+      safeRemoveTab( m_toolsTabs, m_terminal.get(), false );
       m_toolsTabs->setCurrentIndex( 2 );
+    }
   }
-  
-  m_terminal = 0;
-  m_terminalWindow = 0;
+
+  assert( !m_terminal );
+  assert( !m_terminalWindow );
 }//void handleTerminalWindowClose()
 #endif  //#if( USE_TERMINAL_WIDGET )
 
@@ -9725,7 +11718,7 @@ void InterSpec::handleTerminalWindowClose()
 #if( USE_REMOTE_RID )
 RemoteRid *InterSpec::remoteRid()
 {
-  return m_remoteRid;
+  return m_remoteRid.get();
 }
 
 void InterSpec::createRemoteRidWindow()
@@ -9735,9 +11728,10 @@ void InterSpec::createRemoteRidWindow()
   
   m_remoteRidMenuItem->disable();
   
-  auto closeTool = wApp->bind( boost::bind(&InterSpec::deleteRemoteRidWindow, this) );
-  auto openTool = wApp->bind( boost::bind(&InterSpec::createRemoteRidWindow, this) );
-  
+  // In Wt4, WApplication::bind() was removed; lambdas passed directly
+  auto closeTool = std::function<void()>{ [this](){ deleteRemoteRidWindow(); } };
+  auto openTool = std::function<void()>{ [this](){ createRemoteRidWindow(); } };
+
   SimpleDialog *warning = RemoteRid::startRemoteRidDialog( this, [this,closeTool,openTool](AuxWindow *window, RemoteRid *rid ){
     assert( (!window) == (!rid) );
     
@@ -9771,9 +11765,20 @@ void InterSpec::createRemoteRidWindow()
   } );
   
   
+  m_remoteRidWarning = warning;
+
   if( warning && m_undo && m_undo->canAddUndoRedoNow() )
   {
-    auto undo = wApp->bind( boost::bind(&WDialog::accept, warning) );
+    // Undo dismisses the warning the way "Cancel" does.  The warning is looked up through the
+    //  member rather than captured: it deletes itself once answered, and a redo shows a new one.
+    auto undo = [this](){
+      SimpleDialog * const dialog = m_remoteRidWarning.get();
+      if( !dialog || dialog->isHidden() )
+        return;  //Already answered - if the tool was opened, that has its own undo step
+
+      m_remoteRidMenuItem->enable();
+      dialog->reject();
+    };
     m_undo->addUndoRedoStep( std::move(undo), openTool, "Show remote RID tool" );
   }//if( undo warning )
 }//void createRemoteRidWindow()
@@ -9786,10 +11791,10 @@ void InterSpec::deleteRemoteRidWindow()
   
   m_remoteRidMenuItem->enable();
   
-  AuxWindow::deleteAuxWindow( m_remoteRidWindow );
-  
-  m_remoteRid = nullptr;
-  m_remoteRidWindow = nullptr;
+  AuxWindow::deleteAuxWindow( m_remoteRidWindow.get() );
+
+  assert( !m_remoteRid );
+  assert( !m_remoteRidWindow );
   
   if( m_undo && m_undo->canAddUndoRedoNow() )
   {
@@ -9803,9 +11808,8 @@ void InterSpec::deleteRemoteRidWindow()
       m_remoteRidWindow = res.first;
       res.first->finished().connect( this, &InterSpec::deleteRemoteRidWindow );
     };
-    auto redo = wApp->bind( boost::bind(&InterSpec::deleteRemoteRidWindow, this) );
-    
-    auto openTool = wApp->bind( boost::bind(&InterSpec::createRemoteRidWindow, this) );
+    // In Wt4, WApplication::bind() was removed; lambdas passed directly
+    auto redo = std::function<void()>{ [this](){ deleteRemoteRidWindow(); } };
     m_undo->addUndoRedoStep( std::move(undo), std::move(redo), "Close remote RID tool" );
   }
 }//void handleRemoteRidClose()
@@ -9825,13 +11829,13 @@ void InterSpec::handleAutoRemoteRidResultDialogClose()
 
 void InterSpec::programaticallyCloseAutoRemoteRidResultDialog()
 {
-  SimpleDialog *dialog = m_autoRemoteRidResultDialog;
+  SimpleDialog *dialog = m_autoRemoteRidResultDialog.get();
   
   //Set m_multimedia to m_autoRemoteRidResultDialog so #handleAutoRemoteRidResultDialogClose
   //  wont add undo/redo step
   m_autoRemoteRidResultDialog = nullptr;
   if( dialog )
-    dialog->done( Wt::WDialog::DialogCode::Accepted );
+    dialog->done( Wt::DialogCode::Accepted );
 }//programaticallyCloseAutoRemoteRidResultDialog()
 #endif  //#if( USE_REMOTE_RID )
 
@@ -9839,66 +11843,37 @@ void InterSpec::programaticallyCloseAutoRemoteRidResultDialog()
 #if( USE_REL_ACT_TOOL )
 RelActAutoGui *InterSpec::relActAutoWindow( const bool createIfNotOpen )
 {
+  assert( (!m_relActAutoGui) == (!m_relActAutoWindow) );
+
   if( !createIfNotOpen )
-    return m_relActAutoGui;
+    return m_relActAutoGui.get();
+
+  if( m_relActAutoGui )
+    return m_relActAutoGui.get();
   
-  if( !m_relActAutoGui )
+  const std::pair<RelActAutoGui *,AuxWindow *> widgets = RelActAutoGui::createWindow( this );
+  if( !widgets.first || !widgets.second )
+    return m_relActAutoGui.get();
+  
+  m_relActAutoGui = widgets.first;
+  m_relActAutoWindow = widgets.second;
+  
+  m_relActAutoWindow->finished().connect( this, [this](){ handleRelActAutoClose(); } );
+  
+  // The state saved for the displayed samples, or else the one most recently used for this file.
+  loadRelActAutoStateFromForegroundSpecMeas( true );
+  
+  if( m_undo && m_undo->canAddUndoRedoNow() )
   {
-    const std::pair<RelActAutoGui *,AuxWindow *> widgets = RelActAutoGui::createWindow( this );
-    if( !widgets.first || !widgets.second )
-      return m_relActAutoGui;
-      
-    m_relActAutoGui = widgets.first;
-    m_relActAutoWindow = widgets.second;
-    
-    m_relActAutoWindow->finished().connect( boost::bind( &InterSpec::handleRelActAutoClose, this ) );
-    
-    try
-    {
-      std::unique_ptr<RelActCalcAuto::RelActAutoGuiState> relActState = m_dataMeasurement
-                                                  ? m_dataMeasurement->getRelActAutoGuiState( materialDataBase() )
-                                                  : nullptr;
-      if( relActState )
-      {
-        m_relActAutoGui->deSerialize( *relActState );
-        m_relActAutoGui->checkIfInUserConfigOrCreateOne( true );
-      }
-    }catch( std::exception &e )
-    {
-      passMessage( "Error setting &quot;Isotopics from nuclides&quot; state to previously used state: "
-                  + std::string(e.what()), WarningWidget::WarningMsgHigh );
-      
-#if( PERFORM_DEVELOPER_CHECKS )
-      log_developer_error( __func__, ("Error deserializing Rel. Act. GUI state: " + string(e.what())).c_str() );
-#endif
-      
-      //assert( 0 );
-    }//try / catch
-
-    if( m_undo && m_undo->canAddUndoRedoNow() )
-    {
-      auto undo = [this](){ handleRelActAutoClose(); };
-      auto redo = [this](){ relActAutoWindow(true); };
-      m_undo->addUndoRedoStep( std::move(undo), std::move(redo), "Show 'Isotopics from nuclides' tool" );
-    }//if( m_undo && !m_undo->canAddUndoRedoNow() )
-
-    // Since we dont have undo/redo implemented for RelActAuto - we will block it entirely
-    new UndoRedoManager::BlockGuiUndoRedo( m_relActAutoGui );
-  }else
-  {
-    const double windowWidth = 0.95 * renderedWidth();
-    const double windowHeight = 0.95 * renderedHeight();
-    m_relActAutoWindow->resizeWindow( windowWidth, windowHeight );
-    
-    m_relActAutoWindow->resizeToFitOnScreen();
-    m_relActAutoWindow->show();
-    m_relActAutoWindow->centerWindow();
-  }//if( !m_shieldingSourceFit )
+    auto undo = [this](){ handleRelActAutoClose(); };
+    auto redo = [this](){ relActAutoWindow(true); };
+    m_undo->addUndoRedoStep( std::move(undo), std::move(redo), "Show 'Isotopics from nuclides' tool" );
+  }//if( m_undo && !m_undo->canAddUndoRedoNow() )
   
   assert( m_relActAutoMenuItem );
   m_relActAutoMenuItem->disable();
-  
-  return m_relActAutoGui;
+
+  return m_relActAutoGui.get();
 }//RelActAutoGui *relActAutoWindow()
 
 
@@ -9906,17 +11881,20 @@ void InterSpec::handleRelActAutoClose()
 {
   assert( m_relActAutoMenuItem );
   m_relActAutoMenuItem->enable();
-  
+
   if( m_relActAutoGui )
     saveRelActAutoStateToForegroundSpecMeas();
-  
+
   assert( m_relActAutoWindow );
   if( !m_relActAutoWindow )
     return;
-  
-  delete m_relActAutoWindow;
-  m_relActAutoGui = nullptr;
-  m_relActAutoWindow = nullptr;
+
+  // AuxWindow::emitReject() now defers the finished() emission to the event
+  //  loop (see src/AuxWindow.cpp), so by the time we get here the setHidden()
+  //  stack frame has already unwound and it is safe to deleteAuxWindow.
+  if( m_relActAutoWindow ) AuxWindow::deleteAuxWindow( m_relActAutoWindow.get() );
+  assert( !m_relActAutoGui );
+  assert( !m_relActAutoWindow );
 
   if( m_undo && m_undo->canAddUndoRedoNow() )
   {
@@ -9933,76 +11911,58 @@ RelActManualGui *InterSpec::createRelActManualWidget()
   m_relActManualMenuItem->disable();
   
   if( m_relActManualGui )
-    return m_relActManualGui;
- 
+    return m_relActManualGui.get();
+
   const int origTab = m_toolsTabs ? m_toolsTabs->currentIndex() : -1;
-  
-  m_relActManualGui = new RelActManualGui( this );
-  
+
+  std::unique_ptr<RelActManualGui> relActManual = std::make_unique<RelActManualGui>( this );
+  m_relActManualGui = relActManual.get();
+
   if( m_toolsTabs )
   {
-    WMenuItem *item = m_toolsTabs->addTab( m_relActManualGui, WString::tr(RelActManualTitleKey) );
+    WMenuItem *item = m_toolsTabs->addTab( std::move(relActManual), WString::tr(RelActManualTitleKey) );
     item->setCloseable( true );
-    m_toolsTabs->setCurrentWidget( m_relActManualGui );
+    m_toolsTabs->setCurrentWidget( m_relActManualGui.get() );
     const int index = m_toolsTabs->currentIndex();
     m_toolsTabs->setTabToolTip( index, WString::tr("app-tab-tt-rel-eff") );
-    
+
     // Note that the m_toolsTabs->tabClosed() signal has already been hooked up to call
     //  handleToolTabClosed(), which will delete m_relActManualGui when the user closes the tab.
   }else
   {
-    m_relActManualWindow = new AuxWindow( WString::tr("window-title-peak-rel-eff"),
+    m_relActManualWindow = AuxWindow::make( WString::tr("window-title-peak-rel-eff"),
                                          (AuxWindowProperties::SetCloseable
                                           | AuxWindowProperties::EnableResize
                                           | AuxWindowProperties::TabletNotFullScreen) );
-    
+
     m_relActManualWindow->rejectWhenEscapePressed();
     m_relActManualWindow->finished().connect( this, &InterSpec::handleRelActManualClose );
-    
+
     m_relActManualWindow->show();
     if( (m_renderedWidth > 100) && (m_renderedHeight > 100) && !isPhone() )
     {
       m_relActManualWindow->resizeWindow( 0.95*m_renderedWidth, 0.80*m_renderedHeight );
       m_relActManualWindow->centerWindow();
     }
-    
-    m_relActManualWindow->stretcher()->addWidget( m_relActManualGui, 0, 0 );
+
+    m_relActManualWindow->stretcher()->addWidget( std::move(relActManual), 0, 0 );
     
     
     WPushButton *closeButton = m_relActManualWindow->addCloseButtonToFooter();
-    closeButton->clicked().connect(m_relActManualWindow, &AuxWindow::hide);
+    closeButton->clicked().connect(m_relActManualWindow.get(), &AuxWindow::hide);
   }//if( toolTabsVisible() )
   
   assert( m_relActManualMenuItem );
   m_relActManualMenuItem->disable();
   
-  try
-  {
-    rapidxml::xml_document<char> *relActSate = m_dataMeasurement
-                                                 ? m_dataMeasurement->relActManualGuiState()
-                                                 : nullptr;
-    if( relActSate && relActSate->first_node() )
-      m_relActManualGui->deSerialize( relActSate->first_node() );
-  }catch( std::exception &e )
-  {
-    passMessage( "Error setting &quot;Isotopics from peaks&quot; state to previously used state: "
-                 + std::string(e.what()), WarningWidget::WarningMsgHigh );
-    
-#if( PERFORM_DEVELOPER_CHECKS )
-    log_developer_error( __func__, ("Error deserializing Rel. Act. GUI state: " + string(e.what())).c_str() );
-#endif
-    
-    assert( 0 );
-  }//try / catch
+  // The state saved for the displayed samples, or else the one most recently used for this file.
+  loadRelActManualStateFromForegroundSpecMeas( true );
   
   if( m_undo && m_undo->canAddUndoRedoNow() )
   {
     auto undo = [this, origTab](){
-      if( !m_relActManualWindow && m_relActManualGui )
-        m_toolsTabs->removeTab( m_relActManualGui );
-      
       handleRelActManualClose();
-      
+
       if( (origTab >= 0) && m_toolsTabs )
         m_toolsTabs->setCurrentIndex( origTab );
     };
@@ -10011,8 +11971,17 @@ RelActManualGui *InterSpec::createRelActManualWidget()
     m_undo->addUndoRedoStep( std::move(undo), std::move(redo), "Show 'Isotopics from peaks' tool" );
   }//if( m_undo && !m_undo->canAddUndoRedoNow() )
   
-  return m_relActManualGui;
+  return m_relActManualGui.get();
 }//RelActManualGui *createRelActManualWidget()
+
+
+RelActManualGui *InterSpec::relActManualWidget( const bool createIfNotOpen )
+{
+  if( createIfNotOpen && !m_relActManualGui )
+    return createRelActManualWidget();
+
+  return m_relActManualGui.get();
+}//RelActManualGui *relActManualWidget( const bool createIfNotOpen )
 
 
 void InterSpec::handleRelActManualClose()
@@ -10024,18 +11993,26 @@ void InterSpec::handleRelActManualClose()
   
   if( m_relActManualWindow )
   {
-    AuxWindow::deleteAuxWindow( m_relActManualWindow );
+    AuxWindow::deleteAuxWindow( m_relActManualWindow.get() );
   }else
   {
     if( m_relActManualGui )
-      delete m_relActManualGui;
-    
+    {
+      if( m_toolsTabs && m_toolsTabs->indexOf(m_relActManualGui.get()) >= 0 )
+        safeRemoveTab( m_toolsTabs, m_relActManualGui.get(), false ); // deletes it
+      else
+      {
+        assert( m_relActManualGui->parent() );
+        m_relActManualGui->removeFromParent(); // unique_ptr goes out of scope and deletes
+      }
+    }
+
     if( m_toolsTabs )
       m_toolsTabs->setCurrentIndex( 2 );
   }//if( m_relActManualWindow ) / else
-  
-  m_relActManualGui = nullptr;
-  m_relActManualWindow = nullptr;
+
+  assert( !m_relActManualGui );
+  assert( !m_relActManualWindow );
 
   assert( m_relActManualMenuItem );
   m_relActManualMenuItem->enable();
@@ -10044,21 +12021,24 @@ void InterSpec::handleRelActManualClose()
 
 void InterSpec::saveRelActManualStateToForegroundSpecMeas()
 {
-  if( !m_relActManualGui || !m_dataMeasurement )
+  // Only save what the user changed, so other samples keep inheriting the most recently used state.
+  if( !m_relActManualGui || !m_dataMeasurement || !m_relActManualGui->stateNeedsSaving() )
     return;
   
-  string xml_data;
   std::unique_ptr<rapidxml::xml_document<char>> doc( new rapidxml::xml_document<char>() );
   
   m_relActManualGui->serialize( doc.get() );
   
-  m_dataMeasurement->setRelActManualGuiState( std::move(doc) );
+  m_dataMeasurement->setToolState( SpecMeas::ToolState::RelActManual,
+                                   displayedSamples(SpecUtils::SpectrumType::Foreground), std::move(doc) );
+  m_relActManualGui->markStateSaved();
 }//void saveRelActManualStateToForegroundSpecMeas()
 
 
 void InterSpec::saveRelActAutoStateToForegroundSpecMeas()
 {
-  if( !m_relActAutoGui || !m_dataMeasurement )
+  // Only save what the user changed, so other samples keep inheriting the most recently used state.
+  if( !m_relActAutoGui || !m_dataMeasurement || !m_relActAutoGui->stateNeedsSaving() )
     return;
 
   RelActCalcAuto::RelActAutoGuiState state;
@@ -10066,12 +12046,93 @@ void InterSpec::saveRelActAutoStateToForegroundSpecMeas()
   try
   {
     m_relActAutoGui->serialize( state );
-    m_dataMeasurement->setRelActAutoGuiState( &state );
+    m_dataMeasurement->setRelActAutoGuiState( displayedSamples(SpecUtils::SpectrumType::Foreground), &state );
+    m_relActAutoGui->markStateSaved();
   }catch( std::exception &e )
   {
     passMessage( "Error saving Rel. Act. Auto state: " + string(e.what()), WarningWidget::WarningMsgHigh );
   }
 }//void saveRelActAutoStateToForegroundSpecMeas()
+
+
+bool InterSpec::loadRelActManualStateFromForegroundSpecMeas( const bool use_most_recent )
+{
+  if( !m_relActManualGui )
+    return false;
+
+  bool loaded = false;
+  if( m_dataMeasurement )
+  {
+    const set<int> &samples = displayedSamples( SpecUtils::SpectrumType::Foreground );
+    bool is_exact = false;
+    const shared_ptr<const rapidxml::xml_document<char>> doc
+              = m_dataMeasurement->toolState( SpecMeas::ToolState::RelActManual, samples, &is_exact );
+
+    if( doc && doc->first_node() && (is_exact || use_most_recent) )
+    {
+      try
+      {
+        UndoRedoManager::BlockUndoRedoInserts undo_blocker;
+        m_relActManualGui->deSerialize( doc->first_node() );
+        loaded = true;
+
+        if( is_exact )
+          m_dataMeasurement->markToolStateUsed( SpecMeas::ToolState::RelActManual, samples );
+      }catch( std::exception &e )
+      {
+        passMessage( "Error setting &quot;Isotopics from peaks&quot; state to previously used state: "
+                     + std::string(e.what()), WarningWidget::WarningMsgHigh );
+#if( PERFORM_DEVELOPER_CHECKS )
+        log_developer_error( __func__, ("Error deserializing Rel. Act. GUI state: " + string(e.what())).c_str() );
+#endif
+      }//try / catch
+    }//if( we have a state to use )
+  }//if( m_dataMeasurement )
+
+  m_relActManualGui->markStateSaved();
+
+  return loaded;
+}//bool loadRelActManualStateFromForegroundSpecMeas( const bool use_most_recent )
+
+
+bool InterSpec::loadRelActAutoStateFromForegroundSpecMeas( const bool use_most_recent )
+{
+  if( !m_relActAutoGui )
+    return false;
+
+  bool loaded = false;
+  if( m_dataMeasurement )
+  {
+    try
+    {
+      const set<int> &samples = displayedSamples( SpecUtils::SpectrumType::Foreground );
+      bool is_exact = false;
+      const unique_ptr<RelActCalcAuto::RelActAutoGuiState> state
+                                   = m_dataMeasurement->getRelActAutoGuiState( samples, &is_exact );
+      if( state && (is_exact || use_most_recent) )
+      {
+        UndoRedoManager::BlockUndoRedoInserts undo_blocker;
+        m_relActAutoGui->deSerialize( *state );
+        m_relActAutoGui->showLoadedStateAsCustom();
+        loaded = true;
+
+        if( is_exact )
+          m_dataMeasurement->markToolStateUsed( SpecMeas::ToolState::RelActAuto, samples );
+      }//if( we have a state to use )
+    }catch( std::exception &e )
+    {
+      passMessage( "Error setting &quot;Isotopics from nuclides&quot; state to previously used state: "
+                  + std::string(e.what()), WarningWidget::WarningMsgHigh );
+#if( PERFORM_DEVELOPER_CHECKS )
+      log_developer_error( __func__, ("Error deserializing Rel. Act. GUI state: " + string(e.what())).c_str() );
+#endif
+    }//try / catch
+  }//if( m_dataMeasurement )
+
+  m_relActAutoGui->markStateSaved();
+
+  return loaded;
+}//bool loadRelActAutoStateFromForegroundSpecMeas( const bool use_most_recent )
 
 #endif //#if( USE_REL_ACT_TOOL )
 
@@ -10079,6 +12140,10 @@ void InterSpec::saveRelActAutoStateToForegroundSpecMeas()
 #if( USE_TERMINAL_WIDGET || USE_REL_ACT_TOOL || USE_LLM_INTERFACE )
 void InterSpec::handleToolTabClosed( const int tabnum )
 {
+  // The tabClosed() signal is emitted while the widget is still docked, so widget(tabnum) still
+  //  returns the widget being closed.  Wt 3.7.1's closeTab() does NOT itself remove or delete the
+  //  widget; each per-tool close handler below is responsible for the removeTab()+delete.
+
   assert( m_toolsTabs );
   if( !m_toolsTabs )
     return;
@@ -10086,43 +12151,27 @@ void InterSpec::handleToolTabClosed( const int tabnum )
   WWidget *w = m_toolsTabs->widget( tabnum );
   
 #if( USE_LLM_INTERFACE )
-  if( w == m_llmTool )
+  if( w == m_llmTool.get() )
   {
     handleLlmToolClose();
+    return;
   }
-#if( USE_TERMINAL_WIDGET || USE_REL_ACT_TOOL )
-  else
-#endif
 #endif
 
-#if( USE_TERMINAL_WIDGET && USE_REL_ACT_TOOL )
-  if( w == m_relActManualGui )
-  {
-    handleRelActManualClose();
-  }else if( w == m_terminal )
+#if( USE_TERMINAL_WIDGET )
+  if( w == m_terminal.get() )
   {
     handleTerminalWindowClose();
-  }else
-  {
-    assert( 0 );
+    return;
   }
-#elif( USE_TERMINAL_WIDGET )
-  if( w == m_terminal )
-  {
-    handleTerminalWindowClose();
-  }else
-  {
-    assert( 0 );
-  }
-#elif( USE_REL_ACT_TOOL )
-  if( w == m_relActManualGui )
+#endif
+
+#if( USE_REL_ACT_TOOL )
+  if( w == m_relActManualGui.get() )
   {
     handleRelActManualClose();
-  }else
-  {
-    assert( 0 );
+    return;
   }
-  //static_assert( 0, "Need to update handleToolTabClosed logic" );  //20230913 - no updates look to be needed
 #endif
   
 #if( InterSpec_PHONE_ROTATE_FOR_TABS )
@@ -10147,46 +12196,46 @@ void InterSpec::addToolsMenu( Wt::WWidget *parent )
   
   if( menuDiv )
   {
-    WPushButton *button = new WPushButton( WString::tr("app-menu-tools"), menuDiv );
+    WPushButton *button = menuDiv->addNew<WPushButton>( WString::tr("app-menu-tools") );
     button->addStyleClass( "MenuLabel" );
-    popup = new PopupDivMenu( button, PopupDivMenu::AppLevelMenu );
+    popup = makeAppLevelMenu( button );
   }else
   {
     popup = parentMenu->addPopupMenuItem( WString::tr("app-menu-tools") );
   }
-  
+
   m_toolsMenuPopup = popup;
   
   PopupDivMenuItem *item = NULL;
 
   item = popup->addMenuItem( WString::tr("app-mi-tools-act-fit") );
   HelpSystem::attachToolTipOn( item, WString::tr("app-mi-tt-tools-act-fit") , showToolTips );
-  item->triggered().connect( boost::bind( &InterSpec::shieldingSourceFit, this, true ) );
+  item->triggered().connect( this, [this](){ shieldingSourceFit( true ); } );
  
 #if( USE_REL_ACT_TOOL )
-  // The Relative Efficiency tools are not specialized to display on phones yet.
+  // RelActAuto is phone-capable; the manual Rel. Eff. tool is not yet.
+  m_relActAutoMenuItem = popup->addMenuItem( WString::tr("app-mi-tools-iso-by-nuc") );
+  HelpSystem::attachToolTipOn( m_relActAutoMenuItem, WString::tr("app-mi-tt-tools-iso-by-nuc") , showToolTips );
+  m_relActAutoMenuItem->triggered().connect( this, [this](){ relActAutoWindow( true ); } );
+
   if( !isPhone() )
   {
-    m_relActAutoMenuItem = popup->addMenuItem( WString::tr("app-mi-tools-iso-by-nuc") );
-    HelpSystem::attachToolTipOn( m_relActAutoMenuItem, WString::tr("app-mi-tt-tools-iso-by-nuc") , showToolTips );
-    m_relActAutoMenuItem->triggered().connect( boost::bind( &InterSpec::relActAutoWindow, this, true ) );
-    
     m_relActManualMenuItem = popup->addMenuItem( WString::tr("app-mi-tools-iso-by-peak") );
     HelpSystem::attachToolTipOn( m_relActManualMenuItem, WString::tr("app-mi-tt-tools-iso-by-peak") , showToolTips );
-    m_relActManualMenuItem->triggered().connect( boost::bind( &InterSpec::createRelActManualWidget, this ) );
+    m_relActManualMenuItem->triggered().connect( this, [this](){ createRelActManualWidget(); } );
   }//if( !isPhone() )
 #endif
   
   item = popup->addMenuItem( WString::tr("app-mi-tools-xs-calc") );
   HelpSystem::attachToolTipOn( item, WString::tr("app-mi-tt-tools-xs-calc"), showToolTips );
-  item->triggered().connect( boost::bind( &InterSpec::showGammaXsTool, this ) );
+  item->triggered().connect( this, [this](){ showGammaXsTool(); } );
     
   item = popup->addMenuItem( WString::tr("app-mi-tools-dose-calc") );
   HelpSystem::attachToolTipOn( item, WString::tr("app-mi-tt-tools-dose-calc"), showToolTips );
-  item->triggered().connect( boost::bind( &InterSpec::showDoseTool, this ) );
+  item->triggered().connect( this, [this](){ showDoseTool(); } );
   
 //  item = popup->addMenuItem( WString::fromUTF8("1/r² Calculator") );  // is superscript 2
-#if( USE_OSX_NATIVE_MENU )
+#if( USE_OSX_NATIVE_MENU || USING_ELECTRON_NATIVE_MENU )
   item = popup->addMenuItem( WString::fromUTF8("1/r\x0032 Calculator") );  //works on OS X at least.
 #else
   item = popup->addMenuItem( WString::tr("app-mi-tools-1r2") );
@@ -10195,19 +12244,19 @@ void InterSpec::addToolsMenu( Wt::WWidget *parent )
   
   HelpSystem::attachToolTipOn( item, WString::tr("app-mi-tt-tools-1r2"), showToolTips );
   
-  item->triggered().connect( boost::bind( &InterSpec::createOneOverR2Calculator, this ) );
+  item->triggered().connect( this, [this](){ createOneOverR2Calculator(); } );
 
   item = popup->addMenuItem( WString::tr("app-mi-tools-unit") );
   HelpSystem::attachToolTipOn( item, WString::tr("app-mi-tt-tools-unit"), showToolTips );
-  item->triggered().connect( boost::bind( &InterSpec::createUnitsConverterTool, this ) );
+  item->triggered().connect( this, [this](){ createUnitsConverterTool(); } );
   
   item = popup->addMenuItem( WString::tr("app-mi-tools-flux") );
   HelpSystem::attachToolTipOn( item, WString::tr("app-mi-tt-tools-flux"), showToolTips );
-  item->triggered().connect( boost::bind( &InterSpec::createFluxTool, this ) );
+  item->triggered().connect( this, [this](){ createFluxTool(); } );
   
   item = popup->addMenuItem( WString::tr("app-mi-tools-nuc-decay") );
   HelpSystem::attachToolTipOn( item, WString::tr("app-mi-tt-tools-nuc-decay"), showToolTips );
-  item->triggered().connect( boost::bind( &InterSpec::createDecayInfoWindow, this ) );
+  item->triggered().connect( this, [this](){ createDecayInfoWindow(); } );
 
 #if( USE_DETECTION_LIMIT_TOOL )
   if( !isPhone() )
@@ -10215,13 +12264,13 @@ void InterSpec::addToolsMenu( Wt::WWidget *parent )
     // TODO: modify formatting of Detection Confidence tool to work on phones
     item = popup->addMenuItem( WString::tr("app-mi-tools-mda") );
     HelpSystem::attachToolTipOn( item, WString::tr("app-mi-tt-tools-mda"), showToolTips );
-    item->triggered().connect( boost::bind( &InterSpec::showDetectionLimitTool, this, string() ) );
+    item->triggered().connect( this, [this](){ showDetectionLimitTool( string() ); } );
   }//if( !isPhone() )
 #endif
   
   item = popup->addMenuItem( WString::tr("app-mi-tools-select-drf") );
   HelpSystem::attachToolTipOn( item, WString::tr("app-mi-tt-tools-select-drf"), showToolTips );
-  item->triggered().connect( boost::bind( &InterSpec::showDrfSelectWindow, this ) );
+  item->triggered().connect( this, [this](){ showDrfSelectWindow(); } );
   
   if( !isPhone() )
   {
@@ -10229,24 +12278,19 @@ void InterSpec::addToolsMenu( Wt::WWidget *parent )
     //  work anyway, so we'll just skip it.
     item = popup->addMenuItem( WString::tr("app-mi-tools-make-drf") );
     HelpSystem::attachToolTipOn( item, WString::tr("app-mi-tt-tools-make-drf"), showToolTips );
-    item->triggered().connect( boost::bind( &InterSpec::showMakeDrfWindow, this ) );
+    item->triggered().connect( this, [this](){ showMakeDrfWindow(); } );
   }
   
-  item = popup->addMenuItem( WString::tr("app-mi-tools-file-par") );
-  HelpSystem::attachToolTipOn( item, WString::tr("app-mi-tt-tools-file-par"), showToolTips );
-  item->triggered().connect( boost::bind( &InterSpec::createFileParameterWindow, this, SpecUtils::SpectrumType::Foreground ) );
-
   item = popup->addMenuItem( WString::tr("app-mi-tools-en-sum") );
   HelpSystem::attachToolTipOn( item, WString::tr("app-mi-tt-tools-en-sum"), showToolTips );
-  item->triggered().connect( boost::bind( &InterSpec::showGammaCountDialog, this ) );
+  item->triggered().connect( this, [this](){ showGammaCountDialog(); } );
 
 #if( USE_LLM_INTERFACE )
-  if( LlmToolGui::llmToolIsConfigured() )
-  {
-    m_llmToolMenuItem = popup->addMenuItem( WString::fromUTF8("LLM Assistant") );
-    HelpSystem::attachToolTipOn( m_llmToolMenuItem, WString::fromUTF8("Open the Large Language Model assistant for spectrum analysis help"), showToolTips );
-    m_llmToolMenuItem->triggered().connect( this, &InterSpec::createLlmTool );
-  }//if( LlmToolGui::llmToolIsConfigured() )
+  // Always offer the LLM Assistant; if it is not yet configured, opening it shows a panel with a
+  // button to configure the provider/model (see LlmToolGui).
+  m_llmToolMenuItem = popup->addMenuItem( WString::tr(LlmAssistantTabTitleKey) );
+  HelpSystem::attachToolTipOn( m_llmToolMenuItem, WString::tr("app-mi-tt-tools-llm"), showToolTips );
+  m_llmToolMenuItem->triggered().connect( this, &InterSpec::createLlmTool );
 #endif
   
 #if( USE_SPECRUM_FILE_QUERY_WIDGET )
@@ -10289,110 +12333,11 @@ void InterSpec::addToolsMenu( Wt::WWidget *parent )
 
 
 
-void InterSpec::fillMaterialDb( std::shared_ptr<MaterialDB> materialDB,
-                                     const std::string sessionid,
-                                     boost::function<void(void)> update )
-{
-  const SandiaDecay::SandiaDecayDataBase *db = DecayDataBaseServer::database();
-  try
-  {
-    //materialDB can get destructed if the session ends immediately....
-    const string materialfile = SpecUtils::append_path(ns_staticDataDirectory, "MaterialDataBase.txt" );
-    materialDB->parseGadrasMaterialFile( materialfile, db, false );
-    
-    WServer::instance()->post( sessionid, update );
-  }catch( std::exception &e )
-  {
-    WString msg = "Error initializing the material database: " + string(e.what());
-    
-    WServer::instance()->post( sessionid, boost::bind( &postSvlogHelper, msg, int(WarningWidget::WarningMsgHigh) ) );
-    
-    return;
-  }//try / catch
-}//void fillMaterialDb(...)
-
-
-void InterSpec::pushMaterialSuggestionsToUsers()
-{
-  if( !m_materialDB || !m_shieldingSuggestion )
-    throw runtime_error( "pushMaterialSuggestionsToUsers(): you must"
-                        " call initMaterialDbAndSuggestions() first." );
-
-  const vector<const Material *> materials = m_materialDB->materials();
-  for( const Material *material : materials )
-  {
-    const string &name = material->name;
-    const string &desc = material->description;
-
-    // Lets filter out things like "PuO2 - X.X% Pu240 Plutonium dioxide", since
-    //  InterSpec doesnt make used of this enrichment anywhere; but we'll leave
-    //  in the material database incase a shielding used it or something in the
-    //  past.
-    const string::size_type name_pos = name.find( "% Pu" );
-    if( name_pos != string::npos )
-      continue;
-
-    const string::size_type desc_pos = desc.find( "% Pu" );
-    if( desc_pos != string::npos )
-      continue;
-
-    m_shieldingSuggestion->addSuggestion( name, name );
-    if( SpecUtils::iequals_ascii(name, desc) )
-      continue;
-
-    const string::size_type sub_pos = SpecUtils::ifind_substr_ascii(name, desc.c_str());
-    if( sub_pos == string::npos )
-      m_shieldingSuggestion->addSuggestion( desc, desc );
-  }//for( const Material *material : materials )
-
-  wApp->triggerUpdate();
-}//void pushMaterialSuggestionsToUsers()
-
-
-
-void InterSpec::initMaterialDbAndSuggestions()
-{
-  if( !m_shieldingSuggestion )
-  {
-    WSuggestionPopup::Options popupOptions;
-    popupOptions.highlightBeginTag  = "<b>";          //Open tag to highlight a match in a suggestion.
-    popupOptions.highlightEndTag    = "</b>";         //Close tag to highlight a match in a suggestion.
-    popupOptions.listSeparator      = '\0';            //(char) When editing a list of values, the separator used for different items.
-    popupOptions.whitespace         = "";       //When editing a value, the whitespace characters ignored before the current value.
-    //popupOptions.wordSeparators     = "-_., ;()";     //To show suggestions based on matches of the edited value with parts of the suggestion.
-    popupOptions.wordStartRegexp = "\\s|^|\\(|\\<";       // Instead of using .wordSeparators, we will use the regex option to start matching at whitespaces, start of line, open-paren, and boundaries of words (probably a bit duplicative).
-    popupOptions.appendReplacedText = "";             //
-    
-    // We may want to parent `m_shieldingSuggestion...
-    
-    m_shieldingSuggestion = new WSuggestionPopup( popupOptions, this );
-    
-    m_shieldingSuggestion->addStyleClass("suggestion");
-#if( WT_VERSION < 0x3070000 ) //I'm not sure what version of Wt "wtNoReparent" went away.
-    m_shieldingSuggestion->setJavaScriptMember("wtNoReparent", "true");
-#endif
-    m_shieldingSuggestion->setFilterLength( 0 );
-    m_shieldingSuggestion->setMaximumSize( WLength::Auto, WLength(15, WLength::FontEm) );
-  }//if( !m_shieldingSuggestion )
-
-  if( !m_materialDB )
-  {
-    m_materialDB = std::make_shared<MaterialDB>();
-    
-    boost::function<void(void)> success = wApp->bind( boost::bind(&InterSpec::pushMaterialSuggestionsToUsers, this) );
-    
-    boost::function<void(void)> worker = boost::bind( &fillMaterialDb,
-                                    m_materialDB, wApp->sessionId(), success );
-    WServer::instance()->ioService().boost::asio::io_service::post( worker );
-  }//if( !m_materialDB )
-}//void InterSpec::initMaterialDbAndSuggestions()
-
-
 GammaXsWindow *InterSpec::showGammaXsTool()
 {
   if( !m_gammaXsToolWindow )
   {
-    m_gammaXsToolWindow = new GammaXsWindow( m_materialDB.get(), m_shieldingSuggestion, this );
+    m_gammaXsToolWindow = AuxWindow::make<GammaXsWindow>( this );
     m_gammaXsToolWindow->finished().connect( this, &InterSpec::deleteGammaXsTool );
     
     if( m_undo && m_undo->canAddUndoRedoNow() )
@@ -10407,7 +12352,7 @@ GammaXsWindow *InterSpec::showGammaXsTool()
     m_gammaXsToolWindow->centerWindowHeavyHanded();
   }
   
-  return m_gammaXsToolWindow;
+  return m_gammaXsToolWindow.get();
 }//showGammaXsTool()
 
 
@@ -10441,10 +12386,10 @@ void InterSpec::deleteGammaXsTool()
       m_undo->addUndoRedoStep( std::move(undo), std::move(redo), "Close XS Tool" );
     }//if( m_undo && tool )
     
-    AuxWindow::deleteAuxWindow( m_gammaXsToolWindow );
+    AuxWindow::deleteAuxWindow( m_gammaXsToolWindow.get() );
   }//if( m_gammaXsToolWindow )
-  
-  m_gammaXsToolWindow = nullptr;
+
+  assert( !m_gammaXsToolWindow );
 }//void deleteGammaXsTool()
 
 
@@ -10452,7 +12397,7 @@ DoseCalcWindow *InterSpec::showDoseTool()
 {
   if( !m_doseCalcWindow )
   {
-    m_doseCalcWindow = new DoseCalcWindow( m_materialDB.get(), m_shieldingSuggestion, this );
+    m_doseCalcWindow = AuxWindow::make<DoseCalcWindow>( this );
     m_doseCalcWindow->finished().connect( this, &InterSpec::deleteDoseCalcTool );
     
     if( m_undo && m_undo->canAddUndoRedoNow() )
@@ -10467,7 +12412,7 @@ DoseCalcWindow *InterSpec::showDoseTool()
     m_doseCalcWindow->centerWindowHeavyHanded();
   }
   
-  return m_doseCalcWindow;
+  return m_doseCalcWindow.get();
 }//DoseCalcWindow *showDoseTool()
 
 
@@ -10502,9 +12447,9 @@ void InterSpec::deleteDoseCalcTool()
     
     m_undo->addUndoRedoStep( std::move(undo), std::move(redo), "Close Dose Tool" );
     
-    AuxWindow::deleteAuxWindow( m_doseCalcWindow );
+    AuxWindow::deleteAuxWindow( m_doseCalcWindow.get() );
   }
-  m_doseCalcWindow = nullptr;
+  assert( !m_doseCalcWindow );
 }//void deleteDoseCalcTool();
 
 
@@ -10521,25 +12466,25 @@ MakeDrfWindow *InterSpec::showMakeDrfWindow()
         item->setDisabled( true );
     }//for( loop over "Tools" menu items )
     
-    m_makeDrfTool = new MakeDrfWindow( this, m_materialDB.get(), m_shieldingSuggestion );
-    m_makeDrfTool->finished().connect( boost::bind( &InterSpec::handleCloseMakeDrfWindow, this, m_makeDrfTool ) );
-    new UndoRedoManager::BlockGuiUndoRedo( m_makeDrfTool ); // BlockGuiUndoRedo is WObject, so this `new` doesnt leak
+    m_makeDrfTool = AuxWindow::make<MakeDrfWindow>( this );
+    m_makeDrfTool->finished().connect( this, [this](){ handleCloseMakeDrfWindow( m_makeDrfTool.get() ); } );
+    m_makeDrfTool->addChild( std::make_unique<UndoRedoManager::BlockGuiUndoRedo>() ); // BlockGuiUndoRedo is WObject, so this `new` doesnt leak
   }//if( !m_makeDrfTool )
   
-  return m_makeDrfTool;
+  return m_makeDrfTool.get();
 }//void showDrfSelectWindow()
 
 
 MakeDrfWindow *InterSpec::makeDrfWindow()
 {
-  return m_makeDrfTool;
+  return m_makeDrfTool.get();
 }
 
 
 void InterSpec::handleCloseMakeDrfWindow( MakeDrfWindow *window )
 {
-  assert( window == m_makeDrfTool );
-  if( !window || (window != m_makeDrfTool) )
+  assert( window == m_makeDrfTool.get() );
+  if( !window || (window != m_makeDrfTool.get()) )
     return;
   
   // Enable the "Make Detector Response" Tools menu item
@@ -10552,82 +12497,83 @@ void InterSpec::handleCloseMakeDrfWindow( MakeDrfWindow *window )
   
   m_makeDrfTool = nullptr;
   AuxWindow::deleteAuxWindow( window );
+
+  // A fit skew dialog fitting across the DRF tool's spectra no longer has anywhere to put its peaks
+  if( m_fitSkewParamsWindow && m_fitSkewParamsWindow->tool() && m_fitSkewParamsWindow->tool()->isDrfMode() )
+  {
+    AuxWindow::deleteAuxWindow( m_fitSkewParamsWindow.get() );
+    assert( !m_fitSkewParamsWindow );
+  }
 }//void handleCloseMakeDrfWindow( MakeDrfWindow *window )
 
 
 DrfSelectWindow *InterSpec::showDrfSelectWindow()
 {
-  auto redu = [this](){
-    if( !m_drfSelectWindow )
-      m_drfSelectWindow = new DrfSelectWindow( this );
-    else
-      m_drfSelectWindow->show();
-  };
-  
-  auto undo = [this](){
-    if( m_drfSelectWindow )
-    {
-      DrfSelectWindow *window = m_drfSelectWindow;
-      m_drfSelectWindow = nullptr;
-      AuxWindow::deleteAuxWindow( window );
-    }
-  };
-  
-  redu();
-  
-  if( m_undo )
-    m_undo->addUndoRedoStep( undo, redu, "Show DRF Select Window" );
-  
-  return m_drfSelectWindow;
+  if( m_drfSelectWindow )
+  {
+    m_drfSelectWindow->show();
+    m_drfSelectWindow->centerWindowHeavyHanded();
+    return m_drfSelectWindow.get();
+  }
+
+  // The window calls closeDrfSelectWindow() itself when it is closed (see DrfSelectWindow).
+  m_drfSelectWindow = AuxWindow::make<DrfSelectWindow>( this );
+
+  if( m_undo && m_undo->canAddUndoRedoNow() )
+  {
+    auto undo = [this](){ closeDrfSelectWindow(); };
+    auto redo = [this](){ showDrfSelectWindow(); };
+    m_undo->addUndoRedoStep( std::move(undo), std::move(redo), "Show DRF Select Window" );
+  }//if( m_undo )
+
+  return m_drfSelectWindow.get();
 }//void showDrfSelectWindow()
+
+
+DrfSelectWindow *InterSpec::drfSelectWindow() const
+{
+  return m_drfSelectWindow.get();
+}//DrfSelectWindow *drfSelectWindow() const
 
 
 void InterSpec::closeDrfSelectWindow()
 {
-  auto undo = [this](){
-    if( !m_drfSelectWindow )
-      m_drfSelectWindow = new DrfSelectWindow( this );
-    else
-      m_drfSelectWindow->show();
-  };
-  
-  auto redo = [this](){
-    if( m_drfSelectWindow )
-    {
-      DrfSelectWindow *window = m_drfSelectWindow;
-      m_drfSelectWindow = nullptr;
-      AuxWindow::deleteAuxWindow( window );
-    }
-  };
-  
-  redo();
-  
-  if( m_undo )
-    m_undo->addUndoRedoStep( undo, redo, "Close DRF Select Window" );
+  if( !m_drfSelectWindow )
+    return;  //idempotent - and no undo step for closing nothing
+
+  AuxWindow::deleteAuxWindow( m_drfSelectWindow.get() );
+  assert( !m_drfSelectWindow );
+
+  if( m_undo && m_undo->canAddUndoRedoNow() )
+  {
+    auto undo = [this](){ showDrfSelectWindow(); };
+    auto redo = [this](){ closeDrfSelectWindow(); };
+    m_undo->addUndoRedoStep( std::move(undo), std::move(redo), "Close DRF Select Window" );
+  }//if( m_undo )
 }//void closeDrfSelectWindow()
 
 
 void InterSpec::showCompactFileManagerWindow()
 {
- auto *compact = new CompactFileManager( m_fileManager, this, CompactFileManager::Tabbed );
+ auto *compact = new CompactFileManager( m_fileManager.get(), this, CompactFileManager::Tabbed );
 
-  m_spectrum->yAxisScaled().connect( boost::bind( &CompactFileManager::handleSpectrumScale, compact,
-                                                 boost::placeholders::_1,
-                                                 boost::placeholders::_2,
-                                                 boost::placeholders::_3 ) );
-  
-  AuxWindow *window = new AuxWindow( WString::tr("window-title-compact-file"),
+  m_spectrum->yAxisScaled().connect( compact, [compact]( const double a1, const double a2,
+                                               const SpecUtils::SpectrumType a3 ){
+    compact->handleSpectrumScale( a1, a2, a3 );
+  } );
+
+  AuxWindow *window = AuxWindow::make( WString::tr("window-title-compact-file"),
                                     (AuxWindowProperties::SetCloseable |AuxWindowProperties::TabletNotFullScreen) );
   window->disableCollapse();
-  window->finished().connect( boost::bind( &AuxWindow::deleteAuxWindow, window ) );
-  
-  
+  window->finished().connect( window, [window](){ AuxWindow::deleteAuxWindow( window ); } );
+
+
   WPushButton *closeButton = window->addCloseButtonToFooter();
   closeButton->clicked().connect(window, &AuxWindow::hide);
   
   WGridLayout *layout = window->stretcher();
-  layout->addWidget( compact, 0, 0 );
-  
+  layout->addWidget( std::unique_ptr<WWidget>(compact), 0, 0 );
+
   window->show();
 //  window->resizeToFitOnScreen();
   window->centerWindow();
@@ -10637,26 +12583,29 @@ void InterSpec::closeNuclideSearchWindow()
 {
   if( !m_nuclideSearchWindow )
     return;
-  
+
   m_nuclideSearch->clearSearchEnergiesOnClient();
-  m_nuclideSearchWindow->stretcher()->removeWidget( m_nuclideSearch );
-  
-  delete m_nuclideSearchWindow;
-  m_nuclideSearchWindow = 0;
-  
+  std::unique_ptr<WWidget> nuclide_search_widget
+    = m_nuclideSearchWindow->stretcher()->removeWidget( m_nuclideSearch.get() );
+
+  AuxWindow::deleteAuxWindow( m_nuclideSearchWindow.get() );
+  assert( !m_nuclideSearchWindow );
+
   if( m_toolsTabs )
   {
     m_nuclideSearchContainer = new WContainerWidget();
-    WGridLayout *isotopeSearchGridLayout = new WGridLayout();
-    m_nuclideSearchContainer->setLayout( isotopeSearchGridLayout );
+    WGridLayout *isotopeSearchGridLayout = m_nuclideSearchContainer->setLayout( std::make_unique<WGridLayout>() );
 
-    isotopeSearchGridLayout->addWidget( m_nuclideSearch, 0, 0 );
+    isotopeSearchGridLayout->addWidget( std::move(nuclide_search_widget), 0, 0 );
     isotopeSearchGridLayout->setRowStretch( 0, 1 );
     isotopeSearchGridLayout->setColumnStretch( 0, 1 );
 
-    m_toolsTabs->addTab( m_nuclideSearchContainer, WString::tr(NuclideSearchTabTitleKey), TabLoadPolicy );
+    m_toolsTabs->addTab( std::unique_ptr<WWidget>(m_nuclideSearchContainer), WString::tr(NuclideSearchTabTitleKey), TabLoadPolicy );
     m_currentToolsTab = m_toolsTabs->currentIndex();
-  }//if( m_toolsTabs )
+  }else
+  {
+    addChild( std::move(nuclide_search_widget) );
+  }
 }//void closeNuclideSearchWindow()
 
 void InterSpec::showNuclideSearchWindow()
@@ -10670,44 +12619,48 @@ void InterSpec::showNuclideSearchWindow()
     return;
   }//if( m_nuclideSearchWindow )
   
+  std::unique_ptr<WWidget> nuclide_search_widget;
   if( m_toolsTabs && m_nuclideSearchContainer )
   {
-    m_nuclideSearchContainer->layout()->removeWidget( m_nuclideSearch );
-    m_toolsTabs->removeTab( m_nuclideSearchContainer );
-    delete m_nuclideSearchContainer;
-    m_nuclideSearchContainer = 0;
+    nuclide_search_widget = m_nuclideSearchContainer->layout()->removeWidget( m_nuclideSearch.get() );
+    safeRemoveTab( m_toolsTabs, m_nuclideSearchContainer, false ); // deletes m_nuclideSearchContainer
+    m_nuclideSearchContainer = nullptr;
   }
-  
-  
-  m_nuclideSearchWindow = new AuxWindow( WString::tr(NuclideSearchTabTitleKey),
+
+  if( !nuclide_search_widget )
+    nuclide_search_widget = removeChild( m_nuclideSearch.get() );
+  assert( nuclide_search_widget );
+
+  m_nuclideSearchWindow = AuxWindow::make( WString::tr(NuclideSearchTabTitleKey),
                                         (AuxWindowProperties::TabletNotFullScreen
                                          | AuxWindowProperties::EnableResize
                                          | AuxWindowProperties::SetCloseable) );
-  m_nuclideSearchWindow->contents()->setOverflow(Wt::WContainerWidget::OverflowHidden);
-  m_nuclideSearchWindow->finished().connect( boost::bind( &InterSpec::closeNuclideSearchWindow, this ) );
+  m_nuclideSearchWindow->contents()->setOverflow(Wt::Overflow::Hidden);
+  m_nuclideSearchWindow->finished().connect( this, [this](){ closeNuclideSearchWindow(); } );
   m_nuclideSearchWindow->rejectWhenEscapePressed();
-  
+
   //if( isMobile() )
   //{
   //  m_nuclideSearchWindow->contents()->setPadding( 0 );
   //  m_nuclideSearchWindow->contents()->setMargin( 0 );
   //}//if( isPhone() )
-  
+
   m_nuclideSearchWindow->stretcher()->setContentsMargins( 0, 0, 0, 0 );
-  m_nuclideSearchWindow->stretcher()->addWidget( m_nuclideSearch, 0, 0 );
+  m_nuclideSearchWindow->stretcher()->addWidget( std::move(nuclide_search_widget), 0, 0 );
+  m_nuclideSearch->setHidden( false );
   
   //We need to set the footer height explicitly, or else the window->resize()
   //  messes up.
 //  m_nuclideSearchWindow->footer()->resize( WLength::Auto, WLength(50.0) );
   
  
-  Wt::WPushButton *closeButton = m_nuclideSearchWindow->addCloseButtonToFooter( WString::tr("Close"),true);
+  Wt::WPushButton *closeButton = m_nuclideSearchWindow->addCloseButtonToFooter( WString::tr("Close"));
   
-  closeButton->clicked().connect( boost::bind( &InterSpec::closeNuclideSearchWindow, this ) );
+  closeButton->clicked().connect( this, [this](){ closeNuclideSearchWindow(); } );
   
   AuxWindow::addHelpInFooter( m_nuclideSearchWindow->footer(), "nuclide-search-dialog" );
   
-  m_nuclideSearchWindow->resize( WLength(800,WLength::Pixel), WLength(510,WLength::Pixel));
+  m_nuclideSearchWindow->resize( WLength(800,WLength::Unit::Pixel), WLength(510,WLength::Unit::Pixel));
   m_nuclideSearchWindow->resizeToFitOnScreen();
   m_nuclideSearchWindow->centerWindow();
   m_nuclideSearchWindow->show();
@@ -10722,7 +12675,7 @@ void InterSpec::showNuclideSearchWindow()
 ShieldingSourceDisplay *InterSpec::shieldingSourceFit( const bool create_window )
 {
   if( m_shieldingSourceFit )
-    return m_shieldingSourceFit;
+    return m_shieldingSourceFit.get();
 
   // If create_window is false and window doesn't exist, return nullptr
   if( !create_window )
@@ -10743,22 +12696,98 @@ ShieldingSourceDisplay *InterSpec::shieldingSourceFit( const bool create_window 
     m_undo->addUndoRedoStep( undo, redo, "Open Activity/Shielding Fit tool" );
   }
 
-  return m_shieldingSourceFit;
+  return m_shieldingSourceFit.get();
 }//ShieldingSourceDisplay *shieldingSourceFit()
 
 
 void InterSpec::saveShieldingSourceModelToForegroundSpecMeas()
 {
-  if( !m_shieldingSourceFitWindow || !m_shieldingSourceFit || !m_dataMeasurement )
+  // Only save what the user changed, so other samples keep inheriting the most recently used model.
+  if( !m_shieldingSourceFitWindow || !m_shieldingSourceFit || !m_dataMeasurement
+     || !m_shieldingSourceFit->stateNeedsSaving() )
     return;
   
-  string xml_data;
   std::unique_ptr<rapidxml::xml_document<char>> doc( new rapidxml::xml_document<char>() );
   
   m_shieldingSourceFit->serialize( doc.get() );
   
-  m_dataMeasurement->setShieldingSourceModel( std::move(doc) );
+  m_dataMeasurement->setToolState( SpecMeas::ToolState::ShieldingSourceFit,
+                                   displayedSamples(SpecUtils::SpectrumType::Foreground), std::move(doc) );
+  m_shieldingSourceFit->markStateSaved();
 }//void saveShieldingSourceModelToForegroundSpecMeas()
+
+
+bool InterSpec::loadShieldingSourceModelFromForegroundSpecMeas( const bool use_most_recent )
+{
+  if( !m_shieldingSourceFit )
+    return false;
+
+  // A fit of the previously displayed samples must not land on these ones.
+  m_shieldingSourceFit->cancelModelFitWithNoUpdate();
+
+  bool loaded = false;
+  if( m_dataMeasurement )
+  {
+    const set<int> &samples = displayedSamples( SpecUtils::SpectrumType::Foreground );
+    bool is_exact = false;
+    const shared_ptr<const rapidxml::xml_document<char>> doc
+                                  = m_dataMeasurement->shieldingSourceModel( samples, &is_exact );
+
+    if( doc && doc->first_node() && (is_exact || use_most_recent) )
+    {
+      try
+      {
+        UndoRedoManager::BlockUndoRedoInserts undo_blocker;
+        m_shieldingSourceFit->deSerialize( doc->first_node(),
+                                           Wt::WFlags<ShieldingSourceDisplay::DeserializeOptions>{} );
+        loaded = true;
+
+        if( is_exact )
+          m_dataMeasurement->markToolStateUsed( SpecMeas::ToolState::ShieldingSourceFit, samples );
+      }catch( std::exception &e )
+      {
+        passMessage( "There was an error loading the previous shielding/source model for these samples"
+                     " - model state is suspect: " + string(e.what()), WarningWidget::WarningMsgHigh );
+#if( PERFORM_DEVELOPER_CHECKS )
+        log_developer_error( __func__, ("Error deserializing Shielding/Source model: " + string(e.what())).c_str() );
+#endif
+      }//try / catch
+    }//if( we have a state to use )
+  }//if( m_dataMeasurement )
+
+  m_shieldingSourceFit->markStateSaved();
+
+  return loaded;
+}//bool loadShieldingSourceModelFromForegroundSpecMeas( const bool use_most_recent )
+
+
+void InterSpec::syncAllToolStateToForegroundSpecMeas()
+{
+  syncToolStatesToForegroundSpecMeas();
+#if( USE_LLM_INTERFACE )
+  syncLlmHistoryToSpecMeas();
+#endif
+}//void syncAllToolStateToForegroundSpecMeas()
+
+
+void InterSpec::syncToolStatesToForegroundSpecMeas()
+{
+  saveShieldingSourceModelToForegroundSpecMeas();
+#if( USE_REL_ACT_TOOL )
+  saveRelActManualStateToForegroundSpecMeas();
+  saveRelActAutoStateToForegroundSpecMeas();
+#endif
+}//void syncToolStatesToForegroundSpecMeas()
+
+
+void InterSpec::reloadToolStatesForDisplayedForeground( const bool new_file )
+{
+  loadShieldingSourceModelFromForegroundSpecMeas( new_file );
+#if( USE_REL_ACT_TOOL )
+  loadRelActAutoStateFromForegroundSpecMeas( new_file );
+  loadRelActManualStateFromForegroundSpecMeas( new_file );
+#endif
+}//void reloadToolStatesForDisplayedForeground( const bool new_file )
 
 
 
@@ -10773,9 +12802,9 @@ void InterSpec::closeShieldingSourceFit()
   
   saveShieldingSourceModelToForegroundSpecMeas();
   
-  delete m_shieldingSourceFitWindow;
-  m_shieldingSourceFitWindow = nullptr;
-  m_shieldingSourceFit = nullptr;
+  if( m_shieldingSourceFitWindow ) AuxWindow::deleteAuxWindow( m_shieldingSourceFitWindow.get() );
+  assert( !m_shieldingSourceFitWindow );
+  assert( !m_shieldingSourceFit );
   
   if( m_undo && !m_undo->isInUndoOrRedo() )
   {
@@ -10789,16 +12818,25 @@ void InterSpec::closeShieldingSourceFit()
 
 void InterSpec::showHelpWindow( const std::string &preselect )
 {
+  // When Help is opened from a (non-modal) window's footer "?", the click that got us here can raise
+  //  that window after Help raised itself, leaving Help behind it; so, as SimpleDialog does, raise
+  //  Help again on a short delay.
+  auto raise_after_click = []( AuxWindow *window ){
+    window->doJavaScript( "setTimeout(function(){Wt.WT.AuxWindowBringToFront('" + window->id() + "');},60);" );
+  };
+
   if( m_helpWindow )
   {
     m_helpWindow->show();
     m_helpWindow->centerWindow();
     m_helpWindow->setTopic( preselect );
+    raise_after_click( m_helpWindow.get() );
     return;
   }//if( m_helpWindow )
   
-  m_helpWindow = new HelpSystem::HelpWindow( preselect );
+  m_helpWindow = AuxWindow::make<HelpSystem::HelpWindow>( preselect );
   m_helpWindow->finished().connect( this, &InterSpec::closeHelpWindow );
+  raise_after_click( m_helpWindow.get() );
   
   UndoRedoManager *undoRedo = UndoRedoManager::instance();
   if( undoRedo && undoRedo->canAddUndoRedoNow() )
@@ -10818,8 +12856,8 @@ void InterSpec::closeHelpWindow()
   
   const string topic = m_helpWindow->currentTopic();
   
-  AuxWindow::deleteAuxWindow( m_helpWindow );
-  m_helpWindow = nullptr;
+  AuxWindow::deleteAuxWindow( m_helpWindow.get() );
+  assert( !m_helpWindow );
   
   UndoRedoManager *undoRedo = UndoRedoManager::instance();
   if( undoRedo && undoRedo->canAddUndoRedoNow() )
@@ -10840,62 +12878,65 @@ void InterSpec::showGammaLinesWindow()
     return;
   }
 
-  if( m_toolsTabs && m_referencePhotopeakLines )
-    m_toolsTabs->removeTab( m_referencePhotopeakLines );
-
-  
   std::string xml_state;
-  
+
+  // Serialize state and destroy old widget before creating new one
   if( m_referencePhotopeakLines )
   {
     const ReferenceLineInfo &lines = m_referencePhotopeakLines->currentlyShowingNuclide();
-    
+
     if( (lines.m_validity == ReferenceLineInfo::InputValidity::Valid)
         || m_referencePhotopeakLines->persistedNuclides().size() )
     {
       m_referencePhotopeakLines->serialize( xml_state );
     }
-    
+
     m_referencePhotopeakLines->clearAllLines();
-    delete m_referencePhotopeakLines;
-    m_referencePhotopeakLines = NULL;
+
+    if( m_toolsTabs && m_toolsTabs->indexOf(m_referencePhotopeakLines.get()) >= 0 )
+      safeRemoveTab( m_toolsTabs, m_referencePhotopeakLines.get(), false );
+    else
+    {
+      assert( m_referencePhotopeakLines->parent() );
+      m_referencePhotopeakLines->removeFromParent();
+    }
+    assert( !m_referencePhotopeakLines );
   }//if( m_referencePhotopeakLines )
 
-  m_referencePhotopeakLinesWindow = new AuxWindow( WString::tr(GammaLinesTabTitleKey),
+  m_referencePhotopeakLinesWindow = AuxWindow::make( WString::tr(GammaLinesTabTitleKey),
                                                   (AuxWindowProperties::TabletNotFullScreen
                                                    | AuxWindowProperties::EnableResize
                                                    | AuxWindowProperties::SetCloseable)
                                                   );
-  m_referencePhotopeakLinesWindow->contents()->setOverflow(WContainerWidget::OverflowHidden);
+  m_referencePhotopeakLinesWindow->contents()->setOverflow(Overflow::Hidden);
   m_referencePhotopeakLinesWindow->rejectWhenEscapePressed();
 
-  m_referencePhotopeakLines = new ReferencePhotopeakDisplay( m_spectrum,
-                                               m_materialDB.get(),
-                                               m_shieldingSuggestion,
-                                               this );
+  std::unique_ptr<ReferencePhotopeakDisplay> refLines
+    = std::make_unique<ReferencePhotopeakDisplay>( m_spectrum, this );
+  m_referencePhotopeakLines = refLines.get();
   setReferenceLineColors( nullptr );
-  
-  m_externalRidResultsRecieved.connect( boost::bind( &ReferencePhotopeakDisplay::setExternalRidResults,
-                                                    m_referencePhotopeakLines, boost::placeholders::_1 ));
-  
+
+  m_externalRidResultsRecieved.connect( this, [this]( std::shared_ptr<const ExternalRidResults> v ){
+    m_referencePhotopeakLines->setExternalRidResults( v );
+  } );
+
   if( xml_state.size() )
     m_referencePhotopeakLines->deSerialize( xml_state );
 
-  Wt::WGridLayout *layout = new Wt::WGridLayout();
+  Wt::WGridLayout *layout = m_referencePhotopeakLinesWindow->contents()->setLayout( std::make_unique<Wt::WGridLayout>() );
   layout->setContentsMargins(5,5,5,5);
-  m_referencePhotopeakLinesWindow->contents()->setLayout(layout);
-  layout->addWidget( m_referencePhotopeakLines, 0, 0 );
+  layout->addWidget( std::move(refLines), 0, 0 );
 
-  Wt::WPushButton *closeButton = m_referencePhotopeakLinesWindow->addCloseButtonToFooter( WString::tr("Close"),true);
+  Wt::WPushButton *closeButton = m_referencePhotopeakLinesWindow->addCloseButtonToFooter( WString::tr("Close"));
   
   if( isPhone() )
   {
-    m_referencePhotopeakLines->displayingNuclide().connect( boost::bind( &WPushButton::setText, closeButton, WString::tr("show-lines")) );
-    m_referencePhotopeakLines->nuclidesCleared().connect( boost::bind( &WPushButton::setText, closeButton, WString::tr("Close")) );
+    m_referencePhotopeakLines->displayingNuclide().connect( closeButton, [closeButton](){ closeButton->setText( WString::tr("show-lines") ); } );
+    m_referencePhotopeakLines->nuclidesCleared().connect( closeButton, [closeButton](){ closeButton->setText( WString::tr("Close") ); } );
   }
   
-  closeButton->clicked().connect( m_referencePhotopeakLinesWindow, &AuxWindow::hide );
-  m_referencePhotopeakLinesWindow->finished().connect( boost::bind( &InterSpec::closeGammaLinesWindow, this ) );
+  closeButton->clicked().connect( m_referencePhotopeakLinesWindow.get(), &AuxWindow::hide );
+  m_referencePhotopeakLinesWindow->finished().connect( this, [this](){ closeGammaLinesWindow(); } );
   
   AuxWindow::addHelpInFooter( m_referencePhotopeakLinesWindow->footer(),
                               "reference-gamma-lines-dialog" );
@@ -10905,7 +12946,7 @@ void InterSpec::showGammaLinesWindow()
     w = 800.0;
   w = std::min( w, 800.0 );
   
-  m_referencePhotopeakLinesWindow->resize( WLength(w,WLength::Pixel), WLength(310,WLength::Pixel));
+  m_referencePhotopeakLinesWindow->resize( WLength(w,WLength::Unit::Pixel), WLength(310,WLength::Unit::Pixel));
   m_referencePhotopeakLinesWindow->resizeToFitOnScreen();
   m_referencePhotopeakLinesWindow->centerWindow();
   m_referencePhotopeakLinesWindow->show();
@@ -10938,33 +12979,39 @@ void InterSpec::closeGammaLinesWindow()
          || m_referencePhotopeakLines->persistedNuclides().size() )
       m_referencePhotopeakLines->serialize( xmlstate );
     m_referencePhotopeakLines->clearAllLines();
-    if( m_toolsTabs && m_toolsTabs->indexOf( m_referencePhotopeakLines ) >= 0 )
-      m_toolsTabs->removeTab( m_referencePhotopeakLines );
-    delete m_referencePhotopeakLines;
-    m_referencePhotopeakLines = nullptr;
+
+    if( m_toolsTabs && m_toolsTabs->indexOf(m_referencePhotopeakLines.get()) >= 0 )
+      safeRemoveTab( m_toolsTabs, m_referencePhotopeakLines.get(), false );
+    else
+    {
+      assert( m_referencePhotopeakLines->parent() );
+      m_referencePhotopeakLines->removeFromParent();
+    }
+    assert( !m_referencePhotopeakLines );
   }//if( m_referencePhotopeakLines )
 
-  delete m_referencePhotopeakLinesWindow;
-  m_referencePhotopeakLinesWindow = nullptr;
+  if( m_referencePhotopeakLinesWindow ) AuxWindow::deleteAuxWindow( m_referencePhotopeakLinesWindow.get() );
+  assert( !m_referencePhotopeakLinesWindow );
 
   if( m_toolsTabs )
   {
-    m_referencePhotopeakLines = new ReferencePhotopeakDisplay( m_spectrum,
-                                                   m_materialDB.get(),
-                                                   m_shieldingSuggestion,
-                                                   this );
+    std::unique_ptr<ReferencePhotopeakDisplay> refLines
+      = std::make_unique<ReferencePhotopeakDisplay>( m_spectrum, this );
+    m_referencePhotopeakLines = refLines.get();
     setReferenceLineColors( nullptr );
-    
-    m_externalRidResultsRecieved.connect( boost::bind( &ReferencePhotopeakDisplay::setExternalRidResults,
-                                                      m_referencePhotopeakLines, boost::placeholders::_1 ));
-    
+
+    m_externalRidResultsRecieved.connect( this, [this]( std::shared_ptr<const ExternalRidResults> v ){
+      if( m_referencePhotopeakLines )
+        m_referencePhotopeakLines->setExternalRidResults( v );
+    } );
+
 #if( InterSpec_PHONE_ROTATE_FOR_TABS )
     if( isPhone() && (renderedHeight() > renderedWidth()) )
       m_referencePhotopeakLines->setNarrowPhoneLayout( true );
 #endif
-    
-    m_toolsTabs->addTab( m_referencePhotopeakLines, WString::tr(GammaLinesTabTitleKey), TabLoadPolicy );
-    
+
+    m_toolsTabs->addTab( std::move(refLines), WString::tr(GammaLinesTabTitleKey), TabLoadPolicy );
+
     if( xmlstate.size() )
       m_referencePhotopeakLines->deSerialize( xmlstate );
   }//if( m_toolsTabs )
@@ -10978,12 +13025,16 @@ void InterSpec::handleToolTabChanged( int tab )
 {
   if( !m_toolsTabs )
     return;
+
+  // In Wt4, Signal::isBlocked()/setBlocked() were removed; use flag to prevent re-entry
+  if( m_handlingToolTabChange )
+    return;
   
   const int prev_tab = m_currentToolsTab;
   
   auto handle_change = [this]( const int current_tab, const bool focus  ){
-    const int refTab = m_toolsTabs->indexOf(m_referencePhotopeakLines);
-    const int calibtab = m_toolsTabs->indexOf(m_energyCalTool);
+    const int refTab = m_toolsTabs->indexOf(m_referencePhotopeakLines.get());
+    const int calibtab = m_toolsTabs->indexOf(m_energyCalTool.get());
     const int searchTab = m_toolsTabs->indexOf(m_nuclideSearchContainer);
     
     InterSpecApp *app = dynamic_cast<InterSpecApp *>(wApp);
@@ -11026,25 +13077,23 @@ void InterSpec::handleToolTabChanged( int tab )
     if( m_toolsTabs && (prev_tab < m_toolsTabs->count()) )
     {
       //WTabWidget::currentChanged() is emited even when you programmatically change the tab; we
-      //  need to block this here, or else the undo/redo history will get all messed up.
-      const bool orig_state = m_toolsTabs->currentChanged().isBlocked();
-      m_toolsTabs->currentChanged().setBlocked(true);
+      //  need to block re-entry into handleToolTabChanged via m_handlingToolTabChange flag.
+      m_handlingToolTabChange = true;
       m_toolsTabs->setCurrentIndex(prev_tab);
-      m_toolsTabs->currentChanged().setBlocked(orig_state);
+      m_handlingToolTabChange = false;
     }
     handle_change(prev_tab, false);
   };//undo
-  
+
   auto redo = [this, tab, handle_change](){
     if( m_toolsTabs && (tab < m_toolsTabs->count()) )
     {
-      // See note above on blocking the WTabWidget::currentChanged() signal
-      const bool orig_state = m_toolsTabs->currentChanged().isBlocked();
-      m_toolsTabs->currentChanged().setBlocked(true);
+      // See note above on blocking re-entry via m_handlingToolTabChange flag
+      m_handlingToolTabChange = true;
       m_toolsTabs->setCurrentIndex(tab);
-      m_toolsTabs->currentChanged().setBlocked(orig_state);
+      m_handlingToolTabChange = false;
     }
-    
+
     handle_change(tab, false);
   };//redo
   
@@ -11054,37 +13103,19 @@ void InterSpec::handleToolTabChanged( int tab )
 
 SpecMeasManager *InterSpec::fileManager()
 {
-  return m_fileManager;
+  return m_fileManager.get();
 }
 
 
-PeakModel *InterSpec::peakModel()
+std::shared_ptr<PeakModel> InterSpec::peakModel()
 {
   return m_peakModel;
 }
 
 
-MaterialDB *InterSpec::materialDataBase()
-{
-  return m_materialDB.get();
-}
-
-
-std::shared_ptr<MaterialDB> InterSpec::materialDataBaseShared()
-{
-  return m_materialDB;
-}
-
-
-Wt::WSuggestionPopup *InterSpec::shieldingSuggester()
-{
-  return m_shieldingSuggestion;
-}
-
-
 RefLineDynamic *InterSpec::refLineDynamic()
 {
-  return m_refLineDynamic;
+  return m_refLineDynamic.get();
 }//
 
 Wt::Signal<std::shared_ptr<DetectorPeakResponse> > &InterSpec::detectorChanged()
@@ -11096,6 +13127,12 @@ Wt::Signal<std::shared_ptr<DetectorPeakResponse> > &InterSpec::detectorChanged()
 Wt::Signal<std::shared_ptr<DetectorPeakResponse> > &InterSpec::detectorModified()
 {
   return m_detectorModified;
+}
+
+
+Wt::Signal<> &InterSpec::peakFitDetPrefsChanged()
+{
+  return m_peakFitDetPrefsChanged;
 }
 
 
@@ -11138,8 +13175,9 @@ void InterSpec::changeDisplayedSampleNums( const std::set<int> &samples,
     case SpecUtils::SpectrumType::Foreground:
       sampleset = &m_displayedSamples;
       deletePeakEdit();
+      closeFitSkewParamsWindow();
     break;
-      
+
     case SpecUtils::SpectrumType::SecondForeground:
       sampleset = &m_sectondForgroundSampleNumbers;
     break;
@@ -11151,6 +13189,10 @@ void InterSpec::changeDisplayedSampleNums( const std::set<int> &samples,
   
   if( (*sampleset) == samples )
     return;
+  
+  // Save tool states the user changed under the samples they were made for, before those change.
+  if( type == SpecUtils::SpectrumType::Foreground )
+    syncToolStatesToForegroundSpecMeas();
   
   (*sampleset) = samples;
   
@@ -11173,6 +13215,10 @@ void InterSpec::changeDisplayedSampleNums( const std::set<int> &samples,
   const auto dets = detectorsToDisplay(type);
   m_displayedSpectrumChangedSignal.emit( type, meas, (*sampleset), dets );
   
+  // Show in the open analysis tools the states saved for the new samples (or keep what they are
+  //  showing, which the new samples then inherit).
+  if( type == SpecUtils::SpectrumType::Foreground )
+    reloadToolStatesForDisplayedForeground( false );
   
   switch( type )
   {
@@ -11184,10 +13230,10 @@ void InterSpec::changeDisplayedSampleNums( const std::set<int> &samples,
       shared_ptr<const SpecUtils::Measurement> spectrum = is_fore ? m_spectrum->data() : m_spectrum->background();
       if( meas && spectrum && !meas->automatedSearchPeaks(samples) )
       {
-        const bool isHPGe = PeakFitUtils::is_likely_high_res( this );
+        shared_ptr<const PeakFitDetPrefs> hintFitPrefs = meas->peakFitDetPrefs();
 #if( !BUILD_AS_UNIT_TEST_SUITE )
         // We wont search for hint peaks if we are running unit tests - so it wont take forever
-        searchForHintPeaks( meas, samples, spectrum, isHPGe );
+        searchForHintPeaks( meas, samples, spectrum, hintFitPrefs );
 #endif
       }else if( meas )
       {
@@ -11223,15 +13269,15 @@ void InterSpec::timeChartDragged( const int sample_start_in, const int sample_en
   };
   
   ActionType action = ActionType::ChangeSamples;
-  if( modifiers.testFlag(KeyboardModifier::ShiftModifier) )
+  if( modifiers.test(KeyboardModifier::Shift) )
     action = ActionType::AddSamples;
-  else if( modifiers.testFlag(KeyboardModifier::ControlModifier) )
+  else if( modifiers.test(KeyboardModifier::Control) )
     action = ActionType::RemoveSamples;
   
   SpecUtils::SpectrumType type = SpecUtils::SpectrumType::Foreground;
-  if( modifiers.testFlag(KeyboardModifier::AltModifier) )
+  if( modifiers.test(KeyboardModifier::Alt) )
     type = SpecUtils::SpectrumType::Background;
-  else if( modifiers.testFlag(KeyboardModifier::MetaModifier) )
+  else if( modifiers.test(KeyboardModifier::Meta) )
     type = SpecUtils::SpectrumType::SecondForeground;
   
   const int sample_start = std::min( sample_start_in, sample_end_in );
@@ -11260,7 +13306,7 @@ void InterSpec::timeChartDragged( const int sample_start_in, const int sample_en
   if( measurment(type) != m_dataMeasurement )
   {
     if( action != ActionType::RemoveSamples )
-      setSpectrum( m_dataMeasurement, interaction_samples, type, 0 );
+      setSpectrum( m_dataMeasurement, interaction_samples, type, {} );
     return;
   }//if( the action isnt for the foreground )
   
@@ -11299,7 +13345,7 @@ void InterSpec::timeChartDragged( const int sample_start_in, const int sample_en
             
           case SpecUtils::SpectrumType::Background:
           case SpecUtils::SpectrumType::SecondForeground:
-            setSpectrum( nullptr, std::set<int>{}, type, 0 );
+            setSpectrum( nullptr, std::set<int>{}, type, {} );
             break;
         }//switch( type )
       }//if( !dispsamples.empty() ) / else
@@ -11356,7 +13402,7 @@ std::set<int> InterSpec::validForegroundSamples() const
     sample_nums.erase( s );
   
   // If we have "derived" and non-derived data, then don't let derived data be a valid foreground.
-  const bool hasDerivedData = m_dataMeasurement->contains_derived_data();
+  const bool hasDerivedData = SpecMeas::contains_derived_sample_data( *m_dataMeasurement );
   const bool hasNonDerivedData = m_dataMeasurement->contains_non_derived_data();
   
   set<int> to_rm;
@@ -11366,7 +13412,7 @@ std::set<int> InterSpec::validForegroundSamples() const
     
     for( const std::shared_ptr<const SpecUtils::Measurement> &m : meass )
     {
-      if( hasDerivedData && hasNonDerivedData && m->derived_data_properties() )
+      if( hasDerivedData && hasNonDerivedData && SpecMeas::is_derived_sample_data( *m ) )
         to_rm.insert( samplenum );
       
       switch( m->source_type() )
@@ -11395,16 +13441,80 @@ std::set<int> InterSpec::validForegroundSamples() const
 void InterSpec::initOsColorThemeChangeDetect()
 {
   m_osColorThemeChange.reset( new JSignal<std::string>( this, "OsColorThemeChange", false ) );
-  m_osColorThemeChange->connect( boost::bind( &InterSpec::osThemeChange, this,
-                                             boost::placeholders::_1 ) );
+  m_osColorThemeChange->connect( [this]( const std::string &v ){ osThemeChange( v ); } );
   
-  LOAD_JAVASCRIPT(wApp, "js/InterSpec.js", "InterSpec", wtjsDetectOsColorThemeJs);
-  LOAD_JAVASCRIPT(wApp, "js/InterSpec.js", "InterSpec", wtjsSetupOsColorThemeChangeJs);
-  
-  doJavaScript( "Wt.WT.DetectOsColorThemeJs('" + id() + "')" );
+  // DetectOsColorThemeJs is also used when the "AutoDarkFromOs" preference is changed.
+  LOAD_JAVASCRIPT(wApp, "src/js_inline/InterSpec.js", "InterSpec", wtjsDetectOsColorThemeJs);
+  LOAD_JAVASCRIPT(wApp, "src/js_inline/InterSpec.js", "InterSpec", wtjsSetupOsColorThemeChangeJs);
+
+  // If Wt got the browsers preferred color scheme at session start, the constructor applies it.
+#if( WT_VERSION >= 0x040E0000 )
+  if( wApp->environment().preferredColorScheme().empty() )
+#endif
+    doJavaScript( "Wt.WT.DetectOsColorThemeJs('" + id() + "')" );
   doJavaScript( "Wt.WT.SetupOsColorThemeChangeJs('" + id() + "')" );
 }//void initOsColorThemeChangeDetect()
 #endif
+
+
+void InterSpec::determinePeakFitDetPrefs( shared_ptr<SpecMeas> meas,
+                                          shared_ptr<SpecMeas> previous )
+{
+  if( !meas )
+    return;
+
+  // 1. SpecMeas already has it (e.g., loaded from N42 file)
+  if( meas->peakFitDetPrefs() )
+    return;
+
+  // 2. Previous foreground with same instrument (broad match)
+  if( previous && previous->peakFitDetPrefs() )
+  {
+    const bool same_id = (!previous->instrument_id().empty()
+                          && (previous->instrument_id() == meas->instrument_id()));
+    const bool same_det_type = (previous->detector_type() != SpecUtils::DetectorType::Unknown)
+                                && (previous->detector_type() == meas->detector_type());
+    const bool same_mfr_model = (!previous->manufacturer().empty()
+                                 && (previous->manufacturer() == meas->manufacturer())
+                                 && (previous->instrument_model() == meas->instrument_model()));
+
+    if( same_id || same_det_type || same_mfr_model )
+    {
+      meas->setPeakFitDetPrefs( previous->peakFitDetPrefs() );
+      return;
+    }
+  }//if( previous && previous->peakFitDetPrefs() )
+
+  // 3. DetectorPeakResponse has prefs
+  if( meas->detector() && meas->detector()->peakFitDetPrefs() )
+  {
+    auto prefs = make_shared<PeakFitDetPrefs>( *meas->detector()->peakFitDetPrefs() );
+    prefs->m_source = PeakFitDetPrefs::LoadingSource::FromDetectorPeakResponse;
+#if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
+    meas->setPeakFitDetPrefs( with_legacy_roi_pref( prefs, this ) );
+#else
+    meas->setPeakFitDetPrefs( prefs );
+#endif
+    return;
+  }
+
+  // 4. Default for SpecUtils::DetectorType + keyword matching, and 6. the application default: both
+  //  in `default_peak_fit_prefs`, below (so if step 5 is enabled, split that function around it).
+
+  // 5. From the spectral data: done after the load, not here - the background hint-peak search
+  //  (`searchForHintPeaks`) classifies the detector type from the widths of the peaks it fits, and,
+  //  for HPGe and CZT with no skew set, detects the peak skew from them (`PeakSkewDetect`); the
+  //  result is applied in `setHintPeaks`, with `LoadingSource::FromSpectralData`.  (The peak-fit
+  //  entry points, e.g. fit_peak_from_double_click, also classify the detector type synchronously if
+  //  it is still Unknown when a peak is fit.)
+
+  // 4. and 6.
+#if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
+  meas->setPeakFitDetPrefs( with_legacy_roi_pref( default_peak_fit_prefs( *meas ), this ) );
+#else
+  meas->setPeakFitDetPrefs( default_peak_fit_prefs( *meas ) );
+#endif
+}//void determinePeakFitDetPrefs(...)
 
 
 void InterSpec::loadDetectorResponseFunction( std::shared_ptr<SpecMeas> meas,
@@ -11413,6 +13523,10 @@ void InterSpec::loadDetectorResponseFunction( std::shared_ptr<SpecMeas> meas,
                                               const std::string manufacturer,
                                               const std::string model,
                                               const bool tryDefaultDrf,
+                                              std::shared_ptr<DataBaseUtils::DbSession> sql,
+                                              const long long db_user_id,
+                                              const std::string gadras_search_paths,
+                                              const WidgetUtils::WidgetHandle &viewerHandle,
                                               const std::string sessionId )
 {
   if( !meas )
@@ -11422,7 +13536,7 @@ void InterSpec::loadDetectorResponseFunction( std::shared_ptr<SpecMeas> meas,
 
   //First see if the user has opted for a detector for this serial number of
   //  detector model
-  det = DrfSelect::getUserPreferredDetector( m_sql, m_user, serial_number, type, model );
+  det = DrfSelect::getUserPreferredDetector( sql, db_user_id, serial_number, type, model );
   
   if( !det && (type == SpecUtils::DetectorType::Unknown) )
     return;
@@ -11446,7 +13560,7 @@ void InterSpec::loadDetectorResponseFunction( std::shared_ptr<SpecMeas> meas,
   {
     try
     {
-      det = DrfSelect::initAGadrasDetector( type, this );
+      det = DrfSelect::initAGadrasDetector( type, gadras_search_paths );
     }catch( std::exception & )
     {
     }
@@ -11456,12 +13570,16 @@ void InterSpec::loadDetectorResponseFunction( std::shared_ptr<SpecMeas> meas,
   if( !det )
     return;
   
-  WServer::instance()->post( sessionId, std::bind( [this, meas, det, usingUserDefaultDet](){
+  WServer::instance()->post( sessionId, [viewerHandle, meas, det, usingUserDefaultDet](){
     //ToDo: could add button to remove association with DRF in database,
     //      similar to the "Start Fresh Session" button.  Skeleton code to do this
     //      can be found by searching for "WarningMsgShowOnBoardRiid"
-    
-    if( meas != m_dataMeasurement )
+
+    InterSpec * const viewer = viewerHandle.resolve_as<InterSpec>();
+    if( !viewer )
+      return;  //"Clear Session..." (or similar) replaced the InterSpec that asked for this DRF
+
+    if( meas != viewer->m_dataMeasurement )
     {
       cerr << "Foreground changed by the time DRF was loaded." << endl;
       return;
@@ -11471,55 +13589,47 @@ void InterSpec::loadDetectorResponseFunction( std::shared_ptr<SpecMeas> meas,
     const bool wasModifiedSinceDecode = meas->modified_since_decode();
       
     meas->setDetector( det );
-      
+
+    // Update PeakFitDetPrefs from DRF if the user hasnt explicitly set them
+    if( update_peak_fit_prefs_for_drf( *meas, det.get(), viewer->m_displayedSamples,
+                                       viewer->displayedHistogram( SpecUtils::SpectrumType::Foreground ) ) )
+      viewer->m_peakFitDetPrefsChanged.emit();
+
     if( !wasModified )
       meas->reset_modified();
-      
+
     if( !wasModifiedSinceDecode )
       meas->reset_modified_since_decode();
-    
-    m_detectorChanged.emit( det );
-    
+
+    viewer->m_detectorChanged.emit( det );
+
     const char *msg_key = (usingUserDefaultDet ? "info-user-default-drf" : "info-app-default-drf");
     passMessage( WString::tr(msg_key), WarningWidget::WarningMsgInfo );
-    
+
     WApplication *app = WApplication::instance();
     if( app )
       app->triggerUpdate();
-  }) );
+  } );
   
 }//void InterSpec::loadDetectorResponseFunction( WApplication *app )
 
 
 void InterSpec::doFinishupSetSpectrumWork( std::shared_ptr<SpecMeas> meas,
-                                  vector<boost::function<void(void)> > workers )
+                                  vector<std::function<void(void)> > workers )
 {
   if( !meas || workers.empty() )
     return;
-  
-  bool modified, modifiedSinceDecode;
-  
-  {//begin codeblock to access meas
-    std::lock_guard<std::recursive_mutex> scoped_lock( meas->mutex() );
-    modified = meas->modified();
-    modifiedSinceDecode = meas->modified_since_decode();
-  }//end codeblock to access meas
-  
-  {
-    SpecUtilsAsync::ThreadPool pool;
-    for( size_t i = 0; i < workers.size(); ++i )
-      pool.post( workers[i] );
-    pool.join();
-  }
-  
-  {//begin codeblock to access meas
-    std::lock_guard<std::recursive_mutex> scoped_lock( meas->mutex() );
-    if( !modified )
-      meas->reset_modified();
-    if( !modifiedSinceDecode )
-      meas->reset_modified_since_decode();
-  }//end codeblock to access meas
-}//void InterSpec::doFinishupSetSpectrumWork( boost::function<void(void)> workers )
+
+  // The workers do not modify `meas` (changes go through `WServer::post` to the session, which keeps
+  //  the modified flags itself - see `loadDetectorResponseFunction`), so the modified flags are not
+  //  saved and restored around them: the session thread may legitimately modify `meas` (e.g., the user
+  //  adds a peak) while they run - especially while they wait on the database - and restoring the
+  //  flags would discard that change, so it would never be auto-saved.
+  SpecUtilsAsync::ThreadPool pool;
+  for( size_t i = 0; i < workers.size(); ++i )
+    pool.post( workers[i] );
+  pool.join();
+}//void InterSpec::doFinishupSetSpectrumWork( std::function<void(void)> workers )
 
 
 void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
@@ -11528,10 +13638,10 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
                              const Wt::WFlags<SetSpectrumOptions> options )
 {
   UndoRedoManager::BlockUndoRedoInserts blocker;
-  
+
   const int spectypeindex = static_cast<int>( spec_type );
   
-  vector< boost::function<void(void)> > furtherworkers;
+  vector< std::function<void(void)> > furtherworkers;
   
   const bool wasModified = (meas ? meas->modified() : false);
   const bool wasModifiedSinceDecode = (meas ? meas->modified_since_decode() : false);
@@ -11541,9 +13651,9 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
     // If we are loading a state from the "Welcome To InterSpec" screen, we dont want to delete
     //  m_useInfoWindow because we will still use it, so instead we'll try deleting the window on
     //  the next go around of the event loop.
-    auto deleter = wApp->bind( boost::bind( &InterSpec::deleteWelcomeDialog, this, false) );
-    auto doDelete = [deleter](){ deleter(); wApp->triggerUpdate(); };
-    WServer::instance()->post( wApp->sessionId(), doDelete );
+    // In Wt4, WApplication::bind() was removed; lambda passed directly to WServer::post()
+    const std::string sessionId = wApp->sessionId();
+    WServer::instance()->post( sessionId, [this](){ deleteWelcomeDialog( false ); wApp->triggerUpdate(); } );
   }//if( meas )
   
   std::shared_ptr<SpecMeas> previous = measurment(spec_type);
@@ -11555,9 +13665,16 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
 
   if( (spec_type == SpecUtils::SpectrumType::Foreground) && previous && (previous != meas) )
   {
-#if( USE_DB_TO_STORE_SPECTRA )
+#if( USE_DB_TO_STORE_SPECTRA && !BUILD_AS_UNIT_TEST_SUITE )
+    // Not done for the unit-test suite: this posts the DB save to the session on a 25 ms timer, but
+    //  test fixtures destroy the session as soon as the test body returns, so the timer instead
+    //  hits the "session dead" fallback (which asserts).
     saveStateAtForegroundChange( true ); //This function will check "AutoSaveSpectraToDb" pref
-#endif //#if( USE_DB_TO_STORE_SPECTRA )
+#endif //#if( USE_DB_TO_STORE_SPECTRA && !BUILD_AS_UNIT_TEST_SUITE )
+    
+    // Save tool states the user changed to the file (and samples) they were made for.  The
+    //  "Isotopics from peaks" tool stays open, and gets the new files state at the end of this function.
+    syncToolStatesToForegroundSpecMeas();
     
     // Close Shielding/Source fit Window
     if( m_shieldingSourceFitWindow )
@@ -11577,30 +13694,24 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
     
 #if( USE_LLM_INTERFACE )
     // Save LLM conversation history to previous SpecMeas before switching foreground
-    if( m_llmTool && previous )
-    {
-      try
-      {
-        auto history = m_llmTool->getConversationHistory();
-        if( history && !history->empty() )
-        {
-          // Get the previous foreground's sample numbers
-          const std::set<int> &prevSamples = prevsamples;
-          
-          // Save the history to the previous SpecMeas using sample numbers
-          previous->setLlmConversationHistory( prevSamples, history );
-        }
-      }
-      catch( const std::exception& e )
-      {
-        std::cerr << "Failed to save LLM conversation history to SpecMeas: " << e.what() << std::endl;
-      }
-    }
+    syncLlmHistoryToSpecMeas();
 #endif
   }//if( (spec_type == SpecUtils::SpectrumType::Foreground) && !!previous && (previous != meas) )
+
+#if( USE_LLM_INTERFACE )
+  // The same file again (e.g., other samples of it picked in "Spectrum Files"): the conversation is
+  //  swapped for the new samples' one at the end of this function, so keep the current one first.
+  if( (spec_type == SpecUtils::SpectrumType::Foreground) && meas && (previous == meas) )
+    syncLlmHistoryToSpecMeas();
+#endif
+  
+  // The same file again (e.g., other samples of it): save tool states the user changed for the samples
+  //  they were made for; the states for the new samples are loaded at the end of this function.
+  if( (spec_type == SpecUtils::SpectrumType::Foreground) && meas && (previous == meas) )
+    syncToolStatesToForegroundSpecMeas();
   
   if( !!meas && isMobile() && !toolTabsVisible()
-      /* && options.testFlag(SetSpectrumOptions::CheckToPreservePreviousEnergyCal) */
+      /* && options.test(SetSpectrumOptions::CheckToPreservePreviousEnergyCal) */
       && m_referencePhotopeakLines  && (spec_type == SpecUtils::SpectrumType::Foreground) )
   {
     m_referencePhotopeakLines->clearAllLines();
@@ -11611,8 +13722,11 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
   {
     case SpecUtils::SpectrumType::Foreground:
       if( !sameSpecFile )
+      {
         deletePeakEdit();
-      
+        closeFitSkewParamsWindow();
+      }
+
       m_exportSpecFileMenu->setDisabled( !meas );
     break;
     
@@ -11664,8 +13778,13 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
           if( drf )
           {
             auto drfcopy = std::make_shared<DetectorPeakResponse>( *drf );
-            boost::function<void(void)> worker = boost::bind( &DrfSelect::updateLastUsedTimeOrAddToDb, drfcopy, m_user.id(), m_sql );
-            WServer::instance()->ioService().boost::asio::io_service::post( worker );
+            const long long userId = m_user.id();
+            // A database session of the worker's own: Dbo sessions (and their pointers) are not thread safe.
+            auto worker_sql = std::make_shared<DataBaseUtils::DbSession>( *m_sql );
+            std::function<void(void)> worker = [drfcopy, userId, sql = worker_sql](){
+              DrfSelect::updateLastUsedTimeOrAddToDb( drfcopy, userId, sql );
+            };
+            boost::asio::post( WServer::instance()->ioService(), worker );
           }
         }//if( meas->detector() != old_det )
       
@@ -11680,20 +13799,55 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
           if( type == SpecUtils::DetectorType::Unknown )
             type = SpecMeas::guessDetectorTypeFromFileName( meas->filename() );
           
-          boost::function<void()> worker
-                  = wApp->bind( boost::bind( &InterSpec::loadDetectorResponseFunction,
-                          this, meas, type, serial_num, manufacturer, model, doLoadDefault, wApp->sessionId() ) );
-          furtherworkers.push_back( worker );
+          {
+            // The worker runs on a thread pool, so resolve everything it needs from this InterSpec
+            //  here on the session thread; it must not touch `this`.
+            const string sessionId = wApp->sessionId();
+            const long long db_user_id = m_user.id();
+            const string gadras_paths = DrfSelect::gadrasDrfSearchPaths( this );
+            const WidgetUtils::WidgetHandle viewerHandle( this );
+            // A database session of the worker's own: Dbo sessions (and their pointers) are not thread safe.
+            auto worker_sql = std::make_shared<DataBaseUtils::DbSession>( *m_sql );
+            std::function<void()> worker = [meas, type, serial_num, manufacturer, model, doLoadDefault,
+                                            sql = worker_sql, db_user_id, gadras_paths, viewerHandle, sessionId](){
+              loadDetectorResponseFunction( meas, type, serial_num, manufacturer, model, doLoadDefault,
+                                            sql, db_user_id, gadras_paths, viewerHandle, sessionId );
+            };
+            furtherworkers.push_back( worker );
+          }
         }//if( we could try to load a detector type )
-        
-        m_detectorChangedConnection = m_detectorChanged.connect( boost::bind( &SpecMeas::detectorChangedCallback, meas.get(), boost::placeholders::_1 ) );
-        m_detectorModifiedConnection = m_detectorModified.connect( boost::bind( &SpecMeas::detectorChangedCallback, meas.get(), boost::placeholders::_1 ) );
-        m_displayedSpectrumChanged = m_displayedSpectrumChangedSignal.connect( boost::bind( &SpecMeas::displayedSpectrumChangedCallback, meas.get(), boost::placeholders::_1,
-            boost::placeholders::_2, boost::placeholders::_3, boost::placeholders::_4 ) );
+
+        SpecMeas *measPtr = meas.get();
+        m_detectorChangedConnection = m_detectorChanged.connect( this, [this, measPtr]( std::shared_ptr<DetectorPeakResponse> drf ){
+          measPtr->detectorChangedCallback( drf );
+
+          // A DRF the user picks brings its peak-fit prefs (e.g., a GADRAS detector's peak shape),
+          //  unless the user has set the spectrum's prefs themselves.
+          const bool is_fg = (measPtr == m_dataMeasurement.get());
+          if( update_peak_fit_prefs_for_drf( *measPtr, drf.get(), is_fg ? m_displayedSamples : set<int>{},
+                          is_fg ? displayedHistogram( SpecUtils::SpectrumType::Foreground ) : nullptr ) )
+            m_peakFitDetPrefsChanged.emit();
+        } );
+        m_detectorModifiedConnection = m_detectorModified.connect( this, [measPtr]( std::shared_ptr<DetectorPeakResponse> drf ){
+          measPtr->detectorChangedCallback( drf );
+        } );
+        m_displayedSpectrumChanged = m_displayedSpectrumChangedSignal.connect( this, [measPtr]( const SpecUtils::SpectrumType a1,
+            std::shared_ptr<SpecMeas> a2, const std::set<int> a3, const std::vector<std::string> a4 ){
+          measPtr->displayedSpectrumChangedCallback( a1, a2, a3, a4 );
+        } );
       }//if( meas )
 
+      // Determine PeakFitDetPrefs for new foreground
+      if( meas )
+        determinePeakFitDetPrefs( meas, m_dataMeasurement );
+
       m_dataMeasurement = meas;
-      
+
+      // Emit after m_dataMeasurement is set, so handlers reading
+      //  measurment(Foreground) get the new measurement.
+      if( meas )
+        m_peakFitDetPrefsChanged.emit();
+
       findAndSetExcludedSamples( sample_numbers );
 
       if( !sameSpecFile && m_shieldingSourceFit )
@@ -11728,22 +13882,23 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
     //Assume we will use all the detectors (just to determine binning)
     const vector<string> &detectors = m_dataMeasurement->detector_names();
     
-    shared_ptr<const vector<float>> binning;
+    size_t num_foreground_channels = 0;
     try
     {
       auto energy_cal = m_dataMeasurement->suggested_sum_energy_calibration( sample_numbers, detectors );
       if( energy_cal )
-        binning = energy_cal->channel_energies();
+        num_foreground_channels = energy_cal->num_channels();
     }catch( std::exception & )
     {
-      
+
     }
-    
-    shared_ptr<const vector<float>> prev_binning = prev_display ? prev_display->channel_energies() : nullptr;
-    
-    const bool diff_fore_nchan = ((!prev_binning || !binning) || (prev_binning->size() != binning->size()));
-    
-    const size_t num_foreground_channels = binning ? binning->size() : 0;
+
+    // Compare numbers of channels (`channel_energies()` has one more entry than there are channels)
+    const size_t prev_num_channels = prev_display ? prev_display->num_gamma_channels() : size_t(0);
+
+    const bool diff_fore_nchan = (!prev_num_channels || !num_foreground_channels
+                                  || (prev_num_channels != num_foreground_channels));
+
     size_t num_sec_channel = 0, num_back_channel = 0;
     if( m_secondDataMeasurement )
       num_sec_channel = m_secondDataMeasurement->num_gamma_channels();
@@ -11805,7 +13960,7 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
   const bool askToPropigatePeaks
           = UserPreferences::preferenceValue<bool>( "AskPropagatePeaks", this );
   if( askToPropigatePeaks
-     && options.testFlag(InterSpec::SetSpectrumOptions::CheckToPreservePreviousEnergyCal)
+     && options.test(InterSpec::SetSpectrumOptions::CheckToPreservePreviousEnergyCal)
      && !sameSpecFile && meas && m_dataMeasurement && previous && m_spectrum->data()
      && spec_type==SpecUtils::SpectrumType::Foreground
      && previous->instrument_id()==meas->instrument_id()
@@ -11838,10 +13993,13 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
 #endif
       
       const std::string sessionid = wApp->sessionId();
-      propigate_peaks_fcns = [this, input_peaks, original_peaks, sessionid]( std::shared_ptr<const SpecUtils::Measurement> data ){
-        PeakSearchGuiUtils::fit_template_peaks( this, data, input_peaks, original_peaks,
+      std::shared_ptr<const PeakFitDetPrefs> propFitPrefs = m_dataMeasurement ? m_dataMeasurement->peakFitDetPrefs() : nullptr;
+      if( !propFitPrefs && m_dataMeasurement && m_dataMeasurement->detector() )
+        propFitPrefs = m_dataMeasurement->detector()->peakFitDetPrefs();
+      propigate_peaks_fcns = [input_peaks, original_peaks, propFitPrefs, sessionid]( std::shared_ptr<const SpecUtils::Measurement> data ){
+        PeakSearchGuiUtils::fit_template_peaks( data, input_peaks, original_peaks,
                        PeakSearchGuiUtils::PeakTemplateFitSrc::PreviousSpectrum,
-                       sessionid );
+                       propFitPrefs, sessionid );
       };
     }//if( prev spec had peaks and new one doesnt )
   }//if( should propogate peaks )
@@ -11849,7 +14007,7 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
 
   deleteEnergyCalPreserveWindow();
 
-  if( options.testFlag(SetSpectrumOptions::CheckToPreservePreviousEnergyCal)
+  if( options.test(SetSpectrumOptions::CheckToPreservePreviousEnergyCal)
       && !sameSpecFile && m_energyCalTool && !!meas && !!m_dataMeasurement
       && UserPreferences::preferenceValue<bool>("AskPreserveEnergyCal", this)
      )
@@ -11858,16 +14016,16 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
     {
       case SpecUtils::SpectrumType::Foreground:
         if( EnergyCalPreserveWindow::candidate(meas,previous) )
-          m_preserveCalibWindow = new EnergyCalPreserveWindow( meas, spec_type,
-                                         previous, spec_type, m_energyCalTool );
+          m_preserveCalibWindow = AuxWindow::make<EnergyCalPreserveWindow>( meas, spec_type,
+                                         previous, spec_type, m_energyCalTool.get() );
       break;
     
       case SpecUtils::SpectrumType::SecondForeground:
       case SpecUtils::SpectrumType::Background:
         if( EnergyCalPreserveWindow::candidate(meas,m_dataMeasurement) )
-          m_preserveCalibWindow = new EnergyCalPreserveWindow( meas, spec_type,
+          m_preserveCalibWindow = AuxWindow::make<EnergyCalPreserveWindow>( meas, spec_type,
                                                 m_dataMeasurement, SpecUtils::SpectrumType::Foreground,
-                                                m_energyCalTool );
+                                                m_energyCalTool.get() );
       break;
     };//switch( spec_type )
   
@@ -11875,11 +14033,11 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
     {
       if( propigate_peaks_fcns )
       {
-        m_preserveCalibWindow->finished().connect( std::bind( [this, propigate_peaks_fcns](){
+        m_preserveCalibWindow->finished().connect( this, [this, propigate_peaks_fcns](){
           deleteEnergyCalPreserveWindow();
           std::shared_ptr<const SpecUtils::Measurement> data = m_spectrum->data();
-          WServer::instance()->ioService().boost::asio::io_service::post( std::bind([=](){ propigate_peaks_fcns(data); }) );
-        } ) );
+          boost::asio::post( WServer::instance()->ioService(), std::bind([=](){ propigate_peaks_fcns(data); }) );
+        } );
         
         propigate_peaks_fcns = nullptr;
       }else
@@ -11893,7 +14051,7 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
   if( propigate_peaks_fcns )
   {
     std::shared_ptr<const SpecUtils::Measurement> data = m_spectrum->data();
-    WServer::instance()->ioService().boost::asio::io_service::post( std::bind([=](){ propigate_peaks_fcns(data); }) );
+    boost::asio::post( WServer::instance()->ioService(), std::bind([=](){ propigate_peaks_fcns(data); }) );
     propigate_peaks_fcns = nullptr;
   }
   
@@ -11901,9 +14059,9 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
   {
     case SpecUtils::SpectrumType::Foreground:
       if( !!m_dataMeasurement && ((!m_dataMeasurement)!=(!previous)) )
-        doJavaScript( "$('.Wt-domRoot').data('HasForeground',1);" );
+        doJavaScript( "window._IS.HasForeground=1;" );
       else if( !m_dataMeasurement )
-        doJavaScript( "$('.Wt-domRoot').data('HasForeground',0);" );
+        doJavaScript( "window._IS.HasForeground=0;" );
     break;
     
     case SpecUtils::SpectrumType::SecondForeground: case SpecUtils::SpectrumType::Background:
@@ -11914,8 +14072,11 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
   
   
   // Update the energy calibration tool, as there is new data.
+  //  We emit the sample numbers actually displayed (e.g., all valid foreground samples when the
+  //  caller passed an empty set), so listeners dont record or show the empty request.
   const auto shownDets = detectorsToDisplay(spec_type);
-  m_displayedSpectrumChangedSignal.emit( spec_type, meas, sample_numbers, shownDets );
+  const set<int> shownSamples = displayedSamples(spec_type);
+  m_displayedSpectrumChangedSignal.emit( spec_type, meas, shownSamples, shownDets );
   
   if( meas )
   {
@@ -11938,8 +14099,8 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
       
       WString js = WString("{1}"
                  "<div onclick="
-                 "\"Wt.emit( $('.specviewer').attr('id'),{name:'miscSignal'}, 'showMap-{2}');"
-                 "try{$(this.parentElement.parentElement).remove();}catch(e){}"
+                 "\"Wt.emit( document.querySelector('.specviewer').id,{name:'miscSignal'}, 'showMap-{2}');"
+                 "try{this.parentElement.parentElement.remove();}catch(e){}"
                  "return false;\" "
                  "class=\"clearsession\">"
                  "<span class=\"clearsessiontxt\">{3}</span></div>"
@@ -11979,11 +14140,11 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
       
       if( meas && !meas->automatedSearchPeaks(sample_numbers) )
       {
-        const bool isHPGe = PeakFitUtils::is_likely_high_res( this );
-        
+        shared_ptr<const PeakFitDetPrefs> hintFitPrefs = meas->peakFitDetPrefs();
+
         // We wont search for hint peaks if we are running unit tests - so it wont take forever
 #if( !BUILD_AS_UNIT_TEST_SUITE )
-        searchForHintPeaks( meas, sample_numbers, spectrum, isHPGe );
+        searchForHintPeaks( meas, sample_numbers, spectrum, hintFitPrefs );
 #endif //#if( !BUILD_AS_UNIT_TEST_SUITE )
       }else if( meas )
       {
@@ -11996,14 +14157,26 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
     case SpecUtils::SpectrumType::SecondForeground:
       break;
   }//switch( spec_type )
-  
-  
+
+  // For a newly-displayed multi-detector foreground, quickly check whether gain-matching the
+  //  detectors would improve their consistency, and if so offer it via a toast.
+#if( !BUILD_AS_UNIT_TEST_SUITE )
+  if( (spec_type == SpecUtils::SpectrumType::Foreground) && m_dataMeasurement
+      && (m_dataMeasurement->gamma_detector_names().size() > 1) )
+  {
+    checkForDetectorGainMatch( m_dataMeasurement, sample_numbers );
+  }
+#endif //#if( !BUILD_AS_UNIT_TEST_SUITE )
+
+
   //Lets see if there are any parse warnings that we should give to the user.
   if( meas && !sameSpecFile && !(options & InterSpec::SetSpectrumOptions::SkipParseWarnings) )
   {
-    Wt::WApplication *app = wApp;
-    
-    auto checkForWarnings = [sample_numbers,app,this,meas](){
+    // Runs on a worker thread; it touches no InterSpec state, and hands the messages back through
+    //  WServer::post, which is a no-op if the session has since ended.
+    const string sessionId = wApp->sessionId();
+
+    auto checkForWarnings = [sample_numbers,sessionId,meas](){
       set<string> givenwarnings;
       for( const auto &msg : meas->parse_warnings() )
         givenwarnings.insert( msg );
@@ -12020,13 +14193,11 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
       
       if( !givenwarnings.empty() )
       {
-        WApplication::UpdateLock lock(app);
-        if( lock )
-        {
+        WServer::instance()->post( sessionId, [givenwarnings](){
           for( const auto &msg : givenwarnings )
             passMessage( msg, WarningWidget::WarningMsgMedium );
-          app->triggerUpdate();
-        }//
+          wApp->triggerUpdate();
+        } );
       }//if( !givenwarnings.empty() )
     };//checkForWarnings lamda
     
@@ -12035,7 +14206,7 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
   
   // Check if there are RIID analysis results in the file, and if so let the user know.
   if( !sameSpecFile && meas && meas->detectors_analysis()
-     && options.testFlag(SetSpectrumOptions::CheckForRiidResults) )
+     && options.test(SetSpectrumOptions::CheckForRiidResults) )
   {
     auto ana = meas->detectors_analysis();
     
@@ -12072,7 +14243,7 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
       
       WString js = WString(
         "{1}: {2}"
-        "<div onclick=\"Wt.emit( $('.specviewer').attr('id'),{name:'miscSignal'}, 'showRiidAna-{3}');try{$(this.parentElement.parentElement).remove();}catch(e){} return false;\" class=\"clearsession\">"
+        "<div onclick=\"Wt.emit( document.querySelector('.specviewer').id,{name:'miscSignal'}, 'showRiidAna-{3}');try{this.parentElement.parentElement.remove();}catch(e){} return false;\" class=\"clearsession\">"
           "<span class=\"clearsessiontxt\">{4}</span>"
         "</div>")
       .arg( WString::tr("info-has-rid-txt") )
@@ -12086,29 +14257,28 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
   }//if( meas && !sameSpecFile )
   
 #if( USE_REMOTE_RID )
-  if( meas && !options.testFlag(SetSpectrumOptions::SkipExternalRid) )
+  if( meas && !options.test(SetSpectrumOptions::SkipExternalRid) )
   {
     const ExternalRidAuotCallPref pref = RemoteRid::external_rid_call_pref( this );
     
     if( pref != ExternalRidAuotCallPref::DoNotCall )
     {
-      Wt::WApplication *app = wApp;
-      auto callExternalRid = [app,this,sameSpecFile,pref](){
-        WApplication::UpdateLock lock(app);
-        if( lock )
-        {
-          Wt::WFlags<RemoteRid::AnaFileOptions> flags;
-          
-          // When a search or portal file is loaded as foreground we could be a little smarter
-          //  in deciding if we should submit the whole file, or just the displayed sample
-          if( sameSpecFile )
-            flags |= RemoteRid::AnaFileOptions::OnlyDisplayedSearchSamples;
-          
-          RemoteRid::startAutomatedOnLoadAnalysis( this, flags );
-        }else
-        {
-          cerr << "Failed to get WApplication::UpdateLock to call external RID." << endl;
-        }
+      // Posted to the session from a worker (below), by which time "Clear Session..." may have
+      //  replaced this InterSpec - so name it by widget id rather than capturing `this`.
+      const WidgetUtils::WidgetHandle viewerHandle( this );
+      auto callExternalRid = [viewerHandle,sameSpecFile](){
+        InterSpec * const viewer = viewerHandle.resolve_as<InterSpec>();
+        if( !viewer )
+          return;
+
+        Wt::WFlags<RemoteRid::AnaFileOptions> flags;
+
+        // When a search or portal file is loaded as foreground we could be a little smarter
+        //  in deciding if we should submit the whole file, or just the displayed sample
+        if( sameSpecFile )
+          flags |= RemoteRid::AnaFileOptions::OnlyDisplayedSearchSamples;
+
+        RemoteRid::startAutomatedOnLoadAnalysis( viewer, flags );
       };//callExternalRid lamda
       
       const string appid = wApp->sessionId();
@@ -12124,10 +14294,10 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
   
   if( meas && furtherworkers.size() )
   {
-    boost::function<void(void)> worker = boost::bind(
-                                  &InterSpec::doFinishupSetSpectrumWork,
-                                  this, meas, furtherworkers );
-    WServer::instance()->ioService().boost::asio::io_service::post( worker );
+    std::function<void(void)> worker = [meas, furtherworkers](){
+      doFinishupSetSpectrumWork( meas, furtherworkers );
+    };
+    boost::asio::post( WServer::instance()->ioService(), worker );
   }//if( meas && furtherworkers.size() )
   
   if( m_mobileBackButton && m_mobileForwardButton )
@@ -12199,7 +14369,7 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
         const std::string type = SpecUtils::descriptionText(spec_type);
         WString js = WString(
           "{1}: "
-          "<div onclick=\"Wt.emit( $('.specviewer').attr('id'),{name:'miscSignal'}, 'showMultimedia-{2}');try{$(this.parentElement.parentElement).remove();}catch(e){} return false;\" class=\"clearsession\">"
+          "<div onclick=\"Wt.emit( document.querySelector('.specviewer').id,{name:'miscSignal'}, 'showMultimedia-{2}');try{this.parentElement.parentElement.remove();}catch(e){} return false;\" class=\"clearsession\">"
             "<span class=\"clearsessiontxt\">{3}</span>"
           "</div>")
         .arg( WString::tr("info-has-img-txt") )
@@ -12238,18 +14408,32 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
   }//if( passthrough foreground )
    */
    
+  // Show in the open analysis tools the states saved for the new foreground samples.
+  if( (spec_type == SpecUtils::SpectrumType::Foreground)
+     && (!sameSpecFile || (prevsamples != displayedSamples(spec_type))) )
+  {
+    reloadToolStatesForDisplayedForeground( !sameSpecFile );
+  }
+   
 #if( USE_LLM_INTERFACE )
-  // Load LLM conversation history from the new foreground SpecMeas
-  if( (spec_type == SpecUtils::SpectrumType::Foreground) && meas && m_llmTool )
+  // Load LLM conversation history from the new foreground SpecMeas.
+  //  During benchmark SpectrumSequence steps, the conversation must be preserved across
+  //  mid-sequence spectrum loads, so we skip the swap.
+  if( (spec_type == SpecUtils::SpectrumType::Foreground)
+     && meas && m_llmTool && !m_llmTool->shouldPreserveConversation() )
   {
     try
     {
-      // Get the current sample numbers for the new foreground
-      const std::set<int> &currentSamples = sample_numbers.empty() ? displayedSamples(spec_type) : sample_numbers;
-      
+      // For passthrough/search-mode data, use an empty sample set as the history key
+      //  so that conversation history persists across time range changes.
+      static const std::set<int> s_empty_sample_set;
+      const std::set<int> &currentSamples = meas->passthrough()
+        ? s_empty_sample_set
+        : (sample_numbers.empty() ? displayedSamples( spec_type ) : sample_numbers);
+
       // Get the LLM history for these sample numbers
       auto nativeHistoryPtr = meas->llmConversationHistory( currentSamples );
-      
+
       // Set the conversation history in the LLM tool
       m_llmTool->setConversationHistory( nativeHistoryPtr );
     }
@@ -12260,34 +14444,6 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
   }
 #endif
 }//void setSpectrum(...)
-
-
-void InterSpec::reloadCurrentSpectrum( SpecUtils::SpectrumType spec_type )
-{
-  std::shared_ptr<SpecMeas> meas;
-  std::set<int> sample_numbers;
-
-  switch( spec_type )
-  {
-    case SpecUtils::SpectrumType::Foreground:
-      meas = m_dataMeasurement;
-      sample_numbers = m_displayedSamples;
-    break;
-
-    case SpecUtils::SpectrumType::SecondForeground:
-      meas = m_secondDataMeasurement;
-      sample_numbers = m_sectondForgroundSampleNumbers;
-    break;
-
-    case SpecUtils::SpectrumType::Background:
-      meas = m_backgroundMeasurement;
-      sample_numbers = m_backgroundSampleNumbers;
-    break;
-  }//switch( spec_type )
-
-  setSpectrum( meas, sample_numbers, spec_type, 0 );
-}//void reloadCurrentSpectrum( SpecUtils::SpectrumType spec_type )
-
 
 
 void InterSpec::finishLoadUserFilesystemOpenedFile(
@@ -12322,19 +14478,16 @@ void InterSpec::promptUserHowToOpenFile( std::shared_ptr<SpecMeas> meas,
     filename += "...";
   }
   
-  SimpleDialog *dialog = new SimpleDialog( WString::fromUTF8(filename), WString::tr("prompt-how-open") );
-  WPushButton *button = dialog->addButton( WString::tr("Foreground") );
-  button->clicked().connect( boost::bind( &InterSpec::finishLoadUserFilesystemOpenedFile, this,
-                                          meas, header, SpecUtils::SpectrumType::Foreground ) );
+  SimpleDialog *dialog = SimpleDialog::make( WString::fromUTF8(filename), WString::tr("prompt-how-open") );
+  WPushButton *button = dialog->addButton( WString::tr("Foreground"), WidgetUtils::ButtonRole::Affirm );
+  button->clicked().connect( this, [this, meas, header](){ finishLoadUserFilesystemOpenedFile( meas, header, SpecUtils::SpectrumType::Foreground ); } );
   button->setFocus( true );
-  
-  button = dialog->addButton( WString::tr("Background") );
-  button->clicked().connect( boost::bind( &InterSpec::finishLoadUserFilesystemOpenedFile, this,
-                                          meas, header, SpecUtils::SpectrumType::Background ) );
-  
-  button = dialog->addButton( WString::tr("Secondary") );
-  button->clicked().connect( boost::bind( &InterSpec::finishLoadUserFilesystemOpenedFile, this,
-                                         meas, header, SpecUtils::SpectrumType::SecondForeground ) );
+
+  button = dialog->addButton( WString::tr("Background"), WidgetUtils::ButtonRole::Neutral );
+  button->clicked().connect( this, [this, meas, header](){ finishLoadUserFilesystemOpenedFile( meas, header, SpecUtils::SpectrumType::Background ); } );
+
+  button = dialog->addButton( WString::tr("Secondary"), WidgetUtils::ButtonRole::Neutral );
+  button->clicked().connect( this, [this, meas, header](){ finishLoadUserFilesystemOpenedFile( meas, header, SpecUtils::SpectrumType::SecondForeground ); } );
 }//void promptUserHowToOpenFile(...)
 
 
@@ -12395,6 +14548,17 @@ bool InterSpec::userOpenFileFromFilesystem( const std::string path, std::string 
     
     if( !SpecUtils::is_file(path) )
       throw runtime_error( "Could not access file '" + path + "'" );
+
+#if( USE_USER_LIBRARY )
+    // A package opened from the OS ("open with", a double-click): offer to install it.  Checked
+    //  before trying it as a spectrum, which could read all of a large archive.  Like the other
+    //  non-spectrum files below, no spectrum was opened, so e.g. the previous session still loads.
+    if( UserLibrary::available() && UserLibraryPackage::looksLikePackage( displayFileName, path ) )
+    {
+      UserLibraryImportDialog::start( path, displayFileName );
+      return false;
+    }
+#endif
   
     auto meas = make_shared<SpecMeas>();
     const bool success = meas->load_file( path, SpecUtils::ParserType::Auto, displayFileName );
@@ -12408,10 +14572,22 @@ bool InterSpec::userOpenFileFromFilesystem( const std::string path, std::string 
   {
     cerr << "Caught exception '" << e.what() << "' when trying to load '"
          << path << "'" << endl;
+
+    // Not a spectrum - give the non-spectrum dispatcher a chance to claim it (DRF, CALp, LLM config,
+    //  etc.), the same way in-app drag-drop does.  Only show the invalid-file message if nothing does.
+    try
+    {
+      if( m_fileManager
+         && m_fileManager->handleNonSpectrumFile( displayFileName, path, SpecUtils::SpectrumType::Foreground ) )
+        return false;
+    }catch( std::exception & )
+    {
+    }
+
     SpecMeasManager::displayInvalidFileMsg( displayFileName, e.what() );
     return false;
   }//try / catch
-  
+
   return true;
 }//bool userOpenFileFromFilesystem( const std::string filepath )
 
@@ -12425,8 +14601,12 @@ void InterSpec::handleAppUrl( const std::string &url_encoded_url )
   if( SpecUtils::icontains(url, "RADDATA://")
      || SpecUtils::istarts_with(url, "interspec://G0/") )
   {
+#if( USE_QR_CODES )
     m_fileManager->handleSpectrumUrl( std::move(url) );
     return;
+#else
+    throw runtime_error( "This build of InterSpec does not support spectra encoded in URLs." );
+#endif
   }
   
   string host, path, query_str, frag;
@@ -12457,6 +14637,11 @@ void InterSpec::handleAppUrl( const std::string &url_encoded_url )
     DecayWindow *decay = InterSpec::createDecayInfoWindow();
     if( decay )
       decay->handleAppUrl( path, query_str );
+  }else if( SpecUtils::iequals_ascii(host,"decaybatch") )
+  {
+    DecayBatchCalcWindow *batch = createDecayBatchCalcWindow();
+    if( batch )
+      batch->handleAppUrl( path, query_str );
   }else if( SpecUtils::iequals_ascii(host,"specexport") )
   {
     ExportSpecFileWindow *w = createExportSpectrumFileDialog();
@@ -12575,14 +14760,14 @@ void InterSpec::handleAppUrl( const std::string &url_encoded_url )
 SimpleDialog *InterSpec::makeEnterAppUrlWindow()
 {
   if( m_enterUri )
-    return m_enterUri;
-  
+    return m_enterUri.get();
+
   m_enterUri = EnterAppUrlWindow::createEntryWindow( this );
   assert( m_enterUri );
   if( m_enterUri )
     m_enterUri->finished().connect( this, &InterSpec::handleAppUrlClosed );
-  
-  return m_enterUri;
+
+  return m_enterUri.get();
 }//SimpleDialog *makeEnterAppUrlWindow()
 
 
@@ -12606,13 +14791,13 @@ void InterSpec::detectorsToDisplayChanged()
   displaySecondForegroundData();
   displayForegroundData( true );
   displayTimeSeriesData();
-  
+
   // \TODO: The foreground may be pass-through, but the user could have just de-selected a detector
   //        so that none of the currently selected sample numbers have gamma/neutron data, and in
   //        this case we should fix things up.  Or it could be the case that the remaining detectors
   //        are not time-series (e.g., only have one or two spectra), so we then no longer would
   //        need/want the time chart (and vice versa when adding a detector).
-  
+
   // This function is only called when a checkbox in the "Detectors" sub-menu is changed, so for the
   //  moment, we will only emit that things changed for the foreground.  In the future we should get
   //  rid of this sub-menu and handle things correctly.
@@ -12620,41 +14805,45 @@ void InterSpec::detectorsToDisplayChanged()
   const auto meas = measurment(type);
   const auto &samples = displayedSamples(type);
   const auto detectors = detectorsToDisplay(type);
-  m_displayedSpectrumChangedSignal.emit(type,meas,samples,detectors);
-  
-  
-  if( !m_undo )
+  m_displayedSpectrumChangedSignal.emit( type, meas, samples, detectors );
+}//void detectorsToDisplayChanged()
+
+
+void InterSpec::detectorsToDisplayChangedForCb( WCheckBox *callerCb )
+{
+  // In Wt4, WObject::sender() was removed; caller passes the checkbox that was changed
+  detectorsToDisplayChanged();
+
+  if( !m_undo || !callerCb || !m_detectorToShowMenu )
     return;
-  
+
   int menu_num_changed = -1;
   bool checked = false;
-  WObject *caller = WObject::sender();
   const vector<WMenuItem *> items = m_detectorToShowMenu->items();
-  
+
   for( size_t i = 0; i < items.size(); ++i )
   {
     if( items[i]->hasStyleClass("PhoneMenuBack") )
       continue;
-    
+
     PopupDivMenuItem *item = dynamic_cast<PopupDivMenuItem *>( items[i] );
     WCheckBox *cb = (item ? item->checkBox() : (WCheckBox *)0);
-    
-    if( cb && ((caller == cb) || (caller == item)) )
+
+    if( cb && (callerCb == cb) )
     {
       menu_num_changed = static_cast<int>( i );
-      assert( cb );
-      checked = cb ? cb->isChecked() : false;
+      checked = cb->isChecked();
       break;
     }
   }//for( size_t i = 0; i < items.size(); ++i )
-  
+
   if( menu_num_changed >= 0 )
   {
     auto undo_redo = [this,menu_num_changed]( const bool set_checked ){
       const vector<WMenuItem *> items = m_detectorToShowMenu->items();
       if( menu_num_changed >= static_cast<int>(items.size()) )
         return;
-      
+
       PopupDivMenuItem *item = dynamic_cast<PopupDivMenuItem *>( items[menu_num_changed] );
       assert( item );
       WCheckBox *cb = (item ? item->checkBox() : (WCheckBox *)0);
@@ -12662,15 +14851,16 @@ void InterSpec::detectorsToDisplayChanged()
       if( cb )
       {
         cb->setChecked( set_checked );
+        syncNativeMenuCheckBox( cb );
         detectorsToDisplayChanged();
       }
-    };//auto undo_redo = [...
-    
+    };//auto undo_redo = [...]
+
     m_undo->addUndoRedoStep( [undo_redo,checked](){ undo_redo( !checked ); },
                              [undo_redo,checked](){ undo_redo( checked ); },
                             "Toggle display detector" );
   }//if( menu_num_changed >= 0 )
-}//void detectorsToDisplayChanged()
+}//void detectorsToDisplayChangedForCb()
 
 
 void InterSpec::updateGuiForPrimarySpecChange( std::set<int> display_sample_nums )
@@ -12679,15 +14869,15 @@ void InterSpec::updateGuiForPrimarySpecChange( std::set<int> display_sample_nums
 
   if( m_detectorToShowMenu )
   {
-    const vector<WMenuItem *> items = m_detectorToShowMenu->items();
-    for( WMenuItem *item : items )
+    // In Wt 4, we cant `delete` menu items directly; use removeItem()
+    vector<WMenuItem *> toRemove;
+    for( WMenuItem *item : m_detectorToShowMenu->items() )
     {
       if( !item->hasStyleClass("PhoneMenuBack") )
-      {
-//        m_detectorToShowMenu->removeItem( item );  //This seems unecassary, leave commented as test
-        delete item;
-      }
+        toRemove.push_back( item );
     }
+    for( WMenuItem *item : toRemove )
+      m_detectorToShowMenu->removeItem( item );
   }//if( m_detectorToShowMenu )
   
   m_timeSeries->setHighlightedIntervals( {}, SpecUtils::SpectrumType::Foreground );
@@ -12706,6 +14896,12 @@ void InterSpec::updateGuiForPrimarySpecChange( std::set<int> display_sample_nums
   const vector<string> &neut_det_names = m_dataMeasurement
                                  ? m_dataMeasurement->neutron_detector_names()
                                  : vector<string>();
+  
+  // Detectors that are sums of other detectors (e.g., RSI "VD3" = VD1 + VD2) aren't displayed by
+  //  default, so the data isnt double-counted; the user can still check them in this menu.
+  const map<string,string> summed_dets = m_dataMeasurement
+                                         ? SpecMeas::summed_detectors( *m_dataMeasurement )
+                                         : map<string,string>();
 
   for( size_t index = 0; index < det_nums.size(); ++index )
   {
@@ -12721,9 +14917,13 @@ void InterSpec::updateGuiForPrimarySpecChange( std::set<int> display_sample_nums
       continue;
     }
 
+    const auto sum_pos = summed_dets.find( name );
+    const bool is_sum = (sum_pos != end(summed_dets));
+    
     WString title;
     if( name.size() )
-      title = WString::tr("app-mi-det-with-name").arg(detnum).arg(name);
+      title = WString::tr("app-mi-det-with-name").arg(detnum)
+                .arg( (is_sum && !sum_pos->second.empty()) ? (name + " = " + sum_pos->second) : name );
     else
       title = WString::tr("app-mi-det-no-name").arg(detnum);
     
@@ -12735,14 +14935,14 @@ void InterSpec::updateGuiForPrimarySpecChange( std::set<int> display_sample_nums
 
     if( m_detectorToShowMenu )
     {
-#if( USE_OSX_NATIVE_MENU )
+#if( USE_OSX_NATIVE_MENU || USING_ELECTRON_NATIVE_MENU )
       WCheckBox *cb = new WCheckBox( title );
-      cb->setChecked( true );
+      cb->setChecked( !is_sum );
       PopupDivMenuItem *item = m_detectorToShowMenu->addWidget( cb, false );
 #else
       PopupDivMenuItem *item = m_detectorToShowMenu->addMenuItem(title,"",false);
       item->setCheckable( true );
-      item->setChecked( true );
+      item->setChecked( !is_sum );
       Wt::WCheckBox *cb = item->checkBox();
       if( !cb )
         throw runtime_error( "Serious error creating checkbox in menu item" );
@@ -12751,8 +14951,9 @@ void InterSpec::updateGuiForPrimarySpecChange( std::set<int> display_sample_nums
       if( isneut )
         item->addStyleClass( "NeutDetCbItem" );
       
-      cb->checked().connect( this, &InterSpec::detectorsToDisplayChanged );
-      cb->unChecked().connect( this, &InterSpec::detectorsToDisplayChanged );
+      // In Wt4, WObject::sender() was removed; capture item index for undo/redo in lambda
+      cb->checked().connect( this, [this, cb](){ detectorsToDisplayChangedForCb(cb); } );
+      cb->unChecked().connect( this, [this, cb](){ detectorsToDisplayChangedForCb(cb); } );
       
       //item->triggered().connect( boost::bind( &InterSpec::detectorsToDisplayChanged, this, item ) );
       
@@ -12882,12 +15083,12 @@ void InterSpec::searchForSinglePeak( const double x, const std::string &ref_line
                         "shoudnt be called if peak model isnt set.");
   
   SpecUtils::SpectrumType spec_type = SpecUtils::SpectrumType::Foreground;
-  if( mods.testFlag(KeyboardModifier::AltModifier) && m_spectrum->background() )
+  if( mods.test(KeyboardModifier::Alt) && m_spectrum->background() )
     spec_type = SpecUtils::SpectrumType::Background;
-  else if( mods.testFlag(KeyboardModifier::ShiftModifier) && m_spectrum->secondData() )
+  else if( mods.test(KeyboardModifier::Shift) && m_spectrum->secondData() )
     spec_type = SpecUtils::SpectrumType::SecondForeground;
-  //mods.testFlag(KeyboardModifier::ControlModifier)
-  //mods.testFlag(KeyboardModifier::MetaModifier)
+  //mods.test(KeyboardModifier::Control)
+  //mods.test(KeyboardModifier::Meta)
   
   if( !m_dataMeasurement )
     return;
@@ -12928,98 +15129,436 @@ bool InterSpec::colorPeaksBasedOnReferenceLines() const
 void InterSpec::searchForHintPeaks( const std::shared_ptr<SpecMeas> &data,
                                    const std::set<int> &samples,
                                    const std::shared_ptr<const SpecUtils::Measurement> &spectrum_meas,
-                                   const bool isHPGe )
+                                   std::shared_ptr<const PeakFitDetPrefs> fitPrefs )
 {
   assert( data );
-  if( !data )
+  if( !data || !spectrum_meas )
     return;
-  
+
+  // Snapshot the existing peaks (on this GUI thread) - used both to seed the search and, in
+  //  setHintPeaks(...), to detect peaks the user added while the search was running.
   shared_ptr<const deque<shared_ptr<const PeakDef>>> origPeaks;
   if( data->sampleNumsWithAutomatedSearchPeaks().count(samples) )
     origPeaks = data->peaks(samples);
   if( origPeaks )
-    origPeaks = make_shared<deque<shared_ptr<const PeakDef>>>( *origPeaks );
-  
-  shared_ptr<vector<shared_ptr<const PeakDef>>> searchresults = make_shared<vector<shared_ptr<const PeakDef>>>();
-  
-  const string sessionId = wApp->sessionId();
-  weak_ptr<const SpecUtils::Measurement> weakdata = spectrum_meas;
-  
-  // Grab the detector
+    origPeaks = make_shared<const deque<shared_ptr<const PeakDef>>>( *origPeaks );
+
+  // Grab the detector.  If this is the background measurement and it doesnt have a detector, try to
+  //  grab it from the foreground.
   shared_ptr<DetectorPeakResponse> drf = data->detector();
-  // If this is the background measurement, and it doesnt have a detector, try to grab it from the foreground
   if( !drf && (data != m_dataMeasurement) && (data == m_backgroundMeasurement) && m_dataMeasurement )
     drf = m_dataMeasurement->detector();
-  
-  weak_ptr<SpecMeas> spectrum = data;
-  
-  boost::function<void(void)> callback = wApp->bind( boost::bind(&InterSpec::setHintPeaks,
-                this, spectrum, samples, origPeaks, searchresults
-  ) );
-  
-  boost::function<void(void)> worker = [=](){
-    PeakSearchGuiUtils::search_for_peaks_worker( weakdata, drf, origPeaks, {}, false, searchresults,
-                                                callback, sessionId, false, isHPGe );
-  };
-  
 
-  if( m_findingHintPeaks )
+  // If we dont yet have a confident detector-resolution type, let the peaks the search finds refine
+  //  the guess (done in setHintPeaks(...), on the GUI thread).
+  const bool updateDetTypeGuess = ((data == m_dataMeasurement)
+                                    && (samples == m_displayedSamples)
+                                    && (!fitPrefs
+                                    || (fitPrefs->m_det_type == PeakFitUtils::CoarseResolutionType::Unknown)));
+
+  // The prefs the peak skew may be detected for: the displayed foreground's, if they leave the skew
+  //  to be found, or hold one detected from other samples (then detected again from these).  A
+  //  detector type not known yet is classified from the peaks found, so is let through here.
+  const shared_ptr<const PeakFitDetPrefs> displayed_prefs = fitPrefs ? fitPrefs : data->peakFitDetPrefs();
+  const PeakFitUtils::CoarseResolutionType known_type = displayed_prefs ? displayed_prefs->m_det_type
+                                                         : PeakFitUtils::CoarseResolutionType::Unknown;
+  shared_ptr<const PeakFitDetPrefs> skew_detect_prefs;
+  if( (data == m_dataMeasurement) && (samples == m_displayedSamples) && displayed_prefs
+     && auto_detect_peak_skew( this )
+     && PeakSkewDetect::is_eligible( displayed_prefs.get(),
+                                     (known_type == PeakFitUtils::CoarseResolutionType::Unknown)
+                                       ? PeakFitUtils::CoarseResolutionType::High : known_type ) )
   {
-    m_hintQueue.push_back( worker );
-  }else
-  {
-    Wt::WServer *server = Wt::WServer::instance();
-    if( server )  //this should always be true
-    {
-      m_findingHintPeaks = true;
-      server->ioService().boost::asio::io_service::post( worker );
-    }//if( server )
+    skew_detect_prefs = displayed_prefs;
   }
+
+  // A detection looks at peaks fit without skew; so for a skew detected before, search without it.
+  shared_ptr<const PeakFitDetPrefs> search_prefs = fitPrefs;
+  if( skew_detect_prefs && PeakSkewDetect::is_redetection( skew_detect_prefs.get() ) )
+  {
+    const shared_ptr<PeakFitDetPrefs> no_skew = make_shared<PeakFitDetPrefs>( *skew_detect_prefs );
+    no_skew->m_peak_skew_type = PeakDef::SkewType::NoSkew;
+    for( size_t i = 0; i < 6; ++i )
+    {
+      no_skew->m_lower_energy_skew[i].reset();
+      no_skew->m_upper_energy_skew[i].reset();
+    }
+    search_prefs = no_skew;
+  }//if( a skew detected before is to be detected again )
+
+  // Launch (or coalesce onto) the single shared automated search for these sample numbers.  The
+  //  search runs on its own dedicated thread, caches the result, and is honored by the SpecMeas
+  //  cancel token, so we never launch a duplicate here.
+  const std::shared_future<std::shared_ptr<const std::deque<std::shared_ptr<const PeakDef>>>> fut
+    = PeakSearchGuiUtils::get_or_launch_automated_search_peaks( data, samples, spectrum_meas, drf,
+                                                               search_prefs, origPeaks );
+
+  Wt::WServer *server = Wt::WServer::instance();
+  if( !server )  //this should always be true
+    return;
+
+  // Background peak recovery waits for the detection (see setHintPeaks, which clears this)
+  if( skew_detect_prefs )
+  {
+    m_skewDetectPendingFor = data;
+    m_skewDetectPendingSamples = samples;
+  }
+
+  const string sessionId = wApp->sessionId();
+  const weak_ptr<SpecMeas> weak_spectrum = data;
+
+  // Wait for the search on a DEDICATED thread (not the Wt ioService pool - blocking a pool thread on
+  //  .get() for the whole search would risk starving the pool under many concurrent searches), then
+  //  deliver the result back to this session's event loop.  server->post is a no-op if the session
+  //  has gone away, but "Clear Session..." replaces the InterSpec while keeping the session, so the
+  //  viewer is named by widget id rather than captured as `this`.
+  // The calibration the search is about to run against; compared in setHintPeaks(...) so a
+  //  calibration change made while the search was in flight does not cache peaks at stale energies.
+  const std::shared_ptr<const SpecUtils::EnergyCalibration> search_cal
+                                                      = spectrum_meas->energy_calibration();
+
+  const WidgetUtils::WidgetHandle viewerHandle( this );
+
+  const shared_ptr<const std::atomic<bool>> cancel_flag = data->peak_search_cancel_flag();
+
+  std::thread( [viewerHandle, fut, sessionId, weak_spectrum, samples, origPeaks, updateDetTypeGuess, search_cal,
+                skew_detect_prefs, search_prefs, spectrum_meas, cancel_flag](){
+    typedef std::deque<std::shared_ptr<const PeakDef>> PeakDeque;
+    const std::shared_ptr<const PeakDeque> found = fut.get();
+
+    // Detect the peak skew from the peaks found, and refit them with it held - here, off the GUI
+    //  thread.  It is applied by setHintPeaks(...), if still appropriate.
+    shared_ptr<const PeakFitDetPrefs> detected_prefs;
+    shared_ptr<const PeakDeque> skewed_peaks;
+    if( skew_detect_prefs && found && !found->empty() )
+    {
+      try
+      {
+        const vector<shared_ptr<const PeakDef>> peaks( begin(*found), end(*found) );
+        PeakFitUtils::CoarseResolutionType det_type = skew_detect_prefs->m_det_type;
+        if( det_type == PeakFitUtils::CoarseResolutionType::Unknown )
+          det_type = PeakFitUtils::coarse_resolution_from_peaks( peaks, spectrum_meas );
+
+        // A re-detection that joined a search another caller launched with the skew held cannot
+        //  detect from its peaks; the skew is kept, as when nothing is detected.
+        const bool found_skewed = std::any_of( begin(peaks), end(peaks), []( const shared_ptr<const PeakDef> &p ){
+          return p && (p->skewType() != PeakDef::SkewType::NoSkew);
+        } );
+
+        if( found_skewed && PeakSkewDetect::is_redetection( skew_detect_prefs.get() ) )
+        {
+          detected_prefs = skew_detect_prefs;
+          skewed_peaks = found;
+        }else if( PeakSkewDetect::is_eligible( skew_detect_prefs.get(), det_type ) )
+        {
+          const shared_ptr<PeakFitDetPrefs> base_prefs
+                    = make_shared<PeakFitDetPrefs>( search_prefs ? *search_prefs : *skew_detect_prefs );
+          base_prefs->m_det_type = det_type;
+          const PeakSkewDetect::SkewDetectResult result
+                = PeakSkewDetect::detect_skew( spectrum_meas, peaks, det_type, base_prefs,
+                                               PeakSkewDetect::SkewDetectOptions(), cancel_flag );
+#if( PERFORM_DEVELOPER_CHECKS )
+          cout << "Peak skew detection: " << result.summary << " (" << result.cpu_seconds << " s CPU)" << endl;
+#endif
+          // The skew found, else one detected before from other samples, which is kept
+          const shared_ptr<const PeakFitDetPrefs> use_prefs
+                    = result.prefs ? result.prefs
+                                   : (PeakSkewDetect::is_redetection( skew_detect_prefs.get() ) ? skew_detect_prefs : nullptr);
+          if( use_prefs && !(cancel_flag && cancel_flag->load()) )
+          {
+            const vector<shared_ptr<const PeakDef>> refit
+                    = PeakSkewDetect::refit_with_skew( spectrum_meas, peaks, *use_prefs, det_type, 0.0, cancel_flag );
+            if( !refit.empty() && !(cancel_flag && cancel_flag->load()) )
+            {
+              detected_prefs = use_prefs;
+              skewed_peaks = make_shared<const PeakDeque>( begin(refit), end(refit) );
+            }
+          }//if( a skew was detected, or is kept )
+        }//if( eligible )
+      }catch( std::exception &e )
+      {
+        cerr << "searchForHintPeaks: peak skew detection failed: " << e.what() << endl;
+        detected_prefs.reset();
+        skewed_peaks.reset();
+      }//try / catch
+    }//if( the peak skew may be detected )
+
+    Wt::WServer *server = Wt::WServer::instance();
+    if( server )
+      server->post( sessionId, [viewerHandle, weak_spectrum, samples, origPeaks, found, updateDetTypeGuess,
+                                search_cal, detected_prefs, skewed_peaks](){
+        InterSpec * const viewer = viewerHandle.resolve_as<InterSpec>();
+        if( viewer )
+          viewer->setHintPeaks( weak_spectrum, samples, origPeaks, found, updateDetTypeGuess, search_cal,
+                                detected_prefs, skewed_peaks );
+      } );
+  } ).detach();
 }//void searchForHintPeaks(...)
+
+
+void InterSpec::checkForDetectorGainMatch( const std::shared_ptr<SpecMeas> &meas,
+                                           const std::set<int> &samples )
+{
+  // Only analyze each foreground file once, not on every sample/scale change
+  if( !meas || (meas == m_lastGainMatchChecked.lock()) )
+    return;
+
+  m_lastGainMatchChecked = meas;
+  m_gainMatchSuggestion.reset();
+
+  // Build the per-detector summed spectra here on the session thread (this reads the SpecMeas);
+  //  the returned spectra are fresh/immutable, so the CPU-heavy analysis can then run on a
+  //  worker thread without blocking the UI on load.
+  const std::vector<GainMatchCalc::SpectrumInput> inputs
+                            = GainMatchCalc::buildDetectorInputs( meas, samples );
+  if( inputs.size() < 2 )
+    return;
+
+  Wt::WServer * const server = Wt::WServer::instance();
+  if( !server || !wApp )
+    return;
+
+  const std::string sessionId = wApp->sessionId();
+  std::weak_ptr<SpecMeas> weakMeas = meas;
+  const std::set<int> samplesCopy = samples;
+
+  boost::asio::post( server->ioService(), [inputs, sessionId, weakMeas, samplesCopy, server](){
+    // --- worker thread: the CPU-heavy part (match + resolution peak fit) ---
+    const GainMatchCalc::DetectorMatchResult result = GainMatchCalc::matchDetectorInputs( inputs );
+    if( !result.beneficial )
+      return;
+
+    // --- back on the session thread: store the suggestion and show the toast ---
+    server->post( sessionId, [weakMeas, samplesCopy, result](){
+      InterSpec * const viewer = InterSpec::instance();
+      if( !viewer )
+        return;
+
+      const std::shared_ptr<SpecMeas> fg = weakMeas.lock();
+      if( !fg || (fg != viewer->measurment(SpecUtils::SpectrumType::Foreground)) )
+        return;  // a different foreground was loaded while we were computing
+
+      viewer->showDetectorGainMatchToast( fg, samplesCopy, result );
+    } );
+  } );
+}//void checkForDetectorGainMatch(...)
+
+
+void InterSpec::showDetectorGainMatchToast( const std::shared_ptr<SpecMeas> &meas,
+                                            const std::set<int> &samples,
+                                            const GainMatchCalc::DetectorMatchResult &result )
+{
+  if( !result.beneficial || result.per_detector.empty() )
+    return;
+
+  auto suggestion = std::make_shared<GainMatchCalc::DetectorMatchSuggestion>();
+  suggestion->file = meas;
+  suggestion->type = SpecUtils::SpectrumType::Foreground;
+  suggestion->displayed_samples = samples;
+  suggestion->max_shift_kev = result.max_shift_kev;
+  suggestion->per_detector = result.per_detector;
+  m_gainMatchSuggestion = suggestion;
+
+  WarningWidget * const warnings = warningWidget();
+  if( !warnings )
+    return;
+
+  char shift_buf[32] = { '\0' };
+  snprintf( shift_buf, sizeof(shift_buf), "%.1f", result.max_shift_kev );
+
+  const WString msg = WString::tr("ecgm-toast-msg")
+                        .arg( static_cast<int>(result.per_detector.size()) )
+                        .arg( std::string(shift_buf) );
+
+  Wt::WStringStream js;
+  js << msg.toXhtmlUTF8()
+     <<
+  "<div class=\"GainMatchToastButtons\">"
+  "<div onclick=\"Wt.emit( document.querySelector('.specviewer').id,{name:'miscSignal'}, 'gainMatchAccept');"
+  "try{this.parentElement.parentElement.parentElement.remove();}catch(e){}"
+  "return false;\">" << WString::tr("ecgm-toast-accept").toXhtmlUTF8() << "</div>"
+  "<div onclick=\"Wt.emit( document.querySelector('.specviewer').id,{name:'miscSignal'}, 'gainMatchOpen');"
+  "try{this.parentElement.parentElement.parentElement.remove();}catch(e){}"
+  "return false;\">" << WString::tr("ecgm-toast-open").toXhtmlUTF8() << "</div>"
+  "</div>";
+
+  warnings->addMessageUnsafe( js.str(), WarningWidget::WarningMsgShowOnBoardRiid, 20000 );
+
+  // We are running inside a WServer::post continuation (worker -> session thread), outside the
+  //  normal user-event cycle, so push the toast to the client explicitly.
+  if( wApp )
+    wApp->triggerUpdate();
+}//void showDetectorGainMatchToast(...)
+
+
+void InterSpec::acceptDetectorGainMatchSuggestion()
+{
+  const std::shared_ptr<const GainMatchCalc::DetectorMatchSuggestion> suggestion = m_gainMatchSuggestion;
+  m_gainMatchSuggestion.reset();
+
+  if( !suggestion )
+    return;
+
+  const std::shared_ptr<SpecMeas> meas = suggestion->file.lock();
+  if( !meas || (meas != m_dataMeasurement) )
+  {
+    passMessage( WString::tr("ecgm-file-changed"), WarningWidget::WarningMsgMedium );
+    return;
+  }
+
+  // Apply to every sample of the file, matching the dialogs default "all samples" behavior
+  const size_t num = GainMatchCalc::applyDetectorGains( this, suggestion->type, meas,
+                                              meas->sample_numbers(), suggestion->per_detector );
+  if( num )
+    passMessage( WString::tr("ecgm-applied-toast").arg( static_cast<int>(num) ),
+                 WarningWidget::WarningMsgInfo );
+}//void acceptDetectorGainMatchSuggestion()
+
+
+void InterSpec::showDetectorGainMatchTool()
+{
+  m_gainMatchSuggestion.reset();
+
+  EnergyCalTool * const tool = energyCalTool();
+  if( tool )
+    tool->moreActionBtnClicked( MoreActionsIndex::GainMatch );
+}//void showDetectorGainMatchTool()
 
 
 void InterSpec::setHintPeaks( std::weak_ptr<SpecMeas> weak_spectrum,
                   std::set<int> samplenums,
                   shared_ptr<const deque< std::shared_ptr<const PeakDef>>> existing,
-                  shared_ptr<vector<std::shared_ptr<const PeakDef>>> resultpeaks )
+                  shared_ptr<const deque<std::shared_ptr<const PeakDef>>> resultpeaks,
+                  const bool potentuallyUpdateDetTypeGuess,
+                  shared_ptr<const SpecUtils::EnergyCalibration> searchCal,
+                  shared_ptr<const PeakFitDetPrefs> detectedPrefs,
+                  shared_ptr<const deque<shared_ptr<const PeakDef>>> skewedPeaks )
 {
 #if( PERFORM_DEVELOPER_CHECKS )
   if( !wApp )
     log_developer_error( __func__, "setHintPeaks() being called from not within the event loop!" );
 #endif
 
-  m_findingHintPeaks = false;
-  
-  if( m_hintQueue.size() )
-  {
-    Wt::WServer *server = Wt::WServer::instance();
-    if( server )  //this should always be true
-    {
-      m_findingHintPeaks = true;
-      boost::function<void()> worker = m_hintQueue.back();
-      m_hintQueue.pop_back();
-      server->ioService().boost::asio::io_service::post( worker );
-    }//if( server )
-  }//if( m_hintQueue.size() )
-  
-
   std::shared_ptr<SpecMeas> spectrum = weak_spectrum.lock();
-  
+
+  // The skew detection for these peaks (if any) is over.
+  if( (m_skewDetectPendingFor.lock() == spectrum) && (m_skewDetectPendingSamples == samplenums) )
+  {
+    m_skewDetectPendingFor.reset();
+    m_skewDetectPendingSamples.clear();
+  }
+
+  // We run in a WServer::post continuation, outside a user-event cycle, so a prefs change must be
+  //  pushed to the client explicitly, or the Peak Fit Opts panel shows it only after the next click.
+  bool prefsChanged = false;
+
+  // A skew detected from the spectrum is used if the spectrum is still the displayed foreground, and
+  //  its prefs still leave the skew to be found, and the user still wants it (the user or a DRF may
+  //  have changed them meanwhile).  No undo step: like the detector-type guess below, it is not a
+  //  user action.
+  if( spectrum && resultpeaks && detectedPrefs && skewedPeaks
+     && (spectrum == m_dataMeasurement) && (m_displayedSamples == samplenums)
+     && auto_detect_peak_skew( this ) )
+  {
+    const shared_ptr<const PeakFitDetPrefs> current = spectrum->peakFitDetPrefs();
+    if( PeakSkewDetect::is_eligible( current.get(), detectedPrefs->m_det_type ) )
+    {
+      // A skew detected before from other samples, and kept, leaves the prefs as they are
+      const shared_ptr<PeakFitDetPrefs> merged = PeakSkewDetect::with_detected_skew( current.get(), *detectedPrefs );
+      if( !current || (*merged != *current) )
+      {
+        spectrum->setPeakFitDetPrefs( merged );
+        m_peakFitDetPrefsChanged.emit();
+        prefsChanged = true;
+      }
+      resultpeaks = skewedPeaks;
+    }
+  }//if( a skew was detected )
+
+  // A re-detection searched without the skew the prefs hold; if its result was not applied (other
+  //  samples displayed meanwhile, the prefs changed, ...), its no-skew peaks must not stay cached
+  //  for prefs that have a skew: the skew-refit peaks are used if the prefs' skew is the one they
+  //  were refit with, else the cache entry is cleared, so the next display of these samples searches
+  //  (and detects) again.
+  if( spectrum && resultpeaks && (resultpeaks != skewedPeaks) )
+  {
+    const shared_ptr<const PeakFitDetPrefs> current = spectrum->peakFitDetPrefs();
+    const bool found_no_skew = std::none_of( begin(*resultpeaks), end(*resultpeaks), []( const shared_ptr<const PeakDef> &p ){
+      return p && (p->skewType() != PeakDef::SkewType::NoSkew);
+    } );
+
+    if( !resultpeaks->empty() && found_no_skew && PeakSkewDetect::is_redetection( current.get() ) )
+    {
+      if( skewedPeaks && detectedPrefs
+         && (*PeakSkewDetect::with_detected_skew( current.get(), *detectedPrefs ) == *current) )
+      {
+        resultpeaks = skewedPeaks;
+      }else
+      {
+        spectrum->setAutomatedSearchPeaks( samplenums, nullptr );
+        startBackgroundPeakRecoveryIfReady();
+        return;
+      }
+    }//if( no-skew peaks for prefs with a detected skew )
+  }//if( the result was not the skew-refit peaks )
+
   if( !spectrum || !resultpeaks )
   {
-    cerr << "InterSpec::setHintPeaks(): invalid SpecMeas" << endl;
+    // Null result => the search was canceled or failed; nothing to cache.  Still see if recovery can
+    //  run (both spectra may already have peaks from other paths).
+    startBackgroundPeakRecoveryIfReady();
     return;
-  }//if( !spectrum )
-  
-  
+  }//if( !spectrum || !resultpeaks )
+
+
   shared_ptr<deque<shared_ptr<const PeakDef>>> newpeaks
     = make_shared<deque<shared_ptr<const PeakDef>>>( resultpeaks->begin(), resultpeaks->end() );
-  
+
+  // If the energy calibration changed while the search was running (e.g. the user applied a gain
+  //  match), the found peaks are at channel positions that no longer mean the same energies.
+  //  Translate them into the current calibration rather than caching them at stale energies.
+  //  Only done when these samples are actually being displayed, since that is the calibration the
+  //  peaks will be shown and re-fit against.
+  if( searchCal && searchCal->valid() && !newpeaks->empty() )
+  {
+    shared_ptr<const SpecUtils::Measurement> current_disp;
+    for( const SpecUtils::SpectrumType type : { SpecUtils::SpectrumType::Foreground,
+                                                SpecUtils::SpectrumType::Background,
+                                                SpecUtils::SpectrumType::SecondForeground } )
+    {
+      if( (measurment(type) == spectrum) && (displayedSamples(type) == samplenums) )
+      {
+        current_disp = displayedHistogram( type );
+        break;
+      }
+    }//for( loop over display slots )
+
+    const shared_ptr<const SpecUtils::EnergyCalibration> current_cal
+                            = current_disp ? current_disp->energy_calibration() : nullptr;
+
+    if( current_cal && current_cal->valid() && (current_cal != searchCal)
+        && ((*current_cal) != (*searchCal)) )
+    {
+      try
+      {
+        const deque<shared_ptr<const PeakDef>> shifted
+              = EnergyCal::translatePeaksForCalibrationChange( *newpeaks, searchCal, current_cal );
+        *newpeaks = shifted;
+      }catch( std::exception &e )
+      {
+        // Better to drop the stale peaks than to cache them at the wrong energies.
+        newpeaks->clear();
+        cerr << "setHintPeaks: could not translate search peaks to the current energy"
+                " calibration (" << e.what() << ") - discarding them." << endl;
+      }//try / catch
+    }//if( the calibration changed under us )
+  }//if( searchCal && !newpeaks->empty() )
+
   //See if the user has added any peaks since we did the automated search
   shared_ptr<deque<shared_ptr<const PeakDef>>> current_user_peaks;
   if( spectrum->sampleNumsWithPeaks().count(samplenums) )
     current_user_peaks = spectrum->peaks(samplenums);
-  
+
   vector<shared_ptr<const PeakDef>> addedpeaks;
   if( current_user_peaks && !existing )
   {
@@ -13030,7 +15569,7 @@ void InterSpec::setHintPeaks( std::weak_ptr<SpecMeas> weak_spectrum,
       if( std::find(existing->begin(),existing->end(),p) != existing->end() )
         addedpeaks.push_back( p );
   }
-  
+
   if( addedpeaks.size() )
   {
     for( shared_ptr<const PeakDef> p : addedpeaks )
@@ -13040,19 +15579,132 @@ void InterSpec::setHintPeaks( std::weak_ptr<SpecMeas> weak_spectrum,
         newpeaks->insert( newpeaks->begin() + pos, p );
     }
   }//if( addedpeaks.size() )
-  
+
   spectrum->setAutomatedSearchPeaks( samplenums, newpeaks );
-  
+
+  if( potentuallyUpdateDetTypeGuess
+     && spectrum
+     && resultpeaks
+     && !resultpeaks->empty()
+     && (spectrum == m_dataMeasurement)
+     && (m_displayedSamples == samplenums) )
+  {
+    shared_ptr<const PeakFitDetPrefs> hintFitPrefs = spectrum->peakFitDetPrefs();
+    if( !hintFitPrefs || (hintFitPrefs->m_det_type == PeakFitUtils::CoarseResolutionType::Unknown) )
+    {
+      // The peaks' detection z needs the data they were fit to; if the calibration changed during the
+      //  search, the displayed spectrum is not that, so their own uncertainties are used instead.
+      shared_ptr<const SpecUtils::Measurement> search_data = displayedHistogram( SpecUtils::SpectrumType::Foreground );
+      if( search_data && searchCal && search_data->energy_calibration()
+         && (*search_data->energy_calibration() != *searchCal) )
+        search_data = nullptr;
+      const PeakFitUtils::CoarseResolutionType peak_fwhm_type
+              = PeakFitUtils::coarse_resolution_from_peaks( *resultpeaks, search_data );
+      if( peak_fwhm_type != PeakFitUtils::CoarseResolutionType::Unknown )
+      {
+        // Only the detector type is guessed; the rest of the prefs (e.g., a skew the user chose while
+        //  the search ran) is kept.
+        shared_ptr<PeakFitDetPrefs> prefs = hintFitPrefs ? make_shared<PeakFitDetPrefs>( *hintFitPrefs )
+                                                         : make_shared<PeakFitDetPrefs>();
+        prefs->m_det_type = peak_fwhm_type;
+        // Prefs from a DRF stay marked as such, so a later DRF without prefs still replaces them.
+        if( (prefs->m_source != PeakFitDetPrefs::LoadingSource::UserInputInGui)
+           && (prefs->m_source != PeakFitDetPrefs::LoadingSource::FromDetectorPeakResponse) )
+          prefs->m_source = PeakFitDetPrefs::LoadingSource::FromSpectralData;
+        m_dataMeasurement->setPeakFitDetPrefs( prefs );
+        m_peakFitDetPrefsChanged.emit();
+        prefsChanged = true;
+
+        // TODO: we should launch a re-fit of the hint peak search...
+      }
+    }//
+  }//if( potentuallyUpdateDetTypeGuess )
+
   if( (spectrum == m_dataMeasurement) && (m_displayedSamples == samplenums) )
     m_hintPeaksSet.emit(SpecUtils::SpectrumType::Foreground);
   else if( (spectrum == m_backgroundMeasurement) && (m_backgroundSampleNumbers == samplenums) )
     m_hintPeaksSet.emit(SpecUtils::SpectrumType::Background);
   else if( (spectrum == m_secondDataMeasurement) && (m_sectondForgroundSampleNumbers == samplenums) )
     m_hintPeaksSet.emit(SpecUtils::SpectrumType::SecondForeground);
+
+  // Now that this spectrum has automated-search peaks, run background-peak recovery if both a
+  //  foreground and background are loaded (guarded to run once per pairing).
+  startBackgroundPeakRecoveryIfReady();
+
+  if( prefsChanged && wApp )
+    wApp->triggerUpdate();
 }//void setHintPeaks(...)
 
 
-void InterSpec::excludePeaksFromRange( double x0, double x1 )
+void InterSpec::startBackgroundPeakRecoveryIfReady()
+{
+  const std::shared_ptr<SpecMeas> fg_meas = m_dataMeasurement;
+  const std::shared_ptr<SpecMeas> bg_meas = m_backgroundMeasurement;
+  if( !fg_meas || !bg_meas || (fg_meas == bg_meas) )
+    return;
+
+  const std::shared_ptr<const SpecUtils::Measurement> fg_spectrum
+      = displayedHistogram( SpecUtils::SpectrumType::Foreground );
+  const std::shared_ptr<const SpecUtils::Measurement> bg_spectrum
+      = displayedHistogram( SpecUtils::SpectrumType::Background );
+  if( !fg_spectrum || !bg_spectrum )
+    return;
+
+  const std::set<int> fg_samples = m_displayedSamples;
+  const std::set<int> bg_samples = m_backgroundSampleNumbers;
+  if( fg_samples.empty() || bg_samples.empty() )
+    return;
+
+  // Only proceed once both foreground and background automated-search peaks are actually cached, so
+  //  the worker below only hits the cache for them (no off-GUI-thread SpecMeas::peaks() snapshot -
+  //  the captured shared_ptrs keep those caches alive) and we dont kick off extra searches here.
+  if( !fg_meas->automatedSearchPeaks(fg_samples) || !bg_meas->automatedSearchPeaks(bg_samples) )
+    return;
+
+  // Guard: run recovery at most once per foreground/background pairing.
+  if( bg_meas->hasRecoveredBackgroundForForeground(fg_samples, bg_samples) )
+    return;
+
+  // The foreground's hint peaks may yet be replaced by those fit with a detected skew; setHintPeaks
+  //  calls back here when they arrive.
+  if( (m_skewDetectPendingFor.lock() == fg_meas) && (m_skewDetectPendingSamples == fg_samples) )
+    return;
+
+  if( !Wt::WServer::instance() )
+    return;
+
+  // The foreground prefs are the ones the user configures, and the background is from the same
+  //  detector, so they apply to both spectra.
+  const std::shared_ptr<const PeakFitDetPrefs> fitPrefs = fg_meas->peakFitDetPrefs();
+  const std::string sessionId = wApp->sessionId();
+
+  // Recovery blocks (it fits peaks), so run it on a DEDICATED thread (not the ioService pool); then
+  //  refresh consumers of the background peaks (dynamic reference lines, shielding-source fit) on the
+  //  session event loop.
+  //  The viewer is named by widget id, not captured as `this`: "Clear Session..." can replace it
+  //  while the recovery runs.
+  const WidgetUtils::WidgetHandle viewerHandle( this );
+  std::thread(
+    [viewerHandle, fg_meas, fg_samples, fg_spectrum, bg_meas, bg_samples, bg_spectrum, fitPrefs, sessionId]()
+  {
+    const bool changed = PeakSearchGuiUtils::ensure_background_peaks_recovered(
+        fg_meas, fg_samples, fg_spectrum, bg_meas, bg_samples, bg_spectrum, fitPrefs );
+
+    if( !changed )
+      return;
+
+    Wt::WServer *server = Wt::WServer::instance();
+    if( server )
+      server->post( sessionId, [viewerHandle](){
+        InterSpec * const viewer = viewerHandle.resolve_as<InterSpec>();
+        if( viewer )
+          viewer->m_hintPeaksSet.emit( SpecUtils::SpectrumType::Background );
+      } );
+  } ).detach();
+}//void startBackgroundPeakRecoveryIfReady()
+
+
+void InterSpec::excludePeaksFromRange( double x0, double x1, const SpecUtils::SpectrumType type )
 {
   UndoRedoManager::PeakModelChange peak_undo_creator;
   
@@ -13062,14 +15714,22 @@ void InterSpec::excludePeaksFromRange( double x0, double x1 )
   if( x0 > x1 )
     swap( x0, x1 );
   
-  vector<PeakDef> all_peaks = m_peakModel->peakVec();
+  // The foreground's peaks, or the background's or secondary's (the user held B or S)
+  const shared_ptr<const deque<shared_ptr<const PeakDef>>> orig_peaks = m_peakModel->peaks( type );
+  if( !orig_peaks )
+    return;
+
+  vector<PeakDef> all_peaks;
+  for( const shared_ptr<const PeakDef> &p : *orig_peaks )
+    all_peaks.push_back( *p );
 //  vector<PeakDef> peaks_in_range = peaksInRange( x0, x1, 4.0, all_peaks );
   vector<PeakDef> peaks_in_range = peaksTouchingRange( x0, x1, all_peaks );
   
   if( peaks_in_range.empty() )
     return;
   
-  std::shared_ptr<const SpecUtils::Measurement> data = m_spectrum->data();
+  const bool forForeground = (type == SpecUtils::SpectrumType::Foreground);
+  std::shared_ptr<const SpecUtils::Measurement> data = forForeground ? m_spectrum->data() : displayedHistogram( type );
   if( !data )
     return;
   
@@ -13132,12 +15792,25 @@ void InterSpec::excludePeaksFromRange( double x0, double x1 )
   }//for( PeakDef peak : peaks_in_range )
   
   
-  std::shared_ptr<const DetectorPeakResponse> detector
-                                          = measurment(SpecUtils::SpectrumType::Foreground)->detector();
+  // Prefer the foreground's DRF/prefs, falling back to those of the spectrum being erased from
+  const shared_ptr<const SpecMeas> fgMeas = measurment( SpecUtils::SpectrumType::Foreground );
+  const shared_ptr<const SpecMeas> eraseMeas = forForeground ? fgMeas : measurment( type );
+  std::shared_ptr<const DetectorPeakResponse> detector = fgMeas ? fgMeas->detector() : nullptr;
+  if( !detector && eraseMeas )
+    detector = eraseMeas->detector();
   map<std::shared_ptr<const PeakContinuum>,PeakShrdVec > peaksinroi;
   for( PeakDef peak : peaks_to_keep )
     peaksinroi[peak.continuum()].push_back( std::make_shared<PeakDef>(peak) );
   
+  shared_ptr<const PeakFitDetPrefs> erasePrefs = fgMeas ? fgMeas->peakFitDetPrefs() : nullptr;
+  if( !erasePrefs && eraseMeas )
+    erasePrefs = eraseMeas->peakFitDetPrefs();
+  if( !erasePrefs && detector )
+    erasePrefs = detector->peakFitDetPrefs();
+  assert( erasePrefs );
+  const PeakFitUtils::CoarseResolutionType eraseDetType
+    = PeakFitUtils::effective_det_type( erasePrefs, data, eraseMeas );  //classifies if prefs say Unknown
+
   map<std::shared_ptr<const PeakContinuum>, PeakShrdVec >::const_iterator iter;
   for( iter = peaksinroi.begin(); iter != peaksinroi.end(); ++iter )
   {
@@ -13146,8 +15819,8 @@ void InterSpec::excludePeaksFromRange( double x0, double x1 )
     //refitPeakFromRightClick();
     //This would make things more consistent between right clicking to fit, and
     //  erasing part of the ROI (which is what happened if we are here).
-    
-    PeakShrdVec newpeaks = refitPeaksThatShareROI( data, detector, iter->second, PeakFitLM::PeakFitLMOptions::SmallRefinementOnly );
+
+    PeakShrdVec newpeaks = refitPeaksThatShareROI( data, detector, iter->second, eraseDetType, PeakFitLM::PeakFitLMOptions::SmallRefinementOnly );
     if( newpeaks.size() == iter->second.size() )
     {
       for( size_t j = 0; j < newpeaks.size(); ++j )
@@ -13185,8 +15858,17 @@ void InterSpec::excludePeaksFromRange( double x0, double x1 )
   }//for( loop over peaksinroi elements )
   
   
-  m_peakModel->setPeaks( all_peaks );
-}//void excludePeaksFromRange( const double x0, const double x1 )
+  if( forForeground )
+  {
+    m_peakModel->setPeaks( all_peaks );
+  }else
+  {
+    deque<shared_ptr<const PeakDef>> newpeaks;
+    for( const PeakDef &p : all_peaks )
+      newpeaks.push_back( make_shared<const PeakDef>( p ) );
+    m_peakModel->setPeaks( newpeaks, type );
+  }
+}//void excludePeaksFromRange(...)
 
 
 vector<pair<float,int> > InterSpec::passthroughTimeToSampleNumber() const
@@ -13199,7 +15881,7 @@ vector<pair<float,int> > InterSpec::passthroughTimeToSampleNumber() const
   /* If we have both "derived" data and non-derived data, we dont want to count the derived data
      spectra as background, because then weird things happen.
    */
-  const bool hasDerivedData = m_dataMeasurement->contains_derived_data();
+  const bool hasDerivedData = SpecMeas::contains_derived_sample_data( *m_dataMeasurement );
   const bool hasNonDerivedData = m_dataMeasurement->contains_non_derived_data();
   
   // We'll first grab foreground, background, and derived samples separately, then combine them
@@ -13222,7 +15904,7 @@ vector<pair<float,int> > InterSpec::passthroughTimeToSampleNumber() const
     
     for( const std::shared_ptr<const SpecUtils::Measurement> &m : meass )
     {
-      if( hasDerivedData && hasNonDerivedData && m->derived_data_properties() )
+      if( hasDerivedData && hasNonDerivedData && SpecMeas::is_derived_sample_data( *m ) )
       {
         isDerived = true;
         continue;
@@ -13328,6 +16010,11 @@ void InterSpec::displayTimeSeriesData()
     {
       m_timeSeries->setHidden( false );
       m_chartResizer->setHidden( m_timeSeries->isHidden() );
+
+      if( m_saveTimeChartPng )
+        m_saveTimeChartPng->setHidden( false );
+      if( m_saveTimeChartSvg )
+        m_saveTimeChartSvg->setHidden( false );
     }//if( m_timeSeries->isHidden() )
     
     const vector<string> det_to_use = detectorsToDisplay(SpecUtils::SpectrumType::Foreground);
@@ -13354,6 +16041,11 @@ void InterSpec::displayTimeSeriesData()
     {
       m_timeSeries->setHidden( true );
       m_chartResizer->setHidden( m_timeSeries->isHidden() );
+
+      if( m_saveTimeChartPng )
+        m_saveTimeChartPng->setHidden( true );
+      if( m_saveTimeChartSvg )
+        m_saveTimeChartSvg->setHidden( true );
     }//if( !m_timeSeries->isHidden() )
   }//if( passthrough ) / else
 }//void displayTimeSeriesData()
@@ -13440,6 +16132,130 @@ vector<string> InterSpec::detectorsToDisplay( const SpecUtils::SpectrumType type
 }//std::vector<string> detectorsToDisplay() const
 
 
+pair<string,vector<string>> InterSpec::spectrumLegendInfo( const SpecUtils::SpectrumType type ) const
+{
+  pair<string,vector<string>> answer;
+  
+  const shared_ptr<const SpecMeas> meas = measurment( type );
+  const set<int> &samples = displayedSamples( type );
+  if( !meas || samples.empty() )
+    return answer;
+  
+  vector<string> dets;
+  try
+  {
+    dets = detectorsToDisplay( type );
+  }catch( std::exception &e )
+  {
+    // Only on an internal inconsistency; a missing label isn't worth failing over
+    Wt::log("error") << "InterSpec::spectrumLegendInfo: " << e.what();
+    return answer;
+  }
+  
+  answer.first = meas->displayLabel( samples, dets );
+  
+  // The tooltip: title, file name, sample numbers, and detectors, if they say anything
+  vector<string> &lines = answer.second;
+  const auto addLine = [&lines]( const char *key, const string &value ){
+    lines.push_back( WString::tr( key ).arg( WString::fromUTF8( value ) ).toUTF8() );
+  };
+  
+  const string title = meas->meaningfulTitle( samples, dets );
+  if( !title.empty() )
+    addLine( "legend-tt-title", title );
+  
+  const string fname = SpecUtils::filename( meas->filename() );
+  if( !fname.empty() )
+    addLine( "legend-tt-file", fname );
+  
+  if( meas->sample_numbers().size() > 1 )
+  {
+    addLine( "legend-tt-samples", SpecMeas::briefSampleNumbers( samples, 200 ) );
+  }//if( more than one sample in the file )
+  
+  // List the gamma detectors, if only some of them are displayed
+  const vector<string> &gamma_dets = meas->gamma_detector_names();
+  vector<string> shown_gamma_dets;
+  for( const string &name : gamma_dets )
+  {
+    if( std::find( begin(dets), end(dets), name ) != end(dets) )
+      shown_gamma_dets.push_back( name );
+  }
+  
+  if( !shown_gamma_dets.empty() && (shown_gamma_dets.size() < gamma_dets.size()) )
+  {
+    string detsStr;
+    for( const string &name : shown_gamma_dets )
+      detsStr += (detsStr.empty() ? "" : ", ") + name;
+    addLine( "legend-tt-dets", detsStr );
+  }//if( only some gamma detectors are displayed )
+  
+  return answer;
+}//pair<string,vector<string>> spectrumLegendInfo( const SpecUtils::SpectrumType type ) const
+
+
+void InterSpec::updateLegendInfo( const SpecUtils::SpectrumType type )
+{
+  const pair<string,vector<string>> info = spectrumLegendInfo( type );
+  m_spectrum->setLegendInfo( type, info.first, info.second );
+}//void updateLegendInfo( const SpecUtils::SpectrumType type )
+
+
+void InterSpec::setDetectorsToDisplay( const std::vector<std::string> &detectors )
+{
+  if( !m_dataMeasurement )
+    throw runtime_error( "No foreground is loaded." );
+
+  const vector<string> &all_det_names = m_dataMeasurement->detector_names();
+  const vector<string> &gamma_det_names = m_dataMeasurement->gamma_detector_names();
+
+  bool any_gamma = detectors.empty();
+  for( const string &name : detectors )
+  {
+    if( std::find( begin(all_det_names), end(all_det_names), name ) == end(all_det_names) )
+      throw runtime_error( "'" + name + "' is not a detector of the foreground." );
+    any_gamma = (any_gamma || (std::find( begin(gamma_det_names), end(gamma_det_names), name ) != end(gamma_det_names)));
+  }
+
+  if( !any_gamma )
+    throw runtime_error( "At least one gamma detector must be displayed." );
+
+  if( !m_detectorToShowMenu )
+    throw runtime_error( "Selecting detectors is not available." );
+
+  // The menu has one checkbox per detector, in the order of `detector_names()`; see
+  //  `detectorsToDisplay(...)`.
+  bool changed = false;
+  size_t detnum = 0;
+  for( WMenuItem *menu_item : m_detectorToShowMenu->items() )
+  {
+    if( menu_item->hasStyleClass("PhoneMenuBack") )
+      continue;
+
+    PopupDivMenuItem * const item = dynamic_cast<PopupDivMenuItem *>( menu_item );
+    WCheckBox * const cb = item ? item->checkBox() : nullptr;
+    if( cb && (detnum < all_det_names.size()) )
+    {
+      const bool want = detectors.empty()
+               || (std::find( begin(detectors), end(detectors), all_det_names[detnum] ) != end(detectors));
+      if( cb->isChecked() != want )
+      {
+        cb->setChecked( want );
+        syncNativeMenuCheckBox( cb );
+        changed = true;
+      }
+    }//if( cb && (detnum < all_det_names.size()) )
+    ++detnum;
+  }//for( WMenuItem *menu_item : m_detectorToShowMenu->items() )
+
+  if( detnum != all_det_names.size() )
+    throw runtime_error( "InterSpec::setDetectorsToDisplay(): detector menu does not match the foreground." );
+
+  if( changed )
+    detectorsToDisplayChanged();
+}//void setDetectorsToDisplay( const std::vector<std::string> &detectors )
+
+
 void InterSpec::refreshDisplayedCharts()
 {
   //We want to keep the old display scale factors, but calling displayForegroundData() will
@@ -13494,6 +16310,175 @@ void InterSpec::refreshDisplayedCharts()
     }//if( either min or max range is outside of the data )
   }//if( possible energy range is valid )
 }//void refreshDisplayedCharts()
+
+
+void InterSpec::handleSpecMeasMetaInfoEdited( const std::shared_ptr<SpecMeas> &meas,
+                                              const bool dataDisplayChanged )
+{
+  if( !meas )
+    return;
+
+  const bool isFore = (meas == m_dataMeasurement);
+  const bool isBack = (meas == m_backgroundMeasurement);
+  const bool isSecond = (meas == m_secondDataMeasurement);
+
+  if( dataDisplayChanged && (isFore || isBack || isSecond) )
+  {
+    // Re-summing resets the background/secondary display scale factors to the live-time ratio,
+    //  which is what we want, since live times may have changed - unless the user had set a
+    //  scale factor by hand, which we detect by it differing from the (previous) live-time ratio.
+    const shared_ptr<const SpecUtils::Measurement> foreSum = m_spectrum->data();
+    const auto userScaleFactor = [this,&foreSum]( const SpecUtils::SpectrumType type, float &sf ) -> bool {
+      const bool isBackType = (type == SpecUtils::SpectrumType::Background);
+      const shared_ptr<const SpecUtils::Measurement> other = isBackType ? m_spectrum->background()
+                                                                        : m_spectrum->secondData();
+      if( !other )
+        return false;
+
+      const bool validLt = (foreSum && (foreSum->live_time() > 0.0f) && (other->live_time() > 0.0f));
+      const float autoSf = validLt ? (foreSum->live_time() / other->live_time()) : 1.0f;
+      sf = m_spectrum->displayScaleFactor( type );
+      return (fabs(sf - autoSf) > 1.0E-5f * std::max( fabs(sf), fabs(autoSf) ));
+    };//userScaleFactor lambda
+
+    float backSf = 1.0f, secondSf = 1.0f;
+    const bool keepBackSf = userScaleFactor( SpecUtils::SpectrumType::Background, backSf );
+    const bool keepSecondSf = userScaleFactor( SpecUtils::SpectrumType::SecondForeground, secondSf );
+
+    if( isFore )
+      displayForegroundData( true );
+    if( isSecond )
+      displaySecondForegroundData();
+    if( isBack )
+      displayBackgroundData();
+
+    if( keepSecondSf && m_spectrum->secondData() )
+      m_spectrum->setDisplayScaleFactor( secondSf, SpecUtils::SpectrumType::SecondForeground );
+    if( keepBackSf && m_spectrum->background() )
+      m_spectrum->setDisplayScaleFactor( backSf, SpecUtils::SpectrumType::Background );
+
+    // Let tools showing scaled counts (e.g., Energy Range Sum) know of a changed scale factor
+    for( const SpecUtils::SpectrumType type : { SpecUtils::SpectrumType::SecondForeground,
+                                                SpecUtils::SpectrumType::Background } )
+    {
+      const bool isBackType = (type == SpecUtils::SpectrumType::Background);
+      if( !(isBackType ? m_spectrum->background() : m_spectrum->secondData()) )
+        continue;
+      const float oldSf = isBackType ? backSf : secondSf;
+      const float newSf = m_spectrum->displayScaleFactor( type );
+      if( newSf != oldSf )
+        m_spectrumScaleFactorChanged.emit( type, static_cast<double>(newSf) );
+    }//for( loop over secondary and background )
+
+    // D3TimeChart::setData(...) only re-sends data when the file changes, so force it.
+    if( isFore && m_timeSeries && !m_timeSeries->isHidden() )
+      m_timeSeries->scheduleRenderAll();
+  }//if( need to re-sum displayed spectra )
+
+  // A title or file name edit changes the legend label (a no-op if nothing changed)
+  if( isFore )
+    updateLegendInfo( SpecUtils::SpectrumType::Foreground );
+  if( isSecond )
+    updateLegendInfo( SpecUtils::SpectrumType::SecondForeground );
+  if( isBack )
+    updateLegendInfo( SpecUtils::SpectrumType::Background );
+  
+  // Updates the cached file name, times, etc used by the Spectrum Manager and Spectrum Files tab.
+  if( m_fileManager && m_fileManager->model() )
+    m_fileManager->model()->refreshFileHeader( meas );
+
+#if( USE_GOOGLE_MAP || USE_LEAFLET_MAP )
+  if( isFore && m_mapMenuItem )
+    m_mapMenuItem->setDisabled( !meas->has_gps_info() );
+#endif
+
+  if( m_fileMetaInfoWindow )
+    m_fileMetaInfoWindow->handleMetaInfoEdited( meas );
+}//void handleSpecMeasMetaInfoEdited(...)
+
+
+bool InterSpec::applySpecMeasMetaEdit( const std::shared_ptr<SpecMeas> &meas,
+                                       std::function<void(SpecMeas &)> redo,
+                                       std::function<void(SpecMeas &)> undo,
+                                       const bool dataDisplayChanged,
+                                       const std::string &description )
+{
+  if( !meas || !redo || !undo )
+    return false;
+  
+  try
+  {
+    redo( *meas );
+  }catch( std::exception &e )
+  {
+    passMessage( WString::fromUTF8( e.what() ), WarningWidget::WarningMsgHigh );
+    handleSpecMeasMetaInfoEdited( meas, dataDisplayChanged ); //Incase `redo` partially applied
+    return false;
+  }//try / catch
+  
+  handleSpecMeasMetaInfoEdited( meas, dataDisplayChanged );
+  
+  UndoRedoManager *undoManager = undoRedoManager();
+  if( !undoManager )
+    return true;
+  
+  // A file not being displayed may be written to disk and released from memory (e.g., when the
+  //  Spectrum Manager closes), so the steps find it through its Spectrum Manager entry, re-reading
+  //  it if needed; once the file is removed from the Spectrum Manager, the steps are skipped.
+  SpectraFileModel * const fileModel = m_fileManager ? m_fileManager->model() : nullptr;
+  const weak_ptr<SpectraFileHeader> weakHeader = fileModel ? fileModel->fileHeader( meas ) : nullptr;
+  const weak_ptr<SpecMeas> weakMeas = meas;
+  
+  // The files entry, if it is still in the Spectrum Manager.
+  const auto managedHeader = [weakHeader]() -> shared_ptr<SpectraFileHeader> {
+    const shared_ptr<SpectraFileHeader> header = weakHeader.lock();
+    InterSpec * const viewer = InterSpec::instance();
+    SpecMeasManager * const manager = viewer ? viewer->fileManager() : nullptr;
+    const bool inManager = (header && manager && manager->model()
+                            && manager->model()->index( header ).isValid());
+    return inManager ? header : nullptr;
+  };//managedHeader lambda
+  
+  const auto currentFile = [weakMeas, managedHeader]() -> shared_ptr<SpecMeas> {
+    shared_ptr<SpecMeas> m = weakMeas.lock();
+    if( !m )
+    {
+      const shared_ptr<SpectraFileHeader> header = managedHeader();
+      if( header )
+        m = header->parseFile();
+    }
+    return m;
+  };//currentFile lambda
+  
+  const auto fileAvailable = [weakMeas, managedHeader]() -> bool {
+    return !weakMeas.expired() || !!managedHeader();
+  };
+  
+  const auto makeStep = [currentFile, dataDisplayChanged]( std::function<void(SpecMeas &)> setter )
+                                                                           -> std::function<void()> {
+    return [currentFile, dataDisplayChanged, setter](){
+      const shared_ptr<SpecMeas> m = currentFile();
+      InterSpec *viewer = InterSpec::instance();
+      if( !m || !viewer )
+        return;
+      
+      try
+      {
+        setter( *m );
+      }catch( std::exception &e )
+      {
+        Wt::log("error") << "Meta-info undo/redo failed: " << e.what();
+      }
+      
+      viewer->handleSpecMeasMetaInfoEdited( m, dataDisplayChanged );
+    };
+  };//makeStep
+  
+  undoManager->addUndoRedoStepAfterGuiBlock( makeStep( std::move(undo) ), makeStep( std::move(redo) ),
+                                             description, fileAvailable );
+  
+  return true;
+}//bool applySpecMeasMetaEdit(...)
 
 
 void InterSpec::checkEnableViewImageMenuItem()
@@ -13635,6 +16620,7 @@ void InterSpec::displayForegroundData( const bool current_energy_range )
   if( dataH )
     dataH->set_title( WString::tr("Foreground").toUTF8() );
 
+  updateLegendInfo( SpecUtils::SpectrumType::Foreground );
   m_spectrum->setData( dataH, current_energy_range );
   
   if( !m_timeSeries->isHidden() )
@@ -13673,7 +16659,8 @@ void InterSpec::displaySecondForegroundData()
   auto histH = meas->sum_measurements( sample_nums, disp_dets, energy_cal );
   if( histH )
     histH->set_title( WString::tr("second-foreground").toUTF8() );
-    
+  
+  updateLegendInfo( SpecUtils::SpectrumType::SecondForeground );
   m_spectrum->setSecondData( histH );
   
   if( !m_timeSeries->isHidden() )
@@ -13714,7 +16701,8 @@ void InterSpec::displayBackgroundData()
   auto backgroundH = meas->sum_measurements( disp_samples, disp_dets, energy_cal );
   if( backgroundH )
     backgroundH->set_title( WString::tr("Background").toUTF8() );
-    
+  
+  updateLegendInfo( SpecUtils::SpectrumType::Background );
   m_spectrum->setBackground( backgroundH );
   
   if( !m_timeSeries->isHidden() )
@@ -13746,59 +16734,533 @@ void InterSpec::displayBackgroundData()
 #if( USE_LLM_INTERFACE )
 void InterSpec::createLlmTool()
 {
-#if( !BUILD_AS_UNIT_TEST_SUITE )
-  assert( LlmToolGui::llmToolIsConfigured() );
-#endif
+  // Note: the tool may be opened even when not configured - LlmToolGui then shows a "not configured"
+  // panel with a button to open the provider settings window.
 
   if( m_llmTool )
     return;
     
   try
   {
-    m_llmTool = new LlmToolGui( this );
-    m_llmTool->focusInput();
-    
-    if( m_toolsTabs )
+    std::unique_ptr<LlmToolGui> llmTool = std::make_unique<LlmToolGui>( this );
+    m_llmTool = llmTool.get();
+
+    // On phones, focusing the input would pop the on-screen keyboard up over the window.
+    if( !isPhone() )
+      m_llmTool->focusInput();
+
+    // Load any existing LLM conversation history from the foreground SpecMeas
+    std::shared_ptr<SpecMeas> meas = measurment( SpecUtils::SpectrumType::Foreground );
+    if( meas )
     {
-      WMenuItem *item = m_toolsTabs->addTab( m_llmTool, WString::fromUTF8("LLM Assistant") );
-      item->setCloseable( true );
-      m_toolsTabs->setCurrentWidget( m_llmTool );
-      const int index = m_toolsTabs->currentIndex();
-      m_toolsTabs->setTabToolTip( index, WString::fromUTF8("Chat with the Large Language Model assistant for spectrum analysis help") );
-      
-      // Note that the m_toolsTabs->tabClosed() signal has already been hooked up to call
-      //  handleToolTabClosed(), which will delete m_llmTool when the user closes the tab.
+      // For passthrough/search-mode data, use an empty sample set as the history key
+      static const std::set<int> s_empty_sample_set;
+      const std::set<int> &samples = meas->passthrough()
+        ? s_empty_sample_set
+        : displayedSamples( SpecUtils::SpectrumType::Foreground );
+      std::shared_ptr<std::vector<std::shared_ptr<LlmInteraction>>> history
+        = meas->llmConversationHistory( samples );
+      if( history && !history->empty() )
+        m_llmTool->setConversationHistory( history );
     }
-    
+
+    // The tool goes where the user last put it: beside the charts, or else in the tool tabs.
+    //  On phones the (portrait-only) tool-tab strip is far too short to start a conversation in,
+    //  so the assistant starts as a full-screen window there (the user can dock it after); in
+    //  landscape it starts beside the charts, if that is where the user last had it.
+    //  With no tool-tab strip to dock into, the tool gets its own window - parking it with
+    //  addChild() would give it no DOM element, leaving the tool invisible *and* (since we
+    //  disable the menu item below) unreachable.
+    bool onSide = false;
+    try
+    {
+      onSide = UserPreferences::preferenceValue<bool>( "LlmAssistantOnSide", this );
+    }catch( std::exception & )
+    {
+      // A default_preferences.xml from before this preference existed; dont lose the tool over it.
+    }
+    if( onSide && (!isPhone() || !m_toolsTabs) )
+      showLlmToolInSidePanel( std::move(llmTool) );
+    else if( m_toolsTabs && !isPhone() )
+      addLlmToolTab( std::move(llmTool), true );
+    else
+      showLlmToolInWindow( std::move(llmTool) );
+
     m_llmToolMenuItem->disable();
+
+    // Pick back up a conversation cut off when the tool, or the session, last closed - on the next
+    //  pass of the event loop, so any state being restored (see loadStateFromDb()) is all in place first.
+    postToInterSpec( this, []( InterSpec *viewer ){
+      if( LlmToolGui * const tool = viewer->currentLlmTool() )
+        tool->resumeInterruptedConversation();
+    } );
   }catch( const std::exception &e )
   {
     std::cout << "Error creating LLM tool: " << e.what() << std::endl;
-    if( m_llmTool )
-    {
-      delete m_llmTool;
-      m_llmTool = nullptr;
-    }//if( m_llmTool )
+    // `llmTool` still owns the widget unless it was handed to a tab, window, or side panel above,
+    //  so it is freed when it goes out of scope; the observing_ptr auto-clears with it.
+    if( m_llmTool && m_llmTool->parent() )
+      detachLlmTool();
   }//try / catch
 }//void createLlmTool()
 
-LlmToolGui *InterSpec::currentLlmTool()
+void InterSpec::addLlmToolTab( std::unique_ptr<Wt::WWidget> tool, const bool makeCurrent )
 {
-  return m_llmTool;
-}//LlmToolGui *currentLlmTool();
+  assert( m_toolsTabs && tool && (tool.get() == m_llmTool.get()) );
+  if( !m_toolsTabs || !tool )
+    return;
 
-void InterSpec::handleLlmToolClose()
+  // Phone tabs are icon-only (see setToolTabsVisible())
+  const bool phone = isPhone();
+  const WString title = phone ? WString() : WString::tr(LlmAssistantTabTitleKey);
+  WMenuItem *item = m_toolsTabs->addTab( std::move(tool), title, TabLoadPolicy );
+  item->setCloseable( true );
+  if( phone )
+    item->setIcon( "InterSpec_resources/images/llm_assistant.svg" );
+
+  // Note that the m_toolsTabs->tabClosed() signal has already been hooked up to call
+  //  handleToolTabClosed(), which will delete m_llmTool when the user closes the tab.
+  m_toolsTabs->setTabToolTip( m_toolsTabs->indexOf( m_llmTool.get() ),
+                              WString::tr("app-tab-tt-llm-assistant") );
+  if( makeCurrent )
+    m_toolsTabs->setCurrentWidget( m_llmTool.get() );
+
+  if( phone )
+    m_llmTool->setPhoneWindowHeader( nullptr );
+}//void addLlmToolTab( std::unique_ptr<Wt::WWidget> tool, const bool makeCurrent )
+
+
+void InterSpec::showLlmToolInWindow( std::unique_ptr<Wt::WWidget> tool )
+{
+  assert( !m_llmToolWindow && tool && (tool.get() == m_llmTool.get()) );
+  if( m_llmToolWindow || !tool )
+    return;
+
+  m_llmToolWindow = AuxWindow::make( WString::tr(LlmAssistantTabTitleKey),
+                                    (AuxWindowProperties::SetCloseable
+                                     | AuxWindowProperties::EnableResize
+                                     | AuxWindowProperties::TabletNotFullScreen) );
+  m_llmToolWindow->addStyleClass( "LlmToolWindow" );
+
+  WPushButton *closeButton = m_llmToolWindow->addCloseButtonToFooter();
+  closeButton->clicked().connect( m_llmToolWindow.get(), &AuxWindow::hide );
+
+  // On phones the footer is the windows header bar, which has room on the right for the tools
+  //  dock button and conversation menu; and the screen is narrow enough we dont want the default
+  //  margins.
+  if( isPhone() )
+  {
+    m_llmTool->setPhoneWindowHeader( m_llmToolWindow->footer() );
+    m_llmToolWindow->stretcher()->setContentsMargins( 0, 0, 0, 0 );
+  }
+
+  m_llmToolWindow->rejectWhenEscapePressed();
+  m_llmToolWindow->finished().connect( this, &InterSpec::handleLlmToolClose );
+
+  m_llmToolWindow->show();
+  if( (m_renderedWidth > 100) && (m_renderedHeight > 100) && !isPhone() )
+  {
+    m_llmToolWindow->resizeWindow( 0.6*m_renderedWidth, 0.8*m_renderedHeight );
+    m_llmToolWindow->centerWindow();
+  }
+
+  // A widget taken out of the tool-tab strip comes out still hidden by the tabs' internal stack.
+  tool->setHidden( false );
+  m_llmToolWindow->stretcher()->addWidget( std::move(tool), 0, 0 );
+}//void showLlmToolInWindow( std::unique_ptr<Wt::WWidget> tool )
+
+
+void InterSpec::setLlmToolDocked( const bool docked )
+{
+  if( !isPhone() )
+    return;
+
+  // Docked is the tool tabs in portrait, or the side panel in landscape (see placeLlmTool()); only
+  //  the landscape choice is remembered, as portrait always starts full-screen.
+  moveLlmTool( docked ? LlmToolPlacement::ToolTab : LlmToolPlacement::Window, !m_toolsTabs );
+}//void setLlmToolDocked( const bool docked )
+
+
+void InterSpec::moveLlmTool( const LlmToolPlacement where, const bool rememberPreference )
+{
+  // Deferred, as the buttons asking for this live in the window, tab, or panel being swapped out.
+  postToInterSpec( this, [where, rememberPreference]( InterSpec *viewer ){
+    viewer->placeLlmTool( where, rememberPreference );
+  } );
+}//void moveLlmTool( const LlmToolPlacement where, const bool rememberPreference )
+
+
+void InterSpec::requestLlmToolClose()
+{
+  // Deferred, as the button asking for this is deleted with the tool's container.
+  postToInterSpec( this, []( InterSpec *viewer ){ viewer->handleLlmToolClose(); } );
+}//void requestLlmToolClose()
+
+
+void InterSpec::placeLlmTool( const LlmToolPlacement where, const bool rememberPreference )
 {
   if( !m_llmTool )
     return;
- 
+
+  // On phones, docked is the tool tabs in portrait, or the side panel in landscape (no tool tabs);
+  //  otherwise, with no tool tabs to go into, the tool goes to its own window.
+  LlmToolPlacement target = where;
+  if( isPhone() && (where != LlmToolPlacement::Window) )
+    target = m_toolsTabs ? LlmToolPlacement::ToolTab : LlmToolPlacement::SidePanel;
+  else if( (where == LlmToolPlacement::ToolTab) && !m_toolsTabs )
+    target = LlmToolPlacement::Window;
+
+  if( rememberPreference )
+    UserPreferences::setPreferenceValue( "LlmAssistantOnSide", (target == LlmToolPlacement::SidePanel), this );
+
+  const LlmToolPlacement from = llmToolPlacement();
+  if( target == from )
+    return;
+
+  // Let the user undo the move; not added while undoing or redoing (which call back into here).
+  //  Only placements are captured - the tool is looked up again, as it may have been closed (in
+  //  which case there is nothing to do), or re-opened, by then.
+  if( m_undo && m_undo->canAddUndoRedoNow() )
+  {
+    auto undo = [from, rememberPreference](){
+      InterSpec * const viewer = InterSpec::instance();
+      if( viewer )
+        viewer->placeLlmTool( from, rememberPreference );
+    };
+    auto redo = [target, rememberPreference](){
+      InterSpec * const viewer = InterSpec::instance();
+      if( viewer )
+        viewer->placeLlmTool( target, rememberPreference );
+    };
+    m_undo->addUndoRedoStep( undo, redo, "Move LLM Assistant" );
+  }//if( m_undo && m_undo->canAddUndoRedoNow() )
+
+  // Taking the tool out of the tab strip changes the current tab, which would otherwise insert
+  //  a "Change tool tab" undo/redo step.
+  UndoRedoManager::BlockUndoRedoInserts undo_blocker;
+
+  std::unique_ptr<WWidget> tool = detachLlmTool();
+  assert( tool );
+  if( !tool )
+    return;
+
+  switch( target )
+  {
+    case LlmToolPlacement::ToolTab:
+      addLlmToolTab( std::move(tool), true );
+      break;
+
+    case LlmToolPlacement::SidePanel:
+      showLlmToolInSidePanel( std::move(tool) );
+      break;
+
+    case LlmToolPlacement::Window:
+      showLlmToolInWindow( std::move(tool) );
+      break;
+  }//switch( target )
+}//void placeLlmTool( const LlmToolPlacement where, const bool rememberPreference )
+
+
+InterSpec::LlmToolPlacement InterSpec::llmToolPlacement() const
+{
+  if( m_llmSidePanel )
+    return LlmToolPlacement::SidePanel;
+
+  if( m_toolsTabs && m_llmTool && (m_toolsTabs->indexOf( m_llmTool.get() ) >= 0) )
+    return LlmToolPlacement::ToolTab;
+
+  return LlmToolPlacement::Window;
+}//LlmToolPlacement llmToolPlacement() const
+
+
+std::unique_ptr<Wt::WWidget> InterSpec::detachLlmTool()
+{
+  if( !m_llmTool )
+    return nullptr;
+
+  // Bring the tools phone header controls, or its menu icon in the side panels header, back, before
+  //  the window or panel goes.
+  if( isPhone() )
+    m_llmTool->setPhoneWindowHeader( nullptr );
+  m_llmTool->setMenuIconHost( nullptr );
+
+  std::unique_ptr<WWidget> tool;
+  if( m_llmSidePanel )
+  {
+    std::unique_ptr<WWidget> panel = takeLlmSidePanelFromLayout();
+    assert( panel && m_llmTool->parent() );
+    if( m_llmTool->parent() )
+      tool = m_llmTool->removeFromParent();
+  }else if( m_llmToolWindow )
+  {
+    tool = m_llmToolWindow->stretcher()->removeWidget( m_llmTool.get() );
+    AuxWindow::deleteAuxWindow( m_llmToolWindow.get() );
+    assert( !m_llmToolWindow );
+  }else if( m_toolsTabs && (m_toolsTabs->indexOf( m_llmTool.get() ) >= 0) )
+  {
+    tool = safeRemoveTab( m_toolsTabs, m_llmTool.get(), false );
+  }
+
+  assert( tool && (tool.get() == m_llmTool.get()) );
+  return tool;
+}//std::unique_ptr<Wt::WWidget> detachLlmTool()
+
+
+void InterSpec::showLlmToolInSidePanel( std::unique_ptr<Wt::WWidget> tool )
+{
+  assert( !m_llmSidePanel && tool && (tool.get() == m_llmTool.get()) );
+  if( m_llmSidePanel || !tool )
+    return;
+
+  // On phones the panel is a docked placement, like the tool tab - so the conversation menu is only
+  //  shown full-screen, which the panel header's "expand" button goes to.
+  if( isPhone() )
+    m_llmTool->setPhoneWindowHeader( nullptr );
+
+  std::unique_ptr<LlmSidePanel> panel = std::make_unique<LlmSidePanel>( this, std::move(tool) );
+  m_llmSidePanel = panel.get();
+
+  // On desktop, the conversation menu icon goes in the panels header, rather than the input bar.
+  if( !isPhone() )
+    m_llmTool->setMenuIconHost( panel->menuIconSlot() );
+
+  m_llmSidePanelWidth = llmSidePanelInitialWidth();
+  addLlmSidePanelToLayout( std::move(panel) );
+}//void showLlmToolInSidePanel( std::unique_ptr<Wt::WWidget> tool )
+
+
+void InterSpec::addLlmSidePanelToLayout( std::unique_ptr<Wt::WWidget> panel )
+{
+  assert( m_layout && panel && (panel.get() == m_llmSidePanel.get()) );
+  if( !m_layout || !panel )
+    return;
+
+  LlmSidePanel * const sidePanel = dynamic_cast<LlmSidePanel *>( panel.get() );
+  assert( sidePanel );
+
+  // Column 0 has the menu (if not mobile), the charts, and the tool tabs (if showing); the panel
+  //  spans all but the menu, which instead spans both columns.
+  const int firstRow = m_menuDiv ? 1 : 0;
+  const int numRows = std::max( 1, m_layout->rowCount() - firstRow );
+
+  // Wt's StdGridLayoutImpl2.js (through at least 4.15.0) sizes an item that spans a resizable
+  //  row/column boundary 5px too big (it adds 2*RESIZE_HANDLE_MARGIN for each such boundary, but
+  //  positions the rows/columns with one), so the menu, which spans the resizable column boundary,
+  //  is shrunk by a 5px right margin, and the panel, which spans the charts/tool-tabs splitter, by
+  //  a 5px bottom margin.
+  if( m_menuDiv )
+  {
+    m_menuDiv->setMargin( WLength(5, WLength::Unit::Pixel), Wt::Side::Right );
+    m_layout->addWidget( m_layout->removeWidget( m_menuDiv ), 0, 0, 1, 2 );
+  }
+
+  // As column 1 does not stretch, the panels explicit width is its width; and once the user drags
+  //  the splitter, Wt pins the width of the non-stretching column (see finishResize() in Wt's
+  //  StdGridLayoutImpl2.js) - so either way, changes in window width go to the charts.
+  panel->setWidth( WLength( m_llmSidePanelWidth, WLength::Unit::Pixel ) );
+
+  // When the tool tabs are showing, the charts are pulled up to the menu bar by a negative top
+  //  margin (see setToolTabsVisible()), so line the panel up with the charts.
+  panel->setMargin( m_charts->margin( Wt::Side::Top ), Wt::Side::Top );
+  panel->setMargin( WLength( m_toolsTabs ? 5 : 0, WLength::Unit::Pixel ), Wt::Side::Bottom );
+
+  m_layout->addWidget( std::move(panel), firstRow, 1, numRows, 1 );
+  m_layout->setColumnStretch( 0, 1 );
+  m_layout->setColumnResizable( 0, true );
+
+  // Dont let the user drag the splitter so far the charts are unusable.
+  m_charts->setMinimumSize( WLength(300, WLength::Unit::Pixel), WLength::Auto );
+
+  addStyleClass( "HasLlmSidePanel" );
+  updateMobileButtonsForLlmSidePanel( true );
+  if( sidePanel )
+  {
+    sidePanel->updateMoveOutButton();  // where it goes depends on if the tool tabs are showing
+    sidePanel->watchSplitter();
+  }
+}//void addLlmSidePanelToLayout( std::unique_ptr<Wt::WWidget> panel )
+
+
+std::unique_ptr<Wt::WWidget> InterSpec::takeLlmSidePanelFromLayout()
+{
+  if( !m_llmSidePanel || !m_layout )
+    return nullptr;
+
+  std::unique_ptr<WWidget> panel = m_layout->removeWidget( m_llmSidePanel.get() );
+  assert( panel );
+
+  // Put the layout back how it was before the panel (the now-empty column 1 takes no space).
+  m_layout->setColumnResizable( 0, false );
+  m_layout->setColumnStretch( 0, 0 );
+  if( m_menuDiv )
+  {
+    m_menuDiv->setMargin( WLength(0, WLength::Unit::Pixel), Wt::Side::Right );
+    m_layout->addWidget( m_layout->removeWidget( m_menuDiv ), 0, 0 );
+  }
+  m_charts->setMinimumSize( WLength::Auto, WLength::Auto );
+  removeStyleClass( "HasLlmSidePanel" );
+  updateMobileButtonsForLlmSidePanel( false );
+
+  return panel;
+}//std::unique_ptr<Wt::WWidget> takeLlmSidePanelFromLayout()
+
+
+int InterSpec::llmSidePanelInitialWidth()
+{
+  const int pct = std::max( 10, std::min( 90,
+                    UserPreferences::preferenceValue<int>( "LlmSidePanelPct", this ) ) );
+
+  // Before the first layout we dont know our width, so use the screen width, and correct things
+  //  in layoutSizeChanged().
+  m_llmSidePanelWidthGuessed = (m_renderedWidth <= 100);
+  const int appWidth = m_llmSidePanelWidthGuessed ? wApp->environment().screenWidth()
+                                                  : m_renderedWidth;
+  if( appWidth <= 100 )
+    return 400;
+
+  // Leave at least 300 px for the charts, but if the app is that narrow, the panel still gets 260.
+  const int minWidth = 260, maxWidth = appWidth - 300;
+  return std::max( minWidth, std::min( maxWidth, (pct * appWidth) / 100 ) );
+}//int llmSidePanelInitialWidth()
+
+
+void InterSpec::llmSidePanelResized( const int width )
+{
+  if( !m_llmSidePanel || (width <= 0) || (std::abs( width - m_llmSidePanelWidth ) <= 2) )
+    return;
+
+  m_llmSidePanelWidth = width;
+  updateMobileButtonsForLlmSidePanel( true );
+}//void llmSidePanelResized( const int width )
+
+
+void InterSpec::llmSidePanelDragged( const int width )
+{
+  if( !m_llmSidePanel || (width <= 0) || (m_renderedWidth <= 100) )
+    return;
+
+  llmSidePanelResized( width );
+
+  const int pct = static_cast<int>( std::round( (100.0 * width) / m_renderedWidth ) );
+  if( pct != UserPreferences::preferenceValue<int>( "LlmSidePanelPct", this ) )
+    UserPreferences::setPreferenceValue( "LlmSidePanelPct", pct, this );
+}//void llmSidePanelDragged( const int width )
+
+
+void InterSpec::updateMobileButtonsForLlmSidePanel( const bool panelShowing )
+{
+  // `.MobileNextSample` is fixed to the bottom-right of the window, which would put it over the
+  //  side panels input area, so move it left of the panel.  Wt only writes offsets once it knows the
+  //  position scheme, and then writes all four, so the CSS position and bottom offset are repeated.
+  if( !m_mobileForwardButton )
+    return;
+
+  const int right = 5 + (panelShowing ? m_llmSidePanelWidth : 0);
+  m_mobileForwardButton->setPositionScheme( Wt::PositionScheme::Fixed );
+  m_mobileForwardButton->setOffsets( WLength( 5, WLength::Unit::Pixel ), Wt::Side::Bottom );
+  m_mobileForwardButton->setOffsets( WLength( right, WLength::Unit::Pixel ), Wt::Side::Right );
+}//void updateMobileButtonsForLlmSidePanel( const bool panelShowing )
+
+
+LlmToolGui *InterSpec::currentLlmTool()
+{
+  return m_llmTool.get();
+}//LlmToolGui *currentLlmTool();
+
+void InterSpec::openLlmConfigForImport( const std::string &configFilePath )
+{
+  // Make sure the LLM Assistant tool/tab exists so the user lands in the assistant, and so we have
+  //  the save/apply wiring; then open the settings window pre-loaded with the dropped config.
+  createLlmTool();  // creates + switches to the tab on first use; a no-op if already created
+
+  if( !m_llmTool )
+    return;
+
+  // If the tool already existed, the user may be on a different tab - bring the assistant forward.
+  if( m_toolsTabs && (m_toolsTabs->indexOf(m_llmTool.get()) >= 0) )
+    m_toolsTabs->setCurrentWidget( m_llmTool.get() );
+  else if( m_llmToolWindow )
+    m_llmToolWindow->show();
+
+  m_llmTool->openConfigWindowToImport( configFilePath );
+}//void openLlmConfigForImport( const std::string &configFilePath )
+
+void InterSpec::syncLlmHistoryToSpecMeas()
+{
+  if( !m_llmTool )
+    return;
+
+  std::shared_ptr<SpecMeas> meas = measurment( SpecUtils::SpectrumType::Foreground );
+  if( !meas )
+    return;
+
+  try
+  {
+    std::shared_ptr<std::vector<std::shared_ptr<LlmInteraction>>> history
+      = m_llmTool->getConversationHistory();
+
+    // For passthrough/search-mode data, use an empty sample set as the history key
+    static const std::set<int> s_empty_sample_set;
+    const std::set<int> &samples = meas->passthrough()
+      ? s_empty_sample_set
+      : displayedSamples( SpecUtils::SpectrumType::Foreground );
+
+    if( history && !history->empty() )
+      meas->setLlmConversationHistory( samples, history );
+    else
+      meas->removeLlmConversationHistory( samples );
+  }catch( const std::exception &e )
+  {
+    std::cerr << "Failed to sync LLM history to SpecMeas: " << e.what() << std::endl;
+  }
+}//void syncLlmHistoryToSpecMeas()
+
+
+void InterSpec::handleLlmToolClose()
+{
+  // The user is closing it, so a conversation it cuts off is not resumed without asking.
+  if( m_llmTool )
+    m_llmTool->noteClosedByUser();
+
+  closeLlmTool();
+}//void handleLlmToolClose()
+
+
+void InterSpec::closeLlmTool()
+{
+  if( !m_llmTool )
+    return;
+
+  syncLlmHistoryToSpecMeas();
+
   m_llmToolMenuItem->enable();
-  
-  delete m_llmTool;
-  if( m_toolsTabs )
+
+  // safeRemoveTab() destroys the widget (it drops the returned unique_ptr) and works around the
+  //  Wt4 WMenuItem::removeContents() bug that leaves eager tab content in the internal stack.
+  //  Guarded by indexOf() so it stays idempotent with the docking path, which already removed
+  //  the tab before calling this.
+  if( m_llmToolWindow )
+  {
+    // The tool lives in the window's stretcher, so tearing the window down destroys it too.
+    AuxWindow::deleteAuxWindow( m_llmToolWindow.get() );
+  }else if( m_llmSidePanel )
+  {
+    // The tool lives in the panel, so dropping the panel destroys it too.
+    if( isPhone() )
+      m_llmTool->setPhoneWindowHeader( nullptr );
+    m_llmTool->setMenuIconHost( nullptr );
+    takeLlmSidePanelFromLayout();
+  }else if( m_toolsTabs && (m_toolsTabs->indexOf(m_llmTool.get()) >= 0) )
+  {
+    safeRemoveTab( m_toolsTabs, m_llmTool.get(), false );
     m_toolsTabs->setCurrentIndex( 2 );
-  
-  m_llmTool = nullptr;
-}
+  }else if( m_llmTool )
+  {
+    removeChild( m_llmTool.get() );   // parked via addChild (legacy path)
+  }
+
+  assert( !m_llmTool );         // observing_ptr auto-clears when the widget is destroyed
+  assert( !m_llmToolWindow );
+}//void closeLlmTool()
 #endif // USE_LLM_INTERFACE
 

@@ -367,7 +367,7 @@
     <p>
     <code>InterSpec</code> может экспортировать спектры в следующие форматы: <code>N42-2012</code>, 
     <code>N42-2006</code>, <code>CHN</code>, <code>IAEA</code>, <code>SPE</code>, <code>CSV</code>, 
-    <code>TXT</code>, <code>PCF</code>, <code>CNF</code>, <code>SPC</code> (с плавающей запятой, целочисленный и ascii),
+    <code>TXT</code>, <code>PCF</code>, <code>ASC</code> (текстовый GADRAS), <code>CNF</code>, <code>SPC</code> (с плавающей запятой, целочисленный и ascii),
      <code>TKA</code>, <code>EXPLORANIUM GR-130/135</code>, автономный HTML-файл, QR-коды и 
      URI <code>raddata://</code> 
      (см. <a target="_blank" href="https://sandialabs.github.io/InterSpec/tutorials/references/spectrum_in_a_qr_code_uur_latest.pdf">здесь</a>).
@@ -740,7 +740,7 @@
     других источников данных. Данные о рентгеновском излучении взяты из базы данных LBNL ToRI.<br />
     Вся эта информация доступна через библиотеку <code>SandiaDecay</code> 
     (<a target="_blank" href="https://github.com/sandialabs/SandiaDecay">https://github.com/sandialabs/SandiaDecay</a>).
-    Сечения взаимодействия гамма/рентгеновских лучей также взяты из ENSDF.<br />
+    Сечения ослабления гамма/рентгеновского излучения взяты из EPICS2023 Evaluated Photon Data Library (EPDL) через библиотеку CeeLo.<br />
     Данные о реакциях взяты из различных источников, включая 
     &quot;<em>Атлас спектров гамма-излучения от неупругого рассеяния быстрых нейтронов реактора</em>&quot; (А.М. Демидов и др.), 
     и &quot;<em>базу данных МАГАТЭ по мгновенному гамма-активационному анализу (PGAA)</em>&quot;.
@@ -1016,7 +1016,7 @@
   </message>
 
   <message id="how-compile" title="Как скомпилировать &lt;code&gt;InterSpec&lt;/code&gt; из исходного кода">
-    Каталог <a target="_blank" href="https://github.com/sandialabs/InterSpec/tree/master/target/patches">InterSpec/target/patches</a> 
+    Каталог <a target="_blank" href="https://github.com/sandialabs/InterSpec/tree/master/target/dep_build">InterSpec/target/dep_build</a> 
     в коде (доступен по адресу <a target="_blank" href="https://github.com/sandialabs/InterSpec">https://github.com/sandialabs/InterSpec</a>)
     содержит инструкции для этого.
   </message>
@@ -1080,7 +1080,7 @@
   <message id="max-file-size" title="Максимальный размер файла, который можно открыть">
     По умолчанию самый большой файл спектра, который можно открыть в версии <code>InterSpec</code> для Windows,
     составляет 512 МБ. Однако, если вам нужно открыть файл большего размера, вы можете отредактировать
-    элемент &quot;max-memory-request-size&quot; в файле <code>InterSpec\data\config\wt_config_wx.xml</code>, чтобы увеличить это значение
+    элемент &quot;max-memory-request-size&quot; в файле <code>InterSpec\data\config\wt_config_desktop.xml</code>, чтобы увеличить это значение
     (на самом деле нет жесткого ограничения на размер, но парсинг выполняется в памяти, поэтому очень большие
     файлы будут занимать вашу оперативную память).<br />
     Вы также можете попробовать сжать файл в zip-архив, и если он будет меньше 512 МБ, вы сможете открыть его в 

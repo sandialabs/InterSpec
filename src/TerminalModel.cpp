@@ -35,6 +35,7 @@
 
 #include <regex>
 #include <tuple>
+#include <cstring>
 #include <vector>
 #include <memory>
 #include <stdio.h>
@@ -44,7 +45,7 @@
 
 #include <boost/math/distributions/chi_squared.hpp>
 
-#include "Wt/WModelIndex"
+#include "Wt/WModelIndex.h"
 
 #include "mpParser.h"
 
@@ -240,8 +241,8 @@ namespace {
         const mup::char_type* GetDesc() const { return withParticleArgument ? "nuclideIntensityForParticle( particle, energy )" : "nuclideIntensity( energy )"; }
         std::string tags() const { return "br B.R. energy nuclides age particles highest"; }
         std::string toolTip() const { return withParticleArgument ?
-            "Gets nuclide’s <b>intensity value</b> at specified <i>energy</i> and <i>particle</i>. Returns <b><font color='red'>error message</font></b> if both of these parameters could not be matched." :
-            "Gets the nuclide’s <b>intensity value</b> at a specified <i>energy</i>. Returns <b><font color='red'>error message</font></b> if no energy value could be matched with user’s specification or no nuclide is shown."; }
+            "Gets nuclide’s <b>intensity value</b> at specified <i>energy</i> and <i>particle</i>. Returns <b><span class='ErrorTxt'>error message</span></b> if both of these parameters could not be matched." :
+            "Gets the nuclide’s <b>intensity value</b> at a specified <i>energy</i>. Returns <b><span class='ErrorTxt'>error message</span></b> if no energy value could be matched with user’s specification or no nuclide is shown."; }
         mup::IToken* Clone() const { return new NuclideIntensity(*this); }
     private: TerminalModel *tm; bool withParticleArgument;
     };
@@ -261,8 +262,8 @@ namespace {
         const mup::char_type* GetDesc() const { return withArgument ? "liveTimeOf( spectrum )" : "liveTime()"; }
         std::string tags() const { return "live_time live time spectra foreground fg background bg secondary sfg"; }
         std::string toolTip() const { return withArgument ?
-            "Returns the <b>live time</b> (in seconds) of <i>spectrum</i>, or <b>0</b> if not known. Returns <b><font color='red'>error message</font></b> if <i>spectrum</i> was not detected." :
-            "Automatically detects single spectrum and returns its <b>live time value</b>. Returns <b><font color='red'>error message</font></b> if multiple or no spectra detected."; }
+            "Returns the <b>live time</b> (in seconds) of <i>spectrum</i>, or <b>0</b> if not known. Returns <b><span class='ErrorTxt'>error message</span></b> if <i>spectrum</i> was not detected." :
+            "Automatically detects single spectrum and returns its <b>live time value</b>. Returns <b><span class='ErrorTxt'>error message</span></b> if multiple or no spectra detected."; }
         mup::IToken* Clone() const { return new LiveTime(*this); }
     private: TerminalModel *tm; bool withArgument;
     };
@@ -280,8 +281,8 @@ namespace {
         const mup::char_type* GetDesc() const { return withArgument ? "realTimeOf( spectrum )" : "realTime()"; }
         std::string tags() const { return "real_time real time spectra foreground fg background bg secondary sfg"; }
         std::string toolTip() const { return withArgument ?
-            "Returns the <b>real time</b> (in seconds) of <i>spectrum</i>, or <b>0</b> if not known. Returns <b><font color='red'>error message</font></b> if <i>spectrum</i> was not detected." :
-            "Automatically detects single spectrum and returns its <b>real time value</b>. Returns <b><font color='red'>error message</font></b> if multiple or no spectra detected."; }
+            "Returns the <b>real time</b> (in seconds) of <i>spectrum</i>, or <b>0</b> if not known. Returns <b><span class='ErrorTxt'>error message</span></b> if <i>spectrum</i> was not detected." :
+            "Automatically detects single spectrum and returns its <b>real time value</b>. Returns <b><span class='ErrorTxt'>error message</span></b> if multiple or no spectra detected."; }
         mup::IToken* Clone() const { return new RealTime(*this);}
     private: TerminalModel *tm; bool withArgument;
     };
@@ -458,35 +459,35 @@ namespace {
       std::string toolTip() const
       {
         if( functionName == "gammaChannel" )
-          return "Returns <b>gamma channel</b> containing energy. If <i>energy</i> is below zero, then 0 is returned. If the <i>energy</i> is above the last channel, the last channel is returned. Automatically detects displayed spectrum, returns <b><font color='red'>error message</font></b> if multiple or no spectra detected.";
+          return "Returns <b>gamma channel</b> containing energy. If <i>energy</i> is below zero, then 0 is returned. If the <i>energy</i> is above the last channel, the last channel is returned. Automatically detects displayed spectrum, returns <b><span class='ErrorTxt'>error message</span></b> if multiple or no spectra detected.";
         else if ( functionName == "gammaContent" )
-          return "Returns <b>gamma channel contents</b> for a specified spectrum in a specified channel. Returns 0 if channel <i>energies</i> is not defined or <i>channel</i> is invalid (too large). Automatically detects displayed spectrum, returns <b><font color='red'>error message</font></b> if multiple or no spectra detected.";
+          return "Returns <b>gamma channel contents</b> for a specified spectrum in a specified channel. Returns 0 if channel <i>energies</i> is not defined or <i>channel</i> is invalid (too large). Automatically detects displayed spectrum, returns <b><span class='ErrorTxt'>error message</span></b> if multiple or no spectra detected.";
         else if ( functionName == "gammaLower" )
-          return "Returns <b>lower energy</b> of specified <i>gamma channel</i> for a specified spectrum. Automatically detects displayed spectrum, returns <b><font color='red'>error message</font></b> if multiple or no spectra detected.";
+          return "Returns <b>lower energy</b> of specified <i>gamma channel</i> for a specified spectrum. Automatically detects displayed spectrum, returns <b><span class='ErrorTxt'>error message</span></b> if multiple or no spectra detected.";
         else if ( functionName == "gammaCenter" )
-          return "Returns <b>central energy</b> of specified <i>gamma channel</i> for a specified spectrum. For last channel, returns width of second-to-last channel. Automatically detects displayed spectrum, returns <b><font color='red'>error message</font></b> if multiple or no spectra detected.";
+          return "Returns <b>central energy</b> of specified <i>gamma channel</i> for a specified spectrum. For last channel, returns width of second-to-last channel. Automatically detects displayed spectrum, returns <b><span class='ErrorTxt'>error message</span></b> if multiple or no spectra detected.";
         else if ( functionName == "gammaUpper" )
-          return "Returns <b>energy</b> for a spectra just past energy range the specified <i>channel</i> contains. Returns error if channel is invalid. Automatically detects displayed spectrum, returns <b><font color='red'>error message</font></b> if multiple or no spectra detected.";
+          return "Returns <b>energy</b> for a spectra just past energy range the specified <i>channel</i> contains. Returns error if channel is invalid. Automatically detects displayed spectrum, returns <b><span class='ErrorTxt'>error message</span></b> if multiple or no spectra detected.";
         else if ( functionName == "gammaWidth" )
-          return "Returns <b>energy width</b> of a channel. If at last channel, then <b>width of second-to-last channel</b> is returned. Automatically detects displayed spectrum, returns <b><font color='red'>error message</font></b> if multiple or no spectra detected.";
+          return "Returns <b>energy width</b> of a channel. If at last channel, then <b>width of second-to-last channel</b> is returned. Automatically detects displayed spectrum, returns <b><span class='ErrorTxt'>error message</span></b> if multiple or no spectra detected.";
         else if( functionName == "gammaEnergyForChannel" )
-          return "Returns the energy corresponding to the provided fractional channel; e.x., if you pass in integer, will return lower energy of the channel. Automatically detects displayed spectrum, returns <b><font color='red'>error message</font></b> if multiple or no spectra detected.";
+          return "Returns the energy corresponding to the provided fractional channel; e.x., if you pass in integer, will return lower energy of the channel. Automatically detects displayed spectrum, returns <b><span class='ErrorTxt'>error message</span></b> if multiple or no spectra detected.";
         else if ( functionName == "numGammas" )
-          return "Returns <b>minimum number of channels</b> of channel energies or gamma counts for spectrum. Returns 0 if neither is defined. Automatically detects displayed spectrum, returns <b><font color='red'>error message</font></b> if multiple or no spectra detected.";
+          return "Returns <b>minimum number of channels</b> of channel energies or gamma counts for spectrum. Returns 0 if neither is defined. Automatically detects displayed spectrum, returns <b><span class='ErrorTxt'>error message</span></b> if multiple or no spectra detected.";
         else if ( functionName == "gammaMin" )
-          return "Returns <b>minimum gamma energy</b>. Automatically detects displayed spectrum, returns <b><font color='red'>error message</font></b> if multiple or no spectra detected.";
+          return "Returns <b>minimum gamma energy</b>. Automatically detects displayed spectrum, returns <b><span class='ErrorTxt'>error message</span></b> if multiple or no spectra detected.";
         else if ( functionName == "gammaMax" )
-          return "Returns <b>maximum gamma energy</b>. Automatically detects displayed spectrum, returns <b><font color='red'>error message</font></b> if multiple or no spectra detected.";
+          return "Returns <b>maximum gamma energy</b>. Automatically detects displayed spectrum, returns <b><span class='ErrorTxt'>error message</span></b> if multiple or no spectra detected.";
         else if ( functionName == "gammaSum" )
-          return "Get the <b>sum of gamma channel contents</b> for all channels in between (inclusive) <i>start_bin</i> and <i>end_bin</i> for a spectrum. Returns 0 if start_bin too large or gamma counts invalid. If end_bin too large, then it will be clamped to number of channels. Automatically detects displayed spectrum, returns <b><font color='red'>error message</font></b> if multiple or no spectra detected.";
+          return "Get the <b>sum of gamma channel contents</b> for all channels in between (inclusive) <i>start_bin</i> and <i>end_bin</i> for a spectrum. Returns 0 if start_bin too large or gamma counts invalid. If end_bin too large, then it will be clamped to number of channels. Automatically detects displayed spectrum, returns <b><span class='ErrorTxt'>error message</span></b> if multiple or no spectra detected.";
         else if ( functionName == "gammaIntegral" )
-          return "Get <b>integral of gamma counts</b> between <i>energy_low</i> and <i>energy_high</i> for a spectrum. Returns <b>0</b> if channel energies or gamma counts invalid. Automatically detects displayed spectrum, returns <b><font color='red'>error message</font></b> if multiple or no spectra detected.";
+          return "Get <b>integral of gamma counts</b> between <i>energy_low</i> and <i>energy_high</i> for a spectrum. Returns <b>0</b> if channel energies or gamma counts invalid. Automatically detects displayed spectrum, returns <b><span class='ErrorTxt'>error message</span></b> if multiple or no spectra detected.";
         else if( functionName == "drfFWHM" )
           return "Returns the full-width-at-half-maximum according to the current detector response function, for the specified energy.";
         else if( functionName == "drfIntrinsicEff" )
-          return "Returns the intrinsic efficiency (i.e., probability of gamma striking face of detector contributing towards a peak) for the specified energy.";
+          return "Returns the intrinsic efficiency (i.e., probability of gamma striking the face of the detector crystal contributing towards a peak) for the specified energy.";
         else if( functionName == "drfGeometricEff" )
-          return "Returns the fraction of gammas emitted from a point source at the specified distance, that will impinge upon the detector face.";
+          return "Returns the fraction of gammas emitted from a point source at the specified distance from the detector face, that will strike the face of the detector crystal (which is the setback behind the detector face).";
         else if( functionName == "drfEfficiency" )
           return "Returns the fraction of gammas, at the specified energy and distance, that will contribute to a photo-peak.";
         
@@ -788,10 +789,35 @@ TerminalModel::InputType TerminalModel::inputType(const std::string& input)
 }
 
 // Evalutes inputted string into a result string
+// Replace Unicode math symbols with the ASCII equivalents muparserx understands.
+// On-screen keyboards (especially the Android Samsung keyboard) often present these as the
+// "natural" math symbols when the user picks them from a math/symbols panel, so they show up
+// in input where the user expected a plain * or / to work.  Done as a UTF-8 byte replacement
+// so we don't need a Unicode-aware string library here.
+static void normalize_math_unicode( std::string &s )
+{
+    struct { const char *from; char to; } map[] = {
+        { "\xC3\x97",     '*' }, // U+00D7 MULTIPLICATION SIGN
+        { "\xC3\xB7",     '/' }, // U+00F7 DIVISION SIGN
+        { "\xE2\x88\x92", '-' }, // U+2212 MINUS SIGN
+        { "\xE2\x88\x97", '*' }, // U+2217 ASTERISK OPERATOR
+        { "\xE2\x88\x95", '/' }, // U+2215 DIVISION SLASH
+    };
+    for( const auto &m : map ) {
+        const size_t flen = std::strlen( m.from );
+        size_t pos = 0;
+        while( (pos = s.find( m.from, pos )) != std::string::npos ) {
+            s.replace( pos, flen, 1, m.to );
+            pos += 1;
+        }
+    }
+}
+
 std::string TerminalModel::evaluate(std::string input)
 {
     SpecUtils::trim(input);
-    
+    normalize_math_unicode(input);
+
     if (!input.empty()) {
         const TerminalModel::InputType type = inputType(input);             // Get input-type of user's input
         
@@ -1430,7 +1456,11 @@ double TerminalModel::drfIntrinsicEff( const double energy )
   
   try
   {
-    return det->intrinsicEfficiency( static_cast<float>(energy) );
+    // The intrinsic against the crystal #drfGeometricEff uses, so the two multiply back to
+    //  #drfEfficiency (in the far field, for a geometry-modeled detector).  For a fixed-geometry
+    //  DRF this is the per-decay efficiency, as before.
+    return det->isFixedGeometry() ? det->farFieldIntrinsicEfficiency( static_cast<float>(energy) )
+                                  : det->intrinsicEfficiencyEval( static_cast<float>(energy) ).value;
   }catch( std::exception &e )
   {
     throw mup::ParserError( "Error getting intrinsic efficiency: " + std::string(e.what()) );
@@ -1464,7 +1494,7 @@ double TerminalModel::drfGeometricEff( const std::string &distance_str )
   
   try
   {
-    return DetectorPeakResponse::fractionalSolidAngle( det->detectorDiameter(), distance );
+    return det->geometricEfficiency( distance );
   }catch( std::exception &e )
   {
     throw mup::ParserError( "Error getting geometric efficiency: " + std::string(e.what()) );
@@ -1679,13 +1709,13 @@ void TerminalModel::addCommand(const std::string& command, CommandType type)
       addDropDownListItem( "darken()",
                            "command line cli black interface",
                            "<b>Darkens</b> the text areas for the Terminal and"
-                           " <b><font color='white'>whitens</font></b> the text font." );
+                           " <b><span class='FainterTxt'>whitens</span></b> the text font." );
     break;
     
     case LightenCommand:
       addDropDownListItem( "lighten()",
                            "command line cli white interface",
-                           "<b><font color='white'>Whitens</font></b> the text areas for the"
+                           "<b><span class='FainterTxt'>Whitens</span></b> the text areas for the"
                            " Terminal and <b>darkens</b> the font. Currently set to default." );
     break;
     
@@ -1702,7 +1732,7 @@ void TerminalModel::addCommand(const std::string& command, CommandType type)
       addDropDownListItem( "clearVariable( variable )",
                            "variables delete map vars variablemap varmap",
                            "Deletes a stored <i>variable</i>. If the <i>variable</i>"
-                           " does not exist, then an <b><font color='red'>error message</font></b>"
+                           " does not exist, then an <b><span class='ErrorTxt'>error message</span></b>"
                            " is returned." );
     break;
     
@@ -1969,7 +1999,7 @@ std::string TerminalModel::searchforPeak( const std::string& arguments )
     try {
         const double energy = m_parser->Eval().GetFloat();
         
-        PeakModel *peakModel = m_viewer->peakModel();
+        const std::shared_ptr<PeakModel> peakModel = m_viewer->peakModel();
         
         if ( !peakModel )
             throw mup::ParserError( "Peak model is not set." );
@@ -2011,7 +2041,7 @@ std::string TerminalModel::deletePeak( const std::string& arguments )
     try {
         const double energy = m_parser->Eval().GetFloat();
         
-        PeakModel *peakModel = m_viewer->peakModel();
+        const std::shared_ptr<PeakModel> peakModel = m_viewer->peakModel();
         if (!peakModel)
             return "Error: Peak model is not set.";
         
@@ -2047,7 +2077,7 @@ std::string TerminalModel::refitPeak ( const std::string& argument )
     try {
         const double energy = m_parser->Eval().GetFloat();
         
-        PeakModel *peakModel = m_viewer->peakModel();
+        const std::shared_ptr<PeakModel> peakModel = m_viewer->peakModel();
         PeakModel::PeakShrdPtr peak = peakModel->nearestPeak( energy );
         
         if ( !peak )
@@ -2100,7 +2130,7 @@ double TerminalModel::peakArea( const double argument )
 {
     const double energy = argument;
     
-    PeakModel *peakModel = m_viewer->peakModel();
+    const std::shared_ptr<PeakModel> peakModel = m_viewer->peakModel();
     PeakModel::PeakShrdPtr peak = peakModel->nearestPeak( energy );
     
     return peak && energyIsWithinPeak( peak, energy ) ? peak->peakArea() : 0;
@@ -2113,7 +2143,7 @@ double TerminalModel::peakMean( const double argument )
 {
     const double energy = argument;
     
-    PeakModel *peakModel = m_viewer->peakModel();
+    const std::shared_ptr<PeakModel> peakModel = m_viewer->peakModel();
     PeakModel::PeakShrdPtr peak = peakModel->nearestPeak( energy );
     
     return peak && energyIsWithinPeak( peak, energy ) ? peak->mean() : 0;
@@ -2126,7 +2156,7 @@ double TerminalModel::peakFwhm( const double argument )
 {
     const double energy = argument;
     
-    PeakModel *peakModel = m_viewer->peakModel();
+    const std::shared_ptr<PeakModel> peakModel = m_viewer->peakModel();
     PeakModel::PeakShrdPtr peak = peakModel->nearestPeak( energy );
     
     return peak && energyIsWithinPeak( peak, energy ) ? peak->fwhm() : 0;
@@ -2139,7 +2169,7 @@ double TerminalModel::peakAmp( const double argument )
 {
     const double energy = argument;
     
-    PeakModel *peakModel = m_viewer->peakModel();
+    const std::shared_ptr<PeakModel> peakModel = m_viewer->peakModel();
     PeakModel::PeakShrdPtr peak = peakModel->nearestPeak( energy );
     
     return peak && energyIsWithinPeak( peak, energy ) ? peak->amplitude() : 0;
@@ -2152,7 +2182,7 @@ double TerminalModel::peakSigma( const double argument )
 {
     const double energy = argument;
     
-    PeakModel *peakModel = m_viewer->peakModel();
+    const std::shared_ptr<PeakModel> peakModel = m_viewer->peakModel();
     PeakModel::PeakShrdPtr peak = peakModel->nearestPeak( energy );
     
     if ( peak && energyIsWithinPeak( peak, energy ) ) {
@@ -2170,7 +2200,7 @@ double TerminalModel::peakChi2dof ( const double argument )
 {
     const double energy = argument;
     
-    PeakModel *peakModel = m_viewer->peakModel();
+    const std::shared_ptr<PeakModel> peakModel = m_viewer->peakModel();
     PeakModel::PeakShrdPtr peak = peakModel->nearestPeak( energy );
     
     return peak && energyIsWithinPeak( peak, energy ) ? peak->chi2dof() : 0;
@@ -2183,7 +2213,7 @@ double TerminalModel::peakGaussianIntegral ( const double argument, const double
 {
     const double energy = argument;
     
-    PeakModel *peakModel = m_viewer->peakModel();
+    const std::shared_ptr<PeakModel> peakModel = m_viewer->peakModel();
     PeakModel::PeakShrdPtr peak = peakModel->nearestPeak( energy );
     
     return peak && energyIsWithinPeak( peak, energy ) ? peak->gauss_integral( x0, x1 ) : 0;
@@ -2254,26 +2284,6 @@ std::string TerminalModel::assignVariable(const std::string& input)
     
     return os.str();
 }
-
-
-// Can use this to allow implicit variable declarations inside calculator
-// Eg.  x is not defined yet by the user
-//      User inputs: 'x + 2'    ----> result is 2, x implicitly defined and equals 0
-double* TerminalModel::addImplicitVariable(const char* variable, void* pUserData)
-{
-    static double valBuff[100];     // array of m_variables held inside class
-    static int iVal = -1;           // amount of m_variables allowed
-    
-    std::cout << " Adding variable: " << variable << " \\ (slots left: " << 99-(++iVal) << ")" << std::endl;
-    valBuff[iVal] = 0;
-//    m_variables.insert ( std::pair<std::string,mup::Value*> ( variable, new mup::Value(0) ) );
-    
-    if (iVal >= 99)
-        throw mup::ParserError("Variable buffer overflow.");
-    
-    return &valBuff[iVal];
-}
-
 
 
 // - Helper Methods

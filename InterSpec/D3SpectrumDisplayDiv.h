@@ -4,38 +4,45 @@
 #include "InterSpec_config.h"
 
 #include <map>
+#include <deque>
 #include <tuple>
 #include <chrono>
 #include <memory>
+#include <string>
 #include <vector>
 #include <utility>
+#include <optional>
+#include <functional>
 
-#include <Wt/WColor>
-#include <Wt/WEvent>
-#include <Wt/WSignal>
-#include <Wt/WContainerWidget>
+#include <Wt/WColor.h>
+#include <Wt/WEvent.h>
+#include <Wt/WSignal.h>
+#include <Wt/WContainerWidget.h>
+#include <Wt/Core/observing_ptr.hpp>
 
-#include "SpecUtils/SpecFile.h"
-#include "InterSpec/SpectrumChart.h"
-#include "InterSpec/InterSpec.h"  //Only for FeatureMarkerType::NumFeatureMarkers
 #include "InterSpec/ReferenceLineInfo.h"
+#include "InterSpec/SpectrumChartImage.h"
 
 
 //Forward declarations
-class SpecMeas;
+class PeakDef;
 class PeakModel;
-class InterSpec;
 struct ColorTheme;
+class PopupDivMenu;
+struct PeakContinuum;
 class RefLineDynamic;
 
 namespace Wt
 {
   class WCssTextRule;
+  class WMemoryResource;
 }//namespace Wt
 
+enum class PeakLabelType : int;
 enum class FeatureMarkerType : int;
 namespace SpecUtils{ class Measurement; }
 namespace SpecUtils{ enum class SpectrumType : int; }
+namespace D3SpectrumExport{ struct D3SpectrumOptions; }
 
 /**
  ToDo:
@@ -57,7 +64,7 @@ namespace SpecUtils{ enum class SpectrumType : int; }
 class D3SpectrumDisplayDiv : public Wt::WContainerWidget
 {
 public:
-  D3SpectrumDisplayDiv( Wt::WContainerWidget *parent = 0 );
+  D3SpectrumDisplayDiv();
   virtual ~D3SpectrumDisplayDiv();
   
   /** Function called when the locale is changed. */
@@ -81,7 +88,8 @@ public:
   Wt::Signal<double/*keV*/,double/*counts*/,int/*pageX*/,int/*pageY*/,std::string/*ref-line name*/> &chartClicked();
   Wt::Signal<double/*kev*/,double/*counts*/,int/*pageX*/,int/*pageY*/,std::string/*ref-line name*/> &rightClicked();
   Wt::Signal<double/*keV*/,double/*counts*/,std::string/*ref-line name*/,Wt::WFlags<Wt::KeyboardModifier>> &doubleLeftClick();
-  Wt::Signal<double/*keV start*/,double/*keV end*/> &shiftKeyDragged();
+  /** Shift-drag to erase peaks; the spectrum is the background or secondary when the user held B or S. */
+  Wt::Signal<double/*keV start*/,double/*keV end*/,SpecUtils::SpectrumType> &shiftKeyDragged();
   
   /** When a previously existing ROI gets dragged by its edge, this signal will be emitted as it
    is being dragged, as well as when the mouse is finally let up.
@@ -101,6 +109,8 @@ public:
   /** When a ROI is being created by holding the ctrl-key and dragging, this signal is emitted as
    as the user drags, and when the user lets up.
    
+   The spectrum to fit peaks in is the background or secondary when the user held B or S.
+
    Note that by default #performDragCreateRoiWork is not hooked up to the signal, which you want
    to do for the primary spectrum display in InterSpec
    
@@ -111,7 +121,8 @@ public:
              int    /*num peaks to force*/,
              bool /*isFinalRange*/,
              double /*window_xpx*/,
-             double /*window_ypx*/> &dragCreateRoiUpdate();
+             double /*window_ypx*/,
+             SpecUtils::SpectrumType> &dragCreateRoiUpdate();
   
   /** Signal emitted when the background or secondary scale-factor is changed. */
   Wt::Signal<double/*new SF*/, double/*old SF*/, SpecUtils::SpectrumType> &yAxisScaled();
@@ -124,6 +135,16 @@ public:
   
   /** Signal for when the x-axis label is made compact (true) or not (false). */
   Wt::Signal<bool> &xAxisCompactnessChanged();
+  
+  /** Signal for when the user switches, using the legend's header button, between the legend showing the
+   spectrum titles (true; see #setLegendInfo) and the spectrum types ("Foreground", ...; false).
+   */
+  Wt::Signal<bool> &legendShowsTitlesChanged();
+  
+  /** Signal for when the user switches, using the legend's header button, to a compact (true) or full (false)
+   legend.
+   */
+  Wt::Signal<bool> &compactLegendChanged();
   
   /** Performs the work for the primary spectrum display in InterSpec that causes the peaks
    in an existing ROI to get re-fit as the user drags the edge.  To get this behavior, you
@@ -143,21 +164,90 @@ public:
    */
   void performDragCreateRoiWork( double lower_energy, double upper_energy,
                                 int npeaks, bool isfinal,
-                                double window_xpx, double window_ypx );
+                                double window_xpx, double window_ypx,
+                                SpecUtils::SpectrumType spec_type );
   
   
   
   
   
-  void setPeakModel( PeakModel *model );
+  void setPeakModel( std::shared_ptr<PeakModel> model );
   
   void setData( std::shared_ptr<const SpecUtils::Measurement> data_hist, const bool keep_curent_xrange );
   void setSecondData( std::shared_ptr<const SpecUtils::Measurement> hist );
   void setBackground( std::shared_ptr<const SpecUtils::Measurement> background );
+
+  /** Displays an arbitrary number of spectra, one chart line each - the underlying
+   SpectrumChartD3 JS accepts any number of spectra; only the foreground/background/secondary
+   C++ interface is limited to three.
+
+   This replaces ALL chart data: any spectra previously given via
+   setData()/setBackground()/setSecondData() are cleared, and those setters should not be
+   mixed with this call.  Intended for dedicated preview charts (e.g., the energy-cal
+   "Gain Match" dialog), not the primary spectrum display; peaks are not drawn.
+
+   Set each entrys #D3SpectrumExport::D3SpectrumOptions line_color, title, and
+   display_scale_factor as desired; spectrum_type should normally be
+   SpecUtils::SpectrumType::Foreground for every entry (the legend and y-range handle any
+   number of lines, but background-subtraction logic is bypassed this way).
+
+   The Measurement pointers are retained until the next call.  An empty vector clears the
+   chart.
+
+   As with #setData, if you also call #setXAxisRange in the same event loop, pass
+   reset_x_domain false.
+   */
+  void setMultipleSpectra( std::vector<std::pair<std::shared_ptr<const SpecUtils::Measurement>,
+                                                 D3SpectrumExport::D3SpectrumOptions>> spectra,
+                           const bool reset_x_domain );
   
   void scheduleUpdateForeground();
   void scheduleUpdateBackground();
   void scheduleUpdateSecondData();
+  
+  /** Sets the legend label for the foreground, background, or secondary spectrum, shown (instead of
+   "Foreground", etc.) when #legendShowsTitles, and the lines of the legend entry's hover tooltip.
+   
+   The values are sent with the spectrum, so call this before (or along with) #setData, #setBackground,
+   or #setSecondData to avoid sending the spectrum twice.
+   
+   \sa SpecMeas::displayLabel
+   */
+  void setLegendInfo( const SpecUtils::SpectrumType type, const std::string &title,
+                      const std::vector<std::string> &tooltip_lines );
+  
+  /** Sets if the legend shows each spectrum's legend title (see #setLegendInfo), when it has one, instead
+   of its type ("Foreground", etc).
+   */
+  void setLegendShowsTitles( const bool show );
+  bool legendShowsTitles() const;
+  
+  /** Sets if the legend shows one line per spectrum, with live/real time, neutrons, etc shown on hover. */
+  void setCompactLegend( const bool compact );
+  bool compactLegend() const;
+
+
+  /** A single stacked-template histogram, drawn as a filled area beneath the spectrum lines.
+      Templates are typically expected/simulated components (e.g., background + Ba-133 sim + Co-60 sim);
+      they stack bottom-to-top in array order so users can visually compare expected composition to measured data.
+   */
+  struct TemplateSpec
+  {
+    std::shared_ptr<const SpecUtils::Measurement> meas;
+    std::string title;            //empty => use meas->title()
+    Wt::WColor   color;           //fills with this color; defaults to a neutral grey if default()
+    double       scaleFactor = 1.0;
+  };
+
+  /** Replaces the current set of stacked-template histograms shown beneath the spectrum lines.
+      Pass an empty vector to remove all templates.
+      Schedules an UpdateTemplates render.  The chart takes templates only through its
+      setData(...), so the next render re-pushes the current foreground/background/secondary
+      alongside them, and re-sends all three spectra's peaks afterwards (setData replaces them).
+   */
+  void setTemplates( std::vector<TemplateSpec> templates );
+  void clearTemplates();
+  void scheduleUpdateTemplates();
   
   
   /** Schedules the peaks to be re-loaded to the client, for the specified spectrum, during the
@@ -362,7 +452,13 @@ public:
    the data isn't set to client until after all JS is sent.
    */
   void setXAxisRange( const double minimum, const double maximum );
-  
+
+  /** Set peak ROI data directly from a JSON string (from PeakDef::peak_json).
+   Useful for displaying peaks without a PeakModel, e.g., in visual previews.
+   */
+  void setRoiData( const std::string &peak_json,
+                   const SpecUtils::SpectrumType spectrum_type );
+
   void setYAxisMinimum( const double minimum );
   void setYAxisMaximum( const double maximum );
   
@@ -373,10 +469,8 @@ public:
    */
   std::tuple<double,double,Wt::WString> setYAxisRange( double minimum, double maximum );
     
-  //peakLabel should be of type SpectrumChart::PeakLabels, but I didnt want
-  //  to include the SpectrumChart header for just this
-  void setShowPeakLabel( int peakLabel, bool show );
-  bool showingPeakLabel( int peakLabel ) const;
+  void setShowPeakLabel( PeakLabelType peakLabel, bool show );
+  bool showingPeakLabel( PeakLabelType peakLabel ) const;
     
   void setReferncePhotoPeakLines( const ReferenceLineInfo &nuc );
   void persistCurrentReferncePhotoPeakLines();
@@ -443,14 +537,38 @@ public:
    the currently showing spectrum.  PNG or SVG generation is done client side.
    */
   void saveChartToImg( const std::string &name, const bool asPng );
-  
+
+  /** Captures the chart as an image, in the browser (through `ClientImageRasterizer`, which bounds
+   the wait, queues captures one at a time, and fails them right away if there is no browser).
+
+   @param format Image format: "png", "jpeg", or "svg"
+   @param maxLongestSide Maximum size of longest side in pixels (0 = no resize; images are always
+                         capped at ClientImageRasterizer::sm_max_side_px / sm_max_pixels)
+   @param energyRange If set, zoom to {min_keV, max_keV} before capture; nullopt = use current view.
+                      Original range is restored after capture.
+   @param yAxisLog If set, force log (true) or linear (false) y-axis; nullopt = no change.
+                   Original scale is restored after capture.
+   @param backgroundSubtract If set, force background-subtract on (true) or off (false) before
+                   capture; nullopt = no change.  Only has visible effect if a background spectrum
+                   is loaded.  Original state is restored after capture.
+   @param callback Called exactly once, on the session thread (possibly before this returns), with
+                   the image or why there is none.
+   */
+  void captureChartImage( const std::string &format, int maxLongestSide,
+                          std::optional<std::pair<double,double>> energyRange,
+                          std::optional<bool> yAxisLog,
+                          std::optional<bool> backgroundSubtract,
+                          SpectrumChartImage::ImageCallback callback );
+
   void setThumbnailMode();
 protected:
 
   //updates the data JSON for the D3 spectrum on the JS side
   void renderForegroundToClient();
+  void renderMultiSpectraToClient();
   void renderBackgroundToClient();
   void renderSecondDataToClient();
+  void renderTemplatesToClient();
   
   
   void defineJavaScript();
@@ -478,6 +596,9 @@ protected:
   
   void setDynamicRefLinesToClient();
   
+  /** Sets the legend title and tooltip lines (see #setLegendInfo) of `type` into `opts`. */
+  void applyLegendInfo( D3SpectrumExport::D3SpectrumOptions &opts, const SpecUtils::SpectrumType type ) const;
+  
   virtual void render( Wt::WFlags<Wt::RenderFlag> flags );
   
   /** Flags */
@@ -499,18 +620,35 @@ protected:
 
     UpdateBackgroundPeaks = 0x0100,
     UpdateSecondaryPeaks  = 0x0200,
+
+    UpdateMultiSpectra = 0x0400,
+
+    /** Push the current m_templates vector to the JS chart.  Templates can only be delivered
+     through the chart's setData(...), so this re-pushes the spectra alongside them - see
+     `renderTemplatesToClient()`.
+     */
+    UpdateTemplates = 0x0800,
     //ToDo: maybe add a few other things to this mechanism.
   };//enum D3RenderActions
   
   Wt::WFlags<D3RenderActions> m_renderFlags;
-  
-  PeakModel *m_peakModel;
+
+  /** The peak model this chart displays.  Co-owned (shared_ptr) so the model cannot dangle while the
+   chart still references it - see `PeakModel::create()`. */
+  std::shared_ptr<PeakModel> m_peakModel;
   
   std::shared_ptr<const SpecUtils::Measurement> m_foreground;
   std::shared_ptr<const SpecUtils::Measurement> m_secondary;
   std::shared_ptr<const SpecUtils::Measurement> m_background;
   float m_secondaryScale;
   float m_backgroundScale;
+
+  /** Spectra set via #setMultipleSpectra; empty unless that (preview-chart) mode is used. */
+  std::vector<std::pair<std::shared_ptr<const SpecUtils::Measurement>,
+                        D3SpectrumExport::D3SpectrumOptions>> m_multiSpectra;
+
+  /** Stacked-template histograms drawn as filled areas under the spectrum lines.  Empty when none set. */
+  std::vector<TemplateSpec> m_templates;
   
   /** Compact axis applies only when the xAxis slider chart is not showing. */
   bool m_compactAxis;
@@ -525,6 +663,18 @@ protected:
   bool m_showXAxisSliderChart;
   bool m_compactXAxisWithSliderChart;
   bool m_showYAxisScalers;
+  
+  bool m_legendShowsTitles;
+  bool m_compactLegend;
+  
+  /** The legend label and tooltip lines of the foreground, secondary, and background; see #setLegendInfo. */
+  struct LegendInfo
+  {
+    std::string title;
+    std::vector<std::string> tooltip_lines;
+  };//struct LegendInfo
+  
+  LegendInfo m_foregroundLegendInfo, m_secondaryLegendInfo, m_backgroundLegendInfo;
   
   std::vector<std::pair<double,double> > m_searchEnergies;
   
@@ -547,7 +697,7 @@ protected:
   
   std::vector<HighlightRegion> m_highlights;
   
-  std::map<SpectrumChart::PeakLabels,bool> m_peakLabelsToShow;
+  std::map<PeakLabelType,bool> m_peakLabelsToShow;
   
   Wt::WString m_xAxisTitle;
   Wt::WString m_yAxisTitle;
@@ -557,7 +707,7 @@ protected:
   // JSignals
   //for all the bellow, the doubles are all the <x,y> coordinated of the action
   //  where x is in energy, and y is in counts.
-  std::unique_ptr<Wt::JSignal<double, double> > m_shiftKeyDraggJS;
+  std::unique_ptr<Wt::JSignal<double, double, std::string /*spectrum type*/> > m_shiftKeyDraggJS;
   std::unique_ptr<Wt::JSignal<double, double> > m_shiftAltKeyDraggJS;
   std::unique_ptr<Wt::JSignal<double, double> > m_rightMouseDraggJS;
   /** The rel-line name std::string below is the ReferenceLine (including for dynamic ref lines) cooresponding to what the mouse is over at click time.
@@ -578,22 +728,27 @@ protected:
    */
   std::unique_ptr<Wt::JSignal<double,double,double,double,bool> > m_xRangeChangedJS;
   std::unique_ptr<Wt::JSignal<double,double,double,double,std::string,bool> > m_existingRoiEdgeDragJS;
-  std::unique_ptr<Wt::JSignal<double,double,int,bool,double,double> > m_dragCreateRoiJS;
+  std::unique_ptr<Wt::JSignal<double,double,int,bool,double,double,std::string /*spectrum type*/> > m_dragCreateRoiJS;
   std::unique_ptr<Wt::JSignal<double,std::string> > m_yAxisDraggedJS;
   
   std::unique_ptr<Wt::JSignal<> > m_legendClosedJS;
   
   std::unique_ptr<Wt::JSignal<bool> > m_sliderDisplayed;
+  std::unique_ptr<Wt::JSignal<bool> > m_legendTitleModeChangedJS;
+  std::unique_ptr<Wt::JSignal<bool> > m_legendCompactChangedJS;
   std::unique_ptr<Wt::JSignal<std::string> > m_yAxisTypeChanged;
-  
+  Wt::WMemoryResource *m_downloadResource;
+
+  /** Handles downloading an image captured by captureChartImage, for saveChartToImg. */
+  void handleChartImageForDownload( const std::string &filename, SpectrumChartImage::ImageResult image );
+
   // Wt Signals
   //for all the bellow, the doubles are all the <x,y> coordinated of the action
   //  where x is in energy, and y is in counts.
   Wt::Signal<> m_legendEnabledSignal;
   Wt::Signal<> m_legendDisabledSignal;
   Wt::Signal<double/*xlow*/,double/*xhigh*/,double/*old low*/,double/*old high*/,bool /*user interaction*/> m_xRangeChanged;
-  Wt::Signal<double,double> m_controlKeyDragg;
-  Wt::Signal<double,double> m_shiftKeyDragg;
+  Wt::Signal<double,double,SpecUtils::SpectrumType> m_shiftKeyDragg;
   Wt::Signal<double,double> m_shiftAltKeyDragg;
   Wt::Signal<double,double> m_rightMouseDragg;
   Wt::Signal<double,double,int/*pageX*/,int/*pageY*/,std::string /*ref-line name*/> m_leftClick;
@@ -612,17 +767,20 @@ protected:
              int /*force n peaks*/,
              bool /*isFinalRange*/,
              double /*window_xpx*/,
-             double /*window_ypx*/> m_dragCreateRoi;
+             double /*window_ypx*/,
+             SpecUtils::SpectrumType> m_dragCreateRoi;
   
   Wt::Signal<double /*new SF*/, double /*prev SF*/,SpecUtils::SpectrumType> m_yAxisScaled;
   
   Wt::Signal<bool> m_xAxisSliderShown;
   Wt::Signal<bool> m_yAxisLogLinChanged;
   Wt::Signal<bool> m_xAxisCompactnessChanged;
+  Wt::Signal<bool> m_legendShowsTitlesChanged;
+  Wt::Signal<bool> m_compactLegendChanged;
   
   
   // Signal Callbacks
-  void chartShiftKeyDragCallback( double x0, double x1 );
+  void chartShiftKeyDragCallback( double x0, double x1, const std::string &spectrum_type );
   void chartShiftAltKeyDragCallback( double x0, double x1 );
   void chartRightMouseDragCallback( double x0, double x1 );
   void chartLeftClickCallback( double x, double y, double pageX, double pageY, const std::string &ref_line_name );
@@ -637,7 +795,8 @@ protected:
   
   void dragCreateRoiCallback( double lower_energy, double upper_energy,
                                 int npeaks, bool isfinal,
-                                double window_xpx, double window_ypx );
+                                double window_xpx, double window_ypx,
+                                SpecUtils::SpectrumType spec_type );
   
   void yAxisScaled( const double scale, const std::string &spectrum );
   
@@ -682,7 +841,10 @@ protected:
   std::vector<std::pair<double,ReferenceLineInfo>> m_dynamicRefLines;
   std::string m_dynamicRefLinesJsFwhmFcn;
   
-  bool m_showFeatureMarker[static_cast<int>(FeatureMarkerType::NumFeatureMarkers)];
+  /** Indexed by `FeatureMarkerType`; sized here without including InterSpec.h, where it is defined,
+   with a static_assert in the .cpp checking the size is `FeatureMarkerType::NumFeatureMarkers`.
+   */
+  bool m_showFeatureMarker[4];
   
   /** Current compton angle used - note there is a bug in the WSpinBox inside
      WMenu (at least in Wt 3.3.4) so this value is likely not valid, and instead
@@ -721,7 +883,12 @@ protected:
      here as they will be options set to the D3 chart during first rendering.
    */
   std::vector<std::string> m_pendingJs;
-  
+
+  /** Pending ROI data from setRoiData() to be applied after foreground is rendered.
+   Map from spectrum type name ("FOREGROUND", etc.) to peak JSON string.
+   */
+  std::map<std::string, std::string> m_pendingRoiJson;
+
   /** Some variables to track when users drag the ROI edge. */
   std::chrono::steady_clock::time_point m_last_drag_time;
   std::shared_ptr<const PeakContinuum> m_continuum_being_drug;
@@ -734,7 +901,16 @@ protected:
    user hits escape to cancel the operation, no call will be made, so this variable wont be cleared.
    */
   std::vector<std::shared_ptr<const PeakDef>> m_last_being_added_peaks;
-  
+
+  /** The spectrum `m_last_being_added_peaks` were fit in. */
+  SpecUtils::SpectrumType m_last_being_added_type;
+
+  /** The "Peaks To Keep In ROI:" menu put up by `dragCreateRoiCallback()`, so the next one can drop
+   it.  Its normal teardown is its own `aboutToHide()`, but that signal does not always fire (see the
+   creation site), which would otherwise leak one menu per drag-created ROI, forever.
+   */
+  Wt::Core::observing_ptr<PopupDivMenu> m_roiPeakCountMenu;
+
 #if( INCLUDE_ANALYSIS_TEST_SUITE )
   friend class SpectrumViewerTester;
 #endif

@@ -25,7 +25,9 @@
 
 #include "InterSpec_config.h"
 
-#include <Wt/WModelIndex>
+#include <memory>
+
+#include <Wt/WModelIndex.h>
 
 #include "InterSpec/AuxWindow.h"
 #include "InterSpec/RowStretchTreeView.h"
@@ -33,6 +35,7 @@
 class PeakModel;
 class InterSpec;
 class D3SpectrumDisplayDiv;
+class PeakFitDetPrefsGui;
 
 namespace Wt
 {
@@ -54,8 +57,7 @@ class PeakInfoDisplay : public Wt::WContainerWidget
 public:
   PeakInfoDisplay( InterSpec *viewer,
                    D3SpectrumDisplayDiv *spectrumDisplayDiv,
-                   PeakModel *peakModel,
-                   Wt::WContainerWidget *parent = 0 );
+                   std::shared_ptr<PeakModel> peakModel );
   virtual ~PeakInfoDisplay();
 
   void enablePeakSearchButton( bool enable );
@@ -88,7 +90,7 @@ protected:
   void removeCsvPeakDatafromClient();
   
 protected:
-  PeakModel *m_model;
+  std::shared_ptr<PeakModel> m_model;
   InterSpec *m_viewer;
   D3SpectrumDisplayDiv *m_spectrumDisplayDiv;
 
@@ -103,6 +105,8 @@ protected:
   Wt::WPushButton *m_clearPeaksButton;
   Wt::WPushButton *m_nucFromRefButton;
   Wt::WLabel *m_peakAddRemoveLabel;
+
+  PeakFitDetPrefsGui *m_peakFitDetPrefsGui;
 };//class PeakInfoDisplay
 
 #endif // #ifndef PeakInfoDisplay_h

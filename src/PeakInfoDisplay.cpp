@@ -31,23 +31,27 @@
 #include <iostream>
 #include <stdexcept>
 
-#include <Wt/WText>
-#include <Wt/WTable>
-#include <Wt/WImage>
-#include <Wt/WLabel>
-#include <Wt/WAnchor>
-#include <Wt/WServer>
-#include <Wt/WSvgImage>
-#include <Wt/WComboBox>
-#include <Wt/WLineEdit>
-#include <Wt/WPopupMenu>
-#include <Wt/WTableCell>
-#include <Wt/WTabWidget>
-#include <Wt/WPushButton>
-#include <Wt/WGridLayout>
-#include <Wt/WApplication>
-#include <Wt/WEnvironment>
-#include <Wt/WItemDelegate>
+#include <Wt/WText.h>
+#include <Wt/WTable.h>
+#include <Wt/WImage.h>
+#include <Wt/WLabel.h>
+#include <Wt/WAnchor.h>
+#include <Wt/WServer.h>
+#include <Wt/WSvgImage.h>
+#include <Wt/WComboBox.h>
+#include <Wt/WLineEdit.h>
+#include <Wt/WPopupMenu.h>
+#include <Wt/WTableCell.h>
+#include <Wt/WTabWidget.h>
+#include <Wt/WResource.h>
+#include <Wt/WPushButton.h>
+#include <Wt/WGridLayout.h>
+#include <Wt/WApplication.h>
+#include <Wt/WEnvironment.h>
+#include <Wt/WItemDelegate.h>
+#include <Wt/Http/Request.h>
+#include <Wt/Http/Response.h>
+#include <Wt/Core/observing_ptr.hpp>
 
 #include "SpecUtils/Filesystem.h"
 
@@ -62,7 +66,9 @@
 #include "InterSpec/ColorSelect.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/PeakFitUtils.h"
+#include "InterSpec/PeakFitDetPrefsGui.h"
 #include "InterSpec/SimpleDialog.h"
+#include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/WarningWidget.h"
 #include "InterSpec/PeakInfoDisplay.h"
 #include "InterSpec/UndoRedoManager.h"
@@ -82,14 +88,79 @@ using namespace Wt;
 using namespace std;
 
 
-#if( ANDROID )
-// Defined in target/android/android.cpp
-extern void android_download_workaround( Wt::WResource *resource, std::string description );
-#endif
 
 
 namespace
 {
+  /** Serves a `PeakModel`'s current peaks as a CSV download.
+
+   The download link/anchor co-owns this resource (a `WLink` holds the `shared_ptr<WResource>`), and the
+   resource co-owns the `PeakModel`, so the model survives any in-flight request - `handleRequest` runs on
+   a background I/O thread.  Mirrors the `MakeDrf` `CsvDrfDownloadResource` pattern.  The CSV content
+   itself is produced by `PeakModel::writePeaksCsv()`; this is just the thin HTTP-delivery shell, which is
+   why it lives here with its only consumer rather than in the (view-agnostic) `PeakModel`.
+   */
+  class PeakCsvResource : public Wt::WResource
+  {
+  public:
+    PeakCsvResource( std::shared_ptr<PeakModel> model )
+      : WResource(),
+        m_model( std::move(model) ),
+        m_app( WApplication::instance() )
+    {
+      assert( m_model );
+      assert( m_app );
+
+      // Have Wt hold the session lock across handleRequest instead of dropping it for us: by
+      //  default `WResource::handle` unlocks before invoking us, so the session thread can be
+      //  inside `~WResource`'s `beingDeleted()` - waiting on our use-count - while we block
+      //  acquiring the lock it holds.  That is a deadlock.  Free: the `WApplication::UpdateLock`
+      //  in handleRequest already spanned the whole body, so this only moves it earlier.
+      setTakesUpdateLock( true );
+    }
+
+    virtual ~PeakCsvResource()
+    {
+      beingDeleted();
+    }
+
+  private:
+    std::shared_ptr<PeakModel> m_model;
+    WApplication *m_app;
+
+    virtual void handleRequest( const Http::Request &/*request*/, Http::Response &response )
+    {
+      WApplication::UpdateLock lock( m_app );
+      if( !lock )
+      {
+        m_app->log("error") << "Failed to WApplication::UpdateLock in PeakCsvResource.";
+        response.out() << "Error grabbing application lock to form peak CSV resource; please report to InterSpec@sandia.gov.";
+        response.setStatus( 500 );
+        assert( 0 );
+        return;
+      }//if( !lock )
+
+      // Filename comes from the foreground spectrum file (a view concern); the CSV content itself is
+      //  produced by the model.
+      std::shared_ptr<SpecMeas> meas = m_model->measurement( SpecUtils::SpectrumType::Foreground ).lock();
+      std::string filename = "peaks.CSV";
+      if( meas && !meas->filename().empty() )
+      {
+        filename = "peaks_" + meas->filename();
+        const std::string::size_type pos = filename.find_last_of( "." );
+        if( pos != std::string::npos )
+          filename = filename.substr( 0, pos );
+        filename += ".CSV";
+      }//if( meas && !meas->filename().empty() )
+
+      suggestFileName( filename, ContentDisposition::Attachment );
+      response.setMimeType( "text/csv" );
+
+      m_model->writePeaksCsv( response.out() );
+    }//void handleRequest(...)
+  };//class PeakCsvResource
+
+
 #if( ALLOW_PEAK_COLOR_DELEGATE )
   class ColorDelegate : public Wt::WAbstractItemDelegate
   {
@@ -116,6 +187,7 @@ namespace
               m_origColor = m_origPeak->lineColor();
           }catch(...){}
         }
+        addStyleClass( "PeakColorSwatch" );
         updateRender( index, flags );
       }//EditWidget constructor
       
@@ -138,9 +210,9 @@ namespace
         else
         {
           if( ss.empty() || ss=="none" )
-            setAttributeValue( "style", "margin: 5px; background-color: null; border: 1px #e1e1e1" );
+            setAttributeValue( "style", "" );
           else
-            setAttributeValue( "style", "margin: 5px; border: 1px #e1e1e1; background-color: " + ss );
+            setAttributeValue( "style", "background-color: " + ss );
         }
       }//void setCssCollor( WString &s )
       
@@ -154,9 +226,12 @@ namespace
         
         m_peakModel->setData( index, color );
         if( m_color )
-          delete m_color;
-        m_color = nullptr;
-        updateRender(index,0);
+        {
+          auto owned = m_color->removeFromParent();
+          m_color = nullptr;
+          removeStyleClass( "HasPicker" );
+        }
+        updateRender(index,WFlags<ViewItemRenderFlag>());
       }
       
       void colorSelected( const std::string &color )
@@ -171,15 +246,15 @@ namespace
         
         auto model = dynamic_cast<const PeakModel *>( index.model() );
         
-        if( model && (flags & RenderEditing) ) //RenderSelected, RenderEditing, RenderFocused, RenderInvalid
+        if( model && (flags & ViewItemRenderFlag::Editing) ) //RenderSelected, RenderEditing, RenderFocused, RenderInvalid
         {
           if( !m_color )
           {
-            m_color = new ColorSelect(ColorSelect::PrefferNative,this);
-            setAttributeValue( "style", "margin: 0px; background-color: null;" );
+            m_color = addNew<ColorSelect>( ColorSelect::PrefferNative );
+            setAttributeValue( "style", "" );
+            addStyleClass( "HasPicker" );
             m_color->setAttributeValue("style", "height: 15px;" );
-            m_color->cssColorChanged().connect( boost::bind( &EditWidget::colorSelected, this,
-                                                            boost::placeholders::_1 ) );
+            m_color->cssColorChanged().connect( this, [this]( const std::string &color ){ colorSelected( color ); } );
           }
           try
           {
@@ -197,12 +272,12 @@ namespace
             
             const auto &p = model->peak( index );
             if( p->lineColor().empty() )
-              setAttributeValue( "style", "margin: 5px; background-color: null; border: 1px #e1e1e1" );
+              setAttributeValue( "style", "" );
             else
-              setAttributeValue( "style", "margin: 5px; border: 1px #e1e1e1; background-color: " + p->lineColor() );
+              setAttributeValue( "style", "background-color: " + p->lineColor() );
           }catch(...)
           {
-            setAttributeValue( "style", "margin: 5px; border: 1px #e1e1e1; background-color: grey" );
+            setAttributeValue( "style", "background-color: var(--interspec-fainter-text-color)" );
           }
         }
       }//void updateRender(...)
@@ -216,27 +291,26 @@ namespace
     };//class EditWidget
     
   public:
-    ColorDelegate( Wt::WObject *parent = NULL )
-      : WAbstractItemDelegate(parent)
+    ColorDelegate()
+      : WAbstractItemDelegate()
     {
-      closeEditor().connect( boost::bind( &ColorDelegate::doCloseEditor, this,
-                                         boost::placeholders::_1, boost::placeholders::_2 ) );
+      closeEditor().connect( this, [this]( WWidget *w, bool save ){ doCloseEditor( w, save ); } );
     }
-    
+
     virtual ~ColorDelegate(){}
-    
-    virtual Wt::WWidget *update( Wt::WWidget *widget,
-                                const Wt::WModelIndex &index,
-                                Wt::WFlags< Wt::ViewItemRenderFlag > flags )
+
+    virtual std::unique_ptr<Wt::WWidget> update( Wt::WWidget *widget,
+                                                const Wt::WModelIndex &index,
+                                                Wt::WFlags<Wt::ViewItemRenderFlag> flags )
     {
       EditWidget *edit = dynamic_cast<EditWidget *>(widget);
       if( !edit )
-        edit = new EditWidget( index, flags, this );
+        return std::make_unique<EditWidget>( index, flags, this );
       else
         edit->updateRender( index, flags );
-      
-      return edit;
-    }//WWidget *update(...)
+
+      return nullptr;
+    }//update(...)
     
     
     void doCloseEditor( WWidget *editor, bool save )
@@ -249,24 +323,25 @@ namespace
   protected:
     
  
-    boost::any editState( Wt::WWidget *editor ) const
+    Wt::cpp17::any editState( Wt::WWidget *editor, const Wt::WModelIndex &index ) const override
     {
       EditWidget *w = dynamic_cast<EditWidget *>(editor);
       if( !w )
       {
         cerr << "editState():\n\tLogic error - fix me!" << endl;
-        return boost::any();
+        return Wt::cpp17::any();
       }//if( !w )
       
       WString csscolor = "none";
       if( w )
         csscolor = w->cssColor();
       
-      return boost::any( csscolor );
-    }//boost::any editState( WWidget *editor ) const
+      return Wt::cpp17::any( csscolor );
+    }//Wt::cpp17::any editState( WWidget *editor ) const
 
     
-    void setEditState( Wt::WWidget *editor, const boost::any &value ) const
+    void setEditState( Wt::WWidget *editor, const Wt::WModelIndex &index,
+                       const Wt::cpp17::any &value ) const override
     {
       EditWidget *w = dynamic_cast<EditWidget *>(editor);
       if( !w )
@@ -277,20 +352,20 @@ namespace
       
       try
       {
-        w->setCssCollor( boost::any_cast<WString>(value) );
+        w->setCssCollor( Wt::cpp17::any_cast<WString>(value) );
       }catch(...)
       {
         cerr << "setEditState(...)\n\tPossible Logic error - fix me!" << endl;
       }//try / catch
-    }//void setEditState( WWidget *editor, const boost::any& value ) const
+    }//void setEditState( WWidget *editor, const Wt::cpp17::any& value ) const
 
     
-    void setModelData( const boost::any &editState,
+    void setModelData( const Wt::cpp17::any &editState,
                       Wt::WAbstractItemModel *model,
                       const Wt::WModelIndex &index ) const
     {
       if( model )
-        model->setData( index, editState, EditRole );
+        model->setData( index, editState, ItemDataRole::Edit );
     }//void setModelData(...)
   };//class ColorDelegate
 #endif //ALLOW_PEAK_COLOR_DELEGATE
@@ -304,8 +379,8 @@ namespace
 class ItemDelegate : public Wt::WItemDelegate
 {
 public:
-  ItemDelegate(WObject *parent = 0)
-  : WItemDelegate( parent )
+  ItemDelegate()
+  : WItemDelegate()
   {
   }
    
@@ -351,13 +426,13 @@ protected:
     
     switch( k.key() )
     {
-      case Wt::Key_Enter: case Wt::Key_Tab: case Wt::Key_Shift: case Wt::Key_Control:
-      case Wt::Key_Alt: case Wt::Key_PageUp: case Wt::Key_PageDown: case Wt::Key_End:
-      case Wt::Key_Home: case Wt::Key_Left: case Wt::Key_Up: case Wt::Key_Right:
-      case Wt::Key_Down: case Wt::Key_Escape: case Wt::Key_Insert:
-      case Wt::Key_F1: case Wt::Key_F2: case Wt::Key_F3: case Wt::Key_F4: case Wt::Key_F5:
-      case Wt::Key_F6: case Wt::Key_F7: case Wt::Key_F8: case Wt::Key_F9: case Wt::Key_F10:
-      case Wt::Key_F11: case Wt::Key_F12:
+      case Wt::Key::Enter: case Wt::Key::Tab: case Wt::Key::Shift: case Wt::Key::Control:
+      case Wt::Key::Alt: case Wt::Key::PageUp: case Wt::Key::PageDown: case Wt::Key::End:
+      case Wt::Key::Home: case Wt::Key::Left: case Wt::Key::Up: case Wt::Key::Right:
+      case Wt::Key::Down: case Wt::Key::Escape: case Wt::Key::Insert:
+      case Wt::Key::F1: case Wt::Key::F2: case Wt::Key::F3: case Wt::Key::F4: case Wt::Key::F5:
+      case Wt::Key::F6: case Wt::Key::F7: case Wt::Key::F8: case Wt::Key::F9: case Wt::Key::F10:
+      case Wt::Key::F11: case Wt::Key::F12:
         break;
         
         // Only set changed if the key actually made a difference.
@@ -371,15 +446,16 @@ protected:
   }//onKeyDown
   
   
-  virtual WWidget *createEditor( const WModelIndex& index,
-                                WFlags<ViewItemRenderFlag> flags) const
+  virtual std::unique_ptr<WWidget> createEditor( const WModelIndex& index,
+                                               WFlags<ViewItemRenderFlag> flags) const
   {
-    WWidget *w = WItemDelegate::createEditor(index, flags);
+    std::unique_ptr<WWidget> wOwner = WItemDelegate::createEditor(index, flags);
+    WWidget *w = wOwner.get();
     auto div = dynamic_cast<WContainerWidget *>( w );
     assert( div );
     if( !div )
-      return w;
-    
+      return wOwner;
+
     for( WWidget *d : div->children() )
     {
       auto e = dynamic_cast<WLineEdit *>( d );
@@ -387,18 +463,306 @@ protected:
       {
         auto changed = make_shared<bool>( false );
         auto keydownsig = make_shared<Wt::Signals::connection>();
-        e->blurred().connect( boost::bind( &ItemDelegate::closeOnBlur, this, w, e, e->id(), changed ) );
-        
-        *keydownsig = e->keyWentDown().connect( boost::bind( &ItemDelegate::onKeyDown, this,
-                                                e, e->id(), changed, keydownsig, boost::placeholders::_1 ) );
+        e->blurred().connect( this, [this, w, e, eID = e->id(), changed](){
+          closeOnBlur( w, e, eID, changed );
+        } );
+
+        *keydownsig = e->keyWentDown().connect( this, [this, e, eID = e->id(), changed, keydownsig]( WKeyEvent k ){
+          onKeyDown( e, eID, changed, keydownsig, k );
+        } );
       }//if( e )
     }//
-    
-    return w;
+
+    return wOwner;
   }//createEditor(...)
 };//class ItemDelegate
 
-  
+
+/** Delegate for the Mean column that shifts the ROI bounds when the mean is changed,
+ but only for single-peak ROIs. For multi-peak ROIs, the edit is rejected if the new
+ mean would fall outside the ROI.
+ */
+class MeanDelegate : public ItemDelegate
+{
+public:
+  MeanDelegate( PeakModel *model )
+    : ItemDelegate(),
+      m_peakModel( model )
+  {
+  }
+
+  virtual void setModelData( const Wt::cpp17::any &editState,
+                             Wt::WAbstractItemModel *model,
+                             const Wt::WModelIndex &index ) const
+  {
+    assert( m_peakModel );
+    if( !m_peakModel )
+      return;
+
+    const shared_ptr<const PeakDef> peak = m_peakModel->peak( index );
+    if( !peak || (peak->type() != PeakDef::GaussianDefined) )
+    {
+      WItemDelegate::setModelData( editState, model, index );
+      return;
+    }
+
+    const double oldMean = peak->mean();
+    const double oldLower = peak->lowerX();
+    const double oldUpper = peak->upperX();
+    const bool meanWasInRoi = (oldMean >= oldLower) && (oldMean <= oldUpper);
+
+    // Parse the new mean value from the edit state
+    double newMean = oldMean;
+    try
+    {
+      const WString txt = Wt::cpp17::any_cast<WString>( editState );
+      string valstr = txt.toUTF8();
+
+      // Strip uncertainty portion if present
+      string::size_type pos = valstr.find( "\xC2\xB1" );
+      if( pos == string::npos )
+        pos = valstr.find( "+-" );
+      if( pos == string::npos )
+        pos = valstr.find( "-+" );
+      if( pos != string::npos )
+        valstr = valstr.substr( 0, pos );
+      SpecUtils::trim( valstr );
+
+      // Try parsing with units first (e.g., "185 keV", "1.011 MeV"), then plain number (assumed keV)
+      try
+      {
+        newMean = PhysicalUnits::stringToEnergy( valstr );
+      }catch(...)
+      {
+        if( !SpecUtils::parse_double( valstr.c_str(), valstr.size(), newMean ) )
+          return;
+      }
+    }catch(...)
+    {
+      return;
+    }
+
+    const double meanDelta = newMean - oldMean;
+    if( fabs( meanDelta ) < 1.0e-6 )
+      return;
+
+    // Convert the parsed mean (in keV) to a plain numeric string so the model
+    // doesnt re-parse units like "0.555 MeV" as 0.555 keV.
+    char meanBuf[64];
+    snprintf( meanBuf, sizeof(meanBuf), "%.6g", newMean );
+    const Wt::cpp17::any kevEditState = Wt::cpp17::any( WString::fromUTF8( meanBuf ) );
+
+    const vector<shared_ptr<const PeakDef>> roiPeaks = m_peakModel->peaksSharingRoi( peak );
+    const bool isSinglePeakRoi = (roiPeaks.size() == 1);
+
+    if( !isSinglePeakRoi )
+    {
+      // Multi-peak ROI: reject if the new mean would be outside the ROI
+      if( meanWasInRoi && ((newMean < oldLower) || (newMean > oldUpper)) )
+        return;
+
+      // Mean stays within ROI; apply just the mean change
+      WItemDelegate::setModelData( kevEditState, model, index );
+      return;
+    }
+
+    // Single peak ROI: apply the mean change, then shift the ROI bounds
+    WItemDelegate::setModelData( kevEditState, model, index );
+
+    const shared_ptr<const PeakDef> updatedPeak = m_peakModel->peak( index );
+    if( !updatedPeak )
+      return;
+
+    const vector<shared_ptr<const PeakDef>> currentRoiPeaks = m_peakModel->peaksSharingRoi( updatedPeak );
+
+    auto newCont = make_shared<PeakContinuum>( *updatedPeak->continuum() );
+    newCont->setRange( oldLower + meanDelta, oldUpper + meanDelta );
+
+    vector<PeakDef> newPeaks;
+    for( const auto &p : currentRoiPeaks )
+    {
+      PeakDef np( *p );
+      np.setContinuum( newCont );
+      newPeaks.push_back( np );
+    }
+
+    m_peakModel->updatePeaks( currentRoiPeaks, newPeaks );
+  }//setModelData(...)
+
+protected:
+  PeakModel *m_peakModel;
+};//class MeanDelegate
+
+
+/** Delegate that presents a WComboBox for selecting the continuum type of a peak. */
+class ContinuumTypeDelegate : public Wt::WAbstractItemDelegate
+{
+public:
+  ContinuumTypeDelegate()
+    : WAbstractItemDelegate()
+  {
+  }
+
+  virtual std::unique_ptr<WWidget> update( WWidget *widget, const WModelIndex &index,
+                                          WFlags<ViewItemRenderFlag> flags )
+  {
+    if( flags.test(ViewItemRenderFlag::Editing) )
+    {
+      // Check if we already have an editor (container with combo box)
+      WContainerWidget *container = dynamic_cast<WContainerWidget *>( widget );
+      if( !container )
+      {
+        std::unique_ptr<WWidget> editor = createEditor( index, flags );
+        WInteractWidget *iw = dynamic_cast<WInteractWidget *>( editor.get() );
+        if( iw )
+        {
+          iw->mouseWentDown().preventPropagation();
+          iw->clicked().preventPropagation();
+        }
+        return editor;
+      }
+      return nullptr;
+    }
+
+    // Not editing - display as text
+    if( dynamic_cast<WContainerWidget *>( widget ) )
+      widget = nullptr;
+
+    WText *text = dynamic_cast<WText *>( widget );
+    if( text )
+    {
+      const Wt::cpp17::any d = index.data( ItemDataRole::Display );
+      if( !!d.has_value() )
+        text->setText( Wt::cpp17::any_cast<WString>( d ) );
+      else
+        text->setText( "" );
+      return nullptr;
+    }
+
+    auto newText = std::make_unique<WText>();
+    const Wt::cpp17::any d = index.data( ItemDataRole::Display );
+    if( !!d.has_value() )
+      newText->setText( Wt::cpp17::any_cast<WString>( d ) );
+    return newText;
+  }//update(...)
+
+
+  virtual void setModelData( const Wt::cpp17::any &editState,
+                             Wt::WAbstractItemModel *model,
+                             const Wt::WModelIndex &index ) const
+  {
+    const int comboIndex = Wt::cpp17::any_cast<int>( editState );
+    if( (comboIndex < 0) || (comboIndex >= static_cast<int>(m_types.size())) )
+      return;
+
+    const WString label = WString::tr( PeakContinuum::offset_type_label_tr( m_types[comboIndex] ) );
+    model->setData( index, Wt::cpp17::any( label ), ItemDataRole::Edit );
+  }//setModelData(...)
+
+
+  virtual Wt::cpp17::any editState( WWidget *editor, const Wt::WModelIndex &index ) const override
+  {
+    WContainerWidget *container = dynamic_cast<WContainerWidget *>( editor );
+    if( !container )
+      return Wt::cpp17::any();
+
+    for( WWidget *child : container->children() )
+    {
+      WComboBox *combo = dynamic_cast<WComboBox *>( child );
+      if( combo )
+        return Wt::cpp17::any( combo->currentIndex() );
+    }
+    return Wt::cpp17::any();
+  }//editState(...)
+
+
+  virtual void setEditState( WWidget *editor, const Wt::WModelIndex &index,
+                             const Wt::cpp17::any &value ) const override
+  {
+    WContainerWidget *container = dynamic_cast<WContainerWidget *>( editor );
+    if( !container )
+      return;
+
+    const int idx = Wt::cpp17::any_cast<int>( value );
+    for( WWidget *child : container->children() )
+    {
+      WComboBox *combo = dynamic_cast<WComboBox *>( child );
+      if( combo )
+      {
+        combo->setCurrentIndex( idx );
+        return;
+      }
+    }
+  }//setEditState(...)
+
+protected:
+  std::unique_ptr<WWidget> createEditor( const WModelIndex &index, WFlags<ViewItemRenderFlag> flags ) const
+  {
+    auto container = std::make_unique<WContainerWidget>();
+    container->setSelectable( true );
+    //container->setPadding(15, Wt::Right);
+
+    WComboBox *combo = container->addNew<WComboBox>();
+
+    // Find current type from the display data
+    const Wt::cpp17::any d = index.data( ItemDataRole::Display );
+    const WString currentLabel = !d.has_value() ? WString() : Wt::cpp17::any_cast<WString>( d );
+
+    int currentIdx = 0;
+    for( size_t i = 0; i < m_types.size(); ++i )
+    {
+      const WString label = WString::tr( PeakContinuum::offset_type_label_tr( m_types[i] ) );
+      combo->addItem( label );
+      if( label == currentLabel )
+        currentIdx = static_cast<int>( i );
+    }
+
+    combo->setCurrentIndex( currentIdx );
+
+    auto userSelected = make_shared<bool>( false );
+    WContainerWidget *containerRaw = container.get();
+
+    // Close and save on explicit selection change
+    combo->changed().connect( this, [this, containerRaw, userSelected](){
+      (*userSelected) = true;
+      doCloseEditor( containerRaw, true );
+    } );
+
+    // Close without saving on blur (e.g., switching tabs)
+    combo->blurred().connect( this, [this, containerRaw, userSelected](){
+      if( !(*userSelected) )
+        doCloseEditor( containerRaw, false );
+    } );
+
+    return container;
+  }//createEditor(...)
+
+
+  void doCloseEditor( WWidget *editor, bool save ) const
+  {
+    closeEditor().emit( editor, save );
+  }//doCloseEditor(...)
+
+
+  // The continuum types we allow the user to select from in the combo box
+  static const vector<PeakContinuum::OffsetType> m_types;
+};//class ContinuumTypeDelegate
+
+const vector<PeakContinuum::OffsetType> ContinuumTypeDelegate::m_types = {
+  PeakContinuum::Constant,
+  PeakContinuum::Linear,
+  PeakContinuum::Quadratic,
+  PeakContinuum::Cubic,
+  PeakContinuum::FlatStep,
+  PeakContinuum::LinearStep,
+  PeakContinuum::BiLinearStep,
+  PeakContinuum::FlatStepCDF,
+  PeakContinuum::LinearStepCDF,
+  PeakContinuum::BiLinearStepCDF,
+  PeakContinuum::External
+};
+
+
 // See also CopyUrlToClipboard in QrCode.cpp, and CopyFluxDataTextToClipboard in FluxTool.cpp
 //  Note that modern browsers ONLY allow copying 'text/plain' and 'text/html' mime types
 //  to the pasteboard (for security reasons); e.g., using 'text/csv' silently fails.
@@ -408,11 +772,12 @@ WT_DECLARE_WT_MEMBER
 (CopyPeakCsvDataToClipboard, Wt::JavaScriptFunction, "CopyPeakCsvDataToClipboard",
 function( sender, event, dataOwner, dataName )
 {
-  const csvData = $(dataOwner).data(dataName);
-  const htmlData = $(dataOwner).data(dataName + "Html");
+  const elData = dataOwner._isData || {};
+  const csvData = elData[dataName];
+  const htmlData = elData[dataName + "Html"];
   if( !csvData || !htmlData )
   {
-    Wt.emit( $('.specviewer').attr('id'), {name:'miscSignal'},
+    Wt.emit( document.querySelector('.specviewer').id, {name:'miscSignal'},
             'peakCsvCopy-error-No CSV data is available - if this is an error, please report to InterSpec@sandia.gov' );
     return;
   }
@@ -425,12 +790,12 @@ function( sender, event, dataOwner, dataName )
 
     navigator.clipboard.write([clipboardItem]).then(function() {
       console.log( 'Copied peak CSV using ClipboardItem method.' );
-      Wt.emit( $('.specviewer').attr('id'), {name:'miscSignal'},
+      Wt.emit( document.querySelector('.specviewer').id, {name:'miscSignal'},
               'peakCsvCopy-success-Copied peaks CSV data to the pasteboard.' );
     }).catch(function(err) {
       console.warn( 'Failed to copy peak CSV using ClipboardItem method: ', err );
       
-      Wt.emit( $('.specviewer').attr('id'), {name:'miscSignal'},
+      Wt.emit( document.querySelector('.specviewer').id, {name:'miscSignal'},
                   'peakCsvCopy-error-Unable to copy peak CSV info to the pasteboard - sorry.' );
     });
     
@@ -454,7 +819,7 @@ function( sender, event, dataOwner, dataName )
         
     if( didcopy ){
       console.log( 'Copied peak CSV using exec method.' );
-      Wt.emit( $('.specviewer').attr('id'), {name:'miscSignal'}, 'peakCsvCopy-success-Copied CSV data to pasteboard.' );
+      Wt.emit( document.querySelector('.specviewer').id, {name:'miscSignal'}, 'peakCsvCopy-success-Copied CSV data to pasteboard.' );
       return;
     }else{
       console.warn( 'Failed copy as csv to e.clipboardData.setData' );
@@ -468,7 +833,7 @@ function( sender, event, dataOwner, dataName )
     const didCopyHtml = window.clipboardData.setData("text/html", htmlData);  // IE
     if( didCopyTxt && didCopyHtml ){
       console.log( 'Copied peak CSV using window.clipboardData.setData.' );
-      Wt.emit( $('.specviewer').attr('id'), {name:'miscSignal'},
+      Wt.emit( document.querySelector('.specviewer').id, {name:'miscSignal'},
                 'peakCsvCopy-success-Copied CSV data to pasteboard as csv data.' );
       return;
     }else{
@@ -487,18 +852,18 @@ function( sender, event, dataOwner, dataName )
       if( copysuccess )
       {
         console.log( 'Copied peak CSV using document.execCommand("copy").' );
-        Wt.emit( $('.specviewer').attr('id'), {name:'miscSignal'},
+        Wt.emit( document.querySelector('.specviewer').id, {name:'miscSignal'},
                 'peakCsvCopy-success-Copied CSV data to pasteboard as text.' );
         return;
       }else
       {
         console.warn( 'Failed to copy peak CSV using document.execCommand("copy").' );
-        Wt.emit( $('.specviewer').attr('id'), {name:'miscSignal'},
+        Wt.emit( document.querySelector('.specviewer').id, {name:'miscSignal'},
                 'peakCsvCopy-error-Failed to copy CSV data to pasteboard as text.' );
       }
     } catch( ex ) {
       console.warn( 'Caught exception copying peak CSV using document.execCommand("copy").' );
-      Wt.emit( $('.specviewer').attr('id'), {name:'miscSignal'},
+      Wt.emit( document.querySelector('.specviewer').id, {name:'miscSignal'},
               'peakCsvCopy-error-Failed to copy peak CSV info to the pasteboard - sorry.' );
     } finally {
       document.body.removeChild( temparea );
@@ -506,7 +871,7 @@ function( sender, event, dataOwner, dataName )
   }//if( document.queryCommandSupported && document.queryCommandSupported("copy") ) {
   
   console.log( 'Failed all methods to copy peak CSV.' );
-  Wt.emit( $('.specviewer').attr('id'), {name:'miscSignal'},
+  Wt.emit( document.querySelector('.specviewer').id, {name:'miscSignal'},
               'peakCsvCopy-error-Unable to copy peak CSV info to the pasteboard - sorry.' );
 }
 );
@@ -519,9 +884,8 @@ function( sender, event, dataOwner, dataName )
 
 PeakInfoDisplay::PeakInfoDisplay( InterSpec *viewer,
                                   D3SpectrumDisplayDiv *spectrumDisplayDiv,
-                                  PeakModel *peakModel,
-                                  Wt::WContainerWidget *parent )
-  : WContainerWidget( parent ),
+                                  std::shared_ptr<PeakModel> peakModel )
+  : WContainerWidget(),
     m_model( peakModel ),
     m_viewer( viewer ),
     m_spectrumDisplayDiv( spectrumDisplayDiv ),
@@ -531,7 +895,8 @@ PeakInfoDisplay::PeakInfoDisplay( InterSpec *viewer,
     m_searchForPeaks( NULL ),
     m_clearPeaksButton( nullptr ),
     m_nucFromRefButton( nullptr ),
-    m_peakAddRemoveLabel( nullptr )
+    m_peakAddRemoveLabel( nullptr ),
+    m_peakFitDetPrefsGui( nullptr )
 {
   assert( m_spectrumDisplayDiv );
   addStyleClass( "PeakInfoDisplay" );
@@ -561,30 +926,37 @@ void PeakInfoDisplay::confirmRemoveAllPeaks()
     if( !display )
       return;
     
-    SimpleDialog *window = new SimpleDialog( "Erase All Peaks?", "" );
-    WPushButton *yes_button = window->addButton( "Yes" );
-    WPushButton *no_button = window->addButton( "No" );
+    SimpleDialog *window = SimpleDialog::make( "Erase All Peaks?", "" );
+    WPushButton *yes_button = window->addButton( "Yes", WidgetUtils::ButtonRole::Affirm );
+    WPushButton *no_button = window->addButton( "No", WidgetUtils::ButtonRole::Dismiss );
     
-    yes_button->clicked().connect( boost::bind( &PeakInfoDisplay::removeAllPeaks, display ) );
+    yes_button->clicked().connect( display, [display](){ PeakInfoDisplay::removeAllPeaks( display ); } );
   };
   
   make_dialog();
    */
   
   
-  SimpleDialog *window = new SimpleDialog( WString::tr("pid-dialog-peak-erase"), "" );
-  WPushButton *yes_button = window->addButton( WString::tr("Yes") );
-  window->addButton( WString::tr("No") );
+  SimpleDialog *window = SimpleDialog::make( WString::tr("pid-dialog-peak-erase"), "" );
+  WPushButton *yes_button = window->addButton( WString::tr("Yes"), WidgetUtils::ButtonRole::Affirm );
+  window->addButton( WString::tr("No"), WidgetUtils::ButtonRole::Dismiss );
   
-  yes_button->clicked().connect( boost::bind( &PeakInfoDisplay::removeAllPeaks, this ) );
-  
-  
+  yes_button->clicked().connect( this, [this](){ removeAllPeaks(); } );
+
+
   // We'll put an "undo" to close the dialog we just made - we could do a redo, but then making the
   //  undo becomes a bit harder... good enough, I guess
-  auto closerfcn = wApp->bind( boost::bind( &WDialog::done, window, Wt::WDialog::DialogCode::Accepted ) );
   UndoRedoManager *undoManager = m_viewer ? m_viewer->undoRedoManager() : nullptr;
   if( undoManager )
-    undoManager->addUndoRedoStep( closerfcn, nullptr, "Click clear all peaks." );
+  {
+    // Capture an observing_ptr so we don't deref a freed dialog if the user closed it
+    //  (which already deletes via SimpleDialog::startDeleteSelf) before triggering undo.
+    Wt::Core::observing_ptr<SimpleDialog> obsWin = window;
+    undoManager->addUndoRedoStep( [obsWin](){
+      if( obsWin )
+        obsWin->done( Wt::DialogCode::Accepted );
+    }, nullptr, "Click clear all peaks." );
+  }
 }//void confirmRemoveAllPeaks()
 
 
@@ -602,13 +974,13 @@ void PeakInfoDisplay::removeAllPeaks()
   
   auto undo = [orig_peaks](){
     InterSpec *viewer = InterSpec::instance();
-    PeakModel *pmodel = viewer ? viewer->peakModel() : nullptr;
+    const std::shared_ptr<PeakModel> pmodel = viewer ? viewer->peakModel() : nullptr;
     if( pmodel )
       pmodel->setPeaks( orig_peaks );
   };
   auto redo = [](){
     InterSpec *viewer = InterSpec::instance();
-    PeakModel *pmodel = viewer ? viewer->peakModel() : nullptr;
+    const std::shared_ptr<PeakModel> pmodel = viewer ? viewer->peakModel() : nullptr;
     if( pmodel )
       pmodel->removeAllPeaks();
   };
@@ -652,25 +1024,29 @@ void PeakInfoDisplay::copyCsvPeakDataToClient()
   const string no_hdr_html_str = Wt::WWebWidget::jsStringLiteral(no_hdr_html.str(),'\'');
   const string compact_html_str = Wt::WWebWidget::jsStringLiteral(compact_html.str(),'\'');
   
-  doJavaScript( "$(" + jsRef() + ")"
-  ".data('CsvFullData'," + full_csv_str + ")"
-  ".data('CsvFullDataHtml'," + full_html_str + ")"
-  ".data('CsvNoHeaderData'," + no_hdr_csv_str + ")"
-  ".data('CsvNoHeaderDataHtml'," + no_hdr_html_str + ")"
-  ".data('CsvCompactData'," + compact_csv_str + ")"
-  ".data('CsvCompactDataHtml'," + compact_html_str + ");");
+  doJavaScript( "var _el=" + jsRef() + ";"
+  "_el._isData=_el._isData||{};"
+  "_el._isData.CsvFullData=" + full_csv_str + ";"
+  "_el._isData.CsvFullDataHtml=" + full_html_str + ";"
+  "_el._isData.CsvNoHeaderData=" + no_hdr_csv_str + ";"
+  "_el._isData.CsvNoHeaderDataHtml=" + no_hdr_html_str + ";"
+  "_el._isData.CsvCompactData=" + compact_csv_str + ";"
+  "_el._isData.CsvCompactDataHtml=" + compact_html_str + ";");
 }//void copyCsvPeakDataToClient()
 
 
 void PeakInfoDisplay::removeCsvPeakDatafromClient()
 {
   // We'll add a 1-second delay, to make sure everything is copied.
-  doJavaScript( "setTimeout( function(){ $(" + jsRef() + ").data('CsvFullData',null)"
-    ".data('CsvFullDataHtml',null)"
-    ".data('CsvNoHeaderData',null)"
-    ".data('CsvNoHeaderDataHtml',null)"
-    ".data('CsvCompactData',null)"
-    ".data('CsvCompactDataHtml',null); }, 1000 );" );
+  doJavaScript( "setTimeout( function(){ var _el=" + jsRef() + ";"
+    "if(_el&&_el._isData){"
+    "_el._isData.CsvFullData=null;"
+    "_el._isData.CsvFullDataHtml=null;"
+    "_el._isData.CsvNoHeaderData=null;"
+    "_el._isData.CsvNoHeaderDataHtml=null;"
+    "_el._isData.CsvCompactData=null;"
+    "_el._isData.CsvCompactDataHtml=null;}"
+    "}, 1000 );" );
 }//void removeCsvPeakDatafromClient()
 
 
@@ -690,7 +1066,7 @@ void PeakInfoDisplay::handleChartLeftClick( const double energy )
     return;
   
   Wt::WModelIndex index = m_model->indexOfPeak( peak );
-  m_infoView->scrollTo( index, WTreeView::ScrollHint::EnsureVisible );
+  m_infoView->scrollTo( index, Wt::ScrollHint::EnsureVisible );
   m_infoView->select( index );
   
   enablePeakDelete( index );
@@ -739,17 +1115,22 @@ void PeakInfoDisplay::createNewPeak()
   
   const float initialEnergy = 0.5f*(xmin + xmax);
   
-  AddNewPeakDialog *window = new AddNewPeakDialog( initialEnergy, "" );
-  window->finished().connect( boost::bind( &AuxWindow::deleteAuxWindow, window ) );
-  
+  AddNewPeakDialog *window = AuxWindow::make<AddNewPeakDialog>( initialEnergy, "" );
+  window->finished().connect( window, [window](){ AuxWindow::deleteAuxWindow( window ); } );
+
   // We'll make it so "undo" will close the window.
   //  Not implementing "redo", as it will get complicated, and not super useful
   InterSpec *viewer = InterSpec::instance();
   UndoRedoManager *undoManager = viewer ? viewer->undoRedoManager() : nullptr;
   if( undoManager )
   {
-    auto closer = wApp->bind( boost::bind( &AuxWindow::deleteAuxWindow, window ) );
-    undoManager->addUndoRedoStep( closer, nullptr , "Open add peak dialog." );
+    // Capture via observing_ptr so undo is a no-op (rather than a UAF) if the user
+    //  closed the dialog before triggering undo.
+    Wt::Core::observing_ptr<AddNewPeakDialog> obsWin = window;
+    undoManager->addUndoRedoStep( [obsWin](){
+      if( obsWin )
+        AuxWindow::deleteAuxWindow( obsWin.get() );
+    }, nullptr, "Open add peak dialog." );
   }//if( undoManager )
 }//createNewPeak()
 
@@ -788,7 +1169,7 @@ void PeakInfoDisplay::enablePeakDelete( WModelIndex index )
     return;
 
   const WFlags<ItemFlag> flags = m_model->flags( index );
-  if( (flags & Wt::ItemIsSelectable) == Wt::ItemIsSelectable )
+  if( (flags & Wt::ItemFlag::Selectable) == Wt::ItemFlag::Selectable )
   {
     m_deletePeak->enable();
     m_deletePeak->show();
@@ -854,147 +1235,160 @@ void PeakInfoDisplay::init()
 
   const bool showToolTips = UserPreferences::preferenceValue<bool>( "ShowTooltips", m_viewer );
   
-  m_infoLayout = new WGridLayout();
-  setLayout( m_infoLayout );
+  m_infoLayout = setLayout( std::make_unique<WGridLayout>() );
   
   m_infoLayout->setContentsMargins( 0, 0, 0, 0 );
   m_infoLayout->setVerticalSpacing( 0 );
   m_infoLayout->setHorizontalSpacing( 0 );
   
-  m_infoView = new RowStretchTreeView();
+  auto infoViewOwner = std::make_unique<RowStretchTreeView>();
+  m_infoView = infoViewOwner.get();
   m_infoView->addStyleClass( "PeakInfoDisplayTable" );
-  m_infoView->setRootIsDecorated(	false); //makes the tree look like a table! :)
-  
+  m_infoView->setRootIsDecorated( false ); //makes the tree look like a table! :)
+
   m_infoView->setModel( m_model );
 
 //  m_infoView->setRowHeight(28);
 //  m_infoView->setHeaderHeight(28);
   m_infoView->setSortingEnabled( true );
   m_infoView->setAlternatingRowColors( true );
-  m_infoView->setSelectable( true );
-  m_infoView->setSelectionMode( SingleSelection );
+  // Left text-unselectable (the WTreeView default): a drag would highlight text across cells and
+  //  rows; values are copied with the copy/CSV buttons below the table instead.
+  m_infoView->setSelectionMode( SelectionMode::Single );
   
   m_infoView->setColumnHidden( PeakModel::kCandidateIsotopes, true );
   m_infoView->setColumnHidden( PeakModel::kUseForCalibration, true );
   m_infoView->setColumnHidden( PeakModel::kUseForManualRelEff, true );
   m_infoView->setColumnHidden( PeakModel::kUseForShieldingSourceFit, true );
 
-  m_infoView->setEditTriggers( WAbstractItemView::SingleClicked | WAbstractItemView::DoubleClicked );
-  blurred().connect( boost::bind(&RowStretchTreeView::closeEditors, m_infoView, true) );
+  m_infoView->setEditTriggers( EditTrigger::SingleClicked | EditTrigger::DoubleClicked );
+  blurred().connect( this, [this](){ m_infoView->closeEditors( true ); } );
   
-  ItemDelegate *dblDelagate = new ItemDelegate( m_infoView );
+  auto meanDelegate = std::make_shared<MeanDelegate>( m_model.get() );
+  meanDelegate->setTextFormat( "%.2f" );
+  m_infoView->setItemDelegateForColumn( PeakModel::kMean, meanDelegate );
+
+  auto dblDelagate = std::make_shared<ItemDelegate>();
   dblDelagate->setTextFormat( "%.2f" );
-  m_infoView->setItemDelegateForColumn( PeakModel::kMean, dblDelagate );
   m_infoView->setItemDelegateForColumn( PeakModel::kFwhm, dblDelagate );
   m_infoView->setItemDelegateForColumn( PeakModel::kLowerX, dblDelagate );
   m_infoView->setItemDelegateForColumn( PeakModel::kUpperX, dblDelagate );
 
-  dblDelagate = new ItemDelegate( m_infoView );
-  dblDelagate->setTextFormat( "%.0f" );
-  //m_infoView->setItemDelegateForColumn( PeakModel::kAmplitude, dblDelagate ); // We'll actually return a string for peak amplitude
-  m_infoView->setItemDelegateForColumn( PeakModel::kRoiCounts, dblDelagate );
+  auto dblDelagate2 = std::make_shared<ItemDelegate>();
+  dblDelagate2->setTextFormat( "%.0f" );
+  //m_infoView->setItemDelegateForColumn( PeakModel::kAmplitude, dblDelagate2 ); // We'll actually return a string for peak amplitude
+  m_infoView->setItemDelegateForColumn( PeakModel::kRoiCounts, dblDelagate2 );
 
   //tweak column widths
-  m_infoView->setColumnWidth( PeakModel::kMean,       WLength(8, WLength::FontEx) );
-  m_infoView->setColumnWidth( PeakModel::kFwhm,       WLength(9, WLength::FontEx) );
-  m_infoView->setColumnWidth( PeakModel::kAmplitude,  WLength(12, WLength::FontEx) );
-  m_infoView->setColumnWidth( PeakModel::kCps,        WLength(13, WLength::FontEx) );
+  m_infoView->setColumnWidth( PeakModel::kMean,       WLength(8, WLength::Unit::FontEx) );
+  m_infoView->setColumnWidth( PeakModel::kFwhm,       WLength(9, WLength::Unit::FontEx) );
+  m_infoView->setColumnWidth( PeakModel::kAmplitude,  WLength(12, WLength::Unit::FontEx) );
+  m_infoView->setColumnWidth( PeakModel::kCps,        WLength(13, WLength::Unit::FontEx) );
   
   
-  m_infoView->setColumnWidth( PeakModel::kIsotope,    WLength(9, WLength::FontEx) );
-  m_infoView->setColumnWidth( PeakModel::kDifference,    WLength(8, WLength::FontEx) );
+  m_infoView->setColumnWidth( PeakModel::kIsotope,    WLength(9, WLength::Unit::FontEx) );
+  m_infoView->setColumnWidth( PeakModel::kDifference,    WLength(8, WLength::Unit::FontEx) );
   //Note 20131211, wcjohns: closeOnBlur was previoulsy set to false, however
   //  there was a rare crash that happened with the model row was deleted while
   //  the editor was still open.  Hopefully closeOnBlur==true will fix this
   //  (appears to).
   const bool closeOnBlur = true;
-  PhotopeakDelegate *nuclideDelegate = new PhotopeakDelegate( PhotopeakDelegate::NuclideDelegate, closeOnBlur, m_infoView );
+  auto nuclideDelegate = std::make_shared<PhotopeakDelegate>( PhotopeakDelegate::NuclideDelegate, closeOnBlur );
   m_infoView->setItemDelegateForColumn( PeakModel::kIsotope, nuclideDelegate );
 
-  m_infoView->setColumnWidth( PeakModel::kPhotoPeakEnergy, WLength(13 /*18*/, WLength::FontEx) );
-  PhotopeakDelegate *photopeakDelegate = new PhotopeakDelegate( PhotopeakDelegate::GammaEnergyDelegate, closeOnBlur, m_infoView );
+  m_infoView->setColumnWidth( PeakModel::kPhotoPeakEnergy, WLength(13 /*18*/, WLength::Unit::FontEx) );
+  auto photopeakDelegate = std::make_shared<PhotopeakDelegate>( PhotopeakDelegate::GammaEnergyDelegate, closeOnBlur );
   m_infoView->setItemDelegateForColumn( PeakModel::kPhotoPeakEnergy, photopeakDelegate );
 
-  m_infoView->setColumnWidth( PeakModel::kUserLabel,  WLength(9, WLength::FontEx) );
+  m_infoView->setColumnWidth( PeakModel::kUserLabel,  WLength(9, WLength::Unit::FontEx) );
   
 #if( ALLOW_PEAK_COLOR_DELEGATE )
-  m_infoView->setColumnWidth( PeakModel::kPeakLineColor, WLength(6,WLength::FontEx) );
-  ColorDelegate *colorDelegate = new ColorDelegate( m_infoView );
+  m_infoView->setColumnWidth( PeakModel::kPeakLineColor, WLength(6,WLength::Unit::FontEx) );
+  auto colorDelegate = std::make_shared<ColorDelegate>();
   m_infoView->setItemDelegateForColumn( PeakModel::kPeakLineColor, colorDelegate );
 #else
   m_infoView->setColumnHidden( PeakModel::kPeakLineColor, true );
 #endif
   
   m_infoView->setColumnHidden( PeakModel::kHasSkew, true );
-//  m_infoView->setColumnWidth( PeakModel::kHasSkew,    WLength(9, WLength::FontEx) );
+//  m_infoView->setColumnWidth( PeakModel::kHasSkew,    WLength(9, WLength::Unit::FontEx) );
   
   m_infoView->setColumnHidden( PeakModel::kSkewAmount, true );
-//  m_infoView->setColumnWidth( PeakModel::kSkewAmount, WLength(/*10*/13, WLength::FontEx) );
+//  m_infoView->setColumnWidth( PeakModel::kSkewAmount, WLength(/*10*/13, WLength::Unit::FontEx) );
   
   m_infoView->setColumnHidden( PeakModel::kType, true );
-//  m_infoView->setColumnWidth( PeakModel::kType,       WLength(12, WLength::FontEx) );
+//  m_infoView->setColumnWidth( PeakModel::kType,       WLength(12, WLength::Unit::FontEx) );
   
-  m_infoView->setColumnWidth( PeakModel::kLowerX,     WLength(/*11*/12, WLength::FontEx) );
-  m_infoView->setColumnWidth( PeakModel::kUpperX,     WLength(/*11*/12, WLength::FontEx) );
-  m_infoView->setColumnWidth( PeakModel::kRoiCounts,  WLength(8, WLength::FontEx) );
-  m_infoView->setColumnWidth( PeakModel::kContinuumType,  WLength(/*11*/12, WLength::FontEx) );
-//  m_infoView->setColumnWidth( PeakModel::kNumColumns, WLength(6, WLength::FontEx) );
+  m_infoView->setColumnWidth( PeakModel::kLowerX,     WLength(/*11*/12, WLength::Unit::FontEx) );
+  m_infoView->setColumnWidth( PeakModel::kUpperX,     WLength(/*11*/12, WLength::Unit::FontEx) );
+  m_infoView->setColumnWidth( PeakModel::kRoiCounts,  WLength(8, WLength::Unit::FontEx) );
+  m_infoView->setColumnWidth( PeakModel::kContinuumType,  WLength(/*11*/12, WLength::Unit::FontEx) );
+  auto contTypeDelegate = std::make_shared<ContinuumTypeDelegate>();
+  m_infoView->setItemDelegateForColumn( PeakModel::kContinuumType, contTypeDelegate );
+//  m_infoView->setColumnWidth( PeakModel::kNumColumns, WLength(6, WLength::Unit::FontEx) );
 //  m_infoView->setColumnAlignment( PeakModel::kMean, AlignRight );
 
 //  Selection mode seems to have no effect....
 //  m_infoView->setSelectionBehavior( Wt::SelectRows );
 //  m_infoView->setSelectionMode( Wt::SingleSelection );
-  m_infoView->setEditOptions( WAbstractItemView::SingleEditor );
+  m_infoView->setEditOptions( EditOption::SingleEditor );
 
-  //m_infoView->clicked().connect( boost::bind( &PeakInfoDisplay::enablePeakDelete, this,
-  //                                           boost::placeholders::_1 ) );
-  //m_infoView->doubleClicked().connect( boost::bind( &PeakInfoDisplay::enablePeakDelete, this,
-  //                                                 boost::placeholders::_1 ) );
+  //m_infoView->clicked().connect( this, [this]( Wt::WModelIndex index ){ enablePeakDelete( index ); } );
+  //m_infoView->doubleClicked().connect( this, [this]( Wt::WModelIndex index ){ enablePeakDelete( index ); } );
 
   m_infoView->selectionChanged().connect( this, &PeakInfoDisplay::handleSelectionChanged );
-  
-  m_infoLayout->addWidget( m_infoView, 0, 0 );
+
+  m_infoLayout->addWidget( std::move(infoViewOwner), 0, 0 );
   m_infoLayout->setRowStretch( 0, 1 );
-  
+  m_infoLayout->setColumnStretch( 0, 1 );
+
+  // Peak fit detector preferences panel (collapsible, right of table)
+  m_peakFitDetPrefsGui = m_infoLayout->addWidget( std::make_unique<PeakFitDetPrefsGui>( m_viewer, true ), 0, 1 );
+
+  m_viewer->peakFitDetPrefsChanged().connect(
+    m_peakFitDetPrefsGui, &PeakFitDetPrefsGui::handlePrefsChanged );
+  m_viewer->displayedSpectrumChanged().connect(
+    std::bind( [this]( SpecUtils::SpectrumType, std::shared_ptr<SpecMeas>,
+                       std::set<int>, std::vector<std::string> ){
+      m_peakFitDetPrefsGui->handlePrefsChanged();
+    }, std::placeholders::_1, std::placeholders::_2,
+       std::placeholders::_3, std::placeholders::_4 ) );
 
   //Now add buttons to search/clear peaks
-  WContainerWidget *bottomDiv = new WContainerWidget();
+  WContainerWidget *bottomDiv = m_infoLayout->addWidget( std::make_unique<WContainerWidget>(), 1, 0, 1, 2 );
   bottomDiv->addStyleClass( "PeakInfoDisplayBottomDiv" );
-  m_infoLayout->addWidget( bottomDiv, 1, 0 );
 
-  
-  auto helpBtn = new WContainerWidget( bottomDiv );
+  WContainerWidget *helpBtn = bottomDiv->addNew<WContainerWidget>();
   helpBtn->addStyleClass( "Wt-icon ContentHelpBtn PeakInfoHlpBtn" );
-  helpBtn->clicked().connect( boost::bind( &HelpSystem::createHelpWindow, "peak-manager" ) );
-  
-  
-  WContainerWidget *buttonsDiv = new WContainerWidget( bottomDiv );
+  helpBtn->clicked().connect( this, [](){ HelpSystem::createHelpWindow( "peak-manager" ); } );
+
+  WContainerWidget *buttonsDiv = bottomDiv->addNew<WContainerWidget>();
   buttonsDiv->addStyleClass( "PeakInfoDisplayButtonsDiv" );
-  
-  m_searchForPeaks = new WPushButton( WString::tr("pid-search-peaks-btn"), buttonsDiv );
+
+  m_searchForPeaks = buttonsDiv->addNew<WPushButton>( WString::tr("pid-search-peaks-btn") );
   m_searchForPeaks->setIcon( "InterSpec_resources/images/magnifier.png" );
   
   HelpSystem::attachToolTipOn( m_searchForPeaks, WString::tr("pid-tt-search-peaks-btn"),
-                              showToolTips, HelpSystem::ToolTipPosition::Top  );
-  m_searchForPeaks->clicked().connect( boost::bind( &PeakSearchGuiUtils::automated_search_for_peaks, m_viewer, true ) );
+                              showToolTips );
+  m_searchForPeaks->clicked().connect( this, [this](){ PeakSearchGuiUtils::automated_search_for_peaks( m_viewer, true ); } );
 
   
-  m_clearPeaksButton = new WPushButton( WString::tr("pid-clear-peaks-btn"), buttonsDiv );
+  m_clearPeaksButton = buttonsDiv->addNew<WPushButton>( WString::tr("pid-clear-peaks-btn") );
   HelpSystem::attachToolTipOn( m_clearPeaksButton, WString::tr("pid-tt-clear-peaks-btn"),
-                              showToolTips, HelpSystem::ToolTipPosition::Top  );
-  
+                              showToolTips );
+
   //m_clearPeaksButton->setMargin(WLength(2),Wt::Left);
   m_clearPeaksButton->clicked().connect( this, &PeakInfoDisplay::confirmRemoveAllPeaks );
   m_clearPeaksButton->disable();
 
   //"Nuc. from Ref."
-  m_nucFromRefButton = new WPushButton( WString::tr("pid-nuc-from-ref-btn"), buttonsDiv );
+  m_nucFromRefButton = buttonsDiv->addNew<WPushButton>( WString::tr("pid-nuc-from-ref-btn") );
   m_nucFromRefButton->setIcon( "InterSpec_resources/images/assign_white.png" );
   
   //button->setMargin(WLength(2),Wt::Left|Wt::Right);
   HelpSystem::attachToolTipOn( m_nucFromRefButton, WString::tr("pid-tt-nuc-from-ref-btn"),
-                              showToolTips , HelpSystem::ToolTipPosition::Top );
-  m_nucFromRefButton->clicked().connect( boost::bind( &PeakInfoDisplay::assignNuclidesFromRefLines, this ) );
+                              showToolTips );
+  m_nucFromRefButton->clicked().connect( this, [this](){ assignNuclidesFromRefLines(); } );
   m_nucFromRefButton->disable();
   
   auto enableDisableNucRef = [this](){
@@ -1004,28 +1398,28 @@ void PeakInfoDisplay::init()
     //Should check if any reference lines are showing for m_nucFromRefButton as well...
   };
   
-  m_model->dataChanged().connect( std::bind(enableDisableNucRef) );
-  m_model->rowsRemoved().connect( std::bind(enableDisableNucRef) );
-  m_model->rowsInserted().connect( std::bind(enableDisableNucRef) );
-  m_model->layoutChanged().connect( std::bind(enableDisableNucRef) );
+  m_model->dataChanged().connect( this, enableDisableNucRef );
+  m_model->rowsRemoved().connect( this, enableDisableNucRef );
+  m_model->rowsInserted().connect( this, enableDisableNucRef );
+  m_model->layoutChanged().connect( this, enableDisableNucRef );
   
 
   
-  m_peakAddRemoveLabel = new WLabel( WString::tr("pid-peak-label"), buttonsDiv);
+  m_peakAddRemoveLabel = buttonsDiv->addNew<WLabel>( WString::tr("pid-peak-label") );
   m_peakAddRemoveLabel->addStyleClass("buttonSeparator");
-  m_peakAddRemoveLabel->setMargin(WLength(10),Wt::Left);
+  m_peakAddRemoveLabel->setMargin(WLength(10), Wt::Side::Left);
   
   if( m_viewer->isMobile() )
   {
-    WImage *addPeak = new WImage( WLink("InterSpec_resources/images/plus_min_black.svg"), buttonsDiv );
+    WImage *addPeak = buttonsDiv->addNew<WImage>( WLink("InterSpec_resources/images/plus_min_black.svg") );
     addPeak->setAttributeValue( "width", "16" );
     addPeak->setAttributeValue( "height", "16" );
     addPeak->addStyleClass( "WhiteIcon" );
-    addPeak->setMargin( 2, Wt::Left );
-    addPeak->setMargin( 8, Wt::Right );
+    addPeak->setMargin( 2, Wt::Side::Left );
+    addPeak->setMargin( 8, Wt::Side::Right );
     addPeak->clicked().connect( this, &PeakInfoDisplay::createNewPeak );
-    
-    WImage *delPeak = new WImage( WLink("InterSpec_resources/images/minus_min_black.svg"), buttonsDiv );
+
+    WImage *delPeak = buttonsDiv->addNew<WImage>( WLink("InterSpec_resources/images/minus_min_black.svg") );
     delPeak->setAttributeValue( "width", "16" );
     delPeak->setAttributeValue( "height", "16" );
     delPeak->addStyleClass( "WhiteIcon" );
@@ -1034,15 +1428,15 @@ void PeakInfoDisplay::init()
     m_deletePeak->hide();
   }else
   {
-    WPushButton *addPeak = new WPushButton( WString::tr("pid-add-peak-btn"), buttonsDiv );
+    WPushButton *addPeak = buttonsDiv->addNew<WPushButton>( WString::tr("pid-add-peak-btn") );
     HelpSystem::attachToolTipOn( addPeak, WString::tr("pid-tt-add-peak-btn"),
-                                showToolTips, HelpSystem::ToolTipPosition::Top );
+                                showToolTips );
     addPeak->clicked().connect( this, &PeakInfoDisplay::createNewPeak );
     addPeak->setIcon( "InterSpec_resources/images/plus_min_white.svg" );
-    
-    WPushButton *delPeak = new WPushButton( WString::tr("Delete"), buttonsDiv );
+
+    WPushButton *delPeak = buttonsDiv->addNew<WPushButton>( WString::tr("Delete") );
     HelpSystem::attachToolTipOn( delPeak, WString::tr("pid-tt-del-peaks"),
-                                showToolTips, HelpSystem::ToolTipPosition::Top  );
+                                showToolTips );
     delPeak->setHiddenKeepsGeometry( true );
     delPeak->clicked().connect( this, &PeakInfoDisplay::deleteSelectedPeak );
     delPeak->setIcon( "InterSpec_resources/images/minus_min_white.png" );
@@ -1056,10 +1450,11 @@ void PeakInfoDisplay::init()
   set<WAbstractItemDelegate *> uniqueDelegates;
   for( int col = 0; col < m_model->columnCount(); ++col )
   {
-    WAbstractItemDelegate *delegate = m_infoView->itemDelegateForColumn( col );
+    const std::shared_ptr<WAbstractItemDelegate> delegatePtr = m_infoView->itemDelegateForColumn( col );
+    WAbstractItemDelegate *delegate = delegatePtr.get();
     if( delegate && !uniqueDelegates.count(delegate) )
     {
-      delegate->closeEditor().connect( this, &PeakInfoDisplay::disablePeakDelete );
+      delegate->closeEditor().connect( this, [this]( WWidget *, bool ){ disablePeakDelete(); } );
       uniqueDelegates.insert( delegate );
     }
   }//for( int col = 0; col < m_model->columnCount(); ++col )
@@ -1073,29 +1468,35 @@ void PeakInfoDisplay::init()
     hintTxt = WString::tr(key);
   }
   
-  WText *txt = new WText( hintTxt, bottomDiv );
+  WText *txt = bottomDiv->addNew<WText>( hintTxt );
   txt->addStyleClass( "PeakEditHint" );
-  const string show_js( "function(object, event){try{$('#" + txt->id() + "').css('visibility','visible');}catch(e){}}" );
-  const string hide_js( "function(object, event){try{$('#" + txt->id() + "').css('visibility','hidden');}catch(e){}}" );
+  const string show_js( "function(object, event){try{document.getElementById('" + txt->id() + "').style.visibility='visible';}catch(e){}}" );
+  const string hide_js( "function(object, event){try{document.getElementById('" + txt->id() + "').style.visibility='hidden';}catch(e){}}" );
   mouseWentOver().connect( show_js );
   mouseWentOut().connect( hide_js );
   txt->doJavaScript( "(" + hide_js + ")();" );
 
   
-  WContainerWidget *csvDiv = new WContainerWidget( bottomDiv );
+  WContainerWidget *csvDiv = bottomDiv->addNew<WContainerWidget>();
   csvDiv->addStyleClass( "PeakInfoDisplayCsvBtns" );
-  
-  WPushButton *copyButton = new WPushButton( csvDiv );
+
+  WPushButton *copyButton = csvDiv->addNew<WPushButton>();
   copyButton->setIcon( "InterSpec_resources/images/copy_small.svg" );
   copyButton->setStyleClass( "LinkBtn" );
   copyButton->disable();
   HelpSystem::attachToolTipOn( copyButton, WString::tr("pid-tt-csv-copy"), showToolTips );
   WPopupMenu *copyMenu = nullptr;
   if( m_viewer->isMobile() )
-    copyMenu = new WPopupMenu();
-  else
-    copyMenu = new PopupDivMenu( nullptr, PopupDivMenu::MenuType::TransientMenu);
-  copyButton->setMenu( copyMenu );
+  {
+    auto menuOwner = std::make_unique<WPopupMenu>();
+    copyMenu = menuOwner.get();
+    copyButton->setMenu( std::move(menuOwner) );
+  }else
+  {
+    auto menuOwner = std::make_unique<PopupDivMenu>();
+    copyMenu = menuOwner.get();
+    copyButton->setMenu( std::move(menuOwner) );
+  }
   copyButton->clicked().connect( this, &PeakInfoDisplay::copyCsvPeakDataToClient );
   copyMenu->aboutToHide().connect( this, &PeakInfoDisplay::removeCsvPeakDatafromClient );
   
@@ -1121,24 +1522,24 @@ void PeakInfoDisplay::init()
   //HelpSystem::attachToolTipOn( compactCopyMenuItem, WString::tr("pid-tt-csv-export"), showToolTips );
   
   
-  WResource *csv = m_model->peakCsvResource();
+  // The peak CSV download resource is owned by the link/anchor below (the `WLink` co-owns the
+  //  `shared_ptr<WResource>`), not by the model - see the file-local `PeakCsvResource` above.  It
+  //  co-owns the `PeakModel` so the model survives any in-flight request.
+  std::shared_ptr<PeakCsvResource> csv = std::make_shared<PeakCsvResource>( m_model );
 #if( BUILD_AS_OSX_APP || IOS )
-  WAnchor *csvButton = new WAnchor( WLink(csv), csvDiv );
-  csvButton->setTarget( AnchorTarget::TargetNewWindow );
+  WLink csvAnchorLink( csv );
+  csvAnchorLink.setTarget( Wt::LinkTarget::NewWindow );
+  WAnchor *csvButton = csvDiv->addNew<WAnchor>( csvAnchorLink );
   csvButton->setStyleClass( "LinkBtn DownloadLink" );
 #else
-  WPushButton *csvButton = new WPushButton( csvDiv );
+  WPushButton *csvButton = csvDiv->addNew<WPushButton>();
   csvButton->setIcon( "InterSpec_resources/images/download_small.svg" );
-  csvButton->setLink( WLink(csv) );
-  csvButton->setLinkTarget( Wt::TargetNewWindow );
+  {
+    WLink lnk( csv );
+    lnk.setTarget( Wt::LinkTarget::NewWindow );
+    csvButton->setLink( lnk );
+  }
   csvButton->setStyleClass( "LinkBtn DownloadBtn" );
-  
-#if( ANDROID )
-  // Using hacked saving to temporary file in Android, instead of via network download of file.
-  csvButton->clicked().connect( std::bind([csv](){
-    android_download_workaround(csv, "photopeak_ref.csv");
-  }) );
-#endif //ANDROID
 #endif //#if( BUILD_AS_OSX_APP || IOS ) / else
   
   csvButton->setText( WString::tr("CSV") );
@@ -1150,10 +1551,10 @@ void PeakInfoDisplay::init()
     copyButton->setEnabled( enable );
   };
   
-  m_model->dataChanged().connect( std::bind(enableDisableCsv) );
-  m_model->rowsRemoved().connect( std::bind(enableDisableCsv) );
-  m_model->rowsInserted().connect( std::bind(enableDisableCsv) );
-  m_model->layoutChanged().connect( std::bind(enableDisableCsv) );
+  m_model->dataChanged().connect( this, enableDisableCsv );
+  m_model->rowsRemoved().connect( this, enableDisableCsv );
+  m_model->rowsInserted().connect( this, enableDisableCsv );
+  m_model->layoutChanged().connect( this, enableDisableCsv );
   
   HelpSystem::attachToolTipOn( csvButton, WString::tr("pid-tt-csv-export"), showToolTips );
 }//init()

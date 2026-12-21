@@ -25,12 +25,13 @@
 
 #include "rapidxml/rapidxml.hpp"
 
-#include <Wt/WCheckBox>
-#include <Wt/WGroupBox>
-#include <Wt/WLineEdit>
-#include <Wt/WApplication>
-#include <Wt/WStackedWidget>
-#include <Wt/WRegExpValidator>
+#include <Wt/WText.h>
+#include <Wt/WCheckBox.h>
+#include <Wt/WLineEdit.h>
+#include <Wt/WApplication.h>
+#include <Wt/WStackedWidget.h>
+#include <Wt/WRegExpValidator.h>
+#include <Wt/WAbstractItemModel.h>
 
 #include "SpecUtils/StringAlgo.h"
 #include "SpecUtils/RapidXmlUtils.hpp"
@@ -41,22 +42,24 @@
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/SwitchCheckbox.h"
 #include "InterSpec/NativeFloatSpinBox.h"
+#include "InterSpec/GroupBox.h"
 #include "InterSpec/RelEffShieldWidget.h"
+#include "InterSpec/ShieldMaterialSuggestion.h"
 #include "InterSpec/DecayDataBaseServer.h"
 
 using namespace Wt;
 using namespace std;
 
-RelEffShieldWidget::RelEffShieldWidget( ShieldType type, Wt::WContainerWidget *parent)
-  : Wt::WGroupBox( Wt::WString::tr(type == ShieldType::SelfAtten ? "resw-self-atten-title" : "resw-ext-atten-title"), parent),
+RelEffShieldWidget::RelEffShieldWidget( ShieldType type )
+  : GroupBox( WString::tr(type == ShieldType::SelfAtten ? "resw-self-atten-title" : "resw-ext-atten-title") ),
   m_type(type),
-  m_changed( this )
+  m_changed()
 {
   WApplication *app = WApplication::instance();
   InterSpec *interspec = InterSpec::instance();
   if( !interspec || !app )
     throw std::runtime_error( "RelEffShieldWidget: InterSpec instance not found" );
-    
+
   if( interspec )
     interspec->useMessageResourceBundle( "RelEffShieldWidget" );
 
@@ -65,53 +68,49 @@ RelEffShieldWidget::RelEffShieldWidget( ShieldType type, Wt::WContainerWidget *p
 
   addStyleClass("RelEffShieldWidget");
     
-  m_frameSwitch = new SwitchCheckbox( Wt::WString::tr("resw-material-frame-label"), 
-                                    Wt::WString::tr("resw-generic-frame-label"), this );
+  m_frameSwitch = addNew<SwitchCheckbox>( Wt::WString::tr("resw-material-frame-label"),
+                                          Wt::WString::tr("resw-generic-frame-label") );
   m_frameSwitch->checked().connect( this, &RelEffShieldWidget::materialTypeUpdated );
   m_frameSwitch->unChecked().connect( this, &RelEffShieldWidget::materialTypeUpdated );
 
-  m_stackedWidget = new Wt::WStackedWidget( this );
+  m_stackedWidget = addNew<Wt::WStackedWidget>();
 
-  m_materialFrame = new Wt::WContainerWidget();
-  m_stackedWidget->addWidget( m_materialFrame );
+  m_materialFrame = m_stackedWidget->addNew<Wt::WContainerWidget>();
   m_materialFrame->addStyleClass("MaterialFrame");
-  auto materialLabel = new Wt::WLabel( Wt::WString::tr("resw-material-frame-label"), m_materialFrame); //TODO: maybe make `resw-material-frame-label` its own string
+  Wt::WLabel *materialLabel = m_materialFrame->addNew<Wt::WLabel>( Wt::WString::tr("resw-material-frame-label") ); //TODO: maybe make `resw-material-frame-label` its own string
   materialLabel->addStyleClass("GridFirstCol GridFirstRow");
-    
-  m_materialEdit = new Wt::WLineEdit( m_materialFrame );
+
+  m_materialEdit = m_materialFrame->addNew<Wt::WLineEdit>();
   m_materialEdit->addStyleClass("GridSecondCol GridFirstRow");
-  m_materialSuggest = interspec->shieldingSuggester();
-  if( m_materialSuggest )
-    m_materialSuggest->forEdit( m_materialEdit, WSuggestionPopup::Editing | WSuggestionPopup::DropDownIcon );
-  m_materialEdit->changed().connect( this, &RelEffShieldWidget::materialUpdated );  
+  m_materialSuggest = addChild( std::make_unique<ShieldMaterialSuggestion>() );
+  m_materialSuggest->forEdit( m_materialEdit, PopupTrigger::Editing | PopupTrigger::DropDownIcon );
+  m_materialEdit->changed().connect( this, &RelEffShieldWidget::materialUpdated );
   m_materialEdit->enterPressed().connect( this, &RelEffShieldWidget::materialUpdated );
 
-  auto thicknessLabel = new Wt::WLabel( Wt::WString::tr("resw-thickness-label"), m_materialFrame);
+  Wt::WLabel *thicknessLabel = m_materialFrame->addNew<Wt::WLabel>( Wt::WString::tr("resw-thickness-label") );
   thicknessLabel->addStyleClass("GridFirstCol GridSecondRow");
-    
 
-  WRegExpValidator *distValidator = new WRegExpValidator( PhysicalUnits::sm_distanceUncertaintyUnitsOptionalRegex, this );
-  distValidator->setFlags( Wt::MatchCaseInsensitive );
-  m_thicknessEdit = new Wt::WLineEdit( m_materialFrame );
+  const auto distValidator = std::make_shared<WRegExpValidator>( PhysicalUnits::sm_distanceUncertaintyUnitsOptionalRegex );
+  distValidator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
+  m_thicknessEdit = m_materialFrame->addNew<Wt::WLineEdit>();
   m_thicknessEdit->setValidator( distValidator );
   m_thicknessEdit->addStyleClass("GridSecondCol GridSecondRow");
   m_thicknessEdit->changed().connect( this, &RelEffShieldWidget::userUpdated );
   m_thicknessEdit->enterPressed().connect( this, &RelEffShieldWidget::userUpdated );
 
-  m_fitThickness = new Wt::WCheckBox( WString::tr("Fit"), m_materialFrame);
+  m_fitThickness = m_materialFrame->addNew<Wt::WCheckBox>( WString::tr("Fit") );
   m_fitThickness->addStyleClass("GridThirdCol GridSecondRow GridJustifyEnd");
   m_fitThickness->unChecked().connect( this, &RelEffShieldWidget::userUpdated );
   m_fitThickness->checked().connect( this, &RelEffShieldWidget::userUpdated );
   m_fitThickness->setChecked( true );
 
-  m_parametersFrame = new Wt::WContainerWidget();
-  m_stackedWidget->addWidget( m_parametersFrame );
-
+  m_parametersFrame = m_stackedWidget->addNew<Wt::WContainerWidget>();
   m_parametersFrame->addStyleClass("GenericFrame");
-  m_atomicNumberLabel = new Wt::WLabel( Wt::WString::tr("resw-atomic-number-label"), m_parametersFrame);
+
+  m_atomicNumberLabel = m_parametersFrame->addNew<Wt::WLabel>( Wt::WString::tr("resw-atomic-number-label") );
   m_atomicNumberLabel->addStyleClass("AN GridFirstCol GridFirstRow");
-    
-  m_atomicNumber = new NativeFloatSpinBox( m_parametersFrame );
+
+  m_atomicNumber = m_parametersFrame->addNew<NativeFloatSpinBox>();
   m_atomicNumber->setRange( 1.0f, 98.0f ); //dont set single-step, so it wont be invalid for a non-step value
   m_atomicNumber->setWidth( 50 );
   m_atomicNumber->setSpinnerHidden( true );
@@ -119,17 +118,17 @@ RelEffShieldWidget::RelEffShieldWidget( ShieldType type, Wt::WContainerWidget *p
   m_atomicNumber->addStyleClass("AN GridSecondCol GridFirstRow");
   m_atomicNumber->setValue( 26.0f );
   m_atomicNumber->valueChanged().connect( this, &RelEffShieldWidget::userUpdated );
-    
-  m_fitAtomicNumber = new Wt::WCheckBox(WString::tr("Fit"), m_parametersFrame );
+
+  m_fitAtomicNumber = m_parametersFrame->addNew<Wt::WCheckBox>( WString::tr("Fit") );
   m_fitAtomicNumber->addStyleClass("AN GridThirdCol GridFirstRow GridJustifyEnd");
   m_fitAtomicNumber->unChecked().connect( this, &RelEffShieldWidget::userUpdated );
   m_fitAtomicNumber->checked().connect( this, &RelEffShieldWidget::userUpdated );
   m_fitAtomicNumber->setChecked( false );
 
-  m_arealDensityLabel = new Wt::WLabel(WString::tr("resw-areal-density-label"), m_parametersFrame);
+  m_arealDensityLabel = m_parametersFrame->addNew<Wt::WLabel>( WString::tr("resw-areal-density-label") );
   m_arealDensityLabel->addStyleClass("AD GridFirstCol GridSecondRow");
-    
-  m_arealDensity = new NativeFloatSpinBox( m_parametersFrame );
+
+  m_arealDensity = m_parametersFrame->addNew<NativeFloatSpinBox>();
   m_arealDensity->setRange( 0.0f, 500.0f ); //dont set single-step, so it wont be invalid for a non-step value
   m_arealDensity->setWidth( 50 );
   m_arealDensity->setSpinnerHidden( true );
@@ -139,12 +138,23 @@ RelEffShieldWidget::RelEffShieldWidget( ShieldType type, Wt::WContainerWidget *p
   m_arealDensity->setValue( 0.0 );
   m_arealDensity->valueChanged().connect( this, &RelEffShieldWidget::userUpdated );
 
-  m_fitArealDensity = new Wt::WCheckBox(WString::tr("Fit"), m_parametersFrame );
+  m_fitArealDensity = m_parametersFrame->addNew<Wt::WCheckBox>( WString::tr("Fit") );
   m_fitArealDensity->addStyleClass("AD GridThirdCol GridSecondRow GridJustifyEnd");
   m_fitArealDensity->setChecked( false );
   m_fitArealDensity->unChecked().connect( this, &RelEffShieldWidget::userUpdated );
   m_fitArealDensity->checked().connect( this, &RelEffShieldWidget::userUpdated );
   m_fitArealDensity->setChecked( true );
+
+  // Optional "Bias AD" checkbox (RelActCalcAuto physical-model fits only; hidden by default).  Placed on the
+  //  group box itself, so it is shown in both the material and generic frames; RelEffShieldWidget.css positions it
+  //  in the empty space to the left of the material/generic switch, so it doesnt take up its own row (the RelActAuto
+  //  curve options have a fixed height).  Enabled only while the areal density is being fit.
+  m_biasArealDensity = addNew<Wt::WCheckBox>( WString::tr("resw-bias-ad") );
+  m_biasArealDensity->addStyleClass( "RelEffShieldBiasAD" );
+  m_biasArealDensity->setToolTip( WString::tr("resw-bias-ad-tt") );
+  m_biasArealDensity->setHidden( true );
+  m_biasArealDensity->checked().connect( this, &RelEffShieldWidget::userUpdated );
+  m_biasArealDensity->unChecked().connect( this, &RelEffShieldWidget::userUpdated );
 
   m_stackedWidget->setCurrentIndex(0);
 
@@ -154,15 +164,8 @@ RelEffShieldWidget::RelEffShieldWidget( ShieldType type, Wt::WContainerWidget *p
 
 RelEffShieldWidget::~RelEffShieldWidget()
 {
-  InterSpec *interspec = InterSpec::instance();
-  if( !interspec )
-    return;
-    
-  const vector<Wt::WObject *> &kids = interspec->Wt::WObject::children();
-  // kids.size() is usually just 2 or 3, so this isnt that heavy of an operation.
-  auto pos = std::find( begin(kids), end(kids), static_cast<WObject *>(m_materialSuggest) );
-  if( pos != end(kids) )
-    m_materialSuggest->removeEdit( m_materialEdit );
+  // m_materialSuggest is owned by this widget (added via addChild in the
+  //  constructor); Wt's parent destruction handles cleanup.
 }//~RelEffShieldWidget()
 
 
@@ -179,35 +182,32 @@ void RelEffShieldWidget::setMaterialSelected( bool selected )
 }
 
 
-const Material *RelEffShieldWidget::material( const std::string &text, MaterialDB *matDB )
+std::shared_ptr<const Material> RelEffShieldWidget::material( const std::string &text )
 {
+  const std::shared_ptr<const MaterialDB> matDB = MaterialDB::instance();
   assert( matDB );
   if( !matDB )
     return nullptr;
-  
+
   if( text.empty() )
     return nullptr;
-  
+
   try
   {
-    const Material *answer = matDB->material( text );
-    return answer;
+    std::shared_ptr<const Material> answer = matDB->material( text );
+    if( answer )
+      return answer;
   }catch(...)
   {
     //material wasnt in the database
   }
-  
-  //See if 'text' is a chemical formula, if so add it to possible suggestions
+
+  //See if 'text' is a chemical formula, and if so add it to the suggestions so the user
+  //  doesn't have to retype it next time.
   try
   {
     const SandiaDecay::SandiaDecayDataBase *db = DecayDataBaseServer::database();
-    const Material *mat = matDB->parseChemicalFormula( text, db );
-    
-    // Update the material suggestions widget, if we are in an InterSpec
-    InterSpec *interspec = InterSpec::instance();
-    Wt::WSuggestionPopup *suggester = interspec ? interspec->shieldingSuggester() : nullptr;
-    if( suggester )
-      suggester->addSuggestion( mat->name, mat->name );
+    std::shared_ptr<const Material> mat = MaterialDB::materialFromChemicalFormula( text, db );
     return mat;
   }catch(...)
   {
@@ -215,20 +215,24 @@ const Material *RelEffShieldWidget::material( const std::string &text, MaterialD
   }
 
   return nullptr;
-}//const Material *material( const std::string &text )
+}//shared_ptr<const Material> material( const std::string &text )
 
 
-const Material *RelEffShieldWidget::material() const
+std::shared_ptr<const Material> RelEffShieldWidget::material() const
 {
   if( !isMaterialSelected() )
     return nullptr;
-  
-  InterSpec * const viewer = InterSpec::instance();
-  MaterialDB * const matDB = viewer ? viewer->materialDataBase() : nullptr;
-  
+
   const string text = m_materialEdit->text().toUTF8();
-  return material( text, matDB );
-}//const Material *material() const
+  const std::shared_ptr<const Material> mat = material( text );
+
+  // If the user typed a chemical formula, add it to this widget's suggestions so they don't have
+  //  to retype it next time.  addFormulaMaterial() skips empties and de-duplicates.
+  if( mat && m_materialSuggest )
+    m_materialSuggest->addFormulaMaterial( mat->name );
+
+  return mat;
+}//shared_ptr<const Material> material() const
 
 
 Wt::WString RelEffShieldWidget::materialNameTxt() const
@@ -341,14 +345,32 @@ void RelEffShieldWidget::setFitArealDensity(bool fit)
 }
 
 
+void RelEffShieldWidget::setArealDensityBiasVisible( bool visible )
+{
+  m_biasArealDensity->setHidden( !visible );
+}
+
+
+bool RelEffShieldWidget::biasArealDensity() const
+{
+  return m_biasArealDensity->isChecked();
+}
+
+
+void RelEffShieldWidget::setBiasArealDensity( bool bias )
+{
+  m_biasArealDensity->setChecked( bias );
+}
+
+
 bool RelEffShieldWidget::nonEmpty() const
 {
   if( isMaterialSelected() )
   {
-    const Material *mat = material();
+    const std::shared_ptr<const Material> mat = material();
     if( !mat )
       return false;
-    
+
     //if( fitThickness() )
     //  return true;
 
@@ -390,14 +412,19 @@ void RelEffShieldWidget::userUpdated()
   m_arealDensity->setDisabled( m_fitArealDensity->isChecked() );
   m_atomicNumber->setDisabled( m_fitAtomicNumber->isChecked() );
   m_thicknessEdit->setDisabled( m_fitThickness->isChecked() );
- 
+
+  // Biasing the areal density only makes sense while it is being fit (material mode fits thickness, generic
+  //  mode fits AD); grey-out (but keep checked state) otherwise.
+  const bool fitting_ad = isMaterialSelected() ? m_fitThickness->isChecked() : m_fitArealDensity->isChecked();
+  m_biasArealDensity->setEnabled( fitting_ad );
+
   m_changed.emit();
 }
 
 
 void RelEffShieldWidget::materialUpdated()
 { 
-  const Material * const mat = material();
+  const std::shared_ptr<const Material> mat = material();
   std::string name = mat ? mat->name : ""s;
   m_materialEdit->setText( name );
 
@@ -427,6 +454,7 @@ std::unique_ptr<RelEffShieldState> RelEffShieldWidget::state() const
   s->fitAtomicNumber = fitAtomicNumber();
   s->arealDensity = arealDensity();
   s->fitArealDensity = fitArealDensity();
+  s->biasArealDensity = biasArealDensity();
 
   return s;
 }
@@ -456,13 +484,15 @@ void RelEffShieldWidget::setState(const RelEffShieldState& s)
     setThickness(s.thickness);
     setFitThickness(s.fitThickness);
   }
-  
+
+  setBiasArealDensity( s.biasArealDensity );
+
   //materialTypeUpdated(); //Not calling, because we dont want to emit that user changed things
   m_stackedWidget->setCurrentIndex( m_frameSwitch->isChecked() ? 1 : 0 );
 }
 
 
-Wt::Signal<void> &RelEffShieldWidget::changed()
+Wt::Signal<> &RelEffShieldWidget::changed()
 {
   return m_changed;
 }
@@ -490,6 +520,7 @@ void RelEffShieldState::toXml( rapidxml::xml_node<> *node ) const
   root->append_node(allocateNode("fitAtomicNumber", fitAtomicNumber ? "true" : "false"));
   root->append_node(allocateNode("arealDensity", std::to_string(arealDensity).c_str()));
   root->append_node(allocateNode("fitArealDensity", fitArealDensity ? "true" : "false"));
+  root->append_node(allocateNode("biasArealDensity", biasArealDensity ? "true" : "false"));
 
   node->append_node(root);
 }//void RelEffShieldState::toXml(rapidxml::xml_node<>* node)
@@ -526,27 +557,25 @@ void RelEffShieldState::fromXml(const rapidxml::xml_node<>* node)
   
   val = XML_FIRST_NODE(node, "fitArealDensity");
   fitArealDensity = val ? XML_VALUE_ICOMPARE(val, "true") : false;
+
+  val = XML_FIRST_NODE(node, "biasArealDensity");
+  biasArealDensity = val ? XML_VALUE_ICOMPARE(val, "true") : false;
 }//void RelEffShieldState::fromXml(const rapidxml::xml_node<>* node)
 
 
-std::shared_ptr<RelActCalc::PhysicalModelShieldInput> RelEffShieldState::fitInput( MaterialDB *materialDB ) const
+std::shared_ptr<RelActCalc::PhysicalModelShieldInput> RelEffShieldState::fitInput() const
 {
   auto self_atten = std::make_shared<RelActCalc::PhysicalModelShieldInput>();
   if( materialSelected )
   {
-    const Material * const mat = RelEffShieldWidget::material( material, materialDB );
+    const std::shared_ptr<const Material> mat = RelEffShieldWidget::material( material );
     assert( mat );
     if( !mat )
       return nullptr;
-    
+
     self_atten->material = make_shared<Material>( *mat );
     const double distance = PhysicalUnits::stringToDistance(thickness);
     self_atten->areal_density = distance * mat->density;
-    
-    cout << "RelEffShieldState::fitInput: dist=" << distance/PhysicalUnits::cm << " cm, AD="
-    << self_atten->areal_density / PhysicalUnits::g_per_cm2 << " g/cm2, for '" << mat->name << "'"
-    << " wit hdensity " << self_atten->material->density * PhysicalUnits::cm3 / PhysicalUnits::g << " g/cm3."
-    << endl;
     
     // The rest of this scope is more to remind me in the future
     self_atten->fit_atomic_number = false;
@@ -578,7 +607,9 @@ std::shared_ptr<RelActCalc::PhysicalModelShieldInput> RelEffShieldState::fitInpu
       self_atten->upper_fit_areal_density = 0.0;
     }
   }//if( materialSelected ) / else
-  
+
+  self_atten->ad_bias.use = biasArealDensity;
+
   return self_atten;
 }//fitInput()
 
@@ -604,6 +635,7 @@ void RelEffShieldState::setStateFromFitInput( const RelActCalc::PhysicalModelShi
   fitArealDensity = input.fit_areal_density;
   fitAtomicNumber = input.fit_atomic_number;
   fitThickness = input.fit_areal_density;
+  biasArealDensity = input.ad_bias.use;
 }//void setStateFromFitInput( const RelActCalc::PhysicalModelShieldInput &input )
 
 
@@ -616,7 +648,7 @@ std::shared_ptr<RelActCalc::PhysicalModelShieldInput> RelEffShieldWidget::fitInp
   
   if( isMaterialSelected() )
   {
-    const Material * const mat = material();
+    const std::shared_ptr<const Material> mat = material();
     assert( mat );
     if( !mat )
       return nullptr;
@@ -635,7 +667,7 @@ std::shared_ptr<RelActCalc::PhysicalModelShieldInput> RelEffShieldWidget::fitInp
         s->areal_density = thick * s->material->density;
     }else
     {
-      s->areal_density = 1.25*PhysicalUnits::g_per_cm2; //Arbitrary default value, just to make sure it's not zero, btu also not to go wild incase last fit value was big
+      s->areal_density = 1.25*PhysicalUnits::g_per_cm2; //Arbitrary default value, just to make sure it's not zero, but also not to go wild incase last fit value was big
     }
   }else
   {
@@ -653,6 +685,8 @@ std::shared_ptr<RelActCalc::PhysicalModelShieldInput> RelEffShieldWidget::fitInp
     else
       s->areal_density = arealDensity()*PhysicalUnits::g_per_cm2;
   }//if( isMaterialSelected() ) / else
+
+  s->ad_bias.use = biasArealDensity();
 
   return s;
 }//shared_ptr<RelActCalc::PhysicalModelShieldInput> fitInput() const

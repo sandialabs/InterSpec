@@ -1,6 +1,15 @@
 
-body
-{
+/* Attention-flash animation, replaces jQuery fadeIn/fadeOut chain */
+@keyframes interspec-flash {
+  0%, 40%, 80% { opacity: 1; }
+  20%, 60% { opacity: 0; }
+  100% { opacity: 1; }
+}
+.interspec-flash {
+  animation: interspec-flash 0.5s ease;
+}
+
+body {
   /* Get rid of the annoying callout on webkit touch devices */
   -webkit-user-select: none !important;
   -webkit-tap-highlight-color: rgba(0,0,0,0) !important;
@@ -8,29 +17,70 @@ body
 }
 
 .Wt-domRoot, .dialog-layout, .Wt-panel .body, textarea {
-  background-color: var(--interspec-background-color, white);
-  color: var(--interspec-text-color, black);
+  background-color: var(--interspec-background-color);
+  color: var(--interspec-text-color);
 }
+
 
 /* For when the app requests to go fullscreen in our JS. */
+/* On Safari if we out .Wt-domRoot:fullscreen in with the list of the above, it makes the statement
+ fail for some reason, so we'll keep it separate, even though the contents are identical to above.
+ */
+/* The two "mode" tokens from themes/default/default.css: native scrollbars and form controls
+   follow the theme, and the black raster/SVG icons are flipped by dark themes. */
+:root {
+  color-scheme: var(--interspec-color-scheme);
+}
+
+.InvertInDark, .MobileMenuButton {
+  filter: var(--interspec-icon-filter);
+}
+
 .Wt-domRoot:fullscreen {
-  background-color: var(--interspec-background-color, white);
-  color: var(--interspec-text-color, black);
+  background-color: var(--interspec-background-color) !important;
+  color: var(--interspec-text-color);
 }
 
-input
-{
-  /* border-width: 1px; */
+/* `:not(.pm-textarea)` keeps this away from the text annotations on the Leaflet maps. */
+input[type="text"], input[type="number"], textarea:not(.pm-textarea) {
+  background-color: var(--interspec-input-background);
+  color: var(--interspec-text-color);
 }
 
-input[type="text"], input[type="number"], textarea :not(.pm-textarea) {
-  background-color: var(--interspec-input-background, white);
-  color: var(--interspec-text-color, black);
+/* An input that cannot be used.  Wt's validators toggle `Wt-invalid` client-side as the user types
+   (and put the reason in the tooltip); `InputValueError` is what the server sets for text that is
+   well-formed but unusable (see WidgetUtils::setInputValueError) - kept separate so the client-side
+   validation, which only knows the regex, cannot clear it.
+   The `!important`s are deliberate: component rules like `.DrfFormulaForm input[type="text"]` are
+   more specific, and an invalid field must look invalid wherever it is.  Only the background
+   *colour* changes: date edits and spin boxes draw their buttons as a background image. */
+input.Wt-invalid, textarea.Wt-invalid, select.Wt-invalid,
+input.InputValueError, textarea.InputValueError, select.InputValueError {
+  background-color: var(--interspec-error-background) !important;
+  border-color: var(--interspec-error-color) !important;
 }
 
-textarea, select
-{
+/* Anything else Wt-invalid is toggled on by hand (e.g. a table of values) */
+.Wt-invalid:not(input):not(textarea):not(select) {
+  background-color: var(--interspec-error-background);
+}
+
+/* A short message beside or under the input it is about */
+.FieldErrorMsg {
+  color: var(--interspec-error-color);
+  font-size: 90%;
+  white-space: pre-line;
+}
+
+textarea, select {
   outline: none;
+  color: var(--interspec-text-color);
+  background-color: var(--interspec-input-background);
+}
+
+textarea:disabled, select:disabled,
+input[type="text"]:disabled, input[type="number"]:disabled {
+  opacity: 0.4;
 }
 
 /* Align the label with the checkbox. :has only supported in Safari 15.4 (macOS Monterey, 12.3), Chrome 105 (Aug 2022), FF 121. */
@@ -39,48 +89,25 @@ label:has(input[type="checkbox"]) {
   align-items: center;
 }
 
-.specviewer
-{
+.specviewer {
   /* Make none of the elements selectable by default */
   user-select: none;
   -moz-user-select: none;
   -webkit-user-select: none;
 }
 
-.SpectrumChart
-{
-}
-
-
-#qtip-growl-container{
-  position: fixed;
-  top: 10px; right: 10px;
-  z-index: 2000000000; /*super large number, nothing should cover this */
-}
-
-#qtip-growl-container .qtip{
-  position: static;
-  min-height: 0;
-  overflow: hidden;
-  margin: 0 0 5px 0;
-}
-
-/* For electron builds, that dont use native menu, make sure warnings are below titlebar. */
-#qtip-growl-container.belowMenu {
-  top: 35px;
-}
 
 
 .imageBorder {
   padding:1px;
-  border:1px solid #021a40;
+  border:1px solid var(--interspec-outline-color);
 }
 
 .FileUploadCover
 {
   width: 100%;
   height: 100%;
-  background: gray;
+  background: var(--interspec-dialog-cover-color);
   position: fixed; 
   top: 0; 
   left: 0;
@@ -143,7 +170,7 @@ label:has(input[type="checkbox"]) {
 
 .UpDivTxt.disabled
 {
-  color: #B8B8B8;
+  color: var(--interspec-disabled-text-color);
 }
 
 .UpCenterDiv.disabled
@@ -242,7 +269,7 @@ button.Wt-btn.LightButton, .btn-group.LightButton
 {
   font-weight: normal;
   background-color: rgba(0,0,0,0);
-  color: rgb(86,88,90);
+  color: var(--interspec-secondary-text-color);
 }
 
 /* .btn-group is for WSplitButton */
@@ -311,6 +338,7 @@ button.Wt-btn.LightButton, .btn-group.LightButton
   background-repeat: no-repeat;
   background-position: center left;
   height: 16px;
+  filter: var(--interspec-icon-filter);
 }
 
 
@@ -367,60 +395,141 @@ button.Wt-btn.LightButton, .btn-group.LightButton
   display: none;
 }
 
-.modal-footer 
+/* Selector specificity (0,3,0) is needed to beat Wt4's default theme rule
+ * `.Wt-dialog .footer { padding: 4px 6px 4px }`, which applies because Wt4
+ * re-adds the "footer" class to the dialog footer even after AuxWindow sets
+ * the class to just "modal-footer", and Wt's stylesheet is loaded after
+ * InterSpec.css so equal-specificity rules in the Wt theme would win on
+ * source order.  In Wt4 the WDialog's WVBoxLayout also inlines
+ * `height: auto; flex: 1 1 auto;` on the footer, so we use min-height (with
+ * box-sizing: border-box so padding fits inside 45px) to keep the footer the
+ * same height as in Wt3.
+ */
+.AuxWindow.Wt-dialog .modal-footer
 {
   padding-top: 13px;
   padding-left: 10px;
   padding-right: 10px;
-  
+
   margin-bottom: 5px;
   text-align: right;
   white-space:nowrap;
-  /* height: 50px; */
-/*  border: 2px solid green;*/
-/*  background-color: #f5f5f5; */
-  border-top: 1px solid #ddd;
+  height: 45px;
+  min-height: 45px;
+  box-sizing: border-box;
+  /* One hairline, the same weight as every other separator.  There used to be a white inset
+     highlight under it as well (a Bootstrap-era bevel); it was invisible against the light theme
+     but drew a second, bright line on a dark background. */
+  border-top: 1px solid var(--interspec-border-color);
   -webkit-border-radius: 0 0 0px 0px;
      -moz-border-radius: 0 0 0px 0px;
           border-radius: 0 0 0px 0px;
   *zoom: 1;
-  -webkit-box-shadow: inset 0 1px 0 #ffffff;
-     -moz-box-shadow: inset 0 1px 0 #ffffff;
-          box-shadow: inset 0 1px 0 #ffffff;
 }
 
-.modal-footer button,.modal-footer button:hover{
-  margin-right:2px;
-  margin-left:2px;
+
+
+/* ---------------------------------------------------------------------------------------------
+   Shared dialog-footer chrome.
+
+   `DialogFooter` is set from C++ on both AuxWindow's desktop footer and every SimpleDialog footer,
+   so the two dialog families lay their decision buttons out identically.  It is a class of its own
+   rather than an addition to `.AuxWindow .modal-footer` because `.AuxWindow` is only applied when
+   AUX_WINDOW_RE_CENTER_SIZE_ON_WINDOW_CHANGE is set - i.e. never on Android - and because Wt sets
+   none of these properties, so no specificity fight with its own `.Wt-dialog .footer` rule.
+
+   Position comes from `order`, not from the sequence buttons were added in.  That is what lets the
+   platform swap below be a single rule instead of a re-ordering at all ~350 call sites, and it
+   keeps a three-button dialogs middle choice in the middle when the ends swap.
+   --------------------------------------------------------------------------------------------- */
+.DialogFooter
+{
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* A flex container's ::before is itself a flex item.  This one sits between the utility affordances
+   and the decision buttons and eats the free space, so utilities stay left and decisions stay right
+   however many of each a footer holds.  It replaces the `float:left` that AuxWindow::addHelpInFooter
+   used to set, which a flex container ignores.
+
+   One growing item rather than `margin-right:auto` on the help icon: that only pins the FIRST
+   utility, and drags every later one (QR, CSV, export) into the right-hand group with the buttons.
+
+   Utility affordances need no rule at all - `order` defaults to 0, which is ahead of the spacer. */
+.DialogFooter::before
+{
+  content: "";
+  order: 1;
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+/* `gap` above is what separates footer items now, so `.Wt-icon`'s own right margin would double the
+   space after the help icon. */
+.DialogFooter > img.Wt-icon
+{
+  margin-right: 0;
+}
+
+.DialogFooter .DialogBtnDismiss { order: 2; }
+.DialogFooter .DialogBtnNeutral { order: 3; }
+.DialogFooter .DialogBtnAffirm,
+.DialogFooter .DialogBtnDestructive { order: 4; }
+
+/* Windows convention: the affirming action comes first.  Only the two ends swap. */
+.IsWindows .DialogFooter .DialogBtnAffirm,
+.IsWindows .DialogFooter .DialogBtnDestructive { order: 2; }
+.IsWindows .DialogFooter .DialogBtnDismiss     { order: 4; }
+
+/* Keep short labels ("Yes", "No") from collapsing to tiny pills. */
+.DialogBtnAffirm,
+.DialogBtnDismiss,
+.DialogBtnNeutral,
+.DialogBtnDestructive
+{
+  min-width: 72px;
+  padding-left: 12px;
+  padding-right: 12px;
+}
+
+/* Emphasis rings.  color-mix() keeps these tied to the theme tokens - including any colour the user
+   overrode on html:root - instead of hard-coding a blue.  The plain-colour declaration first is the
+   fallback for engines without color-mix(); Safari 16.4, the support floor, has it. */
+.DialogBtnAffirm
+{
+  border-color: var(--interspec-accent-color);
+  box-shadow: 0 0 0 2px var(--interspec-accent-color);
+  box-shadow: 0 0 0 2px color-mix( in srgb, var(--interspec-accent-color) 55%, transparent );
+}
+
+.DialogBtnDestructive,
+.DialogBtnDestructive:hover
+{
+  background-color: var(--interspec-error-color);
+  /* Ink on a solid status colour is the theme background: the error colour is dark in light themes
+     and light in dark ones, so the fixed white button ink would vanish in dark.  See the note in
+     themes/default/default.css. */
+  color: var(--interspec-background-color);
+  border-color: var(--interspec-error-color);
+  box-shadow: 0 0 0 2px var(--interspec-error-color);
+  box-shadow: 0 0 0 2px color-mix( in srgb, var(--interspec-error-color) 55%, transparent );
+}
+
+/* A disabled button must not keep advertising itself as the thing to press. */
+.DialogBtnAffirm[disabled],
+.DialogBtnDestructive[disabled]
+{
+  border-color: var(--interspec-border-color);
+  box-shadow: none;
 }
 
 
 .NeutDetCbItem
 {
-  color: blue;
+  color: var(--interspec-link-color);
 }
-
-
-.DialogClose
-{
-  float: right;
-}
-
-
-.helpPopupMainContainer {
-  opacity:1.0;
-  border: 0px solid black;
-
-}
-
-.helpPopupMainContainer2 {
-  position:relative;
-  opacity:1.0;
-  border: 0px solid black;
-  left:15px;
-  top:-8px;
-}
-
 
 
 .toolTip {
@@ -428,8 +537,8 @@ font-size: 80%;
 opacity:1.0;
 top:-8px;
 left:15px;
-background-color: rgb(253, 255, 218);
-border: 1px solid #73a7f0;
+background-color: var(--interspec-tooltip-background);
+border: 1px solid var(--interspec-tooltip-border-color);
 width: 200px;
 height: 100px;
 border-radius: 4px;
@@ -448,7 +557,7 @@ padding-left:10px;
 
 .UseInfoStack
 {
-  border-left: solid 1px var(--interspec-border-color, #e1e1e1);
+  border-left: solid 1px var(--interspec-border-color);
   margin-left: 5px;
   padding-left: 10px;
 }
@@ -467,7 +576,7 @@ padding-left:10px;
 
 .UseInfoTabsStack
 {
-  border: 1px solid gray;
+  border: 1px solid var(--interspec-outline-color);
   border-top: none;
 }
 
@@ -508,18 +617,44 @@ padding-left:10px;
   padding-right: 5px;
 }
 
+/* The horizontal counterpart of .SideMenu: same "sizing" layer, but lays the items out as a row of
+   tabs instead of a column.  Used by tools that put their nav on top when the display is too narrow
+   for a side menu.
+*/
+ul.HorizontalMenu {
+  font-size: 12px;
+  margin: 0px;
+  padding-top: 5px;
+  padding-left: 1px;
+  padding-right:1px;
+  padding-bottom: 2px;
+  height: 25px;
+  display: block;
+}
+
+ul.HorizontalMenu > li {
+  display: inline;
+  margin-right: 5px;
+
+  font-weight: bold;
+  padding-top: 4px;
+  padding-left: 4px;
+  padding-right: 4px;
+  padding-bottom: 2px;
+  border-radius: 5px;
+}
+
 
 /* For navigation-style menu, we break the CSS into two parts:
- The coloring part: .HeavyNavMenu and .LightNavMenu . These are affected by the color theming (e.g,
-   dark.css has to override).  .HeavyNavMenu is dark buttons and light text in default "light" color
-   theme
+ The coloring part: .HeavyNavMenu and .LightNavMenu . These take every colour from the theme
+   tokens, so light/dark follows the theme with no theme-specific rules.
  The actual layout part: .VerticalNavMenu
- 
+
  */
 
 .HeavyNavMenu li
 {
-  color: #ffffff;
+  color: var(--interspec-button-text-color);
   
   white-space: nowrap;
   overflow: hidden;
@@ -528,22 +663,22 @@ padding-left:10px;
 
 .HeavyNavMenu li.item > a
 {
-  color: white;
+  color: var(--interspec-button-text-color);
 }
 
 .HeavyNavMenu li.itemselected > a
 {
-  color: #E0F5FF;
+  color: var(--interspec-selected-text-color);
 }
 
 .HeavyNavMenu li :hover
 {
-  border-color: #eeeeee #eeeeee #dddddd;
+  border-color: var(--interspec-border-color) var(--interspec-border-color) var(--interspec-border-color);
 }
 
 .HeavyNavMenu li.itemselected
 {
-  background: #C6C6C6;
+  background: var(--interspec-selected-background);
 }
 
 .HeavyNavMenu li.itemselected:hover
@@ -552,19 +687,19 @@ padding-left:10px;
 
 .HeavyNavMenu li.item
 {
-  background: #888888;
+  background: var(--interspec-button-background);
 }
 
 .HeavyNavMenu li.item:hover
 {
-  background: #9B9B9B;
+  background: var(--interspec-button-hover-background);
 }
 
 
 .LightNavMenu li
 {
   /* color: #ffffff; */
-  border: 1px solid var(--interspec-border-color, #e1e1e1);
+  border: 1px solid var(--interspec-border-color);
 }
 
 .LightNavMenu li.item > a
@@ -574,17 +709,17 @@ padding-left:10px;
 
 .LightNavMenu li.itemselected > a
 {
-  color: #E0F5FF;
+  color: var(--interspec-selected-text-color);
 }
 
 .LightNavMenu li :hover
 {
-  border-color: #eeeeee #eeeeee #dddddd;
+  border-color: var(--interspec-border-color) var(--interspec-border-color) var(--interspec-border-color);
 }
 
 .LightNavMenu li.itemselected
 {
-  background: #C6C6C6;
+  background: var(--interspec-selected-background);
 }
 
 .LightNavMenu li.itemselected:hover
@@ -598,7 +733,7 @@ padding-left:10px;
 
 .HeavyNavMenu li.item:hover
 {
-  background: #9B9B9B;
+  background: var(--interspec-button-hover-background);
 }
 
 
@@ -631,24 +766,105 @@ padding-left:10px;
 .VerticalNavMenu a
 {
   cursor: pointer;
+  text-decoration: none;
 }
 
 
 /*fix the menu item links that the SRB CSS messes up*/
+ul.Wt-popupmenu > li > a {
+  text-decoration: none;
+}
+
 ul.Wt-popupmenu > li > a > span > span
-{ 
+{
   font-weight: normal;
-  color: black;
+  color: var(--interspec-text-color);
+}
+
+ul.Wt-popupmenu > li > label > span
+{
+  color: var(--interspec-text-color);
+}
+
+.Wt-suggest a
+{
+  color: var(--interspec-text-color);
+  text-decoration: none;
+}
+
+.Wt-popupmenu .active
+{
+  background-color: var(--interspec-menubar-active-color);
 }
 
 ul.Wt-popupmenu > li.active > a > span > span
 {
- color: #E0F5FF;
+ color: var(--interspec-selected-text-color);
 }
 
-ul.Wt-popupmenu > li > a > span > span:hover
-{
- color: white;
+/* Wt's own widgets: its default theme (wt.css) is light-only, so the pieces that show a colour are
+   re-pointed at the tokens here.  `!important` is only where wt.css or a Wt inline style would
+   otherwise win. */
+.Wt-dialogcover {
+  background: var(--interspec-dialog-cover-color) !important;
+}
+
+.Wt-popup.Wt-outset, ul.Wt-popupmenu {
+  background-color: var(--interspec-popup-background) !important;
+}
+
+ul.Wt-popupmenu > li.Wt-disabled > a > span > span {
+  color: var(--interspec-disabled-text-color) !important;
+}
+
+.Wt-separator {
+  border-top: 1px solid var(--interspec-border-color) !important;
+  border-bottom: 1px solid var(--interspec-background-color) !important;
+}
+
+/* Item views (tables and trees): rows, zebra striping, selection, and headers - including the
+   top-right header corner that Wt styles inline.  Wt paints alternating rows with an inline,
+   light-only stripe image; for tree views (whose rows are elements) that image is dropped and the
+   rows stripe themselves from the tokens instead.  Only views with alternating rows enabled carry
+   that image, so the striping is scoped to them - a top-level <li> holds its entire subtree, so
+   striping a hierarchical tree (e.g., Reference Spectra) would tint whole branches. */
+.Wt-treeview div[style*="stripes/"] {
+  background-image: none !important;
+}
+
+ul.Wt-tv-root > li {
+  color: var(--interspec-text-color);
+  background: var(--interspec-background-color);
+}
+
+.Wt-treeview div[style*="stripes/"] ul.Wt-tv-root > li:nth-child(odd) {
+  background: var(--interspec-alt-row-background);
+}
+
+.Wt-itemview .Wt-selected, .Wt-tree .Wt-selected, ul.Wt-tv-root > li.Wt-selected {
+  background: var(--interspec-selected-background) !important;
+  color: var(--interspec-selected-text-color) !important;
+}
+
+.Wt-itemview .Wt-headerdiv, .Wt-itemview .Wt-headerdiv .Wt-tv-rowc, .Wt-itemview th {
+  background-color: var(--interspec-header-background);
+}
+
+.Wt-itemview > div[style*="top: 0px"][style*="right: 0px"] {
+  background-color: var(--interspec-header-background) !important;
+}
+
+/* Wt's default cell editor (WItemDelegate::createEditor) sizes its <input> to 100% of the cell; with
+   content-box sizing the input's padding and border push it past the cell, which clips it (text sits
+   low, right/bottom borders hidden).  Editors laid out with a WLayout (e.g. PhotopeakDelegate) are not
+   direct children of the cell, and are sized by the layout instead. */
+.Wt-itemview .Wt-tv-c > input[type="text"] {
+  box-sizing: border-box;
+}
+
+/* Link-style buttons carry their icon as an <img>, which dark themes flip. */
+.LinkBtn img, .DownloadBtn img, .UploadBtn img, .MoreInfoBtn img {
+  filter: var(--interspec-icon-filter);
 }
 
 
@@ -745,7 +961,7 @@ ul.Wt-popupmenu > li > a > span > span:hover
 
 .PeakInfoDisplay .PeakEditHint
 {
-  color: gray;
+  color: var(--interspec-fainter-text-color);
   margin-left: 2em;
   font-size: 66%;
   white-space: nowrap;
@@ -760,7 +976,7 @@ ul.Wt-popupmenu > li > a > span > span:hover
   float: right;
   background: none !important;
   border: none !important;
-  color: blue;
+  color: var(--interspec-link-color);
   opacity: 0.7;
 }
 
@@ -782,19 +998,6 @@ button.Wt-btn.LinkBtn.Wt-disabled, button.Wt-btn.LinkBtn.Wt-disabled:hover
   bottom:0px;
 }
 
-.WarningMsg
-{
-  padding: 2px;
-  overflow-x: hidden;
-}
-
-
-
-.FloatLeft, .FloatLeft:hover
-{
-  float:left;
-}
-
 .PreserveLastCalCb
 {
   margin-left: 1.0em;
@@ -802,7 +1005,7 @@ button.Wt-btn.LinkBtn.Wt-disabled, button.Wt-btn.LinkBtn.Wt-disabled:hover
 
 
 
-.AuxWindow-content, .AuxWindow-footer
+.AuxWindow-content
 {
 padding: 0px;
 /*border: 2px solid red;*/
@@ -828,7 +1031,9 @@ padding: 0px;
   width:auto;
   padding: 0px;
   height: 25px;
-  background-color: #5492EE;
+  background-color: var(--interspec-accent-color);
+  /* Solid accent surface, so the ink is the theme background (see themes/default/default.css). */
+  color: var(--interspec-background-color);
 }
 
 .helpIconTitleBar
@@ -839,116 +1044,99 @@ width: 16px;
 height: 16px;
 }
 
-.titlebar
+/* In Wt3 the WDialog children are absolutely positioned, so an explicit height
+ * works; in Wt4 the WDialog wraps its title/body/footer in a WVBoxLayout
+ * (flexbox) that inlines `height: auto; flex: 1 1 auto` on the titlebar,
+ * overriding `height`.  Use min-height so the title bar is at least 25px in
+ * either layout.
+ */
+.titlebar, .Wt-dialog .titlebar
 {
-width:auto;
-padding: 0px;
-height: 25px;
+  width: auto;
+  padding: 0px;
+  height: 25px;
+  min-height: 25px;
+  background: var(--interspec-titlebar-background);
+  color: var(--interspec-button-text-color);
 }
 
-.titlebar:hover
+.titlebar:hover, .Wt-dialog .titlebar:hover
 {
-background-color: #909090;
+  background: var(--interspec-titlebar-hover-background);
 }
 
-
-.CollaseIcon
+/* Wt4's default theme adds `.Wt-hrh2 { background-color: #CCC }` (the horizontal
+ * row-resize handle between the chart and the tool tabs) which Wt3's theme did
+ * not have, making the splitter much more visually prominent than in Wt3.
+ * Restore the Wt3 look by making it transparent so only the centered
+ * splitter-v.png glyph is visible.  Hover still highlights via the theme's
+ * `.Wt-hrh2:hover { background-color: #EEE }` rule.
+ */
+.Wt-hrh2
 {
+  background-color: transparent;
 }
 
-.ExpandIcon
+/* Likewise for the column splitter between the charts and the LLM assistant side panel (see
+ * InterSpec::addLlmSidePanelToLayout); scoped so other tools splitters keep Wt's look.
+ */
+.HasLlmSidePanel > div > .Wt-vrh2
 {
+  background-color: transparent;
 }
 
-.ExpandedDialogfooter
+.HasLlmSidePanel > div > .Wt-vrh2:hover
 {
-  height: 0px; padding: 0; margin: 0;
+  background-color: var(--interspec-hover-background);
 }
 
-.CollapsedDialogFooter
+/* Wt 4.15 (WT-14162, in FlexLayoutImpl) gives every item of a flex layout whose height is auto but
+ * has a maximum - as a WDialog given a maximum size is - `flex-shrink: 0`, where Wt 4.13 let the
+ * stretching item shrink.  So a dialog whose contents are taller than its maximum height spills its
+ * contents (and footer) out of the dialog, instead of scrolling them.  Let the stretching item (the
+ * one without flg="0", which Wt puts on non-stretching items) shrink again.
+ */
+.Wt-dialog > .dialog-layout > :not([flg="0"])
 {
-  height: 10px; padding: 0; margin: 0;
-  background-color: #EEEEEE;
-}
-
-
-.plusimg
-{
-padding: 0;
-margin-left: 0;
-}
-
-.minusimg, .minusimg-disable
-{
-padding: 0;
-margin-left: -7px;
-}
-
-
-.minusimg-disable
-{
-opacity:0.4;
-}
-
-
-.peakinfo
-{
-  display: inline-block;
-  position:absolute;
-  background: #FFFFCC;
-  border:2px solid #444422;
-  padding-left: 5px;
-  padding-right: 3px;
-  padding-top: 3px;
-  padding-bottom: 3px;
-  
-  -moz-border-radius: 5px;
-  -webkit-border-radius: 5px;
-  border-radius: 5px;
-  opacity: 0.85;
+  flex-shrink: 1 !important;
 }
 
 
 .InfoLink
 {
-  color:grey;
+  color:var(--interspec-fainter-text-color);
   text-decoration:underline;
   cursor:pointer;
-  border:1px solid var(--interspec-border-color, #e1e1e1);
-  -moz-border-radius: 5px;
-  -webkit-border-radius: 5px;
-  border-radius: 5px;
+  border: none;
 }
 
 
 button, button:hover,
-  .btn-group  /* WSplitButton spans */
+  .btn-group,  /* WSplitButton spans */
+  .clr-picker button.ColorisBtn  /* Coloris color picker Close/Clear buttons */
 {
   font-weight:bold;
   vertical-align: middle;
-  border:1px solid var(--interspec-border-color, #e1e1e1);
-  color: var(--interspec-button-text-color, white);
-  background-color: var(--interspec-button-background, #888888);
+  border:1px solid var(--interspec-border-color);
+  color: var(--interspec-button-text-color);
+  background-color: var(--interspec-button-background);
   border-radius: 5px;
   height: 23px;
 }
 
-button:hover, .submit:hover {
-  color: #f2f2f2;
+button:hover, .submit:hover, .clr-picker button.ColorisBtn:hover {
+  color: var(--interspec-button-text-color);
   border-style: solid;
-  border:1px solid #e6e6e6;
+  border:1px solid var(--interspec-border-color);
   cursor: pointer;
-  background-color: #737373;
+  background-color: var(--interspec-button-hover-background);
 }
 
 button[disabled]
 {
-  background-color: #999999;
-  color: #aaaaaa;
-  opacity: 0.8;
+  background-color: var(--interspec-disabled-background);
+  color: var(--interspec-disabled-text-color);
   cursor: not-allowed;
-  -webkit-filter: grayscale(100%);
-  filter: grayscale(100%);
 }
 
 button, button:hover {
@@ -961,7 +1149,50 @@ table { margin-bottom:0; }
 
 /* Links use CSS variable for theming */
 a, .InfoLink {
-  color: var(--interspec-link-color, blue);
+  color: var(--interspec-link-color);
+  text-decoration: none;
+}
+
+/* Shared semantic text classes; use these (from C++ too) rather than an inline colour. */
+.ErrorTxt { color: var(--interspec-error-color); }
+.WarnTxt { color: var(--interspec-warning-color); }
+.OkTxt { color: var(--interspec-success-color); }
+.FainterTxt { color: var(--interspec-fainter-text-color); }
+.SecondaryTxt { color: var(--interspec-secondary-text-color); }
+.InfoTxt { color: var(--interspec-link-color); }
+
+/* Opt-in text selection, for values/summaries/messages a user may want to copy; selection is off
+   app-wide (.specviewer, .AuxWindow-content) so click-drags don't highlight unrelated UI.  Put these
+   on the leaf element holding the text - not on a container that also has buttons, or on a drag
+   handle or clickable element.  Must be `text`/`all`, not `auto`: under a user-select:none
+   ancestor `auto` resolves to `none`.  Safari/WKWebView only honours the -webkit- prefixed form. */
+.SelectableTxt {
+  -webkit-user-select: text;
+  user-select: text;
+  cursor: text;
+}
+/* One click selects the whole element; only for a short standalone value (no inputs or links). */
+.SelectAllTxt {
+  -webkit-user-select: all;
+  user-select: all;
+}
+
+/* Peak Manager colour column: the swatch's own colour is inline (it is data), the rest is here. */
+.PeakColorSwatch {
+  margin: 5px;
+  border: 1px solid var(--interspec-outline-color);
+}
+.PeakColorSwatch.HasPicker {
+  margin: 0px;
+  border: none;
+}
+
+/* Non-clickable heading rows in popup menus (e.g. the assigned nuclide atop the suggestions). */
+ul.Wt-popupmenu > li.PopupMenuHeaderItem {
+  background: var(--interspec-header-background);
+}
+ul.Wt-popupmenu > li.PopupMenuHeaderItem > a > span > span {
+  color: var(--interspec-label-color);
 }
 
 /* Light buttons (link-style buttons) use link color */
@@ -969,25 +1200,24 @@ button.Wt-btn.with-label.LightButton,
   button.Wt-btn.dropdown-toggle,
   .btn-group.LightButton
 {
-  color: var(--interspec-link-color, blue);
+  color: var(--interspec-link-color);
 }
 
 /* Label text color */
 .Wt-label {
-  color: var(--interspec-label-color, black);
+  color: var(--interspec-label-color);
 }
 
 /* Tab text */
 .Wt-tabs a {
-  color: var(--interspec-label-color, black);
+  color: var(--interspec-label-color);
 }
 
 /* DevPair headers and similar */
-.DevPairTitle, .DevPairEnergyHeader, .DevPairOffsetHeader, .ReferencePhotopeakDisplay .OtherNucs .OtherNucTypeHeader {
-  color: var(--interspec-label-color, black);
+.DevPairTitle, .ReferencePhotopeakDisplay .OtherNucs .OtherNucTypeHeader {
+  color: var(--interspec-label-color);
 }
 
-a:hover { color:#E88400; border-bottom:none; }
   th, td { border: none; padding: 0; vertical-align: none; text-align: none; }
   
   
@@ -1004,7 +1234,7 @@ a:hover { color:#E88400; border-bottom:none; }
   
   h1
   {
-    color: black;
+    color: var(--interspec-text-color);
     font-size: 2em;
     font-weight: bold;
     margin-bottom:0;
@@ -1044,17 +1274,17 @@ a:hover { color:#E88400; border-bottom:none; }
     text-align: center;
   }
   
-  .clearsessiontxt, .RemoteRidToastButtons > div
+  .clearsessiontxt, .RemoteRidToastButtons > div, .GainMatchToastButtons > div
   {
     padding: 3px;
     padding-top: 4px;
-    border: 1px solid grey;
-    
+    border: 1px solid var(--interspec-outline-color);
+
     cursor: pointer;
     -moz-border-radius: 4px;
     -webkit-border-radius: 4px;
     border-radius: 4px;
-    background-color: #EEEEEE;
+    background-color: var(--interspec-panel-background);
   }
   
   .clearsessiontxt
@@ -1062,15 +1292,29 @@ a:hover { color:#E88400; border-bottom:none; }
     margin-left: auto;
     margin-right: auto;
   }
-  
-  .RemoteRidToastButtons
+
+  .clearsession.FitSrcToastActions
+  {
+    display: flex;
+    gap: 6px;
+  }
+
+  .clearsession.FitSrcToastActions > .clearsessiontxt
+  {
+    flex: 1 1 0;
+    margin: 0;
+    text-align: center;
+  }
+
+  .RemoteRidToastButtons, .GainMatchToastButtons
   {
     padding-top: 7px;
     display: flex;
     flex-flow: row wrap;
+    gap: 6px;
     justify-content: space-evenly;
   }
-  
+
   .RemoteRidToastButtons > div
   {
   }
@@ -1080,8 +1324,9 @@ a:hover { color:#E88400; border-bottom:none; }
    */
   .MenuBar
   {
-    border-bottom: 1px solid grey;
-    background: #FFF;
+    border-bottom: 1px solid var(--interspec-outline-color);
+    background: var(--interspec-menubar-background);
+    color: var(--interspec-text-color) !important;
   }
   
   /* The WebMenuBar CSS class is added to the title bar, for browser-based desktop app sessions (e.g.,
@@ -1114,8 +1359,13 @@ a:hover { color:#E88400; border-bottom:none; }
    */
   .PopupDivMenu
   {
-    background-color: #FAFAFA;
-    border: solid 1px var(--interspec-border-color, #e1e1e1);
+    background-color: var(--interspec-popup-background);
+    border: solid 1px var(--interspec-border-color);
+    /* Keep this a percentage.  Wt's fitToWindow() reads max-height with a pixel parser, so "90%"
+       comes back as 90px and it treats the menu as short.  That is what keeps a sub-menu anchored
+       to the item it belongs to: given the real height it reserves the whole thing, decides the
+       menu cannot fit below, and pins it to the bottom of the window instead - which throws the
+       second and later sub-menus far away from their parent item. */
     max-height: 90%;
     overflow-y: auto;
     /* right click on a peak, then "Change Nuclide" submenu can overflow with a long list, which adding
@@ -1125,16 +1375,35 @@ a:hover { color:#E88400; border-bottom:none; }
      */
     overflow-x: hidden;
   }
-  
+
+  /* Where the browser supports CSS anchor positioning, Wt (>= 4.15) anchors a menu to its button (it
+     then sets position-anchor inline), and a percentage max-height is of the space on the side the
+     menu opens to - so the menu shrinks to fit there, never overflows, and so the browser never
+     flips it to the roomier side (e.g., the LLM assistants menu, when the assistant is a tool tab,
+     opened squashed below its button at the bottom of the window).  Not shrinking below ~15 lines
+     makes it overflow a cramped side, so the browser tries the other side.  (position-try-order:
+     most-height did this in Chrome, but Safari 26.5 still kept the menu on the cramped side.) */
+  .PopupDivMenu[style*="position-anchor"]
+  {
+    max-height: max(90%, min(15em, 90vh));
+  }
+
   /* Add a drop-shadow for the app-level menus. */
   .PopupDivMenu.AppMenu
   {
     box-shadow: 0 5px 5px -3px rgba(0,0,0,.2), 0 8px 10px 1px rgba(0,0,0,.14), 0 3px 14px 2px rgba(0,0,0,.12);
-    
-    /* If vertical scroll-bars show, then sub-menus will be inside the parent
-     (this is due, I think, to positionAtWidget JS function in Wt/src/web/skeleton/Wt.js),
-     so we will just disable vertical scroll-bars, for the moment.
+
+    /* Scroll-bar handling, which is a trade-off forced by Wt.
+     `positionAtWidget` (Wt/src/web/skeleton/Wt.js) walks up from the item a sub-menu belongs to
+     and re-parents the sub-menu into the first ancestor that is actually scrolling, so a menu with
+     a scroll-bar swallows its own sub-menu and the sub-menu then draws on top of it.
+     So: menus that contain a sub-menu keep their overflow hidden, and every other menu (Tools is
+     the tall one) may scroll, which is what makes its last items reachable in a short window.
      */
+  }
+
+  .PopupDivMenu.AppMenu:has(.submenu)
+  {
     overflow-y: hidden;
   }
   
@@ -1162,12 +1431,6 @@ a:hover { color:#E88400; border-bottom:none; }
    }
    */
   
-  .PopupDivMenuItem-disabled
-  {
-    background: none;
-    color: #D2D2D2;
-  }
-  
   .PopupDivMenu li
   {
     padding-top: 4px;
@@ -1181,52 +1444,52 @@ a:hover { color:#E88400; border-bottom:none; }
   }
   
   
-  .PopupMenuParentButton, .PopupMenuParentButton:hover
+  button.Wt-btn.PopupMenuParentButton, button.Wt-btn.PopupMenuParentButton:hover
   {
     height: 23px; /*leave 1 px for WebMenuBar lower border */
     padding: 4px 8px 3px 8px;
     margin:0px 0px;
     font-weight:normal;
-    background: #FFFFFF;
-    color: black;
+    background: var(--interspec-menubar-background);
+    color: var(--interspec-label-color);
     border: none;
     vertical-align: top; /* necessary or else on Safari the titlebar border will be partially overlapped - not entirely sure why*/
     -moz-border-radius: 2px;
     -webkit-border-radius: 2px;
     border-radius: 2px;
-    
+
     -moz-box-shadow: none !important;
     -webkit-box-shadow: none !important;
     box-shadow: none !important;
     outline: none;
   }
-  
-  
-  .PopupMenuParentButton:hover:not(.active)
+
+
+  button.Wt-btn.PopupMenuParentButton:hover:not(.active)
   {
-    background: rgba(128, 128, 128, 0.25);
+    background: var(--interspec-menubar-hover-color);
   }
-  
-  .PopupMenuParentButton.active
+
+  button.Wt-btn.PopupMenuParentButton.active
   {
-    background: rgba(128, 128, 128, 1.0);
-    
+    background: var(--interspec-menubar-active-color);
+
     -moz-box-shadow: none !important;
     -webkit-box-shadow: none !important;
     box-shadow: none !important;
   }
-  
+
   
   .PopupDivMenuWidget.active
   {
-    background-color: #FAFAFA;
-    color: black;
+    background-color: var(--interspec-panel-background);
+    color: var(--interspec-text-color);
   }
   
   
   .NumPeakSelect
   {
-    border:2px solid blue;
+    border:2px solid var(--interspec-link-color);
   }
   
   .RoundMenuIcon, .RoundMenuIcon:hover, button.RoundMenuIcon, button.RoundMenuIcon:hover {
@@ -1280,7 +1543,7 @@ a:hover { color:#E88400; border-bottom:none; }
     -moz-border-radius-bottomleft: 5px;
     border-bottom-right-radius: 5px;
     border-bottom-left-radius: 5px;
-    color:#000000;
+    color:var(--interspec-text-color);
   }
   
   .legend-body
@@ -1310,8 +1573,8 @@ a:hover { color:#E88400; border-bottom:none; }
   
   .legend-title:hover
   {
-    background-color: #909090 !important;
-    border: solid 1px #909090;
+    background-color: var(--interspec-button-background) !important;
+    border: solid 1px var(--interspec-outline-color);
   }
   
   .closeicon-wtdefault
@@ -1354,14 +1617,23 @@ a:hover { color:#E88400; border-bottom:none; }
     padding-right: 1px;
   }
   
+  /* The download icon is a pseudo-element, so dark themes can flip it without touching the text. */
   a.DownloadLink > span
   {
-    background-image: url('../InterSpec_resources/images/download_small.svg');
-    padding-left: 24px;
-    background-repeat: no-repeat;
-    background-position: bottom 0px left 0px;
     display: inline-block;
     margin-top: 5px;
+  }
+
+  a.DownloadLink > span::before
+  {
+    content: "";
+    display: inline-block;
+    width: 16pt;
+    height: 16pt;
+    margin-right: 3px;
+    vertical-align: bottom;
+    background: url('../InterSpec_resources/images/download_small.svg') no-repeat left bottom / 16pt 16pt;
+    filter: var(--interspec-icon-filter);
   }
   
   .loading
@@ -1379,84 +1651,118 @@ a:hover { color:#E88400; border-bottom:none; }
   }
   
   
-  /*
-   This allows buttons and links to work
-   */
-  .TransparentFooter > button, .TransparentFooter > a, .TransparentFooter > img, .TransparentFooter > input
-  {
-    pointer-events:auto;
-    
-  }
   
-  .TransparentFooter
-  {
-    /*    padding: 2px 2px 10px; */
-    margin-bottom: 0;
-    text-align: right;
-    white-space:nowrap;
-    height: 20px;
-    border-top: 1px solid #ddd;
-    
-    pointer-events:none;
-    background:rgba(0,0,0,0.2);
-  }
-  
-  
-  .LoadingIndicator
-  {
-    /* Set the index really high */
-    z-index:2000000000 !important;
-  }
-  .HeaderIcon
-  {
-    /*  position: 3px center;*/
-    padding: 4px;
-    padding-right: 6px;
-    /*  padding-top: 5px;*/
-  }
-  
-  
-  a.LoadSpectrumSaveAsLink
-  {
-    color: #454545;
-  }
-  a.LoadSpectrumSaveAsLink:hover
-  {
-    color: blue;
-  }
+.LoadingIndicator {
+  /* Set the index really high */
+  z-index:2000000000 !important;
+}
+
+.HeaderIcon {
+  padding: 4px;
+  padding-right: 6px;
+}
   
   
   
+  /* The detector selector: the DRF's icon (or a generic one) and its name, outlined like a light
+     button with a chevron, so it reads as a setting that can be changed - clicking it opens
+     Detector Select. */
   .DetectorDisplay
   {
     display: flex;
     flex-direction: row;
     flex-wrap: nowrap;
     align-items: center;
-    align-content: flex-start;
-    gap: 5px;
-    
-    padding: 0px;
-    padding-left: 5px;
-    padding-right: 2px;
+    gap: 6px;
+
+    padding: 0px 4px 0px 7px;
     margin: 0px;
-    font-weight: bold;
-    background: #888888; color: #FFFFFF;
-    border: 1px solid var(--interspec-border-color, #e1e1e1);
+    background: transparent;
+    color: var(--interspec-text-color);
+    /* Halfway between the theme's hairline and its stronger outline: enough to read as a control
+       without standing out; engines without color-mix() get the outline. */
+    border: 1px solid var(--interspec-outline-color);
+    border-color: color-mix( in srgb, var(--interspec-outline-color) 50%, var(--interspec-border-color) );
+    border-radius: 5px;
     cursor: pointer;
     height: 24px;
     white-space: nowrap;
     width: 250px;
   }
-  
+
+  .DetectorDisplay:hover
+  {
+    background: var(--interspec-hover-background);  /* translucent, so it reads on any surface */
+  }
+
+  /* Keyboard focus (it is a role="button" with tabindex="0"); not shown for mouse clicks */
+  .DetectorDisplay:focus-visible
+  {
+    outline: 2px solid var(--interspec-accent-color);
+    outline-offset: 1px;
+  }
+
+  /* The chevron at the right end */
+  .DetectorDisplay::after
+  {
+    content: "";
+    flex: 0 0 auto;
+    margin-left: auto;
+    margin-right: 5px;
+    width: 7px;
+    height: 7px;
+    border-right: 1.5px solid currentColor;
+    border-bottom: 1.5px solid currentColor;
+    transform: translateY(-2px) rotate(45deg);
+    opacity: 0.7;
+  }
+
   .DetectorDisplay .DetName
   {
     display: inline-block;
     white-space: nowrap;
     text-overflow: ellipsis;
     overflow: hidden;
+    font-weight: 500;
   }
-  
+
+  .DetectorDisplay .DetName.DetNone
+  {
+    font-weight: normal;
+    color: var(--interspec-secondary-text-color);
+  }
+
+  /* A DRF's own icon (DrfAppearance::icon_html): its SVG masks the text colour, so the silhouette
+     follows the theme; the size and mask image are set inline. */
+  .DrfIcon
+  {
+    display: inline-block;
+    flex-shrink: 0;
+    vertical-align: middle;
+    background-color: currentColor;
+    -webkit-mask-repeat: no-repeat;
+    mask-repeat: no-repeat;
+    -webkit-mask-position: center;
+    mask-position: center;
+    -webkit-mask-size: contain;
+    mask-size: contain;
+  }
+
+  .DetectorDisplay .DrfIconHolder
+  {
+    display: inline-flex;
+    align-items: center;
+  }
+
+  /* The generic detector, for a DRF without an icon of its own: drawn the same way. */
+  .DrfIcon.DrfIconGeneric
+  {
+    width: 27px;
+    height: 15px;
+    -webkit-mask-image: url(images/detector_generic.svg);
+    mask-image: url(images/detector_generic.svg);
+  }
+
   
   .UseInstructionHeader
   {
@@ -1468,23 +1774,43 @@ a:hover { color:#E88400; border-bottom:none; }
   
   .UseInstructionSection
   {
-    border: solid 1px grey;
+    border: solid 1px var(--interspec-outline-color);
     margin-bottom:10px;
   }
   
   
-  .qtip-grey
+  /* Tooltip styling - overrides Wt default .Wt-tooltip.
+     Wt's ToolTip.js (positionToolTip()) ends by setting an inline max-width equal to the
+     space between the mouse and the window edge, which - together with Wt's
+     `width: fit-content` - lets a tooltip stretch most of the way across the screen.  An
+     inline style beats a plain stylesheet rule, so `!important` is what actually keeps our
+     cap.  Positioning is unaffected: ToolTip.js measures offsetWidth after this rule applies.
+   */
+  .Wt-tooltip
   {
-    background-color: rgba(255, 255, 255, 0.96);
-    border-color: rgba(182, 182, 182, 0.7);
-    color: rgb(187, 187, 187)
+    max-width: min( 360px, calc(100vw - 40px) ) !important;
+    overflow-wrap: break-word; /* dont let a long file path or URL blow past the cap */
+    overflow-x: auto;          /* wt.css already sets overflow-y: auto */
+    font-size: 10.5px;
+    line-height: 14px;
+    background-color: var(--interspec-tooltip-background);
+    border: 1px solid var(--interspec-tooltip-border-color);
+    border-radius: 5px;
+    box-shadow: 1px 1px 3px 1px rgba(0, 0, 0, 0.15);
+    padding: 5px 9px;
+    color: var(--interspec-tooltip-text-color);
+    z-index: 200000;
   }
-  
-  .qtip-titlebar
+
+  /* The rel.-eff. equation-form tooltips lay their formulas out in a table that cannot wrap;
+     give those the room they need, still clamped to the window.  Browsers without :has()
+     support fall back to the cap above, plus the horizontal scroll.
+   */
+  .Wt-tooltip:has(table)
   {
-    background-color:#B0DE78
+    max-width: min( 760px, calc(100vw - 40px) ) !important;
   }
-  
+
   /* Customize WTabWidget to look a little more modern/flat */
   br.Wt-tabs-clear
   {
@@ -1505,7 +1831,7 @@ a:hover { color:#E88400; border-bottom:none; }
     list-style: none;
     list-style-type: none;
     background: none;
-    border-bottom: 1px solid rgba(136, 136, 136, 1);
+    border-bottom: 1px solid var(--interspec-border-color);
     overflow: visible; /* necessary - took a few hours to figure this out. */
   }
   
@@ -1535,15 +1861,15 @@ a:hover { color:#E88400; border-bottom:none; }
   
   .Wt-tabs .itemselected a, .Wt-tabs .itemselected a:hover {
     background-position: 0%;
-    /* If the parent background isnt white, then the below will have a white line in it... TODO: fix */
-    border-color: grey grey white grey;
+    /* Mask the tab bar's bottom border using the current theme background. */
+    border-color: grey grey var(--interspec-background-color) grey;
     background-color: inherit;
   }
   
   
-  .Wt-popup .Wt-tabs .itemselected a, .Wt-tabs .itemselected a:hover {
-    /* Fix for the white-line when in a AuxWindow */
-    border-color: grey grey #EEEEEE grey;
+  .Wt-popup .Wt-tabs .itemselected a, .Wt-popup .Wt-tabs .itemselected a:hover {
+    /* Keep selected tabs open to their contents in an AuxWindow. */
+    border-color: grey grey var(--interspec-background-color) grey;
   }
   
   .Wt-tabs a {
@@ -1551,7 +1877,8 @@ a:hover { color:#E88400; border-bottom:none; }
     background: none;
     white-space: nowrap;
     padding: 6px 9px 4px;
-    color: var(--interspec-text-color, black);
+    color: var(--interspec-text-color);
+    text-decoration: none;
     border: 1px solid transparent;
     -moz-border-top-left-radius: .25rem;
     -webkit-border-top-left-radius: .25rem;
@@ -1574,12 +1901,12 @@ a:hover { color:#E88400; border-bottom:none; }
   
   .Wt-tabs .itemselected a:focus, .Wt-tabs .itemselected a:hover {
     /* Get rid of line on selected tab when you mouse over it */
-    border-bottom: 1px solid white;
+    border-bottom: 1px solid var(--interspec-background-color);
   }
   
   .Wt-popup .Wt-tabs .itemselected a:focus, .Wt-popup .Wt-tabs .itemselected a:hover {
     /* For AuxWindow, get rid of line on selected tab when you mouse over it */
-    border-bottom: 1px solid #EEEEEE;
+    border-bottom: 1px solid var(--interspec-background-color);
   }
   
   .Wt-tabs .Wt-closable a {
@@ -1624,18 +1951,18 @@ a:hover { color:#E88400; border-bottom:none; }
   
   
   .FloatInput:invalid {
-    background-color: pink;
+    background-color: var(--interspec-error-background);
   }
   
   
   .ToolTabSection
   {
-    border: 2px solid var(--interspec-border-color, #e1e1e1);
+    border: 2px solid var(--interspec-border-color);
   }
 
   .ToolTabTitledColumn
   {
-    border-right: 1px solid var(--interspec-border-color, #e1e1e1);
+    border-right: 1px solid var(--interspec-border-color);
     padding-bottom: 3px;
   }
 
@@ -1658,7 +1985,7 @@ a:hover { color:#E88400; border-bottom:none; }
     padding-left: 3px;
     padding-right: 3px;
     margin-bottom: 2px;
-    border-bottom: 1px solid var(--interspec-border-color, #e1e1e1);
+    border-bottom: 1px solid var(--interspec-border-color);
   }
   
   .IsPhone.Portrait .ToolTabTitledColumn .ToolTabColumnTitle {
@@ -1678,10 +2005,8 @@ a:hover { color:#E88400; border-bottom:none; }
     padding-right: 20px;
   }
   
-  .CurrentLanguage
-  {
-    /* TODO: style and make selector more specific */
-    color: red;
+  ul.Wt-popupmenu > li.CurrentLanguage > a > span > span {
+    font-weight: bold;
   }
 
 .CbNoLineBreak
@@ -1699,6 +2024,14 @@ a:hover { color:#E88400; border-bottom:none; }
   padding-right: 5px;
 }
 
+/* When a suggestion popup is reparented into a tree-view scroll box (e.g. the Peak Manager nuclide
+   column), Wt's `.Wt-treeview ul { padding-left: 20px }` rule out-specifies `.Wt-suggest` and
+   over-indents the items.  Restore the intended small padding for the popup's own list. */
+.Wt-treeview ul.Wt-suggest
+{
+  padding-left: 5px;
+}
+
 /* Style nuclide suggestion popup list items to be wider and full-width for easier clicking */
 .Wt-suggest.nuclide-suggest
 {
@@ -1712,4 +2045,65 @@ a:hover { color:#E88400; border-bottom:none; }
   min-width: 80px;
   width: 100%;
   box-sizing: border-box; /* Include padding in width calculation */
+}
+
+/* "Store As..." dialog (InterSpec::stateSaveAs); laid out with CSS, so it grows when the list of other files shows */
+.StoreStateAs
+{
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.StoreStateAsFields
+{
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 6px 8px;
+  align-items: baseline;
+}
+
+.StoreStateAsFields > input,
+.StoreStateAsFields > textarea
+{
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.StoreStateAsFields > textarea
+{
+  min-height: 4.5em;
+  resize: vertical;
+}
+
+.StoreStateAsMsg
+{
+  text-align: center;
+}
+
+/* The other open (not displayed) files the user may also save with the state */
+.StoreOtherFiles
+{
+  margin-left: 20px;
+}
+
+.StoreOtherFilesBtns
+{
+  display: flex;
+  gap: 12px;
+  margin-bottom: 3px;
+}
+
+.StoreOtherFilesBtns button.LinkBtn
+{
+  float: none;  /* .LinkBtn sets float:right, which doesnt apply in a flex row anyway */
+}
+
+.StoreOtherFilesList
+{
+  max-height: 35vh;
+  overflow-y: auto;
+  padding: 3px 5px;
+  border: 1px solid var(--interspec-border-color);
+  border-radius: 3px;
 }

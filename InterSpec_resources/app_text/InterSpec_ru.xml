@@ -16,7 +16,8 @@
   <message id="Apply">Применить</message>
   <message id="Accept">Принять</message>
   <message id="Okay">ОК</message>
-  <message id="Foreground">Фон</message>
+  <message id="Reject">Отклонить</message>
+  <message id="Foreground">Основной</message>
   <message id="Background">Фон</message>
   <message id="Secondary">Вторичный</message>
   <message id="second-foreground">Второй основной</message>
@@ -56,7 +57,6 @@
   <message id="Title">Заголовок</message>
   <message id="Fit">Подгонка</message>
   <message id="Use">Использовать</message>
-  <message id="Energy">Энергия</message>
   <message id="Mean">Среднее</message>
   <message id="FWHM">FWHM</message>
   <message id="Amp.">Ампл.</message>
@@ -83,6 +83,7 @@
   <message id="x-ray">рентген</message>
   <message id="Live Time">Живое время</message>
   <message id="Real Time">Реальное время</message>
+  <message id="Speed">Скорость</message>
   <message id="Geometry">Геометрия</message>
   <message id="Load">Загрузить</message>
   <message id="Mass">Масса</message>
@@ -93,7 +94,6 @@
   <message id="Min.">Мин.</message>
   <message id="Max.">Макс.</message>
   <message id="QR Code">QR-код</message>
-  <message id="Accept">Принять</message>
   <message id="Dose">Доза</message>
   <message id="Shielding">Экранирование</message>
   <message id="app-qr-err">Ошибка создания QR-кода: {1}</message>
@@ -158,7 +158,7 @@
   <message id="window-title-select-det-eff-fcn">Выбор функции отклика детектора</message>
   <message id="window-title-add-fwhm">Добавить FWHM к функции отклика детектора</message>
   <message id="window-title-create-drf">Создать функцию отклика детектора</message>
-  <message id="window-title-file-parameters">Параметры файла</message>
+  <message id="window-title-file-meta-info">Метаинформация файла</message>
   <message id="window-title-energy-range-sum">Сумма по диапазону энергий</message>
   <message id="window-title-external-rid">Внешний RID</message>
   <message id="window-title-license-credit">Отказы от ответственности, лицензии, авторы и контакты</message>
@@ -264,6 +264,14 @@
   <message id="app-mi-view-compact-x">Компактная ось X</message>
   <message id="app-mi-view-normal-x">Обычная ось X</message>
   <message id="app-mi-view-show-leg">Показать легенду спектра</message>
+  <message id="app-mi-view-leg-titles">Легенда: названия спектров</message>
+  <message id="app-mi-view-leg-types">Легенда: основной/фон</message>
+  <message id="app-mi-view-leg-compact">Компактная легенда</message>
+  <message id="app-mi-view-leg-full">Подробная легенда</message>
+  <message id="legend-tt-title">Название: {1}</message>
+  <message id="legend-tt-file">Файл: {1}</message>
+  <message id="legend-tt-samples">Образцы: {1}</message>
+  <message id="legend-tt-dets">Детекторы: {1}</message>
   <message id="app-mi-view-show-slider">Показать ползунок энергии</message>
   <message id="app-mi-view-hide-slider">Скрыть ползунок энергии</message>
   <message id="app-mi-view-show-scaler">Показать масштабировщики оси Y</message>
@@ -279,6 +287,8 @@
   <message id="app-mi-tt-view-rid">Показывает результаты ID-анализа детектора, включённые в файл спектра.</message>
   <message id="app-mi-view-img">Показать изображения</message>
   <message id="app-mi-tt-view-img">Показывает изображения, включённые в файл спектра.</message>
+  <message id="app-mi-view-file-meta">Метаинформация файла</message>
+  <message id="app-mi-tt-view-file-meta">Просмотр метаинформации файла спектра (прибор, время измерения, координаты, примечания, предупреждения при чтении и результаты идентификации прибора) с возможностью её редактирования.</message>
   <message id="app-mi-view-feature-markers">Маркеры особенностей...</message>
   <message id="app-mi-view-hide-feature-markers">Скрыть маркеры особенностей</message>
   <message id="app-mi-view-enable-dynamic-ref-lines">Показать динамические референсные линии</message>
@@ -299,8 +309,8 @@
   <message id="app-mi-view-lbl-nuc-en">Показать энергии нуклидов</message>
 
   <!-- The Detectors sub-menu under View -->
-  <message id="app-mi-det-no-name">Дет. {1} ({2})</message>
-  <message id="app-mi-det-with-name">Дет. {1}</message>
+  <message id="app-mi-det-no-name">Дет. {1}</message>
+  <message id="app-mi-det-with-name">Дет. {1} ({2})</message>
 
   
   <!-- Items in the "Tools" menu -->
@@ -342,8 +352,6 @@
   <message id="app-mi-tt-tools-select-drf">Позволяет пользователю изменить функцию отклика детектора.</message>
   <message id="app-mi-tools-make-drf">Создать отклик детектора</message>
   <message id="app-mi-tt-tools-make-drf">Создать функцию отклика детектора из данных характеризации.</message>
-  <message id="app-mi-tools-file-par">Параметры файла</message>
-  <message id="app-mi-tt-tools-file-par">Позволяет пользователю просматривать/редактировать параметры файла. Если приложение не может выполнить расчёт активности, используйте этот инструмент для предоставления параметров, которые исходный файл не предоставил; <code>InterSpec</code> нуждается во всех параметрах для расчёта активности.</message>
   <message id="app-mi-tools-en-sum">Сумма по диапазону энергий</message>
   <message id="app-mi-tt-tools-en-sum">Суммирует количество гамма-лучей в области интереса (ROI). Также доступно щелчком левой кнопкой и перетаскиванием по ROI, удерживая клавиши <kbd><b>ALT</b></kbd> и <kbd><b>SHIFT</b></kbd>.</message>
   <message id="app-mi-tools-query">Инструмент поиска файлов</message>
@@ -365,6 +373,7 @@
   <message id="app-mi-help-pref-show-tt"> Показывать подсказки</message>
   <message id="app-mi-help-pref-prop-peak"> Спрашивать о распространении пиков</message>
   <message id="app-mi-help-pref-preserve-ene-cal"> Спрашивать о сохранении калибр. энергии.</message>
+  <message id="app-mi-help-pref-auto-accept-fit-sources"> Автоматически принимать результаты подгонки</message>
   <message id="app-mi-help-pref-disp-bq"> Отображать в беккерелях</message>
   <message id="app-mi-help-pref-def-drfs"> Использовать DRF по умолчанию</message>
   <message id="app-mi-help-pref-desktop"> Интерфейс рабочего стола</message>
@@ -393,6 +402,7 @@
     нового файла отличается от старого файла, спрашивать, следует ли применить калибровку энергии старого файла
     к новому файлу.
   </message>
+  <message id="app-mi-tt-help-pref-auto-accept-fit-sources">При подгонке пиков из опорных линий фотопика автоматически добавлять подогнанные пики без показа диалога подтверждения.</message>
   <message id="app-mi-tt-help-pref-disp-bq">Отображать активность в единицах беккереля, а не кюри.</message>
   <message id="app-mi-tt-help-def-drfs">При загрузке спектра, и если вы ранее не
     связывали функцию отклика детектора с моделью
@@ -487,6 +497,9 @@
   <message id="pct-flat-step">Плоская ступень</message>
   <message id="pct-linear-step">Линейная ступень</message>
   <message id="pct-bilinear-step">Билинейная ступень</message>
+  <message id="pct-flat-step-cdf">Flat Step (CDF)</message>
+  <message id="pct-linear-step-cdf">Linear Step (CDF)</message>
+  <message id="pct-bilinear-step-cdf">Билинейная ступень (CDF)</message>
   <message id="pct-global">Глобальный конт.</message>
 
   <!-- populateNuclideSelects() in PeakSearchGuiUtils.cpp -->
@@ -582,8 +595,6 @@
 
   <!-- The detector display.  Defined here so we dont have to load a whole new XML file for just these few entries. -->
   <message id="app-tt-det-disp">Текущий выбранный детектор. Щёлкните для выбора другого детектора или изменения этого.</message>
-  <message id="app-det-select-txt">щёлкните для выбора</message>
-  <message id="app-det-select-txt-mobile">коснитесь для выбора</message>
   <message id="app-default-manual-det-name">Пользовательский детектор</message>
 
 
@@ -600,6 +611,8 @@
   <message id="lang-de">Deutsch</message>
   <message id="lang-ja">日本語</message>
   <message id="lang-zh">中文</message>
+  <message id="lang-hi">हिन्दी</message>
+  <message id="lang-bn">বাংলা</message>
   <message id="lang-pt">Português</message>
   <message id="lang-ru">Русский</message>
   <message id="lang-it">Italiano</message>
@@ -607,6 +620,8 @@
   <message id="lang-vi">Tiếng Việt</message>
   <message id="lang-tr">Türkçe</message>
   <message id="lang-ar">العربية</message>
+  <message id="lang-hu">Magyar</message>
+  <message id="lang-id">Bahasa Indonesia</message>
 
 
   <!-- An incomplete list of possible countries - mapping the two letter code we receive as part of
@@ -623,6 +638,9 @@
   <message id="country-JP">日本</message>
   <message id="country-CN">中国</message>
   <message id="country-TW">台灣</message>
+  <message id="country-IN">भारत</message>
+  <message id="country-BD">বাংলাদেশ</message>
+  <message id="country-ID">Indonesia</message>
   <message id="country-BR">Brasil</message>
   <message id="country-PT">Portugal</message>
   <message id="country-RU">Россия</message>

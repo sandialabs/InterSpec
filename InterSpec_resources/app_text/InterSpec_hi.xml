@@ -16,6 +16,7 @@
   <message id="Apply">लागू करें</message>
   <message id="Accept">स्वीकार करें</message>
   <message id="Okay">ठीक है</message>
+  <message id="Reject">अस्वीकार</message>
   <message id="Foreground">अग्रभूमि</message>
   <message id="Background">पृष्ठभूमि</message>
   <message id="Secondary">द्वितीयक</message>
@@ -82,6 +83,7 @@
   <message id="x-ray">x-ray</message>
   <message id="Live Time">लाइव समय</message>
   <message id="Real Time">वास्तविक समय</message>
+  <message id="Speed">गति</message>
   <message id="Geometry">ज्यामिति</message>
   <message id="Load">लोड करें</message>
   <message id="Mass">द्रव्यमान</message>
@@ -156,7 +158,7 @@
   <message id="window-title-select-det-eff-fcn">डिटेक्टर प्रतिक्रिया फ़ंक्शन चयन</message>
   <message id="window-title-add-fwhm">डिटेक्टर प्रतिक्रिया फ़ंक्शन में FWHM जोड़ें</message>
   <message id="window-title-create-drf">डिटेक्टर प्रतिक्रिया फ़ंक्शन बनाएं</message>
-  <message id="window-title-file-parameters">फ़ाइल पैरामीटर</message>
+  <message id="window-title-file-meta-info">फ़ाइल मेटा-जानकारी</message>
   <message id="window-title-energy-range-sum">ऊर्जा सीमा योग</message>
   <message id="window-title-external-rid">बाहरी RID</message>
   <message id="window-title-license-credit">अस्वीकरण, लाइसेंस, क्रेडिट और संपर्क</message>
@@ -262,6 +264,14 @@
   <message id="app-mi-view-compact-x">संक्षिप्त X-अक्ष</message>
   <message id="app-mi-view-normal-x">सामान्य X-अक्ष</message>
   <message id="app-mi-view-show-leg">स्पेक्ट्रम लीजेंड दिखाएं</message>
+  <message id="app-mi-view-leg-titles">लीजेंड: स्पेक्ट्रम शीर्षक दिखाएं</message>
+  <message id="app-mi-view-leg-types">लीजेंड: अग्रभूमि/पृष्ठभूमि दिखाएं</message>
+  <message id="app-mi-view-leg-compact">संक्षिप्त लीजेंड</message>
+  <message id="app-mi-view-leg-full">विस्तृत लीजेंड</message>
+  <message id="legend-tt-title">शीर्षक: {1}</message>
+  <message id="legend-tt-file">फ़ाइल: {1}</message>
+  <message id="legend-tt-samples">नमूने: {1}</message>
+  <message id="legend-tt-dets">डिटेक्टर: {1}</message>
   <message id="app-mi-view-show-slider">ऊर्जा स्लाइडर दिखाएं</message>
   <message id="app-mi-view-hide-slider">ऊर्जा स्लाइडर छिपाएं</message>
   <message id="app-mi-view-show-scaler">Y-अक्ष स्केलर दिखाएं</message>
@@ -277,6 +287,8 @@
   <message id="app-mi-tt-view-rid">स्पेक्ट्रम फ़ाइल में शामिल डिटेक्टर ID विश्लेषण परिणाम दिखाता है।</message>
   <message id="app-mi-view-img">छवियां दिखाएं</message>
   <message id="app-mi-tt-view-img">स्पेक्ट्रम फ़ाइल में शामिल छवियां दिखाता है।</message>
+  <message id="app-mi-view-file-meta">फ़ाइल मेटा-जानकारी</message>
+  <message id="app-mi-tt-view-file-meta">स्पेक्ट्रम फ़ाइल की मेटा-जानकारी देखें - उपकरण, माप समय, स्थिति, टिप्पणियां, पार्स चेतावनियां और उपकरण RID परिणाम - और वैकल्पिक रूप से उसे संपादित करें।</message>
   <message id="app-mi-view-feature-markers">विशेषता मार्कर...</message>
   <message id="app-mi-view-hide-feature-markers">विशेषता मार्कर छिपाएं</message>
   <message id="app-mi-view-enable-dynamic-ref-lines">गतिशील संदर्भ रेखाएं दिखाएं</message>
@@ -297,8 +309,8 @@
   <message id="app-mi-view-lbl-nuc-en">न्यूक्लाइड ऊर्जा दिखाएं</message>
 
   <!-- The Detectors sub-menu under View -->
-  <message id="app-mi-det-no-name">डिटेक्टर {1} ({2})</message>
-  <message id="app-mi-det-with-name">डिटेक्टर {1}</message>
+  <message id="app-mi-det-no-name">डिटेक्टर {1}</message>
+  <message id="app-mi-det-with-name">डिटेक्टर {1} ({2})</message>
 
 
   <!-- Items in the "Tools" menu -->
@@ -339,8 +351,6 @@
   <message id="app-mi-tt-tools-select-drf">उपयोगकर्ता को डिटेक्टर प्रतिक्रिया फ़ंक्शन बदलने की अनुमति देता है।</message>
   <message id="app-mi-tools-make-drf">डिटेक्टर प्रतिक्रिया बनाएं</message>
   <message id="app-mi-tt-tools-make-drf">विशेषता डेटा से डिटेक्टर प्रतिक्रिया फ़ंक्शन बनाएं।</message>
-  <message id="app-mi-tools-file-par">फ़ाइल पैरामीटर</message>
-  <message id="app-mi-tt-tools-file-par">उपयोगकर्ता को फ़ाइल पैरामीटर देखने/संपादित करने की अनुमति देता है। यदि कभी एप्लिकेशन गतिविधि गणना को प्रस्तुत करने में असमर्थ है, तो उन पैरामीटर प्रदान करने के लिए इस उपकरण का उपयोग करें जो मूल फ़ाइल प्रदान नहीं करती थी; <code>InterSpec</code> को गतिविधि गणना के लिए सभी पैरामीटर की आवश्यकता है।</message>
   <message id="app-mi-tools-en-sum">ऊर्जा सीमा योग</message>
   <message id="app-mi-tt-tools-en-sum">रुचि के क्षेत्र (ROI) में गामा की संख्या जोड़ता है। <kbd><b>ALT</b></kbd> और <kbd><b>SHIFT</b></kbd> दोनों कुंजियों को दबाकर ROI पर बाएं-क्लिक ड्रैग करके भी एक्सेस किया जा सकता है।</message>
   <message id="app-mi-tools-query">फ़ाइल क्वेरी उपकरण</message>
@@ -362,6 +372,7 @@
   <message id="app-mi-help-pref-show-tt"> टूलटिप्स दिखाएं</message>
   <message id="app-mi-help-pref-prop-peak"> पीक प्रचार के लिए पूछें</message>
   <message id="app-mi-help-pref-preserve-ene-cal"> ऊर्जा कैल. रखने के लिए पूछें।</message>
+  <message id="app-mi-help-pref-auto-accept-fit-sources"> फिट परिणाम स्वचालित रूप से स्वीकार करें</message>
   <message id="app-mi-help-pref-disp-bq"> बेकेरेल में प्रदर्शित करें</message>
   <message id="app-mi-help-pref-def-drfs"> डिफ़ॉल्ट DRF का उपयोग करें</message>
   <message id="app-mi-help-pref-desktop"> डेस्कटॉप इंटरफ़ेस</message>
@@ -391,6 +402,7 @@
     अंशांकन पुरानी फ़ाइल से अलग है, पूछें कि क्या पुरानी फ़ाइल के ऊर्जा अंशांकन को
     नई फ़ाइल पर लागू किया जाना चाहिए।
   </message>
+  <message id="app-mi-tt-help-pref-auto-accept-fit-sources">संदर्भ फोटोपीक लाइनों से पीक फिट करते समय, पुष्टिकरण संवाद दिखाए बिना फिट किए गए पीक को स्वचालित रूप से जोड़ें।</message>
   <message id="app-mi-tt-help-pref-disp-bq">क्यूरी के बजाय बेकेरेल की इकाइयों में गतिविधि प्रदर्शित करें।</message>
   <message id="app-mi-tt-help-def-drfs">जब स्पेक्ट्रम लोड होता है, और आपने पहले
     डिटेक्टर के मॉडल के साथ डिटेक्टर प्रतिक्रिया फ़ंक्शन को संबद्ध नहीं किया है
@@ -485,6 +497,9 @@
   <message id="pct-flat-step">समतल चरण</message>
   <message id="pct-linear-step">रैखिक चरण</message>
   <message id="pct-bilinear-step">द्वि-रैखिक चरण</message>
+  <message id="pct-flat-step-cdf">Flat Step (CDF)</message>
+  <message id="pct-linear-step-cdf">Linear Step (CDF)</message>
+  <message id="pct-bilinear-step-cdf">द्वि-रैखिक चरण (CDF)</message>
   <message id="pct-global">वैश्विक सतत</message>
 
   <!-- populateNuclideSelects() in PeakSearchGuiUtils.cpp -->
@@ -580,8 +595,6 @@
 
   <!-- The detector display.  Defined here so we dont have to load a whole new XML file for just these few entries. -->
   <message id="app-tt-det-disp">वर्तमान में चयनित डिटेक्टर। एक अलग डिटेक्टर चुनने के लिए क्लिक करें, या इसे संशोधित करें।</message>
-  <message id="app-det-select-txt">चुनने के लिए क्लिक करें</message>
-  <message id="app-det-select-txt-mobile">चुनने के लिए टैप करें</message>
   <message id="app-default-manual-det-name">उपयोगकर्ता परिभाषित डिटेक्टर</message>
 
 
@@ -598,6 +611,8 @@
   <message id="lang-de">Deutsch</message>
   <message id="lang-ja">日本語</message>
   <message id="lang-zh">中文</message>
+  <message id="lang-hi">हिन्दी</message>
+  <message id="lang-bn">বাংলা</message>
   <message id="lang-pt">Português</message>
   <message id="lang-ru">Русский</message>
   <message id="lang-it">Italiano</message>
@@ -606,6 +621,7 @@
   <message id="lang-tr">Türkçe</message>
   <message id="lang-ar">العربية</message>
   <message id="lang-hu">Magyar</message>
+  <message id="lang-id">Bahasa Indonesia</message>
 
 
   <!-- An incomplete list of possible countries - mapping the two letter code we receive as part of
@@ -622,6 +638,9 @@
   <message id="country-JP">日本</message>
   <message id="country-CN">中国</message>
   <message id="country-TW">台灣</message>
+  <message id="country-IN">भारत</message>
+  <message id="country-BD">বাংলাদেশ</message>
+  <message id="country-ID">Indonesia</message>
   <message id="country-BR">Brasil</message>
   <message id="country-PT">Portugal</message>
   <message id="country-RU">Россия</message>

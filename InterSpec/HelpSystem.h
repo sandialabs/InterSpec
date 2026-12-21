@@ -25,10 +25,11 @@
 
 #include "InterSpec_config.h"
 
+#include <memory>
 #include <initializer_list>
 
-#include <Wt/WObject>
-#include <Wt/WMessageResourceBundle>
+#include <Wt/WObject.h>
+#include <Wt/WMessageResourceBundle.h>
 
 #include "InterSpec/AuxWindow.h"
 #include "InterSpec/InterSpecUser.h"
@@ -40,6 +41,7 @@ namespace Wt
   class WTemplate;
   class WTreeNode;
   class WLineEdit;
+  class WPushButton;
   class WPopupWidget;
   class WContainerWidget;
   class WMessageResourceBundle;
@@ -50,30 +52,52 @@ namespace HelpSystem
   
   class HelpWindow: public AuxWindow
   {
+    friend class AuxWindow;
+
   protected:
+    // Constructor is protected; use AuxWindow::make<HelpWindow>() to create.
+    HelpWindow(std::string preselect="");
+
     /** Store a map from the ID of topic, to the tree node for that topic. */
     //ToDo: a Boost.BiMap would be a lot better fit
     std::map<std::string, Wt::WTreeNode*> m_treeLookup;
-    
+
     /** Store a map from the ID of topic, to the name of XML file that holds
         its info.
      */
     std::map<std::string, std::string> m_contentLookup;
-    
+
     Wt::WContainerWidget* m_helpWindowContent;
     Wt::WTree* m_tree;
     Wt::WLineEdit *m_searchText;
     std::string m_displayedTopicName;
-    
+
+    /** Phones show the topic list (with the search box) and a topic's contents one at a time, each
+     filling the window, rather than side-by-side; see showPhoneTopics().
+     */
+    bool m_phoneLayout;
+
+    /** True while code, rather than the user, changes the tree's selection (e.g., rebuilding it as
+     the user types a search), so phones dont switch from the topic list to the contents then.
+     */
+    bool m_selectingInCode;
+
+    /** Phones only: holds the search box and topic tree; null otherwise. */
+    Wt::WContainerWidget *m_phoneTopicsPage;
+
+    /** Phones only: the "All Topics" button in the window header, shown along with a topics
+     contents; null otherwise.
+     */
+    Wt::WPushButton *m_phoneAllTopicsButton;
+
     std::string m_helpLookupTable;
-    
+
     void setPathVisible( Wt::WTreeNode *parent );
-    
+
   public:
-    HelpWindow(std::string preselect="");
     ~HelpWindow();
     void selectHelpToShow();
-    Wt::WTemplate *getContentToDisplay( const std::string &tag ) const;
+    std::unique_ptr<Wt::WTemplate> getContentToDisplay( const std::string &tag ) const;
     
     /** If there are not XML help files associated with a tag, but there are
         children to that tag, then the contents of all the (no-recursive)
@@ -83,11 +107,13 @@ namespace HelpSystem
     
     void populateTree(Wt::Json::Array &res, Wt::WTreeNode* parent);
     void initialize();
-    void handleArrowPress( const Wt::WKeyEvent e );
-    void handleKeyPressInSearch( const Wt::WKeyEvent e );
+    void handleKeyPressInSearch( const Wt::WKeyEvent &e );
     
     void setTopic( const std::string &preselect );
     const std::string &currentTopic() const;
+
+    /** Phones only: shows the topic list (`showTopics == true`), or the selected topics contents. */
+    void showPhoneTopics( const bool showTopics );
   }; //class HelpWindow
   
   //createHelpWindow(...): just a convience function that creates a new
@@ -98,59 +124,34 @@ namespace HelpSystem
   enum class ToolTipPrefOverride
   {
     AlwaysShow,
-    RespectPreference,
-    InstantAlways
+    RespectPreference
   };
   
-  enum class ToolTipPosition
-  {
-    Top,
-    Bottom,
-    Left,
-    Right
-  };
+  /** Creates a tooltip popup when the widget is moused over.
 
-  /** Creates a nice popup when the widget passed into this function gets focus, or is moused over.
-   
-   \param widget The widget to add the tooltip to
-   \param text The xhtml text to place in the tooltip.
+   Uses Wt's native XHTML tooltip system (ToolTip.js); tooltips are created on-demand
+   on hover and cleaned up automatically when the widget is destroyed.
+
+   \param widget The widget to add the tooltip to.
+   \param text The XHTML text to place in the tooltip.
    \param enableShowing Should correspond to the users "ShowTooltips" preference.  If false, tooltip wont be trigger-able.
-   \param pos The position, relative to the widget, to place the tooltip
-   \param forceShowing If, for this particular widget, the tooltip should always be shown when moused-over. despite what
-          enableShowing dictates
-   
-   Note: even if tooltip is not enabled, we still load it to the DOM, incase the user enables tooltips later - we could probably avoid
-   cluttering up the DOM by caching server-side, but we'll leave that for the future.
-   
-   Note: when the widget is deleted from memory, server-side, the tooltip will be removed from the DOM client-side.
+   \param forceShowing Controls whether this tooltip respects the global show/hide toggle.
+          `AlwaysShow` causes the tooltip to always be shown when moused-over, regardless of the
+          users preference. `RespectPreference` follows the `enableShowing` parameter and can be
+          toggled via `InterSpec::toggleToolTip()`.
    */
   void attachToolTipOn( Wt::WWebWidget* widget,
                        const Wt::WString &text,
                        const bool enableShowing,
-                       const ToolTipPosition pos = HelpSystem::ToolTipPosition::Right,
                        const ToolTipPrefOverride forceShowing
                                             = HelpSystem::ToolTipPrefOverride::RespectPreference );
-  
-  /** Same as above, but attaches the same tooltip to multiple elements.
 
-   The lifetime of the tooltip is governed by the first element in the list.
-   */
+  /** Same as above, but attaches the same tooltip to multiple elements. */
   void attachToolTipOn( std::initializer_list<Wt::WWebWidget*> widgets,
                         const Wt::WString &text,
                         const bool enableShowing,
-                        const ToolTipPosition pos = HelpSystem::ToolTipPosition::Right,
                         const ToolTipPrefOverride forceShowing
                                   = HelpSystem::ToolTipPrefOverride::RespectPreference );
-
-  /** Removes tooltip previously attached to a widget.
-
-   Searches the widget's children for an RmHelpFromDom object and deletes it,
-   which triggers tooltip cleanup in the DOM via the RmHelpFromDom destructor.
-   Only removes first tooltip encountered.
-
-   \param widget The widget to remove tooltips from
-   */
-  void removeToolTipOn( Wt::WWebWidget* widget );
 
 } //namespace HelpSystem
 #endif //HelpSystem_h

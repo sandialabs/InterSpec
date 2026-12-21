@@ -32,6 +32,7 @@
 #include "openGA.hpp"
 
 #include "InterSpec/PeakDef.h"
+#include "InterSpec/PeakFitUtils.h"
 
 #include "PeakFitImprove.h"
 
@@ -47,7 +48,8 @@ namespace InitialFit_GA
 std::vector<PeakDef> initial_peak_find_and_fit( const InitialPeakFindSettings &fit_settings,
                               const FindCandidateSettings &candidate_settings,
                               const std::shared_ptr<const SpecUtils::Measurement> &data,
-                                               const bool multithread,
+                              const PeakFitUtils::CoarseResolutionType det_type,
+                              const bool multithread,
                               size_t &num_add_candidates_fit_for,  //Only for eval purposes
                               size_t &num_add_candidates_accepted //Only for eval purposes
 );
@@ -72,6 +74,23 @@ struct PeakFindAndFitWeights
 };//struct PeakFindAndFitWeights
 
 
+/** Helper function to calculate PeakFindAndFitWeights from fit peaks and expected photopeaks.
+
+ This function matches found peaks to expected photopeaks and calculates peak finding metrics.
+
+ @param fit_peaks The fitted peaks to evaluate
+ @param expected_photopeaks The expected photopeaks to match against
+ @param num_sigma_contribution How many sigma around a peak to consider for matching (default 1.5)
+ @return PeakFindAndFitWeights structure with all peak finding metrics populated
+ */
+PeakFindAndFitWeights calculate_peak_find_weights(
+  const std::vector<PeakDef> &fit_peaks,
+  const std::vector<ExpectedPhotopeakInfo> &expected_photopeaks,
+  const double num_sigma_contribution = 1.5,
+  const PeakFitUtils::CoarseResolutionType det_type = PeakFitUtils::CoarseResolutionType::High
+);
+
+
 PeakFindAndFitWeights eval_initial_peak_find_and_fit( const InitialPeakFindSettings &fit_settings,
                                                      const FindCandidateSettings &candidate_settings,
                                                      const DataSrcInfo &src_info,
@@ -86,7 +105,7 @@ PeakFindAndFitWeights eval_initial_peak_find_and_fit( const InitialPeakFindSetti
     double initial_max_nsigma_roi;
     int fwhm_fcn_form;
     double search_roi_nsigma_deficit;
-    double search_stat_threshold;
+    //double search_stat_threshold;
     double search_hypothesis_threshold;
     double search_stat_significance;
     double ROI_add_nsigma_required;

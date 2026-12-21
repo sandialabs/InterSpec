@@ -18,12 +18,32 @@ ShieldingSourceFitPlot = function (elem, options) {
   // Initialize display mode
   this.showChi = (typeof this.options.showChi === "boolean") ? this.options.showChi : true;
 
-  // Initialize localized strings
-  this.xAxisTitle = (typeof this.options.xAxisTitle === "string") ? this.options.xAxisTitle : "Energy (keV)";
-  this.yAxisTitleChi = (typeof this.options.yAxisTitleChi === "string") ? this.options.yAxisTitleChi : "(observed-model)/uncert";
-  this.yAxisTitleMult = (typeof this.options.yAxisTitleMult === "string") ? this.options.yAxisTitleMult : "Mult. of Model";
-  this.tooltipChi = (typeof this.options.tooltipChi === "string") ? this.options.tooltipChi : "Chi-squared residual";
-  this.tooltipMult = (typeof this.options.tooltipMult === "string") ? this.options.tooltipMult : "Multiple of model";
+  // Whether clicking a data point emits 'dataPointClicked' (to toggle use of its peak in the fit)
+  this.clickToToggle = (this.options.clickToToggle === true);
+
+  // Initialize localized display strings with English defaults
+  const o = this.options;
+  this.displayStrings = {
+    xAxisTitle:            (typeof o.xAxisTitle === "string") ? o.xAxisTitle : "Energy (keV)",
+    yAxisTitleChi:         (typeof o.yAxisTitleChi === "string") ? o.yAxisTitleChi : "(observed-model)/uncert",
+    yAxisTitleMult:        (typeof o.yAxisTitleMult === "string") ? o.yAxisTitleMult : "Mult. of Model",
+    tooltipChi:            (typeof o.tooltipChi === "string") ? o.tooltipChi : "Chi-squared residual",
+    tooltipMult:           (typeof o.tooltipMult === "string") ? o.tooltipMult : "Multiple of model",
+    ttNumObserved:         (typeof o.ttNumObserved === "string") ? o.ttNumObserved : "Num Observed:",
+    ttNumExpected:         (typeof o.ttNumExpected === "string") ? o.ttNumExpected : "Num Expected:",
+    ttNumSigmaOff:         (typeof o.ttNumSigmaOff === "string") ? o.ttNumSigmaOff : "Num Sigma Off:",
+    ttObsOverExp:          (typeof o.ttObsOverExp === "string") ? o.ttObsOverExp : "Obs/Exp:",
+    ttNumForeground:       (typeof o.ttNumForeground === "string") ? o.ttNumForeground : "Num Foreground:",
+    ttNumBackground:       (typeof o.ttNumBackground === "string") ? o.ttNumBackground : "Num Background:",
+    ttSourcesContributing: (typeof o.ttSourcesContributing === "string") ? o.ttSourcesContributing : "Sources contributing:",
+    ttCountsAbbrev:        (typeof o.ttCountsAbbrev === "string") ? o.ttCountsAbbrev : "cnts",
+    ttBrAbbrev:            (typeof o.ttBrAbbrev === "string") ? o.ttBrAbbrev : "br",
+    ttNotUsed:             (typeof o.ttNotUsed === "string") ? o.ttNotUsed : "Not used in the fit",
+    ttClickToUse:          (typeof o.ttClickToUse === "string") ? o.ttClickToUse : "Click to use this peak in the fit",
+    ttClickToRemove:       (typeof o.ttClickToRemove === "string") ? o.ttClickToRemove : "Click to not use this peak in the fit",
+    devLabel:              (typeof o.devLabel === "string") ? o.devLabel : "<dev>",
+    effCorrNote:           (typeof o.effCorrNote === "string") ? o.effCorrNote : "Det. eff. correlations bias residuals ~{1}σ from zero — see Help for why."
+  };
 
   // Set the dimensions of the canvas / graph
   const parentWidth = this.chart.clientWidth;
@@ -74,7 +94,11 @@ ShieldingSourceFitPlot = function (elem, options) {
         return x.toFixed(2);
       if( Math.abs(x) <= 10.0 )
         return x.toFixed(1);
-      return x.toFixed(0);
+      if( Math.abs(x) < 1.0e5 )
+        return x.toFixed(0);
+      // Large values (e.g. Mult.-mode outliers from a degenerate fit) - keep the tick label short
+      //  (toFixed(0) yields full 17-digit precision for values >= 1e21).
+      return x.toExponential(1);
     } )
     .orient("left")
     .innerTickSize(7)
@@ -141,10 +165,10 @@ ShieldingSourceFitPlot = function (elem, options) {
     });
 
   // Add axis titles if provided
-  if( this.xAxisTitle && this.xAxisTitle.length > 0 )
-    this.setXAxisTitle( this.xAxisTitle, true );
+  if( this.displayStrings.xAxisTitle && this.displayStrings.xAxisTitle.length > 0 )
+    this.setXAxisTitle( this.displayStrings.xAxisTitle, true );
 
-  const yAxisTitle = this.showChi ? this.yAxisTitleChi : this.yAxisTitleMult;
+  const yAxisTitle = this.showChi ? this.displayStrings.yAxisTitleChi : this.displayStrings.yAxisTitleMult;
   if( yAxisTitle && yAxisTitle.length > 0 )
     this.setYAxisTitle( yAxisTitle, true );
 };//ShieldingSourceFitPlot constructor
@@ -154,23 +178,27 @@ ShieldingSourceFitPlot.prototype.setLocalizations = function( locStrings ) {
   if( !locStrings )
     return;
 
-  if( typeof locStrings.xAxisTitle === "string" )
-    this.xAxisTitle = locStrings.xAxisTitle;
-  if( typeof locStrings.yAxisTitleChi === "string" )
-    this.yAxisTitleChi = locStrings.yAxisTitleChi;
-  if( typeof locStrings.yAxisTitleMult === "string" )
-    this.yAxisTitleMult = locStrings.yAxisTitleMult;
-  if( typeof locStrings.tooltipChi === "string" )
-    this.tooltipChi = locStrings.tooltipChi;
-  if( typeof locStrings.tooltipMult === "string" )
-    this.tooltipMult = locStrings.tooltipMult;
+  const keys = [
+    "xAxisTitle", "yAxisTitleChi", "yAxisTitleMult",
+    "tooltipChi", "tooltipMult",
+    "ttNumObserved", "ttNumExpected", "ttNumSigmaOff", "ttObsOverExp",
+    "ttNumForeground", "ttNumBackground",
+    "ttSourcesContributing", "ttCountsAbbrev", "ttBrAbbrev",
+    "ttNotUsed", "ttClickToUse", "ttClickToRemove",
+    "devLabel", "effCorrNote"
+  ];
+
+  for( const key of keys ) {
+    if( typeof locStrings[key] === "string" )
+      this.displayStrings[key] = locStrings[key];
+  }
 
   // Update axis titles
   if( this.xaxistitle )
-    this.xaxistitle.text( this.xAxisTitle );
+    this.xaxistitle.text( this.displayStrings.xAxisTitle );
 
   if( this.yaxistitle ) {
-    const yAxisTitle = this.showChi ? this.yAxisTitleChi : this.yAxisTitleMult;
+    const yAxisTitle = this.showChi ? this.displayStrings.yAxisTitleChi : this.displayStrings.yAxisTitleMult;
     this.yaxistitle.text( yAxisTitle );
   }
 };//ShieldingSourceFitPlot.prototype.setLocalizations
@@ -179,7 +207,7 @@ ShieldingSourceFitPlot.prototype.setLocalizations = function( locStrings ) {
 ShieldingSourceFitPlot.prototype.setXAxisTitle = function( title, dontCallResize ){
   if( !title || (title.length === 0) )
   {
-    this.xAxisTitle = null;
+    this.displayStrings.xAxisTitle = null;
     if( this.xaxistitle ){
       this.xaxistitle.remove();
       this.xaxistitle = null;
@@ -187,7 +215,7 @@ ShieldingSourceFitPlot.prototype.setXAxisTitle = function( title, dontCallResize
     return;
   }//if( we are getting rid of the title )
 
-  this.xAxisTitle = title;
+  this.displayStrings.xAxisTitle = title;
   if( !this.xaxistitle ){
     this.xaxistitle = this.svg.append("text")
       .attr("class", "xaxistitle")
@@ -258,13 +286,20 @@ ShieldingSourceFitPlot.prototype.setShowChi = function( showChi ) {
   this.showChi = showChi;
 
   // Update y-axis title
-  const yAxisTitle = this.showChi ? this.yAxisTitleChi : this.yAxisTitleMult;
+  const yAxisTitle = this.showChi ? this.displayStrings.yAxisTitleChi : this.displayStrings.yAxisTitleMult;
   this.setYAxisTitle( yAxisTitle, true );
 
   // Redraw the chart
   if( this.data )
     this.setData( this.data );
 };//ShieldingSourceFitPlot.prototype.setShowChi
+
+
+ShieldingSourceFitPlot.prototype.setClickToToggle = function( enable ) {
+  this.clickToToggle = !!enable;
+  if( this.data )
+    this.setData( this.data );
+};//ShieldingSourceFitPlot.prototype.setClickToToggle
 
 
 ShieldingSourceFitPlot.prototype.toggleDisplayMode = function() {
@@ -288,6 +323,13 @@ ShieldingSourceFitPlot.prototype.setData = function( data ) {
 
   this.data = data;
   const data_points = data.data_points;
+
+  // Peaks not used in the fit (`used: false`; absent means used) are drawn hollow and faint, never
+  //  stretch the y-axis, and are drawn at its edge when off of it.
+  const isUsed = d => (d.used !== false);
+  const used_points = data_points.filter( isUsed );
+  const unused_points = data_points.filter( d => !isUsed(d) );
+  const range_points = (used_points.length > 0) ? used_points : data_points;
 
   const parentWidth = this.chart.clientWidth;
   const parentHeight = this.chart.clientHeight;
@@ -317,8 +359,8 @@ ShieldingSourceFitPlot.prototype.setData = function( data ) {
 
   if( this.showChi ) {
     // Chi mode: include error bars and ensure y=0, y=-1, and y=1 are visible
-    min_y = d3.min(data_points, d => d.chi);
-    max_y = d3.max(data_points, d => d.chi);
+    min_y = d3.min(range_points, d => d.chi);
+    max_y = d3.max(range_points, d => d.chi);
 
     // Ensure at least [-1, 1] range for Chi mode
     min_y = Math.min(min_y, -1.0);
@@ -327,10 +369,20 @@ ShieldingSourceFitPlot.prototype.setData = function( data ) {
     // Ensure y=0 is visible
     min_y = Math.min(min_y, 0);
     max_y = Math.max(max_y, 0);
+
+    // Include the fitted trend curve(s) in the y-domain (Chi mode only).
+    if( data.trend_lines ) {
+      data.trend_lines.forEach(function(tl){
+        (tl.points || []).forEach(function(p){
+          min_y = Math.min(min_y, p.chi);
+          max_y = Math.max(max_y, p.chi);
+        });
+      });
+    }
   } else {
     // Mult mode: include error bars and ensure y=0 and y=1 are visible
-    min_y = d3.min(data_points, d => d.mult - d.mult_uncert);
-    max_y = d3.max(data_points, d => d.mult + d.mult_uncert);
+    min_y = d3.min(range_points, d => d.mult - d.mult_uncert);
+    max_y = d3.max(range_points, d => d.mult + d.mult_uncert);
 
     // Ensure y=1 is visible
     min_y = Math.min(min_y, 1.0);
@@ -423,94 +475,197 @@ ShieldingSourceFitPlot.prototype.setData = function( data ) {
     .attr("x2", this.xScale(max_x + x_padding))
     .attr("y1", this.yScale(refLineY))
     .attr("y2", this.yScale(refLineY))
-    .style("stroke", "grey")
+    .style("stroke", "var(--interspec-fainter-text-color, grey)")
     .style("stroke-width", 1)
     .style("stroke-dasharray", "5,5");
 
-  // Add error bars
-  data_points.forEach(function(d) {
-    if( !self.showChi && d.mult_uncert > 0 ) {
-      self.plotGroup.append("line")
-        .attr("class", "errorbar")
-        .attr("x1", self.xScale(d.energy))
-        .attr("x2", self.xScale(d.energy))
-        .attr("y1", self.yScale(d.mult + d.mult_uncert))
-        .attr("y2", self.yScale(d.mult - d.mult_uncert))
-        .style("stroke", d.color);
-    }
-  });
+  // Add fitted pull-trend curve(s) - Chi mode only, drawn behind the data points.
+  if( this.showChi && data.trend_lines ) {
+    const lineFcn = d3.svg.line()
+      .x(function(p){ return self.xScale(p.energy); })
+      .y(function(p){ return self.yScale(p.chi); });
+    data.trend_lines.forEach(function(tl){
+      if( !tl.points || tl.points.length < 2 )
+        return;
+      self.plotGroup.append("path")
+        .attr("class", "trendline")
+        .attr("d", lineFcn(tl.points))
+        .style("fill", "none")
+        .style("stroke", tl.color && tl.color.length ? tl.color : "steelblue")
+        .style("stroke-width", 1.5)
+        .style("stroke-dasharray", "6,3")
+        .style("opacity", 0.75);
+    });
+  }
 
-  // Add data points
-  this.plotGroup.selectAll("circle")
-    .data(data_points)
+  const yValue = d => (self.showChi ? d.chi : d.mult);
+  const yDomain = this.yScale.domain();
+  const isOffScale = d => ((yValue(d) < yDomain[0]) || (yValue(d) > yDomain[1]));
+
+  // Add error bars (Mult mode only); a not-used peak's bar is fainter, and omitted when off-scale
+  const addErrorBar = function(d, used) {
+    if( self.showChi || !(d.mult_uncert > 0) )
+      return;
+    self.plotGroup.append("line")
+      .attr("class", used ? "errorbar" : "errorbar unused")
+      .attr("x1", self.xScale(d.energy))
+      .attr("x2", self.xScale(d.energy))
+      .attr("y1", self.yScale(d.mult + d.mult_uncert))
+      .attr("y2", self.yScale(d.mult - d.mult_uncert))
+      .style("stroke", d.color);
+  };
+  unused_points.forEach( function(d){ if( !isOffScale(d) ) addErrorBar(d, false); } );
+  used_points.forEach( function(d){ addErrorBar(d, true); } );
+
+  // Tooltip, hover, and click handling, shared by every kind of marker
+  const ds = this.displayStrings;
+  const tooltipHtml = function(d) {
+    let txt = "";
+    if( !isUsed(d) )
+      txt += "<div><i>" + ds.ttNotUsed + "</i></div>";
+    txt += "<div><b>" + d.nuclide + "</b> @ " + d.energy.toFixed(2) + " keV</div>";
+    txt += "<div>" + ds.ttNumObserved + " " + d.numObserved.toFixed(1) + " &pm; " + d.numObservedUncert.toFixed(1) + "</div>";
+    txt += "<div>" + ds.ttNumExpected + " " + d.numExpected.toFixed(1) + "</div>";
+    txt += "<div>" + ds.ttNumSigmaOff + " " + d.chi.toPrecision(5) + " &sigma;</div>";
+    txt += "<div>" + ds.ttObsOverExp + " " + d.mult.toPrecision(5) + " &pm; " + d.mult_uncert.toPrecision(5) + "</div>";
+    if( d.numBackground > 0 ) {
+      txt += "<div>" + ds.ttNumForeground + " " + d.numForeground.toFixed(1) + " &pm; " + d.numForegroundUncert.toFixed(1) + "</div>";
+      txt += "<div>" + ds.ttNumBackground + " " + d.numBackground.toFixed(1) + " &pm; " + d.numBackgroundUncert.toFixed(1) + "</div>";
+    }
+    if( d.sources && d.sources.length > 0 ) {
+      txt += "<div><b>" + ds.ttSourcesContributing + "</b></div>";
+      txt += "<ul style='margin:2px 0;padding-left:18px;'>";
+      for( const src of d.sources ) {
+        txt += "<li>" + src.nuclide + ", " + src.energy.toFixed(2) + " keV:";
+        txt += " " + ds.ttCountsAbbrev + "=" + (src.counts > 1e5 ? src.counts.toExponential(3) : src.counts.toFixed(1));
+        txt += ", " + ds.ttBrAbbrev + "=" + src.br.toExponential(3);
+        if( d.sources.length > 1 )
+          txt += ", " + (src.fraction * 100).toFixed(1) + "%";
+        txt += "</li>";
+      }
+      txt += "</ul>";
+    }
+    if( self.clickToToggle )
+      txt += "<div style='opacity:0.7;font-size:11px;margin-top:3px;'>"
+             + (isUsed(d) ? ds.ttClickToRemove : ds.ttClickToUse) + "</div>";
+    return txt;
+  };//tooltipHtml
+
+  const addHandlers = function(sel) {
+    sel
+      .classed("clickable", self.clickToToggle)
+      .on("mouseover", function(d) {
+        self.tooltip.transition()
+          .duration(200)
+          .style("opacity", .9);
+
+        const marker = d3.select(this);
+        if( this.tagName === "circle" )
+          marker.transition().duration('50').attr('opacity', '.85').attr("r", 6);
+        else
+          marker.style("stroke-width", "2.5px");
+
+        self.tooltip.html( tooltipHtml(d) );
+
+        // Position tooltip
+        const svg_location = d3.mouse(self.chartArea.node());
+        const svg_bb = self.chartArea.node().getBoundingClientRect();
+        const tt_bb = self.tooltip.node().getBoundingClientRect();
+        const render_right = ((svg_location[0] + tt_bb.width + 10 + 15) < svg_bb.width);
+        const render_top = (svg_location[1] + tt_bb.height + 4 + 15 > svg_bb.height);
+        // Use clientX/clientY instead of pageX/pageY since tooltip uses position:fixed (viewport-relative)
+        const x_offset = render_right ? d3.event.clientX + 10 : d3.event.clientX - 10 - tt_bb.width;
+        const y_offset = render_top ? d3.event.clientY - 10 - tt_bb.height : d3.event.clientY + 4;
+
+        self.tooltip
+          .style("left", x_offset + "px")
+          .style("top", y_offset + "px");
+      })
+      .on('mouseout', function(d) {
+        const marker = d3.select(this);
+        if( this.tagName === "circle" )
+          marker.transition().duration('50').attr('opacity', '1').attr("r", 4);
+        else
+          marker.style("stroke-width", null);
+        self.tooltip.transition()
+          .duration(500)
+          .style("opacity", 0);
+      })
+      .on('click', function(d) {
+        if( !self.clickToToggle || (typeof Wt === 'undefined') || (typeof Wt.emit !== 'function') )
+          return;
+        // The chart is redrawn once the peak is toggled, so this marker will never get a mouseout
+        self.tooltip.transition().duration(0).style("opacity", 0);
+        Wt.emit( self.chart, 'dataPointClicked', (typeof d.peak_mean === "number") ? d.peak_mean : d.energy );
+      });
+  };//addHandlers
+
+  // Not-used peaks first, so they are behind the used ones
+  addHandlers( this.plotGroup.selectAll("circle.unused")
+    .data( unused_points.filter( d => !isOffScale(d) ) )
     .enter()
     .append("circle")
+    .attr("class", "unused")
     .attr("r", 4)
     .attr("cx", d => self.xScale(d.energy))
-    .attr("cy", d => self.yScale(self.showChi ? d.chi : d.mult))
-    .style("fill", d => d.color)
-    .style("cursor", "pointer")
-    .on("mouseover", function(d) {
-      self.tooltip.transition()
-        .duration(200)
-        .style("opacity", .9);
+    .attr("cy", d => self.yScale(yValue(d)))
+    .style("stroke", d => d.color) );
 
-      d3.select(this).transition()
-        .duration('50')
-        .attr('opacity', '.85')
-        .attr("r", 6);
+  // Not-used peaks off of the y-axis: a triangle at the edge, pointing out, with the value beside it
+  const chartHeight = this.yScale.range()[0];
+  const chartWidth = this.xScale.range()[1];
+  const offscale_points = unused_points.filter( isOffScale );
+  const isAbove = d => (yValue(d) > yDomain[1]);
+  const triangle = function(x, y, up, size) {
+    const dy = up ? size : -size;
+    return "M" + x + "," + y + "L" + (x - 0.6*size) + "," + (y + dy) + "L" + (x + 0.6*size) + "," + (y + dy) + "Z";
+  };
 
-      let txt = "<div><b>" + d.nuclide + "</b> @ " + d.energy.toFixed(2) + " keV</div>";
-      txt += "<div>Chi: " + d.chi.toFixed(3) + " σ</div>";
-      txt += "<div>Mult: " + d.mult.toFixed(3);
-      if( d.mult_uncert > 0 )
-        txt += " ± " + d.mult_uncert.toFixed(3);
-      txt += "</div>";
+  addHandlers( this.plotGroup.selectAll("path.offscale-marker")
+    .data( offscale_points )
+    .enter()
+    .append("path")
+    .attr("class", "offscale-marker")
+    .attr("d", d => triangle( self.xScale(d.energy), isAbove(d) ? 1 : (chartHeight - 1), isAbove(d), 8 ) )
+    .style("stroke", d => d.color) );
 
-      if( d.sources && d.sources.length > 1 ) {
-        txt += "<div><b>Contributions:</b></div>";
-        for( const src of d.sources ) {
-          txt += "<div>&nbsp;&nbsp;" + src.nuclide + ": " + (src.fraction * 100).toFixed(1) + "%</div>";
-        }
-      }
+  offscale_points.forEach( function(d) {
+    const x = self.xScale(d.energy);
+    const labelRight = ((x + 45) < chartWidth);
+    const v = yValue(d);
+    const label = self.showChi ? ((v > 0 ? "+" : "") + v.toFixed(1) + "σ") : ("×" + v.toPrecision(3));
+    self.plotGroup.append("text")
+      .attr("class", "offscale-label")
+      .attr("x", labelRight ? (x + 6) : (x - 6))
+      .attr("y", isAbove(d) ? 9 : (chartHeight - 2))
+      .style("text-anchor", labelRight ? "start" : "end")
+      .text( label );
+  } );
 
-      self.tooltip.html(txt);
+  // Add the used data points
+  addHandlers( this.plotGroup.selectAll("circle.used")
+    .data( used_points )
+    .enter()
+    .append("circle")
+    .attr("class", "used")
+    .attr("r", 4)
+    .attr("cx", d => self.xScale(d.energy))
+    .attr("cy", d => self.yScale(yValue(d)))
+    .style("fill", d => d.color) );
 
-      // Position tooltip
-      const svg_location = d3.mouse(self.chartArea.node());
-      const svg_bb = self.chartArea.node().getBoundingClientRect();
-      const tt_bb = self.tooltip.node().getBoundingClientRect();
-      const render_right = ((svg_location[0] + tt_bb.width + 10 + 15) < svg_bb.width);
-      const render_top = (svg_location[1] + tt_bb.height + 4 + 15 > svg_bb.height);
-      // Use clientX/clientY instead of pageX/pageY since tooltip uses position:fixed (viewport-relative)
-      const x_offset = render_right ? d3.event.clientX + 10 : d3.event.clientX - 10 - tt_bb.width;
-      const y_offset = render_top ? d3.event.clientY - 10 - tt_bb.height : d3.event.clientY + 4;
-
-      self.tooltip
-        .style("left", x_offset + "px")
-        .style("top", y_offset + "px");
-    })
-    .on('mouseout', function(d) {
-      d3.select(this).transition()
-        .duration('50')
-        .attr('opacity', '1')
-        .attr("r", 4);
-      self.tooltip.transition()
-        .duration(500)
-        .style("opacity", 0);
-    })
-    .on('click', function(d) {
-      // Emit signal to C++ if Wt.emit exists
-      if( typeof Wt !== 'undefined' && typeof Wt.emit === 'function' )
-        Wt.emit( self.chart, 'dataPointClicked', d.energy );
-    });
-
-  // Calculate and display <dev> statistic
-  let sum_chi_sq = 0;
-  for( const d of data_points ) {
-    sum_chi_sq += d.chi * d.chi;
+  // Display the <dev> statistic.  Prefer the server value (single-sourced from the fit chi2 so it
+  //  matches the C++ fit-warning), falling back to computing it from the displayed pulls of the
+  //  peaks used in the fit.
+  let dev;
+  if( typeof data.dev === 'number' && isFinite(data.dev) ) {
+    dev = data.dev;
+  } else {
+    let sum_chi_sq = 0;
+    for( const d of range_points ) {
+      sum_chi_sq += d.chi * d.chi;
+    }
+    dev = Math.sqrt( sum_chi_sq / range_points.length );
   }
-  const dev = Math.sqrt( sum_chi_sq / data_points.length );
 
   // Remove old dev text if it exists
   this.svg.selectAll(".devtext").remove();
@@ -522,7 +677,41 @@ ShieldingSourceFitPlot.prototype.setData = function( data ) {
     .attr("y", 15)
     .style("text-anchor", "end")
     .style("font-size", "12px")
-    .text("<dev>=" + dev.toFixed(2) + " σ");
+    .text(this.displayStrings.devLabel + "=" + dev.toFixed(2) + " σ");
+
+  // In Chi mode, when the correlated detector-efficiency band entered the fit (state 3), the server
+  //  sends eff_corr_bias_sigma: the signed mean of the pulls, which for a correlated band is the one
+  //  common efficiency-driven offset shared by every peak.  Annotate it (below the <dev> label) so a
+  //  user seeing pulls that sit coherently off-zero understands it is that shared shift, not a misfit.
+  //  Absent (states None/ErrorPropagation, or the live-edit chart) => no note.
+  this.svg.selectAll(".effcorrtext").remove();
+  if( this.showChi
+      && (typeof data.eff_corr_bias_sigma === 'number')
+      && isFinite(data.eff_corr_bias_sigma)
+      && (Math.abs(data.eff_corr_bias_sigma) > 0.1) ) {
+    const note = this.displayStrings.effCorrNote.replace( "{1}", Math.abs(data.eff_corr_bias_sigma).toFixed(1) );
+    this.svg.append("text")
+      .attr("class", "effcorrtext")
+      .attr("x", parentWidth - 10)
+      .attr("y", 31)
+      .style("text-anchor", "end")
+      .style("font-size", "11px")
+      .style("fill", "var(--interspec-fainter-text-color, #a0a0a0)")
+      .text( note );
+  }
+
+  // Drop off-scale value labels that would overlap the text above, or each other; the marker's
+  //  tooltip still gives the value.
+  const occupied = [];
+  this.svg.selectAll(".devtext, .effcorrtext").each( function(){ occupied.push( this.getBoundingClientRect() ); } );
+  this.plotGroup.selectAll("text.offscale-label").each( function(){
+    const r = this.getBoundingClientRect();
+    const overlaps = occupied.some( o => (r.left < o.right) && (r.right > o.left) && (r.top < o.bottom) && (r.bottom > o.top) );
+    if( overlaps )
+      d3.select(this).remove();
+    else
+      occupied.push( r );
+  } );
 };//ShieldingSourceFitPlot.prototype.setData
 
 

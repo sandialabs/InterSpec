@@ -34,6 +34,16 @@
         text-align: left; /* Aligns text to the left */
       }
 
+      /* Detection-limit caveats - anything that makes a limit less reliable */
+      .MdaCaveat {
+        display: block;
+        margin-top: 3px;
+        padding-left: 6px;
+        border-left: 3px solid #e0a030;
+        color: #8a5a00;
+        font-size: 95%;
+      }
+
       .ResultTable th {
         background-color: #f2f2f2; /* adds a background color to the header cells */
       }
@@ -99,11 +109,65 @@
   </tr>
 </table>
 
+## if exists("AnyBackDecay") and AnyBackDecay
+<div id="BackDecaySummary" style="margin-top: 25px; margin-bottom: 25px">
+  <h1 class="title">Back-decayed activities</h1>
+  <table class="BackDecaySummary ResultTable">
+    <thead><tr>
+      <th>File</th>
+      <th>Nuclide</th>
+      <th>Measurement Start</th>
+      <th>Reference Time</th>
+      <th>Time Before Meas.</th>
+      <th>Activity at Measurement</th>
+      <th>Activity at Reference Time</th>
+      <th>Uncertainty</th>
+      <th>Note</th>
+    </tr></thead>
+    <tbody>
+## for file in Files
+{% if existsIn(file,"BackDecay") %}
+{% if file.BackDecay.HasError %}
+      <tr>
+      <td> {{ htmlEscape(file.Filename) }} </td>
+      <td></td>
+      <td> {{ file.BackDecay.MeasStartTime }} </td>
+      <td></td>
+      <td></td>
+      <td></td>
+      <td></td>
+      <td></td>
+      <td> {{ file.BackDecay.Error }} </td>
+      </tr>
+{% else if existsIn(file,"Sources") %}
+## for src in file.Sources
+{% if existsIn(src,"HasBackDecay") %}
+      <tr>
+      <td> {{ htmlEscape(file.Filename) }} </td>
+      <td> {{ src.Nuclide }} </td>
+      <td> {{ file.BackDecay.MeasStartTime }} </td>
+      <td> {{ file.BackDecay.RefTime }} </td>
+      <td> {{ file.BackDecay.TimeBeforeMeasSigned }} </td>
+      <td> {{ src.Activity }} </td>
+      <td> {% if src.BackDecayIsValid %}{{ src.BackDecayActivity }}{% else %}not determinable{% endif %} </td>
+      <td> {% if src.BackDecayIsValid and src.BackDecayHasUncert %}{{ src.BackDecayActivityUncert }}{% endif %} </td>
+      <td> {{ src.BackDecayNote }} </td>
+      </tr>
+{% endif %}
+## endfor
+{% endif %}
+{% endif %}
+## endfor
+    </tbody>
+  </table>
+</div>
+
+## endif
 
 ## for file in Files
 <div class="FileInfo">
   <h1 class="title">
-    Results for {{ file.Filename }}
+    Results for {{ htmlEscape(file.Filename) }}
   </h1>
 
 {% if file.HasErrorMessage %}
@@ -119,7 +183,7 @@
 <div id="warnings" style="width: 90vw; margin-left: auto; margin-right: auto; margin-bottom: 20px; color: orange; border: solid 1px orange;">
 ## for warning in file.Warnings
   <div style="width: 95%; margin-left: auto; margin-right: auto; margin-top: 5px; margin-bottom: 5px; border: solid 1px grey; padding: 3px;">
-    {{ warning }}
+    {{ htmlEscape(warning) }}
   </div>
 ## endfor
 </div>
@@ -138,6 +202,12 @@
     </div>
     {% endif %}
   </div>
+
+  {% if existsIn(file, "PullTrend") and file.PullTrend.HasConclusion %}
+  <div style="text-align: center; font-style: italic; color: #444; margin: -8px auto 16px auto; width: 90vw;">
+    {{ file.PullTrend.Message }}
+  </div>
+  {% endif %}
 
   <script>
     let spec_chart_{{loop.index1}} = new SpectrumChartD3( 'specchart_{{loop.index1}}',  {
@@ -244,24 +314,24 @@
         {% if existsIn(file.foreground,"SpectrumTitle") %}
         <tr>
           <th>Title:</th>
-          <td colspan="3"> {{ file.foreground.SpectrumTitle }} </td>
+          <td colspan="3"> {{ htmlEscape(file.foreground.SpectrumTitle) }} </td>
         </tr>
         {% endif %}
 
         <tr>
           <th>Manufacturer:</th>
-          <td> {% if existsIn(file.foreground,"Manufacturer") %} {{ file.foreground.Manufacturer }} {% else %} -- {% endif %} </td>
+          <td> {% if existsIn(file.foreground,"Manufacturer") %} {{ htmlEscape(file.foreground.Manufacturer) }} {% else %} -- {% endif %} </td>
 
           <th>Det. Type:</th>
           <td> {% if existsIn(file.foreground,"DetectorType") %} {{ file.foreground.DetectorType }} {% else %} -- {% endif %} </td>
 
           <th>Inst. Model:</th>
-          <td> {% if existsIn(file.foreground,"InstrumentModel") %} {{ file.foreground.InstrumentModel }} {% else %} -- {% endif %} </td>
+          <td> {% if existsIn(file.foreground,"InstrumentModel") %} {{ htmlEscape(file.foreground.InstrumentModel) }} {% else %} -- {% endif %} </td>
         </tr>
             
         <tr>
           <th>Serial Number:</th>
-          <td> {% if existsIn(file.foreground,"SerialNumber") %} {{ file.foreground.SerialNumber }} {% else %} -- {% endif %} </td>
+          <td> {% if existsIn(file.foreground,"SerialNumber") %} {{ htmlEscape(file.foreground.SerialNumber) }} {% else %} -- {% endif %} </td>
                 {% if file.foreground.HasGps %}
           <th>lat/lon:</th>
           <td colspan="2"> <a target="_blank" rel="noopener noreferrer" href="https://maps.google.com/?q={{ printFixed(file.foreground.Latitude,7) }},{{ printFixed(file.foreground.Longitude,7) }}">{{ printFixed(file.foreground.Latitude,7) }}{{ printFixed(file.foreground.Longitude,7) }}</a> </td>
@@ -270,7 +340,7 @@
         {% if file.foreground.HasInstrumentRid %}
         <tr> 
           <th>Inst. RID:</th>
-          <td colspan="3"> {{ file.foreground.InstrumentRidSummary }} </td>
+          <td colspan="3"> {{ htmlEscape(file.foreground.InstrumentRidSummary) }} </td>
         </tr>
         {% endif %}
       </table>
@@ -326,8 +396,8 @@
 {% if existsIn(file.Shieldings, "Shields") %}
 ##for shield in file.Shieldings.Shields
 {% if shield.FitAnyMassFraction %}
-<div class="mass_frac_{{ shield.Name }}" style="margin-top: 15px">
-Mass fractions for {{ shield.Name }}:
+<div class="mass_frac_{{ htmlEscape(shield.Name) }}" style="margin-top: 15px">
+Mass fractions for {{ htmlEscape(shield.Name) }}:
   <table class="InfoTable">
     <thead><tr><th>Nuclide</th><th>Mass Fraction</th><th>Fit Mass Frac?</th><th>Mass Fraction Uncert</th><th>Activity</th><th>ActivityUncert</th></tr></thead>
     <tbody>
@@ -349,13 +419,121 @@ Mass fractions for {{ shield.Name }}:
 {% endif %} <!-- existsIn(file.Shieldings, "Shields") -->
 {% endif %} <!-- if existsIn(file, "Shieldings") -->
 
+{% if existsIn(file,"NotFitPeaks") %}
+<div class="not_fit_peaks" style="margin-top: 15px">
+Exemplar peaks that could not be fit{% if existsIn(file.NotFitPeaks,"HasMdas") and file.NotFitPeaks.HasMdas %}, and their detection limits{% endif %}:
+  <table class="InfoTable">
+    <thead><tr>
+      <th>Energy (keV)</th>
+      <th>Nuclide</th>
+{% if existsIn(file.NotFitPeaks,"HasMdas") and file.NotFitPeaks.HasMdas %}
+      <th>Result</th>
+      <th title="Currie&apos;s critical level; the net counts above which a signal may be reliably recognized as detected.">L<sub>c</sub> (counts)</th>
+      <th title="Currie&apos;s detection limit; the true net signal level that may be expected to lead to detection.">L<sub>d</sub> (counts)</th>
+      <th>Upper limit (counts)</th>
+      <th>MDA activity</th>
+      <th>Detection limit</th>
+{% endif %}
+    </tr></thead>
+    <tbody>
+## for peak in file.NotFitPeaks.Peaks
+      <tr>
+        <td>{{ printFixed(peak.PeakMean,2) }}</td>
+        <td>{% if peak.HasSourceAssigned %}{{ peak.SourceName }}{% endif %}</td>
+{% if existsIn(file.NotFitPeaks,"HasMdas") and file.NotFitPeaks.HasMdas %}
+        <td>{% if existsIn(peak,"Mda") %}{{ peak.Mda.ShortDescription }}{% endif %}</td>
+        <td>{% if existsIn(peak,"Mda") %}{% if peak.Mda.CurrieComputed %}{{ peak.Mda.DecisionThresholdStr }}{% endif %}{% endif %}</td>
+        <td>{% if existsIn(peak,"Mda") %}{% if peak.Mda.CurrieComputed %}{{ peak.Mda.DetectionLimitStr }}{% endif %}{% endif %}</td>
+        <td>{% if existsIn(peak,"Mda") %}{% if peak.Mda.CurrieComputed %}{{ peak.Mda.UpperLimitStr }}{% endif %}{% endif %}</td>
+        <td>{% if existsIn(peak,"Mda") %}{% if peak.Mda.HasActivity %}{{ peak.Mda.DetectionLimitActivity }}{% else %}&mdash;{% endif %}{% endif %}</td>
+        <td>{% if existsIn(peak,"Mda") %}{{ peak.Mda.ResultSummary }}{% if peak.Mda.ActivitySummary %} {{ peak.Mda.ActivitySummary }}{% endif %}{% if peak.Mda.HasCaveats %}<span class="MdaCaveat">{{ peak.Mda.Caveats }}</span>{% endif %}{% endif %}</td>
+{% endif %}
+      </tr>
+## endfor
+    </tbody>
+  </table>
+</div>
+{% endif %} <!-- if existsIn(file,"NotFitPeaks") -->
+
+## if existsIn(file,"SupplementalPeakInfo")
+## if file.SupplementalPeakInfo.AnyPeakNotUsedForFit
+<div style="margin-top: 20px">
+  <h3>Peaks Not Used For The Activity Fit:</h3>
+  These peaks were fit, but were not used to determine the activities and shielding; the activity
+  each would imply on its own is shown.
+  <table class="ActivitySummary ResultTable">
+    <thead>
+      <tr>
+        <th>Energy (keV)</th>
+        <th>Nuclide</th>
+        <th>Observed counts</th>
+        <th>Model counts</th>
+        <th>Implied activity</th>
+        <th title="Observed counts divided by the counts the fitted model predicts.">Ratio to fit</th>
+        <th title="How many standard deviations the observed counts sit from the model prediction.">N&sigma;</th>
+        <th>Comment</th>
+      </tr>
+    </thead>
+    <tbody>
+## for peak in file.SupplementalPeakInfo.PeaksNotUsedForFit.Peaks
+      <tr>
+        <td>{{ printFixed(peak.PeakMean,2) }}</td>
+        <td>{% if peak.HasSourceAssigned %}{{ peak.SourceName }} ({{ printFixed(peak.SourceEnergy,1) }}){% endif %}</td>
+        <td>{{ peak.PeakAmplitudeStr }}</td>
+        <td>{% if peak.ModelEvaluated %}{{ peak.ExpectedCountsStr }}{% else %}&mdash;{% endif %}</td>
+        <td>{% if peak.HasNominalActivity %}{{ peak.ImpliedActivity }}{% if existsIn(peak,"ImpliedActivityUncert") %} &plusmn; {{ peak.ImpliedActivityUncert }}{% endif %}{% else %}&mdash;{% endif %}</td>
+        <td>{% if peak.HasNominalActivity %}{{ peak.RatioToFitActivityStr }}{% else %}&mdash;{% endif %}</td>
+        <td>{% if peak.HasNominalActivity %}{{ peak.NumSigmaOffStr }}{% else %}&mdash;{% endif %}</td>
+        <td>{% if peak.HasNominalActivity %}{{ peak.ResultSummary }}{% else %}No activity could be derived: {{ peak.NotEvaluatedReason }}.{% endif %}{% if peak.HasCaveats %} <span class="MdaCaveat">{{ peak.Caveats }}</span>{% endif %}</td>
+      </tr>
+## endfor
+    </tbody>
+  </table>
+</div>
+## endif
+## if file.SupplementalPeakInfo.HasCurrieChecks
+<div style="margin-top: 20px">
+  <h3>Detection-Limit Check Of Each Peak:</h3>
+  A peak can be fit, and still sit below the level at which a signal can be reliably claimed.
+  <table class="ActivitySummary ResultTable">
+    <thead>
+      <tr>
+        <th>Energy (keV)</th>
+        <th>Nuclide</th>
+        <th>Used in fit</th>
+        <th>Result</th>
+        <th title="Currie&apos;s critical level; the net counts above which a signal may be reliably recognized as detected.">L<sub>c</sub> (counts)</th>
+        <th title="Currie&apos;s detection limit; the true net signal level that may be expected to lead to detection.">L<sub>d</sub> (counts)</th>
+        <th title="The raw net counts above the estimated continuum; this is what the detection decision is made on, and it may be negative.">Net counts</th>
+        <th title="The ISO 11929 best estimate and its standard uncertainty: the mean of the signal distribution after the part of it sitting on impossible negative activities has been removed.  This, not the net counts, is what ISO says to quote as the measured value; the two agree once the signal is well above L_c.">Best estimate (counts)</th>
+      </tr>
+    </thead>
+    <tbody>
+## for peak in file.SupplementalPeakInfo.AllPeaks.Peaks
+      <tr>
+        <td>{{ printFixed(peak.PeakMean,2) }}</td>
+        <td>{% if peak.HasSourceAssigned %}{{ peak.SourceName }} ({{ printFixed(peak.SourceEnergy,1) }}){% endif %}</td>
+        <td>{% if peak.UsedForFit %}yes{% else %}no{% endif %}</td>
+        <td>{{ peak.CurrieCheck.ShortDescription }}</td>
+        <td>{% if peak.CurrieCheck.CurrieComputed %}{{ peak.CurrieCheck.DecisionThresholdStr }}{% endif %}</td>
+        <td>{% if peak.CurrieCheck.CurrieComputed %}{{ peak.CurrieCheck.DetectionLimitStr }}{% endif %}</td>
+        <td>{% if peak.CurrieCheck.CurrieComputed %}{{ peak.CurrieCheck.SourceCountsStr }}{% endif %}</td>
+        <td>{% if peak.CurrieCheck.CurrieComputed %}{{ peak.CurrieCheck.BestEstimateCountsStr }} &plusmn; {{ peak.CurrieCheck.BestEstimateCountsUncertStr }}{% endif %}</td>
+      </tr>
+## endfor
+    </tbody>
+  </table>
+</div>
+## endif
+## endif
+
 <div style="margin-top: 20px">
 <ul style="list-style-type: none; padding: 0; margin: 0;">
 {% if existsIn(file, "NumDof") %}
   <li>There were {{ file.NumDof }} parameters fit for</li>
 {% endif %}
-{% if existsIn(file, "NumberFcnCalls") and existsIn(file, "FitChi2") and existsIn(file,"EstimatedDistanceToMinimum") %}
-  <li>It took {{ file.NumberFcnCalls }} solution trials to reach chi2={{ printCompact(file.FitChi2,5) }} with an estimated distance to minimum of {{ printCompact(file.EstimatedDistanceToMinimum,5) }}</li>
+{% if existsIn(file, "NumberFcnCalls") and existsIn(file, "FitChi2") %}
+  <li>It took {{ file.NumberFcnCalls }} solution trials to reach chi2={{ printCompact(file.FitChi2,5) }}</li>
 {% endif %}
 </ul>
 </div>

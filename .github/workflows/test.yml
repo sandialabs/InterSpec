@@ -16,8 +16,8 @@ jobs:
       matrix:
         config: 
         - {
-            name: "Windows Latest MSVC-2022",
-            os: windows-latest,
+            name: "Windows 2022 MSVC-2022",
+            os: windows-2022,
             artifact: "windows_msvc2022.7z",
             build_type: "Release",
             cc: "cl",
@@ -75,7 +75,7 @@ jobs:
         run: |
           cmake --build . --config Release
           Copy-Item "${{ github.workspace }}\external_libs\SandiaDecay\sandia.decay.xml" -Destination "${{ github.workspace }}\data"
-          ninja test
+          ctest --output-on-failure
           New-Item -ItemType Directory -Force -Path TestLogs
           Get-ChildItem -Path TestLogs -Include *.* -Recurse | foreach { $_.Delete()}
           if (Test-Path "Testing/Temporary/LastTest.log") { Copy-Item "Testing/Temporary/LastTest.log" -Destination TestLogs } else { echo "No LastTest.log avaialable" >> TestLogs/LastTest.log }

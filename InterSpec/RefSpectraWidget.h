@@ -31,7 +31,7 @@
 #include <string>
 #include <vector>
 
-#include <Wt/WContainerWidget>
+#include <Wt/WContainerWidget.h>
 
 #include "InterSpec/SimpleDialog.h"
 
@@ -75,8 +75,8 @@ enum class RefSpectraWidgetSelectionType
 
 class RefSpectraDialog : public SimpleDialog
 {
+  friend class SimpleDialog;
 public:
-  RefSpectraDialog( const Wt::WString &title = "Reference Spectra" );
   virtual ~RefSpectraDialog();
 
   RefSpectraWidget *widget() { return m_widget; }
@@ -87,10 +87,13 @@ public:
    *  @param type The default spectrum type to load selected file as.
    *  @return A new RefSpectraDialog.
    */
-  static RefSpectraDialog *createDialog( const RefSpectraInitialBehaviour initialBehaviour, 
+  static RefSpectraDialog *createDialog( const RefSpectraInitialBehaviour initialBehaviour,
                                          const SpecUtils::SpectrumType type );
 
 protected:
+  // Constructor is protected; use SimpleDialog::make<RefSpectraDialog>() to create.
+  RefSpectraDialog( const Wt::WString &title = "Reference Spectra" );
+
   void handleSelectionChanged( RefSpectraWidgetSelectionType type );
 
 private:
@@ -103,7 +106,7 @@ private:
 class RefSpectraWidget : public Wt::WContainerWidget
 {
 public:
-  RefSpectraWidget( Wt::WContainerWidget *parent = nullptr );
+  RefSpectraWidget();
   virtual ~RefSpectraWidget();
 
   void setLoadSpectrumType( SpecUtils::SpectrumType type );
@@ -145,7 +148,7 @@ protected:
   //Some commented out code to help prepair the default ref spectra from the source directory.
   //static void dev_code();
 private:
-  RefSpectraModel *m_treeModel;
+  std::shared_ptr<RefSpectraModel> m_treeModel;
   Wt::WTreeView *m_treeView;
   Wt::WStackedWidget *m_stack;
   D3SpectrumDisplayDiv *m_spectrum;

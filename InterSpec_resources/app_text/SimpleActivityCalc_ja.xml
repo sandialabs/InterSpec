@@ -36,6 +36,11 @@
     <p style="SimpleActPeakFitErrorTxt">{1}</p>
   </message>
   
+  <message id="sac-drf-uncert-none">不確かさは計数統計のみによるものです。検出器応答には効率の不確かさの記載がありません。</message>
+  <message id="sac-drf-uncert-stated">不確かさには、検出器応答に記載された {1}% の効率の不確かさが含まれます。</message>
+  <message id="sac-drf-uncert-model-only">不確かさには、幾何モデルのみによる {1}% の効率の不確かさが含まれます。検出器応答自体には記載がありません。</message>
+  <message id="sac-drf-uncert-assumed">不確かさには、仮定した {1}% の効率の不確かさが含まれます。検出器応答自体には記載がありません。</message>
+  
 
   <message id="sac-qr-tool-state-title">簡易放射能計算ツール状態</message>
   <message id="sac-qr-tool-state-txt">簡易放射能計算ツールの現在状態。</message>

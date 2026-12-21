@@ -31,10 +31,10 @@
 #include <chrono>
 #include <string>
 
-#include <Wt/WApplication>
-#include <Wt/WContainerWidget>
+#include <Wt/WApplication.h>
+#include <Wt/WContainerWidget.h>
 
-#if(  BUILD_AS_WX_WIDGETS_APP )
+#if( !BUILD_FOR_WEB_DEPLOYMENT )
 #include <functional>
 #endif
 
@@ -81,7 +81,15 @@ public:
   
   //isAndroid(): Searches for Android in the user agent string
   bool isAndroid() const;
-  
+
+  /** isWindows(): true when the *client* is running Windows.
+
+   Packaged builds answer from the build macros; everything else (browser, local server, web
+   deployment) falls back to a user-agent check, since there the compiling host is not the client.
+   Used to put the affirming dialog button first, per the platform convention.
+   */
+  bool isWindows() const;
+
   
   /* svlog send the message to the InterSpec for display to the user. */
   void svlog( const Wt::WString& message, int priority = 1 );
@@ -130,6 +138,19 @@ public:
 #if(  BUILD_AS_WX_WIDGETS_APP )
   static void setJavascriptErrorHandler( std::function<void(std::string, std::string)> fctn );
 #endif
+
+#if( !BUILD_FOR_WEB_DEPLOYMENT )
+  /** Sets a callback to save binary file data using a native OS save-file dialog.
+
+   The callback receives already-decoded binary data and a suggested filename.
+   Called from a Wt worker thread, so implementations must dispatch to the
+   native UI thread before showing any dialogs.
+  */
+  static void setNativeFileSaveHandler( std::function<void(std::string, std::string)> handler );
+
+  /** Returns the currently set native file save handler, or empty function if not set. */
+  static std::function<void(std::string, std::string)> nativeFileSaveHandler();
+#endif
   
 #if( !BUILD_FOR_WEB_DEPLOYMENT )
   /** Returns the token passed as part of url using parameter 'externalid' or 'apptoken'.
@@ -141,6 +162,13 @@ public:
   
   /** Returns true if this app instance corresponds to the primary window instance. */
   static bool isPrimaryWindowInstance();
+
+  /** Returns true if the desktop shell (Electron, wxWidgets, macOS, ...) has closed the window this
+   session was opened in - i.e., its 'externalid'/'apptoken' was marked dead or no longer authorized
+   (`InterSpecServer::session_status`) - so no browser will run JavaScript for it any more.
+   False for sessions without a token (e.g., a plain browser).
+   */
+  bool clientWindowClosed() const;
   
   /** Get a pointer to the app-instance, using the external token to identify the instance.
    
@@ -261,6 +289,20 @@ public:
    */
   bool removeGlobalCssRule( const std::string &rulename );
 
+#if( USING_ELECTRON_NATIVE_MENU )
+  /** Registry of menu items that have a counterpart in Electron's native menu, keyed by Wt id.
+   
+   This is the (much simpler) analogue of the `Target` bridge target/macos/NativeMenu.mm attaches to
+   each NSMenuItem: a click arrives from the Electron main process carrying only an id, and this is
+   how it gets turned back into the item to emit `triggered()` on.  Entries are added by
+   insertElectronMenuItem() and removed by removeElectronMenuItem(), which ~PopupDivMenuItem() calls,
+   so a registered pointer is always live.
+   */
+  void registerElectronMenuItem( const std::string &id, PopupDivMenuItem *item );
+  void unregisterElectronMenuItem( const std::string &id );
+  PopupDivMenuItem *electronMenuItem( const std::string &id ) const;
+#endif //USING_ELECTRON_NATIVE_MENU
+
 protected:
 
   //notify(): over-riding WApplication::notify in order to catch any exceptions
@@ -309,6 +351,13 @@ protected:
 protected:
   InterSpec *m_viewer;
   Wt::WGridLayout *m_layout;
+
+  /** Set when `setupWidgets(...)` tears down the current `InterSpec` (and with it the
+   `UndoRedoManager`) mid-`notify(...)` - e.g. via "Clear Session...".  The in-scope
+   `UndoRedoManager::EventLoopSentry` incremented the now-destroyed manager, so `notify(...)`
+   consumes this flag to `invalidate()` the sentry and keep it from decrementing the freshly
+   created manager.  \sa notify, setupWidgets */
+  bool m_invalidate_undo_sentry;
 
 #if( !BUILD_FOR_WEB_DEPLOYMENT )
   Wt::Signal<const InterSpecApp *> m_destructing;
@@ -396,6 +445,11 @@ protected:
       Used to manage global theme colors that apply to all D3SpectrumDisplayDiv instances.
    */
   std::map<std::string, Wt::WCssTextRule*> m_globalD3SpectrumCssRules;
+
+#if( USING_ELECTRON_NATIVE_MENU )
+  /** \sa registerElectronMenuItem */
+  std::map<std::string, PopupDivMenuItem *> m_electronMenuItems;
+#endif
 
   friend class InterSpec;
 #if( INCLUDE_ANALYSIS_TEST_SUITE )

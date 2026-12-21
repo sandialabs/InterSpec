@@ -74,7 +74,16 @@
         "id" : "energy-calibration",
         "title" : "Energy Calibration",
         "help-xml" : "energy_calibration_help.xml",
-        "keywords" : "Energy Calibration Tool Calibrate Adjust Offset Peaks Information Offset Linear Quadratic Normalize"
+        "keywords" : "Energy Calibration Tool Calibrate Adjust Offset Peaks Information Offset Linear Quadratic Normalize",
+        "children":
+        [
+          {
+            "id" : "energy-cal-guess-gain",
+            "title" : "Guess Gain",
+            "help-xml" : "energy_cal_guess_gain_help.xml",
+            "keywords" : "Guess Gain Energy Calibration Uncalibrated Unknown Automatic Peak Search Match Nuclide Offset Gain HPGe"
+          }
+        ]
       },
       {
         "id" : "rel-act-manual",
@@ -105,6 +114,18 @@
         "title":"Create Detector Response Function",
         "help-xml":"make_drf_help.xml",
         "keywords":"Detectors Relative Efficiency Full Width at Half Maximum FWHM Absolute"
+      },
+      {
+        "id":"modify-drf",
+        "title":"Modify Detector Response",
+        "help-xml":"modify_drf_help.xml",
+        "keywords":"Detectors Efficiency Geometry Monte Carlo Uncertainty Anchor FWHM"
+      },
+      {
+        "id":"make-mc-response",
+        "title":"Characterize Detector by Monte Carlo",
+        "help-xml":"make_mc_response_help.xml",
+        "keywords":"Detectors Geometry Monte Carlo Near Field Off Axis Efficiency Transfer"
       },
       {
         "id":"add-fwhm-to-drf",
@@ -149,10 +170,16 @@
         "keywords":"Information Activity Chart Decay Chain Add Nuclides Aged Descendant Reference Photopeaks Gamma Beta Alpha Production Rates Graph Information Emission Emit Particles Time Span Y Axis Type Graph Log Linear Gives Off Branching Ratio"
       },
       {
+        "id":"decay-batch-dialog",
+        "title":"Batch Decay",
+        "help-xml":"batch_decay_dialog_help.xml",
+        "keywords":"Batch Decay Multiple Nuclides Activity Progeny Mixture CSV Export Time Steps Gamma Beta Alpha X-ray Bulk Aged Location Probe Group Backwards Past Minimum Cut"
+      },
+      {
         "id":"simple-mda-dialog",
         "title": "Simple MDA",
         "help-xml":"simple_mda_help.xml",
-        "keywords":"MDA Detectable simple"
+        "keywords":"MDA Detectable simple minimum detectable activity limit Currie deconvolution Cash upper limit confidence background reference"
       },
       {
         "id":"simple-activity-calc",
@@ -168,10 +195,10 @@
         "keywords":"Color Theme line background area peak"
       },
       {
-        "id":"file-parameters-dialog",
-        "title":"File Parameters",
-        "help-xml":"file_parameters_help.xml",
-        "keywords":"File Parameters Tool Not Calculating Activity Calculation Reload Spectrum"
+        "id":"file-meta-info-dialog",
+        "title":"File Meta-Info",
+        "help-xml":"file_meta_info_help.xml",
+        "keywords":"File Meta-Info Meta Information Metadata File Parameters Remarks Parse Warnings Live Time Real Time Start Time Title Description Source Type GPS Position Instrument Model Serial UUID Edit RID Preview"
       },
       {
         "id":"energy-range-count",
@@ -196,7 +223,7 @@
         "id":"detection-confidence-tool",
         "title":"Detection Confidence Tool",
         "help-xml":"detection_confidence_tool_help.xml",
-        "keywords":"detection confidence upper limit 95 activity"
+        "keywords":"detection confidence upper limit 95 activity MDA minimum detectable Currie deconvolution Cash central interval sensitivity background reference continuum Lc Ld decision threshold"
       },
       {
         "id":"spectrum-file-query",
@@ -242,6 +269,21 @@
         "title":"Map Tool",
         "help-xml":"leaflet_rad_map_help.xml",
         "keywords":"map geo gps plot lat lon latitude longitude heat"
+      },
+      {
+        "id":"llm-assistant",
+        "title":"LLM Assistant",
+        "help-xml":"llm_assistant_help.xml",
+        "keywords":"LLM AI assistant chat model provider API key question analyze automate",
+        "children" :
+        [
+          {
+            "id":"llm-provider-config",
+            "title":"Configuring an LLM Provider",
+            "help-xml":"llm_provider_config_help.xml",
+            "keywords":"LLM provider endpoint API key bearer token model OpenAI Anthropic Claude Gemini OpenRouter Grok Ask Sage Ollama LM Studio reasoning context tokens MCP proxy llm_config.xml"
+          }
+        ]
       }
     ]
   },
@@ -261,6 +303,12 @@
         "title":"Exporting Spectrum Files",
         "help-xml":"export_spec_file_help.xml",
         "keywords":"Save Work Spectrum N42 SPC XML"
+      },
+      {
+        "id":"user-library",
+        "title":"Packages",
+        "help-xml":"user_library_help.xml",
+        "keywords":"user library package packages share install uninstall update detector efficiency DRF preset template reference spectra skill ispkg zip team"
       }
     ]
   }

@@ -44,15 +44,6 @@
   </message>
   <message id="smm-unsupported-document">This file looks to be a document file, and not supported by InterSpec.</message>
   <message id="smm-invalid-peak-csv">Uploaded file looked like a পিক CSV file, but was invalid.</message>
-  <message id="smm-file-is-drf">
-    <p style="white-space: nowrap;">
-      This file looks to be a Detector Response Function.
-    </p>
-    <p style="text-align: left; white-space: nowrap;">
-      Name: {1}
-    </p>
-   <p>Would you like to use this DRF?</p>
-  </message>
   <message id="smm-saved-drf-conf">
     সংরক্ষণd '{1}' for later use, and will be available in the
     "<em>Rel. Eff.</em>" portion of the "<em>Detector Response Function Select</em>" tool.
@@ -117,22 +108,14 @@
   </message>
 
   
-  <message id="smm-err-load-iso-by-nuc">ত্রুটি loading <em>Isotopics by nuclide</em> XML config file: {1}</message>
+  <message id="smm-err-load-iso-by-nuc">ত্রুটি loading <em>Isotopics by nuclides</em> XML config file: {1}</message>
   <message id="smm-err-load-xml-iso-by-nuc">ত্রুটি parsing config XML: {1}{2}</message>
-  <message id="smm-err-iso-by-nuc-window-title">Invalid <em>Isotopics by nuclide</em> XML config file.</message>
-  <message id="smm-ecc-curve">ISOCS Efficiency Calibration Curve DRF</message>
-  <message id="smm-ecc-how-to-interpret">How to interpret</message>
-  <message id="smm-ecc-far-field">Far Field DRF</message>
-  <message id="smm-ecc-fix-geom-total-act">Fixed Geometry - total activity</message>
-  <message id="smm-ecc-fix-geom-act-cm2">Fixed Geometry - activity per cm2</message>
-  <message id="smm-ecc-fix-geom-act-m2">Fixed Geometry - activity per m2</message>
-  <message id="smm-ecc-fix-geom-act-gram">Fixed Geometry - activity per gram</message>
-  <message id="smm-ecc-det-diam">ডিটেক্টর diam.</message>
-  <message id="smm-ecc-dist">Distance</message>
-  <message id="smm-ecc-use-drf">Use DRF</message>
-  <message id="smm-ecc-error">ত্রুটি creating DRF from ECC: {1}</message>
+  <message id="smm-err-iso-by-nuc-window-title">Invalid <em>Isotopics by nuclides</em> XML config file.</message>
 
-  
+  <!-- Text for dialog when user drag-n-drop an ANGLE .outx file onto app -->
+
+  <!-- Text for dialog when user drag-n-drop an efficiency CSV file onto app -->
+
   <message id="smm-act-shield-xml">কার্যকলাপ/শিল্ডিং XML</message>
   <message id="smm-act-shield-use">Use this কার্যকলাপ/শিল্ডিং fit setup?</message>
   <message id="smm-err-act-shield">Sorry, there was an error loading কার্যকলাপ/শিল্ডিং Fit model: {1}</message>
@@ -237,7 +220,6 @@
     Use the <b>File Manager</b> to change this.
   </message>
 
-
   
   <message id="smm-selected-spec-label">Selected স্পেকট্রাম: </message>
   <message id="smm-disp-as-btn">Display As</message>
@@ -250,7 +232,6 @@
   <message id="smm-export-btn">এক্সপোর্ট...</message>
   <message id="smm-unload-btn">Unload</message>
   <message id="smm-unassign-label">Unassign: </message>
-
 
   <message id="smm-prev-states-window-title">Previously Stored States</message>
   <message id="smm-err-prev-state-unexpected">Unexpected issue displaying available save-states: {1}</message>
@@ -310,9 +291,7 @@
   <message id="musd-err-decoding-url">ত্রুটি decoding URL: {1}</message>
   <message id="musd-received-urls-list">Have received urls {1} of {2}.<p>Waiting on more URLS/QR-codes</p></message>
 
-
   <message id="uid-qr-code-pic">QR-code Picture</message>
-  <message id="uid-no-qr-found">না QR-codes found ⓘ</message>
   <message id="uid-no-qr-found-title">না QR-code found</message>
   <message id="uid-no-qr-content">
     <p>
@@ -373,4 +352,15 @@
   <message id="sfm-col-n-dets">N-Dets.</message>
   <message id="sfm-col-loaded">লোডed</message>
   <message id="sfm-col-file-rid">File RID</message>
+  <message id="sfm-col-title">শিরোনাম</message>
+  <message id="sfm-col-gam-cps">গামা CPS</message>
+  <message id="sfm-col-neut-cps">নিউট্রন CPS</message>
+  <message id="sfm-col-src-type">বর্ণালির ধরন</message>
+  <message id="sfm-col-n-channels">চ্যানেল</message>
+  <message id="sfm-col-instrument">যন্ত্র</message>
+  <message id="sfm-col-serial-num">সিরিয়াল নম্বর</message>
+  <message id="sfm-col-location">অবস্থান</message>
+  <message id="smm-tt-columns-menu">টেবিলে কোন কলাম দেখাবে তা বেছে নিন।</message>
+  <message id="smm-undo-rename-file">বর্ণালি ফাইলের নাম বদলান</message>
+  <message id="smm-undo-set-title">বর্ণালির শিরোনাম সেট করুন</message>
 </messages>

@@ -28,6 +28,13 @@ the gammas and x-rays of the relevant nuclide/element/reaction.  If you precede 
 either one or two 511 keV peaks, resulting from pair-production inside the detector, escaped the
 detection element.  A common use for this is to assign the source to the 2103 and 1592 keV in HPGe
 detector, which would be assigned as &quot;S.E. 2614&quot; and &quot;D.E. 2614&quot; respectively.
+<br />
+A peak made of two photons recorded together - a <em>sum peak</em>, from a decay cascade or from random
+(pile-up) summing - is marked by entering the two energies joined by a &quot;+&quot; into the &quot;Nuclide&quot;
+column, optionally after the source both came from: e.g., &quot;Co60 1173.23+1332.49 keV&quot;,
+&quot;Cs137 661.66+661.66&quot;, or &quot;Sum 661.66+1460.82 keV&quot; for a random sum of two sources.
+The &quot;Photopeak&quot; column then shows the two energies.  Sum peaks marked for use in the
+Activity/Shielding fit are used when it corrects for random summing.
 </div>
 
 <div style="padding-top: 10px; text-align: center;">

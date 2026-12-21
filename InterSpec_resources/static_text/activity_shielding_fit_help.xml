@@ -56,7 +56,21 @@ of the detector.  You can enter the distance using entries like
 &quot;3'&quot;,
 &quot;13 cm&quot;,
 &quot;4m 100mm&quot;, where if multiple distances are entered they are summed
-(so the last example would give 4.1m).
+(so the last example would give 4.1m).<br />
+The source can also be moved off the detector's axis by checking &quot;<b>Off-axis</b>&quot;
+and entering the offsets.  With a detector response that models the detector's geometry (for
+example a Monte-Carlo response from the &quot;Geom &amp; MC&quot; tab of &quot;Modify Detector
+Response&quot;, or an imported ISOCS/Genie characterization), the distance may also be zero or
+negative, putting the source beside the detector (off-axis) or behind it (on the axis or off it),
+as long as the source and its shielding stay clear of the detector itself.  How accurately such a response describes sources beside and behind the detector depends
+on how it was characterized: a Monte-Carlo response made with the &quot;Side &amp; back&quot;
+option (on by default) is characterized there, other responses are extrapolated with a larger uncertainty, and
+the housing behind the crystal is only modeled as well as it is described.  With the General or
+Extra near detail profile, that Monte Carlo also measures the near field: close beside the detector
+down to its housing, and directly behind it from 15 cm behind the crystal face, where a real
+detector's cryostat, photomultiplier or electronics usually end.  A source placed closer than that
+directly behind is still allowed, with a larger uncertainty.  A flat-disk
+(face-on) efficiency only describes sources in front of the detector face.
 
 <h2>Geometry</h2>
 You can select the shielding geometry to be spherical, end-on cylindrical, side-on cylindrical, or
@@ -145,12 +159,12 @@ surface at which 63% of the contamination is contained within.
 See the <a href="https://sandialabs.github.io/InterSpec/tutorials/" target="_blank">InterSpec
 tutorials</a> further information.
 </p>
-<p>A current limitation in <b>InterSpec</b> is that detector response function does not have a
-angular dependent component, and assumes the same efficiency no matter the angle or position of the
-incoming gamma ray.  For volumetric sources that are comparable or larger than the distance to the
-detector, this can result in some inaccuracies.  For surface contamination measurements with the
-detector 1 meter from the ground, this may lead to inaccuracies of 10% or so, with lower energy
-gammas generally being effected more.
+<p>A detector response that only has a flat-disk (face-on) efficiency has no angular dependence: it
+assumes the same intrinsic efficiency no matter the angle of the incoming gamma ray.  For volumetric
+sources that are comparable or larger than the distance to the detector, this can result in some
+inaccuracies - for surface contamination measurements with the detector 1 meter from the ground,
+10% or so, with lower energy gammas generally being affected more.  A detector response that models
+the detector's geometry accounts for the angle and position of every part of the source.
 </p>
 
 <h2>Graphic</h2>
@@ -159,8 +173,9 @@ it visualizes how many statistical standard deviations each peak is away from th
 activity, age, and shieldings currently shown on the tool (e.g., the model).
 That is, if the fit peak has four standard deviations more counts than the model
 would predict, a red dot will be shown on the graphic at the energy of the peak,
-and y-value of 4.  Only statistical uncertainties of the fit peak are taken into
-account.<br />
+and y-value of 4.  The statistical uncertainties of the fit peak (and of any subtracted
+background peak) are taken into account; if <b>Det. eff. uncertainty</b> is set to <b>Use in fit</b>,
+the detector-efficiency uncertainty is included as well.<br />
 
 If instead you choose to display the <b>Mult.</b>-style, the chart shows the
 <em>multiple</em> of each peaks counts from what the model predicts, as well as 1-sigma
@@ -195,6 +210,89 @@ are concave upwards or downwards after fitting).
 
 </p>
 
+<h3>Automated trend interpretation</h3>
+<p>
+To help make the judgements described above, <b>InterSpec</b> automatically fits a smooth trend
+to the &chi;-chart points and, when warranted, shows a short one-line interpretation just beneath
+the chart.  This appears only after you <b>Perform Model Fit</b>; while you are editing the model
+by hand (for example changing an atomic number without re-fitting) the dashed trend curve keeps
+updating, but the text is hidden, because the interpretation is only meaningful once the activity
+and shielding have actually been optimized.
+</p>
+
+<div style="padding-top: 10px; text-align: center;">
+<img src="InterSpec_resources/static_text/images/act_shield_trend_line.jpg" class="imageBorder" style="max-width: 70%;" align="middle" />
+<div style="clear: both; text-align: left; padding-left: 20px; padding-right: 20px;">
+The dashed curve is the fitted trend through the peak residuals, and the italic text below the
+chart is the automated interpretation (here, a concave-downward trend indicating the modeled
+effective atomic number is too low).  The <b>Mult.</b>/<b>&chi;</b> toggle at the right switches the
+chart style; the trend curve is only drawn in the <b>&chi;</b> style.
+</div>
+</div>
+
+<p><b>How the interpretation is made.</b>
+For each fit, <b>InterSpec</b> asks whether a <em>physical</em> change of the shielding would explain
+the peak residuals significantly better than the model you fit, re-solving every source activity for
+each alternative (so several nuclides that see the same shielding are judged together):
+<ul>
+  <li><b>Amount</b> &mdash; scale the amount of the modeled shielding up or down; or, if the model has
+  no shielding at all, add a layer of a reference material (from water-like to lead-like).</li>
+  <li><b>Atomic number</b> &mdash; change the effective atomic number of the (single) modeled
+  shielding, refitting its areal density.</li>
+  <li><b>Other</b> &mdash; a smooth trend with energy that no shielding change explains (pointing
+  instead at the distance, geometry, source age, or detector response).</li>
+</ul>
+Which questions are asked depends on what you let the fit vary: if a thickness or areal density was
+fit, the amount is already optimal, so only the atomic number (and "other") can be flagged; if both
+the atomic number and areal density of a generic shielding were fit, only "other" can.  When the
+amount is wrong it is reported first, since fitting the thickness is the natural next step; then the
+atomic number can be checked.  When the model lacks shielding, or has too little or too much, the
+message also says roughly how much shielding (in g/cm&sup2;) the peaks favor, and, when the peaks can
+tell, of what kind of material.  Self-attenuating and trace sources, and fits that vary a source age,
+are not interpreted (except for "other" with an age fit).
+</p>
+
+<p><b>The trend curve.</b>
+The dashed curve on the &chi; chart is a smooth fit to the &chi; values versus energy (a separate
+offset for each nuclide, with a shared shape), drawn to help you see the trend; it is descriptive
+only and does not decide the message.
+</p>
+
+<p><b>Uncertainties and confidence.</b>
+The same per-peak uncertainties as the chart itself are used, with two allowances for real peak
+fits: a 2% fractional uncertainty is added to every peak, so a few very strong peaks cannot decide the
+interpretation on their own, and the statistics are divided by the scatter of the peaks about the best
+alternative, never by less than 2 &mdash; real peak areas typically scatter two to five times their
+statistical uncertainty (more for overlapping peaks and lower-resolution detectors).  The wording
+reflects the significance of the improvement:
+<ul>
+  <li><b>may</b> (3.5&nbsp;&sigma;), <b>probably</b> (4&nbsp;&sigma;), <b>strongly</b> (6&nbsp;&sigma;);</li>
+  <li><b>possibly</b> (2.5&nbsp;&sigma;) &mdash; only for the atomic number, and only when the peaks have
+  the power to resolve it (below);</li>
+  <li>"other" is only reported above 5&nbsp;&sigma;, since without a physical explanation it is most
+  often caused by peak-fit systematics.</li>
+</ul>
+If the source is closer than 15&nbsp;cm and cascade-summing correction is off, a note is added that
+summing may also contribute.
+</p>
+
+<p><b>Can the data even tell? (atomic-number power).</b>
+Above roughly 250&nbsp;keV the attenuation of all elements has nearly the same <em>shape</em> versus
+energy (differing only in overall magnitude, which the fitted areal density absorbs); the
+atomic-number signal lives almost entirely in the lower-energy peaks.  So <b>InterSpec</b> also
+computes a <em>discrimination power</em>: the significance a reference-sized atomic-number error (a
+factor of about 1.5 in effective Z) would produce for your particular set of peaks and shielding.  If
+that power is low &mdash; typically because the shielding has removed the low-energy peaks, or there
+were no low energy peaks available &mdash; a silent result means "cannot resolve Z", not that the atomic
+number is fine.  This is common for heavily shielded sources, where the amount of shielding can still
+be judged but its composition cannot.
+</p>
+
+<p>
+Further detail about each peak, including these statistics, is available in the calculation log
+(the log icon on the tool).
+</p>
+
 <h2>Options</h2>
 <ul>
 <li><b>Multiple nuclides contribute to peak</b>: Currently in <b>InterSpec</b>
@@ -222,6 +320,47 @@ are concave upwards or downwards after fitting).
   response, and in this analysis, things should cancel out anyway - but also if you made
   the response function in <b>InterSpec</b>, see the &quot;Fixed Geometry&quot; option).
   </li>
+  <li><b>Cascade summing corr.</b>: When checked, expected peak counts are corrected for
+  true-coincidence (cascade) summing - gammas and x-rays emitted together in a decay that deposit
+  energy in the detector at the same time, which removes counts from full-energy peaks (and can add
+  them to others) for sources close to the detector.  The detector response needs total-efficiency
+  information, e.g., from a Monte-Carlo characterization.  Trace and self-attenuating sources are
+  corrected throughout their volume.
+  </li>
+  <li><b>Random summing corr.</b>: When checked, expected peak counts are corrected for random
+  (pile-up) summing: at high count rates two unrelated photons arriving within the detector
+  system's resolving time, tau, are recorded as one pulse.  Every full-energy peak then keeps only
+  exp(-2&nbsp;tau&nbsp;n) of its counts (n being the true count rate, which is a little above the
+  recorded rate when rates are high), and pairs of lines sum into peaks at the sum of their energies.  Since the loss is nearly the same for every peak, it
+  can not be told apart from a lower activity, so tau is determined from <em>sum peaks</em>: peaks
+  marked in the Peak Manager as the sum of two energies (e.g., type &quot;Cs137 661.66+661.66 keV&quot;,
+  or &quot;Sum 661.66+1460.82 keV&quot; for a sum of two sources, into the nuclide column) and
+  checked for use in the fit.  With &quot;Fit&quot; checked and at least one such peak, tau is fit,
+  and the fit value is entered for the next fit; otherwise the entered tau (in microseconds) is
+  used.  A sum peak whose two lines are a decay cascade of a fitted nuclide (e.g., the Ba-133
+  437&nbsp;keV = 81&nbsp;+&nbsp;356&nbsp;keV peak) also gets its cascade-summing counts when
+  &quot;Cascade summing corr.&quot; is checked (for a point source, with a detector response that has
+  total-efficiency information); otherwise the fit is warned that random summing will be fit to
+  counts that cascade summing gave.  Every sum peak marked for the fit is used; the fit points out
+  any that disagree with the others, or that are mostly cascade summing (and so set tau only as well
+  as cascade summing is modelled).  The &quot;Mark likely sum peaks&quot; link
+  marks peaks with no source that are the sum of two larger peaks.  Digital electronics with
+  pile-up rejection typically have tau of a fraction of a microsecond; analog systems a few
+  microseconds.  The resolving time and loss are given in the calculation log and report.
+  </li>
+  <li><b>Create MC Eff</b> (the link to the right of the &quot;Shielding&quot; caption): Runs a Monte-Carlo of the current source and
+  shielding with the detector response's Monte-Carlo detector model, and switches to a
+  fixed-geometry detector response for exactly that setup.  The setup's source, shielding, and air
+  are then part of the detector response: they are shown read-only and no shieldings are applied on
+  top of them; select a different detector response to change the setup (which puts the setup back
+  for editing).  Per-gram and per-m&#178; trace-source activities keep their units.  The link is only
+  shown when the detector response has a Monte-Carlo detector model, and not while a shielding dimension is being fit, when more than one shielding carries a
+  source, when point sources are fit alongside a trace or self-attenuating source, and, when
+  &quot;Cascade summing corr.&quot; is checked, for trace or self-attenuating sources - a
+  fixed-geometry response only has efficiencies averaged over the source volume, which
+  under-corrects summing for thick samples right at the detector (by roughly 1-3% for Co-60).
+  Cascade-summing corrections for a point source remain exact.
+  </li>
   <li><b>Subtract Background Peaks</b>: If your source peaks correspond to peaks
     that may also be found in the background, then this option will effectively
     subtract the background peak amplitudes from the foreground peak amplitudes.
@@ -244,6 +383,107 @@ are concave upwards or downwards after fitting).
    for dead-time effects, or summing effects.  The downside to enabling this option is
    an increase in computation time, and it is not usually necassary for life-times much
    greater than the measurement interval.
+  </li>
+  <li><b>Back decay</b>: Also quotes the activities at another time, usually earlier than the
+   measurement &mdash; for example the end of an irradiation, the time of a release, or the time
+   of another measurement of the same source &mdash; so results can be compared at a common time.
+   The time is entered either as a duration before the start of the measurement (e.g.,
+   <code>3.5 d</code>), or as a date and time (e.g., <code>2026-01-31 14:30</code>, in the same time
+   zone as the spectrum file's start time); a time after the measurement decays the activities
+   forward.  The fit itself is not changed: each nuclide's card shows its activity at the reference
+   time as <em>act(T<sub>ref</sub>)</em> (hover over it for the reference time and the number of
+   half-lives), and the calculation log and reports, including batch summaries, list them.
+   <br />
+   Each nuclide's activity is its own share, as for the fit activity: for a nuclide that is also
+   produced by the decay of another nuclide being fit (e.g., I-132 from Te-132, or Tc-99m from
+   Mo-99), the in-growth from that parent is not included.  If the parent's age is shorter than the
+   back-decay time, the parent is taken as pure at the reference time, and the progeny that has
+   grown in since then is subtracted, rather than being scaled back up with the progeny's own
+   (shorter) half-life &mdash; so for a fission product release, using the release as the reference
+   time gives the progeny's own, independently produced, activity at the release.  With
+   <b>Interference correct</b> unchecked, each fit activity is all of that nuclide's activity, so the
+   other nuclides being fit are always taken as pure at the reference time (or, for a time after the
+   measurement, at the measurement), and the in-growth between the two times is subtracted (or
+   added).  A nuclide whose
+   activity at the reference time has no measurable effect on the measurement (more than about 47
+   half-lives back) is shown as not determinable, as is any nuclide being fit that it feeds; the
+   other nuclides are still computed.  Uncertainties are propagated from the fit uncertainties,
+   neglecting correlations between the nuclides.
+   <br />
+   <b>Example:</b> a release leaves 1000 Bq of Ba-140 (half-life 12.75 d) and, from its own fission
+   yield, 300 Bq of La-140 (half-life 1.68 d), and is measured 5 days later.  At the measurement there
+   is 762.0 Bq of Ba-140 and 769.5 Bq of La-140: 38.1 Bq left of the original 300 Bq, and 731.5 Bq
+   grown in from the Ba-140.  Back-decaying the measured La-140 on its own would give
+   769.5&nbsp;&times;&nbsp;7.88&nbsp;=&nbsp;6066&nbsp;Bq (7.88 being 2<sup>5&nbsp;d&nbsp;/&nbsp;1.68&nbsp;d</sup>),
+   twenty times too much, as the in-grown La-140 is scaled up with La-140's half-life.  Instead,
+   back-decaying 5 days gives:
+   <table class="BorderedHelpTable" style="margin: 6px auto;">
+     <tr><th>Fit setting</th><th>Fit activities<br />Ba-140 / La-140</th><th>Back-decayed<br />Ba-140 / La-140</th></tr>
+     <tr><td><b>Interference correct</b>, Ba-140 age 5 d</td><td>762.0 / 38.1 Bq</td>
+         <td>1000 / 300 Bq: each just scaled, as the Ba-140 source already holds the La-140 it grew</td></tr>
+     <tr><td><b>Interference correct</b>, Ba-140 age 0 (or any age up to 5 d)</td><td>762.0 / 769.5 Bq</td>
+         <td>1000 / 300 Bq: Ba-140 is taken as pure at the reference time, and the 731.5 Bq it grew is
+         subtracted: (769.5&nbsp;&minus;&nbsp;731.5)&nbsp;&times;&nbsp;7.88</td></tr>
+     <tr><td><b>Interference correct</b> unchecked (any Ba-140 age)</td><td>762.0 / 769.5 Bq</td>
+         <td>1000 / 300 Bq: the total La-140 at the reference time</td></tr>
+   </table>
+   If instead the Ba-140 had been made 20 days before the measurement (15 days before the reference
+   time), along with 50 Bq of other La-140, the La-140 the Ba-140 holds would stay part of the Ba-140,
+   and the La-140 would simply be 50&nbsp;&times;&nbsp;7.88&nbsp;=&nbsp;394&nbsp;Bq; with
+   <b>Interference correct</b> unchecked it would be the total La-140 at the reference time,
+   1540&nbsp;Bq.  If there had been no La-140 of its own, and the fit's La-140 came out 3% low
+   (709.5&nbsp;Bq), it would be (709.5&nbsp;&minus;&nbsp;731.5)&nbsp;&times;&nbsp;7.88&nbsp;&asymp;&nbsp;&minus;173&nbsp;Bq:
+   shown as is (not set to zero), with a note of how many standard deviations it is from zero.
+   And back-decaying 90 days, La-140 (54 half-lives) is not determinable, while Ba-140 (7 half-lives)
+   still is: 101,500 Bq.
+   <br />
+   While back decay is used, a footer under the nuclides gives the reference time, and its
+   <b>Show Decay</b> link opens the <em>Nuclide Decay Info</em> tool with each nuclide's activity, and
+   age, at the reference time, so the chart decays them through the measurement (to three times the
+   back-decay time).
+  </li>
+  <li><b>Det. eff. uncertainty</b>: Some detector response functions carry an estimate of
+   how uncertain their efficiency is, and that uncertainty is usually <em>correlated</em>
+   across energy (if the detector is a few percent more efficient than the curve says, it
+   tends to be so at every peak at once).  This control chooses whether, and how, that
+   efficiency uncertainty is used, and the line beneath it always says what the fit will use
+   (including when the selected detector carries none).
+   <br />
+   <ul>
+     <li><b>Don't use</b>: The fit uses only the counting (statistical) uncertainty of each
+       peak.  The efficiency uncertainty is ignored entirely.</li>
+     <li><b>Propagate to results</b> (the default): The best-fit activities and shielding are
+       exactly what you would get from &quot;Don't use&quot; &mdash; your <em>answer</em> does
+       not change &mdash; but the reported uncertainties are widened to include the detector's
+       efficiency uncertainty.  Because that uncertainty is correlated, a &plusmn;15% efficiency
+       band widens a fitted activity by about &plusmn;15% (it does not average away over many
+       peaks).  The residual chart still shows the statistical pulls, which straddle zero as
+       usual.</li>
+     <li><b>Use in fit</b>: The correlated efficiency uncertainty is folded directly into the
+       fit.  The fit is then allowed to apply one small common efficiency adjustment, shared by
+       every peak, to better reconcile peaks that disagree under the band.  This can shift the
+       best-fit activity slightly.</li>
+   </ul>
+   <br />
+   <b>Stated versus assumed uncertainty.</b>  Many detector responses &mdash; every GADRAS
+   detector, for example &mdash; say nothing about how well their efficiency is known.  When
+   such a detector describes its geometry, InterSpec still gives it an efficiency uncertainty:
+   an <em>assumed</em> 5% for the efficiency curve (from comparing the GADRAS detectors'
+   efficiencies against Monte Carlo simulations of the geometries they describe), plus a
+   <em>geometry-model</em> part for how well the efficiency is carried to near-field or
+   off-axis source positions.  The assumed part says nothing about how well the curve describes
+   your particular detector, so it is only used when you check <b>Include assumed</b>, which
+   appears next to the control for such detectors; the geometry-model part is always used.
+   A detector response that states its own efficiency uncertainty is used in full.
+   <br />
+   <b>Why the &quot;Use in fit&quot; pulls sit off-zero.</b>  When the fit applies that one
+   shared efficiency adjustment, and the adjustment is not zero, <em>every</em> residual on the
+   chart shifts the same way &mdash; so the pulls sit coherently above (or below) zero together,
+   even though the model fits the data well.  The chart notes this shift (&quot;Det. eff.
+   correlations bias residuals ~X&#963; from zero&quot;).  That coherent offset is expected, not a
+   sign of a bad fit &mdash; it is exactly the effect the default &quot;Propagate to results&quot;
+   option avoids by leaving the best-fit answer unchanged and only widening the reported
+   uncertainty.
   </li>
 </ul>
 
@@ -270,7 +510,26 @@ answer.  You can add your own templates for data formatting to the log dialog
 by creating a directory named <code>act_shield_fit_templates</code>, in the
 application data directory (see "<em>About InterSpec...</em>" &rarr; "<em>Data</em>", and then user data storage directory),
 and then saving the template(s) with "<code>tmplt.</code>", "<code>template.</code>", or "<code>inja.</code>" in the filename, for example "<code>my_report.tmplt.csv</code>".
-See the documentation on batch analysis reports for more information about acceptable report format (or you can start with <code>InterSpec_resources/static_text/ShieldSourceFitLog/std_fit_log.tmplt.txt</code> or <code>InterSpec_resources/static_text/ShieldSourceFitLog/act_fit.tmplt.html</code> and modify those to get what you want).
+Drop a file into <code>act_shield_fit_templates/</code> and it will appear automatically in the
+&quot;Calculation Log&quot; template dropdown the next time you open the tool.
+
+<p>
+Templates are written in the <a target="_blank" href="https://github.com/pantor/inja">Inja</a> templating
+language and consume a JSON data model built from the fit results.  A complete
+field reference and authoring guide is shipped at
+<a target="_blank" href="https://github.com/sandialabs/InterSpec/blob/master/InterSpec_resources/static_text/ShieldSourceFitLog/README.md"><code>InterSpec_resources/static_text/ShieldSourceFitLog/README.md</code></a>
+(also covers the batch peak-fit templates).  You can also start from any of the bundled
+templates &mdash; e.g. <code>std_fit_log.tmplt.txt</code> or <code>act_fit.tmplt.html</code> in the same
+directory &mdash; and modify them.
+</p>
+
+<p>
+The README is written specifically to be pasted into a web-based AI chatbot
+(ChatGPT, Claude, Gemini, etc.) along with a plain-English description of the report
+you want.  The chatbot will produce a complete Inja template that you can save into
+the <code>act_shield_fit_templates/</code> directory above and use immediately.  If the
+chatbot has web access, you can also point it at the README's GitHub URL above.
+</p>
 
 
 <p>This menu also provides facilities to save/load/export/import model files; note, if you export a model file, you can drag-n-drop this XML file back on to InterSpec to automatically open the <em>Activity/Shielding Fit</em> tool, instead of having to use this menu to import the model.</p>

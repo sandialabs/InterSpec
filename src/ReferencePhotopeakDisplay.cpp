@@ -23,49 +23,61 @@
 
 #include "InterSpec_config.h"
 
+#include <mutex>
 #include <vector>
+#include <fstream>
+#include <sstream>
 #include <algorithm>
 
 #include <boost/tuple/tuple.hpp>
+
+#include "io/DetectorResponse.h"
 
 #include "rapidxml/rapidxml.hpp"
 #include "rapidxml/rapidxml_utils.hpp"
 #include "rapidxml/rapidxml_print.hpp"
 
-#include <Wt/WText>
-#include <Wt/WLabel>
-#include <Wt/WServer>
-#include <Wt/WCheckBox>
-#include <Wt/WComboBox>
-#include <Wt/WLineEdit>
-#include <Wt/WIOService>
-#include <Wt/WGridLayout>
-#include <Wt/WPushButton>
-#include <Wt/WApplication>
-#include <Wt/Http/Request>
-#include <Wt/Http/Response>
-#include <Wt/WStringStream>
-#include <Wt/WDoubleSpinBox>
-#include <Wt/WContainerWidget>
-#include <Wt/WSuggestionPopup>
-#include <Wt/WRegExpValidator>
+#include <Wt/WText.h>
+#include <Wt/WLabel.h>
+#include <Wt/WServer.h>
+#include <Wt/WCheckBox.h>
+#include <Wt/WComboBox.h>
+#include <Wt/WLineEdit.h>
+#include <Wt/WIOService.h>
+#include <Wt/WGridLayout.h>
+#include <Wt/WMenuItem.h>
+#include <Wt/WPopupMenu.h>
+#include <Wt/WPushButton.h>
+#include <Wt/WSplitButton.h>
+#include <Wt/WApplication.h>
+#include <Wt/Http/Request.h>
+#include <Wt/Http/Response.h>
+#include <Wt/WStringStream.h>
+#include <Wt/WDoubleSpinBox.h>
+#include <Wt/WContainerWidget.h>
+#include <Wt/WSuggestionPopup.h>
+#include <Wt/WRegExpValidator.h>
 
 #include "SpecUtils/StringAlgo.h"
+#include "SpecUtils/Filesystem.h"
 
 #include "SandiaDecay/SandiaDecay.h"
 
+#include "InterSpec/PeakDef.h"
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/PeakModel.h"
+#include "InterSpec/PopupDiv.h"
 #include "InterSpec/DrfSelect.h"
+#include "InterSpec/CeeLoUtils.h"
 #include "InterSpec/MaterialDB.h"
 #include "InterSpec/HelpSystem.h"
 #include "InterSpec/ColorSelect.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/SimpleDialog.h"
+#include "InterSpec/FitPeaksForNuclidesGui.h"
 #include "InterSpec/ReactionGamma.h"
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/WarningWidget.h"
-#include "InterSpec/SpectrumChart.h"
 #include "InterSpec/MoreNuclideInfo.h"
 #include "InterSpec/ShieldingSelect.h"
 #include "InterSpec/SpecMeasManager.h"
@@ -74,10 +86,13 @@
 #include "InterSpec/ReferenceLineInfo.h"
 #include "InterSpec/NativeFloatSpinBox.h"
 #include "InterSpec/RowStretchTreeView.h"
+#include "InterSpec/DoseCalc.h"
 #include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/FeatureMarkerWidget.h"
 #include "InterSpec/MassAttenuationTool.h"
+#include "InterSpec/ReferenceLinePredef.h"
 #include "InterSpec/D3SpectrumDisplayDiv.h"
+#include "InterSpec/CascadeSummingCalc.h"
 #include "InterSpec/GammaInteractionCalc.h"
 #include "InterSpec/DetectorPeakResponse.h"
 #include "InterSpec/IsotopeSelectionAids.h"
@@ -92,17 +107,13 @@ using namespace Wt;
 #define INLINE_JAVASCRIPT(...) #__VA_ARGS__
 
 
-#if( ANDROID )
-// Defined in target/android/android.cpp
-extern void android_download_workaround( Wt::WResource *resource, std::string description );
-#endif
-
 const int ReferencePhotopeakDisplay::sm_xmlSerializationVersion = 0;
 
 const int DecayParticleModel::RowData::XRayDecayMode = 1000;
 const int DecayParticleModel::RowData::ReactionToGammaMode = 1001;
 const int DecayParticleModel::RowData::NormGammaDecayMode = 1002;
 const int DecayParticleModel::RowData::CascadeSumMode = 1003;
+const int DecayParticleModel::RowData::RandomSumMode = 1004;
 
 //See: https://sashat.me/2017/01/11/list-of-20-simple-distinct-colors/
   //  for a pallet of distint colors
@@ -114,13 +125,71 @@ const vector<Wt::WColor> ReferencePhotopeakDisplay::sm_def_line_colors{
 };
 
 namespace
-{   
+{
+  /** Compares only RGB, so e.g. "#0000FF" and "rgb(0,0,255)" are the same color. */
+  bool same_rgb( const WColor &lhs, const WColor &rhs )
+  {
+    return (lhs.red() == rhs.red()) && (lhs.green() == rhs.green()) && (lhs.blue() == rhs.blue());
+  }
+
+
+  /** Returns the color `ref` draws the source of `peak` with, or a default color if `ref` isn't for
+   that source.  Matches by nuclide, x-ray element, or reaction; a component of a nuclide mixture
+   (using the component's color, if it has one); or a NORM nuclide for background lines.
+   */
+  WColor ref_line_color_for_peak( const ReferenceLineInfo &ref, const PeakDef &peak )
+  {
+    if( ref.m_validity != ReferenceLineInfo::InputValidity::Valid )
+      return WColor();
+
+    const SandiaDecay::Nuclide * const nuc = peak.parentNuclide();
+    const SandiaDecay::Element * const el = peak.xrayElement();
+    const ReactionGamma::Reaction * const rctn = peak.reaction();
+
+    if( (nuc && (nuc == ref.m_nuclide))
+       || (el && (el == ref.m_element))
+       || (rctn && ref.m_reactions.count(rctn)) )
+    {
+      return ref.m_input.m_color;
+    }
+
+    if( nuc && ref.m_nuc_mix && (ref.m_source_type == ReferenceLineInfo::SourceType::NuclideMixture) )
+    {
+      for( const ReferenceLinePredef::NucMixComp &comp : ref.m_nuc_mix->m_components )
+      {
+        if( comp.m_nuclide == nuc )
+          return comp.m_color.isDefault() ? ref.m_input.m_color : comp.m_color;
+      }
+    }//if( a nuclide mixture )
+
+    if( nuc && (ref.m_source_type == ReferenceLineInfo::SourceType::Background) )
+    {
+      for( const char * const norm : { "U238", "Ra226", "U235", "Th232", "K40" } )
+      {
+        if( nuc->symbol == norm )
+          return ref.m_input.m_color;
+      }
+    }//if( background lines )
+
+    return WColor();
+  }//ref_line_color_for_peak(...)
+
+
   struct UpdateGuard
   {
     bool &m_guard;
     UpdateGuard( bool &guard ) : m_guard( guard ) { m_guard = true; }
     ~UpdateGuard(){ m_guard = false; }
   };
+
+  /** The example full-response detector used as a fallback for cascade summing when the current DRF
+   lacks total-efficiency info (borrow its total efficiency, scaled by the FEP ratio) or when there
+   is no current DRF at all (use it wholesale).
+   */
+  std::shared_ptr<const DetectorPeakResponse> example_summing_detector()
+  {
+    return ReferenceLineInfo::exampleDetector();
+  }//example_summing_detector()
 
   class RefGammaCsvResource : public Wt::WResource
   {
@@ -130,7 +199,7 @@ namespace
     
   public:
     RefGammaCsvResource( ReferencePhotopeakDisplay *parent )
-    : WResource( parent ),
+    : WResource(),
     m_display( parent ),
     m_app( WApplication::instance() )
     {
@@ -234,7 +303,7 @@ namespace
          filename = filename.substr( 0, filename.size()-1 );
       
       filename += ".csv";
-      suggestFileName( filename, WResource::Attachment );
+      suggestFileName( filename, ContentDisposition::Attachment );
       response.setMimeType( "text/csv" );
       
       std::ostream &out = response.out();
@@ -291,7 +360,13 @@ namespace
         case ReferenceLineInfo::SourceType::FissionRefLines:
         {
           out << "FissionProductLines," << refinfo.m_input.m_input_txt << eol_char;
-          out << "TimeAfterFission," << refinfo.m_input.m_age << eol_char;
+          const bool spontaneous_fission = SpecUtils::icontains( refinfo.m_input.m_input_txt, "Fission" )
+                                           && !SpecUtils::icontains( refinfo.m_input.m_input_txt, "Thermal" )
+                                           && !SpecUtils::icontains( refinfo.m_input.m_input_txt, "Fast" )
+                                           && !SpecUtils::icontains( refinfo.m_input.m_input_txt, "14 MeV" )
+                                           && !SpecUtils::icontains( refinfo.m_input.m_input_txt, "14MeV" );
+          out << (spontaneous_fission ? "SourceAge" : "TimeAfterFission")
+              << "," << refinfo.m_input.m_age << eol_char;
         }
           
         case ReferenceLineInfo::SourceType::None:
@@ -309,11 +384,17 @@ namespace
           assert( refinfo.m_input.m_shielding_an.empty() );
           assert( refinfo.m_input.m_shielding_ad.empty() );
           
-          const Material *material = nullptr;
-          const MaterialDB *matDB = m_display->materialDB();
-          if( matDB )
-            material = matDB->material( refinfo.m_input.m_shielding_name );
-          
+          // Prefer the widgets material when it is what the lines were computed with, since the
+          //  user may have edited its density; otherwise resolve the name (which may be a formula)
+          std::shared_ptr<const Material> material;
+          const ShieldingSelect * const shield_select = m_display->shieldingSelect();
+          const std::shared_ptr<const Material> widget_material = shield_select ? shield_select->currentMaterial() : nullptr;
+          if( widget_material && (widget_material->name == refinfo.m_input.m_shielding_name) )
+            material = widget_material;
+          else
+            material = MaterialDB::materialFromNameOrFormula( refinfo.m_input.m_shielding_name,
+                                                              DecayDataBaseServer::database() );
+
           if( !material )
             throw runtime_error( "Invalid shielding '" + refinfo.m_input.m_shielding_name + "'" );
           
@@ -531,7 +612,7 @@ bool DecayParticleModel::less_than( const DecayParticleModel::RowData &lhs_input
                                     const DecayParticleModel::Column c,
                                     const SortOrder order )
 {
-  const bool less = (order == Wt::AscendingOrder);
+  const bool less = (order == Wt::SortOrder::Ascending);
   
   const DecayParticleModel::RowData &lhs = less ? lhs_input : rhs_input;
   const DecayParticleModel::RowData &rhs = less ? rhs_input : lhs_input;
@@ -557,10 +638,10 @@ bool DecayParticleModel::less_than( const DecayParticleModel::RowData &lhs_input
 }//less_than(...)
 
 
-DecayParticleModel::DecayParticleModel( Wt::WObject *parent )
-  : WAbstractItemModel( parent ),
+DecayParticleModel::DecayParticleModel()
+  : WAbstractItemModel(),
     m_sortColumn( DecayParticleModel::kEnergy ),
-    m_sortOrder( Wt::AscendingOrder )
+    m_sortOrder( Wt::SortOrder::Ascending )
 {
 }
 
@@ -572,26 +653,26 @@ DecayParticleModel::~DecayParticleModel()
 WFlags<ItemFlag> DecayParticleModel::flags( const WModelIndex &p ) const
 {
   if( p.isValid() && (p.column()==kDecayMode || p.column()==kParticleType) )
-    return ItemIsXHTMLText;
+    return ItemFlag::XHTMLText;
   return WFlags<ItemFlag>();
 }
 
 
-boost::any DecayParticleModel::data( const WModelIndex &index, int role ) const
+Wt::cpp17::any DecayParticleModel::data( const WModelIndex &index, Wt::ItemDataRole role ) const
 {
   using namespace SandiaDecay;
 
-  if( role != DisplayRole )
-    return boost::any();
+  if( role != ItemDataRole::Display )
+    return Wt::cpp17::any();
 
   const int row = index.row();
   const int nrow = static_cast<int>( m_data.size() );
   if( row < 0 || row >= nrow )
-    return boost::any();
+    return Wt::cpp17::any();
 
   const int column = index.column();
   if( column < 0 || column >= kNumColumn )
-    return boost::any();
+    return Wt::cpp17::any();
 
   const RowData &dataRow = m_data[row];
   
@@ -604,13 +685,15 @@ boost::any DecayParticleModel::data( const WModelIndex &index, int role ) const
       return WString( buffer );
       
     case kBranchingRatio:
+      if( dataRow.decayMode == RowData::RandomSumMode )
+        return WString();  //a random sum has no per-decay intensity; its size depends on the count rate
       snprintf( buffer, sizeof(buffer), "%.4g", dataRow.branchRatio );
       return WString( buffer );
 
     case kResponsibleNuc:
       if( dataRow.responsibleNuc )
         return WString( dataRow.responsibleNuc->symbol );
-      return boost::any();
+      return Wt::cpp17::any();
 
     case kDecayMode:
     {
@@ -636,9 +719,10 @@ boost::any DecayParticleModel::data( const WModelIndex &index, int role ) const
         case RowData::ReactionToGammaMode:          return WString::tr( "rpd-tbl-reaction" );
         case RowData::NormGammaDecayMode:           return WString::tr( "rpd-tbl-norm" );
         case RowData::CascadeSumMode:               return WString::tr( "rpd-tbl-cascade-sum" );
+        case RowData::RandomSumMode:                return WString::tr( "rpd-tbl-random-sum" );
       }//switch( dataRow.decayMode )
 
-      return boost::any();
+      return Wt::cpp17::any();
     }//case kDecayMode:
 
     case kParticleType:
@@ -658,27 +742,27 @@ boost::any DecayParticleModel::data( const WModelIndex &index, int role ) const
         case CaptureElectronParticle: return WString( "ec" );
         case XrayParticle:            return WString::tr( "rpd-tbl-xray" );
       }//switch( dataRow.particle )
-      return boost::any();
+      return Wt::cpp17::any();
     }//case kParticleType:
   }//switch( column )
 
-  return boost::any();
-}//boost::any data( const Wt::WModelIndex &index, int role  )
+  return Wt::cpp17::any();
+}//Wt::cpp17::any data( const Wt::WModelIndex &index, int role  )
 
 
-boost::any DecayParticleModel::headerData( int column,
+Wt::cpp17::any DecayParticleModel::headerData( int column,
                                            Orientation orientation,
-                                           int role ) const
+                                           ItemDataRole role ) const
 {
-  if( role == LevelRole )
+  if( role == ItemDataRole::Level )
     return 0;
 
-  if( (orientation != Horizontal)
-      || ((role != DisplayRole) && (role != ToolTipRole)) )
+  if( (orientation != Orientation::Horizontal)
+      || ((role != ItemDataRole::Display) && (role != ItemDataRole::ToolTip)) )
     return WAbstractItemModel::headerData( column, orientation, role );
 
   //If we are here, we want the column title
-  if( role == DisplayRole )
+  if( role == ItemDataRole::Display )
   {
     switch( column )
     {
@@ -687,9 +771,9 @@ boost::any DecayParticleModel::headerData( int column,
       case kResponsibleNuc: return WString::tr( "rpd-tbl-hdr-parent" );
       case kDecayMode:      return WString::tr( "rpd-tbl-hdr-mode" );
       case kParticleType:   return WString::tr( "rpd-tbl-hdr-particle" );
-      case kNumColumn:      return boost::any();
+      case kNumColumn:      return Wt::cpp17::any();
     }//switch( column )
-  }else if( role == ToolTipRole )
+  }else if( role == ItemDataRole::ToolTip )
   {
     switch( column )
     {
@@ -704,11 +788,11 @@ boost::any DecayParticleModel::headerData( int column,
       case kParticleType:
         return WString::tr( "rpd-tbl-hdr-tt-type" );
       case kNumColumn:
-      return boost::any();
+      return Wt::cpp17::any();
     }//switch( column )
-  }//if( role == DisplayRole ) / else
+  }//if( role == ItemDataRole::Display ) / else
 
-  return boost::any();
+  return Wt::cpp17::any();
 }//headerData(...)
 
 
@@ -758,9 +842,9 @@ void DecayParticleModel::sort( int column, Wt::SortOrder order )
   
   vector<RowData> data = m_data;
 
-  boost::function<bool(const RowData&,const RowData&)> comparer;
-  comparer = boost::bind(&DecayParticleModel::less_than, boost::placeholders::_1,
-                         boost::placeholders::_2, m_sortColumn, m_sortOrder);
+  const auto comparer = [this]( const RowData &lhs, const RowData &rhs ) -> bool {
+    return DecayParticleModel::less_than( lhs, rhs, m_sortColumn, m_sortOrder );
+  };
 
   stable_sort( data.begin(), data.end(), comparer );
   m_data.swap( data );
@@ -810,11 +894,8 @@ const std::vector<DecayParticleModel::RowData> &DecayParticleModel::rowData() co
 
 ReferencePhotopeakDisplay::ReferencePhotopeakDisplay(
                                             D3SpectrumDisplayDiv *chart,
-                                            MaterialDB *materialDB,
-                                            WSuggestionPopup *materialSuggest,
-                                            InterSpec *specViewer,
-                                            WContainerWidget *parent )
-  : WContainerWidget( parent ),
+                                            InterSpec *specViewer )
+  : WContainerWidget(),
     m_chart( chart ),
     m_spectrumViewer( specViewer ),
     m_currently_updating( false ),
@@ -829,6 +910,8 @@ ReferencePhotopeakDisplay::ReferencePhotopeakDisplay(
     m_persistLines( NULL ),
     m_clearLines( NULL ),
     //m_fitPeaks( NULL ),
+    m_fitSourcesBtn( nullptr ),
+    m_fitSourcesAdvancedDialog( nullptr ),
     m_showGammas( NULL ),
     m_options_icon( NULL ),
     m_options( NULL ),
@@ -837,8 +920,11 @@ ReferencePhotopeakDisplay::ReferencePhotopeakDisplay(
     m_showAlphas( NULL ),
     m_showBetas( NULL ),
     m_showCascadeSums( NULL ),
-    m_showEscapes( NULL ),
+    m_showRandomSums( NULL ),
+    m_cascadeDistanceRow( NULL ),
+    m_cascadeDistance( NULL ),
     m_cascadeWarn( NULL ),
+    m_showEscapes( NULL ),
     m_showRiidNucs( NULL ),
     m_showPrevNucs( NULL ),
     m_showAssocNucs( NULL ),
@@ -851,8 +937,6 @@ ReferencePhotopeakDisplay::ReferencePhotopeakDisplay(
     m_external_results{},
     m_featureMarkerColumn( nullptr ),
     m_detectorDisplay( NULL ),
-    m_materialDB( materialDB ),
-    m_materialSuggest( materialSuggest ),
     m_shieldingSelect( NULL ),
     m_particleView( NULL ),
     m_particleModel( NULL ),
@@ -863,8 +947,8 @@ ReferencePhotopeakDisplay::ReferencePhotopeakDisplay(
     m_peaksGetAssignedRefLineColor( false ),
     m_lineColors{ sm_def_line_colors },
     m_specificSourcelineColors{},
-    m_displayingNuclide( this ),
-    m_nuclidesCleared( this ),
+    m_displayingNuclide(),
+    m_nuclidesCleared(),
     m_nucInfoWindow( nullptr ),
     m_featureMarkers( nullptr )
 {
@@ -885,10 +969,10 @@ ReferencePhotopeakDisplay::ReferencePhotopeakDisplay(
   
   //The inputDiv/Layout is the left side of the widget that holds all the
   //  nuclide input,age, color picker, DRF, etc
-  WContainerWidget *inputDiv = new WContainerWidget();
-  WGridLayout *inputLayout = new WGridLayout();
+  auto inputDivOwner = std::make_unique<WContainerWidget>();
+  WContainerWidget *inputDiv = inputDivOwner.get();
+  WGridLayout *inputLayout = inputDiv->setLayout( std::make_unique<WGridLayout>() );
   inputLayout->setContentsMargins( 0, 2, 0, 0 );
-  inputDiv->setLayout( inputLayout );
     
     
   addStyleClass( "ReferencePhotopeakDisplay" );
@@ -897,42 +981,47 @@ ReferencePhotopeakDisplay::ReferencePhotopeakDisplay(
   if( isPhone )
     addStyleClass( "RefDispMobile" );
   
-  const WLength labelWidth(3.5,WLength::FontEm), fieldWidth(4,WLength::FontEm);
+  const WLength labelWidth(3.5,WLength::Unit::FontEm), fieldWidth(4,WLength::Unit::FontEm);
   
-  WLabel *nucInputLabel = new WLabel( WString::tr("nuclide-label") );
-  nucInputLabel->setMinimumSize( labelWidth, WLength::Auto );
-  m_nuclideEdit = new WLineEdit( "" );
-  m_nuclideEdit->setMargin( 1 );
-  m_nuclideEdit->setMargin( 2, Wt::Side::Top );
-//  m_nuclideEdit->setMinimumSize( WLength(10,WLength::FontEx), WLength::Auto );
-  m_nuclideEdit->setMinimumSize( fieldWidth, WLength::Auto );
-  m_nuclideEdit->doJavaScript( m_nuclideEdit->jsRef() + ".addEventListener('keydown', function(event) {"
-  "if (event.key === 'ArrowUp' || event.key === 'ArrowDown') return true;"
-  "} );" );
-  
-  m_nuclideEdit->setAutoComplete( false );
-  m_nuclideEdit->setAttributeValue( "ondragstart", "return false" );
-#if( BUILD_AS_OSX_APP || IOS )
-  m_nuclideEdit->setAttributeValue( "autocorrect", "off" );
-  m_nuclideEdit->setAttributeValue( "spellcheck", "off" );
-#endif
-  nucInputLabel->setBuddy( m_nuclideEdit );
-  
-  
-//  m_nuclideEdit->changed().connect( boost::bind( &ReferencePhotopeakDisplay::handleIsotopeChange, this, false ) );
-//  m_nuclideEdit->blurred().connect( boost::bind( &ReferencePhotopeakDisplay::handleIsotopeChange, this, false ) );
-//  m_nuclideEdit->enterPressed().connect( boost::bind( &ReferencePhotopeakDisplay::handleIsotopeChange, this, false ) );
-  m_nuclideEdit->changed().connect( boost::bind( &ReferencePhotopeakDisplay::handleIsotopeChange, this, false ) );
-  
-//  m_nuclideEdit->selected().connect( boost::bind( &ReferencePhotopeakDisplay::handleIsotopeChange, this, false ) );
-  m_persistLines = new WPushButton( WString::tr("rpd-add-another-btn") );
-  HelpSystem::attachToolTipOn( m_persistLines, WString::tr("rpd-tt-add-another-btn"), showToolTips );
-  m_persistLines->clicked().connect( this, &ReferencePhotopeakDisplay::persistCurentLines );
-  m_persistLines->disable();
-  
-  inputLayout->addWidget( nucInputLabel, 0, 0, AlignMiddle );
-  inputLayout->addWidget( m_nuclideEdit, 0, 1 );
-  inputLayout->addWidget( m_persistLines, 0, 2 );
+  {
+    auto nucInputLabelOwner = std::make_unique<WLabel>( WString::tr("nuclide-label") );
+    WLabel *nucInputLabel = nucInputLabelOwner.get();
+    nucInputLabel->setMinimumSize( labelWidth, WLength::Auto );
+
+    auto nuclideEditOwner = std::make_unique<WLineEdit>( "" );
+    m_nuclideEdit = nuclideEditOwner.get();
+    m_nuclideEdit->setMargin( 1 );
+    m_nuclideEdit->setMargin( 2, Wt::Side::Top );
+  //  m_nuclideEdit->setMinimumSize( WLength(10,WLength::Unit::FontEx), WLength::Auto );
+    m_nuclideEdit->setMinimumSize( fieldWidth, WLength::Auto );
+    m_nuclideEdit->doJavaScript( m_nuclideEdit->jsRef() + ".addEventListener('keydown', function(event) {"
+    "if (event.key === 'ArrowUp' || event.key === 'ArrowDown') return true;"
+    "} );" );
+
+    m_nuclideEdit->setAutoComplete( false );
+  #if( BUILD_AS_OSX_APP || IOS )
+    m_nuclideEdit->setAttributeValue( "autocorrect", "off" );
+    m_nuclideEdit->setAttributeValue( "spellcheck", "off" );
+  #endif
+    nucInputLabel->setBuddy( m_nuclideEdit );
+
+  //  m_nuclideEdit->changed().connect( this, [this](){ handleIsotopeChange( false ); } );
+  //  m_nuclideEdit->blurred().connect( this, [this](){ handleIsotopeChange( false ); } );
+  //  m_nuclideEdit->enterPressed().connect( this, [this](){ handleIsotopeChange( false ); } );
+    m_nuclideEdit->changed().connect( this, [this](){ handleIsotopeChange( false ); } );
+
+  //  m_nuclideEdit->selected().connect( this, [this](){ handleIsotopeChange( false ); } );
+
+    auto persistLinesOwner = std::make_unique<WPushButton>( WString::tr("rpd-add-another-btn") );
+    m_persistLines = persistLinesOwner.get();
+    HelpSystem::attachToolTipOn( m_persistLines, WString::tr("rpd-tt-add-another-btn"), showToolTips );
+    m_persistLines->clicked().connect( this, &ReferencePhotopeakDisplay::persistCurentLines );
+    m_persistLines->disable();
+
+    inputLayout->addWidget( std::move(nucInputLabelOwner), 0, 0, AlignmentFlag::Middle );
+    inputLayout->addWidget( std::move(nuclideEditOwner), 0, 1 );
+    inputLayout->addWidget( std::move(persistLinesOwner), 0, 2 );
+  }
   
   
   // If we are typing in this box, we want to let app-hotkeys propogate up, but not arrow keys and
@@ -949,13 +1038,13 @@ ReferencePhotopeakDisplay::ReferencePhotopeakDisplay(
   string replacerJs, matcherJs;
   IsotopeNameFilterModel::replacerJs( replacerJs );
   IsotopeNameFilterModel::nuclideNameMatcherJs( matcherJs );
-  IsotopeNameFilterModel *isoSuggestModel = new IsotopeNameFilterModel( this );
+  std::shared_ptr<IsotopeNameFilterModel> isoSuggestModel = std::make_shared<IsotopeNameFilterModel>();
   isoSuggestModel->addCustomSuggestPossibility( "background" );
-  
+
   for( const string &name : ReferenceLineInfo::additional_ref_line_sources() )
     isoSuggestModel->addCustomSuggestPossibility( name );
-  
-  m_nuclideSuggest = new WSuggestionPopup( matcherJs, replacerJs, this );
+
+  m_nuclideSuggest = addNew<WSuggestionPopup>( matcherJs, replacerJs );
 #if( WT_VERSION < 0x3070000 ) //I'm not sure what version of Wt "wtNoReparent" went away.
   m_nuclideSuggest->setJavaScriptMember("wtNoReparent", "true");
 #endif
@@ -967,50 +1056,53 @@ ReferencePhotopeakDisplay::ReferencePhotopeakDisplay(
   isoSuggestModel->filter( "" );
   m_nuclideSuggest->setFilterLength( -1 );
   m_nuclideSuggest->setModel( isoSuggestModel );
-  m_nuclideSuggest->filterModel().connect( isoSuggestModel, &IsotopeNameFilterModel::filter );
-  m_nuclideSuggest->forEdit( m_nuclideEdit, WSuggestionPopup::Editing );  // | WSuggestionPopup::DropDownIcon
+  m_nuclideSuggest->filterModel().connect( isoSuggestModel.get(), &IsotopeNameFilterModel::filter );
+  m_nuclideSuggest->forEdit( m_nuclideEdit, PopupTrigger::Editing );  // | PopupTrigger::DropDownIcon
 
 
-  WLabel *ageInputLabel = new WLabel( WString::tr("age-label") );
-  m_ageEdit = new WLineEdit( "" );
-  WRegExpValidator *validator = new WRegExpValidator( PhysicalUnitsLocalized::timeDurationHalfLiveOptionalRegex(), this );
-  validator->setFlags(Wt::MatchCaseInsensitive);
-  m_ageEdit->setValidator(validator);
-  
-  m_ageEdit->setAutoComplete( false );
-  m_ageEdit->setAttributeValue( "ondragstart", "return false" );
-#if( BUILD_AS_OSX_APP || IOS )
-  m_ageEdit->setAttributeValue( "autocorrect", "off" );
-  m_ageEdit->setAttributeValue( "spellcheck", "off" );
-#endif
-  ageInputLabel->setBuddy( m_ageEdit );
+  {
+    auto ageInputLabelOwner = std::make_unique<WLabel>( WString::tr("age-label") );
+    WLabel *ageInputLabel = ageInputLabelOwner.get();
 
-  m_ageEdit->changed().connect( this, &ReferencePhotopeakDisplay::updateDisplayChange );
-  m_ageEdit->blurred().connect( this, &ReferencePhotopeakDisplay::updateDisplayChange );
-  m_ageEdit->enterPressed().connect( this, &ReferencePhotopeakDisplay::updateDisplayChange );
-  
-  
-  //Well make the "Clear All" button a little bit wider for phones so that
-  //  "Gammas" will be on same line as its check box, a little bit hacky
-  if( specViewer->isPhone() )
-    m_clearLines = new WPushButton( WString::tr("Remove") );
-    else
-      m_clearLines = new WPushButton( WString::tr("Clear") );
-      m_clearLines->disable();
-      
-      if( specViewer->isMobile() )
-      {
-        //Get rid of the software keyboard on mobile devices.  It would be nice to
-        //  simulate a screen tap on android devices as well, to get rid of system
-        //  navigation UI
-        m_nuclideEdit->enterPressed().connect( boost::bind( &WPushButton::setFocus, m_clearLines, true ) );
-      }
-  
-  m_clearLines->clicked().connect( this, &ReferencePhotopeakDisplay::clearAllLines );
-  
-  inputLayout->addWidget( ageInputLabel, 1, 0, AlignMiddle );
-  inputLayout->addWidget( m_ageEdit, 1, 1 );
-  inputLayout->addWidget( m_clearLines, 1, 2 );
+    auto ageEditOwner = std::make_unique<WLineEdit>( "" );
+    m_ageEdit = ageEditOwner.get();
+    auto ageValidator = std::make_shared<WRegExpValidator>( PhysicalUnitsLocalized::timeDurationHalfLiveOptionalRegex() );
+    ageValidator->setFlags(Wt::RegExpFlag::MatchCaseInsensitive);
+    m_ageEdit->setValidator( ageValidator );
+
+    m_ageEdit->setAutoComplete( false );
+  #if( BUILD_AS_OSX_APP || IOS )
+    m_ageEdit->setAttributeValue( "autocorrect", "off" );
+    m_ageEdit->setAttributeValue( "spellcheck", "off" );
+  #endif
+    ageInputLabel->setBuddy( m_ageEdit );
+
+    m_ageEdit->changed().connect( this, &ReferencePhotopeakDisplay::updateDisplayChange );
+    m_ageEdit->blurred().connect( this, &ReferencePhotopeakDisplay::updateDisplayChange );
+    m_ageEdit->enterPressed().connect( this, &ReferencePhotopeakDisplay::updateDisplayChange );
+
+    //Well make the "Clear All" button a little bit wider for phones so that
+    //  "Gammas" will be on same line as its check box, a little bit hacky
+    auto clearLinesOwner = specViewer->isPhone()
+      ? std::make_unique<WPushButton>( WString::tr("Remove") )
+      : std::make_unique<WPushButton>( WString::tr("Clear") );
+    m_clearLines = clearLinesOwner.get();
+    m_clearLines->disable();
+
+    if( specViewer->isMobile() )
+    {
+      //Get rid of the software keyboard on mobile devices.  It would be nice to
+      //  simulate a screen tap on android devices as well, to get rid of system
+      //  navigation UI
+      m_nuclideEdit->enterPressed().connect( this, [this](){ m_clearLines->setFocus( true ); } );
+    }
+
+    m_clearLines->clicked().connect( this, &ReferencePhotopeakDisplay::clearAllLines );
+
+    inputLayout->addWidget( std::move(ageInputLabelOwner), 1, 0, AlignmentFlag::Middle );
+    inputLayout->addWidget( std::move(ageEditOwner), 1, 1 );
+    inputLayout->addWidget( std::move(clearLinesOwner), 1, 2 );
+  }
   
   HelpSystem::attachToolTipOn( m_ageEdit, WString::tr("rpd-tt-age"), showToolTips );
   HelpSystem::attachToolTipOn( m_clearLines, WString::tr("rpd-tt-clear"), showToolTips );
@@ -1022,126 +1114,160 @@ ReferencePhotopeakDisplay::ReferencePhotopeakDisplay(
   //  interacting with the layout for this element, however a quick attempt to
   //  fix didnt yield results. Sooo, the solution to this looks to be to have
   //  enough layouts, such that none of them need any spanning of columns.
-  WContainerWidget *lowerInput = new WContainerWidget();
-  WGridLayout *lowerInputLayout = new WGridLayout();
+  auto lowerInputOwner = std::make_unique<WContainerWidget>();
+  WContainerWidget *lowerInput = lowerInputOwner.get();
+  WGridLayout *lowerInputLayout = lowerInput->setLayout( std::make_unique<WGridLayout>() );
   lowerInputLayout->setContentsMargins(0, 0, 0, 0);
-  lowerInput->setLayout( lowerInputLayout );
-  
-  WContainerWidget *hlRow = new WContainerWidget();
-  hlRow->addStyleClass("HlOptRow");
-  lowerInputLayout->addWidget( hlRow, 0, 0 );
-  
-  m_halflife = new WText( hlRow );
-  m_halflife->addStyleClass("Hl");
 
-  m_moreInfoBtn = new WPushButton( WString::tr("rpd-more-info"), hlRow );
-  m_moreInfoBtn->addStyleClass( "LinkBtn MoreInfoBtn" );
-  m_moreInfoBtn->clicked().connect( this, &ReferencePhotopeakDisplay::showMoreInfoWindow );
-  m_moreInfoBtn->hide();
-
-  // Couls add prompt and 'bare' only lines options
-  //label = new WLabel( "Lowest I:" );
-  //m_lowerBrCuttoff = new WDoubleSpinBox();
-  //HelpSystem::attachToolTipOn( m_lowerBrCuttoff, tooltip, showToolTips );
-  //m_lowerBrCuttoff->setValue( 0.0 );
-  //m_lowerBrCuttoff->setSingleStep( 0.01 );
-  //m_lowerBrCuttoff->setRange( 0.0, 1.0 );
-  //m_lowerBrCuttoff->valueChanged().connect( this, &ReferencePhotopeakDisplay::updateDisplayChange );
-  //m_layout->addWidget( minAmpLabel, 3, 0, AlignMiddle );
-  //m_layout->addWidget( m_lowerBrCuttoff, 3, 1 );
-  
-  SpectraFileModel *specFileModel = specViewer->fileManager()->model();
-  m_detectorDisplay = new DetectorDisplay( specViewer, specFileModel );
-  
-  specViewer->detectorChanged().connect( boost::bind( &ReferencePhotopeakDisplay::handleDrfChange, this, boost::placeholders::_1 ) );
-  specViewer->detectorModified().connect( boost::bind( &ReferencePhotopeakDisplay::handleDrfChange, this, boost::placeholders::_1 ) );
-  
-  // If foreground spectrum _file_ changes, then the RIID analysis results of the suggested
-  //  nuclides may need updating.  However, for simplicity, we'll update suggested nuclides
-  //  whenever the foreground gets updated
-  specViewer->displayedSpectrumChanged().connect(this, &ReferencePhotopeakDisplay::handleSpectrumChange);
-
-  lowerInputLayout->addWidget( m_detectorDisplay, 1, 0 );
-
-  m_shieldingSelect = new ShieldingSelect( m_materialDB, m_materialSuggest );
-  m_shieldingSelect->materialEdit()->setEmptyText( WString("<{1}>").arg( WString::tr("rpd-shield-mat") ) );
-  m_shieldingSelect->materialChanged().connect( this, &ReferencePhotopeakDisplay::updateDisplayChange );
-  m_shieldingSelect->materialModified().connect( this, &ReferencePhotopeakDisplay::updateDisplayChange );
-  lowerInputLayout->addWidget( m_shieldingSelect, 2, 0 );
-
-  //m_fitPeaks = new WPushButton( "Fit Peaks" );
-  //tooltip = "Fits dominant peaks for primary nuclide";
-  //HelpSystem::attachToolTipOn( m_fitPeaks, tooltip, showToolTips );
-  //m_fitPeaks->clicked().connect( this, &ReferencePhotopeakDisplay::fitPeaks );
-  //inputLayout->addWidget( m_fitPeaks, 2, 2 );
-  //m_fitPeaks->disable();
-  
-  if( m_lineColors.empty() )
-    m_lineColors = sm_def_line_colors;
-    
-  m_colorSelect = new ColorSelect(ColorSelect::PrefferNative);
-  m_colorSelect->setColor( m_lineColors[0] );
-  
-  if( ColorSelect::willUseNativeColorPicker() )
   {
-    //m_colorSelect->setFloatSide( Wt::Right );
-    m_colorSelect->addStyleClass("RefLinColorPick");
-    hlRow->addWidget( m_colorSelect );
-  }else
-  {
-    WContainerWidget *w = new WContainerWidget();
-    w->addWidget( m_colorSelect );
-    hlRow->addWidget( w );
-    //w->setFloatSide( Wt::Right );
-    w->addStyleClass("RefLinColorPick");
+    auto hlRowOwner = std::make_unique<WContainerWidget>();
+    WContainerWidget *hlRow = hlRowOwner.get();
+    hlRow->addStyleClass("HlOptRow");
+
+    m_halflife = hlRow->addNew<WText>();
+    m_halflife->addStyleClass("Hl");
+    m_halflife->addStyleClass( "SelectableTxt" );
+
+    m_moreInfoBtn = hlRow->addNew<WPushButton>( WString::tr("rpd-more-info") );
+    m_moreInfoBtn->addStyleClass( "LinkBtn MoreInfoBtn" );
+    m_moreInfoBtn->clicked().connect( this, &ReferencePhotopeakDisplay::showMoreInfoWindow );
+    m_moreInfoBtn->hide();
+
+    // Couls add prompt and 'bare' only lines options
+    //label = new WLabel( "Lowest I:" );
+    //m_lowerBrCuttoff = new WDoubleSpinBox();
+    //HelpSystem::attachToolTipOn( m_lowerBrCuttoff, tooltip, showToolTips );
+    //m_lowerBrCuttoff->setValue( 0.0 );
+    //m_lowerBrCuttoff->setSingleStep( 0.01 );
+    //m_lowerBrCuttoff->setRange( 0.0, 1.0 );
+    //m_lowerBrCuttoff->valueChanged().connect( this, &ReferencePhotopeakDisplay::updateDisplayChange );
+    //m_layout->addWidget( minAmpLabel, 3, 0, AlignmentFlag::Middle );
+    //m_layout->addWidget( m_lowerBrCuttoff, 3, 1 );
+
+    {
+      auto detDispOwner = std::make_unique<DetectorDisplay>( specViewer );
+      m_detectorDisplay = detDispOwner.get();
+      specViewer->detectorChanged().connect( this, [this]( std::shared_ptr<DetectorPeakResponse> det ){ handleDrfChange( det ); } );
+      specViewer->detectorModified().connect( this, [this]( std::shared_ptr<DetectorPeakResponse> det ){ handleDrfChange( det ); } );
+      specViewer->displayedSpectrumChanged().connect(this, &ReferencePhotopeakDisplay::handleSpectrumChange);
+      lowerInputLayout->addWidget( std::move(detDispOwner), 1, 0 );
+    }
+
+    {
+      auto shieldOwner = std::make_unique<ShieldingSelect>();
+      m_shieldingSelect = shieldOwner.get();
+      m_shieldingSelect->materialEdit()->setPlaceholderText( WString("<{1}>").arg( WString::tr("rpd-shield-mat") ) );
+      m_shieldingSelect->materialChanged().connect( this, &ReferencePhotopeakDisplay::updateDisplayChange );
+      m_shieldingSelect->materialModified().connect( this, &ReferencePhotopeakDisplay::updateDisplayChange );
+      lowerInputLayout->addWidget( std::move(shieldOwner), 2, 0 );
+    }
+
+    //m_fitPeaks = new WPushButton( "Fit Peaks" );
+    //tooltip = "Fits dominant peaks for primary nuclide";
+    //HelpSystem::attachToolTipOn( m_fitPeaks, tooltip, showToolTips );
+    //m_fitPeaks->clicked().connect( this, &ReferencePhotopeakDisplay::fitPeaks );
+    //inputLayout->addWidget( m_fitPeaks, 2, 2 );
+    //m_fitPeaks->disable();
+
+    if( m_lineColors.empty() )
+      m_lineColors = sm_def_line_colors;
+
+    {
+      auto colorSelectOwner = std::make_unique<ColorSelect>( ColorSelect::PrefferNative );
+      m_colorSelect = colorSelectOwner.get();
+      m_colorSelect->setColor( m_lineColors[0] );
+      if( ColorSelect::willUseNativeColorPicker() )
+      {
+        //m_colorSelect->setFloatSide( Wt::Right );
+        m_colorSelect->addStyleClass("RefLinColorPick");
+        hlRow->addWidget( std::move(colorSelectOwner) );
+      }else
+      {
+        auto w = std::make_unique<WContainerWidget>();
+        //w->setFloatSide( Wt::Right );
+        w->addStyleClass("RefLinColorPick");
+        w->addWidget( std::move(colorSelectOwner) );
+        hlRow->addWidget( std::move(w) );
+      }
+    }
+    m_colorSelect->cssColorChanged().connect( this, [this]( const Wt::WColor &color ){ userColorSelectCallback( color ); } );
+    m_currentlyShowingNuclide.m_input.m_color = m_lineColors[0];
+
+    m_options_icon = hlRow->addNew<WPushButton>();
+    m_options_icon->setStyleClass("RoundMenuIcon InvertInDark RefLinesOptMenu");
+    m_options_icon->clicked().preventPropagation();
+    //m_options_icon->setFloatSide(Wt::Right);
+    m_options_icon->clicked().connect(this, &ReferencePhotopeakDisplay::toggleShowOptions);
+
+    lowerInputLayout->addWidget( std::move(hlRowOwner), 0, 0 );
   }
-  
-  m_colorSelect->cssColorChanged().connect( boost::bind(
-                                               &ReferencePhotopeakDisplay::userColorSelectCallback,
-                                               this, boost::placeholders::_1 ) );
-  m_currentlyShowingNuclide.m_input.m_color = m_lineColors[0];
-  
-  m_options_icon = new WPushButton();
-  m_options_icon->setStyleClass("RoundMenuIcon InvertInDark RefLinesOptMenu");
-  m_options_icon->clicked().preventPropagation();
-  //m_options_icon->setFloatSide(Wt::Right);
-  m_options_icon->clicked().connect(this, &ReferencePhotopeakDisplay::toggleShowOptions);
 
-  hlRow->addWidget(m_options_icon);
+  auto optionsOwner = std::make_unique<WContainerWidget>();
+  {
+    m_options = optionsOwner.get();
+    m_options->addStyleClass("RefLinesOptions ToolTabSection ToolTabTitledColumn");
+    m_options->hide();
 
-  m_options = new WContainerWidget();
-  m_options->addStyleClass("RefLinesOptions ToolTabSection ToolTabTitledColumn");
-  m_options->hide();
+    WContainerWidget *closerow = m_options->addNew<WContainerWidget>();
+    closerow->addStyleClass( "ToolTabColumnTitle" );
+    closerow->addNew<WText>( WString::tr("rpd-options") );
+    WContainerWidget *closeIcon = closerow->addNew<WContainerWidget>();
+    closeIcon->addStyleClass("closeicon-wtdefault");
+    closeIcon->clicked().connect(this, &ReferencePhotopeakDisplay::toggleShowOptions);
 
-  WContainerWidget* closerow = new WContainerWidget(m_options);
-  closerow->addStyleClass( "ToolTabColumnTitle" );
-  WText *txt = new WText( WString::tr("rpd-options"), closerow );
-  WContainerWidget* closeIcon = new WContainerWidget(closerow);
-  closeIcon->addStyleClass("closeicon-wtdefault");
-  closeIcon->clicked().connect(this, &ReferencePhotopeakDisplay::toggleShowOptions);
+    m_optionsContent = m_options->addNew<WContainerWidget>();
+    m_optionsContent->addStyleClass( "ToolTabTitledColumnContent" );
 
-  m_optionsContent = new WContainerWidget( m_options );
-  m_optionsContent->addStyleClass( "ToolTabTitledColumnContent" );
+    m_promptLinesOnly = m_optionsContent->addNew<WCheckBox>( WString::tr("rpd-opt-prompt") );  //ɣ
+    HelpSystem::attachToolTipOn(m_promptLinesOnly, WString::tr("rpd-opt-tt-prompt"), showToolTips);
+    m_promptLinesOnly->addStyleClass( "CbNoLineBreak" );
+    m_promptLinesOnly->checked().connect(this, &ReferencePhotopeakDisplay::updateDisplayChange);
+    m_promptLinesOnly->unChecked().connect(this, &ReferencePhotopeakDisplay::updateDisplayChange);
+    m_promptLinesOnly->hide();
 
-  m_promptLinesOnly = new WCheckBox( WString::tr("rpd-opt-prompt"), m_optionsContent );  //ɣ
-  HelpSystem::attachToolTipOn(m_promptLinesOnly, WString::tr("rpd-opt-tt-prompt"), showToolTips);
-  m_promptLinesOnly->addStyleClass( "CbNoLineBreak" );
-  m_promptLinesOnly->checked().connect(this, &ReferencePhotopeakDisplay::updateDisplayChange);
-  m_promptLinesOnly->unChecked().connect(this, &ReferencePhotopeakDisplay::updateDisplayChange);
-  m_promptLinesOnly->hide();
+    m_showGammas = m_optionsContent->addNew<WCheckBox>( WString::tr("rpd-opt-gamma") );
+    m_showXrays = m_optionsContent->addNew<WCheckBox>( WString::tr("rpd-opt-xray") );
+    m_showAlphas = m_optionsContent->addNew<WCheckBox>( WString::tr("rpd-opt-alphas") );
+    m_showBetas = m_optionsContent->addNew<WCheckBox>( WString::tr("rpd-opt-betas") );
+    m_showCascadeSums = m_optionsContent->addNew<WCheckBox>( WString::tr("rpd-opt-cascade") );
+    m_showCascadeSums->hide();
 
-  m_showGammas = new WCheckBox( WString::tr("rpd-opt-gamma"), m_optionsContent );
-  m_showXrays = new WCheckBox( WString::tr("rpd-opt-xray"), m_optionsContent );
-  m_showAlphas = new WCheckBox( WString::tr("rpd-opt-alphas"), m_optionsContent );
-  m_showBetas = new WCheckBox( WString::tr("rpd-opt-betas"), m_optionsContent );
-  m_showCascadeSums = new WCheckBox( WString::tr("rpd-opt-cascade"), m_optionsContent );
-  m_showCascadeSums->hide();
-  m_showEscapes = new WCheckBox( WString::tr("rpd-opt-escapes"), m_optionsContent );
-      
-  m_showPrevNucs = new WCheckBox( WString::tr("rpd-prev-nucs"), m_optionsContent );
-  m_showRiidNucs = new WCheckBox( WString::tr("rpd-det-nucs"), m_optionsContent );
-  m_showAssocNucs = new WCheckBox( WString::tr("rpd-assoc-nucs"), m_optionsContent );
-  m_showFeatureMarkers = new WCheckBox( WString::tr("rpd-feature-markers"), m_optionsContent );
+    // Compact "Dist:" row for the assumed cascade-summing distance.
+    m_cascadeDistanceRow = m_optionsContent->addNew<WContainerWidget>();
+    m_cascadeDistanceRow->addStyleClass( "CascadeDistRow" );
+    m_cascadeDistanceRow->hide();
+    WLabel *cascadeDistLabel = m_cascadeDistanceRow->addNew<WLabel>( WString::tr("rpd-cascade-dist") );
+    m_cascadeDistance = m_cascadeDistanceRow->addNew<WLineEdit>( RefLineInput::sm_default_cascade_distance );
+    m_cascadeDistance->addStyleClass( "CascadeDistEdit" );
+    cascadeDistLabel->setBuddy( m_cascadeDistance );
+    m_cascadeDistance->setAutoComplete( false );
+    m_cascadeDistance->setAttributeValue( "spellcheck", "off" );
+#if( BUILD_AS_OSX_APP || IOS )
+    m_cascadeDistance->setAttributeValue( "autocorrect", "off" );
+#endif
+    //Require the units, so anything the validator accepts also parses.
+    std::shared_ptr<WRegExpValidator> cascadeDistValidator
+        = std::make_shared<WRegExpValidator>( PhysicalUnits::sm_distanceRegex );
+    cascadeDistValidator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
+    m_cascadeDistance->setValidator( cascadeDistValidator );
+    HelpSystem::attachToolTipOn( m_cascadeDistance, WString::tr("rpd-tt-cascade-dist"), showToolTips );
+
+    // Warning shown when a default/example detector efficiency is being used.
+    m_cascadeWarn = m_optionsContent->addNew<WText>( WString::tr("rpd-warn-cascade-example-drf") );
+    m_cascadeWarn->addStyleClass( "CascadeGammaWarn" );
+    m_cascadeWarn->setInline( false );
+    m_cascadeWarn->hide();
+
+    m_showRandomSums = m_optionsContent->addNew<WCheckBox>( WString::tr("rpd-opt-random-sums") );
+    HelpSystem::attachToolTipOn( m_showRandomSums, WString::tr("rpd-opt-tt-random-sums"), showToolTips );
+    m_showRandomSums->hide();
+
+    m_showEscapes = m_optionsContent->addNew<WCheckBox>( WString::tr("rpd-opt-escapes") );
+
+    m_showPrevNucs = m_optionsContent->addNew<WCheckBox>( WString::tr("rpd-prev-nucs") );
+    m_showRiidNucs = m_optionsContent->addNew<WCheckBox>( WString::tr("rpd-det-nucs") );
+    m_showAssocNucs = m_optionsContent->addNew<WCheckBox>( WString::tr("rpd-assoc-nucs") );
+    m_showFeatureMarkers = m_optionsContent->addNew<WCheckBox>( WString::tr("rpd-feature-markers") );
       
   m_showGammas->setWordWrap( false );
   m_showGammas->addStyleClass( "CbNoLineBreak" );
@@ -1153,6 +1279,8 @@ ReferencePhotopeakDisplay::ReferencePhotopeakDisplay(
   m_showBetas->addStyleClass( "CbNoLineBreak" );
   m_showCascadeSums->setWordWrap( false );
   m_showCascadeSums->addStyleClass( "CbNoLineBreak" );
+  m_showRandomSums->setWordWrap( false );
+  m_showRandomSums->addStyleClass( "CbNoLineBreak" );
   m_showEscapes->setWordWrap( false );
   m_showEscapes->addStyleClass( "CbNoLineBreak" );
   m_showPrevNucs->setWordWrap( false );
@@ -1173,28 +1301,29 @@ ReferencePhotopeakDisplay::ReferencePhotopeakDisplay(
   m_showFeatureMarkers->checked().connect( this, &ReferencePhotopeakDisplay::featureMarkerCbToggled );
   m_showFeatureMarkers->unChecked().connect( this, &ReferencePhotopeakDisplay::featureMarkerCbToggled );
       
-  // Add reference line thickness combo box
-  m_refLineThickness = new WComboBox( m_optionsContent );
-  m_refLineThickness->addStyleClass( "RefLineThicknessCombo" );
-  m_refLineThickness->addItem( WString::tr("rpd-line-thick-light") );   // 0: {0.5, 1}
-  m_refLineThickness->addItem( WString::tr("rpd-line-thick-normal") );  // 1: {1, 2}
-  m_refLineThickness->addItem( WString::tr("rpd-line-thick-thick") );   // 2: {2, 3}
-  m_refLineThickness->addItem( WString::tr("rpd-line-thick-thicker") ); // 3: {3, 5}
-  
-  // Set from user preference
-  const int thicknessPref = UserPreferences::preferenceValue<int>( "RefLineThickness", specViewer );
-  m_refLineThickness->setCurrentIndex( std::max(0, std::min(3, thicknessPref)) );
-  
-  // Add reference line verbosity combo box
-  m_refLineVerbosity = new WComboBox( m_optionsContent );
-  m_refLineVerbosity->addStyleClass( "RefLineVerbosityCombo" );
-  m_refLineVerbosity->addItem( WString::tr("rpd-line-verb-none") );     // 0: No extension lines
-  m_refLineVerbosity->addItem( WString::tr("rpd-line-verb-hover") );    // 1: Extension lines on hover only
-  m_refLineVerbosity->addItem( WString::tr("rpd-line-verb-major") );    // 2: Major lines always + hover for all
-  
-  // Set from user preference
-  const int verbosityPref = UserPreferences::preferenceValue<int>( "RefLineVerbosity", specViewer );
-  m_refLineVerbosity->setCurrentIndex( std::max(0, std::min(2, verbosityPref)) );
+    // Add reference line thickness combo box
+    m_refLineThickness = m_optionsContent->addNew<WComboBox>();
+    m_refLineThickness->addStyleClass( "RefLineThicknessCombo" );
+    m_refLineThickness->addItem( WString::tr("rpd-line-thick-light") );   // 0: {0.5, 1}
+    m_refLineThickness->addItem( WString::tr("rpd-line-thick-normal") );  // 1: {1, 2}
+    m_refLineThickness->addItem( WString::tr("rpd-line-thick-thick") );   // 2: {2, 3}
+    m_refLineThickness->addItem( WString::tr("rpd-line-thick-thicker") ); // 3: {3, 5}
+
+    // Set from user preference
+    const int thicknessPref = UserPreferences::preferenceValue<int>( "RefLineThickness", specViewer );
+    m_refLineThickness->setCurrentIndex( std::max(0, std::min(3, thicknessPref)) );
+
+    // Add reference line verbosity combo box
+    m_refLineVerbosity = m_optionsContent->addNew<WComboBox>();
+    m_refLineVerbosity->addStyleClass( "RefLineVerbosityCombo" );
+    m_refLineVerbosity->addItem( WString::tr("rpd-line-verb-none") );     // 0: No extension lines
+    m_refLineVerbosity->addItem( WString::tr("rpd-line-verb-hover") );    // 1: Extension lines on hover only
+    m_refLineVerbosity->addItem( WString::tr("rpd-line-verb-major") );    // 2: Major lines always + hover for all
+
+    // Set from user preference
+    const int verbosityPref = UserPreferences::preferenceValue<int>( "RefLineVerbosity", specViewer );
+    m_refLineVerbosity->setCurrentIndex( std::max(0, std::min(2, verbosityPref)) );
+  }//optionsOwner setup block
 
   //const bool showToolTips = UserPreferences::preferenceValue<bool>("ShowTooltips", this);
   //HelpSystem::attachToolTipOn(m_showPrevNucs, "Show ", showToolTips);
@@ -1233,113 +1362,149 @@ ReferencePhotopeakDisplay::ReferencePhotopeakDisplay(
   
   m_showCascadeSums->checked().connect(this, &ReferencePhotopeakDisplay::updateDisplayChange);
   m_showCascadeSums->unChecked().connect(this, &ReferencePhotopeakDisplay::updateDisplayChange);
+  m_showRandomSums->checked().connect( this, &ReferencePhotopeakDisplay::updateDisplayChange );
+  m_showRandomSums->unChecked().connect( this, &ReferencePhotopeakDisplay::updateDisplayChange );
+  m_cascadeDistance->changed().connect(this, &ReferencePhotopeakDisplay::updateDisplayChange);
+  m_cascadeDistance->enterPressed().connect(this, &ReferencePhotopeakDisplay::updateDisplayChange);
   
   m_showEscapes->checked().connect(this, &ReferencePhotopeakDisplay::updateDisplayChange);
   m_showEscapes->unChecked().connect(this, &ReferencePhotopeakDisplay::updateDisplayChange);
       
-  m_otherNucsColumn = new WContainerWidget();
+  {
+    auto otherNucsOwner = std::make_unique<WContainerWidget>();
+    m_otherNucsColumn = otherNucsOwner.get();
+    m_otherNucsColumn->addStyleClass("OtherNucs ToolTabSection ToolTabTitledColumn");
 
-  m_otherNucsColumn->addStyleClass("OtherNucs ToolTabSection ToolTabTitledColumn");
+    // The column lives in a WGridLayout cell, which Wt renders as a table that sizes to content --
+    // so the `width` in ReferencePhotopeakDisplay.css is compressed away and, on a phone, the
+    // column ends up ~60px: "Assoc. Nucs" wraps to two lines and nuclide names ellipsize after a
+    // few characters.  A minimum size becomes an inline style the table does honor.
+    if( m_spectrumViewer && m_spectrumViewer->isPhone() )
+      m_otherNucsColumn->setMinimumSize( WLength(125,WLength::Unit::Pixel), WLength::Auto );
 
-  WText *otherNucTitle = new WText( WString::tr("rpd-suggestions"), m_otherNucsColumn);
-  otherNucTitle->addStyleClass("ToolTabColumnTitle");
+    WText *otherNucTitle = m_otherNucsColumn->addNew<WText>( WString::tr("rpd-suggestions") );
+    otherNucTitle->addStyleClass("ToolTabColumnTitle");
+    m_otherNucs = m_otherNucsColumn->addNew<WContainerWidget>();
+    m_otherNucs->addStyleClass( "OtherNucsContent ToolTabTitledColumnContent" );
 
-  m_otherNucs = new WContainerWidget(m_otherNucsColumn);
-  m_otherNucs->addStyleClass( "OtherNucsContent ToolTabTitledColumnContent" );
+    auto featureMarkerOwner = std::make_unique<WContainerWidget>();
+    m_featureMarkerColumn = featureMarkerOwner.get();
+    m_featureMarkerColumn->addStyleClass("FeatureLines ToolTabSection ToolTabTitledColumn");
+    m_featureMarkerColumn->hide();
 
-  m_featureMarkerColumn = new WContainerWidget();
-  m_featureMarkerColumn->addStyleClass("FeatureLines ToolTabSection ToolTabTitledColumn");
-  m_featureMarkerColumn->hide();
-  
-  WContainerWidget *featureMarkerTitleRow = new WContainerWidget( m_featureMarkerColumn );
-  featureMarkerTitleRow->addStyleClass( "ToolTabColumnTitle" );
-  WText *featureMarkerTitle = new WText( WString::tr("rpd-feature-markers"), featureMarkerTitleRow );
-  WContainerWidget *featureMarkerCloseIcon = new WContainerWidget(featureMarkerTitleRow);
-  featureMarkerCloseIcon->addStyleClass("closeicon-wtdefault");
-  //A little convoluted, but we will have the InterSpec class tell us to close feature marker widget,
-  //  so it can save its state, and update the app menu-item, and handle undo/redo.
-  featureMarkerCloseIcon->clicked().connect( boost::bind( &InterSpec::displayFeatureMarkerWindow, m_spectrumViewer, false) );
-      
-  m_particleView = new RowStretchTreeView();
-  
-  m_particleView->setRootIsDecorated(	false ); //makes the tree look like a table! :)
-  
-  m_particleView->addStyleClass( "ParticleViewTable ToolTabSection" );
-  
-  m_particleModel = new DecayParticleModel( this );
-  m_particleView->setModel( m_particleModel );
-  m_particleView->setAlternatingRowColors( true );
-  m_particleView->setSortingEnabled( true );
-  m_particleView->setColumnWidth( DecayParticleModel::kEnergy,
-                                  WLength(6.5,WLength::FontEm) );
-  m_particleView->setColumnWidth( DecayParticleModel::kBranchingRatio,
-                                  WLength(6,WLength::FontEm) );
-  m_particleView->setColumnWidth( DecayParticleModel::kResponsibleNuc,
-                                 WLength(5,WLength::FontEm) );
-  m_particleView->setColumnWidth( DecayParticleModel::kDecayMode,
-                                 WLength(4,WLength::FontEm) );
-  m_particleView->setColumnWidth( DecayParticleModel::kParticleType,
-                                 WLength(5,WLength::FontEm) );
-  
-  auto bottomRow = new WContainerWidget();
-  auto helpBtn = new WContainerWidget(bottomRow);
-  helpBtn->addStyleClass("Wt-icon ContentHelpBtn RefGammaHelp");
-  helpBtn->clicked().connect(boost::bind(&HelpSystem::createHelpWindow, "reference-gamma-lines-dialog"));
+    {
+      WContainerWidget *featureMarkerTitleRow = m_featureMarkerColumn->addNew<WContainerWidget>();
+      featureMarkerTitleRow->addStyleClass( "ToolTabColumnTitle" );
+      featureMarkerTitleRow->addNew<WText>( WString::tr("rpd-feature-markers") );
+      WContainerWidget *featureMarkerCloseIcon = featureMarkerTitleRow->addNew<WContainerWidget>();
+      featureMarkerCloseIcon->addStyleClass("closeicon-wtdefault");
+      //A little convoluted, but we will have the InterSpec class tell us to close feature marker widget,
+      //  so it can save its state, and update the app menu-item, and handle undo/redo.
+      featureMarkerCloseIcon->clicked().connect( this, [this](){ m_spectrumViewer->displayFeatureMarkerWindow( false ); } );
+    }
 
-  
-  RefGammaCsvResource *csv = new RefGammaCsvResource( this );
-  csv->setTakesUpdateLock( true );
-  
-#if( BUILD_AS_OSX_APP || IOS )
-  WAnchor *csvButton = new WAnchor( WLink(csv), bottomRow );
-  csvButton->setTarget( AnchorTarget::TargetNewWindow );
-  csvButton->setStyleClass( "LinkBtn DownloadLink RefGammaCsv" );
-#else
-  WPushButton *csvButton = new WPushButton( bottomRow );
-  csvButton->setIcon( "InterSpec_resources/images/download_small.svg" );
-  csvButton->setLink( WLink(csv) );
-  csvButton->setLinkTarget( Wt::TargetNewWindow );
-  csvButton->setStyleClass( "LinkBtn DownloadBtn RefGammaCsv" );
-  
-#if( ANDROID )
-  // Using hacked saving to temporary file in Android, instead of via network download of file.
-  csvButton->clicked().connect( std::bind([csv](){ android_download_workaround(csv, "photopeak_ref_info.csv"); }) );
-#endif //ANDROID
-  
-#endif // BUILD_AS_OSX_APP / else
-  
-  csvButton->clicked().connect( std::bind([](){
-    passMessage( WString::tr("rpd-csv-export-msg"), WarningWidget::WarningMsgInfo );
-    //TODO: check about calling WarningWidget::displayPopupMessageUnsafe( msg, level, 5000 ); directly with a longer time for the message to hang around
-  }));
-  
-  csvButton->setText( WString::tr("CSV") );
-  csvButton->disable();
-  m_csvDownload = csvButton;
+    auto particleViewOwner = std::make_unique<RowStretchTreeView>();
+    m_particleView = particleViewOwner.get();
+    m_particleView->setRootIsDecorated( false ); //makes the tree look like a table! :)
+    m_particleView->addStyleClass( "ParticleViewTable ToolTabSection" );
 
+    std::shared_ptr<DecayParticleModel> particleModel = std::make_shared<DecayParticleModel>();
+    m_particleModel = particleModel.get();
+    m_particleView->setModel( particleModel );
+    m_particleView->setAlternatingRowColors( true );
+    m_particleView->setSortingEnabled( true );
+    m_particleView->setColumnWidth( DecayParticleModel::kEnergy,
+                                    WLength(6.5,WLength::Unit::FontEm) );
+    m_particleView->setColumnWidth( DecayParticleModel::kBranchingRatio,
+                                    WLength(6,WLength::Unit::FontEm) );
+    m_particleView->setColumnWidth( DecayParticleModel::kResponsibleNuc,
+                                   WLength(5,WLength::Unit::FontEm) );
+    m_particleView->setColumnWidth( DecayParticleModel::kDecayMode,
+                                   WLength(4,WLength::Unit::FontEm) );
+    m_particleView->setColumnWidth( DecayParticleModel::kParticleType,
+                                   WLength(5,WLength::Unit::FontEm) );
 
-  WGridLayout *overallLayout = new WGridLayout();
-  overallLayout->setContentsMargins( 0, 0, 0, 0 );
-  setLayout( overallLayout );
+    auto bottomRowOwner = std::make_unique<WContainerWidget>();
+    WContainerWidget *bottomRow = bottomRowOwner.get();
+    bottomRow->addStyleClass( "RefGammaBottomRow" );
 
-  overallLayout->addWidget( inputDiv,              0, 0 );
-  overallLayout->addWidget( lowerInput,            1, 0 );
-  overallLayout->addWidget( m_options,             0, 1, 3, 1 );
-  overallLayout->addWidget( m_otherNucsColumn,     0, 2, 3, 1 );
-  overallLayout->addWidget( m_featureMarkerColumn, 0, 3, 3, 1 );
-  overallLayout->addWidget( m_particleView,        0, 4, 3, 1 );
-  overallLayout->addWidget( bottomRow,             2, 0 );
+    WContainerWidget *helpBtn = bottomRow->addNew<WContainerWidget>();
+    helpBtn->addStyleClass("Wt-icon ContentHelpBtn RefGammaHelp");
+    helpBtn->clicked().connect( this, [](){ HelpSystem::createHelpWindow( "reference-gamma-lines-dialog" ); } );
 
-  overallLayout->setRowStretch( 2, 1 );
-  overallLayout->setColumnStretch( 4, 1 );
+    {
+      auto fitSrcBtnOwner = std::make_unique<WSplitButton>( "&nbsp;" ); //Space is needed so Wt will add the ".with-label" style class
+      m_fitSourcesBtn = fitSrcBtnOwner.get();
+      m_fitSourcesBtn->addStyleClass( "LightButton RefGammaFitSources" );
+      m_fitSourcesBtn->actionButton()->addStyleClass( "LightButton" );
+      m_fitSourcesBtn->dropDownButton()->addStyleClass( "LightButton" );
+      m_fitSourcesBtn->hide();
+
+      std::unique_ptr<WPopupMenu> fit_menu_ptr;
+      if( m_spectrumViewer && m_spectrumViewer->isMobile() )
+        fit_menu_ptr = std::make_unique<WPopupMenu>();
+      else
+        fit_menu_ptr = std::make_unique<PopupDivMenu>();
+      WPopupMenu *fit_menu = fit_menu_ptr.get();
+      m_fitSourcesBtn->setMenu( std::move( fit_menu_ptr ) );
+
+      WMenuItem *automatic_item = fit_menu->addItem( WString::tr("rpd-fit-sources-menu-auto") );
+      automatic_item->triggered().connect( this, [](){ FitPeaksForNuclidesGui::startFitSources( false ); } );
+
+      WMenuItem *advanced_item = fit_menu->addItem( WString::tr("rpd-fit-sources-menu-advanced") );
+      advanced_item->triggered().connect( this, &ReferencePhotopeakDisplay::showFitSourcesAdvancedDialog );
+
+      m_fitSourcesBtn->actionButton()->clicked().connect( this, [](){ FitPeaksForNuclidesGui::startFitSources( false ); } );
+
+      bottomRow->addWidget( std::move(fitSrcBtnOwner) );
+    }
+
+    std::shared_ptr<RefGammaCsvResource> csv = std::make_shared<RefGammaCsvResource>( this );
+    csv->setTakesUpdateLock( true );
+
+  #if( BUILD_AS_OSX_APP || IOS )
+    WLink csvLink(csv);
+    csvLink.setTarget( Wt::LinkTarget::NewWindow );
+    WAnchor *csvButton = bottomRow->addNew<WAnchor>( csvLink );
+    csvButton->setStyleClass( "LinkBtn DownloadLink RefGammaCsv" );
+  #else
+    WPushButton *csvButton = bottomRow->addNew<WPushButton>();
+    csvButton->setIcon( "InterSpec_resources/images/download_small.svg" );
+    { WLink lnk(csv); lnk.setTarget( Wt::LinkTarget::NewWindow ); csvButton->setLink( lnk ); }
+    csvButton->setStyleClass( "LinkBtn DownloadBtn RefGammaCsv" );
+
+  #endif // BUILD_AS_OSX_APP / else
+
+    csvButton->clicked().connect( this, [](){
+      passMessage( WString::tr("rpd-csv-export-msg"), WarningWidget::WarningMsgInfo );
+      //TODO: check about calling WarningWidget::displayPopupMessageUnsafe( msg, level, 5000 ); directly with a longer time for the message to hang around
+    });
+
+    csvButton->setText( WString::tr("CSV") );
+    csvButton->disable();
+    m_csvDownload = csvButton;
+
+    WGridLayout *overallLayout = setLayout( std::make_unique<WGridLayout>() );
+    overallLayout->setContentsMargins( 0, 0, 0, 0 );
+
+    overallLayout->addWidget( std::move(inputDivOwner),       0, 0 );
+    overallLayout->addWidget( std::move(lowerInputOwner),     1, 0 );
+    overallLayout->addWidget( std::move(optionsOwner),        0, 1, 3, 1 );
+    overallLayout->addWidget( std::move(otherNucsOwner),      0, 2, 3, 1 );
+    overallLayout->addWidget( std::move(featureMarkerOwner),  0, 3, 3, 1 );
+    overallLayout->addWidget( std::move(particleViewOwner),   0, 4, 3, 1 );
+    overallLayout->addWidget( std::move(bottomRowOwner),      2, 0 );
+
+    overallLayout->setRowStretch( 2, 1 );
+    overallLayout->setColumnStretch( 4, 1 );
+  }
 }//ReferencePhotopeakDisplay constructor
 
 
 ReferencePhotopeakDisplay::~ReferencePhotopeakDisplay()
 {
-  //I think the DOM root should take care of deleting m_nuclideSuggest
-  if( m_nuclideSuggest )
-    delete m_nuclideSuggest;
+  // m_nuclideSuggest is owned by the widget tree (added via addNew<>)
+  programmaticallyCloseFitSourcesAdvancedDialog();
 }//~ReferencePhotopeakDisplay()
 
 
@@ -1528,7 +1693,7 @@ std::map<std::string,std::vector<Wt::WColor>> ReferencePhotopeakDisplay::current
   std::map<string,vector<WColor>> answer;
   
   shared_ptr<const deque<PeakModel::PeakShrdPtr>> peaks;
-  PeakModel *peakModel = m_spectrumViewer->peakModel();
+  const std::shared_ptr<PeakModel> peakModel = m_spectrumViewer->peakModel();
   if( peakModel )
     peaks = peakModel->peaks();
   
@@ -1616,12 +1781,102 @@ void ReferencePhotopeakDisplay::handleSpectrumChange(SpecUtils::SpectrumType typ
   //  same RIID results, as they are file-specific, not sample specific).
   //  We will also clear external RID results (e.g., if user has setup to
   //  automatically use a web-service on spectrum load).
+  programmaticallyCloseFitSourcesAdvancedDialog();
   if( type == SpecUtils::SpectrumType::Foreground )
   {
     m_external_results.reset();
     updateOtherNucsDisplay();
   }
 }//handleSpectrumChange();
+
+
+void ReferencePhotopeakDisplay::updateFitSourcesButtonState()
+{
+  if( !m_fitSourcesBtn )
+    return;
+  
+  auto is_valid_fit_source = []( const ReferenceLineInfo &info ) -> bool {
+    if( info.m_validity != ReferenceLineInfo::InputValidity::Valid )
+      return false;
+    
+    switch( info.m_source_type )
+    {
+      case ReferenceLineInfo::SourceType::Nuclide:
+      case ReferenceLineInfo::SourceType::FluorescenceXray:
+      case ReferenceLineInfo::SourceType::Reaction:
+      case ReferenceLineInfo::SourceType::Background:
+      case ReferenceLineInfo::SourceType::NuclideMixture:
+        return true;
+        
+      case ReferenceLineInfo::SourceType::None:
+      case ReferenceLineInfo::SourceType::CustomEnergy:
+      case ReferenceLineInfo::SourceType::OneOffSrcLines:
+      case ReferenceLineInfo::SourceType::FissionRefLines:
+        break;
+    }//switch( source_type )
+
+    return false;
+  };
+  
+  size_t nsources = 0;
+  if( is_valid_fit_source( m_currentlyShowingNuclide ) )
+    ++nsources;
+  for( const ReferenceLineInfo &info : m_persisted )
+  {
+    if( is_valid_fit_source( info ) )
+      ++nsources;
+  }
+  
+  m_fitSourcesBtn->setHidden( nsources == 0 );
+  if( nsources == 0 )
+    return;
+  
+  const char *label_key = (nsources == 1) ? "rpd-fit-source" : "rpd-fit-sources";
+  m_fitSourcesBtn->actionButton()->setText( WString::tr(label_key) );
+  m_fitSourcesBtn->dropDownButton()->setHidden( false );
+}//void updateFitSourcesButtonState()
+
+
+void ReferencePhotopeakDisplay::setFitSourcesButtonEnabled( const bool enabled )
+{
+  if( m_fitSourcesBtn )
+  {
+    if( enabled )
+      m_fitSourcesBtn->enable();
+    else
+      m_fitSourcesBtn->disable();
+  }
+}//void setFitSourcesButtonEnabled( bool )
+
+
+void ReferencePhotopeakDisplay::showFitSourcesAdvancedDialog()
+{
+  if( m_fitSourcesAdvancedDialog )
+  {
+    programmaticallyCloseFitSourcesAdvancedDialog();
+    assert( !m_fitSourcesAdvancedDialog );
+  }
+
+  m_fitSourcesAdvancedDialog = FitPeaksForNuclidesGui::showAdvancedDialog();
+
+  if( m_fitSourcesAdvancedDialog )
+  {
+    m_fitSourcesAdvancedDialog->finished().connect( this, [this](){
+      m_fitSourcesAdvancedDialog = nullptr;
+    } );
+  }
+}//void showFitSourcesAdvancedDialog()
+
+
+void ReferencePhotopeakDisplay::programmaticallyCloseFitSourcesAdvancedDialog()
+{
+  if( m_fitSourcesAdvancedDialog )
+  {
+    m_fitSourcesAdvancedDialog->done( Wt::DialogCode::Accepted );
+  }
+
+  m_fitSourcesAdvancedDialog = nullptr;
+}//void programmaticallyCloseFitSourcesAdvancedDialog()
 
 
 void ReferencePhotopeakDisplay::updateAssociatedNuclides()
@@ -1656,25 +1911,31 @@ void ReferencePhotopeakDisplay::updateAssociatedNuclides()
 
   const SandiaDecay::SandiaDecayDataBase *db = DecayDataBaseServer::database();
 
-  WText *header = new WText( WString::tr("rpd-assoc-nucs") );
-  header->addStyleClass( "OtherNucTypeHeader" );
-
-  m_otherNucs->insertWidget( 0, header );
+  {
+    auto headerOwner = std::make_unique<WText>( WString::tr("rpd-assoc-nucs") );
+    headerOwner->addStyleClass( "OtherNucTypeHeader" );
+    m_otherNucs->insertWidget( 0, std::move(headerOwner) );
+  }
 
   for( size_t index = 0; index < info->m_associated.size(); ++index )
   {
     const string &nucstr = info->m_associated[index];
 
-    WPushButton *btn = new WPushButton( nucstr );
+    auto btnOwner = std::make_unique<WPushButton>( nucstr );
+    WPushButton *btn = btnOwner.get();
     btn->addStyleClass( "LinkBtn" );
-
-    m_otherNucs->insertWidget( static_cast<int>(1 + index), btn );
 
     // If text is a valid Nuclide, Element, or Reaction, we'll make this
     //  button clickable to display; otherwise we'll show the text, but
     //  disable the button.
     const SandiaDecay::Nuclide *const nuc = db->nuclide( nucstr );
     const SandiaDecay::Element *el = nuc ? nullptr : db->element( nucstr );
+
+    // An element with no fluorescence x-rays (its K series is below the 10 keV cut in the data -
+    //  Sc, Ti, Cr, Mn, Fe, Co, Ni, Cu, Zn) is not a source `generateRefLineInfo()` will accept, so
+    //  do not offer it as a clickable suggestion here either.
+    if( el && el->xrays.empty() )
+      el = nullptr;
 
     std::vector<ReactionGamma::ReactionPhotopeak> reactions;
     if( !nuc && !el )
@@ -1700,18 +1961,21 @@ void ReferencePhotopeakDisplay::updateAssociatedNuclides()
         elstr = elstr.substr(0,pos);
       SpecUtils::ireplace_all( elstr, "-_\t ,", "" );
       el = db->element( elstr );
+      if( el && el->xrays.empty() )
+        el = nullptr;
     }//if( it might be an x-ray )
-    
+
     if( nuc || el || !reactions.empty() )
     {
       RefLineInput input = userInput();
       input.m_input_txt = nucstr;
-      
-      btn->clicked().connect( boost::bind( &ReferencePhotopeakDisplay::updateDisplayFromInput, this, input ) );
+      btn->clicked().connect( this, [this, input](){ updateDisplayFromInput( input ); } );
     }else
     {
       btn->disable();
     }
+
+    m_otherNucs->insertWidget( static_cast<int>(1 + index), std::move(btnOwner) );
   }//for( const auto &riid : riid_nucs )
 }//void updateAssociatedNuclides()
 
@@ -1721,7 +1985,7 @@ void ReferencePhotopeakDisplay::programmaticallyCloseMoreInfoWindow()
   if( m_nucInfoWindow )
   {
     UndoRedoManager::BlockUndoRedoInserts undo_blocker;
-    m_nucInfoWindow->done(Wt::WDialog::DialogCode::Accepted);
+    m_nucInfoWindow->done(Wt::DialogCode::Accepted);
   }
   assert( !m_nucInfoWindow );
   m_nucInfoWindow = nullptr;
@@ -1870,7 +2134,7 @@ FeatureMarkerWidget *ReferencePhotopeakDisplay::showFeatureMarkerTool()
   
   m_showFeatureMarkers->setChecked( true );
   m_featureMarkerColumn->setHidden( false );
-  m_featureMarkers = new FeatureMarkerWidget( m_spectrumViewer, m_featureMarkerColumn );
+  m_featureMarkers = m_featureMarkerColumn->addNew<FeatureMarkerWidget>( m_spectrumViewer );
   
 #if( InterSpec_PHONE_ROTATE_FOR_TABS )
   if( m_particleView->isHidden() ) //Narrow phone display
@@ -1890,7 +2154,8 @@ void ReferencePhotopeakDisplay::removeFeatureMarkerTool()
   if( !m_featureMarkers )
     return;
   
-  delete m_featureMarkers;
+  // Wt4: m_featureMarkerColumn owns m_featureMarkers via a unique_ptr - `delete` would double-free.
+  m_featureMarkerColumn->removeWidget( m_featureMarkers );
   m_featureMarkers = nullptr;
   m_featureMarkerColumn->hide();
   m_showFeatureMarkers->setChecked( false );
@@ -1976,8 +2241,7 @@ void ReferencePhotopeakDisplay::refLineVerbosityPreferenceChangedCallback( int v
 void ReferencePhotopeakDisplay::emphasizeFeatureMarker()
 {
   if( m_featureMarkers )
-    m_featureMarkers->doJavaScript( "$('#" + m_featureMarkers->id() + "')"
-                              ".fadeIn(100).fadeOut(100).fadeIn(100).fadeOut(100).fadeIn(100);" );
+    m_featureMarkers->doJavaScript( "var el=document.getElementById('" + m_featureMarkers->id() + "'); el.classList.remove('interspec-flash'); void el.offsetWidth; el.classList.add('interspec-flash');" );
 }//void emphasizeFeatureMarker()
 
 
@@ -1995,40 +2259,37 @@ void ReferencePhotopeakDisplay::showMoreInfoWindow()
     
     prev_orig_nuc = m_nucInfoWindow->originalNuclide();
     prev_orig_nuc = m_nucInfoWindow->currentNuclide();
-    m_nucInfoWindow->done(Wt::WDialog::DialogCode::Accepted);
+    m_nucInfoWindow->done(Wt::DialogCode::Accepted);
     assert( m_nucInfoWindow == nullptr );
     m_nucInfoWindow = nullptr;
   }//if( m_nucInfoWindow )
   
-  m_nucInfoWindow = new MoreNuclideInfoWindow( nuc );
-  m_nucInfoWindow->finished().connect( 
-                               boost::bind( &ReferencePhotopeakDisplay::handleMoreInfoWindowClose,
-                                 this, m_nucInfoWindow )
-  );
-  
+  m_nucInfoWindow = SimpleDialog::make<MoreNuclideInfoWindow>( nuc );
+  m_nucInfoWindow->finished().connect( this, [this, win=m_nucInfoWindow](){ handleMoreInfoWindowClose( win ); } );
+
   // All of this undo/redo stuff is a little over the top since we will only ever show one more-info
   //  window at a time, but oh well.
   UndoRedoManager *undo_manager = UndoRedoManager::instance();
   if( undo_manager && undo_manager->canAddUndoRedoNow() )
   {
-    auto undo = [this, prev_orig_nuc, prev_current_nuc](){
+    auto undo = [prev_orig_nuc, prev_current_nuc](){
+      // Wt4/undo-redo: never capture `this` (the tool instance at registration time may differ from
+      //  the one at execution time) - look the widget up via InterSpec and operate through `disp`
+      //  (the redo lambda below already does this correctly).
       InterSpec *interspec = InterSpec::instance();
       ReferencePhotopeakDisplay *disp = interspec ? interspec->referenceLinesWidget() : nullptr;
       assert( disp );
       MoreNuclideInfoWindow *window = disp ? disp->moreInfoWindow() : nullptr;
       if( !window )
         return;
-      
-      window->done(Wt::WDialog::DialogCode::Accepted);
-      
+
+      window->done(Wt::DialogCode::Accepted);
+
       if( prev_orig_nuc )
       {
-        assert( !m_nucInfoWindow );
-        m_nucInfoWindow = new MoreNuclideInfoWindow( prev_orig_nuc );
-        m_nucInfoWindow->finished().connect( 
-                  boost::bind( &ReferencePhotopeakDisplay::handleMoreInfoWindowClose,
-                              this, m_nucInfoWindow )
-        );
+        assert( !disp->m_nucInfoWindow );
+        disp->m_nucInfoWindow = SimpleDialog::make<MoreNuclideInfoWindow>( prev_orig_nuc );
+        disp->m_nucInfoWindow->finished().connect( disp, [disp, win=disp->m_nucInfoWindow](){ disp->handleMoreInfoWindowClose( win ); } );
         
         if( prev_current_nuc && (prev_orig_nuc != prev_current_nuc) )
         {
@@ -2037,7 +2298,7 @@ void ReferencePhotopeakDisplay::showMoreInfoWindow()
       }//if( prev_orig_nuc )
     };//undo
     
-    auto redo = [this, nuc](){
+    auto redo = [nuc](){  // Wt4/undo-redo: look the widget up via InterSpec, don't capture `this`.
       InterSpec *interspec = InterSpec::instance();
       ReferencePhotopeakDisplay *disp = interspec ? interspec->referenceLinesWidget() : nullptr;
       assert( disp );
@@ -2045,14 +2306,11 @@ void ReferencePhotopeakDisplay::showMoreInfoWindow()
         return;
       
       if( disp->m_nucInfoWindow )
-        disp->m_nucInfoWindow->done(Wt::WDialog::DialogCode::Accepted);
+        disp->m_nucInfoWindow->done(Wt::DialogCode::Accepted);
       
       assert( !disp->moreInfoWindow() );
-      disp->m_nucInfoWindow = new MoreNuclideInfoWindow( nuc );
-      disp->m_nucInfoWindow->finished().connect(
-                              boost::bind( &ReferencePhotopeakDisplay::handleMoreInfoWindowClose,
-                              this, m_nucInfoWindow )
-      );
+      disp->m_nucInfoWindow = SimpleDialog::make<MoreNuclideInfoWindow>( nuc );
+      disp->m_nucInfoWindow->finished().connect( disp, [disp, win=disp->m_nucInfoWindow](){ disp->handleMoreInfoWindowClose( win ); } );
     };//redo
     
     undo_manager->addUndoRedoStep( undo, redo, "Show " + nuc->symbol + " more info window." );
@@ -2166,7 +2424,7 @@ void ReferencePhotopeakDisplay::updateOtherNucsDisplay()
       case MoreNuclideInfo::InfoStatus::NotInited:
       {
         const string sessionid = wApp->sessionId();
-        boost::function<void()> update_gui = wApp->bind( boost::bind(&ReferencePhotopeakDisplay::updateAssociatedNuclides, this) );
+        std::function<void()> update_gui = [this](){ updateAssociatedNuclides(); };
        
         auto worker = [update_gui, sessionid](){
           const auto infoDb = MoreNuclideInfo::MoreNucInfoDb::instance();
@@ -2184,7 +2442,7 @@ void ReferencePhotopeakDisplay::updateOtherNucsDisplay()
           Wt::WServer::instance()->post( sessionid, inner_worker );
         };//worker
 
-        Wt::WServer::instance()->ioService().boost::asio::io_service::post( worker );
+        boost::asio::post( Wt::WServer::instance()->ioService(), worker );
         break;
       }//case MoreNuclideInfo::InfoStatus::NotInited:
     }//switch( status )
@@ -2202,20 +2460,19 @@ void ReferencePhotopeakDisplay::updateOtherNucsDisplay()
     if( nucs.size() > max_riid_res )
       nucs.resize( max_riid_res );
 
-    WText *header = new WText( title, m_otherNucs);
+    WText *header = m_otherNucs->addNew<WText>( title );
     header->addStyleClass("OtherNucTypeHeader");
-    
+
     for( const ExternalRidIsotope &riid : nucs )
     {
-      WPushButton *btn = new WPushButton(riid.name, m_otherNucs);
+      WPushButton *btn = m_otherNucs->addNew<WPushButton>( riid.name );
       btn->addStyleClass( "LinkBtn" );
-      
+
       if( !riid.is_null() )
       {
         RefLineInput input = userInput();
         input.m_input_txt = riid.source_name();
-        
-        btn->clicked().connect(boost::bind(&ReferencePhotopeakDisplay::updateDisplayFromInput, this, input));
+        btn->clicked().connect( this, [this, input](){ updateDisplayFromInput( input ); } );
       }else
       {
         btn->disable();
@@ -2236,17 +2493,118 @@ void ReferencePhotopeakDisplay::updateOtherNucsDisplay()
   
   if( !prev_nucs.empty() )
   {
-    WText *header = new WText( WString::tr("rpd-prev"), m_otherNucs);
+    WText *header = m_otherNucs->addNew<WText>( WString::tr("rpd-prev") );
     header->addStyleClass("OtherNucTypeHeader");
     for( const auto &prev : prev_nucs )
     {
-      WPushButton *btn = new WPushButton(prev.m_input_txt, m_otherNucs);
+      WPushButton *btn = m_otherNucs->addNew<WPushButton>( prev.m_input_txt );
       btn->addStyleClass( "LinkBtn" );
-
-      btn->clicked().connect(boost::bind(&ReferencePhotopeakDisplay::updateDisplayFromInput, this, prev));
+      btn->clicked().connect( this, [this, prev](){ updateDisplayFromInput( prev ); } );
     }
   }//if( !prev_nucs.empty() )
 }//void updateOtherNucsDisplay()
+
+
+void ReferencePhotopeakDisplay::setCascadeSummingFcns( RefLineInput &input ) const
+{
+  if( !input.m_showCascades )
+    return;
+
+  using GammaInteractionCalc::CascadeSummingCalc;
+
+  //#userInput and RefLineInput::deSerialize both leave a parseable distance, but
+  //  this is the only place that depends on it, so fall back rather than throw.
+  double dist = 0.0;
+  try
+  {
+    dist = PhysicalUnits::stringToDistance( input.m_cascade_distance );
+  }catch( std::exception & )
+  {
+    dist = 0.0;
+  }
+
+  if( dist <= 0.0 )
+  {
+    input.m_cascade_distance = RefLineInput::sm_default_cascade_distance;
+    dist = PhysicalUnits::stringToDistance( input.m_cascade_distance );
+  }
+
+  // A detector with a geometry but no response is evaluated through the transfer the other tools
+  //  model it with (CeeLoUtils::geometryModeledDrf), so these sums agree with the activity fit's.
+  const std::shared_ptr<const DetectorPeakResponse> cur
+                                    = CeeLoUtils::geometryModeledDrf( m_detectorDisplay->detector() );
+  const std::shared_ptr<const DetectorPeakResponse> ex = example_summing_detector();
+
+  const bool cur_has_fep = cur && cur->isValid()
+      && (CascadeSummingCalc::detectorFepEffAbs( cur, 500.0, 0.0, 0.0, dist ) > 0.0);
+
+  std::shared_ptr<const DetectorPeakResponse> fep_src, tot_src;
+  bool scale_total_by_fep = false;
+  if( cur_has_fep )
+  {
+    fep_src = cur;
+    if( CascadeSummingCalc::drfHasNeededInfo( cur ) )
+    {
+      tot_src = cur;
+      input.m_summing_det_source = RefLineInput::SummingDetSource::Current;
+    }else if( ex )
+    {
+      tot_src = ex;
+      scale_total_by_fep = true;
+      input.m_summing_det_source = RefLineInput::SummingDetSource::CurrentFepExampleTotal;
+    }
+  }else if( ex )
+  {
+    fep_src = ex;
+    tot_src = ex;
+    input.m_summing_det_source = RefLineInput::SummingDetSource::Example;
+  }
+
+  if( fep_src )
+  {
+    std::function<double(double)> fep_fcn = [fep_src, dist]( double energy ) -> double {
+      return CascadeSummingCalc::detectorFepEffAbs( fep_src, energy, 0.0, 0.0, dist );
+    };
+
+    std::function<double(double)> tot_fcn;
+    if( tot_src && scale_total_by_fep && ex )
+    {
+      tot_fcn = [ex, fep_src, dist]( double energy ) -> double {
+        const double ex_tot = CascadeSummingCalc::detectorTotEffAbs( ex, energy, 0.0, 0.0, dist );
+        const double ex_fep = CascadeSummingCalc::detectorFepEffAbs( ex, energy, 0.0, 0.0, dist );
+        const double cur_fep = CascadeSummingCalc::detectorFepEffAbs( fep_src, energy, 0.0, 0.0, dist );
+        return (ex_fep > 0.0) ? (ex_tot * cur_fep / ex_fep) : ex_tot;
+      };
+    }else if( tot_src )
+    {
+      tot_fcn = [tot_src, dist]( double energy ) -> double {
+        return CascadeSummingCalc::detectorTotEffAbs( tot_src, energy, 0.0, 0.0, dist );
+      };
+    }
+
+    //Go through an interpolation table: a detector-response evaluation is
+    //  ~0.5 ms, and summing asks for a thousand energies on a decay chain.
+    char keybuf[128] = { '\0' };
+    snprintf( keybuf, sizeof(keybuf), "fep-%llu-%.6f",
+              static_cast<unsigned long long>( fep_src->hashValue() ),
+              dist/PhysicalUnits::cm );
+    input.m_summing_fep_eff = CascadeSummingCalc::interpolatedEff( keybuf, std::move(fep_fcn) );
+
+    //The angular correlation over the same detector and distance as the efficiencies.
+    input.m_summing_direction_moments = CascadeSummingCalc::detectorDirectionMoments( fep_src, 0.0, 0.0, dist );
+
+    if( tot_src )
+    {
+      snprintf( keybuf, sizeof(keybuf), "tot-%llu-%llu-%d-%.6f",
+                static_cast<unsigned long long>( tot_src->hashValue() ),
+                static_cast<unsigned long long>( fep_src->hashValue() ),
+                (scale_total_by_fep ? 1 : 0), dist/PhysicalUnits::cm );
+      input.m_summing_total_eff = CascadeSummingCalc::interpolatedEff( keybuf, std::move(tot_fcn) );
+    }
+  }//if( fep_src )
+
+  input.m_do_cascade_summing = static_cast<bool>( input.m_summing_fep_eff );
+}//void setCascadeSummingFcns( RefLineInput &input )
 
 
 RefLineInput ReferencePhotopeakDisplay::userInput() const
@@ -2257,7 +2615,7 @@ RefLineInput ReferencePhotopeakDisplay::userInput() const
   input.m_age = m_ageEdit->text().toUTF8();
   input.m_color = m_colorSelect->color();
 
-  if( m_lowerBrCuttoff && (m_lowerBrCuttoff->validate() == WValidator::Valid) )
+  if( m_lowerBrCuttoff && (m_lowerBrCuttoff->validate() == ValidationState::Valid) )
     input.m_lower_br_cutt_off = m_lowerBrCuttoff->value();
 
   input.m_promptLinesOnly = (m_promptLinesOnly && m_promptLinesOnly->isChecked());
@@ -2267,10 +2625,11 @@ RefLineInput ReferencePhotopeakDisplay::userInput() const
   input.m_showBetas = (m_showBetas && m_showBetas->isChecked());
   input.m_showCascades = (m_showCascadeSums && m_showCascadeSums->isChecked());
   input.m_showEscapes = (m_showEscapes && m_showEscapes->isChecked());
+  input.m_showRandomSums = (m_showRandomSums && m_showRandomSums->isChecked());
   
   if( m_detectorDisplay->detector() )
   {
-    input.m_det_intrinsic_eff = m_detectorDisplay->detector()->intrinsicEfficiencyFcn();
+    input.m_det_intrinsic_eff = m_detectorDisplay->detector()->farFieldIntrinsicEfficiencyFcn();
     if( input.m_det_intrinsic_eff )
       input.m_detector_name = m_detectorDisplay->detector()->name();
   }//if( m_detectorDisplay->detector() )
@@ -2280,8 +2639,8 @@ RefLineInput ReferencePhotopeakDisplay::userInput() const
   {
     if( m_shieldingSelect->isGenericMaterial() )
     {
-      const float atomic_number = static_cast<float>(m_shieldingSelect->atomicNumber());
-      const float areal_density = static_cast<float>(m_shieldingSelect->arealDensity());
+      const double atomic_number = m_shieldingSelect->atomicNumber();
+      const double areal_density = m_shieldingSelect->arealDensity();
       
       if( areal_density > 0.0 )
       {
@@ -2289,7 +2648,12 @@ RefLineInput ReferencePhotopeakDisplay::userInput() const
           const double att_coef = GammaInteractionCalc::transmition_coefficient_generic( atomic_number, areal_density, energy );
           return exp( -1.0 * att_coef );
         };
-        
+
+        // For the GADRAS shield-scatter augmentation used by cascade summing-out.
+        input.m_summing_shield_an = static_cast<float>( atomic_number );
+        input.m_summing_shield_ad = static_cast<float>( areal_density * PhysicalUnits::cm2 / PhysicalUnits::g );
+        input.m_summing_shield_fracH = 0.0f;
+
         NativeFloatSpinBox *anEdit = m_shieldingSelect->atomicNumberEdit();
         NativeFloatSpinBox *adEdit = m_shieldingSelect->arealDensityEdit();
         assert( adEdit && adEdit );
@@ -2311,10 +2675,10 @@ RefLineInput ReferencePhotopeakDisplay::userInput() const
       if( material )
         input.m_shielding_name = material->name;
       
-      float thick = 0.0f;
+      double thick = 0.0;
       input.m_shielding_thickness = m_shieldingSelect->thicknessEdit()->text().toUTF8();
       if( !input.m_shielding_thickness.empty() )
-        thick = static_cast<float>( m_shieldingSelect->thickness() );
+        thick = m_shieldingSelect->thickness();
       
       if( material && (thick > 0.0) )
       {
@@ -2322,12 +2686,69 @@ RefLineInput ReferencePhotopeakDisplay::userInput() const
           const double att_coef = GammaInteractionCalc::transmition_coefficient_material( material.get(), energy, thick );
           return exp( -1.0 * att_coef );
         };
+
+        // For the GADRAS shield-scatter augmentation used by cascade summing-out.
+        const double ad = material->density * thick;
+        input.m_summing_shield_an = material->massWeightedAtomicNumber();
+        input.m_summing_shield_ad = static_cast<float>( ad * PhysicalUnits::cm2 / PhysicalUnits::g );
+
+        // Ordinary hydrogen only: deuterium and tritium have fewer electrons per nucleon than the
+        //  scatter table's hydrogen axis models (same rule as the Dose Calc).
+        input.m_summing_shield_fracH = DoseCalc::ShieldMaterial::from_material( *material ).hydrogen_mass_fraction();
       }//if( material && (thick > 0.0) )
     }//if( isGenericMaterial ) / else
   }catch( std::exception &e )
   {
     cerr << "Exception getting shielding: " << e.what() << endl;
   }//try / catch to get shielding
+
+
+  // Build the absolute efficiency functors used for cascade (true-coincidence)
+  //  summing.  These are "bare" (no shielding) - ReferenceLineInfo folds the
+  //  shielding transmission + GADRAS scatter in.  Fallback tiers (per user):
+  //   - current DRF has total efficiency -> use it for both FEP and total;
+  //   - current DRF has FEP but no total -> current FEP, example detector total
+  //                                         scaled by the FEP ratio;
+  //   - no usable current DRF            -> example detector for both.
+  // The user-settable source-to-detector distance for cascade summing.  Resolved
+  //  whether or not summing is switched on, so that turning "Cascade Sums" off and
+  //  back on - or clearing the nuclide - does not lose what the user typed.
+  //  While the user is mid-edit the field is often not a valid distance, so fall
+  //  back to the last distance that did parse (and only then to the default),
+  //  rather than jumping the display to the default on every keystroke.  The
+  //  resolved string is stored on the input, so it round-trips and serializes.
+  {
+    string diststr = SpecUtils::trim_copy( m_currentlyShowingNuclide.m_input.m_cascade_distance );
+    if( diststr.empty() )
+      diststr = RefLineInput::sm_default_cascade_distance;
+
+    if( m_cascadeDistance )
+    {
+      const string entered = SpecUtils::trim_copy( m_cascadeDistance->text().toUTF8() );
+      try
+      {
+        if( !entered.empty() && (PhysicalUnits::stringToDistance(entered) > 0.0) )
+          diststr = entered;
+      }catch( std::exception & )
+      {
+        //keep the previous distance for an unparseable entry
+      }
+    }//if( m_cascadeDistance )
+
+    try
+    {
+      if( PhysicalUnits::stringToDistance( diststr ) <= 0.0 )
+        diststr = RefLineInput::sm_default_cascade_distance;
+    }catch( std::exception & )
+    {
+      diststr = RefLineInput::sm_default_cascade_distance;
+    }
+
+    input.m_cascade_distance = diststr;
+  }
+
+  setCascadeSummingFcns( input );
+
 
   SpecUtils::trim( input.m_age );
   SpecUtils::trim( input.m_input_txt );
@@ -2388,8 +2809,11 @@ std::vector<DecayParticleModel::RowData> ReferencePhotopeakDisplay::createTableR
         break;
 
       case ReferenceLineInfo::RefLine::RefGammaType::CoincidenceSumPeak:
-      case ReferenceLineInfo::RefLine::RefGammaType::SumGammaPeak:
         row.decayMode = DecayParticleModel::RowData::CascadeSumMode;
+        break;
+
+      case ReferenceLineInfo::RefLine::RefGammaType::SumGammaPeak:
+        row.decayMode = DecayParticleModel::RowData::RandomSumMode;
         break;
 
       case ReferenceLineInfo::RefLine::RefGammaType::SingleEscape:
@@ -2431,39 +2855,120 @@ Wt::WColor ReferencePhotopeakDisplay::suggestColorForSource( const std::string &
 }//Wt::WColor suggestColorForSource( const std::string &src ) const;
 
 
-Wt::WColor ReferencePhotopeakDisplay::nextGenericSourceColor() const
+Wt::WColor ReferencePhotopeakDisplay::nextGenericSourceColor( const std::vector<Wt::WColor> &also_avoid ) const
 {
-  vector<Wt::WColor> colorcopy = m_lineColors;
-  const map<string,vector<WColor>> usedColors = currentlyUsedPeakColors();
+  // `currentlyUsedPeakColors()` includes the persisted reference lines
+  vector<WColor> used = also_avoid;
+  for( const auto &p : currentlyUsedPeakColors() )
+    used.insert( end(used), begin(p.second), end(p.second) );
 
-  for( const auto &p : usedColors )
-  {
-    for( const auto &c : p.second )
-    {
-      auto pos = std::find_if( begin(colorcopy), end(colorcopy), [&c]( const WColor &rhs ){
-        return ((c.red() == rhs.red()) && (c.green() == rhs.green()) && (c.blue() == rhs.blue()) );
-      } );
-      if( pos != end(colorcopy) )
-        colorcopy.erase(pos);
-    }
-  }//for( loop over colors used for peaks already )
+  return firstUnusedColor( m_lineColors, used, m_persisted.size() + also_avoid.size() );
+}//Wt::WColor nextGenericSourceColor( const std::vector<Wt::WColor> &also_avoid ) const
 
-  for( const auto &p : m_persisted )
+
+Wt::WColor ReferencePhotopeakDisplay::firstUnusedColor( const std::vector<Wt::WColor> &palette,
+                                                        const std::vector<Wt::WColor> &used,
+                                                        const size_t fallback_index )
+{
+  if( palette.empty() )
+    return WColor();
+
+  for( const WColor &c : palette )
   {
-    const WColor &c = p.m_input.m_color;
-    auto pos = std::find_if( begin(colorcopy), end(colorcopy), [&c]( const WColor &rhs ){
-      return ((c.red() == rhs.red()) && (c.green() == rhs.green()) && (c.blue() == rhs.blue()) );
+    const bool is_used = std::any_of( begin(used), end(used), [&c]( const WColor &u ){
+      return !u.isDefault() && same_rgb( c, u );
     } );
 
-    if( pos != end(colorcopy) )
-      colorcopy.erase(pos);
-  }//for( const auto &p : m_persisted )
+    if( !is_used )
+      return c;
+  }//for( const WColor &c : palette )
 
-  if( colorcopy.empty() )
-    return m_lineColors[m_persisted.size() % m_lineColors.size()];
+  return palette[fallback_index % palette.size()];
+}//firstUnusedColor(...)
 
-  return colorcopy[0];
-}//Wt::WColor nextGenericSourceColor() const
+
+Wt::WColor ReferencePhotopeakDisplay::colorForNewPeak( const PeakDef &peak,
+                                                       std::map<std::string,Wt::WColor> &pending )
+{
+  const string src = peak.sourceName();
+  if( src.empty() || !m_peaksGetAssignedRefLineColor )
+    return WColor();
+
+  const auto pending_pos = pending.find( src );
+  if( pending_pos != end(pending) )
+    return pending_pos->second;
+
+  // Existing peaks of the source come first, so all of a source's peaks share a color, even if its
+  //  reference lines have since been given another color (this also matches `suggestColorForSource`).
+  const map<string,vector<WColor>> used_colors = currentlyUsedPeakColors();
+  const auto used_pos = used_colors.find( src );
+  WColor color = ((used_pos != end(used_colors)) && !used_pos->second.empty()) ? used_pos->second.front() : WColor();
+
+  // Then reference lines being displayed for the source
+  const WColor current_lines_color = ref_line_color_for_peak( m_currentlyShowingNuclide, peak );
+  if( color.isDefault() )
+    color = current_lines_color;
+  for( size_t i = 0; color.isDefault() && (i < m_persisted.size()); ++i )
+    color = ref_line_color_for_peak( m_persisted[i], peak );
+
+  // Colors used by other sources: existing peaks and persisted lines, the currently showing lines,
+  //  and earlier picks for peaks that aren't in the PeakModel yet.
+  vector<WColor> other_src_colors;
+  for( const auto &p : used_colors )
+  {
+    if( p.first != src )
+      other_src_colors.insert( end(other_src_colors), begin(p.second), end(p.second) );
+  }
+
+  const bool current_is_other_src = (m_currentlyShowingNuclide.m_validity == ReferenceLineInfo::InputValidity::Valid)
+                                    && current_lines_color.isDefault();
+  if( current_is_other_src && !m_currentlyShowingNuclide.m_input.m_color.isDefault() )
+    other_src_colors.push_back( m_currentlyShowingNuclide.m_input.m_color );
+
+  vector<WColor> pending_colors;
+  for( const auto &p : pending )
+    pending_colors.push_back( p.second );
+  other_src_colors.insert( end(other_src_colors), begin(pending_colors), end(pending_colors) );
+
+  const auto used_by_other = [&other_src_colors]( const WColor &c ) -> bool {
+    return std::any_of( begin(other_src_colors), end(other_src_colors), [&c]( const WColor &u ){
+      return !u.isDefault() && same_rgb( c, u );
+    } );
+  };
+
+  if( color.isDefault() )
+  {
+    const auto prev_pos = m_previouslyPickedSourceColors.find( src );
+    if( (prev_pos != end(m_previouslyPickedSourceColors))
+       && !prev_pos->second.isDefault()
+       && !used_by_other( prev_pos->second ) )
+    {
+      color = prev_pos->second;
+    }
+  }//if( color.isDefault() )
+
+  if( color.isDefault() )
+  {
+    const auto specific_pos = m_specificSourcelineColors.find( src );
+    if( (specific_pos != end(m_specificSourcelineColors)) && !specific_pos->second.isDefault() )
+      color = specific_pos->second;
+  }
+
+  if( color.isDefault() )
+  {
+    vector<WColor> also_avoid = pending_colors;
+    if( current_is_other_src )
+      also_avoid.push_back( m_currentlyShowingNuclide.m_input.m_color );
+
+    color = nextGenericSourceColor( also_avoid );
+    updateColorCacheForSource( src, color );
+  }//if( color.isDefault() )
+
+  if( !color.isDefault() )
+    pending[src] = color;
+
+  return color;
+}//colorForNewPeak(...)
 
 
 Wt::WColor ReferencePhotopeakDisplay::colorForNewSource( const std::string &src )
@@ -2540,14 +3045,9 @@ std::shared_ptr<void> ReferencePhotopeakDisplay::getDisableUndoRedoSentry()
   if( answer )
     return answer;
   
-  int *dummy = new int(0);
-  auto deleter = []( void *obj ){
-    int *sentry = (int *)obj;
-    if( sentry )
-      delete sentry;
-  };
-  
-  answer = shared_ptr<void>( dummy, deleter );
+  // A small heap object whose only purpose is to be tracked by the weak_ptr sentry; make_shared<int>
+  //  owns and frees it (no need for a hand-written deleter).
+  answer = std::make_shared<int>( 0 );
   m_undo_redo_sentry = answer;
   return answer;
 }//std::shared_ptr<void> getDisableUndoRedoSentry()
@@ -2776,9 +3276,41 @@ void ReferencePhotopeakDisplay::updateDisplayFromInput( RefLineInput user_input 
   m_showGammas->setHidden( !showGammaCB );
   m_showAlphas->setHidden( !showAplhaCb );
   m_showBetas->setHidden( !showBetaCb );
-  m_showCascadeSums->setHidden( !ref_lines || !ref_lines->m_has_coincidences );
+  const bool cascadeAvailable = (ref_lines && ref_lines->m_has_coincidences);
+  m_showCascadeSums->setHidden( !cascadeAvailable );
   m_showEscapes->setHidden( !showEscapeCb );
-  
+  m_showRandomSums->setHidden( src_type != ReferenceLineInfo::SourceType::Nuclide );
+
+  // The distance input + example-detector warning only apply while cascade sums
+  //  are actually being shown.
+  const bool showingCascades = (cascadeAvailable && ref_lines->m_input.m_showCascades
+                                && ref_lines->m_input.m_do_cascade_summing);
+  m_cascadeDistanceRow->setHidden( !showingCascades );
+
+  // Show the distance the summing actually used, which for an unusable entry is
+  //  the last good one (or the default) - see userInput().
+  if( m_cascadeDistance )
+  {
+    string resolved = ref_lines ? ref_lines->m_input.m_cascade_distance : string();
+    if( resolved.empty() )
+      resolved = RefLineInput::sm_default_cascade_distance;
+    if( SpecUtils::trim_copy( m_cascadeDistance->text().toUTF8() ) != resolved )
+      m_cascadeDistance->setText( resolved );
+  }//if( m_cascadeDistance )
+
+  using SummingDetSource = RefLineInput::SummingDetSource;
+  const SummingDetSource detsrc = ref_lines ? ref_lines->m_input.m_summing_det_source
+                                            : SummingDetSource::None;
+  const bool showWarn = showingCascades && (detsrc != SummingDetSource::Current);
+  if( showWarn )
+  {
+    const char *key = (detsrc == SummingDetSource::Example)
+                        ? "rpd-warn-cascade-example-drf"
+                        : "rpd-warn-cascade-approx-drf";
+    m_cascadeWarn->setText( WString::tr(key) );
+  }
+  m_cascadeWarn->setHidden( !showWarn );
+
   if( ref_lines && (ref_lines->m_validity == ReferenceLineInfo::InputValidity::Valid) )
   {
     m_showXrays->setChecked( ref_lines->m_input.m_showXrays );
@@ -2787,6 +3319,7 @@ void ReferencePhotopeakDisplay::updateDisplayFromInput( RefLineInput user_input 
     m_showBetas->setChecked( ref_lines->m_input.m_showBetas );
     m_showCascadeSums->setChecked( ref_lines->m_input.m_showCascades );
     m_showEscapes->setChecked( ref_lines->m_input.m_showEscapes );
+    m_showRandomSums->setChecked( ref_lines->m_input.m_showRandomSums );
   }
   
   
@@ -2904,6 +3437,7 @@ void ReferencePhotopeakDisplay::updateDisplayFromInput( RefLineInput user_input 
         nonDefaultOpts |= !ref_lines->m_input.m_showXrays;
         nonDefaultOpts |= !ref_lines->m_input.m_showGammas;
         nonDefaultOpts |= ref_lines->m_input.m_showCascades;
+        nonDefaultOpts |= ref_lines->m_input.m_showRandomSums;
         break;
         
       case ReferenceLineInfo::SourceType::FluorescenceXray:
@@ -2932,17 +3466,6 @@ void ReferencePhotopeakDisplay::updateDisplayFromInput( RefLineInput user_input 
         nonDefaultOpts |= ref_lines->m_input.m_showCascades;
         break;
     }//switch( src_type )
-    
-    const bool showCascades = (ref_lines->m_has_coincidences && ref_lines->m_input.m_showCascades);
-    if( showCascades && !m_cascadeWarn )
-    {
-      m_cascadeWarn = new WText( WString::tr("rpd-warn-cascade-xrays") );
-      m_cascadeWarn->addStyleClass("CascadeGammaWarn");
-      m_optionsContent->insertWidget( m_optionsContent->indexOf(m_showCascadeSums) + 1, m_cascadeWarn);
-    }//if( show coincidences )
-    
-    if( m_cascadeWarn )
-      m_cascadeWarn->setHidden( !showCascades );
   }//if( we are actually showing any lines )
   
   const bool hasNonDefaultStyle = m_options_icon->hasStyleClass("non-default");
@@ -2964,6 +3487,7 @@ void ReferencePhotopeakDisplay::updateDisplayFromInput( RefLineInput user_input 
     m_particleModel->setRowData( table_rows );
   }
 
+  updateFitSourcesButtonState();
   updateOtherNucsDisplay();
   
   addUndoRedoPoint( starting_showing, starting_persisted, starting_prev_nucs,
@@ -3069,9 +3593,9 @@ Wt::Signal<> &ReferencePhotopeakDisplay::nuclidesCleared()
   return m_nuclidesCleared;
 }
 
-const MaterialDB *ReferencePhotopeakDisplay::materialDB() const
+std::shared_ptr<const MaterialDB> ReferencePhotopeakDisplay::materialDB() const
 {
-  return m_materialDB;
+  return MaterialDB::instance();
 }
 
 
@@ -3158,6 +3682,12 @@ void ReferencePhotopeakDisplay::serialize(
     value = (m_showEscapes->isChecked() ? "1" : "0");
     element = doc->allocate_node(rapidxml::node_element, name, value);
     node->append_node(element);
+
+    if( m_showRandomSums->isChecked() )
+    {
+      element = doc->allocate_node( rapidxml::node_element, "ShowRandomSums", "1" );
+      node->append_node( element );
+    }
   }else
   {
     node = doc->allocate_node( rapidxml::node_element, "CurrentLines" );
@@ -3337,6 +3867,9 @@ void ReferencePhotopeakDisplay::deSerialize( std::string &xml_data  )
       node = gui_node->first_node("ShowEscapes", 11);
       if (node && node->value() && strlen(node->value()))
         m_showEscapes->setChecked((node->value()[0] == '1'));
+
+      node = gui_node->first_node( "ShowRandomSums", 14 );
+      m_showRandomSums->setChecked( node && node->value() && (node->value()[0] == '1') );
     }//if( gui_node )
     
     if( showing_node )
@@ -3359,7 +3892,7 @@ void ReferencePhotopeakDisplay::deSerialize( std::string &xml_data  )
         if( drf && drf->isValid() )
         {
           input.m_detector_name = drf->name();
-          input.m_det_intrinsic_eff = drf->intrinsicEfficiencyFcn();
+          input.m_det_intrinsic_eff = drf->farFieldIntrinsicEfficiencyFcn();
         }else
         {
           input.m_detector_name = "";
@@ -3369,7 +3902,7 @@ void ReferencePhotopeakDisplay::deSerialize( std::string &xml_data  )
         if( (!input.m_shielding_name.empty() && !input.m_shielding_thickness.empty())
            || (!input.m_shielding_an.empty() && !input.m_shielding_ad.empty()) )
         {
-          input.setShieldingAttFcn( m_materialDB );
+          input.setShieldingAttFcn();
         }
         
         //shared_ptr<ReferenceLineInfo> ref_line = ReferenceLineInfo::generateRefLineInfo( input );
@@ -3378,6 +3911,11 @@ void ReferencePhotopeakDisplay::deSerialize( std::string &xml_data  )
         //
         //m_currentlyShowingNuclide = *ref_line;
         
+        //The summing efficiency functors are not serializable, so rebuild them for
+        //  the restored state - otherwise "Cascade Sums" comes back checked while
+        //  nothing is computed and the distance row stays hidden.
+        setCascadeSummingFcns( input );
+
         updateDisplayFromInput( input );
       }
     }//if( showing_node )
@@ -3395,7 +3933,33 @@ void ReferencePhotopeakDisplay::deSerialize( std::string &xml_data  )
       {
         RefLineInput input;
         input.deSerialize( node );
-        
+
+        // Same non-serializable pieces the currently-showing lines get above: the
+        //  detector efficiency, the shielding attenuation, and the summing
+        //  functors.  They have to be restored together - summing switches the
+        //  amplitudes to an absolute basis, so doing it without the shielding
+        //  would draw these lines differently from how they were saved.
+        const shared_ptr<const DetectorPeakResponse> pers_drf = m_detectorDisplay
+                                                                  ? m_detectorDisplay->detector()
+                                                                  : nullptr;
+        if( pers_drf && pers_drf->isValid() )
+        {
+          input.m_detector_name = pers_drf->name();
+          input.m_det_intrinsic_eff = pers_drf->farFieldIntrinsicEfficiencyFcn();
+        }else
+        {
+          input.m_detector_name = "";
+          input.m_det_intrinsic_eff = nullptr;
+        }
+
+        if( (!input.m_shielding_name.empty() && !input.m_shielding_thickness.empty())
+           || (!input.m_shielding_an.empty() && !input.m_shielding_ad.empty()) )
+        {
+          input.setShieldingAttFcn();
+        }
+
+        setCascadeSummingFcns( input );
+
         shared_ptr<ReferenceLineInfo> ref_line = ReferenceLineInfo::generateRefLineInfo( input );
         if( !ref_line || (ref_line->m_validity != ReferenceLineInfo::InputValidity::Valid) )
           throw runtime_error( "Couldn't generate persisted reference lines from source '" + input.m_input_txt + "'" );
@@ -3406,12 +3970,10 @@ void ReferencePhotopeakDisplay::deSerialize( std::string &xml_data  )
     node = base_node->first_node( "Shielding", 9 );
     if( node )
     {
-      m_shieldingSelect->materialChanged().setBlocked( true );
-      m_shieldingSelect->materialModified().setBlocked( true );
+      // Wt4_TODO: Signal::setBlocked() was removed in Wt 4. Using a flag approach would be
+      //  more robust, but for now we just call deSerialize and accept that signals may fire.
       const bool is_fixed_geom = false; //Shouldnt have an effect either way
       m_shieldingSelect->deSerialize( node, is_fixed_geom );
-      m_shieldingSelect->materialChanged().setBlocked( false );
-      m_shieldingSelect->materialModified().setBlocked( false );
     }
 //    else
 //      m_shieldingSelect-reset();
@@ -3700,11 +4262,21 @@ void ReferencePhotopeakDisplay::userColorSelectCallback( const WColor &color )
     m_colorSelect->setColor( m_currentlyShowingNuclide.m_input.m_color );
   }else
   {
+    // Snapshot the starting state first so the color change registers an undo/redo point, the same
+    //  way the other reference-line inputs do via updateDisplayChange() / addUndoRedoPoint().
+    const ReferenceLineInfo starting_showing = m_currentlyShowingNuclide;
+    const vector<ReferenceLineInfo> starting_persisted = m_persisted;
+    const deque<RefLineInput> starting_prev_nucs = m_prevNucs;
+    const bool starting_user_color = m_userHasPickedColor;
+
     m_userHasPickedColor = true;
     m_currentlyShowingNuclide.m_input.m_color = color;
     const string &src = m_currentlyShowingNuclide.m_input.m_input_txt;
     updateColorCacheForSource( src, color );
     refreshLinesDisplayedToGui();
+
+    addUndoRedoPoint( starting_showing, starting_persisted, starting_prev_nucs,
+                      starting_user_color, m_currentlyShowingNuclide.m_input );
   }
 }//void userColorSelectCallback( const std::string &color )
 

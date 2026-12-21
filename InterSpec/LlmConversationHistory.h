@@ -25,21 +25,27 @@
 
 #include "InterSpec_config.h"
 
+#include <deque>
 #include <memory>
 #include <vector>
 #include <string>
 #include <chrono>
 #include <optional>
+#include <string_view>
 
-#include <Wt/WSignal>
+#include <Wt/WSignal.h>
 
 #include "external_libs/SpecUtils/3rdparty/nlohmann/json.hpp"
 
 static_assert( USE_LLM_INTERFACE, "You should not include this library unless USE_LLM_INTERFACE is enabled" );
 
-enum class AgentType : int;
+class PeakDef;
+class LlmConfig;
 struct LlmInteraction;
 class AgentStateMachine;
+enum class AgentType : int;
+
+namespace SpecUtils { struct EnergyCalibration; class Measurement; }
 
 // Forward declarations
 namespace rapidxml {
@@ -63,10 +69,79 @@ struct LlmToolCall
   std::string invocationId;    // Unique ID for this tool invocation
   nlohmann::json toolParameters; // Parameters to pass to the tool
   std::string content;         // Result content from executing the tool
+  nlohmann::json extra_content; //For like https://aiplatform.googleapis.com/v1beta1/projects/interspec-llm/locations/global/endpoints/openapi/chat/completions
   std::optional<std::chrono::milliseconds> executionDuration; // How long the tool took to execute
+
+  /** Optional image content from a tool result (e.g., spectrum screenshot).
+   Runtime-only; not serialized to XML to avoid bloating saved files.
+   */
+  struct ImageContent
+  {
+    std::string base64Data;   // Base64-encoded image data (no data-URL prefix)
+    std::string mimeType;     // e.g., "image/png", "image/jpeg", "image/svg+xml"
+
+    /** Optional label sent to the LLM as a text block immediately before the image, so a prompt
+     can refer to several images unambiguously (e.g. "Item A", "Item B").  Left empty for images
+     the user pastes or uploads, and for tool-result images, in which case no extra text block is
+     emitted and the wire format is unchanged.
+     */
+    std::string caption;
+
+    int widthPx = 0;
+    int heightPx = 0;
+
+    /** Sets `mimeType`, and the size when it can be found, from the image's content `bytes` (never
+     from what a client or file says it is).
+     @returns false if `bytes` is not a PNG, JPEG, GIF, or WebP image.
+     */
+    bool setTypeFromContent( std::string_view bytes );
+  };//struct ImageContent
+
+  std::optional<ImageContent> imageContent;
+
+  /** Visual content attached to a tool result for display in the UI.
+   These are NOT sent to the LLM - they are display-only visualizations
+   shown to the user in the LlmInteractionDisplay below the text result.
+   A single tool call may produce multiple visuals.
+   Runtime-only; not serialized to XML to avoid bloating saved files.
+   */
+  struct VisualContent
+  {
+    enum class VisualType {
+      ChiSquaredPlot,      // ShieldingSourceFitPlot - chi2/mult vs energy
+      ShieldingDiagram2D,  // Shielding geometry cross-section
+      SpectrumChart,       // Mini spectrum chart with peaks
+      Svg,                 // Raw SVG markup
+      Html                 // HTML content (rendered in sandboxed iframe)
+    };
+
+    VisualType type;
+    std::string data;            // JSON data, SVG markup, or HTML content (type-dependent)
+    std::string title;           // Optional display title
+    std::string description;     // Optional text description shown below the title
+    int suggestedWidthPx = 0;    // 0 = use type-specific default
+    int suggestedHeightPx = 0;   // 0 = use type-specific default
+
+    /** For SpectrumChart type: spectrum measurement and peak JSON to avoid
+     serializing the entire spectrum data to a string.  The measurement
+     shared_ptr shares channel/calibration data with what the app displays,
+     so memory overhead is minimal.
+     */
+    std::shared_ptr<const SpecUtils::Measurement> spectrumMeasurement;
+    std::string peakJson;        // Peak JSON for D3 chart (from PeakDef::peak_json)
+    double xRangeMin = 0.0;      // Energy range for the chart display
+    double xRangeMax = 0.0;
+  };//struct VisualContent
+
+  std::vector<VisualContent> visualContent;
 
   // For sub-agent tool calls (invoke_*), this holds the sub-agent's conversation
   std::shared_ptr<LlmInteraction> sub_agent_conversation;
+
+  /** An async tool was started for this call in this session, and has not called back yet - so a
+   conversation interrupted and then resumed within the session waits for its result.  Runtime-only.
+   */
+  bool asyncRunning = false;
 
   LlmToolCall( const std::string &name, const std::string &id, const nlohmann::json &params )
     : status(CallStatus::Pending), toolName(name), invocationId(id), toolParameters(params)
@@ -91,7 +166,8 @@ public:
     ToolCall,         // LLM requesting to call a tool
     ToolResult,       // Result from tool execution
     Error,            // Error message
-    AutoReply         // Automatic prompt to continue when LLM has reasoning but no content/tool calls
+    AutoReply,            // Automatic prompt to continue when LLM has reasoning but no content/tool calls
+    ConversationSummary   // LLM-generated summary of older conversation exchanges for context management
   };
 
 protected:
@@ -99,7 +175,14 @@ protected:
   std::chrono::system_clock::time_point m_timestamp;
   std::weak_ptr<LlmInteraction> m_conversation;
   std::string m_thinkingContent;  // Raw thinking content from LLM (e.g., <think>...</think>)
-  std::optional<std::chrono::milliseconds> m_callDuration;  // Duration of API call or tool execution
+  std::string m_thinkingSignature;  // Encrypted signature for Claude thinking blocks (must be passed back unmodified)
+  std::string m_reasoningContent;   // reasoning_content field (must be passed back during tool calls) - untested with models that require it
+  std::string m_reasoningDetails;   // OpenRouter reasoning_details JSON array (must be passed back unmodified)
+  /** For a turn sent to the LLM (InitialRequest, ToolResult, AutoReply): the round-trip time of the
+   API request that carried it.  For a ToolCall turn: the wall-clock time to run its tools.  Unset
+   for other turns, or until the request/tools have finished.
+   */
+  std::optional<std::chrono::milliseconds> m_callDuration;
   std::string m_rawContent;  // Raw content: JSON sent to LLM for tool results, or JSON received from LLM
   bool m_exclude_from_history;  // If true, exclude this turn from conversation history sent to LLM
 
@@ -116,6 +199,12 @@ public:
   std::weak_ptr<LlmInteraction> conversation() const { return m_conversation; }
   const std::string& thinkingContent() const { return m_thinkingContent; }
   void setThinkingContent( const std::string &thinking ) { m_thinkingContent = thinking; }
+  const std::string& thinkingSignature() const { return m_thinkingSignature; }
+  void setThinkingSignature( const std::string &sig ) { m_thinkingSignature = sig; }
+  const std::string& reasoningContent() const { return m_reasoningContent; }
+  void setReasoningContent( const std::string &reasoning ) { m_reasoningContent = reasoning; }
+  const std::string& reasoningDetails() const { return m_reasoningDetails; }
+  void setReasoningDetails( const std::string &details ) { m_reasoningDetails = details; }
   const std::optional<std::chrono::milliseconds>& callDuration() const { return m_callDuration; }
   void setCallDuration( std::chrono::milliseconds duration ) { m_callDuration = duration; }
   const std::string& rawContent() const { return m_rawContent; }
@@ -175,6 +264,14 @@ public:
   const std::vector<LlmToolCall>& toolCalls() const { return m_toolCalls; }
   std::vector<LlmToolCall>& toolCalls() { return m_toolCalls; }
   void setToolCalls( std::vector<LlmToolCall> &&calls ) { m_toolCalls = std::move(calls); }
+
+  /** Signal emitted (on the GUI thread) when a pending async tool call completes.
+   The string parameter is the invocationId of the completed tool call.
+   */
+  Wt::Signal<std::string> &asyncToolCompleted() { return m_asyncToolCompleted; }
+
+protected:
+  Wt::Signal<std::string> m_asyncToolCompleted;
 };//class LlmToolResults
 
 
@@ -195,6 +292,7 @@ protected:
   std::string m_errorMessage;
   ErrorType m_errorType;
   bool m_retryAttempted;  // True if JavaScript automatic retry was attempted
+  bool m_skippedByUser;   // True if the user chose Skip (or Cancel Agent) on it; runtime only
 
 public:
   LlmInteractionError( const std::string &errorMsg,
@@ -203,7 +301,8 @@ public:
     : LlmInteractionTurn(Type::Error, convo),
       m_errorMessage(errorMsg),
       m_errorType(type),
-      m_retryAttempted(false)
+      m_retryAttempted(false),
+      m_skippedByUser(false)
   {
   }
 
@@ -215,6 +314,11 @@ public:
 
   bool retryAttempted() const { return m_retryAttempted; }
   void setRetryAttempted( bool attempted ) { m_retryAttempted = attempted; }
+
+  /** If the user chose to move on from this error - Skip for the main agent, or Cancel Agent for a
+   sub-agent (whose invoking agent is then told the user cancelled it) - rather than Retry. */
+  bool skippedByUser() const { return m_skippedByUser; }
+  void setSkippedByUser( bool skipped ) { m_skippedByUser = skipped; }
 
   /** Returns true if this error supports automatic retry (timeout/network errors) */
   bool supportsAutomaticRetry() const
@@ -245,6 +349,59 @@ public:
 };//class LlmInteractionAutoReply
 
 
+/** Represents an LLM-generated summary of older conversation history.
+
+ Used for context length management. When the conversation history grows too long,
+ older LlmInteraction objects are summarized into a single summary turn. When building
+ messages to send to the LLM, the summary replaces the detailed history of the
+ summarized conversations.
+
+ Stored as a dedicated LlmInteraction at position 0 of m_conversations, containing
+ a single ConversationSummary turn.
+ */
+class LlmConversationSummary : public LlmInteractionTurn
+{
+protected:
+  std::string m_summary;
+
+  /** Number of LlmInteraction objects that were summarized. */
+  size_t m_summarized_count;
+
+  /** Timestamp range of the summarized conversations. */
+  std::chrono::system_clock::time_point m_earliest_timestamp;
+  std::chrono::system_clock::time_point m_latest_timestamp;
+
+  /** The original conversations that were replaced by this summary.
+   Preserved for export/viewing but not sent to the LLM.
+   */
+  std::vector<std::shared_ptr<LlmInteraction>> m_original_conversations;
+
+public:
+  LlmConversationSummary( const std::string &summary,
+                           const size_t summarizedCount,
+                           const std::chrono::system_clock::time_point earliest,
+                           const std::chrono::system_clock::time_point latest,
+                           const std::shared_ptr<LlmInteraction> &convo )
+    : LlmInteractionTurn( Type::ConversationSummary, convo )
+    , m_summary( summary )
+    , m_summarized_count( summarizedCount )
+    , m_earliest_timestamp( earliest )
+    , m_latest_timestamp( latest )
+  {
+  }
+
+  const std::string &summary() const { return m_summary; }
+  void setSummary( const std::string &summary ) { m_summary = summary; }
+  size_t summarizedCount() const { return m_summarized_count; }
+  const std::chrono::system_clock::time_point &earliestTimestamp() const { return m_earliest_timestamp; }
+  const std::chrono::system_clock::time_point &latestTimestamp() const { return m_latest_timestamp; }
+
+  const std::vector<std::shared_ptr<LlmInteraction>> &originalConversations() const { return m_original_conversations; }
+  void setOriginalConversations( std::vector<std::shared_ptr<LlmInteraction>> &&convos ) { m_original_conversations = std::move( convos ); }
+  std::vector<std::shared_ptr<LlmInteraction>> takeOriginalConversations() { return std::move( m_original_conversations ); }
+};//class LlmConversationSummary
+
+
 /** Represents the initial request that starts a conversation (user or system message).
 
  This replaces the old approach of storing the initial request in LlmInteraction::content.
@@ -263,6 +420,11 @@ protected:
   RequestType m_requestType;
   std::string m_content;
 
+  /** Optional image content attached to a user message (e.g., from drag-and-drop).
+   Runtime-only; not serialized to XML to avoid bloating saved files.
+   */
+  std::vector<LlmToolCall::ImageContent> m_imageContent;
+
 public:
   LlmInteractionInitialRequest( RequestType reqType, const std::string &content,
                                 const std::shared_ptr<LlmInteraction> &convo )
@@ -275,7 +437,66 @@ public:
 
   const std::string& content() const { return m_content; }
   void setContent( const std::string &content ) { m_content = content; }
+
+  const std::vector<LlmToolCall::ImageContent> &imageContent() const { return m_imageContent; }
+  void setImageContent( std::vector<LlmToolCall::ImageContent> images ) { m_imageContent = std::move( images ); }
 };//class LlmInteractionInitialRequest
+
+
+/** A snapshot of the analysis peaks at a point in time, for a specific conversation.
+
+ This allows an LLM agent to checkpoint the current peak state before making speculative
+ changes, and restore to that state if the changes turn out to be incorrect.
+ */
+struct PeakCheckpoint
+{
+  std::string m_checkpoint_name;
+  std::chrono::system_clock::time_point m_creation_time;
+  std::shared_ptr<std::deque<std::shared_ptr<const PeakDef>>> m_foreground_peaks;
+  std::shared_ptr<const SpecUtils::EnergyCalibration> m_foreground_cal;
+  std::shared_ptr<std::deque<std::shared_ptr<const PeakDef>>> m_background_peaks;
+  std::shared_ptr<const SpecUtils::EnergyCalibration> m_background_cal;
+  std::shared_ptr<std::deque<std::shared_ptr<const PeakDef>>> m_secondary_peaks;
+  std::shared_ptr<const SpecUtils::EnergyCalibration> m_secondary_cal;
+};//struct PeakCheckpoint
+
+
+/** A snapshot of the energy calibration state at a point in time, for a specific conversation.
+
+ This allows an LLM agent to checkpoint the energy calibration before making changes,
+ and restore to that state if the calibration adjustment makes things worse.
+
+ Only stores calibrations for displayed samples/detectors (matching the scope of changes
+ the agent will make).
+ */
+struct EnergyCalCheckpoint
+{
+  std::string m_checkpoint_name;
+  std::chrono::system_clock::time_point m_creation_time;
+
+  /** Per-measurement calibration snapshot. */
+  struct PerMeasCal
+  {
+    int sample_number;
+    std::string detector_name;
+    std::shared_ptr<const SpecUtils::EnergyCalibration> calibration;
+  };//struct PerMeasCal
+
+  /** State for a single spectrum type (Foreground/Background/Secondary). */
+  struct SpectrumState
+  {
+    /** The display calibration at checkpoint time, used for translating peaks on restore. */
+    std::shared_ptr<const SpecUtils::EnergyCalibration> m_display_cal;
+
+    /** Per-measurement calibrations for the displayed samples/detectors. */
+    std::vector<PerMeasCal> m_per_meas_cals;
+  };//struct SpectrumState
+
+  /** Only populated for spectrum types that were loaded at checkpoint time. */
+  SpectrumState m_foreground_state;
+  SpectrumState m_background_state;
+  SpectrumState m_secondary_state;
+};//struct EnergyCalCheckpoint
 
 
 /** Represents a user asking the LLM a question or to perform a task.
@@ -302,13 +523,65 @@ struct LlmInteraction
   /** Time when this conversation finished (completed or errored). Empty if still in progress. */
   std::optional<std::chrono::system_clock::time_point> finishTime;
 
+  /** Why, and when, a conversation was cut off while the LLM or its tools still owed it something; see
+   #interruption.
+   */
+  struct Interruption
+  {
+    enum class Cause : int
+    {
+      /** InterSpec was closed, or the app ended (e.g., iOS stopping it while in the background). */
+      SessionEnded,
+
+      /** The user closed the LLM Assistant. */
+      AssistantClosed,
+
+      /** The user showed a different spectrum, so a different conversation history. */
+      SpectrumChanged
+    };//enum class Cause
+
+    /** When it was cut off; for one read back from a file, the latest it is known to have been running. */
+    std::chrono::system_clock::time_point time;
+
+    Cause cause = Cause::SessionEnded;
+
+    /** If the user cut it off, so it is only resumed when they ask. */
+    bool byUser() const { return (cause != Cause::SessionEnded); }
+  };//struct Interruption
+
+  /** Set when this conversation was cut off mid-work - the LLM Assistant was closed, another spectrum
+   shown, or the session ended - so it can be picked back up when it is next shown (see
+   LlmInterface::resumeInterrupted()).  Cleared when it is resumed or abandoned.  Its #finishTime stays
+   unset meanwhile.
+   */
+  std::optional<Interruption> interruption;
+
+  /** If the last turn still waits on the LLM or on tools (an InitialRequest, ToolCall, ToolResult, or
+   AutoReply), rather than having ended the conversation (a final response, error, or summary).
+   */
+  bool isAwaitingWork() const;
+
   // Token usage tracking from LLM API responses
   // Using optional<size_t> because some models/APIs don't provide token usage information,
   // making it clear when this data is unavailable rather than defaulting to 0
-  std::optional<size_t> promptTokens;      // Tokens used in the input/prompt
-  std::optional<size_t> completionTokens;  // Tokens generated in the response
-  std::optional<size_t> totalTokens;       // Total tokens used (prompt + completion)
-  
+  std::optional<size_t> promptTokens;      // Tokens used in the input/prompt (accumulated across this
+                                           // conversation's API calls + folded-in sub-agent usage; for
+                                           // cost/UI only - do NOT use as a context-window occupancy signal)
+  std::optional<size_t> completionTokens;  // Tokens generated in the response (accumulated)
+  std::optional<size_t> totalTokens;       // Total tokens used (prompt + completion, accumulated)
+  // Prompt tokens of the most recent SINGLE API call (set, not accumulated, and never folded with
+  // sub-agent usage).  Because the API resends the full prior history each turn, this is the true
+  // current context-window occupancy and is what shouldSummarize() must compare against the limit.
+  std::optional<size_t> lastCallPromptTokens;
+  // Prompt-cache usage, accumulated across the conversation's API calls (subset of promptTokens).
+  // nullopt means the provider did not report cache info; a value of 0 means caching was reported
+  // but nothing was served from cache.
+  std::optional<size_t> cachedTokens;        // Prompt tokens served from cache (cache reads; all providers)
+  std::optional<size_t> cacheCreationTokens; // Prompt tokens written to cache (Anthropic cache writes)
+  // Provider-reported cost in USD (e.g. OpenRouter), accumulated like promptTokens (API calls +
+  // sub-agents); nullopt means the provider did not report cost.
+  std::optional<double> cost;
+
   /** The conversation turns sent to, or recieved from the LLM.
 
    The first entry is the initial prompt sent to the LLM to start the conversation, with following entries being
@@ -322,6 +595,13 @@ struct LlmInteraction
    initial state. This allows the conversation to track its workflow state independently.
    */
   std::shared_ptr<AgentStateMachine> state_machine;
+
+  /** Tracking for non-final-state auto-replies (sub-agents with state machines only).
+   Runtime-only; not serialized to XML.
+   */
+  size_t consecutiveNonFinalAutoReplies = 0;
+  size_t totalNonFinalAutoReplies = 0;
+  bool requestedNonFinalSummary = false;
 
   /** Function called when the conversation with the LLM has ended.
    For the main agent, this will be to update the GUI.
@@ -340,10 +620,31 @@ struct LlmInteraction
    */
   Wt::Signal<std::shared_ptr<LlmInteractionTurn>, std::shared_ptr<LlmInteraction>> subAgentFinished;
 
-  /** Signal emitted when this conversation finishes (no more tool calls to process).
-   Can be used by the GUI to re-enable input.
+  /** Signal emitted when this conversation finishes (no more tool calls to process), or is ended
+   early by a cancel, timeout, or settings change (after finishTime is set; a compaction conversation
+   also emits it when its response arrives, even if the summary was empty).  Can be used by the GUI
+   to re-enable input.
    */
   Wt::Signal<> conversationFinished;
+
+  /** Signal emitted when this conversation's tool round is stopped (true) - it waits only on
+   sub-agents paused on an error (their request failed, or the user pressed Stop), until the user
+   picks Retry or Cancel Agent on one - or put back in flight (false).  See
+   LlmInterface::stopIdleRounds().
+   */
+  Wt::Signal<bool> stoppedChanged;
+
+  /** Signal emitted when #interruption is set while the conversation is shown (see
+   LlmInterface::interruptInFlight()), and when it is cleared by the conversation being resumed or
+   abandoned (LlmInterface::resumeInterrupted(), LlmInterface::abandonInterrupted()).
+   */
+  Wt::Signal<> interruptionChanged;
+
+  /** Signal emitted when an API request is sent to the LLM for this conversation.
+   Emits the turn the LLM is now responding to (the last InitialRequest, ToolResult, or AutoReply
+   turn), or nullptr if the last turn is not one of those (e.g., a retry after a failed tool round).
+   */
+  Wt::Signal<std::shared_ptr<LlmInteractionTurn>> llmRequestSent;
 
   /** Factory method to create a new LlmInteraction with an initial message.
 
@@ -354,7 +655,10 @@ struct LlmInteraction
    @param a The agent type
    @return A shared_ptr to the newly created LlmInteraction
    */
-  static std::shared_ptr<LlmInteraction> create( Type t, const std::string& initialMessage, AgentType a );
+  static std::shared_ptr<LlmInteraction> createAgent( const Type t, std::string initialMessage, const AgentType a, const LlmConfig * const config );
+
+  static std::shared_ptr<LlmInteraction> createUserInteractionForMainConvo( const std::string &initialMessage );
+  static std::shared_ptr<LlmInteraction> createSystemInteractionForMainConvo( const std::string &initialMessage );
 
   /** Factory method for creating an empty LlmInteraction for deserialization.
 
@@ -364,6 +668,17 @@ struct LlmInteraction
    @return A shared_ptr to an empty LlmInteraction with default values
    */
   static std::shared_ptr<LlmInteraction> createEmpty();
+
+  /** Create an independent copy of this interaction for read-only use as history context.
+
+   The returned interaction shares the same turn objects (responses) as the original —
+   turn content is immutable after creation so this is safe. Signals, handlers, and
+   runtime-only tracking fields are not copied; the clone has a fresh conversationId.
+   This prevents any new responses appended by LlmInterface from affecting the original.
+
+   @return A shared_ptr to an independent copy suitable for seeding LlmConversationHistory
+   */
+  std::shared_ptr<LlmInteraction> shallowClone() const;
 
 private:
   LlmInteraction(Type t, AgentType a )
@@ -388,6 +703,13 @@ class LlmConversationHistory {
 public:
   /** Construct empty conversation history */
   LlmConversationHistory();
+
+  /** Whether the XML written for a history includes the images a user sent with their messages
+   (they are always read, if present).  On by default only for the MCP agent server, so an exported
+   analysis resumes with its photos; other builds' files are unchanged.
+   */
+  static void setSaveUserImages( const bool save );
+  static bool saveUserImages();
   
   /** Add a user message - this is a message that the user typed in, and will cause a new `LlmInteraction` to be created, with all the
    LLM responses, and tool-call results being stored in that newly created object.  The newly created object will be added to `m_conversations` and returned.
@@ -397,7 +719,12 @@ public:
    Note: the returned `LlmInteraction::conversationId` will be a newly generated conversation identifier
    */
   std::shared_ptr<LlmInteraction> addUserMessageToMainConversation( const std::string &message );
-  
+
+  /** Add a user message with optional image content (e.g., from drag-and-drop).
+   Same as `addUserMessageToMainConversation(message)`, but also attaches images to the initial request.
+   */
+  std::shared_ptr<LlmInteraction> addUserMessageToMainConversation( const std::string &message,
+                                                                     std::vector<LlmToolCall::ImageContent> images );
 
   /** Add an assistant response with thinking content as a follow-up to the last message */
   std::shared_ptr<LlmInteractionFinalResponse> addAssistantMessageWithThinking(const std::string &message,
@@ -411,10 +738,12 @@ public:
   /** Add tool call requests (potentially multiple) as a follow-up to the last message.
 
    This creates a single LlmToolRequest containing all the tool calls.
+   `callDuration`, if given (the tools have all run already), is set before the turn is announced.
    */
   std::shared_ptr<LlmToolRequest> addToolCalls( std::vector<LlmToolCall> &&toolCalls,
                                                const std::string &rawResponseContent,
-                     const std::shared_ptr<LlmInteraction> &convo );
+                     const std::shared_ptr<LlmInteraction> &convo,
+                     const std::optional<std::chrono::milliseconds> &callDuration = std::nullopt );
 
   /** Add tool call results (potentially multiple) as a follow-up to the last message.
 
@@ -436,11 +765,14 @@ public:
                        const std::shared_ptr<LlmInteraction> &convo );
 
 
-  /** Add token usage to a specific conversation by conversation ID (accumulates across API calls) */
+  /** Add token usage (and provider-reported cost, in USD) to a conversation; accumulates across API calls */
   static void addTokenUsage( std::shared_ptr<LlmInteraction> conversation,
                      std::optional<int> promptTokens,
                      std::optional<int> completionTokens,
-                     std::optional<int> totalTokens);
+                     std::optional<int> totalTokens,
+                     std::optional<int> cachedTokens = std::nullopt,
+                     std::optional<int> cacheCreationTokens = std::nullopt,
+                     std::optional<double> cost = std::nullopt );
   
   /** Find a conversation start by conversation ID */
   std::shared_ptr<LlmInteraction> findConversationByConversationId(const std::string& conversationId);
@@ -475,13 +807,109 @@ public:
   /** Load from XML when loading SpecMeas */
   void fromXml(const rapidxml::xml_node<char>* node);
   
-  /** Static function to serialize conversations to XML */
+  /** Static function to serialize conversations to XML.
+
+   @param include_raw_content Whether to include each turn's raw JSON (the requests sent to, and
+          responses from, the LLM API - each request repeating the system prompt and conversation so
+          far); used only by the assistant's raw-JSON view, not to continue a conversation.
+   */
   static void toXml(const std::vector<std::shared_ptr<LlmInteraction>>& conversations,
-                    rapidxml::xml_node<char>* parent, rapidxml::xml_document<char>* doc);
+                    rapidxml::xml_node<char>* parent, rapidxml::xml_document<char>* doc,
+                    const bool include_raw_content = true);
 
   /** Static function to deserialize conversations from XML */
   static void fromXml(const rapidxml::xml_node<char>* node,
                       std::vector<std::shared_ptr<LlmInteraction>>& conversations);
+
+  /** Formats `t` in local time using `strftime` format codes, ex. "%Y-%m-%dT%H:%M:%S%z". */
+  static std::string formatLocalTime( const std::chrono::system_clock::time_point &t, const char *format );
+
+  /** Returns the file name used for a conversation log, ex. "20261008T1232_a1B2c3_llm_log.xml".
+
+   @param start Time the conversation started; formatted in local time to minute precision.
+   @param uniqueId Short string to distinguish conversations started in the same minute.
+   */
+  static std::string logFileName( const std::chrono::system_clock::time_point &start,
+                                  const std::string &uniqueId );
+
+  /** Writes the full history as a stand-alone XML file, replacing any existing file at `path`.
+
+   The root element is `<LlmConversationLog version="0">`, with `rootAttribs` added as attributes,
+   containing the same `<LlmHistory>` element that toXml() produces (so fromXml() can read it).
+   The file is written to a temporary file first and then renamed into place, so a failure mid-write
+   does not leave a truncated log.
+
+   @param include_raw_content Whether to include each turn's raw request/response JSON; see toXml().
+          Each request repeats the whole conversation so far, so leaving it out keeps logs of long
+          conversations from growing quadratically.
+
+   Throws std::exception on failure.
+   */
+  void writeLogFile( const std::string &path,
+                     const std::vector<std::pair<std::string,std::string>> &rootAttribs,
+                     const bool include_raw_content = true ) const;
+
+  /** Build the messages array for a MainAgent conversation, including all prior
+   history and the system prompt.
+
+   @param convo The current conversation being sent to the LLM
+   @param systemPrompt The system prompt to prepend
+   @return JSON array of messages ready for the API request
+   */
+  nlohmann::json buildMessagesForMainAgent(
+    const std::shared_ptr<LlmInteraction> &convo,
+    const std::string &systemPrompt ) const;
+
+  /** Check if summarization should be triggered based on token counts.
+
+   Uses actual promptTokens from the most recent completed conversation as
+   the primary signal. Falls back to character-count estimation (~4 chars/token)
+   if token data is unavailable.
+
+   @param contextLengthLimit The model's context window size in tokens.
+          If zero, summarization is disabled.
+   @return true if context usage exceeds 85% of the limit
+   */
+  bool shouldSummarize( const size_t contextLengthLimit ) const;
+
+  /** Build a prompt asking the LLM to summarize older conversation exchanges.
+
+   @param keepRecentCount Number of recent exchanges to keep fully intact
+   @return The summarization prompt text, or empty string if nothing to summarize
+   */
+  std::string buildSummarizationPrompt( const size_t keepRecentCount = 5 ) const;
+
+  /** Apply an LLM-generated summary, replacing older conversations.
+
+   Replaces conversations [0..N-keepRecentCount) with a single summary
+   LlmInteraction containing a ConversationSummary turn. If a previous
+   summary exists at index 0, it is incorporated into the new summary.
+
+   @param summaryText The LLM-generated summary text
+   @param keepRecentCount Number of recent exchanges that were kept intact
+   */
+  void applySummary( const std::string &summaryText, const size_t keepRecentCount = 5 );
+
+  /** Check if the first conversation is a summary placeholder. */
+  bool hasSummary() const;
+
+  /** Estimate total token count from all conversations using character lengths.
+   Uses ~4 chars per token heuristic as a fallback when actual token counts
+   are unavailable.
+   */
+  size_t estimateTokenCount() const;
+
+  /** Peak checkpoints across all conversations.
+   Allows LLM agents to snapshot and restore peak state across multiple conversation turns.
+   Runtime-only; not serialized to XML.
+   */
+  std::vector<PeakCheckpoint> m_peak_checkpoints;
+
+  /** Energy calibration checkpoints across all conversations.
+   Allows LLM agents to snapshot and restore energy calibration state.
+   Runtime-only; not serialized to XML.
+   */
+  std::vector<EnergyCalCheckpoint> m_energy_cal_checkpoints;
 
 private:
   std::vector<std::shared_ptr<LlmInteraction>> m_conversations;

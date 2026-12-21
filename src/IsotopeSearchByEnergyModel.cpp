@@ -29,8 +29,8 @@
 #include <vector>
 #include <sstream>
 
-#include <Wt/WServer>
-#include <Wt/WApplication>
+#include <Wt/WServer.h>
+#include <Wt/WApplication.h>
 
 #include "SandiaDecay/SandiaDecay.h"
 
@@ -41,6 +41,7 @@
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/PeakModel.h"
 #include "InterSpec/InterSpec.h"
+#include "InterSpec/PeakSearchGuiUtils.h"
 #include "InterSpec/IsotopeId.h"
 #include "InterSpec/ReactionGamma.h"
 #include "InterSpec/PhysicalUnits.h"
@@ -71,7 +72,7 @@ namespace
     bool operator()( const vector<IsotopeSearchByEnergyModel::IsotopeMatch> &lhsin,
                     const vector<IsotopeSearchByEnergyModel::IsotopeMatch> &rhsin )
     {
-      const bool asscending = (m_order==AscendingOrder);
+      const bool asscending = (m_order==Wt::SortOrder::Ascending);
       
       assert( lhsin.size()==rhsin.size() && lhsin.size()==m_energies.size() );
       
@@ -130,7 +131,33 @@ namespace
      that nuclide
    */
   typedef map<const SandiaDecay::Nuclide *, set<double> > NuclideMatches;
-  
+
+  /** The reference emission rate used to turn a line's absolute emission rate into a "relative
+      branch ratio" for the Nuclide Search filter/column.  We normalize to the strongest gamma
+      (including annihilation) of the aged nuclide, rather than the strongest photon, so that the
+      intense low-energy K/L x-rays from the vacancy/cascade model don't shrink the relative BR of
+      the gammas users actually search on.  Falls back to the strongest photon (e.g. an x-ray) for
+      nuclides that emit no gammas.
+   */
+  double relative_br_reference_rate( SandiaDecay::NuclideMixture &mixture, const double age )
+  {
+    double max_rate = 0.0;
+    const vector<SandiaDecay::EnergyRatePair> gammas
+        = mixture.gammas( age, SandiaDecay::NuclideMixture::OrderByEnergy, true );
+    for( const SandiaDecay::EnergyRatePair &g : gammas )
+      max_rate = std::max( max_rate, g.numPerSecond );
+
+    if( max_rate <= 0.0 )   // no gammas: fall back to the strongest photon (e.g. pure x-ray emitter)
+    {
+      const vector<SandiaDecay::EnergyRatePair> photons
+          = mixture.photons( age, SandiaDecay::NuclideMixture::OrderByEnergy );
+      for( const SandiaDecay::EnergyRatePair &p : photons )
+        max_rate = std::max( max_rate, p.numPerSecond );
+    }
+
+    return max_rate;
+  }//relative_br_reference_rate(...)
+
   /** Returns nuclides filtered such that they have gammas/x-rays in the
       specified energy ranges, with at least the minimum branching ratio and
       half-lives specified.
@@ -234,9 +261,9 @@ namespace
           mixture.addNuclide( SandiaDecay::NuclideActivityPair(nuc,1.0E4) );
           const vector<SandiaDecay::EnergyRatePair> photons
                                         = mixture.photons(age, SandiaDecay::NuclideMixture::HowToOrder::OrderByEnergy);
-          double max_intensity = 0.0;
-          for( const SandiaDecay::EnergyRatePair &energy_rate : photons )
-            max_intensity = std::max( max_intensity, energy_rate.numPerSecond );
+          // Normalize to the strongest gamma (see relative_br_reference_rate); the per-window
+          //  search below still scans `photons`, so x-ray lines remain matchable.
+          double max_intensity = relative_br_reference_rate( mixture, age );
 
           if( (max_intensity <= 0.0) || IsNan(max_intensity) || IsInf(max_intensity) )
             max_intensity = 1.0; //JIC
@@ -525,10 +552,10 @@ m_element(0), m_xray(0), m_reaction(0)
 }
 
 
-IsotopeSearchByEnergyModel::IsotopeSearchByEnergyModel( Wt::WObject *parent )
-: WAbstractItemModel( parent ),
+IsotopeSearchByEnergyModel::IsotopeSearchByEnergyModel()
+: WAbstractItemModel(),
   m_sortColumn( IsotopeSearchByEnergyModel::Column::ProfileDistance ),
-  m_sortOrder( Wt::AscendingOrder )
+  m_sortOrder( Wt::SortOrder::Ascending )
 {
   
 }//IsotopeSearchByEnergyModel( constuctor )
@@ -722,6 +749,9 @@ void IsotopeSearchByEnergyModel::nuclidesWithAllEnergies(
               if( match.m_particle )
                 match.m_distance = fabs(energies[i] - (match.m_particle->energy - 2.0*510.99891) );
               break;
+
+            case PeakDef::SumPeak:   //findNearestPhotopeak(...) does not return this
+              break;
           }//switch( sourceGammaType )
           
           match.m_age = no_progeny ? 0.0 : PeakDef::defaultDecayTime( nm.first );
@@ -730,25 +760,29 @@ void IsotopeSearchByEnergyModel::nuclidesWithAllEnergies(
           const vector<SandiaDecay::EnergyRatePair> photons
                   = mixture.photons( match.m_age, SandiaDecay::NuclideMixture::OrderByAbundance );
           
-          double nearestEnergy = 999999.9, nearestAbun = 0.0, maxAbund = -999.9;
+          double nearestEnergy = 999999.9, nearestAbun = 0.0;
           for( const SandiaDecay::EnergyRatePair &aep : photons )
           {
             double d = 999999.9;
-            
+
             if( match.m_sourceGammaType == PeakDef::AnnihilationGamma )
               d = fabs( aep.energy - 510.99891*SandiaDecay::keV );
             else if( match.m_particle )
               d = fabs( aep.energy - match.m_particle->energy );
-            
+
             if( d < nearestEnergy )
             {
               nearestEnergy = d;
               nearestAbun = aep.numPerSecond;
             }//if( d < nearestEnergy )
-            
-            maxAbund = std::max( maxAbund, aep.numPerSecond );
           }//for( const SandiaDecay::AbundanceEnergyPair &aep : photons )
-          
+
+          // Normalize to the strongest gamma (see relative_br_reference_rate), not the strongest
+          //  photon, so intense low-energy x-rays don't shrink the displayed/gated relative BR.
+          double maxAbund = relative_br_reference_rate( mixture, match.m_age );
+          if( maxAbund <= 0.0 )
+            maxAbund = 1.0; //JIC
+
           match.m_branchRatio = nearestAbun / maxAbund;
           
           if( (match.m_branchRatio < min_rel_br) || (match.m_branchRatio <= 0.0) )
@@ -1232,7 +1266,7 @@ void IsotopeSearchByEnergyModel::setSearchEnergies(
                                                    const std::vector<const SandiaDecay::Nuclide *> &nuclides,
                                                    const std::vector<const ReactionGamma::Reaction *> &specific_reactions,
                                                    const std::string appid,
-                                                   boost::function< void(void) > updatefcn )
+                                                   std::function< void(void) > updatefcn )
 {
   try
   {
@@ -1260,15 +1294,6 @@ void IsotopeSearchByEnergyModel::setSearchEnergies(
     using SandiaDecay::Nuclide;
     using SandiaDecay::EnergyIntensityPair;
     
-    const SandiaDecay::SandiaDecayDataBase *db = DecayDataBaseServer::database();
-    const vector<const SandiaDecay::Element *> &elements = db->elements();
-    
-    //Get x-rays with at least one of the energies
-    map<const SandiaDecay::Element *, vector<EnergyIntensityPair> > filteredXrays;
-    for( const Element *el : elements )
-      for( const EnergyIntensityPair &xray : el->xrays )
-        filteredXrays[el].push_back( xray );
-    
     //Get reactions with at least one of the energies
     const ReactionGamma *rctnDb = ReactionGammaServer::database();
     vector<ReactionGamma::ReactionPhotopeak> reactions;
@@ -1289,18 +1314,23 @@ void IsotopeSearchByEnergyModel::setSearchEnergies(
       //iOS/Android may not have auto-search peaks yet.  Also recently loaded
       //  spectra and it looks like sometimes when previous states were loaded
       const auto data = workingspace->displayed_measurement;
-      auto userpeaksdeque = make_shared<std::deque<std::shared_ptr<const PeakDef>>>( begin(user_peaks), end(user_peaks) );
-      const bool singleThreaded = false;
-      const bool isHPGe = workingspace->isHPGe;
-      auto_peaks = ExperimentalAutomatedPeakSearch::search_for_peaks( data, workingspace->detector_response_function, userpeaksdeque, singleThreaded, isHPGe );
-      
-      std::shared_ptr<SpecMeas> foreground = workingspace->foreground;
-      const set<int> samplenums = workingspace->foreground_samplenums;
-      auto autopeaksdeque = make_shared<std::deque<std::shared_ptr<const PeakDef>>>( begin(auto_peaks), end(auto_peaks) );
-      
-      WServer::instance()->post( appid, std::bind( [foreground,samplenums,autopeaksdeque](){
-        foreground->setAutomatedSearchPeaks( samplenums, autopeaksdeque );
-      }) );
+      // We are on an ioService worker thread here (NOT the GUI thread), so we supply our own
+      // pre-made copy of the user peaks as the search seed rather than letting the shared accessor
+      // snapshot SpecMeas::peaks().  The accessor runs the search on a dedicated thread (so blocking
+      // on .get() here is deadlock-free), caches the result thread-safely, and coalesces with any
+      // concurrent search for the same sample numbers.  Cancellation is handled inside the accessor
+      // via SpecMeas::peak_search_cancel_flag().
+      const auto userpeaksdeque
+        = make_shared<const std::deque<std::shared_ptr<const PeakDef>>>( begin(user_peaks), end(user_peaks) );
+
+      const std::shared_ptr<const std::deque<std::shared_ptr<const PeakDef>>> found
+        = PeakSearchGuiUtils::get_or_launch_automated_search_peaks( workingspace->foreground,
+                        workingspace->foreground_samplenums, data,
+                        workingspace->detector_response_function, workingspace->fitPrefs,
+                        userpeaksdeque ).get();
+
+      if( found )
+        auto_peaks.assign( found->begin(), found->end() );
     }//
     
     const auto &meas = workingspace->displayed_measurement;
@@ -1447,7 +1477,7 @@ double IsotopeSearchByEnergyModel::assumedAge( const Wt::WModelIndex &index ) co
 }//double assumedAge( const Wt::WModelIndex &index ) const;
 
 
-boost::any IsotopeSearchByEnergyModel::data( const WModelIndex &index, int role ) const
+Wt::cpp17::any IsotopeSearchByEnergyModel::data( const WModelIndex &index, Wt::ItemDataRole role ) const
 {
   const int row = index.row();
   const Column col = Column( index.column() );
@@ -1455,9 +1485,9 @@ boost::any IsotopeSearchByEnergyModel::data( const WModelIndex &index, int role 
   const size_t energyNum = static_cast<size_t>( row % m_energies.size() );
   
   
-  if( (role!=Wt::DisplayRole) || (matchNum>m_matches.size())
+  if( (role!=Wt::ItemDataRole::Display) || (matchNum>m_matches.size())
      || (col>=NumColumns) )
-    return boost::any();
+    return Wt::cpp17::any();
   
   const vector<IsotopeMatch> &match = m_matches[matchNum];
   const IsotopeMatch &iso = match[energyNum];
@@ -1468,7 +1498,7 @@ boost::any IsotopeSearchByEnergyModel::data( const WModelIndex &index, int role 
     case ParentIsotope:
     case Distance:
       if( energyNum )
-        return boost::any();
+        return Wt::cpp17::any();
       //fallthrough intentional (my first intentional use in like 5 years)
     case Energy: case BranchRatio: case ProfileDistance:
     case SpecificIsotope: case ParentHalfLife: case AssumedAge:
@@ -1479,18 +1509,18 @@ boost::any IsotopeSearchByEnergyModel::data( const WModelIndex &index, int role 
       break;
   }//switch( col )
   
-  return boost::any();
-}//boost::any data(...)
+  return Wt::cpp17::any();
+}//Wt::cpp17::any data(...)
 
 
-boost::any IsotopeSearchByEnergyModel::headerData( int section,
+Wt::cpp17::any IsotopeSearchByEnergyModel::headerData( int section,
                                                   Wt::Orientation orientation,
-                                                  int role ) const
+                                                  Wt::ItemDataRole role ) const
 {
-  if( (orientation == Wt::Orientation::Horizontal) && (role == Wt::ItemDataRole::LevelRole) )
+  if( (orientation == Wt::Orientation::Horizontal) && (role == Wt::ItemDataRole::Level) )
     return 0;
-  
-  if( role == Wt::ItemDataRole::DisplayRole )
+
+  if( role == Wt::ItemDataRole::Display )
   {
     switch( section )
     {
@@ -1517,7 +1547,7 @@ boost::any IsotopeSearchByEnergyModel::headerData( int section,
       case IsotopeSearchByEnergyModel::Column::NumColumns:
         break;
     }//switch( col )
-  }else if( role == Wt::ItemDataRole::ToolTipRole )
+  }else if( role == Wt::ItemDataRole::ToolTip )
   {
     switch( section )
     {
@@ -1532,7 +1562,7 @@ boost::any IsotopeSearchByEnergyModel::headerData( int section,
       case IsotopeSearchByEnergyModel::Column::ProfileDistance:
         return WString::tr("isbem-tt-profile");
       case IsotopeSearchByEnergyModel::Column::SpecificIsotope:
-        return boost::any();
+        return Wt::cpp17::any();
       case IsotopeSearchByEnergyModel::Column::ParentHalfLife:
         return WString::tr("isbem-tt-parent-hl");
       case IsotopeSearchByEnergyModel::Column::AssumedAge:
@@ -1542,8 +1572,8 @@ boost::any IsotopeSearchByEnergyModel::headerData( int section,
     }//switch( col )
   }//ToolTipRole
   
-  return boost::any();
-}//boost::any headerData( int section, Orientation orientation, int role ) const
+  return Wt::cpp17::any();
+}//Wt::cpp17::any headerData( int section, Orientation orientation, int role ) const
 
 
 WModelIndex IsotopeSearchByEnergyModel::index( int row, int column,
@@ -1581,9 +1611,9 @@ WFlags<ItemFlag> IsotopeSearchByEnergyModel::flags( const WModelIndex &index ) c
   const int level = (index.row() % m_energies.size());
   
   if( (col==ParentIsotope) && (level==0) )
-    return WFlags<ItemFlag>( ItemIsSelectable | ItemIsXHTMLText );
-  
-  return WFlags<ItemFlag>( ItemIsXHTMLText );
+    return WFlags<ItemFlag>( ItemFlag::Selectable | ItemFlag::XHTMLText );
+
+  return WFlags<ItemFlag>( ItemFlag::XHTMLText );
 }//WFlags<ItemFlag> flags( const Wt::WModelIndex &index ) const
 
 

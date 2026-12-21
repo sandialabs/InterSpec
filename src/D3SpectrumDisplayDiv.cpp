@@ -23,19 +23,24 @@
 
 #include "InterSpec_config.h"
 
+#include <cmath>
 #include <memory>
 #include <vector>
 #include <utility>
 
-#include <Wt/WPoint>
-#include <Wt/WServer>
-#include <Wt/WLength>
-#include <Wt/WIOService>
-#include <Wt/WJavaScript>
-#include <Wt/WPushButton>
-#include <Wt/WApplication>
-#include <Wt/WStringStream>
-#include <Wt/WContainerWidget>
+#include <boost/container_hash/hash.hpp>
+
+#include <Wt/Utils.h>
+#include <Wt/WPoint.h>
+#include <Wt/WServer.h>
+#include <Wt/WLength.h>
+#include <Wt/WIOService.h>
+#include <Wt/WJavaScript.h>
+#include <Wt/WPushButton.h>
+#include <Wt/WApplication.h>
+#include <Wt/WStringStream.h>
+#include <Wt/WMemoryResource.h>
+#include <Wt/WContainerWidget.h>
 
 #include "SpecUtils/DateTime.h"
 #include "SpecUtils/SpecFile.h"
@@ -52,11 +57,13 @@
 #include "InterSpec/ColorTheme.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/PeakFitUtils.h"
-#include "InterSpec/SpectrumChart.h"
+#include "InterSpec/PeakFitDetPrefs.h"
+#include "InterSpec/DetectorPeakResponse.h"
 #include "InterSpec/RefLineDynamic.h"
 #include "InterSpec/UndoRedoManager.h"
 #include "InterSpec/PeakSearchGuiUtils.h"
 #include "InterSpec/D3SpectrumDisplayDiv.h"
+#include "InterSpec/ClientImageRasterizer.h"
 
 using namespace Wt;
 using namespace std;
@@ -67,6 +74,17 @@ using SpecUtils::Measurement;
 
 namespace
 {
+  /** The spectrum type for a `SpectrumChartD3` spectrum-type string ("FOREGROUND", "BACKGROUND", "SECONDARY"). */
+  SpecUtils::SpectrumType chart_spectrum_type( const std::string &type )
+  {
+    if( type == "BACKGROUND" )
+      return SpecUtils::SpectrumType::Background;
+    if( type == "SECONDARY" )
+      return SpecUtils::SpectrumType::SecondForeground;
+    assert( type == "FOREGROUND" );
+    return SpecUtils::SpectrumType::Foreground;
+  }
+
   const std::string &jsbool( bool val )
   {
     static const std::string t = "true";
@@ -74,136 +92,57 @@ namespace
     
     return val ? t : f;
   };
+
+  /** Guards a chart statement so it is skipped when the chart object is not built yet.
+
+   `m_jsgraph` is a property that #defineJavaScript hangs off this widget's DOM element, so it only
+   exists between that call and the element being replaced.  A Full re-render builds a NEW element -
+   which is what a re-parent causes, and the phone layout re-parents the chart while starting up -
+   so in the response that carries the re-render, statements queued before #defineJavaScript find no
+   chart and throw "Cannot read properties of undefined", which Wt escalates to a fatal client error
+   and the session never finishes loading.
+
+   Skipping is safe for anything the chart also takes as a construction option (peak label size and
+   rotation, log-y minimum): #defineJavaScript passes those from the very members the setters just
+   assigned, so the value still lands, just via the constructor rather than a setter call.
+   */
+  std::string chart_js_if_built( const std::string &jsgraph, const std::string &statement )
+  {
+    return "if(" + jsgraph + "){" + jsgraph + statement + "}";
+  }//std::string chart_js_if_built(...)
+
+
+  /** The `var data_<id> = {...};` that `D3SpectrumExport::write_and_set_data_for_chart(...)` writes,
+   without the `spec_chart_<id>.setData(...)` call it ends with; empty if that call is not there.
+   Searches from the end, as a spectrum title can contain the same text.
+   */
+  std::string chart_data_js( const std::string &js, const std::string &div_id )
+  {
+    const size_t index = js.rfind( "spec_chart_" + div_id + ".setData(" );
+    return (index == std::string::npos) ? std::string() : js.substr( 0, index );
+  }//std::string chart_data_js(...)
   
-  //DeleteOnClosePopupMenu is a PopupDivMenu that deletes itself on close.
-  //  Necassary because (with Wt 3.3.4 at least) using the aboutToHide() signal
-  //  to delete the menu causes a crash.
+  /** A right-click popup menu that is owned by the widget that pops it up.
+
+   Note: this deliberately has no `delete this` on hide any more.  Under Wt3 the menu was an
+   ownerless app-global widget and had to self-destruct; under Wt4 `makePopupMenu`-style menus are
+   owned by a parent (`addChild`), so `delete this` would double-free.  Callers instead own the menu
+   and drop it from an `aboutToHide()` handler, deferred through `WServer::post` so the menu
+   outlives its own signal emission - see the right-click handlers in this file.
+   */
   class DeleteOnClosePopupMenu : public PopupDivMenu
   {
-    bool m_deleteWhenHidden;
   public:
-    DeleteOnClosePopupMenu( WPushButton *p, const PopupDivMenu::MenuType t )
-    : PopupDivMenu( p, t ), m_deleteWhenHidden( false ) {}
+    DeleteOnClosePopupMenu() : PopupDivMenu() {}
     virtual ~DeleteOnClosePopupMenu(){}
-    void markForDelete(){ m_deleteWhenHidden = true; }
-    virtual void setHidden( bool hidden, const WAnimation &a = WAnimation() )
-    {
-      PopupDivMenu::setHidden( hidden, a );
-      if( hidden && m_deleteWhenHidden )
-        delete this;
-    }
-  };//class PeakRangePopupMenu
+  };//class DeleteOnClosePopupMenu
   
 }//namespace
 
 
-WT_DECLARE_WT_MEMBER
-(SvgToImgDownload, Wt::JavaScriptFunction, "SvgToImgDownload",
- function(chart,filename,asPng)
-{
-  // To copy to the pasteboard, and use the Clipboard API, an https connection is required, so we would have to send the image blob back to C++-land, and then put it in the clipboard there; see git commit 0db92a30928a3d8 for the sketched out Clipboard API try.
-  try
-  {
-    // 'chart' is the JS SpectrumChartD3 object
-    // 'chart.chart' is the <div> that holds the spectrum
-    //  and chart.svg is a D3 array with one entry to the actual <svg> element
-    //console.log( 'In SvgToImgDownload: svgchart' );
-    if( filename.length === 0 )
-      filename = "spectrum." + (asPng ? "png" : "svg"); //ToDo: add in date/time or something.
-    
-    let svgMarkup = chart.getStaticSvg();
-    
-    // A heavy-duty version of element.click()
-    function simulateClick( node ) {
-      try {
-        node.dispatchEvent(new MouseEvent('click'));
-      } catch (e) {
-        var evt = document.createEvent('MouseEvents');
-        evt.initMouseEvent('click', true, true, window,
-                            0, 0, 0, 100, 100,
-                            false, false, false, false, 0, null);
-        node.dispatchEvent(evt);
-      }
-    };// function simulateClick()
-    
-    if( !asPng )
-    {
-      var dl = document.createElement("a");
-      document.body.appendChild(dl);
-      dl.target = "_blank";
-      dl.setAttribute("href", "data:image/svg+xml," + encodeURIComponent(svgMarkup) );
-      dl.setAttribute("download", filename);
-      simulateClick(dl);
-      document.body.removeChild(dl);
-    }else
-    {
-      // The getStaticSvg() function does not include the energy slider chart, so we should
-      //  compensate for that height if its showing
-      let height = chart.svg.attr("height");
-      let width = chart.svg.attr("width");
-      
-      if( chart.sliderChart && chart.size && chart.size.sliderChartHeight )
-        height -= chart.size.sliderChartHeight;
-      
-      if( chart.scalerWidget )
-        width -= chart.scalerWidget.node().getBBox().width;
-      
-      var canvas = document.createElement("canvas");
-      canvas.width = width;
-      canvas.height = height;
-      chart.chart.appendChild(canvas);
-    
-      var ctx = canvas.getContext("2d");
-      
-      // The default style in InterSpec doesnt have a background for the SVG (but the dark theme
-      //  does), so start with a solid white background instead of no fill (the default PNG viewer
-      //  in Windows fills in a solid black background in this case, making the PNG look incorrect)
-      ctx.fillStyle = 'white';
-      ctx.fillRect(0, 0, canvas.width, canvas.height);
-      
-      var img = new Image();
-      var svg = new Blob([svgMarkup], {type: "image/svg+xml"});
-      var url = window.URL.createObjectURL(svg);
-      
-      // JIC something is messed up we can see it in debug console for development
-      img.onerror = function(e){ console.log( 'img.error: '); console.log(e); };
-      
-      img.onload = function() {
-        ctx.drawImage(img, 0, 0);
-        window.URL.revokeObjectURL(url);
-      
-        var dt = canvas.toDataURL('image/png');
-        dt = dt.replace(/^data:image\\/[^;]*/, 'data:application/octet-stream');
-        dt = dt.replace(/^data:application\\/octet-stream/, 'data:application/octet-stream;headers=Content-Disposition%3A%20attachment%3B%20filename='+filename);
-        canvas.remove();
-      
-        var link = document.createElement("a");
-        link.style.display = "none";
-        document.body.appendChild(link);
-        link.download = filename;
-        link.href = dt;
-        link.target="_blank";
-        simulateClick(link);
-      
-        window.URL.revokeObjectURL(link.href);
-        document.body.removeChild(link);
-      };
-      img.src = url;
-    }//if( !asPng ) / else
-    
-  }catch(e){
-    console.log( 'Error saving PNG or SVG of spectrum: ' );
-    console.log( e );
-  }
-}
-);
-
-
-
-
-D3SpectrumDisplayDiv::D3SpectrumDisplayDiv( WContainerWidget *parent )
-: WContainerWidget( parent ),
-  m_renderFlags( 0 ),
+D3SpectrumDisplayDiv::D3SpectrumDisplayDiv()
+: WContainerWidget(),
+  m_renderFlags(),
   m_peakModel( nullptr ),
   m_foreground( nullptr ),
   m_secondary( nullptr ),
@@ -220,6 +159,11 @@ D3SpectrumDisplayDiv::D3SpectrumDisplayDiv( WContainerWidget *parent )
   m_showXAxisSliderChart( false ),
   m_compactXAxisWithSliderChart( true ),
   m_showYAxisScalers( false ),
+  m_legendShowsTitles( false ),
+  m_compactLegend( false ),
+  m_foregroundLegendInfo{},
+  m_secondaryLegendInfo{},
+  m_backgroundLegendInfo{},
   m_searchEnergies{},
   m_highlights{},
   m_peakLabelsToShow{},
@@ -240,24 +184,28 @@ D3SpectrumDisplayDiv::D3SpectrumDisplayDiv( WContainerWidget *parent )
   m_yAxisDraggedJS{ nullptr },
   m_legendClosedJS{ nullptr },
   m_sliderDisplayed{ nullptr },
+  m_legendTitleModeChangedJS{ nullptr },
+  m_legendCompactChangedJS{ nullptr },
   m_yAxisTypeChanged{ nullptr },
+  m_downloadResource( nullptr ),
   //These next member variables are all the C++ signals for when events happen
-  m_legendEnabledSignal( this ),
-  m_legendDisabledSignal( this ),
-  m_xRangeChanged( this ),
-  m_controlKeyDragg( this ),
-  m_shiftKeyDragg( this ),
-  m_shiftAltKeyDragg( this ),
-  m_rightMouseDragg( this ),
-  m_leftClick( this ),
-  m_doubleLeftClick( this ),
-  m_rightClick( this ),
-  m_existingRoiEdgeDrag( this ),
-  m_dragCreateRoi( this ),
-  m_yAxisScaled( this ),
-  m_xAxisSliderShown( this ),
-  m_yAxisLogLinChanged( this ),
-  m_xAxisCompactnessChanged( this ),
+  m_legendEnabledSignal(),
+  m_legendDisabledSignal(),
+  m_xRangeChanged(),
+  m_shiftKeyDragg(),
+  m_shiftAltKeyDragg(),
+  m_rightMouseDragg(),
+  m_leftClick(),
+  m_doubleLeftClick(),
+  m_rightClick(),
+  m_existingRoiEdgeDrag(),
+  m_dragCreateRoi(),
+  m_yAxisScaled(),
+  m_xAxisSliderShown(),
+  m_yAxisLogLinChanged(),
+  m_xAxisCompactnessChanged(),
+  m_legendShowsTitlesChanged(),
+  m_compactLegendChanged(),
   // These next member variables roughly track state in the JS
   m_jsgraph( jsRef() + ".chart" ),
   m_num_render_calls( 0 ),
@@ -291,7 +239,8 @@ D3SpectrumDisplayDiv::D3SpectrumDisplayDiv( WContainerWidget *parent )
   m_last_drag_time{},
   m_continuum_being_drug( nullptr ),
   m_last_being_drug_peaks(),
-  m_last_being_added_peaks()
+  m_last_being_added_peaks(),
+  m_last_being_added_type( SpecUtils::SpectrumType::Foreground )
 {
   addStyleClass( "D3SpectrumDisplayDiv" );
   
@@ -304,7 +253,7 @@ D3SpectrumDisplayDiv::D3SpectrumDisplayDiv( WContainerWidget *parent )
   // Hook up the color theme callback to automatically update when the theme changes
   // This is a hopefully temporary workaround that right now, I think (but unverified) the JS expects the default
   //  peak color to be in the JSON - this needs to be checked on or updated for.
-  InterSpec::instance()->colorThemeChanged().connect( boost::bind( &D3SpectrumDisplayDiv::updateDefaultPeakColorForColorTheme, this, boost::placeholders::_1 ) );
+  InterSpec::instance()->colorThemeChanged().connect( this, [this]( std::shared_ptr<const ColorTheme> theme ){ updateDefaultPeakColorForColorTheme( theme ); } );
 
   //For development it may be useful to directly use the original JS/CSS files,
   //  but normally we should use the resources CMake will copy into
@@ -325,12 +274,13 @@ D3SpectrumDisplayDiv::D3SpectrumDisplayDiv( WContainerWidget *parent )
   wApp->require( resource_base + "SpectrumChartD3.js" );
   
   
-  for( SpectrumChart::PeakLabels label = SpectrumChart::PeakLabels(0);
-      label < SpectrumChart::PeakLabels::kNumPeakLabels; label = SpectrumChart::PeakLabels(label+1) )
-  {
-    m_peakLabelsToShow[label] = false;
-  }//for( loop over all labels )
+  for( int label = 0; label < static_cast<int>(PeakLabelType::NumPeakLabels); ++label )
+    m_peakLabelsToShow[PeakLabelType(label)] = false;
   
+  static_assert( (sizeof(m_showFeatureMarker) / sizeof(m_showFeatureMarker[0]))
+                   == static_cast<size_t>(FeatureMarkerType::NumFeatureMarkers),
+                 "D3SpectrumDisplayDiv::m_showFeatureMarker must be sized to the number of FeatureMarkerTypes" );
+
   for( FeatureMarkerType type = FeatureMarkerType(0);
       type < FeatureMarkerType::NumFeatureMarkers;
       type = FeatureMarkerType( static_cast<int>(type) + 1) )
@@ -353,6 +303,8 @@ void D3SpectrumDisplayDiv::defineJavaScript()
   options += ", yscale: " + string(m_yAxisIsLog ? "'log'" : "'lin'");
   options += ", backgroundSubtract: " + jsbool( m_backgroundSubtract );
   options += ", showLegend: " + jsbool(m_legendEnabled);
+  options += ", legendShowsTitles: " + jsbool(m_legendShowsTitles);
+  options += ", compactLegend: " + jsbool(m_compactLegend);
   options += ", gridx: " + jsbool(m_showVerticalLines);
   options += ", gridy: " + jsbool(m_showHorizontalLines);
   options += ", showXAxisSliderChart: " + jsbool(m_showXAxisSliderChart);
@@ -361,10 +313,10 @@ void D3SpectrumDisplayDiv::defineJavaScript()
   options += ", wheelScrollYAxis: true";
   options += ", sliderChartHeightFraction: 0.1";  //ToDo: track this in C++
   options += ", spectrumLineWidth: 1.0";  //ToDo: Let this be specified in C++
-  options += ", showUserLabels: " + jsbool(m_peakLabelsToShow[SpectrumChart::kShowPeakUserLabel]);
-  options += ", showPeakLabels: " + jsbool(m_peakLabelsToShow[SpectrumChart::kShowPeakEnergyLabel]);
-  options += ", showNuclideNames: " + jsbool(m_peakLabelsToShow[SpectrumChart::kShowPeakNuclideLabel]);
-  options += ", showNuclideEnergies: " + jsbool(m_peakLabelsToShow[SpectrumChart::kShowPeakNuclideEnergies]);
+  options += ", showUserLabels: " + jsbool(m_peakLabelsToShow[PeakLabelType::ShowPeakUserLabel]);
+  options += ", showPeakLabels: " + jsbool(m_peakLabelsToShow[PeakLabelType::ShowPeakEnergyLabel]);
+  options += ", showNuclideNames: " + jsbool(m_peakLabelsToShow[PeakLabelType::ShowPeakNuclideLabel]);
+  options += ", showNuclideEnergies: " + jsbool(m_peakLabelsToShow[PeakLabelType::ShowPeakNuclideEnergies]);
   
   for( FeatureMarkerType type = FeatureMarkerType(0);
       type < FeatureMarkerType::NumFeatureMarkers;
@@ -426,77 +378,120 @@ void D3SpectrumDisplayDiv::defineJavaScript()
   if( !m_xRangeChangedJS )
   {
     m_xRangeChangedJS.reset( new JSignal<double,double,double,double,bool>( this, "xrangechanged", true ) );
-    m_xRangeChangedJS->connect( boost::bind( &D3SpectrumDisplayDiv::chartXRangeChangedCallback, this,
-                                            boost::placeholders::_1, boost::placeholders::_2,
-                                            boost::placeholders::_3, boost::placeholders::_4,
-                                            boost::placeholders::_5) );
-    
-    m_shiftKeyDraggJS.reset( new JSignal<double,double>( this, "shiftkeydragged", true ) );
-    m_shiftKeyDraggJS->connect( boost::bind( &D3SpectrumDisplayDiv::chartShiftKeyDragCallback, this,
-                                            boost::placeholders::_1, boost::placeholders::_2 ) );
-    
+    m_xRangeChangedJS->connect( [this]( double a, double b, double c, double d, bool e ){
+      chartXRangeChangedCallback( a, b, c, d, e );
+    } );
+
+    m_shiftKeyDraggJS.reset( new JSignal<double,double,std::string>( this, "shiftkeydragged", true ) );
+    m_shiftKeyDraggJS->connect( [this]( double a, double b, std::string c ){ chartShiftKeyDragCallback( a, b, c ); } );
+
     m_shiftAltKeyDraggJS.reset( new JSignal<double,double>( this, "shiftaltkeydragged", true ) );
-    m_shiftAltKeyDraggJS->connect( boost::bind( &D3SpectrumDisplayDiv::chartShiftAltKeyDragCallback,
-                                               this, boost::placeholders::_1, boost::placeholders::_2 ) );
-    
+    m_shiftAltKeyDraggJS->connect( [this]( double a, double b ){ chartShiftAltKeyDragCallback( a, b ); } );
+
     m_rightMouseDraggJS.reset( new JSignal<double,double>( this, "rightmousedragged", true ) );
-    m_rightMouseDraggJS->connect( boost::bind( &D3SpectrumDisplayDiv::chartRightMouseDragCallback,
-                                              this, boost::placeholders::_1, boost::placeholders::_2 ) );
-    
+    m_rightMouseDraggJS->connect( [this]( double a, double b ){ chartRightMouseDragCallback( a, b ); } );
+
     m_leftClickJS.reset( new JSignal<double,double,double,double,string>( this, "leftclicked", true ) );
-    m_leftClickJS->connect( boost::bind( &D3SpectrumDisplayDiv::chartLeftClickCallback, this,
-                                        boost::placeholders::_1, boost::placeholders::_2,
-                                        boost::placeholders::_3, boost::placeholders::_4,
-                                        boost::placeholders::_5) );
-    
+    m_leftClickJS->connect( [this]( double a, double b, double c, double d, string e ){
+      chartLeftClickCallback( a, b, c, d, e );
+    } );
+
     m_doubleLeftClickJS.reset( new JSignal<double,double,string,unsigned int>( this, "doubleclicked", true ) );
-    m_doubleLeftClickJS->connect( boost::bind( &D3SpectrumDisplayDiv::chartDoubleLeftClickCallback,
-                                              this, boost::placeholders::_1, boost::placeholders::_2,
-                                              boost::placeholders::_3, boost::placeholders::_4 ) );
-    
+    m_doubleLeftClickJS->connect( [this]( double a, double b, string c, unsigned int d ){
+      chartDoubleLeftClickCallback( a, b, c, d );
+    } );
+
     m_rightClickJS.reset( new JSignal<double,double,double,double,string>( this, "rightclicked", true ) );
-    m_rightClickJS->connect( boost::bind( &D3SpectrumDisplayDiv::chartRightClickCallback, this,
-                                         boost::placeholders::_1, boost::placeholders::_2,
-                                         boost::placeholders::_3, boost::placeholders::_4,
-                                         boost::placeholders::_5) );
-    
+    m_rightClickJS->connect( [this]( double a, double b, double c, double d, string e ){
+      chartRightClickCallback( a, b, c, d, e );
+    } );
+
     m_yAxisDraggedJS.reset( new Wt::JSignal<double,std::string>( this, "yscaled", true ) );
-    m_yAxisDraggedJS->connect( boost::bind( &D3SpectrumDisplayDiv::yAxisScaled, this,
-                                           boost::placeholders::_1, boost::placeholders::_2 ) );
-    
-     
+    m_yAxisDraggedJS->connect( [this]( double a, std::string b ){ yAxisScaled( a, b ); } );
+
+
     m_existingRoiEdgeDragJS.reset( new JSignal<double,double,double,double,std::string,bool>( this, "roiDrag", true ) );
-    m_existingRoiEdgeDragJS->connect( boost::bind( &D3SpectrumDisplayDiv::existingRoiEdgeDragCallback, this,
-                                         boost::placeholders::_1, boost::placeholders::_2,
-                                         boost::placeholders::_3, boost::placeholders::_4,
-                                         boost::placeholders::_5, boost::placeholders::_6 ) );
-    
-    m_dragCreateRoiJS.reset( new JSignal<double,double,int,bool,double,double>( this, "fitRoiDrag", true ) );
-    m_dragCreateRoiJS->connect( boost::bind( &D3SpectrumDisplayDiv::dragCreateRoiCallback, this,
-                                         boost::placeholders::_1, boost::placeholders::_2,
-                                         boost::placeholders::_3, boost::placeholders::_4,
-                                         boost::placeholders::_5, boost::placeholders::_6 ) );
-    
+    m_existingRoiEdgeDragJS->connect( [this]( double a, double b, double c, double d, std::string e, bool f ){
+      existingRoiEdgeDragCallback( a, b, c, d, e, f );
+    } );
+
+    m_dragCreateRoiJS.reset( new JSignal<double,double,int,bool,double,double,std::string>( this, "fitRoiDrag", true ) );
+    m_dragCreateRoiJS->connect( [this]( double a, double b, int c, bool d, double e, double f, std::string g ){
+      dragCreateRoiCallback( a, b, c, d, e, f, chart_spectrum_type(g) );
+    } );
+
     //need legend closed signal.
     m_legendClosedJS.reset( new JSignal<>( this, "legendClosed", true ) );
-    m_legendClosedJS->connect( std::bind( [this](){
+    m_legendClosedJS->connect( [this](){
       m_legendEnabled = false;
       m_legendDisabledSignal.emit();
-    }) );
-    
-    
+    } );
+
+    // The legend header buttons to switch titles/types, and compact/full legend
+    m_legendTitleModeChangedJS.reset( new JSignal<bool>( this, "legendTitleModeChanged", true ) );
+    m_legendTitleModeChangedJS->connect( [this]( const bool show ){
+      m_legendShowsTitles = show;
+      m_legendShowsTitlesChanged.emit( show );
+    } );
+
+    m_legendCompactChangedJS.reset( new JSignal<bool>( this, "legendCompactChanged", true ) );
+    m_legendCompactChangedJS->connect( [this]( const bool compact ){
+      m_compactLegend = compact;
+      m_compactLegendChanged.emit( compact );
+    } );
+
+
     m_sliderDisplayed.reset( new Wt::JSignal<bool>(this, "sliderChartDisplayed") );
-    m_sliderDisplayed->connect( boost::bind( &D3SpectrumDisplayDiv::sliderChartDisplayedCallback, this, boost::placeholders::_1 ) );
-    
+    m_sliderDisplayed->connect( [this]( bool a ){ sliderChartDisplayedCallback( a ); } );
+
     m_yAxisTypeChanged.reset( new Wt::JSignal<string>(this, "yAxisTypeChanged") );
-    m_yAxisTypeChanged->connect( boost::bind( &D3SpectrumDisplayDiv::yAxisTypeChangedCallback, this, boost::placeholders::_1 ) );
+    m_yAxisTypeChanged->connect( [this]( string a ){ yAxisTypeChangedCallback( a ); } );
   }//if( !m_xRangeChangedJS )
   
+  // Close any open InterSpec popup menu (top-bar app menus + spectrum right-click menu) when
+  // the chart is pressed.  The chart's own mousedown/touchstart preventDefault+stopPropagation,
+  // so Wt's document-level outside-click detector never sees the press; we attach a capture-
+  // phase listener so this runs before the chart's bubble-phase handlers.  This is InterSpec-
+  // specific UX (PopupMenuParentButton / PopupDivMenu.AppMenu classes), so it lives here
+  // rather than polluting the generic SpectrumChartD3 library.
+  doJavaScript(
+    "(function(){"
+      "var el=" + jsRef() + ";"
+      "if(!el||el._popupCloserBound) return;"
+      "el._popupCloserBound=true;"
+      "var close=function(){"
+        "try{"
+          "if(typeof jQuery!=='undefined'){"
+            "jQuery('.PopupMenuParentButton.active').removeClass('active');"
+            "jQuery('.PopupDivMenu.AppMenu.current').each(function(){"
+              "var m=this;jQuery(m).removeClass('current');"
+              "var o=jQuery.data(m,'obj')||m.wtObj;"
+              "if(o&&typeof o.setHidden==='function') o.setHidden(1);"
+              "m.style.display='none';"
+              "if(typeof Wt!=='undefined'&&Wt.emit) Wt.emit(m.id,'cancel');"
+            "});"
+          "}"
+          "var ms=document.querySelectorAll('.Wt-popupmenu');"
+          "for(var i=0;i<ms.length;i++){"
+            "var m=ms[i];"
+            "if(m.style&&m.style.display!=='none'&&m.offsetParent!==null){"
+              "var o=(typeof jQuery!=='undefined'&&jQuery.data(m,'obj'))||m.wtObj;"
+              "if(o&&typeof o.setHidden==='function') o.setHidden(1);"
+              "else m.style.display='none';"
+            "}"
+          "}"
+        "}catch(e){}"
+      "};"
+      "el.addEventListener('mousedown',close,true);"
+      "el.addEventListener('touchstart',close,true);"
+    "})();"
+  );
+
   for( const string &js : m_pendingJs )
     doJavaScript( js );
   m_pendingJs.clear();
   m_pendingJs.shrink_to_fit();
-  
+
   //I think x and y ranges should be taken care of via m_pendingJs... untested
   //m_xAxisMinimum, m_xAxisMaximum, m_yAxisMinimum, m_yAxisMaximum;
 }//void defineJavaScript()
@@ -539,21 +534,23 @@ bool D3SpectrumDisplayDiv::isAxisCompacted() const
   return m_compactAxis;
 }
 
-void D3SpectrumDisplayDiv::setPeakModel( PeakModel *model )
+void D3SpectrumDisplayDiv::setPeakModel( std::shared_ptr<PeakModel> model )
 {
   if( !model )
     throw runtime_error( "setPeakModel(...): invalid input model" );
-  
-  m_peakModel = model;
 
-  m_peakModel->dataChanged().connect(   boost::bind(&D3SpectrumDisplayDiv::schedulePeakRedraw, this, SpecUtils::SpectrumType::Foreground) );
-  m_peakModel->rowsRemoved().connect(   boost::bind(&D3SpectrumDisplayDiv::schedulePeakRedraw, this, SpecUtils::SpectrumType::Foreground) );
-  m_peakModel->rowsInserted().connect(  boost::bind(&D3SpectrumDisplayDiv::schedulePeakRedraw, this, SpecUtils::SpectrumType::Foreground) );
-  m_peakModel->layoutChanged().connect( boost::bind(&D3SpectrumDisplayDiv::schedulePeakRedraw, this, SpecUtils::SpectrumType::Foreground) );
-  m_peakModel->modelReset().connect(    boost::bind(&D3SpectrumDisplayDiv::schedulePeakRedraw, this, SpecUtils::SpectrumType::Foreground) );
-  m_peakModel->backgroundPeaksChanged().connect( boost::bind(&D3SpectrumDisplayDiv::schedulePeakRedraw, this, SpecUtils::SpectrumType::Background) );
-  m_peakModel->secondaryPeaksChanged().connect( boost::bind(&D3SpectrumDisplayDiv::schedulePeakRedraw, this, SpecUtils::SpectrumType::SecondForeground) );
-}//void setPeakModel( PeakModel *model );
+  // Co-own the model for as long as this chart references it (eliminates the dangling-`PeakModel*`
+  //  footgun of the previous raw pointer).
+  m_peakModel = std::move( model );
+
+  m_peakModel->dataChanged().connect(   this, [this](){ schedulePeakRedraw( SpecUtils::SpectrumType::Foreground ); } );
+  m_peakModel->rowsRemoved().connect(   this, [this]( Wt::WModelIndex, int, int ){ schedulePeakRedraw( SpecUtils::SpectrumType::Foreground ); } );
+  m_peakModel->rowsInserted().connect(  this, [this]( Wt::WModelIndex, int, int ){ schedulePeakRedraw( SpecUtils::SpectrumType::Foreground ); } );
+  m_peakModel->layoutChanged().connect( this, [this](){ schedulePeakRedraw( SpecUtils::SpectrumType::Foreground ); } );
+  m_peakModel->modelReset().connect(    this, [this](){ schedulePeakRedraw( SpecUtils::SpectrumType::Foreground ); } );
+  m_peakModel->backgroundPeaksChanged().connect( this, [this](){ schedulePeakRedraw( SpecUtils::SpectrumType::Background ); } );
+  m_peakModel->secondaryPeaksChanged().connect( this, [this](){ schedulePeakRedraw( SpecUtils::SpectrumType::SecondForeground ); } );
+}//void setPeakModel( std::shared_ptr<PeakModel> model );
 
 
 bool D3SpectrumDisplayDiv::legendIsEnabled() const
@@ -582,6 +579,94 @@ void D3SpectrumDisplayDiv::disableLegend()
 }//void disableLegend()
 
 
+void D3SpectrumDisplayDiv::setLegendShowsTitles( const bool show )
+{
+  if( m_legendShowsTitles == show )
+    return;
+  
+  m_legendShowsTitles = show;
+  if( isRendered() )
+    doJavaScript( m_jsgraph + ".setLegendShowsTitles(" + jsbool(show) + ");" );
+}//void setLegendShowsTitles( const bool show )
+
+
+bool D3SpectrumDisplayDiv::legendShowsTitles() const
+{
+  return m_legendShowsTitles;
+}
+
+
+void D3SpectrumDisplayDiv::setCompactLegend( const bool compact )
+{
+  if( m_compactLegend == compact )
+    return;
+  
+  m_compactLegend = compact;
+  if( isRendered() )
+    doJavaScript( m_jsgraph + ".setCompactLegend(" + jsbool(compact) + ");" );
+}//void setCompactLegend( const bool compact )
+
+
+bool D3SpectrumDisplayDiv::compactLegend() const
+{
+  return m_compactLegend;
+}
+
+
+void D3SpectrumDisplayDiv::setLegendInfo( const SpecUtils::SpectrumType type, const std::string &title,
+                                          const std::vector<std::string> &tooltip_lines )
+{
+  LegendInfo *info = nullptr;
+  D3RenderActions action = UpdateForegroundSpectrum;
+  switch( type )
+  {
+    case SpecUtils::SpectrumType::Foreground:
+      info = &m_foregroundLegendInfo;
+      action = UpdateForegroundSpectrum;
+      break;
+      
+    case SpecUtils::SpectrumType::SecondForeground:
+      info = &m_secondaryLegendInfo;
+      action = UpdateSecondarySpectrum;
+      break;
+      
+    case SpecUtils::SpectrumType::Background:
+      info = &m_backgroundLegendInfo;
+      action = UpdateBackgroundSpectrum;
+      break;
+  }//switch( type )
+  
+  assert( info );
+  if( !info || ((info->title == title) && (info->tooltip_lines == tooltip_lines)) )
+    return;
+  
+  info->title = title;
+  info->tooltip_lines = tooltip_lines;
+  
+  m_renderFlags |= action;
+  scheduleRender();
+}//void setLegendInfo(...)
+
+
+void D3SpectrumDisplayDiv::applyLegendInfo( D3SpectrumExport::D3SpectrumOptions &opts,
+                                            const SpecUtils::SpectrumType type ) const
+{
+  const LegendInfo *info = nullptr;
+  switch( type )
+  {
+    case SpecUtils::SpectrumType::Foreground:       info = &m_foregroundLegendInfo; break;
+    case SpecUtils::SpectrumType::SecondForeground: info = &m_secondaryLegendInfo;  break;
+    case SpecUtils::SpectrumType::Background:       info = &m_backgroundLegendInfo; break;
+  }//switch( type )
+  
+  if( info )
+  {
+    opts.legend_title = info->title;
+    opts.legend_info = info->tooltip_lines;
+  }
+}//void applyLegendInfo(...)
+
+
 void D3SpectrumDisplayDiv::showHistogramIntegralsInLegend( const bool show )
 {
   m_showHistogramIntegralsInLegend = show;
@@ -601,26 +686,24 @@ Signal<> &D3SpectrumDisplayDiv::legendDisabled()
 }
 
 
-void D3SpectrumDisplayDiv::setShowPeakLabel( int label, bool show )
+void D3SpectrumDisplayDiv::setShowPeakLabel( PeakLabelType peakLabel, bool show )
 {
-  SpectrumChart::PeakLabels peakLabel = SpectrumChart::PeakLabels(label);
-  
   string js = "try{" + m_jsgraph;
   switch( peakLabel )
   {
-    case SpectrumChart::PeakLabels::kShowPeakUserLabel:
+    case PeakLabelType::ShowPeakUserLabel:
       js += ".setShowUserLabels";
       break;
-    case SpectrumChart::PeakLabels::kShowPeakEnergyLabel:
+    case PeakLabelType::ShowPeakEnergyLabel:
       js += ".setShowPeakLabels";
       break;
-    case SpectrumChart::PeakLabels::kShowPeakNuclideLabel:
+    case PeakLabelType::ShowPeakNuclideLabel:
       js += ".setShowNuclideNames";
       break;
-    case SpectrumChart::PeakLabels::kShowPeakNuclideEnergies:
+    case PeakLabelType::ShowPeakNuclideEnergies:
       js += ".setShowNuclideEnergies";
       break;
-    case SpectrumChart::PeakLabels::kNumPeakLabels:
+    case PeakLabelType::NumPeakLabels:
     default:
       return;
       break;
@@ -632,13 +715,13 @@ void D3SpectrumDisplayDiv::setShowPeakLabel( int label, bool show )
   
   if( isRendered() )
     doJavaScript( js );
-}//void setShowPeakLabel( int label, bool show )
+}//void setShowPeakLabel( PeakLabelType peakLabel, bool show )
 
 
-bool D3SpectrumDisplayDiv::showingPeakLabel( int peakLabel ) const
+bool D3SpectrumDisplayDiv::showingPeakLabel( PeakLabelType peakLabel ) const
 {
-  return m_peakLabelsToShow.at( SpectrumChart::PeakLabels(peakLabel) );
-}//bool showingPeakLabel( int peakLabel ) const
+  return m_peakLabelsToShow.at( peakLabel );
+}//bool showingPeakLabel( PeakLabelType peakLabel ) const
 
 
 Signal<double,double,int,int,string> &D3SpectrumDisplayDiv::chartClicked()
@@ -657,7 +740,7 @@ Wt::Signal<double,double,double,double,std::string,bool> &D3SpectrumDisplayDiv::
   return m_existingRoiEdgeDrag;
 }
 
-Wt::Signal<double, double, int, bool, double, double> &D3SpectrumDisplayDiv::dragCreateRoiUpdate()
+Wt::Signal<double, double, int, bool, double, double, SpecUtils::SpectrumType> &D3SpectrumDisplayDiv::dragCreateRoiUpdate()
 {
   return m_dragCreateRoi;
 }
@@ -673,7 +756,7 @@ Wt::Signal<double,double,std::string,Wt::WFlags<Wt::KeyboardModifier>> &D3Spectr
   return m_doubleLeftClick;
 }
 
-Wt::Signal<double,double> &D3SpectrumDisplayDiv::shiftKeyDragged()
+Wt::Signal<double,double,SpecUtils::SpectrumType> &D3SpectrumDisplayDiv::shiftKeyDragged()
 {
   return m_shiftKeyDragg;
 }
@@ -700,6 +783,18 @@ Wt::Signal<bool> &D3SpectrumDisplayDiv::yAxisLogLinChanged()
 Wt::Signal<bool> &D3SpectrumDisplayDiv::xAxisCompactnessChanged()
 {
   return m_xAxisCompactnessChanged;
+}
+
+
+Wt::Signal<bool> &D3SpectrumDisplayDiv::legendShowsTitlesChanged()
+{
+  return m_legendShowsTitlesChanged;
+}
+
+
+Wt::Signal<bool> &D3SpectrumDisplayDiv::compactLegendChanged()
+{
+  return m_compactLegendChanged;
 }
 
 
@@ -934,8 +1029,8 @@ void D3SpectrumDisplayDiv::render( Wt::WFlags<Wt::RenderFlag> flags )
 {
   WContainerWidget::render( flags );
   
-  const bool renderFull = (flags & Wt::RenderFlag::RenderFull);
-  //const bool renderUpdate = (flags & Wt::RenderFlag::RenderUpdate);
+  const bool renderFull = flags.test( Wt::RenderFlag::Full );
+  //const bool renderUpdate = flags.test( Wt::RenderFlag::Update );
   
   if( renderFull )
   {
@@ -956,34 +1051,51 @@ void D3SpectrumDisplayDiv::render( Wt::WFlags<Wt::RenderFlag> flags )
   //      background, which may go to like 12 MeV, while new foreground
   //      only goes to like 3 MeV
   
-  if( m_renderFlags.testFlag(UpdateBackgroundSpectrum) )
+  if( m_renderFlags.test(UpdateBackgroundSpectrum) )
     renderBackgroundToClient();
   
-  if( m_renderFlags.testFlag(UpdateSecondarySpectrum) )
+  if( m_renderFlags.test(UpdateSecondarySpectrum) )
     renderSecondDataToClient();
   
-  if( m_renderFlags.testFlag(UpdateForegroundSpectrum) )
+  if( m_renderFlags.test(UpdateForegroundSpectrum) )
     renderForegroundToClient();
-  
-  if( m_renderFlags.testFlag(UpdateForegroundPeaks) )
+
+  if( m_renderFlags.test(UpdateMultiSpectra) )
+    renderMultiSpectraToClient();
+
+  // After the per-type spectrum renders, whose data it re-serializes; see the note in
+  //  renderTemplatesToClient() for why it has to run after them rather than before.
+  if( m_renderFlags.test(UpdateTemplates) )
+    renderTemplatesToClient();
+
+  if( m_renderFlags.test(UpdateForegroundPeaks) )
     setPeaksToClient( SpecUtils::SpectrumType::Foreground );
   
-  if( m_renderFlags.testFlag(UpdateSecondaryPeaks) )
+  if( m_renderFlags.test(UpdateSecondaryPeaks) )
     setPeaksToClient( SpecUtils::SpectrumType::SecondForeground );
   
-  if( m_renderFlags.testFlag(UpdateBackgroundPeaks) )
+  if( m_renderFlags.test(UpdateBackgroundPeaks) )
     setPeaksToClient( SpecUtils::SpectrumType::Background );
-  
-  if( m_renderFlags.testFlag(UpdateHighlightRegions) )
+
+
+  // Apply any pending ROI data set via setRoiData() before the widget was rendered
+  if( !m_pendingRoiJson.empty() )
+  {
+    for( const auto &entry : m_pendingRoiJson )
+      doJavaScript( m_jsgraph + ".setRoiData(" + entry.second + ", '" + entry.first + "');" );
+    m_pendingRoiJson.clear();
+  }
+
+  if( m_renderFlags.test(UpdateHighlightRegions) )
     setHighlightRegionsToClient();
   
-  if( m_renderFlags.testFlag(D3RenderActions::UpdateRefLines) )
+  if( m_renderFlags.test(D3RenderActions::UpdateRefLines) )
     setReferenceLinesToClient();
   
-  if( m_dynamic && m_renderFlags.testFlag(D3RenderActions::UpdateDynamicRefLines) )
+  if( m_dynamic && m_renderFlags.test(D3RenderActions::UpdateDynamicRefLines) )
     m_dynamic->startPushUpdates(); //This does not immediately push updated lines, it starts the computation for this in a background thread that will then push the lines later
   
-  m_renderFlags = 0;
+  m_renderFlags = WFlags<D3RenderActions>();
   m_num_render_calls += 1;
 }//void render( flags )
 
@@ -1023,6 +1135,8 @@ std::string D3SpectrumDisplayDiv::localizedStringsJson() const
   "singleEscape: " + WString::tr("d3sdd-singleEscape").jsStringLiteral() + ",\n\t"                // "Single Escape"
   "doubleEscape: " + WString::tr("d3sdd-doubleEscape").jsStringLiteral() + ",\n\t"                // "Double Escape"
   "eraseInRange: " + WString::tr("d3sdd-eraseInRange").jsStringLiteral() + ",\n\t"                // "Will Erase Peaks In Range"
+  "eraseBackgroundInRange: " + WString::tr("d3sdd-eraseBackgroundInRange").jsStringLiteral() + ",\n\t"
+  "eraseSecondaryInRange: " + WString::tr("d3sdd-eraseSecondaryInRange").jsStringLiteral() + ",\n\t"
   "zoomInY: " + WString::tr("d3sdd-zoomInY").jsStringLiteral() + ",\n\t"                          // "Zoom-In on Y-axis"  (make sure to search for "Zoom-In")
   "zoomOutY: " + WString::tr("d3sdd-zoomOutY").jsStringLiteral() + ",\n\t"                        // "Zoom-out on Y-axis" (make sure to search for "Zoom-Out")
   "touchDefineRoi: " + WString::tr("d3sdd-touchDefineRoi").jsStringLiteral() + ",\n\t"            // "Move 2 fingers to right to define ROI"
@@ -1036,6 +1150,14 @@ std::string D3SpectrumDisplayDiv::localizedStringsJson() const
   "comptonPeakAngle: " + WString::tr("d3sdd-comptonPeakAngle").jsStringLiteral() + ",\n\t"        // "{1}° Compton Peak"
   "candidates: " + WString::tr("d3sdd-candidates").jsStringLiteral() + ",\n\t"                    // "Candidates:"
   "useArrowsToSelect: " + WString::tr("d3sdd-use-arrows-to-select").jsStringLiteral() + ",\n\t"   // "(use ↑ and ↓ to select)"
+  "templateDefaultTitle: " + WString::tr("d3sdd-templateDefaultTitle").jsStringLiteral() + ",\n\t" // "Template"
+  "legendCounts: " + WString::tr("d3sdd-legendCounts").jsStringLiteral() + ",\n\t"              // "({1} counts)"
+  "legendTipCounts: " + WString::tr("d3sdd-legendTipCounts").jsStringLiteral() + ",\n\t"        // "Counts: {1}"
+  "neutronsInTime: " + WString::tr("d3sdd-neutronsInTime").jsStringLiteral() + ",\n\t"          // "{1} neutrons in {2} s"
+  "legendShowTitles: " + WString::tr("d3sdd-legendShowTitles").jsStringLiteral() + ",\n\t"      // "Show spectrum titles"
+  "legendShowTypes: " + WString::tr("d3sdd-legendShowTypes").jsStringLiteral() + ",\n\t"        // "Show foreground/background"
+  "legendCompact: " + WString::tr("d3sdd-legendCompact").jsStringLiteral() + ",\n\t"            // "Compact legend"
+  "legendExpand: " + WString::tr("d3sdd-legendExpand").jsStringLiteral() + ",\n\t"              // "Show legend details"
   "}";
   
   // In JS, probably need to call: `self.handleResize( false );`
@@ -1458,6 +1580,31 @@ void D3SpectrumDisplayDiv::setPeaksToClient( const SpecUtils::SpectrumType spect
 
 
 
+void D3SpectrumDisplayDiv::setRoiData( const std::string &peak_json,
+                                       const SpecUtils::SpectrumType spectrum_type )
+{
+  std::string spectrum_name;
+  switch( spectrum_type )
+  {
+    case SpecUtils::SpectrumType::Foreground:       spectrum_name = "FOREGROUND"; break;
+    case SpecUtils::SpectrumType::SecondForeground:  spectrum_name = "SECONDARY"; break;
+    case SpecUtils::SpectrumType::Background:       spectrum_name = "BACKGROUND"; break;
+  }
+
+  const std::string &json = peak_json.empty() ? "[]" : peak_json;
+
+  if( isRendered() )
+  {
+    doJavaScript( m_jsgraph + ".setRoiData(" + json + ", '" + spectrum_name + "');" );
+  }else
+  {
+    // Store for application during render(), after spectrum data is sent
+    m_pendingRoiJson[spectrum_name] = json;
+    scheduleRender();
+  }
+}//void setRoiData(...)
+
+
 void D3SpectrumDisplayDiv::schedulePeakRedraw( const SpecUtils::SpectrumType spectrum_type )
 {
   switch( spectrum_type )
@@ -1484,6 +1631,11 @@ void D3SpectrumDisplayDiv::setData( std::shared_ptr<const Measurement> data_hist
   const float oldBackSF = m_backgroundScale;
   const float oldSecondSF = m_secondaryScale;
   
+  // Counterpart to #setMultipleSpectra nulling these members: leaving the preview vector populated
+  //  would let it shadow this spectrum on the next template push.
+  m_multiSpectra.clear();
+  m_renderFlags &= ~WFlags<D3RenderActions>(UpdateMultiSpectra);
+
   m_foreground = data_hist;
   if( m_peakModel )
     m_peakModel->setForeground( data_hist );
@@ -1618,6 +1770,8 @@ void D3SpectrumDisplayDiv::setBackground( std::shared_ptr<const Measurement> bac
   if( !m_background && !background )
     return;
 
+  m_multiSpectra.clear();  //see the note in #setData
+  m_renderFlags &= ~WFlags<D3RenderActions>(UpdateMultiSpectra);
   m_background = background;
   doBackgroundLiveTimeNormalization();
 
@@ -1631,11 +1785,33 @@ void D3SpectrumDisplayDiv::setBackground( std::shared_ptr<const Measurement> bac
 
 void D3SpectrumDisplayDiv::setSecondData( std::shared_ptr<const Measurement> hist )
 {
+  m_multiSpectra.clear();  //see the note in #setData
+  m_renderFlags &= ~WFlags<D3RenderActions>(UpdateMultiSpectra);
   m_secondary = hist;
   doSecondaryLiveTimeNormalization();
   scheduleUpdateSecondData();
   schedulePeakRedraw( SpecUtils::SpectrumType::SecondForeground );
 }//void D3SpectrumDisplayDiv::setSecondData( std::shared_ptr<const Measurement> background );
+
+
+void D3SpectrumDisplayDiv::setTemplates( std::vector<TemplateSpec> templates )
+{
+  // If we have no templates and aren't setting any, skip pushing anything to the client.
+  if( m_templates.empty() && templates.empty() )
+    return;
+
+  m_templates = std::move(templates);
+  scheduleUpdateTemplates();
+}//void D3SpectrumDisplayDiv::setTemplates(...)
+
+
+void D3SpectrumDisplayDiv::clearTemplates()
+{
+  if( m_templates.empty() )
+    return;
+  m_templates.clear();
+  scheduleUpdateTemplates();
+}//void D3SpectrumDisplayDiv::clearTemplates()
 
 
 void D3SpectrumDisplayDiv::visibleRange( double &xmin, double &xmax,
@@ -1867,13 +2043,20 @@ void D3SpectrumDisplayDiv::scheduleUpdateSecondData()
 }
 
 
+void D3SpectrumDisplayDiv::scheduleUpdateTemplates()
+{
+  m_renderFlags |= UpdateTemplates;
+  scheduleRender();
+}
+
+
 void D3SpectrumDisplayDiv::renderForegroundToClient()
 {
   const std::shared_ptr<const Measurement> &data_hist = m_foreground;
   
   string js;
   
-  const string resetDomain = m_renderFlags.testFlag(ResetXDomain) ? "true" : "false";
+  const string resetDomain = m_renderFlags.test(ResetXDomain) ? "true" : "false";
   
   // Set the data for the chart
   if ( data_hist )
@@ -1889,6 +2072,7 @@ void D3SpectrumDisplayDiv::renderForegroundToClient()
     foregroundOptions.peak_color = peak_color.cssText();
     foregroundOptions.spectrum_type = SpecUtils::SpectrumType::Foreground;
     foregroundOptions.display_scale_factor = displayScaleFactor( SpecUtils::SpectrumType::Foreground );  //will always be 1.0f
+    applyLegendInfo( foregroundOptions, SpecUtils::SpectrumType::Foreground );
     // Leave line color blank, as we set a CSS rule for `--d3spec-fore-line-color`
     //foregroundOptions.line_color = m_foregroundLineColor.isDefault() ? string("black") : m_foregroundLineColor.cssText();
     
@@ -1907,10 +2091,9 @@ void D3SpectrumDisplayDiv::renderForegroundToClient()
     
     // Set the data on the JS side
     if ( D3SpectrumExport::write_and_set_data_for_chart(ostr, id(), measurements) ) {
-      string data = ostr.str();
-      size_t index = data.find( "spec_chart_" );
-      data = data.substr( 0, index );
-      js = data + m_jsgraph + ".setSpectrumData(data_" + id() + ", " + resetDomain + ", 'FOREGROUND', 0, 1 );";
+      const string data = chart_data_js( ostr.str(), id() );
+      if( !data.empty() )
+        js = data + m_jsgraph + ".setSpectrumData(data_" + id() + ", " + resetDomain + ", 'FOREGROUND', 0, 1 );";
     }
   } else {
     //js = m_jsgraph + ".removeSpectrumDataByType(" + resetDomain + ", 'FOREGROUND' );";
@@ -1918,11 +2101,81 @@ void D3SpectrumDisplayDiv::renderForegroundToClient()
   }//if ( data_hist ) / else
   
   
+  if( js.empty() )
+    return;
+  
   if( isRendered() )
     doJavaScript( js );
   else
     m_pendingJs.push_back( js );
 }//void D3SpectrumDisplayDiv::updateData()
+
+
+void D3SpectrumDisplayDiv::setMultipleSpectra(
+                  std::vector<std::pair<std::shared_ptr<const SpecUtils::Measurement>,
+                                        D3SpectrumExport::D3SpectrumOptions>> spectra,
+                  const bool reset_x_domain )
+{
+  m_multiSpectra = std::move( spectra );
+
+  // This display mode replaces all chart data - dont let the per-type render paths
+  //  re-introduce stale spectra.
+  m_foreground = nullptr;
+  m_secondary = nullptr;
+  m_background = nullptr;
+
+  if( reset_x_domain )
+    m_renderFlags |= ResetXDomain;
+
+  m_renderFlags |= UpdateMultiSpectra;
+
+  // That render builds a fresh data object with no `templates` key, which drops any templates the
+  //  chart is showing.  Re-assert them afterwards so C++ and client state cannot disagree.
+  if( !m_templates.empty() )
+    m_renderFlags |= UpdateTemplates;
+
+  scheduleRender();
+}//void setMultipleSpectra(...)
+
+
+void D3SpectrumDisplayDiv::renderMultiSpectraToClient()
+{
+  const string resetDomain = m_renderFlags.test(ResetXDomain) ? "true" : "false";
+
+  string js;
+
+  if( m_multiSpectra.empty() )
+  {
+    js = m_jsgraph + ".setData(null,true);";
+  }else
+  {
+    std::vector<std::pair<const Measurement *,D3SpectrumExport::D3SpectrumOptions>> measurements;
+    for( const auto &spec : m_multiSpectra )
+    {
+      if( spec.first )
+        measurements.emplace_back( spec.first.get(), spec.second );
+    }
+
+    // Serialize through the same D3SpectrumExport path as the per-type renders, but keep the
+    //  emitted `setData(...)` call (which the JS chart accepts with any number of spectra)
+    //  instead of substituting the one-spectrum-per-type `setSpectrumData(...)`.
+    std::ostringstream ostr;
+    if( D3SpectrumExport::write_and_set_data_for_chart( ostr, id(), measurements ) )
+    {
+      const string data = chart_data_js( ostr.str(), id() );
+      if( !data.empty() )
+        js = data + m_jsgraph + ".setData(data_" + id() + ", " + resetDomain + ");";
+    }
+  }//if( m_multiSpectra.empty() ) / else
+
+  if( js.empty() )
+    return;
+
+  if( isRendered() )
+    doJavaScript( js );
+  else
+    m_pendingJs.push_back( js );
+}//void renderMultiSpectraToClient()
 
 
 void D3SpectrumDisplayDiv::renderBackgroundToClient()
@@ -1941,6 +2194,7 @@ void D3SpectrumDisplayDiv::renderBackgroundToClient()
     // Set options for the spectrum
     backgroundOptions.spectrum_type = SpecUtils::SpectrumType::Background;
     backgroundOptions.display_scale_factor = displayScaleFactor( SpecUtils::SpectrumType::Background );
+    applyLegendInfo( backgroundOptions, SpecUtils::SpectrumType::Background );
     // Leave line color blank, as we set a CSS rule for `--d3spec-back-line-color`
     //backgroundOptions.line_color = m_backgroundLineColor.isDefault() ? string("green") : m_backgroundLineColor.cssText();
     
@@ -1956,14 +2210,16 @@ void D3SpectrumDisplayDiv::renderBackgroundToClient()
     
     // Set the data on the JS side
     if ( D3SpectrumExport::write_and_set_data_for_chart(ostr, id(), measurements) ) {
-      string data = ostr.str();
-      size_t index = data.find( "spec_chart_" );
-      data = data.substr( 0, index );
-      js = data + m_jsgraph + ".setSpectrumData(data_" + id() + ", false, 'BACKGROUND', 1, -1);";
+      const string data = chart_data_js( ostr.str(), id() );
+      if( !data.empty() )
+        js = data + m_jsgraph + ".setSpectrumData(data_" + id() + ", false, 'BACKGROUND', 1, -1);";
     }
   } else {
     js = m_jsgraph + ".removeSpectrumDataByType(false, 'BACKGROUND' );";
   }//if ( background )
+  
+  if( js.empty() )
+    return;
   
   if( isRendered() )
     doJavaScript( js );
@@ -1988,6 +2244,7 @@ void D3SpectrumDisplayDiv::renderSecondDataToClient()
     // Set options for the spectrum
     secondaryOptions.spectrum_type = SpecUtils::SpectrumType::SecondForeground;
     secondaryOptions.display_scale_factor = displayScaleFactor( SpecUtils::SpectrumType::SecondForeground );
+    applyLegendInfo( secondaryOptions, SpecUtils::SpectrumType::SecondForeground );
     // Leave line color blank, as we set a CSS rule for `--d3spec-second-line-color`
     //secondaryOptions.line_color = m_secondaryLineColor.isDefault() ? string("steelblue") : m_secondaryLineColor.cssText();
     
@@ -1995,20 +2252,190 @@ void D3SpectrumDisplayDiv::renderSecondDataToClient()
     
     // Set the data on the JS side
     if ( D3SpectrumExport::write_and_set_data_for_chart(ostr, id(), measurements) ) {
-      string data = ostr.str();
-      size_t index = data.find( "spec_chart_" );
-      data = data.substr( 0, index );
-      js = data + m_jsgraph + ".setSpectrumData(data_" + id() + ", false, 'SECONDARY', 2, 1);";
+      const string data = chart_data_js( ostr.str(), id() );
+      if( !data.empty() )
+        js = data + m_jsgraph + ".setSpectrumData(data_" + id() + ", false, 'SECONDARY', 2, 1);";
     }
   } else {
     js = m_jsgraph + ".removeSpectrumDataByType(false, 'SECONDARY' );";
   }//if ( hist )
+  
+  if( js.empty() )
+    return;
   
   if( isRendered() )
     doJavaScript( js );
   else
     m_pendingJs.push_back( js );
 }//void D3SpectrumDisplayDiv::updateSecondData()
+
+
+void D3SpectrumDisplayDiv::renderTemplatesToClient()
+{
+  // Templates can only reach the chart through `setData(...)`: SpectrumChartD3 creates the
+  //  `templatepath<N>` elements while consuming that call, deliberately before the spectrum lines
+  //  so SVG paint order puts the filled areas underneath.  There is no entry point that adds
+  //  templates to an already-drawn chart, and `setData` replaces `rawData` wholesale - so pushing
+  //  templates with an empty spectra array would blank whatever spectra are displayed.  Everything
+  //  currently on the chart therefore has to go out with them, in this one call.
+  //
+  //  This runs after the per-type spectrum renders because those build their data from the same
+  //  members we do; running last simply means we do not serialize a spectrum they are about to
+  //  replace.  (`setSpectrumData` itself is template-safe - it hands `rawData` back to `setData` -
+  //  but `renderForegroundToClient`s null branch and `renderMultiSpectraToClient` both build fresh
+  //  objects that carry no templates, so template state has to be re-asserted after them.)
+  string js;
+
+  const string resetDomain = m_renderFlags.test(ResetXDomain) ? "true" : "false";
+
+  std::vector< std::pair<const Measurement *,D3SpectrumExport::D3SpectrumOptions> > measurements;
+  std::vector< std::pair<const Measurement *,D3SpectrumExport::D3SpectrumOptions> > templates;
+
+  // Position of each spectrum within `measurements`; the writer uses that index as the emitted
+  //  `id`, and we rewrite those ids below to the fixed per-type slots the rest of the chart code
+  //  assumes.
+  size_t foreground_pos = 0, background_pos = 0, secondary_pos = 0;
+  bool have_foreground = false, have_background = false, have_secondary = false;
+
+  // In the #setMultipleSpectra preview mode the three per-type members are not what is on the
+  //  chart, so re-pushing them would blank the preview.  Carry whatever that mode set instead.
+  const bool multi_mode = !m_multiSpectra.empty();
+
+  if( multi_mode )
+  {
+    for( const std::pair<std::shared_ptr<const SpecUtils::Measurement>,
+                         D3SpectrumExport::D3SpectrumOptions> &spec : m_multiSpectra )
+    {
+      if( spec.first )
+        measurements.emplace_back( spec.first.get(), spec.second );
+    }
+  }else
+  {
+    // The spectra, with the same options the per-type renders give them, so a template update does
+    //  not quietly change how they are drawn.  Peaks are not set here; they are re-sent below
+    //  through the same `setRoiData` path the per-type renders use.
+    if( m_foreground )
+    {
+      D3SpectrumExport::D3SpectrumOptions opts;
+      const WColor peak_color = m_defaultPeakColor.isDefault() ? WColor(0, 51, 255) : m_defaultPeakColor;
+      opts.peak_color = peak_color.cssText();
+      opts.spectrum_type = SpecUtils::SpectrumType::Foreground;
+      opts.display_scale_factor = displayScaleFactor( SpecUtils::SpectrumType::Foreground );
+      applyLegendInfo( opts, SpecUtils::SpectrumType::Foreground );
+      foreground_pos = measurements.size();
+      have_foreground = true;
+      measurements.push_back( make_pair( m_foreground.get(), opts ) );
+    }//if( m_foreground )
+
+    if( m_background )
+    {
+      D3SpectrumExport::D3SpectrumOptions opts;
+      opts.spectrum_type = SpecUtils::SpectrumType::Background;
+      opts.display_scale_factor = displayScaleFactor( SpecUtils::SpectrumType::Background );
+      applyLegendInfo( opts, SpecUtils::SpectrumType::Background );
+      background_pos = measurements.size();
+      have_background = true;
+      measurements.push_back( make_pair( m_background.get(), opts ) );
+    }//if( m_background )
+
+    if( m_secondary )
+    {
+      D3SpectrumExport::D3SpectrumOptions opts;
+      opts.spectrum_type = SpecUtils::SpectrumType::SecondForeground;
+      opts.display_scale_factor = displayScaleFactor( SpecUtils::SpectrumType::SecondForeground );
+      applyLegendInfo( opts, SpecUtils::SpectrumType::SecondForeground );
+      secondary_pos = measurements.size();
+      have_secondary = true;
+      measurements.push_back( make_pair( m_secondary.get(), opts ) );
+    }//if( m_secondary )
+  }//if( multi_mode ) / else
+
+  templates.reserve( m_templates.size() );
+  for( const TemplateSpec &t : m_templates )
+  {
+    if( !t.meas )
+      continue;
+
+    D3SpectrumExport::D3SpectrumOptions opts;
+    opts.title = t.title;
+    if( !t.color.isDefault() )
+      opts.line_color = t.color.cssText();
+    opts.display_scale_factor = ((t.scaleFactor > 0.0) && std::isfinite(t.scaleFactor)) ? t.scaleFactor : 1.0;
+    // spectrum_type isn't used in the template writer, but set to Foreground as a harmless default.
+    opts.spectrum_type = SpecUtils::SpectrumType::Foreground;
+    templates.push_back( make_pair( t.meas.get(), opts ) );
+  }//for( const TemplateSpec &t : m_templates )
+
+  if( measurements.empty() && templates.empty() )
+  {
+    // Nothing left to draw at all; the null form is what the other renders use to blank the chart.
+    js = m_jsgraph + ".setData(null,true);";
+  }else
+  {
+    std::ostringstream ostr;
+    if( D3SpectrumExport::write_and_set_data_for_chart( ostr, id(), measurements, templates ) )
+    {
+      // The writer emits `var data_<id> = {...}` followed by its own `spec_chart_<id>.setData(...)`
+      //  call.  We want the declaration but have to issue the call against `m_jsgraph`, so strip
+      //  from the marker on.  Without the marker there is no declaration to hand over, so emit
+      //  nothing rather than a call naming a variable that was never written.
+      string data = chart_data_js( ostr.str(), id() );
+      if( !data.empty() )
+      {
+        // Rewrite the emitted ids to the fixed per-type slots the per-type renders hard-code
+        //  (`setSpectrumData(..., 'FOREGROUND', 0, 1)`, `('BACKGROUND', 1, -1)`,
+        //  `('SECONDARY', 2, 1)`).  The writer instead numbers spectra by vector position and
+        //  assigns each non-background the background that *follows* it, which only coincides with
+        //  those slots when all three are loaded.  For any partial set the ids would collide with
+        //  what a later per-type render assigns - two spectra sharing an id makes
+        //  `getSpectrumByID` return the wrong one, and background subtraction then subtracts the
+        //  wrong spectrum.  We push no null measurements, so vector position == array position.
+        const string data_var = "data_" + id();
+        if( have_foreground )
+        {
+          data += data_var + ".spectra[" + std::to_string(foreground_pos) + "].id = 0;\n";
+          data += data_var + ".spectra[" + std::to_string(foreground_pos) + "].backgroundID = 1;\n";
+        }
+
+        if( have_background )
+        {
+          data += data_var + ".spectra[" + std::to_string(background_pos) + "].id = 1;\n";
+          data += data_var + ".spectra[" + std::to_string(background_pos) + "].backgroundID = -1;\n";
+        }
+
+        if( have_secondary )
+        {
+          data += data_var + ".spectra[" + std::to_string(secondary_pos) + "].id = 2;\n";
+          data += data_var + ".spectra[" + std::to_string(secondary_pos) + "].backgroundID = 1;\n";
+        }
+
+        js = data + m_jsgraph + ".setData(data_" + id() + ", " + resetDomain + ");";
+      }
+    }//if( write_and_set_data_for_chart(...) )
+  }//if( nothing to draw ) / else
+
+  if( js.empty() )
+    return;
+
+  if( isRendered() )
+    doJavaScript( js );
+  else
+    m_pendingJs.push_back( js );
+
+  // `setData` replaced `rawData`, so every spectrum's peaks went with it - including the background
+  //  and secondary ones, which are not carried in the JSON we just wrote.  Re-send all three
+  //  through the normal path (it picks the right alpha per type).  Not done in the preview mode,
+  //  which does not draw peaks.
+  if( !multi_mode )
+  {
+    if( m_foreground )
+      setPeaksToClient( SpecUtils::SpectrumType::Foreground );
+    if( m_secondary )
+      setPeaksToClient( SpecUtils::SpectrumType::SecondForeground );
+    if( m_background )
+      setPeaksToClient( SpecUtils::SpectrumType::Background );
+  }//if( !multi_mode )
+}//void D3SpectrumDisplayDiv::renderTemplatesToClient()
 
 
 void D3SpectrumDisplayDiv::applyColorTheme( std::shared_ptr<const ColorTheme> theme )
@@ -2304,7 +2731,7 @@ void D3SpectrumDisplayDiv::setPeakLabelSize( const std::string &fontSize )
   if( isRendered() )
   {
     string str = fontSize.empty() ? string("null") : Wt::WWebWidget::jsStringLiteral(fontSize,'\'');
-    doJavaScript( m_jsgraph + ".setPeakLabelSize(" + str + ");" );
+    doJavaScript( chart_js_if_built( m_jsgraph, ".setPeakLabelSize(" + str + ");" ) );
   }
   
   scheduleUpdateForeground(); //JIC, the JS setPeakLabelSize(...) wont cause a re-draw
@@ -2316,7 +2743,8 @@ void D3SpectrumDisplayDiv::setPeakLabelRotation( const double rotation )
   m_peakLabelRotationDegrees = rotation;
   
   if( isRendered() )
-    doJavaScript( m_jsgraph + ".setPeakLabelRotation(" + std::to_string(rotation) + ");" );
+    doJavaScript( chart_js_if_built( m_jsgraph,
+                                    ".setPeakLabelRotation(" + std::to_string(rotation) + ");" ) );
   
   scheduleUpdateForeground(); //JIC, the JS setPeakLabelRotation(...) wont cause a re-draw
 }//void setPeakLabelRotation( const double rotation )
@@ -2332,8 +2760,9 @@ void D3SpectrumDisplayDiv::setLogYAxisMin( const double ymin )
   m_logYAxisMin = ymin;
   
   if( isRendered() )
-    doJavaScript( m_jsgraph + ".setLogYAxisMin(" + std::to_string(ymin) + "); "
-                 + m_jsgraph + ".redraw()();" );
+    doJavaScript( chart_js_if_built( m_jsgraph,
+                                    ".setLogYAxisMin(" + std::to_string(ymin) + ");" )
+                 + chart_js_if_built( m_jsgraph, ".redraw();" ) );
 }//void setLogYAxisMin( const double ymin )
 
 
@@ -2344,19 +2773,176 @@ double D3SpectrumDisplayDiv::logYAxisMin() const
 
 void D3SpectrumDisplayDiv::saveChartToImg( const std::string &filename, const bool asPng )
 {
-  // For now we grab CSS rules dynamically in the JS, which is tedious and error-prone, but we could
-  //  use the following to get (some of) the rules from C++ land.
-  //string cssrules;
-  //for( const auto &p : m_cssRules )
-  //  cssrules += p.second->selector() + "{ " + p.second->declarations() + " }  ";
-  //cout << "CSS rules: " << cssrules << endl;
-  
-  LOAD_JAVASCRIPT(wApp, "src/D3SpectrumDisplayDiv.cpp", "D3SpectrumDisplayDiv", wtjsSvgToImgDownload);
-  
-  if( isRendered() )
-    doJavaScript( "Wt.WT.SvgToImgDownload(" + m_jsgraph + ",'" + filename + "', "
-                  + string(asPng ? "true" : "false") + ");" );
-}//void saveChartToPng( const std::string &name )
+  if( !isRendered() )
+    return;
+
+  const std::string format = asPng ? "png" : "svg";
+  const Wt::Core::observing_ptr<D3SpectrumDisplayDiv> self( this );  // (callbacks run in the session)
+  captureChartImage( format, 0, {}, {}, {},
+    [self, filename]( SpectrumChartImage::ImageResult image ){
+      if( self )
+        self->handleChartImageForDownload( filename, std::move( image ) );
+    } );
+}//void saveChartToImg( const std::string &name, const bool asPng )
+
+
+void D3SpectrumDisplayDiv::handleChartImageForDownload( const std::string &filename,
+                                                         SpectrumChartImage::ImageResult image )
+{
+  if( !image.ok() )
+  {
+    Wt::log("error") << "Saving the chart as an image failed: " << image.error;
+    return;
+  }
+
+  const std::string &mimeType = image.mime_type;
+  const std::string decoded = Wt::Utils::base64Decode( image.base64 );
+
+#if( !BUILD_FOR_WEB_DEPLOYMENT )
+  if( InterSpecApp::isPrimaryWindowInstance() )
+  {
+    const auto nativeHandler = InterSpecApp::nativeFileSaveHandler();
+    if( nativeHandler )
+    {
+      nativeHandler( decoded, filename );
+      return;
+    }
+  }
+#endif
+
+  const std::vector<unsigned char> data( decoded.begin(), decoded.end() );
+
+  if( !m_downloadResource )
+  {
+    m_downloadResource = new Wt::WMemoryResource();
+    addChild( std::unique_ptr<Wt::WMemoryResource>( m_downloadResource ) );
+  }
+
+  m_downloadResource->setMimeType( mimeType );
+  m_downloadResource->setData( data );
+  m_downloadResource->suggestFileName( Wt::WString::fromUTF8( filename ), Wt::ContentDisposition::Attachment );
+
+  doJavaScript( "window.open('" + m_downloadResource->url() + "', '_blank');" );
+
+  wApp->triggerUpdate();
+}//void handleChartImageForDownload(...)
+
+
+void D3SpectrumDisplayDiv::captureChartImage( const std::string &format, int maxLongestSide,
+                                               std::optional<std::pair<double,double>> energyRange,
+                                               std::optional<bool> yAxisLog,
+                                               std::optional<bool> backgroundSubtract,
+                                               SpectrumChartImage::ImageCallback callback )
+{
+  if( !callback )
+    throw std::runtime_error( "captureChartImage: callback must not be null" );
+
+  if( !isRendered() )
+    throw std::runtime_error( "captureChartImage: chart is not rendered" );
+
+  assert( !energyRange || (energyRange->first >= 0.0 && energyRange->second > energyRange->first) );
+
+  InterSpec * const viewer = InterSpec::instance();
+  ClientImageRasterizer * const rasterizer = viewer ? viewer->clientImageRasterizer() : nullptr;
+  if( !rasterizer )
+  {
+    SpectrumChartImage::ImageResult result;
+    result.error = "There is no InterSpec session to capture the chart in.";
+    callback( std::move( result ) );
+    return;
+  }
+
+  // The longest side, capped as for every browser-made image.
+  const int maxSide = (maxLongestSide > 0)
+                      ? std::min( maxLongestSide, ClientImageRasterizer::sm_max_side_px )
+                      : ClientImageRasterizer::sm_max_side_px;
+
+  // A single JS block that optionally zooms/changes y-scale/toggles background subtraction,
+  //  captures via requestAnimationFrame, restores, and then calls `reply` (provided by
+  //  ClientImageRasterizer, which also makes sure captures are not run concurrently, since they
+  //  temporarily change the chart).
+  const bool changeRange = energyRange.has_value();
+  const bool changeYScale = yAxisLog.has_value();
+  const bool changeBgSub = backgroundSubtract.has_value();
+
+  std::string js;
+  js += "var chart=" + m_jsgraph + ";";
+  js += "if(!chart){reply('','',0,0,'The spectrum chart is not available.');return;}";
+
+  if( changeRange )
+  {
+    js += "var savedDomain=chart.xScale.domain().slice();";
+    js += "chart.handleCancelAnimationZoom();";
+    js += "chart.setXAxisRange(" + std::to_string(energyRange->first) + "," + std::to_string(energyRange->second) + ",false,true);";
+  }
+
+  // Capture the persistent state to restore to from the C++-tracked members (NOT from a runtime
+  //  read of chart.options, which can be transiently wrong if another capture is mid-toggle).
+  const std::string restoreYScale = m_yAxisIsLog ? "log" : "lin";
+  const bool restoreBgSub = m_backgroundSubtract;
+
+  if( changeYScale )
+    js += std::string("chart.") + (*yAxisLog ? "setLogY" : "setLinearY") + "();";
+
+  if( changeBgSub )
+  {
+    // setBackgroundSubtract() triggers its own redraw; only has effect if a background is loaded.
+    js += "chart.setBackgroundSubtract(" + jsbool(*backgroundSubtract) + ");";
+  }
+
+  if( changeRange || changeYScale || changeBgSub )
+  {
+    js += "chart.redraw()();";
+    if( changeRange )
+      js += "chart.updateFeatureMarkers(-1);";
+  }
+
+  // Use requestAnimationFrame so the chart re-renders before we capture.  rAF does not fire at all
+  //  while the window is hidden/occluded/minimized, so race it against a timeout and take whichever
+  //  comes first - otherwise an unattended session simply never captures.  `started` keeps the body
+  //  to exactly one run, since the restore steps below are not idempotent.
+  js += "var started=false;var go=function(){if(started)return;started=true;";
+  js += "try{";
+  js += "Wt.WT.ChartToImageData(chart,'" + format + "'," + std::to_string(maxSide) + ","
+        + std::to_string(ClientImageRasterizer::sm_max_pixels) + ",function(b64,mime,w,h,err){";
+
+  // The restore is in a try, so `reply` is always called.
+  js += "try{";
+  if( changeRange )
+  {
+    // Restore original x-axis range
+    js += "chart.handleCancelAnimationZoom();";
+    js += "chart.setXAxisRange(savedDomain[0],savedDomain[1],false,true);";
+  }
+
+  if( changeYScale )
+  {
+    // Restore the persistent y-axis scale (member function triggers the actual axis change).
+    js += "chart.setYAxisType('" + restoreYScale + "');";
+  }
+
+  if( changeBgSub )
+  {
+    // Restore the persistent background-subtract state (member function triggers the redraw).
+    js += "chart.setBackgroundSubtract(" + jsbool(restoreBgSub) + ");";
+  }
+
+  if( changeRange || changeYScale || changeBgSub )
+  {
+    js += "chart.redraw()();";
+    if( changeRange )
+      js += "chart.updateFeatureMarkers(-1);";
+  }
+  js += "}catch(x){console.log('Restoring the chart after capture failed:',x);}";
+
+  js += "reply(b64,mime,w,h,err);";
+  js += "});";  // end ChartToImageData callback
+  js += "}catch(x){reply('','',0,0,'Browser error capturing the chart: '+x);}";
+  js += "};";   // end go()
+  js += "requestAnimationFrame(go);setTimeout(go,250);";
+
+  rasterizer->requestClientImage( std::move( js ), std::move( callback ) );
+}//void captureChartImage(...)
 
 
 void D3SpectrumDisplayDiv::setThumbnailMode()
@@ -2374,6 +2960,11 @@ void D3SpectrumDisplayDiv::setThumbnailMode()
 
   //Turn off the mouse-move numbers in lower-right corner
   js += m_jsgraph + ".setShowMouseStats(false);";
+
+  //Thumbnail/preview charts are not editable, so disable the ROI-extent drag affordance
+  //  (the drag handles that appear when hovering a ROI edge); otherwise it looks editable
+  //  but dragging does nothing on these preview charts.
+  js += m_jsgraph + ".setAllowDragRoiExtent(false);";
 
 
   // Make the x-axis (energy) text nice and small.
@@ -2472,10 +3063,9 @@ bool D3SpectrumDisplayDiv::yAxisScalersIsVisible() const
 }//void xAxisSliderChartIsVisible() const;
 
 
-void D3SpectrumDisplayDiv::chartShiftKeyDragCallback( double x0, double x1 )
+void D3SpectrumDisplayDiv::chartShiftKeyDragCallback( double x0, double x1, const std::string &spectrum_type )
 {
-  // cout << "chartShiftKeyDragCallback" << endl;
-  m_shiftKeyDragg.emit( x0, x1 );
+  m_shiftKeyDragg.emit( x0, x1, chart_spectrum_type(spectrum_type) );
 }//void D3SpectrumDisplayDiv::chartShiftKeyDragCallback(...)
 
 void D3SpectrumDisplayDiv::chartShiftAltKeyDragCallback( double x0, double x1 )
@@ -2501,15 +3091,15 @@ void D3SpectrumDisplayDiv::chartDoubleLeftClickCallback( double x, double y, con
   const bool altKey = (modifiers & 0x04);
   const bool metaKey = (modifiers & 0x08);
   
-  WFlags<Wt::KeyboardModifier> keymods = Wt::KeyboardModifier::NoModifier;
+  WFlags<Wt::KeyboardModifier> keymods = Wt::KeyboardModifier::None;
   if( shiftKey )
-    keymods |= Wt::KeyboardModifier::ShiftModifier;
+    keymods |= Wt::KeyboardModifier::Shift;
   if( ctrlKey )
-    keymods |= Wt::KeyboardModifier::ControlModifier;
+    keymods |= Wt::KeyboardModifier::Control;
   if( altKey )
-    keymods |= Wt::KeyboardModifier::AltModifier;
+    keymods |= Wt::KeyboardModifier::Alt;
   if( metaKey )
-    keymods |= Wt::KeyboardModifier::MetaModifier;
+    keymods |= Wt::KeyboardModifier::Meta;
   
   m_doubleLeftClick.emit( x, y, ref_line_name, keymods );
 }//void D3SpectrumDisplayDiv::chartDoubleLeftClickCallback(...)
@@ -2704,9 +3294,101 @@ void D3SpectrumDisplayDiv::performExistingRoiEdgeDragWork( double new_lower_ener
         }
       }//if( we should start from the peaks we last fit while dragging )
       
+      // Apply the FWHM-method fit preference from PeakFitDetPrefs.
+      //  Note that we deliberately do *not* apply `PeakFitDetPrefs::m_peak_skew_type` here:
+      //  that preference is the skew to give *new* peaks, while these peaks already exist and
+      //  may carry a skew the user explicitly chose (right-click "Skew Type", Peak Editor, ...).
+      //  Dragging a ROI edge is a refit, not a shape change - so skew type/coefficients ride in
+      //  on the peaks, which is also the only way skew reaches the fitter (neither
+      //  `refitPeaksThatShareROI` nor `fit_peaks_in_roi_LM` takes a skew argument; they use
+      //  `skew_type_from_prev_peaks(...)` on the input peaks).  This matches every other
+      //  refit-existing-peaks path (right-click Refit ROI, PeakEdit, PeakModel ROI-range edits).
+      Wt::WFlags<PeakFitLM::PeakFitLMOptions> refit_options( PeakFitLM::PeakFitLMOptions::MediumAmplitudeRefinementOnly );
+      PeakFitUtils::CoarseResolutionType dragDetType = PeakFitUtils::CoarseResolutionType::Unknown;
+
+      {
+        InterSpec *viewer = InterSpec::instance();
+
+        // Prefer the foreground's DRF/prefs - they are what the user has characterized - but if
+        //  the foreground doesnt provide them, and we are dragging a ROI on the background or
+        //  secondary spectrum, fall back to that spectrums own DRF/prefs.
+        shared_ptr<const SpecMeas> fore_meas = viewer
+          ? viewer->measurment( SpecUtils::SpectrumType::Foreground )
+          : nullptr;
+
+        // A chart other than the main one (e.g., the Make Detector Response peak editor) may be
+        //  showing a spectrum while nothing is displayed in the main one; use its own file then.
+        if( !fore_meas && m_peakModel )
+          fore_meas = m_peakModel->measurement( SpecUtils::SpectrumType::Foreground ).lock();
+        const shared_ptr<const SpecMeas> drag_meas
+          = (viewer && (spec_type != SpecUtils::SpectrumType::Foreground))
+            ? viewer->measurment( spec_type )
+            : nullptr;
+
+        detector = fore_meas ? fore_meas->detector() : nullptr;
+        if( !detector && drag_meas )
+          detector = drag_meas->detector();
+
+        shared_ptr<const PeakFitDetPrefs> prefs = fore_meas ? fore_meas->peakFitDetPrefs() : nullptr;
+        if( !prefs && drag_meas )
+          prefs = drag_meas->peakFitDetPrefs();
+        if( !prefs && detector )
+          prefs = detector->peakFitDetPrefs();
+        assert( prefs );
+
+        // Guessing the resolution type from the data must use the spectrum actually being
+        //  dragged, so pair `spectrum` with the SpecMeas it came from.
+        const shared_ptr<const SpecMeas> &meas = drag_meas ? drag_meas : fore_meas;
+        dragDetType = PeakFitUtils::effective_det_type( prefs, spectrum, meas );
+
+        if( prefs )
+        {
+          vector<shared_ptr<PeakDef>> mutable_peaks;
+          for( const auto &p : new_roi_initial_peaks )
+            mutable_peaks.push_back( make_shared<PeakDef>( *p ) );
+          apply_fwhm_method_to_peaks( mutable_peaks, detector, *prefs, refit_options );
+          new_roi_initial_peaks.clear();
+          for( const auto &p : mutable_peaks )
+            new_roi_initial_peaks.push_back( p );
+        }
+
+        if( !prefs || (prefs->m_fwhm_method == PeakFitDetPrefs::FwhmMethod::Normal) )
+          refit_options |= PeakFitLM::PeakFitLMOptions::MediumFwhmRefinementOnly;
+      }
+
       vector<shared_ptr<const PeakDef>> refitpeaks
-                  = refitPeaksThatShareROI( spectrum, detector, new_roi_initial_peaks, PeakFitLM::PeakFitLMOptions::MediumRefinementOnly );
-      
+                  = refitPeaksThatShareROI( spectrum, detector, new_roi_initial_peaks, dragDetType, refit_options );
+
+#if( PERFORM_DEVELOPER_CHECKS )
+      // Dragging a ROI edge must never *lose* the ROI's skew - see comment above.
+      //  A ROI has a single skew type, taken as the largest enum value over its peaks, so
+      //  compare that quantity between the peaks going in and the peaks coming out.  We only
+      //  flag a decrease: the chi2-fallback inside `refitPeaksThatShareROI_LM` may co-fit
+      //  neighboring peaks, which can legitimately promote the ROI to a higher skew type.
+      if( !refitpeaks.empty() )
+      {
+        auto roi_skew = []( const vector<shared_ptr<const PeakDef>> &peaks ) -> PeakDef::SkewType {
+          PeakDef::SkewType t = PeakDef::SkewType::NoSkew;
+          for( const shared_ptr<const PeakDef> &p : peaks )
+            t = std::max( t, p->skewType() );
+          return t;
+        };
+
+        const PeakDef::SkewType in_skew = roi_skew( new_roi_initial_peaks );
+        const PeakDef::SkewType out_skew = roi_skew( refitpeaks );
+        if( out_skew < in_skew )
+        {
+          log_developer_error( __func__, ("D3SpectrumDisplayDiv::performExistingRoiEdgeDragWork:"
+                                          " drag lost the skew of ROI ["
+                                          + std::to_string(new_lower_energy) + ", "
+                                          + std::to_string(new_upper_energy) + "] keV - was '"
+                                          + PeakDef::to_string(in_skew) + "', became '"
+                                          + PeakDef::to_string(out_skew) + "'").c_str() );
+          assert( 0 );
+        }//if( out_skew < in_skew )
+      }//if( !refitpeaks.empty() )
+#endif //PERFORM_DEVELOPER_CHECKS
+
       m_continuum_being_drug = continuum;
       m_last_being_drug_peaks = refitpeaks;
       m_last_drag_time = chrono::steady_clock::now();
@@ -2775,15 +3457,17 @@ void D3SpectrumDisplayDiv::performExistingRoiEdgeDragWork( double new_lower_ener
 
 void D3SpectrumDisplayDiv::dragCreateRoiCallback( double lower_energy, double upper_energy,
                                                     int nForcedPeaks, bool isfinal,
-                                                    double window_xpx, double window_ypx )
+                                                    double window_xpx, double window_ypx,
+                                                    SpecUtils::SpectrumType spec_type )
 {  
-  m_dragCreateRoi.emit( lower_energy, upper_energy, nForcedPeaks, isfinal, window_xpx, window_ypx );
+  m_dragCreateRoi.emit( lower_energy, upper_energy, nForcedPeaks, isfinal, window_xpx, window_ypx, spec_type );
 }//dragCreateRoiCallback(...)
 
 
 void D3SpectrumDisplayDiv::performDragCreateRoiWork( double lower_energy, double upper_energy,
                                                           int nForcedPeaks, bool isfinal,
-                                                          double window_xpx, double window_ypx )
+                                                          double window_xpx, double window_ypx,
+                                                          const SpecUtils::SpectrumType spec_type )
 {
   D3SpectrumDisplayDiv *spectrum = this;
   const bool allowAsync = true;
@@ -2805,51 +3489,70 @@ void D3SpectrumDisplayDiv::performDragCreateRoiWork( double lower_energy, double
   if( !viewer )
     return;
   
-  PeakModel *peakModel = spectrum->m_peakModel;
+  // Captured into the background fit worker below; co-owning the model (shared_ptr) keeps it alive for
+  //  the duration of the async fit even if the chart/model owner goes away mid-fit.
+  const std::shared_ptr<PeakModel> peakModel = spectrum->m_peakModel;
   std::shared_ptr<const SpecMeas> meas = viewer ? viewer->measurment(SpecUtils::SpectrumType::Foreground) : nullptr;
   std::shared_ptr<const DetectorPeakResponse> detector = meas ? meas->detector() : nullptr;
 
-  std::shared_ptr<const Measurement> foreground = spectrum->data();
-  
-  if( !foreground || !meas )
+  // The spectrum to fit in: the foreground, or the background or secondary (the user held B or S)
+  const bool forForeground = (spec_type == SpecUtils::SpectrumType::Foreground);
+  const std::shared_ptr<const SpecMeas> fit_meas = forForeground ? meas : viewer->measurment( spec_type );
+  std::shared_ptr<const Measurement> fit_data = forForeground ? spectrum->data()
+                     : ((spec_type == SpecUtils::SpectrumType::Background) ? m_background : m_secondary);
+
+  // Peaks being shown were for the other spectrum, so cant be reused
+  if( spec_type != m_last_being_added_type )
+    m_last_being_added_peaks.clear();
+  m_last_being_added_type = spec_type;
+
+  if( !fit_data || !meas || !fit_meas || !peakModel->peaks(spec_type) )
   {
     updateRoiBeingDragged( {} );
     m_last_being_added_peaks.clear();
     return;
   }
-  
-  // Lets determine if this is a HPGe spectrum or not - this is used for minimum width
-  //  we will consider fitting a peak for, as well as the maximum number of peaks we
-  //  will consider.
-  const bool isHPGe = PeakFitUtils::is_likely_high_res( viewer );
-  
+
+  // Prefer the foreground's DRF/prefs - they are what the user has characterized - falling back to
+  //  those of the spectrum being fit (as performExistingRoiEdgeDragWork does)
+  if( !detector )
+    detector = fit_meas->detector();
+  std::shared_ptr<const PeakFitDetPrefs> fitPrefs = meas->peakFitDetPrefs();
+  if( !fitPrefs )
+    fitPrefs = fit_meas->peakFitDetPrefs();
+  if( !fitPrefs && detector )
+    fitPrefs = detector->peakFitDetPrefs();
+  assert( fitPrefs );
+  const PeakFitUtils::CoarseResolutionType det_type
+    = PeakFitUtils::effective_det_type( fitPrefs, fit_data, fit_meas );
+
   std::vector<std::shared_ptr<const PeakDef>> prev_shown_peaks = m_last_being_added_peaks;
-  
-  auto fcnworker = [foreground,detector,lower_energy,upper_energy,nForcedPeaks,isfinal,window_xpx,window_ypx,app,spectrum,peakModel,isHPGe,prev_shown_peaks](){
+
+  auto fcnworker = [fit_data,detector,lower_energy,upper_energy,nForcedPeaks,isfinal,window_xpx,window_ypx,app,spectrum,peakModel,det_type,prev_shown_peaks,fitPrefs,spec_type](){
 
     const float erange = upper_energy - lower_energy;
     const float midenergy = 0.5f*(lower_energy + upper_energy);
-    
+
     try
     {
       //const auto start_cpu_time = SpecUtils::get_cpu_time();
       //const auto start_wall_time = SpecUtils::get_wall_time();
-      
+
       float min_sigma_width_kev, max_sigma_width_kev;
-      expected_peak_width_limits( midenergy, isHPGe, foreground, min_sigma_width_kev, max_sigma_width_kev );
+      expected_peak_width_limits( midenergy, det_type, fit_data, min_sigma_width_kev, max_sigma_width_kev );
       
       if( erange < min_sigma_width_kev )
         throw runtime_error( "to small range" );
       
       int nPeaks = 1;
-      const size_t start_channel = foreground->find_gamma_channel(lower_energy);
-      const size_t end_channel = foreground->find_gamma_channel(upper_energy);
+      const size_t start_channel = fit_data->find_gamma_channel(lower_energy);
+      const size_t end_channel = fit_data->find_gamma_channel(upper_energy);
       
       std::vector< std::tuple<float,float,float> > candidate_peaks;
-      secondDerivativePeakCanidates( foreground, isHPGe, start_channel, end_channel, candidate_peaks );
+      secondDerivativePeakCanidates( fit_data, fitPrefs, start_channel, end_channel, candidate_peaks );
       const size_t ncandidates = candidate_peaks.size();
-      
-      //const auto derivative_peaks = secondDerivativePeakCanidatesWithROI( foreground, isHPGe, start_channel, end_channel );
+
+      //const auto derivative_peaks = secondDerivativePeakCanidatesWithROI( fit_data, fitPrefs, start_channel, end_channel );
       //const size_t ncandidates = derivative_peaks.size();
       
       nPeaks = static_cast<int>( ncandidates );
@@ -2866,7 +3569,7 @@ void D3SpectrumDisplayDiv::performDragCreateRoiWork( double lower_energy, double
       if( nForcedPeaks > 0 && nForcedPeaks < 10 )
       {
         npeakstry.push_back( nForcedPeaks );
-      }else if( !isfinal || spectrum->m_last_being_added_peaks.empty() ) //if `isfinal`, and we have peaks already cached, dont refit peaks (avoids slight delay)
+      }else if( !isfinal || prev_shown_peaks.empty() ) //if `isfinal`, and we have peaks already cached, dont refit peaks (avoids slight delay). Wt4: use the prev_shown_peaks copy captured above, not the live spectrum->m_last_being_added_peaks, which this worker may read off the session thread (data race).
       {
         if( nPeaks > 1 && ncores > 1 )
           npeakstry.push_back( nPeaks - 1 );
@@ -2896,8 +3599,8 @@ void D3SpectrumDisplayDiv::performDragCreateRoiWork( double lower_energy, double
       
       //cout << "ncandidates=" << ncandidates << endl;
       
-      auto worker = [&chi2s, &results, &npeakstry, ncandidates, isHPGe,
-                     lower_energy, upper_energy, foreground, detector]( const size_t index ){
+      auto worker = [&chi2s, &results, &npeakstry, ncandidates,
+                     lower_energy, upper_energy, fit_data, detector, fitPrefs]( const size_t index ){
         std::vector<std::shared_ptr<PeakDef> > newpeaks;
         const auto method = (static_cast<size_t>(npeakstry[index])==ncandidates)
         ? MultiPeakInitialGuessMethod::FromDataInitialGuess
@@ -2920,7 +3623,7 @@ void D3SpectrumDisplayDiv::performDragCreateRoiWork( double lower_energy, double
         //This next function call duplicates a lot of work between threads - may
         //  be a place that can be optimized if it turns out to be needed.
         findPeaksInUserRange( lower_energy, upper_energy, npeakstry[index], method,
-                             foreground, detector, isHPGe, newpeaks, chi2s[index] );
+                             fit_data, detector, fitPrefs, newpeaks, chi2s[index] );
         
         
         //Note: InterSpec::findPeakFromControlDrag(...) adjusts Chi2 as:
@@ -2978,7 +3681,31 @@ void D3SpectrumDisplayDiv::performDragCreateRoiWork( double lower_energy, double
       
       if( (best_choice < 0) || results[best_choice].empty() )
         throw runtime_error( "Failed to fit for peaks." );
-      
+
+      // Apply fit preferences (FWHM method and skew) to the best-fit peaks
+      assert( fitPrefs );
+      if( fitPrefs )
+      {
+        Wt::WFlags<PeakFitLM::PeakFitLMOptions> prefs_options;
+        apply_fit_prefs_to_peaks( results[best_choice], fit_data, detector, *fitPrefs, prefs_options );
+
+        // Refit with the preferences applied
+        vector<shared_ptr<const PeakDef>> constPeaks;
+        for( const auto &p : results[best_choice] )
+          constPeaks.push_back( p );
+
+        prefs_options |= PeakFitLM::SmallAmplitudeRefinementOnly;
+        const vector<shared_ptr<const PeakDef>> refit
+          = refitPeaksThatShareROI( fit_data, detector, constPeaks, det_type, prefs_options );
+
+        if( !refit.empty() )
+        {
+          results[best_choice].clear();
+          for( const auto &p : refit )
+            results[best_choice].push_back( make_shared<PeakDef>( *p ) );
+        }
+      }//if( need to apply fit preferences )
+
       WApplication::UpdateLock lock( app );
       
       if( !lock )
@@ -3000,7 +3727,7 @@ void D3SpectrumDisplayDiv::performDragCreateRoiWork( double lower_energy, double
         if( results[best_choice].size() == 1 )
         {
           PeakSearchGuiUtils::assign_nuclide_from_reference_lines( *results[best_choice].front(),
-                                                                  peakModel, foreground, refwidget,
+                                                                  peakModel, fit_data, refwidget,
                                                                   colorFromRefLines, showingEscape );
         }else if( results[best_choice].size() > 1 )
         {
@@ -3009,7 +3736,7 @@ void D3SpectrumDisplayDiv::performDragCreateRoiWork( double lower_energy, double
             orig_peaks.push_back( p );
           
           const vector<shared_ptr<const PeakDef>> assigned
-            = PeakSearchGuiUtils::assign_srcs_from_ref_lines( foreground, orig_peaks, refwidget,
+            = PeakSearchGuiUtils::assign_srcs_from_ref_lines( fit_data, orig_peaks, refwidget,
                                                            colorFromRefLines, showingEscape, true );
           
           if( assigned.size() == results[best_choice].size() && (assigned != orig_peaks) )
@@ -3031,8 +3758,8 @@ void D3SpectrumDisplayDiv::performDragCreateRoiWork( double lower_energy, double
         UndoRedoManager::PeakModelChange peak_undo_creator;
         
         deque<shared_ptr<const PeakDef>> preaddpeaks, postaddpeaks;
-        if( peakModel->peaks() ) //should always be true, but JIC
-          preaddpeaks = *peakModel->peaks();
+        if( peakModel->peaks(spec_type) ) //should always be true, but JIC
+          preaddpeaks = *peakModel->peaks(spec_type);
         
         if( shown_peaks.empty() && (best_choice >= 0) )
         {
@@ -3040,10 +3767,20 @@ void D3SpectrumDisplayDiv::performDragCreateRoiWork( double lower_energy, double
             shown_peaks.push_back( p );
         }
         
-        peakModel->addPeaks( shown_peaks );
+        if( spec_type == SpecUtils::SpectrumType::Foreground )
+        {
+          peakModel->addPeaks( shown_peaks );
+        }else
+        {
+          // Background/secondary peaks are only set all at once
+          deque<shared_ptr<const PeakDef>> newpeaks = preaddpeaks;
+          newpeaks.insert( end(newpeaks), begin(shown_peaks), end(shown_peaks) );
+          std::sort( begin(newpeaks), end(newpeaks), &PeakDef::lessThanByMeanShrdPtr );
+          peakModel->setPeaks( newpeaks, spec_type );
+        }
           
-        if( peakModel->peaks() ) //should always be true, but JIC
-          postaddpeaks = *peakModel->peaks();
+        if( peakModel->peaks(spec_type) ) //should always be true, but JIC
+          postaddpeaks = *peakModel->peaks(spec_type);
         
         vector<shared_ptr<const PeakDef>> added_peaks;
         for( const auto &p : postaddpeaks )
@@ -3057,12 +3794,37 @@ void D3SpectrumDisplayDiv::performDragCreateRoiWork( double lower_energy, double
         //  select number of peaks.
         if( window_xpx >= 0 || window_ypx >= 0 )
         {
-          DeleteOnClosePopupMenu *menu = new DeleteOnClosePopupMenu( nullptr, PopupDivMenu::TransientMenu );
-          menu->aboutToHide().connect( menu, &DeleteOnClosePopupMenu::markForDelete );
+          // Wt4: own the menu via the spectrum widget (addChild) so it can't leak as an ownerless
+          //  global widget, and remove it (deferred, routed through the owner) when it hides.  The
+          //  old `new` + setHidden `delete this` both double-freed (wApp owns popups) and, per the
+          //  observed leak, often never fired.
+          //
+          //  `aboutToHide()` alone is not enough to bound this.  `WPopupMenu::done()` starts with
+          //  `if( isHidden() ) return;`, so the signal is skipped whenever the menu is already
+          //  hidden by the time an item is selected - always on mobile (PopupDivMenu::isHidden()
+          //  used to force `true` there) and, for the tap-outside dismissal, there is no server-side
+          //  signal at all.  So also drop any menu still hanging around from the previous drag.
+          if( spectrum->m_roiPeakCountMenu )
+            spectrum->removeChild( spectrum->m_roiPeakCountMenu.get() );
+
+          DeleteOnClosePopupMenu *menu = spectrum->addChild( std::make_unique<DeleteOnClosePopupMenu>() );
+          spectrum->m_roiPeakCountMenu = menu;
+          const string menuownerid = spectrum->id();
+          menu->aboutToHide().connect( menu, [menuownerid, menu](){
+            WServer::instance()->post( wApp->sessionId(), [menuownerid, menu](){
+              D3SpectrumDisplayDiv *owner = dynamic_cast<D3SpectrumDisplayDiv *>( wApp->domRoot() ? wApp->domRoot()->findById(menuownerid) : nullptr );
+              // Identity-check before removing: the owner also drops the previous menu when it puts
+              //  up a new one, so by the time this deferred task runs `menu` may already be gone and
+              //  a *replacement* may sit at the same address.  Without this, a late continuation
+              //  could destroy the menu the user is currently looking at.
+              if( owner && (owner->m_roiPeakCountMenu.get() == menu) )
+                owner->removeChild( menu );  // still the live menu; frees it exactly once
+            } );
+          } );
 
           PopupDivMenuItem *item = nullptr, *selecteditem = nullptr;
           
-          menu->setPositionScheme( Wt::Absolute );
+          menu->setPositionScheme( Wt::PositionScheme::Absolute );
           if( menu->isMobile() )
             item = menu->addPhoneBackItem( NULL );
           
@@ -3091,27 +3853,42 @@ void D3SpectrumDisplayDiv::performDragCreateRoiWork( double lower_energy, double
             }
             
             
-            item->triggered().connect( std::bind( [=](){
-              menu->setHidden( true );
-              
+            item->triggered().connect( item, [=](){
+              // Deliberately no `menu->setHidden(true)` here: `WMenu::select()` emits triggered()
+              //  *before* itemSelected() reaches `WPopupMenu::done()`, so hiding now would make
+              //  done() take its `if( isHidden() ) return;` early-out and skip aboutToHide() - which
+              //  is what tears this menu down.  done() hides it for us on desktop; on mobile
+              //  PopupDivMenu::insertMenuItem wires triggered() -> mobileHideMenuAndParents.
               if( i == npeakstry[best_choice] )
               {
                 //m_peakModel->addPeaks( shown_peaks );
                 return;
               }
-              
+
               try
               {
-                peakModel->removePeaks( added_peaks );
+                if( spec_type == SpecUtils::SpectrumType::Foreground )
+                {
+                  peakModel->removePeaks( added_peaks );
+                }else if( peakModel->peaks(spec_type) )
+                {
+                  deque<shared_ptr<const PeakDef>> kept;
+                  for( const auto &p : *peakModel->peaks(spec_type) )
+                  {
+                    if( !std::count( begin(added_peaks), end(added_peaks), p ) )
+                      kept.push_back( p );
+                  }
+                  peakModel->setPeaks( kept, spec_type );
+                }
               }catch(std::exception &e)
               {
                 cerr << "Unexpected error removing peaks - must not be a valid peak any more...: "
                      << e.what() << endl;
               }
-                
+
               if( i > 0 )
-                spectrum->dragCreateRoiCallback( lower_energy, upper_energy, static_cast<int>(i), true, window_xpx, window_ypx );
-            }) );
+                spectrum->dragCreateRoiCallback( lower_energy, upper_energy, static_cast<int>(i), true, window_xpx, window_ypx, spec_type );
+            } );
           }//for( size_t i = 0; i < (shown_peaks.size() + 3); ++i )
           
           if( selecteditem )
@@ -3128,7 +3905,7 @@ void D3SpectrumDisplayDiv::performDragCreateRoiWork( double lower_energy, double
             //menu->popup( WPoint(200,200) );
           }
         }
-      }else
+      }else if( spectrum->m_last_being_added_type == spec_type ) // (not if B/S retargeted the drag meanwhile)
       {
         spectrum->m_last_being_added_peaks.clear();
         spectrum->m_last_being_added_peaks.insert( end(spectrum->m_last_being_added_peaks),
@@ -3150,13 +3927,16 @@ void D3SpectrumDisplayDiv::performDragCreateRoiWork( double lower_energy, double
       cerr << "D3SpectrumDisplayDiv::dragCreateRoiCallback: caught exception  " << e.what() << endl;
       
       // If the user hasnt dragged at least 1 keV, dont try to fit things
-      if( (lower_energy + 1.0) < upper_energy )
+      if( spectrum->m_last_being_added_type != spec_type )
+      {
+        // B/S retargeted the drag meanwhile
+      }else if( (lower_energy + 1.0) < upper_energy )
       {
         try
         {
           PeakDef tmppeak(midenergy, 0.5*erange, 0);
           std::shared_ptr<PeakContinuum> cont = tmppeak.continuum();
-          cont->calc_linear_continuum_eqn( foreground, midenergy, lower_energy, upper_energy, 2, 2 );
+          cont->calc_linear_continuum_eqn( fit_data, midenergy, lower_energy, upper_energy, 2, 2 );
           
           spectrum->m_last_being_added_peaks.clear();
           spectrum->m_last_being_added_peaks.push_back( make_shared<const PeakDef>(tmppeak) );
@@ -3179,7 +3959,7 @@ void D3SpectrumDisplayDiv::performDragCreateRoiWork( double lower_energy, double
   if( allowAsync )
   {
     //Wt::WServer::instance()->post( wApp->sessionId(), fcnworker );
-    WServer::instance()->ioService().boost::asio::io_service::post( fcnworker );
+    boost::asio::post( WServer::instance()->ioService(), fcnworker );
   }else
   {
     fcnworker();

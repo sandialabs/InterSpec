@@ -15,7 +15,7 @@
   <message id="dsfs-all-peaks-cb">所有峰</message>
   
   <message id="md-det-diam">探测器直径</message>
-  <message id="md-eff-type">效率类型</message>
+  <message id="md-det-setback">Det. 后退距离</message>
   <message id="md-eqn-in-kev">方程单位keV</message>
   <message id="md-eqn-in-mev">方程单位MeV</message>
   <message id="md-geom-intrinsic-eff">本征效率</message>
@@ -30,7 +30,7 @@
     更改检测距离以按1/r²缩放。<br />
     <br />
     固定几何：当表征数据几何和距离与测量匹配时，
-    并且您将想要计算源的总活度（例如Marinelli烧杯）。\n
+    并且您将想要计算源的总活度（例如Marinelli烧杯）。<br />
     <br />
     固定每cm²：类似于总活度，但当刻度数据和测量
     用于表面污染时，每平方厘米给出值。<br />
@@ -39,7 +39,6 @@
     <br />
     固定每克：类似于每cm²，但对于每克源。
   </message>
-  <message id="md-fwhm-eqn-form-label">FWHM方程</message>
   <message id="md-fwhm-gadras">Gadras方程</message>
   <message id="md-sqrt-series">平方根幂级数</message>
   <message id="md-atten-for-air-cb">空气衰减</message>
@@ -50,9 +49,6 @@
     这在较低能量或较大刻度距离下影响更大。
   </message>
   <message id="md-show-fwhm-markers">显示FWHM点</message>
-  <message id="md-display-energy-lower-label">显示能量，下限：</message>
-  <message id="md-display-energy-upper-label">上限：</message>
-  <message id="md-mi-chart-phone">图表/选项</message>
   <message id="md-mi-peaks-phone">要使用的峰</message>
   <message id="md-export-btn">存储/导出...</message>
   <message id="md-export-window-title">存储/导出DRF</message>
@@ -94,8 +90,7 @@
   <message id="md-saved-to-db">已将'{1}'保存到内部数据库。</message>
   <message id="md-peak-counts">{1} {2} keV，峰{3}计数</message>
   <message id="md-peak-no-nuc">无关联核素，{1} keV，峰{2}计数</message>
-  <message id="md-err-det-diam-invalid">探测器直径无效 - 假设为2.54厘米。</message>
-  <message id="md-err-some-src">某些源有错误。</message>
+  
   <message id="md-n-fit-pars">{1}拟合参数</message>
   <message id="md-html-eff-table-caption">全能检测效率（总伽马的%）</message>
   <message id="md-html-Intrinsic">本征</message>

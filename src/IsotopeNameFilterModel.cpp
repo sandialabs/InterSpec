@@ -27,14 +27,14 @@
 #include <vector>
 #include <algorithm>
 
-#include <boost/any.hpp>
+#include <Wt/WAny.h>
 
-#include <Wt/WString>
-#include <Wt/WLineEdit>
-#include <Wt/WApplication>
-#include <Wt/WSuggestionPopup>
-#include <Wt/WAbstractItemModel>
-#include <Wt/WJavaScriptPreamble>
+#include <Wt/WString.h>
+#include <Wt/WLineEdit.h>
+#include <Wt/WApplication.h>
+#include <Wt/WSuggestionPopup.h>
+#include <Wt/WAbstractItemModel.h>
+#include <Wt/WJavaScriptPreamble.h>
 
 #include "InterSpec/PeakDef.h"
 #include "SpecUtils/StringAlgo.h"
@@ -72,8 +72,8 @@ namespace
   
 }//namespace
 
-IsotopeNameFilterModel::IsotopeNameFilterModel( WObject *parent )
-  : WAbstractItemModel( parent ),
+IsotopeNameFilterModel::IsotopeNameFilterModel()
+  : WAbstractItemModel(),
     m_minHalfLife( 0.0 ),
     m_includeXray( true ),
     m_includeEscape( true ),
@@ -155,7 +155,7 @@ int IsotopeNameFilterModel::columnCount( const Wt::WModelIndex &parent ) const
 }
 
 
-boost::any IsotopeNameFilterModel::data( const Wt::WModelIndex &index, int role ) const
+Wt::cpp17::any IsotopeNameFilterModel::data( const Wt::WModelIndex &index, Wt::ItemDataRole role ) const
 {
   const int row = index.row();
   const int column = index.column();
@@ -167,7 +167,7 @@ boost::any IsotopeNameFilterModel::data( const Wt::WModelIndex &index, int role 
   const int nrows = nnuc + nel + nrctn + ncustom;
 
   if( row<0 || row>=nrows || column!=0 )
-    return boost::any();
+    return Wt::cpp17::any();
 
 //we could customize tool tip or display roles here to give more information...
 //  if( role == Wt::ToolTipRole )
@@ -176,23 +176,23 @@ boost::any IsotopeNameFilterModel::data( const Wt::WModelIndex &index, int role 
   if( row < nel )
   {
     const SandiaDecay::Element *el = m_candidatesElements[row];
-    return boost::any( WString( el->symbol ) );
+    return Wt::cpp17::any( WString( el->symbol ) );
   }else if( row < (nel+nnuc) )
   {
     const int nucnum = row - nel;
     const SandiaDecay::Nuclide *nuc = m_candidatesNuclides[nucnum];
-    return boost::any( WString( m_typePrefix + nuc->symbol ) );
+    return Wt::cpp17::any( WString( m_typePrefix + nuc->symbol ) );
   }else if( row < (nel+nnuc+nrctn) )
   {
     const int rctnum = row - nel - nnuc;
     const ReactionGamma::Reaction *rctn = m_candidatesReactions[rctnum];
-    return boost::any( WString( m_typePrefix + rctn->name() ) );
+    return Wt::cpp17::any( WString( m_typePrefix + rctn->name() ) );
   }else
   {
-    return boost::any( m_customSuggests[row-nel-nnuc-nrctn] );
+    return Wt::cpp17::any( m_customSuggests[row-nel-nnuc-nrctn] );
   }
   
-}//boost::any IsotopeNameFilterModel::data( const Wt::WModelIndex &index, int role = Wt::DisplayRole ) const
+}//Wt::cpp17::any IsotopeNameFilterModel::data( const Wt::WModelIndex &index, Wt::ItemDataRole role = Wt::ItemDataRole::Display ) const
 
 
 int IsotopeNameFilterModel::determineAndRemoveIsoLevel( std::string &label )
@@ -354,6 +354,10 @@ void IsotopeNameFilterModel::filter( const Wt::WString &text )
       
     case PeakDef::XrayGamma:
       m_typePrefix = (m_includeXray ? "xray " : "");
+    break;
+
+    case PeakDef::SumPeak:   //gammaTypeFromUserInput(...) does not return this
+      m_typePrefix = "";
     break;
   }//switch( srctype )
   
@@ -831,8 +835,7 @@ void IsotopeNameFilterModel::setQuickTypeFixHackjs( Wt::WSuggestionPopup *popup 
     var addTryCatch = function( elid ){
       var dofix = function(elid){
         var el = Wt.WT.getElement(elid);
-        var self = el ? jQuery.data(el, 'obj') : null;
-        if( !self ) self = el ? el.wtObj : null;; //Wt 3.7.1
+        var self = el ? el.wtObj : null;
         if( !self ){ //Apparently not immediately available even though m_nuclideSuggest
                      //  should be in the DOM by the time this JS gets executed.
           setTimeout( function(){dofix(elid);}, 500 );
@@ -859,8 +862,7 @@ WT_DECLARE_WT_MEMBER(SetupEnterKeyMatchFix, Wt::JavaScriptFunction, "SetupEnterK
     var doSetup = function( popupElId, editElId ){
       var popupEl = Wt.WT.getElement( popupElId );
       var editEl = Wt.WT.getElement( editElId );
-      var popupObj = popupEl ? jQuery.data( popupEl, 'obj' ) : null;
-      if( !popupObj ) popupObj = popupEl ? popupEl.wtObj : null; //Wt 3.7.1
+      var popupObj = popupEl ? popupEl.wtObj : null;
       
       if( !popupObj || !editEl ){
         setTimeout( function(){ doSetup( popupElId, editElId ); }, 100 );
@@ -1285,12 +1287,9 @@ WT_DECLARE_WT_MEMBER(SetupEnterKeyMatchFix, Wt::JavaScriptFunction, "SetupEnterK
                 hidePopup();
                 setTimeout( hidePopup, 50 );
               }
-            }else if( currentText && allSuggestions.length === 0 ){
+            }else{
+              // Either currentText is empty, or there are no suggestions matching
               hidePopup();
-              editElement.value = currentText;
-              if( editElement.selectionStart !== undefined ){
-                editElement.selectionStart = editElement.selectionEnd = currentText.length;
-              }
               if( editElement.dispatchEvent ){
                 var changeEvent = document.createEvent( 'HTMLEvents' );
                 changeEvent.initEvent( 'change', true, true );

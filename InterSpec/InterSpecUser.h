@@ -28,16 +28,37 @@
 #include <chrono>
 #include <string>
 #include <vector>
+#include <utility>
 
-#include <boost/any.hpp>
+#include <Wt/WAny.h>
 #include <boost/date_time.hpp>
 
-#include <Wt/Dbo/Dbo>
-//#include <Wt/Dbo/weak_ptr>  //usable with Wt 3.3.1, but not currently using
-#include <Wt/Dbo/SqlTraits>
-#include <Wt/Dbo/collection>
-#include <Wt/Dbo/WtSqlTraits>
+#include <Wt/Dbo/Dbo.h>
+//#include <Wt/Dbo/weak_ptr.h>  //usable with Wt 3.3.1, but not currently using
+#include <Wt/Dbo/SqlTraits.h>
+#include <Wt/Dbo/collection.h>
+#include <Wt/Dbo/WtSqlTraits.h>
 
+// Wt 4 removed built-in Dbo sql_value_traits for boost::posix_time types.
+// Wt4_TODO: Migrate time fields to std::chrono and remove these traits.
+namespace Wt { namespace Dbo {
+template<>
+struct sql_value_traits<boost::posix_time::ptime, void>
+{
+  static const bool specialized = true;
+  static std::string type( SqlConnection *conn, int size );
+  static void bind( const boost::posix_time::ptime &v, SqlStatement *statement, int column, int size );
+  static bool read( boost::posix_time::ptime &v, SqlStatement *statement, int column, int size );
+};
+template<>
+struct sql_value_traits<boost::posix_time::time_duration, void>
+{
+  static const bool specialized = true;
+  static std::string type( SqlConnection *conn, int size );
+  static void bind( const boost::posix_time::time_duration &v, SqlStatement *statement, int column, int size );
+  static bool read( boost::posix_time::time_duration &v, SqlStatement *statement, int column, int size );
+};
+} } // namespace Wt::Dbo
 
 class SpecMeas;
 class InterSpec;
@@ -67,40 +88,56 @@ class InterSpecUser;
  Tracking user stats and preferences is pretty straight-forward via the `InterSpecUser` and
  `UserOption` structs.
  
- Tracking user-saved states, and files users opened, but didn't explicitly save, purports to use the
- following model (although testing of details is still ongoing, as of 20241028).
- - The user can explicitly save state  (via "Store As..." menu item).  This saves the opened foreground,
+ Tracking user-saved states, and files users opened but didn't explicitly save, uses the following model:
+ - The user can explicitly save state (via "Store As..." menu item).  This saves the opened foreground,
  background, and secondary spectrum, as well as any of their fit peaks, the Activity/Shielding source
- model, energy calibration, and Rel. Eff. tool states.  It also store current user options, spectrum energy \
- range and some other things.  The user gets to name the state, and add a description.
- - Once a state is saved, the user can save over it (via the "Store" menu item), and the stored state in
- the database will just be updated to current values.
- - If in a saved state, users can also create a "tag" state, which creates a immutable tag in the database,
+ model, energy calibration, and Rel. Eff. tool states.  It also stores displayed sample numbers, current
+ user options, spectrum energy range and some other things.  The user gets to name the state, and add a
+ description.  The user may also choose to save other spectrum files that are open, but not displayed
+ (`UserState::otherFiles`); loading the state brings these back into memory, without displaying them.
+ - The app is then "connected" to that state: every file of the state (foreground, background, secondary,
+ and other files) holds the state's id (`SpecMeas::dbStateId()`), regardless of which of its samples are
+ displayed.  Whenever one of these files is the foreground, the app is connected; if the user switches to
+ another foreground file, and later back to one of the state's files, they are again connected.
+ - The files of the connected state are those open files holding its id; saving the state, or any of its
+ children (tag, auto-saved work, end-of-session), saves the displayed files plus the state's other open files.
+ A file of the state that the user removed from the file manager is no longer part of it, once the state is
+ next stored; a file of the state that isnt open for any other reason (e.g., it failed to load) keeps its
+ stored copy.
+ - While connected, the user can save over the state (via the "Store" menu item), which updates the
+ stored state in the database to current values (including the currently displayed sample numbers).
+ - While connected, users can also create a "tag" state, which creates a immutable tag in the database,
  that wont be modified.  If the user loads a tag state, makes changes, and saves them, it will save the
- overall state, and the tag will not be modified.  When user looks to open previous stored states, the tagged
- states will be listed under the parent state.
- - If in a saved state, the user can also create a whole new saved state (via "Store As..." menu item) that
- will be totally independent of the original then.
- - If in a saved state, where additional changes have been made, and the user changes foreground file, or
- ends their session, then a `UserState::UserStateType::kUserStateAutoSavedWork` state
- will be saved, that the user can pick back up from, if they choose.
- - If not in a saved state, and the user changes foreground, or ends a session, the spectrum files will
- be updated in the database, to include their current changes (if the "AutoSaveSpectraToDb" user preference
- is true).
+ overall (parent) state, and the tag will not be modified.  When user looks to open previous stored states,
+ the tagged states will be listed under the parent state.
+ - While connected, the user can also create a whole new saved state (via "Store As..." menu item) that
+ will be totally independent of the original; the app is then connected to the new state.
+ - Every state exclusively owns the `UserFileInDb` rows it references; only saving that state writes to
+ them, and only removing that state deletes them (see `UserFileInDb::isOwnedByState`).
+ - If connected, and additional changes have been made, and the user changes foreground file, loads
+ another state, or ends their session, then a `UserState::UserStateType::kUserStateAutoSavedWork`
+ child state is saved (replacing any previous one), that the user can pick back up from, if they choose.
+ Explicitly storing the state removes this auto-saved child, so an auto-saved child is always newer than
+ its parent state.
+ - If not connected, and the user changes foreground, or ends a session, the spectrum files will be updated
+ in the database (as rows not part of any state), to include their current changes (if the
+ "AutoSaveSpectraToDb" user preference is true).
  - If user loads a spectrum file, the database is checked to see if it is part of a user-saved state, or a spectrum
  file that was loaded previously, but not explicitly saved.  If found, it will be presented to user to pick up from
  where they left off.
+ - Loading a state never modifies the database.  Loading a child state (tag, auto-saved work, or
+ end-of-session) shows its contents, but connects to its top-level user-saved parent state.
  - When a users session is over, and if the "AutoSaveSpectraToDb" user preference is true, a
  `UserState::UserStateType::kEndOfSessionTemp` state is saved - which will either not a have a
- parent if not in a user-saved state, or may have a user saved state as a parent.  This state will be auto-loaded
- next-time the user starts the app.
+ parent if not connected to a user-saved state, or will have the connected user saved state as a parent.
+ This state will be auto-loaded next-time the user starts the app.
  */
 
 
 //The database this InterSpec is using; if higher than database registry, will
 //  automatically update tables at next execution
 //  See DataBaseVersionUpgrade.cpp/.h
-#define DB_SCHEMA_VERSION 12
+#define DB_SCHEMA_VERSION 16
 
 
 namespace Wt
@@ -197,7 +234,7 @@ public:
   std::string m_value;
   
   //value(): throws runtime_error if m_name or m_value is empty;
-  boost::any value() const;
+  Wt::cpp17::any value() const;
   
   template<class Action>
   void persist( Action &a )
@@ -208,6 +245,20 @@ public:
     Wt::Dbo::belongsTo( a, m_user, "InterSpecUser", Wt::Dbo::OnDeleteCascade );
   }//void persist( Action &a )
 };//class UserOption
+
+
+/** The kind of device a session is on (from InterSpecApp::isPhone / isTablet).
+
+ At namespace scope (rather than in InterSpecUser), with a fixed underlying type, so other headers can declare
+ it (`enum class InterSpecDeviceType : int;`) without including this one.  The values are stored in the
+ database (InterSpecUser's "deviceType" column), so must not change.
+ */
+enum class InterSpecDeviceType : int
+{
+  Desktop = 0,
+  Phone = 1,
+  Tablet = 2
+};
 
 
 /** The user information in the database.
@@ -224,12 +275,7 @@ class InterSpecUser
   //  the main gui thread or when you have a active DataBaseUtils::DbTransaction
   //  in order to avoid potential multithreading issue.
 public:
-  enum DeviceType
-  {
-    Desktop = 0x0,
-    PhoneDevice = 0x1,
-    TabletDevice = 0x2
-  };
+  using DeviceType = InterSpecDeviceType;
 
   /** The file name of the default preferences XML file.  File name is relative
       to InterSpec::dataDirectory(), and has a default value of
@@ -247,10 +293,21 @@ public:
   //InterSpecUser(): constructor for a new user.  No preferences will be
   //  associated for this user.
   InterSpecUser( const std::string &username, DeviceType type );
+
+  /** The user to use for `userName`: before database schema 16, InterSpec gave phones and tablets their
+   own user ("<userName>_phone", "<userName>_tablet"); the database upgrade merges those
+   into "<userName>" on non-web builds (see DataBaseVersionUpgrade), but if that has not happened (e.g.,
+   it failed), this returns the most recently used of them, so the user carries on where they were.
+   Returns a null pointer if there is no such user.  Must be called within a transaction.
+   */
+  static Wt::Dbo::ptr<InterSpecUser> findForLogin( Wt::Dbo::Session &session, const std::string &userName );
   
   const std::string &userName() const;
   
-  int deviceType() const;
+  /** The device the user was made on, on web deployments; on other builds Desktop since schema 16, as a user
+   is for every device.  Only used to recognize the per-device users older versions made.
+   */
+  DeviceType deviceType() const;
   
   /** The number of new InterSpec sessions that has been created for this user. */
   int accessCount() const;
@@ -330,7 +387,7 @@ protected:
   
     
   std::string m_userName;
-  int m_deviceType;
+  int m_deviceType;  //an InterSpecDeviceType, as stored in the database
   int m_accessCount;
   int m_spectraFilesOpened;
   boost::posix_time::ptime m_firstAccessUTC;
@@ -367,14 +424,25 @@ public:
   const static int sm_maxUuidLength = 40;
   const static int sm_maxSessionIdLength = 32;
 
+  /** The `sessionID` given to a spectrum file imported from a package as one that is not part of a saved
+   state (see UserStatePackage), instead of an app sessions id (which never has a '-').  Such a row holds
+   work brought in from elsewhere, so it is only written when it is the row the user opened: it is never
+   picked as a files stand-alone entry to write to, when work on a saved states copy of that file is saved
+   (see SpectraFileHeader::writableDbEntry).
+   */
+  static const char * const sm_importedSessionId;
+
 public:
   UserFileInDb();
   
   Wt::Dbo::ptr<InterSpecUser> user;
-  
-  /** TODO: (20241028) After v1.0.13 release, add a link to UserState, so lifetime can be more-better managed. */
-  //Wt::Dbo::ptr<UserState> state;
-  
+
+  /** The state this row is one of the "other" files of: a file that was open, but not displayed, when the
+   state was saved (see `UserState::otherFiles`).  Null for every other row, including a states displayed
+   foreground/background/secondary files, which the state refers to by id.
+   */
+  Wt::Dbo::ptr<UserState> otherFileOfState;
+
   std::string uuid;
   std::string filename;
   std::string description;
@@ -407,14 +475,34 @@ public:
   
   Wt::Dbo::collection<Wt::Dbo::ptr<ShieldingSourceModel> > modelsUsedWith;
   
-  //makeDeepCopyOfFileInDatabase(...): creates a new UserFileInDb object
-  //  in the database, including a new UserFileInDbData entry, as well as a any
-  //  ShieldingSourceModels.
-  static Wt::Dbo::ptr<UserFileInDb> makeDeepCopyOfFileInDatabase(
-                                            Wt::Dbo::ptr<UserFileInDb> orig,
-                                            DataBaseUtils::DbSession &session,
-                                            bool isSaveState );
-  
+  /** Returns the number of `UserState` rows, other than `excludeStateId`, whose foreground, background,
+   secondary foreground, or one of whose other (not displayed) files, is the `UserFileInDb` with id `fileId`.
+
+   Must be called within an active transaction.
+   */
+  static size_t numStatesUsingFile( Wt::Dbo::Session &session,
+                                    const long long int fileId,
+                                    const long long int excludeStateId = -1 );
+
+  /** Returns true if `file` belongs to a saved state (i.e., it is marked `isPartOfSaveState`, has a
+   `snapshotParent`, is the `snapshotParent` of other rows, or is referenced by any `UserState`).
+
+   Only saving that state may write to such a row, and only removing that state may delete it; the generic
+   spectrum-file auto-saving (#SpectraFileHeader::saveToDatabase) must never modify or delete it.
+
+   Must be called within an active transaction.
+   */
+  static bool isOwnedByState( const Wt::Dbo::ptr<UserFileInDb> &file, Wt::Dbo::Session &session );
+
+  /** Fills out the descriptive fields of this entry from `meas` (UUID, filename, sample and detector info,
+   live/real time, counts, start time), and marks it as being part of a saved state.
+
+   Leaves `uploadTime` alone if it is already valid.
+   */
+  void setInfoForSaveState( const SpecMeas &meas,
+                            const Wt::Dbo::ptr<InterSpecUser> &owner,
+                            const std::string &sessionId );
+
   
   template<class Action>
   void persist( Action &a )
@@ -423,7 +511,10 @@ public:
     
     Wt::Dbo::belongsTo( a, snapshotParent, "SnapshotParent", Wt::Dbo::OnDeleteCascade );
     Wt::Dbo::hasMany( a, snapshots, Wt::Dbo::ManyToOne, "SnapshotParent" );
-    
+
+    // Added in DB_SCHEMA_VERSION 16
+    Wt::Dbo::belongsTo( a, otherFileOfState, "OtherFileOfState", Wt::Dbo::OnDeleteCascade );
+
     Wt::Dbo::hasMany( a, filedata, Wt::Dbo::ManyToOne, "UserFileInDb" );
 //    Wt::Dbo::hasOne( a, filedata, "UserFileInDb" );
     Wt::Dbo::hasMany( a, modelsUsedWith,
@@ -486,11 +577,17 @@ public:
 class FileToLargeForDbException : public std::exception
 {
 public:
-  const std::string m_msg;
+  // Note: declared before `m_msg`, so they are initialized before it (it is made from them).
   const size_t m_saveSize, m_limit;
 
-  FileToLargeForDbException( const size_t saveSize, const size_t limit );
-  
+  /** The name of the file that was too large; may be empty. */
+  const std::string m_filename;
+
+  const std::string m_msg;
+
+  FileToLargeForDbException( const size_t saveSize, const size_t limit,
+                             const std::string &filename = std::string() );
+
   virtual const char* what() const noexcept
   {
     return m_msg.c_str();
@@ -663,10 +760,11 @@ struct UserState
     
     kUndefinedStateType,
     
-    /** State automatically saved when the user loads a different foreground file, or exits.
-     It is treated kinda as a tag - e.g., `UserState::snapshotTagParent` will point back to
-     the original user-saved state - but will be overridden next time user opens the state, and then
-     changes state.
+    /** State automatically saved, when connected to a user-saved state with unsaved changes, and the user
+     loads a different foreground file, loads a different state, or exits.
+     It is treated kinda as a tag - e.g., `UserState::snapshotTagParent` will point back to the original
+     user-saved state - but there is at most one of these per user-saved state: it is replaced the next time
+     work is auto-saved, and removed when the user explicitly stores the parent state.
      */
     kUserStateAutoSavedWork
   };//enum UserStateType
@@ -744,17 +842,32 @@ struct UserState
 #if( USE_LLM_INTERFACE )
   , kShowingLlmAssistant    = 0x200000
 #endif //USE_LLM_INTERFACE
+  , kShowingDecayBatch      = 0x400000
   };//enum ShownDisplayFeatures
   
   //UserState(): default constructor, initializes values to reasonable defaults
   UserState();
   
-  /** Removes a state, and all of its tags and associated files, from the database.
-   
+  /** A state may hold at most this many other (not displayed) files (see #otherFiles) - or rather, at most
+   `3 + sm_maxOtherFiles` files in all, counting its displayed ones.
+   */
+  static constexpr size_t sm_maxOtherFiles = 100;
+
+  /** Removes a state, and all of its tags and associated files (including its other files), from the
+   database.
+
+   Files that are (erroneously) also referenced by another state are not removed.
+
    Throws exception on error.
    */
   static void removeFromDatabase( Wt::Dbo::ptr<UserState> state,
                                  DataBaseUtils::DbSession &session );
+
+  /** Appends an event to a `provenance` value (a JSON array of objects): `{"event": event, "utc": <now>,
+   <details>...}`.  A `provenance` that is not a JSON array is kept, as the "previous" value of the event.
+   */
+  static void addProvenanceEvent( std::string &provenance, const std::string &event,
+                                  const std::vector<std::pair<std::string,std::string>> &details );
   
   Wt::Dbo::ptr<InterSpecUser> user;
     
@@ -777,7 +890,18 @@ struct UserState
   int backgroundId;
   int secondForegroundId;
   int shieldSourceModelId;
-  std::string otherSpectraCsvIds; //!< TODO: This doesnt look to be used; should add option to save all other open files to the database when saving a state; noting which are part of saved app states or not
+
+  /** Never written, or used; the other files of a state are #otherFiles.  Still mapped to the database, as
+   the (not null) column exists in all databases.
+   */
+  std::string otherSpectraCsvIds;
+
+  /** The spectrum files that were open, but not displayed, when the state was saved; loading the state puts
+   them back into memory (but does not display them).  Each belongs to only this state (see
+   `UserFileInDb::otherFileOfState`).  Added in DB_SCHEMA_VERSION 16.
+   */
+  Wt::Dbo::collection< Wt::Dbo::ptr<UserFileInDb> > otherFiles;
+
   std::string foregroundSampleNumsCsvIds;
   std::string secondForegroundSampleNumsCsvIds;
   std::string backgroundSampleNumsCsvIds;
@@ -807,10 +931,11 @@ struct UserState
   std::string fluxToolUri;
   std::string detectionSensitivityToolUri;
   std::string simpleMdaUri;
-  
+  std::string decayBatchUri;
+
   int showingMarkers;        //bitwise or of FeatureMarkers (not implemented yet)
   int disabledNotifications; //bitwise or of (0x1<<WarningWidget::WarningMsgLevel)
-  int showingPeakLabels;     //bitwise or of PeakLabels
+  int showingPeakLabels;     //bitwise or of (1 << PeakLabelType)
   int showingWindows;        //(not implemented yet)
   
   std::string userOptionsJson;
@@ -818,6 +943,12 @@ struct UserState
   // Note: we are including the whole color theme definition here, and not a link to the theme in
   //   the database.  
   std::string colorThemeJson;
+
+  /** Where this state came from, if not made in this database: a JSON array of events, oldest first (e.g.,
+   imported from a package, or merged in from another user by the schema 16 upgrade); see
+   #addProvenanceEvent.  Empty for states made here.  Not shown to the user; added in schema 16.
+   */
+  std::string provenance;
   
   template<class Action>
   void persist( Action &a )
@@ -826,8 +957,8 @@ struct UserState
       
     Wt::Dbo::belongsTo( a, snapshotTagParent, "SnapshotTagParent", Wt::Dbo::OnDeleteCascade );
     Wt::Dbo::hasMany( a, snapshotTags, Wt::Dbo::ManyToOne, "SnapshotTagParent" );
-      
-      
+    Wt::Dbo::hasMany( a, otherFiles, Wt::Dbo::ManyToOne, "OtherFileOfState" );
+
     Wt::Dbo::field( a, stateType, "StateType" );
     Wt::Dbo::field( a, name, "Name", 127 );
     Wt::Dbo::field( a, description, "Description", 255 );
@@ -877,6 +1008,8 @@ struct UserState
     Wt::Dbo::field( a, fluxToolUri, "FluxToolUri" );
     Wt::Dbo::field( a, detectionSensitivityToolUri, "DetectionSensitivityToolUri" );
     Wt::Dbo::field( a, simpleMdaUri, "SimpleMdaUri" );
+    Wt::Dbo::field( a, decayBatchUri, "DecayBatchUri" );
+    Wt::Dbo::field( a, provenance, "Provenance" );
   }//void persist( Action &a )
 };//struct UserState
 

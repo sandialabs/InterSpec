@@ -1,38 +1,12 @@
 
 
-/* We need to override some of the SimpleDialog CSS so we can be wider than 50% of screen width */
-.simple-dialog.RefSpectraDialog
-{
-  max-width: 95vw;
-  max-height: 95vh;
-}
-
 .simple-dialog.RefSpectraDialog .body
 {
-  /* The 95vh is from .simple-dialog, and the 90px is the header and footer height. */
-  max-height: calc( 95vh - 90px );
+  /* The bodys max-height comes from SimpleDialog::updateBodySizeForWindow() - Wt 4 discards a
+     max-height set here.  RefSpectraWidget also sizes itself from the window, in C++. */
   overflow-y: hidden;
   padding-top: 16px;
   padding-bottom: 5px;
-}
-
-@media screen and (max-width: 1000px) {
-  .simple-dialog.RefSpectraDialog {
-    max-width: calc(99vw);
-  }
-  
-  .simple-dialog.RefSpectraDialog .body {
-    max-width: calc(99vw - 30px );
-  }
-}
-
-@media screen and (min-width: 1000px) {
-  .simple-dialog.RefSpectraDialog {
-    max-width: calc(99vw)
-  }
-  .simple-dialog.RefSpectraDialog .body {
-    max-width: calc( 99vw - 30px );
-  }
 }
 
 .simple-dialog.RefSpectraDialog.RefSpectraDialog-phone
@@ -62,17 +36,16 @@
 
 .RefSpectraWidget .RefSpectraTreeView
 {
-  border: 1px solid #e1e1e1;
+  border: 1px solid var(--interspec-border-color);
 }
 
 .RefSpectraStack
 {
-  border: 1px solid #e1e1e1;
+  border: 1px solid var(--interspec-border-color);
   border-left: none;
 }
 
-.RefSpectraWidget .RefSpectraOptions,
-.RefSpectraWidget .ShowAsContainer
+.RefSpectraWidget .RefSpectraOptions
 {
   display: flex;
   flex-direction: row;
@@ -85,7 +58,7 @@
   padding-left: 5px;
   height: 23px;
   font-size: 13px;
-  border: 1px solid #e1e1e1;
+  border: 1px solid var(--interspec-border-color);
   border-top: none;
 }
 
@@ -194,7 +167,7 @@ div.RefSpectraWidget .AddDirBtn.Wt-disabled, div.RefSpectraWidget .DeleteDirBtn.
 
 .ErrorLoadingText
 {
-  color: red;
+  color: var(--interspec-error-color);
 }
 
 .RefSpectraShowAsGroup
@@ -207,24 +180,6 @@ div.RefSpectraWidget .AddDirBtn.Wt-disabled, div.RefSpectraWidget .DeleteDirBtn.
 
 .RefSpectraWidget .Wt-header.headerrh.cwidth
 {
-  background-color: #EEEEEE;
+  background-color: var(--interspec-header-background);
 }
 
-.RefSpectraNativePathArea
-{
-  display: flex;
-  flex-direction: row;
-  gap: 5px;
-  align-items: center;
-  width: 400px;
-}
-
-.RefSpectraNativePathArea .RefSpectraNativePathTxt
-{
-  flex-grow: 1;
-  flex-shrink: 1;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  font-size: 12px;
-}

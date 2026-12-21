@@ -26,8 +26,10 @@
 #include "InterSpec_config.h"
 
 #include <string>
+#include <memory>
+#include <utility>
 
-#include <Wt/WContainerWidget>
+#include <Wt/WContainerWidget.h>
 
 namespace Wt
 {
@@ -36,6 +38,7 @@ namespace Wt
   class WComboBox;
   class WLineEdit;
   class WPushButton;
+  class WInPlaceEdit;
 }//namespace Wt
 
 
@@ -59,8 +62,7 @@ public:
   
   CompactFileManager( SpecMeasManager *fullFileManager,
                       InterSpec *hostViewer,
-                      DisplayMode mode,
-                      Wt::WContainerWidget *parent = 0 );
+                      DisplayMode mode );
   ~CompactFileManager();
 
   void refreshContents();
@@ -76,7 +78,7 @@ public:
 
   void handleUserChangeSampleNum( SpecUtils::SpectrumType spectrum_type );
   void handleUserIncrementSampleNum( SpecUtils::SpectrumType spectrum_type, bool increment );
-  static void handleUserIncrementSampleNum( SpecUtils::SpectrumType spectrum_type, bool increment, InterSpec *hostViewer, SpectraFileModel *files, CompactFileManager* cfm);
+  static void handleUserIncrementSampleNum( SpecUtils::SpectrumType spectrum_type, bool increment, InterSpec *hostViewer, CompactFileManager* cfm );
     
   static void changeToSampleNum( int sampleNum, SpecUtils::SpectrumType spectrum_type, InterSpec *hostViewer, CompactFileManager* cfm );
 
@@ -97,6 +99,15 @@ public:
   
 protected:
   
+  /** Shows the title of sample `sample` of `meas` (the first non-empty title of its records), or the
+   "click to add" placeholder if it has none.
+   */
+  void updateTitle( const SpecUtils::SpectrumType type, const std::shared_ptr<const SpecMeas> &meas,
+                    const int sample );
+  
+  /** Sets the title of the displayed sample, when the user edits it. */
+  void handleTitleEdited( const SpecUtils::SpectrumType type, const Wt::WString &title );
+  
   /** Updates the displayed scale factor numbers to user.
    Does not show the "Normalize" button, or notify the parent InterSpec instance.
    */
@@ -110,6 +121,11 @@ protected:
   void handleRenormalizeByLIveTime( const SpecUtils::SpectrumType type );
   
   void handleSwapWithForeground( const SpecUtils::SpectrumType type );
+
+#if( USE_BATCH_GUI_TOOLS )
+  /** Opens the Batch Analysis tool, with the file currently shown for `type` loaded into it. */
+  void handleShowBatchTool( const SpecUtils::SpectrumType type );
+#endif
 
   void handleClearFileSelection( const SpecUtils::SpectrumType type );
   
@@ -138,11 +154,11 @@ private:
   //  changed between the last spectrum data load and the blurr.
   Wt::WString m_previousSampleTxt[3];
 
-  //When exactly one sample number is displayed, when there is exactly one
-  //  detector, if the measurement has a title, it will be displayed using
-  //  m_foregroundTitle.  In the future it may be worth while to make this a
-  //  WInPlaceEdit to allow the user an easy way to change it.
-  Wt::WText *m_titles[3];
+  /** When exactly one sample number is displayed, its title is shown, and can be clicked on to edit it
+   (editing sets the title of all the samples records); see #updateTitle.
+   */
+  Wt::WContainerWidget *m_titleRows[3];
+  Wt::WInPlaceEdit *m_titleEdits[3];
   
   /** Table giving a summary of current measurement. */
   Wt::WTable *m_summaryTables[3];
@@ -158,9 +174,31 @@ private:
   Wt::WPushButton *m_showImage[3];
   
   /** Buttons, that look like links in lower right-hand corner that when clicked bring up the
-   "File Parameters" dialog for this file
+   "File Meta-Info" tool for this file
    */
   Wt::WPushButton *m_moreInfoBtn[3];
+
+#if( USE_BATCH_GUI_TOOLS )
+  /** Buttons, that look like links in lower right-hand corner, that open the Batch Analysis tool
+   with this file loaded.  Only shown for files that hold several foreground records, which is the
+   case a user is most likely to want to analyze record-by-record.
+   */
+  Wt::WPushButton *m_batchToolBtn[3];
+
+  /** Memo of the last answer, per display type, so that `handleDisplayChange()` - which runs on
+   every sample-number change - doesnt have to re-walk every sample of a large file.
+
+   Keyed on a weak_ptr rather than a raw pointer so a recycled allocation cant be mistaken for the
+   same file, and on the sample count as well so that editing the file in place invalidates it.
+   */
+  struct BatchToolBtnMemo
+  {
+    std::weak_ptr<const SpecMeas> meas;
+    size_t num_samples = 0;
+    bool show = false;
+  };
+  BatchToolBtnMemo m_batchToolBtnMemo[3];
+#endif
 
   Wt::WPushButton *m_swapBackgroundWithForegroundBtn;
   Wt::WPushButton *m_swapSecondaryWithForegroundBtn;

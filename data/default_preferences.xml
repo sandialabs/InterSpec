@@ -3,6 +3,7 @@
  <pref name="LoadPrevStateOnStart" type="Boolean">true</pref>
  <pref name="PromptStateLoadOnStart" type="Boolean">true</pref>
  <pref name="ShowSplashScreen" type="Boolean">true</pref>
+ <pref name="AutoActShieldFit" type="Boolean">false</pref>
  <pref name="PopupBlockNotificationInfo" type="Boolean">false</pref>
  <pref name="PopupBlockNotificationLow" type="Boolean">false</pref>
  <pref name="PopupBlockNotificationMedium" type="Boolean">false</pref>
@@ -27,11 +28,18 @@
  <pref name="SpecFileQueryMaxSize" type="Integer">32</pref>
  <pref name="SpecFileQueryUnique" type="Boolean">true</pref>
  <pref name="GadrasDRFPath" type="String">data/GenericGadrasDetectors;C:\GADRAS\Detector</pref>
+ <pref name="DrfLibraryLocations" type="String"></pref>
  <pref name="ColorThemeIndex" type="Integer">-1</pref>
+ <pref name="ColorThemeFile" type="String"></pref>
  <pref name="ShowXAxisSlider" type="Boolean">false</pref>
  <pref name="CompactXAxis" type="Boolean">false</pref>
  <pref name="ShowYAxisScalers" type="Boolean">true</pref>
+ <pref name="LegendShowsTitles" type="Boolean">false</pref>
+ <pref name="CompactLegend" type="Boolean">false</pref>
  <pref name="AskPropagatePeaks" type="Boolean">false</pref>
+ <pref name="AutoAcceptFitSourcesPeaks" type="Boolean">false</pref>
+ <pref name="LegacyRoiRules" type="Boolean">false</pref>
+ <pref name="AutoDetectPeakSkew" type="Boolean">true</pref>
  <pref name="DisplayBecquerel" type="Boolean">false</pref>
  <pref name="LoadDefaultDrf" type="Boolean">true</pref>
  <pref name="ExternalRidWarn" type="Boolean">true</pref>
@@ -54,4 +62,10 @@
  <pref name="DynamicRefLine" type="Boolean">false</pref>
  <pref name="AskPreserveEnergyCal" type="Boolean">true</pref>
  <pref name="FarmOptions" type="String"></pref>
+ <pref name="LlmAssistantOnSide" type="Boolean">false</pref>
+ <pref name="LlmSidePanelPct" type="Integer">33</pref>
+ <pref name="LlmSidePanelPct_phone" type="Integer">45</pref>
+ <pref name="LlmShowDebugOptions" type="Boolean">false</pref>
+ <!-- Spectrum Manager columns shown (the file name is always shown); see SpectraFileModel::columnKey(...) -->
+ <pref name="SpecMgrColumns" type="String">Title,NumSamples,LiveTime,RealTime,GammaCounts,NeutronCounts,StartTime,NumDets,RidResult,LoadTime</pref>
 </preferences>

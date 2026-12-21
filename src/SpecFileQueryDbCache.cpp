@@ -23,20 +23,19 @@
 
 #include "InterSpec_config.h"
 
+#include <fstream>
 #include <numeric>
 
-#include <boost/functional/hash.hpp>
+#include <Wt/Utils.h>
+#include <Wt/Json/Value.h>
+#include <Wt/Json/Array.h>
+#include <Wt/Json/Parser.h>
+#include <Wt/Json/Object.h>
+#include <Wt/WStringStream.h>
 
-#include <Wt/Utils>
-#include <Wt/Json/Value>
-#include <Wt/Json/Array>
-#include <Wt/Json/Parser>
-#include <Wt/Json/Object>
-#include <Wt/WStringStream>
-
-#include <Wt/Dbo/Dbo>
-#include <Wt/Dbo/WtSqlTraits>
-#include <Wt/Dbo/backend/Sqlite3>
+#include <Wt/Dbo/Dbo.h>
+#include <Wt/Dbo/WtSqlTraits.h>
+#include <Wt/Dbo/backend/Sqlite3.h>
 
 #include "pugixml.hpp"
 
@@ -46,10 +45,14 @@
 #include "SpecUtils/DateTime.h"
 #include "SpecUtils/Filesystem.h"
 #include "SpecUtils/StringAlgo.h"
+
+#include "3rdparty/code_from_boost/hash/hash.hpp"
+
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/PeakDef.h"
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/PeakFitUtils.h"
+#include "InterSpec/PeakFitDetPrefs.h"
 #include "InterSpec/DrfSelect.h"
 #include "InterSpec/SpecFileQuery.h"
 #include "InterSpec/FarmOptions.h"
@@ -86,7 +89,7 @@ using namespace Wt;
 // a pain to discover this issue and implement around it.
 #include <sstream>
 #include <type_traits>
-#include <Wt/WStringStream>
+#include <Wt/WStringStream.h>
 #include <boost/tokenizer.hpp>
 #include <boost/io/detail/quoted_manip.hpp>
 #define USE_TEXT_FOR_BLOB 1
@@ -749,8 +752,12 @@ std::vector<EventXmlFilterInfo> EventXmlFilterInfo::parseJsonString( const std::
     Wt::Json::parse( sourcestr, q );
     
     const Json::Array &basearray = q;
-    
-    
+
+    // The realistic max is < 50 filter definitions per query.  Cap to bound
+    //  parse time on malicious filter JSON.
+    if( basearray.size() > 256 )
+      throw runtime_error( "Event XML query JSON has too many filter entries." );
+
     int arraypos = 0;
     string base_node_test;
     for( const Json::Value &val : basearray )
@@ -763,7 +770,7 @@ std::vector<EventXmlFilterInfo> EventXmlFilterInfo::parseJsonString( const std::
         // four properties "author", "comments", "last_modified", "base_node_test"
         // We only care about "base_node_test".
         const auto &node = valobj.get("base_node_test");
-        if( !node.isNull() && node.type()==Json::StringType )
+        if( !node.isNull() && node.type()==Json::Type::String )
           base_node_test = static_cast<const string &>(node);
         continue;
       }//if( arraypos == 0 )
@@ -773,7 +780,7 @@ std::vector<EventXmlFilterInfo> EventXmlFilterInfo::parseJsonString( const std::
       info.m_base_node_test = base_node_test;
       
       const auto &label = valobj.get("label");
-      if( label.isNull() || label.type()!=Json::StringType )
+      if( label.isNull() || label.type()!=Json::Type::String )
         throw runtime_error( "Each Event XML JSON object must have a string label" );
       
       info.m_label = Wt::Utils::htmlEncode( static_cast<const string &>(label) );
@@ -794,7 +801,7 @@ std::vector<EventXmlFilterInfo> EventXmlFilterInfo::parseJsonString( const std::
       
       //"show_result_in_gui": true,
       const auto &showInGui = valobj.get("show_result_in_gui");
-      if( showInGui.isNull() || showInGui.type()!=Json::BoolType )
+      if( showInGui.isNull() || showInGui.type()!=Json::Type::Bool )
         info.show_in_gui_table = true;
       else
         info.show_in_gui_table = static_cast<bool>( showInGui );
@@ -807,7 +814,7 @@ std::vector<EventXmlFilterInfo> EventXmlFilterInfo::parseJsonString( const std::
       
       string typestr;
       const auto &type = valobj.get("type");
-      if( !type.isNull() && type.type()==Json::StringType )
+      if( !type.isNull() && type.type()==Json::Type::String )
         typestr = static_cast<const string &>(type);
       
       if( SpecUtils::iequals_ascii(typestr, "select") )
@@ -821,7 +828,7 @@ std::vector<EventXmlFilterInfo> EventXmlFilterInfo::parseJsonString( const std::
                             + "' does not have a valid type property (can have string values 'select' or 'text')." );
       
       const auto &xpath = valobj.get("xpath");
-      if( xpath.isNull() || xpath.type()!=Json::StringType || (static_cast<const string &>(xpath).empty()) )
+      if( xpath.isNull() || xpath.type()!=Json::Type::String || (static_cast<const string &>(xpath).empty()) )
         throw runtime_error( "The Event XML query condition '" + info.m_label
                             + "' does not have a string xpath property specified." );
       info.m_xpath = static_cast<const string &>(xpath);
@@ -836,7 +843,7 @@ std::vector<EventXmlFilterInfo> EventXmlFilterInfo::parseJsonString( const std::
       }
       
       const auto &placeholder = valobj.get("placeholder");
-      if( !placeholder.isNull() && placeholder.type()==Json::StringType )
+      if( !placeholder.isNull() && placeholder.type()==Json::Type::String )
       {
         info.m_placeholder = Wt::Utils::htmlEncode( static_cast<const string &>(placeholder) );
         const size_t len = SpecUtils::utf8_str_len(info.m_placeholder.c_str(), info.m_placeholder.size());
@@ -846,10 +853,17 @@ std::vector<EventXmlFilterInfo> EventXmlFilterInfo::parseJsonString( const std::
       }
       
       const auto &operators = valobj.get("operators");
-      if( operators.isNull() || operators.type()!=Json::ArrayType )
+      if( operators.isNull() || operators.type()!=Json::Type::Array )
         throw runtime_error( "The Event XML query condition '" + info.m_label
                             + "' does not have the property 'operators' defined as an array of strings." );
-      
+
+      // The realistic max is < 10 (count of allowed_ops below).  Cap at 64 to
+      //  reject obviously malicious filter JSON that tries to spin the parser.
+      const auto &operators_array = static_cast<const Json::Array &>(operators);
+      if( operators_array.size() > 64 )
+        throw runtime_error( "The Event XML query condition '" + info.m_label
+                            + "' has too many entries in its 'operators' array." );
+
       const string str_allowed_ops[] = { "contains", "equal", "not equal",
         "does not contain", "begins with", "does not begin with", "ends with",
         "does not end with", "regex"
@@ -857,9 +871,9 @@ std::vector<EventXmlFilterInfo> EventXmlFilterInfo::parseJsonString( const std::
       const string discrete_allowed_ops[] = { "equal", "not equal" };
       const string date_allowed_ops[] = { "greater","less","equal","not_equal" };
       
-      for( const Json::Value &op : static_cast<const Json::Array &>(operators) )
+      for( const Json::Value &op : operators_array )
       {
-        if( op.type() != Json::StringType )
+        if( op.type() != Json::Type::String )
           throw runtime_error( "The Event XML query condition '" + info.m_label
                               + "' has an array entry to 'operators' that is not a string." );
         string strval = static_cast<const string &>(op);
@@ -877,11 +891,13 @@ std::vector<EventXmlFilterInfo> EventXmlFilterInfo::parseJsonString( const std::
             if( std::find(begin(discrete_allowed_ops), end(discrete_allowed_ops), strval) == end(discrete_allowed_ops) )
               throw runtime_error( "The Event XML query condition '" + info.m_label
                                   + "' has an invalid 'operators' entry for a select ('" + strval + "')." );
-            
+            break;
+
           case EventXmlFilterInfo::InputType::Date:
             if( std::find(begin(date_allowed_ops), end(date_allowed_ops), strval) == end(date_allowed_ops) )
               throw runtime_error( "The Event XML query condition '" + info.m_label
                                   + "' has an invalid 'operators' entry for a date ('" + strval + "')." );
+            break;
         }//switch( info.m_type )
         
         info.m_operators.push_back( strval );
@@ -900,14 +916,19 @@ std::vector<EventXmlFilterInfo> EventXmlFilterInfo::parseJsonString( const std::
         case EventXmlFilterInfo::InputType::Select:
         {
           const auto &discreetops = valobj.get("discreet_options");
-          if( discreetops.isNull() || discreetops.type()!=Json::ArrayType )
+          if( discreetops.isNull() || discreetops.type()!=Json::Type::Array )
             throw runtime_error( "The Event XML query condition '" + info.m_label
                                 + "' does not have the property 'discreet_options' defined as an array of strings "
                                 "(required since a type=='select' specified)." );
-          
-          for( const Json::Value &op : static_cast<const Json::Array &>(discreetops) )
+
+          const auto &discreetops_array = static_cast<const Json::Array &>(discreetops);
+          if( discreetops_array.size() > 1024 )
+            throw runtime_error( "The Event XML query condition '" + info.m_label
+                                + "' has too many entries in its 'discreet_options' array." );
+
+          for( const Json::Value &op : discreetops_array )
           {
-            if( op.type() != Json::StringType )
+            if( op.type() != Json::Type::String )
               throw runtime_error( "The Event XML query condition '" + info.m_label
                                   + "' has an array entry to 'discreet_options' that is not a string." );
             string strval = Wt::Utils::htmlEncode( static_cast<const string &>(op) );
@@ -1020,7 +1041,7 @@ void SpecFileInfoToQuery::reset()
 
 void SpecFileInfoToQuery::fill_info_from_file( const std::string filepath, 
                                                const Farm::FarmOptions &farm_options, 
-                                               MaterialDB *materialDB )
+                                               const std::string &gadras_drf_paths )
 {
   reset();
   
@@ -1030,8 +1051,8 @@ void SpecFileInfoToQuery::fill_info_from_file( const std::string filepath,
     return;
   
   file_size = SpecUtils::file_size(filepath);
-  file_path_hash = boost::hash<std::string>{}(filepath);
-
+  file_path_hash = boost_hash::hash_value( filepath );
+  
   // TODO: For files that are not N42 or XML files (as determined by filename), and less than a number of MB, read the file into memory, and then parse.  This will minimize hard-drive seeks (for spinning drives), and allow multithreaded searches to work better - hopefully.
   
   SpecUtils::SpecFile meas;
@@ -1564,7 +1585,7 @@ void SpecFileInfoToQuery::fill_info_from_file( const std::string filepath,
     {
       try
       {
-        farm_drf = DrfSelect::initAGadrasDetector( det_type, nullptr ); //TODO: Doesnt have access to user "GadrasDRFPath" preference, so may not be a great search
+        farm_drf = DrfSelect::initAGadrasDetector( det_type, gadras_drf_paths );
       }catch( std::exception & )
       {
       }
@@ -1740,9 +1761,22 @@ void SpecFileInfoToQuery::fill_info_from_file( const std::string filepath,
 
   // ============= FARM: Peak Search =============
   const bool highres = farm_foreground ? PeakFitUtils::is_high_res( farm_foreground ) : false;
+
+  // Peak-fit preferences (mainly the coarse detector resolution type) for the peak search and
+  //  isotopics; prefer the detector type from the file, falling back to classifying the spectrum.
+  std::shared_ptr<const PeakFitDetPrefs> farm_fit_prefs;
+  if( farm_options.enable_farm_analysis && farm_foreground )
+  {
+    auto prefs = std::make_shared<PeakFitDetPrefs>();
+    prefs->m_det_type = PeakFitUtils::coarse_type_for_detector_type( detector_type );
+    if( prefs->m_det_type == PeakFitUtils::CoarseResolutionType::Unknown )
+      prefs->m_det_type = PeakFitUtils::coarse_det_type( farm_foreground, nullptr );
+    farm_fit_prefs = prefs;
+  }//if( farm_options.enable_farm_analysis && farm_foreground )
+
   std::vector<std::shared_ptr<const PeakDef>> foreground_peaks;
   if( farm_options.enable_farm_analysis && farm_foreground )
-    foreground_peaks = Farm::perform_peak_search( farm_foreground, farm_drf, highres, *this );
+    foreground_peaks = Farm::perform_peak_search( farm_foreground, farm_drf, farm_fit_prefs, *this );
 
   // ============= FARM: GADRAS Full Spectrum Isotope ID =============
   if( farm_options.enable_farm_analysis && farm_options.enable_gadras_rid
@@ -1779,13 +1813,13 @@ void SpecFileInfoToQuery::fill_info_from_file( const std::string filepath,
     {
       const std::string u_opts_path = SpecUtils::append_path( InterSpec::staticDataDirectory(), "rel_act/HPGe U (120-1001 keV).xml" );
       const Farm::EnrichmentResults u_result = Farm::run_relact_isotopics(
-          farm_foreground, farm_background, foreground_peaks, u_opts_path, farm_drf, materialDB );
+          farm_foreground, farm_background, foreground_peaks, u_opts_path, farm_drf, farm_fit_prefs );
       isotopics_json.push_back( u_result.toJson() );
     }else if( do_pu_enrich && !do_u_enrich )
     {
       const std::string pu_opts_path = SpecUtils::append_path( InterSpec::staticDataDirectory(), "rel_act/HPGe Pu (120-780 keV).xml" );
       const Farm::EnrichmentResults pu_result = Farm::run_relact_isotopics(
-          farm_foreground, farm_background, foreground_peaks, pu_opts_path, farm_drf, materialDB );
+          farm_foreground, farm_background, foreground_peaks, pu_opts_path, farm_drf, farm_fit_prefs );
       isotopics_json.push_back( pu_result.toJson() );
     }else
     {
@@ -1924,14 +1958,14 @@ void SpecFileInfoToQuery::fill_event_xml_filter_values( const std::string &filep
 SpecFileQueryDbCache::SpecFileQueryDbCache( const bool use_db_caching,
                                             const std::string &path,
                                             const std::vector<EventXmlFilterInfo> &xmlfilters,
-                                            MaterialDB *materialDb,
+                                            const std::string &gadras_drf_paths,
                                             const Farm::FarmOptions &farm_opts )
   : m_use_db_caching( use_db_caching ),
     m_using_persist_caching( false ),
     m_fs_path( path ),
     m_xmlfilters( xmlfilters ),
     m_farm_options( farm_opts ),
-    m_materialDb( materialDb )
+    m_gadras_drf_paths( gadras_drf_paths )
 {
   m_stop_caching = false;
   m_doing_caching = false;
@@ -1964,7 +1998,7 @@ SpecFileQueryDbCache::~SpecFileQueryDbCache()
   {
     std::lock_guard<std::mutex> lock( m_db_mutex );
     m_db_session.reset();
-    m_db.reset();
+    
     
     if( !m_using_persist_caching )
       SpecUtils::remove_file( m_db_location );
@@ -1977,7 +2011,7 @@ std::string SpecFileQueryDbCache::construct_persisted_db_filename() const
   string canonical_path = m_fs_path;
   SpecUtils::make_canonical_path( canonical_path );
 
-  const size_t path_hash = boost::hash<std::string>{}(canonical_path);
+  const size_t path_hash = boost_hash::hash_value( canonical_path );
 
   string fname = "InterSpec_file_query_cache_";
 
@@ -1996,20 +2030,19 @@ bool SpecFileQueryDbCache::open_db( const std::string &path, const bool create_t
 {
   try
   {
-    std::unique_ptr<Wt::Dbo::backend::Sqlite3> db( new Wt::Dbo::backend::Sqlite3(path) );
+    auto db = std::make_unique<Wt::Dbo::backend::Sqlite3>( path );
     std::unique_ptr<Wt::Dbo::Session> db_session( new Wt::Dbo::Session() );
-    
+
     db->setProperty( "show-queries", "false" );
-    db_session->setConnection( *db );
-    
+    db_session->setConnection( std::move(db) );  // Wt4: setConnection takes unique_ptr
+
     db_session->mapClass<SpecFileInfoToQuery>( "SpecFileInfoToQuery" );
     if( create_tables )
       db_session->createTables();
-    
+
     m_use_db_caching = true;
     m_db_location = path;
     m_db_session = std::move( db_session );
-    m_db = std::move( db );
   }catch( Wt::Dbo::Exception &e )
   {
     cerr << "Failed to create SpecFileQueryDbCache session, Dbo::Exception: " << e.what() << endl;
@@ -2052,11 +2085,11 @@ bool SpecFileQueryDbCache::init_existing_persisted_db()
 
   try
   {
-    std::unique_ptr<Wt::Dbo::backend::Sqlite3> db( new Wt::Dbo::backend::Sqlite3(persisted_path) );
+    auto db = std::make_unique<Wt::Dbo::backend::Sqlite3>( persisted_path );
     std::unique_ptr<Wt::Dbo::Session> db_session( new Wt::Dbo::Session() );
-    
+
     db->setProperty( "show-queries", "false" );
-    db_session->setConnection( *db );
+    db_session->setConnection( std::move(db) );  // Wt4: setConnection takes unique_ptr
     db_session->mapClass<SpecFileInfoToQuery>( "SpecFileInfoToQuery" );
     
     
@@ -2100,9 +2133,9 @@ bool SpecFileQueryDbCache::init_existing_persisted_db()
       Dbo::ptr<SpecFileInfoToQuery> dummy;
       {
         Wt::Dbo::Transaction innertrans( *db_session );
-        SpecFileInfoToQuery *dummyptr = new SpecFileInfoToQuery();
-        dummyptr->file_path = "Dummy";
-        dummy = db_session->add( dummyptr );
+        auto dummyOwner = std::make_unique<SpecFileInfoToQuery>();
+        dummyOwner->file_path = "Dummy";
+        dummy = db_session->add( std::move(dummyOwner) );
         innertrans.commit();
       }
       
@@ -2113,7 +2146,6 @@ bool SpecFileQueryDbCache::init_existing_persisted_db()
       }
     }//if( !gotentry )
   
-    m_db = std::move( db );
     m_db_session = std::move( db_session );
     m_db_location = persisted_path;
     m_using_persist_caching = true;
@@ -2121,7 +2153,7 @@ bool SpecFileQueryDbCache::init_existing_persisted_db()
   }catch( std::exception &e )
   {
     m_db_session.reset();
-    m_db.reset();
+    
     //passMessage( "Caught exception initind persisted DB; " + string(e.what()), "", 3 );
     cerr << "\n\nIn persisting cache, caught: " << e.what() << endl << endl;
   }
@@ -2251,7 +2283,7 @@ void SpecFileQueryDbCache::cache_results( const std::vector<std::string> &&files
     
     {
       std::lock_guard<std::mutex> lock( m_db_mutex ); //always locked inside of m_cv_mutex
-      m_doing_caching = (!!m_db && !!m_db_session);
+      m_doing_caching = (!!m_db_session);
     }
     
     if( !m_doing_caching )
@@ -2275,7 +2307,8 @@ void SpecFileQueryDbCache::cache_results( const std::vector<std::string> &&files
     {
       {//begin lock on m_db_mutex
         std::lock_guard<std::mutex> lock( m_db_mutex );
-        const long long filenamehash = static_cast<long long>( boost::hash<std::string>{}(filename) );
+        
+        const long long filenamehash = static_cast<long long>( boost_hash::hash_value( filename ) );
         const size_t filesize = SpecUtils::file_size(filename);
         
         Wt::Dbo::Transaction trans( *m_db_session );
@@ -2298,9 +2331,10 @@ void SpecFileQueryDbCache::cache_results( const std::vector<std::string> &&files
         trans.commit();
       }//end lock on m_db_mutex
       
-      auto dbinforaw = new SpecFileInfoToQuery();;
-      Wt::Dbo::ptr<SpecFileInfoToQuery> dbinfo( dbinforaw );
-      dbinforaw->fill_info_from_file( filename, m_farm_options, m_materialDb );
+      auto dbinfoOwner = std::make_unique<SpecFileInfoToQuery>();
+      SpecFileInfoToQuery * const dbinforaw = dbinfoOwner.get();
+      Wt::Dbo::ptr<SpecFileInfoToQuery> dbinfo( std::move(dbinfoOwner) );
+      dbinforaw->fill_info_from_file( filename, m_farm_options, m_gadras_drf_paths );
       dbinforaw->fill_event_xml_filter_values(filename,m_xmlfilters);
       
       {//begin lock on m_db_mutex
@@ -2419,7 +2453,7 @@ void SpecFileQueryDbCache::set_persist( const bool persist )
         && SpecUtils::is_file(newfilename) )
       SpecUtils::remove_file(newfilename);
     
-    if( m_db && m_db_session )
+    if( m_db_session )
     {
       if( newfilename == m_db_location )
       {
@@ -2430,7 +2464,7 @@ void SpecFileQueryDbCache::set_persist( const bool persist )
       }
       
       m_db_session.reset();
-      m_db.reset();
+      
 
       if( SpecUtils::is_file(m_db_location) ) //This is being a little over-cautious, but whatever.
       {
@@ -2594,12 +2628,12 @@ std::unique_ptr<SpecFileInfoToQuery> SpecFileQueryDbCache::spec_file_info( const
   
   if( !m_use_db_caching )
   {
-    info->fill_info_from_file( filepath, m_farm_options, m_materialDb );
+    info->fill_info_from_file( filepath, m_farm_options, m_gadras_drf_paths );
     info->fill_event_xml_filter_values(filepath,m_xmlfilters);
     return info;
   }
-
-  const long long filenamehash = static_cast<long long>( boost::hash<std::string>{}(filepath) );
+  
+  const long long filenamehash = static_cast<long long>( boost_hash::hash_value( filepath ) );
   const size_t filesize = SpecUtils::file_size(filepath);
   
   try
@@ -2607,10 +2641,10 @@ std::unique_ptr<SpecFileInfoToQuery> SpecFileQueryDbCache::spec_file_info( const
     {//begin check in DB
       std::lock_guard<std::mutex> lock( m_db_mutex );
       
-      if( !m_db || !m_db_session )
+      if( !m_db_session )
       {
         //Shouldnt ever get here!
-        info->fill_info_from_file( filepath, m_farm_options, m_materialDb );
+        info->fill_info_from_file( filepath, m_farm_options, m_gadras_drf_paths );
         info->fill_event_xml_filter_values(filepath,m_xmlfilters);
         return info;
       }
@@ -2634,12 +2668,13 @@ std::unique_ptr<SpecFileInfoToQuery> SpecFileQueryDbCache::spec_file_info( const
     }//end check in DB
     
     //Wasnt in the database
-    info->fill_info_from_file( filepath, m_farm_options, m_materialDb );
+    info->fill_info_from_file( filepath, m_farm_options, m_gadras_drf_paths );
     info->fill_event_xml_filter_values( filepath, m_xmlfilters );
     
-    auto dbinforaw = new SpecFileInfoToQuery();
-    Wt::Dbo::ptr<SpecFileInfoToQuery> dbinfo( dbinforaw );
-    *dbinforaw = *info;
+    auto dbinfoOwner2 = std::make_unique<SpecFileInfoToQuery>();
+    SpecFileInfoToQuery * const dbinforaw2 = dbinfoOwner2.get();
+    Wt::Dbo::ptr<SpecFileInfoToQuery> dbinfo( std::move(dbinfoOwner2) );
+    *dbinforaw2 = *info;
     
     {//begin check in DB
       std::lock_guard<std::mutex> lock( m_db_mutex );
@@ -2652,12 +2687,12 @@ std::unique_ptr<SpecFileInfoToQuery> SpecFileQueryDbCache::spec_file_info( const
   {
     cerr << "Caught Dbo::Exception in spec_file_info: '" << e.what() <<"', backend code: '"
          << e.code() << "'" << endl;
-    info->fill_info_from_file( filepath, m_farm_options, m_materialDb );
+    info->fill_info_from_file( filepath, m_farm_options, m_gadras_drf_paths );
     info->fill_event_xml_filter_values( filepath, m_xmlfilters );
   }catch( std::exception &e )
   {
     cerr << "Caught std::Exception in spec_file_info: " << e.what() << endl;
-    info->fill_info_from_file( filepath, m_farm_options, m_materialDb );
+    info->fill_info_from_file( filepath, m_farm_options, m_gadras_drf_paths );
     info->fill_event_xml_filter_values( filepath, m_xmlfilters );
   }
   

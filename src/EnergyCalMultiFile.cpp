@@ -26,14 +26,14 @@
 #include <map>
 #include <deque>
 
-#include <Wt/WText>
-#include <Wt/WLabel>
-#include <Wt/WGroupBox>
-#include <Wt/WTextArea>
-#include <Wt/WCheckBox>
-#include <Wt/WLineEdit>
-#include <Wt/WGridLayout>
-#include <Wt/WPushButton>
+#include <Wt/WText.h>
+#include <Wt/WLabel.h>
+#include <Wt/WGroupBox.h>
+#include <Wt/WTextArea.h>
+#include <Wt/WCheckBox.h>
+#include <Wt/WLineEdit.h>
+#include <Wt/WGridLayout.h>
+#include <Wt/WPushButton.h>
 
 #include "SandiaDecay/SandiaDecay.h"
 
@@ -48,6 +48,8 @@
 #include "InterSpec/HelpSystem.h"
 #include "InterSpec/ReactionGamma.h"
 #include "InterSpec/EnergyCalTool.h"
+#include "InterSpec/EnergyCalUndoRedo.h"
+#include "InterSpec/EnergyCalDevPairWidget.h"
 #include "InterSpec/SpecMeasManager.h"
 #include "InterSpec/UndoRedoManager.h"
 #include "InterSpec/SpectraFileModel.h"
@@ -181,106 +183,134 @@ EnergyCalMultiFile::EnergyCalMultiFile( EnergyCalTool *cal, AuxWindow *parent )
   m_cancel( nullptr ),
   m_fit( nullptr ),
   m_fitSumary( nullptr ),
+  m_devPairBox( nullptr ),
+  m_devPairDisplay( nullptr ),
   m_calVal(),
   m_calUncert()
 {
   InterSpec *viewer = InterSpec::instance();
  
-  if( parent )
-    parent->stretcher()->addWidget( this, 0, 0  );
+  // Note: the caller (EnergyCalAddActionsWindow) adds this widget to the dialogs stretcher, and
+  //  gives the dialog a definite size - the WGridLayout we put on ourselves below needs a definite
+  //  height from the parent to distribute, otherwise the bottom rows get clipped.
   
-  m_model = new EnergyCalMultiFileModel( cal, this );
+  m_model = std::make_shared<EnergyCalMultiFileModel>( cal );
 
-  RowStretchTreeView *tree = new RowStretchTreeView();
+  WGridLayout *layout = setLayout( std::make_unique<WGridLayout>() );
+  layout->setContentsMargins( 0, 0, 0, 0 );
+
+  WContainerWidget *instructions = layout->addWidget( std::make_unique<WContainerWidget>(), 0, 0 );
+  WText *line = instructions->addNew<WText>( "Select peaks to use from each file then click &quot;Fit&quot;." );
+  line->setInline( false );
+  line = instructions->addNew<WText>( "If satisfied, click &quot;Use&quot; to set calibration for involved files." );
+  line->setInline( false );
+  line = instructions->addNew<WText>( "Calibration will be applied to all files with at least one selected peak." );
+  line->setInline( false );
+
+  RowStretchTreeView *tree = layout->addWidget( std::make_unique<RowStretchTreeView>(), 1, 0 );
   tree->setSortingEnabled(false);
   tree->setModel( m_model );
-  tree->setColumn1Fixed( false );
+  //tree->setColumn1Fixed( false ); // Not available in Wt4
   tree->setHeaderHeight( 20 );
   tree->setColumnWidth( 0, 200 );
   tree->setColumnWidth( 1, 150 );
   tree->setColumnWidth( 2, 150 );
   tree->expandToDepth( 2 );
-  
-  WGroupBox *fitFor = new WGroupBox( "Coefficients to fit for" );
-  WGridLayout *fitForLayout = new WGridLayout( fitFor );
-  
-  
+  layout->setRowStretch( 1, 1 );
+
+  auto fitForUptr = std::make_unique<WGroupBox>( "Coefficients to fit for" );
+  WGroupBox *fitFor = fitForUptr.get();
+  WGridLayout *fitForLayout = fitFor->setLayout( std::make_unique<WGridLayout>() );
+
   for( int i = 0; i < static_cast<int>(ns_min_num_coef); ++i )
   {
-    WLabel *label = 0;
+    std::string labelStr;
     switch( i )
     {
-      case 0: label = new WLabel( "Offset" ); break;
-      case 1: label = new WLabel( "Linear" ); break;
-      case 2: label = new WLabel( "Quadratic" ); break;
-      case 3: label = new WLabel( "Cubic" ); break;
-      default: label = new WLabel( std::to_string(i+1) + "th" ); break;
+      case 0: labelStr = "Offset";    break;
+      case 1: labelStr = "Linear";    break;
+      case 2: labelStr = "Quadratic"; break;
+      case 3: labelStr = "Cubic";     break;
+      default: labelStr = std::to_string(i+1) + "th"; break;
     }//switch( i )
-    
-    auto coefval = new WLineEdit();
-    
-    coefval->setAttributeValue( "ondragstart", "return false" );
+
+    auto coefvalUptr = std::make_unique<WLineEdit>();
+    WLineEdit *coefval = coefvalUptr.get();
 #if( BUILD_AS_OSX_APP || IOS )
     coefval->setAttributeValue( "autocorrect", "off" );
     coefval->setAttributeValue( "spellcheck", "off" );
 #endif
-    auto fitcb = new WCheckBox( "Fit" );
-    
+
+    auto fitcbUptr = std::make_unique<WCheckBox>( "Fit" );
+    WCheckBox *fitcb = fitcbUptr.get();
+
     m_coefvals.push_back( coefval );
     m_fitFor.push_back( fitcb );
     coefval->disable();
-    fitcb->setChecked( (i < 2 ) );
-    
-    fitForLayout->addWidget( label,   i, 0 );
-    fitForLayout->addWidget( coefval, i, 1 );
-    fitForLayout->addWidget( fitcb,   i, 2 );
+    fitcb->setChecked( (i < 2) );
+
+    fitForLayout->addWidget( std::make_unique<WLabel>( labelStr ), i, 0 );
+    fitForLayout->addWidget( std::move(coefvalUptr), i, 1 );
+    fitForLayout->addWidget( std::move(fitcbUptr),   i, 2 );
   }//for( int i = 0; i < sm_numCoefs; ++i )
-  
-                  
+
   fitForLayout->setColumnStretch( 1, 1 );
-  
-  m_fitSumary = new WTextArea();
+  layout->addWidget( std::move(fitForUptr), 2, 0 );
+
+  // Deviation pairs: the same editable widget as the Energy Calibration tab (add / edit / delete
+  //  rows), plus a per-row "Fit offset" checkbox.  Checked offsets get fit (this requires the
+  //  non-linear fit); the resulting deviation pairs are applied to every detector of every file
+  //  the calibration is applied to.  The list is seeded from the displayed foregrounds pairs.
+  auto devPairBoxUptr = std::make_unique<WGroupBox>( "Deviation pairs" );
+  m_devPairBox = devPairBoxUptr.get();
+  m_devPairBox->setToolTip( "Deviation pairs to apply (add, edit, or delete rows).  Check "
+      "\"Fit offset\" on a pair to fit its offset (a non-linear fit); the pairs energies are never "
+      "fit.  The resulting deviation pairs are applied to every detector of every file the "
+      "calibration is applied to." );
+  // Wt4's WGroupBox renders only layout-managed children, so it must be given a layout.
+  WGridLayout *devPairBoxLayout = m_devPairBox->setLayout( std::make_unique<WGridLayout>() );
+  devPairBoxLayout->setContentsMargins( 0, 0, 0, 0 );
+
+  m_devPairDisplay = devPairBoxLayout->addWidget(
+              std::make_unique<EnergyCalImp::DeviationPairDisplay>( true ), 0, 0 );
+  m_devPairDisplay->setPairsAreaMaxHeight( 165 );  //keep the whole section roughly <= 185 px
+
+  {//begin codeblock to seed the deviation pairs from the displayed foreground
+    shared_ptr<const SpecUtils::Measurement> disp_fore
+                        = viewer->displayedHistogram( SpecUtils::SpectrumType::Foreground );
+    shared_ptr<const SpecUtils::EnergyCalibration> disp_cal
+                        = disp_fore ? disp_fore->energy_calibration() : nullptr;
+    if( disp_cal && disp_cal->valid() )
+      m_devPairDisplay->setDeviationPairs( disp_cal->deviation_pairs() );
+  }//end codeblock to seed the deviation pairs from the displayed foreground
+
+  layout->addWidget( std::move(devPairBoxUptr), 3, 0 );
+
+  auto fitSumaryUptr = std::make_unique<WTextArea>();
+  m_fitSumary = fitSumaryUptr.get();
   m_fitSumary->setHeight( 75 );
   m_fitSumary->setMaximumSize( WLength::Auto, 75 );
-  
-  WContainerWidget *instructions = new WContainerWidget();
-  WText *line = new WText( "Select peaks to use from each file then click &quot;Fit&quot;.", instructions );
-  line->setInline( false );
-  line = new WText( "If satisfied, click &quot;Use&quot; to set calibration for involved files.", instructions );
-  line->setInline( false );
-  line = new WText( "Calibration will be applied to all files with at least one selected peak.", instructions );
-  line->setInline( false );
+  layout->addWidget( std::move(fitSumaryUptr), 4, 0 );
 
-  
-  WGridLayout *layout = new WGridLayout( this );
-  layout->setContentsMargins( 0, 0, 0, 0 );
-  
-  layout->addWidget( instructions, 0, 0 );
-  layout->addWidget( tree, 1, 0 );
-  layout->setRowStretch( 1, 1 );
-  layout->addWidget( fitFor, 2, 0 );
-  layout->addWidget( m_fitSumary, 3, 0 );
-  
   WContainerWidget *buttonDiv = nullptr;
-  
+
   if( parent )
   {
     buttonDiv = parent->footer();
   }else
   {
-    buttonDiv = new WContainerWidget();
-    layout->addWidget( buttonDiv, 4, 0 );
+    buttonDiv = layout->addWidget( std::make_unique<WContainerWidget>(), 5, 0 );
   }
-  
+
   AuxWindow::addHelpInFooter( buttonDiv, "multi-file-calibration-dialog" );
-  
-  m_cancel = new WPushButton( WString::tr("Cancel"), buttonDiv );
-  m_fit    = new WPushButton( WString::tr("Fit"), buttonDiv );
-  m_use    = new WPushButton( WString::tr("Use"), buttonDiv );
-  
+
+  m_cancel = buttonDiv->addNew<WPushButton>( WString::tr("Cancel") );
+  m_fit    = buttonDiv->addNew<WPushButton>( WString::tr("Fit") );
+  m_use    = buttonDiv->addNew<WPushButton>( WString::tr("Use") );
+
   m_use->disable();
-  m_cancel->clicked().connect( boost::bind( &EnergyCalMultiFile::handleFinish, this, WDialog::Rejected ) );
-  m_use->clicked().connect( boost::bind( &EnergyCalMultiFile::handleFinish, this, WDialog::Accepted ) );
+  m_cancel->clicked().connect( this, [this](){ handleFinish( Wt::DialogCode::Rejected ); } );
+  m_use->clicked().connect( this, [this](){ handleFinish( Wt::DialogCode::Accepted ); } );
   m_fit->clicked().connect( this, &EnergyCalMultiFile::doFit );
   
   m_fitSumary->disable();
@@ -290,13 +320,12 @@ EnergyCalMultiFile::EnergyCalMultiFile( EnergyCalTool *cal, AuxWindow *parent )
   
   if( parent )
   {
-    const int w = 600 < viewer->renderedWidth() ? 600 : viewer->renderedWidth();
-    const int h = static_cast<int>(0.8*viewer->renderedHeight());
-    parent->resizeWindow( w, h );
-  
+    // Note: deliberately no resizeWindow()/centerWindow() here.  The caller
+    //  (EnergyCalAddActionsWindow) sizes and centers the dialog itself, after adding us to its
+    //  stretcher - this widget's WGridLayout needs a definite height from the dialog, so the
+    //  dialog's size is the caller's decision.  Sizing here as well just emitted two contradictory
+    //  sizes in the same response, and left anyone reading this file believing the wrong one.
     parent->rejectWhenEscapePressed();
-
-    parent->centerWindow();
   }//if( parent )
 }//EnergyCalMultiFile constructor
 
@@ -380,84 +409,131 @@ void EnergyCalMultiFile::doFit()
       fitfor[i] = m_fitFor[i]->isChecked();
       num_coeff_fit += m_fitFor[i]->isChecked();
     }
-    
-    if( num_coeff_fit < 1 )
+
+    // Deviation pairs (and which offsets to fit) come from the editable deviation-pair widget
+    const vector<tuple<float,float,bool>> widget_devs = m_devPairDisplay->deviationPairsAndFit();
+    vector<pair<float,float>> cur_dev_pairs;
+    vector<bool> fit_dev_offsets;
+    int num_devpair_fit = 0;
+    for( const auto &d : widget_devs )
     {
-      const char *msg = "You must select at least one coefficient to fit for";
+      cur_dev_pairs.emplace_back( get<0>(d), get<1>(d) );
+      fit_dev_offsets.push_back( get<2>(d) );
+      num_devpair_fit += get<2>(d);
+    }
+
+    if( (num_coeff_fit + num_devpair_fit) < 1 )
+    {
+      const char *msg = "You must select at least one coefficient, or deviation pair offset,"
+                        " to fit for";
       interspec->logMessage( msg, 3 );
       return;
-    }//if( num_coeff_fit < 1 )
-    
-    if( num_coeff_fit > static_cast<int>(npeaks) )
+    }//if( nothing to fit )
+
+    if( (num_coeff_fit + num_devpair_fit) > static_cast<int>(npeaks) )
     {
-      const char *msg = "You must select at least as many peaks as coefficients to fit for";
+      const char *msg = "You must select at least as many peaks as parameters to fit for";
       interspec->logMessage( msg, 3 );
       return;
-    }//if( num_coeff_fit < 1 )
-    
-    
+    }//if( more parameters than peaks )
+
+
     bool fit_coefs = false;
-    try
+
+    if( num_devpair_fit > 0 )
     {
-      vector<float> lls_fit_coefs( ncoeffs, 0.0f ), lls_fit_coefs_uncert( ncoeffs, 0.0f );
-      
-      const double chi2 = EnergyCal::fit_energy_cal_poly( peakInfos, fitfor,
-                                               disp_cal->num_channels(),
-                                               disp_cal->deviation_pairs(),
-                                              lls_fit_coefs, lls_fit_coefs_uncert );
-      
-      stringstream msg;
-      msg << "\nfit_energy_cal_poly gave chi2=" << chi2 << " with coefs={";
-      for( size_t i = 0; i < lls_fit_coefs.size(); ++i )
-        msg << lls_fit_coefs[i] << "+-" << lls_fit_coefs_uncert[i] << ", ";
-      msg << "}\n";
-      cout << msg.str() << endl;
-      
+      // Deviation pair offsets can only be fit with the non-linear (Ceres) fit.
+      //  Note: coefficients not being fit are fixed at the displayed calibrations values when it
+      //  is polynomial, otherwise at zero (matching the linear-fit path below).
+      EnergyCal::EnergyCalCeresFitSetup ceres_setup;
+      ceres_setup.cal_type = SpecUtils::EnergyCalType::Polynomial;
+      ceres_setup.num_channels = nchannel;
+      ceres_setup.fitfor = fitfor;
+      ceres_setup.starting_coefs = vector<float>( ncoeffs, 0.0f );
+
+      const bool disp_is_poly
+              = ((disp_cal->type() == SpecUtils::EnergyCalType::Polynomial)
+                 || (disp_cal->type() == SpecUtils::EnergyCalType::UnspecifiedUsingDefaultPolynomial));
+      if( disp_is_poly )
+      {
+        const vector<float> &disp_coefs = disp_cal->coefficients();
+        for( size_t i = 0; (i < disp_coefs.size()) && (i < ncoeffs); ++i )
+          ceres_setup.starting_coefs[i] = disp_coefs[i];
+      }else
+      {
+        ceres_setup.starting_coefs[1] = disp_cal->upper_energy() / disp_cal->num_channels();
+      }
+
+      ceres_setup.dev_pairs = cur_dev_pairs;
+      ceres_setup.fit_dev_pair_offsets = fit_dev_offsets;
+
+      const EnergyCal::EnergyCalCeresFitResult ceres_result
+                                    = EnergyCal::fit_energy_cal_ceres( peakInfos, ceres_setup );
+
+      if( !ceres_result.warning_msg.empty() )
+        interspec->logMessage( WString::fromUTF8(ceres_result.warning_msg), 3 );
+
       fit_coefs = true;
-      m_calVal = lls_fit_coefs;
-      m_calUncert = lls_fit_coefs_uncert;
-      m_devPairs = disp_cal->deviation_pairs();
-    }catch( std::exception &e )
+      m_calVal = ceres_result.coefs;
+      m_calUncert = ceres_result.coef_uncerts;
+      m_devPairs = ceres_result.dev_pairs;
+    }//if( num_devpair_fit > 0 )
+
+    if( !fit_coefs )
     {
-      cerr << "fit_energy_cal_poly threw: " << e.what() << endl;
+      try
+      {
+        vector<float> lls_fit_coefs( ncoeffs, 0.0f ), lls_fit_coefs_uncert( ncoeffs, 0.0f );
+
+        EnergyCal::fit_energy_cal_poly( peakInfos, fitfor,
+                                        disp_cal->num_channels(),
+                                        cur_dev_pairs,
+                                        lls_fit_coefs, lls_fit_coefs_uncert );
+
+        fit_coefs = true;
+        m_calVal = lls_fit_coefs;
+        m_calUncert = lls_fit_coefs_uncert;
+        m_devPairs = cur_dev_pairs;
+      }catch( std::exception &e )
+      {
 #if( PERFORM_DEVELOPER_CHECKS )
-      char buffer[512] = { '\0' };
-      snprintf( buffer, sizeof(buffer)-1, "fit_energy_cal_poly threw: %s", e.what() );
-      log_developer_error( __func__, buffer );
+        char buffer[512] = { '\0' };
+        snprintf( buffer, sizeof(buffer)-1, "fit_energy_cal_poly threw: %s", e.what() );
+        log_developer_error( __func__, buffer );
 #endif
-      fit_coefs = false;
-    }//try / catch fit for coefficents using least linear squares
+        fit_coefs = false;
+      }//try / catch fit for coefficents using least linear squares
+    }//if( !fit_coefs )
     
     
     if( !fit_coefs )
     {
-      //This Minuit based fitting methodolgy is depreciated I think; the LLS code
-      //  should work better, and seems to be releiabel, but leaving this code
-      //  in for a while as a backup
-      const auto &devpairs = disp_cal->deviation_pairs();
-      vector<float> starting_coefs( ncoeffs, 0.0 );
-      starting_coefs[1] = disp_cal->upper_energy() / disp_cal->num_channels();
-      
-      string warning_msg;
-      vector<float> coefs, coefs_uncert;
-      EnergyCal::fit_energy_cal_iterative( peakInfos, nchannel,
-                              SpecUtils::EnergyCalType::Polynomial, fitfor, starting_coefs,
-                              devpairs, coefs, coefs_uncert, warning_msg );
-      
-      if( warning_msg.size() )
-        interspec->logMessage( warning_msg, 3 );
-      
-      assert( coefs.size() == ncoeffs );
-      assert( coefs.size() == coefs_uncert.size() );
-      
-      for( size_t i = 0; i < coefs.size(); ++i )
-        if( IsInf(coefs[i]) || IsNan(coefs[i]) )
+      // The linear least squares fit failed; fall back to a Ceres based non-linear fit
+      EnergyCal::EnergyCalCeresFitSetup ceres_setup;
+      ceres_setup.cal_type = SpecUtils::EnergyCalType::Polynomial;
+      ceres_setup.num_channels = nchannel;
+      ceres_setup.fitfor = fitfor;
+      ceres_setup.starting_coefs = vector<float>( ncoeffs, 0.0f );
+      ceres_setup.starting_coefs[1] = disp_cal->upper_energy() / disp_cal->num_channels();
+      ceres_setup.dev_pairs = cur_dev_pairs;
+
+      const EnergyCal::EnergyCalCeresFitResult ceres_result
+                                    = EnergyCal::fit_energy_cal_ceres( peakInfos, ceres_setup );
+
+      if( !ceres_result.warning_msg.empty() )
+        interspec->logMessage( WString::fromUTF8(ceres_result.warning_msg), 3 );
+
+      assert( ceres_result.coefs.size() == ncoeffs );
+      assert( ceres_result.coefs.size() == ceres_result.coef_uncerts.size() );
+
+      for( size_t i = 0; i < ceres_result.coefs.size(); ++i )
+        if( IsInf(ceres_result.coefs[i]) || IsNan(ceres_result.coefs[i]) )
           throw runtime_error( "Invalid calibration parameter from fit :(" );
-      
+
       fit_coefs = true;
-      m_calVal = coefs;
-      m_calUncert = coefs_uncert;
-      m_devPairs = disp_cal->deviation_pairs();
+      m_calVal = ceres_result.coefs;
+      m_calUncert = ceres_result.coef_uncerts;
+      m_devPairs = ceres_result.dev_pairs;
     }//if( !fit_coefs )
     
     //Try to loop over peaks to give chi2 values and such
@@ -478,6 +554,7 @@ void EnergyCalMultiFile::doFit()
     m_fitSumary->setText( msg.str() );
     m_fitSumary->show();
     updateCoefDisplay();
+    updateDevPairDisplay();
     m_use->enable();
   }catch( std::exception &e )
   {
@@ -520,11 +597,22 @@ void EnergyCalMultiFile::updateCoefDisplay()
 }//void updateCoefDisplay()
 
 
+void EnergyCalMultiFile::updateDevPairDisplay()
+{
+  // Push the fitted deviation pairs back into the editable widget (updates the offset values
+  //  in-place, keeping each rows "Fit offset" checkbox state).  Note that the fit may have
+  //  prepended an implicit {0,0} pair (see EnergyCal::fit_energy_cal_ceres); setDeviationPairs
+  //  will just show it as another (editable) row.
+  if( m_devPairDisplay )
+    m_devPairDisplay->setDeviationPairs( m_devPairs );
+}//void updateDevPairDisplay()
+
+
 void EnergyCalMultiFile::applyCurrentFit()
 {
   InterSpec *viewer = InterSpec::instance();
   assert( viewer );
-  
+
   if( m_calVal.size() < 2 )
   {
     viewer->logMessage( "Currently fit calibration is invalid", 3 );
@@ -534,12 +622,17 @@ void EnergyCalMultiFile::applyCurrentFit()
   vector<pair<string,string>> error_msgs;
   const shared_ptr<SpecMeas> foreground = viewer->measurment(SpecUtils::SpectrumType::Foreground);
   const set<int> &foreSamples = viewer->displayedSamples(SpecUtils::SpectrumType::Foreground);
-  
+
   const shared_ptr<SpecMeas> background = viewer->measurment(SpecUtils::SpectrumType::Background);
   const set<int> &backSamples = viewer->displayedSamples(SpecUtils::SpectrumType::Background);
-  
+
   const shared_ptr<SpecMeas> secondary = viewer->measurment(SpecUtils::SpectrumType::SecondForeground);
   const set<int> &secoSamples = viewer->displayedSamples(SpecUtils::SpectrumType::SecondForeground);
+
+  // Changes to the files currently displayed as foreground/background/secondary get an undo/redo
+  //  step (associated with the foreground, as all InterSpec undo/redo is); changes to any other
+  //  files are not undoable.
+  EnergyCalImp::EnergyCalUndoRedoSentry undo_sentry;
   
   for( size_t filenum = 0; filenum < m_model->m_data.size(); ++filenum )
   {
@@ -598,6 +691,42 @@ void EnergyCalMultiFile::applyCurrentFit()
       map<shared_ptr<deque<shared_ptr<const PeakDef>>>,deque<shared_ptr<const PeakDef>>> updated_peaks; //old peaks, to new peaks
       map<shared_ptr<const deque<shared_ptr<const PeakDef>>>,deque<shared_ptr<const PeakDef>>> updated_auto_search_peaks;
 
+      // Apply the fitted deviation pairs to EVERY detector in the file: deviation pairs are
+      //  energy-keyed, so the same non-linearity correction applies to all detectors.  The
+      //  polynomial change still propagates per-detector (below, via propogate_energy_cal_change,
+      //  which keeps a targets OWN deviation pairs), so we rebuild each propagated calibration
+      //  with the fitted deviation pairs.
+      const auto with_fitted_dev_pairs = [this]( shared_ptr<const EnergyCalibration> cal )
+                                                -> shared_ptr<const EnergyCalibration> {
+        if( !cal || !cal->valid() || (cal->deviation_pairs() == m_devPairs) )
+          return cal;
+
+        try
+        {
+          auto rebuilt = make_shared<EnergyCalibration>();
+          switch( cal->type() )
+          {
+            case SpecUtils::EnergyCalType::Polynomial:
+            case SpecUtils::EnergyCalType::UnspecifiedUsingDefaultPolynomial:
+              rebuilt->set_polynomial( cal->num_channels(), cal->coefficients(), m_devPairs );
+              return rebuilt;
+
+            case SpecUtils::EnergyCalType::FullRangeFraction:
+              rebuilt->set_full_range_fraction( cal->num_channels(), cal->coefficients(), m_devPairs );
+              return rebuilt;
+
+            case SpecUtils::EnergyCalType::LowerChannelEdge:
+            case SpecUtils::EnergyCalType::InvalidEquationType:
+              return cal;  //cant carry deviation pairs
+          }//switch( cal->type() )
+        }catch( std::exception & )
+        {
+          //keep the propagated calibration without the fitted deviation pairs
+        }
+
+        return cal;
+      };//with_fitted_dev_pairs
+
       // We will first update the energy calibration for Measurements associated with peaks, since
       //  this is kinda un-ambiguous for how to do it for multi-detector systems.
       const auto &detnames = spec->gamma_detector_names();
@@ -642,17 +771,18 @@ void EnergyCalMultiFile::applyCurrentFit()
               newcals.insert( newcal );
             }else
             {
-              auto pos = updated_cals.find( dispcal );
+              auto pos = updated_cals.find( cal );
               if( pos == end(updated_cals) )
               {
-                auto thisnewcal = EnergyCal::propogate_energy_cal_change( dispcal, newcal, cal );
+                auto thisnewcal = with_fitted_dev_pairs(
+                                    EnergyCal::propogate_energy_cal_change( dispcal, newcal, cal ) );
                 updated_cals[cal] = thisnewcal;
                 newcals.insert( thisnewcal );
               }
             }//
           }//for( const auto m : spec->sample_measurements(sample) )
         }//for( const int sample : samples )
-        
+
         updated_peaks[peaks] = EnergyCal::translatePeaksForCalibrationChange( *peaks, dispcal, newcal );
       }//for( const set<int> &samples : peaksets )
 
@@ -695,10 +825,11 @@ void EnergyCalMultiFile::applyCurrentFit()
               newcals.insert( newcal );
             }else
             {
-              auto pos = updated_cals.find( dispcal );
+              auto pos = updated_cals.find( cal );
               if( pos == end(updated_cals) )
               {
-                auto thisnewcal = EnergyCal::propogate_energy_cal_change( dispcal, newcal, cal );
+                auto thisnewcal = with_fitted_dev_pairs(
+                                    EnergyCal::propogate_energy_cal_change( dispcal, newcal, cal ) );
                 updated_cals[cal] = thisnewcal;
                 newcals.insert( thisnewcal );
               }
@@ -729,22 +860,32 @@ void EnergyCalMultiFile::applyCurrentFit()
         
         auto newdispcal = make_shared<EnergyCalibration>();
         newdispcal->set_polynomial( oldcal->num_channels(), m_calVal, m_devPairs);
-        
-        auto newcal = EnergyCal::propogate_energy_cal_change( dispcal, newdispcal, oldcal );
+
+        auto newcal = with_fitted_dev_pairs(
+                          EnergyCal::propogate_energy_cal_change( dispcal, newdispcal, oldcal ) );
         updated_cals[oldcal] = newcal;
         newcals.insert( newcal );
       }//for( auto m : spec->measurements() )
       
+      // Changes to files currently displayed as For./Back./Sec. get recorded for undo/redo
+      const bool is_displayed_file
+                     = ((spec == foreground) || (spec == background) || (spec == secondary));
+
       //We have made all the new energy calibrations, and translated all the peaks; lets set them
       for( shared_ptr<const SpecUtils::Measurement> m : spec->measurements() )
       {
         shared_ptr<const EnergyCalibration> oldcal = m ? m->energy_calibration() : nullptr;
         auto pos = updated_cals.find( oldcal );
         if( pos != end(updated_cals) )
+        {
+          if( is_displayed_file )
+            undo_sentry.cal_info( spec ).emplace_back( m, oldcal, pos->second );
+
           spec->set_energy_calibration( pos->second, m );
+        }
       }//for( auto m : spec->measurements() )
-      
-      
+
+
       for( const set<int> &samples : peaksets )
       {
         auto peaks = spec->peaks( samples );
@@ -752,7 +893,12 @@ void EnergyCalMultiFile::applyCurrentFit()
           continue;
         auto pos = updated_peaks.find( peaks );
         if( pos != end(updated_peaks) )
+        {
+          if( is_displayed_file )
+            undo_sentry.peak_info( spec ).emplace_back( samples, *peaks, pos->second );
+
           spec->setPeaks( pos->second, samples );
+        }
       }//for( const set<int> &samples : peaksets )
 
 
@@ -764,8 +910,11 @@ void EnergyCalMultiFile::applyCurrentFit()
         const auto pos = updated_auto_search_peaks.find( peaks );
         if( pos != end(updated_auto_search_peaks) )
         {
-          auto peaks = make_shared<std::deque<std::shared_ptr<const PeakDef>>>(pos->second);
-          spec->setAutomatedSearchPeaks( samples, peaks );
+          if( is_displayed_file )
+            undo_sentry.hint_peak_info( spec ).emplace_back( samples, *peaks, pos->second );
+
+          auto newpeaks = make_shared<std::deque<std::shared_ptr<const PeakDef>>>(pos->second);
+          spec->setAutomatedSearchPeaks( samples, newpeaks );
         }
       }//for( const set<int> &samples : peaksets )
 
@@ -793,7 +942,7 @@ void EnergyCalMultiFile::applyCurrentFit()
     const string &filename = error_msgs[i].first;
     const string &msg = error_msgs[i].second;
     errmsg += "<p>" + error_msgs[i].first + ":"
-              " <span style=\"font-style: italic; font-family: monospace; color: red;\">"
+              " <span class=\"ErrorTxt\" style=\"font-style: italic; font-family: monospace;\">"
               + error_msgs[i].second
               + "</span></p>";
   }//for( loop over err messages )
@@ -810,17 +959,15 @@ void EnergyCalMultiFile::applyCurrentFit()
 }//void applyCurrentFit()
 
 
-void EnergyCalMultiFile::handleFinish( WDialog::DialogCode result )
+void EnergyCalMultiFile::handleFinish( DialogCode result )
 {
   InterSpec *viewer = InterSpec::instance();
   assert( viewer );
   
   switch( result )
   {
-    case WDialog::Rejected:
+    case Wt::DialogCode::Rejected:
     {
-      cerr << "\nRejected EnergyCalMultiFile" << endl;
-      
       UndoRedoManager *undoManager = viewer->undoRedoManager();
       if( m_parent && undoManager )
       {
@@ -830,31 +977,27 @@ void EnergyCalMultiFile::handleFinish( WDialog::DialogCode result )
           if( tool )
             tool->moreActionBtnClicked( MoreActionsIndex::MultipleFilesCal );
         };
-        
+
         auto redo = [](){
           InterSpec *viewer = InterSpec::instance();
           EnergyCalTool *tool = viewer ? viewer->energyCalTool() : nullptr;
           if( tool )
             tool->cancelMoreActionWindow();
         };
-        
+
         undoManager->addUndoRedoStep( undo, redo, "Cancel multi-file energy cal" );
       }//if( m_parent && undoManager )
-      
+
       break;
-    }//case WDialog::Rejected:
-      
-    case WDialog::Accepted:
+    }//case Wt::DialogCode::Rejected:
+
+    case Wt::DialogCode::Accepted:
     {
-      applyCurrentFit(); 
-      cerr << "\nAccepted EnergyCalMultiFile" << endl;
-      
-      UndoRedoManager *undoManager = viewer->undoRedoManager();
-      if( undoManager )
-        undoManager->clearUndoRedu();
-      
+      // applyCurrentFit() inserts an undo/redo step covering the files currently displayed as
+      //  foreground/background/secondary; changes to any other files are not undoable.
+      applyCurrentFit();
       break;
-    }//case WDialog::Accepted:
+    }//case Wt::DialogCode::Accepted:
   }//switch( result )
   
   if( m_parent )
@@ -863,8 +1006,8 @@ void EnergyCalMultiFile::handleFinish( WDialog::DialogCode result )
 
 
 
-EnergyCalMultiFileModel::EnergyCalMultiFileModel( EnergyCalTool *calibrator, Wt::WObject *parent )
-: WAbstractItemModel( parent ),
+EnergyCalMultiFileModel::EnergyCalMultiFileModel( EnergyCalTool *calibrator )
+: WAbstractItemModel(),
   m_calibrator( calibrator ),
   m_fileModel( nullptr )
 {
@@ -879,8 +1022,8 @@ EnergyCalMultiFileModel::EnergyCalMultiFileModel( EnergyCalTool *calibrator, Wt:
   
   refreshData();
   
-  m_fileModel->rowsInserted().connect( boost::bind(&EnergyCalMultiFileModel::refreshData, this) );
-  m_fileModel->rowsRemoved().connect( boost::bind(&EnergyCalMultiFileModel::refreshData, this) );
+  m_fileModel->rowsInserted().connect( this, [this]( const Wt::WModelIndex &, int, int ){ refreshData(); } );
+  m_fileModel->rowsRemoved().connect( this, [this]( const Wt::WModelIndex &, int, int ){ refreshData(); } );
 
   //Should add in a listener here to the PeakModel to see if peaks are
   //  added/removed; this might necessitate tracking
@@ -1054,13 +1197,13 @@ int EnergyCalMultiFileModel::columnCount( const WModelIndex &parent ) const
 }//columnCount(...)
 
   
-boost::any EnergyCalMultiFileModel::data( const Wt::WModelIndex &index, int role ) const
+Wt::cpp17::any EnergyCalMultiFileModel::data( const Wt::WModelIndex &index, Wt::ItemDataRole role ) const
 {
-  if( (role != Wt::DisplayRole) && (role != Wt::CheckStateRole) )
-    return boost::any();
+  if( (role != Wt::ItemDataRole::Display) && (role != Wt::ItemDataRole::Checked) )
+    return Wt::cpp17::any();
   
   if( !index.isValid() )
-    return boost::any();
+    return Wt::cpp17::any();
   
   
   ModelLevel level;
@@ -1071,7 +1214,7 @@ boost::any EnergyCalMultiFileModel::data( const Wt::WModelIndex &index, int role
   const int col = index.column();
   
   if( (filenum < 0) || (filenum >= static_cast<int>(m_data.size())) )
-    return boost::any();
+    return Wt::cpp17::any();
   
   const vector<SamplesPeakInfo_t> &fileinfos = m_data[filenum];
   
@@ -1079,28 +1222,28 @@ boost::any EnergyCalMultiFileModel::data( const Wt::WModelIndex &index, int role
   switch( level )
   {
     case ModelLevel::Invalid:
-      return boost::any();
+      return Wt::cpp17::any();
 
     case ModelLevel::File:
     {
       // Return filename here
-      if( (col != 0) || (role != Wt::DisplayRole) )
-        return boost::any();
+      if( (col != 0) || (role != Wt::ItemDataRole::Display) )
+        return Wt::cpp17::any();
         
       assert( filenum == row );
       
       if( fileinfos.empty() )
-        return boost::any();
+        return Wt::cpp17::any();
       
       shared_ptr<SpectraFileHeader> header = get<0>( fileinfos[0] );
       if( !header )
-        return boost::any();
+        return Wt::cpp17::any();
       
       Wt::WString value = header->displayName();
       if( value.empty() )
         value = WString::fromUTF8( "File " + std::to_string(filenum) );
       
-      return boost::any( value );
+      return Wt::cpp17::any( value );
     }//case ModelLevel::File:
       
       
@@ -1108,11 +1251,11 @@ boost::any EnergyCalMultiFileModel::data( const Wt::WModelIndex &index, int role
     {
       // Return sample numbers + title here
       assert( row == samplesnum );
-      if( (col != 0) || (role != Wt::DisplayRole) )
-        return boost::any();
+      if( (col != 0) || (role != Wt::ItemDataRole::Display) )
+        return Wt::cpp17::any();
       
       if( (samplesnum < 0) || (samplesnum >= static_cast<int>(fileinfos.size())) )
-        return boost::any();
+        return Wt::cpp17::any();
       
       const SamplesPeakInfo_t &setinfo = fileinfos[samplesnum];
       
@@ -1150,7 +1293,7 @@ boost::any EnergyCalMultiFileModel::data( const Wt::WModelIndex &index, int role
       //if( title.size() > 80 )
       //  title = title.substr(0,77) + "...";
       
-      return boost::any( WString::fromUTF8(title) );
+      return Wt::cpp17::any( WString::fromUTF8(title) );
     }//case ModelLevel::SampleSet:
       
       
@@ -1158,50 +1301,50 @@ boost::any EnergyCalMultiFileModel::data( const Wt::WModelIndex &index, int role
     {
       assert( row == peaknum );
       if( col < 0 || col > 2 )
-        return boost::any();
+        return Wt::cpp17::any();
       
       if( (samplesnum < 0) || (samplesnum >= static_cast<int>(fileinfos.size())) )
-        return boost::any();
+        return Wt::cpp17::any();
       
       const vector<UsePeakInfo_t> &peakinfos = get<3>(fileinfos[samplesnum]);
       if( (peaknum < 0) || (peaknum >= static_cast<int>(peakinfos.size())) )
-        return boost::any();
+        return Wt::cpp17::any();
       
       const bool checked = get<0>(peakinfos[peaknum]);
       shared_ptr<const PeakDef> peak = get<1>(peakinfos[peaknum]);
       
-      if( role == Wt::CheckStateRole )
+      if( role == Wt::ItemDataRole::Checked )
       {
         if( col == 0 )
-          return boost::any( checked );
-        return boost::any();
+          return Wt::cpp17::any( checked );
+        return Wt::cpp17::any();
       }
       
       if( !peak )
-        return boost::any();
+        return Wt::cpp17::any();
       
       if( !peak->parentNuclide() && !peak->xrayElement() && !peak->reaction() )
-        return boost::any();
+        return Wt::cpp17::any();
       
-      if( role == Wt::CheckStateRole )
+      if( role == Wt::ItemDataRole::Checked )
       {
         if( index.column() == 0 )
-          return boost::any( checked );
-        return boost::any();
+          return Wt::cpp17::any( checked );
+        return Wt::cpp17::any();
       }
       
       if( col == 0 )
       {
         if( peak->parentNuclide() )
-          return boost::any( WString::fromUTF8(peak->parentNuclide()->symbol) );
+          return Wt::cpp17::any( WString::fromUTF8(peak->parentNuclide()->symbol) );
         
         if( peak->xrayElement() )
-          return boost::any( WString::fromUTF8(peak->xrayElement()->symbol) );
+          return Wt::cpp17::any( WString::fromUTF8(peak->xrayElement()->symbol) );
         
         if( peak->reaction() )
-          return boost::any( WString::fromUTF8(peak->reaction()->name()) );
+          return Wt::cpp17::any( WString::fromUTF8(peak->reaction()->name()) );
         
-        return boost::any( WString::fromUTF8("--") );
+        return Wt::cpp17::any( WString::fromUTF8("--") );
       }//if( col == 0 )
       
       char msg[128] = { '\0' };
@@ -1221,23 +1364,23 @@ boost::any EnergyCalMultiFileModel::data( const Wt::WModelIndex &index, int role
         }
       }else
       {
-        return boost::any();
+        return Wt::cpp17::any();
       } //if( col == 1 ) / else ...
       
-      return boost::any( WString::fromUTF8(msg) );
+      return Wt::cpp17::any( WString::fromUTF8(msg) );
       
       break;
     }//case ModelLevel::Peak:
   }//switch( level )
   
     
-  return boost::any();
+  return Wt::cpp17::any();
 }//data(...)
 
 
-bool EnergyCalMultiFileModel::setData( const WModelIndex &index, const boost::any &value, int role )
+bool EnergyCalMultiFileModel::setData( const WModelIndex &index, const Wt::cpp17::any &value, Wt::ItemDataRole role )
 {
-  if( (role != Wt::CheckStateRole) || (index.column() != 0) )
+  if( (role != Wt::ItemDataRole::Checked) || (index.column() != 0) )
     return false;
   
   ModelLevel level;
@@ -1262,10 +1405,10 @@ bool EnergyCalMultiFileModel::setData( const WModelIndex &index, const boost::an
   
   try
   {
-    get<0>(peakinfos[peaknum]) = boost::any_cast<bool>( value );
+    get<0>(peakinfos[peaknum]) = Wt::cpp17::any_cast<bool>( value );
   }catch(...)
   {
-    cerr << "Got bad boost::any_cast<bool>( value )" << endl;
+    cerr << "Got bad Wt::cpp17::any_cast<bool>( value )" << endl;
     return false;
   }
   
@@ -1281,27 +1424,27 @@ WFlags<ItemFlag> EnergyCalMultiFileModel::flags( const WModelIndex &index ) cons
   from_internal_id( index.internalId(), level, filenum, samplesnum, peaknum );
   
   if( (level == ModelLevel::Peak) && (index.column() == 0) )
-    return WFlags<ItemFlag>(ItemIsUserCheckable);
+    return WFlags<ItemFlag>(Wt::ItemFlag::UserCheckable);
   
   //return WFlags<ItemFlag>(ItemIsXHTMLText);
   return WFlags<ItemFlag>();
 }//flags(...)
 
 
-boost::any EnergyCalMultiFileModel::headerData( int section, Wt::Orientation orientation,
-                                                int role ) const
+Wt::cpp17::any EnergyCalMultiFileModel::headerData( int section, Wt::Orientation orientation,
+                                                Wt::ItemDataRole role ) const
 {
 //  if( role == DisplayRole )
 //  {
 //    switch( section )
 //    {
-//      case 0: return boost::any( WString("Nuclide") );
-//      case 1: return boost::any( WString("Obs. Energy") );
-//      case 2: return boost::any( WString("Photopeak Energy") );
+//      case 0: return Wt::cpp17::any( WString("Nuclide") );
+//      case 1: return Wt::cpp17::any( WString("Obs. Energy") );
+//      case 2: return Wt::cpp17::any( WString("Photopeak Energy") );
 //    }
 //  }//if( role == DisplayRole )
   
-  return boost::any();
+  return Wt::cpp17::any();
 }//headerData(...);
 
 
@@ -1364,7 +1507,7 @@ void EnergyCalMultiFileModel::refreshData()
       {
         for( const PeakPtr &peak : *measpeaks )
         {
-          if( peak && peak->hasSourceGammaAssigned() )
+          if( peak && peak->hasSourceGammaAssigned() && !peak->isSumPeak() )
             samplespeaks.emplace_back( peak->useForEnergyCalibration(), peak );
         }
       }
@@ -1376,13 +1519,19 @@ void EnergyCalMultiFileModel::refreshData()
     newdata.push_back( peaks );
   }//for( int filenum = 0; filenum < nfile; ++filenum )
 
-  m_data.swap( newdata );
-  reset();
-  
-  //if( !newdata.empty() )
-  //{
-  //  beginInsertRows( WModelIndex(), 0, static_cast<int>(newdata.size()) -1 );
-  //  m_data.swap( newdata );
-  //  endInsertRows();
-  //}//if( newdata.size() )
+  // Deliberately NOT reset(): under Wt4 `WAbstractItemModel::reset()` -> `modelReset()` is literally
+  //  `setModel(model_)`, which re-registers every model connection (and RowStretchTreeView::setModel
+  //  appends another rowsInserted/rowsRemoved pair that is never disconnected, so they accumulate
+  //  one pair per refresh), and the header re-render it forces leaves the previous header DOM on the
+  //  client - the table visibly grows a duplicate set of column headers and rows.  Same bug that was
+  //  fixed in FluxModel::handleFluxToolWidgetUpdated().  The row signals below are sufficient.
+  if( !newdata.empty() )
+  {
+    beginInsertRows( WModelIndex(), 0, static_cast<int>(newdata.size()) - 1 );
+    m_data.swap( newdata );
+    endInsertRows();
+  }else
+  {
+    m_data.swap( newdata );
+  }//if( newdata.size() ) / else
 }//refreshData()

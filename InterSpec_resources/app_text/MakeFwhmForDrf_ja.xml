@@ -4,8 +4,12 @@
        mffdw- is short for MakeFwhmForDrfWindow
        mffd- is short for MakeFwhmForDrf
   -->
-  <message id="fpm-fwhm-uncert">半値幅不確実性</message>
+  <message id="fpm-fwhm-uncert">半値幅不確かさ</message>
   <message id="fpm-peak-source">ピーク線源</message>
+  <!-- The -narrow variants are used where the table has little horizontal room; the Energy column
+       falls back to the shared "Energy" string there. -->
+  <message id="fpm-fwhm-uncert-narrow">不確かさ</message>
+  <message id="fpm-peak-source-narrow">線源</message>
   <message id="fpm-user">ユーザー</message>
   <message id="fpm-auto-fit">自動フィット</message>
   
@@ -13,10 +17,19 @@
   <message id="mffdw-use-fwhm-btn">半値幅使用</message>
   
   <message id="mffd-eqn-type-label">方程式タイプ:</message>
+  <message id="mffd-eqn-none">なし</message>
+  <message id="mffd-fit-cb">ピークから半値幅をフィット</message>
+  <message id="mffd-original-btn">元の半値幅</message>
+  <message id="mffd-tt-fit-cb"><p>チェックすると、上の方程式が表でチェックされたピークにフィットされ、
+    方程式の形式や使用するピークを変更するたびに再フィットされます。</p>
+    <p>チェックを外すと、係数はそのまま保持され、検出器が元々持っていた値、
+    または入力した値が表示されます。「元の半値幅」で検出器自身の値に戻せます。</p></message>
+  <message id="mffd-tt-fit-needs-foreground">半値幅をフィットするには、ピークを検索するフォアグラウンドスペクトルが必要です。</message>
   <message id="mffd-num-terms-label">項数:</message>
   <message id="mffd-par-vals-label">パラメータ値:</message>
   <message id="mffd-err-no-foreground">ピークを検索するデータがありません。</message>
-  <message id="mffd-tt-par">不確実性あり: {1}</message>
+  <message id="mffd-tt-par">不確かさあり: {1}</message>
   <message id="mffd-err-fail-fit">半値幅方程式のフィットに失敗: {1}</message>
   <message id="mffd-err-waiting-for-search">現在ピークを検索中 - お待ちください</message>
+  <message id="mffd-err-search-failed">自動ピーク検索に失敗: {1}</message>
 </messages>

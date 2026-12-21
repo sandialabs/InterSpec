@@ -101,20 +101,6 @@ IT &quot;AS IS.&quot;
     </li>
 
 
-    <li><b><a href="https://github.com/root-project/root/tree/master/math/minuit2" target="_blank">Minuit2</a>:</b> Minimization Package.
-      <div style="margin-left: 1em; font-size: small;">
-        <b>Minuit2</b> is part <a href="https://root.cern/" target="_blank">Cern&apos;s ROOT</a> package, and is used to perform numerical optizations for peak, energy calibration, and shielding/source-activity fitting.
-        <b>Minuit2</b> is licensed under the <a href="https://www.gnu.org/licenses/lgpl-2.1.txt" target="_blank">LGPL v2.1 License</a>.
-      </div>
-    </li>
-
-    <li><b><a href="http://www.feynarts.de/cuba/" target="_blank">Cuba</a> 3.0:</b> a library for multidimensional numerical integration
-      <div style="margin-left: 1em; font-size: small;">
-        <b>Cuba</b> is used to perform the numericall integration for self-attenuation sources in the shielding/source tool.
-        <b>Cuba</b> is licensed under the <a href="https://www.gnu.org/licenses/lgpl-3.0.en.html" target="_blank">LGPL v3 License</a>.
-      </div>
-    </li>
-
     <li><b><a href="https://github.com/beltoforion/muparserx/" target="_blank">muparserx</a> 4.0.7:</b> c++ Math Parser Library.
       <div style="margin-left: 1em; font-size: small;">
         <b>muparserx</b> is used to evaluate user entered detector efficiencies, and to help evaluate expressions for the <em>TerminalWidget</em> (not all builds of <b>InterSpec</b> contain this tool).
@@ -139,27 +125,6 @@ IT &quot;AS IS.&quot;
       </div>
     </li>
 
-    <li><b><a href="https://root.cern.ch/" target="_blank">ROOT</a>:</b> A modular scientific software framework.
-      <div style="margin-left: 1em; font-size: small;">
-        <b>InterSpec</b> uses code derived from the <b>ROOT</b> <em>TSpectrum</em> class to estimate the continuum for a spectrum (a depreciated feature);
-        code used is marked and attributed within the <b>InterSpec</b> source code.
-        <b>ROOT</b> is licensed under the <a href="https://www.gnu.org/licenses/lgpl-2.1.txt" target="_blank">LGPL v2.1 License</a>.
-      </div>
-    </li>
-
-    <li><b><a href="https://jquery.org/" target="_blank">jQuery</a> 1.11.1:</b> javascript library.
-      <div style="margin-left: 1em; font-size: small;">
-        <b>jQuery</b> is used to help deal with cross-browser idiosyncrasies in the client-side java script.
-        <b>jQuery</b> is licensed under the <a href="https://opensource.org/licenses/MIT" target="_blank">MIT License</a>.
-      </div>
-    </li>
-    <li><b><a href="http://qtip2.com/" target="_blank">qTip2</a> 2.2.0:</b> javascript library that provides tooltip and notification tools.
-      <div style="margin-left: 1em; font-size: small;">
-        <b>qTip2</b> is used to help make the content-rich tooltips, as well as the notifications within <b>InterSpec</b>.
-        <b>qTip2</b> is licensed under the <a href="https://opensource.org/licenses/MIT" target="_blank">MIT License</a>.
-      </div>
-    </li>
-
     <li><b><a href="https://d3js.org/" target="_blank">d3.js</a>:</b> a JavaScript charting library.
       <div style="margin-left: 1em; font-size: small;">
         <b>d3.js</b> powers rendering and interactions of the spectrum chart, gross-count time chart, and decay tool.
@@ -167,27 +132,41 @@ IT &quot;AS IS.&quot;
       </div>
     </li>
 
-    <li><b><a href="https://querybuilder.js.org/" target="_blank">jQuery QueryBuilder</a>:</b> jQuery plugin for user friendly query/filter creator.
+    <li><b><a href="https://querybuilder.js.org/" target="_blank">QueryBuilder</a> (based on 2.5.2, converted to vanilla JS):</b> javascript library for user friendly query/filter creator.
       <div style="margin-left: 1em; font-size: small;">
        <b>QueryBuilder</b> is used to construct spectrum file queries.
-       <b>QueryBuilder</b> is <a href="https://opensource.org/licenses/MIT" target="_blank">MIT licensed</a> javascript library.
+       <b>QueryBuilder</b> is <a href="https://opensource.org/licenses/MIT" target="_blank">MIT licensed</a>.
+       Originally by Damien "Mistic" Sorel; converted from jQuery to vanilla JavaScript using AI,
+       removing jQuery/doT.js/jquery-extendext dependencies and stripping unused features.
        (Windows, Linux, macOS builds only)
       </div>
     </li>
 
-    <li><b><a href="https://bgrins.github.io/spectrum/" target="_blank">spectrum.js</a>:</b> The No Hassle jQuery Colorpicker.
+    <li><b><a href="https://github.com/mdbassit/Coloris" target="_blank">Coloris</a>:</b> A lightweight and elegant color picker.
       <div style="margin-left: 1em; font-size: small;">
-      <b>spectrum.js</b> is select colors throughout InterSpec when a native <code>HTML5</code> is not used.
-      <b>spectrum.js</b> is <a href="https://opensource.org/licenses/MIT" target="_blank">MIT licensed</a> javascript library.
+      <b>Coloris</b> is used to select colors throughout InterSpec.
+      <b>Coloris</b> is <a href="https://opensource.org/licenses/MIT" target="_blank">MIT licensed</a> javascript library.
       </div>
     </li>
 
-    <li><b><a href="https://github.com/que-etc/resize-observer-polyfill" target="_blank">resize-observer-polyfill</a>:</b> A polyfill for the Resize Observer API.
-      <div style="margin-left: 1em; font-size: small;">
-        <b>resize-observer-polyfill</b> is used to support the JavaScript <code>ResizeObserver</code> functionality for older browsers that do not natively support API.
-        <b>resize-observer-polyfill</b> is <a href="https://opensource.org/licenses/MIT" target="_blank">MIT licensed</a> javascript library.
-      </div>
+    <li>The LLM Assistant renders the assistants replies as Markdown and LaTeX using three Javascript libraries.
+      All three run entirely locally - nothing is fetched from, or sent to, the network:
+      <ul>
+        <li><b><a href="https://github.com/markedjs/marked" target="_blank">marked</a> (version 18.0.11):</b>
+          a Markdown parser, used to render headings, lists, tables and code in the assistants replies.
+          <b>marked</b> is a <a href="https://opensource.org/licenses/MIT" target="_blank">MIT licensed</a> javascript library.
+        </li>
+        <li><b><a href="https://katex.org/" target="_blank">KaTeX</a> (version 0.18.5):</b>
+          math typesetting for the web, used to typeset the LaTeX equations in the assistants replies.
+          <b>KaTeX</b> is a <a href="https://opensource.org/licenses/MIT" target="_blank">MIT licensed</a> javascript library.
+        </li>
+        <li><b><a href="https://github.com/UziTech/marked-katex-extension" target="_blank">marked-katex-extension</a> (version 5.1.12):</b>
+          hands the math expressions <b>marked</b> finds to <b>KaTeX</b>.
+          <b>marked-katex-extension</b> is a <a href="https://opensource.org/licenses/MIT" target="_blank">MIT licensed</a> javascript library.
+        </li>
+      </ul>
     </li>
+
     <li><b><a href="https://zlib.net" target="_blank">zlib</a>:</b> A Massively Spiffy Yet Delicately Unobtrusive Compression Library.
       <div style="margin-left: 1em; font-size: small;">
         <b>zlib</b> is used to open user uploaded zip files that contain spectrum files.
@@ -196,36 +175,39 @@ IT &quot;AS IS.&quot;
     </li>
 
 
-    <li><b><a href="https://github.com/libharu/libharu" target="_blank">libHaru</a>:</b> free PDF library.
-      <div style="margin-left: 1em; font-size: small;">
-        <b>libHaru</b> is used for the macOS build to help provide the <em>Quick Look</em> preview of spectrum files inside the <em>Finder</em>.
-        <b>libHaru</b> is <a href="https://zlib.net/zlib_license.html" target="_blank">ZLIB licensed</a> library.
-      </div>
-    </li>
-
     <li><b><a href="https://www.nayuki.io/page/qr-code-generator-library" target="_blank">QR Code generator library</a>:</b> Multiple programming language QR code generator.
       <div style="margin-left: 1em; font-size: small;">
         <b>QR Code generator library</b> is used to generate QR codes throughout InterSpec; notably to represent detector response functions.
         <b>QR Code generator library</b> is <a href="https://opensource.org/licenses/MIT" target="_blank">MIT licensed</a> library.
       </div>
     </li>
-
-    <li><b><a href="http://www.libpng.org/pub/png/libpng.html" target="_blank">libpng</a></b>: libpng is the official PNG reference library.
+    <li><b><a href="http://ceres-solver.org" target="_blank">Ceres Solver</a></b>: Ceres Solver is an open source C++ library for modeling and solving large, complicated optimization problems.
       <div style="margin-left: 1em; font-size: small;">
-      <b>libpng</b> is only on the macOS app build as part of rendering spectrum file previews in the Finder.
-      <b>libpng</b> is <a href="https://spdx.org/licenses/libpng-2.0.html" target="_blank">PNG Reference Library License version 2</a> library.
-      </div>
-    </li>
-    <li><b><a href="http://ceres-solver.org" target="_blank">Ceres Solver</a></b> (version 2.1.0): Ceres Solver is an open source C++ library for modeling and solving large, complicated optimization problems.
-      <div style="margin-left: 1em; font-size: small;">
-      <b>Ceres Solver</b> is used, for the the <em>Relative Efficiency</em> tools (&quot;Isotopics by nuclides&quot; and &quot;Isotopics from peaks&quot;); it may be used for peak-fitting as well in the future.
+      <b>Ceres Solver</b> is used for the the <em>Relative Efficiency</em> tools (&quot;Isotopics by nuclides&quot; and &quot;Isotopics from peaks&quot;); it may be used for peak-fitting as well in the future.
       <b>Ceres Solver</b> is <a href="https://opensource.org/licenses/BSD-3-Clause" target="_blank">BSD License</a> library.
       </div>
     </li>
-    <li><b><a href="https://eigen.tuxfamily.org/index.php" target="_blank">Eigen</a></b> (version 3.4.0): Eigen is a C++ template library for linear algebra: matrices, vectors, numerical solvers, and related algorithms.
+    <li><b><a href="https://eigen.tuxfamily.org/index.php" target="_blank">Eigen</a></b> (version 5.0.1): Eigen is a C++ template library for linear algebra: matrices, vectors, numerical solvers, and related algorithms.
       <div style="margin-left: 1em; font-size: small;">
-      <b>Eigen</b> is used used by the <b>Ceres Solver</b> library, as well as a few places within the <em>Relative Efficiency</em> tools for some matrix operations.
+      <b>Eigen</b> is used by the <b>Ceres Solver</b> library, as well as a few places within the <em>Relative Efficiency</em> tools for some matrix operations.
       <b>Eigen</b> is <a href="https://www.mozilla.org/en-US/MPL/2.0/" target="_blank">Mozilla Public License Version 2.0</a> library.
+      </div>
+    </li>
+    <li><b><a href="https://abseil.io/" target="_blank">Abseil</a></b> (LTS 20260107.1): an open-source collection of C++ code designed to augment the C++ standard library.
+      <div style="margin-left: 1em; font-size: small;">
+      <b>Abseil</b> is used as a dependency of the <b>Ceres Solver</b> library.
+      <b>Abseil</b> is <a href="https://www.apache.org/licenses/LICENSE-2.0" target="_blank">Apache License 2.0</a> library.
+      </div>
+    </li>
+
+    <li><b><a href="http://ab-initio.mit.edu/faddeeva/" target="_blank">Faddeeva Package</a>:</b> computation of the Faddeeva function w(z) and related complex error functions.
+      <div style="margin-left: 1em; font-size: small;">
+        Code by Steven G. Johnson (MIT), adapted within <b>InterSpec</b> into a templated form so it can be
+        evaluated with <b>Ceres Solver</b>'s automatic-differentiation types; it is used for the Voigt and
+        Bortel peak shapes.
+        The <b>Faddeeva Package</b> is licensed under the <a href="https://opensource.org/licenses/MIT" target="_blank">MIT License</a>.
+        The following copyright statement applies to this library: <br />
+        “Copyright (c) 2012 Massachusetts Institute of Technology.  Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the &quot;Software&quot;), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:  The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.”
       </div>
     </li>
     <li><b><a href="https://www.wxwidgets.org" target="_blank">wxWidgets</a></b> (version 3.2.1): wxWidgets is a C++ library that lets developers create applications for Windows, macOS, Linux and other platforms with a single code base.
@@ -278,8 +260,9 @@ IT &quot;AS IS.&quot;
     <li>In addition to the many libraries used within <b>InterSpec</b>, many open-source, or publicly available tools
         and resources are used to develop <b>InterSpec</b> including, but not limited to:
         <ul style="list-style-type: none; margin-left: 1em; padding: 0; font-size: small;">
-           <li><a href="https://www.nndc.bnl.gov/ensdf/" target="_blank">Evaluated Nuclear Structure Data File (ENSDF)</a>: used to derive nuclear decay information and gamma cross sections.</li>
-           <li><a href="http://geant4.web.cern.ch/" target="_blank">Geant4</a>: Used to extract gamma cross section data from ENSDF to a custom format for InterSpec.  Also used to validate physics calculations.</li>
+           <li><a href="https://www.nndc.bnl.gov/ensdf/" target="_blank">Evaluated Nuclear Structure Data File (ENSDF)</a>: used to derive nuclear decay information.</li>
+           <li><a href="https://www-nds.iaea.org/epics/" target="_blank">EPICS2023 Evaluated Photon Data Library (EPDL)</a>: photon interaction cross sections, used for gamma attenuation and detector response (via the CeeLo library).</li>
+           <li><a href="http://geant4.web.cern.ch/" target="_blank">Geant4</a>: used to validate physics calculations.</li>
            <li><b>X-ray atomic transition data</b> (used to generate <code>xray_widths.xml</code>):
              <ul style="margin-left: 1.5em; margin-top: 0.2em;">
                <li><a href="https://github.com/tschoonj/xraylib/wiki" target="_blank">xraylib</a> (see Schoonjans et al., Spectrochimica Acta Part B 66 (2011) 776-784, DOI: <a href="https://doi.org/10.1016/j.sab.2011.09.011" target="_blank">10.1016/j.sab.2011.09.011</a>).</li>

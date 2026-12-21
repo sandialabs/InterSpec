@@ -28,8 +28,9 @@
 #include <string>
 #include <vector>
 
-#include <Wt/WPainter>
-#include <Wt/WPaintedWidget>
+#include <Wt/WPainter.h>
+#include <Wt/WPaintedWidget.h>
+#include <Wt/Core/observing_ptr.hpp>
 
 //Forward declarations
 namespace Wt
@@ -71,8 +72,16 @@ public:
     DecayThrough
   };//enum class DecayChainType
   
-  DecayChainChart( WContainerWidget *parent = nullptr );
-  
+  DecayChainChart();
+
+  /** Tears down #m_moreInfoDialog.
+
+   That dialog is created with `AuxWindow::make(...)`, so `wApp` owns it, not us - without this it
+   would stay on screen (with a now-inert Close button, since its handlers are tracked connections
+   to this widget) for the rest of the session, one per open/close cycle.
+   */
+  virtual ~DecayChainChart();
+
   /** Show the decay chain, or decay-through chart for a specified
   nuclide, as a AuxWindow.
 
@@ -82,7 +91,7 @@ public:
    @returns Pointers to the created AuxWindow and DecayChainChart; they could
             be nullptr.
   */
-  static std::pair<AuxWindow *, DecayChainChart *>
+  static std::pair<Wt::Core::observing_ptr<AuxWindow>, DecayChainChart *>
     show_decay_chart_window( const SandiaDecay::Nuclide *const nuc,
       const DecayChainType type );
 
@@ -90,6 +99,7 @@ public:
   virtual void doJavaScript( const std::string &js ) override;
   virtual void render( Wt::WFlags<Wt::RenderFlag> flags ) override;
   void setNuclide( const SandiaDecay::Nuclide * const nuc, const bool useCurie, const DecayChainType decayType );
+  /** Get currently showing nuclide. */
   const SandiaDecay::Nuclide *nuclide() const;
   
   void colorThemeChanged();
@@ -119,9 +129,6 @@ public:
   void showDecayParticleInfo( const std::string &csvIsotopeNames );
   void showPossibleParents( const SandiaDecay::Nuclide *nuclide );
   void deleteMoreInfoDialog();
-  
-  /** Get currently showing nuclide. */
-  const SandiaDecay::Nuclide *nuclide();
   
 protected:
   /** Called during the first full render of the widget; loads all necassary
@@ -162,7 +169,7 @@ private:
    user double clicks on a nuclide), or the "decay through" decay chain.
    Will be nullptr when dialog isnt currently showing.
    */
-  AuxWindow *m_moreInfoDialog;
+  Wt::Core::observing_ptr<AuxWindow> m_moreInfoDialog;
   
   /** Signal emitted by #DecayChainChart::setNuclide when nuclide is actually
    changed.

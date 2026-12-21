@@ -27,22 +27,22 @@
 #include <iostream>
 
 #if( !USE_GLOBAL_DATABASE_CONNECTION_POOL )
-#include <Wt/WTimer>
+#include <Wt/WTimer.h>
 #endif 
 
-#include <Wt/WApplication>
-#include <Wt/Dbo/Session>
-#include <Wt/Dbo/Exception>
-#include <Wt/Dbo/Transaction>
-#include <Wt/Dbo/SqlConnection>
-#include <Wt/Dbo/FixedSqlConnectionPool>
+#include <Wt/WApplication.h>
+#include <Wt/Dbo/Session.h>
+#include <Wt/Dbo/Exception.h>
+#include <Wt/Dbo/Transaction.h>
+#include <Wt/Dbo/SqlConnection.h>
+#include <Wt/Dbo/FixedSqlConnectionPool.h>
 
 #if( USE_MYSQL_DB )
-#include <Wt/Dbo/backend/MySQL>
+#include <Wt/Dbo/backend/MySQL.h>
 #endif
 
 #if( USE_SQLITE3_DB )
-#include <Wt/Dbo/backend/Sqlite3>
+#include <Wt/Dbo/backend/Sqlite3.h>
 #endif
 
 #include "rapidxml/rapidxml.hpp"
@@ -61,8 +61,17 @@ namespace
 #if( USE_SQLITE3_DB )
   std::mutex PreferenceDbMutex;
   int PreferenceDatabaseFileSetCount = 0;
+#if( BUILD_AS_UNIT_TEST_SUITE || BUILD_AS_MCP_STDIO_SERVER )
+  // Each unit-test process gets its own in-memory database, so tests run in parallel do not contend
+  //  for a file, and nothing carries over between runs.  This relies on the single pooled connection
+  //  (see DbPoolManager) - every connection to ":memory:" is a separate, empty database.
+  //  The stdio MCP server does the same, so it never contends with (or upgrades the schema of) the
+  //  database of a desktop InterSpec that may be running at the same time.
+  std::string PreferenceDatabaseFile = ":memory:";
+#else
   std::string PreferenceDatabaseFile = "InterSpecUserData.db";
 #endif
+#endif //#if( USE_SQLITE3_DB )
 
 #if( USE_GLOBAL_DATABASE_CONNECTION_POOL )
   //We need a mechanism to ensure that the database connection stays alive until
@@ -82,17 +91,17 @@ namespace
       const int nconn = m_numconnection.exchange( -1, std::memory_order_seq_cst );
       if( nconn > 0 )
       {
-        vector<Dbo::SqlConnection *> connections;
-        
+        vector<std::unique_ptr<Dbo::SqlConnection>> connections;
+
         //By requesting as many connections as we created we are waiting for
         //  all Dbo::Transactions to return their Dbo::Session object, which
         //  happened and the end of the transaction, thus assuring all database
         //  operations in progress are complete.
         for( int i = 0; i < nconn; ++i )
           connections.push_back( m_pool->getConnection() );
-      
+
         for( size_t i = 0; i < connections.size(); ++i )
-          m_pool->returnConnection( connections[i] );
+          m_pool->returnConnection( std::move(connections[i]) );
         
         m_pool.reset();
       }//if( nconn > 0 )
@@ -116,6 +125,7 @@ namespace
           //  consistent or something, when multiple sessions are open, if we have multiple
           //  connections - so we'll just have a single connection.
           // https://www.sqlite.org/faq.html#q5
+          // (The unit-test build's in-memory database also requires exactly one connection.)
           const int nconn = 1;
 #else
 #if( defined(IOS) || defined(ANDROID) )
@@ -124,18 +134,18 @@ namespace
           const int nconn = 5;
 #endif
 #endif
-          Dbo::SqlConnection *connection = DataBaseUtils::getDatabaseConnection();
+          std::unique_ptr<Dbo::SqlConnection> connection( DataBaseUtils::getDatabaseConnection() );
           connection->setProperty( "show-queries", "false" );
-          
+
           Dbo::FixedSqlConnectionPool *pool
-                    = new Wt::Dbo::FixedSqlConnectionPool( connection, nconn );
+                    = new Wt::Dbo::FixedSqlConnectionPool( std::move(connection), nconn );
           m_numconnection.store( nconn, std::memory_order_seq_cst );
           m_pool.reset( pool );
-          
+
 #if( USE_SQLITE3_DB )
           // Incase we are somehow are dead-locked in a transaction, we'll only wait 5 seconds,
           //  before having Wt throw an exception when trying to get the connection.
-          m_pool->setTimeout( 5000 );
+          m_pool->setTimeout( std::chrono::seconds(5) );
 #endif
           
           Dbo::Session sesh;
@@ -263,9 +273,9 @@ DbSession::DbSession()
     if( wApp )
     {
       //Only make a keep alive timer if in a Wt event loop
-      m_keepAliveTimer = new WTimer();
+      m_keepAliveTimer = std::make_unique<WTimer>();
       m_keepAliveTimer->setInterval( 1000*60*60 );
-      m_keepAliveTimer->timeout().connect( boost::bind( &DbSession::keepDbConnectionAlive, this ) );
+      m_keepAliveTimer->timeout().connect( this, [this](){ keepDbConnectionAlive(); } );
       m_keepAliveTimer->start();
     }//if( wApp )
 #else
@@ -289,10 +299,7 @@ DbSession::~DbSession()
 {
 #if( !USE_GLOBAL_DATABASE_CONNECTION_POOL )
   if( m_keepAliveTimer )
-  {
-    m_keepAliveTimer->stop();  //redundant?
-    delete m_keepAliveTimer;
-  }//if( m_keepAliveTimer )
+    m_keepAliveTimer->stop();  //unique_ptr frees the timer; stop() first to be safe
   
   m_session.reset();
   m_connection.reset();

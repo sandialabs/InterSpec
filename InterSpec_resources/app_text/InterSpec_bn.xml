@@ -16,6 +16,7 @@
   <message id="Apply">প্রয়োগ করুন</message>
   <message id="Accept">গ্রহণ করুন</message>
   <message id="Okay">ঠিক আছে</message>
+  <message id="Reject">প্রত্যাখ্যান</message>
   <message id="Foreground">ফোরগ্রাউন্ড</message>
   <message id="Background">ব্যাকগ্রাউন্ড</message>
   <message id="Secondary">সেকেন্ডারি</message>
@@ -82,6 +83,7 @@
   <message id="x-ray">এক্স-রে</message>
   <message id="Live Time">লাইভ টাইম</message>
   <message id="Real Time">প্রকৃত সময়</message>
+  <message id="Speed">গতি</message>
   <message id="Geometry">জ্যামিতি</message>
   <message id="Load">লোড করুন</message>
   <message id="Mass">ভর</message>
@@ -156,7 +158,7 @@
   <message id="window-title-select-det-eff-fcn">ডিটেক্টর রেসপন্স ফাংশন নির্বাচন</message>
   <message id="window-title-add-fwhm">ডিটেক্টর রেসপন্স ফাংশনে FWHM যোগ করুন</message>
   <message id="window-title-create-drf">ডিটেক্টর রেসপন্স ফাংশন তৈরি করুন</message>
-  <message id="window-title-file-parameters">ফাইল প্যারামিটার</message>
+  <message id="window-title-file-meta-info">ফাইল মেটা-তথ্য</message>
   <message id="window-title-energy-range-sum">শক্তি রেঞ্জ যোগফল</message>
   <message id="window-title-external-rid">বহিরাগত RID</message>
   <message id="window-title-license-credit">দাবিত্যাগ, লাইসেন্স, ক্রেডিট এবং যোগাযোগ</message>
@@ -258,6 +260,14 @@
   <message id="app-mi-view-compact-x">কমপ্যাক্ট X-অক্ষ</message>
   <message id="app-mi-view-normal-x">স্বাভাবিক X-অক্ষ</message>
   <message id="app-mi-view-show-leg">স্পেকট্রাম লেজেন্ড দেখান</message>
+  <message id="app-mi-view-leg-titles">লেজেন্ড: স্পেকট্রাম শিরোনাম দেখান</message>
+  <message id="app-mi-view-leg-types">লেজেন্ড: ফোরগ্রাউন্ড/ব্যাকগ্রাউন্ড দেখান</message>
+  <message id="app-mi-view-leg-compact">কমপ্যাক্ট লেজেন্ড</message>
+  <message id="app-mi-view-leg-full">বিস্তারিত লেজেন্ড</message>
+  <message id="legend-tt-title">শিরোনাম: {1}</message>
+  <message id="legend-tt-file">ফাইল: {1}</message>
+  <message id="legend-tt-samples">নমুনা: {1}</message>
+  <message id="legend-tt-dets">ডিটেক্টর: {1}</message>
   <message id="app-mi-view-show-slider">শক্তি স্লাইডার দেখান</message>
   <message id="app-mi-view-hide-slider">শক্তি স্লাইডার লুকান</message>
   <message id="app-mi-view-show-scaler">Y-অক্ষ স্কেলার দেখান</message>
@@ -273,6 +283,8 @@
   <message id="app-mi-tt-view-rid">স্পেকট্রাম ফাইলে অন্তর্ভুক্ত ডিটেক্টরের ID বিশ্লেষণ ফলাফল দেখায়।</message>
   <message id="app-mi-view-img">ছবি দেখান</message>
   <message id="app-mi-tt-view-img">স্পেকট্রাম ফাইলে অন্তর্ভুক্ত ছবি দেখায়।</message>
+  <message id="app-mi-view-file-meta">ফাইল মেটা-তথ্য</message>
+  <message id="app-mi-tt-view-file-meta">স্পেকট্রাম ফাইলের মেটা-তথ্য দেখুন - যন্ত্র, পরিমাপের সময়, অবস্থান, মন্তব্য, পার্স সতর্কতা এবং যন্ত্রের RID ফলাফল - এবং ঐচ্ছিকভাবে সম্পাদনা করুন।</message>
   <message id="app-mi-view-feature-markers">বৈশিষ্ট্য মার্কার...</message>
   <message id="app-mi-view-hide-feature-markers">বৈশিষ্ট্য মার্কার লুকান</message>
   <message id="app-mi-view-enable-dynamic-ref-lines">ডাইনামিক রেফারেন্স লাইন দেখান</message>
@@ -293,8 +305,8 @@
   <message id="app-mi-view-lbl-nuc-en">নিউক্লাইড শক্তি দেখান</message>
 
   <!-- The Detectors sub-menu under View -->
-  <message id="app-mi-det-no-name">ডিট. {1} ({2})</message>
-  <message id="app-mi-det-with-name">ডিট. {1}</message>
+  <message id="app-mi-det-no-name">ডিট. {1}</message>
+  <message id="app-mi-det-with-name">ডিট. {1} ({2})</message>
 
 
   <!-- Items in the "Tools" menu -->
@@ -329,8 +341,6 @@
   <message id="app-mi-tt-tools-select-drf">ব্যবহারকারীকে ডিটেক্টর রেসপন্স ফাংশন পরিবর্তন করতে দেয়।</message>
   <message id="app-mi-tools-make-drf">ডিটেক্টর রেসপন্স তৈরি করুন</message>
   <message id="app-mi-tt-tools-make-drf">ক্যারেক্টারাইজেশন ডেটা থেকে ডিটেক্টর রেসপন্স ফাংশন তৈরি করুন।</message>
-  <message id="app-mi-tools-file-par">ফাইল প্যারামিটার</message>
-  <message id="app-mi-tt-tools-file-par">ব্যবহারকারীকে ফাইল প্যারামিটার দেখতে/সম্পাদনা করতে দেয়। যদি কখনও অ্যাপ্লিকেশন কার্যকলাপ গণনা রেন্ডার করতে অক্ষম হয়, তাহলে মূল ফাইল প্রদান করেনি এমন প্যারামিটার প্রদান করতে এই টুলটি ব্যবহার করুন; কার্যকলাপ গণনার জন্য <code>InterSpec</code>-এর সমস্ত প্যারামিটার প্রয়োজন।</message>
   <message id="app-mi-tools-en-sum">শক্তি রেঞ্জ যোগফল</message>
   <message id="app-mi-tt-tools-en-sum">আগ্রহের অঞ্চলে (ROI) গামার সংখ্যা যোগ করে। <kbd><b>ALT</b></kbd> এবং <kbd><b>SHIFT</b></kbd> কী উভয়ই ধরে রেখে ROI-এর উপর বাম-ক্লিক করে ড্র্যাগ করেও অ্যাক্সেস করা যেতে পারে।</message>
   <message id="app-mi-tools-query">ফাইল ক্যুয়েরি টুল</message>
@@ -352,6 +362,7 @@
   <message id="app-mi-help-pref-show-tt"> টুলটিপ দেখান</message>
   <message id="app-mi-help-pref-prop-peak"> পিক প্রচার করতে জিজ্ঞাসা করুন</message>
   <message id="app-mi-help-pref-preserve-ene-cal"> শক্তি ক্যাল রাখতে জিজ্ঞাসা করুন।</message>
+  <message id="app-mi-help-pref-auto-accept-fit-sources"> ফিট ফলাফল স্বয়ংক্রিয়ভাবে গ্রহণ করুন</message>
   <message id="app-mi-help-pref-disp-bq"> বেকেরেলে প্রদর্শন করুন</message>
   <message id="app-mi-help-pref-def-drfs"> ডিফল্ট DRF ব্যবহার করুন</message>
   <message id="app-mi-help-pref-desktop"> ডেস্কটপ ইন্টারফেস</message>
@@ -374,6 +385,7 @@
     ক্যালিব্রেশন পুরাতন ফাইল থেকে ভিন্ন হলে, পুরাতন ফাইলের শক্তি ক্যালিব্রেশন নতুন ফাইলে
     প্রয়োগ করা উচিত কিনা জিজ্ঞাসা করুন।
   </message>
+  <message id="app-mi-tt-help-pref-auto-accept-fit-sources">রেফারেন্স ফটোপিক লাইন থেকে পিক ফিট করার সময়, নিশ্চিতকরণ ডায়ালগ না দেখিয়ে ফিট করা পিকগুলি স্বয়ংক্রিয়ভাবে যোগ করুন।</message>
   <message id="app-mi-tt-help-pref-disp-bq">কিউরির পরিবর্তে বেকেরেল একক কার্যকলাপ প্রদর্শন করুন।</message>
   <message id="app-mi-tt-help-def-drfs">যখন একটি স্পেকট্রাম লোড করা হয়, এবং আপনি পূর্বে যে মডেলের ডিটেক্টর থেকে স্পেকট্রাম এসেছে তার সাথে একটি ডিটেক্টর রেসপন্স ফাংশন সংযুক্ত করেননি, তাহলে একটি ডিফল্ট DRF খুঁজে বের করে স্বয়ংক্রিয়ভাবে লোড করার চেষ্টা করা উচিত কিনা।
   </message>
@@ -461,6 +473,9 @@
   <message id="pct-flat-step">সমতল ধাপ</message>
   <message id="pct-linear-step">রৈখিক ধাপ</message>
   <message id="pct-bilinear-step">দ্বি-রৈখিক ধাপ</message>
+  <message id="pct-flat-step-cdf">Flat Step (CDF)</message>
+  <message id="pct-linear-step-cdf">Linear Step (CDF)</message>
+  <message id="pct-bilinear-step-cdf">দ্বি-রৈখিক ধাপ (CDF)</message>
   <message id="pct-global">গ্লোবাল ধারা।</message>
 
   <!-- populateNuclideSelects() in PeakSearchGuiUtils.cpp -->
@@ -552,8 +567,6 @@
 
   <!-- The detector display.  Defined here so we dont have to load a whole new XML file for just these few entries. -->
   <message id="app-tt-det-disp">বর্তমানে নির্বাচিত ডিটেক্টর। একটি ভিন্ন ডিটেক্টর নির্বাচন করতে, বা এটি সংশোধন করতে ক্লিক করুন।</message>
-  <message id="app-det-select-txt">নির্বাচন করতে ক্লিক করুন</message>
-  <message id="app-det-select-txt-mobile">নির্বাচন করতে ট্যাপ করুন</message>
   <message id="app-default-manual-det-name">ব্যবহারকারী সংজ্ঞায়িত ডিটেক্টর</message>
 
 

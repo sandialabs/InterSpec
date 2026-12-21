@@ -37,6 +37,10 @@
   <message id="rpd-opt-alphas">Mostrar alfas</message>
   <message id="rpd-opt-betas">Mostrar betas</message>
   <message id="rpd-opt-cascade">Sumas cascada</message>
+  <message id="rpd-cascade-dist">Dist.:</message>
+  <message id="rpd-tt-cascade-dist">Distancia fuente-detector supuesta para la estimación de la suma por coincidencia; a menor distancia, mayor suma.  Introduzca una distancia con unidades, p. ej. 2.54 cm.</message>
+  <message id="rpd-warn-cascade-example-drf">Sin detector; la suma usa una eficiencia HPGe de ejemplo.</message>
+  <message id="rpd-warn-cascade-approx-drf">Eficiencia total de suma de un detector de ejemplo.</message>
   <message id="rpd-opt-escapes">Picos escape</message>
   <message id="rpd-prev-nucs">Nucs ant.</message>
   <message id="rpd-det-nucs">Nucs RID det.</message>
@@ -61,7 +65,6 @@
   <message id="rpd-det-id">ID detector</message>
   <message id="rpd-ext-rid">RID externo</message>
   <message id="rpd-prev">Anterior</message>
-  <message id="rpd-warn-cascade-xrays">los rayos X no están incluidos en cascadas</message>
 
   <!-- Values in the table on this tool -->
   <message id="rpd-tbl-iso">Iso</message>  <!-- a.k.a meta-stable state of nuclide -->
@@ -83,9 +86,13 @@
   <message id="rpd-tbl-hdr-tt-trans">Nucleído real que se desintegró para dar esta partícula.</message>
   <message id="rpd-tbl-hdr-tt-trans-mode">Modo de desintegración del nucleído padre, que produjo esta partícula.</message>
   <message id="rpd-tbl-hdr-tt-type">El tipo de partícula producida</message>
-  <message id="rpd-tbl-hdr-tt-"></message>
 
+  <!-- Fit Sources (peak fitting from displayed reference lines) -->
+  <message id="rpd-fit-source">Ajustar fuente</message>
+  <message id="rpd-fit-sources">Ajustar fuentes</message>
+  <message id="rpd-fit-sources-menu-auto">Automático</message>
+  <message id="rpd-fit-sources-menu-advanced">Avanzado</message>
+  
 
 </messages>
-
 

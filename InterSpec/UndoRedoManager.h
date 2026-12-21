@@ -34,9 +34,9 @@
 #include <vector>
 #include <functional>
 
-#include <Wt/WObject>
-#include <Wt/WSignal>
-#include <Wt/WString>
+#include <Wt/WObject.h>
+#include <Wt/WSignal.h>
+#include <Wt/WString.h>
 
 class PeakDef;
 class SpecMeas;
@@ -50,13 +50,13 @@ namespace SpecUtils
 /**
  TODO items:
  - Have the SpecMeas hold the history for itself
- - Make it so this class collects all the undo/redo steps for a given event loop, and mark this object as needing update, so
-   during render, all steps are collected up, and made into a single step - but this would require making this class inherit
-   from Wt::WWidget (or more likely Wt::WCompositeWidget), instead of just Wt::WObject - or hooking into this class from
-   `InterSpecApp::notify(...)` (but I am assuming all updating/rendering happens from within `notify`, which I'm 100% on)
- - `canAddUndoRedoNow()` and similar could also instead reference a variable that is not reset until the end of
-   `InterSpecApp::notify(...)`, so objects that set undo/redo steps during `render(...)`, will properly be able
-   to detect if they should add a step or not (particularly from within `addUndoRedoStep(...)`)
+
+ Event-loop coalescing is implemented via #EventLoopSentry: `InterSpecApp::notify(...)` instantiates
+ one for the duration of every event loop, so all undo/redo steps generated during a single event
+ loop (event handling AND the subsequent render pass) are accumulated in #m_collected_steps and
+ combined into a single step when the outermost sentry destructs.  Because Wt runs
+ `WServer::post(...)`/`schedule(...)` callbacks through `WApplication::notify(...)`, background/posted
+ work to the session thread is coalesced by the same hook automatically.
  */
 class UndoRedoManager : public Wt::WObject
 {
@@ -100,10 +100,33 @@ public:
    - If you capture any shared pointers, particularly to SpecMeas objects, keep in mind you could create dependency
       cycles that could cause the object to never destruct, even if all other shared pointers are gone.  Using std::weak_ptr<SpecMeas>
       can help with this.
+   - Do NOT capture raw pointers (or `Wt::Core::observing_ptr`s) to tool windows or tool widgets
+      (e.g. `AuxWindow*`, `EnergyCalTool*`, `PeakInfoDisplay*`, ...). The instance that exists when the
+      step is added may not be the instance that exists when undo/redo fires — the tool may have been
+      closed and reopened in between. Instead, the lambdas must look the tool back up through
+      `InterSpec::instance()` (or a captured `InterSpec*`) via its `showXxxTool()` / `closeXxxTool()`
+      accessor, which is responsible for re-creating or finding the current instance.
+   
+   If `isValid` is provided, and returns false when the user undoes/redoes, the step is skipped over and the next
+   step is executed instead (e.g., pass a test that a captured `std::weak_ptr<SpecMeas>` hasnt expired, so edits to a
+   since-unloaded file dont swallow an undo/redo press).
    */
   void addUndoRedoStep( std::function<void()> undo,
                         std::function<void()> redo,
-                        const std::string &description );
+                        const std::string &description,
+                        std::function<bool()> isValid = nullptr );
+  
+  /** Same as #addUndoRedoStep, except if a #BlockGuiUndoRedo is active (e.g., the modal Spectrum Manager is
+   showing), the step is held and added (as its own step, not combined with others) once the last
+   #BlockGuiUndoRedo is destroyed, instead of being dropped.  The held steps go into the undo/redo history
+   of whatever foreground is showing at that point.
+   
+   Intended for edits whose effect outlives the blocking dialog (e.g., renaming a file from the Spectrum Manager).
+   */
+  void addUndoRedoStepAfterGuiBlock( std::function<void()> undo,
+                                     std::function<void()> redo,
+                                     const std::string &description,
+                                     std::function<bool()> isValid = nullptr );
   
   bool canUndo() const;
   bool canRedo() const;
@@ -131,7 +154,13 @@ public:
   
   /** Updates the tool tip for the redo menu item, based on `description` passed into #addUndoRedoStep. */
   Wt::Signal<Wt::WString> &redoMenuToolTipUpdate();
-  
+
+  /** Emitted after an undo or redo step has been executed (while still #isInUndoOrRedo, so handlers
+   do not add undo/redo steps of their own).  For widgets that show state a step may have changed
+   underneath them - e.g., the peaks of a spectrum - to bring themselves up to date.
+   */
+  Wt::Signal<> &undoOrRedoExecuted();
+
   /** Clears all undo/redo history. */
   void clearUndoRedu();
   
@@ -163,11 +192,39 @@ public:
     BlockUndoRedoInserts( const BlockUndoRedoInserts& ) = delete; // non construction-copyable
     BlockUndoRedoInserts &operator=( const BlockUndoRedoInserts & ) = delete; // non copyable
   };//BlockUndoRedoInserts
+
+  /** While in scope, marks that we are inside an `InterSpecApp::notify(...)` event loop, so all calls
+   to #addUndoRedoStep are collected (into #m_collected_steps) and combined into a single undo/redo
+   step when the outermost sentry destructs.  `InterSpecApp::notify(...)` instantiates one of these
+   for the duration of every event loop; because Wt runs posted/scheduled callbacks through
+   `WApplication::notify(...)`, background work to the session thread is coalesced by the same
+   mechanism.
+
+   Nestable: only the outermost sentry triggers the combine-and-insert.
+   */
+  struct EventLoopSentry
+  {
+    EventLoopSentry();
+    ~EventLoopSentry();
+
+    /** Marks this sentry as invalidated, so its destructor will skip the matching `endEventLoop()`.
+     Call this when the `UndoRedoManager` this sentry incremented has been destroyed mid-`notify(...)`
+     (e.g. "Clear Session..." rebuilds the `InterSpec`), so the decrement must not be applied to the
+     newly created manager. */
+    void invalidate();
+
+    EventLoopSentry( const EventLoopSentry & ) = delete; // non construction-copyable
+    EventLoopSentry &operator=( const EventLoopSentry & ) = delete; // non copyable
+
+  private:
+    /** When true, `~EventLoopSentry()` skips `endEventLoop()` - see #invalidate. */
+    bool m_invalidated;
+  };//struct EventLoopSentry
   
   /** A struct that blocks the GUI from allowing undo/redo (disables menu items), as well as blocks undo/redo*/
   struct BlockGuiUndoRedo : public Wt::WObject
   {
-    BlockGuiUndoRedo( Wt::WObject *parent );
+    BlockGuiUndoRedo();
     ~BlockGuiUndoRedo();
     
     BlockGuiUndoRedo( const BlockGuiUndoRedo & ) = delete; // non construction-copyable
@@ -195,9 +252,22 @@ public:
   };//enum class State
   
 protected:
+  struct UndoRedoStep
+  {
+    std::function<void()> m_undo;
+    std::function<void()> m_redo;
+    std::string m_description;
+    std::chrono::time_point<std::chrono::system_clock> m_time;
+    /** If non-null, and returns false, the step is skipped over by undo/redo. */
+    std::function<bool()> m_isValid;
+  };//struct UndoRedoStep
+  
+  /** Returns if `step` has a undo (or redo) function, and isnt invalidated by its #UndoRedoStep::m_isValid. */
+  static bool stepIsUsable( const UndoRedoStep &step, const bool undo );
+
   /** Emits `m_[undo|redo]MenuDisableUpdate` and `m_[undo|redo|MenuToolTipUpdate` signals
    to set the state that the menu items should be in.
-   
+
    Currently we have things hooked up so values will be updated to the WWidget, even if they dont need to be.
    */
   void updateMenuItemStates();
@@ -209,27 +279,48 @@ protected:
   
   /** Limits total number of steps held in #m_steps plus #m_prev to be less than that retunred by #maxUndoRedoSteps */
   void limitTotalStepsInMemory();
-  
+
+  /** Inserts a single, already-decided step into #m_steps: performs the #m_step_offset undo-recovery
+   re-push, resets the offset, pushes the step, emits the menu signals, and schedules cleanup if
+   needed.  Assumes all #addUndoRedoStep guard conditions have already passed and #m_steps is non-null.
+   */
+  void insertStepInternal( UndoRedoStep step );
+
+  /** Increments #m_event_loop_depth.  Called by #EventLoopSentry. */
+  void beginEventLoop();
+
+  /** Decrements #m_event_loop_depth; when it reaches zero, calls #flushCollectedSteps.
+   Called by #EventLoopSentry. */
+  void endEventLoop();
+
+  /** Combines #m_collected_steps into a single #UndoRedoStep (or zero/one steps as appropriate),
+   inserts it via #insertStepInternal, and clears #m_collected_steps.  Never throws. */
+  void flushCollectedSteps();
+
 protected:
-  
+
   State m_state;
-  
-  struct UndoRedoStep
-  {
-    std::function<void()> m_undo;
-    std::function<void()> m_redo;
-    std::string m_description;
-    std::chrono::time_point<std::chrono::system_clock> m_time;
-  };//struct UndoRedoStep
-  
+
   /** Each new Undo/Redo step, we will `push` onto #m_steps.  But if we have executed an undo step,
    we will use #m_step_offset to track were we are at.
    */
   std::shared_ptr<std::deque<UndoRedoStep>> m_steps;
-  
+
   /** Where we are at, relative to end of #m_steps.
    So if we havent done any undoes, this value will be zero. */
   size_t m_step_offset;
+
+  /** Nesting depth of `InterSpecApp::notify(...)` calls we are currently inside, tracked by
+   #EventLoopSentry.  When zero, #addUndoRedoStep inserts immediately (via #insertStepInternal);
+   when greater than zero, steps are accumulated into #m_collected_steps and combined into a single
+   step when the depth returns to zero.
+   */
+  size_t m_event_loop_depth;
+
+  /** Undo/redo steps collected during the current event loop (see #m_event_loop_depth).
+   Combined into a single #UndoRedoStep and inserted by #flushCollectedSteps.
+   */
+  std::vector<UndoRedoStep> m_collected_steps;
   
   /** Track current SpecMeas and sample numbers; indexed by SpecUtils::SpectrumType enum. */
   std::shared_ptr<SpecMeas> m_current_specs[3];
@@ -255,7 +346,8 @@ protected:
   Wt::Signal<bool> m_redoMenuDisableUpdate;
   Wt::Signal<Wt::WString> m_undoMenuToolTipUpdate;
   Wt::Signal<Wt::WString> m_redoMenuToolTipUpdate;
-  
+  Wt::Signal<> m_undoOrRedoExecuted;
+
   size_t m_PeakModelChange_counter;
   std::vector<std::shared_ptr<const PeakDef>> m_PeakModelChange_starting_peaks;
   std::vector<std::shared_ptr<const PeakDef>> m_PeakModelChange_starting_background_peaks;
@@ -272,6 +364,11 @@ protected:
    be added or executed; also menu items should be disabled.
    */
   size_t m_BlockGuiUndoRedo_counter;
+  
+  /** Steps passed to #addUndoRedoStepAfterGuiBlock while a #BlockGuiUndoRedo was active; added when the
+   last #BlockGuiUndoRedo is destroyed.
+   */
+  std::vector<UndoRedoStep> m_steps_after_gui_block;
   
   friend class PeakModelChange;
 };//class UndoRedoManager

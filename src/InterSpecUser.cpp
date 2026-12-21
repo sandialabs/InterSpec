@@ -39,36 +39,40 @@
 #include <boost/iostreams/device/back_inserter.hpp>
 
 
-#include <Wt/Dbo/Dbo>
-#include <Wt/WString>
-#include <Wt/WSpinBox>
-#include <Wt/WCheckBox>
-#include <Wt/WApplication>
-#include <Wt/WRadioButton>
-#include <Wt/WDoubleSpinBox>
+#include <Wt/Utils.h>
+#include <Wt/Dbo/Dbo.h>
+#include <Wt/WString.h>
+#include <Wt/WSpinBox.h>
+#include <Wt/WCheckBox.h>
+#include <Wt/WApplication.h>
+#include <Wt/WRadioButton.h>
+#include <Wt/WDoubleSpinBox.h>
 
 #if( HAS_WTDBOSQLITE3 )
-#include "Wt/Dbo/backend/Sqlite3"
+#include <Wt/Dbo/backend/Sqlite3.h>
 #endif
 
 #if( HAS_WTDBOMYSQL )
-#include "Wt/Dbo/backend/MySQL"
+#include <Wt/Dbo/backend/MySQL.h>
 #endif
 
 #if( HAS_WTDBOPOSTGRES )
-#include "Wt/Dbo/backend/Postgres"
+#include <Wt/Dbo/backend/Postgres.h>
 #endif
 
 #if( HAS_WTDBOFIREBIRD )
-#include "Wt/Dbo/backend/Firebird"
+#include <Wt/Dbo/backend/Firebird.h>
 #endif
 
 #include "3rdparty/date/include/date/date.h"
+#include "external_libs/SpecUtils/3rdparty/nlohmann/json.hpp"
 
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/PopupDiv.h"
+#include "SpecUtils/DateTime.h"
 #include "InterSpec/InterSpec.h"
 #include "SpecUtils/Filesystem.h"
+#include "SpecUtils/StringAlgo.h"
 #include "InterSpec/InterSpecUser.h"
 #include "InterSpec/DataBaseUtils.h"
 #include "InterSpec/DetectorPeakResponse.h"
@@ -106,6 +110,103 @@ namespace Wt
     ::read( FileData_t &v, SqlStatement *statement, int column, int size )
     {
       return statement->getResult(column, &v, size);
+    }
+    // Wt4_TODO: Migrate ptime fields to std::chrono and remove this trait
+    std::string sql_value_traits<boost::posix_time::ptime, void>
+    ::type( SqlConnection *conn, int size )
+    {
+      return "text";
+    }
+
+    void sql_value_traits<boost::posix_time::ptime, void>
+    ::bind( const boost::posix_time::ptime &v, SqlStatement *statement,
+            int column, int size )
+    {
+      if( v.is_special() )
+        statement->bindNull( column );
+      else
+        statement->bind( column, boost::posix_time::to_iso_extended_string( v ) );
+    }
+
+    bool sql_value_traits<boost::posix_time::ptime, void>
+    ::read( boost::posix_time::ptime &v, SqlStatement *statement,
+            int column, int size )
+    {
+      std::string s;
+      if( !statement->getResult( column, &s, size ) )
+      {
+        v = boost::posix_time::ptime();
+        return false;
+      }
+
+      try
+      {
+        // Try ISO extended format first (what we write): "2024-03-15T14:30:22"
+        v = boost::posix_time::from_iso_extended_string( s );
+      }catch(...)
+      {
+        try
+        {
+          // Try ISO string format (what Wt 3 may have written): "20240315T143022"
+          v = boost::posix_time::from_iso_string( s );
+        }catch(...)
+        {
+          try
+          {
+            // Try simple string format: "2024-Mar-15 14:30:22"
+            v = boost::posix_time::time_from_string( s );
+          }catch(...)
+          {
+            v = boost::posix_time::ptime();
+            return false;
+          }
+        }
+      }
+      return true;
+    }
+    std::string sql_value_traits<boost::posix_time::time_duration, void>
+    ::type( SqlConnection *conn, int size )
+    {
+      return "bigint";
+    }
+
+    void sql_value_traits<boost::posix_time::time_duration, void>
+    ::bind( const boost::posix_time::time_duration &v, SqlStatement *statement,
+            int column, int size )
+    {
+      if( v.is_special() )
+        statement->bindNull( column );
+      else
+        statement->bind( column, static_cast<long long>( v.total_milliseconds() ) );
+    }
+
+    bool sql_value_traits<boost::posix_time::time_duration, void>
+    ::read( boost::posix_time::time_duration &v, SqlStatement *statement,
+            int column, int size )
+    {
+      // Try reading as long long first (milliseconds - what we write)
+      long long ms = 0;
+      if( !statement->getResult( column, &ms ) )
+      {
+        // If that fails, try reading as string (what Wt 3 may have stored)
+        std::string s;
+        if( !statement->getResult( column, &s, size ) )
+        {
+          v = boost::posix_time::time_duration();
+          return false;
+        }
+        try
+        {
+          v = boost::posix_time::duration_from_string( s );
+        }catch(...)
+        {
+          v = boost::posix_time::time_duration();
+          return false;
+        }
+        return true;
+      }
+      v = boost::posix_time::milliseconds( ms );
+      return true;
     }
   }//namespace Dbo
 }//namespace Wt
@@ -146,7 +247,7 @@ const std::string InterSpecUser::sm_defaultPreferenceFile = "default_preferences
 namespace
 {
   
-  /** Compares two boost::any objects to check if their underlying type is
+  /** Compares two Wt::cpp17::any objects to check if their underlying type is
    the same, and if so, if their values are equal.
    
    Currently only supports underlying types of std::string, bool, int, double
@@ -154,7 +255,7 @@ namespace
    
    Throws exception if types are not supported.
    */
-  bool boost_any_equal( const boost::any& lhs, const boost::any& rhs )
+  bool boost_any_equal( const Wt::cpp17::any& lhs, const Wt::cpp17::any& rhs )
   {
    
     if( lhs.type() == typeid(std::string) )
@@ -162,7 +263,7 @@ namespace
       if( rhs.type() != typeid(std::string) )
         return false;
       
-      return boost::any_cast<std::string>(lhs) == boost::any_cast<std::string>(rhs);
+      return Wt::cpp17::any_cast<std::string>(lhs) == Wt::cpp17::any_cast<std::string>(rhs);
     }//if( string )
     
     
@@ -173,14 +274,14 @@ namespace
       
       double lhsval, rhsval;
       if( lhs.type() == typeid(double) )
-        lhsval = boost::any_cast<double>(lhs);
+        lhsval = Wt::cpp17::any_cast<double>(lhs);
       else
-        lhsval = boost::any_cast<float>(lhs);
+        lhsval = Wt::cpp17::any_cast<float>(lhs);
       
       if( rhs.type() == typeid(double) )
-        rhsval = boost::any_cast<double>(rhs);
+        rhsval = Wt::cpp17::any_cast<double>(rhs);
       else
-        rhsval = boost::any_cast<float>(rhs);
+        rhsval = Wt::cpp17::any_cast<float>(rhs);
       
       return lhsval == rhsval;
     }//if( double or float )
@@ -192,18 +293,18 @@ namespace
       
       int64_t lhsval, rhsval;
       if( lhs.type() == typeid(int) )
-        lhsval = boost::any_cast<int>(lhs);
+        lhsval = Wt::cpp17::any_cast<int>(lhs);
       else if( lhs.type() == typeid(unsigned int) )
-        lhsval = boost::any_cast<unsigned int>(lhs);
+        lhsval = Wt::cpp17::any_cast<unsigned int>(lhs);
       else
-        lhsval = boost::any_cast<long long>(lhs);
+        lhsval = Wt::cpp17::any_cast<long long>(lhs);
       
       if( rhs.type() == typeid(int) )
-        rhsval = boost::any_cast<int>(rhs);
+        rhsval = Wt::cpp17::any_cast<int>(rhs);
       else if( rhs.type() == typeid(unsigned int) )
-        rhsval = boost::any_cast<unsigned int>(rhs);
+        rhsval = Wt::cpp17::any_cast<unsigned int>(rhs);
       else
-        rhsval = boost::any_cast<long long>(rhs);
+        rhsval = Wt::cpp17::any_cast<long long>(rhs);
       
       return lhsval == rhsval;
     }
@@ -213,7 +314,7 @@ namespace
       if( rhs.type() != typeid(bool) )
         return false;
       
-      return boost::any_cast<bool>(lhs) == boost::any_cast<bool>(rhs);
+      return Wt::cpp17::any_cast<bool>(lhs) == Wt::cpp17::any_cast<bool>(rhs);
     }//if( string )
     
     cerr << "boost_any_equal: unimplemented type encountered" << endl;
@@ -297,16 +398,24 @@ void mapDbClasses( Wt::Dbo::Session *session )
 }//void mapDbClasses( Wt::Dbo::Session *session )
 
 
-FileToLargeForDbException::FileToLargeForDbException( const size_t saveSize, const size_t limit )
+FileToLargeForDbException::FileToLargeForDbException( const size_t saveSize, const size_t limit,
+                                                      const std::string &filename )
   : std::exception(),
-    m_msg{ message().toUTF8() },
     m_saveSize( saveSize ),
-    m_limit( limit )
+    m_limit( limit ),
+    m_filename( filename ),
+    m_msg{ message().toUTF8() }
 {
 }
 
 Wt::WString FileToLargeForDbException::message() const
 {
+  if( !m_filename.empty() )
+    return WString::tr( "err-save-file-to-large-for-db" )
+      .arg( Wt::Utils::htmlEncode( m_filename ) )
+      .arg( static_cast<int>(m_saveSize/1024) )
+      .arg( static_cast<int>(m_limit/1024) );
+
   return WString::tr( "err-save-to-large-for-db" )
     .arg( static_cast<int>(m_saveSize/1024) )
     .arg( static_cast<int>(m_limit/1024) );
@@ -326,6 +435,38 @@ UserState::UserState()
     showingPeakLabels( 0 ), showingWindows( 0 )
 {
 }
+
+
+void UserState::addProvenanceEvent( std::string &provenance, const std::string &event,
+                                    const std::vector<std::pair<std::string,std::string>> &details )
+{
+  nlohmann::json events = nlohmann::json::array();
+  nlohmann::json entry = nlohmann::json::object();
+  if( !SpecUtils::trim_copy( provenance ).empty() )
+  {
+    try
+    {
+      nlohmann::json previous = nlohmann::json::parse( provenance );
+      if( previous.is_array() )
+        events = std::move( previous );
+      else
+        entry["previous"] = provenance;
+    }catch( std::exception & )
+    {
+      entry["previous"] = provenance;
+    }
+  }//if( there is already a provenance )
+
+  const auto now = chrono::time_point_cast<chrono::microseconds>( chrono::system_clock::now() );
+  entry["event"] = event;
+  entry["utc"] = SpecUtils::to_extended_iso_string( now ) + "Z";
+  for( const pair<string,string> &detail : details )
+    entry[detail.first] = detail.second;
+  events.push_back( std::move( entry ) );
+
+  // Details may come from files from elsewhere: replace, rather than throw on, invalid UTF-8.
+  provenance = events.dump( -1, ' ', false, nlohmann::json::error_handler_t::replace );
+}//void UserState::addProvenanceEvent(...)
 
 
 void UserState::removeFromDatabase( Wt::Dbo::ptr<UserState> state,
@@ -377,12 +518,7 @@ void UserState::removeFromDatabase( Wt::Dbo::ptr<UserState> state,
       //  UserState (the one we are deleting) - however, due to historical bugs,
       //  this may not be exactly the case, so we'll check for this, and only
       //  delete the UserFileInDb, if it uniquely belongs to us.
-      Dbo::collection<Dbo::ptr<UserState>> states_with_file
-      = session.session()->find<UserState>()
-        .where( "ForegroundId = ? OR BackgroundId = ? OR SecondForegroundId = ?" )
-        .bind(dbid).bind(dbid).bind(dbid);
-      
-      const size_t nstates_with_file = states_with_file.size();
+      const size_t nother_states = UserFileInDb::numStatesUsingFile( *session.session(), dbid, state.id() );
       
       Dbo::ptr<UserFileInDb> dbfile = session.session()->find<UserFileInDb>()
         .where( "id = ?" )
@@ -392,24 +528,41 @@ void UserState::removeFromDatabase( Wt::Dbo::ptr<UserState> state,
       if( !dbfile )
         continue;
       
+      // Another session (e.g., the apps, while the "Previous..." window is open) may have written this row
+      //  since this session cached it; deleting a stale version would fail.
+      dbfile.reread();
+      
 #if( PERFORM_DEVELOPER_CHECKS )
-      if( nstates_with_file != 1 )
+      if( nother_states != 0 )
       {
         const string errmsg = "File '" + dbfile->filename + "', part of state "
                 + std::to_string(state.id()) + ", is shared by "
-                + std::to_string(nstates_with_file) + " states.";
+                + std::to_string(nother_states + 1) + " states.";
         log_developer_error( __func__, errmsg.c_str() );
       }
 #endif
       
-      if( nstates_with_file == 1 )
-      {
-        assert( (*states_with_file.begin()) == state );
-        if( dbfile )
-          dbfile.remove();
-      }//if( nstates_with_file == 1 )
+      if( nother_states == 0 )
+        dbfile.remove();
     }//for( const long long int dbid : file_indices )
-    
+
+    // The other (not displayed) files of the state.  These are removed explicitly, before the state, as
+    //  otherwise the database would cascade-delete them, and Wt::Dbo then fail to delete its cached copies.
+    const vector<Dbo::ptr<UserFileInDb>> otherFiles( state->otherFiles.begin(), state->otherFiles.end() );
+    for( Dbo::ptr<UserFileInDb> dbfile : otherFiles )
+    {
+      if( file_indices.count( dbfile.id() ) )
+        continue; //Already removed above (shouldnt happen)
+
+      dbfile.reread(); //(as above, in case another session has written it since)
+
+      // A row also used by another state (shouldnt happen) is just unlinked from this one.
+      if( UserFileInDb::numStatesUsingFile( *session.session(), dbfile.id(), state.id() ) == 0 )
+        dbfile.remove();
+      else
+        dbfile.modify()->otherFileOfState.reset();
+    }//for( const Dbo::ptr<UserFileInDb> &dbfile : otherFiles )
+
     state.remove();
   }catch( std::exception &e )
   {
@@ -487,91 +640,107 @@ void UserFileInDbData::setFileData( const std::string &path,
 }//void setFileData( const std::string &path )
 
 
+const char * const UserFileInDb::sm_importedSessionId = "imported-from-package";
+
+
 UserFileInDb::UserFileInDb()
+  : userHasModified( false ),
+    numSamples( 0 ),
+    isPassthrough( false ),
+    totalLiveTime( 0.0 ),
+    totalRealTime( 0.0 ),
+    totalGammaCounts( 0.0 ),
+    totalNeutronCounts( 0.0 ),
+    numDetectors( 0 ),
+    hasNeutronDetector( false ),
+    isPartOfSaveState( false )
 {
-  isPartOfSaveState = false;
 }
 
 
-Dbo::ptr<UserFileInDb> UserFileInDb::makeDeepCopyOfFileInDatabase(
-                                                  Dbo::ptr<UserFileInDb> orig,
-                                                  DataBaseUtils::DbSession &sqldb,
-                                                  bool isSaveState )
+size_t UserFileInDb::numStatesUsingFile( Wt::Dbo::Session &session,
+                                         const long long int fileId,
+                                         const long long int excludeStateId )
 {
-  if( !orig )
-    return orig;
+  if( fileId < 0 )
+    return 0;
   
-  auto session = sqldb.session();
-  if( !session )
-    throw runtime_error( "UserFileInDb::makeDeepCopyOfFileInDatabase():"
-                          " invalid input.");
+  Dbo::collection<Dbo::ptr<UserState>> states = session.find<UserState>()
+    .where( "(ForegroundId = ? OR BackgroundId = ? OR SecondForegroundId = ?"
+            " OR id = (SELECT OtherFileOfState_id FROM UserFileInDb WHERE id = ?)) AND id <> ?" )
+    .bind( fileId ).bind( fileId ).bind( fileId ).bind( fileId ).bind( excludeStateId );
   
-  UserFileInDb *newfile = new UserFileInDb();
-  newfile->user = orig->user;
-  newfile->uuid = orig->uuid;
-  newfile->filename = orig->filename;
-  
-  newfile->userHasModified = orig->userHasModified;
-  newfile->uploadTime = orig->uploadTime;
-  newfile->serializeTime = WDateTime::currentDateTime();
-  newfile->sessionID = orig->sessionID;
-  
-  newfile->numSamples = orig->numSamples;
-  newfile->isPassthrough = orig->isPassthrough;
-  newfile->totalLiveTime = orig->totalLiveTime;
-  newfile->totalRealTime = orig->totalRealTime;
-  newfile->totalGammaCounts = orig->totalGammaCounts;
-  newfile->totalNeutronCounts = orig->totalNeutronCounts;
-  newfile->numDetectors = orig->numDetectors;
-  newfile->hasNeutronDetector = orig->hasNeutronDetector;
-  newfile->measurementsStartTime = orig->measurementsStartTime;
-  
-  newfile->isPartOfSaveState = isSaveState;
+  return states.size();
+}//size_t numStatesUsingFile(...)
 
-  newfile->snapshotParent = orig->snapshotParent;
+
+bool UserFileInDb::isOwnedByState( const Wt::Dbo::ptr<UserFileInDb> &file, Wt::Dbo::Session &session )
+{
+  if( !file )
+    return false;
   
-  DataBaseUtils::DbTransaction transaction( sqldb );
+  if( file->isPartOfSaveState || file->snapshotParent )
+    return true;
   
-  try
+  if( file.isTransient() || (file.id() < 0) )
+    return false;
+  
+  // Deleting a row cascade-deletes rows that have it as their `snapshotParent` (from legacy versions of
+  //  InterSpec), so treat such a row as belonging to a state too.
+  if( !file->snapshots.empty() )
+    return true;
+  
+  return (numStatesUsingFile( session, file.id() ) > 0);
+}//bool isOwnedByState(...)
+
+
+void UserFileInDb::setInfoForSaveState( const SpecMeas &meas,
+                                        const Wt::Dbo::ptr<InterSpecUser> &owner,
+                                        const std::string &sessionId )
+{
+  user = owner;
+  
+  uuid = meas.uuid();
+  if( static_cast<int>(uuid.length()) > sm_maxUuidLength )
+    uuid = uuid.substr( 0, sm_maxUuidLength );
+  
+  sessionID = sessionId;
+  if( static_cast<int>(sessionID.length()) > sm_maxSessionIdLength )
+    sessionID = sessionID.substr( 0, sm_maxSessionIdLength );
+  
+  filename = meas.filename();
+  userHasModified = meas.modified_since_decode();
+  
+  if( !uploadTime.isValid() )
+    uploadTime = Wt::WDateTime::currentDateTime();
+  serializeTime = Wt::WDateTime::currentDateTime();
+  
+  const set<int> &sample_numbers = meas.sample_numbers();
+  numSamples = static_cast<int>( sample_numbers.size() );
+  isPassthrough = meas.passthrough();
+  totalLiveTime = meas.gamma_live_time();
+  totalRealTime = meas.gamma_real_time();
+  totalGammaCounts = meas.gamma_count_sum();
+  totalNeutronCounts = meas.neutron_counts_sum();
+  numDetectors = static_cast<int>( meas.detector_numbers().size() );
+  hasNeutronDetector = !meas.neutron_detector_names().empty();
+  
+  measurementsStartTime = Wt::WDateTime();
+  if( !sample_numbers.empty() )
   {
-    Dbo::ptr<UserFileInDb> answer = session->add( newfile );
-  
-    // The passed in `UserFileInDb` may not actually be in the database, so we have to check
-    //  for this.
-    if( !orig.isTransient() )
+    for( const shared_ptr<const SpecUtils::Measurement> &m : meas.sample_measurements( *begin(sample_numbers) ) )
     {
-      for( Dbo::collection< Dbo::ptr<UserFileInDbData> >::const_iterator iter = orig->filedata.begin();
-          iter != orig->filedata.end(); ++iter )
+      if( m && !SpecUtils::is_special( m->start_time() ) )
       {
-        UserFileInDbData *newdata = new UserFileInDbData( **iter );
-        newdata->fileInfo = answer;
-        session->add( newdata );
+        measurementsStartTime = WDateTime::fromTime_t( std::chrono::system_clock::to_time_t( m->start_time() ) );
+        break;
       }
-      
-      /*
-      for( Dbo::collection< Dbo::ptr<ShieldingSourceModel> >::const_iterator iter
-          = orig->modelsUsedWith.begin();
-          iter != orig->modelsUsedWith.end();
-          ++iter )
-      {
-        ShieldingSourceModel *newmodel = new ShieldingSourceModel();
-        newmodel->shallowEquals( **iter );
-        Dbo::ptr<ShieldingSourceModel> modelptr = session->add( newmodel );
-        modelptr.modify()->filesUsedWith.insert( answer );
-      }//for( loop over ShieldingSourceModel )
-       */
-    }//if( orig.id() >= 0 )
-    
-    transaction.commit();
-    return answer;
-  }catch( std::exception &e )
-  {
-    transaction.rollback();
-    throw runtime_error( e.what() );
-  }//try catch
+    }//for( loop over measurements of first sample )
+  }//if( !sample_numbers.empty() )
   
-  return Dbo::ptr<UserFileInDb>();
-}//makeDeepCopyOfFileInDatabase(...)
+  isPartOfSaveState = true;
+  snapshotParent.reset();
+}//void setInfoForSaveState(...)
 
 
 void ShieldingSourceModel::shallowEquals( const ShieldingSourceModel &rhs )
@@ -609,7 +778,7 @@ void UserFileInDbData::setFileData( std::shared_ptr<const SpecMeas> spectrumFile
 #endif
     
   if( memsize > pre_mem_size_size )
-    throw FileToLargeForDbException( memsize, pre_mem_size_size );
+    throw FileToLargeForDbException( memsize, pre_mem_size_size, spectrumFile->filename() );
 
   fileData.reserve( reserved_size );
     
@@ -647,7 +816,7 @@ void UserFileInDbData::setFileData( std::shared_ptr<const SpecMeas> spectrumFile
   if( actual > UserFileInDb::sm_maxFileSizeBytes )
   {
     fileData.clear();
-    throw FileToLargeForDbException( actual, UserFileInDb::sm_maxFileSizeBytes );
+    throw FileToLargeForDbException( actual, UserFileInDb::sm_maxFileSizeBytes, spectrumFile->filename() );
   }//if( file is too big to save to database )
 }//void UserFileInDbData::setFileData( std::shared_ptr<SpecMeas> spectrumFile )
 
@@ -735,7 +904,7 @@ UserFileInDbData::UserFileInDbData()
 }
 
 
-boost::any UserOption::value() const
+Wt::cpp17::any UserOption::value() const
 {
   if( m_name.empty() || ((m_type != String) && m_value.empty()) )
     throw runtime_error( "UserOption::value(): un-initialized UserOption" );
@@ -777,8 +946,8 @@ boost::any UserOption::value() const
   }//switch( m_type )
   
   throw runtime_error( "UserOption::value(): invalid m_type" );
-  return boost::any();
-}//boost::any value() const
+  return Wt::cpp17::any();
+}//Wt::cpp17::any value() const
 
 
 InterSpecUser::InterSpecUser()
@@ -789,7 +958,7 @@ InterSpecUser::InterSpecUser()
 InterSpecUser::InterSpecUser( const std::string &username,
                               InterSpecUser::DeviceType type )
  : m_userName( username ),
-   m_deviceType( type ),
+   m_deviceType( static_cast<int>( type ) ),
    m_accessCount( 0 ),
    m_spectraFilesOpened( 0 ),
    m_firstAccessUTC( boost::posix_time::second_clock::universal_time() )
@@ -797,14 +966,40 @@ InterSpecUser::InterSpecUser( const std::string &username,
 }//InterSpecUser::InterSpecUser(...)
 
 
+Wt::Dbo::ptr<InterSpecUser> InterSpecUser::findForLogin( Wt::Dbo::Session &session,
+                                                       const std::string &userName )
+{
+  // The old per-device names only count with the device type they were made with, so a user that is
+  //  really called, e.g., "bob_phone" is never taken for "bob".
+  const Dbo::collection<Dbo::ptr<InterSpecUser>> users = session.find<InterSpecUser>()
+    .where( "userName = ? OR (userName = ? AND deviceType = ?) OR (userName = ? AND deviceType = ?)" )
+    .bind( userName )
+    .bind( userName + "_phone" ).bind( static_cast<int>( InterSpecDeviceType::Phone ) )
+    .bind( userName + "_tablet" ).bind( static_cast<int>( InterSpecDeviceType::Tablet ) )
+    .orderBy( "currentAccessStartUTC DESC, previousAccessUTC DESC, id DESC" )
+    .limit( 1 );
+
+  for( const Dbo::ptr<InterSpecUser> &user : users )
+    return user;
+
+  return Dbo::ptr<InterSpecUser>();
+}//findForLogin(...)
+
+
 const std::string &InterSpecUser::userName() const
 {
   return m_userName;
 }
 
-int InterSpecUser::deviceType() const
+InterSpecUser::DeviceType InterSpecUser::deviceType() const
 {
-  return m_deviceType;
+  switch( m_deviceType )
+  {
+    case static_cast<int>( InterSpecDeviceType::Phone ):  return InterSpecDeviceType::Phone;
+    case static_cast<int>( InterSpecDeviceType::Tablet ): return InterSpecDeviceType::Tablet;
+    default: break;
+  }
+  return InterSpecDeviceType::Desktop;
 }
 
 

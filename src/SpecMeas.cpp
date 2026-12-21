@@ -24,18 +24,24 @@
 #include "InterSpec_config.h"
 
 #include <deque>
+#include <cmath>
+#include <cctype>
 #include <memory>
 #include <string>
 #include <vector>
+#include <limits>
+#include <locale>
 #include <fstream>
+#include <sstream>
 #include <algorithm>
+#include <functional>
 
 #include "external_libs/SpecUtils/3rdparty/rapidxml/rapidxml.hpp"
 #include "external_libs/SpecUtils/3rdparty/rapidxml/rapidxml_utils.hpp"
 #include "external_libs/SpecUtils/3rdparty/rapidxml/rapidxml_print.hpp"
 
-#include <Wt/WServer>
-#include <Wt/WIOService>
+#include <Wt/WServer.h>
+#include <Wt/WIOService.h>
 
 #include "SandiaDecay/SandiaDecay.h"
 
@@ -47,21 +53,27 @@
 #include "SpecUtils/RapidXmlUtils.hpp"
 #include "SpecUtils/EnergyCalibration.h"
 
+#include "io/DetectorResponse.h"
+
 #include "InterSpec/PeakDef.h"
 #include "InterSpec/SpecMeas.h"
+#include "InterSpec/CeeLoUtils.h"
 
 #if( USE_LLM_INTERFACE )
 #include "InterSpec/LlmConversationHistory.h"
 #endif
 #include "InterSpec/PeakModel.h"
+#include "InterSpec/PhysicalUnits.h"
+#include "InterSpec/PeakFitDetPrefs.h"
 #include "InterSpec/RelActCalcAuto.h"
+#include "InterSpec/DetectorEfficiency.h"
 #include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/DetectorPeakResponse.h"
 
 using namespace Wt;
 using namespace std;
 
-const int SpecMeas::sm_specMeasSerializationVersion = 1;
+const int SpecMeas::sm_specMeasSerializationVersion = 4;
 const int SpecMeas::sm_peakXmlSerializationVersion = 2;
 
 static_assert( PERFORM_DEVELOPER_CHECKS == SpecUtils_ENABLE_EQUALITY_CHECKS,
@@ -69,57 +81,176 @@ static_assert( PERFORM_DEVELOPER_CHECKS == SpecUtils_ENABLE_EQUALITY_CHECKS,
 
 namespace
 {
-  /** source is node to clone, and target is the node that will become
-      equivalent of source (its name/attribs/children will become equivalent
-      to source node).
-   20180616: untested
+
+
+  /** The sample number of a `<RadMeasurement>` of an N42-2012 document SpecUtils wrote; false if it
+   cant be told.  The ids of its `<Spectrum>` and `<GrossCounts>` always start with the sample
+   number, while its own may instead be a position in the file (see SpecUtils).
    */
-  template <class Ch>
-  void clone_node_deep( const rapidxml::xml_node<Ch> *source, rapidxml::xml_node<Ch> *target )
+  bool rad_measurement_sample_number( const rapidxml::xml_node<char> * const meas, int &sample )
   {
-    using namespace rapidxml;
-    
-    assert( source );
-    assert( target );
-    
-    //auto doc = ((target->type() == node_document) ? static_cast<xml_document<Ch> *>(target) : target->document());
-    auto doc = target->document();
-    
-    target->remove_all_nodes();
-    target->remove_all_attributes();
-    target->type( source->type() );
-    
-    Ch *nametxt = doc->allocate_string( source->name(), source->name_size()+1 );
-    nametxt[source->name_size()] = 0;    //prob not nec, but JIC
-    
-    Ch *valuetxt = doc->allocate_string( source->value(), source->value_size()+1 );
-    valuetxt[source->value_size()] = 0;  //prob not nec, but JIC
-    
-    target->name( nametxt, source->name_size() );
-    target->value( valuetxt, source->value_size() );
-    
-    // Clone child nodes and attributes
-    for( const xml_attribute<Ch> *attr = source->first_attribute(); attr; attr = attr->next_attribute() )
+    const auto from_id = [&sample]( const rapidxml::xml_node<char> * const node ) -> bool {
+      const std::string id = node ? SpecUtils::xml_value_str( XML_FIRST_ATTRIB(node, "id") ) : std::string();
+      return (sscanf( id.c_str(), "Sample%d", &sample ) == 1)  //%d: "Sample010" is 10, not octal 8
+             || (sscanf( id.c_str(), "Survey%d", &sample ) == 1);
+    };//from_id lambda
+
+    return from_id( XML_FIRST_NODE(meas, "Spectrum") )
+           || from_id( XML_FIRST_NODE(meas, "GrossCounts") )
+           || from_id( meas );
+  }//rad_measurement_sample_number(...)
+
+
+  /** Whether `child` is the only kind of child element `parent` has, at most once. */
+  bool only_children( const rapidxml::xml_node<char> * const parent,
+                      const std::vector<std::string> &names )
+  {
+    for( const rapidxml::xml_node<char> *child = parent->first_node(); child; child = child->next_sibling() )
     {
-      Ch *attnametxt = doc->allocate_string( attr->name(), attr->name_size()+1 );
-      attnametxt[attr->name_size()] = 0;  //jic
-      
-      Ch *attvaluetxt = doc->allocate_string( attr->value(), attr->value_size()+1 );
-      attvaluetxt[attr->value_size()] = 0; //jic
-      
-      auto cloned_attrib = doc->allocate_attribute(attnametxt, attvaluetxt, attr->name_size(), attr->value_size());
-      target->append_attribute( cloned_attrib );
-    }//for( loop over and clone attributes )
-    
-    for( const xml_node<Ch> *child = source->first_node(); child; child = child->next_sibling() )
-    {
-      xml_node<Ch> *cloned_child = doc->allocate_node( child->type() );
-      target->append_node( cloned_child );
-      clone_node_deep( child, cloned_child );
+      const std::string name = SpecUtils::xml_name_str( child );
+      if( std::find( begin(names), end(names), name ) == end(names) )
+        return false;
     }
-  }//clone_node_deep(...)
+    return true;
+  }//only_children(...)
+
+
+  /** Whether a `<RadItemState>` holds no more than a SpecMeas::RadItemState does of where an item
+   was: a distance, and a description of where it is from.  SpecUtils reads the first one of a
+   measurement as that measurement's location, and writes it back without its item reference. */
+  bool is_plain_item_distance( const rapidxml::xml_node<char> * const state )
+  {
+    if( XML_FIRST_ATTRIB(state, "radItemInformationReference") || !only_children( state, {"StateVector"} ) )
+      return false;
+
+    const rapidxml::xml_node<char> * const vec = XML_FIRST_NODE(state, "StateVector");
+    if( !vec || !only_children( vec, {"RelativeLocation"} ) )
+      return false;
+
+    const rapidxml::xml_node<char> * const loc = XML_FIRST_NODE(vec, "RelativeLocation");
+    if( !loc || !only_children( loc, {"DistanceValue", "Origin"} ) )
+      return false;
+
+    const rapidxml::xml_node<char> * const origin = XML_FIRST_NODE(loc, "Origin");
+    return !origin || only_children( origin, {"OriginDescription"} );
+  }//is_plain_item_distance(...)
+
+
+  /** A characteristic's value as the standard's `NonBlankStringSimpleType` allows it: punctuation
+   may only be in one of its space-separated words, so a value with it in more ("Dry soil (5% H2O)",
+   "1.5 2.5") has its spaces made no-break spaces, which count as part of a word.
+   #from_n42_non_blank puts the spaces back. */
+  std::string to_n42_non_blank( std::string value )
+  {
+    // The ASCII characters the pattern's \w leaves out as punctuation (symbols, as + and =, are in
+    //  it).  What is not ASCII (a dash, a quote, or a letter, of more than a byte) is taken to be.
+    const auto is_punctuation = []( const char c ) -> bool {
+      return ((strchr( "!\"#%&'()*,-./:;?@[\\]_{}", c ) != nullptr) && (c != '\0'))
+             || (static_cast<unsigned char>( c ) >= 0x80);
+    };
+
+    for( char &c : value )
+      c = ((c == '\t') || (c == '\n') || (c == '\r')) ? ' ' : c;
+
+    size_t words_with_punctuation = 0;
+    bool in_word_with_punctuation = false;
+    for( const char c : value )
+    {
+      if( c == ' ' )
+      {
+        in_word_with_punctuation = false;
+      }else if( is_punctuation( c ) && !in_word_with_punctuation )
+      {
+        in_word_with_punctuation = true;
+        ++words_with_punctuation;
+      }
+    }//for( const char c : value )
+
+    if( words_with_punctuation > 1 )
+      SpecUtils::ireplace_all( value, " ", "\xC2\xA0" );
+
+    return value;
+  }//to_n42_non_blank(...)
+
+
+  std::string from_n42_non_blank( std::string value )
+  {
+    SpecUtils::ireplace_all( value, "\xC2\xA0", " " );
+    return value;
+  }//from_n42_non_blank(...)
+
+
+  /** The characteristic a SpecMeas::RadItemState::backgroundSample is written as. */
+  const char * const sm_background_sample_characteristic = "BackgroundSampleNumber";
+
+
+  /** Appends the `<Characteristic>` elements of `parent`, and of its `<CharacteristicGroup>`s. */
+  void read_characteristics( const rapidxml::xml_node<char> * const parent,
+                             std::vector<SpecMeas::N42Characteristic> &characteristics )
+  {
+    XML_FOREACH_CHILD( node, parent, "Characteristic" )
+    {
+      SpecMeas::N42Characteristic c;
+      c.name = SpecUtils::xml_value_str( XML_FIRST_NODE(node, "CharacteristicName") );
+      c.value = from_n42_non_blank( SpecUtils::xml_value_str( XML_FIRST_NODE(node, "CharacteristicValue") ) );
+      c.units = SpecUtils::xml_value_str( XML_FIRST_NODE(node, "CharacteristicValueUnits") );
+      c.dataClass = SpecUtils::xml_value_str( XML_FIRST_NODE(node, "CharacteristicValueDataClassCode") );
+      if( !c.name.empty() )
+        characteristics.push_back( std::move(c) );
+    }//for( loop over <Characteristic> )
+
+    XML_FOREACH_CHILD( group, parent, "CharacteristicGroup" )
+      read_characteristics( group, characteristics );
+  }//read_characteristics(...)
 
 }//namespace
+
+
+bool SpecMeas::N42Characteristic::operator==( const N42Characteristic &rhs ) const
+{
+  return (name == rhs.name) && (value == rhs.value) && (units == rhs.units)
+         && (dataClass == rhs.dataClass);
+}
+
+
+const std::string *SpecMeas::RadItemInfo::characteristic( const std::string &name ) const
+{
+  for( const N42Characteristic &c : characteristics )
+  {
+    if( c.name == name )
+      return &c.value;
+  }
+  return nullptr;
+}//RadItemInfo::characteristic(...)
+
+
+bool SpecMeas::RadItemInfo::operator==( const RadItemInfo &rhs ) const
+{
+  return (id == rhs.id) && (description == rhs.description) && (quantity == rhs.quantity)
+         && (quantityUncert == rhs.quantityUncert) && (quantityUnits == rhs.quantityUnits)
+         && (geometryDescription == rhs.geometryDescription)
+         && (characteristics == rhs.characteristics);
+}
+
+
+const std::string *SpecMeas::RadItemState::characteristic( const std::string &name ) const
+{
+  for( const N42Characteristic &c : characteristics )
+  {
+    if( c.name == name )
+      return &c.value;
+  }
+  return nullptr;
+}//RadItemState::characteristic(...)
+
+
+bool SpecMeas::RadItemState::operator==( const RadItemState &rhs ) const
+{
+  return (itemId == rhs.itemId) && (distance == rhs.distance)
+         && (originDescription == rhs.originDescription)
+         && (backgroundSample == rhs.backgroundSample)
+         && (characteristics == rhs.characteristics);
+}
 
 SpecMeas::SpecMeas()
   : SpecUtils::SpecFile()
@@ -132,6 +263,7 @@ SpecMeas::SpecMeas()
   m_displayedDetectors = make_shared<vector<string>>();
   
   m_fileWasFromInterSpec = false;
+  m_dbStateId = -1;
 }
 
 
@@ -374,93 +506,44 @@ void SpecMeas::equalEnough( const SpecMeas &lhs, const SpecMeas &rhs )
   }//if( lhs.m_displayedDetectors )
   
   
-  if( (!lhs.m_shieldingSourceModel) != (!rhs.m_shieldingSourceModel) )
+  for( int i = 0; i < static_cast<int>(ToolState::NumToolStates); ++i )
   {
-    stringstream msg;
-    msg << "SpecMeas: availability of shieldingSourceModel of LHS ("
-    << (lhs.m_shieldingSourceModel ? "" : "not ") << "available)"
-    << "doesnt match RHS (" << (rhs.m_shieldingSourceModel ? "" : "not ")
-    << "available)";
-    throw runtime_error( msg.str() );
-  }
-  
-  if( lhs.m_shieldingSourceModel )
-  {
-    //ToDo: make a proper comparison by traversing nodes and comparing values.
-    string lhsdata, rhsdata;
-    rapidxml::print( std::back_inserter(lhsdata), *lhs.m_shieldingSourceModel, 0 );
-    rapidxml::print( std::back_inserter(rhsdata), *rhs.m_shieldingSourceModel, 0 );
-    if( lhsdata != rhsdata )
+    try
     {
-      stringstream msg;
-      msg << "The ShieldingSOurceModel of the LHS does not exactly match RHS;"
-      " this could be a harmless error, or an actual issue - Will has not"
-      " implemented a proper comparison yet:\n\tLHS=" << lhsdata << "\n\tRHS="
-      << rhsdata << "\n";
-      throw runtime_error( msg.str() );
-    }
-  }
-  
-  
-#if( USE_REL_ACT_TOOL )
-  if( (!lhs.m_relActManualGuiState) != (!rhs.m_relActManualGuiState) )
-  {
-    stringstream msg;
-    msg << "SpecMeas: availability of relActManualGuiState of LHS ("
-    << (lhs.m_relActManualGuiState ? "" : "not ") << "available)"
-    << "doesnt match RHS (" << (rhs.m_relActManualGuiState ? "" : "not ")
-    << "available)";
-    throw runtime_error( msg.str() );
-  }
-  
-  if( lhs.m_relActManualGuiState )
-  {
-    //ToDo: make a proper comparison by traversing nodes and comparing values.
-    string lhsdata, rhsdata;
-    rapidxml::print( std::back_inserter(lhsdata), *lhs.m_relActManualGuiState, 0 );
-    rapidxml::print( std::back_inserter(rhsdata), *rhs.m_relActManualGuiState, 0 );
-    if( lhsdata != rhsdata )
+      SampleKeyedToolStates::equalEnough( lhs.m_toolStates[i], rhs.m_toolStates[i] );
+    }catch( std::exception &e )
     {
-      stringstream msg;
-      msg << "The RelActManualGuiState of the LHS does not exactly match RHS;"
-      " this could be a harmless error, or an actual issue - Will has not"
-      " implemented a proper comparison yet:\n\tLHS=" << lhsdata << "\n\tRHS="
-      << rhsdata << "\n";
-      throw runtime_error( msg.str() );
+      throw runtime_error( "SpecMeas: " + string( toolStateXmlName( static_cast<ToolState>(i) ) )
+                           + " states of LHS and RHS differ: " + string( e.what() ) );
     }
-  }
-  
-  
-  if( (!lhs.m_relActAutoGuiState) != (!rhs.m_relActAutoGuiState) )
-  {
-    stringstream msg;
-    msg << "SpecMeas: availability of relActAutoGuiState of LHS ("
-    << (lhs.m_relActAutoGuiState ? "" : "not ") << "available)"
-    << "doesnt match RHS (" << (rhs.m_relActAutoGuiState ? "" : "not ")
-    << "available)";
-    throw runtime_error( msg.str() );
-  }
-  
-  if( lhs.m_relActAutoGuiState )
-  {
-    //ToDo: make a proper comparison by traversing nodes and comparing values.
-    string lhsdata, rhsdata;
-    rapidxml::print( std::back_inserter(lhsdata), *lhs.m_relActAutoGuiState, 0 );
-    rapidxml::print( std::back_inserter(rhsdata), *rhs.m_relActAutoGuiState, 0 );
-    if( lhsdata != rhsdata )
-    {
-      stringstream msg;
-      msg << "The RelActAutoGuiState of the LHS does not exactly match RHS;"
-      " this could be a harmless error, or an actual issue - Will has not"
-      " implemented a proper comparison yet:\n\tLHS=" << lhsdata << "\n\tRHS="
-      << rhsdata << "\n";
-      throw runtime_error( msg.str() );
-    }
-  }
-#endif //#if( USE_REL_ACT_TOOL )
+  }//for( loop over tool types )
 
+  // A distance is written in meters, so is read back to within rounding of what it was
+  bool same_item_states = (lhs.m_radItemStates.size() == rhs.m_radItemStates.size());
+  for( const std::pair<const int,std::vector<RadItemState>> &sample_states : lhs.m_radItemStates )
+  {
+    const std::map<int,std::vector<RadItemState>>::const_iterator pos = rhs.m_radItemStates.find( sample_states.first );
+    same_item_states = same_item_states && (pos != end(rhs.m_radItemStates))
+                       && (pos->second.size() == sample_states.second.size());
+    for( size_t i = 0; same_item_states && (i < sample_states.second.size()); ++i )
+    {
+      RadItemState lhs_state = sample_states.second[i];
+      const RadItemState &rhs_state = pos->second[i];
+      if( fabs( lhs_state.distance - rhs_state.distance ) <= 1.0E-9*std::max( fabs(lhs_state.distance), fabs(rhs_state.distance) ) )
+        lhs_state.distance = rhs_state.distance;
+      same_item_states = (lhs_state == rhs_state);
+    }
+  }//for( loop over the samples with item states )
+  
+  if( (lhs.m_radItems != rhs.m_radItems) || !same_item_states )
+    throw runtime_error( "SpecMeas: the measured items (RadItemInformation), or their states, of"
+                         " the LHS (" + std::to_string(lhs.m_radItems.size()) + " items) dont"
+                         " match the RHS (" + std::to_string(rhs.m_radItems.size()) + " items)" );
+  
 #if( USE_LLM_INTERFACE )
-  if( lhs.m_llmConversationHistory != rhs.m_llmConversationHistory )
+  // Compare by content, not pointer, so a file read back in can match; the conversation IDs are
+  //  written to file, but timestamps are only kept to the second, so arent compared.
+  if( lhs.sampleNumsWithLlmHistory() != rhs.sampleNumsWithLlmHistory() )
   {
     stringstream msg;
     msg << "The LlmConversationHistory of the LHS does not exactly match RHS;"
@@ -468,6 +551,31 @@ void SpecMeas::equalEnough( const SpecMeas &lhs, const SpecMeas &rhs )
     " RHS has " << rhs.m_llmConversationHistory.size() << " sample sets with history";
     throw runtime_error( msg.str() );
   }
+
+  const auto conversation_ids = []( const shared_ptr<vector<shared_ptr<LlmInteraction>>> &convos ) -> vector<string> {
+    vector<string> ids;
+    if( convos )
+    {
+      for( const shared_ptr<LlmInteraction> &convo : *convos )
+        ids.push_back( convo ? convo->conversationId : string() );
+    }
+    return ids;
+  };//conversation_ids lambda
+
+  for( const auto &samples_history : lhs.m_llmConversationHistory )
+  {
+    const vector<string> lhs_ids = conversation_ids( samples_history.second );
+    const vector<string> rhs_ids = conversation_ids( rhs.m_llmConversationHistory.at( samples_history.first ) );
+    if( lhs_ids != rhs_ids )
+    {
+      stringstream msg;
+      msg << "The LlmConversationHistory of the LHS does not exactly match RHS;"
+      " for samples {" << SpecUtils::sequencesToBriefString( samples_history.first ) << "}"
+      " LHS has " << lhs_ids.size() << " conversations, RHS has " << rhs_ids.size()
+      << ", or their conversation IDs differ";
+      throw runtime_error( msg.str() );
+    }
+  }//for( loop over LLM histories )
 #endif //#if( USE_LLM_INTERFACE )
 }//void SpecMeas::equalEnough( const SpecMeas &lhs, const SpecMeas &rhs )
 #endif //#if( PERFORM_DEVELOPER_CHECKS )
@@ -503,12 +611,15 @@ void SpecMeas::uniqueCopyContents( const SpecMeas &rhs )
     }//for( const SampleNumsToPeakMap::value_type &vt : *(rhs.m_peaks) )
   }//if( rhs.m_peaks )
   
-  for( const SampleNumsToPeakMap::value_type &vt : m_autoSearchPeaks )
+  for( const SampleNumsToPeakMap::value_type &vt : rhs.m_autoSearchPeaks )
   {
     m_autoSearchPeaks[vt.first] = std::make_shared<PeakDeque>();
-    for( PeakShrdPtr peak : *(vt.second) )
-      m_autoSearchPeaks[vt.first]->push_back( peak );
-  }//for( const SampleNumsToPeakMap::value_type &vt : *(rhs.m_peaks) )
+    if( vt.second )
+    {
+      for( PeakShrdPtr peak : *(vt.second) )
+        m_autoSearchPeaks[vt.first]->push_back( peak );
+    }
+  }//for( const SampleNumsToPeakMap::value_type &vt : rhs.m_autoSearchPeaks )
   
 //  for( const SampleNumsToPeakMap::value_type &vt : m_autoSearchInitialPeaks )
 //  {
@@ -529,52 +640,39 @@ void SpecMeas::uniqueCopyContents( const SpecMeas &rhs )
     }
   }//if( m_detector != rhs.m_detector )
 
+  m_detectorFromFile = rhs.m_detectorFromFile;  //immutable, so the pointer can be shared
+
+  // PeakFitDetPrefs is shared_ptr<const>, so just copy the pointer
+  m_peakFitDetPrefs = rhs.m_peakFitDetPrefs;
+
   *m_displayType = *rhs.m_displayType;
   *m_displayedSampleNumbers = *rhs.m_displayedSampleNumbers;
   *m_displayedDetectors = *rhs.m_displayedDetectors;
   
-  if( rhs.m_shieldingSourceModel && rhs.m_shieldingSourceModel->first_node() )
-  {
-    m_shieldingSourceModel.reset( new rapidxml::xml_document<char>() );
-    clone_node_deep( rhs.m_shieldingSourceModel.get(), m_shieldingSourceModel.get() );
-  }else
-  {
-    m_shieldingSourceModel.reset();
-  }
-  
-#if( USE_REL_ACT_TOOL )
-  if( rhs.m_relActManualGuiState && rhs.m_relActManualGuiState->first_node() )
-  {
-    m_relActManualGuiState.reset( new rapidxml::xml_document<char>() );
-    clone_node_deep( rhs.m_relActManualGuiState.get(), m_relActManualGuiState.get() );
-  }else
-  {
-    m_relActManualGuiState.reset();
-  }
-  
-  
-  if( rhs.m_relActAutoGuiState && rhs.m_relActAutoGuiState->first_node() )
-  {
-    m_relActAutoGuiState.reset( new rapidxml::xml_document<char>() );
-    clone_node_deep( rhs.m_relActAutoGuiState.get(), m_relActAutoGuiState.get() );
-  }else
-  {
-    m_relActAutoGuiState.reset();
-  }
-#endif
+  // The stored documents are never modified, so can be shared.
+  m_toolStates = rhs.m_toolStates;
 
 #if( USE_LLM_INTERFACE )
   m_llmConversationHistory = rhs.m_llmConversationHistory;
 #endif
   
+  m_radItems = rhs.m_radItems;
+  m_radItemStates = rhs.m_radItemStates;
+  
   m_fileWasFromInterSpec = rhs.m_fileWasFromInterSpec;
   
-  m_dbUserStateIndexes = rhs.m_dbUserStateIndexes;
+  // A copy is a different file, so must not be connected to the database state of the original
+  m_dbStateId = -1;
 }//void uniqueCopyContents( const SpecMeas &rhs )
 
 
 SpecMeas::~SpecMeas()
 {
+  // Signal any in-flight peak search workers that they should abort on their
+  //  next cooperative check.  The workers hold their own shared_ptr to the
+  //  atomic, so flipping it here is safe even though `this` is being destroyed.
+  cancel_in_progress_peak_search();
+
   std::lock_guard<std::recursive_mutex> scoped_lock( mutex_ );
 
 //  cerr << "About to delete " << filename()
@@ -598,9 +696,30 @@ SpecMeas::~SpecMeas()
 }//SpecMeas destructor
 
 
+std::shared_ptr<std::atomic<bool>> SpecMeas::peak_search_cancel_flag() const
+{
+  std::lock_guard<std::mutex> lock( m_peakSearchCanceledMutex );
+  if( !m_peakSearchCanceled )
+    m_peakSearchCanceled = std::make_shared<std::atomic<bool>>( false );
+  return m_peakSearchCanceled;
+}//peak_search_cancel_flag()
+
+
+void SpecMeas::cancel_in_progress_peak_search()
+{
+  std::shared_ptr<std::atomic<bool>> flag;
+  {
+    std::lock_guard<std::mutex> lock( m_peakSearchCanceledMutex );
+    flag = m_peakSearchCanceled;
+  }
+  if( flag )
+    flag->store( true, std::memory_order_release );
+}//cancel_in_progress_peak_search()
+
+
 void SpecMeas::save2012N42FileInClientThread( std::shared_ptr<SpecMeas> info,
                                          const std::string filename,
-                                         boost::function<void()> error_callback )
+                                         std::function<void()> error_callback )
 {
   if( !info && error_callback )
   {
@@ -608,12 +727,16 @@ void SpecMeas::save2012N42FileInClientThread( std::shared_ptr<SpecMeas> info,
     return;
   }//if( !info && error_callback )
   
-  boost::function<void()> worker = boost::bind( &SpecMeas::save2012N42File, info, filename, error_callback );
-  
+  std::function<void()> worker = [info, filename, error_callback](){
+    info->save2012N42File( filename, error_callback );
+  };
+
   WServer *server = WServer::instance();  //can this ever be NULL?
   if( server )
   {
-    server->ioService().boost::asio::io_service::post( worker );
+    // Qualified call bypasses WIOService::post()'s internal strand (which would
+    // otherwise serialize all background work).  See WIOService::schedule().
+    boost::asio::post( server->ioService(), worker );
   }else
   {
     //Probably wont ever get here - but just incase
@@ -639,7 +762,7 @@ bool SpecMeas::save2012N42File( const std::string &filename )
 
 
 void SpecMeas::save2012N42File( const std::string &filename,
-                              boost::function<void()> error_callback )
+                              std::function<void()> error_callback )
 {
   std::lock_guard<std::recursive_mutex> scoped_lock( mutex_ );
   const bool status = save2012N42File( filename );
@@ -837,7 +960,13 @@ void SpecMeas::addPeaksFromXml( const ::rapidxml::xml_node<char> *peaksnode )
       SpecUtils::split_to_floats( samples_node->value(), samples_node->value_size(), contents );
       set<int> samplenums;
       for( const float t : contents )
+      {
+        if( !std::isfinite(t)
+           || (t < static_cast<float>(std::numeric_limits<int>::min()))
+           || (t > static_cast<float>(std::numeric_limits<int>::max())) )
+          throw runtime_error( "PeakSet samples contains a non-finite or out-of-range value." );
         samplenums.insert( samplenums.end(), static_cast<int>(t) );
+      }
     
       PeakDequeShrdPtr peaks = std::make_shared<PeakDeque>();
     
@@ -941,236 +1070,147 @@ void SpecMeas::addPeaksFromXml( const ::rapidxml::xml_node<char> *peaksnode )
 }//void addPeaksFromXml( ::rapidxml::xml_node<char> *peaksnode );
 
 
-/*
-void SpecMeas::addDbStateIdsToXml( ::rapidxml::xml_node<char> *db_state_index_node ) const
+const char *SpecMeas::toolStateXmlName( const ToolState type )
 {
-  auto doc = db_state_index_node ? db_state_index_node->document() : nullptr;
-  assert( doc );
-  if( !doc )
-    return;
-  
-  for( const auto &index_id : m_dbUserStateIndexes )
+  switch( type )
   {
-    rapidxml::xml_node<char> *state_node = doc->allocate_node( rapidxml::node_element, "SamplesToUserState" );
-    db_state_index_node->append_node( state_node );
-    
-    const vector<int> vsamples( begin(index_id.first), end(index_id.first) );
-    stringstream samples_strm;
-    for( size_t i = 0; i < vsamples.size(); ++i )
-      samples_strm << (i?" ":"") << vsamples[i];
-    
-    const char *val = doc->allocate_string( samples_strm.str().c_str() );
-    rapidxml::xml_node<char> *samples_node = doc->allocate_node( rapidxml::node_element, "Samples", val );
-    state_node->append_node( samples_node );
-    
-    val = doc->allocate_string( std::to_string(index_id.second).c_str() );
-    rapidxml::xml_node<char> *index_node = doc->allocate_node( rapidxml::node_element, "DbIndex", val );
-    state_node->append_node( index_node );
-  }//for( const auto &index_id : m_dbUserStateIndexes )
-}//void addDbStateIdsToXml( ::rapidxml::xml_node<char> *peaksnode ) const
+    case ToolState::ShieldingSourceFit: return "ShieldingSourceFit";
+    case ToolState::RelActManual:       return "RelActManualGui";
+    case ToolState::RelActAuto:         return "RelActCalcAuto";
+    case ToolState::NumToolStates:      break;
+  }//switch( type )
+
+  assert( 0 );
+  throw std::logic_error( "SpecMeas::toolStateXmlName: invalid type" );
+}//const char *toolStateXmlName( const ToolState type )
 
 
-void SpecMeas::addDbStateIdsFromXml( const ::rapidxml::xml_node<char> *node )
-{
-  if( !node )
-    return;
-  
-  assert( SpecUtils::xml_name_str(node) == "DbUserStateIndexes" );
-  
-  XML_FOREACH_CHILD( state_node, node, "SamplesToUserState")
-  {
-    try
-    {
-      const rapidxml::xml_node<char> * const samples = XML_FIRST_NODE( state_node, "Samples" );
-      const rapidxml::xml_node<char> * const index = XML_FIRST_NODE( state_node, "DbIndex" );
-      if( !samples || !index || !samples->value_size() || !index->value_size() )
-        throw runtime_error( "Invalid UserStates xml node" );
-      
-      vector<int> contents;
-      if( !SpecUtils::split_to_ints( samples->value(), samples->value_size(), contents ) )
-        throw runtime_error( "Invalid list of sample numbers" );
-      
-      const set<int> sample_set( begin(contents), end(contents) );
-      if( sample_set.empty() )
-        throw runtime_error( "Empty list of sample numbers" );
-      
-      long long int index_value = -1;
-      if( !(stringstream( SpecUtils::xml_value_str(index) ) >> index_value) || (index_value < 0) )
-        throw runtime_error( "Invalid index value" );
-      
-      m_dbUserStateIndexes[sample_set] = index_value;
-    }catch( std::exception &e )
-    {
-      cerr << "Failed to parse UserStates XML node: " << e.what() << endl;
-    }//try / catch
-  }//XML_FOREACH_CHILD( state_node , node, "SamplesToUserState")
-}//void addDbStateIdsFromXml( const ::rapidxml::xml_node<char> *db_state_index_node );
-*/
-
-rapidxml::xml_document<char> *SpecMeas::shieldingSourceModel()
+std::shared_ptr<const rapidxml::xml_document<char>> SpecMeas::toolState( const ToolState type,
+                                                                        const std::set<int> &samples,
+                                                                        bool *is_exact ) const
 {
   std::lock_guard<std::recursive_mutex> scoped_lock( mutex_ );
-  return m_shieldingSourceModel.get();
-}
-
-const rapidxml::xml_document<char> *SpecMeas::shieldingSourceModel() const
-{
-  std::lock_guard<std::recursive_mutex> scoped_lock( mutex_ );
-  return m_shieldingSourceModel.get();
+  return m_toolStates.at( static_cast<size_t>(type) ).forSamples( samples, is_exact );
 }
 
 
-void SpecMeas::setShieldingSourceModel( std::unique_ptr<rapidxml::xml_document<char>> &&model )
+std::shared_ptr<const rapidxml::xml_document<char>> SpecMeas::toolState( const ToolState type ) const
 {
   std::lock_guard<std::recursive_mutex> scoped_lock( mutex_ );
-  
-  if( !model && !m_shieldingSourceModel )
-    return;
-  
-  bool is_diff = true;
-  if( m_shieldingSourceModel && model && !modified_ )
-  {
-    //TODO: go through and compare nodes to see if they are actually different.
-    //      for now, just do a string compare
-    string lhsdata, rhsdata;
-    rapidxml::print( std::back_inserter(lhsdata), *m_shieldingSourceModel, 0 );
-    rapidxml::print( std::back_inserter(rhsdata), *model, 0 );
-    is_diff = (lhsdata != rhsdata);
-  }//
-  
-  m_shieldingSourceModel = std::move( model );
-  
-  if( is_diff )
+  return m_toolStates.at( static_cast<size_t>(type) ).mostRecent();
+}
+
+
+void SpecMeas::setToolState( const ToolState type, const std::set<int> &samples,
+                             std::unique_ptr<rapidxml::xml_document<char>> &&doc )
+{
+  std::lock_guard<std::recursive_mutex> scoped_lock( mutex_ );
+
+  SampleKeyedToolStates &states = m_toolStates.at( static_cast<size_t>(type) );
+  const bool changed = states.set( samples, SampleKeyedToolStates::DocPtr( std::move(doc) ) );
+  if( changed )
     modified_ = modifiedSinceDecode_ = true;
-}//void setShieldingSourceModel( std::unique_ptr<rapidxml::xml_document<char>> &&model )
+}//void setToolState(...)
+
+
+void SpecMeas::markToolStateUsed( const ToolState type, const std::set<int> &samples )
+{
+  std::lock_guard<std::recursive_mutex> scoped_lock( mutex_ );
+  m_toolStates.at( static_cast<size_t>(type) ).markUsed( samples );
+}
+
+
+const SampleKeyedToolStates &SpecMeas::toolStates( const ToolState type ) const
+{
+  std::lock_guard<std::recursive_mutex> scoped_lock( mutex_ );
+  return m_toolStates.at( static_cast<size_t>(type) );
+}
+
+
+void SpecMeas::setToolStates( const ToolState type, const SampleKeyedToolStates &states )
+{
+  std::lock_guard<std::recursive_mutex> scoped_lock( mutex_ );
+  m_toolStates.at( static_cast<size_t>(type) ) = states;
+  modified_ = modifiedSinceDecode_ = true;
+}
+
+
+void SpecMeas::clearToolStates( const ToolState type )
+{
+  std::lock_guard<std::recursive_mutex> scoped_lock( mutex_ );
+
+  SampleKeyedToolStates &states = m_toolStates.at( static_cast<size_t>(type) );
+  if( !states.empty() )
+  {
+    states.clear();
+    modified_ = modifiedSinceDecode_ = true;
+  }
+}//void clearToolStates( const ToolState type )
+
+
+std::shared_ptr<const rapidxml::xml_document<char>> SpecMeas::shieldingSourceModel( const std::set<int> &samples,
+                                                                                   bool *is_exact ) const
+{
+  return toolState( ToolState::ShieldingSourceFit, samples, is_exact );
+}
+
+
+std::shared_ptr<const rapidxml::xml_document<char>> SpecMeas::shieldingSourceModel() const
+{
+  return toolState( ToolState::ShieldingSourceFit );
+}
 
 
 #if( USE_REL_ACT_TOOL )
-rapidxml::xml_document<char> *SpecMeas::relActManualGuiState()
+namespace
 {
-  std::lock_guard<std::recursive_mutex> scoped_lock( mutex_ );
-  return m_relActManualGuiState.get();
+  std::unique_ptr<RelActCalcAuto::RelActAutoGuiState>
+    rel_act_auto_state_from_doc( const std::shared_ptr<const rapidxml::xml_document<char>> &doc )
+  {
+    const rapidxml::xml_node<char> *base_node = doc ? doc->first_node( "RelActCalcAuto" ) : nullptr;
+    if( !base_node )
+      return nullptr;
+
+    std::unique_ptr<RelActCalcAuto::RelActAutoGuiState> state = std::make_unique<RelActCalcAuto::RelActAutoGuiState>();
+    try
+    {
+      state->deSerialize( base_node );
+    }catch( std::exception &e )
+    {
+      // Log error but don't throw - return nullptr to indicate failure
+      cerr << "SpecMeas::getRelActAutoGuiState(): Error deserializing state: " << e.what() << endl;
+      return nullptr;
+    }
+
+    return state;
+  }//rel_act_auto_state_from_doc(...)
+}//namespace
+
+
+std::unique_ptr<RelActCalcAuto::RelActAutoGuiState> SpecMeas::getRelActAutoGuiState( const std::set<int> &samples,
+                                                                                      bool *is_exact ) const
+{
+  return rel_act_auto_state_from_doc( toolState( ToolState::RelActAuto, samples, is_exact ) );
 }
 
 
-rapidxml::xml_document<char> *SpecMeas::relActAutoGuiState()
+std::unique_ptr<RelActCalcAuto::RelActAutoGuiState> SpecMeas::getRelActAutoGuiState() const
 {
-  std::lock_guard<std::recursive_mutex> scoped_lock( mutex_ );
-  return m_relActAutoGuiState.get();
-}//rapidxml::xml_document<char> *relActAutoGuiState()
+  return rel_act_auto_state_from_doc( toolState( ToolState::RelActAuto ) );
+}
 
 
-void SpecMeas::setRelActManualGuiState( std::unique_ptr<rapidxml::xml_document<char>> &&model )
+void SpecMeas::setRelActAutoGuiState( const std::set<int> &samples, const RelActCalcAuto::RelActAutoGuiState *state )
 {
-  std::lock_guard<std::recursive_mutex> scoped_lock( mutex_ );
-  
-  if( !model && !m_relActManualGuiState )
-    return;
-  
-  bool is_diff = true;
-  if( m_relActManualGuiState && model && !modified_ )
+  std::unique_ptr<rapidxml::xml_document<char>> doc;
+  if( state )
   {
-    //TODO: go through and compare nodes to see if they are actually different.
-    //      for now, just do a string compare
-    string lhsdata, rhsdata;
-    rapidxml::print( std::back_inserter(lhsdata), *m_relActManualGuiState, 0 );
-    rapidxml::print( std::back_inserter(rhsdata), *model, 0 );
-    is_diff = (lhsdata != rhsdata);
-  }//
-  
-  m_relActManualGuiState = std::move( model );
-  
-  if( is_diff )
-    modified_ = modifiedSinceDecode_ = true;
-}//void setRelActManualGuiState( std::unique_ptr<rapidxml::xml_document<char>> &&model )
-
-
-void SpecMeas::setRelActAutoGuiState( std::unique_ptr<rapidxml::xml_document<char>> &&model )
-{
-  std::lock_guard<std::recursive_mutex> scoped_lock( mutex_ );
-
-  if( !model && !m_relActAutoGuiState )
-    return;
-
-  bool is_diff = true;
-  if( m_relActAutoGuiState && model && !modified_ )
-  {
-    //TODO: go through and compare nodes to see if they are actually different.
-    //      for now, just do a string compare
-    string lhsdata, rhsdata;
-    rapidxml::print( std::back_inserter(lhsdata), *m_relActAutoGuiState, 0 );
-    rapidxml::print( std::back_inserter(rhsdata), *model, 0 );
-    is_diff = (lhsdata != rhsdata);
-  }//
-
-  m_relActAutoGuiState = std::move( model );
-
-  if( is_diff )
-    modified_ = modifiedSinceDecode_ = true;
-}//void setRelActAutoGuiState( std::unique_ptr<rapidxml::xml_document<char>> &&model )
-
-
-std::unique_ptr<RelActCalcAuto::RelActAutoGuiState> SpecMeas::getRelActAutoGuiState( MaterialDB *materialDb ) const
-{
-  std::lock_guard<std::recursive_mutex> scoped_lock( mutex_ );
-
-  if( !m_relActAutoGuiState )
-    return nullptr;
-
-  const rapidxml::xml_node<char> *base_node = m_relActAutoGuiState->first_node( "RelActCalcAuto" );
-  if( !base_node )
-  {
-    // Shouldn't happen with valid XML, but handle gracefully
-    return nullptr;
+    doc = std::make_unique<rapidxml::xml_document<char>>();
+    state->serialize( doc.get() );  //May throw
   }
 
-  std::unique_ptr<RelActCalcAuto::RelActAutoGuiState> state( new RelActCalcAuto::RelActAutoGuiState() );
-
-  try
-  {
-    state->deSerialize( base_node, materialDb );
-  }catch( std::exception &e )
-  {
-    // Log error but don't throw - return nullptr to indicate failure
-    cerr << "SpecMeas::getRelActAutoGuiState(): Error deserializing state: " << e.what() << endl;
-    return nullptr;
-  }
-
-  return state;
-}//std::unique_ptr<RelActCalcAuto::RelActAutoGuiState> getRelActAutoGuiState( MaterialDB *materialDb ) const
-
-
-void SpecMeas::setRelActAutoGuiState( const RelActCalcAuto::RelActAutoGuiState *state )
-{
-  std::lock_guard<std::recursive_mutex> scoped_lock( mutex_ );
-
-  // Handle nullptr case - clear the state
-  if( !state )
-  {
-    if( m_relActAutoGuiState )
-    {
-      m_relActAutoGuiState.reset();
-      modified_ = modifiedSinceDecode_ = true;
-    }
-    return;
-  }
-
-  // Serialize the struct to a new XML document
-  std::unique_ptr<rapidxml::xml_document<char>> doc( new rapidxml::xml_document<char>() );
-
-  try
-  {
-    state->serialize( doc.get() );
-  }catch( std::exception &e )
-  {
-    cerr << "SpecMeas::setRelActAutoGuiState(): Error serializing state: " << e.what() << endl;
-    throw;
-  }
-
-  // Use existing XML setter which handles change detection
-  setRelActAutoGuiState( std::move(doc) );
-}//void setRelActAutoGuiState( const RelActCalcAuto::RelActAutoGuiState *state )
-
+  setToolState( ToolState::RelActAuto, samples, std::move(doc) );
+}//void setRelActAutoGuiState( const std::set<int> &samples, const RelActCalcAuto::RelActAutoGuiState *state )
 #endif //#if( USE_REL_ACT_TOOL )
 
 
@@ -1394,6 +1434,8 @@ bool SpecMeas::write_iaea_spe( std::ostream &output,
           label += " " + peak.xrayElement()->symbol + " xray";
         if( peak.reaction() )
           label += " " + peak.reaction()->name();
+        if( peak.isSumPeak() && !peak.sourceName().empty() )
+          label += " " + peak.sourceName();
         
         switch( peak.sourceGammaType() )
         {
@@ -1402,6 +1444,7 @@ bool SpecMeas::write_iaea_spe( std::ostream &output,
           case PeakDef::SingleEscapeGamma: label += " s.e.";   break;
           case PeakDef::DoubleEscapeGamma: label += " d.e.";   break;
           case PeakDef::XrayGamma:         label += " xray";   break;
+          case PeakDef::SumPeak:           label += " sum";    break;
         }//switch( peak.sourceGammaType() )
         
         SpecUtils::ireplace_all( label, "\r\n", " " );
@@ -1573,8 +1616,8 @@ void SpecMeas::load_cnf_using_reader( CAMInputOutput::CAMIO &reader )
     try
     {
       vector<float> coeffs = reader.GetShapeCalibration();
-      while( coeffs.empty() && (coeffs.back() == 0.0f) )
-        coeffs.resize( coeffs.size() - 1 );
+      while( !coeffs.empty() && (coeffs.back() == 0.0f) )
+        coeffs.pop_back();
 
       if( coeffs.size() == 2 )
       {
@@ -1588,6 +1631,8 @@ void SpecMeas::load_cnf_using_reader( CAMInputOutput::CAMIO &reader )
       cout << "none";
     }
     cout << "]" << endl;
+
+    m_detectorFromFile = make_shared<const DetectorPeakResponse>( *det );
   }//if( det )
 
 
@@ -1601,6 +1646,9 @@ void SpecMeas::load_cnf_using_reader( CAMInputOutput::CAMIO &reader )
     const vector<CAMInputOutput::Peak> &peaks = reader.GetPeaks();
     for( const CAMInputOutput::Peak &p : peaks )
     {
+      if( p.Energy < 1.0 )
+        continue;
+      
       try
       {
         auto peak = make_shared<PeakDef>( p.Energy, p.FullWidthAtHalfMaximum/2.35482, p.Area );
@@ -1610,7 +1658,28 @@ void SpecMeas::load_cnf_using_reader( CAMInputOutput::CAMIO &reader )
         if( p.AreaUncertainty > 0.0 )
           peak->setPeakAreaUncert( p.AreaUncertainty );
 
-        //p.LowTail
+        // Genie's low tail is the same "Gaussian core stitched to an exponential" function as
+        //  InterSpec's GaussExp skew, with Genie's `T` equal to the GaussExp shape parameter
+        //  times sigma (see `CAMInputOutput::Peak::LowTail`).  Genie stores an
+        //  effectively-infinite `T` to mean "no tail", so only take it when it converts to a
+        //  shape parameter InterSpec considers meaningful.
+        const double peak_sigma = p.FullWidthAtHalfMaximum / 2.35482;
+        if( (p.LowTail > 0.0f) && (peak_sigma > 0.0) )
+        {
+          const double skew = p.LowTail / peak_sigma;
+
+          double lower_val, upper_val, start_val, step_size;
+          const bool has_range = PeakDef::skew_parameter_range( PeakDef::SkewType::GaussExp,
+                                          PeakDef::CoefficientType::SkewPar0,
+                                          lower_val, upper_val, start_val, step_size );
+
+          if( has_range && (skew >= lower_val) && (skew <= upper_val) )
+          {
+            peak->setSkewType( PeakDef::SkewType::GaussExp );
+            peak->set_coefficient( skew, PeakDef::CoefficientType::SkewPar0 );
+          }
+        }//if( there might be a real low tail )
+
 
         double lower_energy, upper_energy;
         if( valid_cal )
@@ -1713,6 +1782,77 @@ void SpecMeas::load_cnf_using_reader( CAMInputOutput::CAMIO &reader )
     cout << "No detector info" << endl;
   }
 }//virtual void load_cnf_using_reader( CAMInputOutput::CAMIO &reader )
+
+
+void SpecMeas::reconcileSampleNumbersWithInterSpecXml( const rapidxml::xml_node<char> *RadInstrumentData,
+                                                       const rapidxml::xml_node<char> *interspec_node )
+{
+  if( !RadInstrumentData || !interspec_node || sample_numbers_.empty() )
+    return;
+  
+  const rapidxml::xml_node<char> *samples_node = XML_FIRST_NODE( interspec_node, "AllSampleNumbers" );
+  if( samples_node )
+  {
+    vector<int> written_vec;
+    SpecUtils::split_to_ints( samples_node->value(), samples_node->value_size(), written_vec );
+    const set<int> written( begin(written_vec), end(written_vec) );
+    
+    if( written == sample_numbers_ )
+      return;
+    
+    if( written.size() != sample_numbers_.size() )
+    {
+      const string msg = "The sample numbers read from the file ({"
+                         + SpecUtils::sequencesToBriefString( sample_numbers_ )
+                         + "}) don't match the ones InterSpec saved its information for ({"
+                         + SpecUtils::sequencesToBriefString( written )
+                         + "}), so peaks and other analysis results may be on the wrong samples.";
+      parse_warnings_.push_back( msg );
+#if( PERFORM_DEVELOPER_CHECKS )
+      log_developer_error( __func__, msg.c_str() );
+#endif
+      return;
+    }//if( written.size() != sample_numbers_.size() )
+    
+    // Writing and parsing the N42 keeps the samples in order, so match them up by position.
+    vector<pair<int,int>> from_to_sample_nums;
+    set<int>::const_iterator written_iter = begin( written );
+    for( const int parsed : sample_numbers_ )
+    {
+      if( parsed != *written_iter )
+        from_to_sample_nums.emplace_back( parsed, *written_iter );
+      ++written_iter;
+    }
+    
+    SpecFile::change_sample_numbers( from_to_sample_nums );
+    return;
+  }//if( samples_node )
+  
+  
+  // Files written before <AllSampleNumbers> was added (InterSpec <= v1.0.14): search-mode files
+  //  whose first sample was a long background had positional <Spectrum> ids ("BackgroundDet0Spectrum",
+  //  "Survey<index>Det0Spectrum"), so they parse with sample numbers 0, 1, 2...  InterSpec <= v1.0.13
+  //  then (inadvertently) ran the standard cleanup on them as well, which renumbers to 1, 2, 3...,
+  //  and so matched the <DHS:InterSpec> information for files numbered from 1 - which is the norm,
+  //  since SpecUtils numbers files InterSpec didn't write from 1.  So do the same here.  Files whose
+  //  numbering didn't start at 1 can't be recovered, and are read as InterSpec v1.0.13 read them.
+  if( (*begin(sample_numbers_)) != 0 )
+    return;
+  
+  const rapidxml::xml_node<char> *first_meas = XML_FIRST_NODE( RadInstrumentData, "RadMeasurement" );
+  const string first_meas_id = first_meas ? SpecUtils::xml_value_str( XML_FIRST_ATTRIB(first_meas, "id") ) : string();
+  if( !SpecUtils::iequals_ascii( first_meas_id, "Background" ) )
+    return;
+  
+  const rapidxml::xml_node<char> *first_child = XML_FIRST_NODE( first_meas, "Spectrum" );
+  if( !first_child )
+    first_child = XML_FIRST_NODE( first_meas, "GrossCounts" );
+  const string first_child_id = first_child ? SpecUtils::xml_value_str( XML_FIRST_ATTRIB(first_child, "id") ) : string();
+  if( !SpecUtils::istarts_with( first_child_id, "Background" ) )
+    return;
+  
+  SpecFile::cleanup_after_load( SpecFile::StandardCleanup );
+}//void reconcileSampleNumbersWithInterSpecXml(...)
 
 
 void SpecMeas::decodeSpecMeasStuffFromXml( const ::rapidxml::xml_node<char> *interspecnode )
@@ -1820,9 +1960,11 @@ void SpecMeas::decodeSpecMeasStuffFromXml( const ::rapidxml::xml_node<char> *int
     {
       m_detector.reset( new DetectorPeakResponse() );
       m_detector->fromXml( node );
+      m_detectorFromFile = make_shared<const DetectorPeakResponse>( *m_detector );
     }catch( std::exception &e )
     {
       m_detector.reset();
+      m_detectorFromFile.reset();
       parse_warnings_.push_back( "Could not decode InterSpec specific detector response function in N42 file: "
                                  + std::string(e.what()) );
       
@@ -1835,70 +1977,35 @@ void SpecMeas::decodeSpecMeasStuffFromXml( const ::rapidxml::xml_node<char> *int
   }else
   {
     m_detector.reset();
+    m_detectorFromFile.reset();
   }
-  
-  node = interspecnode->first_node( "ShieldingSourceFit", 18 );
+
+  node = interspecnode->first_node( "PeakFitDetPrefs", 15 );
   if( node )
   {
     try
     {
-      m_shieldingSourceModel.reset( new rapidxml::xml_document<char>() );
-      auto model_node = m_shieldingSourceModel->allocate_node(rapidxml::node_element);
-      m_shieldingSourceModel->append_node( model_node );
-      clone_node_deep( node, model_node );
+      auto prefs = std::make_shared<PeakFitDetPrefs>();
+      prefs->fromXml( node );
+      m_peakFitDetPrefs = prefs;
     }catch( std::exception &e )
     {
-      m_shieldingSourceModel.reset();
-      parse_warnings_.push_back( "Could not decode InterSpec specific Shielding/Source model in N42 file: "
-                                + std::string(e.what()) );
+      m_peakFitDetPrefs.reset();
+      parse_warnings_.push_back( "Could not decode PeakFitDetPrefs in N42 file: "
+                                 + std::string( e.what() ) );
     }// try / catch
   }else
   {
-    m_shieldingSourceModel.reset();
+    m_peakFitDetPrefs.reset();
   }
-  
-#if( USE_REL_ACT_TOOL )
-  node = interspecnode->first_node( "RelActManualGui", 15 );
-  if( node )
+
+  // Tool states; sample numbers have already been reconciled with what the file was written with
+  //  (see reconcileSampleNumbersWithInterSpecXml), so the keys are valid as-is.
+  for( int i = 0; i < static_cast<int>(ToolState::NumToolStates); ++i )
   {
-    try
-    {
-      m_relActManualGuiState.reset( new rapidxml::xml_document<char>() );
-      auto model_node = m_relActManualGuiState->allocate_node(rapidxml::node_element);
-      m_relActManualGuiState->append_node( model_node );
-      clone_node_deep( node, model_node );
-    }catch( std::exception &e )
-    {
-      m_relActManualGuiState.reset();
-      parse_warnings_.push_back( "Could not decode InterSpec specific Rel. Act. Manual state in N42 file: "
-                                + std::string(e.what()) );
-    }// try / catch
-  }else
-  {
-    m_relActManualGuiState.reset();
+    const char *name = toolStateXmlName( static_cast<ToolState>(i) );
+    m_toolStates[i].fromXml( interspecnode, name, sample_numbers_, parse_warnings_ );
   }
-  
-  
-  node = interspecnode->first_node( "RelActCalcAuto", 14 );
-  if( node )
-  {
-    try
-    {
-      m_relActAutoGuiState.reset( new rapidxml::xml_document<char>() );
-      auto model_node = m_relActAutoGuiState->allocate_node(rapidxml::node_element);
-      m_relActAutoGuiState->append_node( model_node );
-      clone_node_deep( node, model_node );
-    }catch( std::exception &e )
-    {
-      m_relActAutoGuiState.reset();
-      parse_warnings_.push_back( "Could not decode InterSpec specific Rel. Act. Auto state in N42 file: "
-                                + std::string(e.what()) );
-    }// try / catch
-  }else
-  {
-    m_relActAutoGuiState.reset();
-  }
-#endif
 
 #if( USE_LLM_INTERFACE )
   // Clear any existing LLM history
@@ -1910,22 +2017,29 @@ void SpecMeas::decodeSpecMeasStuffFromXml( const ::rapidxml::xml_node<char> *int
     try
     {
       // Get sample numbers from attribute
-      std::set<int> samplenums;
-      rapidxml::xml_attribute<char> *samplesAttr = node->first_attribute( "samples" );
-      if( samplesAttr && samplesAttr->value() )
+      const rapidxml::xml_attribute<char> * const samplesAttr = XML_FIRST_ATTRIB( node, "samples" );
+      if( !samplesAttr )
       {
-        std::vector<int> sampleVec;
-        if( SpecUtils::split_to_ints( samplesAttr->value(), samplesAttr->value_size(), sampleVec ) )
-        {
-          samplenums.insert( sampleVec.begin(), sampleVec.end() );
-        }
-      }
-      
-      if( samplenums.empty() )
-      {
-        parse_warnings_.push_back( "Found LLM conversation history with no valid sample numbers - skipping" );
+        parse_warnings_.push_back( "Found LLM conversation history with no sample numbers - skipping" );
         continue;
       }
+
+      // An empty list is the key for search-mode/passthrough data, whose conversation is kept as
+      //  the user changes the time range (see InterSpec::syncLlmHistoryToSpecMeas()).
+      std::set<int> samplenums;
+      const std::string samplesStr = SpecUtils::trim_copy( SpecUtils::xml_value_str( samplesAttr ) );
+      if( !samplesStr.empty() )
+      {
+        std::vector<int> sampleVec;
+        if( !SpecUtils::split_to_ints( samplesStr.c_str(), samplesStr.size(), sampleVec ) || sampleVec.empty() )
+        {
+          parse_warnings_.push_back( "Found LLM conversation history with invalid sample numbers ('"
+                                     + samplesStr + "') - skipping" );
+          continue;
+        }
+
+        samplenums.insert( sampleVec.begin(), sampleVec.end() );
+      }//if( !samplesStr.empty() )
       
       // Parse conversations for this sample set
       std::vector<std::shared_ptr<LlmInteraction>> conversations;
@@ -1934,11 +2048,8 @@ void SpecMeas::decodeSpecMeasStuffFromXml( const ::rapidxml::xml_node<char> *int
       LlmConversationHistory::fromXml( node, conversations );
 
       if( !conversations.empty() )
-      {
-        m_llmConversationHistory[samplenums] = std::make_shared<std::vector<std::shared_ptr<LlmInteraction>>>( conversations );
-      }
-    }
-    catch( std::exception &e )
+        m_llmConversationHistory[samplenums] = make_shared<vector<shared_ptr<LlmInteraction>>>( conversations );
+    }catch( std::exception &e )
     {
       parse_warnings_.push_back( "Could not decode InterSpec specific LLM conversation history in N42 file: "
                                 + std::string(e.what()) );
@@ -1955,10 +2066,9 @@ void SpecMeas::decodeSpecMeasStuffFromXml( const ::rapidxml::xml_node<char> *int
   }//if( !filename_.empty() )
   
   
-  m_dbUserStateIndexes.clear();
-  //node = XML_FIRST_NODE( interspecnode, "DbUserStateIndexes" );
-  //if( node )
-  //  addDbStateIdsFromXml( node );
+  // The database state id is never read from file (a file loaded from the filesystem must not be
+  //  connected to a stored state); it is set when loading a state from the database.
+  m_dbStateId = -1;
 }//void decodeSpecMeasStuffFromXml( ::rapidxml::xml_node<char> *parent )
 
 
@@ -2018,7 +2128,14 @@ rapidxml::xml_node<char> *SpecMeas::appendDisplayedDetectorsToXml(
 {
   using namespace rapidxml;
   rapidxml::xml_document<char> *doc = RadInstrumentData->document();
-  
+
+  // Declare the "DHS" namespace prefix used by the <DHS:InterSpec> extension node below.
+  //  Without this declaration strict XML parsers (e.g. lxml/libxml2) reject the exported
+  //  N42 file with "Namespace prefix DHS on InterSpec is not defined".  The URI is an
+  //  opaque identifier (never network-resolved) and does not affect reading the file back.
+  RadInstrumentData->append_attribute(
+      doc->allocate_attribute( "xmlns:DHS", "https://github.com/sandialabs/InterSpec" ) );
+
   xml_node<char> *interspec_node = doc->allocate_node( node_element, "DHS:InterSpec" );
   RadInstrumentData->append_node( interspec_node );
   
@@ -2028,6 +2145,16 @@ rapidxml::xml_node<char> *SpecMeas::appendDisplayedDetectorsToXml(
   xml_attribute<char> *versionattrib = doc->allocate_attribute("version", vrsntxt );
   interspec_node->append_attribute( versionattrib );
   
+  // Everything below is keyed by sample number, so record the sample numbers it refers to; the
+  //  N42 itself may not give them back exactly (see reconcileSampleNumbersWithInterSpecXml(...)).
+  if( !sample_numbers_.empty() )
+  {
+    string all_samples;
+    for( const int sample : sample_numbers_ )
+      all_samples += (all_samples.empty() ? "" : " ") + std::to_string( sample );
+    const char *val = doc->allocate_string( all_samples.c_str(), all_samples.size() + 1 );
+    interspec_node->append_node( doc->allocate_node( node_element, "AllSampleNumbers", val ) );
+  }//if( !sample_numbers_.empty() )
   
   appendSampleNumbersToXml( interspec_node );
   appendDisplayedDetectorsToXml( interspec_node );
@@ -2054,29 +2181,12 @@ rapidxml::xml_node<char> *SpecMeas::appendDisplayedDetectorsToXml(
   if( !!m_detector && m_detector->isValid() )
     m_detector->toXml( interspec_node, doc );
 
-  //Shielding source fit - if applicable.
-  if( m_shieldingSourceModel )
-  {
-    xml_node<char> *modelnode = doc->allocate_node( node_element );
-    interspec_node->append_node( modelnode );
-    clone_node_deep( m_shieldingSourceModel->first_node(), modelnode );
-  }//if( m_shieldingSourceModel && m_shieldingSourceModel->first_node() )
-  
-#if( USE_REL_ACT_TOOL )
-  if( m_relActManualGuiState )
-  {
-    auto modelnode = doc->allocate_node( node_element );
-    interspec_node->append_node( modelnode );
-    clone_node_deep( m_relActManualGuiState->first_node(), modelnode );
-  }
-  
-  if( m_relActAutoGuiState )
-  {
-    auto modelnode = doc->allocate_node( node_element );
-    interspec_node->append_node( modelnode );
-    clone_node_deep( m_relActAutoGuiState->first_node(), modelnode );
-  }
-#endif
+  if( m_peakFitDetPrefs )
+    m_peakFitDetPrefs->toXml( interspec_node, doc );
+
+  // Tool states (Shielding/Source fit, Rel. Act. tools) - if applicable.
+  for( int i = 0; i < static_cast<int>(ToolState::NumToolStates); ++i )
+    m_toolStates[i].toXml( interspec_node, toolStateXmlName( static_cast<ToolState>(i) ), sample_numbers_ );
 
 #if( USE_LLM_INTERFACE )
   if( !m_llmConversationHistory.empty() )
@@ -2108,8 +2218,10 @@ rapidxml::xml_node<char> *SpecMeas::appendDisplayedDetectorsToXml(
       auto samplesAttribute = doc->allocate_attribute( "samples", samplesAttr );
       sampleHistoryNode->append_attribute( samplesAttribute );
 
-      // Use the static toXml function from LlmConversationHistory
-      LlmConversationHistory::toXml( *conversations, sampleHistoryNode, doc );
+      // Use the static toXml function from LlmConversationHistory.  The MCP agent server's files
+      //  go to its clients' users, so they leave out the raw LLM API requests (with the system
+      //  prompt) - which also grow with the square of the number of turns.
+      LlmConversationHistory::toXml( *conversations, sampleHistoryNode, doc, !BUILD_AS_MCP_HTTP_SERVER );
     }
   }
 #endif
@@ -2121,15 +2233,506 @@ rapidxml::xml_node<char> *SpecMeas::appendDisplayedDetectorsToXml(
     interspec_node->append_node( node );
   }//if( !filename_.empty() )
   
-  //if( !m_dbUserStateIndexes.empty() )
-  //{
-  //  xml_node<char> *db_state_index_node = doc->allocate_node( node_element, "DbUserStateIndexes" );
-  //  interspec_node->append_node( db_state_index_node );
-  //  addDbStateIdsToXml( db_state_index_node );
-  //}//if( !m_dbUserStateIndexes.empty() )
-  
   return interspec_node;
 }//appendSpecMeasStuffToXml(...);
+
+
+std::string SpecMeas::exactDoubleString( const double value )
+{
+  char buffer[64] = { '\0' };
+  for( int precision = 15; precision <= 17; ++precision )
+  {
+    snprintf( buffer, sizeof(buffer), "%.*g", precision, value );
+    double check = 0.0;
+    if( parseExactDouble( buffer, check ) && (check == value) )
+      break;
+  }
+  return buffer;
+}//exactDoubleString(...)
+
+
+bool SpecMeas::parseExactDouble( const std::string &text, double &value )
+{
+  // The standard library rounds correctly, which the faster SpecUtils::parse_double does not
+  //  always, to the last digit; and the classic locale has '.' as the decimal point, whatever the
+  //  global locale is.
+  std::istringstream strm( SpecUtils::trim_copy( text ) );
+  strm.imbue( std::locale::classic() );
+  double answer = 0.0;
+  if( !(strm >> answer) || !std::isfinite( answer ) )
+    return false;
+
+  strm >> std::ws;
+  if( !strm.eof() )
+    return false;
+
+  value = answer;
+  return true;
+}//parseExactDouble(...)
+
+
+const std::vector<SpecMeas::RadItemInfo> &SpecMeas::radItems() const
+{
+  return m_radItems;
+}
+
+
+const SpecMeas::RadItemInfo *SpecMeas::radItem( const std::string &id ) const
+{
+  for( const RadItemInfo &item : m_radItems )
+  {
+    if( item.id == id )
+      return &item;
+  }
+  return nullptr;
+}//radItem(...)
+
+
+const std::map<int,std::vector<SpecMeas::RadItemState>> &SpecMeas::radItemStates() const
+{
+  return m_radItemStates;
+}
+
+
+const std::vector<SpecMeas::RadItemState> &SpecMeas::radItemStates( const int sample_number ) const
+{
+  static const std::vector<RadItemState> none;
+  const std::map<int,std::vector<RadItemState>>::const_iterator pos = m_radItemStates.find( sample_number );
+  return (pos == end(m_radItemStates)) ? none : pos->second;
+}//radItemStates(...)
+
+
+void SpecMeas::setRadItems( std::vector<RadItemInfo> items,
+                            std::map<int,std::vector<RadItemState>> states )
+{
+  std::lock_guard<std::recursive_mutex> scoped_lock( mutex_ );
+  
+  for( std::map<int,std::vector<RadItemState>>::iterator iter = begin(states); iter != end(states); )
+  {
+    std::vector<RadItemState> &sample_states = iter->second;
+    sample_states.erase( std::remove_if( begin(sample_states), end(sample_states),
+      [&items]( const RadItemState &state ) -> bool {
+        return std::none_of( begin(items), end(items),
+                             [&state]( const RadItemInfo &item ){ return item.id == state.itemId; } );
+      } ), end(sample_states) );
+    
+    iter = sample_states.empty() ? states.erase( iter ) : std::next( iter );
+  }//for( loop over the samples with states )
+  
+  if( (items == m_radItems) && (states == m_radItemStates) )
+    return;
+  
+  m_radItems = std::move( items );
+  m_radItemStates = std::move( states );
+  modified_ = modifiedSinceDecode_ = true;
+}//setRadItems(...)
+
+
+void SpecMeas::addRadItemsToN42( ::rapidxml::xml_node<char> *RadInstrumentData ) const
+{
+  using namespace rapidxml;
+  
+  if( !RadInstrumentData || m_radItems.empty() )
+    return;
+  
+  xml_document<char> * const doc = RadInstrumentData->document();
+  
+  const auto add_child = [doc]( xml_node<char> * const parent, const char * const name,
+                                const string &value ) -> xml_node<char> * {
+    const char * const val = doc->allocate_string( value.c_str(), value.size() + 1 );
+    xml_node<char> * const node = doc->allocate_node( node_element, name, val, 0, value.size() );
+    parent->append_node( node );
+    return node;
+  };//add_child lambda
+  
+  const auto add_attribute = [doc]( xml_node<char> * const node, const char * const name,
+                                    const string &value ){
+    const char * const val = doc->allocate_string( value.c_str(), value.size() + 1 );
+    node->append_attribute( doc->allocate_attribute( name, val, 0, value.size() ) );
+  };//add_attribute lambda
+  
+  const auto add_characteristics = [&add_child,doc]( xml_node<char> * const parent,
+                                                 const vector<N42Characteristic> &characteristics ){
+    xml_node<char> *holder = nullptr;
+    for( const N42Characteristic &c : characteristics )
+    {
+      if( SpecUtils::trim_copy(c.name).empty() || SpecUtils::trim_copy(c.value).empty() )
+        continue;  //the standard doesnt allow either to be blank
+      
+      if( !holder )
+      {
+        holder = doc->allocate_node( node_element, "RadItemCharacteristics" );
+        parent->append_node( holder );
+      }
+      
+      xml_node<char> * const node = doc->allocate_node( node_element, "Characteristic" );
+      holder->append_node( node );
+      add_child( node, "CharacteristicName", c.name );
+      add_child( node, "CharacteristicValue", to_n42_non_blank( c.value ) );
+      add_child( node, "CharacteristicValueUnits", c.units.empty() ? string("unit-less") : c.units );
+      add_child( node, "CharacteristicValueDataClassCode", c.dataClass.empty() ? string("string") : c.dataClass );
+    }//for( const N42Characteristic &c : characteristics )
+  };//add_characteristics lambda
+  
+  
+  // The ids already in the document, which the items' must not repeat
+  set<string> used_ids;
+  for( const xml_node<char> *node = RadInstrumentData->first_node(); node; node = node->next_sibling() )
+  {
+    used_ids.insert( SpecUtils::xml_value_str( XML_FIRST_ATTRIB(node, "id") ) );
+    for( const xml_node<char> *child = node->first_node(); child; child = child->next_sibling() )
+      used_ids.insert( SpecUtils::xml_value_str( XML_FIRST_ATTRIB(child, "id") ) );
+  }
+  
+  // <RadItemInformation> elements follow the <RadDetectorInformation> ones
+  xml_node<char> *insert_before = nullptr;
+  for( xml_node<char> *node = RadInstrumentData->first_node(); node; node = node->next_sibling() )
+  {
+    const string name = SpecUtils::xml_name_str( node );
+    if( (name == "RadInstrumentInformation") || (name == "RadDetectorInformation")
+        || (name == "RadInstrumentDataCreatorName") || (name == "Remark") )
+      insert_before = node->next_sibling();
+  }
+  
+  map<string,string> written_ids;
+  for( const RadItemInfo &item : m_radItems )
+  {
+    // An XML id: a letter or underscore, then letters, digits, and ".-_"
+    string id = item.id;
+    for( char &c : id )
+      c = (isalnum( static_cast<unsigned char>(c) ) || (c == '.') || (c == '-') || (c == '_')) ? c : '_';
+    if( id.empty() || !(isalpha( static_cast<unsigned char>(id[0]) ) || (id[0] == '_')) )
+      id = "RadItem" + id;
+    const string base_id = id;
+    for( int n = 2; used_ids.count( id ); ++n )
+      id = base_id + "_" + std::to_string( n );
+    used_ids.insert( id );
+    written_ids[item.id] = id;
+    
+    xml_node<char> * const node = doc->allocate_node( node_element, "RadItemInformation" );
+    RadInstrumentData->insert_node( insert_before, node );
+    add_attribute( node, "id", id );
+    
+    if( !item.description.empty() )
+      add_child( node, "RadItemDescription", item.description );
+    
+    if( (item.quantity > 0.0) && !SpecUtils::trim_copy(item.quantityUnits).empty() )
+    {
+      xml_node<char> * const quantity = doc->allocate_node( node_element, "RadItemQuantity" );
+      node->append_node( quantity );
+      add_child( quantity, "RadItemQuantityValue", exactDoubleString( item.quantity ) );
+      if( item.quantityUncert > 0.0 )
+        add_child( quantity, "RadItemQuantityUncertaintyValue", exactDoubleString( item.quantityUncert ) );
+      add_child( quantity, "RadItemQuantityUnits", item.quantityUnits );
+    }//if( there is a quantity )
+    
+    if( !item.geometryDescription.empty() )
+      add_child( node, "RadItemMeasurementGeometryDescription", item.geometryDescription );
+    
+    add_characteristics( node, item.characteristics );
+  }//for( const RadItemInfo &item : m_radItems )
+  
+  
+  // The detector response as the standard's tables, for a detector characterization file: one with
+  //  a source of known activity among its items, and a response that has the measured points it was
+  //  made from - not any file that has items, and whatever response is being used with it.  The
+  //  tables go ahead of the measurements; they, and the measurements, may be in any order.
+  string eff_cal_id, fwhm_cal_id;
+  const bool has_source_item = std::any_of( begin(m_radItems), end(m_radItems),
+        []( const RadItemInfo &item ){ return (item.quantity > 0.0) && (item.quantityUnits == "Bq"); } );
+  const shared_ptr<const MeasuredDrfPoints> measured_points = m_detector ? m_detector->measuredPoints() : nullptr;
+  if( has_source_item && m_detector && m_detector->isValid() && measured_points && !measured_points->empty()
+      && (m_detector->geometryType() == DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic) )
+  {
+    try
+    {
+      double lower_energy = m_detector->lowerEnergy(), upper_energy = m_detector->upperEnergy();
+      if( !(lower_energy > 0.0) || !(upper_energy > lower_energy) )
+      {
+        lower_energy = 50.0;
+        upper_energy = 3000.0;
+      }
+      
+      const size_t num_energies = 48;
+      string energies, effs, eff_uncerts, fwhms;
+      bool have_eff_uncerts = false, have_fwhm = m_detector->hasResolutionInfo();
+      for( size_t i = 0; i < num_energies; ++i )
+      {
+        const double frac = static_cast<double>(i) / (num_energies - 1);
+        const float energy = static_cast<float>( lower_energy * std::pow( upper_energy/lower_energy, frac ) );
+        const DetectorPeakResponse::EffEval eff = m_detector->intrinsicEfficiencyEval( energy );
+        if( !(eff.value >= 0.0) || !std::isfinite(eff.value) )
+          throw runtime_error( "invalid efficiency" );
+        
+        const char * const sep = i ? " " : "";
+        energies += sep + SpecUtils::printCompact( energy, 7 );
+        effs += sep + SpecUtils::printCompact( eff.value, 6 );
+        const bool has_uncert = ((eff.sigma > 0.0) && std::isfinite(eff.sigma));
+        have_eff_uncerts = (have_eff_uncerts || has_uncert);
+        eff_uncerts += sep + SpecUtils::printCompact( has_uncert ? eff.sigma : 0.0, 4 );
+        
+        if( have_fwhm )
+        {
+          const float fwhm = m_detector->peakResolutionFWHM( energy );
+          have_fwhm = ((fwhm > 0.0f) && std::isfinite(fwhm));
+          fwhms += sep + SpecUtils::printCompact( fwhm, 6 );
+        }
+      }//for( size_t i = 0; i < num_energies; ++i )
+      
+      xml_node<char> *first_meas = XML_FIRST_NODE(RadInstrumentData, "RadMeasurement");
+      
+      const auto unused_id = [&used_ids]( const string &base ) -> string {
+        string id = base;
+        for( int n = 2; used_ids.count( id ); ++n )
+          id = base + "_" + std::to_string( n );
+        used_ids.insert( id );
+        return id;
+      };//unused_id lambda
+      
+      eff_cal_id = unused_id( "IntrinsicEfficiencyCal" );
+      xml_node<char> * const eff_node = doc->allocate_node( node_element, "IntrinsicFullEnergyPeakEfficiencyCalibration" );
+      RadInstrumentData->insert_node( first_meas, eff_node );
+      add_attribute( eff_node, "id", eff_cal_id );
+      // The disk the table is per photon on: an attached response's active crystal face (which
+      //  intrinsicEfficiencyEval evaluates against, whatever diameter a saved DRF states), else the
+      //  stated diameter
+      const shared_ptr<const ceelo::DetectorResponse> table_resp = m_detector->ceeloResponse();
+      const double table_diameter = table_resp
+                  ? (2.0 * CeeLoUtils::activeFaceRadius( table_resp->descriptor ) * PhysicalUnits::cm)
+                  : static_cast<double>( m_detector->detectorDiameter() );
+      add_child( eff_node, "Remark", "Detector response '" + m_detector->name() + "': the efficiency"
+                 " for photons incident on a " + PhysicalUnits::printToBestLengthUnits( table_diameter, 4 )
+                 + " diameter detector face.  A table of the response InterSpec keeps in full." );
+      add_child( eff_node, "EnergyValues", energies );
+      add_child( eff_node, "EfficiencyValues", effs );
+      if( have_eff_uncerts )
+        add_child( eff_node, "EfficiencyUncertaintyValues", eff_uncerts );
+      
+      if( have_fwhm )
+      {
+        fwhm_cal_id = unused_id( "FwhmCal" );
+        xml_node<char> * const fwhm_node = doc->allocate_node( node_element, "FWHMCalibration" );
+        RadInstrumentData->insert_node( first_meas, fwhm_node );
+        add_attribute( fwhm_node, "id", fwhm_cal_id );
+        add_child( fwhm_node, "EnergyValues", energies );
+        add_child( fwhm_node, "FWHMValues", fwhms );
+      }//if( have_fwhm )
+    }catch( std::exception &e )
+    {
+      eff_cal_id.clear();
+      fwhm_cal_id.clear();
+#if( PERFORM_DEVELOPER_CHECKS )
+      log_developer_error( __func__, ("Not writing efficiency tables to N42: " + string(e.what())).c_str() );
+#endif
+    }//try / catch
+  }//if( there is a detector response to write as tables )
+  
+  
+  set<int> samples_written;
+  for( xml_node<char> *meas = XML_FIRST_NODE(RadInstrumentData, "RadMeasurement");
+       meas; meas = meas->next_sibling( "RadMeasurement", 14 ) )
+  {
+    // Each gamma spectrum says which calibrations go with it
+    for( xml_node<char> *spec = XML_FIRST_NODE(meas, "Spectrum"); spec; spec = spec->next_sibling( "Spectrum", 8 ) )
+    {
+      if( !eff_cal_id.empty() )
+        add_attribute( spec, "intrinsicFullEnergyPeakEfficiencyCalibrationReference", eff_cal_id );
+      if( !fwhm_cal_id.empty() )
+        add_attribute( spec, "FWHMCalibrationReference", fwhm_cal_id );
+    }
+    
+    // The states of a sample's items go in its first measurement: SpecUtils writes the detectors
+    //  of a sample as measurements of their own when their times differ
+    int sample = 0;
+    if( !rad_measurement_sample_number( meas, sample ) || !samples_written.insert( sample ).second )
+      continue;
+    
+    const map<int,vector<RadItemState>>::const_iterator pos = m_radItemStates.find( sample );
+    if( pos == end(m_radItemStates) )
+      continue;
+    
+    // What SpecUtils wrote of where an item was is the first state below, read back (see
+    //  #is_plain_item_distance)
+    for( xml_node<char> *state = XML_FIRST_NODE(meas, "RadItemState"); state; )
+    {
+      xml_node<char> * const next = state->next_sibling( "RadItemState", 12 );
+      if( is_plain_item_distance( state ) )
+        meas->remove_node( state );
+      state = next;
+    }
+    
+    // <RadItemState> elements go ahead of these, and after everything else
+    xml_node<char> *states_before = XML_FIRST_NODE(meas, "OccupancyIndicator");
+    if( !states_before )
+      states_before = XML_FIRST_NODE(meas, "RadMeasurementExtension");
+    
+    for( const RadItemState &state : pos->second )
+    {
+      const map<string,string>::const_iterator id_pos = written_ids.find( state.itemId );
+      if( id_pos == end(written_ids) )
+        continue;
+      
+      xml_node<char> * const node = doc->allocate_node( node_element, "RadItemState" );
+      meas->insert_node( states_before, node );
+      add_attribute( node, "radItemInformationReference", id_pos->second );
+      
+      if( (state.distance >= 0.0) || !state.originDescription.empty() )
+      {
+        xml_node<char> * const vec = doc->allocate_node( node_element, "StateVector" );
+        node->append_node( vec );
+        xml_node<char> * const loc = doc->allocate_node( node_element, "RelativeLocation" );
+        vec->append_node( loc );
+        if( state.distance >= 0.0 )
+        {
+          xml_node<char> * const dist = add_child( loc, "DistanceValue",
+                                                   exactDoubleString( state.distance / PhysicalUnits::m ) );
+          add_attribute( dist, "units", "m" );
+        }
+        xml_node<char> * const origin = doc->allocate_node( node_element, "Origin" );
+        loc->append_node( origin );
+        if( !state.originDescription.empty() )
+          add_child( origin, "OriginDescription", state.originDescription );
+      }//if( the item has a location )
+      
+      vector<N42Characteristic> characteristics = state.characteristics;
+      if( (state.backgroundSample >= 0) && sample_numbers_.count( state.backgroundSample ) )
+      {
+        N42Characteristic background;
+        background.name = sm_background_sample_characteristic;
+        background.value = std::to_string( state.backgroundSample );
+        background.dataClass = "int";
+        characteristics.push_back( std::move(background) );
+      }
+      
+      add_characteristics( node, characteristics );
+    }//for( const RadItemState &state : pos->second )
+  }//for( loop over <RadMeasurement> )
+}//addRadItemsToN42(...)
+
+
+void SpecMeas::setRadItemsFromN42( const ::rapidxml::xml_node<char> *RadInstrumentData )
+{
+  m_radItems.clear();
+  m_radItemStates.clear();
+  
+  if( !RadInstrumentData )
+    return;
+  
+  try
+  {
+    set<string> item_ids;
+    XML_FOREACH_CHILD( node, RadInstrumentData, "RadItemInformation" )
+    {
+      RadItemInfo item;
+      item.id = SpecUtils::xml_value_str( XML_FIRST_ATTRIB(node, "id") );
+      if( item.id.empty() || !item_ids.insert( item.id ).second )
+        continue;
+      
+      item.description = SpecUtils::xml_value_str( XML_FIRST_NODE(node, "RadItemDescription") );
+      item.geometryDescription = SpecUtils::xml_value_str( XML_FIRST_NODE(node, "RadItemMeasurementGeometryDescription") );
+      
+      if( const rapidxml::xml_node<char> * const quantity = XML_FIRST_NODE(node, "RadItemQuantity") )
+      {
+        const string value = SpecUtils::xml_value_str( XML_FIRST_NODE(quantity, "RadItemQuantityValue") );
+        const string uncert = SpecUtils::xml_value_str( XML_FIRST_NODE(quantity, "RadItemQuantityUncertaintyValue") );
+        if( !parseExactDouble( value, item.quantity ) )
+          item.quantity = 0.0;
+        if( !parseExactDouble( uncert, item.quantityUncert ) )
+          item.quantityUncert = 0.0;
+        item.quantityUnits = SpecUtils::xml_value_str( XML_FIRST_NODE(quantity, "RadItemQuantityUnits") );
+      }//if( <RadItemQuantity> )
+      
+      XML_FOREACH_CHILD( characteristics, node, "RadItemCharacteristics" )
+        read_characteristics( characteristics, item.characteristics );
+      
+      m_radItems.push_back( std::move(item) );
+    }//for( loop over <RadItemInformation> )
+    
+    if( m_radItems.empty() )
+      return;
+    
+    // The states, by the sample number the ids of each measurement give
+    set<int> id_samples;
+    map<int,vector<RadItemState>> states_by_id;
+    XML_FOREACH_CHILD( meas, RadInstrumentData, "RadMeasurement" )
+    {
+      // Only the first measurement of a sample has its states (see #addRadItemsToN42)
+      int sample = 0;
+      const bool has_sample = rad_measurement_sample_number( meas, sample );
+      if( has_sample && !id_samples.insert( sample ).second )
+        continue;
+      
+      XML_FOREACH_CHILD( node, meas, "RadItemState" )
+      {
+        RadItemState state;
+        state.itemId = SpecUtils::xml_value_str( XML_FIRST_ATTRIB(node, "radItemInformationReference") );
+        if( !item_ids.count( state.itemId ) )
+          continue;
+        
+        // A measurement that does not say which sample it is: not one InterSpec, or SpecUtils, wrote
+        if( !has_sample )
+          continue;
+        
+        const rapidxml::xml_node<char> * const vec = XML_FIRST_NODE(node, "StateVector");
+        const rapidxml::xml_node<char> * const loc = vec ? XML_FIRST_NODE(vec, "RelativeLocation") : nullptr;
+        if( loc )
+        {
+          // The standard has distances in meters
+          double meters = 0.0;
+          const string dist = SpecUtils::xml_value_str( XML_FIRST_NODE(loc, "DistanceValue") );
+          if( parseExactDouble( dist, meters ) && (meters >= 0.0) )
+            state.distance = meters * PhysicalUnits::m;
+          
+          const rapidxml::xml_node<char> * const origin = XML_FIRST_NODE(loc, "Origin");
+          if( origin )
+            state.originDescription = SpecUtils::xml_value_str( XML_FIRST_NODE(origin, "OriginDescription") );
+        }//if( loc )
+        
+        XML_FOREACH_CHILD( characteristics, node, "RadItemCharacteristics" )
+          read_characteristics( characteristics, state.characteristics );
+        
+        // The background's sample number is a member of the state, so it can follow the sample
+        for( size_t i = 0; i < state.characteristics.size(); ++i )
+        {
+          if( state.characteristics[i].name != sm_background_sample_characteristic )
+            continue;
+          
+          double value = -1.0;
+          if( parseExactDouble( state.characteristics[i].value, value ) && (value >= 0.0) && (value < 1.0E9) )
+            state.backgroundSample = static_cast<int>( std::lround( value ) );
+          state.characteristics.erase( begin(state.characteristics) + static_cast<std::ptrdiff_t>( i ) );
+          break;
+        }//for( loop over the characteristics read )
+        
+        states_by_id[sample].push_back( std::move(state) );
+      }//for( loop over <RadItemState> )
+    }//for( loop over <RadMeasurement> )
+    
+    // A file InterSpec wrote has the sample numbers its ids give (see
+    //  reconcileSampleNumbersWithInterSpecXml).  A state whose id names no sample of the file is
+    //  dropped, rather than given to a spectrum by position - samples may have been reordered as the
+    //  file was read - and quietly: it is nothing the user can act on.
+    for( std::pair<const int,vector<RadItemState>> &sample_states : states_by_id )
+    {
+      if( !sample_numbers_.count( sample_states.first ) )
+        continue;
+
+      for( RadItemState &state : sample_states.second )
+      {
+        if( !sample_numbers_.count( state.backgroundSample ) )
+          state.backgroundSample = -1;
+      }
+
+      m_radItemStates[sample_states.first] = std::move( sample_states.second );
+    }//for( loop over the states read )
+  }catch( std::exception &e )
+  {
+    m_radItems.clear();
+    m_radItemStates.clear();
+    parse_warnings_.push_back( "Could not read the measured items (RadItemInformation) of the N42 file: "
+                               + string(e.what()) );
+  }//try / catch
+}//setRadItemsFromN42(...)
 
 
 std::shared_ptr< ::rapidxml::xml_document<char> > SpecMeas::create_2012_N42_xml() const
@@ -2147,6 +2750,7 @@ std::shared_ptr< ::rapidxml::xml_document<char> > SpecMeas::create_2012_N42_xml(
   if( !RadInstrumentData )
     throw std::logic_error( "SpecMeas::create_2012_N42_xml failed to get RadInstrumentData node" );
   
+  addRadItemsToN42( RadInstrumentData );
   appendSpecMeasStuffToXml( RadInstrumentData );
   
   return doc;
@@ -2214,6 +2818,7 @@ void SpecMeas::load_N42_from_doc( rapidxml::xml_document<char> &doc )
   {
     try
     {
+      reconcileSampleNumbersWithInterSpecXml( document_node, interspecnode );
       decodeSpecMeasStuffFromXml( interspecnode );
     }catch( std::exception &e )
     {
@@ -2221,6 +2826,9 @@ void SpecMeas::load_N42_from_doc( rapidxml::xml_document<char> &doc )
                                  + std::string(e.what()) );
     }
   }//if( interspecnode )
+  
+  // Once the sample numbers are final: the item states are kept by them
+  setRadItemsFromN42( document_node );
 }//void load_N42_from_doc( rapidxml::xml_document<char> &doc )
 
 
@@ -2287,7 +2895,7 @@ bool SpecMeas::load_N42_from_data( char *data, char *data_end )
 
   // Some times a bunch of null characters can get appended to the end
   //  of the file - lets remove them, or rapidxml::parse will fail.
-  //  TODO: bet yet, we should look for the last '>' character, or even better, the last valid closing tag
+  //  TODO: better yet, we should look for the last '>' character, or even better, the last valid closing tag
   while( ((data_end - data) > 2) && ((*(data_end - 1)) == '\0') )
     --data_end;
 
@@ -2354,6 +2962,12 @@ std::shared_ptr<const DetectorPeakResponse> SpecMeas::detector() const
   return m_detector;
 }
 
+
+std::shared_ptr<const DetectorPeakResponse> SpecMeas::detectorFromFile() const
+{
+  return m_detectorFromFile;
+}
+
 void SpecMeas::setDetector( std::shared_ptr<DetectorPeakResponse> det )
 {
   std::lock_guard<std::recursive_mutex> scoped_lock( mutex_ );
@@ -2363,6 +2977,25 @@ void SpecMeas::setDetector( std::shared_ptr<DetectorPeakResponse> det )
 
   m_detector = det;
 }//void setDetector( std::shared_ptr<const DetectorPeakResponse> );
+
+
+shared_ptr<const PeakFitDetPrefs> SpecMeas::peakFitDetPrefs() const
+{
+  std::lock_guard<std::recursive_mutex> scoped_lock( mutex_ );
+  return m_peakFitDetPrefs;
+}//peakFitDetPrefs()
+
+
+void SpecMeas::setPeakFitDetPrefs( shared_ptr<const PeakFitDetPrefs> prefs )
+{
+  std::lock_guard<std::recursive_mutex> scoped_lock( mutex_ );
+
+  if( prefs != m_peakFitDetPrefs )
+    modified_ = modifiedSinceDecode_ = true;
+
+  m_peakFitDetPrefs = prefs;
+}//setPeakFitDetPrefs(...)
+
 
 SpecUtils::SpectrumType SpecMeas::displayType() const
 {
@@ -2510,6 +3143,63 @@ std::set<std::set<int>> SpecMeas::sampleNumsWithAutomatedSearchPeaks() const
 }//std::set<std::set<int> > sampleNumsWithAutomatedSearchPeaks() const
 
 
+SpecMeas::AutoSearchPeaksFuture
+SpecMeas::reserveAutomatedSearchPeaks( const std::set<int> &samplenums,
+                                       std::shared_ptr<AutoSearchPeaksPromise> &out_promise )
+{
+  out_promise = nullptr;
+
+  std::lock_guard<std::mutex> lock( m_autoSearchMutex );
+
+  // (a) Cache hit -> a ready future.  Note automatedSearchPeaks() locks the inherited mutex_,
+  //     giving the lock order m_autoSearchMutex -> mutex_ (this is the ONLY place both are held,
+  //     and never in the reverse order, so no deadlock cycle can form).
+  const std::shared_ptr<const PeakDeque> cached = automatedSearchPeaks( samplenums );
+  if( cached )
+  {
+    AutoSearchPeaksPromise ready;
+    ready.set_value( cached );
+    return ready.get_future().share();
+  }
+
+  // (b) A search is already in-flight for these sample numbers -> coalesce onto it.
+  const std::map<std::set<int>, AutoSearchPeaksFuture>::const_iterator pos
+                                                = m_autoSearchInFlight.find( samplenums );
+  if( pos != m_autoSearchInFlight.end() )
+    return pos->second;
+
+  // (c) Nothing cached or running -> register a new in-flight entry; caller must fulfill it.
+  out_promise = std::make_shared<AutoSearchPeaksPromise>();
+  const AutoSearchPeaksFuture fut = out_promise->get_future().share();
+  m_autoSearchInFlight[samplenums] = fut;
+
+  return fut;
+}//reserveAutomatedSearchPeaks(...)
+
+
+void SpecMeas::clearInFlightAutomatedSearch( const std::set<int> &samplenums )
+{
+  std::lock_guard<std::mutex> lock( m_autoSearchMutex );
+  m_autoSearchInFlight.erase( samplenums );
+}//clearInFlightAutomatedSearch(...)
+
+
+bool SpecMeas::hasRecoveredBackgroundForForeground( const std::set<int> &foreground_samplenums,
+                                                    const std::set<int> &background_samplenums ) const
+{
+  std::lock_guard<std::mutex> lock( m_autoSearchMutex );
+  return (m_bgRecoveredForForeground.count( std::make_pair(foreground_samplenums, background_samplenums) ) > 0);
+}//hasRecoveredBackgroundForForeground(...)
+
+
+void SpecMeas::markBackgroundRecoveredForForeground( const std::set<int> &foreground_samplenums,
+                                                     const std::set<int> &background_samplenums )
+{
+  std::lock_guard<std::mutex> lock( m_autoSearchMutex );
+  m_bgRecoveredForForeground.insert( std::make_pair(foreground_samplenums, background_samplenums) );
+}//markBackgroundRecoveredForForeground(...)
+
+
 std::shared_ptr< std::deque< std::shared_ptr<const PeakDef> > >
                              SpecMeas::peaks( const std::set<int> &samplenums )
 {
@@ -2570,6 +3260,184 @@ void SpecMeas::set_energy_calibration( const std::shared_ptr<const SpecUtils::En
 }//set_energy_calibration(...)
 
 
+bool SpecMeas::is_derived_sample_data( const SpecUtils::Measurement &m )
+{
+  typedef SpecUtils::Measurement::DerivedDataProperties DerivedProps;
+  const uint32_t props = m.derived_data_properties();
+  return props && !(props & static_cast<uint32_t>(DerivedProps::SumOfOtherDetectors));
+}//bool is_derived_sample_data( const SpecUtils::Measurement &m )
+
+
+bool SpecMeas::contains_derived_sample_data( const SpecUtils::SpecFile &file )
+{
+  if( !file.contains_derived_data() )
+    return false;
+  
+  for( const shared_ptr<const SpecUtils::Measurement> &m : file.measurements() )
+  {
+    if( m && is_derived_sample_data( *m ) )
+      return true;
+  }
+  
+  return false;
+}//bool contains_derived_sample_data( const SpecUtils::SpecFile &file )
+
+
+map<string,string> SpecMeas::summed_detectors( const SpecUtils::SpecFile &file )
+{
+  typedef SpecUtils::Measurement::DerivedDataProperties DerivedProps;
+  
+  map<string,string> answer;
+  if( !file.contains_derived_data() )
+    return answer;
+  
+  for( const shared_ptr<const SpecUtils::Measurement> &m : file.measurements() )
+  {
+    if( !m || answer.count( m->detector_name() )
+       || !(m->derived_data_properties() & static_cast<uint32_t>(DerivedProps::SumOfOtherDetectors)) )
+      continue;
+    
+    // SpecUtils adds a remark like "Sum of VD1 + VD2 (determined from channel counts)."
+    string parts;
+    for( const string &remark : m->remarks() )
+    {
+      const string prefix = "Sum of ", postfix = " (determined from channel counts).";
+      if( SpecUtils::starts_with( remark, prefix.c_str() ) && SpecUtils::iends_with( remark, postfix ) )
+        parts = remark.substr( prefix.size(), remark.size() - prefix.size() - postfix.size() );
+    }
+    
+    answer[m->detector_name()] = parts;
+  }//for( loop over measurements )
+  
+  return answer;
+}//map<string,string> summed_detectors( const SpecUtils::SpecFile &file )
+
+
+namespace
+{
+  /** The length, in bytes, of the Unicode space or invisible character (no-break or wide space, zero-width
+   character, byte order mark, ...) that starts at `pos` of UTF-8 `s`, or 0 if there isn't one there.
+   */
+  size_t invisible_char_len( const std::string &s, const size_t pos )
+  {
+    const auto byte = [&s]( const size_t i ) -> unsigned {
+      return (i < s.size()) ? static_cast<unsigned char>( s[i] ) : 0u;
+    };
+    const unsigned b0 = byte( pos ), b1 = byte( pos + 1 ), b2 = byte( pos + 2 );
+    
+    if( (b0 == 0xC2) && (b1 == 0xA0) )  // U+00A0
+      return 2;
+    if( (b0 == 0xE2) && (b1 == 0x80) && (((b2 >= 0x80) && (b2 <= 0x8F)) || ((b2 >= 0xA8) && (b2 <= 0xAF))) )
+      return 3;                         // U+2000 to U+200F, U+2028 to U+202F
+    if( (b0 == 0xE2) && (b1 == 0x81) && (b2 >= 0x9F) && (b2 <= 0xA4) )  // U+205F to U+2064
+      return 3;
+    if( ((b0 == 0xE3) && (b1 == 0x80) && (b2 == 0x80))     // U+3000
+        || ((b0 == 0xEF) && (b1 == 0xBB) && (b2 == 0xBF)) ) // U+FEFF
+      return 3;
+    return 0;
+  }//invisible_char_len(...)
+}//namespace
+
+
+bool SpecMeas::isGenericTitle( std::string title )
+{
+  SpecUtils::trim( title );
+  SpecUtils::to_lower_ascii( title );
+  
+  // No letters or numbers; any other non-ASCII character counts as a letter
+  bool hasContent = false;
+  for( size_t i = 0; !hasContent && (i < title.size()); )
+  {
+    const size_t ninvisible = invisible_char_len( title, i );
+    const unsigned char c = static_cast<unsigned char>( title[i] );
+    hasContent = !ninvisible && ((c >= 0x80) || std::isalnum( c ));
+    i += (ninvisible ? ninvisible : 1);
+  }
+  if( !hasContent )
+    return true;
+  
+  // Placeholders only; a role word like "Background" is a real title (e.g., a PCF's background record)
+  static const char * const generic_titles[] = {
+    "title", "spectrum", "untitled", "no title", "none", "n/a", "na", "null", "unknown", "sample",
+    "measurement", "default", "gamma"
+  };
+  
+  for( const char *generic : generic_titles )
+  {
+    if( title == generic )
+      return true;
+  }
+  
+  return false;
+}//bool isGenericTitle( std::string title )
+
+
+namespace
+{
+  string trimmed_title( const SpecUtils::Measurement &m )
+  {
+    string title = m.title();
+    SpecUtils::trim( title );
+    return title;
+  }
+}//namespace
+
+
+std::string SpecMeas::meaningfulTitle( const std::set<int> &samples,
+                                       const std::vector<std::string> &detectors ) const
+{
+  set<string> titles;
+  for( const shared_ptr<const SpecUtils::Measurement> &m : measurements() )
+  {
+    if( !m || !samples.count( m->sample_number() ) )
+      continue;
+    
+    if( !detectors.empty()
+        && (std::find( begin(detectors), end(detectors), m->detector_name() ) == end(detectors)) )
+      continue;
+    
+    string title = trimmed_title( *m );
+    if( !isGenericTitle( title ) )
+      titles.insert( std::move(title) );
+  }//for( loop over measurements )
+  
+  return (titles.size() == 1) ? *begin(titles) : string();
+}//std::string meaningfulTitle(...) const
+
+
+std::string SpecMeas::briefSampleNumbers( const std::set<int> &samples, const size_t max_chars )
+{
+  string answer = SpecUtils::sequencesToBriefString( samples );  // only ASCII, so any cut is valid UTF-8
+  if( answer.size() > max_chars )
+  {
+    const size_t pos = answer.rfind( ',', max_chars );
+    answer = answer.substr( 0, (pos == string::npos) ? max_chars : pos ) + ",\xE2\x80\xA6";  // ",…"
+  }
+  return answer;
+}//std::string briefSampleNumbers( const std::set<int> &samples, const size_t max_chars )
+
+
+std::string SpecMeas::displayLabel( const std::set<int> &samples,
+                                    const std::vector<std::string> &detectors ) const
+{
+  // A title is used as is; the sample numbers are in the legend's tooltip
+  const string title = meaningfulTitle( samples, detectors );
+  if( !title.empty() )
+    return title;
+  
+  // No title, or a sum of differently-titled records: use the file name, and which samples are shown
+  const string fname = SpecUtils::filename( filename() );
+  if( fname.empty() )
+    return "";
+  
+  const bool multipleSamples = (sample_numbers().size() > 1);
+  if( !multipleSamples || samples.empty() )
+    return fname;
+  
+  return fname + ", " + briefSampleNumbers( samples, 60 );
+}//std::string displayLabel( const std::set<int> &, const std::vector<std::string> & ) const
+
+
 SpecUtils::DetectorType SpecMeas::guessDetectorTypeFromFileName( std::string name )
 {
   SpecUtils::to_lower_ascii( name );
@@ -2620,46 +3488,30 @@ void SpecMeas::setModified()
 }
 
 
-long long int SpecMeas::dbStateId( const set<int> &samplenums ) const
+long long int SpecMeas::dbStateId() const
 {
-  const auto pos = m_dbUserStateIndexes.find(samplenums);
-  if( pos == end(m_dbUserStateIndexes) )
-    return -1;
-  return pos->second;
-}//long long int dbStateId( const set<int> &samplenums ) const
+  return m_dbStateId;
+}//long long int dbStateId() const
 
 
-void SpecMeas::setDbStateId( const long long int db_id, const std::set<int> &samplenums )
+void SpecMeas::setDbStateId( const long long int db_id )
 {
-  if( db_id < 0 )
-  {
-    const auto pos = m_dbUserStateIndexes.find(samplenums);
-    if( pos != end(m_dbUserStateIndexes) )
-      m_dbUserStateIndexes.erase(pos);
-    return;
-  }//if( db_id < 0 )
-  
-  m_dbUserStateIndexes[samplenums] = db_id;
-}//void setDbStateId( const long long int db_id, const std::set<int> &samplenums )
-
-
-void SpecMeas::clearAllDbStateId()
-{
-  m_dbUserStateIndexes.clear();
-}
-
-
-const map<set<int>,long long int> &SpecMeas::dbUserStateIndexes() const
-{
-  return m_dbUserStateIndexes;
-}//const map<set<int>,long long int> &dbUserStateIndexs() const
+  m_dbStateId = (db_id < 0) ? -1 : db_id;
+}//void setDbStateId( const long long int db_id )
 
 
 void SpecMeas::cleanup_after_load( const unsigned int flags )
 {
-  // I *think*, m_peaks, m_autoSearchPeaks, and m_dbUserStateIndexes are the only
-  //  SpecMeas specific things that use the sample numbers
-  bool has_specific_info = !m_dbUserStateIndexes.empty();
+  // Check for any of the SpecMeas specific things keyed by sample number (see
+  //  change_sample_numbers_spec_meas_stuff(...)).
+  bool has_specific_info = (m_displayedSampleNumbers && !m_displayedSampleNumbers->empty());
+  has_specific_info = has_specific_info || !m_radItemStates.empty();
+#if( USE_LLM_INTERFACE )
+  has_specific_info = has_specific_info || !m_llmConversationHistory.empty();
+#endif
+  for( const SampleKeyedToolStates &states : m_toolStates )
+    has_specific_info = has_specific_info || !states.empty();
+  
   if( !has_specific_info && m_peaks )
   {
     for( auto iter = begin(*m_peaks); !has_specific_info && (iter != end(*m_peaks)); ++iter )
@@ -2673,10 +3525,24 @@ void SpecMeas::cleanup_after_load( const unsigned int flags )
   }//if( !has_specific_info && m_autoSearchPeaks )
 
 
-  if( m_fileWasFromInterSpec && !(flags & SpecFile::ReorderSamplesByTime) )
-  {
-    SpecFile::cleanup_after_load( (flags | SpecFile::DontChangeOrReorderSamples) );
-  }if( has_specific_info )
+  // For files InterSpec previously wrote, keep the sample numbers as-is (unless explicitly
+  //  asked to reorder by time): the InterSpec-specific info (peaks, etc) is keyed off sample
+  //  numbers, and may not have been parsed from the file yet when this cleanup runs.
+  //  Note: prior to 20260714 a missing `else` here caused a second, non-sample-number-preserving
+  //  cleanup to also run, so InterSpec-written N42s with sample numbers not starting near 1
+  //  got renumbered while their peaks stayed keyed to the original sample numbers (orphaning
+  //  the peaks, and causing exceptions when those sample numbers were used).  That bug also
+  //  meant `DontChangeOrReorderSamples` never actually took effect for these files, so note
+  //  the trade-off it brings: `SpecFile::cleanup_after_load` uses that same flag to gate
+  //  `merge_neutron_meas_into_gamma_meas()`, so neutron-only records in an InterSpec-written
+  //  N42 will no longer be merged into their gamma records.  This is accepted: the file we
+  //  wrote was itself already merged (or merging had bailed), so the exposure is limited,
+  //  and preserving sample numbers - hence the users peaks - matters more.
+  const unsigned int use_flags = (m_fileWasFromInterSpec && !(flags & SpecFile::ReorderSamplesByTime))
+                                  ? (flags | SpecFile::DontChangeOrReorderSamples)
+                                  : flags;
+
+  if( has_specific_info )
   {
     // Grab a mapping from Measurement* to sample numbers.
     vector<pair<int,shared_ptr<const SpecUtils::Measurement>>> orig_sample_nums;
@@ -2685,9 +3551,9 @@ void SpecMeas::cleanup_after_load( const unsigned int flags )
       orig_sample_nums.emplace_back( m->sample_number_, m );
 
     // Do cleanup - which _could_ change some of the Measurements sample numbers
-    SpecFile::cleanup_after_load( flags );
+    SpecFile::cleanup_after_load( use_flags );
 
-    // Now fixup m_peaks, m_autoSearchPeaks, and m_dbUserStateIndexes to use the newly assigned sample numbers
+    // Now fixup m_peaks, m_autoSearchPeaks, etc. to use the newly assigned sample numbers
     vector<pair<int,int>> from_to_sample_nums;
     for( const pair<int,shared_ptr<const SpecUtils::Measurement>> &samplenum_meas : orig_sample_nums )
     {
@@ -2699,7 +3565,7 @@ void SpecMeas::cleanup_after_load( const unsigned int flags )
       change_sample_numbers_spec_meas_stuff( from_to_sample_nums );
   }else
   {
-    SpecFile::cleanup_after_load( flags );
+    SpecFile::cleanup_after_load( use_flags );
   }
 }//void SpecMeas::cleanup_after_load()
 
@@ -2707,39 +3573,15 @@ void SpecMeas::cleanup_after_load( const unsigned int flags )
 
 void SpecMeas::cleanup_orphaned_info()
 {
-  auto remove_dangling_peaks = [this]( SampleNumsToPeakMap &peaks ){
-    vector<set<int>> peaks_to_remove;
-    for( auto iter = begin(peaks); iter != end(peaks); ++iter )
-    {
-      const set<int> &samples = iter->first;
-      //const shared_ptr<deque<shared_ptr<const PeakDef>>> &peaks = iter->second;
-      
-      bool missing_sample = false;
-      for( const int sample: samples )
-        missing_sample |= !sample_numbers_.count(sample);
-      
-      if( missing_sample )
-        peaks_to_remove.push_back( samples );
-    }//for( const auto iter = begin(*m_peaks); iter != end(*m_peaks); ++iter )
-    
-    for( const set<int> &samples : peaks_to_remove )
-      peaks.erase( samples );
-  };//remove_dangling_peaks(...)
-  
-  if( m_peaks )
-    remove_dangling_peaks( *m_peaks );
-  remove_dangling_peaks( m_autoSearchPeaks );
-  
-  
-  if( m_displayedSampleNumbers )
-  {
-    bool missing_sample = false;
-    for( const int sample: *m_displayedSampleNumbers )
-      missing_sample |= !sample_numbers_.count(sample);
-    
-    if( missing_sample )
-      m_displayedSampleNumbers->clear();
-  }//if( m_displayedSampleNumbers )
+  std::lock_guard<std::recursive_mutex> scoped_lock( mutex_ );
+
+  // Drop anything keyed by a sample number that no longer exists (the empty key is always kept).
+  const set<int> &valid_samples = sample_numbers_;
+  transformSampleKeyedInfo( [&valid_samples]( const set<int> &samples ) -> std::optional<set<int>> {
+    const bool all_present = std::includes( begin(valid_samples), end(valid_samples),
+                                            begin(samples), end(samples) );
+    return all_present ? std::optional<set<int>>( samples ) : std::nullopt;
+  } );
   
   
   if( m_displayedDetectors )
@@ -2756,6 +3598,35 @@ void SpecMeas::cleanup_orphaned_info()
       m_displayedDetectors->clear();
   }//if( m_displayedDetectors )
   
+  // The states of items in samples that are gone - and the items that then are in no sample
+  set<string> orphaned_items;
+  for( std::map<int,std::vector<RadItemState>>::iterator iter = begin(m_radItemStates); iter != end(m_radItemStates); )
+  {
+    if( sample_numbers_.count( iter->first ) )
+    {
+      ++iter;
+      continue;
+    }
+    
+    for( const RadItemState &state : iter->second )
+      orphaned_items.insert( state.itemId );
+    iter = m_radItemStates.erase( iter );
+  }//for( loop over the samples with item states )
+  
+  for( std::pair<const int,std::vector<RadItemState>> &sample_states : m_radItemStates )
+  {
+    for( RadItemState &state : sample_states.second )
+    {
+      orphaned_items.erase( state.itemId );
+      if( !sample_numbers_.count( state.backgroundSample ) )
+        state.backgroundSample = -1;
+    }
+  }
+  
+  m_radItems.erase( std::remove_if( begin(m_radItems), end(m_radItems),
+    [&orphaned_items]( const RadItemInfo &item ){ return orphaned_items.count( item.id ) != 0; } ),
+    end(m_radItems) );
+  
   setModified();
 }//void cleanup_orphaned_info()
 
@@ -2769,54 +3640,130 @@ void SpecMeas::change_sample_numbers( const vector<pair<int,int>> &from_to_sampl
 
 void SpecMeas::change_sample_numbers_spec_meas_stuff( const std::vector<std::pair<int,int>> &from_to_sample_nums )
 {
-  // I *think*, m_peaks, m_autoSearchPeaks, and m_dbUserStateIndexes are the only
-  //  SpecMeas specific things that use the sample numbers
+  // What is keyed by sample numbers goes through transformSampleKeyedInfo (peaks, tool states,
+  //  displayed samples, LLM history); the measured-item states, keyed by single samples and
+  //  naming a background sample, follow their own rule below.
+  //  The runtime-only m_autoSearchInFlight and m_bgRecoveredForForeground are left alone: they are
+  //  empty while a file is being loaded or copied (when sample numbers get changed), and this
+  //  function may be called with `mutex_` held, so taking `m_autoSearchMutex` here would invert
+  //  the required lock order.
+  //  (The RelActCalcAuto state also records the sample numbers it was computed for, but only
+  //  informationally, so isnt updated here.)
+  if( from_to_sample_nums.empty() )
+    return;
   
-  auto update_peak_map = [&from_to_sample_nums]( SampleNumsToPeakMap &peaks ){
-    SampleNumsToPeakMap new_peak_map;
-    
-    for( const SampleNumsToPeakMap::value_type &t : peaks )
+  transformSampleKeyedInfo( [&from_to_sample_nums]( const set<int> &orig_samples ) -> std::optional<set<int>> {
+    set<int> answer;
+    for( const int orig_sample : orig_samples )
     {
-      set<int> new_samples;
-      for( const int orig_sample : t.first )
-      {
-        const auto pos = std::find_if( begin(from_to_sample_nums), end(from_to_sample_nums),
-                    [orig_sample]( const pair<int,int> &val ){ return val.first == orig_sample;} );
-        new_samples.insert( (pos == end(from_to_sample_nums)) ? orig_sample : pos->second );
-      }//for( loop over original sample numbers )
+      const auto pos = std::find_if( begin(from_to_sample_nums), end(from_to_sample_nums),
+                  [orig_sample]( const pair<int,int> &val ){ return val.first == orig_sample;} );
+      answer.insert( (pos == end(from_to_sample_nums)) ? orig_sample : pos->second );
+    }
+    return answer;
+  } );
+  
+  // The states of the measured items: those of a sample that keeps its number, or gets another.
+  //  The states of a number that a renumbered sample now has, but that no sample came from, are
+  //  of a sample that was removed.  (Two samples made into one - a sample renumbered onto another
+  //  that keeps its number - are not told from that: the states of the one that kept it are
+  //  dropped, where the peaks keep one of the two sets.  Nothing renumbers so at present.)
+  if( !m_radItemStates.empty() )
+  {
+    std::map<int,std::vector<RadItemState>> item_states;
+    for( std::pair<const int,std::vector<RadItemState>> &sample_states : m_radItemStates )
+    {
+      const int orig_sample = sample_states.first;
+      const auto from_pos = std::find_if( begin(from_to_sample_nums), end(from_to_sample_nums),
+                  [orig_sample]( const pair<int,int> &val ){ return val.first == orig_sample; } );
+      const bool is_taken = std::any_of( begin(from_to_sample_nums), end(from_to_sample_nums),
+                  [orig_sample]( const pair<int,int> &val ){ return val.second == orig_sample; } );
       
-      new_peak_map[new_samples] = t.second;
-    }//for( const SampleNumsToPeakMap::value_type &t : peaks )
+      if( from_pos != end(from_to_sample_nums) )
+        item_states[from_pos->second] = std::move( sample_states.second );
+      else if( !is_taken )
+        item_states[orig_sample] = std::move( sample_states.second );
+    }//for( loop over the samples with item states )
     
-    peaks = new_peak_map;
-  };//update_peak_map
+    // The background a state is of goes by the same rule
+    for( std::pair<const int,std::vector<RadItemState>> &sample_states : item_states )
+    {
+      for( RadItemState &state : sample_states.second )
+      {
+        const int orig_background = state.backgroundSample;
+        if( orig_background < 0 )
+          continue;
+        
+        const auto from_pos = std::find_if( begin(from_to_sample_nums), end(from_to_sample_nums),
+                  [orig_background]( const pair<int,int> &val ){ return val.first == orig_background; } );
+        const bool is_taken = std::any_of( begin(from_to_sample_nums), end(from_to_sample_nums),
+                  [orig_background]( const pair<int,int> &val ){ return val.second == orig_background; } );
+        if( from_pos != end(from_to_sample_nums) )
+          state.backgroundSample = from_pos->second;
+        else if( is_taken )
+          state.backgroundSample = -1;
+      }//for( loop over the states of a sample )
+    }//for( loop over the samples with item states )
+    
+    m_radItemStates = std::move( item_states );
+  }//if( !m_radItemStates.empty() )
+}//void change_sample_numbers( const std::vector<std::pair<int,int>> &from_to_sample_nums );
+
+
+void SpecMeas::transformSampleKeyedInfo(
+                const std::function<std::optional<std::set<int>>(const std::set<int> &)> &new_key )
+{
+  std::lock_guard<std::recursive_mutex> scoped_lock( mutex_ );
+
+  // The first entry (in map order) re-keyed to a given key keeps it; `insert` wont overwrite.
+  const auto transform_map = [&new_key]( auto &sample_keyed_map ){
+    std::remove_reference_t<decltype(sample_keyed_map)> new_map;
+    for( const auto &samples_value : sample_keyed_map )
+    {
+      const std::optional<set<int>> key = new_key( samples_value.first );
+      if( key )
+        new_map.insert( std::make_pair( *key, samples_value.second ) );
+    }
+    sample_keyed_map = std::move( new_map );
+  };//transform_map lambda
   
   if( m_peaks )
-    update_peak_map( *m_peaks );
+    transform_map( *m_peaks );
   
-  update_peak_map( m_autoSearchPeaks );
+  transform_map( m_autoSearchPeaks );
+  
+#if( USE_LLM_INTERFACE )
+  transform_map( m_llmConversationHistory );
+#endif
 
+  for( SampleKeyedToolStates &states : m_toolStates )
+    states.transformKeys( new_key );
   
-  // Need to update m_dbUserStateIndexes
-  map<set<int>,long long int> newDbUserStateIndexes;
-  for( const auto &samplenums_dbindex : m_dbUserStateIndexes )
+  if( m_displayedSampleNumbers )
   {
-    set<int> new_sample_nums;
-    for( const int sample : samplenums_dbindex.first )
-    {
-      // Put original sample number in `new_sample_nums`, unless it is one of the sample numbers
-      //  to change, in which case put in the new sample number
-      const auto pos = std::find_if( begin(from_to_sample_nums), end(from_to_sample_nums),
-                      [sample](const pair<int,int> &lhs) -> bool { return lhs.first == sample; } );
-      
-      new_sample_nums.insert( (pos == end(from_to_sample_nums)) ? sample : pos->second );
-    }//for( const int sample : samplenums_dbindex.first )
-    
-    newDbUserStateIndexes[new_sample_nums] = samplenums_dbindex.second;
-  }//for( const auto &samplenums_dbindex : m_dbUserStateIndexes )
+    const std::optional<set<int>> displayed = new_key( *m_displayedSampleNumbers );
+    if( displayed )
+      *m_displayedSampleNumbers = *displayed;
+    else
+      m_displayedSampleNumbers->clear();
+  }//if( m_displayedSampleNumbers )
+}//void transformSampleKeyedInfo(...)
+
+
+void SpecMeas::rekeySampleKeyedInfoForSum( const std::set<int> &summed, const int new_sample )
+{
+  if( summed.empty() )
+    return;
   
-  m_dbUserStateIndexes = newDbUserStateIndexes;
-}//void change_sample_numbers( const std::vector<std::pair<int,int>> &from_to_sample_nums );
+  transformSampleKeyedInfo( [&summed, new_sample]( const set<int> &samples ) -> std::optional<set<int>> {
+    if( samples == summed )
+      return set<int>{ new_sample };
+    
+    const bool overlaps = std::any_of( begin(samples), end(samples),
+                                       [&summed]( const int sample ){ return summed.count(sample) > 0; } );
+    return overlaps ? std::nullopt : std::optional<set<int>>( samples );
+  } );
+}//void rekeySampleKeyedInfoForSum( const std::set<int> &summed, const int new_sample )
 
 
 Wt::Signal<> &SpecMeas::aboutToBeDeleted()

@@ -27,50 +27,70 @@
 #include <mutex>
 #include <string>
 #include <chrono>
+#include <thread>
 #include <fstream>
 #include <cstdlib>
 #include <stdlib.h>
 #include <iostream>
+#include <algorithm>
 
 
 #if __APPLE__
 #include "TargetConditionals.h"
 #endif
-#include <Wt/WApplication>
-#include <Wt/WServer>
-#include <Wt/WResource>
-#include <Wt/WIOService>
-#include <Wt/Http/Client>
-#include <Wt/Utils>
-#include <Wt/Http/Response>
-#include <Wt/Dbo/Dbo>
-#include <Wt/Dbo/WtSqlTraits>
-#include <Wt/Dbo/backend/Sqlite3>
-#include <Wt/Json/Array>
-#include <Wt/Json/Object>
-#include <Wt/Json/Parser>
+#include <Wt/Utils.h>
+#include <Wt/WServer.h>
+#include <Wt/Dbo/Dbo.h>
+#include <Wt/WResource.h>
+#include <Wt/WIOService.h>
+#include <Wt/WApplication.h>
+#include <Wt/Json/Array.h>
+#include <Wt/Json/Object.h>
+#include <Wt/Json/Parser.h>
+#include <Wt/Http/Client.h>
+#include <Wt/Http/Message.h>
+#include <Wt/Http/Response.h>
+#include <Wt/AsioWrapper/system_error.hpp>
+#include <Wt/Dbo/WtSqlTraits.h>
+#include <Wt/Dbo/backend/Sqlite3.h>
 
 
+#include <boost/bind/bind.hpp>
 #include <boost/filesystem.hpp>
 
 #include "SpecUtils/SpecFile.h"
 #include "SpecUtils/StringAlgo.h"
 #include "SpecUtils/Filesystem.h"
+#include "SpecUtils/SpecUtilsAsync.h"
 #include "SpecUtils/SerialToDetectorModel.h"
 
 #include "InterSpec/InterSpec.h"
+#include "InterSpec/MaterialDB.h"
+#include "InterSpec/UserLibrary.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/DataBaseUtils.h"
 #include "InterSpec/ReactionGamma.h"
 #include "InterSpec/InterSpecServer.h"
 #include "InterSpec/ReferenceLineInfo.h"
+#include "InterSpec/SpectrumChartImage.h"
 #include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/DataBaseVersionUpgrade.h"
 
 
 #if( USE_LLM_INTERFACE )
 #include "InterSpec/LlmConfig.h"
+#endif
+
+#if( USE_MCP_SERVER )
 #include "InterSpec/LlmMcpResource.h"
+#endif
+
+#if( BUILD_AS_MCP_HTTP_SERVER )
+#include "target/mcp_http/McpSessionManager.h"
+#endif
+
+#if( USE_NATIVE_HTTP_CLIENT )
+#include "InterSpec/NativeHttpClient.h"
 #endif
 
 using namespace std;
@@ -101,10 +121,11 @@ struct SessionState
   std::chrono::system_clock::time_point deauth_time;
   std::chrono::system_clock::time_point destruct_time;
   
+  //Initializer order must match the declaration order above, or -Wreorder fires.
   SessionState()
   : current_state( State::Invalid ),
+    session_type( InterSpecServer::SessionType::ExternalBrowserInstance ),
     auth_time(),
-    session_type(InterSpecServer::SessionType::ExternalBrowserInstance),
     load_time(),
     deauth_time(),
     destruct_time()
@@ -117,10 +138,10 @@ std::mutex ns_sessions_mutex;
 std::map<string,SessionState> ns_sessions;
 bool ns_allow_untokened_sessions = true;
   
-  Wt::WApplication *create_application( const Wt::WEnvironment &env )
+  std::unique_ptr<Wt::WApplication> create_application( const Wt::WEnvironment &env )
   {
-    return new InterSpecApp( env );
-  }// Wt::WApplication *createApplication(const Wt::WEnvironment& env)
+    return std::make_unique<InterSpecApp>( env );
+  }// unique_ptr<Wt::WApplication> create_application(const Wt::WEnvironment& env)
 }
 
 namespace InterSpecServer
@@ -129,7 +150,7 @@ namespace InterSpecServer
   std::string sm_urlServedOn = "";
   std::mutex sm_servedOnMutex;
   
-#if( !BUILD_AS_UNIT_TEST_SUITE )
+#if( !NO_WT_HTTP_SERVER )
   Wt::WServer *ns_server = nullptr;
   std::mutex ns_servermutex;
 #endif
@@ -137,9 +158,19 @@ namespace InterSpecServer
 #if( USE_LLM_INTERFACE )
   std::mutex ns_llm_config_mutex;
   std::shared_ptr<const LlmConfig> ns_llm_config;
-  
+#endif
+
+#if( USE_MCP_SERVER )
   std::mutex ns_mcp_mutex;
   std::unique_ptr<LlmMcpResource> ns_mcp_resource;
+#endif
+
+#if( USE_MCP_SERVER && MCP_ENABLE_AUTH && !BUILD_AS_MCP_HTTP_SERVER )
+  /** Bearer tokens are not printed in full; just enough to tell which one is in use. */
+  std::string masked_token( const std::string &token )
+  {
+    return (token.size() <= 8) ? std::string( "****" ) : (token.substr(0,4) + "..." + token.substr(token.size()-2));
+  }
 #endif
   
   
@@ -155,7 +186,7 @@ namespace InterSpecServer
     return sm_urlServedOn;
   }
 
-#if( !BUILD_AS_UNIT_TEST_SUITE )
+#if( !NO_WT_HTTP_SERVER )
   Wt::WServer *get_wt_server()
   {
     std::lock_guard<std::mutex> serverlock( ns_servermutex );
@@ -175,18 +206,13 @@ namespace InterSpecServer
     }//for( int i = 0; i < argc; ++i )
     
 #if( BUILD_OSX_APP )
-    if( boost::filesystem::exists( "data/config/wt_config_osx.xml" ) )
-      return (boost::filesystem::current_path() / boost::filesystem::path("data/config/wt_config_osx.xml")).string<std::string>();
+    if( boost::filesystem::exists( "data/config/wt_config_desktop.xml" ) )
+      return (boost::filesystem::current_path() / boost::filesystem::path("data/config/wt_config_desktop.xml")).string<std::string>();
 #endif
-    
-#if( ANDROID )
-    if( boost::filesystem::exists( "data/config/wt_config_android.xml" ) )
-      return (boost::filesystem::current_path() / boost::filesystem::path("data/config/wt_config_android.xml")).string<std::string>();
-#endif
-    
-#if( IOS )
-    if( boost::filesystem::exists( "data/config/wt_config_ios.xml" ) )
-      return (boost::filesystem::current_path() / boost::filesystem::path("data/config/wt_config_ios.xml")).string<std::string>();
+
+#if( ANDROID || IOS )
+    if( boost::filesystem::exists( "data/config/wt_config_mobile.xml" ) )
+      return (boost::filesystem::current_path() / boost::filesystem::path("data/config/wt_config_mobile.xml")).string<std::string>();
 #endif
     
     if( boost::filesystem::exists( "wt_config.xml" ) )
@@ -196,9 +222,48 @@ namespace InterSpecServer
     
     return WT_CONFIG_XML;
   }//std::string getWtConfigXml(int argc, char *argv[])
-  
-  
-  
+
+
+  /** Reads the max-memory-request-size value from the XML config file.
+   The XML value is in KiB; returns it converted to bytes for the HTTP connector command-line arg.
+   Returns empty string if not found or on error.
+  */
+  std::string getMaxMemoryRequestSizeBytes( const std::string &xml_config_path )
+  {
+    try
+    {
+      std::ifstream file( xml_config_path );
+      if( !file )
+        return "";
+
+      const std::string content( (std::istreambuf_iterator<char>( file )),
+                                  std::istreambuf_iterator<char>() );
+
+      const std::string open_tag = "<max-memory-request-size>";
+      const std::string close_tag = "</max-memory-request-size>";
+
+      const size_t start = content.find( open_tag );
+      if( start == std::string::npos )
+        return "";
+
+      const size_t val_start = start + open_tag.size();
+      const size_t end = content.find( close_tag, val_start );
+      if( end == std::string::npos )
+        return "";
+
+      const std::string kib_str = content.substr( val_start, end - val_start );
+      const int64_t kib = std::stoll( kib_str );
+      if( kib <= 0 )
+        return "";
+
+      return std::to_string( kib * 1024 );
+    }catch( ... )
+    {
+      return "";
+    }
+  }//std::string getMaxMemoryRequestSizeBytes(...)
+
+
   bool changeToBaseDir( int argc, char *argv[] )
   {
     for( int i = 1; i < argc; ++i )
@@ -231,14 +296,13 @@ namespace InterSpecServer
   }//bool changeToBaseDir( argc, argv )
   
   
-  Wt::WApplication *createAppForServer( const Wt::WEnvironment &env,
+  std::unique_ptr<Wt::WApplication> createAppForServer( const Wt::WEnvironment &env,
                                        Wt::WApplication::ApplicationCreator appCreator )
   {
-    Wt::WApplication *app = appCreator( env );
-    return app;
-  }//WApplication *createAppForServer(...)
+    return appCreator( env );
+  }//unique_ptr<WApplication> createAppForServer(...)
   
-#if( !BUILD_AS_UNIT_TEST_SUITE )
+#if( !NO_WT_HTTP_SERVER )
   void startServer( int argc, char *argv[],
                                 Wt::WApplication::ApplicationCreator createApplication )
   {
@@ -252,7 +316,10 @@ namespace InterSpecServer
       return;
     }
 
-    Wt::WString::setDefaultEncoding( Wt::UTF8 );   
+    // PNG/JPEG of server-drawn images, if this build can make them (else the browser rasterizes SVG).
+    SpectrumChartImage::setDefaultRasterRenderer();
+
+    // Wt 4: WString is always UTF-8, setDefaultEncoding removed   
 
     //If we are in an Apple Sandbox, we cant write to /tmp (especially done when
     //  spooling files), so we will check if we passed in an argument of a tmp
@@ -284,19 +351,32 @@ namespace InterSpecServer
     char approot_param_name[]   = "--approot";   // approot is base-path to resources the application needs, like data, databases, etc.  Currently for InterSpec, this is same as docroot.
     char approot_param_value[]  = ".";
     char accesslog_param_value[]  = "--accesslog=-";  //quite down printing all the GET and POST and such
-    
-    char *argv_wthttp[] = { argv[0],
+
+    // The Wt HTTP connector only reads max-memory-request-size from command-line args,
+    //  not from the XML config, so we read it from the XML and pass it as an arg.
+    //  This value limits WebSocket frame size, which must be large enough for chart SVG data
+    //  sent via JSignal.
+    string max_mem_req_bytes = getMaxMemoryRequestSizeBytes( xml_config_path );
+    char max_mem_req_name[] = "--max-memory-request-size";
+
+    std::vector<char *> wthttp_args = { argv[0],
       httpaddr_param_name, httpaddr_param_value,
       httpport_param_name, httpport_param_value,
       docroot_param_name, docroot_param_value,
       approot_param_name, approot_param_value,
       accesslog_param_value
     };
-    const int argc_wthttp = sizeof(argv_wthttp)/sizeof(argv_wthttp[0]);
+
+    if( !max_mem_req_bytes.empty() )
+    {
+      wthttp_args.push_back( max_mem_req_name );
+      wthttp_args.push_back( &max_mem_req_bytes[0] );
+    }
+
+    ns_server->setServerConfiguration( static_cast<int>( wthttp_args.size() ),
+                                       wthttp_args.data(), WTHTTP_CONFIGURATION );
     
-    ns_server->setServerConfiguration( argc_wthttp, argv_wthttp, WTHTTP_CONFIGURATION );
-    
-    ns_server->addEntryPoint( Wt::Application, boost::bind( &createAppForServer, _1, createApplication ) );
+    ns_server->addEntryPoint( Wt::EntryPointType::Application, [createApplication](const Wt::WEnvironment &env){ return createAppForServer(env, createApplication); } );
     
     if( ns_server->start() )
     {
@@ -312,10 +392,13 @@ namespace InterSpecServer
       //  to wait to access the database.
       //  Using the minimized coincidence version of sandia.decay.xml increases parse time
       //  by about 170 ms.
-      ns_server->ioService().boost::asio::io_service::post( &DecayDataBaseServer::initialize );
-      
+      boost::asio::post( ns_server->ioService(), [](){
+        DecayDataBaseServer::initialize();
+        MaterialDB::initialize();
+      } );
+
       // Checking for available languages probably doesnt take too long, but lets do it now anyway.
-      ns_server->ioService().boost::asio::io_service::post( [](){
+      boost::asio::post( ns_server->ioService(), [](){
         InterSpecApp::languagesAvailable();
       } );
       
@@ -332,14 +415,14 @@ namespace InterSpecServer
       throw std::runtime_error( "Failed to start Wt server" );
     }//if( server.start() )
   }//void startServer()
-#endif //if( BUILD_AS_UNIT_TEST_SUITE )
+#endif //if( !NO_WT_HTTP_SERVER )
 
-#if( !BUILD_AS_UNIT_TEST_SUITE )
+#if( !NO_WT_HTTP_SERVER )
 void startWebServer( string name,
                      std::string basedir,
                      const std::string xml_config_path,
                      unsigned short int server_port_num
-#if( BUILD_FOR_WEB_DEPLOYMENT )
+#if( BUILD_FOR_WEB_DEPLOYMENT || BUILD_AS_MCP_HTTP_SERVER )
                      , string http_address
 #endif
                              )
@@ -350,24 +433,55 @@ void startWebServer( string name,
     std::cerr << "experimental_startServer: already running" << std::endl;
     return;
   }
+
+  // PNG/JPEG of server-drawn images, if this build can make them (else the browser rasterizes SVG).
+  SpectrumChartImage::setDefaultRasterRenderer();
     
   if( name.empty() )
     name = "\0";
   if( basedir.empty() )
     basedir = ".";
     
-  Wt::WString::setDefaultEncoding( Wt::UTF8 );
+  // Wt 4: WString is always UTF-8, setDefaultEncoding removed
     
     
+#if( BUILD_AS_MCP_HTTP_SERVER )
+  // A multi-session agent server is useless, and potentially unsafe, without a valid MCP config;
+  //  so check before the server starts accepting connections.
+  {
+    const shared_ptr<const LlmConfig> config = llm_config(); //throws if config is invalid
+    if( !config || !config->mcpServer.enabled )
+      throw runtime_error( "Running as an MCP agent server requires <McpServer><Enabled>true</Enabled> in llm_config.xml." );
+#if( MCP_ENABLE_AUTH )
+    const string &token = config->mcpServer.bearerToken;
+    if( token.empty() || (token == LlmConfig::McpServer::sm_invalid_bearer_token) )
+      throw runtime_error( "Running as an MCP agent server requires a <McpServer><BearerToken>." );
+    if( token.size() < 16 )
+      throw runtime_error( "The MCP <BearerToken> must be at least 16 characters when running as an agent server." );
+#else
+    throw runtime_error( "Running as an MCP agent server requires MCP_ENABLE_AUTH." );
+#endif
+    if( !config->mcpServer.agentServer.has_value() )
+      cerr << "No <AgentServer> element in the <McpServer> config; using default agent-server settings." << endl;
+
+    // Only sessions we open (with a token we issued) may load.
+    set_require_tokened_sessions( true );
+  }
+#endif //BUILD_AS_MCP_HTTP_SERVER
+
   ns_server = new Wt::WServer( name, xml_config_path );
   char *exe_param_name  = &(name[0]);
   char httpaddr_param_name[]  = "--http-addr";
   
-#if( BUILD_FOR_WEB_DEPLOYMENT )
-  char *httpaddr_param_value  = &(http_address[0]);
+#if( BUILD_FOR_WEB_DEPLOYMENT || BUILD_AS_MCP_HTTP_SERVER )
+  // An MCP agent server is reached by its clients over the network (it has bearer-token
+  //  authentication, and serves only sessions it created).
+  string http_addr_str = http_address;
 #else
-  char httpaddr_param_value[] = "127.0.0.1";
+  // Single-user builds only ever serve localhost.
+  string http_addr_str = "127.0.0.1";
 #endif
+  char *httpaddr_param_value = &(http_addr_str[0]);
     
     
   char httpport_param_name[]  = "--http-port";
@@ -383,27 +497,60 @@ void startWebServer( string name,
   char *approot_param_value  = &(basedir[0]);
   char accesslog_param_value[]  = "--accesslog=-";  //quite down printing all the GET and POST and such
 
-    
-  char *argv_wthttp[] = { exe_param_name,
+  // The Wt HTTP connector only reads max-memory-request-size from command-line args,
+  //  not from the XML config, so we read it from the XML and pass it as an arg.
+  //  This value limits WebSocket frame size, which must be large enough for chart SVG data
+  //  sent via JSignal.
+  string max_mem_req_bytes = getMaxMemoryRequestSizeBytes( xml_config_path );
+  char max_mem_req_name[] = "--max-memory-request-size";
+
+  std::vector<char *> wthttp_args = { exe_param_name,
     httpaddr_param_name, httpaddr_param_value,
     httpport_param_name, httpport_param_value,
     docroot_param_name, docroot_param_value,
     approot_param_name, approot_param_value,
     accesslog_param_value
   };
-  const int argc_wthttp = sizeof(argv_wthttp)/sizeof(argv_wthttp[0]);
-    
-  ns_server->setServerConfiguration( argc_wthttp, argv_wthttp, WTHTTP_CONFIGURATION );
-    
-  ns_server->addEntryPoint( Wt::Application, boost::bind( &createAppForServer, _1, create_application ) );
-    
+
+  if( !max_mem_req_bytes.empty() )
+  {
+    wthttp_args.push_back( max_mem_req_name );
+    wthttp_args.push_back( &max_mem_req_bytes[0] );
+  }
+
+#if( !BUILD_FOR_WEB_DEPLOYMENT && !BUILD_AS_MCP_HTTP_SERVER && !defined(ThreadPool_USING_GCD) )
+  // Override the XML's <num-threads> with max(4, hardware_concurrency()) so
+  // single-user builds get enough Wt worker threads for parallel peak fits,
+  // shielding/source fits, etc. on modern multi-core CPUs.
+  //   - BUILD_FOR_WEB_DEPLOYMENT and BUILD_AS_MCP_HTTP_SERVER keep the XML value
+  //     so deployers can over-provision threads for concurrent request load.
+  //   - Builds where SpecUtilsAsync::ThreadPool is backed by GCD (Apple +
+  //     clang, see SpecUtilsAsync.h) dispatch heavy work via Grand Central
+  //     Dispatch, so extra Wt threads aren't useful. This currently covers
+  //     macOS native, iOS, and the macOS wxWidgets variant.
+  // The wthttp connector treats --threads as authoritative over the XML's
+  // <num-threads> (see Wt http/WServer.C: setNumThreads is only re-applied
+  // when threads() != -1).
+  char threads_arg_name[] = "--threads";
+  const unsigned int hw_threads = std::thread::hardware_concurrency();
+  string threads_arg_value = std::to_string( std::max( 4u, hw_threads ) );
+  wthttp_args.push_back( threads_arg_name );
+  wthttp_args.push_back( &threads_arg_value[0] );
+#endif
+
+  ns_server->setServerConfiguration( static_cast<int>( wthttp_args.size() ),
+                                     wthttp_args.data(), WTHTTP_CONFIGURATION );
+
+  ns_server->addEntryPoint( Wt::EntryPointType::Application, [](const Wt::WEnvironment &env){ return createAppForServer(env, create_application); } );
+
   if( !ns_server->start() )
     throw std::runtime_error( "Failed to start Wt server" );
       
     
   // See remarks in startServer() on performance and reason for this next call
-  ns_server->ioService().boost::asio::io_service::post( [](){
+  boost::asio::post( ns_server->ioService(), [](){
     DecayDataBaseServer::initialize();
+    MaterialDB::initialize();
 
     // Load the reaction gammas into memory
     //  When built for web deployment, using a ALpine container (musl libc), there
@@ -416,13 +563,13 @@ void startWebServer( string name,
   } );
 
   // Checking for available languages probably doesnt take too long, but lets do it now anyway.
-  ns_server->ioService().boost::asio::io_service::post( [](){
+  boost::asio::post( ns_server->ioService(), [](){
     InterSpecApp::languagesAvailable();
   } );
       
   const int port = ns_server->httpPort();
   assert( !server_port_num || (server_port_num == port) );
-  std::string this_url = "http://" + string(httpaddr_param_value) + ":" + std::to_string(port);
+  std::string this_url = "http://" + http_addr_str + ":" + std::to_string(port);
       
   {
     std::lock_guard<std::mutex> lock( sm_servedOnMutex );
@@ -432,7 +579,7 @@ void startWebServer( string name,
       
   cout << "Started server at " << this_url << endl;
       
-#if( USE_LLM_INTERFACE )
+#if( USE_MCP_SERVER )
   static_assert( !BUILD_FOR_WEB_DEPLOYMENT, "MCP interface can not be enabled for web deployment." );
       
   try
@@ -453,6 +600,30 @@ void startWebServer( string name,
           std::cerr << "WARNING: MCP bearer token not specified - not requiring authentication!" << std::endl;
 #endif
         
+#if( BUILD_AS_MCP_HTTP_SERVER )
+        // The session manager must exist before the resource can be reached.
+        {
+          // LLM calls must be made from C++ (see LlmConfig::load), so refuse to run without a
+          //  usable native HTTPS client, rather than fail every assistant turn later.
+#if( USE_NATIVE_HTTP_CLIENT )
+          if( config->llmApi.enabled && !NativeHttp::available() )
+            throw runtime_error( string("Running as an MCP agent server needs a native HTTPS client"
+                                        " for LLM calls, but none is usable (")
+                                 + NativeHttp::backendName() + ")." );
+#else
+          if( config->llmApi.enabled )
+            throw runtime_error( "Running as an MCP agent server needs a build with USE_NATIVE_HTTP_CLIENT." );
+#endif
+
+          // Sessions are opened by a browser on this machine; use loopback when bound to all
+          //  interfaces, as the browser can reach nothing else (see CdpBrowser).
+          const bool any_addr = (http_addr_str == "0.0.0.0") || (http_addr_str == "::") || http_addr_str.empty();
+          const string browser_host = any_addr ? string("127.0.0.1") : http_addr_str;
+          McpSessionManager::start( config->mcpServer.agentServer.value_or( LlmConfig::McpServer::AgentServer{} ),
+                                    browser_host, port ); //throws on error
+        }
+#endif //BUILD_AS_MCP_HTTP_SERVER
+
         ns_mcp_resource = std::make_unique<LlmMcpResource>( config ); //Throws exception if there is trouble setting up the tool calls
           
         // Add the resource to the existing server at /mcp-api
@@ -461,10 +632,18 @@ void startWebServer( string name,
         
       std::cout << "\n=== MCP Interface Enabled ===" << std::endl;
       std::cout << "MCP Server URL: " << InterSpecServer::urlBeingServedOn() << "/mcp-api" << std::endl;
+#if( !BUILD_AS_MCP_HTTP_SERVER )
       std::cout << "In your tool, set MCP Host to: http://127.0.0.1:" << port << "/mcp-api" << std::endl;
+#endif
 #if( MCP_ENABLE_AUTH )
       if( !config->mcpServer.bearerToken.empty() )
-        std::cout << "Bearer Token Required: " << config->mcpServer.bearerToken << std::endl;
+        std::cout << "Bearer Token Required: "
+#if( BUILD_AS_MCP_HTTP_SERVER )
+                  << "(as configured)"
+#else
+                  << masked_token( config->mcpServer.bearerToken )
+#endif
+                  << std::endl;
       else
         std::cout << "Authentication: None required" << std::endl;
       
@@ -476,11 +655,16 @@ void startWebServer( string name,
   }catch( std::exception &e )
   {
     std::cerr << "Exception setting up LLM/MCP interface: " << e.what() << std::endl;
+
+#if( BUILD_AS_MCP_HTTP_SERVER )
+    // An agent server has no purpose without its MCP interface.
+    throw;
+#endif
 #if( BUILD_AS_LOCAL_SERVER )
     // TODO: maybe should shutdown server, etc?
 #endif
   }//try / catch
-#endif //USE_LLM_INTERFACE
+#endif //USE_MCP_SERVER
 }//startWebServer(...)
 
 
@@ -489,7 +673,7 @@ int start_server( const char *process_name,
                   const char *basedir,
                   const char *xml_config_path,
                   unsigned short int server_port
-#if( BUILD_FOR_WEB_DEPLOYMENT )
+#if( BUILD_FOR_WEB_DEPLOYMENT || BUILD_AS_MCP_HTTP_SERVER )
                   , const char *http_address
 #endif
                   )
@@ -572,6 +756,9 @@ int start_server( const char *process_name,
     cerr << e.what() << endl;
     return -5;
   }
+
+  // Unfinished user library package installs from an earlier run (e.g. the app was closed mid-install).
+  UserLibrary::cleanupStaleFolders();
 #endif
   
   try
@@ -639,14 +826,14 @@ int start_server( const char *process_name,
     //  cerr << "Unable to change to directory: '" << basedir << "' :" << e.what() << endl;
     //}
 
-#if( BUILD_FOR_WEB_DEPLOYMENT )
+#if( BUILD_FOR_WEB_DEPLOYMENT || BUILD_AS_MCP_HTTP_SERVER )
   const string server_http_address = http_address ? http_address : "127.0.0.1";
 #endif
 
   try
   {
     InterSpecServer::startWebServer( process_name, relbasedir, wt_config_file, server_port
-#if( BUILD_FOR_WEB_DEPLOYMENT )
+#if( BUILD_FOR_WEB_DEPLOYMENT || BUILD_AS_MCP_HTTP_SERVER )
                              , server_http_address
 #endif
                                     );
@@ -662,6 +849,11 @@ int start_server( const char *process_name,
   
 void killServer()
 {
+#if( BUILD_AS_MCP_HTTP_SERVER )
+  // Ends the agent sessions (and removes their directories), and stops the browser.
+  McpSessionManager::stop();
+#endif
+
   std::lock_guard<std::mutex> serverlock( ns_servermutex );
     
   if( ns_server )
@@ -693,7 +885,7 @@ void killServer()
     
     return Wt::WServer::waitForShutdown();
   }//int wait_for_shutdown()
-#endif //if( !BUILD_AS_UNIT_TEST_SUITE )
+#endif //if( !NO_WT_HTTP_SERVER )
   
   int add_allowed_session_token( const char *session_id, const SessionType session_type )
   {
@@ -725,9 +917,12 @@ void killServer()
     if( ns_sessions.size() > 500 )
     {
       vector<string> to_remove;
+      // (A token that is no longer authorized is refused whether or not it is still in the map; an
+      //  ended app's token goes from Dead to NoLongerAuthorized, when its token is then removed.)
       for( auto &keyval : ns_sessions )
       {
-        if( keyval.second.current_state == SessionState::State::Dead )
+        if( (keyval.second.current_state == SessionState::State::Dead)
+           || (keyval.second.current_state == SessionState::State::NoLongerAuthorized) )
           to_remove.push_back( keyval.first );
       }
       
@@ -885,7 +1080,7 @@ void killServer()
       Wt::Json::Value result;
       Wt::Json::parse( files_json, result, true );
       
-      if( result.type() != Wt::Json::ArrayType )
+      if( result.type() != Wt::Json::Type::Array )
         throw runtime_error( "Json passed in was not an array" );
       
       const Wt::Json::Array &jsonfiles = result;
@@ -1045,6 +1240,77 @@ void clear_file_to_open_on_load( const std::string &session_token )
   if( pos != end(ns_sessions) )
     ns_sessions.erase( pos );
 }//void clear_file_to_open_on_load( const std::string &session_token )
+
+
+#if( !NO_WT_HTTP_SERVER )
+void download_to_native_save( const std::string &url )
+{
+  Wt::WServer * const server = get_wt_server();
+  if( !server )
+  {
+    Wt::log("error") << "download_to_native_save: no Wt server running for url='" << url << "'";
+    return;
+  }
+
+  std::function<void(std::string,std::string)> save_handler
+                                       = InterSpecApp::nativeFileSaveHandler();
+  if( !save_handler )
+  {
+    Wt::log("error") << "download_to_native_save: no native file-save handler registered for url='" << url << "'";
+    return;
+  }
+
+  Wt::Http::Client * const client = new Wt::Http::Client( server->ioService() );
+  client->setTimeout( std::chrono::seconds(10) );
+  client->setMaximumResponseSize( 512 * 1024 * 1024 );
+
+  client->done().connect(
+    [client, save_handler]( Wt::AsioWrapper::error_code err,
+                            Wt::Http::Message response )
+  {
+    const std::unique_ptr<Wt::Http::Client> client_owner( client );
+
+    if( err )
+    {
+      Wt::log("error") << "download_to_native_save: " << err.message();
+      return;
+    }
+
+    if( response.status() != 200 )
+    {
+      Wt::log("error") << "download_to_native_save: HTTP status " << response.status();
+      return;
+    }
+
+    // Parse Content-Disposition for the suggested filename, e.g.
+    //  attachment;filename="Ba133_gammas.csv";filename*=UTF-8''Ba133_gammas.csv
+    std::string filename = "download";
+    const std::string * const disp = response.getHeader( "Content-Disposition" );
+    if( disp )
+    {
+      std::vector<std::string> fields;
+      SpecUtils::split( fields, *disp, ";" );
+      for( std::string val : fields )
+      {
+        SpecUtils::trim( val );
+        if( SpecUtils::istarts_with( val, "filename=" ) )
+        {
+          filename = val.substr( 9 );
+          SpecUtils::erase_any_character( filename, "'\\/:?\"<>|" );
+        }
+      }
+    }//if( disp )
+
+    save_handler( response.body(), filename );
+  } );
+
+  if( !client->get( url ) )
+  {
+    Wt::log("error") << "download_to_native_save: get() failed for url='" << url << "'";
+    delete client;
+  }
+}//void download_to_native_save( const std::string &url )
+#endif // !NO_WT_HTTP_SERVER
 #endif //#if( !BUILD_FOR_WEB_DEPLOYMENT )
   
   
@@ -1104,7 +1370,7 @@ void clear_file_to_open_on_load( const std::string &session_token )
       if( base.contains( "ProxySetting" ) )
       {
         const Wt::Json::Value &val = base.get( "ProxySetting" );
-        if( val.type() != Wt::Json::Type::StringType )
+        if( val.type() != Wt::Json::Type::String )
           throw runtime_error( "ProxySetting must be a string value" );
         config.m_proxy = val.orIfNull("");
       }
@@ -1113,7 +1379,7 @@ void clear_file_to_open_on_load( const std::string &session_token )
       if( base.contains( "HttpPortToServeOn" ) )
       {
         const Wt::Json::Value &val = base.get( "HttpPortToServeOn" );
-        if( val.type() != Wt::Json::Type::NumberType )
+        if( val.type() != Wt::Json::Type::Number )
           throw runtime_error( "HttpPortToServeOn must be a non-negative integer" );
         const int port = val.toNumber().orIfNull( 0 );
         if( (port < 0) || (port > std::numeric_limits<unsigned short int>::max()) )
@@ -1125,7 +1391,7 @@ void clear_file_to_open_on_load( const std::string &session_token )
       if( base.contains( "AllowTokenFreeSessions" ) )
       {
         const Wt::Json::Value &val = base.get( "AllowTokenFreeSessions" );
-        if( val.type() != Wt::Json::Type::BoolType )
+        if( val.type() != Wt::Json::Type::Bool )
           throw runtime_error( "AllowTokenFreeSessions must be boolean" );
        
         config.m_require_token = !val.toBool();
@@ -1134,7 +1400,7 @@ void clear_file_to_open_on_load( const std::string &session_token )
       if( base.contains( "RestorePreviousSession" ) )
       {
         const Wt::Json::Value &val = base.get( "RestorePreviousSession" );
-        if( val.type() != Wt::Json::Type::BoolType )
+        if( val.type() != Wt::Json::Type::Bool )
           throw runtime_error( "RestorePreviousSession must be boolean" );
 
         config.m_allow_restore = val.toBool();
@@ -1143,7 +1409,7 @@ void clear_file_to_open_on_load( const std::string &session_token )
       if( base.contains( "OpenDevTools" ) )
       {
         const Wt::Json::Value &val = base.get( "OpenDevTools" );
-        if( val.type() != Wt::Json::Type::BoolType )
+        if( val.type() != Wt::Json::Type::Bool )
           throw runtime_error( "OpenDevTools must be boolean" );
 
         config.m_open_dev_tools = val.toBool();
@@ -1153,7 +1419,7 @@ void clear_file_to_open_on_load( const std::string &session_token )
       if( base.contains( "ArcGisKey" ) )
       {
         const Wt::Json::Value &val = base.get( "ArcGisKey" );
-        if( val.type() != Wt::Json::Type::StringType )
+        if( val.type() != Wt::Json::Type::String )
           throw runtime_error( "ArcGisKey must be string" );
 
         config.m_arcgis_key = val.orIfNull("");
@@ -1163,7 +1429,7 @@ void clear_file_to_open_on_load( const std::string &session_token )
       if( base.contains( "MaxUndoSteps" ) )
       {
         const Wt::Json::Value &val = base.get( "MaxUndoSteps" );
-        if( val.type() != Wt::Json::Type::NumberType )
+        if( val.type() != Wt::Json::Type::Number )
           throw runtime_error( "MaxUndoSteps must be a number" );
        
         config.m_max_undo_steps = val.toNumber();
@@ -1200,6 +1466,93 @@ std::shared_ptr<const LlmConfig> llm_config()
   if( !ns_llm_config.get() )
     ns_llm_config = LlmConfig::load(); //Throws exception if invalid config file, returns null if no config file
   return ns_llm_config;
+}
+
+#if( USE_MCP_SERVER && !NO_WT_HTTP_SERVER )
+/** Bring the running MCP server resource into line with `config`.
+
+ The MCP resource captures its enabled/token/registry state at construction, so a change is applied
+ by tearing the resource down and (if still enabled) rebuilding it.  We only do so when something
+ relevant actually changed, to avoid disrupting in-flight MCP requests on unrelated config edits.
+
+ Caller must NOT hold ns_mcp_mutex.  `tokenChanged` is true when the bearer token differs from the
+ currently-applied one (forces a restart even if it stays enabled).
+ */
+static void reconcile_mcp_resource( const std::shared_ptr<const LlmConfig> &config, const bool tokenChanged )
+{
+  std::lock_guard<std::mutex> mcp_lock( ns_mcp_mutex );
+
+  const bool wantEnabled = config && config->mcpServer.enabled;
+  const bool haveResource = (ns_mcp_resource != nullptr);
+
+  // Rebuild only on a real change: start/stop, or a token change while it stays enabled.
+  const bool needRebuild = (wantEnabled != haveResource) || (wantEnabled && tokenChanged);
+  if( !needRebuild )
+    return;
+
+  // Tear down the current resource: remove the route first so no new request can be dispatched to
+  // it, then delete it (WResource::beingDeleted() guards any in-flight handler).
+  if( ns_mcp_resource )
+  {
+    if( ns_server )
+      ns_server->removeEntryPoint( "/mcp-api" );
+    ns_mcp_resource.reset();
+  }
+
+  if( !wantEnabled )
+  {
+    std::cout << "MCP server stopped (disabled in the updated LLM configuration)." << std::endl;
+    return;
+  }
+
+#if( MCP_ENABLE_AUTH )
+  if( config->mcpServer.bearerToken == LlmConfig::McpServer::sm_invalid_bearer_token )
+  {
+    std::cerr << "MCP server not (re)started: bearer token is still the placeholder"
+                 " 'INVALID-BEARER-TOKEN'." << std::endl;
+    return;
+  }
+#endif
+
+  if( !ns_server )
+    return;
+
+  try
+  {
+    ns_mcp_resource = std::make_unique<LlmMcpResource>( config );
+    ns_server->addResource( ns_mcp_resource.get(), "/mcp-api" );
+    std::cout << "MCP server (re)started at " << InterSpecServer::urlBeingServedOn()
+              << "/mcp-api" << std::endl;
+  }catch( const std::exception &e )
+  {
+    std::cerr << "Failed to (re)start MCP server: " << e.what() << std::endl;
+    ns_mcp_resource.reset();
+  }
+}//reconcile_mcp_resource(...)
+#endif // USE_MCP_SERVER && !NO_WT_HTTP_SERVER
+
+
+void set_llm_config( std::shared_ptr<const LlmConfig> config )
+{
+  std::shared_ptr<const LlmConfig> previous;
+  {
+    std::lock_guard<std::mutex> llm_config_lock( ns_llm_config_mutex );
+    previous = ns_llm_config;
+    ns_llm_config = config;
+  }
+
+#if( USE_MCP_SERVER && !NO_WT_HTTP_SERVER )
+  // Apply MCP server changes live (the LLM assistant already reads the swapped pointer above).
+  bool tokenChanged = false;
+#if( MCP_ENABLE_AUTH )
+  const std::string oldTok = previous ? previous->mcpServer.bearerToken : std::string();
+  const std::string newTok = config ? config->mcpServer.bearerToken : std::string();
+  tokenChanged = (oldTok != newTok);
+#endif
+  reconcile_mcp_resource( config, tokenChanged );
+#else
+  (void)previous;
+#endif
 }
 #endif
 }//namespace InterSpecServer

@@ -32,20 +32,19 @@
 #include <atomic>
 #include <iostream>
 
-#include <boost/any.hpp>
+#include <Wt/WAny.h>
 #include <boost/date_time/posix_time/posix_time.hpp>
 
 #if( BUILD_AS_ELECTRON_APP )
-#include <Wt/WEvent>
+#include <Wt/WEvent.h>
 #endif
-#include <Wt/WContainerWidget>
+#include <Wt/WContainerWidget.h>
 
 #include "InterSpec/SpecFileQuery.h"
 #include "InterSpec/SpecFileQueryDbCache.h"
-#include "InterSpec/FramPopupBox.h"
-#include "InterSpec/FramPopupDelegate.h"
 
 class InterSpec;
+class FRAMPopupBox;
 
 class PopupDivMenu;
 class SpecMeasManager;
@@ -86,7 +85,7 @@ class SpecFileQueryDbCache;
 class SpecFileQueryWidget : public Wt::WContainerWidget
 {
 public:
-  SpecFileQueryWidget( InterSpec *viewer, Wt::WContainerWidget *parent = 0 );
+  SpecFileQueryWidget( InterSpec *viewer );
   virtual ~SpecFileQueryWidget();
   
   
@@ -201,12 +200,13 @@ protected:
   Wt::WPushButton *m_update;
   Wt::WPushButton *m_cancelUpdate;
   Wt::WPushButton *m_loadSelectedFile;
+#if( BUILD_AS_ELECTRON_APP || BUILD_AS_OSX_APP || BUILD_AS_LOCAL_SERVER || BUILD_AS_WX_WIDGETS_APP )
   Wt::WPushButton *m_openSelectedDir;
-  
+#endif
+
   ResultTableModel *m_resultmodel;
   RowStretchTreeView *m_resultview;
   FRAMPopupBox* m_framPopup;
-  Wt::WAbstractItemModel* m_framModel;
   DirectorySelector *m_baseLocation;
 
   

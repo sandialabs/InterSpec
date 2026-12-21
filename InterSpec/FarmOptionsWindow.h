@@ -25,8 +25,10 @@
 
 #include "InterSpec_config.h"
 
-#include <Wt/WSignal>
-#include <Wt/WContainerWidget>
+#include <memory>
+
+#include <Wt/WSignal.h>
+#include <Wt/WContainerWidget.h>
 
 #include "InterSpec/AuxWindow.h"
 #include "InterSpec/FarmOptions.h"
@@ -45,6 +47,8 @@ namespace Wt
   class WLabel;
   class WCheckBox;
   class WLineEdit;
+  class WButtonGroup;
+  class WRadioButton;
   class WContainerWidget;
 }//namespace Wt
 
@@ -72,8 +76,13 @@ struct FramInstall
  */
 class FarmOptionsWindow : public AuxWindow
 {
-public:
+  friend class AuxWindow;
+
+protected:
+  /** Use `AuxWindow::make<FarmOptionsWindow>( viewer )` to create. */
   FarmOptionsWindow( InterSpec *viewer );
+
+public:
   virtual ~FarmOptionsWindow();
 
   /** Returns the current options configured in the UI. */
@@ -140,7 +149,7 @@ private:
 
   // FRAM controls
   Wt::WCheckBox *m_enableFram;
-  Wt::WButtonGroup *m_framVersionGroup;
+  std::shared_ptr<Wt::WButtonGroup> m_framVersionGroup;
   Wt::WRadioButton *m_v6Fram;
   Wt::WRadioButton *m_v7Fram;
   Wt::WLineEdit *m_framExePath;

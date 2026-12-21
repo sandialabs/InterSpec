@@ -25,18 +25,24 @@
 
 #include "InterSpec_config.h"
 
+#include <map>
 #include <set>
 #include <deque>
 #include <tuple>
 #include <memory>
+#include <string>
 #include <vector>
+#include <optional>
+#include <functional>
 
-#include <Wt/Dbo/Dbo>
-#include <Wt/WContainerWidget>
+#include <Wt/Dbo/Dbo.h>
+#include <Wt/WContainerWidget.h>
+#include <Wt/Core/observing_ptr.hpp>
 
 //Without including InterSpecUser.h here, we get some weird issues with the
 //  DB optimistic versioning...
 #include "InterSpec/InterSpecUser.h"
+#include "InterSpec/SpectrumChartImage.h"
 
 class PeakDef;
 class PopupDiv;
@@ -47,15 +53,18 @@ class PeakModel;
 class MaterialDB;
 class D3TimeChart;
 class DecayWindow;
+class DecayBatchCalcWindow;
 struct ColorTheme;
 class UserFileInDb;
 class PopupDivMenu;
 class SimpleDialog;
 class EnergyCalTool;
 class GammaXsWindow;
+class AddNewPeakDialog;
 class MakeDrfWindow;
 class OneOverR2Calc;
 class SpectrumChart;
+class ClientImageRasterizer;
 class UseInfoWindow;
 class WarningWidget;
 class DoseCalcWindow;
@@ -74,24 +83,34 @@ class UndoRedoManager;
 class UserPreferences;
 class GammaCountDialog;
 class PopupDivMenuItem;
+class SpecFileSummary;
 class SpectraFileHeader;
 class PopupWarningWidget;
 class UnitsConverterTool;
 struct ExternalRidResults;
 class FeatureMarkerWindow;
+class FitSkewParamsWindow;
 class D3SpectrumDisplayDiv;
 class DetectionLimitWindow;
+struct PeakFitDetPrefs;
 class DetectorPeakResponse;
 class ExportSpecFileWindow;
 class MakeFwhmForDrfWindow;
+class MakeMcResponseForDrfWindow;
+class DrfModifyWidget;
+class DrfModifyWindow;
 class IsotopeSearchByEnergy;
 class ShieldingSourceDisplay;
 class EnergyCalPreserveWindow;
 class ReferencePhotopeakDisplay;
 class DetectionLimitSimpleWindow;
 class SimpleActivityCalcWindow;
+class ColorThemeWindow;
+class UserLibraryWindow;
 class LicenseAndDisclaimersWindow;
+namespace ceelo{ struct GeometryDescriptor; }
 namespace HelpSystem{ class HelpWindow; }
+namespace WidgetUtils{ class WidgetHandle; }
 namespace D3SpectrumExport{ struct D3SpectrumChartOptions; }
 
 #if( USE_TERMINAL_WIDGET )
@@ -117,10 +136,12 @@ class LeafletRadMapWindow;
 
 namespace SpecUtils{ class SpecFile; }
 namespace SpecUtils{ class Measurement; }
+namespace SpecUtils{ struct EnergyCalibration; }
 namespace SpecUtils{ enum class SpectrumType : int; }
 namespace SpecUtils{ enum class DetectorType : int; }
 namespace SpecUtils{ enum class OccupancyStatus : int; }
 namespace PeakSearchGuiUtils{ enum class RefitPeakType : int; }
+namespace GainMatchCalc{ struct DetectorMatchResult; struct DetectorMatchSuggestion; }
 
 
 namespace DataBaseUtils
@@ -133,6 +154,7 @@ namespace Wt
   class WText;
   class WMenu;
   class WDialog;
+  class WCheckBox;
   class WMenuItem;
   class WTextArea;
   class WLineEdit;
@@ -170,7 +192,7 @@ class InterSpec : public Wt::WContainerWidget
   \****************************************************************************/
 
 public:
-  InterSpec( Wt::WContainerWidget *parent = 0 );
+  InterSpec();
 
   ~InterSpec() noexcept(true);
     
@@ -192,7 +214,7 @@ public:
    
       Alls sets appropriate files or directories for DecayDataBaseServer,
       ReactionGammaServer, and MassAttenuation.  Other tools call
-      InterSpec::dataDirectory() to find the appropriate directory.
+      InterSpec::staticDataDirectory() to find the appropriate directory.
    */
   static InterSpec_API void setStaticDataDirectory( const std::string &dir );
  
@@ -245,7 +267,8 @@ public:
   /** Appropriate to call if the user opens a file by double-clicking it in the finder.
   
    Parses the file, and then calls #userOpenFile, so will behave as that function describes.
-  
+   Files that are not spectra (a package, a detector efficiency, ...) are handed to whatever handles
+   them, and false is returned: true only when a spectrum was opened.
    */
   bool userOpenFileFromFilesystem( const std::string filepath, std::string displayFileName = "" );
   
@@ -303,12 +326,7 @@ public:
   void setSpectrum( std::shared_ptr<SpecMeas> meas,
                     std::set<int> sample_numbers,
                     const SpecUtils::SpectrumType spec_type,
-                    const Wt::WFlags<SetSpectrumOptions> options = 0 );
-
-  //reloadCurrentSpectrum(...): reloads the specified spectrum.  This function
-  //  is useful when you change teh SpecMeas object (e.x. live or real time),
-  //  and would like to propogate this to to the GUI componenets
-  void reloadCurrentSpectrum( SpecUtils::SpectrumType spec_type );
+                    const Wt::WFlags<SetSpectrumOptions> options = {} );
 
   /** Loads either the user-preferred DRF (e.g., they checked a box to always use a DRF for a
    specific serial number or model), or a DRF based on DetectorType/manufacturer/model from
@@ -316,16 +334,31 @@ public:
    
    The modified() and modified_since_decode() statuses of meas will not be changed by loading of a
    DRF.
+
+   Runs on a worker thread, so it takes no `InterSpec *`: the caller resolves the database session,
+   user id and GADRAS search paths (DrfSelect::gadrasDrfSearchPaths) on the session thread.  The DRF
+   found is posted back to the `InterSpec` that `viewerHandle` names, and dropped if that instance
+   is gone by then (e.g., "Clear Session...").
    */
-  void loadDetectorResponseFunction( std::shared_ptr<SpecMeas> meas,
+  static void loadDetectorResponseFunction( std::shared_ptr<SpecMeas> meas,
                                      const SpecUtils::DetectorType type,
                                      const std::string serial_number,
                                      const std::string manufacturer,
                                      const std::string model,
                                      const bool tryDefaultDrf,
+                                     std::shared_ptr<DataBaseUtils::DbSession> sql,
+                                     const long long db_user_id,
+                                     const std::string gadras_search_paths,
+                                     const WidgetUtils::WidgetHandle &viewerHandle,
                                      const std::string sessionId );
 
-  
+  /** Determines and sets the PeakFitDetPrefs for a foreground SpecMeas.
+   Priority: 1) already on meas, 2) same instrument as previous, 3) from DRF,
+   4) from DetectorType mapping, 5) spectral data (stub), 6) default.
+   */
+  void determinePeakFitDetPrefs( std::shared_ptr<SpecMeas> meas,
+                                  std::shared_ptr<SpecMeas> previous );
+
   /** Handles "deep" urls.
    
    Meant to handle URLs with the scheme "interspec://...", that would be passed to the application
@@ -408,9 +441,35 @@ public:
    */
   std::set<int> validForegroundSamples() const;
   
-  std::vector<std::string> detectorsToDisplay( const SpecUtils::SpectrumType type ) const;
+  /** The detectors summed for display of `type`: the foreground's are checked in the "Detectors"
+   menu; a background or secondary uses that choice if it has exactly the foreground's detectors,
+   and otherwise all of its own.
 
+   TODO(displayed-detectors): the choice is only kept for the foreground, and is not restored from
+   a file's saved <DisplayedDetectors> (SpecMeas::m_displayedDetectors).  When this is reworked,
+   also update the LLM assistant/MCP code that relies on the current rule (grep for the tag).
+   */
+  std::vector<std::string> detectorsToDisplay( const SpecUtils::SpectrumType type ) const;
   
+  /** The spectrum-legend label of the displayed spectrum of `type` (see SpecMeas::displayLabel), and the
+   lines of its legend-entry hover tooltip (title, file name, sample numbers, and detectors, as relevant).
+   Both are empty if no spectrum of that type is displayed.  Does not throw.
+   */
+  std::pair<std::string,std::vector<std::string>> spectrumLegendInfo( const SpecUtils::SpectrumType type ) const;
+
+  /** Sets which of the foreground's detectors are summed for display, as checking boxes in the
+   "Detectors" menu does (no undo step is added); empty means all.  The background and secondary
+   follow this choice when they have the same detectors as the foreground.
+
+   @throws std::runtime_error if no foreground is loaded, a name is not one of its detectors, or no
+           gamma detector would be displayed.
+
+   TODO(displayed-detectors): foreground only, as the GUI's menu; take a SpectrumType once the
+   background and secondary can have choices of their own.
+   */
+  void setDetectorsToDisplay( const std::vector<std::string> &detectors );
+
+
   std::shared_ptr<SpecMeas> measurment( SpecUtils::SpectrumType spectrum_type );
   std::shared_ptr<const SpecMeas> measurment( SpecUtils::SpectrumType spectrum_type ) const;
 
@@ -442,29 +501,53 @@ public:
   Wt::Dbo::ptr<UserFileInDb> measurementFromDb( const SpecUtils::SpectrumType type,
                                                const bool update );
   
-  //saveStateToDb( entry ): saves the application state to the pointer passed
-  //  in.  Note that pointer passed in must be a valid pointer associated with
-  //  this m_user.  If `entry->stateType` is specified for as end of session,
-  //  or `entry->snapshotTagParent` is non-null, then things will be copied
-  //  to unique entries in the database.
-  //  May throw exception.  std::runtime_error exceptions will contain
-  //  messages that are reasonably okay to send to users.
-  void saveStateToDb( Wt::Dbo::ptr<UserState> entry );
+  /** Saves the application state to the pointer passed in, which must be a valid pointer associated with
+   this m_user.  If `entry` has not been added to the database yet (i.e., a new state), it is added once
+   the spectra have been successfully serialized.
+   
+   The spectrum files are written to database entries owned by `entry`: if `entry` is a top-level
+   user-saved state (i.e., "Store"), its existing file entries are updated in place (matched to the
+   files by UUID, or else by role), and any of its `kUserStateAutoSavedWork` states are removed;
+   otherwise (tags, auto-saved work, end-of-session states) new file entries are created.  Entries
+   belonging to other states are never written to.
+
+   @param otherFiles Open, but not displayed, files to also save with the state (see
+          `UserState::otherFiles`); displayed files, and duplicates, are skipped.  Files not currently in
+          memory are read back in.
+   @param skipUnstorableOtherFiles If true, an other file that is too large for the database (or can not
+          be read back in) is left out of the state; if false, the save fails.
+   @returns The other files that were saved with the state.
+
+   Must not be called while a database transaction is active.
+   May throw exception; if so, all database changes this call made are discarded (a new `entry` is not
+   added).  std::runtime_error exceptions will contain messages that are reasonably okay to send to users.
+   */
+  std::vector<std::shared_ptr<SpecMeas>> saveStateToDb( Wt::Dbo::ptr<UserState> entry,
+                         const std::vector<std::shared_ptr<SpectraFileHeader>> &otherFiles,
+                         const bool skipUnstorableOtherFiles );
   
-  //loadStateFromDb( entry ): sets the applications state to that in 'entry'
+  /** Sets the applications state to that in 'entry'.
+   
+   Does not modify the database (other than auto-saving the current work, see #saveStateAtForegroundChange).
+   Afterwards, the app is connected to the top-level user-saved state `entry` is (or is a child of), so
+   "Store" will update it; end-of-session states without a parent leave the app unconnected.
+   */
   void loadStateFromDb( Wt::Dbo::ptr<UserState> entry );
 
   
-  /** Called from the "Store As..." menu item.
-   If state is already saved in the DB, updates it.
+  /** Called from the "Store" menu item.
+   Updates the user-saved state in the DB the app is connected to (regardless of which samples are displayed).
    This function should only be called when we are already connected to a state in the DB,
    but if not, will then call `stateSaveAs()` (but again, this shouldn't happen).
    */
   void stateSave();
   /** Called from the "Store As..." menu item - creates a dialog to store current state under new name/desc. */
   void stateSaveAs();
-  /** Called from the "Store As..." dialog to save things to DB. */
-  void stateSaveAsFinish( Wt::WLineEdit *name, Wt::WTextArea *desc, AuxWindow *window );
+  /** Called from the "Store As..." dialog to save things to DB.
+   @param otherFiles The open, but not displayed, files the user chose to also save with the state.
+   */
+  void stateSaveAsFinish( Wt::WLineEdit *name, Wt::WTextArea *desc, AuxWindow *window,
+                          const std::vector<std::shared_ptr<SpectraFileHeader>> &otherFiles );
   /** Called from the "Tag..." menu item, to create a tag of the current state. */
   void stateSaveTag();
   /** Called from the "Tag..." dialog to actually create the tag in the DB. */
@@ -472,13 +555,16 @@ public:
   
   /** Saves the Act/Shield and Rel Eff tool states to the in-memory `SpecMeas` objects, then updates
    the database with either the current app state, or the current SpecMeas object, depending if we are
-   connected to a app-state or not.
-   If connected to an app state, will create, or replace the states `kUserStateAutoSavedWork` state in DB.
+   connected to a user-saved app-state or not.
+   If connected to an app state, and the foreground has unsaved changes, will create a new
+   `kUserStateAutoSavedWork` state in DB, and then remove any previous ones (except `keepStateId`).
    
    @param doAsync If true, saving to the database will be performed asynchronously. If false, will do all work
    during the call.
+   @param keepStateId The id of a `kUserStateAutoSavedWork` state that must not be removed (i.e., the
+   state that is about to be loaded).
    */
-  void saveStateAtForegroundChange( const bool doAsync );
+  void saveStateAtForegroundChange( const bool doAsync, const long long int keepStateId = -1 );
   
   /** Removes all previous `kEndOfSessionTemp` sessions for the user from the database, and then
    if the "AutoSaveSpectraToDb" preference is true, will create the new `kEndOfSessionTemp` state
@@ -488,10 +574,37 @@ public:
   
   /** Called by #InterSpec::stateSaveTagFinish and #InterSpec::stateSaveAsFinish, to actually create
    the db user state, and then call `saveStateToDb(...)` and update menu items.
+
+   @param otherFiles For a new top-level state (i.e., `parent` is null; "Store As..."), the open, but not
+          displayed, files to also save with it.  Ignored for a tag, which always gets the other open files
+          of its parent state (see #stateMemberFiles).
    */
   void finishStoreStateInDb( const Wt::WString &name,
                             const Wt::WString &description,
-                            Wt::Dbo::ptr<UserState> parent );
+                            Wt::Dbo::ptr<UserState> parent,
+                            const std::vector<std::shared_ptr<SpectraFileHeader>> &otherFiles = {} );
+
+  /** The files in the file manager that are not currently displayed (as foreground, background, or
+   secondary), in the order they are listed.
+   */
+  std::vector<std::shared_ptr<SpectraFileHeader>> nonDisplayedFiles();
+
+  /** The not-displayed files that belong to the saved state with database id `stateId` (i.e., hold its id,
+   see `SpecMeas::dbStateId()`); these are the other files saving that state will save with it.
+   Returns an empty vector if `stateId` is less than zero.
+   */
+  std::vector<std::shared_ptr<SpectraFileHeader>> stateMemberFiles( const long long int stateId );
+
+  /** Clears the saved state with database id `stateId` from all open files that belong to it (so none of them
+   will connect to it anymore), and updates the menu items.  Does nothing to the database.
+   */
+  void disconnectFilesFromState( const long long int stateId );
+
+  /** To be called when the user removes a file from the file manager: if the file belongs to a saved state,
+   the next "Store" of that state drops the file from it.  (Without this, a file of the state that is not
+   open is kept as it was last stored - e.g., if it failed to load.)
+   */
+  void stateFileRemoved( const std::shared_ptr<SpectraFileHeader> &header );
   
 #if( INCLUDE_ANALYSIS_TEST_SUITE )
   void startStateTester();
@@ -527,10 +640,48 @@ public:
           PNG or SVG for the time-series chart
    @param asPng if true, save as a PNG.  If false, save as a SVG
    
-   Note: currently only PNG is supported for time chart
    */
   void saveChartToImg( const bool spectrum, const bool asPng );
-  
+
+  /** An image of the spectrum chart, as it is showing: captured from the browser's D3 chart
+   (`D3SpectrumDisplayDiv::captureChartImage()`) - or, in builds with no browser (the stdio MCP
+   server), drawn on the server (`SpectrumChartImage::paintSpectrum`, via `renderPaintedImage`).
+   `callback` is called exactly once, on the session thread, possibly before this returns.
+   */
+  void captureSpectrumImage( const std::string &format, int maxLongestSide,
+                             std::optional<std::pair<double,double>> energyRange,
+                             std::optional<bool> yAxisLog,
+                             std::optional<bool> backgroundSubtract,
+                             SpectrumChartImage::ImageCallback callback );
+
+  /** As `captureSpectrumImage`, for the time history chart (`D3TimeChart::captureChartImage()`, or
+   `SpectrumChartImage::paintTimeSeries`).
+   @throws std::runtime_error if time chart is not available or not visible.
+   */
+  void captureTimeChartImage( const std::string &format, int maxLongestSide,
+                              SpectrumChartImage::ImageCallback callback );
+
+  /** Renders `paint` (which paints onto the device it is given) to a `width` x `height` pixel image
+   of `format` ("png", "jpeg", or "svg"), on a `background` fill, in any build: with this build's
+   raster renderer if it has one (`SpectrumChartImage::setDefaultRasterRenderer()`), or else as SVG
+   that the connected browser rasterizes (`ClientImageRasterizer`).  Follow the painter rules in
+   SpectrumChartImage.h.  `callback` is called exactly once, on the session thread, possibly before
+   this returns.
+
+   Developer switch: the environment variable INTERSPEC_CHART_IMAGE_PATH=browser skips the raster
+   renderer (so the browser rasterizes), and =server (or =browser) makes `captureSpectrumImage` and
+   `captureTimeChartImage` use this function instead of the D3 charts.
+   */
+  void renderPaintedImage( int width, int height, const std::string &format,
+                           const Wt::WColor &background,
+                           std::function<void( Wt::WPaintDevice & )> paint,
+                           SpectrumChartImage::ImageCallback callback );
+
+  /** The session's browser-side image maker (created on first use); nullptr once this InterSpec is
+   being destroyed.
+   */
+  ClientImageRasterizer *clientImageRasterizer();
+
   //displayScaleFactor(...): the live time scale factor used by to display
   //  the histogram returned by displayedHistogram( spectrum_type ).
   double displayScaleFactor( SpecUtils::SpectrumType spectrum_type ) const;
@@ -667,34 +818,21 @@ public:
   
   DrfSelectWindow *showDrfSelectWindow();
   void closeDrfSelectWindow();
+
+  /** The DRF-select window if one is open, else nullptr; never creates one. */
+  DrfSelectWindow *drfSelectWindow() const;
   
   void showCompactFileManagerWindow();
   
   //Nuclide Search
   void closeNuclideSearchWindow();
   void showNuclideSearchWindow();
-  
-  
-  //initMaterialDbAndSuggestions(): initializes m_materialDB and
-  //  m_shieldingSuggestion, and posts to the WServer threadpool a call to
-  //  fillMaterialDbAndPushSuggestionsToUsers() which does the actual parsing
-  //  of the material database.  Its done in two stages so as to not slow
-  //  the initial loading of the app; it would be nice to not have to parse the
-  //  materia DB file in the event loop at all, but this makes it easy to avoid
-  //  race conditions, or whatever.
-  void initMaterialDbAndSuggestions();
-  
 
-  //fillMaterialDb(): populates materialDB, and then calls the provided
-  //  'update' function by posting to the WServer thread pool for 'sessionid'
-  //  so it will be executed in its event loop.
-  static void fillMaterialDb( std::shared_ptr<MaterialDB> materialDB,
-                              const std::string sessionid,
-                              boost::function<void(void)> update );
+  /** Brings up the Nuclide Search tool: switches to its tab, or shows its window when tool tabs are
+   hidden (an undo step either way).
+   */
+  void showNuclideSearch();
   
-  //pushMaterialSuggestionsToUsers(): should be called from application loop, to
-  //  fill m_shieldingSuggestion (from m_materialDB) and then push to the user.
-  void pushMaterialSuggestionsToUsers();
   
   GammaXsWindow *showGammaXsTool();
   void deleteGammaXsTool();
@@ -711,7 +849,35 @@ public:
    */
   ShieldingSourceDisplay *shieldingSourceFit( const bool create_window = true );
   void closeShieldingSourceFit();
+
+  /** If the Activity/Shielding Fit tool is open and the user has changed its model since it was
+   last saved or loaded, saves the model to the foreground SpecMeas, keyed by the displayed
+   foreground sample numbers.  Tool states are only saved for sample numbers the user actually
+   did something for; other sample numbers inherit the most recently used state.
+   */
   void saveShieldingSourceModelToForegroundSpecMeas();
+
+  /** Copies into the foreground SpecMeas the state that open tools keep outside of it - the
+   Activity/Shielding fit, Isotopics (by nuclides, and from peaks), and the LLM assistant
+   conversation - so a save or export of the foreground includes all of the user's work.
+   */
+  void syncAllToolStateToForegroundSpecMeas();
+
+  /** Same as #syncAllToolStateToForegroundSpecMeas, but only the analysis tools (Activity/Shielding,
+   Isotopics by nuclides and from peaks) - not the LLM conversation.
+   Only tools the user changed something in are saved; see #saveShieldingSourceModelToForegroundSpecMeas.
+   */
+  void syncToolStatesToForegroundSpecMeas();
+
+  /** For after the displayed foreground (file or sample numbers) changed: loads into each open
+   analysis tool the state saved for the displayed foreground sample numbers.  If there isnt one,
+   the tool keeps what it is showing, which the new samples inherit (and it will only be saved for
+   them if the user then changes something) - unless `new_file`, in which case the new files most
+   recently used state is loaded, if it has one.
+
+   Call #syncToolStatesToForegroundSpecMeas before the displayed foreground changes.
+   */
+  void reloadToolStatesForDisplayedForeground( const bool new_file );
   
   /** Shows the help window; if a preselect (ex., "energy-calibration", or "getting-started"), then that topic will be set to be selected.
    */
@@ -742,26 +908,14 @@ public:
 
   SpecMeasManager *fileManager();
   
-  PeakModel *peakModel();
+  /** The foreground peak model.
 
-  /** The material database.
-   
-   Object will be alive as long as *this
+   `PeakModel` is always `shared_ptr`-owned (see `PeakModel::create()`); this returns the shared owner so
+   callers can co-own it where they need to hold it across time (charts, tools), or just dereference it for
+   a momentary borrow.  There is intentionally no raw-pointer accessor.
    */
-  MaterialDB *materialDataBase();
-  
-  /** Returns `m_materialDB`.  Note `MaterialDB` should be thread-safe, so you can use this for long running jobs where
-   this instance of InterSpec may disappear.
-   */
-  std::shared_ptr<MaterialDB> materialDataBaseShared();
-  
-  /** The suggestion pop-up widget for shielding names; used globally for all shielding name inputs
-   so that there is not duplicate copies of the widget in the DOM.
-   
-   Object will be alive as long as *this.
-   */
-  Wt::WSuggestionPopup *shieldingSuggester();
-  
+  std::shared_ptr<PeakModel> peakModel();
+
   /** The RefLineDynamic class. */
   RefLineDynamic *refLineDynamic();
   
@@ -773,6 +927,9 @@ public:
   //detectorModified(): signal emited when a property of the current detector
   //  object is modified.
   Wt::Signal<std::shared_ptr<DetectorPeakResponse> > &detectorModified();
+
+  /** Signal emitted when the PeakFitDetPrefs on the foreground SpecMeas changes. */
+  Wt::Signal<> &peakFitDetPrefsChanged();
 
   void showEnergyCalWindow();
   void handEnergyCalWindowClose();
@@ -805,8 +962,8 @@ public:
    */
   void createMapWindow( const SpecUtils::SpectrumType spectrum_type, const bool noWarning );
   
-  /** Handles the closing of the Leaflet map warning window (sets `m_leafletWarning` to nullptr). */
-  void handleLeafletWarningWindowClose();
+  // handleLeafletWarningWindowClose() removed — m_leafletWarning is an observing_ptr
+  //  that auto-nulls when the dialog is destroyed.
   
   
   void handleLeafletMapOpen( LeafletRadMapWindow *window );
@@ -872,9 +1029,24 @@ public:
   RelActManualGui *relActManualWidget( const bool createIfNotOpen = false );
   void handleRelActManualClose();
   
+  /** See #saveShieldingSourceModelToForegroundSpecMeas. */
   void saveRelActManualStateToForegroundSpecMeas();
   void saveRelActAutoStateToForegroundSpecMeas();
 #endif
+
+protected:
+  /** Loads into the open tool the state saved for the displayed foreground sample numbers, or if
+   there isnt one, the most recently used state of the foreground file (if `use_most_recent`).
+   Either way, the tool is then marked as not needing to be saved.
+   No undo/redo steps are added.  Returns if a state was loaded.
+   */
+  bool loadShieldingSourceModelFromForegroundSpecMeas( const bool use_most_recent );
+#if( USE_REL_ACT_TOOL )
+  bool loadRelActManualStateFromForegroundSpecMeas( const bool use_most_recent );
+  bool loadRelActAutoStateFromForegroundSpecMeas( const bool use_most_recent );
+#endif
+
+public:
   
 #if( USE_TERMINAL_WIDGET || USE_REL_ACT_TOOL )
   void handleToolTabClosed( const int tabnum );
@@ -893,6 +1065,10 @@ public:
   DecayWindow *createDecayInfoWindow();
   void deleteDecayInfoWindow();
 
+  /** Creates (blank) or shows the "Batch Decay" tool window; caller seeds nuclides afterwards. */
+  DecayBatchCalcWindow *createDecayBatchCalcWindow();
+  void deleteDecayBatchCalcWindow();
+
   /** If no `MakeFwhmForDrfWindow` is currently showing, will create one and return a pointer to it.
    If a window is currently showing, will return a pointer to it.
    @param use_auto_fit_peaks_too Whether to use auto-search for peaks and include those in the table of
@@ -905,17 +1081,147 @@ public:
    */
   void deleteFwhmFromForegroundWindow();
 
+  /** Shows the "characterize detector by Monte-Carlo" tool window (geometry
+   entry + CeeLo MC run + attach response to the DRF).  If already showing,
+   just returns the existing window.
+   @param seed_drf The DRF to seed the geometry from and attach the response
+          to; pass nullptr to use the current foreground detector.  Its
+          `DetectorPeakResponse::storedGeometry()` pre-populates the geometry form
+          when it has one, overriding the cylinder guess; if the tool window is
+          already open, its form is re-seeded from it.
+   */
+  MakeMcResponseForDrfWindow *showMcResponseWindow(
+                        std::shared_ptr<const DetectorPeakResponse> seed_drf );
+
+  /** If a `MakeMcResponseForDrfWindow` is showing, deletes it. */
+  void deleteMcResponseWindow();
+
+  /** Shows the "Modify Detector" editor (rename / MC characterization / FWHM /
+   uncertainty bands) for `drf`; pass nullptr for the current foreground
+   detector.  An accepted edit becomes the session detector.  Used e.g. by the
+   Act/Shield cascade-summing option when the DRF lacks total-efficiency info.
+
+   The geometry comes from the DRF itself (`DetectorPeakResponse::geometry()`), so an importer
+   that knows the detector's shape sets it there rather than passing it alongside.
+   */
+  /** Shows the Modify DRF tool for `drf`; a null `drf` edits the foreground DRF, unless
+   `blank_if_null` - then a blank detector (the "Make without data..." flow). */
+  DrfModifyWindow *showDrfModifyWindow( std::shared_ptr<DetectorPeakResponse> drf,
+                                        const bool blank_if_null = false );
+
+  /** If a `DrfModifyWindow` opened via #showDrfModifyWindow is showing, deletes it. */
+  void deleteDrfModifyWindow();
+
+  /** Closes a #showDrfModifyWindow dialog without recording an undo/redo step - for use *from* an
+   undo/redo step, whose counterpart already covers the close. */
+  void programmaticallyCloseDrfModifyWindow();
+
+  /** The `DrfModifyWidget` of whichever "Modify Detector Response" dialog is currently open - the
+   one this class owns, or the one the DRF-select dialog owns - or nullptr when none is.
+
+   The canonical lookup for undo/redo steps that need to reach into that dialog; they must not
+   capture it, since it may have been closed and re-created since the step was recorded.
+   */
+  DrfModifyWidget *drfModifyWidget() const;
+
+  /** Shows the window that allows users to select, alter, and apply color themes; brings an
+   already-open one forward rather than creating a second.
+   */
+  ColorThemeWindow *showColorThemeWindow();
+
+#if( USE_USER_LIBRARY )
+  /** Shows the Packages window (the user library: installed packages, items by type, creating
+   packages; Help -> Options -> Packages…); brings an already-open one forward rather than creating a
+   second.  Opening and closing it are undo/redo steps.
+   */
+  UserLibraryWindow *showUserLibrary();
+
+  /** Closes the user library window, if open.  Idempotent. */
+  void closeUserLibrary();
+#endif
+
+  /** Emitted after user library packages are installed or uninstalled, or the user changes which
+   item is used for a name or disables one, in this session; open tools that list such items re-read.
+   */
+  Wt::Signal<> &userLibraryChanged();
+
 #if( USE_LLM_INTERFACE )
-  /** Create and show the LLM tool widget in the tools tab, if its not already created. */
+  /** Create and show the LLM tool widget, if its not already created; it goes where the user last
+   had it - to the right of the charts, or in the tools tab (see #LlmToolPlacement).
+   */
   void createLlmTool();
   
   /** Returns current LLM tool, or nullptr if one does not currently exist. */
   LlmToolGui *currentLlmTool();
+
+  /** Open the LLM provider settings window seeded from an `llm_config.xml` the user opened or
+   dragged onto the app.  Ensures the LLM Assistant tool/tab exists (createLlmTool()) and then hands
+   off to LlmToolGui::openConfigWindowToImport().  On Accept the file is installed into the writable
+   data directory (with an overwrite warning if one already exists). */
+  void openLlmConfigForImport( const std::string &configFilePath );
   
-  /** Handle cleanup when LLM tool is closed. */
+  /** Closes the LLM tool because the user asked to (its tab, side-panel, or window close button), so a
+   conversation it cuts off mid-work is offered for resuming, rather than resumed on its own, when the
+   tool is next created; see LlmToolGui::resumeInterruptedConversation().
+   */
   void handleLlmToolClose();
+
+  /** Calls #handleLlmToolClose on the next pass of the event loop - for close buttons that are
+   deleted along with the tool's container (e.g., the side panel's). */
+  void requestLlmToolClose();
+
+  /** Sync the current LLM conversation history into the foreground SpecMeas,
+   so it will be included when the file is next saved.
+   */
+  void syncLlmHistoryToSpecMeas();
+
+  /** Phones only: moves the LLM assistant between its full-screen window (`docked == false`) and
+   being docked (`docked == true`) - in the tools tab strip below the spectrum when in portrait, or
+   in the side panel to the right of the charts when in landscape - so the user can watch the
+   spectrum while the conversation carries on.  In landscape the choice is remembered as the
+   "LlmAssistantOnSide" preference.
+
+   Same deferral and tool-preservation as #moveLlmTool.
+   */
+  void setLlmToolDocked( const bool docked );
+
+  /** Where the LLM assistant can be shown. */
+  enum class LlmToolPlacement
+  {
+    /** A closeable tab in the tools tab strip, below the charts. */
+    ToolTab,
+    /** A full-height panel to the right of the charts (and tool tabs), with a draggable width. */
+    SidePanel,
+    /** Its own AuxWindow (full-screen on phones). */
+    Window
+  };//enum class LlmToolPlacement
+
+  /** Moves the LLM assistant to `where`, as asked for by the user, so as an undoable step; a no-op if
+   it isnt open, or is already there.  A `ToolTab` request when the tool tabs are not showing goes to
+   a `Window` instead; and on phones `ToolTab` and `SidePanel` both mean docked (see
+   #setLlmToolDocked).
+
+   The tool widget is moved, not recreated, so any request in flight is unaffected.  The move is
+   made on the next pass of the event loop, since it is asked for by buttons inside the containers
+   being swapped.
+
+   @param rememberPreference If true, sets the "LlmAssistantOnSide" preference to whether `where`
+          is `SidePanel` - i.e., for moves the user explicitly asked for.
+   */
+  void moveLlmTool( const LlmToolPlacement where, const bool rememberPreference );
+
+  /** Returns where the LLM assistant currently is; only meaningful if #currentLlmTool is non-null. */
+  LlmToolPlacement llmToolPlacement() const;
+
+  /** Called by the LLM side panel whenever its rendered width changes, so the width can be kept
+   across layout changes. */
+  void llmSidePanelResized( const int width );
+
+  /** Called by the LLM side panel when the user has dragged the splitter beside it; also remembers
+   the width, as a percentage of the app width, in the "LlmSidePanelPct" preference. */
+  void llmSidePanelDragged( const int width );
 #endif
-  
+
   /** Will show the disclaimer, license, and statment window, setting
       m_licenseWindow pointer with its value.
    */
@@ -957,6 +1263,21 @@ public:
    Sets the `m_exportSpecFileWindow` member variable to nullptr.
    */
   void handleExportSpectrumFileDialogClose();
+
+  /** Creates the FitSkewParamsWindow, or shows it if it already exists.
+   Registers an undo/redo step for opening the window.
+   */
+  void showFitSkewParamsWindow();
+
+  /** Closes and deletes the FitSkewParamsWindow, if it exists.
+   Registers an undo/redo step for closing the window.
+   */
+  void closeFitSkewParamsWindow();
+
+  /** Called when the user clicks Accept in the FitSkewParamsWindow.
+   Applies the skew fit results, registers undo/redo, and closes the window.
+   */
+  void acceptFitSkewParamsWindow();
 
 #if( USE_DETECTION_LIMIT_TOOL )
   /** If `query_str` is not empty, the handle app URI function will be called. */
@@ -1013,25 +1334,80 @@ public:
    */
   void checkEnableViewImageMenuItem();
   
-  void createFileParameterWindow( const SpecUtils::SpectrumType type );
+  /** Shows the "File Meta-Info" tool (View menu), creating it if necessary, set to display `type`. */
+  SpecFileSummary *showFileMetaInfoTool( const SpecUtils::SpectrumType type );
+
+  /** Closes the "File Meta-Info" tool, if open. */
+  void closeFileMetaInfoTool();
+
+  /** The "File Meta-Info" tool, if open, or nullptr; does not create it. */
+  SpecFileSummary *fileMetaInfoTool();
+
+  /** To be called after the meta-information (live/real time, start time, file name, remarks, ...)
+   of a loaded SpecMeas is edited - e.g., by the File Meta-Info tool, or its undo/redo - so the
+   displays reflect the change without a reload.
+
+   When `dataDisplayChanged` (live time, real time, start time, or source type changed), the
+   charts showing `meas` are re-summed (keeping the energy range, and any display scale factors the
+   user set), and the time chart re-rendered.  Always refreshes the files Spectrum Manager / Spectrum
+   Files entry, and the File Meta-Info tool, if open.
+
+   Does not emit #displayedSpectrumChanged.
+
+   TODO: tools whose results depend on live time, but only refresh on #displayedSpectrumChanged
+     (e.g., Quick MDA / DetectionLimitSimple, the Detection Confidence tool) are not updated by a
+     live/real-time edit until one of their own inputs changes; a lightweight "displayed data
+     changed" signal they could listen to would fix this.  (Emitting #displayedSpectrumChanged
+     instead is heavy, and makes listeners, like the File Meta-Info tool, reset their selections.)
+   */
+  void handleSpecMeasMetaInfoEdited( const std::shared_ptr<SpecMeas> &meas,
+                                     const bool dataDisplayChanged );
+  
+  /** Applies an edit to a loaded file's meta-information (file name, titles, live time, ...), with undo/redo.
+   
+   Calls `redo` on `meas` now, then #handleSpecMeasMetaInfoEdited, and adds an undo/redo step that calls
+   `undo`/`redo` (and #handleSpecMeasMetaInfoEdited) on the file - re-reading it through its Spectrum Manager
+   entry if it was released from memory; once the file is removed from the Spectrum Manager, the step is
+   skipped over.  The step is held until the modal Spectrum Manager closes, if it is showing.
+   
+   The functions must not capture `meas` or any widgets.
+   
+   Returns false, after notifying the user, if `redo` throws (in which case no step is added).
+   */
+  bool applySpecMeasMetaEdit( const std::shared_ptr<SpecMeas> &meas,
+                              std::function<void(SpecMeas &)> redo,
+                              std::function<void(SpecMeas &)> undo,
+                              const bool dataDisplayChanged,
+                              const std::string &description );
 protected:
 
-  //doFinishupSetSpectrumWork(...): intended to do things like calculate the
-  //  continuum in the background, or guess and load the detector, from a
-  //  background thread (in the WServer thread pool).  The reason this function
-  //  is necessary is so that after doing these standard operations, the
-  //  modified and modifiedSinceDecode statuses can be reset since we shouldnt
-  //  consider these standard things modifications.
-  //  Note that the WApplication::UpdateLock is not taken while the workers are
-  //  doing their thing, so you should explicitly do this if necassarry, or call
-  //  this function from within the main loop.
-  void doFinishupSetSpectrumWork( std::shared_ptr<SpecMeas> meas,
-                            std::vector<boost::function<void(void)> > workers );
+  //doFinishupSetSpectrumWork(...): runs the workers (e.g., guessing the detector response, or
+  //  checking for parse warnings) on a thread pool, from a background thread (in the WServer
+  //  thread pool), and waits for them to finish.
+  //  The workers must not modify `meas` themselves: the WApplication::UpdateLock is not held while
+  //  they run, so any change to `meas` must be posted to the session (WServer::post), and if it is
+  //  not a user modification, that posted function should keep the modified/modifiedSinceDecode
+  //  flags as they were (see loadDetectorResponseFunction).
+  static void doFinishupSetSpectrumWork( std::shared_ptr<SpecMeas> meas,
+                            std::vector<std::function<void(void)> > workers );
   
-#if( USE_DETECTION_LIMIT_TOOL )
+  // Available in the chart's right-click menu regardless of USE_DETECTION_LIMIT_TOOL,
+  // since these are general-purpose peak / search actions, not DL-tool features.
   void fitNewPeakNotInRoiFromRightClick();
   void startAddPeakFromRightClick();
   void searchOnEnergyFromRightClick();
+
+  /** Opens (or re-shows) the "Add New Peak" dialog seeded at \p energy.  Replaces any
+   currently-open instance.  Returns the dialog pointer.  Stored on `m_addPeakDialog`
+   so undo/redo can address the *current* dialog rather than capturing a possibly-stale
+   pointer at undo-step registration time.
+   */
+  AddNewPeakDialog *showAddPeakDialog( float energy, std::string ref_line_hint );
+
+  /** Closes the currently-open "Add New Peak" dialog, if any.  Idempotent. */
+  void closeAddPeakDialog();
+
+#if( USE_DETECTION_LIMIT_TOOL )
   void startSimpleMdaFromRightClick();
 #endif //USE_DETECTION_LIMIT_TOOL
   
@@ -1067,12 +1443,18 @@ protected:
   void displayForegroundData( const bool keep_current_energy_range );
   void displaySecondForegroundData();
   void displayBackgroundData();
+  
+  /** Sets the spectrum chart's legend label and tooltip for `type`; see #spectrumLegendInfo. */
+  void updateLegendInfo( const SpecUtils::SpectrumType type );
   void displayTimeSeriesData();
 
   
   //detectorsToDisplayChanged(): a callback function for when the user selects a
   //  detector to be displayed or not.
   void detectorsToDisplayChanged();
+
+  /** Callback variant that receives the checkbox that was toggled. */
+  void detectorsToDisplayChangedForCb( Wt::WCheckBox *cb );
   
   
   /** Returns a vector of pairs that indicate the cumulative chart starting time of each interval, and
@@ -1164,6 +1546,15 @@ protected:
 //  to be able to display/hide them on the chart
 public:
 
+  /** Note a dialog created by `AuxWindow::make()` / `SimpleDialog::make()`, so `~InterSpec` can
+   guarantee it does not outlive us.
+
+   Called for you by those factories (through `WidgetUtils::trackSessionDialog`) - do not call it
+   directly.  Tracking is non-owning: entries auto-null as dialogs are destroyed normally, and
+   `~InterSpec` only tears down whatever is still standing.  See #m_trackedDialogs.
+   */
+  void trackToolDialog( Wt::WDialog *dialog );
+
   std::shared_ptr<const PeakDef> nearestPeak( const double energy ) const;
 
   //Tracking of which feature markers are being shown on the c++ side of things
@@ -1204,26 +1595,77 @@ public:
    */
   bool colorPeaksBasedOnReferenceLines() const;
   
-  //searchForHintPeaks(): launches the job to search for peaks (single threaded)
-  //  which will call setHintPeaks(...) when done.
+  //searchForHintPeaks(): launches (or coalesces onto) the shared automated peak search via
+  //  PeakSearchGuiUtils::get_or_launch_automated_search_peaks(...) and calls setHintPeaks(...)
+  //  on this session's event loop when done.  For the displayed foreground of an HPGe or CZT
+  //  detector whose peak-fit prefs leave the skew to be found (`PeakSkewDetect::is_eligible`), the
+  //  peak skew is first detected from the found peaks, off the GUI thread; a skew found is passed on
+  //  with the peaks refit with it held.  A skew detected earlier (from other samples) is detected
+  //  again: the search then runs without it, and if no skew is found the earlier one is kept, and
+  //  passed on with the peaks refit with it held.
   void searchForHintPeaks( const std::shared_ptr<SpecMeas> &data,
                            const std::set<int> &samples,
                           const std::shared_ptr<const SpecUtils::Measurement> &spectrum,
-                          const bool isHPGe );
-  
-  //setHintPeaks(): sets the hint peaks (SpecMeas::m_autoSearchPeaks and
-  //  SpecMeas::m_autoSearchInitialPeaks) if spectrum.lock() yeilds a valid ptr.
-  //  If the user has changed peaks from existingPeaks, then results will be
-  //  merged.
+                          std::shared_ptr<const PeakFitDetPrefs> fitPrefs );
+
+  //setHintPeaks(): sets the hint peaks (SpecMeas::m_autoSearchPeaks) if spectrum.lock() yeilds a
+  //  valid ptr.  If the user has changed peaks from existingPeaks, then results will be merged.
+  //  If `potentuallyUpdateDetTypeGuess` is true, and the foreground doesnt have a confident
+  //  detector-resolution type yet, the found peaks are used to refine that guess.
   //  This function should be called from the main event loop.
+  //  `searchCal` is the energy calibration of the histogram the search actually ran against.  If
+  //  the displayed calibration has changed since (e.g. the user applied a gain match while the
+  //  search was in flight), the found peaks are translated into the current calibration rather
+  //  than being cached at stale energies.  May be null, in which case no translation is done.
+  //  `detectedPrefs` (with `skewedPeaks`, the search's peaks refit with its skew held) is a skew
+  //  detected from the spectrum; it becomes the spectrum's prefs, and `skewedPeaks` the hint peaks,
+  //  only if the spectrum is still the displayed foreground, and its prefs are still eligible (the
+  //  user or a DRF may have set them since).
   void setHintPeaks( std::weak_ptr<SpecMeas> spectrum,
                      std::set<int> samplenums,
                      std::shared_ptr<const std::deque< std::shared_ptr<const PeakDef> > > existingPeaks,
-                     std::shared_ptr<std::vector<std::shared_ptr<const PeakDef> > > resultpeaks );
+                     std::shared_ptr<const std::deque<std::shared_ptr<const PeakDef> > > resultpeaks,
+                     const bool potentuallyUpdateDetTypeGuess,
+                     std::shared_ptr<const SpecUtils::EnergyCalibration> searchCal,
+                     std::shared_ptr<const PeakFitDetPrefs> detectedPrefs = nullptr,
+                     std::shared_ptr<const std::deque<std::shared_ptr<const PeakDef> > > skewedPeaks = nullptr );
+
+  //startBackgroundPeakRecoveryIfReady(): if both a foreground and background are loaded and both
+  //  have automated-search peaks available, launches (once per pairing, on a worker thread)
+  //  background-peak recovery so non-elevated NORM lines the background auto-search missed are not
+  //  mis-flagged as elevated.  Called after the hint-peak search completes.  No-op otherwise.
+  void startBackgroundPeakRecoveryIfReady();
   
   
-  void excludePeaksFromRange( double x0, double x1 );
-  
+  /** Erases the peaks of the foreground, background, or secondary spectrum within [x0,x1] (Shift-drag on
+   the chart), trimming and refitting ROIs the range only partly covers.
+   */
+  void excludePeaksFromRange( double x0, double x1, const SpecUtils::SpectrumType type );
+
+  /** When a multi-detector foreground is displayed, runs a quick gain-match analysis; if
+   matching the detectors would meaningfully improve their consistency, shows a toast
+   offering to apply the result or open the Gain Match tool.  Called when the displayed
+   foreground changes; a no-op for single-detector spectra or files too large to analyze
+   quickly.  Builds the per-detector spectra here (session thread), then runs the analysis
+   on a worker thread and posts #showDetectorGainMatchToast back to the session thread if a
+   suggestion results.  See EnergyCalGainMatch.h / GainMatchCalc.
+   */
+  void checkForDetectorGainMatch( const std::shared_ptr<SpecMeas> &meas,
+                                  const std::set<int> &samples );
+
+  /** Session-thread continuation of #checkForDetectorGainMatch: stores the pending suggestion
+   and shows the toast.  Called via WServer::post from the worker thread.
+   */
+  void showDetectorGainMatchToast( const std::shared_ptr<SpecMeas> &meas,
+                                   const std::set<int> &samples,
+                                   const GainMatchCalc::DetectorMatchResult &result );
+
+  /** Applies the pending auto gain-match suggestion (from the toast "Accept" button). */
+  void acceptDetectorGainMatchSuggestion();
+
+  /** Opens the Gain Match tool (from the toast "Adjust..." button, or elsewhere). */
+  void showDetectorGainMatchTool();
+
   /** Returns if detected this is a mobile device, based on user-agent string, or compile-time
    options.
    
@@ -1269,6 +1711,16 @@ public:
   void setXAxisSlider( const bool show, const bool addUndoRedo );
   void setXAxisCompact( bool compact );
   void setShowYAxisScalers( bool show );
+  
+  /** Sets if the spectrum legend shows spectrum titles (or file names and sample numbers), instead of
+   "Foreground", "Background", etc; this is the "LegendShowsTitles" preference.
+   */
+  void setLegendShowsTitles( const bool show, const bool addUndoRedo );
+  
+  /** Sets if the spectrum legend is compact (one line per spectrum, details on hover); this is the
+   "CompactLegend" preference.
+   */
+  void setCompactLegend( const bool compact, const bool addUndoRedo );
   
   ReferencePhotopeakDisplay *referenceLinesWidget();
   
@@ -1333,18 +1785,27 @@ public:
 #endif
   
 #if( USE_DB_TO_STORE_SPECTRA )
-  /** Returns the database index of the current UserState.
+  /** Returns the database index of the UserState the foreground file is connected to (see #SpecMeas::dbStateId).
    If the app state is not based off of one saved to the database, will return -1
    (e.g., user has not loaded current app state form database, and has not
    selected "Store As...").
    */
   long long int currentAppStateDbId();
   
-  /** Disasociates apps current state from any state saved to the database.
+  /** Disasociates apps current state from any state saved to the database (clearing the connected states id
+   from all the open files that belong to it, see #disconnectFilesFromState).
    Doesnt remove state from database, or change the spectrum or any thing, just
    disables the tagging or saving over current state in the database.
    */
   void resetCurrentAppStateDbId();
+  
+  /** Loads the most recent `UserState::kUserStateAutoSavedWork` state of the user-saved state with the
+   given database id (i.e., unsaved work from a previous session), if one exists.
+   
+   Called when the user clicks the link in the notification posted after loading a user-saved state
+   that has auto-saved work.
+   */
+  void loadNewestAutoSavedWork( const long long int stateId );
 #endif
   
 protected:
@@ -1352,6 +1813,30 @@ protected:
 #if( USE_DB_TO_STORE_SPECTRA )
   /** Enables or disables menu items related to saving state. */
   void updateSaveWorkspaceMenu();
+  
+  /** Returns the connected state (see #currentAppStateDbId), if it exists, and is a top-level
+   user-saved state of this user; otherwise returns a null pointer.
+   */
+  Wt::Dbo::ptr<UserState> connectedUserState();
+
+  /** After storing the top-level state `stateId` ("Store" or "Store As..."), marks its files as belonging
+   to it: the displayed files, and `savedOtherFiles`.  Any other open file that belonged to
+   `previousStateId`, or to a state one of the newly-saved files belonged to, is cleared from it, so it
+   cant later re-connect to that state and (on "Store") shrink it to just the files still holding its id.
+   */
+  void setStateMembership( const long long int stateId,
+                           const std::vector<std::shared_ptr<SpecMeas>> &savedOtherFiles,
+                           const long long int previousStateId );
+  
+  /** Returns the most recent `UserState::kUserStateAutoSavedWork` child of the state with id `stateId`,
+   or a null pointer if there isnt one.
+   */
+  Wt::Dbo::ptr<UserState> newestAutoSavedWork( const long long int stateId );
+  
+  /** If the user-saved `state` has auto-saved work (which is always newer than the state itself),
+   posts a notification letting the user know, with a link to load it.
+   */
+  void notifyOfAutoSavedWork( const Wt::Dbo::ptr<UserState> &state );
 #endif
   
   
@@ -1361,13 +1846,9 @@ protected:
   */
   void setReferenceLineColors( std::shared_ptr<const ColorTheme> theme );
   
-  /** Creates the ColorThemeWidget Window that allows users to alter themes/colors. */
-  void showColorThemeWindow();
-  
   void initDragNDrop();
   
   void hotKeyPressed( const unsigned int value );
-  void arrowKeyPressed( const unsigned int value );
   
   //detectClientDeviceType(): goes through and sets the various bits of
   //  m_clientDeviceType, according to the user agent string, as well as
@@ -1383,44 +1864,56 @@ protected:
   
 protected:
   Wt::Dbo::ptr<InterSpecUser> m_user;
-  UserPreferences *m_preferences;
+  Wt::Core::observing_ptr<UserPreferences> m_preferences;
   
-  PeakModel *m_peakModel;
+  std::shared_ptr<PeakModel> m_peakModel;
   D3SpectrumDisplayDiv *m_spectrum;
   D3TimeChart *m_timeSeries;
+
+  /** See clientImageRasterizer(); destroyed early in ~InterSpec (failing any requests in progress). */
+  std::unique_ptr<ClientImageRasterizer> m_clientImageRasterizer;
+
+  /** Set at the start of ~InterSpec, so nothing new (e.g., m_clientImageRasterizer) gets created. */
+  bool m_beingDestructed;
   
   PopupDivMenu *m_detectorToShowMenu;
-  Wt::WPushButton *m_mobileMenuButton;
-  Wt::WContainerWidget *m_mobileBackButton;
-  Wt::WContainerWidget *m_mobileForwardButton;
-  Wt::WContainerWidget *m_notificationDiv; //has id="qtip-growl-container"
-  
+  Wt::Core::observing_ptr<Wt::WPushButton> m_mobileMenuButton;
+  Wt::Core::observing_ptr<Wt::WContainerWidget> m_mobileBackButton;
+  Wt::Core::observing_ptr<Wt::WContainerWidget> m_mobileForwardButton;
   void handleUserIncrementSampleNum( SpecUtils::SpectrumType type, bool increment);
 
   Wt::Signal< Wt::WString, int > m_messageLogged;
   
-  WarningWidget          *m_warnings;
-  AuxWindow              *m_warningsWindow;
+  Wt::Core::observing_ptr<WarningWidget> m_warnings;
+  Wt::Core::observing_ptr<AuxWindow> m_warningsWindow;
   
-  SpecMeasManager        *m_fileManager; // The file manager
+  Wt::Core::observing_ptr<SpecMeasManager> m_fileManager; // The file manager
   
   Wt::WGridLayout        *m_layout;
   
   Wt::WContainerWidget   *m_charts;
   Wt::WContainerWidget   *m_chartResizer;
   Wt::WGridLayout        *m_toolsLayout;
-  
-  Wt::WContainerWidget   *m_menuDiv; // The top menu bar.
 
-  //m_peakInfoWindow is deleted when tool tabs are shown because the layout
-  //  gets all messed up for some reason when m_peakInfoDisplay is removed
-  //  and placed back in it.
-  PeakInfoDisplay        *m_peakInfoDisplay;
-  AuxWindow              *m_peakInfoWindow;
+  Wt::WContainerWidget   *m_menuDiv; // The top menu bar. Owned by m_layout.
+
+  Wt::Core::observing_ptr<PeakInfoDisplay> m_peakInfoDisplay;
+  Wt::Core::observing_ptr<AuxWindow> m_peakInfoWindow;
 
   //m_peakEditWindow: used to ensure only one peak editor window is open at a
   //  time.  Will be null if no peak editor is open; valid if one is open.
-  PeakEditWindow *m_peakEditWindow;
+  Wt::Core::observing_ptr<PeakEditWindow> m_peakEditWindow;
+
+  /** Tracks the currently-open "Add New Peak" dialog; at most one exists per session.
+   Null when no dialog is open.  Managed by `showAddPeakDialog` / `closeAddPeakDialog`
+   so undo/redo can address the *current* dialog rather than the one that existed at
+   undo-step registration time.
+   */
+  Wt::Core::observing_ptr<AddNewPeakDialog> m_addPeakDialog;
+
+  // Managed by showFitSkewParamsWindow/closeFitSkewParamsWindow/acceptFitSkewParamsWindow.
+  // Null when no FitSkewParamsWindow is open.
+  Wt::Core::observing_ptr<FitSkewParamsWindow> m_fitSkewParamsWindow;
   
   
   //m_currentToolsTab: used to track which tab is currently showing when the
@@ -1429,7 +1922,10 @@ protected:
   //  changed to.  In every other function this variable will always be up to
   //  date when in tool tabs are shown.
   int m_currentToolsTab;
-  
+
+  /** Tracks when we are inside handleToolTabChanged() to guard against re-entrancy. */
+  bool m_handlingToolTabChange;
+
   //m_toolsTabs: will be null when not tool tabs are hidden, and non-null in
   //  when they are visible
   Wt::WTabWidget *m_toolsTabs;
@@ -1437,29 +1933,27 @@ protected:
   int m_toolsTabsContentHeight;
 #endif
 
-  EnergyCalTool          *m_energyCalTool;
-  AuxWindow              *m_energyCalWindow;
-  GammaCountDialog       *m_gammaCountDialog;
-  AuxWindow              *m_specFileQueryDialog;
+  Wt::Core::observing_ptr<EnergyCalTool> m_energyCalTool;
+  Wt::Core::observing_ptr<AuxWindow> m_energyCalWindow;
+  Wt::Core::observing_ptr<GammaCountDialog> m_gammaCountDialog;
+  Wt::Core::observing_ptr<AuxWindow> m_specFileQueryDialog;
 
-  Wt::WSuggestionPopup   *m_shieldingSuggestion;
-  ShieldingSourceDisplay *m_shieldingSourceFit;
-  AuxWindow              *m_shieldingSourceFitWindow;
-  std::shared_ptr<MaterialDB> m_materialDB;
+  Wt::Core::observing_ptr<ShieldingSourceDisplay> m_shieldingSourceFit;
+  Wt::Core::observing_ptr<AuxWindow> m_shieldingSourceFitWindow;
   
 #if( USE_REL_ACT_TOOL )
-  RelActAutoGui          *m_relActAutoGui;
-  AuxWindow              *m_relActAutoWindow;
+  Wt::Core::observing_ptr<RelActAutoGui> m_relActAutoGui;
+  Wt::Core::observing_ptr<AuxWindow> m_relActAutoWindow;
   PopupDivMenuItem       *m_relActAutoMenuItem;
   
-  RelActManualGui        *m_relActManualGui;
-  AuxWindow              *m_relActManualWindow;
+  Wt::Core::observing_ptr<RelActManualGui> m_relActManualGui;
+  Wt::Core::observing_ptr<AuxWindow> m_relActManualWindow;
   PopupDivMenuItem       *m_relActManualMenuItem;
 #endif
 
   //m_nuclideSearchWindow: only valid when in tool tabs are hidden, and the user
   //  currently has the window nuclide search window open.
-  AuxWindow              *m_nuclideSearchWindow;
+  Wt::Core::observing_ptr<AuxWindow> m_nuclideSearchWindow;
   
   //m_nuclideSearchContainer: holds the nuclide search content in tab when tool
   //  tabs are visible.  Will be valid when in tool tabs visible, and null when
@@ -1468,7 +1962,7 @@ protected:
   
   //m_nuclideSearch: Nuclide Search widget.  Will always be a valid pointer,
   //  although not always in the DOM (specifically when tool tabs are hidden).
-  IsotopeSearchByEnergy  *m_nuclideSearch;
+  Wt::Core::observing_ptr<IsotopeSearchByEnergy> m_nuclideSearch;
   
   //DataBaseUtils::DbSession is an indirect way to holds the Wt::Dbo::Session
   //  object associated with m_user.  This indirection forces you to use
@@ -1481,20 +1975,30 @@ protected:
   std::shared_ptr<DataBaseUtils::DbSession> m_sql;
   
   //This menu implementation uses something that visually looks like a WPopupMenuItem.
-  PopupDivMenu         *m_fileMenuPopup;
-  PopupDivMenu         *m_editMenuPopup;
-  PopupDivMenu         *m_toolsMenuPopup;
-  PopupDivMenu         *m_helpMenuPopup;
-  PopupDivMenu         *m_displayOptionsPopupDiv;
+  Wt::Core::observing_ptr<PopupDivMenu> m_fileMenuPopup;
+  Wt::Core::observing_ptr<PopupDivMenu> m_editMenuPopup;
+  Wt::Core::observing_ptr<PopupDivMenu> m_toolsMenuPopup;
+  Wt::Core::observing_ptr<PopupDivMenu> m_helpMenuPopup;
+  Wt::Core::observing_ptr<PopupDivMenu> m_displayOptionsPopupDiv;
   
 #if( USE_DB_TO_STORE_SPECTRA )
   PopupDivMenuItem *m_saveState;
   PopupDivMenuItem *m_saveStateAs;
   PopupDivMenuItem *m_createTag;
+
+  /** For each saved state (by database id), the UUIDs of its files the user removed from the file manager
+   this session (see #stateFileRemoved).  Storing the state drops these files from it; files of the state
+   that are not open for any other reason (e.g., one that failed to load) keep their stored copy.
+   */
+  std::map<long long int,std::set<std::string>> m_removedStateFileUuids;
 #endif
   
   PopupDivMenu *m_languagesSubMenu;
-  
+
+  PopupDivMenuItem *m_saveTimeChartPng;
+  PopupDivMenuItem *m_saveTimeChartSvg;
+
+
   enum RightClickItems
   {
     kPeakEdit,
@@ -1512,18 +2016,21 @@ protected:
     kShareContinuumWithRightPeak,
     kMakeOwnContinuum,
 
-#if( USE_DETECTION_LIMIT_TOOL )
+    // Shown only when the click was NOT on a peak.  General-purpose actions are
+    // available regardless of USE_DETECTION_LIMIT_TOOL; the simple MDA / activity-calc
+    // items are gated on it.
     kFitNewPeakNotInRoi,
     kAddPeakNotInRoi,
     kSearchEnergy,
+#if( USE_DETECTION_LIMIT_TOOL )
     kSimpleMda,
     kSimpleActivityCalc,
 #endif
-    
+
     kNumRightClickItems
   };//enum RightClickItems
   
-  PopupDivMenu         *m_rightClickMenu;
+  std::unique_ptr<PopupDivMenu> m_rightClickMenu;
   double                m_rightClickEnergy;
   /** The ref-line info from the client-side when there is a right-click.  This may be a displayed reference line, or it could be a kinematic reference line, and is in the
    form like "Th232;S.E. of 2614.5 keV".
@@ -1537,7 +2044,7 @@ protected:
   Wt::WMenuItem        *m_showPeakManager;
     
   PopupDivMenuItem *m_exportSpecFileMenu;
-  ExportSpecFileWindow *m_exportSpecFileWindow;
+  Wt::Core::observing_ptr<ExportSpecFileWindow> m_exportSpecFileWindow;
   
   //If I ever get the preference tracking stuff working better, I could probably
   //  eliminate the following variables
@@ -1550,6 +2057,8 @@ protected:
   PopupDivMenuItem *m_showXAxisSliderItems[2];
   PopupDivMenuItem *m_showYAxisScalerItems[2];
   PopupDivMenuItem *m_compactXAxisItems[2];
+  PopupDivMenuItem *m_legendTitlesItems[2];
+  PopupDivMenuItem *m_compactLegendItems[2];
   
   enum class ToolTabMenuItems
   {
@@ -1579,13 +2088,13 @@ protected:
   /** A window that controls if S.E., D.E., Compton Peak, Compton Edge, or Sum
    Peaks are shown.  Is null when window is not showing.
    */
-  FeatureMarkerWindow *m_featureMarkersWindow;
+  Wt::Core::observing_ptr<FeatureMarkerWindow> m_featureMarkersWindow;
   
   PopupDivMenuItem *m_featureMarkerMenuItem;
   PopupDivMenuItem *m_dynamicRefLineEnableMenuItem;
   PopupDivMenuItem *m_dynamicRefLineDisableMenuItem;
 
-  SimpleDialog *m_multimedia;
+  Wt::Core::observing_ptr<SimpleDialog> m_multimedia;
 
 #if( USE_REMOTE_RID )
   /** When the user has selected spectra to be sent off to external RID analysis, and results to
@@ -1594,27 +2103,28 @@ protected:
    \sa getAutoRemoteRidResultDialog
    \sa handleAutoRemoteRidResultDialogClose
    */
-  SimpleDialog *m_autoRemoteRidResultDialog;
+  Wt::Core::observing_ptr<SimpleDialog> m_autoRemoteRidResultDialog;
 #endif
   
-  GammaXsWindow *m_gammaXsToolWindow;
-  DoseCalcWindow *m_doseCalcWindow;
-  OneOverR2Calc *m_1overR2Calc;
-  UnitsConverterTool *m_unitsConverter;
-  FluxToolWindow *m_fluxTool;
-  MakeDrfWindow *m_makeDrfTool;
+  Wt::Core::observing_ptr<GammaXsWindow> m_gammaXsToolWindow;
+  Wt::Core::observing_ptr<DoseCalcWindow> m_doseCalcWindow;
+  Wt::Core::observing_ptr<OneOverR2Calc> m_1overR2Calc;
+  Wt::Core::observing_ptr<UnitsConverterTool> m_unitsConverter;
+  Wt::Core::observing_ptr<FluxToolWindow> m_fluxTool;
+  Wt::Core::observing_ptr<MakeDrfWindow> m_makeDrfTool;
+  Wt::Core::observing_ptr<SpecFileSummary> m_fileMetaInfoWindow;
   
   
 #if( USE_GOOGLE_MAP || USE_LEAFLET_MAP )
   PopupDivMenuItem *m_mapMenuItem;
   
 #if( USE_LEAFLET_MAP )
-  SimpleDialog *m_leafletWarning;
-  LeafletRadMapWindow *m_leafletWindow;
+  Wt::Core::observing_ptr<SimpleDialog> m_leafletWarning;
+  Wt::Core::observing_ptr<LeafletRadMapWindow> m_leafletWindow;
 #endif
 #endif
   
-  SimpleDialog *m_enterUri;
+  Wt::Core::observing_ptr<SimpleDialog> m_enterUri;
   
 #if( USE_SEARCH_MODE_3D_CHART )
   PopupDivMenuItem *m_searchMode3DChart;
@@ -1625,21 +2135,23 @@ protected:
   
 #if( USE_TERMINAL_WIDGET )
   PopupDivMenuItem *m_terminalMenuItem;
-  TerminalWidget   *m_terminal;
-  AuxWindow        *m_terminalWindow;
+  Wt::Core::observing_ptr<TerminalWidget> m_terminal;
+  Wt::Core::observing_ptr<AuxWindow> m_terminalWindow;
 #endif
   
 #if( USE_REMOTE_RID )
   PopupDivMenuItem *m_remoteRidMenuItem;
-  RemoteRid        *m_remoteRid;
-  AuxWindow        *m_remoteRidWindow;
+  Wt::Core::observing_ptr<RemoteRid> m_remoteRid;
+  Wt::Core::observing_ptr<AuxWindow> m_remoteRidWindow;
+  /** The "your data will be sent..." warning shown before the tool opens; null once answered. */
+  Wt::Core::observing_ptr<SimpleDialog> m_remoteRidWarning;
 #endif
 
 #if( USE_DETECTION_LIMIT_TOOL )
-  DetectionLimitSimpleWindow *m_simpleMdaWindow;
-  DetectionLimitWindow *m_detectionLimitWindow;
+  Wt::Core::observing_ptr<DetectionLimitSimpleWindow> m_simpleMdaWindow;
+  Wt::Core::observing_ptr<DetectionLimitWindow> m_detectionLimitWindow;
 #endif
-  SimpleActivityCalcWindow *m_simpleActivityCalcWindow;
+  Wt::Core::observing_ptr<SimpleActivityCalcWindow> m_simpleActivityCalcWindow;
   
   std::set<int> m_excludedSamples;//these are samples that should not be displayed for the primary spectrum
   std::set<int> m_displayedSamples;
@@ -1665,55 +2177,141 @@ protected:
   //m_referencePhotopeakLines: is a pointer to the widget where you can type in
   //  nuclides, reactions or elements (ex "U235", "W", "Ge(n,n)") to see the
   //  reference photopeaks on the energy spectrum chart.
-  ReferencePhotopeakDisplay *m_referencePhotopeakLines;
-  AuxWindow                 *m_referencePhotopeakLinesWindow;
-  RefLineDynamic            *m_refLineDynamic;
+  Wt::Core::observing_ptr<ReferencePhotopeakDisplay> m_referencePhotopeakLines;
+  Wt::Core::observing_ptr<AuxWindow> m_referencePhotopeakLinesWindow;
+  Wt::Core::observing_ptr<RefLineDynamic> m_refLineDynamic;
 
-  HelpSystem::HelpWindow *m_helpWindow;
+  Wt::Core::observing_ptr<HelpSystem::HelpWindow> m_helpWindow;
   
   /** m_licenseWindow: pointer to window showing disclaimers, licenses, and
       other statements.  Will be nullptr if not showing.
    */
-  LicenseAndDisclaimersWindow *m_licenseWindow;
+  Wt::Core::observing_ptr<LicenseAndDisclaimersWindow> m_licenseWindow;
+  
+  /** The color themes window; it deletes itself when closed (once any "Save changes?" prompt is
+   answered), so this is nullptr unless it is showing or waiting on that prompt.
+   */
+  Wt::Core::observing_ptr<ColorThemeWindow> m_colorThemeWindow;
+
+#if( USE_USER_LIBRARY )
+  Wt::Core::observing_ptr<UserLibraryWindow> m_userLibraryWindow;
+#endif
+  Wt::Signal<> m_userLibraryChanged;
   
   //m_useInfoWindow: a pointer to the window initially shown when app starts up
   //  that allows you to select a previous work state or spectrum, or to watch
   //  the how-to movies.  Will be null if a window is currently not showing,
   //  and non-null if one is showing.  Is used to ensure only one window is open
   //  at a time.
-  UseInfoWindow *m_useInfoWindow;
+  Wt::Core::observing_ptr<UseInfoWindow> m_useInfoWindow;
   
   /** Used to make sure only one decay info window is shwoing, and also apply
    color changes when color theme is updated
    */
-  DecayWindow *m_decayInfoWindow;
-  
-  MakeFwhmForDrfWindow *m_addFwhmTool;
+  Wt::Core::observing_ptr<DecayWindow> m_decayInfoWindow;
+
+  /** Ensures only one Batch Decay tool window is showing at a time. */
+  Wt::Core::observing_ptr<DecayBatchCalcWindow> m_decayBatchCalc;
+
+  Wt::Core::observing_ptr<MakeFwhmForDrfWindow> m_addFwhmTool;
+
+  Wt::Core::observing_ptr<MakeMcResponseForDrfWindow> m_mcResponseTool;
+  Wt::Core::observing_ptr<DrfModifyWindow> m_drfModifyWindow;
   
   //m_preserveCalibWindow: a pointer to the window that prompts the user if they
   //  would like to use a calibration from a previously used spectrum if the one
   //  they just uploaded is from the same detector as the previous one.
-  EnergyCalPreserveWindow *m_preserveCalibWindow;
+  Wt::Core::observing_ptr<EnergyCalPreserveWindow> m_preserveCalibWindow;
 
 #if( USE_LLM_INTERFACE )
   /** Menu item for opening the LLM tool. */
   PopupDivMenuItem *m_llmToolMenuItem;
-  /** LLM tool widget for user interaction. */
-  LlmToolGui          *m_llmTool;
+  /** LLM tool widget for user interaction.  It moves between the tools tab strip, the side panel
+   (#m_llmSidePanel), and an AuxWindow (see #LlmToolPlacement), so whichever parent currently holds
+   it owns it - hence the observing_ptr. */
+  Wt::Core::observing_ptr<LlmToolGui> m_llmTool;
+
+  /** Holds m_llmTool when the user wants it in the tab strip, but there is no tool-tab strip to
+   dock it into (same role #m_terminalWindow plays for m_terminal), or on phones when the user has
+   not docked it (see #setLlmToolDocked).  Null while the tool is in the tab strip or side panel.
+   */
+  Wt::Core::observing_ptr<AuxWindow> m_llmToolWindow;
+
+  /** Holds m_llmTool when it is shown to the right of the charts; owned by #m_layout (as its second
+   column - which only exists while this panel does), like #m_menuDiv.  Null otherwise.
+   */
+  Wt::Core::observing_ptr<Wt::WContainerWidget> m_llmSidePanel;
+
+  /** The width, in pixels, the side panel was last rendered at, or should be given when it is next
+   added to the layout; zero if not yet known. */
+  int m_llmSidePanelWidth;
+
+  /** True when #m_llmSidePanelWidth was estimated from the screen size, before the app had been
+   laid out; the next #layoutSizeChanged then sizes the panel properly. */
+  bool m_llmSidePanelWidthGuessed;
+
+  /** Adds `tool` (i.e., m_llmTool) to the tools tab strip as a closeable tab; icon-only on phones. */
+  void addLlmToolTab( std::unique_ptr<Wt::WWidget> tool, const bool makeCurrent );
+
+  /** Puts `tool` (i.e., m_llmTool) into a new m_llmToolWindow - full-screen on phones. */
+  void showLlmToolInWindow( std::unique_ptr<Wt::WWidget> tool );
+
+  /** Puts `tool` (i.e., m_llmTool) into a new #m_llmSidePanel, which is added to the layout. */
+  void showLlmToolInSidePanel( std::unique_ptr<Wt::WWidget> tool );
+
+  /** Does the work of #moveLlmTool, immediately, adding an undo/redo step for the move; undo/redo
+   call this directly. */
+  void placeLlmTool( const LlmToolPlacement where, const bool rememberPreference );
+
+  /** Takes m_llmTool out of whichever tab, window, or side panel currently holds it (destroying
+   the window or side panel); returns nullptr if there is no tool. */
+  std::unique_ptr<Wt::WWidget> detachLlmTool();
+
+  /** Saves the LLM conversation into the foreground SpecMeas, then deletes the LLM tool; a no-op if
+   there is none.  #handleLlmToolClose for the user closing it, or directly as the session ends. */
+  void closeLlmTool();
+
+  /** Makes `panel` (i.e., #m_llmSidePanel) the second column of #m_layout, spanning the chart and
+   tool-tab rows, with a draggable splitter between it and the charts. */
+  void addLlmSidePanelToLayout( std::unique_ptr<Wt::WWidget> panel );
+
+  /** Undoes #addLlmSidePanelToLayout, returning the panel; nullptr if there is no panel. */
+  std::unique_ptr<Wt::WWidget> takeLlmSidePanelFromLayout();
+
+  /** The width, in pixels, a newly shown side panel should be, from the "LlmSidePanelPct"
+   preference and the app (or, before it is laid out, the screen) width; sets
+   #m_llmSidePanelWidthGuessed. */
+  int llmSidePanelInitialWidth();
+
+  /** Keeps the phones fixed-position "next sample" button left of the side panel, while it shows. */
+  void updateMobileButtonsForLlmSidePanel( const bool panelShowing );
 #endif
   
 #if( USE_SEARCH_MODE_3D_CHART )
   /** Pointer to window showing the Search Mode 3D data view. */
-  AuxWindow *m_3dViewWindow;
+  Wt::Core::observing_ptr<AuxWindow> m_3dViewWindow;
 #endif
   
   /** Pointer to window created by the #showRiidResults function. */
-  SimpleDialog *m_riidDisplay;
+  Wt::Core::observing_ptr<SimpleDialog> m_riidDisplay;
   
-  DrfSelectWindow *m_drfSelectWindow;
-  
-  UndoRedoManager *m_undo;
-  
+  Wt::Core::observing_ptr<DrfSelectWindow> m_drfSelectWindow;
+
+  /** Every dialog created through `AuxWindow::make()` / `SimpleDialog::make()` this session.
+
+   The backstop for `~InterSpec`: those factories give ownership to `wApp`, so a dialog nobody
+   explicitly tears down survives `root()->clear()` on "Clear Session..." and stays clickable with a
+   dangling `InterSpec *`.  The members above are torn down by name; this catches the many dialogs
+   created *locally* with no member holding them (the External RID warning, ...).
+
+   Non-owning `observing_ptr`s, so entries auto-null as dialogs are destroyed the normal way; the
+   destructor only acts on survivors.  Compacted in #trackToolDialog so a long session does not
+   accumulate dead slots.
+   */
+  std::vector<Wt::Core::observing_ptr<Wt::WDialog>> m_trackedDialogs;
+
+  Wt::Core::observing_ptr<UndoRedoManager> m_undo;
+
   //Current width and height are set in layoutSizeChanged(...).
   int m_renderedWidth;
   int m_renderedHeight;
@@ -1742,17 +2340,14 @@ protected:
   Wt::Signal<std::shared_ptr<DetectorPeakResponse> > m_detectorChanged;
   Wt::Signal<std::shared_ptr<DetectorPeakResponse> > m_detectorModified;
 
+  /** Emitted when the PeakFitDetPrefs on the foreground SpecMeas changes. */
+  Wt::Signal<> m_peakFitDetPrefsChanged;
+
   //Connections to the current foreground SpecMeas object that need to be
   //  connected and disconnected when changing spectrums.
-#ifdef WT_USE_BOOST_SIGNALS2
-  boost::signals2::connection m_detectorChangedConnection;
-  boost::signals2::connection m_detectorModifiedConnection;
-  boost::signals2::connection m_displayedSpectrumChanged;
-#else
-  boost::signals::connection m_detectorChangedConnection;
-  boost::signals::connection m_detectorModifiedConnection;
-  boost::signals::connection m_displayedSpectrumChanged;
-#endif
+  Wt::Signals::connection m_detectorChangedConnection;
+  Wt::Signals::connection m_detectorModifiedConnection;
+  Wt::Signals::connection m_displayedSpectrumChanged;
 
   //m_unNamedJSlots: consists of ptrs to JSlots we want to keep around, but
   //  dont care enough to make them member variables so we can be sure to delete
@@ -1780,9 +2375,24 @@ protected:
   
   Wt::Signal<std::shared_ptr<const ColorTheme>> m_colorThemeChanged;
   
-  bool m_findingHintPeaks;
-  std::deque<boost::function<void()> > m_hintQueue;
   Wt::Signal<SpecUtils::SpectrumType> m_hintPeaksSet;
+
+  /** Pending auto gain-match suggestion currently offered via a toast; consumed by the
+   toast "Accept" button (#acceptDetectorGainMatchSuggestion), cleared on a new foreground.
+   */
+  std::shared_ptr<const GainMatchCalc::DetectorMatchSuggestion> m_gainMatchSuggestion;
+
+  /** The last foreground checked for auto gain-matching, to avoid re-checking it every time
+   the displayed samples or scale change.
+   */
+  std::weak_ptr<SpecMeas> m_lastGainMatchChecked;
+
+  /** The foreground (and its samples) whose peak skew is being detected after its hint-peak search
+   (see `searchForHintPeaks`); background-peak recovery waits for it, so that it uses the hint peaks
+   the detection leaves.  Cleared when they arrive in `setHintPeaks`.
+   */
+  std::weak_ptr<SpecMeas> m_skewDetectPendingFor;
+  std::set<int> m_skewDetectPendingSamples;
   
   Wt::Signal<std::shared_ptr<const ExternalRidResults>> m_externalRidResultsRecieved;
   

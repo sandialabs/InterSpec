@@ -49,15 +49,6 @@
   </message>
   <message id="smm-unsupported-document">File ini sepertinya file dokumen, dan tidak didukung oleh InterSpec.</message>
   <message id="smm-invalid-peak-csv">File yang diunggah sepertinya file Peak CSV, tetapi tidak valid.</message>
-  <message id="smm-file-is-drf">
-    <p style="white-space: nowrap;">
-      File ini sepertinya Fungsi Respons Detektor.
-    </p>
-    <p style="text-align: left; white-space: nowrap;">
-      Nama: {1}
-    </p>
-   <p>Apakah Anda ingin menggunakan DRF ini?</p>
-  </message>
   <message id="smm-saved-drf-conf">
     Disimpan '{1}' untuk penggunaan nanti, dan akan tersedia di
     bagian "<em>Eff. Rel.</em>" dari alat "<em>Pemilih Fungsi Respons Detektor</em>".
@@ -125,17 +116,10 @@
   <message id="smm-err-load-iso-by-nuc">Kesalahan memuat file konfigurasi XML <em>Isotopik menurut nuklida</em>: {1}</message>
   <message id="smm-err-load-xml-iso-by-nuc">Kesalahan mem-parse XML konfigurasi: {1}{2}</message>
   <message id="smm-err-iso-by-nuc-window-title">File konfigurasi XML <em>Isotopik menurut nuklida</em> tidak valid.</message>
-  <message id="smm-ecc-curve">DRF Kurva Kalibrasi Efisiensi ISOCS</message>
-  <message id="smm-ecc-how-to-interpret">Cara menginterpretasikan</message>
-  <message id="smm-ecc-far-field">DRF Medan Jauh</message>
-  <message id="smm-ecc-fix-geom-total-act">Geometri Tetap - aktivitas total</message>
-  <message id="smm-ecc-fix-geom-act-cm2">Geometri Tetap - aktivitas per cm2</message>
-  <message id="smm-ecc-fix-geom-act-m2">Geometri Tetap - aktivitas per m2</message>
-  <message id="smm-ecc-fix-geom-act-gram">Geometri Tetap - aktivitas per gram</message>
-  <message id="smm-ecc-det-diam">Diameter det.</message>
-  <message id="smm-ecc-dist">Jarak</message>
-  <message id="smm-ecc-use-drf">Gunakan DRF</message>
-  <message id="smm-ecc-error">Kesalahan membuat DRF dari ECC: {1}</message>
+
+  <!-- Text for dialog when user drag-n-drop an ANGLE .outx file onto app -->
+
+  <!-- Text for dialog when user drag-n-drop an efficiency CSV file onto app -->
 
   <!-- Text for dialog when user drag-n-drop the Activity/Shielding fit file onto app -->
   <message id="smm-act-shield-xml">XML Aktivitas/Perisai</message>
@@ -242,7 +226,6 @@
     Gunakan <b>Manajer File</b> untuk mengubah ini.
   </message>
 
-
   <!-- The visual components of the Spectrum Measurement Manager GUI -->
   <message id="smm-selected-spec-label">Spektrum yang Dipilih: </message>
   <message id="smm-disp-as-btn">Tampilkan Sebagai</message>
@@ -255,7 +238,6 @@
   <message id="smm-export-btn">Ekspor...</message>
   <message id="smm-unload-btn">Bongkar</message>
   <message id="smm-unassign-label">Batalkan Penugasan: </message>
-
 
   <message id="smm-prev-states-window-title">Status yang Disimpan Sebelumnya</message>
   <message id="smm-err-prev-state-unexpected">Masalah tak terduga menampilkan status simpan yang tersedia: {1}</message>
@@ -315,9 +297,7 @@
   <message id="musd-err-decoding-url">Kesalahan mendekode URL: {1}</message>
   <message id="musd-received-urls-list">Telah menerima URL {1} dari {2}.<p>Menunggu URL/kode QR lebih lanjut</p></message>
 
-
   <message id="uid-qr-code-pic">Gambar Kode QR</message>
-  <message id="uid-no-qr-found">Tidak ada kode QR yang ditemukan ⓘ</message>
   <message id="uid-no-qr-found-title">Tidak ada kode QR yang ditemukan</message>
   <message id="uid-no-qr-content">
     <p>
@@ -378,5 +358,16 @@
   <message id="sfm-col-n-dets">N-Det.</message>
   <message id="sfm-col-loaded">Dimuat</message>
   <message id="sfm-col-file-rid">RID File</message>
+  <message id="sfm-col-title">Judul</message>
+  <message id="sfm-col-gam-cps">CPS gam.</message>
+  <message id="sfm-col-neut-cps">CPS neut.</message>
+  <message id="sfm-col-src-type">Jenis spek.</message>
+  <message id="sfm-col-n-channels">Kanal</message>
+  <message id="sfm-col-instrument">Instrumen</message>
+  <message id="sfm-col-serial-num">No. seri</message>
+  <message id="sfm-col-location">Lokasi</message>
+  <message id="smm-tt-columns-menu">Pilih kolom yang ditampilkan tabel.</message>
+  <message id="smm-undo-rename-file">Ganti nama berkas spektrum</message>
+  <message id="smm-undo-set-title">Atur judul spektrum</message>
 </messages>
 

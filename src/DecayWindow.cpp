@@ -25,14 +25,15 @@
 
 #include "InterSpec_config.h"
 
-#include <math.h>
+#include <cmath>
+#include <memory>
 #include <iostream>
 
-#include <Wt/Utils>
-#include <Wt/WServer>
-#include <Wt/WCheckBox>
-#include <Wt/WGridLayout>
-#include <Wt/WPushButton>
+#include <Wt/Utils.h>
+#include <Wt/WServer.h>
+#include <Wt/WCheckBox.h>
+#include <Wt/WGridLayout.h>
+#include <Wt/WPushButton.h>
 
 #include "SandiaDecay/SandiaDecay.h"
 
@@ -68,10 +69,8 @@ DecayWindow::DecayWindow( InterSpec *viewer )
   if( viewer )
     viewer->useMessageResourceBundle( "DecayActivity" );
   
-  m_activityDiv = new DecayActivityDiv( viewer );
-  
   WGridLayout *layout = stretcher();
-  layout->addWidget( m_activityDiv, 0, 0 );
+  m_activityDiv = layout->addWidget( std::make_unique<DecayActivityDiv>( viewer ), 0, 0 );
   layout->setContentsMargins( 0, 0, 0, 0 );
   layout->setVerticalSpacing( 0 );
   layout->setHorizontalSpacing( 0 );
@@ -88,12 +87,12 @@ DecayWindow::DecayWindow( InterSpec *viewer )
 
   
 #if( USE_QR_CODES )
-  WPushButton *qr_btn = new WPushButton( footer() );
+  WPushButton *qr_btn = footer()->addNew<WPushButton>();
   qr_btn->setText( WString::tr("QR Code") );
   qr_btn->setIcon( "InterSpec_resources/images/qr-code.svg" );
   qr_btn->setStyleClass( "LinkBtn DownloadBtn DialogFooterQrBtn" );
   qr_btn->clicked().preventPropagation();
-  qr_btn->clicked().connect( std::bind( [this](){
+  qr_btn->clicked().connect( this, [this](){
     try
     {
       const string url = "interspec://decay/"
@@ -103,7 +102,7 @@ DecayWindow::DecayWindow( InterSpec *viewer )
     {
       passMessage( WString::tr("app-qr-err").arg(e.what()), WarningWidget::WarningMsgHigh );
     }
-  }) );
+  } );
 #endif //USE_QR_CODES
 
   rejectWhenEscapePressed();
@@ -167,16 +166,8 @@ void DecayWindow::addNuclide( const int z, const int a, const int iso,
 {
   if( m_activityDiv )
   {
-    if (activityStr.empty())
-    {
-      activityStr = PhysicalUnits::printToBestActivityUnits(activity, 3, useCuries);
-    }else
-    {
-      assert((activity < 1.0E-6)
-        || (fabs(activity - PhysicalUnits::stringToActivity(activityStr)) < 0.001 * activity));
-    }
-
-    m_activityDiv->addNuclide( z, a, iso, activity, useCuries, age, activityStr);
+    // An empty, or mismatched, activityStr is formatted from the activity by addNuclide(...)
+    m_activityDiv->addNuclide( z, a, iso, activity, useCuries, age, activityStr );
     if( maxtime > 0.0 )
       m_activityDiv->setDecayChartTimeRange( maxtime );
   }//if( m_activityDiv )

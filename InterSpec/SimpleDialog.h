@@ -25,8 +25,13 @@
 
 #include "InterSpec_config.h"
 
-#include <Wt/WDialog>
-#include <Wt/WString>
+#include <memory>
+
+#include <Wt/WDialog.h>
+#include <Wt/WString.h>
+#include <Wt/WApplication.h>
+
+#include "InterSpec/WidgetUtils.h"
 
 namespace Wt
 {
@@ -58,11 +63,27 @@ public:
   };//enum SimpleDialogProperties
 
 
-  SimpleDialog();
-  SimpleDialog( const Wt::WString &title );
-  SimpleDialog( const Wt::WString &title, const Wt::WString &content );
+  /** Create a SimpleDialog (or derived class) with proper Wt4 ownership.
+
+   The created dialog is owned by the WApplication instance via addChild().
+   The dialog will auto-delete when the user clicks a button or the dialog
+   is otherwise finished.
+  */
+  template<typename T = SimpleDialog, typename... Args>
+  static T *make( Args&&... args )
+  {
+    std::unique_ptr<T> ptr( new T( std::forward<Args>(args)... ) );
+    T * const dialog = Wt::WApplication::instance()->addChild( std::move( ptr ) );
+
+    // Ownership is wApp's, not the InterSpec instance's, so nothing would otherwise stop this
+    //  dialog outliving the viewer on "Clear Session..." - register it so ~InterSpec can sweep it.
+    WidgetUtils::trackSessionDialog( dialog );
+
+    return dialog;
+  }
+
   ~SimpleDialog();
-  
+
   /** See notes for \c m_multipleBringToFront, but basically this is an over-ride to avoid
    jank when creating multiple SimpleDialogs at the same time (or close together anyway).
    
@@ -71,19 +92,89 @@ public:
   void doNotUseMultpleBringstoFront();
   
   /** Add a button to the footer.
-   
-   Buttons are added left-to-right, and clicking on them will cause the dialog to hide and become deleted, so you dont need to worry
-   about cleaning up the dialog.
-   
+
+   Clicking a button hides and deletes the dialog, so you dont need to worry about cleaning it up.
    Hookup to the returned button to trigger actions after clicking.
+
+   `role` says what the button *means*; it decides the buttons emphasis and its position in the
+   footer, so the order buttons are added in no longer matters (see WidgetUtils::ButtonRole).  It is
+   required rather than defaulted so that every call site has to make the choice deliberately.
    */
-  Wt::WPushButton *addButton( const Wt::WString &txt );
+  Wt::WPushButton *addButton( const Wt::WString &txt, WidgetUtils::ButtonRole role );
   
+  /** Enables Escape-to-reject behavior, with a fallback for dialogs whose focused
+      child widgets otherwise swallow Escape.
+   */
+  virtual void rejectWhenEscapePressed( bool enable = true );
+
+  /** Sets the dialog's maximum width, overriding the default responsive ~50vw.
+
+   Wt4's WLength supports viewport units, e.g. `WLength(95, Wt::LengthUnit::ViewportWidth)`.  Pass
+   `WLength::Auto` to clear an override.  This is a width-only convenience around setMaximumSize()
+   that preserves any max height.  The scrollable body follows the dialog's width on its own (the
+   dialog layout gives it `max-width: 100%`), so only the height needs any help - see
+   #updateBodySizeForWindow.
+   */
+  void setMaxWidth( const Wt::WLength &width );
+
+  /** Like WDialog::setMaximumSize(), but also keeps the scrollable `.body` element's height in sync
+   (the base call only reaches the outer dialog and its inner layout).  Accepts viewport units.
+   */
+  virtual void setMaximumSize( const Wt::WLength &width, const Wt::WLength &height ) override;
+
+  /** Sets how much of the dialog is *not* the scrollable body - the title bar, the footer, and any
+   margins - so #updateBodySizeForWindow knows how much of the window is left for the body.
+
+   Defaults to 90 px, which is what the stock title bar plus footer take.  A dialog that hides the
+   title bar or has no footer buttons (typically the phone layouts) should reduce it.
+   */
+  void setBodyChromeHeight( int pixels );
+
+  /** Asks for the scrollable body to be this tall, rather than sizing to its content.
+
+   The request is clamped to what the browser window allows, and re-clamped when the window is
+   resized.  Pass a value <= 0 (the default) to size to content.
+   */
+  void setBodyPreferredHeight( double pixels );
+
+  /** Sizes the scrollable `.body` so the dialog cannot outgrow the browser window.
+
+   This arithmetic lives in C++ rather than in `SimpleDialog.css` because Wt 4 lays a dialog's
+   title/body/footer out with a flex layout, whose JavaScript rewrites the body's `max-height` to
+   `100%` on every reflow after copying the *inline* value onto the flex item that wraps it.  A
+   limit coming from a stylesheet is therefore discarded, while one set on the widget is honoured.
+   Without it a dialog with tall content grows until it hits the 95vh cap on `.simple-dialog` and
+   then has its overflow - including the footer buttons - clipped, with no scrollbar.
+
+   Called on construction and from InterSpec whenever the browser window changes size.  AuxWindow
+   needs no equivalent; it re-fits itself in JavaScript (`AuxWindowOnDomResize` in AuxWindow.cpp).
+   */
+  void updateBodySizeForWindow();
+
+  /** Force a dialog to be destroyed *now*, without emitting `finished()`.
+
+   The SimpleDialog counterpart of `AuxWindow::deleteAuxWindow()`, and the only correct way to tear a
+   dialog down from an owner's destructor: `done()`/`accept()`/`reject()` synchronously emit
+   `finished()`, and those handlers typically call back into the (half-destroyed) owner.  Safe to
+   call with a null `dialog`.
+
+   Normal, user-driven dismissal should keep going through the buttons/`done()`, which self-destruct
+   via `startDeleteSelf()`.
+   */
+  static void deleteSimpleDialog( SimpleDialog *dialog );
+
 protected:
+  /** Constructors are protected to enforce use of the SimpleDialog::make() factory,
+   which ensures proper Wt4 widget ownership via WApplication::addChild().
+  */
+  SimpleDialog();
+  SimpleDialog( const Wt::WString &title );
+  SimpleDialog( const Wt::WString &title, const Wt::WString &content );
+
   virtual void render( Wt::WFlags<Wt::RenderFlag> flags );
-  
+
   void init( const Wt::WString &title, const Wt::WString &content );
-  
+
 private:
   void startDeleteSelf();
   void deleteSelf();
@@ -117,6 +208,25 @@ protected:
    code.  So this variable allows us to override the default behavior.
    */
   bool m_multipleBringToFront;
+  
+  Wt::Signals::connection m_escapeConnection1;
+
+  /** The caption bars close "x", or null when the dialog has none.
+
+   Only created once #rejectWhenEscapePressed has been enabled: that call is the dialogs own
+   statement that it is safe to abandon without picking a button, and the "x" then shares the very
+   same reject() path as Escape.  Showing one unconditionally would give ~200 dialogs a dismissal
+   route their callers never wired up, since footer buttons run the callers handler while reject()
+   does not.
+   */
+  Wt::WText *m_closeIcon;
+
+private:
+  /** Height taken by the title bar, footer and margins; see #setBodyChromeHeight. */
+  int m_bodyChromeHeight;
+
+  /** Requested body height, or <= 0 to size to content; see #setBodyPreferredHeight. */
+  double m_bodyPreferredHeight;
 };//class SimpleDialog
 
 

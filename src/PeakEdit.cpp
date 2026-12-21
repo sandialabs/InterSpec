@@ -25,21 +25,22 @@
 
 #include <vector>
 #include <sstream>
+#include <algorithm>
 
-#include <Wt/WText>
-#include <Wt/WLabel>
-#include <Wt/WTable>
-#include <Wt/WServer>
-#include <Wt/WComboBox>
-#include <Wt/WCheckBox>
-#include <Wt/WLineEdit>
-#include <Wt/WPopupMenu>
-#include <Wt/WPushButton>
-#include <Wt/WSplitButton>
-#include <Wt/WApplication>
-#include <Wt/WSuggestionPopup>
-#include <Wt/WDoubleValidator>
-#include <Wt/WContainerWidget>
+#include <Wt/WText.h>
+#include <Wt/WLabel.h>
+#include <Wt/WTable.h>
+#include <Wt/WServer.h>
+#include <Wt/WComboBox.h>
+#include <Wt/WCheckBox.h>
+#include <Wt/WLineEdit.h>
+#include <Wt/WPopupMenu.h>
+#include <Wt/WPushButton.h>
+#include <Wt/WSplitButton.h>
+#include <Wt/WApplication.h>
+#include <Wt/WSuggestionPopup.h>
+#include <Wt/WDoubleValidator.h>
+#include <Wt/WContainerWidget.h>
 
 #include "SpecUtils/SpecFile.h"
 #include "SpecUtils/StringAlgo.h"
@@ -52,8 +53,10 @@
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/PeakFitLM.h"
 #include "InterSpec/PeakModel.h"
+#include "InterSpec/PeakFitDetPrefs.h"
 #include "InterSpec/HelpSystem.h"
 #include "InterSpec/ColorSelect.h"
+#include "InterSpec/WidgetUtils.h"
 #include "InterSpec/PeakFitUtils.h"
 #include "InterSpec/WarningWidget.h"
 #include "InterSpec/UserPreferences.h"
@@ -80,12 +83,76 @@ namespace
     assert( edit );
     return edit;
   }//PeakEdit *get_session_peak_editor()
-  
+
+
+  /** Whether two peaks have the same skew: type, and each of its parameters' value, uncertainty, and fit-for. */
+  bool same_skew( const PeakDef &lhs, const PeakDef &rhs )
+  {
+    if( lhs.skewType() != rhs.skewType() )
+      return false;
+
+    const size_t num_pars = PeakDef::num_skew_parameters( lhs.skewType() );
+    for( size_t i = 0; i < num_pars; ++i )
+    {
+      const PeakDef::CoefficientType ct = PeakDef::CoefficientType( PeakDef::SkewPar0 + i );
+      if( (lhs.coefficient( ct ) != rhs.coefficient( ct ))
+         || (lhs.uncertainty( ct ) != rhs.uncertainty( ct ))
+         || (lhs.fitFor( ct ) != rhs.fitFor( ct )) )
+      {
+        return false;
+      }
+    }//for( loop over skew parameters )
+
+    return true;
+  }//bool same_skew(...)
+
+
+  /** Gives `to` the skew of `from`: its type, and each skew parameter's value, uncertainty, and fit-for. */
+  void copy_skew( const PeakDef &from, PeakDef &to )
+  {
+    to.setSkewType( from.skewType() );
+    for( int i = PeakDef::SkewPar0; i <= PeakDef::SkewPar5; ++i )
+    {
+      const PeakDef::CoefficientType ct = PeakDef::CoefficientType( i );
+      to.set_coefficient( from.coefficient( ct ), ct );
+      to.set_uncertainty( from.uncertainty( ct ), ct );
+      to.setFitFor( ct, from.fitFor( ct ) );
+    }
+  }//void copy_skew(...)
+
+
+  /** Whether editing the skew of one peak of a ROI leaves `sibling_type`, the skew of another peak of the ROI, alone.
+
+   The fitter gives all the peaks of a ROI one skew: the highest #PeakDef::SkewType among them, starting from (and
+   with the fit-for flags of) the last peak of that type (see `skew_type_from_prev_peaks(...)` in PeakFitLM.cpp).  So
+   an edited skew goes to the whole ROI; otherwise the next refit would quietly replace it with a sibling's.
+
+   The one mix of skews a ROI refit keeps is PeakFitLM's VoigtPlusBortel exception: VoigtPlusBortel peaks (x-rays,
+   each with its own Lorentzian width) among GaussPlusBortel peaks.  (Whole-spectrum fits also allow it among Bortel
+   peaks, but VoigtPlusBortel is the higher type, so a ROI refit makes such a ROI all VoigtPlusBortel.)
+
+   @param edited_type The skew type the edited peak now has.
+   @param sibling_type The skew type of the other peak.
+   @param siblings_max_type The highest skew type among the other peaks of the ROI.
+   */
+  bool sibling_keeps_own_skew( const PeakDef::SkewType edited_type,
+                               const PeakDef::SkewType sibling_type,
+                               const PeakDef::SkewType siblings_max_type )
+  {
+    if( edited_type == PeakDef::SkewType::GaussPlusBortel )
+      return (sibling_type == PeakDef::SkewType::VoigtPlusBortel);
+
+    if( edited_type == PeakDef::SkewType::VoigtPlusBortel )
+      return (siblings_max_type == PeakDef::SkewType::GaussPlusBortel);
+
+    return false;
+  }//bool sibling_keeps_own_skew(...)
+
 }//namespace
 
 
 PeakEditWindow::PeakEditWindow( const double energy,
-                                PeakModel *peakmodel,
+                                std::shared_ptr<PeakModel> peakmodel,
                                 InterSpec *viewer )
   : AuxWindow( WString::tr("window-title-peak-editor"), AuxWindowProperties::PhoneNotFullScreen | AuxWindowProperties::DisableCollapse  )
 {
@@ -95,13 +162,16 @@ PeakEditWindow::PeakEditWindow( const double energy,
   
   AuxWindow::addHelpInFooter( footer(), "peak-editor" );
   
-  m_edit = new PeakEdit( energy, peakmodel, viewer, this );
+  m_edit = contents()->addNew<PeakEdit>( energy, peakmodel, viewer, this );
   rejectWhenEscapePressed();
-  
+
   if( viewer->isPhone() )
   {
     setMaximumSize( WLength::Auto, viewer->renderedHeight()-25 );
-    contents()->setOverflow( WContainerWidget::OverflowAuto, Wt::Vertical );
+    contents()->setOverflow( Wt::Overflow::Auto, Wt::Orientation::Vertical );
+    // On narrow phones the footer buttons wrap to a second row (see PeakEdit.css); let the
+    //  footer size to its content instead of AuxWindow's fixed 45px, which would clip that row.
+    footer()->setHeight( WLength::Auto );
   }else
   {
     resizeToFitOnScreen();
@@ -135,6 +205,8 @@ PeakDef::CoefficientType PeakEdit::row_to_peak_coef_type( const PeakEdit::PeakPa
     case PeakPars::SkewPar1:       return PeakDef::CoefficientType::SkewPar1;
     case PeakPars::SkewPar2:      return PeakDef::CoefficientType::SkewPar2;
     case PeakPars::SkewPar3:      return PeakDef::CoefficientType::SkewPar3;
+    case PeakPars::SkewPar4:      return PeakDef::CoefficientType::SkewPar4;
+    case PeakPars::SkewPar5:      return PeakDef::CoefficientType::SkewPar5;
     case PeakPars::Chi2DOF:          return PeakDef::CoefficientType::Chi2DOF;
     case PeakPars::SigmaDrfPredicted:
     case PeakPars::RangeStartEnergy:
@@ -156,10 +228,10 @@ PeakDef::CoefficientType PeakEdit::row_to_peak_coef_type( const PeakEdit::PeakPa
 
 
 PeakEdit::PeakEdit( const double energy,
-                    PeakModel *peakmodel,
+                    std::shared_ptr<PeakModel> peakmodel,
                     InterSpec *viewer,
                     AuxWindow *aux )
-  : WContainerWidget( aux->contents() ),
+  : WContainerWidget(),
     m_energy( energy ),
     m_peakModel( peakmodel ),
     m_viewer( viewer ),
@@ -209,6 +281,8 @@ Wt::WString PeakEdit::rowLabel( const PeakPars t )
     case PeakEdit::SkewPar1:          return WString::tr("pe-label-skew1");
     case PeakEdit::SkewPar2:          return WString::tr("pe-label-skew2");
     case PeakEdit::SkewPar3:          return WString::tr("pe-label-skew3");
+    case PeakEdit::SkewPar4:          return WString::tr("pe-label-skew4");
+    case PeakEdit::SkewPar5:          return WString::tr("pe-label-skew5");
     case PeakEdit::OffsetPolynomial0: return WString::tr("pe-label-cont-p0");
     case PeakEdit::OffsetPolynomial1: return WString::tr("pe-label-cont-p1");
     case PeakEdit::OffsetPolynomial2: return WString::tr("pe-label-cont-p2");
@@ -236,14 +310,14 @@ void PeakEdit::init()
   if( m_viewer )
     m_viewer->useMessageResourceBundle( "PeakEdit" );
   
-  m_valueTable = new WTable( this );
-  m_valueTable->setHeaderCount( 1, Horizontal );
+  m_valueTable = addNew<WTable>();
+  m_valueTable->setHeaderCount( 1, Wt::Orientation::Horizontal );
   m_valueTable->addStyleClass( "PeakEditTable" );
-  
-  WLabel *label = new WLabel( WString::tr("pe-parameter"), m_valueTable->elementAt(0,0) );
-  label = new WLabel( WString::tr("pe-value"), m_valueTable->elementAt(0,1) );
-  label = new WLabel( WString::tr("pe-uncertainty"), m_valueTable->elementAt(0,2) );
-  label = new WLabel( WString::tr("Fit"), m_valueTable->elementAt(0,3) );
+
+  WLabel *label = m_valueTable->elementAt(0,0)->addNew<WLabel>( WString::tr("pe-parameter") );
+  label = m_valueTable->elementAt(0,1)->addNew<WLabel>( WString::tr("pe-value") );
+  label = m_valueTable->elementAt(0,2)->addNew<WLabel>( WString::tr("pe-uncertainty") );
+  label = m_valueTable->elementAt(0,3)->addNew<WLabel>( WString::tr("Fit") );
   
   for( PeakPars t = PeakPars(0); t < NumPeakPars; t = PeakPars(t+1) )
   {
@@ -258,13 +332,11 @@ void PeakEdit::init()
      continue;
    }//if( t == PeakEdit::PeakColor )
     
-    label = new WLabel( rowLabel(t), m_valueTable->elementAt(t+1,0) );
-    m_values[t] = new WLineEdit( m_valueTable->elementAt(t+1,1) );
-    m_uncertainties[t] = new WLineEdit( m_valueTable->elementAt(t+1,2) );
+    label = m_valueTable->elementAt(t+1,0)->addNew<WLabel>( rowLabel(t) );
+    m_values[t] = m_valueTable->elementAt(t+1,1)->addNew<WLineEdit>();
+    m_uncertainties[t] = m_valueTable->elementAt(t+1,2)->addNew<WLineEdit>();
     
-    m_values[t]->setAttributeValue( "ondragstart", "return false" );
     label->setBuddy( m_values[t] );
-    m_uncertainties[t]->setAttributeValue( "ondragstart", "return false" );
 #if( BUILD_AS_OSX_APP || IOS )
     m_values[t]->setAttributeValue( "autocorrect", "off" );
     m_values[t]->setAttributeValue( "spellcheck", "off" );
@@ -278,10 +350,11 @@ void PeakEdit::init()
       case PeakEdit::Mean: case PeakEdit::Sigma: case PeakEdit::GaussAmplitude:
       case PeakEdit::SkewPar0: case PeakEdit::SkewPar1:
       case PeakEdit::SkewPar2: case PeakEdit::SkewPar3:
+      case PeakEdit::SkewPar4: case PeakEdit::SkewPar5:
       case PeakEdit::OffsetPolynomial0:
       case PeakEdit::OffsetPolynomial1: case PeakEdit::OffsetPolynomial2:
       case PeakEdit::OffsetPolynomial3: case PeakEdit::OffsetPolynomial4:
-        m_fitFors[t] = new WCheckBox( m_valueTable->elementAt(t+1,3) );
+        m_fitFors[t] = m_valueTable->elementAt(t+1,3)->addNew<WCheckBox>();
       break;
       
       case PeakEdit::RangeStartEnergy: case PeakEdit::RangeEndEnergy:
@@ -318,6 +391,7 @@ void PeakEdit::init()
       break;
       case PeakEdit::SkewPar0:   case PeakEdit::SkewPar1:
       case PeakEdit::SkewPar2: case PeakEdit::SkewPar3:
+      case PeakEdit::SkewPar4: case PeakEdit::SkewPar5:
       case PeakEdit::OffsetPolynomial0: case PeakEdit::OffsetPolynomial1:
       case PeakEdit::OffsetPolynomial2: case PeakEdit::OffsetPolynomial3:
       case PeakEdit::OffsetPolynomial4:
@@ -343,6 +417,7 @@ void PeakEdit::init()
       case PeakEdit::Sigma: case PeakEdit::GaussAmplitude:
       case PeakEdit::SkewPar0: case PeakEdit::SkewPar1:
       case PeakEdit::SkewPar2: case PeakEdit::SkewPar3:
+      case PeakEdit::SkewPar4: case PeakEdit::SkewPar5:
       case PeakEdit::PeakPars::SigmaDrfPredicted:
       case PeakPars::SetContinuumToLinear:
       case PeakEdit::NumPeakPars:
@@ -362,27 +437,27 @@ void PeakEdit::init()
       break;
     }//case( t )
     
-    WDoubleValidator *validator = new WDoubleValidator( m_values[t] );
+    auto validator = std::make_shared<WDoubleValidator>();
     m_values[t]->setValidator( validator );
     m_values[t]->addStyleClass( "numberValidator"); //used to detect mobile keyboard
-    validator = new WDoubleValidator( m_uncertainties[t] );
+    validator = std::make_shared<WDoubleValidator>();
     m_uncertainties[t]->setValidator( validator );
     m_uncertainties[t]->addStyleClass( "numberValidator"); //used to detect mobile keyboard
 //    m_values[t]->changed().connect( boost::bind( &PeakEdit::checkIfDirty, this, t, false ) );
 //    m_uncertainties[t]->changed().connect( boost::bind( &PeakEdit::checkIfDirty, this, t, true ) );
     m_values[t]->textInput()
-            .connect( boost::bind( &PeakEdit::checkIfDirty, this, t, false ) );
+            .connect( this, [this, t](){ checkIfDirty( t, false ); } );
     m_values[t]->enterPressed()
-            .connect( boost::bind( &PeakEdit::checkIfDirty, this, t, false ) );
+            .connect( this, [this, t](){ checkIfDirty( t, false ); } );
     m_uncertainties[t]->textInput()
-            .connect( boost::bind( &PeakEdit::checkIfDirty, this, t, true ) );
+            .connect( this, [this, t](){ checkIfDirty( t, true ); } );
     m_uncertainties[t]->enterPressed()
-            .connect( boost::bind( &PeakEdit::checkIfDirty, this, t, true ) );
-    
+            .connect( this, [this, t](){ checkIfDirty( t, true ); } );
+
     if( m_fitFors[t] )
     {
-      m_fitFors[t]->checked().connect( boost::bind( &PeakEdit::fitTypeChanged, this, t ) );
-      m_fitFors[t]->unChecked().connect( boost::bind( &PeakEdit::fitTypeChanged, this, t ) );
+      m_fitFors[t]->checked().connect( this, [this, t](){ fitTypeChanged( t ); } );
+      m_fitFors[t]->unChecked().connect( this, [this, t](){ fitTypeChanged( t ); } );
     }//if( m_fitFors[t] )
   }//for(...)
 
@@ -391,41 +466,49 @@ void PeakEdit::init()
   
   row = m_valueTable->rowAt( PeakEdit::PeakPars::SigmaDrfPredicted + 1 );
   row->elementAt(0)->setColumnSpan(4);
-  m_drfFwhm = new WText( "", row->elementAt(0) );
+  m_drfFwhm = row->elementAt(0)->addNew<WText>( "" );
   m_drfFwhm->addStyleClass( "PeakEditDrfFwhm" );
+  m_drfFwhm->addStyleClass( "SelectableTxt" );
   row->setHidden( true );
   
   // When the detector changed/modified signal is emitted, the DRF for the foreground
   //  may not be updated yet, so we will delay until after current event loop
-  auto drfUpdateWorker = wApp->bind( boost::bind(&PeakEdit::updateDrfFwhmTxt, this) );
-  auto drfUpdater = [drfUpdateWorker](){
-    WServer::instance()->schedule(100, wApp->sessionId(), [drfUpdateWorker](){
-      drfUpdateWorker();
+  //  Wt4: we live in a transient PeakEditWindow, which the user can close inside those 100 ms.
+  //  `WServer::schedule` only guarantees the *session* is still around, so re-resolve this widget by
+  //  DOM id rather than capturing a raw `this` (an observing_ptr would race
+  //  `observable::observers_` when the std::function is copied to the io-service thread).
+  const std::string sessionId = wApp->sessionId();
+  const WidgetUtils::WidgetHandle self( this );
+  auto drfUpdater = [sessionId, self](){
+    WServer::instance()->schedule( std::chrono::milliseconds(100), sessionId, [self](){
+      PeakEdit * const editor = self.resolve_as<PeakEdit>();
+      if( !editor )
+        return;
+      editor->updateDrfFwhmTxt();
       wApp->triggerUpdate();
     });
   };
-  m_viewer->detectorChanged().connect( std::bind(drfUpdater) );
-  m_viewer->detectorModified().connect( std::bind(drfUpdater) );
+  m_viewer->detectorChanged().connect( this, drfUpdater );
+  m_viewer->detectorModified().connect( this, drfUpdater );
   
   
   row = m_valueTable->rowAt( PeakEdit::PeakPars::SetContinuumToLinear + 1 );
   row->elementAt(0)->setColumnSpan(4);
-  m_resetLinearContinuum = new WPushButton( WString::tr("pe-btn-cont-to-linear"), row->elementAt(0) );
+  m_resetLinearContinuum = row->elementAt(0)->addNew<WPushButton>( WString::tr("pe-btn-cont-to-linear") );
   m_resetLinearContinuum->setToolTip( WString::tr("pe-tt-btn-cont-to-linear") );
   m_resetLinearContinuum->addStyleClass( "LightButton PeakEditEstLinCont" );
   const bool showToolTips = UserPreferences::preferenceValue<bool>( "ShowTooltips", m_viewer );
   HelpSystem::attachToolTipOn( m_resetLinearContinuum, WString::tr("pe-tt-btn-cont-to-linear"),
-                              showToolTips, HelpSystem::ToolTipPosition::Right );
+                              showToolTips );
   row->setHidden( true );
-  m_resetLinearContinuum->clicked().connect( boost::bind( &PeakEdit::estimateLinearContinuumFromData, this ) );
+  m_resetLinearContinuum->clicked().connect( this, [this](){ estimateLinearContinuumFromData(); } );
   
   
   row = m_valueTable->rowAt( PeakEdit::NumPeakPars+1 );
-  label = new WLabel( WString::tr("Nuclide"), row->elementAt(0) );
+  label = row->elementAt(0)->addNew<WLabel>( WString::tr("Nuclide") );
   row->elementAt(1)->setColumnSpan(2);
-  m_nuclide = new WLineEdit( row->elementAt(1) );
+  m_nuclide = row->elementAt(1)->addNew<WLineEdit>();
   
-  m_nuclide->setAttributeValue( "ondragstart", "return false" );
 #if( BUILD_AS_OSX_APP || IOS )
   m_nuclide->setAttributeValue( "autocorrect", "off" );
   m_nuclide->setAttributeValue( "spellcheck", "off" );
@@ -435,23 +518,23 @@ void PeakEdit::init()
   PhotopeakDelegate::EditWidget::replacerJs( replacerJs );
   PhotopeakDelegate::EditWidget::nuclideNameMatcherJs( matcherJs );
     
-  m_suggestions = new WSuggestionPopup( matcherJs, replacerJs );
+  m_suggestions = addChild( std::make_unique<WSuggestionPopup>( matcherJs, replacerJs ) );
 #if( WT_VERSION < 0x3070000 ) //I'm not sure what version of Wt "wtNoReparent" went away.
   m_suggestions->setJavaScriptMember("wtNoReparent", "true");
 #endif
   
   m_suggestions->addStyleClass( "nuclide-suggest" );
-  m_suggestions->forEdit( m_nuclide, WSuggestionPopup::Editing | WSuggestionPopup::DropDownIcon );
+  m_suggestions->forEdit( m_nuclide, PopupTrigger::Editing | PopupTrigger::DropDownIcon );
 
   
 //  std::shared_ptr<const PeakDef> dummypeak;
 //  m_filterModel = new PeakIsotopeNameFilterModel( dummypeak, this );
-  m_filterModel = new IsotopeNameFilterModel( this );
+  m_filterModel = std::make_shared<IsotopeNameFilterModel>();
   m_filterModel->filter( "" );
   m_suggestions->setFilterLength( -1 );
   m_suggestions->setModel( m_filterModel );
-//  m_suggestions->filterModel().connect( m_filterModel, &PeakIsotopeNameFilterModel::filter );
-  m_suggestions->filterModel().connect( m_filterModel, &IsotopeNameFilterModel::filter );
+//  m_suggestions->filterModel().connect( m_filterModel.get(), &PeakIsotopeNameFilterModel::filter );
+  m_suggestions->filterModel().connect( m_filterModel.get(), &IsotopeNameFilterModel::filter );
   
   IsotopeNameFilterModel::setQuickTypeFixHackjs( m_suggestions );
   IsotopeNameFilterModel::setEnterKeyMatchFixJs( m_suggestions, m_nuclide );
@@ -460,57 +543,54 @@ void PeakEdit::init()
   m_nuclide->blurred().connect( this, &PeakEdit::isotopeChanged );
   
   row = m_valueTable->rowAt( PeakEdit::NumPeakPars+2 );
-  label = new WLabel( WString::tr("Photopeak"), row->elementAt(0) );
+  label = row->elementAt(0)->addNew<WLabel>( WString::tr("Photopeak") );
   row->elementAt(1)->setColumnSpan(2);
-  m_photoPeakEnergy = new WComboBox( row->elementAt(1) );
-  m_photoPeakEnergy->setWidth( WLength(13.5,WLength::FontEm) );
+  m_photoPeakEnergy = row->elementAt(1)->addNew<WComboBox>();
+  m_photoPeakEnergy->setWidth( WLength(13.5,WLength::Unit::FontEm) );
   m_photoPeakEnergy->activated().connect( this, &PeakEdit::transitionChanged );
   
   row = m_valueTable->rowAt( PeakEdit::NumPeakPars+3 );
-  label = new WLabel( WString::tr("pe-label"), row->elementAt(0) );
+  label = row->elementAt(0)->addNew<WLabel>( WString::tr("pe-label") );
   row->elementAt(1)->setColumnSpan(2);
-  m_userLabel = new WLineEdit( row->elementAt(1) );
+  m_userLabel = row->elementAt(1)->addNew<WLineEdit>();
   
-  m_userLabel->setAttributeValue( "ondragstart", "return false" );
 #if( BUILD_AS_OSX_APP || IOS )
   m_userLabel->setAttributeValue( "autocorrect", "off" );
   m_userLabel->setAttributeValue( "spellcheck", "off" );
 #endif
   
-  m_userLabel->setWidth( WLength(100,WLength::Percentage) );
-  m_userLabel->blurred()
-              .connect( boost::bind( &PeakEdit::checkIfUserLabelDirty, this ) );
-  m_userLabel->enterPressed()
-              .connect( boost::bind( &PeakEdit::checkIfUserLabelDirty, this ) );
-  m_userLabel->textInput().connect( boost::bind( &PeakEdit::checkIfUserLabelDirty, this ) );
+  m_userLabel->setWidth( WLength(100,WLength::Unit::Percentage) );
+  m_userLabel->blurred().connect( this, [this](){ checkIfUserLabelDirty(); } );
+  m_userLabel->enterPressed().connect( this, [this](){ checkIfUserLabelDirty(); } );
+  m_userLabel->textInput().connect( this, [this](){ checkIfUserLabelDirty(); } );
   
   row = m_valueTable->rowAt( PeakEdit::NumPeakPars+4 );
-  label = new WLabel( WString::tr("pe-label-peak-color"), row->elementAt(0) );
+  label = row->elementAt(0)->addNew<WLabel>( WString::tr("pe-label-peak-color") );
   row->elementAt(1)->setColumnSpan(1);
-  m_color = new ColorSelect( ColorSelect::AllowNoColor, row->elementAt(1) );
-  m_color->cssColorChanged().connect( boost::bind( &PeakEdit::checkIfColorDirty, this ) );
+  m_color = row->elementAt(1)->addNew<ColorSelect>( ColorSelect::AllowNoColor );
+  m_color->cssColorChanged().connect( this, [this](){ checkIfColorDirty(); } );
   row->elementAt(2)->setColumnSpan(2);
-  m_applyColorForAllNuc = new WCheckBox( "dummy", row->elementAt(2) ); //"dummy" is needed or else later custom labels wont render; Wt bug?
+  m_applyColorForAllNuc = row->elementAt(2)->addNew<WCheckBox>( "dummy" ); //"dummy" is needed or else later custom labels wont render; Wt bug?
   m_applyColorForAllNuc->setHidden( true );
   m_applyColorForAllNuc->setUnChecked();
-  m_applyColorForAllNuc->checked().connect( boost::bind( &PeakEdit::checkIfColorDirty, this ) );
-  m_applyColorForAllNuc->unChecked().connect( boost::bind( &PeakEdit::checkIfColorDirty, this ) );
+  m_applyColorForAllNuc->checked().connect( this, [this](){ checkIfColorDirty(); } );
+  m_applyColorForAllNuc->unChecked().connect( this, [this](){ checkIfColorDirty(); } );
   
   
   row = m_valueTable->rowAt( PeakEdit::NumPeakPars+5 );
-  label = new WLabel( WString::tr("pe-peak-type"), row->elementAt(0) );
+  label = row->elementAt(0)->addNew<WLabel>( WString::tr("pe-peak-type") );
   row->elementAt(1)->setColumnSpan(2);
-  
-  m_peakType = new WComboBox( row->elementAt(1) );
+
+  m_peakType = row->elementAt(1)->addNew<WComboBox>();
   m_peakType->addItem( WString::tr("pe-peak-model-gaussian") );    //PeakDef::GaussianDefined
   m_peakType->addItem( WString::tr("pe-peak-model-data") ); //PeakDef::DataDefined
   m_peakType->activated().connect( this, &PeakEdit::peakTypeChanged );
 //
 
   row = m_valueTable->rowAt( PeakEdit::NumPeakPars+6 );
-  label = new WLabel( WString::tr("Continuum"), row->elementAt(0) );
+  label = row->elementAt(0)->addNew<WLabel>( WString::tr("Continuum") );
   row->elementAt(1)->setColumnSpan(2);
-  m_continuumType = new WComboBox( row->elementAt(1) );
+  m_continuumType = row->elementAt(1)->addNew<WComboBox>();
   m_continuumType->activated().connect( this, &PeakEdit::contnuumTypeChanged );
   
   for( PeakContinuum::OffsetType t = PeakContinuum::OffsetType(0);
@@ -520,15 +600,18 @@ void PeakEdit::init()
   }//for( loop over PeakContinuum::OffsetType )
 
   row = m_valueTable->rowAt( PeakEdit::NumPeakPars+7 );
-  label = new WLabel( WString::tr("pe-skew-type"), row->elementAt(0) );
+  label = row->elementAt(0)->addNew<WLabel>( WString::tr("pe-skew-type") );
   row->elementAt(1)->setColumnSpan(2);
-  m_skewType = new WComboBox( row->elementAt(1) );
+  m_skewType = row->elementAt(1)->addNew<WComboBox>();
   m_skewType->activated().connect( this, &PeakEdit::skewTypeChanged );
   
-  static_assert( PeakDef::DoubleBortel > PeakDef::ExpGaussExp, "SkewType ordering changed DoubleBortel should be largest" );
-  static_assert( PeakDef::DoubleBortel > PeakDef::CrystalBall, "SkewType ordering changed DoubleBortel should be largest" );
-  static_assert( PeakDef::DoubleBortel > PeakDef::GaussExp, "SkewType ordering changed DoubleBortel should be largest" );
-  static_assert( PeakDef::DoubleBortel > PeakDef::Bortel, "SkewType ordering changed DoubleBortel should be largest" );
+  static_assert( PeakDef::GadrasCZT > PeakDef::ExpGaussExp, "SkewType ordering changed - GadrasCZT should be largest valid type" );
+  static_assert( PeakDef::GadrasCZT > PeakDef::CrystalBall, "SkewType ordering changed - GadrasCZT should be largest valid type" );
+  static_assert( PeakDef::GadrasCZT > PeakDef::GaussExp, "SkewType ordering changed - GadrasCZT should be largest valid type" );
+  static_assert( PeakDef::GadrasCZT > PeakDef::Bortel, "SkewType ordering changed - GadrasCZT should be largest valid type" );
+  static_assert( PeakDef::GadrasCZT > PeakDef::DoubleBortel, "SkewType ordering changed - GadrasCZT should be largest valid type" );
+  static_assert( PeakDef::GadrasCZT > PeakDef::GadrasGeneric, "SkewType ordering changed - GadrasCZT should be largest valid type" );
+  static_assert( PeakDef::NumSkewType > PeakDef::GadrasCZT, "SkewType ordering changed - NumSkewType should be largest" );
   static_assert( PeakDef::NumSkewType > PeakDef::DoubleBortel, "SkewType ordering changed - NumSkewType should be largest" );
   static_assert( PeakDef::NumSkewType > PeakDef::DoubleSidedCrystalBall, "SkewType ordering changed - NumSkewType should be largest" );
   static_assert( PeakDef::NumSkewType > PeakDef::VoigtPlusBortel, "SkewType ordering changed - NumSkewType should be largest" );
@@ -542,35 +625,38 @@ void PeakEdit::init()
   
   row = m_valueTable->rowAt( PeakEdit::NumPeakPars+8 );
   row->elementAt(0)->setColumnSpan(4);
-  m_otherPeaksDiv = new WContainerWidget( row->elementAt(0) );
+  m_otherPeaksDiv = row->elementAt(0)->addNew<WContainerWidget>();
   m_otherPeaksDiv->addStyleClass( "PeakEditOtherPeaks" );
-  m_otherPeakTxt = new WText( m_otherPeaksDiv );
-  
-  m_prevPeakInRoi = new WPushButton( m_otherPeaksDiv );
+  m_otherPeakTxt = m_otherPeaksDiv->addNew<WText>();
+
+  m_prevPeakInRoi = m_otherPeaksDiv->addNew<WPushButton>();
   m_prevPeakInRoi->setStyleClass( "PeakEditPreviousPeak" );
-  m_prevPeakInRoi->clicked().connect( boost::bind( &PeakEdit::changeToNextPeakInRoi, this, true ) );
-  
-  m_nextPeakInRoi = new WPushButton( m_otherPeaksDiv );
+  m_prevPeakInRoi->clicked().connect( this, [this](){ changeToNextPeakInRoi( true ); } );
+
+  m_nextPeakInRoi = m_otherPeaksDiv->addNew<WPushButton>();
   m_nextPeakInRoi->setStyleClass( "PeakEditNextPeak" );
-  m_nextPeakInRoi->clicked().connect( boost::bind( &PeakEdit::changeToNextPeakInRoi, this, false ) );
+  m_nextPeakInRoi->clicked().connect( this, [this](){ changeToNextPeakInRoi( false ); } );
   
   
   
   
-  m_cancel = m_aux->addCloseButtonToFooter( WString::tr("Cancel"), false, m_footer );
-  m_refit  = new WSplitButton( WString::tr("pe-btn-refit"), m_footer );
-  m_apply  = new WPushButton( WString::tr("Apply"),  m_footer );
-  m_accept = new WPushButton( WString::tr("Accept"), m_footer );
+  m_cancel = m_aux->addCloseButtonToFooter( WString::tr("Cancel"), WidgetUtils::ButtonRole::Dismiss, m_footer );
+  m_refit  = m_footer->addNew<WSplitButton>( WString::tr("pe-btn-refit") );
+  m_apply  = m_footer->addNew<WPushButton>( WString::tr("Apply") );
+  WidgetUtils::applyButtonRole( m_apply, WidgetUtils::ButtonRole::Neutral );
+  m_accept = m_footer->addNew<WPushButton>( WString::tr("Accept") );
+  WidgetUtils::applyButtonRole( m_accept, WidgetUtils::ButtonRole::Affirm );
   //if( m_viewer && !m_viewer->isMobile() )
   //  m_accept->setIcon( "InterSpec_resources/images/accept.png" );
-  
+
   //Add class to give padding on left side (or modify current style class)
-  
-  WPushButton *deleteButton = new WPushButton( WString::tr("Delete"), m_footer );
+
+  WPushButton *deleteButton = m_footer->addNew<WPushButton>( WString::tr("Delete") );
+  WidgetUtils::applyButtonRole( deleteButton, WidgetUtils::ButtonRole::Destructive );
 //  deleteButton->setFloatSide( Wt::Right );
   
   m_cancel->clicked().connect( this, &PeakEdit::cancel );
-  m_refit->actionButton()->clicked().connect( boost::bind( &PeakEdit::refit, this, RefitOption::Normal ) );
+  m_refit->actionButton()->clicked().connect( this, [this](){ refit( RefitOption::Normal ); } );
   m_apply->clicked().connect(  this, &PeakEdit::apply  );
   m_accept->clicked().connect( this, &PeakEdit::accept );
   deleteButton->clicked().connect( this, &PeakEdit::deletePeak );
@@ -584,32 +670,35 @@ void PeakEdit::init()
   // Add ROI refit options to `m_refit`.
   if( m_viewer->isMobile() )
   {
-    WPopupMenu *menu = new WPopupMenu();
-    
+    auto menuOwner = std::make_unique<WPopupMenu>();
+    WPopupMenu *menu = menuOwner.get();
+
     WMenuItem *item = menu->addItem( Wt::WString::tr("pe-btn-refit-roi-standard") );
-    item->triggered().connect( boost::bind( &PeakEdit::refit, this, RefitOption::Normal ) );
+    item->triggered().connect( this, [this](){ refit( RefitOption::Normal ); } );
     item = menu->addItem( Wt::WString::tr("pe-btn-refit-roi-independent") );
-    item->triggered().connect( boost::bind( &PeakEdit::refit, this, RefitOption::RoiIndependentFwhms ) );
+    item->triggered().connect( this, [this](){ refit( RefitOption::RoiIndependentFwhms ); } );
     item = menu->addItem( Wt::WString::tr("pe-btn-refit-roi-fine") );
-    item->triggered().connect( boost::bind( &PeakEdit::refit, this, RefitOption::RoiSmallRefinement ) );
+    item->triggered().connect( this, [this](){ refit( RefitOption::RoiSmallRefinement ); } );
     item = menu->addItem( Wt::WString::tr("pe-btn-refit-roi-independent-fine") );
-    item->triggered().connect( boost::bind( &PeakEdit::refit, this, RefitOption::RoiSmallRefinementIndependentFwhm ) );
-    
-    m_refit->setMenu( menu );
+    item->triggered().connect( this, [this](){ refit( RefitOption::RoiSmallRefinementIndependentFwhm ); } );
+
+    m_refit->setMenu( std::move(menuOwner) );
   }else
   {
-    PopupDivMenu *menu = new PopupDivMenu( nullptr, PopupDivMenu::MenuType::TransientMenu);
-    
+    auto menuOwner = std::make_unique<PopupDivMenu>();
+    PopupDivMenu *menu = menuOwner.get();
+
     PopupDivMenuItem *item = menu->addMenuItem( Wt::WString::tr("pe-btn-refit-roi-standard") );
-    item->triggered().connect( boost::bind( &PeakEdit::refit, this, RefitOption::Normal ) );
+    item->triggered().connect( this, [this](){ refit( RefitOption::Normal ); } );
     item = menu->addMenuItem( Wt::WString::tr("pe-btn-refit-roi-independent") );
-    item->triggered().connect( boost::bind( &PeakEdit::refit, this, RefitOption::RoiIndependentFwhms ) );
+    item->triggered().connect( this, [this](){ refit( RefitOption::RoiIndependentFwhms ); } );
     item = menu->addMenuItem( Wt::WString::tr("pe-btn-refit-roi-fine") );
-    item->triggered().connect( boost::bind( &PeakEdit::refit, this, RefitOption::RoiSmallRefinement ) );
+    item->triggered().connect( this, [this](){ refit( RefitOption::RoiSmallRefinement ); } );
     item = menu->addMenuItem( Wt::WString::tr("pe-btn-refit-roi-independent-fine") );
-    item->triggered().connect( boost::bind( &PeakEdit::refit, this, RefitOption::RoiSmallRefinementIndependentFwhm ) );
-    
-    m_refit->setMenu( menu );
+    item->triggered().connect( this, [this](){ refit( RefitOption::RoiSmallRefinementIndependentFwhm ); } );
+
+    // WSplitButton::setMenu takes unique_ptr<WPopupMenu> - button owns the menu
+    m_refit->setMenu( std::move(menuOwner) );
   }//if( mobile ) / else
   
   if( m_refit->dropDownButton() )
@@ -619,8 +708,7 @@ void PeakEdit::init()
 
 PeakEdit::~PeakEdit()
 {
-  if( m_suggestions )
-    delete m_suggestions;
+  // m_suggestions is owned by addChild(), no explicit delete needed
 }//~PeakEdit()
 
 
@@ -628,19 +716,19 @@ void PeakEdit::validateMeanOrRoiChange()
 {
   try
   {
-    if( m_values[Mean]->validate() != WValidator::Valid )
+    if( m_values[Mean]->validate() != Wt::ValidationState::Valid )
     {
       passMessage( "Invalid mean value - must be numeric.", WarningWidget::WarningMsgHigh );
       throw runtime_error( "" );
     }
     
-    if( m_values[RangeStartEnergy]->validate() != WValidator::Valid )
+    if( m_values[RangeStartEnergy]->validate() != Wt::ValidationState::Valid )
     {
       passMessage( "Invalid ROI start value - must be numeric.", WarningWidget::WarningMsgHigh );
       throw runtime_error( "" );
     }
     
-    if( m_values[Mean]->validate() != WValidator::Valid )
+    if( m_values[Mean]->validate() != Wt::ValidationState::Valid )
     {
       passMessage( "Invalid ROI end value - must be numeric.", WarningWidget::WarningMsgHigh );
       throw runtime_error( "" );
@@ -1016,6 +1104,7 @@ void PeakEdit::refreshPeakInfo()
       case PeakPars::Mean: case PeakPars::Sigma: case PeakPars::GaussAmplitude:
       case PeakPars::SkewPar0: case PeakPars::SkewPar1:
       case PeakEdit::SkewPar2: case PeakEdit::SkewPar3:
+      case PeakEdit::SkewPar4: case PeakEdit::SkewPar5:
       case PeakPars::Chi2DOF:
       {
         const PeakDef::CoefficientType ct = row_to_peak_coef_type( t );
@@ -1096,6 +1185,8 @@ void PeakEdit::refreshPeakInfo()
       case PeakEdit::SkewPar1:
       case PeakEdit::SkewPar2:
       case PeakEdit::SkewPar3:
+      case PeakEdit::SkewPar4:
+      case PeakEdit::SkewPar5:
       {
         const int i = t - PeakEdit::PeakPars::SkewPar0;
         const PeakDef::CoefficientType ct = row_to_peak_coef_type( t );
@@ -1115,7 +1206,7 @@ void PeakEdit::refreshPeakInfo()
           }
           
           m_values[t]->setHidden( false );
-          auto validator = dynamic_cast<WDoubleValidator *>( m_values[t]->validator() );
+          auto validator = std::dynamic_pointer_cast<WDoubleValidator>( m_values[t]->validator() ).get();
           assert( validator );
           if( validator )
             validator->setRange( lower, upper );
@@ -1148,6 +1239,16 @@ void PeakEdit::refreshPeakInfo()
           case PeakContinuum::FlatStep:   case PeakContinuum::LinearStep:
           case PeakContinuum::BiLinearStep:
             hide = (coefnum >= (2 + (type - PeakContinuum::FlatStep)));
+            break;
+
+          case PeakContinuum::FlatStepCDF:
+            hide = (coefnum >= 2);
+            break;
+          case PeakContinuum::LinearStepCDF:
+            hide = (coefnum >= 3);
+            break;
+          case PeakContinuum::BiLinearStepCDF:
+            hide = (coefnum >= 4);
             break;
         }//switch( type )
         
@@ -1237,6 +1338,7 @@ void PeakEdit::refreshPeakInfo()
         case PeakPars::Mean: case PeakPars::Sigma: case PeakPars::GaussAmplitude:
         case PeakPars::SkewPar0: case PeakPars::SkewPar1:
         case PeakPars::SkewPar2: case PeakPars::SkewPar3:
+        case PeakPars::SkewPar4: case PeakPars::SkewPar5:
         case PeakPars::Chi2DOF:
         {
           const PeakDef::CoefficientType ct = row_to_peak_coef_type( t );
@@ -1273,6 +1375,7 @@ void PeakEdit::refreshPeakInfo()
       case PeakPars::Mean: case PeakPars::Sigma: case PeakPars::GaussAmplitude:
       case PeakPars::SkewPar0: case PeakPars::SkewPar1:
       case PeakPars::SkewPar2: case PeakPars::SkewPar3:
+      case PeakPars::SkewPar4: case PeakPars::SkewPar5:
       case PeakPars::OffsetPolynomial0: case PeakPars::OffsetPolynomial1:
       case PeakPars::OffsetPolynomial2: case PeakPars::OffsetPolynomial3:
       case PeakPars::OffsetPolynomial4: case PeakPars::PeakColor:
@@ -1479,6 +1582,7 @@ void PeakEdit::setNuclideFields( const SandiaDecay::Nuclide *nuclide,
       case PeakDef::SingleEscapeGamma: extraEnergy = 510.99891; break;
       case PeakDef::DoubleEscapeGamma: extraEnergy = 2.0*510.99891; break;
       case PeakDef::XrayGamma: break;
+      case PeakDef::SumPeak: break;
     }//switch( sourceGammaType )
     
     const bool xrayOnly = (sourceGammaType == PeakDef::XrayGamma);
@@ -1502,6 +1606,8 @@ void PeakEdit::setNuclideFields( const SandiaDecay::Nuclide *nuclide,
     break;
     case PeakDef::AnnihilationGamma:
       bestEnergy = 510.99891*SandiaDecay::keV;
+    break;
+    case PeakDef::SumPeak:
     break;
   }//switch( sourceGammaType )
   
@@ -1548,6 +1654,9 @@ void PeakEdit::setNuclideFields( const SandiaDecay::Nuclide *nuclide,
       case PeakDef::XrayGamma:
         snprintf( text, sizeof(text), "%.4f keV xray I=%.1e", energy, intensity );
       break;
+
+      case PeakDef::SumPeak:   //equilibriumGammasByNearestEnergy(...) does not return this
+        continue;
     }//switch( info.gamma_type )
     
     m_photoPeakEnergy->addItem( text );
@@ -1679,8 +1788,6 @@ void PeakEdit::fitTypeChanged( PeakPars t )
   switch( t )
   {
     case Mean: case Sigma: case GaussAmplitude:
-    case SkewPar0: case SkewPar1:
-    case PeakPars::SkewPar2: case PeakPars::SkewPar3:
     case Chi2DOF:
     {
       const PeakDef::CoefficientType coef = row_to_peak_coef_type( t );
@@ -1689,6 +1796,44 @@ void PeakEdit::fitTypeChanged( PeakPars t )
       //m_currentPeak.setFitFor( coef, isChecked );
       break;
     }//case for one of the PeakDef fitCoefficients
+
+    case SkewPar0: case SkewPar1:
+    case PeakPars::SkewPar2: case PeakPars::SkewPar3:
+    case PeakPars::SkewPar4: case PeakPars::SkewPar5:
+    {
+      // The peaks of a ROI share one skew, so whether a skew parameter is fit goes to the other peaks of
+      //  the ROI with this skew type too (see `sibling_keeps_own_skew(...)`) - unless a change of skew
+      //  type is still to be applied, which will give them the skew, and these flags, then.
+      const PeakDef::CoefficientType coef = row_to_peak_coef_type( t );
+      const PeakModel::PeakShrdPtr peak = m_peakModel->peak( m_peakIndex );
+      size_t num_siblings_changed = 0;
+      if( peak && peak->gausPeak() && (m_skewType->currentIndex() == peak->skewType()) )
+      {
+        vector<PeakModel::PeakShrdPtr> siblings = m_peakModel->peaksSharingRoi( peak );
+        siblings.erase( std::remove( begin(siblings), end(siblings), peak ), end(siblings) );
+
+        PeakDef::SkewType siblings_max_type = PeakDef::SkewType::NoSkew;
+        for( const PeakModel::PeakShrdPtr &p : siblings )
+          siblings_max_type = std::max( siblings_max_type, p->skewType() );
+
+        for( const PeakModel::PeakShrdPtr &p : siblings )
+        {
+          if( p->gausPeak() && (p->skewType() == peak->skewType()) && (p->fitFor( coef ) != isChecked)
+             && !sibling_keeps_own_skew( peak->skewType(), p->skewType(), siblings_max_type ) )
+          {
+            m_peakModel->setPeakFitFor( m_peakModel->indexOfPeak( p ), coef, isChecked );
+            num_siblings_changed += 1;
+          }
+        }//for( const PeakModel::PeakShrdPtr &p : siblings )
+      }//if( no skew type change waiting to be applied )
+
+      m_peakModel->setPeakFitFor( m_peakIndex, coef, isChecked );
+
+      if( num_siblings_changed )
+        passMessage( WString::tr("pe-skew-applied-to-roi").arg( static_cast<int>(num_siblings_changed) ),
+                     WarningWidget::WarningMsgInfo );
+      break;
+    }//case for one of the skew parameters
       
     case OffsetPolynomial0: case OffsetPolynomial1:
     case OffsetPolynomial2: case OffsetPolynomial3: case OffsetPolynomial4:
@@ -1742,19 +1887,31 @@ void PeakEdit::peakTypeChanged()
                            && (m_currentPeak.skewType()!=PeakDef::ExpGaussExp)
                            && (m_currentPeak.skewType()!=PeakDef::VoigtPlusBortel)
                            && (m_currentPeak.skewType()!=PeakDef::GaussPlusBortel)
-                           && (m_currentPeak.skewType()!=PeakDef::DoubleBortel) );
+                           && (m_currentPeak.skewType()!=PeakDef::DoubleBortel)
+                           && (m_currentPeak.skewType()!=PeakDef::GadrasGeneric)
+                           && (m_currentPeak.skewType()!=PeakDef::GadrasCZT) );
             break;
 
           case PeakEdit::SkewPar2:
             row->setHidden( (m_currentPeak.skewType()!=PeakDef::DoubleSidedCrystalBall)
                            && (m_currentPeak.skewType()!=PeakDef::VoigtPlusBortel)
-                           && (m_currentPeak.skewType()!=PeakDef::DoubleBortel) );
+                           && (m_currentPeak.skewType()!=PeakDef::DoubleBortel)
+                           && (m_currentPeak.skewType()!=PeakDef::GadrasGeneric)
+                           && (m_currentPeak.skewType()!=PeakDef::GadrasCZT) );
             break;
-            
+
           case PeakEdit::SkewPar3:
-            row->setHidden( (m_currentPeak.skewType()!=PeakDef::DoubleSidedCrystalBall) );
+            row->setHidden( (m_currentPeak.skewType()!=PeakDef::DoubleSidedCrystalBall)
+                           && (m_currentPeak.skewType()!=PeakDef::GadrasGeneric)
+                           && (m_currentPeak.skewType()!=PeakDef::GadrasCZT) );
             break;
-            
+
+          case PeakEdit::SkewPar4:
+          case PeakEdit::SkewPar5:
+            row->setHidden( (m_currentPeak.skewType()!=PeakDef::GadrasGeneric)
+                           && (m_currentPeak.skewType()!=PeakDef::GadrasCZT) );
+            break;
+
           case PeakEdit::OffsetPolynomial0: case PeakEdit::OffsetPolynomial1:
           case PeakEdit::OffsetPolynomial2: case PeakEdit::OffsetPolynomial3:
           {
@@ -1797,6 +1954,8 @@ void PeakEdit::peakTypeChanged()
           case PeakEdit::SkewPar1:
           case PeakPars::SkewPar2:
           case PeakPars::SkewPar3:
+          case PeakPars::SkewPar4:
+          case PeakPars::SkewPar5:
             row->setHidden( true );
             break;
             
@@ -1853,24 +2012,27 @@ void PeakEdit::contnuumTypeChanged()
     
     case PeakContinuum::Linear:
     case PeakContinuum::FlatStep:
+    case PeakContinuum::FlatStepCDF:
       m_valueTable->rowAt(1+PeakEdit::OffsetPolynomial0)->setHidden( false );
       m_valueTable->rowAt(1+PeakEdit::OffsetPolynomial1)->setHidden( false );
       m_valueTable->rowAt(1+PeakEdit::OffsetPolynomial2)->setHidden( true );
       m_valueTable->rowAt(1+PeakEdit::OffsetPolynomial3)->setHidden( true );
       m_valueTable->rowAt(1+PeakEdit::OffsetPolynomial4)->setHidden( true );
     break;
-  
+
     case PeakContinuum::Quadratic:
     case PeakContinuum::LinearStep:
+    case PeakContinuum::LinearStepCDF:
       m_valueTable->rowAt(1+PeakEdit::OffsetPolynomial0)->setHidden( false );
       m_valueTable->rowAt(1+PeakEdit::OffsetPolynomial1)->setHidden( false );
       m_valueTable->rowAt(1+PeakEdit::OffsetPolynomial2)->setHidden( false );
       m_valueTable->rowAt(1+PeakEdit::OffsetPolynomial3)->setHidden( true );
       m_valueTable->rowAt(1+PeakEdit::OffsetPolynomial4)->setHidden( true );
     break;
-    
+
     case PeakContinuum::Cubic:
     case PeakContinuum::BiLinearStep:
+    case PeakContinuum::BiLinearStepCDF:
       m_valueTable->rowAt(1+PeakEdit::OffsetPolynomial0)->setHidden( false );
       m_valueTable->rowAt(1+PeakEdit::OffsetPolynomial1)->setHidden( false );
       m_valueTable->rowAt(1+PeakEdit::OffsetPolynomial2)->setHidden( false );
@@ -1888,13 +2050,16 @@ void PeakEdit::updateSkewParameterLabels( const PeakDef::SkewType skewType )
 {
   const bool showToolTips = UserPreferences::preferenceValue<bool>( "ShowTooltips", m_viewer );
 
-  WLabel *label[4] = { nullptr, nullptr, nullptr, nullptr };
-  WTableCell *cell[4][4] = { { nullptr, nullptr, nullptr, nullptr },
+  // GADRAS skew types use 6 parameters; all other types use 4 or fewer.
+  WLabel *label[6] = { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+  WTableCell *cell[6][4] = { { nullptr, nullptr, nullptr, nullptr },
+                              { nullptr, nullptr, nullptr, nullptr },
+                              { nullptr, nullptr, nullptr, nullptr },
                               { nullptr, nullptr, nullptr, nullptr },
                               { nullptr, nullptr, nullptr, nullptr },
                               { nullptr, nullptr, nullptr, nullptr } };
 
-  for( int i = 0; i < 4; ++i )
+  for( int i = 0; i < 6; ++i )
   {
     // Get all cells in this row (parameter label, value, uncertainty, fit checkbox)
     for( int col = 0; col < 4; ++col )
@@ -1907,22 +2072,14 @@ void PeakEdit::updateSkewParameterLabels( const PeakDef::SkewType skewType )
 
     label[i] = dynamic_cast<WLabel *>( labelCell->children()[0] );
     assert( label[i] );
-  }//for( int i = 0; i < 4; ++i )
+  }//for( int i = 0; i < 6; ++i )
 
-  
-  auto removeRowTooltips = [&cell]( const int row_index ){
-    if( row_index < 0 || row_index >= 4 )
-      return;
-    for( int col = 0; col < 4; ++col )
-      HelpSystem::removeToolTipOn( cell[row_index][col] );
-  };//removeRowTooltips lambda
 
   auto attachRowTooltip = [&cell, showToolTips]( const int row_index, const WString &tooltipText ){
-    if( row_index >= 0 && row_index < 4 )
+    if( row_index >= 0 && row_index < 6 )
       HelpSystem::attachToolTipOn( { cell[row_index][0], cell[row_index][1],
                                     cell[row_index][2], cell[row_index][3] },
-                                tooltipText, showToolTips,
-                                HelpSystem::ToolTipPosition::Right );
+                                tooltipText, showToolTips );
   };//attachRowTooltip lambda
 
 
@@ -1940,7 +2097,6 @@ void PeakEdit::updateSkewParameterLabels( const PeakDef::SkewType skewType )
       if( label[0] )
         label[0]->setText( WString::tr("pe-label-skew-bortel-tau") );
 
-      removeRowTooltips( 0 );
       attachRowTooltip( 0, WString::tr("pe-tt-skew-bortel-tau") );
       break;
 
@@ -1950,9 +2106,7 @@ void PeakEdit::updateSkewParameterLabels( const PeakDef::SkewType skewType )
       if( label[1] )
         label[1]->setText( WString::tr("pe-label-skew-crystalball-n") );
 
-      removeRowTooltips( 0 );
       attachRowTooltip( 0, WString::tr("pe-tt-skew-crystalball-alpha") );
-      removeRowTooltips( 1 );
       attachRowTooltip( 1, WString::tr("pe-tt-skew-crystalball-n") );
       break;
 
@@ -1966,13 +2120,9 @@ void PeakEdit::updateSkewParameterLabels( const PeakDef::SkewType skewType )
       if( label[3] )
         label[3]->setText( WString::tr("pe-label-skew-dscb-nhigh") );
 
-      removeRowTooltips( 0 );
       attachRowTooltip( 0, WString::tr("pe-tt-skew-dscb-alphalow") );
-      removeRowTooltips( 1 );
       attachRowTooltip( 1, WString::tr("pe-tt-skew-dscb-nlow") );
-      removeRowTooltips( 2 );
       attachRowTooltip( 2, WString::tr("pe-tt-skew-dscb-alphahigh") );
-      removeRowTooltips( 3 );
       attachRowTooltip( 3, WString::tr("pe-tt-skew-dscb-nhigh") );
       break;
 
@@ -1980,7 +2130,6 @@ void PeakEdit::updateSkewParameterLabels( const PeakDef::SkewType skewType )
       if( label[0] )
         label[0]->setText( WString::tr("pe-label-skew-gaussexp-k") );
 
-      removeRowTooltips( 0 );
       attachRowTooltip( 0, WString::tr("pe-tt-skew-gaussexp-k") );
       break;
 
@@ -1990,9 +2139,7 @@ void PeakEdit::updateSkewParameterLabels( const PeakDef::SkewType skewType )
       if( label[1] )
         label[1]->setText( WString::tr("pe-label-skew-expgaussexp-kh") );
 
-      removeRowTooltips( 0 );
       attachRowTooltip( 0, WString::tr("pe-tt-skew-expgaussexp-kl") );
-      removeRowTooltips( 1 );
       attachRowTooltip( 1, WString::tr("pe-tt-skew-expgaussexp-kh") );
       break;
 
@@ -2004,11 +2151,8 @@ void PeakEdit::updateSkewParameterLabels( const PeakDef::SkewType skewType )
       if( label[2] )
         label[2]->setText( WString::tr("pe-label-skew-voigtplusbortel-tau") );
 
-      removeRowTooltips( 0 );
       attachRowTooltip( 0, WString::tr("pe-tt-skew-voigtplusbortel-gamma") );
-      removeRowTooltips( 1 );
       attachRowTooltip( 1, WString::tr("pe-tt-skew-voigtplusbortel-r") );
-      removeRowTooltips( 2 );
       attachRowTooltip( 2, WString::tr("pe-tt-skew-voigtplusbortel-tau") );
       break;
 
@@ -2018,9 +2162,7 @@ void PeakEdit::updateSkewParameterLabels( const PeakDef::SkewType skewType )
       if( label[1] )
         label[1]->setText( WString::tr("pe-label-skew-gaussplusbortel-tau") );
 
-      removeRowTooltips( 0 );
       attachRowTooltip( 0, WString::tr("pe-tt-skew-gaussplusbortel-r") );
-      removeRowTooltips( 1 );
       attachRowTooltip( 1, WString::tr("pe-tt-skew-gaussplusbortel-tau") );
       break;
 
@@ -2032,12 +2174,19 @@ void PeakEdit::updateSkewParameterLabels( const PeakDef::SkewType skewType )
       if( label[2] )
         label[2]->setText( WString::tr("pe-label-skew-doublebortel-eta") );
 
-      removeRowTooltips( 0 );
       attachRowTooltip( 0, WString::tr("pe-tt-skew-doublebortel-tau1") );
-      removeRowTooltips( 1 );
       attachRowTooltip( 1, WString::tr("pe-tt-skew-doublebortel-deltatau2") );
-      removeRowTooltips( 2 );
       attachRowTooltip( 2, WString::tr("pe-tt-skew-doublebortel-eta") );
+      break;
+
+    case PeakDef::SkewType::GadrasGeneric:
+    case PeakDef::SkewType::GadrasCZT:
+      for( int i = 0; i < 6; ++i )
+      {
+        if( label[i] )
+          label[i]->setText( WString::tr("pe-label-skew-gadras-" + std::to_string(i)) );
+        attachRowTooltip( i, WString::tr("pe-tt-skew-gadras-" + std::to_string(i)) );
+      }//for( int i = 0; i < 6; ++i )
       break;
   }//switch( skewType )
 }//void updateSkewParameterLabels();
@@ -2065,8 +2214,10 @@ void PeakEdit::skewTypeChanged()
       m_valueTable->rowAt(1+PeakEdit::SkewPar1)->setHidden( true );
       m_valueTable->rowAt(1+PeakEdit::SkewPar2)->setHidden( true );
       m_valueTable->rowAt(1+PeakEdit::SkewPar3)->setHidden( true );
+      m_valueTable->rowAt(1+PeakEdit::SkewPar4)->setHidden( true );
+      m_valueTable->rowAt(1+PeakEdit::SkewPar5)->setHidden( true );
     break;
-      
+
     case PeakDef::SkewType::Bortel:
     case PeakDef::SkewType::CrystalBall:
     case PeakDef::SkewType::DoubleSidedCrystalBall:
@@ -2075,23 +2226,33 @@ void PeakEdit::skewTypeChanged()
     case PeakDef::SkewType::VoigtPlusBortel:
     case PeakDef::SkewType::GaussPlusBortel:
     case PeakDef::SkewType::DoubleBortel:
+    case PeakDef::SkewType::GadrasGeneric:
+    case PeakDef::SkewType::GadrasCZT:
     {
-      const int num_skew_pars = static_cast<int>(PeakDef::CoefficientType::SkewPar3)
+      const int num_skew_pars = static_cast<int>(PeakDef::CoefficientType::SkewPar5)
                                 - static_cast<int>(PeakDef::CoefficientType::SkewPar0);
-      
+
+      // Start from the spectrum's (or detector's) peak-fit prefs values for this skew type, if any
+      //  (e.g., a GADRAS detector's tail powers and extents).
+      const shared_ptr<const SpecMeas> meas = m_viewer ? m_viewer->measurment( SpecUtils::SpectrumType::Foreground ) : nullptr;
+      const shared_ptr<const PeakFitDetPrefs> meas_prefs = meas ? meas->peakFitDetPrefs() : nullptr;
+      const shared_ptr<const DetectorPeakResponse> drf = meas ? meas->detector() : nullptr;
+      const shared_ptr<const PeakFitDetPrefs> drf_prefs = drf ? drf->peakFitDetPrefs() : nullptr;
+
       for( int i = 0; i <= num_skew_pars; ++i )
       {
         const auto index = static_cast<PeakEdit::PeakPars>( PeakEdit::PeakPars::SkewPar0 + i );
         const PeakDef::CoefficientType ct = row_to_peak_coef_type( index );
-        
+
         double lower, upper, starting_val, step_size;
         if( PeakDef::skew_parameter_range( type, ct, lower, upper, starting_val, step_size ) )
         {
           m_values[index]->setHidden( false );
           m_valueTable->rowAt(1+index)->setHidden( false );
+          starting_val = skew_starting_value( type, ct, meas_prefs.get(), drf_prefs.get() );
           m_values[index]->setText( SpecUtils::printCompact(starting_val, 4) );
-          m_fitFors[index]->setChecked( true );
-          auto validator = dynamic_cast<WDoubleValidator *>( m_values[index]->validator() );
+          m_fitFors[index]->setChecked( PeakDef::skew_parameter_fit_by_default( type, ct ) );
+          auto validator = std::dynamic_pointer_cast<WDoubleValidator>( m_values[index]->validator() ).get();
           assert( validator );
           if( validator )
             validator->setRange( lower, upper );
@@ -2181,7 +2342,7 @@ void PeakEdit::updateDrfFwhmTxt()
 
 void PeakEdit::setSkewInputValueRanges( const PeakDef::SkewType type )
 {
-  const int num_skew_pars = static_cast<int>(PeakDef::CoefficientType::SkewPar3)
+  const int num_skew_pars = static_cast<int>(PeakDef::CoefficientType::SkewPar5)
                             - static_cast<int>(PeakDef::CoefficientType::SkewPar0);
   
   for( int i = 0; i <= num_skew_pars; ++i )
@@ -2196,13 +2357,13 @@ void PeakEdit::setSkewInputValueRanges( const PeakDef::SkewType type )
       m_valueTable->rowAt(index+1)->setHidden( false );
       //m_values[index]->setText( SpecUtils::printCompact(starting_val, 4) );
       
-      auto validator = dynamic_cast<WDoubleValidator *>( m_values[index]->validator() );
+      auto validator = std::dynamic_pointer_cast<WDoubleValidator>( m_values[index]->validator() ).get();
       assert( validator );
       if( validator )
         validator->setRange( lower, upper );
       
       double val = 0.0;
-      if( (m_values[index]->validate() != WValidator::Valid)
+      if( (m_values[index]->validate() != Wt::ValidationState::Valid)
          || !(stringstream(m_values[index]->text().toUTF8()) >> val)
          || (val < lower) || (val > upper) )
       {
@@ -2482,16 +2643,34 @@ void PeakEdit::refit( const PeakEdit::RefitOption type )
     }//switch( type )
     
     
-    const PeakShrdVec outp = refitPeaksThatShareROI( data, detector, inpkptrs, fit_options );
+    const shared_ptr<const SpecMeas> fg_meas = m_viewer->measurment( SpecUtils::SpectrumType::Foreground );
+    shared_ptr<const PeakFitDetPrefs> fitPrefs = fg_meas ? fg_meas->peakFitDetPrefs() : nullptr;
+    if( !fitPrefs && detector )
+      fitPrefs = detector->peakFitDetPrefs();
+    assert( fitPrefs );
+    const PeakFitUtils::CoarseResolutionType det_type
+      = PeakFitUtils::effective_det_type( fitPrefs, data, fg_meas );  //classifies if prefs say Unknown
+
+    const PeakShrdVec outp = refitPeaksThatShareROI( data, detector, inpkptrs, det_type, fit_options );
     for( size_t i = 0; i < outp.size(); ++i )
       outputPeak.push_back( *outp[i] );
   }else
   {
     assert( type == RefitOption::Normal ); //
     Wt::WFlags<PeakFitLM::PeakFitLMOptions> fit_options;  //No options - full refit...
-    const bool isHPGe = PeakFitUtils::is_likely_high_res( m_viewer );
+    const shared_ptr<const SpecMeas> fg = m_viewer->measurment( SpecUtils::SpectrumType::Foreground );
+    shared_ptr<const PeakFitDetPrefs> refitPrefs = fg ? fg->peakFitDetPrefs() : nullptr;
+    if( !refitPrefs )
+    {
+      const shared_ptr<const DetectorPeakResponse> det = fg ? fg->detector() : nullptr;
+      if( det )
+        refitPrefs = det->peakFitDetPrefs();
+    }
+    assert( refitPrefs );
+    const PeakFitUtils::CoarseResolutionType refitDetType
+      = PeakFitUtils::effective_det_type( refitPrefs, data, fg );  //classifies if prefs say Unknown
     outputPeak = fitPeaksInRange( lowE, upE, ncausalitysigma, stat_threshold,
-                                  hypothesis_threshold, inputPeak, data, fit_options, isHPGe );
+                                  hypothesis_threshold, inputPeak, data, fit_options, refitDetType );
   }
   
   
@@ -2553,13 +2732,17 @@ void PeakEdit::setAmplitudeForDataDefinedPeak()
   const size_t lower_channel = data->find_gamma_channel( roilower );
   const size_t upper_channel = data->find_gamma_channel( roiupper );
   
+  // CDF step types require peaks to evaluate, but data-defined peaks dont have Gaussian params
+  //  to define the CDF, so this combination shouldnt occur.
+  assert( !PeakContinuum::is_peak_cdf_step_continuum( continuum->type() ) );
+
   double peaksum = 0.0, datasum = 0.0;
   for( size_t channel = lower_channel; channel <= upper_channel; ++channel )
   {
     const float lowere = max( data->gamma_channel_lower(channel), roilower );
     const float uppere = min( data->gamma_channel_upper(channel), roiupper );
     const double dataarea = gamma_integral( data, lowere, uppere );
-    const double contarea = continuum->offset_integral( lowere, uppere, data );
+    const double contarea = continuum->offset_integral( lowere, uppere, data, nullptr, 0 );
     datasum += max( 0.0, dataarea);
     peaksum += max( 0.0, (dataarea-contarea));
   }//for( int bin = lowerbin; bin <= upperbin; ++bin )
@@ -2608,10 +2791,16 @@ void PeakEdit::apply()
     shared_ptr<const PeakContinuum> orig_continuum_ptr = m_currentPeak.continuum();
     const PeakContinuum orig_continuum = *orig_continuum_ptr;
     shared_ptr<PeakContinuum> continuum = make_shared<PeakContinuum>( orig_continuum );
-    
+
+    // Track whether any change that affects the chi2 vs. data was made; if so, we
+    //  recompute the ROI's Chi2/DOF below before refreshing the dialog.  Nuclide/x-ray/
+    //  reaction, color, user-label, and uncertainty-only edits do NOT count.
+    bool quantity_changed = false;
+
     const PeakContinuum::OffsetType offset = PeakContinuum::OffsetType(m_continuumType->currentIndex());
     if( offset != continuum->type() )
     {
+      quantity_changed = true;
       continuum->setType( offset );
       
       switch( offset )
@@ -2654,6 +2843,9 @@ void PeakEdit::apply()
         case PeakContinuum::FlatStep:
         case PeakContinuum::LinearStep:
         case PeakContinuum::BiLinearStep:
+        case PeakContinuum::FlatStepCDF:
+        case PeakContinuum::LinearStepCDF:
+        case PeakContinuum::BiLinearStepCDF:
           break;
       }//switch( offset )
     }//if( offset != m_currentPeak.offsetType() )
@@ -2663,6 +2855,7 @@ void PeakEdit::apply()
     const PeakDef::SkewType skewType = PeakDef::SkewType( m_skewType->currentIndex() );
     if( skewType != m_currentPeak.skewType() )
     {
+      quantity_changed = true;
       bool valid_skew = false;
       switch( skewType )
       {
@@ -2680,6 +2873,8 @@ void PeakEdit::apply()
         case PeakDef::SkewType::ExpGaussExp:
         case PeakDef::SkewType::DoubleSidedCrystalBall:
         case PeakDef::SkewType::VoigtPlusBortel:
+        case PeakDef::SkewType::GadrasGeneric:
+        case PeakDef::SkewType::GadrasCZT:
           valid_skew = true;
           break;
       }//switch( skewType )
@@ -2691,10 +2886,10 @@ void PeakEdit::apply()
       setSkewInputValueRanges( skewType );
       updateSkewParameterLabels( skewType );
       
-      for( PeakPars t : {SkewPar0, SkewPar1, SkewPar2, SkewPar3} )
+      for( PeakPars t : {SkewPar0, SkewPar1, SkewPar2, SkewPar3, SkewPar4, SkewPar5} )
       {
         const PeakDef::CoefficientType ct = row_to_peak_coef_type( t );
-      
+
         double lower, upper, starting_val, step_size;
         if( PeakDef::skew_parameter_range( skewType, ct, lower, upper, starting_val, step_size ) )
         {
@@ -2710,8 +2905,9 @@ void PeakEdit::apply()
           
           m_currentPeak.set_coefficient( val, ct );
           m_currentPeak.set_uncertainty( uncert, ct );
+          m_currentPeak.setFitFor( ct, m_fitFors[t]->isChecked() );
         }//if( use this parameter )
-      }//for( loop over {SkewPar0, SkewPar1, SkewPar2, SkewPar3} )
+      }//for( loop over {SkewPar0, SkewPar1, SkewPar2, SkewPar3, SkewPar4, SkewPar5} )
       
     }//if( skewType != m_currentPeak.skewType() )
     
@@ -2727,7 +2923,7 @@ void PeakEdit::apply()
         
         if( t != PeakEdit::PeakColor )
         {
-          if( m_values[t]->validate() != WValidator::Valid )
+          if( m_values[t]->validate() != Wt::ValidationState::Valid )
             throw runtime_error( "Value for '"
                                 + rowLabel(t).toUTF8() + "' is not a valid number" );
           
@@ -2742,6 +2938,7 @@ void PeakEdit::apply()
             if( val < 0.0 )
               val = -val;
             m_currentPeak.setPeakArea( val );
+            quantity_changed = true;
             break;
             
           case PeakEdit::Sigma:
@@ -2757,7 +2954,10 @@ void PeakEdit::apply()
           case PeakEdit::SkewPar1:
           case PeakEdit::SkewPar2:
           case PeakEdit::SkewPar3:
+          case PeakEdit::SkewPar4:
+          case PeakEdit::SkewPar5:
             m_currentPeak.set_coefficient( val, row_to_peak_coef_type(t) );
+            quantity_changed = true;
             break;
             
           case PeakEdit::OffsetPolynomial0:
@@ -2768,6 +2968,7 @@ void PeakEdit::apply()
             continuum->setPolynomialCoef( t-OffsetPolynomial0, val );
             if( m_currentPeak.type()==PeakDef::DataDefined )
               setAmplitudeForDataDefinedPeak();
+            quantity_changed = true;
             break;
             
           case PeakEdit::RangeStartEnergy:
@@ -2785,7 +2986,8 @@ void PeakEdit::apply()
             
             if( m_currentPeak.type() == PeakDef::DataDefined )
               setAmplitudeForDataDefinedPeak();
-            
+
+            quantity_changed = true;
             break;
           }//case RangeStartEnergy/RangeEndEnergy
             
@@ -2834,7 +3036,7 @@ void PeakEdit::apply()
       {
         double val = 0.0;
         
-        if( m_uncertainties[t]->validate() != WValidator::Valid )
+        if( m_uncertainties[t]->validate() != Wt::ValidationState::Valid )
           throw runtime_error( "Uncertainty for '"
                               + rowLabel(t).toUTF8() + "' is not a valid number" );
         
@@ -2867,6 +3069,8 @@ void PeakEdit::apply()
           case PeakEdit::SkewPar1:
           case PeakEdit::SkewPar2:
           case PeakEdit::SkewPar3:
+          case PeakEdit::SkewPar4:
+          case PeakEdit::SkewPar5:
             m_currentPeak.set_uncertainty( val, row_to_peak_coef_type(t) );
             break;
             
@@ -2891,6 +3095,7 @@ void PeakEdit::apply()
     //  changes a continuum type/polynomial-coefficient AND peak type
     if( m_peakType->currentIndex() != m_currentPeak.type() )
     {
+      quantity_changed = true;
       m_currentPeak.m_type = PeakDef::DefintionType(m_peakType->currentIndex());
       
       switch( m_peakType->currentIndex() )
@@ -2945,6 +3150,9 @@ void PeakEdit::apply()
         case PeakDef::SingleEscapeGamma: case PeakDef::DoubleEscapeGamma:
           srcType = photopeakSourceType;
           break;
+
+        case PeakDef::SumPeak:   //gammaTypeFromUserInput(...) does not return this
+          break;
       }//switch( photopeakSourceType )
       
       stringstream dblstrm( currentTrans );
@@ -2980,6 +3188,9 @@ void PeakEdit::apply()
           case PeakDef::SingleEscapeGamma:
           case PeakDef::DoubleEscapeGamma:
             nearestGammaType = srcType;
+            break;
+
+          case PeakDef::SumPeak:
             break;
         }//switch( srcType )
         
@@ -3030,9 +3241,39 @@ void PeakEdit::apply()
         }//if( nuctxt.find_first_of( "0123456789" ) == string::npos )
       }//if( nuc ) / else
     }//if( nuclideInfoIsDirty() )
-    
+
+    // An edited skew goes to the other peaks of the ROI (see `sibling_keeps_own_skew(...)`): the peaks
+    //  this changes, and their new versions.
+    vector<shared_ptr<const PeakDef>> skew_siblings;
+    vector<PeakDef> new_skew_siblings;
+    if( m_currentPeak.gausPeak() && !same_skew( m_currentPeak, *orig_peak_ptr ) )
+    {
+      vector<shared_ptr<const PeakDef>> siblings;
+      PeakDef::SkewType siblings_max_type = PeakDef::SkewType::NoSkew;
+      for( const shared_ptr<const PeakDef> &p : starting_peaks )
+      {
+        if( (p != orig_peak_ptr) && (p->continuum() == orig_continuum_ptr) && p->gausPeak() )
+        {
+          siblings.push_back( p );
+          siblings_max_type = std::max( siblings_max_type, p->skewType() );
+        }
+      }//for( const shared_ptr<const PeakDef> &p : starting_peaks )
+
+      for( const shared_ptr<const PeakDef> &p : siblings )
+      {
+        if( same_skew( m_currentPeak, *p )
+           || sibling_keeps_own_skew( m_currentPeak.skewType(), p->skewType(), siblings_max_type ) )
+          continue;
+
+        PeakDef sibling = *p;
+        copy_skew( m_currentPeak, sibling );
+        skew_siblings.push_back( p );
+        new_skew_siblings.push_back( sibling );
+      }//for( const shared_ptr<const PeakDef> &p : siblings )
+    }//if( the skew was edited )
+
     m_blockInfoRefresh = true;
-    
+
     if( !(orig_continuum == *continuum) )
     {
       bool found_orig_peak = false;
@@ -3042,13 +3283,18 @@ void PeakEdit::apply()
         if( p->continuum() == orig_continuum_ptr )
         {
           PeakDef new_peak( *p );
-          
+
           if( p == orig_peak_ptr )
           {
             found_orig_peak = true;
             new_peak = m_currentPeak;
+          }else
+          {
+            const auto skew_pos = std::find( begin(skew_siblings), end(skew_siblings), p );
+            if( skew_pos != end(skew_siblings) )
+              new_peak = new_skew_siblings[skew_pos - begin(skew_siblings)];
           }
-          
+
           new_peak.setContinuum( continuum );
           
           new_peaks.push_back( new_peak );
@@ -3065,11 +3311,71 @@ void PeakEdit::apply()
       m_peakModel->removePeak( m_peakIndex );
       m_peakIndex = m_viewer->addPeak( m_currentPeak, false, SpecUtils::SpectrumType::Foreground );
       m_currentPeak = *m_peakModel->peak( m_peakIndex );
+
+      if( !skew_siblings.empty() )
+      {
+        // Updating the siblings re-inserts their rows, so find the edited peak's row again afterwards
+        const PeakModel::PeakShrdPtr current_peak_ptr = m_peakModel->peak( m_peakIndex );
+        m_peakModel->updatePeaks( skew_siblings, new_skew_siblings );
+        m_peakIndex = m_peakModel->indexOfPeak( current_peak_ptr );
+      }//if( !skew_siblings.empty() )
     }//if( orig_continuum != *m_currentPeak.continuum() )
-    
+
+    // If a peak-shape/continuum/ROI/type quantity changed, recompute Chi2/DOF for
+    //  the ROI now that the new peak(s) are in the model.  Chi2/DOF is a ROI-wide
+    //  quantity stored on each peak in the ROI, so update them all.  Nuclide,
+    //  color, label, and uncertainty-only edits do not trigger this path.
+    if( quantity_changed )
+    {
+      const std::shared_ptr<const SpecUtils::Measurement> data
+          = m_viewer->displayedHistogram( SpecUtils::SpectrumType::Foreground );
+
+      // m_peakIndex may be stale after the continuum-type branch removed/re-added
+      //  peaks above; fall back to locating the edited peak by its mean.
+      PeakModel::PeakShrdPtr current_in_model;
+      try
+      {
+        if( m_peakIndex.isValid() )
+          current_in_model = m_peakModel->peak( m_peakIndex );
+      }catch( std::exception & ){}
+
+      if( !current_in_model && (m_currentPeak.mean() > 0.0) )
+      {
+        const PeakModel::PeakShrdPtr nearest = m_peakModel->nearestPeak( m_currentPeak.mean() );
+        if( nearest && (fabs(nearest->mean() - m_currentPeak.mean()) < 0.001) )
+          current_in_model = nearest;
+      }
+
+      if( data && current_in_model && current_in_model->gausPeak() )
+      {
+        const std::vector<std::shared_ptr<const PeakDef>> roi_peaks
+            = m_peakModel->peaksSharingRoi( current_in_model );
+
+        std::vector<PeakDef> peaks_copy;
+        peaks_copy.reserve( roi_peaks.size() );
+        for( const std::shared_ptr<const PeakDef> &p : roi_peaks )
+          peaks_copy.push_back( *p );
+
+        // set_chi2_dof groups by continuum and writes the new Chi2DOF onto each peak.
+        set_chi2_dof( data, peaks_copy, 0, peaks_copy.size() );
+
+        // Swap the ROI peaks for the updated copies carrying the new Chi2DOF.
+        m_peakModel->updatePeaks( roi_peaks, peaks_copy );
+
+        // Refresh our local copy of the edited peak; m_peakIndex will be
+        //  re-resolved in refreshPeakInfo() (which falls back to nearestPeak).
+        if( m_currentPeak.mean() > 0.0 )
+        {
+          const PeakModel::PeakShrdPtr re_nearest = m_peakModel->nearestPeak( m_currentPeak.mean() );
+          if( re_nearest && (fabs(re_nearest->mean() - m_currentPeak.mean()) < 0.001) )
+            m_currentPeak = *re_nearest;
+        }
+      }//if( data && current_in_model && current_in_model->gausPeak() )
+    }//if( quantity_changed )
+
     m_energy = m_currentPeak.mean();
     m_blockInfoRefresh = false;
-    
+
     refreshPeakInfo();
     
     const double ending_energy = m_energy;
@@ -3102,6 +3408,10 @@ void PeakEdit::apply()
     UndoRedoManager *undo_manager = m_viewer->undoRedoManager();
     if( undo_manager && undo_manager->canAddUndoRedoNow() )
       undo_manager->addUndoRedoStep( undo, redo, "Peak edit." );
+
+    if( !skew_siblings.empty() )
+      passMessage( WString::tr("pe-skew-applied-to-roi").arg( static_cast<int>(skew_siblings.size()) ),
+                   WarningWidget::WarningMsgInfo );
   }catch ( std::exception &e)
   {
     if( m_peakIndex.isValid() )

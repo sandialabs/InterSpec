@@ -270,6 +270,18 @@ You can click on the items in the &quot;<b>Detector</b>&quot; column on this too
 the coefficients used for each detector.
 </p>
 <p>
+Alternatively, when the files you are viewing have more than one detector, you can check
+&quot;<b>Indep. Dets.</b>&quot; (independent detectors) so that changes are applied only to the detector selected in the
+&quot;<b>Detector</b>&quot; column, instead of being propagated to the other detectors; this applies to
+editing or fitting coefficients, graphically dragging the spectrum, and the &quot;<b>More Actions</b>&quot;
+tools other than <em>Gain Match</em> and <em>Multi File Cal</em> (note that <em>Truncate Energy</em> and
+<em>Combine Channels</em> will then change the number of channels of only that detector).
+The detector is matched by name in the other spectra selected (e.g., the same detector of a
+background file from the same system), and the sample selections still apply.
+If several detectors are summed together for display, but only some of them are changed, the
+fit peaks are not moved, as they no longer correspond to a single energy calibration.
+</p>
+<p>
 If you manually edit the coefficients for one detector, <b>InterSpec</b> does the math and applies the
 effective changes to all the other energy calibrations you have selected for changes to be applied to;
 that is, it calculates the changes necessary to the other calibrations so that the relative locations
@@ -281,6 +293,8 @@ calibrations.  A similar thing happens when fitting coefficients or graphically 
 However, if you add, remove, or change deviation pairs for a particular detector, those changes are
 not propagated to the other detectors; this is because the deviation pairs are often-times unique
 to a specific detector, so it would not make sense to propagate changes between detectors.
+The changed deviation pairs are applied to that detector in the spectra (foreground, background,
+secondary) and samples selected under &quot;<b>Apply Changes To</b>&quot;.
 </p>
 </div>
 
@@ -362,6 +376,25 @@ Descriptions of each of the possible actions are:
       the relevant photo-peaks, associating the correct nuclide and gamma with each peak.  Then
       once you've done this for all the spectra you want, select this tool, which will then allow
       you to choose which peaks from which spectra to use to fit for the coefficients.
+    </td>
+  </tr>
+
+  <tr>
+    <th style="padding-right: 10px; padding-bottom: 20px; vertical-align: text-top;">
+      Gain Match...
+    </th>
+    <td style="padding-bottom: 20px;">
+      When a spectrum file contains data from multiple detectors, the detectors are summed together
+      for display and for fitting peaks.  If the detectors&apos; energy calibrations do not quite
+      agree, a peak that should be at a single energy can end up doubled or smeared out in the sum.
+      This tool adjusts the gain (and optionally offset) of each detector&apos;s energy calibration
+      so the individual spectra line up as well as possible.  It first matches the overall spectral
+      shapes over a chosen energy range (each spectrum&apos;s overall count scale is allowed to float
+      freely), and can then optionally refine the match using a chosen photopeak (e.x., K-40, Th-232,
+      Cs-137, or any peak already fit in the spectrum).  You can match the detectors within a single
+      file, or match the displayed foreground/background/secondary spectra to each other.  One
+      spectrum is held fixed as the reference, and the others are matched to it; the preview chart
+      shows each spectrum as a separate line.  No changes are made until you click <b>Use</b>.
     </td>
   </tr>
 </table>

@@ -30,7 +30,7 @@
 #include <memory>
 #include <optional>
 
-#include <Wt/WContainerWidget>
+#include <Wt/WContainerWidget.h>
 
 #include "InterSpec/AuxWindow.h"
 #include "InterSpec/ShieldingSelect.h"
@@ -42,7 +42,7 @@ class SimpleActivityCalc;
 class DetectorPeakResponse;
 class DetectorDisplay;
 class MaterialDB;
-class GadrasScatterTable;
+class GadrasShieldScatter;
 
 namespace Wt
 {
@@ -60,7 +60,7 @@ namespace rapidxml{ template<class Ch> class xml_node; }
 
 namespace SandiaDecay
 {
-  class Nuclide;
+  struct Nuclide;
   struct Transition;
 }
 
@@ -95,10 +95,10 @@ struct SimpleActivityCalcState
   bool operator!=( const SimpleActivityCalcState &rhs ) const;
   
   std::string encodeToUrl() const;
-  void decodeFromUrl( const std::string &uri, MaterialDB *materialDB = nullptr );
+  void decodeFromUrl( const std::string &uri );
   
   void serialize( rapidxml::xml_node<char> * const parent_node ) const;
-  void deSerialize( const ::rapidxml::xml_node<char> *src_node, MaterialDB *materialDB = nullptr );
+  void deSerialize( const ::rapidxml::xml_node<char> *src_node );
   
 #if( PERFORM_DEVELOPER_CHECKS || BUILD_AS_UNIT_TEST_SUITE )
   static void equalEnough( const SimpleActivityCalcState &lhs, const SimpleActivityCalcState &rhs );
@@ -118,6 +118,11 @@ struct SimpleActivityCalcInput
   SimpleActivityGeometryType geometryType = SimpleActivityGeometryType::Point;
   std::vector<ShieldingSourceFitCalc::ShieldingInfo> shielding;
   double age = 0.0;
+
+  /** The background spectrum scale factor.  Usually this is usually the live-time normalization factor, but the user
+   may have custom-set this (e.g., if live-times werent accurate or known for a spectrum), so we will respect this.
+   */
+  double background_sf = -1.0;
 };//struct SimpleActivityCalcInput
 
 
@@ -136,27 +141,37 @@ struct SimpleActivityCalcResult
    Accounts for all gammas in source, as well as scatter continuum.
    */
   std::optional<double> source_dose;
+
+  /** The fractional 1-sigma detector-efficiency uncertainty included in #activityUncertainty, at the
+   peak energy (zero if none), and what kind it is - so the result can say whether one was used. */
+  double drfEffFracUncert;
+  ShieldingSourceFitCalc::DrfUncertUsed drfUncertUsed;
+
+  /** Warnings from the underlying fit (e.g., an efficiency outside the response's validated range). */
+  std::vector<std::string> warnings;
   
   SimpleActivityCalcResult() 
     : activity(0.0), activityUncertainty(0.0), nuclideMass(0.0),
       isSelfAttenuating(false), sourceDimensions(0.0),
-      successful(false), errorMessage("")
+      successful(false), errorMessage(""),
+      drfEffFracUncert(0.0), drfUncertUsed(ShieldingSourceFitCalc::DrfUncertUsed::None)
   {}
 };//struct SimpleActivityCalcResult
 
 
 class SimpleActivityCalcWindow : public AuxWindow
 {
+  friend class AuxWindow;
+
 public:
-  SimpleActivityCalcWindow( MaterialDB *materialDB,
-                  Wt::WSuggestionPopup *materialSuggestion,
-                  InterSpec* viewer );
-  
   virtual ~SimpleActivityCalcWindow();
 
   SimpleActivityCalc *tool();
-  
+
 protected:
+  // Constructor is protected; use AuxWindow::make<SimpleActivityCalcWindow>() to create.
+  SimpleActivityCalcWindow( InterSpec* viewer );
+
   SimpleActivityCalc *m_tool;
 };
 
@@ -169,10 +184,7 @@ class SimpleActivityCalc : public Wt::WContainerWidget
 {
 public:
   
-  SimpleActivityCalc( MaterialDB *materialDB,
-                  Wt::WSuggestionPopup *materialSuggestion,
-                  InterSpec *specViewer,
-                  Wt::WContainerWidget *parent = 0 );
+  SimpleActivityCalc( InterSpec *specViewer );
   
   virtual ~SimpleActivityCalc();
   
@@ -194,7 +206,7 @@ public:
   static std::string to_str( SimpleActivityGeometryType type );
   
   static SimpleActivityCalcResult performCalculation( const SimpleActivityCalcInput& input,
-                                                     const GadrasScatterTable * const scatter = nullptr );
+                                                     const GadrasShieldScatter * const scatter = nullptr );
   
 protected:
   virtual void render( Wt::WFlags<Wt::RenderFlag> flags );
@@ -241,8 +253,6 @@ protected:
   bool m_haveRendered;
   
   InterSpec *m_viewer;
-  Wt::WSuggestionPopup *m_materialSuggest;
-  MaterialDB *m_materialDB;
   
   Wt::WComboBox *m_peakSelect;
   Wt::WText *m_nuclideInfo;

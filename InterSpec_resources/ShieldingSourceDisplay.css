@@ -1,15 +1,14 @@
 .ShieldingSourceDisplay
 {
-  
-}
 
+}
 
 .ShieldingSelectContainer
 {
    min-width: min(23em, calc(100vw - 15px));
    min-height: 10em;
    overflow-y: auto;
-   
+
    padding-left:   5px;
    padding-right:  5px;
 }
@@ -18,38 +17,29 @@
 {
   border-width: 2px;
   border-style: inset;
-  border-color: rgb(255, 255, 255);
-  
+  border-color: var(--interspec-border-color);
+
   margin-top:    3px;
   margin-bottom: 3px;
 }
 
-.CalculationLog
+.InfoLink
 {
-  white-space: pre;
-  font-family: monospace;
-  display: block;
-  overflow: auto;
-}
-
-.CalcLogLink, .InfoLink
-{
-  color:grey;
+  color:var(--interspec-label-color);
 }
 
 
-.CalcLogLink:hover, .InfoLink:hover
+.InfoLink:hover
 {
-  color:blue;
+  color:var(--interspec-link-color);
 }
 
 
 .ShieldingSourceDisplay .PeakView,
-.ShieldingSourceDisplay .SourceView,
-.ShieldingSourceDisplay .FitOptions
+.ShieldingSourceDisplay .SourceView
 {
 /*   height: 100%; */
-   border:2px solid #e1e1e1; 
+   border:2px solid var(--interspec-border-color);
 }
 
 
@@ -116,7 +106,150 @@
 
 .FitOptionsRow
 {
-  
+
+}
+
+/* The volumetric-source efficiency row: label, method combo, and the resolved-method status text
+   ("-> EFFTRAN transfer") laid out on one line.  The status is secondary information about what the
+   fit will actually do, so it is de-emphasized rather than competing with the control it annotates,
+   using the file's own de-emphasized-ink variable so it tracks the light/dark themes. */
+.ShieldingSourceDisplay .FitOptionsRow > .VolEffMethodStatus
+{
+  margin-left: 6px;
+  font-size: smaller;
+  font-style: italic;
+  opacity: 0.8;
+  color: var(--interspec-fainter-text-color);
+  white-space: nowrap;
+}
+
+/* The detector-efficiency-uncertainty row: what the fit will use, on its own line under the method
+   combo, de-emphasized like the volumetric status above.  It can be a sentence long, so it is made
+   only as wide as the controls above it (width 0, min-width 100%) and wraps, rather than widening
+   the row and reflowing the whole options panel as the text changes. */
+.ShieldingSourceDisplay .FitOptionsRow > .DrfUncertStatus
+{
+  display: block;
+  width: 0;
+  min-width: 100%;
+  font-size: smaller;
+  font-style: italic;
+  opacity: 0.8;
+  color: var(--interspec-fainter-text-color);
+}
+
+.ShieldingSourceDisplay .FitOptionsRow > .DrfUncertAssumedCb
+{
+  display: inline-flex;
+  margin-left: 6px;
+}
+
+/* The "Back decay" row: checkbox, mode combo, the value entry, and a status saying what the entered
+   value means (e.g. "= 2019-12-28 12:00:00 (2 d before meas. start)"), de-emphasized like the
+   statuses above; the status uses .ErrorTxt when the entry can not be used. */
+.ShieldingSourceDisplay .FitOptionsRow.BackDecayRow
+{
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 6px;
+}
+
+.ShieldingSourceDisplay .FitOptionsRow > .BackDecayEdit
+{
+  width: 10em;
+  font-size: inherit;
+}
+
+.ShieldingSourceDisplay .FitOptionsRow > .BackDecayStatus
+{
+  font-size: smaller;
+  font-style: italic;
+  opacity: 0.8;
+  color: var(--interspec-fainter-text-color);
+}
+
+.ShieldingSourceDisplay .FitOptionsRow > .BackDecayStatus.ErrorTxt
+{
+  opacity: 1.0;
+  color: var(--interspec-error-color);
+}
+
+/* The random-summing row: checkbox, resolving-time entry (us), and "Fit" on one line; under them what
+   the fit will do (or did), de-emphasized and wrapped to the controls' width like .DrfUncertStatus,
+   then the link that marks the likely sum peaks. */
+.ShieldingSourceDisplay .FitOptionsRow.RandomSumRow > .CbNoLineBreak
+{
+  display: inline-flex;
+}
+
+.ShieldingSourceDisplay .FitOptionsRow > .RandomSumTimeEdit
+{
+  width: 4em;
+  margin-left: 6px;
+  font-size: inherit;
+}
+
+.ShieldingSourceDisplay .FitOptionsRow > .RandomSumTimeUnits
+{
+  margin-left: 2px;
+  margin-right: 6px;
+}
+
+.ShieldingSourceDisplay .FitOptionsRow > .RandomSumStatus
+{
+  display: block;
+  width: 0;
+  min-width: 100%;
+  font-size: smaller;
+  font-style: italic;
+  opacity: 0.8;
+  color: var(--interspec-fainter-text-color);
+}
+
+/* Result and info text the user may want to copy gets the shared .SelectableTxt class in C++ (see
+   InterSpec.css).  The nuclide name and half-life are the exception: they are only selectable while
+   the header is not the tappable phone accordion header, so that is done here.  Text that is
+   clickable (the detector name, the phone accordion header, nested peak rows, and activity strip) is
+   left out, since a drag-select would also click it. */
+.ShieldingSourceDisplay .NucHead:not(.NucHeadTap) .NucName,
+.ShieldingSourceDisplay .NucHead:not(.NucHeadTap) .NucHl
+{
+  -webkit-user-select: text;
+  user-select: text;
+  cursor: text;
+}
+
+/* The "Off-axis" checkbox is added to a WGridLayout cell with an alignment flag, so Wt positions it
+   absolutely with an inline display:block that overrides .CbNoLineBreak's flex (the inline style can
+   only be beaten with !important).  Re-assert flex so its label vertically centers with the box,
+   matching every other checkbox; the row/column flex props still come from .CbNoLineBreak. */
+.ShieldingSourceDisplay .SsdOffAxisCb
+{
+  display: flex !important;
+}
+
+/* The grouped interference row ("Interference correct" + its "grouping width [N] σ" entry):
+   lay the checkbox and the grouping-width sub-group inline on one row (desktop and phone). */
+.ShieldingSourceDisplay .InterfRow
+{
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 12px;
+  row-gap: 4px;
+}
+.ShieldingSourceDisplay .GroupingWidth
+{
+  display: inline-flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  column-gap: 5px;
+}
+/* keep the grouped entry compact (no phone NumInputOptLine indent, since it sits after the checkbox) */
+.IsPhone.Portrait .ShieldingSourceDisplay .GroupingWidth.NumInputOptLine
+{
+  padding-left: 0;
 }
 
 
@@ -138,4 +271,1316 @@
 .IsPhone.Portrait .ShieldingSourceDisplay .NumInputOptLine
 {
   padding-left: 17px;
+}
+
+
+/* ============================================================
+   Activity/Shielding Fit redesign (Phase 1: chrome/discoverability)
+   ============================================================ */
+
+/* Borderless bold section caption (Peaks / Nuclides / Shielding) */
+.ShieldingSourceDisplay .SsdCap
+{
+  display: block;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--interspec-text-color);
+  letter-spacing: 0.2px;
+  padding: 0 0 3px 1px;
+  white-space: nowrap;
+}
+
+.ShieldingSourceDisplay .PeakView,
+.ShieldingSourceDisplay .SourceView
+{
+  border-radius: 6px;
+}
+
+/* "Fit options" is now a borderless captioned group (was a bordered fieldset) */
+.ShieldingSourceDisplay .FitOptions
+{
+  border: none;
+}
+
+/* Bordered box wrapping the scrollable shielding cards + the add-footer bar
+   (the inner .ShieldingSelectContainer scroll area is itself borderless). */
+.ShieldingSourceDisplay .ShieldBox
+{
+  border: 1px solid var(--interspec-border-color);
+  border-radius: 8px;
+  background: var(--interspec-background-color);
+  overflow: hidden;          /* clip the footer's corners to the rounded box */
+}
+
+/* Add-shielding footer bar (inside .ShieldBox): round "+" button on the left, "Show Diagram"
+   link on the right, separated from the cards by a top rule - matches the Isotopics tool. */
+.ShieldingSourceDisplay .ShieldFoot
+{
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: space-between;
+  padding: 5px 9px;
+  border-top: 1px solid var(--interspec-border-color);
+  background: var(--interspec-background-color);
+}
+
+/* "+" add-shielding button: matches the "Isotopics by nuclides" tool's add icon
+   (plus_min_black.svg glyph, no border/background, dim until hovered). */
+.ShieldingSourceDisplay .AddShieldingBtn,
+.ShieldingSourceDisplay .AddShieldingBtn:hover,
+.ShieldingSourceDisplay .AddShieldingBtn:active
+{
+  opacity: 0.6;
+  cursor: pointer;
+  background: none;
+  border: 0;
+  box-shadow: none;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+  width: 16px;
+  height: 21px;
+}
+.ShieldingSourceDisplay .AddShieldingBtn:hover
+{
+  opacity: 1.0;
+}
+
+/* "Shielding" caption with the small "Create MC Eff" link to its right.  The link is absolutely
+   positioned so the caption alone sets the row height - showing/hiding it doesn't shift the
+   shielding box below. */
+.ShieldingSourceDisplay .ShieldCapRow
+{
+  position: relative;
+}
+.ShieldingSourceDisplay .ShieldCapRow .FixedGeomMcLink
+{
+  position: absolute;
+  right: 0;
+  bottom: 4px;
+  line-height: 1;
+  height: auto;
+  min-height: 0;
+  padding: 0;
+}
+
+/* Link-styled push buttons (Show Diagram, calc. log) */
+.ShieldingSourceDisplay .SsdLink,
+.ShieldingSourceDisplay .SsdLink:hover,
+.ShieldingSourceDisplay .SsdLink:active
+{
+  border: 0;
+  background: none;
+  box-shadow: none;
+  padding: 0;
+  margin: 0;
+  min-width: 0;
+  color: var(--interspec-accent-color);
+  font-weight: 600;
+  cursor: pointer;
+}
+.ShieldingSourceDisplay .SsdLink:hover
+{
+  text-decoration: underline;
+}
+
+/* "Create MC Eff" and "Show Diagram": normal weight, dimmed until moused over. */
+.ShieldingSourceDisplay .ShieldCapRow .FixedGeomMcLink,
+.ShieldingSourceDisplay .ShowDiagramLink,
+.ShieldingSourceDisplay .ShowDiagramLink:hover,
+.ShieldingSourceDisplay .ShowDiagramLink:active,
+.ShieldingSourceDisplay .ShowDiagramLink:focus
+{
+  font-weight: 400;
+}
+.ShieldingSourceDisplay .ShieldCapRow .FixedGeomMcLink,
+.ShieldingSourceDisplay .ShowDiagramLink
+{
+  opacity: 0.9;
+  transition: opacity 0.15s;
+}
+.ShieldingSourceDisplay .ShieldCapRow .FixedGeomMcLink:hover,
+.ShieldingSourceDisplay .ShowDiagramLink:hover
+{
+  opacity: 1.0;
+}
+
+/* The small caption link keeps one size/weight in every state (no hover jitter). */
+.ShieldingSourceDisplay .ShieldCapRow .FixedGeomMcLink,
+.ShieldingSourceDisplay .ShieldCapRow .FixedGeomMcLink:hover,
+.ShieldingSourceDisplay .ShieldCapRow .FixedGeomMcLink:active,
+.ShieldingSourceDisplay .ShieldCapRow .FixedGeomMcLink:focus
+{
+  font-size: 11px;
+  font-weight: 400;
+  white-space: nowrap;
+}
+
+/* Mult./Chi switch toolbar, placed under the chart */
+.ShieldingSourceDisplay .ChartToolbar
+{
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  column-gap: 8px;
+  padding: 2px 6px 0 8px;
+}
+
+/* Fit zone: inline message + action row (calc.log + Perform Model Fit) + progress/cancel */
+.ShieldingSourceDisplay .FitZone
+{
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding-top: 4px;
+}
+.ShieldingSourceDisplay .FitActions
+{
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: flex-end;  /* Perform Model Fit always pinned right */
+  gap: 8px;
+  min-height: 22px;
+}
+/* calc. log link sits on the left; margin-right:auto keeps the fit button right even
+   when the link is hidden (before the first fit). */
+.ShieldingSourceDisplay .FitActions .CalcLogLink
+{
+  margin-right: auto;
+}
+
+/* Dedicated inline message area (replaces the toast). Max ~50px tall, scrolls if larger. */
+.ShieldingSourceDisplay .FitMessage
+{
+  display: block;
+  max-height: 50px;
+  overflow-y: auto;
+  border-radius: 6px;
+  padding: 6px 9px;
+  font-size: 12px;
+  line-height: 1.35;
+}
+.ShieldingSourceDisplay .FitMessage.FitMsgInfo
+{
+  background: var(--interspec-highlight-background);
+  border: 1px solid var(--interspec-border-color);
+  color: var(--interspec-text-color);
+}
+.ShieldingSourceDisplay .FitMessage.FitMsgWarn
+{
+  background: var(--interspec-warning-background);
+  border: 1px solid var(--interspec-warning-border-color);
+  color: var(--interspec-warning-color);
+}
+.ShieldingSourceDisplay .FitMessage.FitMsgError
+{
+  background: var(--interspec-error-background);
+  border: 1px solid var(--interspec-error-border-color);
+  color: var(--interspec-error-color);
+}
+
+/* Phase 3: live/manual fit split-button states (classes set on the action button half).
+   Manual mode: "Perform Model Fit", flagged when the showing results are stale.
+   Live mode: the action button becomes a status pill ("Updating…" / "Up to date"). */
+/* Manual + stale "needs fit" accent: ring the WHOLE split button via the container (which carries
+   the 5px rounded border around both halves), so the highlight reads as one button rather than just
+   the left half disjoint from the dropdown caret.  Desktop only - phone keeps its own inset accent
+   on the action half (see the .SsdPhone .SsdFitSplit.SsdFitManual > button.FitNeeded rule below). */
+.ShieldingSourceDisplay:not(.SsdPhone) .FitActions .SsdFitSplit.SsdFitNeeded
+{
+  box-shadow: 0 0 0 2px var(--interspec-accent-color);
+  box-shadow: 0 0 0 2px color-mix( in srgb, var(--interspec-accent-color) 55%, transparent );
+}
+/* The footer pins this button flush to the panel's bottom-right corner, where the dialog's
+   overflow:hidden clips the 2px accent ring.  Hold it just 1px off each edge (always, so the
+   position is stable - no jump when the ring appears): enough for the ring to clear the clip
+   boundary, while the button's right edge still lines up with the boxes above it. */
+.ShieldingSourceDisplay:not(.SsdPhone) .FitActions .SsdFitSplit
+{
+  margin-right: 1px;
+  margin-bottom: 1px;
+}
+/* The button is the last element in the panel, so the dialog body's standard 4px bottom padding
+   shows below it - more than the ~2px in-panel gap above it, making the accent ring look
+   bottom-heavy.  The button is pinned (its ring is clipped at the panel-content edge, and the
+   panel is a fixed-size Wt grid that ignores margins), so the only lever is the body padding.
+   Trim it for THIS dialog so the spacing above and below the button reads balanced.  :has() is
+   supported on the Safari 15.4 minimum target; older engines just keep the 4px (graceful). */
+.AuxWindow-content.body:has(.ShieldingSourceDisplay)
+{
+  padding-bottom: 2px !important;
+}
+
+/* Live mode: the action button is a status pill, not really a "press me" button. */
+.ShieldingSourceDisplay .FitActions .FitLive
+{
+  cursor: default;
+}
+.ShieldingSourceDisplay .FitActions .FitLive::before
+{
+  content: "\25CF";   /* ● status dot */
+  margin-right: 5px;
+  font-size: 10px;
+  vertical-align: middle;
+}
+/* up to date = calm green */
+.ShieldingSourceDisplay .FitActions .FitUpToDate,
+.ShieldingSourceDisplay .FitActions .FitUpToDate:hover
+{
+  background: var(--interspec-success-background);
+  border-color: var(--interspec-success-border-color);
+  color: var(--interspec-success-color);
+}
+.ShieldingSourceDisplay .FitActions .FitUpToDate::before
+{
+  color: var(--interspec-success-color);
+}
+/* updating = amber, with a gently pulsing dot */
+.ShieldingSourceDisplay .FitActions .FitUpdating,
+.ShieldingSourceDisplay .FitActions .FitUpdating:hover
+{
+  background: var(--interspec-warning-background);
+  border-color: var(--interspec-warning-border-color);
+  color: var(--interspec-warning-color);
+}
+.ShieldingSourceDisplay .FitActions .FitUpdating::before
+{
+  color: var(--interspec-warning-color);
+  animation: ssdFitPulse 1s ease-in-out infinite;
+}
+@keyframes ssdFitPulse
+{
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.3; }
+}
+
+/* Desktop: in the live states, color the split-button's dropdown caret to match the colored action
+   half so it reads as one cohesive pill (like the mobile fit button), instead of the colored action
+   half + a disjoint grey 3D caret with the default caret glyph.  Manual mode is left as the default
+   button (which looks fine).  The state class is set on the WSplitButton container by
+   updateFitButtonState(); on phone the .SsdPhone rules apply instead. */
+/* Make the whole control one clean pill: the CONTAINER carries the rounded border and clips the
+   (squared-off) button halves.  This avoids the nested-border-radius mismatch where the green button
+   corners didn't sit flush inside the container's rounded border, so the caret looked clipped. */
+.ShieldingSourceDisplay .FitActions .SsdFitSplit.SsdFitLiveOk,
+.ShieldingSourceDisplay .FitActions .SsdFitSplit.SsdFitWorking
+{
+  overflow: hidden;
+}
+.ShieldingSourceDisplay .FitActions .SsdFitSplit.SsdFitLiveOk { border-color: var(--interspec-success-border-color); }
+.ShieldingSourceDisplay .FitActions .SsdFitSplit.SsdFitWorking { border-color: var(--interspec-warning-border-color); }
+.ShieldingSourceDisplay .FitActions .SsdFitSplit.SsdFitLiveOk > button.Wt-btn,
+.ShieldingSourceDisplay .FitActions .SsdFitSplit.SsdFitWorking > button.Wt-btn
+{
+  border-radius: 0;   /* square halves; the container's rounded border + overflow:hidden forms the pill */
+}
+.ShieldingSourceDisplay .FitActions .SsdFitSplit.SsdFitLiveOk > button.dropdown-toggle,
+.ShieldingSourceDisplay .FitActions .SsdFitSplit.SsdFitWorking > button.dropdown-toggle
+{
+  background-image: none;   /* drop the default grey caret glyph image */
+  box-shadow: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.ShieldingSourceDisplay .FitActions .SsdFitSplit.SsdFitLiveOk > button.dropdown-toggle
+{
+  background: var(--interspec-success-background);      /* match .FitUpToDate */
+  border-color: var(--interspec-success-border-color);
+}
+.ShieldingSourceDisplay .FitActions .SsdFitSplit.SsdFitWorking > button.dropdown-toggle
+{
+  background: var(--interspec-warning-background);      /* match .FitUpdating */
+  border-color: var(--interspec-warning-border-color);
+}
+/* Draw the caret (▾) ourselves in the matching ink (we removed the default glyph image above). */
+.ShieldingSourceDisplay .FitActions .SsdFitSplit.SsdFitLiveOk > button.dropdown-toggle::after,
+.ShieldingSourceDisplay .FitActions .SsdFitSplit.SsdFitWorking > button.dropdown-toggle::after
+{
+  content: "\25BE";
+  font-size: 10px;
+  line-height: 1;
+}
+.ShieldingSourceDisplay .FitActions .SsdFitSplit.SsdFitLiveOk > button.dropdown-toggle::after { color: var(--interspec-success-color); }
+.ShieldingSourceDisplay .FitActions .SsdFitSplit.SsdFitWorking > button.dropdown-toggle::after { color: var(--interspec-warning-color); }
+/* hide any theme caret child so we don't get a double caret */
+.ShieldingSourceDisplay .FitActions .SsdFitSplit > button.dropdown-toggle > .caret { display: none; }
+
+/* Footer icon buttons (export / import / database).  They sit next to the help icon, which is a
+   bare image, so they carry no button chrome either - just the icon, dimmed at rest and at full
+   strength on hover, which is the affordance .FooterHelpBtn uses.  The `:hover` selector is
+   included here so hovering does not bring the button background back. */
+.SsdFooterIcon,
+.SsdFooterIcon:hover
+{
+  min-width: 0;
+  padding: 0 4px;
+  background: none;
+  border: none;
+  box-shadow: none;
+  opacity: 0.6;
+}
+
+.SsdFooterIcon:hover
+{
+  opacity: 1.0;
+}
+
+/* Disabled while a fit runs; `button[disabled]` would otherwise put its grey surface back. */
+.SsdFooterIcon[disabled],
+.SsdFooterIcon.Wt-disabled,
+.SsdFooterIcon[disabled]:hover,
+.SsdFooterIcon.Wt-disabled:hover
+{
+  background: none;
+  border: none;
+  opacity: 0.25;
+  cursor: not-allowed;
+}
+
+/* Wt renders a WPushButton's icon as a bare <img> with no class, so the .Wt-icon rule that flips
+   black icons for dark themes never reaches these; apply the filter here. */
+.SsdFooterIcon img
+{
+  width: 16px;
+  height: 16px;
+  vertical-align: middle;
+  filter: var(--interspec-icon-filter);
+}
+
+/* The footer "Preset" menu (saved setups), beside the model icons; hidden when there are none. */
+.SsdPresetRow
+{
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.SsdPresetRow select
+{
+  max-width: 220px;
+}
+
+/* An anchor (macOS/iOS export link) carries its icon as a child <img>, like the buttons. */
+a.SsdFooterIcon
+{
+  display: inline-flex;
+  align-items: center;
+}
+
+.SsdPresetName
+{
+  min-width: 260px;
+  box-sizing: border-box;
+  margin-top: 6px;
+}
+
+/* Desktop footer: the model icons (export/import/database) sit just after the help icon, left of the
+   decision buttons.  That needs no rule now - `.DialogFooter` is a flex row and these carry no role
+   class, so they keep the default `order: 0` and group left, spaced by the footer's `gap`.  This
+   used to float them and duplicate the margin on `:hover`, to defeat `.modal-footer button:hover`,
+   which has since been deleted. */
+
+
+/* ============================================================
+   Activity/Shielding Fit redesign (Phase 2: per-nuclide cards)
+   ============================================================ */
+.ShieldingSourceDisplay .SourceNuclideDisplay
+{
+  min-height: 0;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+}
+.ShieldingSourceDisplay .NucCardsHolder
+{
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  border: 1px solid var(--interspec-border-color);
+  border-radius: 8px;
+  background: var(--interspec-background-color);
+  padding: 7px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+/* Back-decay footer under the nuclide cards (only shown while back-decay is used): the reference
+   time on the left, the "Show Decay" link on the right.  The cards box's bottom border is the rule
+   above it, so the two read as one bordered box - like the shielding box and its add-footer. */
+.ShieldingSourceDisplay .NucFoot
+{
+  flex: 0 0 auto;
+  display: flex;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 9px;
+  border: 1px solid var(--interspec-border-color);
+  border-top: none;
+  border-radius: 0 0 8px 8px;
+  background: var(--interspec-background-color);
+}
+.ShieldingSourceDisplay .SourceNuclideDisplay.HasNucFoot > .NucCardsHolder
+{
+  border-bottom-left-radius: 0;
+  border-bottom-right-radius: 0;
+}
+/* "T_ref: <date> (<duration> before meas. start)": one line when it fits (the footer is then the
+   height of the Shielding column's, set by the link), the duration wrapping to a second line when not. */
+.ShieldingSourceDisplay .NucFootInfo
+{
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 0.35em;
+  font-size: 11px;
+}
+.ShieldingSourceDisplay .NucFootRef,
+.ShieldingSourceDisplay .NucFootSpan
+{
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--interspec-label-color);
+}
+.ShieldingSourceDisplay .NucFootSpan
+{
+  color: var(--interspec-fainter-text-color);
+}
+.ShieldingSourceDisplay .NucFoot .ShowDecayLink
+{
+  flex: 0 0 auto;
+}
+.ShieldingSourceDisplay .NucCard
+{
+  background: var(--interspec-input-background);
+  border: 1px solid var(--interspec-border-color);
+  border-radius: 9px;
+  padding: 9px 11px 8px;
+  box-shadow: 0 1px 2px rgba(20,20,30,.05);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  /* Keep each card at its natural height so the holder scrolls instead of squishing the
+     cards (and so an expanded card's full peak list shows) - see .NucCardsHolder overflow. */
+  flex: 0 0 auto;
+}
+.ShieldingSourceDisplay .NucHead
+{
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.ShieldingSourceDisplay .NucName
+{
+  font-size: 14px;
+  font-weight: 700;
+  letter-spacing: 0.2px;
+}
+.ShieldingSourceDisplay .NucHl
+{
+  font-size: 11px;
+  color: var(--interspec-label-color);
+  white-space: nowrap;
+}
+.ShieldingSourceDisplay .NucTag
+{
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.3px;
+  text-transform: uppercase;
+  color: var(--interspec-label-color);
+  background: var(--interspec-background-color);
+  border-radius: 5px;
+  padding: 2px 6px;
+}
+.ShieldingSourceDisplay .NucRow
+{
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.ShieldingSourceDisplay .NucRowLbl
+{
+  font-size: 11.5px;
+  color: var(--interspec-text-color);
+  white-space: nowrap;
+  width: 50px;
+  flex: 0 0 auto;
+}
+.ShieldingSourceDisplay .NucField
+{
+  flex: 1 1 auto;
+  min-width: 0;
+  font-family: var(--mono, monospace);
+  font-size: 12px;
+}
+.ShieldingSourceDisplay .NucField.NucFieldRo
+{
+  background: var(--interspec-highlight-background);
+  color: var(--interspec-text-color);
+  border-color: var(--interspec-border-color);
+}
+.ShieldingSourceDisplay .NucFitCb
+{
+  flex: 0 0 auto;
+  font-size: 12px;
+  white-space: nowrap;
+}
+.ShieldingSourceDisplay .NucMass
+{
+  font-size: 11px;
+  color: var(--interspec-label-color);
+  padding-left: 59px;
+  margin-top: -3px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+}
+.ShieldingSourceDisplay .NucTRef
+{
+  color: var(--interspec-text-color);
+}
+.ShieldingSourceDisplay .NucTRef.ErrorTxt
+{
+  color: var(--interspec-error-color);
+}
+.ShieldingSourceDisplay .NucProgeny
+{
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  border-top: 1px dashed var(--interspec-border-color);
+  padding-top: 7px;
+}
+.ShieldingSourceDisplay .NpLbl
+{
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.4px;
+  text-transform: uppercase;
+  color: var(--interspec-label-color);
+  white-space: nowrap;
+  flex: 0 0 auto;
+}
+.ShieldingSourceDisplay .NpList
+{
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.ShieldingSourceDisplay .NpChip
+{
+  display: inline-flex;
+  align-items: baseline;
+  gap: 5px;
+  background: var(--interspec-input-background);
+  border: 1px solid var(--interspec-border-color);
+  border-radius: 6px;
+  padding: 2px 7px;
+}
+.ShieldingSourceDisplay .NpDaughter
+{
+  font-size: 11.5px;
+  font-weight: 700;
+}
+.ShieldingSourceDisplay .NpEn
+{
+  font-size: 10.5px;
+  color: var(--interspec-label-color);
+}
+
+/* Peak-table nuclide cell: small color swatch + nuclide name */
+.ShieldingSourceDisplay .PeakNucCell .PeakSwatch
+{
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+  margin-right: 5px;
+  vertical-align: middle;
+  border: 1px solid rgba(0,0,0,0.18);
+}
+
+
+/* ============================================================
+   "Mobile Activity Shielding Fit" design.  Everything here is
+   scoped under .SsdPhone (set on the tool root only in the isPhone() branch) or
+   the phone-only .SourceNuclideDisplayPhone, so desktop styling is untouched.
+   ============================================================ */
+/* pinned chart at the top */
+.ShieldingSourceDisplay.SsdPhone .SsdPhoneChartZone
+{
+  background: var(--interspec-input-background);
+  border-bottom: 1px solid var(--interspec-border-color);
+}
+
+/* tab strip + scrolling panels */
+.ShieldingSourceDisplay.SsdPhone .SsdPhoneTabs
+{
+  background: var(--interspec-background-color);
+}
+.ShieldingSourceDisplay.SsdPhone .SsdPhoneOptionsTab,
+.ShieldingSourceDisplay.SsdPhone .SsdPhoneTabs .Wt-stack > *
+{
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+/* The "Fit options" fieldset legend is redundant on phone (the tab is already "Options");
+   the "Nuclides" caption is dropped in C++ for the same reason. */
+.ShieldingSourceDisplay.SsdPhone .FitOptions > legend
+{
+  display: none;
+}
+
+/* Phone Options tab: lay the options out as a tidy settings list - each option a full-width row
+   with a separator, the label left-aligned and its control right-aligned (so all labels share a
+   left edge and all controls share a right edge).  Uses the native checkbox (reliable on Safari);
+   true toggle switches would need the SwitchCheckbox widget (a larger, shared-with-desktop change). */
+.ShieldingSourceDisplay.SsdPhone .FitOptions
+{
+  background: var(--interspec-input-background);
+  border: 1px solid var(--interspec-border-color);
+  border-radius: 12px;
+  /* Scroll the option list if it is taller than the (layout-bounded) Options tab area. */
+  overflow-y: auto;
+  overflow-x: hidden;
+  min-height: 0;
+  -webkit-overflow-scrolling: touch;
+  padding: 0;
+  gap: 0;
+}
+.ShieldingSourceDisplay.SsdPhone .FitOptions .FitOptionsRow
+{
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 48px;
+  margin: 0;
+  padding: 6px 13px;
+  border-top: 1px solid var(--interspec-border-color);
+  box-sizing: border-box;
+}
+.ShieldingSourceDisplay.SsdPhone .FitOptions .FitOptionsRow:first-child
+{
+  border-top: 0;
+}
+/* Plain checkbox rows (everything except the grouped interference row): the WCheckBox renders as
+   <root.CbNoLineBreak><label><input><span>text</span></label>; make the label fill the row with the
+   text on the left (order:1) and the box on the right (order:2). */
+.ShieldingSourceDisplay.SsdPhone .FitOptions .FitOptionsRow:not(.InterfRow) > .CbNoLineBreak
+{
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.ShieldingSourceDisplay.SsdPhone .FitOptions .FitOptionsRow:not(.InterfRow) > .CbNoLineBreak > label
+{
+  display: flex;
+  align-items: center;
+  width: 100%;
+  margin: 0;
+  gap: 10px;
+}
+.ShieldingSourceDisplay.SsdPhone .FitOptions .FitOptionsRow:not(.InterfRow) > .CbNoLineBreak > label > span
+{
+  order: 1;
+  flex: 1 1 auto;
+  font-size: 14.5px;
+  color: var(--interspec-text-color);
+  white-space: normal;
+}
+.ShieldingSourceDisplay.SsdPhone .FitOptions .FitOptionsRow:not(.InterfRow) > .CbNoLineBreak > label > input
+{
+  order: 2;
+  flex: 0 0 auto;
+  width: 20px;
+  height: 20px;
+  margin: 0;
+}
+
+/* The detector-efficiency-uncertainty row: label, combo and (sometimes) the "include assumed"
+   checkbox wrap as needed, with the status sentence on a line of its own beneath them. */
+.ShieldingSourceDisplay.SsdPhone .FitOptions .FitOptionsRow.DrfUncertRow
+{
+  flex-wrap: wrap;
+  gap: 4px 10px;
+}
+.ShieldingSourceDisplay.SsdPhone .FitOptions .FitOptionsRow.DrfUncertRow > .DrfUncertStatus
+{
+  flex: 0 0 100%;
+  width: auto;
+  min-width: 0;
+}
+
+/* The grouped interference row: "Interference correct" checkbox (normal box-left) on the left, the
+   "grouping width [N] σ" entry pushed to the right - on one line (wrapping only if truly too narrow). */
+.ShieldingSourceDisplay.SsdPhone .FitOptions .FitOptionsRow.InterfRow
+{
+  flex-wrap: wrap;
+  gap: 6px 12px;
+}
+.ShieldingSourceDisplay.SsdPhone .FitOptions .FitOptionsRow.InterfRow > .CbNoLineBreak > label > span
+{
+  font-size: 14.5px;
+  color: var(--interspec-text-color);
+}
+.ShieldingSourceDisplay.SsdPhone .FitOptions .FitOptionsRow.InterfRow > .GroupingWidth
+{
+  margin-left: auto;   /* push the grouping-width entry to the right edge */
+}
+/* grouping-width sub-group ("grouping width [N] σ"): label + σ matched to the checkbox text size */
+.ShieldingSourceDisplay.SsdPhone .FitOptions .GroupingWidth label,
+.ShieldingSourceDisplay.SsdPhone .FitOptions .GroupingWidth .GwSigma,
+.ShieldingSourceDisplay.SsdPhone .FitOptions .GroupingWidth input
+{
+  font-size: 14.5px;
+  color: var(--interspec-secondary-text-color);
+}
+
+/* ---------- sticky bottom status / fit bar ---------- */
+.ShieldingSourceDisplay.SsdPhone .SsdFitBar
+{
+  flex: 0 0 auto;
+  /* var() fallback may itself be a gradient: light mode keeps the original sheen, dark mode uses the
+     theme bg (the border-top separates the bar from the content). */
+  background: var(--interspec-background-color);
+  border-top: 1px solid var(--interspec-outline-color);
+  padding: 8px 10px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+/* pinned, accent-tinted distance chip (left) */
+.ShieldingSourceDisplay.SsdPhone .SsdDistChip
+{
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 28px;
+  padding: 0 7px;
+  border-radius: 8px;
+  /* translucent accent so it reads as a tappable accent chip on both themes (the value text uses
+     the text colour, the icon uses the theme link color - both legible light & dark). */
+  background: var(--interspec-highlight-background);
+  border: 1px solid var(--interspec-accent-color);
+  cursor: pointer;
+}
+.ShieldingSourceDisplay.SsdPhone .SsdDistIcon
+{
+  display: inline-flex;
+  align-items: center;
+  flex: 0 0 auto;
+  color: var(--interspec-link-color);
+}
+/* "↔" reads as a distance/measurement (source-to-detector) far better than a plain circle. */
+.ShieldingSourceDisplay.SsdPhone .SsdDistIcon::before
+{
+  content: "\2194";
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1;
+}
+.ShieldingSourceDisplay.SsdPhone .SsdDistVal
+{
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--interspec-text-color);
+  white-space: nowrap;
+}
+/* spinner + "Updating fit…" */
+.ShieldingSourceDisplay.SsdPhone .SsdStatLine
+{
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.ShieldingSourceDisplay.SsdPhone .SsdSpin
+{
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  border: 2px solid var(--interspec-accent-color);
+  border-top-color: var(--interspec-accent-color);
+  animation: ssdMSpin .7s linear infinite;
+  flex: 0 0 auto;
+}
+@keyframes ssdMSpin { to { transform: rotate(360deg); } }
+/* horizontally-scrollable fitted-activity strip */
+.ShieldingSourceDisplay.SsdPhone .SsdActStrip
+{
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  -webkit-overflow-scrolling: touch;
+  padding: 2px;
+  cursor: pointer;
+  /* Subtle right-edge fade: when the chips overflow, the last one fades out to cue "there are
+     more results - scroll, or tap to see all".  Costs no layout space; invisible when they fit. */
+  -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 22px), transparent);
+          mask-image: linear-gradient(90deg, #000 calc(100% - 22px), transparent);
+}
+.ShieldingSourceDisplay.SsdPhone .SsdActStrip::-webkit-scrollbar { display: none; }
+.ShieldingSourceDisplay.SsdPhone .SsdActChip
+{
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: var(--interspec-input-background);
+  border: 1px solid var(--interspec-outline-color);
+  border-radius: 9px;
+  padding: 4px 8px;
+}
+.ShieldingSourceDisplay.SsdPhone .SsdActDot
+{
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+}
+.ShieldingSourceDisplay.SsdPhone .SsdActNuc
+{
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--interspec-fainter-text-color);
+}
+.ShieldingSourceDisplay.SsdPhone .SsdActVal
+{
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--interspec-text-color);
+  white-space: nowrap;
+}
+/* amber warning pill */
+.ShieldingSourceDisplay.SsdPhone .SsdWarnPill
+{
+  flex: 0 0 auto;
+  font-size: 11px;
+  font-weight: 700;
+  color: var(--interspec-warning-color);
+  background: var(--interspec-warning-background);
+  border: 1px solid var(--interspec-warning-border-color);
+  border-radius: 8px;
+  padding: 3px 8px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+/* ---- footer fit split-button (compact) ----
+   The WSplitButton root element ITSELF is the `.btn-group` (a <span>), with two direct-child
+   buttons: the action button (no `.with-label` once its text is emptied in icon states) and the
+   caret `button.dropdown-toggle`.  We override the desktop 19/21px button heights and make the
+   two halves one cohesive rounded pill, colored per state by a class set on the container in
+   updateFitButtonState(): .SsdFitManual (blue "Fit"), .SsdFitWorking (amber+spinner),
+   .SsdFitLiveOk (green + ● dot).  The action half is `> button:not(.dropdown-toggle)`. */
+.ShieldingSourceDisplay.SsdPhone .SsdFitSplit
+{
+  flex: 0 0 auto;
+  display: inline-flex;     /* size to the two buttons; keeps the container height == button height */
+  align-items: center;
+  border-radius: 10px;
+  overflow: hidden;
+  box-shadow: 0 2px 6px var(--interspec-accent-color);
+  box-shadow: 0 2px 6px color-mix( in srgb, var(--interspec-accent-color) 28%, transparent );
+}
+/* Both halves: uniform height (override desktop .dropdown-toggle{height:21px}/.LightButton{height:19px}),
+   square inner corners (the group clips to its radius), default blue. */
+.ShieldingSourceDisplay.SsdPhone .SsdFitSplit > button.Wt-btn,
+.ShieldingSourceDisplay.SsdPhone .SsdFitSplit > button.Wt-btn.dropdown-toggle,
+.ShieldingSourceDisplay.SsdPhone .SsdFitSplit > button.Wt-btn.LightButton
+{
+  height: 32px;
+  min-height: 32px;
+  border: 0;
+  border-radius: 0;
+  margin: 0;
+  box-shadow: none;
+  font-size: 15px;
+  font-weight: 700;
+  background: var(--interspec-accent-color);
+  color: var(--interspec-background-color);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  -webkit-tap-highlight-color: transparent;
+}
+/* action half = the button that is NOT the dropdown caret */
+.ShieldingSourceDisplay.SsdPhone .SsdFitSplit > button:not(.dropdown-toggle)
+{
+  min-width: 50px;
+  padding: 0 14px;
+}
+.ShieldingSourceDisplay.SsdPhone .SsdFitSplit > button.dropdown-toggle
+{
+  padding: 0 7px;
+  border-left: 1px solid rgba(0,0,0,.14);   /* visible divider so the "split" reads */
+}
+/* explicit caret so it's obvious the button opens the Live/Manual menu */
+.ShieldingSourceDisplay.SsdPhone .SsdFitSplit > button.dropdown-toggle::after
+{
+  content: "\25BE";   /* ▾ */
+  font-size: 11px;
+  line-height: 1;
+  opacity: 0.9;
+}
+/* hide any theme-provided caret child so we don't get a double caret */
+.ShieldingSourceDisplay.SsdPhone .SsdFitSplit > button.dropdown-toggle > .caret
+{
+  display: none;
+}
+/* fitting: amber pill + a spinner glyph on the action half (its text is empty) */
+.ShieldingSourceDisplay.SsdPhone .SsdFitSplit.SsdFitWorking > button.Wt-btn
+{
+  background: var(--interspec-warning-background);
+  color: var(--interspec-warning-color);
+}
+.ShieldingSourceDisplay.SsdPhone .SsdFitSplit.SsdFitWorking > button:not(.dropdown-toggle)::before
+{
+  content: "";
+  display: inline-block;
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  border: 2px solid var(--interspec-warning-border-color);
+  border-top-color: var(--interspec-warning-color);
+  animation: ssdMSpin .7s linear infinite;
+}
+/* live + up to date: green pill + ● status dot on the action half (its text is empty) */
+.ShieldingSourceDisplay.SsdPhone .SsdFitSplit.SsdFitLiveOk > button.Wt-btn
+{
+  background: var(--interspec-success-background);
+  color: var(--interspec-success-color);
+}
+.ShieldingSourceDisplay.SsdPhone .SsdFitSplit.SsdFitLiveOk > button:not(.dropdown-toggle)::before
+{
+  content: "\25CF";
+  color: var(--interspec-success-color);
+  font-size: 13px;
+}
+/* manual mode: the iOS mobile theme paints button text/carets iOS-blue (!important), but the base
+   pill above also forces a blue background - so the blue "Fit" label was unreadable on blue.  Give
+   the manual button a plain light background so the app's default blue text/caret reads clearly (the
+   default button look).  Working/live states keep their colored backgrounds above. */
+.ShieldingSourceDisplay.SsdPhone .SsdFitSplit.SsdFitManual > button.Wt-btn
+{
+  /* Raised surface so it stands out from the bar; the accent-coloured label and caret read on the
+     input surface in either theme. */
+  background: var(--interspec-input-background);
+}
+/* manual "needs fit": subtle accent attention ring on the action half (was white - invisible on the
+   light button, an odd strip on the dark one; a translucent accent reads on both). */
+.ShieldingSourceDisplay.SsdPhone .SsdFitSplit.SsdFitManual > button.FitNeeded
+{
+  box-shadow: inset 0 0 0 2px var(--interspec-accent-color);
+  box-shadow: inset 0 0 0 2px color-mix( in srgb, var(--interspec-accent-color) 55%, transparent );
+}
+
+/* fit-results sheet (SimpleDialog) */
+.SsdResultsSheet .SsdResultsTable { width: 100%; border-collapse: collapse; }
+.SsdResultsSheet .SsdResultsTable th,
+.SsdResultsSheet .SsdResultsTable td
+{
+  text-align: left;
+  padding: 7px 8px;
+  border-bottom: 1px solid var(--interspec-border-color);
+  font-size: 13.5px;
+}
+.SsdResultsSheet .SsdResultsTable th
+{
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: .4px;
+  text-transform: uppercase;
+  color: var(--interspec-label-color);
+}
+.SsdResultsSheet .SsdResultMono { font-family: var(--mono, monospace); font-size: 12.5px; }
+.SsdResultsSheet .SsdResultsWarn
+{
+  margin-top: 12px;
+  border-radius: 10px;
+  padding: 11px;
+  font-size: 13px;
+  line-height: 1.5;
+  background: var(--interspec-warning-background);
+  border: 1px solid var(--interspec-warning-border-color);
+  color: var(--interspec-warning-color);
+}
+.SsdResultsSheet .SsdViewLog { margin-top: 10px; }
+.SsdResultsSheet .SsdResultsTable .PeakSwatch
+{
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 2px;
+  margin-right: 6px;
+  vertical-align: middle;
+  border: 1px solid rgba(0,0,0,0.18);
+}
+
+/* ---------- merged nuclide + peaks accordion cards (phone) ---------- */
+.ShieldingSourceDisplay .SourceNuclideDisplayPhone .NucCardsHolder
+{
+  border: 0;
+  background: transparent;
+  padding: 2px;
+  gap: 11px;
+}
+.ShieldingSourceDisplay .SourceNuclideDisplayPhone .NucFoot
+{
+  /* No box around the phone cards, so the footer is a box of its own. */
+  margin-top: 6px;
+  border-top: 1px solid var(--interspec-border-color);
+  border-radius: 8px;
+}
+.ShieldingSourceDisplay .SourceNuclideDisplayPhone .NucCard
+{
+  border: 1px solid var(--interspec-border-color);
+  border-radius: 14px;
+  padding: 0;
+  gap: 0;
+  box-shadow: 0 1px 3px rgba(20,20,30,.06);
+  overflow: hidden;
+}
+.ShieldingSourceDisplay .SourceNuclideDisplayPhone .NucHead
+{
+  padding: 12px 13px;
+  gap: 9px;
+}
+.ShieldingSourceDisplay .SourceNuclideDisplayPhone .NucHeadTap { cursor: pointer; }
+.ShieldingSourceDisplay .SourceNuclideDisplayPhone .NucSwatch
+{
+  width: 11px;
+  height: 11px;
+  border-radius: 3px;
+  flex: 0 0 auto;
+}
+.ShieldingSourceDisplay .SourceNuclideDisplayPhone .NucName { font-size: 16px; }
+.ShieldingSourceDisplay .SourceNuclideDisplayPhone .NucGrow { flex: 1 1 auto; }
+.ShieldingSourceDisplay .SourceNuclideDisplayPhone .NucCount
+{
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--interspec-secondary-text-color);
+  background: var(--interspec-background-color);
+  border-radius: 8px;
+  padding: 3px 9px;
+  white-space: nowrap;
+}
+.ShieldingSourceDisplay .SourceNuclideDisplayPhone .NucCount.NucCountHas
+{
+  background: var(--interspec-highlight-background);
+  color: var(--interspec-success-color);
+}
+.ShieldingSourceDisplay .SourceNuclideDisplayPhone .NucChev
+{
+  color: var(--interspec-fainter-text-color);
+  font-size: 18px;
+  font-weight: 700;
+  line-height: 1;
+  flex: 0 0 auto;
+  transition: transform .18s;
+  display: inline-block;
+}
+.ShieldingSourceDisplay .SourceNuclideDisplayPhone .NucChev.NucChevOpen { transform: rotate(90deg); }
+.ShieldingSourceDisplay .SourceNuclideDisplayPhone .NucPeakSummary
+{
+  font-size: 12px;
+  color: var(--interspec-fainter-text-color);
+  padding: 0 13px 12px;
+  margin-top: -2px;
+  line-height: 1.5;
+}
+.ShieldingSourceDisplay .SourceNuclideDisplayPhone .NucPeakSummary b { color: var(--interspec-secondary-text-color); font-weight: 600; }
+.ShieldingSourceDisplay .SourceNuclideDisplayPhone .NucBody
+{
+  padding: 2px 13px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.ShieldingSourceDisplay .SourceNuclideDisplayPhone .NucMass { padding-left: 2px; }
+
+/* nested peak list */
+.ShieldingSourceDisplay .SourceNuclideDisplayPhone .NucPeakList { border-top: 1px solid var(--interspec-border-color); }
+.ShieldingSourceDisplay .SourceNuclideDisplayPhone .NucPeakListHead
+{
+  padding: 8px 13px 6px;
+  background: var(--interspec-background-color);
+}
+.ShieldingSourceDisplay .SourceNuclideDisplayPhone .NpListLbl
+{
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: .4px;
+  text-transform: uppercase;
+  color: var(--interspec-fainter-text-color);
+}
+.ShieldingSourceDisplay .SourceNuclideDisplayPhone .NpRow
+{
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  padding: 4px 13px;
+  border-top: 1px solid var(--interspec-border-color);
+  cursor: pointer;
+  min-height: 30px;
+}
+.ShieldingSourceDisplay .SourceNuclideDisplayPhone .NpRow.NpRowOn { background: var(--interspec-highlight-background); }
+.ShieldingSourceDisplay .SourceNuclideDisplayPhone .NpBox
+{
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  border: 1.5px solid var(--interspec-outline-color);
+  background: var(--interspec-input-background);
+  flex: 0 0 auto;
+  position: relative;
+}
+.ShieldingSourceDisplay .SourceNuclideDisplayPhone .NpRow.NpRowOn .NpBox
+{
+  background: var(--interspec-accent-color);
+  border-color: var(--interspec-accent-color);
+}
+/* check-mark drawn with a rotated border (no SVG needed) */
+.ShieldingSourceDisplay .SourceNuclideDisplayPhone .NpRow.NpRowOn .NpBox::after
+{
+  content: "";
+  position: absolute;
+  left: 7px;
+  top: 3px;
+  width: 5px;
+  height: 10px;
+  border: solid var(--interspec-background-color);
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+}
+.ShieldingSourceDisplay .SourceNuclideDisplayPhone .NpMain { flex: 1 1 auto; min-width: 0; }
+.ShieldingSourceDisplay .SourceNuclideDisplayPhone .NpEnergy
+{
+  font-size: 14.5px;
+  font-weight: 600;
+}
+.ShieldingSourceDisplay .SourceNuclideDisplayPhone .NpUnit
+{
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--interspec-fainter-text-color);
+  margin-left: 3px;
+}
+.ShieldingSourceDisplay .SourceNuclideDisplayPhone .NpProg
+{
+  font-size: 10px;
+  font-weight: 700;
+  color: var(--interspec-warning-color);
+  background: var(--interspec-warning-background);
+  border-radius: 5px;
+  padding: 1px 6px;
+  margin-left: 6px;
+}
+.ShieldingSourceDisplay .SourceNuclideDisplayPhone .NpSub
+{
+  font-size: 11px;
+  color: var(--interspec-fainter-text-color);
+  margin-left: 8px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+/* The one-line pull-trend interpretation, beside the Mult./chi switch.  Wraps to at most two lines
+   (the hint clause and summing caveat can be long), then ellipsized - the full text is the tooltip -
+   so it can never push the switch out of view; hidden entirely when the fit has no conclusion. */
+.ShieldingSourceDisplay .ChartToolbar .ShieldSourceTrendMsg
+{
+  flex: 1 1 auto;
+  min-width: 0;
+  white-space: normal;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  text-overflow: ellipsis;
+  line-height: 1.25;
+  font-size: 12px;
+  font-style: italic;
+  color: var(--interspec-fainter-text-color);
+  opacity: 0.9;
+}
+
+/* Keep the switch pinned to the right whether or not a message is showing. */
+.ShieldingSourceDisplay .ChartToolbar .SwitchCheckbox
+{
+  margin-left: auto;
+  flex: 0 0 auto;
+}
+
+/* While a fit runs, the best values so far are written into the fields (see
+   ShieldingSourceDisplay::showProvisionalFitValues); show them as in-progress, not as an answer. */
+.ShieldingSourceDisplay.SsdProvisional .NucField,
+.ShieldingSourceDisplay .SsdProvisionalVal,
+.ShieldingSourceDisplay .SsdProvisionalVal input
+{
+  font-style: italic;
+  color: var(--interspec-warning-color);
+  border-color: var(--interspec-warning-border-color);
+  background: var(--interspec-warning-background);
+}
+/* phone: the activity chips in the bottom bar */
+.ShieldingSourceDisplay.SsdProvisional .SsdActChip
+{
+  border-color: var(--interspec-warning-border-color);
+  background: var(--interspec-warning-background);
+}
+.ShieldingSourceDisplay.SsdProvisional .SsdActVal
+{
+  font-style: italic;
+  color: var(--interspec-warning-color);
+}
+.ShieldingSourceDisplay.SsdProvisional .SsdFitProgress
+{
+  align-self: flex-end;
+  padding: 1px 8px;
+  border-radius: 10px;
+  border: 1px solid var(--interspec-warning-border-color);
+  background: var(--interspec-warning-background);
+  color: var(--interspec-warning-color);
+  font-size: 11px;
+}
+.ShieldingSourceDisplay.SsdProvisional .ShieldingSourceFitPlot
+{
+  position: relative;
+}
+.ShieldingSourceDisplay.SsdProvisional .ShieldingSourceFitPlot::after
+{
+  content: attr(data-prov-txt);
+  position: absolute;
+  top: 6px;
+  left: 50%;
+  transform: translateX(-50%);  /* centered, clear of the chart's top-right <dev> label */
+  white-space: nowrap;
+  padding: 1px 8px;
+  border-radius: 10px;
+  border: 1px solid var(--interspec-warning-border-color);
+  background: var(--interspec-warning-background);
+  color: var(--interspec-warning-color);
+  font-size: 11px;
+  font-style: italic;
+  pointer-events: none;
+  animation: ssdFitPulse 2s ease-in-out infinite;
 }

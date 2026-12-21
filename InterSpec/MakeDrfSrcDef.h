@@ -25,13 +25,15 @@
 
 #include "InterSpec_config.h"
 
+#include <memory>
 #include <string>
 #include <vector>
 #include <istream>
 
 #include <boost/date_time/posix_time/posix_time.hpp>
 
-#include <Wt/WContainerWidget>
+#include <Wt/WString.h>
+#include <Wt/WContainerWidget.h>
 
 class MaterialDB;
 class PopupDivMenu;
@@ -46,6 +48,7 @@ namespace Wt
   class WCheckBox;
   class WDateEdit;
   class WComboBox;
+  class WFormWidget;
   class WPushButton;
   class WDoubleSpinBox;
   class WSuggestionPopup;
@@ -55,6 +58,11 @@ namespace SandiaDecay
 {
   struct Nuclide;
 }//namespace SandiaDecay
+
+namespace MakeDrfCalc
+{
+  struct SourceSpec;
+}//namespace MakeDrfCalc
 
 
 /** The user can have a Source.lib file in their data directory that contains
@@ -139,16 +147,35 @@ class MakeDrfSrcDef : public Wt::WContainerWidget
 {
 public:
   MakeDrfSrcDef( const SandiaDecay::Nuclide *nuc,
-                 const boost::posix_time::ptime &measDate,
-                 MaterialDB *materialDB,
-                 Wt::WSuggestionPopup *materialSuggest,
-                 Wt::WContainerWidget *parent = nullptr );
+                 const boost::posix_time::ptime &measDate );
   
   virtual ~MakeDrfSrcDef();
   
   /** Signal emitted when widget is upadated by the user. */
   Wt::Signal<> &updated();
-  
+
+
+  /** Something wrong with what the user entered. */
+  struct InputProblem
+  {
+    /** The input at fault (a child of this widget), or nullptr when no single input is. */
+    Wt::WFormWidget *field = nullptr;
+
+    /** What is wrong, for showing the user. */
+    Wt::WString message;
+
+    /** If true, the source can not be used; if false, the problem is a warning only. */
+    bool blocking = true;
+  };//struct InputProblem
+
+  /** Checks the inputs that currently apply (i.e., the visible rows), marks the ones at fault, shows
+   the messages at the bottom of this widget, and returns them.
+
+   When no blocking problems are returned, #activityAtSpectrumTime, #ageAtSpectrumTime,
+   #fractionalActivityUncertainty and #distance (when shown) will not throw.
+   */
+  std::vector<InputProblem> validate();
+
   /** Returns user entered distance.
    
      Throws exception if input field has invalid text.
@@ -192,6 +219,16 @@ public:
    Does not cause the updated() signal to be emitted.
    */
   void setDistance( const double dist );
+
+  /** The user-entered 1-sigma distance uncertainty (PhysicalUnits); 0 when blank or invalid. */
+  double distanceUncertainty() const;
+
+  /** Sets (or, for <= 0, clears) the distance uncertainty; does not emit updated(). */
+  void setDistanceUncertainty( const double uncert );
+
+  /** Human-readable assay provenance ("Assay 2020-01-01: 12.3 uCi; age at assay 5 y; ..."),
+   empty when no assay information is being used. */
+  std::string assayInfoString() const;
   
   /** Set the activity, maybe from a hint in the spectrum file.
    Does not cause the updated() signal to be emitted.
@@ -236,6 +273,28 @@ public:
   void setIsEffGeometryType( const int drf_eff_geom_type );
   
   
+  /** The source as entered: what a characterization file records of it (see
+   MakeDrfCalc::assembleCalFile), and #setFromSourceSpec puts back.  The activity is the one
+   entered - at the assay date, when aging is used.
+
+   Throws exception if any input widgets are invalid.
+   */
+  MakeDrfCalc::SourceSpec toSourceSpec() const;
+
+  /** The date of the spectrum the source is decayed to, as "yyyy-mm-dd"; empty when aging is not
+   used, or the date is not valid.  It is the spectrum's own date unless that has none, or the
+   user changed it. */
+  std::string measurementDateIso() const;
+
+  /** Fills the inputs from a source a characterization file recorded: activity and its uncertainty
+   (1-sigma, the stated coverage factor divided out), assay date and age, distance and its
+   uncertainty, and shielding.  Aging here is by whole days; what the inputs cannot show - the note,
+   the reference time of day, the uncertainty as stated with its coverage factor, the exact activity -
+   #toSourceSpec gives back as it was, while the inputs it would come from are left as they were set.
+   Does not cause the updated() signal to be emitted.
+   */
+  void setFromSourceSpec( const MakeDrfCalc::SourceSpec &spec );
+
   /** Returns a GADRAS style source string.
       May include source age, if it will matter.
       Will not include source distance.
@@ -267,45 +326,41 @@ protected:
   void setSrcInfo( const SrcLibLineInfo &info );
   
   void updateAgedText();
-  
+
   void useAgeInfoUserToggled();
-  
+
   void useShieldingInfoUserToggled();
-  
-  void handleUserChangedShielding();
-  
-  void handleUserChangedDistance();
-  
-  void handleUserChangedActivity();
-  
-  void handleUserChangedActivityUncertainty();
-  
-  void handleUserChangedAgeAtAssay();
-  
-  void handleEnteredDatesUpdated();
-  
-  void validateDateFields();
-  
+
+  /** Any user edit: re-validates, updates the aged activity text, and emits #updated. */
+  void handleUserInput();
+
+  /** A date field was edited: re-writes a loosely typed date into the fields format, then
+   #handleUserInput. */
+  void handleDateInput( Wt::WDateEdit *edit );
+
+  /** The activity label: "Activity", "Assay Act." when aging, or the fixed-geometry variants. */
+  void updateActivityLabel();
+
   /** Returns user entered activity.  Throws exception if invalid. */
   double enteredActivity() const;
-  
+
   void updateSourceLibNuclides();
-  
+
   Wt::WTable *m_table;
+
+  /** The DetectorPeakResponse::EffGeometryType this source is for; see #setIsEffGeometryType. */
+  int m_effGeomType;
+
+  /** The problems #validate found, shown at the bottom of the widget; hidden when there are none. */
+  Wt::WText *m_problemsTxt;
+
+  /** The source as #setFromSourceSpec was given it, if it was; see there. */
+  std::shared_ptr<const MakeDrfCalc::SourceSpec> m_loadedSpec;
   
   /** The name of the nuclide this source represents. */
   const SandiaDecay::Nuclide *m_nuclide;
   
-  /** Pointer to shielding material database, guaranteed non-null.
-      Not owned by this object.
-   */
-  MaterialDB *m_materialDB;
-  
-  /** The material suggestion widget shared everywhere within InterSpec.
-      Not owned by this object.
-   */
-  Wt::WSuggestionPopup *m_materialSuggest;
-  
+
   /** Display of the nuclide. */
   Wt::WText *m_nuclideLabel;
   
@@ -317,6 +372,10 @@ protected:
    When geometry is fixed, this will be hidden.
    */
   Wt::WLineEdit *m_distanceEdit;
+
+  /** Optional 1-sigma uncertainty of the distance; hidden with the distance for fixed geometry. */
+  Wt::WLabel *m_distanceUncertLabel;
+  Wt::WLineEdit *m_distanceUncertEdit;
   
   Wt::WLabel *m_activityLabel;
   

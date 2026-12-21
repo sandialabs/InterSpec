@@ -92,9 +92,9 @@
 
 
 
-Wt::WApplication *createThisApplication(const Wt::WEnvironment& env)
+std::unique_ptr<Wt::WApplication> createThisApplication(const Wt::WEnvironment& env)
 {
-  return new InterSpecApp( env );
+  return std::make_unique<InterSpecApp>( env );
 }
 
 + (void)initialize
@@ -114,6 +114,27 @@ Wt::WApplication *createThisApplication(const Wt::WEnvironment& env)
     tempDir = @"/tmp";
   static const std::string tmpdirstr = [tempDir UTF8String];
   
+  InterSpecApp::setNativeFileSaveHandler( []( std::string data, std::string suggested_name ){
+    NSData *nsData = [NSData dataWithBytes:data.data() length:data.size()];
+    NSString *nsSuggestedName = [NSString stringWithUTF8String:suggested_name.c_str()];
+
+    NSString *tempDir = NSTemporaryDirectory();
+    if( tempDir == nil )
+      tempDir = @"/tmp";
+
+    NSString *tmpFile = [tempDir stringByAppendingPathComponent:nsSuggestedName];
+    if( ![nsData writeToFile:tmpFile atomically:YES] )
+    {
+      NSLog( @"setNativeFileSaveHandler: Failed to write temp file '%@'", tmpFile );
+      return;
+    }
+
+    dispatch_async( dispatch_get_main_queue(), ^{
+      AppDelegate *appDelegate = (AppDelegate *)[[UIApplication sharedApplication] delegate];
+      [appDelegate sendSpectrumFileToOtherApp:tmpFile];
+    } );
+  } );
+
   {
     static const char *argv0 = "--docroot";
     static const char *argv1 = ".";
@@ -398,6 +419,13 @@ Wt::WApplication *createThisApplication(const Wt::WEnvironment& env)
   //Called when the application is about to terminate. Save data if appropriate.
   //  See also applicationDidEnterBackground:.
   NSLog(@"applicationWillTerminate");
+
+  //We get here if the app is ended while still running - e.g., the user swipes it away while the
+  //  background task in applicationDidEnterBackground: is waiting to stop the server - so stop it now,
+  //  which saves the session state (iOS gives us about 5 seconds).  Clearing isInBackground stops that
+  //  task from doing it too; if it does anyway, stopping the server again does nothing.
+  self.isInBackground = NO;
+  [self.viewController enteredBackground];
 }
 
 

@@ -23,22 +23,26 @@
 
 #include "InterSpec_config.h"
 
+#include <cmath>
+#include <cctype>
 #include <string>
+#include <algorithm>
 
-#include <boost/any.hpp>
+#include <Wt/WAny.h>
 #include <boost/regex.hpp>
 
-#include <Wt/WText>
-#include <Wt/WServer>
-#include <Wt/WLineEdit>
-#include <Wt/WHBoxLayout>
-#include <Wt/WModelIndex>
-#include <Wt/WApplication>
-#include <Wt/WEnvironment>
-#include <Wt/WSuggestionPopup>
-#include <Wt/WContainerWidget>
-#include <Wt/WAbstractItemModel>
-#include <Wt/WAbstractItemDelegate>
+#include <Wt/WText.h>
+#include <Wt/WServer.h>
+#include <Wt/WLineEdit.h>
+#include <Wt/WHBoxLayout.h>
+#include <Wt/WModelIndex.h>
+#include <Wt/WApplication.h>
+#include <Wt/WEnvironment.h>
+#include <Wt/WSuggestionPopup.h>
+#include <Wt/WContainerWidget.h>
+#include <Wt/Core/observing_ptr.hpp>
+#include <Wt/WAbstractItemModel.h>
+#include <Wt/WAbstractItemDelegate.h>
 
 #include "InterSpec/PeakDef.h"
 #include "InterSpec/PeakModel.h"
@@ -300,54 +304,63 @@ PhotopeakDelegate::EditWidget::EditWidget( const Wt::WModelIndex& index,
 
   replacerJs( replaceJS );
 
-  m_suggestions = new WSuggestionPopup( matcherJS, replaceJS );
-#if( WT_VERSION < 0x3070000 ) //I'm not sure what version of Wt "wtNoReparent" went away.
-  m_suggestions->setJavaScriptMember("wtNoReparent", "true");
-#endif
-  
-  m_suggestions->setMaximumSize( WLength::Auto, WLength(15, WLength::FontEm) );
+  m_suggestions = addChild( std::make_unique<WSuggestionPopup>( matcherJS, replaceJS ) );
+  // Keep the popup short enough to fit *below* the edit inside the (often shallow) Peak Manager
+  //  scroll box: Wt reparents the popup into that box and flips it above the edit whenever its max
+  //  height doesn't fit below, which pushes it off-screen for the top rows.  ~9em (~6 rows) usually
+  //  fits below; the list still scrolls for more matches.
+  m_suggestions->setMaximumSize( WLength::Auto, WLength(9, WLength::Unit::FontEm) );
 
-  m_edit = new WLineEdit();
-  
-  m_edit->setAttributeValue( "ondragstart", "return false" );
+  auto editUPtr = std::make_unique<WLineEdit>();
+  m_edit = editUPtr.get();
+
 #if( BUILD_AS_OSX_APP || IOS )
   m_edit->setAttributeValue( "autocorrect", "off" );
   m_edit->setAttributeValue( "spellcheck", "off" );
 #endif
-  
+
   m_edit->setTextSize( 7 );
 
-  m_edit->enterPressed().connect
-    (boost::bind(&PhotopeakDelegate::doCloseEditor, parent, this, true, false ));
-  m_edit->escapePressed().connect
-    (boost::bind(&PhotopeakDelegate::doCloseEditor, parent, this, false, false ));
-  m_edit->escapePressed().preventPropagation();
-  
-  if( closeOnBlur )
-    m_edit->blurred().connect
-      (boost::bind(&PhotopeakDelegate::EditWidget::handleBlur, this ));
+  // Pre-fill with the cell's current value (as the stock WItemDelegate::createEditor() does).  The
+  //  editor was previously created empty, so an implicit close - blurring, or clicking another row,
+  //  which closes this editor - could commit an empty string and blank the source even though the
+  //  user never typed anything.  Seeding the current value makes such a no-type close round-trip to
+  //  the same source; deliberately clearing the field and pressing Enter still removes the assignment.
+  const Wt::cpp17::any editval = index.data( Wt::ItemDataRole::Edit );
+  const WString curtxt = editval.has_value() ? asString( editval ) : WString();
+  if( !curtxt.empty() )
+    m_edit->setText( curtxt );
 
-  if( flags & RenderFocused )
+  m_edit->enterPressed().connect( parent, [parent, this](){ parent->doCloseEditor( this, true, false ); } );
+  m_edit->escapePressed().connect( parent, [parent, this](){ parent->doCloseEditor( this, false, false ); } );
+  m_edit->escapePressed().preventPropagation();
+
+  if( closeOnBlur )
+    m_edit->blurred().connect( this, [this](){ handleBlur(); } );
+
+  if( flags.test( ViewItemRenderFlag::Focused ) )
+  {
     m_edit->setFocus();
+    // Select the seeded text so the user can immediately type a replacement.
+    if( !curtxt.empty() )
+      m_edit->setSelection( 0, static_cast<int>( curtxt.toUTF8().size() ) );
+  }
 
   m_suggestions->forEdit( m_edit,
-                   WSuggestionPopup::Editing | WSuggestionPopup::DropDownIcon );
+                   PopupTrigger::Editing | PopupTrigger::DropDownIcon );
 
-  // We use a layout so that the line edit fills the entire cell.
-  // Somehow, this does not work with konqueror, but it does respond
-  // properly to width, height being set to 100% !
-  WApplication *app = WApplication::instance();
-  if( app->environment().agent() != WEnvironment::Konqueror )
+  // WSuggestionPopup swallows the first Enter to commit the highlighted suggestion (this also drives
+  //  the element->isotope drill-down), so without this the user has to press Enter twice to accept.
+  //  Hook activated() to close the editor on a single Enter/click for terminal selections.
+  m_suggestions->activated().connect( this, [this]( int row, WFormWidget * ){ handleSuggestionActivated( row ); } );
+
   {
-    setLayout( new WHBoxLayout() );
-    layout()->setContentsMargins(1, 1, 1, 1);
-    layout()->addWidget( m_edit );
-  }else
-  {
-    m_edit->resize( WLength(100, WLength::Percentage),
-                    WLength(100, WLength::Percentage) );
-    addWidget( m_edit );
-  }//if( a non-Konqueror browser ) / else
+    WHBoxLayout *hbox = setLayout( std::make_unique<WHBoxLayout>() );
+    // No vertical margins: the 1px top+bottom made the editor 2px taller than the row, jittering it
+    //  when editing begins.  Keep 1px left/right so the edit doesn't butt against the cell edges.
+    hbox->setContentsMargins(1, 0, 1, 0);
+    hbox->addWidget( std::move(editUPtr) );
+  }
 
   const PeakModel *peakModel = dynamic_cast<const PeakModel *>( index.model() );
   if( !peakModel )
@@ -362,15 +375,15 @@ PhotopeakDelegate::EditWidget::EditWidget( const Wt::WModelIndex& index,
   {
     case NuclideDelegate:
     {
-      PeakIsotopeNameFilterModel *filterModel = new PeakIsotopeNameFilterModel( peak, this );
-//      IsotopeNameFilterModel *filterModel = new IsotopeNameFilterModel( this );
-      
+      std::shared_ptr<PeakIsotopeNameFilterModel> filterModelShared
+        = std::make_shared<PeakIsotopeNameFilterModel>( peak );
+      PeakIsotopeNameFilterModel *filterModel = filterModelShared.get();
+
       filterModel->filter( "" );
       m_suggestions->setFilterLength( -1 );
-      m_suggestions->setModel( filterModel );
+      m_suggestions->setModel( filterModelShared );
       m_suggestions->filterModel().connect( filterModel, &PeakIsotopeNameFilterModel::filter );
-//      m_suggestions->filterModel().connect( filterModel, &IsotopeNameFilterModel::filter );
-      
+
       break;
     }//case NuclideDelegate:
 
@@ -384,12 +397,12 @@ PhotopeakDelegate::EditWidget::EditWidget( const Wt::WModelIndex& index,
       const SandiaDecay::Nuclide *nuclide = peak->parentNuclide();
       
       /*
-       boost::any iso_any = peakModel->data( peakModel->index( row, PeakModel::kIsotope ) );
-      boost::any fitEnergy_any = peakModel->data( peakModel->index( row, PeakModel::kMean ) );
+       Wt::cpp17::any iso_any = peakModel->data( peakModel->index( row, PeakModel::kIsotope ) );
+      Wt::cpp17::any fitEnergy_any = peakModel->data( peakModel->index( row, PeakModel::kMean ) );
       string isotope;
-      try { isotope = boost::any_cast<WString>( iso_any ).narrow(); }
+      try { isotope = Wt::cpp17::any_cast<WString>( iso_any ).narrow(); }
       catch(...){ return; }
-      try{ fitEnergy = boost::any_cast<double>( fitEnergy_any ); }catch(...){}
+      try{ fitEnergy = Wt::cpp17::any_cast<double>( fitEnergy_any ); }catch(...){}
 
       const SandiaDecay::SandiaDecayDataBase *db = DecayDataBaseServer::database();
       if( !db )
@@ -415,6 +428,7 @@ PhotopeakDelegate::EditWidget::EditWidget( const Wt::WModelIndex& index,
             case PeakDef::SingleEscapeGamma:          prefix = "S.E. "; break;
             case PeakDef::DoubleEscapeGamma:          prefix = "D.E. "; break;
             case PeakDef::XrayGamma:                  postfix = " xray"; break;
+            case PeakDef::SumPeak:                    break;
           }//switch( info.gamma_type )
               
           snprintf( value, sizeof(value), "%s%.2f keV%s", prefix, energy, postfix );
@@ -449,7 +463,7 @@ PhotopeakDelegate::EditWidget::EditWidget( const Wt::WModelIndex& index,
 
 PhotopeakDelegate::EditWidget::~EditWidget()
 {
-  delete m_suggestions;
+  // m_suggestions is owned via addChild; no manual deletion needed
 }
 
 WLineEdit *PhotopeakDelegate::EditWidget::edit()
@@ -457,7 +471,7 @@ WLineEdit *PhotopeakDelegate::EditWidget::edit()
   return m_edit;
 }
 
-void PhotopeakDelegate::EditWidget::handleBlurWorker( boost::function<void()> worker )
+void PhotopeakDelegate::EditWidget::handleBlurWorker( std::function<void()> worker )
 {
   if( worker )
   {
@@ -472,22 +486,77 @@ void PhotopeakDelegate::EditWidget::handleBlur()
   // We need to introduce a delay to handling the blur, incase the user clicked on an item in
   //  the suggestion popup, in which case the blur signal will be processed before the click
   //  signal, which will result in the clicked on entry *not* filling out the cell
-  PhotopeakDelegate *parent = m_parent;
-  PhotopeakDelegate::EditWidget *self = this;
-  
-  // We will protect against either this function, or m_parent getting deleted
-  boost::function<void()> parent_closer = wApp->bind( boost::bind( &PhotopeakDelegate::doCloseEditor, parent, self, true, true ) );
-  boost::function<void()> self_closer = wApp->bind( boost::bind( &PhotopeakDelegate::EditWidget::handleBlurWorker, this, parent_closer ) );
-  
-  WServer::instance()->schedule( 250, wApp->sessionId(), self_closer );
+  // We must protect against this EditWidget (and hence m_parent) being deleted before the callback
+  //  scheduled 250ms later fires on the session thread.  Wt4: re-resolve this widget via findById()
+  //  rather than capturing a raw `this` - this is thread-safe (we capture a plain id string; the
+  //  scheduled std::function is copied across threads, so an observing_ptr would race), and we reach
+  //  m_parent through the re-resolved live `self`.  Avoids use-after-free.
+  const string sessionId = wApp->sessionId();
+  const string selfid = id();
+  std::function<void()> self_closer = [selfid](){
+    EditWidget *self = dynamic_cast<EditWidget *>( wApp->domRoot() ? wApp->domRoot()->findById(selfid) : nullptr );
+    if( self && self->m_parent )
+    {
+      self->m_parent->doCloseEditor( self, true, true );
+      wApp->triggerUpdate();
+    }
+  };
+
+  WServer::instance()->schedule( std::chrono::milliseconds(250), sessionId, self_closer );
 }//void PhotopeakDelegate::EditWidget::handleBlur()
 
 
+void PhotopeakDelegate::EditWidget::handleSuggestionActivated( const int row )
+{
+  if( !m_edit || !m_parent || !m_suggestions )
+    return;
 
-PhotopeakDelegate::PhotopeakDelegate(  PhotopeakDelegate::DelegateType delegateType,
-                                       bool closeOnBlur,
-                                       Wt::WObject *parent )
-  : WAbstractItemDelegate( parent ),
+  // For the nuclide column a bare element symbol (e.g. "Au") is *not* a terminal selection: picking
+  //  it re-filters the suggestions to that element's isotopes so the user can drill down.  The
+  //  element's User-role value is letters only, while a nuclide always carries a mass number (e.g.
+  //  "Au196"), and x-rays / reactions carry a space or parenthesis - so anything that is not
+  //  letters-only is terminal and should commit on a single Enter/click.
+  bool terminal = true;
+  if( m_parent->m_delegateType == NuclideDelegate )
+  {
+    const std::shared_ptr<WAbstractItemModel> model = m_suggestions->model();
+    if( model && (row >= 0) && (row < model->rowCount()) )
+    {
+      string userText = asString( model->index( row, 0 ).data( ItemDataRole::User ) ).toUTF8();
+      SpecUtils::trim( userText );
+      const bool lettersOnly = !userText.empty()
+        && std::all_of( begin(userText), end(userText),
+                        []( char c ){ return std::isalpha( static_cast<unsigned char>(c) ) != 0; } );
+      if( lettersOnly )
+        terminal = false;
+    }//if( valid row )
+  }//if( NuclideDelegate )
+
+  if( !terminal )
+    return;
+
+  // Defer the close: WSuggestionPopup::doActivate dereferences the edit *after* emitting activated(),
+  //  so tearing the editor down synchronously here would be a use-after-free.  Re-resolve `self` on the
+  //  session thread by id (same thread-safe pattern as handleBlur()).
+  const string sessionId = wApp->sessionId();
+  const string selfid = id();
+  std::function<void()> self_closer = [selfid](){
+    EditWidget *self = dynamic_cast<EditWidget *>( wApp->domRoot() ? wApp->domRoot()->findById(selfid) : nullptr );
+    if( self && self->m_parent )
+    {
+      self->m_parent->doCloseEditor( self, true, false );
+      wApp->triggerUpdate();
+    }
+  };
+
+  WServer::instance()->schedule( std::chrono::milliseconds(0), sessionId, self_closer );
+}//void PhotopeakDelegate::EditWidget::handleSuggestionActivated( const int row )
+
+
+
+PhotopeakDelegate::PhotopeakDelegate( PhotopeakDelegate::DelegateType delegateType,
+                                      bool closeOnBlur )
+  : WItemDelegate(),
     m_closeOnBlur( closeOnBlur ),
     m_delegateType( delegateType ),
     m_suggestionPopup( NULL )
@@ -514,100 +583,44 @@ void PhotopeakDelegate::doCloseEditor( WWidget *editor, bool save, bool isBlurr 
 
 
 
-WWidget *PhotopeakDelegate::update( WWidget *widget,
-                                    const WModelIndex &index,
-                                    WFlags< ViewItemRenderFlag > flags )
+std::unique_ptr<WWidget> PhotopeakDelegate::createEditor( const WModelIndex &index,
+                                                          WFlags< ViewItemRenderFlag > flags ) const
 {
-  bool isNew = true;
-  const bool editing = (widget && (widget->find("t") == 0));
-
-  if( flags & RenderEditing )
-  {
-    if( !editing )
-    {
-      widget = new EditWidget( index, flags, m_closeOnBlur, m_delegateType, this );
-      WInteractWidget *iw = dynamic_cast<WInteractWidget *>( widget );
-      if( iw ) // Disable drag & drop and selection behaviour
-      {
-        iw->mouseWentDown().preventPropagation();
-        iw->clicked().preventPropagation();
-      }//if( iw )
-    }//if( !editing )
-  }else
-  {
-    if( editing )
-      widget = 0;
-  }//if( flags & RenderEditing ) / lese
-
-  if( !(flags & RenderEditing) )
-  {
-    WText *text = dynamic_cast<WText *>( widget );
-
-    if( !text )
-    {
-      isNew = true;
-      text = new WText();
-      text->setObjectName( "t" );
-      if( !index.isValid() || (index.isValid() && !(index.flags() & ItemIsXHTMLText)) )
-        text->setTextFormat(PlainText);
-      text->setWordWrap(true);
-      widget = text;
-    }else if( !index.isValid() )
-      text->setText( "" );
-
-    if( !index.isValid() )
-      return widget;
-
-    text->setText( asString( index.data() ) );
-  }//if( !(flags & RenderEditing) )
-
-  WString tooltip = asString( index.data(ToolTipRole) );
-  if( !tooltip.empty() || !isNew )
-    widget->setToolTip( tooltip );
-
-  WT_USTRING sc = asString( index.data(StyleClassRole) );
-
-  if( flags & RenderSelected )
-    sc += WT_USTRING::fromUTF8( " Wt-selected" );
-
-  widget->setStyleClass( sc );
-
-  return widget;
-}//WWidget *update(...)
+  // WItemDelegate::update() calls this when a cell enters editing; it also disables drag & drop /
+  //  selection on the returned widget.  We just supply our suggestion-popup-backed editor.  Display
+  //  (non-editing) rendering is handled by the stock WItemDelegate::update(), which creates the
+  //  IndexText widgets the rest of WItemDelegate relies on.
+  return std::make_unique<EditWidget>( index, flags, m_closeOnBlur, m_delegateType,
+                                       const_cast<PhotopeakDelegate *>( this ) );
+}//std::unique_ptr<WWidget> createEditor(...)
 
 
-boost::any PhotopeakDelegate::editState( WWidget *editor ) const
+Wt::cpp17::any PhotopeakDelegate::editState( WWidget *editor,
+                                             const Wt::WModelIndex &/*index*/ ) const
 {
-  WContainerWidget *w = dynamic_cast<WContainerWidget *>(editor);
-  if( !w )
-  {
-    cerr << "PhotopeakDelegate::editState(...)\n\tLogic error - fix me!" << endl;
-    return boost::any();
-  }//if( !w )
-
-  WLineEdit *lineEdit = dynamic_cast<WLineEdit *>(w->widget(0));
+  // Retrieve the line edit through the editor's own accessor rather than the container's
+  //  positional widget(0): in Wt4 the WLineEdit is layout-managed, so widget(0) no longer
+  //  reliably returns it (and can fault).  Mirrors doCloseEditor().
+  PhotopeakDelegate::EditWidget *edit = dynamic_cast<PhotopeakDelegate::EditWidget *>( editor );
+  WLineEdit *lineEdit = edit ? edit->edit() : nullptr;
 
   if( !lineEdit )
   {
     cerr << "PhotopeakDelegate::editState(...)\n\tLogic error - fix me!" << endl;
-    return boost::any();
+    return Wt::cpp17::any();
   }//if( !lineEdit )
 
-  return boost::any( lineEdit->text() );
-}//boost::any editState( WWidget *editor ) const
+  return Wt::cpp17::any( lineEdit->text() );
+}//Wt::cpp17::any editState( WWidget *editor, const WModelIndex & ) const
 
 
 void PhotopeakDelegate::setEditState( WWidget *editor,
-                                    const boost::any& value ) const
+                                      const Wt::WModelIndex &/*index*/,
+                                      const Wt::cpp17::any& value ) const
 {
-  WContainerWidget *w = dynamic_cast<WContainerWidget *>(editor);
-  if( !w )
-  {
-    cerr << "PhotopeakDelegate::setEditState(...)\n\tLogic error - fix me!" << endl;
-    return;
-  }
-
-  WLineEdit *lineEdit = dynamic_cast<WLineEdit *>(w->widget(0));
+  // See editState() - get the line edit via the editor's accessor, not widget(0).
+  PhotopeakDelegate::EditWidget *edit = dynamic_cast<PhotopeakDelegate::EditWidget *>( editor );
+  WLineEdit *lineEdit = edit ? edit->edit() : nullptr;
 
   if( !lineEdit )
   {
@@ -617,31 +630,30 @@ void PhotopeakDelegate::setEditState( WWidget *editor,
 
   try
   {
-//    lineEdit->setText( boost::any_cast<WT_USTRING>(value) );
-    lineEdit->setText( boost::any_cast<WString>(value) );
+//    lineEdit->setText( Wt::cpp17::any_cast<WT_USTRING>(value) );
+    lineEdit->setText( Wt::cpp17::any_cast<WString>(value) );
   }catch(...)
   {
     cerr << "PhotopeakDelegate::setEditState(...)\n\tPossible Logic error - fix me!" << endl;
     lineEdit->setText( "" );
   }//try / catch
-}//void setEditState( WWidget *editor, const boost::any& value ) const
+}//void setEditState( WWidget *editor, const Wt::cpp17::any& value ) const
 
 
-void PhotopeakDelegate::setModelData( const boost::any& editState,
+void PhotopeakDelegate::setModelData( const Wt::cpp17::any& editState,
                                     WAbstractItemModel *model,
                                     const WModelIndex& index) const
 {
   if( model )
-    model->setData( index, editState, EditRole );
+    model->setData( index, editState, ItemDataRole::Edit );
 }//void setModelData(...)
 
 
 
 
 PeakIsotopeNameFilterModel::PeakIsotopeNameFilterModel(
-                                  const std::shared_ptr<const PeakDef> &peak,
-                                  Wt::WObject *parent  )
-  : WAbstractItemModel( parent ),
+                                  const std::shared_ptr<const PeakDef> &peak )
+  : WAbstractItemModel(),
     m_minHalfLife( 60.0*15.0 ),
     m_filter( "" ),
     m_peak( peak )
@@ -692,7 +704,7 @@ int PeakIsotopeNameFilterModel::columnCount( const WModelIndex &parent ) const
 
 
 WString PeakIsotopeNameFilterModel::displayText( const SandiaDecay::Nuclide *nuclide,
-                    double peakMean, PeakDef::SourceGammaType type, int role )
+                    double peakMean, PeakDef::SourceGammaType type, Wt::ItemDataRole role )
 {
   string typePrefix = "", typePostFix = "";
   switch( type )
@@ -713,23 +725,26 @@ WString PeakIsotopeNameFilterModel::displayText( const SandiaDecay::Nuclide *nuc
     case PeakDef::XrayGamma:
       typePostFix = " xray";
       break;
+
+    case PeakDef::SumPeak:
+      break;
   }//switch( type )
   
   
-  if( (role==DisplayRole) || (role==ToolTipRole) )
+  if( (role == ItemDataRole::Display) || (role == ItemDataRole::ToolTip) )
   {
     string descript;
     descript = nuclide->symbol;
-    
+
     const vector< IsotopeSelectionAids::NearGammaInfo > energies
              = IsotopeSelectionAids::equilibriumGammasByNearestEnergy( nuclide,
                                                      peakMean, 1.0E-10, true, true );
     const size_t nlines = energies.size();
-    
+
     if( nlines )
       descript += " (";
-    
-    const size_t max_lines = (role!=ToolTipRole) ? 3 : 10;
+
+    const size_t max_lines = (role != ItemDataRole::ToolTip) ? 3 : 10;
     for( size_t line = 0; line < max_lines && line < nlines; ++line )
     {
       const IsotopeSelectionAids::NearGammaInfo &info = energies[line];
@@ -744,6 +759,7 @@ WString PeakIsotopeNameFilterModel::displayText( const SandiaDecay::Nuclide *nuc
           break;
         case PeakDef::SingleEscapeGamma:       descript += "S.E. "; break;
         case PeakDef::DoubleEscapeGamma:       descript += "D.E. "; break;
+        case PeakDef::SumPeak:                 break;
       }//switch( energies[line].gamma_type )
       
       const double rounded = (floor(10.0*info.gamma_energy+0.5)/10.0);
@@ -760,17 +776,17 @@ WString PeakIsotopeNameFilterModel::displayText( const SandiaDecay::Nuclide *nuc
     if( nlines )
       descript += ")";
     return typePrefix + descript;
-  }//if( role == DisplayRole )
-  
-  if( role == UserRole )
+  }//if( role == ItemDataRole::Display )
+
+  if( role == ItemDataRole::User )
     return typePrefix + nuclide->symbol + typePostFix;
-  
+
   return "";
-}//WString displayText( const SandiaDecay::Nuclide *txt, int role )
+}//WString displayText( const SandiaDecay::Nuclide *txt, ItemDataRole role )
 
 
 WString PeakIsotopeNameFilterModel::displayText( const SandiaDecay::Element *element,
-                                                 int role, double minHalfLife )
+                                                 Wt::ItemDataRole role, double minHalfLife )
 {
   stringstream answer;
   answer << element->symbol;
@@ -779,7 +795,7 @@ WString PeakIsotopeNameFilterModel::displayText( const SandiaDecay::Element *ele
   //  possible isotopes so this way if the user selects this option, only
   //  the symbol will be placed into the form
   const SandiaDecay::SandiaDecayDataBase *db = DecayDataBaseServer::database();
-  if( db && (role==DisplayRole) )
+  if( db && (role == ItemDataRole::Display) )
   {
     int niso = 0;
     std::vector<const SandiaDecay::Nuclide *> nuclides = db->nuclides( element );
@@ -787,41 +803,42 @@ WString PeakIsotopeNameFilterModel::displayText( const SandiaDecay::Element *ele
     {
       if( (nuclides[i]->halfLife > minHalfLife)
          && !IsInf( nuclides[i]->halfLife)
-         && (niso<5 || role==Wt::ToolTipRole) )
+         && (niso<5 || role == ItemDataRole::ToolTip) )
       {
         ++niso;
         answer << " " << nuclides[i]->symbol.substr( element->symbol.length() );
-      }else if( niso >= 5 && (role!=Wt::ToolTipRole) )
+      }else if( niso >= 5 && (role != ItemDataRole::ToolTip) )
       {
         answer << "...";
         break;
       }
     }//for( const Nuclide *nuclide : nuclides )
   }//if( db )
-  
-  if(role == UserRole || role == DisplayRole || role == ToolTipRole )
+
+  if( role == ItemDataRole::User || role == ItemDataRole::Display || role == ItemDataRole::ToolTip )
     return answer.str();
   
   return "";
 }//WString displayText( const SandiaDecay::Element *el, int role )
 
 
-boost::any PeakIsotopeNameFilterModel::data( const Wt::WModelIndex &index, int role ) const
+Wt::cpp17::any PeakIsotopeNameFilterModel::data( const Wt::WModelIndex &index,
+                                                 Wt::ItemDataRole role ) const
 {
   const int row = index.row();
   const int column = index.column();
   const int nrows = static_cast<int>( m_displayData.size() );
 
   if( row < 0 || column!=0 || row >= nrows  )
-    return boost::any();
+    return Wt::cpp17::any();
 
-  if( role == DisplayRole )
+  if( role == ItemDataRole::Display )
     return m_displayData[row];
-  else if( role == UserRole )
+  else if( role == ItemDataRole::User )
     return m_userData[row];
-  
-  return boost::any();
-}//boost::any data(..)
+
+  return Wt::cpp17::any();
+}//Wt::cpp17::any data(..)
 
 
 
@@ -1256,15 +1273,15 @@ void PeakIsotopeNameFilterModel::filter( const Wt::WString &text )
   
   for( const PeakDef::CandidateNuclide &cand : fitleredCandidates )
   {
-    displayData.push_back( displayText(cand.nuclide, peakMean, srcType, Wt::DisplayRole) );
-    userData.push_back( displayText(cand.nuclide, peakMean, srcType, Wt::UserRole) );
+    displayData.push_back( displayText(cand.nuclide, peakMean, srcType, Wt::ItemDataRole::Display) );
+    userData.push_back( displayText(cand.nuclide, peakMean, srcType, Wt::ItemDataRole::User) );
   }
   
   for( size_t i = 0; i < nuclides.size(); ++i )
   {
     const SandiaDecay::Nuclide *nuc = nuclides[ sort_indices[i] ];
-    displayData.push_back( displayText(nuc, peakMean, srcType, Wt::DisplayRole) );
-    userData.push_back( displayText(nuc, peakMean, srcType, Wt::UserRole) );
+    displayData.push_back( displayText(nuc, peakMean, srcType, Wt::ItemDataRole::Display) );
+    userData.push_back( displayText(nuc, peakMean, srcType, Wt::ItemDataRole::User) );
   }//for( size_t i = 0; i < nuclides.size(); ++i )
   
   
@@ -1279,8 +1296,8 @@ void PeakIsotopeNameFilterModel::filter( const Wt::WString &text )
   for( size_t i = 0; i < elements.size(); ++i )
   {
     const SandiaDecay::Element *el = elements[ element_sort_indices[i] ];
-    displayData.push_back( displayText(el, Wt::DisplayRole, m_minHalfLife) );
-    userData.push_back( displayText(el, Wt::UserRole, m_minHalfLife) );
+    displayData.push_back( displayText(el, Wt::ItemDataRole::Display, m_minHalfLife) );
+    userData.push_back( displayText(el, Wt::ItemDataRole::User, m_minHalfLife) );
     
     if( el->xrays.size() )
     {
@@ -1304,6 +1321,7 @@ void PeakIsotopeNameFilterModel::filter( const Wt::WString &text )
       break;
     case PeakDef::SingleEscapeGamma: typePrefix = "S.E. ";    break;
     case PeakDef::DoubleEscapeGamma: typePrefix = "D.E. ";    break;
+    case PeakDef::SumPeak:           break;
   }//switch( srcType )
   
   for( size_t i = 0; i < suggest_reactions.size(); ++i )

@@ -25,21 +25,27 @@
 
 #include "InterSpec_config.h"
 
+#include <set>
 #include <deque>
 #include <tuple>
+#include <atomic>
+#include <future>
 #include <memory>
 #include <vector>
 #include <string>
+#include <functional>
 
 #include <boost/function.hpp>
 
 
 //Forward declarations
+class SpecMeas;
 class PeakDef;
 class PeakModel;
 class InterSpec;
 struct ColorTheme;
 class SpectrumChart;
+struct PeakFitDetPrefs;
 struct ReferenceLineInfo;
 class DetectorPeakResponse;
 class ReferencePhotopeakDisplay;
@@ -50,6 +56,7 @@ namespace SpecUtils{
 }
 
 namespace Wt{
+  class WObject;
   class WSvgImage;
 };
 
@@ -108,6 +115,124 @@ void fit_peak_from_double_click( InterSpec *interspec,
 /** Performs the automated search for peaks - setting the results to the GUI. */
 void automated_search_for_peaks( InterSpec *interspec, const bool keep_old_peaks );
 
+
+/** Shared, de-duplicated accessor for a `SpecMeas`'s automated-search peaks.
+
+ Guarantees that exactly one automated peak search runs per (`SpecMeas`, `sample_nums`):
+   - if the peaks are already cached, returns a ready future,
+   - if a search for these sample numbers is already in-flight, returns that same
+     shared_future (the caller blocks on `.get()`; it does NOT launch its own search),
+   - otherwise launches exactly one search on a dedicated thread, registers its
+     shared_future as in-flight, caches the result via `SpecMeas::setAutomatedSearchPeaks`,
+     and returns the future.
+
+ The search runs on its OWN `std::thread` (not the Wt ioService pool), so a caller may block
+ on `.get()` from ANY thread - including an ioService worker - without risk of deadlock, and
+ the accessor works headless (no `WServer`, e.g. unit tests / batch).  The future's value is
+ null on cancellation (`SpecMeas::peak_search_cancel_flag()`) or fit failure, so waiters never
+ hang.
+
+ @param fitPrefs The peak-fit preferences (detector resolution type, skew, ...) to search with.
+        If null, falls back to `meas->peakFitDetPrefs()`, and then to `drf->peakFitDetPrefs()`.
+ @param origpeaks Existing peaks to seed the search with (the canonical value is a copy of the
+        user peaks for `sample_nums`).  If null, a copy of `meas->peaks(sample_nums)` is taken -
+        which MUST be done on the main/GUI thread (see the caution on `SpecMeas::peaks`); callers
+        running off the GUI thread must supply their own pre-made copy.
+ */
+std::shared_future<std::shared_ptr<const std::deque<std::shared_ptr<const PeakDef>>>>
+get_or_launch_automated_search_peaks(
+    const std::shared_ptr<SpecMeas> &meas,
+    const std::set<int> &sample_nums,
+    const std::shared_ptr<const SpecUtils::Measurement> &spectrum,
+    const std::shared_ptr<const DetectorPeakResponse> &drf,
+    std::shared_ptr<const PeakFitDetPrefs> fitPrefs,
+    std::shared_ptr<const std::deque<std::shared_ptr<const PeakDef>>> origpeaks = nullptr );
+
+
+/** Ensures the background `SpecMeas`'s cached automated-search peaks have been augmented with
+ any real peaks recovered underneath the foreground peaks (background-peak recovery), so that
+ non-elevated NORM lines are not mis-flagged as elevated above background.
+
+ Obtains both foreground and background automated-search peaks via
+ `get_or_launch_automated_search_peaks(...)` (blocking on `.get()`), runs
+ `recover_background_peaks_under_foreground(...)`, and - if anything was recovered - persists the
+ augmented set via `SpecMeas::setAutomatedSearchPeaks`.  Guarded to run at most once per
+ (foreground sample numbers) pairing via `SpecMeas::hasRecoveredBackgroundForForeground`.
+
+ May block (it calls `.get()` and fits peaks), so call it either synchronously where blocking is
+ already acceptable (e.g. the analyst/LLM elevation path) or from a worker thread (the proactive
+ on-load path).  Safe to call when either spectrum is missing (it just returns).
+
+ @returns true if the background cache was augmented by this call.
+ */
+bool ensure_background_peaks_recovered(
+    const std::shared_ptr<SpecMeas> &foreground_meas,
+    const std::set<int> &foreground_samples,
+    const std::shared_ptr<const SpecUtils::Measurement> &foreground_spectrum,
+    const std::shared_ptr<SpecMeas> &background_meas,
+    const std::set<int> &background_samples,
+    const std::shared_ptr<const SpecUtils::Measurement> &background_spectrum,
+    std::shared_ptr<const PeakFitDetPrefs> fitPrefs );
+
+/** For each of `fore_peaks` that has no background user peak within
+ GammaInteractionCalc::sm_background_peak_nsigma_near sigma (the same tolerance background-peak
+ subtraction uses, so a peak this calls covered is one that gets subtracted), the closest of
+ `back_auto_peaks` within one FWHM of it - unless a background user peak is already within that
+ candidates FWHM (so would not be added anyway).
+
+ A candidate shared by several foreground peaks is only returned once.  Pure; no GUI.
+ */
+std::vector<std::shared_ptr<const PeakDef>> missing_background_peak_candidates(
+    const std::vector<std::shared_ptr<const PeakDef>> &fore_peaks,
+    const std::deque<std::shared_ptr<const PeakDef>> &back_user_peaks,
+    const std::deque<std::shared_ptr<const PeakDef>> &back_auto_peaks );
+
+
+/** How #prompt_to_add_missing_background_peaks ended. */
+enum class MissingBackPeaksOutcome
+{
+  /** The user said not to add the peaks. */
+  Declined,
+
+  /** Peaks were added to the background. */
+  Added,
+
+  /** Nothing was added: nothing new could be fit, or the user rejected the preview. */
+  NoneAdded,
+
+  /** The background spectrum went away before the peaks could be fit. */
+  NoBackground,
+
+  /** Adding the peaks failed (the user has been told why). */
+  Error
+};//enum class MissingBackPeaksOutcome
+
+
+/** Offers to fit, and add to the background, the background peaks under foreground peaks the user
+ has not fit in the background, but that the backgrounds automated peak search found
+ (see #missing_background_peak_candidates).
+
+ If there are any, a dialog asks the user whether to add them; on yes, the candidates are re-fit
+ to the background and previewed, and on accepting the preview added with InterSpec::setPeaks
+ (so the change can be undone).
+
+ Gets the automated-search peaks with #get_or_launch_automated_search_peaks, waiting for a search
+ still in progress.
+
+ @param viewer The session.
+ @param fore_peaks The foreground peaks that matter to the caller.
+ @param tracker The object the dialogs button handlers are tied to; if it is deleted before the
+        user answers, `on_done` is not called.  Must not be null.
+ @param on_done Called once the user has finished with the dialogs (not called if no dialog is
+        shown).
+ @returns true if a dialog was shown, false if there was nothing to offer.
+ */
+bool prompt_to_add_missing_background_peaks( InterSpec *viewer,
+    const std::vector<std::shared_ptr<const PeakDef>> &fore_peaks,
+    const Wt::WObject *tracker,
+    std::function<void(MissingBackPeaksOutcome)> on_done );
+
+
 /** Uses the currently displayed foreground to estimate the expected FWHM for the wanted energy.
  
  Value returned, is the first successful one of:
@@ -137,7 +262,7 @@ void assign_peak_nuclides_from_reference_lines( InterSpec *viewer,
    if it finds a better match given that there is a new peak in the region.
   */
 void assign_nuclide_from_reference_lines( PeakDef &peak,
-                                          PeakModel *peakModel,
+                                          const std::shared_ptr<PeakModel> &peakModel,
                                           const std::shared_ptr<const SpecUtils::Measurement> &data,
                                           const ReferencePhotopeakDisplay *refLineDisp,
                                           const bool colorPeaksBasedOnReferenceLines,
@@ -159,10 +284,11 @@ void search_for_peaks_worker( std::weak_ptr<const SpecUtils::Measurement> weak_d
                                const std::vector<ReferenceLineInfo> displayed,
                                const bool setColorFromRefLine,
                                std::shared_ptr<std::vector<std::shared_ptr<const PeakDef> > > resultpeaks,
-                               boost::function<void(void)> callback,
+                               std::function<void(void)> callback,
                                const std::string sessionID,
                                const bool singleThread,
-                               const bool isHPGe );
+                               std::shared_ptr<const PeakFitDetPrefs> fitPrefs,
+                               std::shared_ptr<const std::atomic<bool>> cancel_flag = nullptr );
   
 /** Assigns peak nuclides/xrays/reactions from the reference photopeak lines by
    modifying the peaks passed in.  
@@ -236,6 +362,21 @@ enum class RefitPeakType : int
  Assumes you are in the Wt app primary thread.
  */
 void refit_peaks_from_right_click( InterSpec * const interspec, const double rightClickEnergy, const RefitPeakType type );
+
+/** The same, for peaks in any PeakModel - e.g., of a chart other than the main one.
+
+ @param model The peaks to refit are in, and get set back to.
+ @param data The spectrum the peaks are of.
+ @param prefsMeas Where the detector response and peak-fit preferences come from; when those
+        preferences dont give the detector resolution type, it is guessed from `data` and this file.
+        Need not be the file `data` is of (e.g., the displayed foreground, for a related spectrum).
+ @param type Must not be #RefitPeakType::WithDrfFwhm (see #refit_peaks_with_drf_fwhm).
+ */
+void refit_peaks_from_right_click( const std::shared_ptr<PeakModel> &model,
+                                   const std::shared_ptr<const SpecUtils::Measurement> &data,
+                                   const std::shared_ptr<const SpecMeas> &prefsMeas,
+                                   const double rightClickEnergy,
+                                   const RefitPeakType type );
 
 /** Sets all peaks in the ROI pointed to by the passed in energy, to the FWHM specified by the DRF, then refits the peaks.
  
@@ -312,6 +453,15 @@ void change_continuum_type_from_right_click( InterSpec * const interspec,
                                             const double rightClickEnergy,
                                             const int continuum_type );
 
+/** The same, for peaks in any PeakModel; see #refit_peaks_from_right_click for `data` and
+ `prefsMeas`.  Must be called from the Wt app primary thread.
+ */
+void change_continuum_type_from_right_click( const std::shared_ptr<PeakModel> &model,
+                                             const std::shared_ptr<const SpecUtils::Measurement> &data,
+                                             const std::shared_ptr<const SpecMeas> &prefsMeas,
+                                             const double rightClickEnergy,
+                                             const int continuum_type );
+
 /** Changes the continuum type of a ROI, and does a refit.
  @param interspec The InterSpec instance to work with - it is assumed this function is being called from that apps primary thread.
  @param rightClickEnergy Energy used to identify a peak, that will in turn identify the ROI.
@@ -320,6 +470,15 @@ void change_continuum_type_from_right_click( InterSpec * const interspec,
 void change_skew_type_from_right_click( InterSpec * const interspec,
                                        const double rightClickEnergy,
                                        const int skew_type );
+
+/** The same, for peaks in any PeakModel; see #refit_peaks_from_right_click for `data` and
+ `prefsMeas`.  Must be called from the Wt app primary thread.
+ */
+void change_skew_type_from_right_click( const std::shared_ptr<PeakModel> &model,
+                                        const std::shared_ptr<const SpecUtils::Measurement> &data,
+                                        const std::shared_ptr<const SpecMeas> &prefsMeas,
+                                        const double rightClickEnergy,
+                                        const int skew_type );
 
 /** Enum to tell #fit_template_peaks where the candidate peaks to fit are
    comming from.  This info will be propagated through to the GUI and influence
@@ -334,8 +493,13 @@ enum class PeakTemplateFitSrc
 
 /** Fits the template peaks to the passed in data, and then will open a dialog
   to allow the user to select what peaks they want to keep.
- 
- @param interspec Application instance this work is being performed for.
+
+ Performs the (CPU-bound) fitting on the calling thread; results are then posted to
+ the session given by \p sessionid via `WServer::post`, where the dialog is constructed.
+ The session-thread post resolves the live `InterSpec *` via `InterSpec::instance()`,
+ so this function does not take or capture an `InterSpec` pointer.  This makes the
+ pointer's lifetime explicit: it is only ever read on the main Wt thread.
+
  @param data The gamma spectrum to fit the peaks to.  Must be valid spectrum.
  @param template_peaks Candidate peaks to fit.  The peak continuum and amplitude
         will be estimated based off of the data before fitting incase they are
@@ -349,20 +513,22 @@ enum class PeakTemplateFitSrc
  @param fitsrc The source of the template peaks.  Either from a previous
         spectrum or a peak CSV file.  Effects how results are displayed.
  @param sessionid The WApplication session ID to post to, to display results.
- 
+
  As of 20191028 not particularly well tested.
  */
-void fit_template_peaks( InterSpec *interspec,
-                         std::shared_ptr<const SpecUtils::Measurement> data,
+void fit_template_peaks( std::shared_ptr<const SpecUtils::Measurement> data,
                          std::vector<PeakDef> template_peaks,
                          std::vector<PeakDef> original_peaks,
                          const PeakTemplateFitSrc fitsrc,
+                         std::shared_ptr<const PeakFitDetPrefs> fitPrefs,
                          const std::string sessionid );
 
 void prepare_and_add_gadras_peaks(
                         std::shared_ptr<const SpecUtils::Measurement> data,
                         std::vector<PeakDef> gadras_peaks,
                         std::vector<PeakDef> original_peaks,
+                        std::shared_ptr<const PeakFitDetPrefs> fitPrefs,
+                        std::shared_ptr<const DetectorPeakResponse> drf,
                         const std::string sessionid );
 
 /** Adds a new peak to an existing ROI based on right-click energy.

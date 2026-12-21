@@ -36,25 +36,23 @@
 #include <sys/stat.h>
 #include <condition_variable>
 
-#include <boost/ref.hpp>
-
-#include <Wt/WText>
-#include <Wt/WMenu>
-#include <Wt/WImage>
-#include <Wt/WTable>
-#include <Wt/Dbo/Dbo>
-#include <Wt/WServer>
-#include <Wt/WPainter>
-#include <Wt/WSvgImage>
-#include <Wt/WGridLayout>
-#include <Wt/WPushButton>
-#include <Wt/WApplication>
-#include <Wt/WStringStream>
-#include <Wt/WCssStyleSheet>
-#include <Wt/WStackedWidget>
-#include <Wt/WContainerWidget>
-#include <Wt/Dbo/backend/Sqlite3>
-#include <Wt/Test/WTestEnvironment>
+#include <Wt/WText.h>
+#include <Wt/WMenu.h>
+#include <Wt/WImage.h>
+#include <Wt/WTable.h>
+#include <Wt/Dbo/Dbo.h>
+#include <Wt/WServer.h>
+#include <Wt/WPainter.h>
+#include <Wt/WSvgImage.h>
+#include <Wt/WGridLayout.h>
+#include <Wt/WPushButton.h>
+#include <Wt/WApplication.h>
+#include <Wt/WStringStream.h>
+#include <Wt/WCssStyleSheet.h>
+#include <Wt/WStackedWidget.h>
+#include <Wt/WContainerWidget.h>
+#include <Wt/Dbo/backend/Sqlite3.h>
+#include <Wt/Test/WTestEnvironment.h>
 
 #include "SpecUtils/SpecFile.h"
 #include "SpecUtils/Filesystem.h"
@@ -73,13 +71,12 @@
 #include "InterSpec/DecayWindow.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/PeakFitUtils.h"
+#include "InterSpec/PeakFitDetPrefs.h"
 #include "InterSpec/InterSpecUser.h"
 #include "InterSpec/DataBaseUtils.h"
 #include "InterSpec/UseInfoWindow.h"
 #include "InterSpec/OneOverR2Calc.h"
-#include "InterSpec/PeakFitChi2Fcn.h"
 #include "InterSpec/WarningWidget.h"
-#include "InterSpec/SpectrumChart.h"
 #include "InterSpec/SpecMeasManager.h"
 #include "InterSpec/PeakInfoDisplay.h"
 #include "InterSpec/SpecFileSummary.h"
@@ -102,7 +99,7 @@
 #include "InterSpec/D3SpectrumDisplayDiv.h"
 
 
-//#include <Wt/Dbo/WtSqlTraits>
+//#include <Wt/Dbo/WtSqlTraits.h>
 
 #if( ALLOW_URL_TO_FILESYSTEM_MAP )
 #include "InterSpec/DbToFilesystemLink.h"
@@ -127,7 +124,7 @@ const double SpectrumViewerTester::sm_nfwhm_manually_click = 0.75;
 const double SpectrumViewerTester::sm_min_manually_click_corr_frac = 0.9;
 
 
-typedef boost::function<void(WContainerWidget *)> TestDisplayCreateFunction;
+typedef std::function<void(WContainerWidget *)> TestDisplayCreateFunction;
 
 namespace
 {
@@ -144,16 +141,22 @@ namespace
                           SpectrumViewerTester *tester,
                           WMenu *m )
   {
-    TestDisplayCreateFunction f
-          = boost::bind( &SpectrumViewerTester::doScorring, tester, type, _1 );
-    
-    DeferredWidget< TestDisplayCreateFunction > *w = deferCreate( f );
+    TestDisplayCreateFunction f = [tester, type]( WContainerWidget *container ){
+      tester->doScorring( type, container );
+    };
+
+    // Wt4_TODO: SideMenuItem constructor (in UseInfoWindow.cpp) must be updated to accept
+    //  unique_ptr<WWidget> for its contents parameter, per Wt 4 WMenuItem API.
+    auto wOwner = std::unique_ptr<DeferredWidget<TestDisplayCreateFunction>>(
+                    new DeferredWidget<TestDisplayCreateFunction>( f ) );
+    DeferredWidget< TestDisplayCreateFunction > *w = wOwner.get();
     w->addStyleClass( "UseInfoItem" );
     const char *title = SpectrumViewerTester::tostr( type );
-    SideMenuItem *item = new SideMenuItem( title, w );
-    item->clicked().connect( boost::bind( &select_item, m, item ) );
-    m->addItem( item );
-  
+    auto itemOwner = std::make_unique<SideMenuItem>( title, std::move(wOwner) );
+    SideMenuItem *item = itemOwner.get();
+    item->clicked().connect( item, [m, item](){ select_item( m, item ); } );
+    m->addItem( std::move(itemOwner) );
+
     std::pair<SideMenuItem *, DeferredWidget< TestDisplayCreateFunction > *> p;
     p.first = item;
     p.second = w;
@@ -652,10 +655,10 @@ const char *SpectrumViewerTester::tostr( TestType type )
 
 
 SpectrumViewerTesterWindow::SpectrumViewerTesterWindow( InterSpec *viewer )
-  : AuxWindow( "InterSpec Tester", 
+  : AuxWindow( "InterSpec Tester",
               (WFlags<AuxWindowProperties>(AuxWindowProperties::SetCloseable)
               | AuxWindowProperties::DisableCollapse) ),
-    m_tester( 0 )
+    m_tester( nullptr )
 {
   addStyleClass( "SpectrumViewerTesterWindow" );
   
@@ -666,16 +669,17 @@ SpectrumViewerTesterWindow::SpectrumViewerTesterWindow( InterSpec *viewer )
   height = std::max( 450.0, height );
   
   
-  m_tester = new SpectrumViewerTester( viewer,
-                                       static_cast<int>(width),
-                                       static_cast<int>(height) );
-  m_tester->setSizeHint( static_cast<int>(width), static_cast<int>(height) );
-  
-  m_tester->m_done.connect( boost::bind( &AuxWindow::deleteAuxWindow, this ) );
-  finished().connect( boost::bind( &AuxWindow::deleteAuxWindow, this ) );
-  
   WGridLayout *layout = stretcher();
-  layout->addWidget( m_tester, 0, 0 );
+  m_tester = layout->addWidget(
+    std::make_unique<SpectrumViewerTester>( viewer,
+                                            static_cast<int>(width),
+                                            static_cast<int>(height) ),
+    0, 0 );
+  m_tester->setSizeHint( static_cast<int>(width), static_cast<int>(height) );
+
+  m_tester->m_done.connect( this, [this](){ AuxWindow::deleteAuxWindow( this ); } );
+  finished().connect( this, [this](){ AuxWindow::deleteAuxWindow( this ); } );
+
   layout->setContentsMargins( 0, 0, 0, 0 );
   
   show();
@@ -706,24 +710,23 @@ SpectrumViewerTester::ScoreNote::~ScoreNote()
 }//~ScoreNote()
 
 
-SpectrumViewerTester::ScoreDisplay::ScoreDisplay( const Score &score,
-                                                Wt::WContainerWidget *parent )
-: WContainerWidget( parent ),
+SpectrumViewerTester::ScoreDisplay::ScoreDisplay( const Score &score )
+: WContainerWidget(),
   m_score( score ),
-  m_notes( 0 )
+  m_notes( nullptr )
 {
   addStyleClass( "ScoreDisplay" );
-  WText *title = new WText( tostr(m_score.m_test), this );
+  WText *title = addNew<WText>( tostr(m_score.m_test) );
   title->addStyleClass( "ScoreDisplayTitle" );
   title->setInline( false );
-  
-  m_notes = new WContainerWidget( this );
+
+  m_notes = addNew<WContainerWidget>();
   m_notes->addStyleClass( "ScoreDisplayNotes" );
-  
+
   stringstream html;
   renderScore( html );
   m_notes->clear();
-  new WText( html.str(), XHTMLUnsafeText, m_notes );
+  m_notes->addNew<WText>( html.str(), Wt::TextFormat::UnsafeXHTML );
 //  cerr << "\n\n\nHtmlText" << endl;
 //  htmlText( cerr );
 //  cerr << "EndHtmlText\n\n\n" << endl;
@@ -733,11 +736,11 @@ SpectrumViewerTester::ScoreDisplay::ScoreDisplay( const Score &score,
 void SpectrumViewerTester::ScoreDisplay::setScore( const Score &score )
 {
   m_score = score;
-  
+
   stringstream html;
   renderScore( html );
   m_notes->clear();
-  new WText( html.str(), XHTMLText, m_notes );
+  m_notes->addNew<WText>( html.str(), Wt::TextFormat::XHTML );
 }//class ScoreDisplay
 
 
@@ -842,7 +845,7 @@ void SpectrumViewerTester::updateOverview()
   score.m_test = NumTestType;
   m_overview->clear();
   
-  WText *txt = new WText( "Score Overview", m_overview );
+  WText *txt = m_overview->addNew<WText>( "Score Overview" );
   txt->setInline( false );
   txt->addStyleClass( "ScoreOverviewTitle" );
 
@@ -862,7 +865,7 @@ void SpectrumViewerTester::updateOverview()
     snprintf( onstack, sizeof(onstack),
              "Have completed %i of %i tests, click buttons on left to run tests",
              ncomplete, int(NumTestType) );
-    txt = new WText( onstack, m_overview );
+    txt = m_overview->addNew<WText>( onstack );
     txt->setInline( false );
     txt->addStyleClass( "ScoreOverviewTestsComplete" );
   }//if( ncomplete != int(NumTestType) )
@@ -878,7 +881,7 @@ void SpectrumViewerTester::updateOverview()
          << corrPercent << "%)</div>\n"
          << "\t\t\t<div>" << score.m_nwrong << " issues found</div>\n"
          << "\t\t</div>\n";
-    /*txt =*/ new WText( strm.str(), XHTMLText, m_overview );
+    m_overview->addNew<WText>( strm.str(), Wt::TextFormat::XHTML );
   }//if( ncomplete )
   
 //  if( ncomplete != int(NumTestType) )
@@ -945,17 +948,17 @@ SpectrumViewerTester::Score SpectrumViewerTester::doTest( SpectrumViewerTester::
 #if( USE_DB_TO_STORE_SPECTRA )
   score.m_dbid = -1;
   if( m_viewer->m_dataMeasurement )
-    score.m_dbid = m_viewer->m_dataMeasurement->dbStateId( m_viewer->m_displayedSamples );
+    score.m_dbid = m_viewer->m_dataMeasurement->dbStateId();
 #endif
   return score;
 }//Score doTest( TestType type )
 
 
 void SpectrumViewerTester::doScorring( SpectrumViewerTester::TestType type,
-                                        Wt::WContainerWidget *parent )
+                                        Wt::WContainerWidget *container )
 {
   m_scores[type] = doTest(type);
-  m_scoreDisplays[type] = new ScoreDisplay( m_scores[type], parent );
+  m_scoreDisplays[type] = container->addNew<ScoreDisplay>( m_scores[type] );
   if( m_menuItems[type] )
   {
     m_menuItems[type]->enable();
@@ -967,48 +970,53 @@ void SpectrumViewerTester::doScorring( SpectrumViewerTester::TestType type,
 
 
 SpectrumViewerTester::SpectrumViewerTester( InterSpec *viewer,
-                                            int width, int height,
-                                            WContainerWidget *parent )
-  : WContainerWidget( parent ),
+                                            int width, int height )
+  : WContainerWidget(),
     m_viewer( viewer ),
-    m_overview( 0 ),
-    m_sideMenu( 0 ),
+    m_overview( nullptr ),
+    m_sideMenu( nullptr ),
     m_picWidth( 500 ),
     m_picHeight( 375 )
 {
   setSizeHint( width, height );
-  
+
   for( TestType t = TestType(0); t < NumTestType; t = TestType(t+1) )
   {
-    m_scoreDisplays[t] = 0;
-    m_menuItems[t] = 0;
+    m_scoreDisplays[t] = nullptr;
+    m_menuItems[t] = nullptr;
   }//for( loop over TestType )
-  
+
   if( wApp )
     wApp->useStyleSheet( "InterSpec_resources/SpectrumViewerTester.css" );
-  
-  WStackedWidget *stack = new WStackedWidget();
+
+  WGridLayout *layout = setLayout( std::make_unique<WGridLayout>() );
+
+  auto stackOwner = std::make_unique<WStackedWidget>();
+  WStackedWidget *stack = stackOwner.get();
   stack->addStyleClass( "UseInfoStack" );
-  WAnimation animation(Wt::WAnimation::Fade, Wt::WAnimation::Linear, 200);
+  WAnimation animation( Wt::AnimationEffect::Fade, Wt::TimingFunction::Linear, 200 );
   stack->setTransitionAnimation( animation, true );
-  
-  m_sideMenu = new WMenu( stack, Wt::Vertical );
+
+  auto menuOwner = std::make_unique<WMenu>( stack );
+  m_sideMenu = menuOwner.get();
   m_sideMenu->addStyleClass( "VerticalNavMenu HeavyNavMenu SideMenu" );
-  
-  WGridLayout *layout = new WGridLayout();
-  setLayout( layout );
-  layout->addWidget( m_sideMenu, 0, 0, AlignLeft );
-  layout->addWidget( stack, 0, 1 );
+
+  layout->addWidget( std::move(menuOwner), 0, 0, Wt::AlignmentFlag::Left );
+  layout->addWidget( std::move(stackOwner), 0, 1 );
   layout->setContentsMargins( 0, 0, 0, 0 );
-  
-  
-  m_overview = new WContainerWidget();
+
+
+  // Wt4_TODO: SideMenuItem constructor (in UseInfoWindow.cpp) must be updated to accept
+  //  unique_ptr<WWidget> for its contents parameter, per Wt 4 WMenuItem API.
+  auto overviewOwner = std::make_unique<WContainerWidget>();
+  m_overview = overviewOwner.get();
   m_overview->addStyleClass( "ScoreOverview" );
   m_overview->addStyleClass( "UseInfoItem" );
-  SideMenuItem *overviewItem = new SideMenuItem( "Overview", m_overview );
-  overviewItem->clicked().connect( boost::bind( &select_item, m_sideMenu, overviewItem ) );
-  
-  m_sideMenu->addItem( overviewItem );
+  auto overviewItemOwner = std::make_unique<SideMenuItem>( "Overview", std::move(overviewOwner) );
+  SideMenuItem *overviewItem = overviewItemOwner.get();
+  overviewItem->clicked().connect( this, [this, overviewItem](){ select_item( m_sideMenu, overviewItem ); } );
+
+  m_sideMenu->addItem( std::move(overviewItemOwner) );
   
   for( TestType type = TestType(0); type < NumTestType; type= TestType(type+1) )
   {
@@ -1108,17 +1116,23 @@ string SpectrumViewerTester::makePeakSummarryTable( const PeakDef &peak,
     case PeakContinuum::FlatStep:     strm << "Flat Step</td></tr>\n";      break;
     case PeakContinuum::LinearStep:   strm << "Linear Step</td></tr>\n";    break;
     case PeakContinuum::BiLinearStep: strm << "Bi-linear Step</td></tr>\n"; break;
-    case PeakContinuum::External:     strm << "Global</td></tr>\n";         break;
+    case PeakContinuum::FlatStepCDF:  strm << "Flat Step (CDF)</td></tr>\n"; break;
+    case PeakContinuum::LinearStepCDF:    strm << "Linear Step (CDF)</td></tr>\n";    break;
+    case PeakContinuum::BiLinearStepCDF: strm << "Bi-linear Step (CDF)</td></tr>\n"; break;
+    case PeakContinuum::External:        strm << "Global</td></tr>\n";               break;
   }//switch( peak.continuum()->type() )
-  
+
   double offset_area = 0.0;
-  
+
   try
   {
-    peak.continuum()->offset_integral(peak.lowerX(), peak.upperX(), data);
+    // Passes `peak` as the ROI's only peer - this function is only handed one peak, so a
+    //  peak-CDF step continuum shared with others reports a continuum area that is too small.
+    const PeakDef *peak_ptr = &peak;
+    offset_area = peak.continuum()->offset_integral( peak.lowerX(), peak.upperX(), data, &peak_ptr, 1 );
   }catch(...)
   {
-    //can only get here for PeakContinuum::FlatStep/LinearStep/BiLinearStep with invalid data
+    //can only get here for step types with invalid data, or CDF types without peers
   }
   
   strm << startrow << "Cont. Area" << starttd << offset_area << "</td></tr>\n";
@@ -1143,7 +1157,7 @@ SpectrumViewerTester::Score SpectrumViewerTester::testManualPeakClicking()
 {
   Score score;
   score.m_test = ManualPeakClicking;
-  PeakModel *peakModel = m_viewer->m_peakModel;
+  const std::shared_ptr<PeakModel> peakModel = m_viewer->m_peakModel;
   
   const auto data = m_viewer->displayedHistogram(SpecUtils::SpectrumType::Foreground);
   assert( data );
@@ -1372,7 +1386,7 @@ SpectrumViewerTester::Score SpectrumViewerTester::testAutomatedPeakSearch()
 {
   Score score;
   score.m_test = AutomatedPeakSearch;
-  PeakModel *peakModel = m_viewer->m_peakModel;
+  const std::shared_ptr<PeakModel> peakModel = m_viewer->m_peakModel;
   
   if( !peakModel->peaks() || peakModel->peaks()->empty() )
     return score;
@@ -1383,13 +1397,16 @@ SpectrumViewerTester::Score SpectrumViewerTester::testAutomatedPeakSearch()
 
   peakModel->setPeaks( std::vector<PeakDef>() );
   
-  const bool isHPGe = PeakFitUtils::is_likely_high_res( m_viewer );
-  
+  std::shared_ptr<PeakFitDetPrefs> fitPrefs = std::make_shared<PeakFitDetPrefs>();
+  fitPrefs->m_det_type = PeakFitUtils::is_likely_high_res( m_viewer )
+                         ? PeakFitUtils::CoarseResolutionType::High
+                         : PeakFitUtils::CoarseResolutionType::Low;
+
   shared_ptr<const SpecUtils::Measurement> data = m_viewer->m_spectrum->data();
   try
   {
     //This will take a minute, and app will look paused, but whatever.
-    auto resultpeaks = ExperimentalAutomatedPeakSearch::search_for_peaks( data, nullptr, nullptr, false, isHPGe );
+    auto resultpeaks = ExperimentalAutomatedPeakSearch::search_for_peaks( data, nullptr, nullptr, false, fitPrefs );
     
     for( const auto &p : resultpeaks )
       testpeaks.push_back( *p );
@@ -1958,7 +1975,8 @@ SpectrumViewerTester::Score SpectrumViewerTester::testShieldSourceFit()
     return answer;
   }//if( !spec )
   
-  auto fitModel = spec->shieldingSourceModel();
+  const shared_ptr<const rapidxml::xml_document<char>> fitModel
+                       = spec->shieldingSourceModel( m_viewer->displayedSamples(SpecUtils::SpectrumType::Foreground) );
   if( !fitModel )
   {
     ScoreNote note;
@@ -2001,10 +2019,10 @@ SpectrumViewerTester::Score SpectrumViewerTester::testShieldSourceFit()
     //  unfairly close to the real answer.
     disp->setFitQuantitiesToDefaultValues();
     
-    shared_ptr<ShieldingSourceFitCalc::ModelFitResults> result = disp->doModelFit( false );
+    shared_ptr<ShieldingSourceFitCalc::ModelFitResults> result = disp->doModelFit( false, false );
     
     // Uhg, sometimes users have to hit  a couple times right now - this should be fixed
-    result = disp->doModelFit( false );
+    result = disp->doModelFit( false, false );
     
     note.m_testImage = make_shared<Wt::WSvgImage>(m_picWidth, m_picHeight);
     // TODO: 20251110 The Wt-based Chi2 chart was replaced by `ShieldingSourceFitPlot` - so should update to that...
@@ -2081,7 +2099,7 @@ SpectrumViewerTester::Score SpectrumViewerTester::testMultiplePeakFitRangeVaried
   Score score;
   score.m_test = MultiplePeakInRoiFit;
   
-  PeakModel *peakModel = m_viewer->m_peakModel;
+  const std::shared_ptr<PeakModel> peakModel = m_viewer->m_peakModel;
   
   const auto data = m_viewer->displayedHistogram(SpecUtils::SpectrumType::Foreground);
   
@@ -2146,7 +2164,8 @@ SpectrumViewerTester::Score SpectrumViewerTester::testMultiplePeakFitRangeVaried
     upperx = upperx + upperXChangeFrac*energydelta;
     
     D3SpectrumDisplayDiv *specchart = m_viewer->spectrum();
-    specchart->performDragCreateRoiWork( lowerx, upperx, npeaks, true, -1.0, -1.0 );
+    specchart->performDragCreateRoiWork( lowerx, upperx, npeaks, true, -1.0, -1.0,
+                                         SpecUtils::SpectrumType::Foreground );
     
     vector<PeakDef> foundpeaks, refitOrigPeaks, allPostFitPeaks;
     for( const PeakModel::PeakShrdPtr &peak : *peakModel->peaks() )
@@ -2225,10 +2244,10 @@ SpectrumViewerTester::Score SpectrumViewerTester::testMultiplePeakFitRangeVaried
             << "\t\t<div>Peak " << i << " at " << orig->mean() << " keV has: "
             << issue << "</div>"
             << "\t\t<div style=\"display: inline-block; padding-top:10px;\">"
-               "<div style=\"color:green;\"><b>Expected</b></div>\n\t\t"
+               "<div class=\"OkTxt\"><b>Expected</b></div>\n\t\t"
             << makePeakSummarryTable(*orig, data) << "</div>"
             << "\t\t<div style=\"display: inline-block; padding-top:10px;\">"
-               "<div style=\"color:red;\"><b>Found</b></div>\n\t\t"
+               "<div class=\"ErrorTxt\"><b>Found</b></div>\n\t\t"
             << makePeakSummarryTable(*found, data) << "</div>\n";
         msg << "\t</div>\n";
         
@@ -2368,10 +2387,10 @@ SpectrumViewerTester::Score SpectrumViewerTester::testMultiplePeakFitRangeVaried
         stringstream msg;
         msg << "\t<div>\n"
             << "\t\t<div style=\"display: inline-block;\">\n"
-               "\t\t\t<div style=\"color:green;\"><b>Expected</b></div>\n\t\t\t"
+               "\t\t\t<div class=\"OkTxt\"><b>Expected</b></div>\n\t\t\t"
             << makePeakSummarryTable(*pre, data) << "\n\t\t</div>"
             << "\t\t<div style=\"display: inline-block;\">\n"
-               "\t\t\t<div style=\"color:red;\"><b>Found</b></div>\n\t\t\t"
+               "\t\t\t<div class=\"ErrorTxt\"><b>Found</b></div>\n\t\t\t"
             << makePeakSummarryTable(post, data) << "\n\t\t</div>\n"
             << "\t</div>\n";
         thisnote.m_text += msg.str();

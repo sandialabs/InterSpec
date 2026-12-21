@@ -29,7 +29,7 @@
 #include <vector>
 #include <ostream>
 
-#include <Wt/WContainerWidget>
+#include <Wt/WContainerWidget.h>
 
 #include "InterSpec/AuxWindow.h"
 
@@ -54,10 +54,14 @@ namespace SpecUtils
 
 class SpectrumViewerTesterWindow : public AuxWindow
 {
+  friend class AuxWindow;
+
 public:
-  SpectrumViewerTesterWindow( InterSpec *viewer );
-  
   SpectrumViewerTester *m_tester;
+
+protected:
+  // Constructor is protected; use AuxWindow::make<SpectrumViewerTesterWindow>() to create.
+  SpectrumViewerTesterWindow( InterSpec *viewer );
 };//class SpectrumViewerTesterWindow
 
 
@@ -116,8 +120,7 @@ public:
   class ScoreDisplay : public Wt::WContainerWidget
   {
   public:
-    ScoreDisplay( const Score &score,
-                  Wt::WContainerWidget *parent = 0 );
+    ScoreDisplay( const Score &score );
     void setScore( const Score &score );
     
     //renderScore(): renders m_score to (X)HTML text.
@@ -141,8 +144,7 @@ public:
 #endif
   
   SpectrumViewerTester( InterSpec *viewer,
-                        int widthHint, int heightHint,
-                        Wt::WContainerWidget *parent = 0 );
+                        int widthHint, int heightHint );
   virtual ~SpectrumViewerTester();
 
   Score testAutomatedPeakSearch();
@@ -158,7 +160,7 @@ public:
   //scoreAllTests(): XXX - untested, doesnt actually work yet
   void scoreAllTests();
   
-  void doScorring( TestType type, Wt::WContainerWidget *parent );
+  void doScorring( TestType type, Wt::WContainerWidget *container );
   Score doTest( TestType type );
   
   void updateOverview();

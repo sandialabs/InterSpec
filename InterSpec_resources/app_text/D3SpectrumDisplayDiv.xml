@@ -30,6 +30,8 @@
   <message id="d3sdd-singleEscape">Single Escape</message>
   <message id="d3sdd-doubleEscape">Double Escape</message>
   <message id="d3sdd-eraseInRange">Will Erase Peaks In Range</message>
+  <message id="d3sdd-eraseBackgroundInRange">Will Erase Background Peaks In Range</message>
+  <message id="d3sdd-eraseSecondaryInRange">Will Erase Secondary Peaks In Range</message>
   <message id="d3sdd-zoomInY">Zoom-In on Y-axis</message>
   <message id="d3sdd-zoomOutY">Zoom-out on Y-axis</message>
   <message id="d3sdd-touchDefineRoi">Move 2 fingers to right to define ROI</message>
@@ -48,4 +50,12 @@
   <message id="d3sdd-yaxis-below-min-non-zero">Upper range less than minimum displayed, non-zero value.</message>
   <message id="d3sdd-candidates">Candidates:</message>
   <message id="d3sdd-use-arrows-to-select">(use ↑ and ↓ to select)</message>
+  <message id="d3sdd-templateDefaultTitle">Template</message>
+  <message id="d3sdd-legendCounts">({1} counts)</message>
+  <message id="d3sdd-legendTipCounts">Counts: {1}</message>
+  <message id="d3sdd-neutronsInTime">{1} neutrons in {2} s</message>
+  <message id="d3sdd-legendShowTitles">Show spectrum titles</message>
+  <message id="d3sdd-legendShowTypes">Show foreground/background</message>
+  <message id="d3sdd-legendCompact">Compact legend</message>
+  <message id="d3sdd-legendExpand">Show legend details</message>
 </messages>

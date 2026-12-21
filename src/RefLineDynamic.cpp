@@ -25,9 +25,9 @@
 
 #include <regex>
 #include <chrono>
-#include <Wt/WServer>
-#include <Wt/WIOService>
-#include <Wt/WApplication>
+#include <Wt/WServer.h>
+#include <Wt/WIOService.h>
+#include <Wt/WApplication.h>
 
 #include "SpecUtils/Filesystem.h"
 #include "SpecUtils/SpecUtilsAsync.h"
@@ -166,7 +166,7 @@ struct AlwaysSrcs
 
 
 RefLineDynamic::RefLineDynamic( D3SpectrumDisplayDiv *chart, InterSpec *interspec )
-  : Wt::WObject( chart ),
+  : Wt::WObject( /*chart*/ ),
   m_interspec( interspec ),
   m_chart( chart ),
   m_active( false ),
@@ -184,19 +184,22 @@ RefLineDynamic::RefLineDynamic( D3SpectrumDisplayDiv *chart, InterSpec *interspe
   m_active = UserPreferences::preferenceValue<bool>( "DynamicRefLine", m_interspec );
   m_interspec->preferences()->addCallbackWhenChanged( "DynamicRefLine", this, &RefLineDynamic::setActive );
     
-  m_interspec->hintPeaksSet().connect( boost::bind(&RefLineDynamic::autoSearchPeaksSet, this, boost::placeholders::_1) );
-  m_interspec->displayedSpectrumChanged().connect( boost::bind(&RefLineDynamic::spectrumChanged, this,
-    boost::placeholders::_1, boost::placeholders::_2, boost::placeholders::_3, boost::placeholders::_4
-  ) );
-  
-  m_interspec->externalRidResultsRecieved().connect( boost::bind( &RefLineDynamic::autoRidResultsRecieved, this, boost::placeholders::_1 ) );
-  m_interspec->colorThemeChanged().connect( boost::bind( &RefLineDynamic::colorThemeChanged, this, boost::placeholders::_1 ) );
-  PeakModel * const pmodel = m_interspec->peakModel();
+  m_interspec->hintPeaksSet().connect( this, [this]( const SpecUtils::SpectrumType t ){ autoSearchPeaksSet( t ); } );
+  m_interspec->displayedSpectrumChanged().connect( this, [this]( const SpecUtils::SpectrumType t,
+    const std::shared_ptr<SpecMeas> &m, const std::set<int> &s, const std::vector<std::string> &d ){
+      spectrumChanged( t, m, s, d );
+  } );
+
+  m_interspec->externalRidResultsRecieved().connect(
+    [this]( const std::shared_ptr<const ExternalRidResults> &r ){ autoRidResultsRecieved( r ); } );
+  m_interspec->colorThemeChanged().connect(
+    [this]( const std::shared_ptr<const ColorTheme> &t ){ colorThemeChanged( t ); } );
+  const std::shared_ptr<PeakModel> pmodel = m_interspec->peakModel();
   if( pmodel )
   {
-    pmodel->rowsInserted().connect( boost::bind( &RefLineDynamic::peaksAdded, this ) );
-    pmodel->rowsRemoved().connect( boost::bind( &RefLineDynamic::peaksRemoved, this ) );
-    pmodel->dataChanged().connect( boost::bind( &RefLineDynamic::peakModified, this ) );
+    pmodel->rowsInserted().connect( this, [this](){ peaksAdded(); } );
+    pmodel->rowsRemoved().connect( this, [this](){ peaksRemoved(); } );
+    pmodel->dataChanged().connect( this, [this](){ peakModified(); } );
   }
 
   // TODO: We also need to update lines after an energy calbration is done
@@ -220,6 +223,7 @@ void RefLineDynamic::start_init_always_sources()
     // TODO: move this to being done in a background thread
     m_has_inited = true;
     
+#if( BUILD_AS_ELECTRON_APP || IOS || ANDROID || BUILD_AS_OSX_APP || BUILD_AS_LOCAL_SERVER || BUILD_AS_WX_WIDGETS_APP || BUILD_AS_UNIT_TEST_SUITE )
     string always_defs_file;
     
     try
@@ -232,6 +236,9 @@ void RefLineDynamic::start_init_always_sources()
     
     if( always_defs_file.empty() || !SpecUtils::is_file(always_defs_file) )
       always_defs_file = SpecUtils::append_path(InterSpec::staticDataDirectory(), "dynamic_ref_lines.xml");
+#else
+    const string always_defs_file = SpecUtils::append_path(InterSpec::staticDataDirectory(), "dynamic_ref_lines.xml");
+#endif
     
     map<string,ReferenceLinePredef::NucMix> nuc_mixes;
     map<string,ReferenceLinePredef::CustomSrcLines> custom_lines;
@@ -432,10 +439,10 @@ void RefLineDynamic::colorThemeChanged( const shared_ptr<const ColorTheme> &them
 
 void RefLineDynamic::startPushUpdates()
 {
-  if( m_renderFlags.testFlag(DynamicRefLineRenderFlags::UpdateLines) )
+  if( m_renderFlags.test(DynamicRefLineRenderFlags::UpdateLines) )
     startUpdateLines();
-  
-  m_renderFlags = 0;
+
+  m_renderFlags = WFlags<DynamicRefLineRenderFlags>();
 }//void pushUpdates()
 
 
@@ -615,18 +622,21 @@ void RefLineDynamic::finishUpdateLines( const std::shared_ptr<std::vector<std::p
                        const std::shared_ptr<std::string> &js_fwhm_fcn_ptr,
                                        const size_t calc_num )
 {
-  m_current_ref_lines = ref_lines_ptr;
-  
   assert( ref_lines_ptr && js_fwhm_fcn_ptr );
   if( !ref_lines_ptr || !js_fwhm_fcn_ptr )
     return;
-  
+
   if( calc_num != m_current_calc_num->load() )
   {
     cerr << "Got a stale RefLineUpdate - not setting." << endl;
     return;
   }
-  
+
+  // Only adopt the lines once we know they are current.  This used to be assigned before the check
+  //  above, which meant a superseded calculation still overwrote the lines that
+  //  `InterSpec::handleRightClick` uses to attribute a right-clicked peak to a nuclide.
+  m_current_ref_lines = ref_lines_ptr;
+
   vector<pair<double,ReferenceLineInfo>> ref_lines = *ref_lines_ptr;
   std::string &js_fwhm_fcn = *js_fwhm_fcn_ptr;
   
@@ -665,8 +675,7 @@ void RefLineDynamic::startUpdateLines()
   const size_t starting_calc_num = calc_num->load();
 
   const bool highres = PeakFitUtils::is_likely_high_res( m_interspec );
-  const MaterialDB * const materialDb = m_interspec->materialDataBase(); //MaterialDB itself is thread-safe
-  
+
   const set<int> &foreground_samples = m_interspec->displayedSamples(SpecUtils::SpectrumType::Foreground);
   const shared_ptr<const SpecMeas> foreground_meas = m_interspec->measurment(SpecUtils::SpectrumType::Foreground);
   
@@ -691,7 +700,7 @@ void RefLineDynamic::startUpdateLines()
                                   ? background_meas->peaks(background_samples)
                                   : nullptr;
   
-  PeakModel * const pmodel = m_interspec->peakModel();
+  const std::shared_ptr<PeakModel> pmodel = m_interspec->peakModel();
   const shared_ptr<const deque<shared_ptr<const PeakDef>>> user_foreground_peaks_gui = pmodel ? pmodel->peaks() : nullptr;
   
   const shared_ptr<const deque<shared_ptr<const PeakDef>>> user_foreground_peaks = user_foreground_peaks_gui
@@ -725,14 +734,29 @@ void RefLineDynamic::startUpdateLines()
   shared_ptr<vector<pair<double,ReferenceLineInfo>>> ref_lines_answer = make_shared<vector<pair<double,ReferenceLineInfo>>>();
   shared_ptr<string> js_fwhm_fcn = make_shared<string>();
   
+  //  `updaterfcn` is posted back from the worker thread, so it must not capture a raw `this` (nor an
+  //  observing_ptr - `WServer::post` copy-constructs the std::function on that thread, and
+  //  `observable::observers_` has no mutex).  We are a WObject rather than a widget, so a
+  //  `WidgetUtils::WidgetHandle` cannot address us; look ourselves back up through the InterSpec
+  //  instance instead (which is null if the session's viewer has been torn down).
+  //
+  //  Looking up by accessor is not enough on its own: "Clear Session..." destroys the InterSpec and
+  //  builds a new one *within the same Wt session*, so the accessor can hand back a *different*
+  //  RefLineDynamic whose m_current_calc_num has restarted from 0 - and `starting_calc_num` alone
+  //  would then match by coincidence, painting the previous session's reference lines onto the new
+  //  chart.  Capturing the counter's shared_ptr pins the identity: it is created once per instance.
   const string sessionId = wApp->sessionId();
-  boost::function<void()> updaterfcn = wApp->bind( boost::bind( &RefLineDynamic::finishUpdateLines,
-                                              this, ref_lines_answer, js_fwhm_fcn, starting_calc_num
-  ) );
+  const shared_ptr<atomic<size_t>> calc_num_ptr = m_current_calc_num;
+  std::function<void()> updaterfcn = [ref_lines_answer, js_fwhm_fcn, starting_calc_num, calc_num_ptr](){
+    InterSpec * const viewer = InterSpec::instance();
+    RefLineDynamic * const me = viewer ? viewer->refLineDynamic() : nullptr;
+    if( me && (me->m_current_calc_num == calc_num_ptr) )
+      me->finishUpdateLines( ref_lines_answer, js_fwhm_fcn, starting_calc_num );
+  };
   
   
   const auto do_work = [foreground, det_ana, unique_foreground_peaks, unique_background_peaks,
-                        foreground_lt, background_lt, highres, always_srcs, materialDb, user_foreground_peaks,
+                        foreground_lt, background_lt, highres, always_srcs, user_foreground_peaks,
                         ext_rid_isotopes, categories, detector_ptr,
                         calc_num, starting_calc_num, sessionId,
                         js_fwhm_fcn, ref_lines_answer,updaterfcn](){
@@ -884,7 +908,7 @@ void RefLineDynamic::startUpdateLines()
     if( detector && detector->isValid() )
     {
       base_input.m_detector_name = detector->name();
-      base_input.m_det_intrinsic_eff = detector->intrinsicEfficiencyFcn();
+      base_input.m_det_intrinsic_eff = detector->farFieldIntrinsicEfficiencyFcn();
     }
     
     //cout << "Before always_srcs working_answer={";
@@ -944,7 +968,7 @@ void RefLineDynamic::startUpdateLines()
           {
             try
             {
-              input.setShieldingAttFcn( materialDb );
+              input.setShieldingAttFcn();
             }catch( std::exception &e )
             {
               cerr << "Error setting shielding for curve: " << e.what() << endl;
@@ -1969,6 +1993,8 @@ void RefLineDynamic::startUpdateLines()
             ref_line.m_particle_type = ReferenceLineInfo::RefLine::Particle::Gamma;
             ref_line.m_source_type = ReferenceLineInfo::RefLine::RefGammaType::SumGammaPeak;
             ref_line.m_attenuation_applies = false;
+            ref_line.m_sum_energies[0] = static_cast<float>( std::min( peak_i_energy, peak_j_energy ) );
+            ref_line.m_sum_energies[1] = static_cast<float>( std::max( peak_i_energy, peak_j_energy ) );
             snprintf( buffer, sizeof(buffer), "Random sum %.1f + %.1f keV", peak_i_energy, peak_j_energy );
             ref_line.m_decaystr = buffer;
             
@@ -2079,5 +2105,5 @@ void RefLineDynamic::startUpdateLines()
 #endif
   };//do_work_lambda
 
-  WServer::instance()->ioService().boost::asio::io_service::post( std::move(do_work) );
+  boost::asio::post( WServer::instance()->ioService(), std::move(do_work) );
 }//void startUpdateLines()

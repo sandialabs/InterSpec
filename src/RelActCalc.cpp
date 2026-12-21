@@ -25,9 +25,12 @@
 
 #include <cmath>
 #include <map>
+#include <limits>
 #include <string>
 #include <vector>
 #include <memory>
+#include <atomic>
+#include <thread>
 #include <algorithm>
 #include <assert.h>
 #include <iostream> //for cout, only for debug
@@ -39,6 +42,8 @@
 #include "SpecUtils/SpecUtilsAsync.h"
 #include "SpecUtils/SpecFile.h"
 
+#include "SandiaDecay/SandiaDecay.h"
+
 #include "InterSpec/MaterialDB.h"
 #include "InterSpec/RelActCalc.h"
 #include "InterSpec/PeakDef.h"
@@ -46,6 +51,7 @@
 #include "InterSpec/XmlUtils.hpp"
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/DecayDataBaseServer.h"
+#include "InterSpec/MassAttenuationTool.h"
 #include "InterSpec/DetectorPeakResponse.h"
 #include "InterSpec/GammaInteractionCalc.h"
 
@@ -82,6 +88,24 @@ namespace
 
 namespace RelActCalc
 {
+namespace
+{
+  /** Backing store for set_max_solve_threads(); 0 == "auto" (hardware concurrency). */
+  std::atomic<unsigned> sm_max_solve_threads{ 0 };
+}//namespace
+
+void set_max_solve_threads( const unsigned num_threads )
+{
+  sm_max_solve_threads.store( num_threads );
+}
+
+unsigned max_solve_threads()
+{
+  const unsigned hw = std::max( 1u, std::thread::hardware_concurrency() );
+  const unsigned cap = sm_max_solve_threads.load();
+  return cap ? std::min( cap, hw ) : hw;
+}
+
 const double PhysicalModelShieldInput::sm_upper_allowed_areal_density_in_g_per_cm2 = 500.0;
 
 const char *to_str( const RelEffEqnForm form )
@@ -122,6 +146,37 @@ RelEffEqnForm rel_eff_eqn_form_from_str( const char *str )
   
   throw runtime_error( "String '" + std::string(str) + "' not a valid RelEffEqnForm" );
 }//rel_eff_eqn_rorm_from_str(...)
+
+
+const char *to_str( const PhysModelCorrFcn corr )
+{
+  switch( corr )
+  {
+    case PhysModelCorrFcn::None:      return "None";
+    case PhysModelCorrFcn::Hoerl:     return "Hoerl";
+    case PhysModelCorrFcn::Chebyshev: return "Chebyshev";
+  }
+
+  assert( 0 );
+  throw runtime_error( "to_str(PhysModelCorrFcn): invalid input" );
+  return "";
+}//to_str( PhysModelCorrFcn )
+
+
+PhysModelCorrFcn phys_model_corr_fcn_from_str( const char *str )
+{
+  const PhysModelCorrFcn corrs[] = {
+    PhysModelCorrFcn::None, PhysModelCorrFcn::Hoerl, PhysModelCorrFcn::Chebyshev
+  };
+
+  for( const PhysModelCorrFcn corr : corrs )
+  {
+    if( SpecUtils::iequals_ascii( to_str(corr), str ) )
+      return corr;
+  }
+
+  throw runtime_error( "String '" + std::string(str) + "' not a valid PhysModelCorrFcn" );
+}//phys_model_corr_fcn_from_str(...)
 
 
 string rel_eff_eqn_text( const RelEffEqnForm eqn_form, const std::vector<double> &coefs )
@@ -316,6 +371,11 @@ std::string rel_eff_eqn_js_function( const RelEffEqnForm eqn_form, const std::ve
 
 double eval_eqn( const double energy, const RelEffEqnForm eqn_form, const vector<double> &coeffs )
 {
+  // `&(coeffs[0])` would be UB on an empty vector, and an equation with no coefficients is
+  //  meaningless anyway.
+  if( coeffs.empty() )
+    throw runtime_error( "eval_eqn: no relative efficiency coefficients provided." );
+
   return eval_eqn( energy, eqn_form, &(coeffs[0]), coeffs.size() );
 }
 
@@ -325,6 +385,24 @@ double eval_eqn( const double energy, const RelEffEqnForm eqn_form,
 {
   return RelActCalc::eval_eqn_imp<double>( energy, eqn_form, coeffs, num_coefs );
 }//eval_eqn(...)
+
+
+#ifndef NDEBUG
+/** Rounding bound for a floating-point quadratic form sum_ij g_i C_ij g_j, given the
+ absolute-value form sum_ij |g_i C_ij g_j|.
+
+ Higham, "Accuracy and Stability of Numerical Algorithms", 2nd ed., sec. 3.5: the error scales with
+ the absolute-value form, not with the result.  These sums are taken in the legacy monomial basis,
+ which cancels heavily, so a sum whose true value is near zero can legitimately land slightly
+ negative - most sharply when the caller evaluates near a point the fit's gauge pinned exactly (see
+ RelActAutoSolution::relative_efficiency_with_uncert()).
+ */
+double quad_form_roundoff( const size_t num_coefficients, const double abs_form )
+{
+  const double n = static_cast<double>( num_coefficients );
+  return (n*n + n)*0.5*std::numeric_limits<double>::epsilon()*abs_form;
+}//quad_form_roundoff(...)
+#endif //NDEBUG
 
 
 double eval_eqn_uncertainty( const double energy, const RelEffEqnForm eqn_form,
@@ -342,6 +420,9 @@ double eval_eqn_uncertainty( const double energy, const RelEffEqnForm eqn_form,
       const double log_energy = std::log(energy);
       
       double uncert_sq = 0.0;
+#ifndef NDEBUG
+      double abs_form = 0.0;
+#endif
       
       for( size_t i = 0; i < covariance.size(); ++i )
       {
@@ -350,12 +431,19 @@ double eval_eqn_uncertainty( const double energy, const RelEffEqnForm eqn_form,
           throw runtime_error( "eval_eqn_uncertainty: covariance not a square matrix." );
         
         for( size_t j = 0; j < covariance.size(); ++j )
-          uncert_sq += std::pow(log_energy,1.0*i) * covariance[i][j] * std::pow(log_energy,1.0*j);
+        {
+          const double term = std::pow(log_energy,1.0*i) * covariance[i][j] * std::pow(log_energy,1.0*j);
+          uncert_sq += term;
+#ifndef NDEBUG
+          abs_form += std::fabs(term);
+#endif
+        }
       }//for( size_t i = 0; i < coefs.size(); ++i )
       
-      assert( uncert_sq >= 0.0 );
-      
-      return sqrt(uncert_sq);
+      assert( uncert_sq >= -quad_form_roundoff(covariance.size(), abs_form) );
+
+      // Clamp tiny negatives from numerical noise so we never return NaN in release builds.
+      return std::sqrt( std::max(0.0, uncert_sq) );
     }//case RelEffEqnForm::LnX:
       
       
@@ -377,6 +465,9 @@ double eval_eqn_uncertainty( const double energy, const RelEffEqnForm eqn_form,
       };//eval_term_log
       
       double log_uncert_sq = 0.0;
+#ifndef NDEBUG
+      double abs_form = 0.0;
+#endif
       
       for( size_t i = 0; i < covariance.size(); ++i )
       {
@@ -385,12 +476,18 @@ double eval_eqn_uncertainty( const double energy, const RelEffEqnForm eqn_form,
           throw runtime_error( "eval_eqn_uncertainty: covariance not a square matrix." );
         
         for( size_t j = 0; j < covariance.size(); ++j )
-          log_uncert_sq += eval_term_log(i) * covariance[i][j] * eval_term_log(j);
+        {
+          const double term = eval_term_log(i) * covariance[i][j] * eval_term_log(j);
+          log_uncert_sq += term;
+#ifndef NDEBUG
+          abs_form += std::fabs(term);
+#endif
+        }
       }//for( size_t i = 0; i < coefs.size(); ++i )
       
-      assert( log_uncert_sq >= 0.0 );
-      
-      return eval_val * sqrt(log_uncert_sq);
+      assert( log_uncert_sq >= -quad_form_roundoff(covariance.size(), abs_form) );
+
+      return eval_val * std::sqrt( std::max(0.0, log_uncert_sq) );
     }//case RelEffEqnForm::LnY:
       
     case RelEffEqnForm::LnXLnY:
@@ -400,6 +497,9 @@ double eval_eqn_uncertainty( const double energy, const RelEffEqnForm eqn_form,
       const double eval_val = eval_eqn( energy, eqn_form, coefs );
       
       double log_uncert_sq = 0.0;
+#ifndef NDEBUG
+      double abs_form = 0.0;
+#endif
       
       for( size_t i = 0; i < covariance.size(); ++i )
       {
@@ -408,12 +508,18 @@ double eval_eqn_uncertainty( const double energy, const RelEffEqnForm eqn_form,
           throw runtime_error( "eval_eqn_uncertainty: covariance not a square matrix." );
         
         for( size_t j = 0; j < covariance.size(); ++j )
-        log_uncert_sq += std::pow(log_energy,1.0*i) * covariance[i][j] * std::pow(log_energy,1.0*j);
+        {
+          const double term = std::pow(log_energy,1.0*i) * covariance[i][j] * std::pow(log_energy,1.0*j);
+          log_uncert_sq += term;
+#ifndef NDEBUG
+          abs_form += std::fabs(term);
+#endif
+        }
       }//for( size_t i = 0; i < coefs.size(); ++i )
       
-      assert( log_uncert_sq >= 0.0 );
-      
-      return eval_val * sqrt(log_uncert_sq);
+      assert( log_uncert_sq >= -quad_form_roundoff(covariance.size(), abs_form) );
+
+      return eval_val * std::sqrt( std::max(0.0, log_uncert_sq) );
     }//case RelEffEqnForm::LnXLnY:
       
     case RelEffEqnForm::FramEmpirical:
@@ -423,6 +529,9 @@ double eval_eqn_uncertainty( const double energy, const RelEffEqnForm eqn_form,
       const double eval_val = eval_eqn( energy, eqn_form, coefs );
       
       double log_uncert_sq = 0.0;
+#ifndef NDEBUG
+      double abs_form = 0.0;
+#endif
       
       for( size_t i = 0; i < covariance.size(); ++i )
       {
@@ -448,13 +557,17 @@ double eval_eqn_uncertainty( const double energy, const RelEffEqnForm eqn_form,
             default: j_component = std::pow(log_energy, j - 1.0); break;
           }//switch( i )
           
-          log_uncert_sq += i_component * covariance[i][j] * j_component;
+          const double term = i_component * covariance[i][j] * j_component;
+          log_uncert_sq += term;
+#ifndef NDEBUG
+          abs_form += std::fabs(term);
+#endif
         }
       }//for( size_t i = 0; i < coefs.size(); ++i )
       
-      assert( log_uncert_sq >= 0.0 );
-      
-      return eval_val * sqrt(log_uncert_sq);
+      assert( log_uncert_sq >= -quad_form_roundoff(covariance.size(), abs_form) );
+
+      return eval_val * std::sqrt( std::max(0.0, log_uncert_sq) );
     }//case RelEffEqnForm::FramEmpirical:
       
     case RelEffEqnForm::FramPhysicalModel:
@@ -592,7 +705,7 @@ void PhysicalModelShieldInput::check_valid() const
       
       if( (input.upper_fit_atomic_number <= input.lower_fit_atomic_number)
          && (input.upper_fit_atomic_number != 0.0) )
-        throw runtime_error( "PhysicalModelShieldInput: upper atomic number must be less than lower." );
+        throw runtime_error( "PhysicalModelShieldInput: upper atomic number must be greater than lower." );
     }else
     {
       if( (input.atomic_number < 1.0) || (input.atomic_number > 98) )
@@ -601,8 +714,30 @@ void PhysicalModelShieldInput::check_valid() const
   }//if( input.material ) / else.
     
 };//PhysicalModelShieldInput::check_valid()
-  
-  
+
+
+bool PhysicalModelShieldInput::operator==( const PhysicalModelShieldInput &rhs ) const
+{
+  return (atomic_number == rhs.atomic_number)
+    && ((!material) == (!rhs.material))
+    && (!material || (*material == *rhs.material))
+    && (areal_density == rhs.areal_density)
+    && (fit_atomic_number == rhs.fit_atomic_number)
+    && (lower_fit_atomic_number == rhs.lower_fit_atomic_number)
+    && (upper_fit_atomic_number == rhs.upper_fit_atomic_number)
+    && (fit_areal_density == rhs.fit_areal_density)
+    && (lower_fit_areal_density == rhs.lower_fit_areal_density)
+    && (upper_fit_areal_density == rhs.upper_fit_areal_density)
+    && (ad_bias == rhs.ad_bias);
+}//bool PhysicalModelShieldInput::operator==( const PhysicalModelShieldInput &rhs ) const
+
+
+bool PhysicalModelShieldInput::operator!=( const PhysicalModelShieldInput &rhs ) const
+{
+  return !( *this == rhs );
+}//bool PhysicalModelShieldInput::operator!=( const PhysicalModelShieldInput &rhs ) const
+
+
 #if( PERFORM_DEVELOPER_CHECKS )
 void PhysicalModelShieldInput::equalEnough( const PhysicalModelShieldInput &lhs, const PhysicalModelShieldInput &rhs )
 {
@@ -612,8 +747,16 @@ void PhysicalModelShieldInput::equalEnough( const PhysicalModelShieldInput &lhs,
   if( !lhs.material != !rhs.material )
     throw runtime_error( "PhysicalModelShieldInput::equalEnough: material being present mismatch" );
   
-  if( lhs.material && (lhs.material->name != rhs.material->name) )
-    throw runtime_error( "PhysicalModelShieldInput::equalEnough: material name mismatch" );
+  if( lhs.material )
+  {
+    try
+    {
+      Material::equalEnough( *lhs.material, *rhs.material );
+    }catch( std::exception &e )
+    {
+      throw runtime_error( "PhysicalModelShieldInput::equalEnough: material mismatch: " + string(e.what()) );
+    }
+  }//if( lhs.material )
   
   if( fabs(lhs.areal_density - rhs.areal_density) > 1.0E-3 )
     throw runtime_error( "PhysicalModelShieldInput::equalEnough: areal density mismatch" );
@@ -635,6 +778,9 @@ void PhysicalModelShieldInput::equalEnough( const PhysicalModelShieldInput &lhs,
   
   if( fabs(lhs.upper_fit_areal_density - rhs.upper_fit_areal_density) > 1.0E-3 )
     throw runtime_error( "PhysicalModelShieldInput::equalEnough: upper fit areal density mismatch" );
+
+  if( lhs.ad_bias != rhs.ad_bias )
+    throw runtime_error( "PhysicalModelShieldInput::equalEnough: areal-density bias mismatch" );
 }//void PhysicalModelShieldInput::equalEnough(...)
 #endif
   
@@ -654,7 +800,12 @@ rapidxml::xml_node<char> *PhysicalModelShieldInput::toXml( ::rapidxml::xml_node<
   
   XmlUtils::append_float_node( base_node, "AtomicNumber", atomic_number );
   if( material )
+  {
     XmlUtils::append_string_node( base_node, "Material", material->name );
+    // The full definition, so a user-modified density round-trips, and the material still loads
+    //  if it is removed from the MaterialDB (older versions ignore this node)
+    material->toXml( base_node );
+  }
   XmlUtils::append_float_node( base_node, "ArealDensity", areal_density / PhysicalUnits::g_per_cm2 );
   XmlUtils::append_bool_node( base_node, "FitAtomicNumber", fit_atomic_number );
   XmlUtils::append_float_node( base_node, "LowerFitAtomicNumber", lower_fit_atomic_number );
@@ -663,11 +814,28 @@ rapidxml::xml_node<char> *PhysicalModelShieldInput::toXml( ::rapidxml::xml_node<
   XmlUtils::append_float_node( base_node, "LowerFitArealDensity", lower_fit_areal_density / PhysicalUnits::g_per_cm2 );
   XmlUtils::append_float_node( base_node, "UpperFitArealDensity", upper_fit_areal_density / PhysicalUnits::g_per_cm2 );
 
+  // Optional areal-density regularization prior (off by default).  Written only when enabled; the enclosing
+  //  RelEffCurveInput is then serialized at a newer version so older builds reject the whole curve (they
+  //  would otherwise silently drop the regularization).
+  if( ad_bias.use )
+  {
+    xml_node<char> *bias_node = XmlUtils::append_string_node( base_node, "ArealDensityBias", "true" );
+    if( ad_bias.value.has_value() )
+    {
+      char buffer[64];
+      snprintf( buffer, sizeof(buffer), "%1.8e", *ad_bias.value );
+      XmlUtils::append_attrib( bias_node, "value", buffer );
+    }
+    XmlUtils::append_attrib( bias_node, "remark", "Weak prior pulling this shield's fitted areal density"
+      " toward 0 g/cm^2. true/false enables; optional 'value' attribute sets the weight (default 0.05 for a"
+      " self-attenuating shield / 0.1 for an external shield; sigma ~ 1/weight in g/cm^2). Off by default." );
+  }//if( ad_bias.use )
+
   return base_node;
 }//rapidxml::xml_node<char> *toXml( ::rapidxml::xml_node<char> *parent ) const
   
   
-void PhysicalModelShieldInput::fromXml( const ::rapidxml::xml_node<char> *parent, MaterialDB *materialDB )
+void PhysicalModelShieldInput::fromXml( const ::rapidxml::xml_node<char> *parent )
 {
   try
   {
@@ -736,26 +904,17 @@ void PhysicalModelShieldInput::fromXml( const ::rapidxml::xml_node<char> *parent
     
     if( material_node )
     {
-      if( !materialDB )
-        throw runtime_error( "PhysicalModelShieldInput::fromXml: need MaterialDB" );
-      
+      // Prefer the full definition (written alongside the name), which carries a user-modified
+      //  density, and works even if the material is no longer in the MaterialDB; otherwise the
+      //  name may be a database material or a chemical formula.
       const string name = SpecUtils::xml_value_str(material_node);
-      const Material * mat = materialDB->material( name );
-      if( !mat )
-      {
-        try
-        {
-          const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
-          mat = materialDB->parseChemicalFormula( name, db );
-        }catch( std::exception & )
-        {
-        }
-      }//if( !mat )
-      
+      const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
+      const rapidxml::xml_node<char> * const def_node = XML_FIRST_NODE( parent, "MaterialDefinition" );
+      const std::shared_ptr<const Material> mat = MaterialDB::materialFromDefinitionOrName( def_node, name, db );
       if( !mat )
         throw runtime_error( "Invalid material name '" + name + "'" );
-      
-      material = make_shared<Material>( *mat );
+
+      material = mat;
       
       try
       {
@@ -807,6 +966,28 @@ void PhysicalModelShieldInput::fromXml( const ::rapidxml::xml_node<char> *parent
           atomic_number = 26.0;
       }//
     }// if( material_node ) / else
+
+    // Optional areal-density regularization prior (absent -> off).  Mirrors the RelActCalcAuto biasing
+    //  format: bool content + optional `value` weight attribute; a disabled prior may not carry a non-zero
+    //  weight.
+    ad_bias = RelActCalc::PriorWeightOption{};
+    const rapidxml::xml_node<char> *ad_bias_node = XML_FIRST_NODE( parent, "ArealDensityBias" );
+    if( ad_bias_node )
+    {
+      const string val = SpecUtils::xml_value_str( ad_bias_node );
+      ad_bias.use = (SpecUtils::iequals_ascii(val,"true") || SpecUtils::iequals_ascii(val,"1")
+                     || SpecUtils::iequals_ascii(val,"yes"));
+      const rapidxml::xml_attribute<char> *val_attr = ad_bias_node->first_attribute( "value" );
+      if( val_attr && val_attr->value_size() )
+      {
+        double v;
+        if( !SpecUtils::parse_double( val_attr->value(), val_attr->value_size(), v ) )
+          throw runtime_error( "Invalid 'value' attribute on 'ArealDensityBias'" );
+        ad_bias.value = v;
+      }
+      if( !ad_bias.use && ad_bias.value.has_value() && (*ad_bias.value != 0.0) )
+        throw runtime_error( "Invalid config: 'ArealDensityBias' specifies a non-zero value but is disabled" );
+    }//if( ad_bias_node )
   }catch( std::exception &e )
   {
     throw runtime_error( "PhysicalModelShieldInput::fromXml(): " + string(e.what()) );
@@ -819,9 +1000,14 @@ double eval_physical_model_eqn( const double energy,
                                const std::vector<PhysModelShield<double>> &external_attens,
                                const DetectorPeakResponse * const drf,
                                std::optional<double> hoerl_b,
-                               std::optional<double> hoerl_c )
+                               std::optional<double> hoerl_c,
+                               const double corr_lower_energy,
+                               const double corr_upper_energy,
+                               const double corr_pivot_energy,
+                               const PhysModelCorrFcn corr_fcn )
 {
-  return eval_physical_model_eqn_imp<double>( energy, self_atten, external_attens, drf, hoerl_b, hoerl_c );
+  return eval_physical_model_eqn_imp<double>( energy, self_atten, external_attens, drf, hoerl_b, hoerl_c,
+                                             corr_lower_energy, corr_upper_energy, corr_pivot_energy, corr_fcn );
 }//eval_physical_model_eqn(...)
   
     
@@ -829,7 +1015,11 @@ std::function<double(double)> physical_model_eff_function( const std::optional<P
                                                           const std::vector<PhysModelShield<double>> &external_attens,
                                                           const std::shared_ptr<const DetectorPeakResponse> &drf,
                                                           std::optional<double> hoerl_b,
-                                                          std::optional<double> hoerl_c )
+                                                          std::optional<double> hoerl_c,
+                                                          const double corr_lower_energy,
+                                                          const double corr_upper_energy,
+                                                          const double corr_pivot_energy,
+                                                          const PhysModelCorrFcn corr_fcn )
 {
   const auto sanity_check_shield = []( const PhysModelShield<double> &shield ){
     double atomic_number = shield.atomic_number;
@@ -871,10 +1061,12 @@ std::function<double(double)> physical_model_eff_function( const std::optional<P
   if( hoerl_b.has_value() != hoerl_c.has_value() )
     throw std::logic_error( "hoerl_b.has_value() != hoerl_c.has_value()" );
   
-  //const function<float(float)> drffcn = drf ? drf->intrinsicEfficiencyFcn() : []( float ){ return 1.0f; };
+  //const function<float(float)> drffcn = drf ? drf->farFieldIntrinsicEfficiencyFcn() : []( float ){ return 1.0f; };
   
-  return [drf, self_atten, external_attens, hoerl_b, hoerl_c]( double energy ) -> double {
-    return eval_physical_model_eqn_imp<double>( energy, self_atten, external_attens, drf.get(), hoerl_b, hoerl_c );
+  return [drf, self_atten, external_attens, hoerl_b, hoerl_c,
+          corr_lower_energy, corr_upper_energy, corr_pivot_energy, corr_fcn]( double energy ) -> double {
+    return eval_physical_model_eqn_imp<double>( energy, self_atten, external_attens, drf.get(), hoerl_b, hoerl_c,
+                                               corr_lower_energy, corr_upper_energy, corr_pivot_energy, corr_fcn );
   };
 }//physical_model_eff_function(...)
   
@@ -885,7 +1077,11 @@ string physical_model_rel_eff_eqn_text( const std::optional<PhysModelShield<doub
                                        const std::shared_ptr<const DetectorPeakResponse> &drf,
                                        std::optional<double> hoerl_b,
                                        std::optional<double> hoerl_c,
-                                                const bool html_format )
+                                                const bool html_format,
+                                       const double corr_lower_energy,
+                                       const double corr_upper_energy,
+                                       const double corr_pivot_energy,
+                                       const PhysModelCorrFcn corr_fcn )
 {
   string eqn;
   
@@ -912,37 +1108,48 @@ string physical_model_rel_eff_eqn_text( const std::optional<PhysModelShield<doub
     }//if( html_format ) / else
   }//if( using self attenuation )
   
-  if( !external_attens.empty() )
+  // There may be no self-attenuation term before the external attenuations, and undefined external attenuations are
+  //  skipped, so only add " * " separators between terms actually written.
+  string ext_atten_eqn;
+  for( const PhysModelShield<double> &atten : external_attens )
   {
-    eqn += " * [";
-    
-    for( size_t i = 0; i < external_attens.size(); ++i )
+    if( !atten.material && ((atten.atomic_number < 0.9) || (atten.atomic_number > 98.1)) )
+      continue;
+
+    ext_atten_eqn += (ext_atten_eqn.empty() ? "" : " * ");
+    const shared_ptr<const Material> &mat = atten.material;
+    const string mu_name = mat ? cleanup_mat_name(mat) : SpecUtils::printCompact(atten.atomic_number, 3);
+    const string ad_str = SpecUtils::printCompact(atten.areal_density/PhysicalUnits::g_per_cm2, 3);
+    if( html_format )
     {
-      const PhysModelShield<double> &atten = external_attens[i];
-      if( !atten.material && ((atten.atomic_number < 0.9) || (atten.atomic_number > 98.1)) )
-        continue;
-        
-      eqn += (i ? " * " : "");
-      const shared_ptr<const Material> &mat = atten.material;
-      const string mu_name = mat ? cleanup_mat_name(mat) : SpecUtils::printCompact(atten.atomic_number, 3);
-      const string ad_str = SpecUtils::printCompact(atten.areal_density/PhysicalUnits::g_per_cm2, 3);
-      if( html_format )
-      { 
-        eqn += "exp(-" + ad_str + "*μ<sub>" + mu_name + "</sub>)";
-      }else
-      {
-        eqn += "exp(-" + ad_str + "*μ_" + mu_name + ")";
-      }//if( html_format ) / else
-    }//for( size_t i = 0; i < external_attens.size(); ++i )
-    
-    eqn += "]";
-  }//if( !external_attens.empty() )
+      ext_atten_eqn += "exp(-" + ad_str + "*μ<sub>" + mu_name + "</sub>)";
+    }else
+    {
+      ext_atten_eqn += "exp(-" + ad_str + "*μ_" + mu_name + ")";
+    }//if( html_format ) / else
+  }//for( const PhysModelShield<double> &atten : external_attens )
+
+  if( !ext_atten_eqn.empty() )
+    eqn += (eqn.empty() ? "[" : " * [") + ext_atten_eqn + "]";
 
   eqn += (eqn.empty() ? "" : " * ");
   eqn += "[Det. Eff.]";
 
   
-  if( hoerl_b.has_value() && hoerl_c.has_value() && ((hoerl_b.value() != 0.0) || (hoerl_c.value() != 1.0)) )
+  if( hoerl_b.has_value() && hoerl_c.has_value()
+     && (corr_fcn == PhysModelCorrFcn::Chebyshev)
+     && ((hoerl_b.value() != 0.0) || (hoerl_c.value() != 0.0)) )
+  {
+    // Basis-correction mode: hoerl_b/hoerl_c carry the Chebyshev coefficients a1,a2.
+    const string a1 = SpecUtils::printCompact( hoerl_b.value(), 3 );
+    const string a2 = SpecUtils::printCompact( hoerl_c.value(), 3 );
+    const string basis = "T";
+    if( html_format )
+      eqn += " * exp(" + a1 + "&middot;" + basis + "<sub>1</sub>(u) + " + a2 + "&middot;" + basis + "<sub>2</sub>(u))";
+    else
+      eqn += " * exp(" + a1 + "*" + basis + "1(u) + " + a2 + "*" + basis + "2(u)), u=log-energy in [-1,1]";
+  }else if( hoerl_b.has_value() && hoerl_c.has_value() && (corr_fcn == PhysModelCorrFcn::Hoerl)
+           && ((hoerl_b.value() != 0.0) || (hoerl_c.value() != 1.0)) )
   {
     if( html_format )
     {
@@ -953,8 +1160,8 @@ string physical_model_rel_eff_eqn_text( const std::optional<PhysModelShield<doub
       eqn += " * [E^" + SpecUtils::printCompact(hoerl_b.value(), 3) + " * "
          + SpecUtils::printCompact(hoerl_c.value(), 3) + "^(1/E)]";
     }//if( html_format ) / else
-  }//if( c_index < num_pars )
-   
+  }//if( basis correction ) / else if( Hoerl correction )
+
   return eqn;
 }//string physical_model_rel_eff_eqn_text(...)
 
@@ -963,14 +1170,19 @@ std::string physical_model_rel_eff_eqn_js_function( const std::optional<PhysMode
                                                    const std::vector<PhysModelShield<double>> &external_attens,
                                                    const DetectorPeakResponse * const drf,
                                                    std::optional<double> hoerl_b,
-                                                   std::optional<double> hoerl_c )
+                                                   std::optional<double> hoerl_c,
+                                                   const double corr_lower_energy,
+                                                   const double corr_upper_energy,
+                                                   const double corr_pivot_energy,
+                                                   const PhysModelCorrFcn corr_fcn )
 {
   cerr << "physical_model_rel_eff_eqn_js_function: TODO: implement better than just interpolating" << endl;
   string fcn = "function(x){\n"
   "  const points = [";
   for( int x = 20; x < 3000; )
   {
-    double y = eval_physical_model_eqn( x, self_atten, external_attens, drf, hoerl_b, hoerl_c );
+    double y = eval_physical_model_eqn( x, self_atten, external_attens, drf, hoerl_b, hoerl_c,
+                                       corr_lower_energy, corr_upper_energy, corr_pivot_energy, corr_fcn );
     if( (y < 0.0) || IsNan(y) || IsInf(y) )
       y = 0.0;
     
@@ -1088,44 +1300,51 @@ std::vector<PeakDef> refit_roi_continuums( const std::vector<PeakDef> &solution_
       roi_peaks.push_back(result_peaks[idx]);
     }
     
-    const int num_polynomial_terms = static_cast<int>(continuum->parameters().size());
+    const int num_polynomial_terms = static_cast<int>( PeakContinuum::num_linear_fit_pars( continuum->type() ) );
     const bool is_step_continuum = PeakContinuum::is_step_continuum( continuum->type() );
     const double ref_energy = continuum->referenceEnergy();
-    
-    vector<double> continuum_coeffs(num_polynomial_terms);
+
+    // fit_continuum returns the polynomial terms followed by any peak-CDF step coefficients, which
+    //  together is exactly num_parameters(...) - here every peak has a fixed amplitude, so the step
+    //  coefficients are linear and get solved by the LLS along with the polynomial.
+    vector<double> continuum_coeffs( PeakContinuum::num_parameters( continuum->type() ) );
     vector<double> peak_counts(roi_channels);
     
-    try {
+    try
+    {
       // Refit the continuum using PeakFit::fit_continuum
       PeakFit::fit_continuum( roi_energies, roi_data, roi_uncerts, roi_channels,
-                             num_polynomial_terms, is_step_continuum, ref_energy,
+                             continuum->type(), ref_energy,
                              roi_peaks, false, continuum_coeffs.data(), peak_counts.data() );
-      
+
+      auto new_continuum = make_shared<PeakContinuum>(*continuum);
+      new_continuum->setParameters( lower_energy, continuum_coeffs, {} );
+
       // Update all peaks with the new continuum coefficients
       for( size_t idx : peak_indices )
-      {
-        auto new_continuum = make_shared<PeakContinuum>(*continuum);
-        new_continuum->setParameters( lower_energy, continuum_coeffs, {} );
         result_peaks[idx].setContinuum(new_continuum);
-      }
     } catch( const exception &e ) {
-      // If fitting fails, silently continue with original continuum
+      cerr << "refit_roi_continuums: EXCEPTION for ROI [" << lower_energy << ", " << upper_energy
+           << "] keV: " << e.what() << endl;
     }
   };
   
-  // Decide whether to use threading
-  if( num_rois > 4 )
+  // Decide whether to use threading.  Only fan out when the per-solve thread
+  // budget allows >1 thread; when solves run concurrently (e.g. the peak-fit GA)
+  // max_solve_threads()==1, so this stays serial rather than stacking a pool on
+  // top of the outer parallelism and exhausting the OS thread limit.
+  if( (num_rois > 4) && (max_solve_threads() > 1) )
   {
     // Use ThreadPool for parallel processing
     SpecUtilsAsync::ThreadPool pool;
-    
+
     for( const auto &roi_group : roi_groups )
     {
       pool.post( [&refit_roi_continuum, roi_group]() {
         refit_roi_continuum(roi_group);
       });
     }
-    
+
     // Wait for all tasks to complete
     pool.join();
   }
@@ -1140,9 +1359,99 @@ std::vector<PeakDef> refit_roi_continuums( const std::vector<PeakDef> &solution_
   
   // Sort peaks by energy before returning
   sort( begin(result_peaks), end(result_peaks), &PeakDef::lessThanByMean );
-  
+
   return result_peaks;
 }
 
-  
+
+double FluorescenceDepthModel::mu_at( const double energy ) const
+{
+  assert( !mu_at_energy.empty() );
+  const auto nearest = std::min_element( begin(mu_at_energy), end(mu_at_energy),
+    [energy]( const pair<double,double> &a, const pair<double,double> &b ){
+      return fabs(a.first - energy) < fabs(b.first - energy);
+  } );
+  return nearest->second;
+}//double FluorescenceDepthModel::mu_at( const double energy ) const
+
+
+std::optional<FluorescenceDepthModel> fluorescence_depth_model( const Material &material,
+                                  const SandiaDecay::Element &element,
+                                  const vector<double> &fit_xray_energies,
+                                  const vector<vector<pair<double,double>>> &exciting_source_lines )
+{
+  if( !(material.density > 0.0f) || fit_xray_energies.empty() || element.xrays.empty() )
+    return std::nullopt;
+
+  bool in_material = false;
+  for( const Material::ElementFractionPair &ef : material.elements )
+    in_material |= (ef.first && (ef.first->atomicNumber == element.atomicNumber) && (ef.second > 0.0f));
+  for( const Material::NuclideFractionPair &nf : material.nuclides )
+    in_material |= (nf.first && (nf.first->atomicNumber == element.atomicNumber) && (nf.second > 0.0f));
+  if( !in_material )
+    return std::nullopt;
+
+  const auto lowest_highest = std::minmax_element( begin(fit_xray_energies), end(fit_xray_energies) );
+  if( !((*lowest_highest.second - *lowest_highest.first) >= ns_fluorescence_depth_min_span_kev) )
+    return std::nullopt;
+
+  const auto mu_of = [&material]( const double energy ) -> double {
+    return GammaInteractionCalc::transmition_length_coefficient( &material, energy ) / material.density;
+  };
+
+  // The element's highest K line (K-P) lies within ~30 eV of its K edge.
+  double highest_line = 0.0;
+  for( const SandiaDecay::EnergyIntensityPair &xray : element.xrays )
+    highest_line = std::max( highest_line, xray.energy );
+  const double k_edge = highest_line + 0.05;
+
+  FluorescenceDepthModel model;
+  for( size_t src_index = 0; src_index < exciting_source_lines.size(); ++src_index )
+  {
+    vector<pair<double,double>> lines; //{mu, yield x photo-absorption / mu}
+    for( const pair<double,double> &energy_yield : exciting_source_lines[src_index] )
+    {
+      const double energy = energy_yield.first, yield = energy_yield.second;
+      if( (energy <= k_edge) || !(yield > 0.0) )
+        continue;
+
+      const double mu = mu_of( energy );
+      const double photo = MassAttenuation::massAttenuationCoefficientElement( element.atomicNumber,
+                                               energy, MassAttenuation::GammaEmProcces::PhotoElectric );
+      if( (mu > 0.0) && (photo > 0.0) )
+        lines.emplace_back( mu, yield * photo / mu );
+    }//for( loop over the exciting source's lines )
+
+    // Lines exciting < 0.1 % as much as this source's strongest only cost evaluation time, and lines with
+    //  attenuation coefficients within ~3 % of each other give the same depth profile, so are merged.
+    double max_weight = 0.0;
+    for( const pair<double,double> &l : lines )
+      max_weight = std::max( max_weight, l.second );
+    std::map<long,pair<double,double>> merged; //{log-mu bin, {sum weight x mu, sum weight}}
+    for( const pair<double,double> &l : lines )
+    {
+      if( l.second < 1.0E-3 * max_weight )
+        continue;
+      pair<double,double> &bin = merged[std::lround( std::log( l.first ) / 0.03 )];
+      bin.first += l.second * l.first;
+      bin.second += l.second;
+    }
+
+    for( const auto &bin : merged )
+    {
+      model.exciting_source.push_back( src_index );
+      model.exciting_mu.push_back( bin.second.first / bin.second.second );
+      model.exciting_base_weight.push_back( bin.second.second );
+    }
+  }//for( loop over candidate exciting sources )
+
+  if( model.exciting_mu.empty() )
+    return std::nullopt;
+
+  for( const SandiaDecay::EnergyIntensityPair &xray : element.xrays )
+    model.mu_at_energy.emplace_back( xray.energy, mu_of( xray.energy ) );
+
+  return model;
+}//fluorescence_depth_model(...)
+
 }//namespace RelActCalc

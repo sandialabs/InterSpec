@@ -25,8 +25,11 @@
 
 #include "InterSpec_config.h"
 
+#include <map>
 #include <set>
+#include <deque>
 #include <memory>
+#include <string>
 #include <vector>
 #include <utility>
 
@@ -34,6 +37,7 @@
 #include "external_libs/SpecUtils/3rdparty/nlohmann/json.hpp"
 
 // Forward declarations
+class PeakDef;
 class SpecMeas;
 class DetectorPeakResponse;
 
@@ -41,7 +45,13 @@ class DetectorPeakResponse;
 namespace ShieldingSourceFitCalc
 {
   struct ModelFitResults;
+  struct SupplementalPeakInfo;
   struct ShieldingSourceFitOptions;
+}
+
+namespace DetectionLimitCalc
+{
+  struct PeakCurrieCheck;
 }
 
 namespace GammaInteractionCalc
@@ -56,6 +66,7 @@ namespace GammaInteractionCalc
 
 namespace BatchPeak
 {
+  struct NotFitPeakMda;
   struct BatchPeakFitResult;
   struct BatchPeakFitOptions;
 }
@@ -63,7 +74,7 @@ namespace BatchPeak
 namespace SpecUtils
 {
   class Measurement;
-  class EnergyCalibration;
+  struct EnergyCalibration;
 }
 
 namespace BatchActivity
@@ -118,6 +129,17 @@ namespace BatchInfoLog
     PeakFitIndividual,
     PeakFitSummary
   };//enum class TemplateRenderType
+
+  /** Report template strings may bundle a filesystem path with a display name, delimited by
+   `BatchPeak::BatchPeakFitOptions::sm_report_display_name_marker` (":--DisplayName--:") - this is
+   how templates uploaded via the GUI (and spooled to a temporary path) carry a human-readable name.
+
+   `report_template_disk_path(...)` returns the part before the marker (the path to open), and
+   `report_template_display_name(...)` returns the part after it (used for naming output files).
+   If the marker is not present, the full string is returned unchanged by both.
+   */
+  std::string report_template_disk_path( const std::string &tmplt );
+  std::string report_template_display_name( const std::string &tmplt );
   
   /** Renders data to a template, given the inputs.
    
@@ -154,7 +176,37 @@ namespace BatchInfoLog
   
   /** Callback from inja templating to print a floating point number using `SpecUtils::printCompact(...)`. */
   std::string printCompact( std::vector<const nlohmann::json *> &args );
-  
+
+  /** Callback from inja templating to print a floating point number in scientific notation (e.g. "1.891E+04").
+   Takes two arguments: the first is a `double` value, the second is an int giving the number of decimals.
+   Matches the FRMAC/Genie report format `d.dddE+NN`.
+   */
+  std::string printExp( std::vector<const nlohmann::json *> &args );
+
+  /** Callback from inja templating to print a nuclide, or x-ray element, in upper case.
+   Takes one argument: any nuclide string SandiaDecay accepts ("Co60", "Tc-99m", ...) gives "CO-60",
+   "TC-99M", etc; an element ("Pb", "u", "uranium", "lead x-ray") gives its symbol ("PB", "U").
+   Input that is neither (e.g., a reaction) is returned unchanged.
+   */
+  std::string nuclideUpper( std::vector<const nlohmann::json *> &args );
+
+  /** Callback from inja templating to remove the last extension from a filename; e.g.,
+   "some_file.n42" -> "some_file", "dir/a.b.n42" -> "dir/a.b".  Names without an extension, or
+   dot-files like ".profile", are returned unchanged.
+   */
+  std::string removeExtension( std::vector<const nlohmann::json *> &args );
+
+  /** Callback from inja templating to escape text for HTML: `&`, `<`, `>`, `"` and `'` become
+   entities.  For text from the input files or the user (file names, spectrum titles, ...), so it
+   cannot be taken as markup.
+   */
+  std::string htmlEscape( std::vector<const nlohmann::json *> &args );
+
+  /** Registers the callbacks above (printFixed, printCompact, printExp, nuclideUpper,
+   removeExtension, htmlEscape) to `env`.
+   */
+  void add_inja_callbacks( inja::Environment &env );
+
   void add_basic_src_details( const GammaInteractionCalc::SourceDetails &src,
                             const std::shared_ptr<const DetectorPeakResponse> &drf,
                             const bool useBq,
@@ -187,6 +239,7 @@ namespace BatchInfoLog
   
   void add_hist_to_json( nlohmann::basic_json<> &data,
                        const bool is_background,
+                       const double display_scale_factor,
                        const std::shared_ptr<const SpecUtils::Measurement> &spec_ptr,
                        const std::shared_ptr<const SpecMeas> &spec_file,
                        const std::set<int> &sample_numbers,
@@ -204,8 +257,88 @@ namespace BatchInfoLog
   void add_peak_fit_options_to_json( nlohmann::basic_json<> &data, const BatchPeak::BatchPeakFitOptions &options );
   
   void add_peak_fit_results_to_json( nlohmann::basic_json<> &data, const BatchPeak::BatchPeakFitResult &fit_results );
-  
-  
+
+  /** Fills out `json` with the "Continua", "Peaks", and "PeakSortIndex_*" entries for `peaks`.
+
+   @param mdas If non-null, then each peak gets a "HasMda" entry, and if it has a matching entry
+          (matched by pointer), an "Mda" object.  Pass nullptr for collections of peaks that were
+          fit, so that reports written before detection limits were added see no change.
+   */
+  void add_peaks_to_json( nlohmann::json &json,
+                         std::deque<std::shared_ptr<const PeakDef>> peaks,
+                         const std::shared_ptr<const SpecUtils::Measurement> &spectrum,
+                         const std::vector<BatchPeak::NotFitPeakMda> * const mdas );
+
+  /** Fills out `json` with the exemplar peaks that could not be fit, and their detection limits.
+
+   Always sets `json["HasMdas"]`, so templates can rely on it being there.
+   */
+  void add_not_fit_peaks_to_json( nlohmann::json &json,
+                                 const BatchPeak::BatchPeakFitResult &fit_results );
+
+  /** Adds the detection limit information for a single peak that could not be fit. */
+  void add_mda_to_json( nlohmann::basic_json<> &mda_json, const BatchPeak::NotFitPeakMda &mda );
+
+  /** Adds the energy, width, area, and assigned source of a peak. */
+  void add_peak_identity_to_json( const PeakDef &peak, nlohmann::basic_json<> &peak_json );
+
+  /** Adds the assigned source ("SourceType", "SourceName", "SourceEnergy", ...) of a peak. */
+  void add_peak_source_info_to_json( const PeakDef &peak, nlohmann::basic_json<> &peak_json );
+
+  /** Adds the counts-space quantities of a Currie-style detection limit check. */
+  void add_currie_check_to_json( nlohmann::basic_json<> &json,
+                                const DetectionLimitCalc::PeakCurrieCheck &check );
+
+  /** Adds the "SupplementalPeakInfo" object to an activity/shielding fit result: the per-peak
+   detection limit checks, and the activities implied by peaks that were fit but not used in the
+   model.
+
+   Called by `shield_src_fit_results_to_json(...)`, so the GUIs fit log and the batch reports both
+   get it.  Emits nothing at all when `supp_info` is empty, so reports written before this existed
+   render unchanged.
+   */
+  void add_supplemental_peak_info_to_json( nlohmann::basic_json<> &data,
+                  const std::vector<ShieldingSourceFitCalc::SupplementalPeakInfo> &supp_info,
+                  const std::shared_ptr<const DetectorPeakResponse> &drf,
+                  const bool useBq );
+
+  /** Adds the "NotFitPeaks" and "AnyNotFitPeakMda" entries to an activity/shielding fit result.
+
+   The peak-fit results are not otherwise included in activity/shielding fit reports, so this is
+   what makes the detection limits available to those templates.
+   */
+  void add_not_fit_peaks_to_act_shield_json( nlohmann::basic_json<> &data,
+                                            const BatchPeak::BatchPeakFitResult &peak_fit_results );
+
+  /** Adds a per-source detection-limit rollup to the "Sources" of an activity/shielding fit result.
+   A batch-only (e.g. FRMAC) convenience, so it is kept out of the GUI-shared
+   `shield_src_fit_results_to_json(...)`.  Fields set on each source:
+     - "HasDetectionLimit": bool; true when an Lc/MDA could be computed (guards the numeric fields).
+     - "Lc_uCi"/"Lc_bq", "Mda_uCi"/"Mda_bq": the Currie decision threshold and detection limit,
+       converted from counts to activity via the reporting line's `counts_per_bq`.
+     - "RepresentativePeakEnergy": energy (keV) of the line the limit was taken from.
+     - "UsedSubstitutePeak": bool; true when the exemplars designated line was not fit in this
+       spectrum and a fallback line was used instead (see below).
+     - "IsDetected": bool (source counts >= Currie decision threshold); report wording for detected
+       vs. not (e.g. FRMAC "Approved" / "Less than Lc") is left to the template.
+     - "DetectionLimitStatus": always-present short human-readable string explaining which line the
+       limit came from, or why none could be computed - so a template can surface the reason rather
+       than leaving a silent blank cell.
+
+   `rep_energy_by_nuclide` maps a nuclide symbol to the energy (keV) of the representative gamma
+   line chosen from the EXEMPLAR (its largest-amplitude peak used for the activity fit).  For each
+   source this prefers that same line in `supp_info` (this spectrums peaks), so the reported Lc/MDA
+   come from a consistent line across files.  When that designated line was not fit in a given
+   spectrum, it falls back to the nuclides most prominent fitted line (flagged via
+   "UsedSubstitutePeak") rather than reporting nothing; only when the nuclide has no usable fitted
+   line at all is the limit omitted (with an explanatory "DetectionLimitStatus").
+   */
+  void add_exemplar_detection_limit_rollup_to_sources( nlohmann::json &data,
+                  const std::vector<ShieldingSourceFitCalc::SupplementalPeakInfo> &supp_info,
+                  const std::map<std::string,double> &rep_energy_by_nuclide );
+
+
+
   void write_json( const BatchPeak::BatchPeakFitOptions &options,
                   std::vector<std::string> &warnings,
                   const std::string &filename, nlohmann::json json_to_write );

@@ -1,0 +1,53 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<messages>
+  <!-- dbc- short for DecayBatchCalc / DecayBatchCalcWidget -->
+  <message id="dbc-window-title">一括崩壊計算</message>
+  <message id="dbc-qr-window-text">一括崩壊計算ツールの現在の状態。</message>
+
+  <message id="dbc-nuc-placeholder">核種</message>
+  <message id="dbc-age-label">初期年齢:</message>
+  <message id="dbc-act-label">放射能:</message>
+  <message id="dbc-add-nuc-tt">初期核種をもう1つ追加します。</message>
+
+  <message id="dbc-decay-time">経過時間:</message>
+  <message id="dbc-decay-time-tt">崩壊させる時間です。単位は s、m、h、d、y が使用できます。負の時間（例: 「-48h」）を指定すると時間をさかのぼり、その時間だけ前に入力核種が持っていたはずの放射能を求めます。</message>
+  <message id="dbc-num-steps">ステップ数:</message>
+  <message id="dbc-num-steps-tt">時刻ゼロから経過時間までの間で評価する時点の数です。1の場合は経過時間の時点のみを評価します。</message>
+  <message id="dbc-activity-units">放射能単位:</message>
+  <message id="dbc-curie">キュリー</message>
+  <message id="dbc-becquerel">ベクレル</message>
+
+  <message id="dbc-min-activity">最小放射能:</message>
+  <message id="dbc-min-activity-placeholder">なし</message>
+  <message id="dbc-min-activity-tt">結果に対する任意の下限カットです。これより小さい放射能は出力から除外されます。単位なしの数値で指定し、結果表に表示される値と比較されます（したがって、結果の放射能単位で解釈されます）。ガンマ線、X線、アルファ線、ベータ線の各ラインは放射能ではなく毎秒の放出数であるため、このカットは適用されません。カットしない場合は空欄にしてください。</message>
+
+  <message id="dbc-mix-input">入力を混合</message>
+  <message id="dbc-mix-input-tt">全ての入力核種を1つの混合物に合算し、まとめて崩壊させます（子孫核種の表示を伴います）。これにより、異なる最上位親核種からの子孫核種が混ざり合い、核種ごとに1行で報告されます。選択しない場合、各入力は個別に崩壊計算されるため、複数の入力から生じる子孫核種は親ごとに別々に報告されます。</message>
+  <message id="dbc-mix-input-grouped-tt">複数地点のファイルが読み込まれている間は固定されます。各地点の核種は常に1つの混合物としてまとめて崩壊計算され、異なる地点の値が合算されることはありません。</message>
+  <message id="dbc-show-progeny">子孫核種を表示</message>
+  <message id="dbc-show-progeny-tt">崩壊による全ての子孫核種の放射能も出力します。</message>
+
+  <message id="dbc-include">含める:</message>
+  <message id="dbc-inc-activity">放射能</message>
+  <message id="dbc-inc-xrays">X線</message>
+  <message id="dbc-inc-gammas">ガンマ線</message>
+  <message id="dbc-inc-alphas">アルファ線</message>
+  <message id="dbc-inc-betas">ベータ線</message>
+
+  <message id="dbc-drop-hint">核種のCSVをドロップするか、クリックしてアップロードしてください。</message>
+
+  <message id="dbc-export-csv">CSVエクスポート</message>
+  <message id="dbc-copy-clipboard">クリップボードにコピー</message>
+  <message id="dbc-copied-ok">結果をクリップボードにコピーしました。</message>
+  <message id="dbc-copied-fail">結果のクリップボードへのコピーに失敗しました。</message>
+
+  <message id="dbc-no-inputs">崩壊計算の結果を表示するには、1つ以上の核種を入力してください。</message>
+  <message id="dbc-invalid-time">結果を表示するには、有効な経過時間を入力してください。</message>
+  <message id="dbc-invalid-nuclide">無効な核種入力が1つ以上あります。エクスポートを有効にするには修正してください。</message>
+  <message id="dbc-invalid-min-activity">最小放射能は単位なしの数値（例: 「1e-20」）にするか、カットしない場合は空欄にしてください。</message>
+  <message id="dbc-calc-error">崩壊を計算できませんでした: {1}</message>
+  <message id="dbc-too-large">結果が大きすぎてプレビューできません。代わりに「CSVエクスポート」または「クリップボードにコピー」を使用してください。</message>
+
+  <message id="dbc-csv-error-title">CSVを読み込めませんでした</message>
+  <message id="dbc-file-read-error">アップロードされたファイルを読み込めませんでした。</message>
+</messages>

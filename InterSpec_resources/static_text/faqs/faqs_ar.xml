@@ -369,7 +369,7 @@
     <p>
     يمكن لـ <code>InterSpec</code> تصدير الأطياف إلى التنسيقات التالية: <code>N42-2012</code>،
     <code>N42-2006</code>، <code>CHN</code>، <code>IAEA</code>، <code>SPE</code>، <code>CSV</code>،
-    <code>TXT</code>، <code>PCF</code>، <code>CNF</code>، <code>SPC</code> (نقطة عائمة، عدد صحيح، و ascii)،
+    <code>TXT</code>، <code>PCF</code>، <code>ASC</code> (نص GADRAS)، <code>CNF</code>، <code>SPC</code> (نقطة عائمة، عدد صحيح، و ascii)،
      <code>TKA</code>، <code>EXPLORANIUM GR-130/135</code>، ملف HTML مستقل، رموز QR، و
      <code>raddata://</code> URIs
      (انظر <a target="_blank" href="https://sandialabs.github.io/InterSpec/tutorials/references/spectrum_in_a_qr_code_uur_latest.pdf">هنا</a>).
@@ -741,7 +741,7 @@
     ومصادر بيانات أخرى. تأتي بيانات الأشعة السينية من قاعدة بيانات LBNL ToRI.<br />
     يتم الوصول إلى كل هذه المعلومات عبر مكتبة <code>SandiaDecay</code>
     (<a target="_blank" href="https://github.com/sandialabs/SandiaDecay">https://github.com/sandialabs/SandiaDecay</a>).
-    تأتي المقاطع العرضية لجاما/الأشعة السينية أيضًا من ENSDF.<br />
+    تأتي المقاطع العرضية لتوهين أشعة جاما/الأشعة السينية من مكتبة EPICS2023 Evaluated Photon Data Library (EPDL)، عبر مكتبة CeeLo.<br />
     تأتي بيانات التفاعل من أماكن مختلفة، بما في ذلك
     "<em>أطلس أطياف أشعة جاما من التشتت غير المرن للنيوترونات السريعة للمفاعل</em>" (أ.م. ديميدوف وآخرون)،
     و "<em>قاعدة بيانات تحليل التنشيط بأشعة جاما الفورية (PGAA) للوكالة الدولية للطاقة الذرية</em>".
@@ -1017,7 +1017,7 @@
   </message>
 
   <message id="how-compile" title="كيفية تجميع &lt;code&gt;InterSpec&lt;/code&gt; من المصدر">
-    يوفر دليل <a target="_blank" href="https://github.com/sandialabs/InterSpec/tree/master/target/patches">InterSpec/target/patches</a>
+    يوفر دليل <a target="_blank" href="https://github.com/sandialabs/InterSpec/tree/master/target/dep_build">InterSpec/target/dep_build</a>
     في الكود (المتاح على <a target="_blank" href="https://github.com/sandialabs/InterSpec">https://github.com/sandialabs/InterSpec</a>)
     تعليمات لهذا.
   </message>
@@ -1081,7 +1081,7 @@
   <message id="max-file-size" title="أقصى حجم ملف يمكن فتحه">
     بشكل افتراضي، يبلغ أقصى حجم لملف طيف يمكن فتحه في إصدار Windows من <code>InterSpec</code>
     512 ميجابايت. ومع ذلك، إذا كنت بحاجة إلى فتح ملف أكبر، فيمكنك تحرير
-    عنصر "max-memory-request-size" في ملف <code>InterSpec\data\config\wt_config_wx.xml</code>، لزيادة هذا
+    عنصر "max-memory-request-size" في ملف <code>InterSpec\data\config\wt_config_desktop.xml</code>، لزيادة هذا
     (لا يوجد حقًا حد صارم للحجم، ولكن يتم التحليل في الذاكرة، لذلك ستستهلك الملفات
     الكبيرة جدًا ذاكرة الوصول العشوائي الخاصة بك).<br />
     يمكنك أيضًا محاولة ضغط الملف في ملف مضغوط، وإذا كان أقل من 512 ميجابايت، فيمكنك فتحه في

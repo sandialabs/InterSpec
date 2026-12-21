@@ -27,16 +27,43 @@
 #cmakedefine01 BUILD_AS_OSX_APP
 #cmakedefine01 BUILD_AS_ELECTRON_APP
 #cmakedefine01 BUILD_AS_WX_WIDGETS_APP
+#cmakedefine01 BUILD_AS_MCP_HTTP_SERVER
+#cmakedefine01 BUILD_AS_MCP_STDIO_SERVER
 #cmakedefine01 BUILD_FOR_WEB_DEPLOYMENT
 #cmakedefine01 BUILD_LibInterSpec_SHARED
 
 #cmakedefine01 PERFORM_DEVELOPER_CHECKS
 #cmakedefine01 USE_OSX_NATIVE_MENU
+#cmakedefine01 USING_ELECTRON_NATIVE_MENU
+
+// Only macOS gives the native menu bar an application menu (the bold one carrying About, Hide and
+//  Quit).  Where there is one, those items must not also appear in InterSpec's File and Help menus.
+#if( USING_ELECTRON_NATIVE_MENU && defined(__APPLE__) )
+  #define ELECTRON_NATIVE_APP_MENU 1
+#else
+  #define ELECTRON_NATIVE_APP_MENU 0
+#endif
 
 #cmakedefine01 USE_REL_ACT_TOOL
 
 
 #cmakedefine01 BUILD_AS_UNIT_TEST_SUITE
+
+// No Wt HTTP connector (libwthttp) is linked in: the unit tests and the stdio MCP server host their
+//  single session in a Wt::Test::WTestEnvironment (libwttest) instead, so the web-server code
+//  (InterSpecServer::startWebServer and friends) can not be compiled.
+#define NO_WT_HTTP_SERVER (BUILD_AS_UNIT_TEST_SUITE || BUILD_AS_MCP_STDIO_SERVER)
+
+// Sessions are driven by an MCP client, with no person at the GUI to answer questions or dismiss
+//  dialogs: the multi-session MCP server, and the stdio MCP server.
+#define NO_INTERACTIVE_GUI_USER (BUILD_AS_MCP_HTTP_SERVER || BUILD_AS_MCP_STDIO_SERVER)
+
+// The user library (shareable packages of user data: detector efficiencies, presets, report templates,
+//  ...) exists wherever InterSpec::writableDataDirectory() does - every build except web deployments.
+//  (The MCP HTTP server is built with BUILD_AS_LOCAL_SERVER, so it reads its user data folder, as it
+//  did before; it has no way to install packages itself.)
+#define USE_USER_LIBRARY (BUILD_AS_ELECTRON_APP || IOS || ANDROID || BUILD_AS_OSX_APP \
+                          || BUILD_AS_LOCAL_SERVER || BUILD_AS_WX_WIDGETS_APP || BUILD_AS_UNIT_TEST_SUITE)
 #cmakedefine01 INCLUDE_ANALYSIS_TEST_SUITE
 #cmakedefine TEST_SUITE_BASE_DIR "@TEST_SUITE_BASE_DIR@"
 
@@ -56,8 +83,17 @@
 #cmakedefine01 USE_BATCH_CLI_TOOLS
 #cmakedefine01 USE_BATCH_GUI_TOOLS
 #cmakedefine01 USE_LLM_INTERFACE
+#cmakedefine01 USE_NATIVE_HTTP_CLIENT
+#cmakedefine01 USE_MCP_SERVER
 // TODO: figure out stuff behind enabling/requiring MCP authorization a little better.
 #define MCP_ENABLE_AUTH 1
+
+// How server-side painted images become PNG/JPEG (CMake INTERSPEC_RASTER_BACKEND); exactly one is 1.
+//  Native = CoreGraphics (Apple) or Wt::WRasterImage; Plutovg = plutovg; Browser = SVG rasterized by
+//  the connected browser.  See SpectrumChartImage::setDefaultRasterRenderer().
+#cmakedefine01 INTERSPEC_RASTER_NATIVE
+#cmakedefine01 INTERSPEC_RASTER_PLUTOVG
+#cmakedefine01 INTERSPEC_RASTER_BROWSER
 
 #cmakedefine01 SpecUtils_ENABLE_D3_CHART
 #cmakedefine01 SpecUtils_NO_BOOST_LIB

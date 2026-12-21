@@ -12,3 +12,80 @@ Please see use instructions and information
 at <a href="https://sandialabs.github.io/InterSpec/tutorials/#enrichment-and-isotopics-by-nuclides-tool-sep-2025" target="_blank">https://sandialabs.github.io/InterSpec/tutorials/#enrichment-and-isotopics-by-nuclides-tool-sep-2025</a>
 </div>
 
+
+<div style="display:table-row">
+<h4>The relative efficiency chart</h4>
+<p>
+On the relative efficiency chart, the shaded band around the fitted curve and the error bars on the
+data points are both <b>1-sigma</b>.  The point error bars are statistical only, while the band is
+the uncertainty of the fitted curve itself.  The same convention is used by the
+&quot;<em>Isotopics from peaks</em>&quot; tool, and in the HTML reports this tool exports.
+</p>
+<p>
+To zoom, drag right across the chart to zoom in on that energy range, or drag left to zoom back out.
+Holding <kbd>Cmd</kbd> (macOS) or <kbd>Alt</kbd> (Windows/Linux) while dragging zooms the y-axis
+instead: drag down to zoom in on the swept range, or up to zoom out (a short drag zooms out 2x, a
+longer one 4x, and a long one all the way) - useful when one outlying point squashes everything else.
+The mouse wheel also zooms the energy axis about the mouse position, and a sideways scroll pans it.
+</p>
+</div>
+
+
+<div style="display:table-row">
+<h4>Energy ranges</h4>
+<p>
+The <em>Range</em> type of each energy range (ROI) says how its lower and upper energies are used:
+</p>
+<ul>
+  <li><b>Lines + peak width</b>: they are the lowest and highest gamma lines the ROI must include
+  (the same energy for a single line).  The ROI extends below its lower line until that line's
+  peak is covered to the given percent, plus a given number of FWHM of continuum, and likewise
+  above its upper line.  The peak width and shape come from the fit, so the same ROIs suit any
+  detector resolution.  The continuum on either side stops short of other peaks found in the
+  spectrum, and ROIs whose peaks are close together are merged.  A floating peak the ROI reaches is
+  covered as fully as the ROI's own lines.  The range actually fit is shown under the ROI's fields.</li>
+  <li><b>Fixed range</b>: they are the ROI's limits, whatever the detector.</li>
+  <li><b>Split by lines</b>: an ROI is made around each significant gamma line within them, as for
+  <em>Lines + peak width</em>, with overlapping ones merged.  An initial fit uses the lines at peaks
+  found in the spectrum; the final fit uses the lines that fit predicts to be statistically
+  significant.</li>
+</ul>
+<p>
+How far a ROI extends past its lines (the <em>Below</em> and <em>Above</em> fields) defaults to
+values suited to the detector type, shown in grey; enter a value to override it for that ROI.  (For
+example, CZT ROIs cover less of each peak below its line, where CZT's long tail is.)  Changing a
+<em>Lines + peak width</em> ROI to another range type starts from the range it was last fit over.
+Dragging the edge of a ROI on the chart makes it a fixed range; a ROI split by lines, or merged from
+several, becomes the individual fixed ROIs it was fit as.  A continuum type of <em>Auto</em> chooses
+the continuum from how well each candidate describes the data after an initial fit.
+</p>
+</div>
+
+
+<div style="display:table-row">
+<h4>Custom report templates</h4>
+<p>
+The HTML, plain-text, CSV, etc. reports this tool produces &mdash; both in the GUI's
+&quot;<em>Export</em>&quot; menu and from the batch CLI (<code>--file-report-template</code> /
+<code>--summary-report-template</code>) &mdash; are rendered from
+<a target="_blank" href="https://github.com/pantor/inja">Inja</a> templates that consume
+a JSON data model built from the fit solution.  You can add your own templates by
+creating a sub-directory named <code>IsotopicsByNuclidesReportTmplts</code> inside the app's
+user data directory (see <b>Help</b>&rarr;<b>About InterSpec...</b>&rarr;<b>Data</b> for
+this location) and dropping <code>.tmplt.*</code> files into it.  Templates placed there
+become available to the batch CLI by filename.
+</p>
+
+<p>
+A complete field reference and authoring guide is shipped at
+<a target="_blank" href="https://github.com/sandialabs/InterSpec/blob/master/InterSpec_resources/static_text/IsotopicsByNuclidesReportTmplts/README.md"><code>InterSpec_resources/static_text/IsotopicsByNuclidesReportTmplts/README.md</code></a>.
+It is written specifically to be pasted into a web-based AI chatbot (ChatGPT, Claude,
+Gemini, etc.) along with a plain-English description of the report you want; the
+chatbot will produce a complete Inja template that you can save into the
+<code>IsotopicsByNuclidesReportTmplts/</code> directory above.  You can also start from
+one of the bundled templates in the same directory
+(<code>std_rel_eff_summary.tmplt.html</code>, <code>std_rel_eff_summary.tmplt.txt</code>,
+or <code>std_multi_file_summary.tmplt.html</code>) and modify it.
+</p>
+</div>
+

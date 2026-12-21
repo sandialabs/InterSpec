@@ -23,9 +23,11 @@
 
 #include "InterSpec_config.h"
 
-#include <Wt/WTreeView>
-#include <Wt/WApplication>
-#include <Wt/WAbstractItemModel>
+#include <cmath>
+
+#include <Wt/WTreeView.h>
+#include <Wt/WApplication.h>
+#include <Wt/WAbstractItemModel.h>
 
 #include "InterSpec/RowStretchTreeView.h"
 
@@ -34,31 +36,45 @@ using namespace std;
 
 WT_DECLARE_WT_MEMBER(TreeViewCheckWidth, Wt::JavaScriptFunction, "TreeViewCheckWidth",
   function(el){
-    var p = $(el), w = -1, sw = -1;
-    if( p.data('noadj') )
+    var w = -1, sw = -1;
+    el._isData = el._isData || {};
+    if( el._isData.noadj || !el.isConnected )
       return;
-    
-    w = p.children().children('.cwidth').not('.Wt-header').children().width();
-    p.children().children('.cwidth').not('.Wt-header').each( function(i, val){
-      var t = $("<div/>");
-      $(val).append(t);
-      //get width not including scroll bar, in pxs.  We could maybye just get the child divs width, but appending to be safe to force the recompuation of width...
-      sw = Math.max( sw, val.offsetWidth - val.clientWidth );  //get scrollbar width
-      w = w > 0 ? Math.min(w,t.width()) : t.width();
+
+    // Wt drops (and logs "not exposed") signals from disabled widgets, and from widgets outside
+    //  the top modal dialog (the dialog cover sits just below it) - so in those cases hold off,
+    //  without recording the width, and check again shortly.
+    var dc = document.querySelector('.Wt-dialogcover'), dlg = el.closest('.Wt-dialog');
+    var zIndex = function(e){ return parseInt(getComputedStyle(e).zIndex) || 0; };
+    if( (dc && dc.offsetWidth > 0 && (!dlg || zIndex(dlg) <= zIndex(dc))) || el.closest('.Wt-disabled') ){
+      clearTimeout( el._isData.recheck );
+      el._isData.recheck = setTimeout( function(){ Wt.WT.TreeViewCheckWidth(el); }, 500 );
+      return;
+    }
+
+    var panels = el.querySelectorAll(':scope > * > .cwidth:not(.Wt-header)');
+    if( panels.length > 0 && panels[0].children.length > 0 )
+      w = panels[0].children[0].offsetWidth;
+    panels.forEach( function(val){
+      var t = document.createElement('div');
+      val.appendChild(t);
+      // Get width not including scroll bar, in pxs.
+      sw = Math.max( sw, val.offsetWidth - val.clientWidth );
+      w = w > 0 ? Math.min(w,t.offsetWidth) : t.offsetWidth;
       t.remove();
     } );
-    var oldw = p.data('RSTVW');
+    var oldw = el._isData.RSTVW;
     if( (!oldw || oldw !== w) && w !== 0 ){
       //console.log( 'Will emit w=' + w + ', sw=' + sw );
-      p.data('RSTVW',w);
+      el._isData.RSTVW = w;
       Wt.emit( el.id, {name: 'widthchanged'}, Math.round(w), Math.round(sw) );
     }
   }
 );
 
 
-RowStretchTreeView::RowStretchTreeView( WContainerWidget *parent )
-  : WTreeView( parent ),
+RowStretchTreeView::RowStretchTreeView()
+  : WTreeView(),
     m_rowWidthPx( -1 ),
     m_hasScrollBar( true ),
     m_scrollBarWidth( -1 ),
@@ -67,7 +83,11 @@ RowStretchTreeView::RowStretchTreeView( WContainerWidget *parent )
     m_rowWidthChanged( this, "widthchanged", true )
 {
 #if( (WT_VERSION < 0x3030100 || WT_VERSION > 0x3030400) && (WT_VERSION != 0x3070100) )
+#if defined(_MSC_VER)
+#pragma message("The RowStretchTreeView JavaScript has only been verified for Wt 3.3.1 through 3.3.4")
+#else
 #warning The RowStretchTreeView JavaScript has only been verified for Wt 3.3.1 through 3.3.4
+#endif
 #endif
   
   setLayoutSizeAware( true );
@@ -83,13 +103,11 @@ RowStretchTreeView::RowStretchTreeView( WContainerWidget *parent )
   //  as the header, so if scroll bars appear, that little area doesnt look
   //  weird.  Definitely a bit of a hack, but whatever for now.
   WStringStream backjs;
-  backjs << "$(" << jsRef() << ")"
-            ".prepend(\"<div style='position: absolute; width: 20px;"
+  backjs << jsRef() << ".insertAdjacentHTML('afterbegin',"
+            "\"<div style='position: absolute; width: 20px;"
             " height: " << headerHeight().toPixels() << "px; top: 0px;"
             " right: 0px; background-color: #EEEEEE;'></div>\");";
   doJavaScript( backjs.str() );
-  //doJavaScript( "$(" + jsRef() + ").css('background-color', '#EEEEEE');" );
-  //doJavaScript( "$(" + jsRef() + ").find('.Wt-header.headerrh.cwidth').each( function(i,o){ console.log(o); $(o).css('background-color', '#EEEEEE');} );" );
   
   //  this->setHeaderItemDelegate( new HeaderDelegate( this ) );
 };//RowStretchTreeView constructor
@@ -119,13 +137,14 @@ void RowStretchTreeView::rowsAddedCallback( Wt::WModelIndex index, int first, in
   
   //If we made it here, we will add scroll bars
   const int newwidth = m_rowWidthPx - m_scrollBarWidth;
-  doJavaScript( "$(" + jsRef() + ").data('noadj',true);" );
-  
+  doJavaScript( "var _el=" + jsRef() + ";_el._isData=_el._isData||{};_el._isData.noadj=true;" );
+
   widthChanged( newwidth, m_scrollBarWidth );
-  
+
   WStringStream js;
-  js << "$(" << jsRef() << ").data('RSTVW'," << newwidth << ");"
-     << "setTimeout( function(){$(" << jsRef() << ").data('noadj',false);"
+  js << "var _el=" << jsRef() << ";_el._isData=_el._isData||{};"
+     << "_el._isData.RSTVW=" << newwidth << ";"
+     << "setTimeout(function(){_el._isData.noadj=false;"
      << "Wt.WT.TreeViewCheckWidth(" << jsRef() << ");},0);";
   doJavaScript( js.str() );
 }//void rowsAddedCallback( Wt::WModelIndex index, int first, int last )
@@ -142,28 +161,29 @@ void RowStretchTreeView::rowsRemovedCallback( Wt::WModelIndex index, int first, 
   if( model()->rowCount() <= nrowsfit )
   {
     const int newwidth = m_rowWidthPx + m_scrollBarWidth;
-    doJavaScript( "$(" + jsRef() + ").data('noadj',true);" );
+    doJavaScript( "var _el=" + jsRef() + ";_el._isData=_el._isData||{};_el._isData.noadj=true;" );
     widthChanged( newwidth, -1 );
     WStringStream js;
-    js << "$(" << jsRef() << ").data('RSTVW'," << newwidth << ");"
-       << "setTimeout( function(){$(" << jsRef() << ").data('noadj',false);},0);";
+    js << "var _el=" << jsRef() << ";_el._isData=_el._isData||{};"
+       << "_el._isData.RSTVW=" << newwidth << ";"
+       << "setTimeout(function(){_el._isData.noadj=false;},0);";
     doJavaScript( js.str() );
   }
 }//void rowsRemovedCallback( Wt::WModelIndex index, int first, int last )
 
 
 
-void RowStretchTreeView::setModel( Wt::WAbstractItemModel *model )
+void RowStretchTreeView::setModel( const std::shared_ptr<Wt::WAbstractItemModel> &model )
 {
   WTreeView::setModel( model );
-  
+
   if( model )
   {
     model->rowsInserted().connect( this, &RowStretchTreeView::rowsAddedCallback );
     model->rowsRemoved().connect(  this, &RowStretchTreeView::rowsRemovedCallback );
   }//if( model )
-  
-}//void setModel( Wt::WAbstractItemModel *model )
+
+}//void setModel( const std::shared_ptr<Wt::WAbstractItemModel> &model )
 
 
 void RowStretchTreeView::refreshColWidthLayout()
@@ -177,7 +197,7 @@ void RowStretchTreeView::render(	Wt::WFlags<Wt::RenderFlag> flags )
 {
   WTreeView::render( flags );
   
-  if( flags & RenderFull )
+  if( flags.test(Wt::RenderFlag::Full) )
   {
     //Redefine the wtResize so this way adjusting column sizes saves one client
     //  to server round trip.
@@ -185,15 +205,33 @@ void RowStretchTreeView::render(	Wt::WFlags<Wt::RenderFlag> flags )
     //  and only very superficially tested for Wt 3.7.1
     //  The WT_RESIZE_JS member seems to be called even if a CSS flex layout
     //  is controlling the size of the item.
+    //  Note: Wt can call this resize function before the WTreeView's client-side object exists
+    //  (e.g. if the widget is given an explicit size while its rendering is still pending), so
+    //  we must not assume it is there - otherwise the resulting JS exception kills the session.
     setJavaScriptMember(WT_RESIZE_JS,
                         "function(self,w,h) {"
-#if( WT_VERSION < 0x3030400 )
-                        "$(self).data('obj').wtResize();"
-#else
-                        "self.wtObj.wtResize();"
-#endif
+                        "if(self.wtObj) self.wtObj.wtResize();"
                         "Wt.WT.TreeViewCheckWidth(" + jsRef() + ");"
                         "}");
+
+    // Work around a Wt 4.12.6 hidden-tab bug: whenever any tree view in the app resizes,
+    // WTreeView's JS calls FixComputedSize() on *every* registered tree view, pinning its
+    // inline max/min-width to its current clientWidth.  For a tree view sitting in a tab/stack
+    // that is not currently shown, clientWidth is 0, so it gets stuck at max-width:0 (zero
+    // width, no visible rows) and is never un-pinned (the un-pin only runs in that tree view's
+    // own wtResize, which doesn't fire while it stays hidden).  Make FixComputedSize a no-op
+    // while this element is hidden so the bad zero-width pin can never be set; once the tab is
+    // shown the layout's already-correct width applies.  unfixComputedSize() self-guards, so
+    // calling it while hidden is safe and clears any stale pin from an ordering race.
+    doJavaScript( "var el=" + jsRef() + ";"
+                  "if(el && el.wtObj && !el.wtObj._rstvFcsPatched){"
+                    "el.wtObj._rstvFcsPatched=true;"
+                    "var origFix=el.wtObj.FixComputedSize;"
+                    "el.wtObj.FixComputedSize=function(){"
+                      "if(Wt.WT.isHidden(el)){ el.wtObj.unfixComputedSize(); return; }"
+                      "return origFix.apply(this,arguments);"
+                    "};"
+                  "}" );
   }//if( flags & RenderFull )
   
   //If we added enough entries such that a scroll bar will now apear, we will
@@ -253,7 +291,7 @@ void RowStretchTreeView::widthChanged( int widthpx, int scrollbarWidth )
   const double remaniningWidth = m_rowWidthPx - nonSetWidthsTotal;
   const double multiple = (remaniningWidth - 7.0*nVisibleSetWidth) / setWidthTotal;
   
-  const string containerjs = "$(" + jsRef() + ").children().children('.cwidth').not('.Wt-header')";
+  const string containerjs = jsRef() + ".querySelectorAll(':scope > * > .cwidth:not(.Wt-header)')";
   
   if( multiple <= 1.0 )
   {
@@ -263,7 +301,7 @@ void RowStretchTreeView::widthChanged( int widthpx, int scrollbarWidth )
         WTreeView::setColumnWidth( vt.first, vt.second );
     }
     
-    doJavaScript( containerjs + ".css('overflow-x','auto');" );
+    doJavaScript( containerjs + ".forEach(function(e){e.style.overflowX='auto';});" );
     
     return;
   }//if( multiple <= 1.0 )
@@ -280,10 +318,10 @@ void RowStretchTreeView::widthChanged( int widthpx, int scrollbarWidth )
     //  (this is probably a pointless optimiztion that doesnt help - consider
     //  removing)
     if( !isColumnHidden(col) && (delta < -1.0 || delta > 0.0) )
-      WTreeView::setColumnWidth( col, WLength(w,WLength::Pixel) );
+      WTreeView::setColumnWidth( col, WLength(w,WLength::Unit::Pixel) );
   }//for( const RowWidthMap::value_type &vt : m_nominalWidth )
   
-  doJavaScript( containerjs + ".css('overflow-x','hidden');" );
+  doJavaScript( containerjs + ".forEach(function(e){e.style.overflowX='hidden';});" );
 }//void RowStretchTreeView::widthChanged( double widthpx )
 
 
@@ -348,7 +386,7 @@ void RowStretchTreeView::layoutSizeChanged( int width, int height )
       const int col = iter->first;
       const double w = iter->second;
       if( !isColumnHidden(col) && fabs(columnWidth(col).toPixels() - w) > 0.9 )
-        WTreeView::setColumnWidth( col, WLength(w,WLength::Pixel));
+        WTreeView::setColumnWidth( col, WLength(w,WLength::Unit::Pixel));
     }
     return;
   }//if( remaniningWidth <= 0.0 )
@@ -364,7 +402,7 @@ void RowStretchTreeView::layoutSizeChanged( int width, int height )
     //  need to adjust the width of the column, in terms of optimizing
     //  renderings, bandwidth, and display
     if( !isColumnHidden(col)  && fabs(columnWidth(col).toPixels() - w) > 0.9 )
-      WTreeView::setColumnWidth( col, WLength(w,WLength::Pixel) );
+      WTreeView::setColumnWidth( col, WLength(w,WLength::Unit::Pixel) );
   }
 }//void layoutSizeChanged (const int width, const int height)
 
@@ -377,18 +415,8 @@ void RowStretchTreeView::selectRange( const Wt::WModelIndex &first, const Wt::WM
   // wrap around to the first item and loop forever.
   //
   // We use WAbstractItemView::select() instead of internalSelect() since internalSelect is not
-  // accessible. We block the selectionChanged() signal during batch selection.
-
-  struct SignalBlocker
-  {
-    Wt::Signal<> &m_signal;
-    const bool m_was_blocked;
-    SignalBlocker( Wt::Signal<> &ref )
-      : m_signal( ref ), m_was_blocked( ref.isBlocked() ){ m_signal.setBlocked( true ); }
-    ~SignalBlocker(){ m_signal.setBlocked( m_was_blocked ); }
-  };//struct SignalBlocker
-
-  SignalBlocker blocker( selectionChanged() );
+  // accessible. Note: in Wt4, Signal::setBlocked() was removed, so selectionChanged() may fire
+  // multiple times during batch selection.
 
   // Helper to promote a child index to its parent if the parent is collapsed.
   // This ensures we use visible row positions for range endpoints when children
@@ -495,7 +523,7 @@ void RowStretchTreeView::selectRange( const Wt::WModelIndex &first, const Wt::WM
       if( !ic.isValid() )
         continue;
 
-      WAbstractItemView::select( ic, Select );
+      WAbstractItemView::select( ic, Wt::SelectionFlag::Select );
 
       // Check both exact match and position match (in case indices differ in representation)
       if( ic == endIdx || sameTreePosition( ic, endIdx ) )

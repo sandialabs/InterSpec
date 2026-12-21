@@ -35,15 +35,78 @@
 }
 
 .FluxMsg {
-  color: red;
+  color: var(--interspec-error-color);
+}
+
+/* Whether the uncertainties include the detector-efficiency uncertainty: informational. */
+.FluxDrfUncertNote {
+  font-size: smaller;
+  font-style: italic;
+  opacity: 0.8;
 }
 
 .FluxTable {
-  border: 1px solid black;
+  border: 1px solid var(--interspec-outline-color);
   border-radius: 2px;
 }
 
 
 .FluxInfoAmount {
-  min-width: 225px;
+  white-space: nowrap;
+}
+
+
+/* Right under the table: "Select rows" on the left, the copy link in the middle, and the display
+   level on the right; wraps onto more lines when there isnt room. */
+.FluxOutputOpts {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  align-items: center;
+  column-gap: 8px;
+  row-gap: 2px;
+  margin-top: 3px;
+  white-space: nowrap;
+}
+
+.FluxOutputOpts .FluxCopyBtn {
+  padding: 0px 4px;
+}
+
+.FluxOutputOpts .FluxSelectRowsCb span {
+  margin-left: 3px;
+}
+
+
+/* Under the table: the "correct for air attenuation" and "subtract background peaks" checkboxes (which
+   wrap onto more lines on narrow screens, rather than overflowing), then notes on the numbers. */
+.FluxCalcOptsAndNotes {
+  margin-top: 4px;
+  margin-bottom: 2px;
+}
+
+.FluxCalcOpts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 15px;
+  row-gap: 3px;
+}
+
+.FluxNotes {
+  margin-top: 2px;
+}
+
+.FluxCalcOpts .CbNoLineBreak span {
+  margin-left: 3px;
+}
+
+/* Peaks outside the energy range the detector response states it is valid for. */
+.FluxRangeWarn {
+  color: var(--interspec-warning-color);
+  font-size: smaller;
+}
+
+.FluxOutOfRange {
+  color: var(--interspec-warning-color);
 }

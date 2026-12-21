@@ -366,7 +366,7 @@
     <p>
     Az <code>InterSpec</code> a következő formátumokba tud spektrumokat exportálni: <code>N42-2012</code>, 
     <code>N42-2006</code>, <code>CHN</code>, <code>IAEA</code>, <code>SPE</code>, <code>CSV</code>, 
-    <code>TXT</code>, <code>PCF</code>, <code>CNF</code>, <code>SPC</code> (lebegőpontos, egész és ascii),
+    <code>TXT</code>, <code>PCF</code>, <code>ASC</code> (GADRAS szöveges), <code>CNF</code>, <code>SPC</code> (lebegőpontos, egész és ascii),
      <code>TKA</code>, <code>EXPLORANIUM GR-130/135</code>, önálló HTML fájl, QR-kódok és 
      <code>raddata://</code> URI-k 
      (lásd <a target="_blank" href="https://sandialabs.github.io/InterSpec/tutorials/references/spectrum_in_a_qr_code_uur_latest.pdf">itt</a>).
@@ -740,7 +740,7 @@
     Mindezek az információk a <code>SandiaDecay</code> 
     (<a target="_blank" href="https://github.com/sandialabs/SandiaDecay">https://github.com/sandialabs/SandiaDecay</a>)
     könyvtáron keresztül érhetők el.
-    A gamma/röntgen-keresztmetszetek szintén az ENSDF-ből származnak.<br />
+    A gamma/röntgen gyengítési keresztmetszetek az EPICS2023 Evaluated Photon Data Library (EPDL) adatbázisból származnak, a CeeLo könyvtáron keresztül.<br />
     A reakcióadatok különböző helyekről származnak, többek között 
     az &quot;<em>Atlas of Gamma-Ray Spectra from the Inelastic Scattering of Reactor Fast Neutrons</em>&quot; (A.M. Demidov <i>et al.</i>) című műből, 
     és az &quot;<em>IAEA Prompt Gamma Activation Analysis (PGAA) database</em>&quot;-ből.
@@ -1017,7 +1017,7 @@
   </message>
 
   <message id="how-compile" title="Hogyan fordítsuk le az &lt;code&gt;InterSpec&lt;/code&gt;-et forrásból">
-    A kód <a target="_blank" href="https://github.com/sandialabs/InterSpec/tree/master/target/patches">InterSpec/target/patches</a> 
+    A kód <a target="_blank" href="https://github.com/sandialabs/InterSpec/tree/master/target/dep_build">InterSpec/target/dep_build</a> 
     könyvtára (elérhető a <a target="_blank" href="https://github.com/sandialabs/InterSpec">https://github.com/sandialabs/InterSpec</a> címen)
     utasításokat ad erre.
   </message>
@@ -1081,7 +1081,7 @@
   <message id="max-file-size" title="Maximális megnyitható fájlméret">
     Alapértelmezés szerint az <code>InterSpec</code> Windows verziójában megnyitható legnagyobb spektrumfájl
     512 MB. Azonban, ha nagyobb fájlt kell megnyitnia, szerkesztheti a &quot;max-memory-request-size&quot;
-    elemet a <code>InterSpec\data\config\wt_config_wx.xml</code> fájlban, hogy ezt megnövelje
+    elemet a <code>InterSpec\data\config\wt_config_desktop.xml</code> fájlban, hogy ezt megnövelje
     (nincs igazán kemény korlát a méretre, de az elemzés memóriában történik, így a nagyon nagy
     fájlok felemésztik a RAM-ot).<br />
     Megpróbálhatja a fájlt egy zip fájlba tömöríteni is, és ha az 512 MB alatt van, akkor megnyithatja az 

@@ -23,23 +23,24 @@
 
 #include "InterSpec_config.h"
 
+#include <algorithm>
 #include <set>
 #include <tuple>
+#include <memory>
 #include <vector>
 
-#include <Wt/WText>
-#include <Wt/WLabel>
-#include <Wt/WTable>
-#include <Wt/WSpinBox>
-#include <Wt/WCheckBox>
-#include <Wt/WGroupBox>
-#include <Wt/WTableCell>
-#include <Wt/WGridLayout>
-#include <Wt/WPushButton>
-#include <Wt/WButtonGroup>
-#include <Wt/WApplication>
-#include <Wt/WRadioButton>
-#include <Wt/WContainerWidget>
+#include <Wt/WText.h>
+#include <Wt/WLabel.h>
+#include <Wt/WTable.h>
+#include <Wt/WSpinBox.h>
+#include <Wt/WCheckBox.h>
+#include <Wt/WTableCell.h>
+#include <Wt/WGridLayout.h>
+#include <Wt/WPushButton.h>
+#include <Wt/WButtonGroup.h>
+#include <Wt/WApplication.h>
+#include <Wt/WRadioButton.h>
+#include <Wt/WContainerWidget.h>
 
 #include "SpecUtils/EnergyCalibration.h"
 
@@ -54,6 +55,9 @@
 #include "InterSpec/UserPreferences.h"
 #include "InterSpec/EnergyCalMultiFile.h"
 #include "InterSpec/NativeFloatSpinBox.h"
+#include "InterSpec/EnergyCalGainMatch.h"
+#include "InterSpec/EnergyCalGainGuess.h"
+#include "InterSpec/GroupBox.h"
 #include "InterSpec/EnergyCalAddActions.h"
 
 using namespace std;
@@ -78,7 +82,7 @@ class ConvertCalTypeTool : public WContainerWidget
   AuxWindow * const m_parent;
   
   /** Will be non-nullptr only if m_sourceType==SpecUtils::EnergyCalType::LowerChannelEdge: */
-  WButtonGroup *m_group;
+  std::shared_ptr<WButtonGroup> m_group;
   WText *m_fitCoefTxt;
   
   WPushButton *m_cancel;
@@ -92,7 +96,7 @@ public:
   
   void fromLowerChannelEnergiesOptionChanged();
   void convertLowerChannelEnegies( const size_t ncoeffs, const bool set_cals_to, std::string &msg );
-  void handleFinish( Wt::WDialog::DialogCode result );
+  void handleFinish( Wt::DialogCode result );
 };//class ConvertCalTypeTool
 
 
@@ -118,7 +122,7 @@ public:
                     EnergyCalTool *cal, AuxWindow *parent );
   virtual ~LinearizeCalTool();
   
-  void handleFinish( Wt::WDialog::DialogCode result );
+  void handleFinish( Wt::DialogCode result );
 };//class LinearizeCalTool
 
 
@@ -140,7 +144,7 @@ public:
                        EnergyCalTool *cal, AuxWindow *parent );
   virtual ~CombineChannelsTool();
   
-  void handleFinish( Wt::WDialog::DialogCode result );
+  void handleFinish( Wt::DialogCode result );
 };//class CombineChannelsTool
 
 
@@ -169,17 +173,33 @@ public:
                        EnergyCalTool *cal, AuxWindow *parent );
   virtual ~TruncateChannelsTool();
   
-  void handleFinish( Wt::WDialog::DialogCode result );
+  void handleFinish( Wt::DialogCode result );
 };//class CombineChannelsTool
 
 
 
 
 
+namespace
+{
+  /** The multi-file dialog wants to be tall (peak tree + coefficients + deviation pairs + summary),
+   but never taller than the window can show.  ~700px fits all sections without scrolling.
+   */
+  int available_height( const int rendered_height )
+  {
+    return std::max( 420, std::min( 700, rendered_height - 40 ) );
+  }
+}//namespace
+
+
 EnergyCalAddActionsWindow::EnergyCalAddActionsWindow( const MoreActionsIndex actionType,
                              const std::vector<MeasToApplyCoefChangeTo> &measToChange,
                              EnergyCalTool *calibrator )
-  : AuxWindow( "&nbsp", (AuxWindowProperties::SetCloseable | AuxWindowProperties::DisableCollapse) ),
+  : AuxWindow( "&nbsp",
+      ((actionType == MoreActionsIndex::GainMatch) || (actionType == MoreActionsIndex::GuessGain))
+        ? (AuxWindowProperties::SetCloseable | AuxWindowProperties::DisableCollapse
+            | AuxWindowProperties::EnableResize)
+        : (AuxWindowProperties::SetCloseable | AuxWindowProperties::DisableCollapse) ),
     m_actionType( actionType ),
     m_measToChange( make_shared<vector<MeasToApplyCoefChangeTo>>(measToChange)),
     m_calibrator( calibrator )
@@ -190,40 +210,74 @@ EnergyCalAddActionsWindow::EnergyCalAddActionsWindow( const MoreActionsIndex act
   if( interspec )
     interspec->useMessageResourceBundle( "EnergyCalAddActions" );
   
+  // In Wt4, AuxWindow::stretcher() uses a WGridLayout with absolute-positioned children and
+  // overflow:hidden on the container, which prevents the dialog from auto-sizing to its content
+  // (the dialog ends up sized to its title-bar width and content gets clipped).  These dialogs
+  // are simple block-flow content, so we use contents() directly so the dialog auto-sizes to its
+  // natural content width.
   switch( m_actionType )
   {
     case MoreActionsIndex::Linearize:
       AuxWindow::setWindowTitle( WString::tr("ecaa-linearize-title") );
-      new LinearizeCalTool( m_measToChange, m_calibrator, this );
+      contents()->addNew<LinearizeCalTool>( m_measToChange, m_calibrator, this );
       break;
-      
+
     case MoreActionsIndex::Truncate:
       AuxWindow::setWindowTitle( WString::tr("ecaa-truncate-title") );
-      new TruncateChannelsTool( m_measToChange, m_calibrator, this );
+      contents()->addNew<TruncateChannelsTool>( m_measToChange, m_calibrator, this );
       break;
-      
+
     case MoreActionsIndex::CombineChannels:
       AuxWindow::setWindowTitle( WString::tr("ecaa-combine-title") );
-      new CombineChannelsTool( m_measToChange, m_calibrator, this );
+      contents()->addNew<CombineChannelsTool>( m_measToChange, m_calibrator, this );
       break;
-      
+
     case MoreActionsIndex::ConvertToFrf:
-      setWidth( WLength(425.0, WLength::Unit::Pixel) );
       AuxWindow::setWindowTitle( WString::tr("ecaa-convert-frf-title") );
-      new ConvertCalTypeTool( SpecUtils::EnergyCalType::FullRangeFraction, m_measToChange, m_calibrator, this );
+      contents()->addNew<ConvertCalTypeTool>( SpecUtils::EnergyCalType::FullRangeFraction, m_measToChange, m_calibrator, this );
       break;
-      
+
     case MoreActionsIndex::ConvertToPoly:
-      setWidth( WLength(425.0, WLength::Unit::Pixel) );
       AuxWindow::setWindowTitle( WString::tr("ecaa-convert-poly-title") );
-      new ConvertCalTypeTool( SpecUtils::EnergyCalType::Polynomial, m_measToChange, m_calibrator, this );
+      contents()->addNew<ConvertCalTypeTool>( SpecUtils::EnergyCalType::Polynomial, m_measToChange, m_calibrator, this );
       break;
-      
+
     case MoreActionsIndex::MultipleFilesCal:
+    {
       AuxWindow::setWindowTitle( WString::tr("ecaa-multi-file-title") );
-      new EnergyCalMultiFile( m_calibrator, this );
+
+      // Unlike the other tools in this switch, EnergyCalMultiFile is not simple block-flow content:
+      //  it puts its own WGridLayout on itself, with a stretch row for the peak tree.  A Wt4 layout
+      //  needs a *definite* height from its parent to distribute, and contents() has neither a
+      //  layout nor a fixed height - so the JS layout implementation resolved the height over
+      //  several passes (the content visibly jittered/grew on open) and settled taller than the
+      //  dialog, clipping the bottom rows (the deviation-pairs box) with no way to scroll to them.
+      //  Give this one a definite, resizable window and host it in the stretcher, so the layout
+      //  chain is continuous from the dialog down and the tree row absorbs the slack.
+      setResizable( true );
+      stretcher()->addWidget( std::make_unique<EnergyCalMultiFile>( m_calibrator, this ), 0, 0 );
+      stretcher()->setContentsMargins( 9, 2, 9, 2 );
+
+      InterSpec * const viewer = InterSpec::instance();
+      const int ww = viewer ? viewer->renderedWidth() : 0;
+      const int wh = viewer ? viewer->renderedHeight() : 0;
+      if( (ww > 100) && (wh > 100) )
+        resizeWindow( std::min(825, (95*ww)/100), std::min(available_height(wh), (92*wh)/100) );
+      else
+        resizeWindow( 800, 640 );
       break;
-      
+    }//case MoreActionsIndex::MultipleFilesCal:
+
+    case MoreActionsIndex::GainMatch:
+      AuxWindow::setWindowTitle( WString::tr("ecaa-gain-match-title") );
+      contents()->addNew<EnergyCalGainMatch>( m_calibrator, this );
+      break;
+
+    case MoreActionsIndex::GuessGain:
+      AuxWindow::setWindowTitle( WString::tr("ecaa-guess-gain-title") );
+      contents()->addNew<EnergyCalGainGuess>( m_measToChange, m_calibrator, this );
+      break;
+
     case MoreActionsIndex::NumMoreActionsIndex:
       break;
   }//switch( m_actionType )
@@ -269,9 +323,8 @@ ConvertCalTypeTool::ConvertCalTypeTool( const SpecUtils::EnergyCalType targetTyp
   
   const bool showToolTips = UserPreferences::preferenceValue<bool>( "ShowTooltips", viewer );
   
-  if( parent )
-    parent->stretcher()->addWidget( this, 0, 0  );
-  
+  // Note: In Wt4, parent adds this widget to its stretcher; no self-add needed here.
+
   set<size_t> coeforder, nchannels;
   set<SpecUtils::EnergyCalType> caltypes;
   if( m_measToChange )
@@ -304,7 +357,7 @@ ConvertCalTypeTool::ConvertCalTypeTool( const SpecUtils::EnergyCalType targetTyp
     if( parent )
     {
       auto close = parent->addCloseButtonToFooter();
-      close->clicked().connect( boost::bind( &ConvertCalTypeTool::handleFinish, this, WDialog::Rejected ) );
+      close->clicked().connect( this, [this](){ handleFinish( Wt::DialogCode::Rejected ); } );
       parent->finished().connect( this, &ConvertCalTypeTool::handleFinish );
     }
     
@@ -316,19 +369,19 @@ ConvertCalTypeTool::ConvertCalTypeTool( const SpecUtils::EnergyCalType targetTyp
     else
       msgtxt = WString::tr("ecaa-multiple-cal-types");
     
-    WText *msg = new WText( msgtxt, this );
+    WText *msg = addNew<WText>( msgtxt );
     msg->addStyleClass( "ConvertToNA" );
     msg->setInline( false );
-    
+
     return;
   }//if( caltypes.size() != 1 || cal is type wanted )
-  
-  
+
+
   string applyToTxt = cal->applyToSummaryTxt();
   if( !applyToTxt.empty() )
   {
     WString localizedMsg = WString::tr("ecaa-changes-applied-to").arg(applyToTxt);
-    WText *msg = new WText( localizedMsg, this );
+    WText *msg = addNew<WText>( localizedMsg );
     msg->addStyleClass( "ConvertToApplieTo" );
     msg->setInline( false );
   }//if( !applyToTxt.empty() )
@@ -348,73 +401,73 @@ ConvertCalTypeTool::ConvertCalTypeTool( const SpecUtils::EnergyCalType targetTyp
         msgtxt = WString::tr("ecaa-terms-lost");
       else
         msgtxt = WString::tr("ecaa-no-info-lost");
-      WText *msg = new WText( msgtxt, this );
+      WText *msg = addNew<WText>( msgtxt );
       msg->setInline( false );
       msg->addStyleClass( "ConvertToMsg" );
       break;
     }//case SpecUtils::EnergyCalType::FullRangeFraction:
-      
+
     case SpecUtils::EnergyCalType::LowerChannelEdge:
     {
-      WText *msg = new WText( WString::tr("ecaa-conversion-question"), this );
+      WText *msg = addNew<WText>( WString::tr("ecaa-conversion-question") );
       msg->addStyleClass( "ConvertToMsg" );
       msg->setInline( false );
-      
-      m_group = new WButtonGroup( this );
-      WGroupBox *box = new WGroupBox( this );
-      
-      WRadioButton *btn = new WRadioButton( WString::tr("ecaa-linearize-rebin-counts"), box );
+
+      m_group = std::make_shared<WButtonGroup>();
+      GroupBox *box = addNew<GroupBox>();
+
+      WRadioButton *btn = box->addNew<WRadioButton>( WString::tr("ecaa-linearize-rebin-counts") );
       HelpSystem::attachToolTipOn( btn, WString::tr("ecaa-tt-linearize-rebin"), showToolTips );
       btn->setInline( false );
       m_group->addButton( btn, 0 );
-      
-      btn = new WRadioButton( WString::tr("ecaa-linearize-same-counts"), box );
+
+      btn = box->addNew<WRadioButton>( WString::tr("ecaa-linearize-same-counts") );
       HelpSystem::attachToolTipOn( btn, WString::tr("ecaa-tt-linearize-same"), showToolTips );
       btn->setInline( false );
       m_group->addButton( btn, 1 );
-      
-      btn = new WRadioButton( WString::tr("ecaa-fit-quadratic"), box );
+
+      btn = box->addNew<WRadioButton>( WString::tr("ecaa-fit-quadratic") );
       btn->setInline( false );
       m_group->addButton( btn, 2 );
-      
-      btn = new WRadioButton( WString::tr("ecaa-fit-cubic"), box );
+
+      btn = box->addNew<WRadioButton>( WString::tr("ecaa-fit-cubic") );
       btn->setInline( false );
       m_group->addButton( btn, 3 );
-      
+
       m_group->setSelectedButtonIndex( 0 );
       m_group->checkedChanged().connect( this, &ConvertCalTypeTool::fromLowerChannelEnergiesOptionChanged );
-      
+
       m_group->setSelectedButtonIndex( 0 );
       WString msgstr = m_group->button(0) ? m_group->button(0)->toolTip() : WString();
-      m_fitCoefTxt = new WText( msgstr, this );
+      m_fitCoefTxt = addNew<WText>( msgstr );
       m_fitCoefTxt->setInline( false );
       m_fitCoefTxt->addStyleClass( "ConvertFromLCERes" );
-      
+
       break;
     }//case SpecUtils::EnergyCalType::LowerChannelEdge:
-      
+
     case SpecUtils::EnergyCalType::InvalidEquationType:
       assert( 0 );
     break;
   }//switch( m_sourceType )
-  
-  WText *noUndoNote = new WText( WString::tr("ecaa-no-undo-note"), this );
+
+  WText *noUndoNote = addNew<WText>( WString::tr("ecaa-no-undo-note") );
   noUndoNote->addStyleClass( "NoUndoNote" );
   noUndoNote->setInline( false );
-  
+
   WContainerWidget *buttonDiv = nullptr;
   if( parent )
     buttonDiv = parent->footer();
   else
-    buttonDiv = new WContainerWidget( this );
-  
+    buttonDiv = addNew<WContainerWidget>();
+
   //AuxWindow::addHelpInFooter( buttonDiv, "convert-to-polynomial-dialog" );
+
+  m_cancel = buttonDiv->addNew<WPushButton>( WString::tr("Cancel") );
+  m_accept = buttonDiv->addNew<WPushButton>( WString::tr("Accept") );
   
-  m_cancel = new WPushButton( WString::tr("Cancel"), buttonDiv );
-  m_accept = new WPushButton( WString::tr("Accept"), buttonDiv );
-  
-  m_cancel->clicked().connect( boost::bind( &ConvertCalTypeTool::handleFinish, this, WDialog::Rejected ) );
-  m_accept->clicked().connect( boost::bind( &ConvertCalTypeTool::handleFinish, this, WDialog::Accepted ) );
+  m_cancel->clicked().connect( this, [this](){ handleFinish( Wt::DialogCode::Rejected ); } );
+  m_accept->clicked().connect( this, [this](){ handleFinish( Wt::DialogCode::Accepted ); } );
 }//ConvertCalTypeTool(...)
   
 
@@ -605,7 +658,7 @@ void ConvertCalTypeTool::convertLowerChannelEnegies( const size_t ncoeffs,
   
   InterSpec *viewer = InterSpec::instance();
   assert( viewer );
-  PeakModel *peakmodel = viewer->peakModel();
+  const std::shared_ptr<PeakModel> peakmodel = viewer->peakModel();
   assert( peakmodel );
   
   const auto foreground = viewer->measurment(SpecUtils::SpectrumType::Foreground);
@@ -712,7 +765,7 @@ void ConvertCalTypeTool::fromLowerChannelEnergiesOptionChanged()
 }//void fromLowerChannelEnergiesOptionChanged()
 
 
-void ConvertCalTypeTool::handleFinish( Wt::WDialog::DialogCode result )
+void ConvertCalTypeTool::handleFinish( Wt::DialogCode result )
 {
   using namespace SpecUtils;
   
@@ -721,7 +774,7 @@ void ConvertCalTypeTool::handleFinish( Wt::WDialog::DialogCode result )
   
   switch( result )
   {
-    case WDialog::Rejected:
+    case Wt::DialogCode::Rejected:
     {
       cerr << "\nRejected ConvertCalTypeTool" << endl;
       
@@ -752,7 +805,7 @@ void ConvertCalTypeTool::handleFinish( Wt::WDialog::DialogCode result )
       break;
     }//case WDialog::Rejected:
       
-    case WDialog::Accepted:
+    case Wt::DialogCode::Accepted:
     {
       cerr << "\nAccepted ConvertCalTypeTool" << endl;
       
@@ -955,10 +1008,9 @@ LinearizeCalTool::LinearizeCalTool( shared_ptr<vector<MeasToApplyCoefChangeTo>> 
     
   InterSpec *viewer = InterSpec::instance();
   assert( viewer );
-    
-  if( parent )
-    parent->stretcher()->addWidget( this, 0, 0  );
-    
+
+  // Note: In Wt4, parent adds this widget to its stretcher; no self-add needed here.
+
   //Create a mapping that for each unique number of channels, gives the min/max energy of any
   //  measurements with that energy range
   map<size_t,std::pair<float,float>> nchannelToRange;
@@ -998,74 +1050,74 @@ LinearizeCalTool::LinearizeCalTool( shared_ptr<vector<MeasToApplyCoefChangeTo>> 
     if( parent )
     {
       auto close = parent->addCloseButtonToFooter();
-      close->clicked().connect( boost::bind( &LinearizeCalTool::handleFinish, this, WDialog::Rejected ) );
+      close->clicked().connect( this, [this](){ handleFinish( Wt::DialogCode::Rejected ); } );
       parent->finished().connect( this, &LinearizeCalTool::handleFinish );
     }
     
-    WText *msg = new WText( WString::tr("ecaa-conversion-no-effect"), this );
+    WText *msg = addNew<WText>( WString::tr("ecaa-conversion-no-effect") );
     msg->addStyleClass( "ConvertToNA" );
     msg->setInline( false );
-    
+
     return;
   }//if( nchannelToRange.empty() )
-  
-  
+
+
   //Create widgets
   for( const auto &chanToRange : nchannelToRange )
   {
-    WTable *table = new WTable( this );
+    WTable *table = addNew<WTable>();
     table->addStyleClass( "LinearizeInputTbl" );
-    
+
     const size_t nchannel = chanToRange.first;
     const float lower_energy = chanToRange.second.first;
     const float upper_energy = chanToRange.second.second;
-    
+
     const int multiple = (nchannelToRange.size() > 1);
     if( multiple )
     {
       auto cell = table->elementAt(0, 0);
       cell->setColumnSpan( 2 );
       WString msg = WString::tr("ecaa-for-n-channel-spectra").arg(to_string(nchannel));
-      WText *txt = new WText( msg, cell );
+      WText *txt = cell->addNew<WText>( msg );
       txt->addStyleClass( "NChannelSpecTxt" );
     }//if( multiple )
-    
+
     const int input_nchar = 8;
     const int input_width_px = 75;
-    
+
     auto cell = table->elementAt( 0 + multiple, 0 );
-    auto label = new WLabel( WString::tr("ecaa-lower-energy"), cell );
+    WLabel *label = cell->addNew<WLabel>( WString::tr("ecaa-lower-energy") );
     label->addStyleClass( "LinearizeLabel" );
-    
+
     cell = table->elementAt( 0 + multiple, 1 );
-    NativeFloatSpinBox *lower = new NativeFloatSpinBox( cell );
+    NativeFloatSpinBox *lower = cell->addNew<NativeFloatSpinBox>();
     lower->setValue( lower_energy );
     lower->setRange( -3000.0f, upper_energy );
     lower->setTextSize( input_nchar ); //doesnt seem to have an effect, but is showing up in the DOM
     lower->setWidth( input_width_px );
     lower->valueChanged().connect( this, &LinearizeCalTool::energyRangeUpdatedCallback );
     label->setBuddy( lower );
-    
+
     cell = table->elementAt( 1 + multiple, 0 );
-    label = new WLabel( WString::tr("ecaa-upper-energy"), cell );
+    label = cell->addNew<WLabel>( WString::tr("ecaa-upper-energy") );
     label->addStyleClass( "LinearizeLabel" );
-    
+
     cell = table->elementAt( 1 + multiple, 1 );
-    NativeFloatSpinBox *upper = new NativeFloatSpinBox( cell );
+    NativeFloatSpinBox *upper = cell->addNew<NativeFloatSpinBox>();
     upper->setValue( upper_energy );
     upper->setRange( lower_energy, 32000000.0f );
     upper->setTextSize( input_nchar );  //doesnt seem to have an effect, but is showing up in the DOM
     upper->setWidth( input_width_px );
     upper->valueChanged().connect( this, &LinearizeCalTool::energyRangeUpdatedCallback );
     label->setBuddy( upper );
-    
-    
+
+
     cell = table->elementAt( 2 + multiple, 0);
-    label = new WLabel( WString::tr("ecaa-num-channels"), cell );
+    label = cell->addNew<WLabel>( WString::tr("ecaa-num-channels") );
     label->addStyleClass( "LinearizeLabel" );
-    
+
     cell = table->elementAt( 2 + multiple, 1 );
-    WSpinBox *nchannelSB = new WSpinBox( cell );
+    WSpinBox *nchannelSB = cell->addNew<WSpinBox>();
     nchannelSB->setMinimum( 5 );
     nchannelSB->setMaximum( 65536 );
     nchannelSB->setValue( static_cast<int>(nchannel) );
@@ -1075,38 +1127,38 @@ LinearizeCalTool::LinearizeCalTool( shared_ptr<vector<MeasToApplyCoefChangeTo>> 
     nchannelSB->setWidth( input_width_px - 16 );
     nchannelSB->valueChanged().connect( this, &LinearizeCalTool::numberOfChannelsUpdatedCallback );
     label->setBuddy( nchannelSB );
-    
-    
-    
+
+
+
     m_options[nchannel] = std::tuple<NativeFloatSpinBox *,NativeFloatSpinBox *,WSpinBox *>(lower, upper, nchannelSB);
   }//for( const auto &ranges : nchannelToRange )
-  
+
   string applyToTxt = cal->applyToSummaryTxt();
   if( !applyToTxt.empty() )
   {
     const WString applyToMsg = WString::tr("ecaa-changes-applied-to").arg( applyToTxt );
-    WText *msg = new WText( applyToMsg, this );
+    WText *msg = addNew<WText>( applyToMsg );
     msg->addStyleClass( "ConvertToApplieTo" );
     msg->setInline( false );
   }//if( !applyToTxt.empty() )
-  
-  WText *noUndoNote = new WText( WString::tr("ecaa-no-undo-note"), this );
+
+  WText *noUndoNote = addNew<WText>( WString::tr("ecaa-no-undo-note") );
   noUndoNote->addStyleClass( "NoUndoNote" );
   noUndoNote->setInline( false );
-      
+
   WContainerWidget *buttonDiv = nullptr;
   if( parent )
     buttonDiv = parent->footer();
   else
-    buttonDiv = new WContainerWidget( this );
-  
+    buttonDiv = addNew<WContainerWidget>();
+
   //AuxWindow::addHelpInFooter( buttonDiv, "linearize-dialog" );
+
+  m_cancel = buttonDiv->addNew<WPushButton>( WString::tr("Cancel") );
+  m_accept = buttonDiv->addNew<WPushButton>( WString::tr("Accept") );
   
-  m_cancel = new WPushButton( WString::tr("Cancel"), buttonDiv );
-  m_accept = new WPushButton( WString::tr("Accept"), buttonDiv );
-  
-  m_cancel->clicked().connect( boost::bind( &LinearizeCalTool::handleFinish, this, WDialog::Rejected ) );
-  m_accept->clicked().connect( boost::bind( &LinearizeCalTool::handleFinish, this, WDialog::Accepted ) );
+  m_cancel->clicked().connect( this, [this](){ handleFinish( Wt::DialogCode::Rejected ); } );
+  m_accept->clicked().connect( this, [this](){ handleFinish( Wt::DialogCode::Accepted ); } );
 }//ConvertCalTypeTool(...)
   
   
@@ -1159,7 +1211,7 @@ void LinearizeCalTool::numberOfChannelsUpdatedCallback()
 }//void numberOfChannelsUpdatedCallback()
   
   
-void LinearizeCalTool::handleFinish( Wt::WDialog::DialogCode result )
+void LinearizeCalTool::handleFinish( Wt::DialogCode result )
 {
   using namespace SpecUtils;
   
@@ -1168,7 +1220,7 @@ void LinearizeCalTool::handleFinish( Wt::WDialog::DialogCode result )
   
   switch( result )
   {
-    case WDialog::Rejected:
+    case Wt::DialogCode::Rejected:
     {
       cerr << "\nRejected LinearizeCalTool" << endl;
       UndoRedoManager *undoManager = viewer->undoRedoManager();
@@ -1195,7 +1247,7 @@ void LinearizeCalTool::handleFinish( Wt::WDialog::DialogCode result )
       break;
     }
       
-    case WDialog::Accepted:
+    case Wt::DialogCode::Accepted:
     {
       cout << "\nAccepted LinearizeCalTool" << endl;
       
@@ -1277,7 +1329,7 @@ void LinearizeCalTool::handleFinish( Wt::WDialog::DialogCode result )
   
   if( m_parent )
     m_parent->hide();
-}//void handleFinish( WDialog::DialogCode result )
+}//void handleFinish( DialogCode result )
 
 
 CombineChannelsTool::CombineChannelsTool( shared_ptr<vector<MeasToApplyCoefChangeTo>> measToChange,
@@ -1296,10 +1348,9 @@ CombineChannelsTool::CombineChannelsTool( shared_ptr<vector<MeasToApplyCoefChang
     
   InterSpec *viewer = InterSpec::instance();
   assert( viewer );
-    
-  if( parent )
-    parent->stretcher()->addWidget( this, 0, 0  );
-    
+
+  // Note: In Wt4, parent adds this widget to its stretcher; no self-add needed here.
+
   size_t maxcombine = 1024;
   if( m_measToChange )
   {
@@ -1320,43 +1371,43 @@ CombineChannelsTool::CombineChannelsTool( shared_ptr<vector<MeasToApplyCoefChang
   }//if( m_measToChange )
   
   //Create widgets
-  WText *txt = new WText( WString::tr("ecaa-combine-channels-desc"), this );
+  WText *txt = addNew<WText>( WString::tr("ecaa-combine-channels-desc") );
   txt->setInline( false );
   txt->setPadding( 5, Wt::Side::Bottom );
-  
-  WLabel *label = new WLabel( WString::tr("ecaa-num-channels-to-combine"), this );
+
+  WLabel *label = addNew<WLabel>( WString::tr("ecaa-num-channels-to-combine") );
   label->setMargin( 5, Wt::Side::Right );
-  m_ncombine = new WSpinBox( this );
+  m_ncombine = addNew<WSpinBox>();
   m_ncombine->setValue( 1 );
   m_ncombine->setRange( 1, static_cast<int>(maxcombine) );
   m_ncombine->valueChanged().connect( this, &CombineChannelsTool::ncombineUpdatedCallback );
-  
+
   string applyToTxt = cal->applyToSummaryTxt();
   if( !applyToTxt.empty() )
   {
     const WString applyToMsg = WString::tr("ecaa-changes-applied-to").arg( applyToTxt );
-    WText *msg = new WText( applyToMsg, this );
+    WText *msg = addNew<WText>( applyToMsg );
     msg->addStyleClass( "ConvertToApplieTo" );
     msg->setInline( false );
   }//if( !applyToTxt.empty() )
-  
-  WText *noUndoNote = new WText( WString::tr("ecaa-no-undo-note"), this );
+
+  WText *noUndoNote = addNew<WText>( WString::tr("ecaa-no-undo-note") );
   noUndoNote->addStyleClass( "NoUndoNote" );
   noUndoNote->setInline( false );
-  
+
   WContainerWidget *buttonDiv = nullptr;
   if( parent )
     buttonDiv = parent->footer();
   else
-    buttonDiv = new WContainerWidget( this );
-  
+    buttonDiv = addNew<WContainerWidget>();
+
   //AuxWindow::addHelpInFooter( buttonDiv, "combine-channels-dialog" );
+
+  m_cancel = buttonDiv->addNew<WPushButton>( WString::tr("Cancel") );
+  m_accept = buttonDiv->addNew<WPushButton>( WString::tr("Accept") );
   
-  m_cancel = new WPushButton( WString::tr("Cancel"), buttonDiv );
-  m_accept = new WPushButton( WString::tr("Accept"), buttonDiv );
-  
-  m_cancel->clicked().connect( boost::bind( &CombineChannelsTool::handleFinish, this, WDialog::Rejected ) );
-  m_accept->clicked().connect( boost::bind( &CombineChannelsTool::handleFinish, this, WDialog::Accepted ) );
+  m_cancel->clicked().connect( this, [this](){ handleFinish( Wt::DialogCode::Rejected ); } );
+  m_accept->clicked().connect( this, [this](){ handleFinish( Wt::DialogCode::Accepted ); } );
 }//CombineChannelsTool constructor
   
 
@@ -1369,21 +1420,21 @@ void CombineChannelsTool::ncombineUpdatedCallback()
 {
   switch( m_ncombine->validate() )
   {
-    case Wt::WValidator::Invalid:
+    case Wt::ValidationState::Invalid:
       m_accept->disable();
       break;
       
-    case Wt::WValidator::InvalidEmpty:
+    case Wt::ValidationState::InvalidEmpty:
       m_ncombine->setValue( 1 );
       
-    case Wt::WValidator::Valid:
+    case Wt::ValidationState::Valid:
       m_accept->enable();
       break;
   }//switch( m_ncombine->validate() )
 }//void ncombineUpdatedCallback()
   
 
-void CombineChannelsTool::handleFinish( Wt::WDialog::DialogCode result )
+void CombineChannelsTool::handleFinish( Wt::DialogCode result )
 {
   using namespace SpecUtils;
   
@@ -1392,7 +1443,7 @@ void CombineChannelsTool::handleFinish( Wt::WDialog::DialogCode result )
   
   switch( result )
   {
-    case WDialog::Rejected:
+    case Wt::DialogCode::Rejected:
     {
       cerr << "\nRejected CombineChannelsTool" << endl;
       
@@ -1419,7 +1470,7 @@ void CombineChannelsTool::handleFinish( Wt::WDialog::DialogCode result )
       break;
     }//case WDialog::Rejected:
       
-    case WDialog::Accepted:
+    case Wt::DialogCode::Accepted:
     {
       cout << "\nAccepted CombineChannelsTool" << endl;
       
@@ -1432,11 +1483,11 @@ void CombineChannelsTool::handleFinish( Wt::WDialog::DialogCode result )
       int ncombine = 1;
       switch( m_ncombine->validate() )
       {
-        case Wt::WValidator::Invalid:
-        case Wt::WValidator::InvalidEmpty:
+        case Wt::ValidationState::Invalid:
+        case Wt::ValidationState::InvalidEmpty:
           break;
           
-        case Wt::WValidator::Valid:
+        case Wt::ValidationState::Valid:
           ncombine = m_ncombine->value();
           break;
       }//switch( m_ncombine->validate() )
@@ -1492,7 +1543,7 @@ void CombineChannelsTool::handleFinish( Wt::WDialog::DialogCode result )
   
   if( m_parent )
     m_parent->hide();
-}//void handleFinish( Wt::WDialog::DialogCode result )
+}//void handleFinish( Wt::DialogCode result )
 
 
 
@@ -1513,12 +1564,11 @@ TruncateChannelsTool::TruncateChannelsTool( shared_ptr<vector<MeasToApplyCoefCha
     
   InterSpec *viewer = InterSpec::instance();
   assert( viewer );
-    
+
   const bool showToolTips = UserPreferences::preferenceValue<bool>( "ShowTooltips", viewer );
-    
-  if( parent )
-    parent->stretcher()->addWidget( this, 0, 0  );
-    
+
+  // Note: In Wt4, parent adds this widget to its stretcher; no self-add needed here.
+
   //Create a mapping that for each unique number of channels, gives the min/max energy of any
   //  measurements with that energy range
   map<size_t,set<shared_ptr<const SpecUtils::EnergyCalibration>>> nChannelToCals;
@@ -1545,125 +1595,125 @@ TruncateChannelsTool::TruncateChannelsTool( shared_ptr<vector<MeasToApplyCoefCha
     if( parent )
     {
       auto close = parent->addCloseButtonToFooter();
-      close->clicked().connect( boost::bind( &TruncateChannelsTool::handleFinish, this, WDialog::Rejected ) );
+      close->clicked().connect( this, [this](){ handleFinish( Wt::DialogCode::Rejected ); } );
       parent->finished().connect( this, &TruncateChannelsTool::handleFinish );
     }
     
     const string msgtxt = "Truncations would not effect any spectra; try selecting more"
     " &quot;Apply Changes To&quot; criteria.";
     
-    WText *msg = new WText( WString::fromUTF8(msgtxt), this );
+    WText *msg = addNew<WText>( WString::fromUTF8(msgtxt) );
     msg->addStyleClass( "ConvertToNA" );
     msg->setInline( false );
-    
+
     return;
   }//if( nchannelToRange.empty() )
-  
-  
+
+
   //Create widgets
   for( const auto &chanToCals : nChannelToCals )
   {
-    WTable *table = new WTable( this );
+    WTable *table = addNew<WTable>();
     table->addStyleClass( "LinearizeInputTbl" );
-    
+
     const size_t nchannel = chanToCals.first;
     const set<shared_ptr<const SpecUtils::EnergyCalibration>> &cals = chanToCals.second;
-    
+
     const int multiple = (nChannelToCals.size() > 1);
     if( multiple )
     {
       auto cell = table->elementAt(0, 0);
       cell->setColumnSpan( (cals.size() > 1) ? 2 : 3 );
       WString msg = WString::tr("ecaa-for-n-channel-spectra").arg(to_string(nchannel));
-      WText *txt = new WText( msg, cell );
+      WText *txt = cell->addNew<WText>( msg );
       txt->addStyleClass( "NChannelSpecTxt" );
     }//if( multiple )
-    
+
     size_t maxChann = 1;
     for( const auto &c : cals )
       maxChann = std::max( maxChann, c->num_channels() );
-    
+
     const int input_nchar = 8;
     const int input_width_px = 75;
-    
+
     auto cell = table->elementAt( 0 + multiple, 0 );
-    auto label = new WLabel( WString::tr("ecaa-first-channel-to-keep"), cell );
+    WLabel *label = cell->addNew<WLabel>( WString::tr("ecaa-first-channel-to-keep") );
     label->addStyleClass( "LinearizeLabel" );
-    
+
     cell = table->elementAt( 0 + multiple, 1 );
-    WSpinBox *lower = new WSpinBox( cell );
+    WSpinBox *lower = cell->addNew<WSpinBox>();
     lower->setValue( 0 );
     lower->setRange( 0, static_cast<int>(maxChann - 1) );
     lower->setTextSize( input_nchar ); //doesnt seem to have an effect, but is showing up in the DOM
     lower->setWidth( input_width_px );
-    lower->valueChanged().connect( boost::bind(&TruncateChannelsTool::userUpdatedChannelCallback, this, lower) );
+    lower->valueChanged().connect( this, [this,lower](){ userUpdatedChannelCallback( lower ); } );
     label->setBuddy( lower );
-    
+
     cell = table->elementAt( 1 + multiple, 0 );
-    label = new WLabel( WString::tr("ecaa-last-channel-to-keep"), cell );
+    label = cell->addNew<WLabel>( WString::tr("ecaa-last-channel-to-keep") );
     label->addStyleClass( "LinearizeLabel" );
-    
+
     cell = table->elementAt( 1 + multiple, 1 );
-    WSpinBox *upper = new WSpinBox( cell );
+    WSpinBox *upper = cell->addNew<WSpinBox>();
     upper->setValue( static_cast<int>(maxChann - 1) );
     upper->setRange( 0, static_cast<int>(maxChann - 1) );
     upper->setTextSize( input_nchar ); //doesnt seem to have an effect, but is showing up in the DOM
     upper->setWidth( input_width_px );
-    upper->valueChanged().connect( boost::bind(&TruncateChannelsTool::userUpdatedChannelCallback, this, upper) );
+    upper->valueChanged().connect( this, [this,upper](){ userUpdatedChannelCallback( upper ); } );
     label->setBuddy( upper );
-    
-    
+
+
     WLabel *lowerEnergy = nullptr, *upperEnergy = nullptr;
     if( cals.size() == 1 )
     {
       cell = table->elementAt( 0 + multiple, 2 );
-      lowerEnergy = new WLabel( "", cell );
-      
+      lowerEnergy = cell->addNew<WLabel>( "" );
+
       cell = table->elementAt( 1 + multiple, 2 );
-      upperEnergy = new WLabel( "", cell );
+      upperEnergy = cell->addNew<WLabel>( "" );
     }//if( cals.size() == 1 )
-  
+
     m_options[nchannel] = std::tuple<WSpinBox *,WLabel *,WSpinBox *,WLabel *>( lower, lowerEnergy, upper, upperEnergy );
   }//for( const auto &ranges : nchannelToRange )
-  
-  m_keepOverflow = new WCheckBox( WString::tr("ecaa-keep-overflow"), this );
+
+  m_keepOverflow = addNew<WCheckBox>( WString::tr("ecaa-keep-overflow") );
   m_keepOverflow->addStyleClass( "TruncateKeepOverflow" );
   HelpSystem::attachToolTipOn( m_keepOverflow, WString::tr("ecaa-tt-keep-overflow"), showToolTips );
-  
+
   string applyToTxt = cal->applyToSummaryTxt();
   if( !applyToTxt.empty() )
   {
     const WString applyToMsg = WString::tr("ecaa-changes-applied-to").arg( applyToTxt );
-    WText *msg = new WText( applyToMsg, this );
+    WText *msg = addNew<WText>( applyToMsg );
     msg->addStyleClass( "TruncateApplyTo  " );
     msg->setInline( false );
   }//if( !applyToTxt.empty() )
-  
-  WText *truncNote = new WText( WString::tr("ecaa-first-channel-note"), this );
+
+  WText *truncNote = addNew<WText>( WString::tr("ecaa-first-channel-note") );
   truncNote->addStyleClass( "TruncateNote" );
   if( applyToTxt.empty() )
     truncNote->addStyleClass( "TruncateApplyTo" );
   truncNote->setInline( false );
-  
-  WText *noUndoNote = new WText( WString::tr("ecaa-no-undo-note"), this );
+
+  WText *noUndoNote = addNew<WText>( WString::tr("ecaa-no-undo-note") );
   noUndoNote->addStyleClass( "NoUndoNote" );
   noUndoNote->setInline( false );
-    
+
   validateInput();
-  
+
   WContainerWidget *buttonDiv = nullptr;
   if( parent )
     buttonDiv = parent->footer();
   else
-    buttonDiv = new WContainerWidget( this );
-  
+    buttonDiv = addNew<WContainerWidget>();
+
   //AuxWindow::addHelpInFooter( buttonDiv, "linearize-dialog" );
+
+  m_cancel = buttonDiv->addNew<WPushButton>( WString::tr("Cancel") );
+  m_accept = buttonDiv->addNew<WPushButton>( WString::tr("Accept") );
   
-  m_cancel = new WPushButton( WString::tr("Cancel"), buttonDiv );
-  m_accept = new WPushButton( WString::tr("Accept"), buttonDiv );
-  
-  m_cancel->clicked().connect( boost::bind( &TruncateChannelsTool::handleFinish, this, WDialog::Rejected ) );
-  m_accept->clicked().connect( boost::bind( &TruncateChannelsTool::handleFinish, this, WDialog::Accepted ) );
+  m_cancel->clicked().connect( this, [this](){ handleFinish( Wt::DialogCode::Rejected ); } );
+  m_accept->clicked().connect( this, [this](){ handleFinish( Wt::DialogCode::Accepted ); } );
 }//TruncateChannelsTool constructor
 
 
@@ -1765,7 +1815,7 @@ void TruncateChannelsTool::userUpdatedChannelCallback( WSpinBox *w )
 }//void userUpdatedChannelCallback( WSpinBox *w )
 
 
-void TruncateChannelsTool::handleFinish( Wt::WDialog::DialogCode result )
+void TruncateChannelsTool::handleFinish( Wt::DialogCode result )
 {
   using namespace SpecUtils;
   
@@ -1774,7 +1824,7 @@ void TruncateChannelsTool::handleFinish( Wt::WDialog::DialogCode result )
   
   switch( result )
   {
-    case WDialog::Rejected:
+    case Wt::DialogCode::Rejected:
     {
       cerr << "\nRejected TruncateChannelsTool" << endl;
       
@@ -1801,7 +1851,7 @@ void TruncateChannelsTool::handleFinish( Wt::WDialog::DialogCode result )
       break;
     }
       
-    case WDialog::Accepted:
+    case Wt::DialogCode::Accepted:
     {
       cout << "\nAccepted TruncateChannelsTool" << endl;
       

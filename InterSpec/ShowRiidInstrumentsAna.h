@@ -28,8 +28,48 @@
 #include <string>
 #include <memory>
 
+#include <Wt/WContainerWidget.h>
+
 class SpecMeas;
 class SimpleDialog;
+
+namespace Wt
+{
+  class WText;
+  class WTable;
+}//namespace Wt
+
+
+/** Displays the RIID (detector system) analysis results of a spectrum file - the algorithm
+ information, and then each nuclide result.
+
+ Used by #showRiidInstrumentsAna, and embedded in the "File Meta-Info" tool (SpecFileSummary).
+ */
+class AnaResultDisplay : public Wt::WContainerWidget
+{
+public:
+  AnaResultDisplay();
+
+  /** Shows the analysis results of `meas`; clears the display if `meas` or its results are null. */
+  void updateDisplay( const std::shared_ptr<const SpecMeas> &meas );
+
+protected:
+  enum AlgorithmInfoRows
+  {
+    AlgorithmName,
+    AlgorithmCreator,
+    AlgorithmVersion,
+    AlgorithmDescription,
+    AlgorithmResultDescription,
+    AlgorithmRemarks,
+    NumAlgorithmInfoRows
+  };//enum AlgorithmInfoRows
+
+  Wt::WTable *m_table;
+  Wt::WText *m_algoInfo[NumAlgorithmInfoRows];
+  Wt::WText *m_summary;
+};//class AnaResultDisplay
+
 
 /** Gives a short HTML string summarizing results of the RIID analysis results in 'spec'.
  This is used to place RIID summary information into the application notifications when you open a file.

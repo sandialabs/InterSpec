@@ -35,39 +35,40 @@
 #include <boost/regex.hpp>
 #include <boost/filesystem.hpp>
 
-#include <Wt/WText>
-#include <Wt/Utils>
-#include <Wt/WLabel>
-#include <Wt/WTheme>
-#include <Wt/WAnchor>
-#include <Wt/WServer>
-#include <Wt/WSpinBox>
-#include <Wt/WCheckBox>
-#include <Wt/WComboBox>
-#include <Wt/WResource>
-#include <Wt/WLineEdit>
-#include <Wt/WIOService>
-#include <Wt/Json/Value>
-#include <Wt/Json/Array>
-#include <Wt/Json/Parser>
-#include <Wt/Json/Object>
-#include <Wt/WFileUpload>
+#include <Wt/WLink.h>
+#include <Wt/WText.h>
+#include <Wt/Utils.h>
+#include <Wt/WLabel.h>
+#include <Wt/WTheme.h>
+#include <Wt/WAnchor.h>
+#include <Wt/WServer.h>
+#include <Wt/WSpinBox.h>
+#include <Wt/WCheckBox.h>
+#include <Wt/WComboBox.h>
+#include <Wt/WResource.h>
+#include <Wt/WLineEdit.h>
+#include <Wt/WIOService.h>
+#include <Wt/Json/Value.h>
+#include <Wt/Json/Array.h>
+#include <Wt/Json/Parser.h>
+#include <Wt/Json/Object.h>
+#include <Wt/WFileUpload.h>
 #if( WT_VERSION >= 0x3030800 )
-#include <Wt/WTimeEdit>
+#include <Wt/WTimeEdit.h>
 #endif
-#include <Wt/WDatePicker>
-#include <Wt/WTimePicker>
-#include <Wt/WGridLayout>
-#include <Wt/WPushButton>
-#include <Wt/Http/Request>
-#include <Wt/WApplication>
-#include <Wt/WEnvironment>
-#include <Wt/WStandardItem>
-#include <Wt/Http/Response>
-#include <Wt/Json/Serializer>
-#include <Wt/WContainerWidget>
-#include <Wt/WStandardItemModel>
-#include <Wt/WSvgImage>
+#include <Wt/WDatePicker.h>
+#include <Wt/WTimePicker.h>
+#include <Wt/WGridLayout.h>
+#include <Wt/WPushButton.h>
+#include <Wt/Http/Request.h>
+#include <Wt/WApplication.h>
+#include <Wt/WEnvironment.h>
+#include <Wt/WStandardItem.h>
+#include <Wt/Http/Response.h>
+#include <Wt/Json/Serializer.h>
+#include <Wt/WContainerWidget.h>
+#include <Wt/WStandardItemModel.h>
+#include <Wt/WSvgImage.h>
 
 #include "SpecUtils/DateTime.h"
 #include "SpecUtils/StringAlgo.h"
@@ -92,12 +93,16 @@
 #include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/SpecFileQueryDbCache.h"
 #include "InterSpec/PeakSearchGuiUtils.h"
+#include "InterSpec/DrfSelect.h"
 #include "InterSpec/FarmOptionsWindow.h"
 #include "InterSpec/ColorTheme.h"
 
+#include "InterSpec/FramPopupBox.h"
+#include "InterSpec/FramPopupDelegate.h"
+
 #include <nlohmann/json.hpp>
 
-#include "js/SpecFileQueryWidget.js"
+#include "src/js_inline/SpecFileQueryWidget.js"
 
 
 #if( BUILD_AS_ELECTRON_APP )
@@ -106,7 +111,7 @@
 
 
 #if( BUILD_AS_OSX_APP )
-#include "target/osx/macOsUtils.h"
+#include "target/macos/macOsUtils.h"
 #endif
 
 
@@ -119,7 +124,6 @@ using namespace std;
 
 namespace
 {
-  static const int IsotopicsJsonRole = Wt::UserRole + 100;
   static const size_t NumInternalResultFields = 1;
   static const size_t InternalIsotopicsJsonOffset = 0;//remove
   using namespace SpecFileQuery;
@@ -160,7 +164,7 @@ namespace
       throw runtime_error( "Empty condition or logic array" );
     
     const std::string &condstr = cond;
-    if( cond != "AND" && cond != "OR" )
+    if( condstr != "AND" && condstr != "OR" )
       throw runtime_error( "Found condition that is not 'AND' or 'OR;" );
     
     const LogicType logic = ((condstr=="AND") ? LogicType::LogicalAnd : LogicType::LogicalOr);
@@ -306,7 +310,8 @@ namespace
                 case 46: val = static_cast<int>(SpecUtils::DetectorType::KromekD5); break;
                 case 47: val = static_cast<int>(SpecUtils::DetectorType::KromekGR1); break;
                 case 48: val = static_cast<int>(SpecUtils::DetectorType::Raysid); break;
-                case 49: val = static_cast<int>(SpecUtils::DetectorType::Unknown); break;
+                case 49: val = static_cast<int>(SpecUtils::DetectorType::H3D400); break;
+                case 50: val = static_cast<int>(SpecUtils::DetectorType::Unknown); break;
 
                 default:
                   throw runtime_error( "Unknown DetectionSystemType value type" );
@@ -483,10 +488,14 @@ namespace
     WAbstractItemModel *m_model;
     
   public:
-    ResultCsvResource( WAbstractItemModel *model, WObject *parent )
-     : WResource( parent ),
+    ResultCsvResource( WAbstractItemModel *model, WObject */*parent*/ )
+     : WResource(),
        m_model( model )
     {
+      // Wt4: handleRequest() runs on an I/O worker thread; reading the live m_model there races the
+      //  session thread.  setTakesUpdateLock() makes Wt hold the session's UpdateLock for the
+      //  duration of the request, serializing it with session-thread model mutations.
+      setTakesUpdateLock( true );
     }
     
     virtual ~ResultCsvResource()
@@ -498,19 +507,19 @@ namespace
     virtual void handleRequest( const Wt::Http::Request &request,
                                 Wt::Http::Response &response )
     {
-      suggestFileName( "FileSearchResults.csv", WResource::Attachment ); //WResource::NoDisposition
+      suggestFileName( "FileSearchResults.csv", ContentDisposition::Attachment ); //WResource::NoDisposition
       response.setMimeType( "text/csv" );
       
       if( !m_model )
         return;
       
-      boost::any description = m_model->headerData(0, Horizontal, Wt::UserRole);
+      Wt::cpp17::any description = m_model->headerData(0, Orientation::Horizontal, Wt::ItemDataRole::User);
       response.out() << asString(description).toUTF8() << "\r\n";
       
       const int ncol = m_model->columnCount();
       for( int col = 0; col < ncol; ++col )
       {
-        const boost::any title = m_model->headerData( col, Horizontal, DisplayRole );
+        const Wt::cpp17::any title = m_model->headerData( col, Orientation::Horizontal, Wt::ItemDataRole::Display );
         const WString titlestr = Wt::asString( title );
         string titlestr_utf8 = titlestr.toUTF8();
         
@@ -555,7 +564,7 @@ namespace
       {
         for( int col = 0; col < ncol; ++col )
         {
-          const boost::any txt = m_model->data( row, col, Wt::DisplayRole /* (col==FileDataField::Filename ? UserRole : DisplayRole)*/ );
+          const Wt::cpp17::any txt = m_model->data( row, col, Wt::ItemDataRole::Display /* (col==FileDataField::Filename ? UserRole : DisplayRole)*/ );
           const WString txtstr = Wt::asString( txt );
           string utf8txt = txtstr.toUTF8();
           
@@ -1270,9 +1279,10 @@ protected:
   std::shared_ptr< vector< vector<string> > > m_result;
   int m_sortcolumn;
   Wt::SortOrder m_sortorder;
-  boost::any m_summary;
+  Wt::cpp17::any m_summary;
   std::vector<std::string> m_eventXmlColNames;
-  
+  std::string m_base_path;
+
   // LRU cache for parsed spectrum files (max 20 entries)
   struct LruCacheEntry
   {
@@ -1316,7 +1326,7 @@ protected:
       if( m_column >= NumFileDataFields )
       {
         lesthan = (lhs[m_column] < rhs[m_column]);
-        return ((m_order==Wt::AscendingOrder) ? lesthan : !lesthan);
+        return ((m_order==Wt::SortOrder::Ascending) ? lesthan : !lesthan);
       }//if( m_column >= NumFileDataFields )
       
       
@@ -1462,7 +1472,7 @@ protected:
           break;
       }//switch( FileDataField(column) )
 
-      return ((m_order==Wt::AscendingOrder) ? lesthan : !lesthan);
+      return ((m_order==Wt::SortOrder::Ascending) ? lesthan : !lesthan);
     }
   };
   
@@ -1470,10 +1480,10 @@ protected:
   
   
 public:
-  ResultTableModel( WObject *parent = 0 )
-  : WAbstractItemModel( parent ),
+  ResultTableModel( WObject */*parent*/ = 0 )
+  : WAbstractItemModel(),
   m_sortcolumn( -1 ),
-  m_sortorder( Wt::AscendingOrder )
+  m_sortorder( Wt::SortOrder::Ascending )
   {
     
   }
@@ -1529,8 +1539,12 @@ public:
       }
     }
   }//void appendResults( std::shared_ptr< vector< vector<string> > > result )
-  
-  
+
+  void setbasePath( const std::string &basepath )
+  {
+    m_base_path = basepath;
+  }
+
   void setResult( std::shared_ptr< vector< vector<string> > > result )
   {
     if( m_result && m_result->size() )
@@ -1577,20 +1591,20 @@ public:
       return WFlags<ItemFlag>();
 
     if( (index.column() == FileDataField::Filename) || (index.column() == FileDataField::ParentPath) )
-      return ItemFlag::ItemHasDeferredTooltip | ItemFlag::ItemIsXHTMLText | ItemFlag::ItemIsSelectable;
+      return ItemFlag::DeferredToolTip | ItemFlag::XHTMLText | ItemFlag::Selectable;
 
-    return ItemFlag::ItemIsSelectable;
+    return ItemFlag::Selectable;
   }
   
-  virtual boost::any data( const WModelIndex &index, int role = DisplayRole ) const
+  virtual Wt::cpp17::any data( const WModelIndex &index, ItemDataRole role = ItemDataRole::Display ) const
   {
     if( !index.isValid() || !m_result )
-      return boost::any();
+      return Wt::cpp17::any();
     
     const int row = index.row();
     const int col = index.column();
     if( row < 0 || col < 0 || row >= static_cast<int>(m_result->size()) )
-      return boost::any();
+      return Wt::cpp17::any();
     
     if( (col >= NumFileDataFields)
        && ((col - NumFileDataFields) >= static_cast<int>(m_eventXmlColNames.size())) )
@@ -1598,19 +1612,19 @@ public:
 #if( PERFORM_DEVELOPER_CHECKS )
       log_developer_error( __func__, "Unexpected (to large of) column requested (larger than ever expected)" );
 #endif
-      return boost::any();
+      return Wt::cpp17::any();
     }
     
     const vector<string> &fields = (*m_result)[row];
 
 
-    if( role == IsotopicsJsonRole )
+    if( role == FRAMPopupDelegate::IsotopicsJsonRole )
     {
       const size_t isotopics_json_index =
       NumFileDataFields + m_eventXmlColNames.size() + InternalIsotopicsJsonOffset;
       if( isotopics_json_index < fields.size() )
           return WString::fromUTF8( fields[isotopics_json_index] );
-      return boost::any();
+      return Wt::cpp17::any();
     }
 
 
@@ -1620,50 +1634,61 @@ public:
 #if( PERFORM_DEVELOPER_CHECKS )
       log_developer_error( __func__, "Unexpected (to large of) column requested we dont have data for" );
 #endif
-      return boost::any();
+      return Wt::cpp17::any();
     }
 
-    if( (role == ToolTipRole ) && ((col == FileDataField::Filename) || (col == FileDataField::ParentPath)) )
+    if( (role == ItemDataRole::ToolTip) && ((col == FileDataField::Filename) || (col == FileDataField::ParentPath)) )
     {
       // Get file path from Filename column (UserRole returns full path)
+      const std::string parentpath = fields[FileDataField::ParentPath];
       const std::string filepath = fields[FileDataField::Filename];
-      const std::string svg_html = generatePreviewSvg( filepath );
-      
+      const std::string rel_path = SpecUtils::append_path(parentpath, filepath);
+      const std::string full_path = SpecUtils::append_path(m_base_path, rel_path);
+      const std::string svg_html = generatePreviewSvg( full_path );
+
       return WString::fromUTF8( svg_html );
-    }else if( role != DisplayRole )
+    }else if( role != ItemDataRole::Display )
     {
       if( col == FileDataField::Filename )
       {
-        if( role == UserRole )
-          return WString::fromUTF8(fields[col]);
-        else if( role == DisplayRole )
+        if( role == ItemDataRole::User )
+        {
+          const std::string parentpath = fields[FileDataField::ParentPath];
+          const std::string filepath = fields[FileDataField::Filename];
+          const std::string rel_path = SpecUtils::append_path(parentpath, filepath);
+          const std::string full_path = SpecUtils::append_path(m_base_path, rel_path);
+
+          return WString::fromUTF8(full_path);
+        }else if( role == ItemDataRole::Display )
+        {
           return WString::fromUTF8(SpecUtils::filename(fields[col]));
+        }
       }
-      return boost::any();
+      return Wt::cpp17::any();
     }
     
     return WString::fromUTF8( fields[col] );
   }//data(...)
   
   
-  virtual bool setHeaderData( int section, Orientation orientation, const boost::any &value, int role = EditRole )
+  virtual bool setHeaderData( int section, Orientation orientation, const Wt::cpp17::any &value, ItemDataRole role = ItemDataRole::Edit )
   {
-    if( section != 0 || orientation != Horizontal || role != Wt::UserRole )
+    if( section != 0 || orientation != Orientation::Horizontal || role != ItemDataRole::User )
       return false;
     m_summary = value;
     return true;
   }
   
-  virtual boost::any headerData( int section, Orientation orientation = Horizontal, int role = DisplayRole ) const
+  virtual Wt::cpp17::any headerData( int section, Orientation orientation = Orientation::Horizontal, ItemDataRole role = ItemDataRole::Display ) const
   {
-    if( section < 0 || orientation != Horizontal )
-      return boost::any();
+    if( section < 0 || orientation != Orientation::Horizontal )
+      return Wt::cpp17::any();
     
-    if( section == 0 && role == Wt::UserRole )
+    if( section == 0 && role == ItemDataRole::User )
       return m_summary;
-    
-    if( role != DisplayRole )
-      return boost::any();
+
+    if( role != ItemDataRole::Display )
+      return Wt::cpp17::any();
     
     if( section >= NumFileDataFields )
     {
@@ -1673,7 +1698,7 @@ public:
 #if( PERFORM_DEVELOPER_CHECKS )
         log_developer_error( __func__, "Unexpected (to large of) column requested for header data" );
 #endif
-        return boost::any();
+        return Wt::cpp17::any();
       }
       return WString(m_eventXmlColNames[index]);
     }//if( section >= NumFileDataFields )
@@ -1739,7 +1764,7 @@ public:
       case SpecFileQuery::NumFileDataFields: break;
     }//switch( SpecFileQuery::FileDataField(section) )
       
-    return boost::any();
+    return Wt::cpp17::any();
   }//headerData
   
   virtual WModelIndex index(int row, int column, const WModelIndex &parent = WModelIndex() ) const
@@ -1750,7 +1775,7 @@ public:
   }
   
   
-  virtual void sort( int column, SortOrder order = AscendingOrder )
+  virtual void sort( int column, SortOrder order = SortOrder::Ascending )
   {
     if( column == m_sortcolumn && order == m_sortorder )
       return;
@@ -1773,8 +1798,8 @@ public:
 
 
 
-SpecFileQueryWidget::SpecFileQueryWidget( InterSpec *viewer, Wt::WContainerWidget *parent )
-  : WContainerWidget( parent ),
+SpecFileQueryWidget::SpecFileQueryWidget( InterSpec *viewer )
+  : WContainerWidget( /*parent*/ ),
     m_stopUpdate( std::make_shared< std::atomic<bool> >(false) ),
     m_widgetDeleted( std::make_shared< std::atomic<bool> >(false) ),
     m_app( wApp ),
@@ -1802,8 +1827,7 @@ SpecFileQueryWidget::SpecFileQueryWidget( InterSpec *viewer, Wt::WContainerWidge
     m_csv( nullptr ),
     m_queryChanged( this, "fileSearchQueryChanged", false ),
     m_searchRequested( this, "fileSearchRequested", false ),
-    m_framPopup( nullptr ),
-    m_framModel( nullptr )
+    m_framPopup( nullptr )
 {
   init();
 }//SpecFileQueryWidget constructor
@@ -1812,12 +1836,21 @@ SpecFileQueryWidget::SpecFileQueryWidget( InterSpec *viewer, Wt::WContainerWidge
 SpecFileQueryWidget::~SpecFileQueryWidget()
 {
   m_widgetDeleted->store( true );
-  
+
+  if( m_stopUpdate )
+    m_stopUpdate->store( true );
+
   for( auto &c : m_path_caches )
   {
     if( c.second )  //should always be true
       c.second->stop_caching();
   }
+
+  // Nothing to do for m_optionsMenu: makePopupMenu() ends in `button->addChild(std::move(menu))`,
+  //  so m_optionsBtn owns it and destroys it with the rest of our widget tree.  Deleting it here
+  //  freed it while the buttons WObject::children_ unique_ptr still pointed at it, and the base
+  //  ~WContainerWidget then destroyed it a second time -> SIGSEGV in ~WObject on closing this tool.
+  //  (Under Wt3 the menu really was app-global-owned and did need the explicit delete.)
 }//~SpecFileQueryWidget()
 
 
@@ -1826,22 +1859,21 @@ void SpecFileQueryWidget::init()
   wApp->useStyleSheet( "InterSpec_resources/SpecFileQueryWidget.css" );
   m_viewer->useMessageResourceBundle( "SpecFileQueryWidget" );
   
-  wApp->useStyleSheet( "InterSpec_resources/assets/js/QueryBuilder2.5.2/css/query-builder.default.min.css" );
-  wApp->useStyleSheet( "InterSpec_resources/assets/js/QueryBuilder2.5.2/css/QueryBuilderFakeBootstrap.css" );
+  wApp->useStyleSheet( "InterSpec_resources/assets/js/QueryBuilder2.5.2_no_jQuery/css/query-builder.default.min.css" );
+  wApp->useStyleSheet( "InterSpec_resources/assets/js/QueryBuilder2.5.2_no_jQuery/css/QueryBuilderFakeBootstrap.css" );
+
+  wApp->require( "InterSpec_resources/assets/js/QueryBuilder2.5.2_no_jQuery/js/query-builder.js" );
   
-  wApp->require( "InterSpec_resources/assets/js/QueryBuilder2.5.2/js/query-builder.standalone.min.js" );
-  wApp->require( "InterSpec_resources/assets/js/QueryBuilder2.5.2/i18n/query-builder.en.js" );
-  
-  LOAD_JAVASCRIPT(wApp, "js/SpecFileQueryWidget.js", "SpecFileQueryWidget", wtjsFileQueryInit);
+  LOAD_JAVASCRIPT(wApp, "src/js_inline/SpecFileQueryWidget.js", "SpecFileQueryWidget", wtjsFileQueryInit);
   
   const string addfilters = prepareEventXmlFilters();
   
-  WGridLayout *layout = new WGridLayout();
+  WGridLayout *layout = setLayout( std::make_unique<WGridLayout>() );
   layout->setContentsMargins( 9, 9, 9, 0 );
-  setLayout( layout );
-  
-  WContainerWidget *line = new WContainerWidget();
-  WGridLayout *linelayout = new WGridLayout( line );
+
+  auto line_owner = std::make_unique<WContainerWidget>();
+  WContainerWidget *line = line_owner.get();
+  WGridLayout *linelayout = line->setLayout( std::make_unique<WGridLayout>() );
   
   string defpath;
   int maxsize = 32;
@@ -1872,28 +1904,25 @@ void SpecFileQueryWidget::init()
     }
   }
   
-  m_baseLocation = new DirectorySelector();
+  m_baseLocation = linelayout->addWidget( std::make_unique<DirectorySelector>(), 0, 0 );
   m_baseLocation->setLabelTxt( "Base Path:" );
-  linelayout->addWidget( m_baseLocation, 0, 0 );
   
   m_baseLocation->pathChanged().connect( this, &SpecFileQueryWidget::basePathChanged );  
   
-  m_optionsBtn = new WPushButton( WString::tr("sfqw-options") );
+  m_optionsBtn = linelayout->addWidget( std::make_unique<WPushButton>( WString::tr("sfqw-options") ), 0, 1, AlignmentFlag::Middle );
   m_optionsBtn->addStyleClass( "SpecFileQueryOptionsBtn" );
-  
-  m_optionsMenu = new PopupDivMenu( m_optionsBtn, PopupDivMenu::MenuType::TransientMenu );
-  linelayout->addWidget( m_optionsBtn, 0, 1, AlignMiddle );
+
+  m_optionsMenu = makePopupMenu( m_optionsBtn );
   
   auto item = m_optionsMenu->addMenuItem( "recursive" );
   item->setCheckable( true );
   const char *tooltip = "Recursively searches sub-directories or the selected directory.";
-  HelpSystem::attachToolTipOn( item, tooltip, instantToolTip, HelpSystem::ToolTipPosition::Left );
+  HelpSystem::attachToolTipOn( item, tooltip, instantToolTip );
   
   m_recursive = item->checkBox();
   if( !m_recursive ) //This shouldnt ever happen, but JIC
   {
-    m_recursive = new WCheckBox( "recursive" );
-    item->addWidget(m_recursive);
+    m_recursive = item->addNew<WCheckBox>( "recursive" );
   }
   
   m_recursive->setChecked( dorecursive );
@@ -1901,53 +1930,58 @@ void SpecFileQueryWidget::init()
   m_recursive->unChecked().connect( this, &SpecFileQueryWidget::basePathChanged );
   
   linelayout->setColumnStretch( 0, 1 );
-  
-  layout->addWidget( line, 0, 0 );
-  
-  line = new WContainerWidget();
-  line->setStyleClass( "SpecFileQueryConditions" );
-  m_conditions = new WContainerWidget( line );
-  
-  layout->addWidget( line, 1, 0 );
-  layout->setRowStretch( 1, 3 );
-  
-  line = new WContainerWidget();
-  linelayout = new WGridLayout( line );
+
+  layout->addWidget( std::move(line_owner), 0, 0 );
+
+  {
+    auto line2_owner = std::make_unique<WContainerWidget>();
+    WContainerWidget *line2 = line2_owner.get();
+    line2->setStyleClass( "SpecFileQueryConditions" );
+    m_conditions = line2->addNew<WContainerWidget>();
+    layout->addWidget( std::move(line2_owner), 1, 0 );
+    layout->setRowStretch( 1, 3 );
+  }
+
+  line_owner = std::make_unique<WContainerWidget>();
+  line = line_owner.get();
+  linelayout = line->setLayout( std::make_unique<WGridLayout>() );
   
 //  linelayout->addWidget( new WContainerWidget(), 0, linelayout->columnCount() );
 //  linelayout->setColumnStretch( linelayout->columnCount()-1, 1 );
 
-  auto maxFileSizeDiv = new WContainerWidget();
-  WLabel *label = new WLabel( "Max file size:", maxFileSizeDiv );
-  label->setMargin( 4, Wt::Bottom );
-  label->setMargin( 15, Wt::Left );
-  
-  m_maxFileSize = new WSpinBox( maxFileSizeDiv );
+  auto maxFileSizeDiv_owner = std::make_unique<WContainerWidget>();
+  WContainerWidget *maxFileSizeDiv = maxFileSizeDiv_owner.get();
+  WLabel *label = maxFileSizeDiv->addNew<WLabel>( "Max file size:" );
+  label->setMargin( 4, Wt::Side::Bottom );
+  label->setMargin( 15, Wt::Side::Left );
+
+  m_maxFileSize = maxFileSizeDiv->addNew<WSpinBox>();
   m_maxFileSize->setMaximum( 2*1024 );
   m_maxFileSize->setMinimum( 0 );
   m_maxFileSize->setValue( maxsize );
   m_maxFileSize->setWidth( 55 );
   label->setBuddy( m_maxFileSize );
   m_maxFileSize->valueChanged().connect( this, &SpecFileQueryWidget::basePathChanged );
-  
-  label = new WLabel( "MB", maxFileSizeDiv );
-  label->setMargin( 6, Wt::Right );
-  label->setMargin( 4, Wt::Bottom );
+
+  label = maxFileSizeDiv->addNew<WLabel>( "MB" );
+  label->setMargin( 6, Wt::Side::Right );
+  label->setMargin( 4, Wt::Side::Bottom );
   label->setBuddy( m_maxFileSize );
 
-  item = m_optionsMenu->addWidget( maxFileSizeDiv );
+  item = m_optionsMenu->addWidget( maxFileSizeDiv_owner.release() );
   tooltip = "Maximum size of file to attempt to parse as a spectrum file.";
-  HelpSystem::attachToolTipOn( item, tooltip, instantToolTip, HelpSystem::ToolTipPosition::Left );
+  HelpSystem::attachToolTipOn( item, tooltip, instantToolTip );
   
   item = m_optionsMenu->addMenuItem( "pre-filter by extension" );
   item->setCheckable( true );
   tooltip = "Eliminates common file types (ex. zip, doc, avi, etc) from search to speed results up.";
-  HelpSystem::attachToolTipOn( item, tooltip, instantToolTip, HelpSystem::ToolTipPosition::Left );
+  HelpSystem::attachToolTipOn( item, tooltip, instantToolTip );
   m_filterByExtension = item->checkBox();
   if( !m_filterByExtension ) //shouldnt ever happen
   {
-    m_filterByExtension = new WCheckBox( "pre-filter by extension" );
-    item->addWidget( m_filterByExtension );
+    auto cb = std::make_unique<WCheckBox>( "pre-filter by extension" );
+    m_filterByExtension = cb.get();
+    item->addWidget( std::unique_ptr<Wt::WWidget>(cb.release()) );
   }
   
   m_filterByExtension->setChecked( dofilter );
@@ -1958,12 +1992,13 @@ void SpecFileQueryWidget::init()
   item = m_optionsMenu->addMenuItem( "filter duplicate files" );
   item->setCheckable( true );
   tooltip = "Filters duplicate spectrum files through use of a hash of spectral and meta-information.";
-  HelpSystem::attachToolTipOn( item, tooltip, instantToolTip, HelpSystem::ToolTipPosition::Left );
+  HelpSystem::attachToolTipOn( item, tooltip, instantToolTip );
   m_filterUnique = item->checkBox();
   if( !m_filterUnique ) //shouldnt ever happen
   {
-    m_filterUnique = new WCheckBox( "filter duplicate files" );
-    item->addWidget( m_filterUnique );
+    auto cb2 = std::make_unique<WCheckBox>( "filter duplicate files" );
+    m_filterUnique = cb2.get();
+    item->addWidget( std::unique_ptr<Wt::WWidget>(cb2.release()) );
   }
   
   m_filterUnique->setChecked( dofilter );
@@ -1971,19 +2006,20 @@ void SpecFileQueryWidget::init()
   m_filterUnique->unChecked().connect( this, &SpecFileQueryWidget::setResultsStale );
   
   
-  linelayout->addWidget( new WContainerWidget(), 0, linelayout->columnCount() );
+  linelayout->addWidget( std::make_unique<WContainerWidget>(), 0, linelayout->columnCount() );
   linelayout->setColumnStretch( linelayout->columnCount()-1, 6 );
   
   
   item = m_optionsMenu->addMenuItem( "cache parse result" );
   item->setCheckable( true );
   tooltip = "Allows caching spectrum file parsing results for much faster subsequent searches of the same directory if you change search criteria.";
-  HelpSystem::attachToolTipOn( item, tooltip, instantToolTip, HelpSystem::ToolTipPosition::Left );
+  HelpSystem::attachToolTipOn( item, tooltip, instantToolTip );
   m_cacheParseResults = item->checkBox();
   if( !m_cacheParseResults ) //shouldnt ever happen
   {
-    m_cacheParseResults = new WCheckBox( "Cache parse result" );
-    item->addWidget( m_cacheParseResults );
+    auto cb3 = std::make_unique<WCheckBox>( "Cache parse result" );
+    m_cacheParseResults = cb3.get();
+    item->addWidget( std::unique_ptr<Wt::WWidget>(cb3.release()) );
   }
   
   m_cacheParseResults->setChecked( docache );
@@ -1996,12 +2032,13 @@ void SpecFileQueryWidget::init()
   item->setCheckable( true );
   tooltip = "Saves the results of parse caching to a file in the directory selected to be searched."
             " This allows the caching to persist across usages of this tool and InterSpec.";
-  HelpSystem::attachToolTipOn( item, tooltip, instantToolTip, HelpSystem::ToolTipPosition::Left );
+  HelpSystem::attachToolTipOn( item, tooltip, instantToolTip );
   m_persistCacheResults = item->checkBox();
   if( !m_persistCacheResults ) //shouldnt ever happen
   {
-    m_persistCacheResults = new WCheckBox( "Cache parse result" );
-    item->addWidget( m_persistCacheResults );
+    auto cb4 = std::make_unique<WCheckBox>( "Cache parse result" );
+    m_persistCacheResults = cb4.get();
+    item->addWidget( std::unique_ptr<Wt::WWidget>(cb4.release()) );
   }
   
   m_persistCacheResults->setChecked( false );
@@ -2010,11 +2047,11 @@ void SpecFileQueryWidget::init()
 
 
   // FARM Options menu item
-  auto farmItem = m_optionsMenu->addMenuItem( WString::tr("sfqw-farm-options") );
-  farmItem->triggered().connect( std::bind( [this]()
+  PopupDivMenuItem *farmItem = m_optionsMenu->addMenuItem( WString::tr("sfqw-farm-options") );
+  farmItem->triggered().connect( this, [this]()
   {
-    FarmOptionsWindow *window = new FarmOptionsWindow( m_viewer );
-    window->optionsChanged().connect( std::bind( [this]( const Farm::FarmOptions & )
+    FarmOptionsWindow *window = AuxWindow::make<FarmOptionsWindow>( m_viewer );
+    window->optionsChanged().connect( this, [this]( const Farm::FarmOptions & )
     {
       // FARM options changed - stop and discard all caches so they are recreated
       // with the new options (basePathChanged loads options from UserPreferences)
@@ -2025,55 +2062,57 @@ void SpecFileQueryWidget::init()
       }
       m_path_caches.clear();
       basePathChanged();
-    }, std::placeholders::_1 ) );
+    } );
+    window->finished().connect( [window](){ AuxWindow::deleteAuxWindow( window ); } );
     window->show();
-    window->finished().connect( std::bind( [window](){ delete window; } ) );
-  }) );
+  } );
 
 
-  m_cancelUpdate = new WPushButton( WString::tr("Cancel") );
+  m_cancelUpdate = linelayout->addWidget( std::make_unique<WPushButton>( WString::tr("Cancel") ), 0, linelayout->columnCount() );
   m_cancelUpdate->setHidden( true );
-  linelayout->addWidget( m_cancelUpdate, 0, linelayout->columnCount() );
   m_cancelUpdate->clicked().connect( this, &SpecFileQueryWidget::cancelUpdate );
-  
-  m_update = new WPushButton( WString::tr("sfqw-update") );
+
+  m_update = linelayout->addWidget( std::make_unique<WPushButton>( WString::tr("sfqw-update") ), 0, linelayout->columnCount() );
   m_update->clicked().connect(
   "function(){"
-    "var result = $('#" + m_conditions->id() + "').queryBuilder('getRules',{ allow_invalid: true });"
-    "var resultjson = (!$.isEmptyObject(result)) ? JSON.stringify(result, null, 2) : 'empty';"
+    "var el = document.getElementById('" + m_conditions->id() + "');"
+    "var qb = el._queryBuilder;"
+    "var result = qb.getRules({ allow_invalid: true });"
+    "var resultjson = (result && Object.keys(result).length > 0) ? JSON.stringify(result, null, 2) : 'empty';"
     "Wt.emit('" + id() + "', 'fileSearchRequested', resultjson);"
   "}" );
-  
-  m_queryChanged.connect( boost::bind( &SpecFileQueryWidget::queryChangedCallback, this, _1 ) );
-  m_searchRequested.connect( boost::bind( &SpecFileQueryWidget::searchRequestedCallback, this, _1 ) );
-  
+
+  m_queryChanged.connect( this, [this]( std::string a1 ){ queryChangedCallback( a1 ); } );
+  m_searchRequested.connect( this, [this]( std::string a1 ){ searchRequestedCallback( a1 ); } );
+
   m_update->disable();
-  linelayout->addWidget( m_update, 0, linelayout->columnCount() );
   
-  layout->addWidget( line, 2, 0 );
-  
-  m_resultview = new RowStretchTreeView();
+  layout->addWidget( std::move(line_owner), 2, 0 );
+
+  m_resultview = layout->addWidget( std::make_unique<RowStretchTreeView>(), 3, 0 );
   m_resultview->addStyleClass( "SpecFileQueryResults" );
   m_resultview->setRootIsDecorated( false ); //makes the tree look like a table! :)
   m_resultview->setAlternatingRowColors( true );
-  m_resultview->setColumnWidth( 0, WLength(20,WLength::FontEx) );
-  int HoverColumn = SpecFileQuery::FramUIsotopics;
-  m_framPopup = new FRAMPopupBox();
-  m_resultview->setItemDelegateForColumn(
-                                  HoverColumn,
-                                  new FRAMPopupDelegate(*m_framPopup, HoverColumn)
-                                      );
-  layout->addWidget( m_resultview, 3, 0 );
+  m_resultview->setColumnWidth( 0, WLength(20,WLength::Unit::FontEx) );
+
+  // Hovering over the FRAM U isotopics column shows a popup table of the full FRAM results.
+  //  The popup is a global (WPopupWidget) widget, so we own it as a non-layout child.
+  const int framHoverColumn = SpecFileQuery::FramUIsotopics;
+  m_framPopup = addChild( std::make_unique<FRAMPopupBox>() );
+  m_resultview->setItemDelegateForColumn( framHoverColumn,
+                                          std::make_shared<FRAMPopupDelegate>( m_framPopup, framHoverColumn ) );
   layout->setRowStretch( 3, 5 );
 
   vector<string> collnames;
   for( const auto &filter : m_eventXmlFilters )
     collnames.push_back( filter.m_label );
   
-  m_resultmodel = new ResultTableModel( this );
-  m_resultmodel->setEventXmlColumns( collnames );
-  
-  m_resultview->setModel( m_resultmodel );
+  {
+    auto modelOwner = std::make_unique<ResultTableModel>();
+    m_resultmodel = modelOwner.get();
+    m_resultmodel->setEventXmlColumns( collnames );
+    m_resultview->setModel( std::shared_ptr<WAbstractItemModel>( std::move(modelOwner) ) );
+  }
   m_resultview->setColumnHidden( DetectorName, true );
   m_resultview->setColumnHidden( Remark, true );
   m_resultview->setColumnHidden( LocationName, true );
@@ -2087,57 +2126,61 @@ void SpecFileQueryWidget::init()
   }
   
   m_resultview->selectionChanged().connect( this, &SpecFileQueryWidget::selectionChanged );
-  m_resultview->setSelectionBehavior( Wt::SelectRows );
-  m_resultview->setSelectionMode( Wt::SingleSelection );
-  line = new WContainerWidget();
-  linelayout = new WGridLayout( line );
-  layout->addWidget( line, 4, 0 );
-  
-  m_numberFiles = new WText( "Select path to search" );
-  linelayout->addWidget( m_numberFiles, 0, 0 );
-  
-  m_numberResults = new WText();
-  linelayout->addWidget( m_numberResults, 0, 1 );
-  
-  linelayout->setColumnStretch( 0, 1 );
-  linelayout->setColumnStretch( 1, 2 );
-  
-  ResultCsvResource *csvresource = new ResultCsvResource( m_resultmodel, this );
-  
+  m_resultview->setSelectionBehavior( Wt::SelectionBehavior::Rows );
+  m_resultview->setSelectionMode( Wt::SelectionMode::Single );
+
+  {
+    auto line4_owner = std::make_unique<WContainerWidget>();
+    WContainerWidget *line4 = line4_owner.get();
+    WGridLayout *linelayout4 = line4->setLayout( std::make_unique<WGridLayout>() );
+
+    m_numberFiles = linelayout4->addWidget( std::make_unique<WText>( "Select path to search" ), 0, 0 );
+    m_numberResults = linelayout4->addWidget( std::make_unique<WText>(), 0, 1 );
+
+    linelayout4->setColumnStretch( 0, 1 );
+    linelayout4->setColumnStretch( 1, 2 );
+
+    auto csvresource = std::make_shared<ResultCsvResource>( m_resultmodel, this );
+
 #if( BUILD_AS_OSX_APP || IOS )
-  m_csv = new WAnchor( WLink(csvresource) );
-  m_csv->setTarget( Wt::TargetNewWindow );
+    {
+      WLink lnk( std::static_pointer_cast<WResource>(csvresource) );
+      lnk.setTarget( LinkTarget::NewWindow );
+      m_csv = linelayout4->addWidget( std::make_unique<WAnchor>( lnk ), 0, linelayout4->columnCount(), AlignmentFlag::Bottom );
+    }
 #else
-  m_csv = new WPushButton();
-  m_csv->setIcon( "InterSpec_resources/images/download_small.svg" );
-  m_csv->setLink( WLink(csvresource) );
-  m_csv->setLinkTarget( Wt::TargetNewWindow );
+    {
+      auto csvBtn = std::make_unique<WPushButton>();
+      csvBtn->setIcon( "InterSpec_resources/images/download_small.svg" );
+      WLink lnk( std::static_pointer_cast<WResource>(csvresource) );
+      lnk.setTarget( LinkTarget::NewWindow );
+      csvBtn->setLink( lnk );
+      m_csv = linelayout4->addWidget( std::move(csvBtn), 0, linelayout4->columnCount(), AlignmentFlag::Bottom );
+    }
 #endif
-  
-  m_csv->setText( "CSV" );
-  m_csv->setStyleClass( "LinkBtn" );
-  m_csv->disable();
-  
-  m_loadSelectedFile = new WPushButton( WString::tr("sfqw-load-selected") );
-  linelayout->addWidget( m_loadSelectedFile, 0, linelayout->columnCount(), AlignRight );
-  m_loadSelectedFile->clicked().connect( this, &SpecFileQueryWidget::loadSelected );
-  m_loadSelectedFile->disable();
+
+    m_csv->setText( "CSV" );
+    m_csv->setStyleClass( "LinkBtn" );
+    m_csv->disable();
+
+    m_loadSelectedFile = linelayout4->addWidget( std::make_unique<WPushButton>( WString::tr("sfqw-load-selected") ), 0, linelayout4->columnCount(), AlignmentFlag::Right );
+    m_loadSelectedFile->clicked().connect( this, &SpecFileQueryWidget::loadSelected );
+    m_loadSelectedFile->disable();
 
 #if( BUILD_AS_ELECTRON_APP || BUILD_AS_OSX_APP || BUILD_AS_LOCAL_SERVER || BUILD_AS_WX_WIDGETS_APP )
 #if( __APPLE__ )
-  const char *show_msg = "Show in Finder...";
+    const char *show_msg = "Show in Finder...";
 #else
-  const char *show_msg = "Show in Explorer...";
+    const char *show_msg = "Show in Explorer...";
 #endif
-  m_openSelectedDir = new WPushButton( show_msg );
-  m_openSelectedDir->setToolTip( "Opens the directory containing the file in your operating systems file explorer." );
-  linelayout->addWidget( m_openSelectedDir, 0, linelayout->columnCount(), AlignRight );
-  m_openSelectedDir->clicked().connect( this, &SpecFileQueryWidget::openSelectedFilesParentDir );
-  m_openSelectedDir->disable();
+    m_openSelectedDir = linelayout4->addWidget( std::make_unique<WPushButton>( show_msg ), 0, linelayout4->columnCount(), AlignmentFlag::Right );
+    m_openSelectedDir->setToolTip( "Opens the directory containing the file in your operating systems file explorer." );
+    m_openSelectedDir->clicked().connect( this, &SpecFileQueryWidget::openSelectedFilesParentDir );
+    m_openSelectedDir->disable();
 #endif
 
-  
-  linelayout->addWidget( m_csv, 0, linelayout->columnCount(), AlignBottom );
+    layout->addWidget( std::move(line4_owner), 4, 0 );
+  }
   
   const string init_js_call = "Wt.WT.FileQueryInit('" + m_conditions->id() + "','" + id() + "', " + addfilters + ");";
   
@@ -2419,37 +2462,44 @@ void SpecFileQueryWidget::setResultsStale()
   
   if( m_resultmodel->rowCount() )
     m_resultmodel->setResult( std::shared_ptr< vector< vector<string> > >() );
-    //m_resultmodel->removeRows( 0, m_resultmodel->rowCount() );
-  
+  m_resultmodel->setbasePath( "" );
+
   m_resultview->disable();
   m_csv->disable();
   
   m_optionsBtn->enable();
   m_optionsMenu->enable();
-  
+
+#if( BUILD_AS_ELECTRON_APP || BUILD_AS_OSX_APP || BUILD_AS_LOCAL_SERVER || BUILD_AS_WX_WIDGETS_APP )
   if( m_openSelectedDir )
     m_openSelectedDir->disable();
-  
+#endif
+
   if( m_loadSelectedFile )
     m_loadSelectedFile->disable();
   
   //Validate logic, and give hint if something wrong, or else
   bool queryvalid = true;
+  bool queryEmpty = false;
   string errormsg;
   try
   {
-    queryFromJson( m_queryJson, m_eventXmlFilters );
+    const SpecFileQuery::SpecLogicTest test = queryFromJson( m_queryJson, m_eventXmlFilters );
+    queryEmpty = test.summary().empty();
   }catch( std::exception &e )
   {
     errormsg = e.what();
     queryvalid = false;
   }
-  
+
   if( queryvalid )
   {
     m_numberResults->removeStyleClass( "SpecFileQueryErrorTxt" );
     m_update->enable();
-    m_numberResults->setText( "Tap Update to refresh results" );
+    if( queryEmpty )
+      m_numberResults->setText( "No filter conditions - will match all files" );
+    else
+      m_numberResults->setText( "Tap Update to refresh results" );
   }else
   {
     m_numberResults->setText( errormsg );
@@ -2516,6 +2566,42 @@ void SpecFileQueryWidget::newMacOsPathSelected( std::string path )
   basePathChanged();
 }//void newMacOsPathSelected()
 #endif
+
+
+namespace
+{
+  /** Creates the file-info cache for `basepath`, with the users FARM options and GADRAS DRF search
+   paths.  Must be called on the session thread, since it reads user preferences; the returned cache
+   is then safe to use from worker threads.
+   */
+  std::shared_ptr<SpecFileQueryDbCache> create_file_query_cache( const bool use_db_caching,
+                                                    const std::string &basepath,
+                                                    const std::vector<EventXmlFilterInfo> &xmlfilters,
+                                                    InterSpec *viewer )
+  {
+    Farm::FarmOptions farm_opts;
+    try
+    {
+      const std::string farm_json = UserPreferences::preferenceValue<std::string>( "FarmOptions", viewer );
+      farm_opts = Farm::FarmOptions::fromJson(farm_json);
+    }catch( ... )
+    {
+      // Not a problem - user hasnt set these options
+    }
+
+    std::string gadras_drf_paths;
+    try
+    {
+      gadras_drf_paths = DrfSelect::gadrasDrfSearchPaths( viewer );
+    }catch( std::exception &e )
+    {
+      cerr << "Failed to get GADRAS DRF search paths: " << e.what() << endl;
+    }
+
+    return std::make_shared<SpecFileQueryDbCache>( use_db_caching, basepath, xmlfilters,
+                                                   gadras_drf_paths, farm_opts );
+  }//create_file_query_cache(...)
+}//namespace
 
 
 void SpecFileQueryWidget::basePathChanged()
@@ -2607,22 +2693,7 @@ void SpecFileQueryWidget::basePathChanged()
   if( map_iter != end(m_path_caches) )
     database = map_iter->second;
   if( !database )
-  {
-    Farm::FarmOptions farm_opts;
-    try
-    {
-      const std::string farm_json = UserPreferences::preferenceValue<std::string>( "FarmOptions", m_viewer );
-      farm_opts = Farm::FarmOptions::fromJson(farm_json);
-    }catch( ... )
-    {
-      // Not a problem - user hasnt set these options
-    }
-
-    database = m_path_caches[basepath] = make_shared<SpecFileQueryDbCache>( cache_in_db, basepath,
-                                                                m_eventXmlFilters,
-                                                                           m_viewer->materialDataBase(),
-                                                                           farm_opts );
-  }
+    database = m_path_caches[basepath] = create_file_query_cache( cache_in_db, basepath, m_eventXmlFilters, m_viewer );
 
   if( cache_in_db )
   {
@@ -2640,10 +2711,12 @@ void SpecFileQueryWidget::basePathChanged()
   {
     m_numberFiles->setText( "Updating # of files" );
     const size_t maxsize_mb = static_cast<size_t>(maxsize*1024*1024);
-    server->ioService().boost::asio::io_service::post( boost::bind( &SpecFileQueryWidget::updateNumberFiles,
-                                           basepath, recursive, filter, maxsize_mb,
-                                           this, wApp->sessionId(), m_widgetDeleted,
-                                           database ) );
+    boost::asio::post( server->ioService(), [basepath, recursive, filter, maxsize_mb,
+        queryWidget = this, sessionId = wApp->sessionId(), widgetDeleted = m_widgetDeleted,
+        database](){
+      SpecFileQueryWidget::updateNumberFiles( basepath, recursive, filter, maxsize_mb,
+          queryWidget, sessionId, widgetDeleted, database );
+    } );
   }else
   {
     cerr << "SpecFileQueryWidget::basePathChanged()\n\tWarning: couldnt get WServer to post to - not good" << endl << endl;
@@ -2754,8 +2827,9 @@ void SpecFileQueryWidget::updateNumberFiles( const string srcdir,
           {
             updatetime = nowtime;
             if( !(*widgetdeleted) )
-              WServer::instance()->post( sessionid, boost::bind( &SpecFileQueryWidget::updateNumberFilesInGui,
-                nfiles, false, srcdir, recursive, extfilter, querywidget, widgetdeleted ) );
+              WServer::instance()->post( sessionid, [nfiles, srcdir, recursive, extfilter, querywidget, widgetdeleted](){
+                SpecFileQueryWidget::updateNumberFilesInGui( nfiles, false, srcdir, recursive, extfilter, querywidget, widgetdeleted );
+              } );
             else
               return;
           }
@@ -2772,8 +2846,9 @@ void SpecFileQueryWidget::updateNumberFiles( const string srcdir,
     }//while( diriter != dirend )
 
     if( !(*widgetdeleted) )
-      WServer::instance()->post( sessionid, boost::bind( &SpecFileQueryWidget::updateNumberFilesInGui,
-        nfiles, true, srcdir, recursive, extfilter, querywidget, widgetdeleted ) );
+      WServer::instance()->post( sessionid, [nfiles, srcdir, recursive, extfilter, querywidget, widgetdeleted](){
+        SpecFileQueryWidget::updateNumberFilesInGui( nfiles, true, srcdir, recursive, extfilter, querywidget, widgetdeleted );
+      } );
 #else
     if( recursive )
       files = SpecUtils::recursive_ls( srcdir, filterfcn, (void *)&maxsize );
@@ -2783,8 +2858,9 @@ void SpecFileQueryWidget::updateNumberFiles( const string srcdir,
     const size_t nfiles = files.size();
 
     if( !(*widgetdeleted) )
-      WServer::instance()->post( sessionid, boost::bind( &SpecFileQueryWidget::updateNumberFilesInGui,
-        nfiles, true, srcdir, recursive, extfilter, querywidget, widgetdeleted ) );
+      WServer::instance()->post( sessionid, [nfiles, srcdir, recursive, extfilter, querywidget, widgetdeleted](){
+        SpecFileQueryWidget::updateNumberFilesInGui( nfiles, true, srcdir, recursive, extfilter, querywidget, widgetdeleted );
+      } );
 
 #endif
   } catch( std::exception &e )
@@ -2792,8 +2868,9 @@ void SpecFileQueryWidget::updateNumberFiles( const string srcdir,
     std::cerr << "Error in updateNumberFiles; unexpected exception: " << e.what() << std::endl;
 
     if( !(*widgetdeleted) )
-      WServer::instance()->post( sessionid, boost::bind( &SpecFileQueryWidget::updateNumberFilesInGui,
-        0, true, srcdir, recursive, extfilter, querywidget, widgetdeleted ) );
+      WServer::instance()->post( sessionid, [srcdir, recursive, extfilter, querywidget, widgetdeleted](){
+        SpecFileQueryWidget::updateNumberFilesInGui( 0, true, srcdir, recursive, extfilter, querywidget, widgetdeleted );
+      } );
     return;
   }
 
@@ -2871,33 +2948,41 @@ SpecFileQuery::SpecLogicTest SpecFileQueryWidget::queryFromJson( const std::stri
                 const std::vector<EventXmlFilterInfo> &eventXml )
 {
   SpecFileQuery::SpecLogicTest test;
-  
+
+  // An empty query (no conditions) is valid - it matches all files.
+  // m_queryJson is empty on initial widget construction; the JS layer sends the
+  // literal string "empty" if QueryBuilder ever returns an empty object (in
+  // practice unreachable, but handled defensively).
+  if( queryJson.empty() || SpecUtils::istarts_with(queryJson, "empty") )
+    return test;
+
   try
   {
-    if( SpecUtils::istarts_with(queryJson, "empty") )
-      throw runtime_error( "<p>Unable to translate query into test logic.</p>"
-                            "<p>Please take a screenshot of query and send to "
-                            "<a href=\"mailto:interspec@sandia.gov\" target=\"_blank\">interspec@sandia.gov</a></p>" );
-  
     Json::Object q;
     Wt::Json::parse( queryJson, q );
-  
-    const auto &valid = q.get("valid");
-  
-    if( valid.isNull() )
-      throw std::runtime_error( "Query logic is not formated as expected." );
-  
-    if( !valid )
-      throw std::runtime_error( "Query is currently not valid, please fix errors." );
-  
+
     const Json::Value &baseCond = q.get( "condition" );
     const Json::Array &baseRules = q.get( "rules" );
-  
-    if( baseCond.isNull() || baseRules==Json::Array::Empty ) //shouldnt ever happen
-      throw std::runtime_error( "Error converting query to search logic: case condition or rules not avaialble" );
-  
+
+    // No rules => match all files (return default-constructed empty test).
+    // QueryBuilder marks an empty rule set as valid:false, so this check must
+    // come before the valid:false check below.
+    if( baseRules == Json::Array::Empty )
+      return test;
+
+    const Json::Value &valid = q.get("valid");
+
+    if( valid.isNull() )
+      throw std::runtime_error( "Query logic is not formated as expected." );
+
+    if( !valid )
+      throw std::runtime_error( "Query is currently not valid, please fix errors." );
+
+    if( baseCond.isNull() ) //shouldnt happen when rules are present
+      throw std::runtime_error( "Error converting query to search logic: condition not available" );
+
     add_logic( test, baseCond, baseRules, eventXml );
-  
+
     test.isvalid();  //throws exception giving description of issue
   }catch( Wt::Json::ParseError &e )
   {
@@ -2906,7 +2991,7 @@ SpecFileQuery::SpecLogicTest SpecFileQueryWidget::queryFromJson( const std::stri
   {
     throw;
   }//try /catch
-  
+
   return test;
 }//SpecFileQuery::SpecLogicTest SpecFileQueryWidget::queryFromJson( const std::string &json )
 
@@ -2941,7 +3026,7 @@ void SpecFileQueryWidget::searchRequestedCallback( const std::string &queryJson 
     // Then set 'readonly' flag to true
     //$('#builder').queryBuilder('setRules', rule);
     //  but for right now we'll just take the heavyhanded approach and manually siable all the widget.
-    doJavaScript( "$('#" + m_conditions->id() + "').find('select, input, button, .btn').prop('disabled',true).addClass('Wt-disabled');" );
+    doJavaScript( "document.getElementById('" + m_conditions->id() + "').querySelectorAll('select, input, button, .btn').forEach(function(e){e.disabled=true;e.classList.add('Wt-disabled');});" );
     
     m_csv->disable();
     m_optionsBtn->disable();
@@ -2950,7 +3035,8 @@ void SpecFileQueryWidget::searchRequestedCallback( const std::string &queryJson 
     m_numberResults->setText( "Updating results" );
     if( m_resultmodel->rowCount() )
       m_resultmodel->setResult( nullptr );
-    
+    m_resultmodel->setbasePath( basepath );
+
     unsigned long options = 0x0;
     if( recursive )
       options |= SearchRecursive;
@@ -2965,25 +3051,14 @@ void SpecFileQueryWidget::searchRequestedCallback( const std::string &queryJson 
       database = map_iter->second;
     
     if( !database )
-    {
-      Farm::FarmOptions farm_opts;
-      try
-      {
-        const std::string farm_json = UserPreferences::preferenceValue<std::string>( "FarmOptions", m_viewer );
-        farm_opts = Farm::FarmOptions::fromJson(farm_json);
-      }catch( ... )
-      {
-        // Not a problem - user hasnt set these options
-      }
-
-      database = std::make_shared<SpecFileQueryDbCache>( false, basepath, m_eventXmlFilters, m_viewer->materialDataBase(), farm_opts );
-    }
+      database = create_file_query_cache( false, basepath, m_eventXmlFilters, m_viewer );
 
     m_stopUpdate->store( false );
-    WServer::instance()->ioService().boost::asio::io_service::post(
-                                          boost::bind( &SpecFileQueryWidget::doSearch, this, basepath, options,
-                                                      maxsize, test, wApp->sessionId(), database, m_stopUpdate,
-                                                      m_widgetDeleted ) );
+    boost::asio::post( WServer::instance()->ioService(),
+        [this, basepath, options, maxsize, test, sessionId = wApp->sessionId(),
+         database, stopUpdate = m_stopUpdate, widgetDeleted = m_widgetDeleted](){
+          doSearch( basepath, options, maxsize, test, sessionId, database, stopUpdate, widgetDeleted );
+        } );
   }catch( std::runtime_error &e )
   {
     passMessage( "Current query is invalid: " + string(e.what()), WarningWidget::WarningMsgHigh );
@@ -3011,7 +3086,7 @@ void SpecFileQueryWidget::finishUpdate( std::shared_ptr< std::vector< std::vecto
   m_csv->enable();
   m_optionsBtn->enable();
   m_optionsMenu->enable();
-  doJavaScript( "$('#" + m_conditions->id() + "').find('select, input, button, .btn').prop('disabled',false).removeClass('Wt-disabled');" );
+  doJavaScript( "document.getElementById('" + m_conditions->id() + "').querySelectorAll('select, input, button, .btn').forEach(function(e){e.disabled=false;e.classList.remove('Wt-disabled');});" );
   
   if( wasCanceled )
   {
@@ -3021,7 +3096,7 @@ void SpecFileQueryWidget::finishUpdate( std::shared_ptr< std::vector< std::vecto
     return;
   }
   
-  m_resultmodel->setHeaderData( 0, Horizontal, boost::any(WString(description)), Wt::UserRole );
+  m_resultmodel->setHeaderData( 0, Orientation::Horizontal, Wt::cpp17::any(WString(description)), Wt::ItemDataRole::User );
   //m_resultmodel->setResult( result );
   m_resultmodel->appendResults( result );
   
@@ -3126,11 +3201,9 @@ void SpecFileQueryWidget::doSearch( const std::string basedir,
   stringstream description;
   const chrono::system_clock::time_point utctime = chrono::system_clock::now();
   
-  int offset = 0;
   if( wApp )
   {
-    const int offset = wApp->environment().timeZoneOffset();
-    const chrono::system_clock::time_point localtime = utctime + std::chrono::seconds(60*offset);
+    const chrono::system_clock::time_point localtime = utctime + wApp->environment().timeZoneOffset();
     
     description << "Search performed at " << SpecUtils::to_extended_iso_string(std::chrono::time_point_cast<std::chrono::microseconds>(localtime) )
     << " local (" << SpecUtils::to_extended_iso_string(std::chrono::time_point_cast<std::chrono::microseconds>(utctime) )
@@ -3182,8 +3255,9 @@ void SpecFileQueryWidget::doSearch( const std::string basedir,
     if( stopUpdate->load() )
       throw std::runtime_error( "" );
     
-    WServer::instance()->post( sessionid, boost::bind(&SpecFileQueryWidget::updateSearchStatus,
-                                                      this, 0, 0, "", result, widgetDeleted ) );
+    WServer::instance()->post( sessionid, [this, result, widgetDeleted](){
+      updateSearchStatus( 0, 0, "", result, widgetDeleted );
+    } );
 #else
     ls_fcn_t lsfcn = &SpecUtils::recursive_ls;
     if( !recursive )
@@ -3197,8 +3271,9 @@ void SpecFileQueryWidget::doSearch( const std::string basedir,
     if( stopUpdate->load() )
       throw std::runtime_error( "" );
     
-    WServer::instance()->post( sessionid, boost::bind(&SpecFileQueryWidget::updateSearchStatus,
-                                                      this, nfiles, 0, "", result, widgetDeleted ) );
+    WServer::instance()->post( sessionid, [this, nfiles, result, widgetDeleted](){
+      updateSearchStatus( nfiles, 0, "", result, widgetDeleted );
+    } );
 #endif //USE_DIRECTORY_ITERATOR_METHOD
     
     int nupdates_sent = 0;
@@ -3303,8 +3378,9 @@ void SpecFileQueryWidget::doSearch( const std::string basedir,
             num_files_pass += result->size();
             
             std::unique_lock<std::mutex> lock( result_mutex );
-            WServer::instance()->post( sessionid, boost::bind(&SpecFileQueryWidget::updateSearchStatus,
-                                                              this, 0, ncheckssubmitted, "", result, widgetDeleted ) );
+            WServer::instance()->post( sessionid, [this, ncheckssubmitted, result, widgetDeleted](){
+              updateSearchStatus( 0, ncheckssubmitted, "", result, widgetDeleted );
+            } );
             result = std::make_shared< vector<vector<string> > >();
             lastupdate = now;
           }
@@ -3346,9 +3422,9 @@ void SpecFileQueryWidget::doSearch( const std::string basedir,
       vector< vector<string> > testres( nfilethisone );
       
       for( int j = 0; j < nfilethisone; ++j )
-        pool.post( boost::bind( &testfile, boost::cref(files[i+j]), boost::ref(testres[j]),
-                                boost::cref(query), boost::ref(uniqueCheck), database,
-                                boost::cref(basedir) ) );
+        pool.post( [&file = files[i+j], &res = testres[j], &query, &uniqueCheck, database, &basedir](){
+          testfile( file, res, query, uniqueCheck, database, basedir );
+        } );
       pool.join();
       
       for( int j = 0; j < nfilethisone; ++j )
@@ -3360,8 +3436,9 @@ void SpecFileQueryWidget::doSearch( const std::string basedir,
       {
         ++nupdates_sent;
         num_files_pass += result->size();
-        WServer::instance()->post( sessionid, boost::bind(&SpecFileQueryWidget::updateSearchStatus,
-                                                          this, nfiles, i+nfilethisone, "", result, widgetDeleted ) );
+        WServer::instance()->post( sessionid, [this, nfiles, filesChecked = i+nfilethisone, result, widgetDeleted](){
+          updateSearchStatus( nfiles, filesChecked, "", result, widgetDeleted );
+        } );
         result = std::make_shared< vector<vector<string> > >();
         lastupdate = now;
       }
@@ -3370,7 +3447,14 @@ void SpecFileQueryWidget::doSearch( const std::string basedir,
   }catch( ... )
   {
     const double total_clock_time = (SpecUtils::get_wall_time() - starttime);
-    WServer::instance()->post( sessionid, boost::bind( &SpecFileQueryWidget::finishUpdate, this, result, description.str(), total_clock_time, true, widgetDeleted ) );
+    WServer::instance()->post( sessionid, [this, result, desc = description.str(), total_clock_time, widgetDeleted](){
+      finishUpdate( result, desc, total_clock_time, true, widgetDeleted );
+    } );
+
+    // Must not fall through into the completion path below: it posts a *second* finishUpdate (which
+    //  overwrites the "Search Canceled" message and commits partial results), and dereferences
+    //  `result`, which is still null if we threw before it was first assigned.
+    return;
   }
   
   const double total_clock_time = (SpecUtils::get_wall_time() - starttime);
@@ -3385,7 +3469,9 @@ void SpecFileQueryWidget::doSearch( const std::string basedir,
   //      finishUpdate().  But I guess life will go on for now (I dont think this
   //      will actually happen because although its not gaurnteed in the future,
   //      the underlying boost::asio scedules jobs serially - I think).
-  WServer::instance()->post( sessionid, boost::bind( &SpecFileQueryWidget::finishUpdate, this, result, description.str(), total_clock_time,  false, widgetDeleted ) );
+  WServer::instance()->post( sessionid, [this, result, desc = description.str(), total_clock_time, widgetDeleted](){
+    finishUpdate( result, desc, total_clock_time, false, widgetDeleted );
+  } );
 }//doSearch(...)
   
 
@@ -3398,8 +3484,8 @@ void SpecFileQueryWidget::selectionChanged()
   const bool sel = (m_resultview->selectedIndexes().size() == 1);
   if( m_loadSelectedFile )
     m_loadSelectedFile->setEnabled( sel );
-  
-#if( BUILD_AS_ELECTRON_APP || BUILD_AS_OSX_APP || BUILD_AS_LOCAL_SERVER )
+
+#if( BUILD_AS_ELECTRON_APP || BUILD_AS_OSX_APP || BUILD_AS_LOCAL_SERVER || BUILD_AS_WX_WIDGETS_APP )
   if( m_openSelectedDir )
     m_openSelectedDir->setEnabled( sel );
 #endif
@@ -3419,7 +3505,7 @@ void SpecFileQueryWidget::openSelectedFilesParentDir()
   const int row = selected.begin()->row();
   const WModelIndex fn_index = m_resultmodel->index( row, SpecFileQuery::Filename );
   // SpecFileQuery::Filename, with role=UserRole, returns full-path (DisplayRole returns just the name)
-  const boost::any fn_any = m_resultmodel->data( fn_index, Wt::UserRole );
+  const Wt::cpp17::any fn_any = m_resultmodel->data( fn_index, Wt::ItemDataRole::User );
   const std::string filepath = asString(fn_any).toUTF8();
   
   AppUtils::showFileInOsFileBrowser(filepath);
@@ -3438,7 +3524,7 @@ void SpecFileQueryWidget::loadSelected()
   
   const int row = selected.begin()->row();
   WModelIndex findex = m_resultmodel->index( row, SpecFileQuery::Filename );
-  boost::any fnany = m_resultmodel->data( findex, Wt::UserRole );
+  Wt::cpp17::any fnany = m_resultmodel->data( findex, Wt::ItemDataRole::User );
   const std::string filenameandy = asString(fnany).toUTF8();
   
   if( !SpecUtils::is_file(filenameandy) )

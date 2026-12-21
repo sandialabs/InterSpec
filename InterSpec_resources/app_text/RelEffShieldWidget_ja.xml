@@ -10,4 +10,6 @@
   <message id="resw-material-frame-label">材料</message>
   <message id="resw-generic-frame-label">汎用</message>
   <message id="resw-areal-density-placeholder">g/cm^2</message>
+  <message id="resw-bias-ad">ADバイアス</message>
+  <message id="resw-bias-ad-tt">チェックすると、この遮蔽のフィットされた面密度を0 g/cm&sup2;に向けて引き寄せる弱い事前分布を適用します。（多くの場合ほぼ縮退している）遮蔽/補正の共分散を安定させ、フィットとその不確かさバンドの挙動を改善します。この遮蔽が実際に相当量ある場合や、フィットがすでに安定しているように見える場合は、チェックを外したままにしてください。相対放射能「Auto」の物理モデルフィットでのみ使用されます。</message>
 </messages>

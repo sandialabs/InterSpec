@@ -27,10 +27,10 @@
 #include <vector>
 #include <functional>
 
-#include <Wt/WObject>
-#include <Wt/WSignal>
-#include <Wt/Dbo/ptr>
-#include <Wt/WCheckBox>
+#include <Wt/WObject.h>
+#include <Wt/WSignal.h>
+#include <Wt/Dbo/ptr.h>
+#include <Wt/WCheckBox.h>
 
 //#include <boost/scope_exit.hpp> //temporary for debug
 
@@ -41,6 +41,7 @@
 #include "SpecUtils/StringAlgo.h"
 
 #include "InterSpec/InterSpec.h"
+#include "InterSpec/PopupDiv.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/DataBaseUtils.h"
 #include "InterSpec/InterSpecUser.h"
@@ -93,8 +94,9 @@ namespace
     using rapidxml::internal::compare;
     typedef rapidxml::xml_attribute<char> XmlAttribute;
     
-    UserOption *option = new UserOption();
-    Wt::Dbo::ptr<UserOption> option_owner( option );
+    auto option = std::make_unique<UserOption>();
+    UserOption * const option_ptr = option.get();
+    Wt::Dbo::ptr<UserOption> option_owner = Wt::Dbo::ptr<UserOption>( std::move(option) );
     try
     {
       const XmlAttribute *name_att = pref->first_attribute( "name", 4 );
@@ -105,47 +107,47 @@ namespace
       const char *typestr = type_att->value();
       std::size_t typestrlen = type_att->value_size();
       
-      option->m_name = name_att->value();
-      
+      option_ptr->m_name = name_att->value();
+
       // Get rid of "_tablet" or "_phone"
-      auto pos = option->m_name.find( "_tablet" );
+      auto pos = option_ptr->m_name.find( "_tablet" );
       if( pos == string::npos )
-        pos = option->m_name.find( "_phone" );
+        pos = option_ptr->m_name.find( "_phone" );
       if( pos != string::npos )
-        option->m_name = option->m_name.substr(0, pos);
-      
+        option_ptr->m_name = option_ptr->m_name.substr(0, pos);
+
       const char *valuestr = pref->value();
-      
+
       // We'll let "String" type values be empty, but no other types.
       if( !valuestr && !compare(typestr, typestrlen, "String", 6, true) )
-        throw runtime_error( "Missing value for \"" + option->m_name + "\" in default preferences file" );
-      
+        throw runtime_error( "Missing value for \"" + option_ptr->m_name + "\" in default preferences file" );
+
       if( valuestr )
-        option->m_value = std::string( valuestr, valuestr + pref->value_size() );
-      
-      if( option->m_name.length() > UserOption::sm_max_name_str_len )
-        throw runtime_error( "Pref \"" + option->m_name + "\" name to long" );
-      if( option->m_value.length() > UserOption::sm_max_value_str_len )
-        throw runtime_error( "Pref \"" + option->m_name + "\" value to long" );
-      
+        option_ptr->m_value = std::string( valuestr, valuestr + pref->value_size() );
+
+      if( option_ptr->m_name.length() > UserOption::sm_max_name_str_len )
+        throw runtime_error( "Pref \"" + option_ptr->m_name + "\" name to long" );
+      if( option_ptr->m_value.length() > UserOption::sm_max_value_str_len )
+        throw runtime_error( "Pref \"" + option_ptr->m_name + "\" value to long" );
+
       if( compare( typestr, typestrlen, "String", 6, true) )
-        option->m_type = UserOption::String;
+        option_ptr->m_type = UserOption::String;
       else if( compare( typestr, typestrlen, "Decimal", 7, true) )
-        option->m_type = UserOption::Decimal;
+        option_ptr->m_type = UserOption::Decimal;
       else if( compare( typestr, typestrlen, "Integer", 7, true) )
-        option->m_type = UserOption::Integer;
+        option_ptr->m_type = UserOption::Integer;
       else if( compare( typestr, typestrlen, "Boolean", 7, true) )
       {
-        option->m_type = UserOption::Boolean;
-        if( option->m_value == "true" )
-          option->m_value = "1";
-        else if( option->m_value == "false" )
-          option->m_value = "0";
+        option_ptr->m_type = UserOption::Boolean;
+        if( option_ptr->m_value == "true" )
+          option_ptr->m_value = "1";
+        else if( option_ptr->m_value == "false" )
+          option_ptr->m_value = "0";
       }else
         throw runtime_error( "Invalid \"type\" (\"" + string(typestr) + "\") "
                             " for pref " + string(typestr) );
-      
-      check_string_gives_type( option->m_value, option->m_type, option->m_name );
+
+      check_string_gives_type( option_ptr->m_value, option_ptr->m_type, option_ptr->m_name );
     }catch( std::exception &e )
     {
       throw runtime_error( e.what() );
@@ -210,12 +212,12 @@ namespace
   /** The returned option will NOT be in the database. 
    Returned value will be valid, and will throw exception if invalid preference name.
    */
-  Wt::Dbo::ptr<UserOption> getDefaultUserPreference( const std::string &name, const int type )
+  Wt::Dbo::ptr<UserOption> getDefaultUserPreference( const std::string &name, const InterSpecDeviceType type )
   {
     const map<string,Wt::Dbo::ptr<UserOption>> prefs = defaultUserPreferences();
     
-    const bool isphone = ((type & InterSpecUser::PhoneDevice) != 0);
-    const bool istablet = ((type & InterSpecUser::TabletDevice) != 0);
+    const bool isphone = (type == InterSpecDeviceType::Phone);
+    const bool istablet = (type == InterSpecDeviceType::Tablet);
     
     if( isphone )
     {
@@ -252,13 +254,23 @@ namespace
 
 
 UserPreferences::UserPreferences( InterSpec *parent )
- : Wt::WObject( parent ),
+ : Wt::WObject(),
   m_interspec( parent ),
+  m_deviceType( InterSpecDeviceType::Desktop ),
   m_options{}
 {
   assert( m_interspec );
   if( !m_interspec )
     throw runtime_error( "UserPreferences got nullptr" );
+
+  // The device this session is on picks the defaults (e.g., "LlmSidePanelPct_phone") for preferences not
+  //  yet stored - not the device the user was made on, as a user's sessions may be on any device.  The same
+  //  precedence as `InterSpec` uses when making a user.
+  const InterSpecApp * const app = dynamic_cast<InterSpecApp *>( wApp );
+  if( app && app->isPhone() )
+    m_deviceType = InterSpecDeviceType::Phone;
+  else if( app && app->isTablet() )
+    m_deviceType = InterSpecDeviceType::Tablet;
   
   const Wt::Dbo::ptr<InterSpecUser> &user = m_interspec->user();
   std::shared_ptr<DataBaseUtils::DbSession> sql = m_interspec->sql();
@@ -291,7 +303,7 @@ UserPreferences::UserPreferences( InterSpec *parent )
     Dbo::ptr<UserOption> option = *iter;
     assert( option );
     
-    const string &name = option->m_name;
+    const string name = option->m_name;  //a copy, as `option` may be replaced below
     
     if( m_options.count(name) )
     {
@@ -310,7 +322,7 @@ UserPreferences::UserPreferences( InterSpec *parent )
       
       try
       {
-        option = getDefaultUserPreference( option->m_name,  user->deviceType() );
+        option = getDefaultUserPreference( name, m_deviceType );
       }catch( std::exception & )
       {
         cerr << "Failed to get a default preference value for '" << option->m_name
@@ -325,9 +337,8 @@ UserPreferences::UserPreferences( InterSpec *parent )
   
   if( m_options.empty() )
   {
-    auto app = dynamic_cast<InterSpecApp *>( wApp );
-    const bool isphone = app && app->isPhone();
-    const bool istablet = app && app->isTablet();
+    const bool isphone = (m_deviceType == InterSpecDeviceType::Phone);
+    const bool istablet = (m_deviceType == InterSpecDeviceType::Tablet);
     
     const map<string,Dbo::ptr<UserOption>> defopts = defaultUserPreferences();
     
@@ -344,7 +355,12 @@ UserPreferences::UserPreferences( InterSpec *parent )
       
       if( !isphone && (name.find("_phone") != string::npos) )
         continue;
-      
+
+      // A device-specific default (e.g., "Foo_phone") takes precedence over the generic one ("Foo"),
+      //  which, as the map is sorted, comes first - so skip the generic one when it applies.
+      if( (isphone && defopts.count(name + "_phone")) || (istablet && defopts.count(name + "_tablet")) )
+        continue;
+
       if( m_options.count(opt->m_name) )
         continue;
       
@@ -384,7 +400,7 @@ void UserPreferences::setPreferenceValueInternal( const std::string &name,
   const auto callback_pos = self->m_onBoolChangeSignals.find(name);
   if( (callback_pos != end(self->m_onBoolChangeSignals)) && callback_pos->second )
   {
-    Wt::Signals::signal<void(bool)> &signal = *callback_pos->second;
+    Wt::Signal<bool> &signal = *callback_pos->second;
     signal(value);
   }
 }//setPreferenceValueInternal(...)
@@ -408,7 +424,7 @@ void UserPreferences::setPreferenceValueInternal( const std::string &name,
   const auto callback_pos = self->m_onIntChangeSignals.find(name);
   if( (callback_pos != end(self->m_onIntChangeSignals)) && callback_pos->second )
   {
-    Wt::Signals::signal<void(int)> &signal = *callback_pos->second;
+    Wt::Signal<int> &signal = *callback_pos->second;
     signal(value);
   }
 }//void UserPreferences::setPreferenceValueInternal(int)
@@ -480,8 +496,8 @@ bool UserPreferences::setPreferenceValueWorker( const std::string &name,
       transaction.commit();
     }catch( std::exception &e )
     {
-      assert( 0 );
       std::cerr << "Caught exception setting preference value to database" << std::endl;
+      assert( 0 );
     }
     
     return true;
@@ -527,7 +543,7 @@ bool UserPreferences::setPreferenceValueWorker( const std::string &name,
     }//if( noptions > 1 )
   }else
   {
-    new_opt = getDefaultUserPreference( name, user->deviceType() );
+    new_opt = getDefaultUserPreference( name, self->m_deviceType );
     new_opt.modify()->m_user = user;
     new_opt.modify()->m_value = value_as_string;
     sql->session()->add( new_opt );
@@ -535,11 +551,14 @@ bool UserPreferences::setPreferenceValueWorker( const std::string &name,
     
   transaction.commit();
   
+  // So the next read uses this row, rather than adding another with the default value.
+  self->m_options[name] = new_opt;
+  
   return true;
 }//setPreferenceValueWorker(...)
 
 
-boost::any UserPreferences::preferenceValueAny( const std::string &name, InterSpec *viewer )
+Wt::cpp17::any UserPreferences::preferenceValueAny( const std::string &name, InterSpec *viewer )
 {
   // These first few things are just for debug
   //bool from_default = false;
@@ -550,13 +569,14 @@ boost::any UserPreferences::preferenceValueAny( const std::string &name, InterSp
   //  << "' preference from " << (from_default ? "default-xml" : "data-base") << "." << endl;
   //} BOOST_SCOPE_EXIT_END
   
-  if( !viewer )
+  // No preferences also happens while an InterSpec is being destroyed (they are released early).
+  if( !viewer || !viewer->preferences() )
   {
-    Dbo::ptr<UserOption> option = getDefaultUserPreference( name, InterSpecUser::DeviceType::Desktop );
-    boost::any value = option->value();
+    Dbo::ptr<UserOption> option = getDefaultUserPreference( name, InterSpecDeviceType::Desktop );
+    Wt::cpp17::any value = option->value();
     return value;
   }
-  
+
   UserPreferences * const self = viewer->preferences();
   assert( self );
   
@@ -573,7 +593,7 @@ boost::any UserPreferences::preferenceValueAny( const std::string &name, InterSp
   
   //from_default = true;
   
-  Wt::Dbo::ptr<UserOption> def_value = getDefaultUserPreference( name, user->deviceType() );
+  Wt::Dbo::ptr<UserOption> def_value = getDefaultUserPreference( name, self->m_deviceType );
   
   DataBaseUtils::DbTransaction transaction( *sql );
   def_value.modify()->m_user = user;
@@ -583,7 +603,7 @@ boost::any UserPreferences::preferenceValueAny( const std::string &name, InterSp
   self->m_options[name] = def_value;
    
   return def_value->value();
-}//boost::any preferenceValue( const std::string &name, InterSpec *viewer );
+}//Wt::cpp17::any preferenceValue( const std::string &name, InterSpec *viewer );
 
 
 
@@ -594,10 +614,16 @@ void UserPreferences::associateWidget( const std::string &name,
   const bool value = preferenceValue<bool>( name, viewer );
   cb->setChecked( value );
   
-  viewer->preferences()->addCallbackWhenChanged( name, cb, &WCheckBox::setChecked );
+  // Not just `&WCheckBox::setChecked`: setChecked() emits nothing, so a preference changed from
+  //  somewhere other than this check box would leave a native menu item showing the old state.
+  //  Bound to `cb` so Wt still disconnects the callback when the check box is destroyed.
+  viewer->preferences()->addCallbackWhenChanged( name, cb, [cb]( const bool value ){
+    cb->setChecked( value );
+    syncNativeMenuCheckBox( cb );
+  } );
 
-  cb->checked().connect( boost::bind( &UserPreferences::setBoolPreferenceValue, name, true, viewer ) );
-  cb->unChecked().connect( boost::bind( &UserPreferences::setBoolPreferenceValue, name, false, viewer ) );
+  cb->checked().connect( cb, [name, viewer](){ UserPreferences::setBoolPreferenceValue( name, true, viewer ); } );
+  cb->unChecked().connect( cb, [name, viewer](){ UserPreferences::setBoolPreferenceValue( name, false, viewer ); } );
   
   /*
    //We need to emit the checked() and unChecked() signals so that any side-effect
@@ -610,8 +636,8 @@ void UserPreferences::associateWidget( const std::string &name,
    //  but it works for now.
    const string cbid = cb->id();
    
-  std::function<void(boost::any)> fcn = [=]( boost::any valueAny ){
-    const bool value = boost::any_cast<bool>(valueAny);
+  std::function<void(Wt::cpp17::any)> fcn = [=]( Wt::cpp17::any valueAny ){
+    const bool value = Wt::cpp17::any_cast<bool>(valueAny);
     const bool setCbChecked = reverseValue ? !value : value;
     
     // The below doesnt seem to find widgets in AuxWindows (and maybe pop-ups)
@@ -655,8 +681,8 @@ void UserPreferences::associateWidget( Wt::Dbo::ptr<InterSpecUser> user,
   
   const string sbid = sb->id();
   
-  std::function<void(boost::any)> fcn = [=]( boost::any valueAny ){
-    const double value = boost::any_cast<double>(valueAny);
+  std::function<void(Wt::cpp17::any)> fcn = [=]( Wt::cpp17::any valueAny ){
+    const double value = Wt::cpp17::any_cast<double>(valueAny);
   
     auto w = wApp->domRoot()->findById(sbid);
     if( !w && wApp->domRoot2() )
@@ -691,8 +717,8 @@ void UserPreferences::associateWidget( Wt::Dbo::ptr<InterSpecUser> user,
   
   const string sbid = sb->id();
   
-  std::function<void(boost::any)> fcn = [=]( boost::any valueAny ){
-    const int value = boost::any_cast<int>(valueAny);
+  std::function<void(Wt::cpp17::any)> fcn = [=]( Wt::cpp17::any valueAny ){
+    const int value = Wt::cpp17::any_cast<int>(valueAny);
     
     auto w = wApp->domRoot()->findById(sbid);
     if( !w && wApp->domRoot2() )
@@ -737,28 +763,28 @@ void UserPreferences::restoreUserPrefsFromXml( const rapidxml::xml_node<char> *p
       {
         case UserOption::String:
         {
-          const string value = boost::any_cast<string>( option->value() );
+          const string value = Wt::cpp17::any_cast<string>( option->value() );
           setPreferenceValueInternal( option->m_name, value, viewer );
           break;
         }//case String
           
         case UserOption::Decimal:
         {
-          const double value = boost::any_cast<double>( option->value() );
+          const double value = Wt::cpp17::any_cast<double>( option->value() );
           setPreferenceValueInternal( option->m_name, value, viewer );
           break;
         }//case Decimal
           
         case UserOption::Integer:
         {
-          const int value = boost::any_cast<int>( option->value() );
+          const int value = Wt::cpp17::any_cast<int>( option->value() );
           setPreferenceValueInternal( option->m_name, value, viewer );
           break;
         }//case Integer
           
         case UserOption::Boolean:
         {
-          const bool value = boost::any_cast<bool>( option->value() );
+          const bool value = Wt::cpp17::any_cast<bool>( option->value() );
           setPreferenceValueInternal( option->m_name, value, viewer );
           break;
         }//case Boolean
@@ -824,7 +850,7 @@ rapidxml::xml_node<char> *UserPreferences::userOptionsToXml(
       break;
         
       case UserOption::Boolean:
-        valstr = (boost::any_cast<bool>(option->value()) ? "true" : "false");
+        valstr = (Wt::cpp17::any_cast<bool>(option->value()) ? "true" : "false");
       break;
     }//switch( m_type )
     

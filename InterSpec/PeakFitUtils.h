@@ -27,14 +27,18 @@
 
 #include <deque>
 #include <memory>
+#include <string>
 #include <vector>
 
 // Forward declarations
 class PeakDef;
+class SpecMeas;
 class InterSpec;
+struct PeakFitDetPrefs;
 namespace SpecUtils
 {
   class Measurement;
+  enum class DetectorType : int;
 }
 
 
@@ -44,53 +48,198 @@ namespace PeakFitUtils
 /** Gives approximate nominal FWHM for a CsI or NaI detector */
 float nai_fwhm_fcn( const float energy );
 
-/** Gives approximate nominal FWHM for a LaBr3 or CZT detector */
+/** Gives approximate nominal FWHM for a LaBr3 detector */
 float labr_fwhm_fcn( const float energy );
+
+/** Gives approximate nominal FWHM for a CZT detector */
+float czt_fwhm_fcn( const float energy );
 
 /** Gives approximate nominal FWHM for a HPGe detector */
 float hpge_fwhm_fcn( const float energy );
-  
-  
+
+/** The narrowest FWHM, in keV, a semiconductor peak at `energy` (keV) can physically have: the Fano-limited
+ charge-carrier statistics of germanium, 2.355*sqrt(F*w*E) with w = 2.96 eV per pair and F = 0.05 (below
+ every measured Fano factor of Ge).  Ge has the smallest F*w of any semiconductor (Si, CdTe and CZT are
+ larger), so a fitted width below this is a statistical fluctuation, not the detector's resolution.
+ */
+double ge_fano_limited_fwhm( const double energy );
+
+
+/** Energies below a photon's own at which its NaI (or CsI) iodine K x-ray escape peaks sit: the
+ intensity-weighted K-alpha (28.61/28.32 keV) and K-beta (32.2/33.0 keV) lines.
+ */
+constexpr double sm_iodine_kalpha_escape_kev = 28.51;
+constexpr double sm_iodine_kbeta_escape_kev = 32.35;
+
+/** Iodine K x-ray escape in NaI/CsI: the area of a photon's K-alpha and K-beta escape peaks, each as
+ a fraction of that photon's full-energy peak area.  Zero below the iodine K edge (33.17 keV) and
+ above 250 keV, where the escape is under 0.4 % of the line and lost in its Compton continuum.  The
+ escape is a surface effect, so the fractions barely depend on crystal size; the values follow the
+ GADRAS NaI model (K-alpha 9 % at 60 keV, 1.6 % at 122 keV, 0.4 % at 200 keV; K-beta 0.30 of K-alpha).
+ */
+void nai_iodine_escape_fractions( const double energy, double &kalpha_fraction, double &kbeta_fraction );
+
+/** Escape peaks are modelled only for lines with at least this fraction of their source's strongest
+ line's yield; the weak lines of an actinide would otherwise triple the peaks every ROI carries. */
+constexpr double sm_iodine_escape_min_relative_yield = 1.0E-3;
+
+
 enum class CoarseResolutionType : int
 {
-  /** Csi, NaI*/
+  /** NaI, CsI */
   Low,
-  
-  /** LaBr, CZT */
-  Medium,
-  
+
+  /** LaBr3 */
+  LaBr,
+
+  /** CZT */
+  CZT,
+
+  /** Generic medium resolution (CZT or LaBr3) */
+  MedRes,
+
+  /** Not HPGe, but could be NaI, CsI, LaBr, or CZT.
+   Returned by the FWHM-based classifier when it can distinguish HPGe from non-HPGe,
+   but cannot further resolve which non-HPGe type.
+   */
+  LowOrMedRes,
+
   /** HPGe */
   High,
-  
+
   /** Unknown */
   Unknown
 };//enum class CoarseResolutionType
 
   
-CoarseResolutionType coarse_resolution_from_peaks( const std::vector<std::shared_ptr<const PeakDef>> &peaks );
+/** Guesses the detector class from the widths of fitted peaks, each voting with its significance.  With
+ `data` (the spectrum the peaks were fit to) a peak's significance is its chi2-weighted detection
+ significance (see `PeakFitLM::peak_detection_significance`), otherwise its area over the area uncertainty.
+ */
+CoarseResolutionType coarse_resolution_from_peaks( const std::vector<std::shared_ptr<const PeakDef>> &peaks,
+                                                   const std::shared_ptr<const SpecUtils::Measurement> &data = nullptr );
 
 /** Convenience function */
-CoarseResolutionType coarse_resolution_from_peaks( const std::deque<std::shared_ptr<const PeakDef>> &peaks );
+CoarseResolutionType coarse_resolution_from_peaks( const std::deque<std::shared_ptr<const PeakDef>> &peaks,
+                                                   const std::shared_ptr<const SpecUtils::Measurement> &data = nullptr );
   
   
 /** Tries to guess if the passed in spectrum is from a high-resolution system (i.e., HPGe), or a lower resolution system.
- 
+
  Primarily intended to determine defaults for peak-fitting.
- 
+
  Currently looks at number of channels and/or average channel width, but may look at actual spectrum features for ambiguous cases
  in the future.
- 
- TODO: return an enum from this function, and everywhere `isHPGe` or `highres` is used.
+
+ For a more detailed classification, see \c classify_det_type or \c coarse_det_type.
  */
 bool is_high_res( const std::shared_ptr<const SpecUtils::Measurement> &meas );
 
-  
+
 /** Tries to determine if the current foreground spectrum is from a high-resolution system (i.e., HPGe), or a lower resolution system.
  Must only be called from the Wt application thread.
- 
- TODO: return an enum from this function, and everywhere `isHPGe` or `highres` is used.
+
+ For a more detailed classification, see \c classify_det_type or \c coarse_det_type.
  */
 bool is_likely_high_res( InterSpec *viewer );
+
+
+/** Classifies a spectrum's detector type based on peak FWHMs and optionally spectrum metadata.
+
+ Uses GA-optimized parameters to compare measured peak widths against reference FWHM curves
+ for each detector type, with relative distance weighting and confidence thresholds.
+
+ @param peaks Candidate or fitted peaks to classify from
+ @param spectrum Optional spectrum for supplementary metadata analysis (channel count, keV/channel).
+                 If null, only FWHM-based classification is performed.
+ @return The classified detector resolution type
+ */
+CoarseResolutionType classify_det_type(
+  const std::vector<PeakDef> &peaks,
+  const std::shared_ptr<const SpecUtils::Measurement> &spectrum = nullptr );
+
+
+/** The resolution class a parsed `SpecUtils::DetectorType` implies, or `Unknown` when the model
+ does not pin one down (an ambiguous or unrecognised type).
+
+ Split out of #coarse_det_type's first tier so that callers holding a detector *model* - rather
+ than a spectrum - can use the same mapping instead of keeping a second list of model names.
+ */
+CoarseResolutionType coarse_type_for_detector_type( const SpecUtils::DetectorType type );
+
+
+/** Whether `text` contains `keyword` as a whole word (case-insensitive), where a word boundary is
+ any non-letter character.  E.g., "NaI" is found in "3x3 NaI(Tl)" and "3x3NaI", but not "Original".
+
+ Used by #coarse_det_type to search spectrum-file metadata for detector-type keywords.
+ */
+bool contains_keyword( const std::string &text, const std::string &keyword );
+
+
+/** Determines the coarse detector resolution type using a three-tier approach:
+ 1. Check SpecUtils::DetectorType from file parsing (most reliable)
+ 2. Search instrument metadata strings for detector-type keywords
+ 3. Use GA-optimized FWHM-based classification on candidate peaks
+
+ @param meas The spectrum measurement to classify
+ @param spec The SpecMeas file (for detector_type, instrument strings, etc.)
+ @return The classified detector resolution type
+ */
+CoarseResolutionType coarse_det_type(
+  const std::shared_ptr<const SpecUtils::Measurement> &meas,
+  const std::shared_ptr<const SpecMeas> &spec );
+
+
+/** Returns the effective detector resolution type for use in peak fitting.
+
+ Returns `prefs->m_det_type` when `prefs` is non-null and has a known (non-Unknown) det_type.
+ Otherwise (null prefs, or prefs with `m_det_type == Unknown`) classifies from the spectrum
+ data via `coarse_det_type(meas, spec)`.
+
+ Use this at peak-fit entry points (double-click, ctrl-drag, refit, etc.) so that loaded
+ files with no detector metadata (e.g. CSV) don't carry `Unknown` all the way into the
+ fitter — which would have it use generic low-res defaults and reject narrow HPGe peaks.
+
+ @param prefs The (possibly null) PeakFitDetPrefs from the SpecMeas / DRF.
+ @param meas  The displayed gamma measurement (for FWHM-based fallback classification).
+ @param spec  The SpecMeas (for detector_type/instrument-string-based classification).
+ */
+CoarseResolutionType effective_det_type(
+  const std::shared_ptr<const PeakFitDetPrefs> &prefs,
+  const std::shared_ptr<const SpecUtils::Measurement> &meas,
+  const std::shared_ptr<const SpecMeas> &spec );
+
+
+/** Returns `prefs` when it has a known det_type; otherwise a copy of it (or default prefs, if null)
+ with `m_det_type` set from `effective_det_type(...)`.
+
+ For handing prefs to fitters that read `m_det_type` themselves (e.g.,
+ `FitPeaksForNuclides::fit_peaks_for_nuclides`), so they and the caller agree on the type.
+ */
+std::shared_ptr<const PeakFitDetPrefs> prefs_with_effective_det_type(
+  const std::shared_ptr<const PeakFitDetPrefs> &prefs,
+  const std::shared_ptr<const SpecUtils::Measurement> &meas,
+  const std::shared_ptr<const SpecMeas> &spec );
+
+
+/** Finds the channel range over which the spectrum holds actual spectroscopic data.
+
+ Below the lower extent is electronic-noise / low-energy junk; above the upper extent the
+ spectrum has run out of counts.  The lower extent uses a resolution-aware, statistically
+ thresholded second-derivative estimator (see the implementation comment); the upper extent
+ walks down from the top until the counts per channel stay above a floor.
+
+ Requires a valid energy calibration and at least 7 channels.
+
+ @param meas          The spectrum to examine.
+ @param lower_channel Set to the first channel of real spectroscopic data.
+ @param upper_channel Set to the last channel of real spectroscopic data.
+ @returns Whether an extent could be determined; `lower_channel`/`upper_channel` are only
+          meaningful when this returns true.
+ */
+bool find_spectroscopic_extent( std::shared_ptr<const SpecUtils::Measurement> meas,
+                               size_t &lower_channel,
+                               size_t &upper_channel );
 }//namespace PeakFitUtils
 
 #endif //PeakFitUtils_h

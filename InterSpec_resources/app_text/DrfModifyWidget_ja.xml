@@ -1,0 +1,374 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<messages>
+  <!-- dmw- is short for DrfModifyWidget / DrfModifyWindow -->
+  <!-- Kept short so the side menu stays narrow, and so all four still fit one row of tabs when the
+       display is too narrow for a side menu. -->
+  <message id="dmw-tab-name">全般</message>
+  <message id="dmw-tab-geometry">形状 &amp; MC</message>
+  <message id="dmw-tab-fwhm">半値幅</message>
+  <message id="dmw-err-fwhm-not-applied">半値幅を検出器に適用できませんでした: {1}</message>
+  <message id="dmw-err-no-fwhm-fit">「半値幅」タブの半値幅方程式に係数がないため、検出器は元の半値幅のままです。そのタブでピークから半値幅をフィットするか、係数を手入力してください。</message>
+  <message id="dmw-fwhm-no-foreground">フォアグラウンドスペクトルが読み込まれていないため、半値幅をフィットする対象がありません。下の方程式は手動で編集できます。</message>
+  <message id="dmw-tab-anchor">アンカー</message>
+  <message id="dmw-use-btn">使用</message>
+  <message id="dmw-tt-use-needs-mc">この検出器はジオメトリのみインポートされたため、まだ効率がありません。モンテカルロのタブで応答を生成すると、効率が設定されます。</message>
+  <message id="dmw-err-no-backbone">生成された応答から効率曲線を構築できませんでした: {1}</message>
+
+  <!-- General tab: the instrument's icon and exterior 3D model (DrfAppearance). -->
+  <message id="dmw-appearance">外観</message>
+  <message id="dmw-pileup-tau">パイルアップ時間</message>
+  <message id="dmw-pileup-tau-units">us</message>
+  <message id="dmw-pileup-tau-none">なし</message>
+  <message id="dmw-pileup-tau-fit-note">（サムピークへのフィット、+- {1} us）</message>
+  <message id="dmw-pileup-tau-uncert-note">（+- {1} us）</message>
+  <message id="dmw-pileup-tau-kept-fit-note">（サムピークからは {1} +- {2} us）</message>
+  <message id="dmw-pileup-tau-no-correct-note">（特性評価フィットは遡って変更されません）</message>
+  <message id="dmw-pileup-tau-recorrect-note">（特性評価フィットを遡って補正します）</message>
+  <message id="dmw-pileup-tau-recorrect-fit-note">（特性評価フィットを遡って補正します。サムピークからは {1} +- {2} us）</message>
+  <message id="dmw-tt-pileup-tau">検出器エレクトロニクスのパイルアップ（偶発サム）分解時間で、単位はマイクロ秒です。
+    放射能/遮蔽フィットの偶発サム補正は、そちらで時間が入力されていない場合にこの値を使用します。
+    「検出器応答作成」は、点のサム補正に使用した時間を記録します。パイルアップ除去機能付きの HPGe
+    エレクトロニクスでは典型値 0.5〜2 us です。なしの場合は空欄にしてください。<br />
+    校正点がサム補正されている検出器では、時間を変更するとその補正がやり直されます:
+    点が再補正され、効率方程式がそれらに再フィットされ、
+    モンテカルロ応答がそれらに再アンカーされます。</message>
+  <message id="dmw-err-pileup-tau">パイルアップ時間「{1}」は 0〜50 マイクロ秒の数値ではありません。</message>
+  <message id="dmw-err-pileup-recorrect">新しいパイルアップ時間で校正点のサム補正をやり直せませんでした: {1}</message>
+  <message id="dmw-err-pileup-no-refit">校正点は以前のパイルアップ時間でサム補正されていますが、
+    この検出器の効率はその点から再フィットされないため、新しい時間で補正をやり直すことはできません。</message>
+  <message id="dmw-err-pileup-reground">新しいパイルアップ時間で補正された点に合わせて検出器の応答を更新できませんでした: {1}</message>
+  <message id="dmw-note-pileup-response-not-regrounded">校正点は新しいパイルアップ時間で再補正され、
+    方程式もそれらに再フィットされましたが、モンテカルロ応答は点にアンカーされていないため、そのままにしてあります。</message>
+  <message id="dmw-appearance-none">アイコン・3Dモデルなし</message>
+  <message id="dmw-appearance-no-model">3Dモデルなし</message>
+  <message id="dmw-appearance-model">3Dモデル</message>
+  <message id="dmw-appearance-model-size">3Dモデル、{1} &#215; {2} &#215; {3} cm（長さ &#215; 幅 &#215; 高さ）</message>
+  <message id="dmw-appearance-upload-icon">アイコンをアップロード...</message>
+  <message id="dmw-appearance-remove-icon">アイコン削除</message>
+  <message id="dmw-appearance-upload-model">3Dモデルをアップロード...</message>
+  <message id="dmw-appearance-remove-model">3Dモデル削除</message>
+  <message id="dmw-appearance-icon-title">検出器アイコン</message>
+  <message id="dmw-appearance-model-title">検出器3Dモデル</message>
+  <message id="dmw-appearance-icon-note"><p>装置の側面図（SVG）で、検出器ボタンに表示され、遮蔽図に実寸比で描画されます。シルエットとして表示されるため、意味を持つのは形状（と不透明度）のみです。</p>
+    <p>ミリメートル単位で描き、線源距離の測定基準点（検出器面の中心）を (0,0) に、検出器面を左側に、装置の上部を上向きにしてください。viewBox は描画をちょうど囲む大きさにしてください。</p></message>
+  <message id="dmw-appearance-model-note"><p>装置外観の glTF 2.0 モデル（.glb、またはデータを埋め込んだ .gltf）で、3D遮蔽ビューで検出器結晶の周囲に描画されます。</p>
+    <p>メートル単位の実寸でモデル化し、+Y を上向き、検出器が +Z 方向を向き、線源距離の測定基準点（検出器面の中心）が原点になるようにしてください。使用されるのは三角形メッシュと単色のみです。</p></message>
+  <message id="dmw-appearance-invalid">そのファイルは使用できませんでした: {1}</message>
+  <message id="dmw-appearance-too-large">ファイルが大きすぎてアップロードできません。</message>
+  <message id="dmw-appearance-read-error">アップロードされたファイルを読み込めませんでした。</message>
+
+  <!-- Flat Disk / Geometry Modeled mode toggle (Geom &amp; MC tab). -->
+  <message id="dmw-mode-flat">平面円板</message>
+  <message id="dmw-mode-geom">幾何モデル</message>
+  <message id="dmw-tt-mode"><p>この遠距離場検出器が、軸外・近距離場・不確かさを考慮した問い合わせに
+    どのように答えるかを設定します。</p>
+    <ul>
+    <li><b>平面円板</b> - 従来の遠距離場モデル: 効率は軸上の効率曲線を立体角でスケーリングしたもので、
+    エネルギー間で相関する不確かさは「アンカー」タブで編集します。
+    ジオメトリはモデル化されません。</li>
+    <li><b>幾何モデル</b> - 下の検出器ジオメトリから構築され、「アンカー」タブの効率点にアンカーされた
+    モンテカルロ応答が、距離/角度依存性と、より精緻な独自の不確かさを与えます。</li>
+    </ul>
+    <p>幾何モデルの検出器を平面円板に戻すと、「使用」時にその応答が切り離されます（確認を求められます）。
+    ジオメトリは保持されるため後で戻すことができますが、
+    平面円板である間は使用されません。</p></message>
+
+  <!-- Anchor tab: help text, then one of three editors, chosen by how the efficiency is
+       represented (energy/efficiency points, an exp-of-log power series, or a formula).  The
+       wording tracks whichever editor - and which columns - are currently shown. -->
+  <message id="dmw-anchor-help-points">検出器の測定効率点で、
+    これがそのまま効率曲線になります: 下の基準距離における<em>絶対</em>効率です。
+    各点のエネルギー、効率、およびその効率の統計不確かさと証明書不確かさを編集してください。
+    「統計 %」は点ごとに独立です。
+    「証明書 %」は線源放射能の不確かさで、同じ線源の点は
+    この不確かさも共有するものとして扱われます。</message>
+  <message id="dmw-anchor-help-refit">この検出器の特性評価に用いたピークで、
+    各線源自身の距離で測定された<em>絶対</em>効率です。
+    <b>「使用」を押すと、効率方程式がこれらの点から再フィットされる</b>ため、
+    曲線、その共分散、およびこれらの点は常に同じ検出器を表します。したがって点を編集すると曲線が動き、
+    不確かさのみを編集すると、その点がフィットに及ぼす影響の強さが変わります。
+    「統計 %」は点ごとに独立です。「証明書 %」は
+    線源放射能の不確かさで、同じ線源のすべての点で共有されます。</message>
+  <message id="dmw-anchor-help-points-nosrc">検出器の効率点とその不確かさで、
+    放射能/遮蔽フィットはこれを結果に組み込むことができます。各点の不確かさは2つに分かれます:
+    「非相関 %」はエネルギーごとに独立な部分（モンテカルロの収束、計数統計）、
+    「相関 %」はエネルギー間で連動する部分（例えばベースラインのモデル化の不確かさ）です。
+    その「連動」がどこまで及ぶかは、下の「相関成分（エネルギー間）」で設定します。
+    空欄はなしを意味します。</message>
+  <message id="dmw-anchor-help-coefs">効率方程式
+    <code>exp( A0 + A1*log(x) + A2*log(x)<sup>2</sup> + ... )</code> と
+    その係数間の共分散で、放射能/遮蔽フィットはこれを結果に組み込むことができます。
+    対角要素は各係数の 1σ 不確かさ（対数なので、パーセントではなく絶対値）、
+    非対角要素は係数間の相関です。フィットした係数は強く相関しているため、
+    非対角要素は対角要素と同じくらい重要です。</message>
+  <message id="dmw-anchor-help-formula">エネルギーを <code>x</code> とした効率の式と、
+    その不確かさです。効率は式で与えられるため、下の行は不確かさのみを表します:
+    不確かさを記載したいエネルギーごとに1行で、ISOCS の .ecc ファイルと同様に、
+    エネルギーごとに独立な部分（「非相関 %」）とエネルギー間で連動する部分
+    （「相関 %」）に分けます。全エネルギーで一定の不確かさにするには、
+    1行だけ入力してください。これらの行こそが不確かさです: パーセント列を空にすると、
+    この検出器は不確かさを記載しないことになります。</message>
+
+  <!-- Shown whenever a geometry-modeled response is (or will be) attached: it, not the numbers on
+       this tab, is what answers every query. -->
+  <message id="dmw-anchor-note-response">この検出器は、効率と不確かさに関するすべての問い合わせに
+    幾何モデル応答で答えます。下の数値はその応答の構築元であり、
+    「使用」を押すとそれらから再構築されます。</message>
+  <message id="dmw-anchor-note-grid">この検出器は、効率と不確かさに関するすべての問い合わせに、
+    インポート時の効率グリッドで答えます。下の曲線はそのグリッドを遠距離場でサンプリングしたものにすぎないため、
+    グリッドを保持している間は編集しても効果がありません。</message>
+
+  <!-- The read-only "what this detector reports" line, and its tooltip. -->
+  <message id="dmw-uncert-summary">{1} keV において、この検出器の効率の不確かさは
+    {2}% で、すべて検出器自身のデータによるものです。</message>
+  <message id="dmw-uncert-summary-split">{1} keV において、この検出器の効率の不確かさは
+    {2}% です: 自身のデータによるもの {3}%、モデル許容誤差 {4}%。</message>
+  <message id="dmw-uncert-summary-assumed">{1} keV において、この検出器の効率の不確かさは
+    {2}% ですが、いずれもこの検出器の測定によるものではありません: {3}% は不確かさを記載していない検出器の
+    デフォルト値、{4}% はモデル許容誤差です。分かっている情報を上で入力してください。</message>
+  <message id="dmw-uncert-summary-none">この検出器は効率の不確かさを記載していないため、
+    これを使用する解析では計数統計のみが報告されます。</message>
+  <message id="dmw-tt-uncert-summary"><p>放射能/遮蔽フィットが伝播させる効率の相対不確かさを、
+    代表的な1つのエネルギーで示したものです。効率チャートの帯もこの値から描かれます。</p>
+    <p>上の表のどの数値よりも小さくなることがありますが、誤りではありません:
+    記載された2つのエネルギーの間では不確かさが補間されるため、エネルギーごとに独立な部分は
+    その間で部分的に平均化されます（ちょうど中間で最大 √2 分の1）。
+    エネルギー間で連動する部分は平均化されません。</p>
+    <p><b>自身のデータによるもの</b>は測定に由来します: 計数統計、線源の
+    証明書、および曲線の基となるフィットまたはモンテカルロの統計です。データが多いほど、また良いほど
+    小さくなります。典型値 0.3〜5%。</p>
+    <p><b>モデル許容誤差</b>は、誰も測定していない位置についてモデルに問い合わせることに対する余裕分です。
+    軸上の遠距離では 0.数% 程度、モンテカルロ応答の領域別下限値として 1.5〜2.5%、
+    低エネルギーで非常に近い位置や大きく軸を外れた位置では最大 10〜25% です。
+    計数を増やしても小さくならず、すべてのピークに同時に同じ誤差として効きます。
+    測定された不確かさをまったく持たない検出器（GADRAS の Detector.dat）では、ここに約 5% が報告されますが、
+    これは純粋にこの種の余裕分です。</p></message>
+
+  <!-- Point editor (energy / efficiency / statistical % / correlated or certificate % / source).
+       Which columns exist depends on the curve - see DrfModifyWidget::addAnchorRow. -->
+  <message id="dmw-anchor-ref-dist">基準距離:</message>
+  <message id="dmw-anchor-cm">cm</message>
+  <message id="dmw-corr-inert-note">相関部分を記載した点がないため、この設定はまだ何にも
+    影響していません。この設定は「相関 %」列をスケーリングしますが、その列は空です。</message>
+  <message id="dmw-anchor-energy">エネルギー ({1})</message>
+  <message id="dmw-anchor-eff">効率</message>
+  <message id="dmw-anchor-eff-abs">絶対効率</message>
+  <message id="dmw-anchor-eff-intrinsic">固有効率</message>
+  <message id="dmw-anchor-stat">統計 %</message>
+  <message id="dmw-anchor-uncorr">非相関 %</message>
+  <message id="dmw-anchor-cert">証明書 %</message>
+  <message id="dmw-anchor-corr">相関 %</message>
+  <message id="dmw-anchor-source">線源</message>
+  <message id="dmw-anchor-dist">距離 (cm)</message>
+  <message id="dmw-anchor-add">点を追加</message>
+  <message id="dmw-anchor-remove">点を削除</message>
+
+  <!-- Efficiency-equation coefficients and their σ/ρ covariance. -->
+  <message id="dmw-anchor-coefs">係数</message>
+  <message id="dmw-anchor-add-term">項を追加</message>
+  <message id="dmw-anchor-remove-term">項を削除</message>
+
+  <!-- Removing the anchor (grounding) from a Monte-Carlo response, so it stands on its own. -->
+  <message id="dmw-anchor-remove-anchor">アンカー解除</message>
+  <message id="dmw-tt-remove-anchor">この効率曲線や点にアンカーせず、
+    モンテカルロモデルを単独で使用します。</message>
+  <message id="dmw-remove-anchor-title">アンカーを解除しますか？</message>
+  <message id="dmw-remove-anchor-body">幾何モデル応答は現在この検出器の効率曲線（または測定点）に
+    アンカーされており、モンテカルロ効率はそれに一致するようスケーリングされています。
+    アンカーを解除すると、効率はモンテカルロモデルのみから得られ、
+    効率曲線はそのモデルからサンプリングしたものに置き換えられます。この操作は元に戻すことができ、
+    「使用」を押す前ならアンカーを復元することもできます。続行しますか？</message>
+  <message id="dmw-remove-anchor-accept">アンカー解除</message>
+  <message id="dmw-anchor-restore-anchor">アンカー復元</message>
+  <message id="dmw-anchor-removed-note">アンカーは解除されました: この検出器の効率はモンテカルロモデルのみから
+    得られるようになり、「使用」時に効率曲線は
+    そのモデルからサンプリングしたものに置き換えられます。</message>
+  <message id="dmw-anchor-help-removed">アンカー解除済み - モンテカルロモデルを単独で使用している間は、
+    編集する効率曲線はありません。</message>
+  <message id="dmw-note-anchor-removed-points">アンカーが解除されたため、この検出器が持つ測定点は
+    測定の記録としてのみ保持されます。効率は
+    モンテカルロモデルから得られます。</message>
+  <message id="dmw-err-remove-anchor">応答からアンカーを解除できませんでした: {1}</message>
+  <message id="dmw-cov-corner-coef">係数 \ 係数</message>
+  <message id="dmw-coef-cov-assumed-note">この検出器には係数の共分散が保存されていないため、
+    表は検出器が持つ係数ごとの不確かさから始まり、すべての相関はゼロと仮定されています。
+    フィットした係数は強く相関しているため、この仮定では効率の帯が過大になります。
+    これは編集の出発点であり、変更した場合にのみ
+    検出器に書き戻されます。</message>
+
+  <!-- Efficiency formula. -->
+  <message id="dmw-anchor-formula-label">効率 f(x) = </message>
+  <message id="dmw-anchor-formula-empty">例: exp(-9.8 - 8.1*log(x) + 4.62E-02*log(x)^2)</message>
+  <message id="dmw-tt-anchor-formula">エネルギーの関数としての全エネルギーピーク固有効率です。
+    エネルギーは下で選択した単位で <code>x</code> と書きます。</message>
+
+  <!-- Energy units the equation / formula above is written in. -->
+  <message id="dmw-anchor-energy-units">式のエネルギー単位:</message>
+  <message id="dmw-anchor-kev">keV</message>
+  <message id="dmw-anchor-mev">MeV</message>
+
+  <message id="dmw-err-points-invalid">効率点を適用できなかったため、効率は変更されませんでした: {1}</message>
+  <message id="dmw-err-bad-row">点の表の {1} 行目が数値でないため、何も変更されませんでした。
+    修正して（または行を空にして）、もう一度「使用」を押してください。</message>
+  <message id="dmw-err-need-two-points">使用可能な点が少なくとも2つ必要なため、何も変更されませんでした。
+    各点には正のエネルギーと効率が必要です。</message>
+  <message id="dmw-err-need-distance">遠距離場検出器のすべての点には線源距離が必要です。
+    距離がなければ絶対効率は意味を持たないため、何も変更されませんでした。</message>
+  <message id="dmw-err-need-ref-distance">これらの絶対効率を解釈するには基準距離が必要なため、
+    何も変更されませんでした。</message>
+  <message id="dmw-err-no-diameter">この検出器には、遠距離場の絶対効率曲線に必要な
+    結晶直径がないため、何も変更されませんでした。</message>
+  <message id="dmw-err-nonpositive-row">点の表の {1} 行目のエネルギーまたは効率が
+    ゼロ以下のため、何も変更されませんでした。修正するか、行を空にしてください。</message>
+  <message id="dmw-err-negative-uncert">点の表の {1} 行目の不確かさが負のため、
+    何も変更されませんでした。</message>
+  <message id="dmw-err-row-needs-distance">点の表の {1} 行目に距離がありません。各点は
+    それぞれの線源距離で測定された絶対効率であるため、距離がなければその点は
+    使用できません。何も変更されませんでした。</message>
+  <message id="dmw-err-incomplete-row">点の表の {1} 行目にはエネルギーと効率の
+    一方しかないため、何も変更されませんでした。両方を入力するか、行を空にしてください。</message>
+  <message id="dmw-err-no-distance-transfer">{1} keV の点は基準距離とは異なる
+    距離で測定されており、この検出器にはそれを基準距離へ移すのに十分なジオメトリの記述がないため、
+    何も変更されませんでした。</message>
+  <message id="dmw-err-regen-failed">応答を再生成できなかったため、この検出器は
+    変更されませんでした。「形状 &amp; MC」タブのジオメトリを確認してください。</message>
+  <message id="dmw-err-refit-failed">効率方程式をこれらの点に再フィットできなかったため、
+    何も変更されませんでした: {1}</message>
+  <message id="dmw-err-uncert-not-built">これらの行から不確かさを構築できなかったため、
+    何も変更されませんでした: {1}</message>
+  <message id="dmw-err-no-coefs">効率方程式に係数がないため、何も変更されませんでした。</message>
+  <message id="dmw-err-no-formula">効率の式が空のため、何も変更されませんでした。</message>
+  <message id="dmw-err-cov-size">係数の不確かさが方程式の
+    項数と一致しないため、何も変更されませんでした。</message>
+  <message id="dmw-err-cov-not-psd">これらの不確かさと相関は、現実のいかなる誤差の組も
+    表すことができません（行列が半正定値ではありません）。このままでは、解析は
+    気付かれないまま計数統計のみに戻ってしまうため、この検出器を使用する前に
+    修正する必要があります。通常は、他の相関に対して1つの相関が強すぎることが原因です。</message>
+  <message id="dmw-err-wrong-editor">内部エラー: 誤った効率エディタが適用されたため、
+    何も変更されませんでした。</message>
+  <message id="dmw-warn-unknown-source">次の線源名はこの検出器の線源表にないため、
+    それらについては入力された証明書の不確かさのみが分かっています: {1}</message>
+  <message id="dmw-note-points-stale">効率曲線が手動で編集されたため、曲線はもはやこの検出器が持つ
+    測定点へのフィットではありません。測定点は測定の記録として保持されます。</message>
+  <message id="dmw-note-cov-dropped">方程式の項数が変わったため、この検出器が持っていた共分散は
+    もはや方程式を表さず、削除されました（使用されることはありませんでした）。
+    係数の不確かさが分かっている場合は再入力してください。</message>
+  <message id="dmw-note-refit-warning">効率方程式を点に再フィットしました: {1}</message>
+  <message id="dmw-err-coefs-invalid">効率係数を適用できなかったため、効率は変更されませんでした: {1}</message>
+  <message id="dmw-err-formula-invalid">効率の式を適用できなかったため、効率は変更されませんでした: {1}</message>
+
+  <!-- Footer "Generate Response" (Geometry-Modeled only) and the two Use-flow confirmations. -->
+  <message id="dmw-generate-btn">応答生成</message>
+  <message id="dmw-generate-total-btn">全効率生成</message>
+  <message id="dmw-regen-from-points-note">再生成された応答は、手動編集した共分散行列ではなく、測定点から不確かさを導出します。</message>
+  <message id="dmw-detach-title">幾何モデル応答を削除しますか？</message>
+  <message id="dmw-detach-body">平面円板に切り替えると、幾何モデルのモンテカルロ応答が削除され、この検出器は平面円板の遠距離場モデルに戻ります。続行しますか？</message>
+  <message id="dmw-detach-grid-body">平面円板に切り替えると、この検出器のインポート時の効率グリッドが
+    削除され、平面円板の遠距離場モデルに戻ります。グリッドは
+    .par と DETECTOR.txt ファイルを再度インポートすることでしか復元できません。続行しますか？</message>
+  <message id="dmw-detach-accept">削除して使用</message>
+  <message id="dmw-regen-title">応答に編集が反映されていません</message>
+  <message id="dmw-regen-required-body">幾何モデル応答が付いている間は、編集した曲線や点ではなく
+    その応答が、この検出器の効率と不確かさに関するすべての問い合わせに答えます。
+    そのため、このまま使用すると編集は単に無視されます。現在のジオメトリと点から
+    応答を再構築するか、応答を削除して平面円板の遠距離場モデルに戻してください。</message>
+  <message id="dmw-regen-impossible-body">幾何モデル応答が付いている間は、編集した曲線や点ではなく
+    その応答が、この検出器の効率と不確かさに関するすべての問い合わせに答えます。
+    そのため、このまま使用すると編集は単に無視されます。「形状 &amp; MC」タブの
+    ジオメトリは応答を再構築するには不完全なため、応答を削除して平面円板の遠距離場モデルに
+    戻すか、キャンセルしてジオメトリを完成させるかを選んでください。</message>
+  <message id="dmw-regen-accept">再生成して使用</message>
+  <message id="dmw-regen-detach">応答を削除し平面円板を使用</message>
+  <message id="dmw-regen-grid-body">この検出器の効率は、編集した効率曲線や不確かさではなく、
+    インポート時のグリッドから得られます。そのため、このまま使用すると編集は単に無視され、
+    また編集内容からグリッドを再構築することもできません。グリッドを削除して
+    編集内容を平面円板の遠距離場モデルで使用するか（グリッドはファイルを再度
+    インポートすることでしか復元できません）、キャンセルしてください。</message>
+  <message id="dmw-regen-grid-detach">グリッドを削除し平面円板を使用</message>
+
+  <!-- A Geometry-Modeled detector that has no Monte-Carlo response at all when "Use" is pressed. -->
+  <message id="dmw-nogen-title">モンテカルロ応答がまだありません</message>
+  <message id="dmw-nogen-body">この検出器は「幾何モデル」に設定されていますが、モンテカルロ応答がまだ生成されていません。応答がない場合は平面円板として動作します（入力したジオメトリは保持されます）。今すぐ応答を生成しますか？</message>
+  <message id="dmw-nogen-generate">生成して使用</message>
+  <message id="dmw-nogen-use-anyway">応答なしで使用</message>
+  <message id="dmw-nogen-not-started">モンテカルロ計算を開始できなかったため、検出器は適用されませんでした: {1}</message>
+  <message id="dmw-geom-incomplete-title">検出器ジオメトリが不完全</message>
+  <message id="dmw-geom-incomplete-body">まだモンテカルロ応答を生成できません: {1}<br /><br />それでもこの検出器を使用しますか？平面円板として動作し、不完全なジオメトリは保持されません。</message>
+  <message id="dmw-geom-incomplete-use-anyway">それでも使用</message>
+
+  <!-- General tab: the summary table of what the detector carries. -->
+  <message id="dmw-info-eff">効率</message>
+  <message id="dmw-info-eff-none">まだなし - 「形状 &amp; MC」タブでモンテカルロ応答を生成してください</message>
+  <!-- Same, for a detector with no Geom &amp; MC tab to send them to (fixed geometry). -->
+  <message id="dmw-info-eff-none-nogeom">なし - この検出器には効率曲線がありません</message>
+  <message id="dmw-info-eff-formula">数式（エネルギーの関数）</message>
+  <message id="dmw-info-eff-exp-log">フィット曲線（exp-of-log 形式、係数 {1} 個）</message>
+  <message id="dmw-info-eff-pairs">エネルギー/効率 {1} 点の補間表</message>
+  <message id="dmw-info-eff-measured">{1}; 測定点 {2} 点を保持</message>
+  <message id="dmw-info-geom">ジオメトリ</message>
+  <message id="dmw-info-geom-fixed">固定線源ジオメトリ（線源強度の単位は Bq{1}） - 効率は特定の1つの線源配置に対するものです</message>
+  <message id="dmw-info-geom-flat">平面円板、直径 {1}（物理的なジオメトリの記録なし）</message>
+  <message id="dmw-info-geom-cyl">{1} 円柱、直径 {2} × 長さ {3}</message>
+  <message id="dmw-info-geom-box">{1} 直方体、{2} × {3} × {4}（幅 × 高さ × 長さ）</message>
+  <message id="dmw-info-geom-known">物理的なジオメトリの記録あり</message>
+  <message id="dmw-info-geom-layers">{1}; エンドキャップ/ハウジング層 {2} 層</message>
+  <message id="dmw-info-geom-disabled">{1} - 保持されていますが未使用（平面円板）</message>
+  <message id="dmw-info-geom-modified">{1} - インポートしたジオメトリから編集済み</message>
+  <message id="dmw-info-support">線源位置への対応</message>
+  <message id="dmw-info-support-none">なし - 平面円板モデル（軸上効率を立体角でスケーリング。軸外の問い合わせには警告が付きます）</message>
+  <message id="dmw-info-support-full">完全モンテカルロ特性評価（{1} プロファイル、有効範囲 {2}）</message>
+  <message id="dmw-info-support-quick">簡易モンテカルロ効率転送、EFFTRAN方式（有効範囲 {1}）</message>
+  <message id="dmw-info-support-curve">測定曲線からの効率転送、モンテカルロなし（有効範囲 {1}）</message>
+  <message id="dmw-info-support-grid">インポートした効率グリッド（有効範囲 {1}）</message>
+  <message id="dmw-info-support-min-dist">{1}; 検出器面から {2} 以上で最適</message>
+  <message id="dmw-info-grounded-points">{1}; 測定点にアンカー</message>
+  <message id="dmw-info-grounded-curve">{1}; 効率曲線にアンカー</message>
+  <message id="dmw-info-uncert">不確かさ</message>
+  <message id="dmw-info-uncert-mc">モンテカルロ応答から（ノード統計 + モデル下限値）</message>
+  <message id="dmw-info-uncert-mc-grounded">モンテカルロ応答とそのアンカーから</message>
+  <message id="dmw-info-uncert-points">点ごとの統計 + 証明書（{1} 点、線源 {2} 個）</message>
+  <message id="dmw-info-uncert-nodes">エネルギーノードの共分散行列（{1} エネルギー）</message>
+  <message id="dmw-info-uncert-coef">フィット係数の共分散</message>
+  <message id="dmw-info-uncert-none">なし</message>
+  <message id="dmw-info-fwhm">半値幅</message>
+  <message id="dmw-info-fwhm-none">なし</message>
+  <message id="dmw-info-fwhm-form">{1}（係数 {2} 個）</message>
+  <message id="dmw-info-fwhm-at-662">{1}; 662 keV で {2} keV</message>
+  <message id="dmw-info-fwhm-gadras">GADRAS 式</message>
+  <message id="dmw-info-fwhm-sqrt-poly">sqrt(エネルギーの多項式)</message>
+  <message id="dmw-info-fwhm-sqrt-inv">sqrt(A + B·E + C/E)</message>
+  <message id="dmw-info-fwhm-const-sqrt">A + B·sqrt(E)</message>
+  <message id="dmw-info-total">全効率</message>
+  <!-- Every Monte-Carlo response carries a total-efficiency model; only a legacy DRF needs a
+       curve set by hand.  Either one makes cascade-summing corrections possible. -->
+  <message id="dmw-info-toteff-mc">あり、モンテカルロ応答から（カスケードサム補正が可能）</message>
+  <message id="dmw-info-toteff-curve">あり、検出器自身の全効率曲線から（カスケードサム補正が可能）</message>
+  <message id="dmw-info-toteff-ratio">{1}; 662 keV で全効率はピーク効率の {2} 倍</message>
+  <message id="dmw-info-no">なし</message>
+  <message id="dmw-info-range">エネルギー範囲</message>
+  <message id="dmw-info-kev-range">{1}〜{2} keV</message>
+  <message id="dmw-info-diam">直径</message>
+  <message id="dmw-info-diam-setback">{1}（セットバック {2}）</message>
+  <!-- {1} = the geometry model's crystal, {2} = the stated diameter (setback) the flat-disk curve uses -->
+  <message id="dmw-info-diam-flat-differs">{1}; 平面円板では {2}</message>
+  <message id="dmw-info-multiple">スカラー倍率</message>
+  <!-- {1} = DetectorPeakResponse::efficiencyMultiple, shown only when it is not 1 -->
+  <message id="dmw-info-multiple-value">×{1} - 効率は、記述された1つの検出器素子の効率のこの倍数です（同一の素子を1つのスペクトルに合算）</message>
+
+  <!-- General tab: the detector's Monte-Carlo characterization falls short of what the session is using it for -->
+  <message id="dmw-mc-upgrade-back">現在の解析には検出器の側方または後方にある線源がありますが、この検出器の応答は前方の線源にしか対応していません。側方・後方もカバーするモンテカルロ特性評価であれば、それらをモデル化できます。</message>
+  <message id="dmw-mc-upgrade-total">カスケードサムを使用しており、検出器の全効率が必要ですが、この検出器の応答には全効率がありません。</message>
+  <message id="dmw-mc-upgrade-near-field">現在の解析には検出器から結晶半径の約2倍以内にある線源があります。この距離では近距離場効果により効率が最大数パーセント変化しますが、この検出器の応答にはそれをモデル化する近距離場モンテカルロがありません。</message>
+  <message id="dmw-mc-upgrade-none">この検出器のジオメトリは既知ですが、現在の解析に必要なモンテカルロ特性評価がありません（検出器に近い、または側方にある線源、あるいはカスケードサムに必要な全効率）。</message>
+  <message id="dmw-mc-upgrade-nf-total">この検出器のモンテカルロ特性評価は、検出器近傍での全効率が記録されるようになる前に作成されたため、結晶半径程度以内の線源では、カスケードサム補正が最大数パーセント過小評価されます。追加には数分かかり、他には何も変更されません。</message>
+  <message id="dmw-mc-upgrade-btn-full">特性評価を実行</message>
+  <message id="dmw-mc-upgrade-btn-generate">特性評価を生成</message>
+  <message id="dmw-mc-upgrade-btn-total">全効率を生成</message>
+  <message id="dmw-mc-upgrade-btn-nf-total">近距離場の全効率を追加</message>
+
+  <message id="dmw-export-note">ヒント: 「使用」を選択すると、このコピーは
+    「検出器効率」ダイアログの作成元の検出器の下（および「自作」の下）に表示され、
+    そこで XML ファイルとしてダウンロードしたり QR コードとして表示したりできます。
+    モンテカルロ応答を保持するのは XML のみです - QR コードはジオメトリを含みますが、
+    応答はそこから再生成する必要があります。</message>
+</messages>

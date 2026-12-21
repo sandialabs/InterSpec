@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<messages>
+  <!-- spg is short for SkewParamsGrid -->
+
+  <message id="spg-lower-header">低E</message>
+  <message id="spg-upper-header">高E</message>
+  <message id="spg-fit-header">フィット</message>
+  <message id="spg-result-header">フィット結果</message>
+  <message id="spg-param-label">パラメータ{1}:</message>
+  <message id="spg-blank-placeholder">フィット</message>
+
+  <message id="spg-tt-energy-dep"><br />値はエネルギーに依存します。低エネルギーと高エネルギーでそれぞれ指定してください。</message>
+  <message id="spg-tt-not-energy-dep"><br />値はエネルギー範囲全体で一定です。</message>
+  <message id="spg-tt-fit">チェックすると、指定した値を初期値としてパラメータをデータにフィットします。チェックを外すと、パラメータは指定した値に固定されます。</message>
+</messages>

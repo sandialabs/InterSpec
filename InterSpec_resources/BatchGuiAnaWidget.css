@@ -43,6 +43,17 @@
   gap: 5px;
 }
 
+/* Detection-limit options; grouped into one container so they can be shown and hidden together,
+   but laid out like the individual options they sit beside. */
+.BatchGuiWidget .BatchGuiPeakFitWidget .MdaOptionsContainer
+{
+  display: flex;
+  flex-direction: row;
+  gap: 5px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
 /* Threshold Option Container - Flex layout with vertical centering */
 .BatchGuiWidget .ThresholdOptionContainer
 {
@@ -51,14 +62,6 @@
   flex-wrap: nowrap;
   gap: 5px;
   align-items: center;
-}
-
-.BatchGuiWidget .BatchGuiAnaWidget .ForegroundToUseOpt,
-.BatchGuiWidget .BatchGuiAnaWidget .BackgroundToUseOpt
-{
-  display: flex;
-  flex-direction: row;
-  gap: 8px;
 }
 
 .BatchGuiWidget .BatchGuiAnaWidget.BatchGuiActShieldAnaWidget
@@ -76,7 +79,7 @@
 
 .BatchGuiWidget .ExemplarFileDrop
 {
-  border: 1px #e1e1e1;
+  border: 1px var(--interspec-border-color);
   border-radius: 5px;
   width: 125px;  /* same as BatchGuiInputSpectrumFile */
   height: 100px; /* same as BatchGuiInputSpectrumFile */
@@ -86,8 +89,8 @@
 {
   content: "Drop file or click";
   display: block;
-  background-color: lightgray;
-  color: darkgray;
+  background-color: var(--interspec-panel-background);
+  color: var(--interspec-secondary-text-color);
   text-align: center;
   line-height: 100px;
   width: 125px;
@@ -107,18 +110,39 @@
   flex-wrap: wrap;
 }
 
+/* A custom report's checkbox, drop area, and saved-template menu, on a line of their own; the menu
+   wraps below on narrow windows, rather than squeezing the drop area or widening the options past
+   the dialog. */
 .BatchGuiWidget .ReportsContainer .CustomReportOptions
 {
   display: flex;
   flex-direction: row;
+  flex-wrap: wrap;
+  flex: 1 1 100%;
+  min-width: 0;
   gap: 10px;
   align-items: center;
+}
+
+.BatchGuiWidget .ReportsContainer .CustomReportOptions > .CbNoLineBreak,
+.BatchGuiWidget .ReportsContainer .CustomReportOptions .CustomReportUploader
+{
+  flex: 0 0 auto;
+}
+
+/* A <select> is as wide as its longest option (a template name with its package's name), but it only
+   ever shows "Add a saved template..." - the list it opens still shows the full names. */
+.BatchGuiWidget .ReportsContainer .CustomReportOptions .SavedReportTemplates
+{
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 16em;
 }
 
 .BatchGuiWidget .ReportsContainer .CustomReportOptions .CustomReportUploader,
 .BatchGuiWidget .DetectorFileDrop
 {
-  border: solid 1px #e1e1e1;
+  border: solid 1px var(--interspec-border-color);
   border-radius: 5px;
 
   display: flex;
@@ -134,8 +158,8 @@
 {
   content: "Drop/click here";
   display: block;
-  background-color: lightgray;
-  color: darkgray;
+  background-color: var(--interspec-panel-background);
+  color: var(--interspec-secondary-text-color);
   text-align: center;
   line-height: 20px;
   font-size: 9px;
@@ -146,7 +170,7 @@
 .BatchGuiWidget .ReportsContainer .CustomReportOptions .CustomReportUploader.DomIsDrugOver,
 .BatchGuiWidget .DetectorFileDrop.DomIsDrugOver
 {
-  border: 3px dashed grey;
+  border: 3px dashed var(--interspec-outline-color);
   border-radius: 8px;
 
   /* Add styles to grey out the element */
@@ -184,7 +208,7 @@
 
 .simple-dialog.BatchAnalysisWarningDialog .body
 {
-  color: orange;
+  color: var(--interspec-warning-color);
 }
 
 .simple-dialog.BatchAnalysisWarningDialog ul.body
@@ -235,23 +259,17 @@
 {  
 }
 
-.BatchGuiWidget .FileConvertOpts.FileConvertOptsMobile .FileConvertFormatMenu.SideMenu
-{
-  /* On mobile, there is no info/help icon on the menu item, so we can make it narrower. */
-  width: 8.5em;
-}
-
-.BatchGuiWidget .FileConvertOpts.FileConvertOptsPhone .FileConvertFormatMenu.SideMenu
-{
-  margin-left: auto;
-  margin-right: auto;
-}
-
 .BatchGuiWidget .FileConvertOpts .FileConvertFormatMenu.SideMenu li
 {
   height: 1.25em;
 }
 
+
+.BatchGuiWidget .BatchGuiIsotopicsByNuclidesWidget .IsotopicsOptsTitle
+{
+  font-weight: bold;
+  text-align: center;
+}
 
 .FileConvertOptsOptions .FileConvertOptsTitle
 {

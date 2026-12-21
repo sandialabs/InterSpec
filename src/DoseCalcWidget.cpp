@@ -23,47 +23,29 @@
 
 #include "InterSpec_config.h"
 
-#include <limits>
 #include <string>
 #include <vector>
 #include <sstream>
 
 #include <boost/math/tools/roots.hpp>
 
-#include <Wt/WMenu>
-#include <Wt/WText>
-#include <Wt/WLabel>
-#include <Wt/WTable>
-#include <Wt/WMenuItem>
-#include <Wt/WLineEdit>
-#include <Wt/WComboBox>
-#include <Wt/WPushButton>
-#include <Wt/WGridLayout>
-#include <Wt/WApplication>
-#include <Wt/WButtonGroup>
-#include <Wt/WEnvironment>
-#include <Wt/WRadioButton>
-#include <Wt/WStackedWidget>
-#include <Wt/WDoubleValidator>
-#include <Wt/WSuggestionPopup>
-#include <Wt/WRegExpValidator>
-
-
-#include "Math/IFunction.h"
-#include "Minuit2/FCNBase.h"
-//Roots Minuit2 includes
-#include "Minuit2/FCNBase.h"
-#include "Minuit2/FunctionMinimum.h"
-#include "Minuit2/MnMigrad.h"
-#include "Minuit2/MnMinos.h"
-//#include "Minuit2/Minuit2Minimizer.h"
-#include "Minuit2/MnUserParameters.h"
-#include "Minuit2/MnUserParameterState.h"
-#include "Minuit2/MnPrint.h"
-#include "Minuit2/SimplexMinimizer.h"
-#include "Minuit2/MnMigrad.h"
-#include "Minuit2/MnMinimize.h"
-#include "Minuit2/CombinedMinimizer.h"
+#include <Wt/WMenu.h>
+#include <Wt/WText.h>
+#include <Wt/WLabel.h>
+#include <Wt/WTable.h>
+#include <Wt/WMenuItem.h>
+#include <Wt/WLineEdit.h>
+#include <Wt/WComboBox.h>
+#include <Wt/WPushButton.h>
+#include <Wt/WGridLayout.h>
+#include <Wt/WApplication.h>
+#include <Wt/WButtonGroup.h>
+#include <Wt/WEnvironment.h>
+#include <Wt/WRadioButton.h>
+#include <Wt/WStackedWidget.h>
+#include <Wt/WDoubleValidator.h>
+#include <Wt/WSuggestionPopup.h>
+#include <Wt/WRegExpValidator.h>
 
 #include "SpecUtils/Filesystem.h"
 #include "SpecUtils/StringAlgo.h"
@@ -80,7 +62,7 @@
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/WarningWidget.h"
 #include "InterSpec/DoseCalcWidget.h"
-#include "InterSpec/GadrasSpecFunc.h"
+#include "InterSpec/GadrasShieldScatter.h"
 #include "InterSpec/ShieldingSelect.h"
 #include "InterSpec/UndoRedoManager.h"
 #include "InterSpec/UserPreferences.h"
@@ -94,7 +76,7 @@
 #include "InterSpec/PhysicalUnitsLocalized.h"
 
 #if( USE_QR_CODES )
-#include <Wt/Utils>
+#include <Wt/Utils.h>
 
 #include "InterSpec/QrCode.h"
 #endif
@@ -106,141 +88,43 @@ using namespace std;
 
 namespace
 {
+  /** Select `item` when the click landed on the item's `<li>` but outside its `<a>` (the anchor does
+   not fill the item, so Wt's own anchor-click -> WMenuItem::select wiring misses that region).
+
+   No explicit `triggered().emit()`: `WMenu::select()` emits it itself when the index actually
+   changes, and does nothing when it does not (WMenu.C:348).  Emitting unconditionally here ran the
+   handler a second time for every anchor click, since the anchor's own path had already selected.
+   */
   void right_select_item( WMenu *menu, WMenuItem *item )
   {
     menu->select( item );
-    item->triggered().emit( item ); //
   }
   
-  class FitShieldingAdChi2
-  : public ROOT::Minuit2::FCNBase
-  {
-    const vector<float> &m_energies;
-    const vector<float> &m_intensities;
-    const float m_atomic_number;
-    const double m_user_entered_dose;
-    const double m_distance;
-    const GadrasScatterTable &m_scatter;
-
-    
-  public:
-    
-    FitShieldingAdChi2( const vector<float> &energies,
-                        const vector<float> &intensities,
-                        const float atomic_number,
-                        const double user_entered_dose,
-                        const double distance,
-                        const GadrasScatterTable &scatter )
-      : m_energies( energies ),
-        m_intensities( intensities ),
-        m_atomic_number( atomic_number ),
-        m_user_entered_dose( user_entered_dose ),
-        m_distance( distance ),
-        m_scatter( scatter )
-    {
-    }
-    
-    virtual double Up() const { return 1.0; }
-    size_t nfitPars() const { return 1; }
-    
-    virtual double operator()( const std::vector<double> &params ) const
-    {
-      assert( params.size() == 1 );
-      try
-      {
-        const double ad = params[0] * PhysicalUnits::g / PhysicalUnits::cm2;
-        const double dose = DoseCalc::gamma_dose_with_shielding( m_energies, m_intensities, ad, m_atomic_number, m_distance, m_scatter );
-        
-        //return difference in micro-rem per hour from the target
-        return fabs(dose - m_user_entered_dose) * 1000000.0 * PhysicalUnits::hour / PhysicalUnits::rem;
-      }catch( std::exception & )
-      {
-        // Can happen if ad is outside of [0,240]
-      }
-      
-      return std::numeric_limits<double>::max();
-    }
-  };//class FitShieldingAdChi2
-
-  
-  
-  double fit_ad( const vector<float> &energies, const vector<float> &intensities,
-                const float atomic_number, const double user_entered_dose,
-                const double distance,
-                const GadrasScatterTable &scatter )
-  {
-    const double dose_no_shielding = DoseCalc::gamma_dose_with_shielding( energies, intensities, 0.0, atomic_number, distance, scatter );
-    
-    if( dose_no_shielding < user_entered_dose )
-      throw runtime_error( "Dose from source specified is less than"
-                          " entered dose, even with out shielding." );
-    
-    FitShieldingAdChi2 chi2Fcn( energies, intensities,
-                                atomic_number, user_entered_dose, distance,
-                                scatter );
-    
-    ROOT::Minuit2::MnUserParameters inputPrams;
-    inputPrams.Add( "AD", 20, 5 );
-    inputPrams.SetLowerLimit( "AD", 0.0 );
-    inputPrams.SetUpperLimit( "AD", 500.0 );
-
-    ROOT::Minuit2::MnUserParameterState inputParamState( inputPrams );
-    ROOT::Minuit2::MnStrategy strategy( 1 ); //0 low, 1 medium, >=2 high
-    
-    const unsigned int maxFcnCall = 1000;
-    const double tolerance = 1.0;
-    ROOT::Minuit2::CombinedMinimizer fitter;
-    ROOT::Minuit2::FunctionMinimum minimum
-    = fitter.Minimize( chi2Fcn, inputParamState,
-                      strategy, maxFcnCall, tolerance );
-    
-    //Not sure why Minuit2 doesnt like converging on the minumum verry well, but
-    //  rather than showing the user an error message, we'll give it anither try
-    if( minimum.IsAboveMaxEdm() )
-    {
-      ROOT::Minuit2::MnMigrad fitter( chi2Fcn, inputParamState, strategy );
-      minimum = fitter( maxFcnCall, tolerance );
-    }//if( minimum.IsAboveMaxEdm() )
-    
-    if( !minimum.IsValid() )
-      throw runtime_error( WString::tr("dcw-err-failed-fit-AD").toUTF8() );
-    
-    const ROOT::Minuit2::MnUserParameters params = minimum.UserState().Parameters();
-    const vector<double> pars = params.Params();
-    cerr << "Fit " << pars[0] << " g/cm2 with EDM " << minimum.Edm() << endl;
-    
-    if( pars[0] > 235.0 )
-      throw runtime_error( "Over 235 g/cm2 shielding is required - can not compute." );
-    
-    return pars[0] * PhysicalUnits::g / PhysicalUnits::cm2;
-  }//double fit_ad()
 }//namespace
 
 
 
-DoseCalcWindow::DoseCalcWindow( MaterialDB *materialDB,
-                                Wt::WSuggestionPopup *materialSuggestion,
-                                InterSpec *viewer )
+DoseCalcWindow::DoseCalcWindow( InterSpec *viewer )
 : AuxWindow( WString::tr("window-title-dose-calc"),
             (AuxWindowProperties::TabletNotFullScreen
              | AuxWindowProperties::SetCloseable
              | AuxWindowProperties::DisableCollapse) )
 {
   rejectWhenEscapePressed( true );
-  
-  m_dose = new DoseCalcWidget( materialDB, materialSuggestion, viewer, contents() );
-  m_dose->setHeight( WLength(100,WLength::Percentage) );
+
+  m_dose = contents()->addNew<DoseCalcWidget>( viewer );
+  m_dose->setHeight( WLength(100,WLength::Unit::Percentage) );
   
   AuxWindow::addHelpInFooter( footer(), "dose-dialog" );
-  
-  
+
 #if( USE_QR_CODES )
-  WPushButton *qr_btn = new WPushButton();
+  auto qr_btn_owned = std::make_unique<WPushButton>();
+  WPushButton *qr_btn = qr_btn_owned.get();
   qr_btn->setText( WString::tr("QR Code") );
   qr_btn->setIcon( "InterSpec_resources/images/qr-code.svg" );
   qr_btn->setStyleClass( "LinkBtn DownloadBtn DialogFooterQrBtn" );
   qr_btn->clicked().preventPropagation();
-  qr_btn->clicked().connect( std::bind( [this](){
+  qr_btn->clicked().connect( this, [this](){
     try
     {
       const string url = "interspec://dose/" + Wt::Utils::urlEncode(m_dose->encodeStateToUrl());
@@ -250,20 +134,24 @@ DoseCalcWindow::DoseCalcWindow( MaterialDB *materialDB,
     {
       passMessage( WString::tr("app-qr-err").arg(e.what()), WarningWidget::WarningMsgHigh );
     }
-  }) );
+  } );
+
+  // On fullscreen-on-phone, Close (MobileBackBtn) and QR both float left, so the one earlier
+  // in the DOM is leftmost.  Put Close first there so it ends up on the far left;
+  // for non-fullscreen layouts, QR goes between Help (left) and Close (right).
   if( !viewer->isPhone() )
-    footer()->addWidget( qr_btn );
+    footer()->addWidget( std::move(qr_btn_owned) );
 #endif //USE_QR_CODES
 
-  
-  WPushButton *closeButton = addCloseButtonToFooter( WString::tr("Close") );
+  WPushButton *closeButton = addCloseButtonToFooter( WString::tr("Close"));
   closeButton->clicked().connect( this, &AuxWindow::hide );
-  
+
 #if( USE_QR_CODES )
   if( viewer->isPhone() )
-    footer()->addWidget( qr_btn );
+    footer()->addWidget( std::move(qr_btn_owned) );
 #endif
-  
+
+
   show();
   
   // If we are loading this widget, as we  are creating the InterSpec session,
@@ -298,18 +186,13 @@ DoseCalcWidget *DoseCalcWindow::tool()
 
 
 
-DoseCalcWidget::DoseCalcWidget( MaterialDB *materialDB,
-                                 Wt::WSuggestionPopup *materialSuggestion,
-                                 InterSpec *specViewer,
-                                 Wt::WContainerWidget *parent )
- : WContainerWidget( parent ),
+DoseCalcWidget::DoseCalcWidget( InterSpec *specViewer )
+ : WContainerWidget(),
    m_viewer( specViewer ),
-   m_materialSuggest( materialSuggestion ),
-   m_materialDB( materialDB ),
    m_enterShieldingSelect( NULL ),
    m_answerShieldingSelect( NULL ),
    m_gammaSource( NULL ),
-   m_sourceType( NULL ),
+   m_sourceType( nullptr ),
    m_gammaSourceDiv( NULL ),
    m_neutronSourceDiv( NULL ),
    m_neutronSourceCombo( NULL ),
@@ -342,14 +225,14 @@ void DoseCalcWidget::init()
   m_viewer->useMessageResourceBundle( "DoseCalcWidget" );
       
   addStyleClass( "DoseCalcWidget" );
-  m_layout = new WGridLayout( this );
+  m_layout = setLayout( std::make_unique<WGridLayout>() );
   m_layout->setContentsMargins( 0, 0, 0, 0 );
   
   try
   {
-    string continuumData = SpecUtils::append_path( InterSpec::staticDataDirectory(), "GadrasContinuum.lib" );
-    
-    m_scatter.reset( new GadrasScatterTable( continuumData ) );
+    string continuumData = SpecUtils::append_path( InterSpec::staticDataDirectory(), "sandia.shieldscatter.db" );
+
+    m_scatter.reset( new GadrasShieldScatter( continuumData ) );
   }catch( std::exception &e )
   {
     WString msg = "<div><b>Error initializing resources:</b></div><div>";
@@ -357,7 +240,8 @@ void DoseCalcWidget::init()
     msg +=  Wt::WWebWidget::escapeText(	WString(e.what()), true );
     msg += "</div>";
     
-    m_layout->addWidget( new WText(msg), 0, 0, AlignCenter | AlignMiddle );
+    m_layout->addWidget( std::make_unique<WText>(msg), 0, 0,
+                         Wt::AlignmentFlag::Center | Wt::AlignmentFlag::Middle );
     
     return;
   }//try / catch
@@ -375,25 +259,28 @@ void DoseCalcWidget::init()
   const bool showToolTips = UserPreferences::preferenceValue<bool>( "ShowTooltips", m_viewer );
   const bool useBq = UserPreferences::preferenceValue<bool>( "DisplayBecquerel", InterSpec::instance() );
   
-  WContainerWidget *enterDiv = new WContainerWidget();
-  WContainerWidget *answerDiv = new WContainerWidget();
-  WGridLayout *enterLayout = new WGridLayout( enterDiv );
-  WGridLayout *answerLayout = new WGridLayout( answerDiv );
-  
+  auto enterDivOwned = std::make_unique<WContainerWidget>();
+  WContainerWidget *enterDiv = enterDivOwned.get();
+  auto answerDivOwned = std::make_unique<WContainerWidget>();
+  WContainerWidget *answerDiv = answerDivOwned.get();
+  WGridLayout *enterLayout = enterDiv->setLayout( std::make_unique<WGridLayout>() );
+  WGridLayout *answerLayout = answerDiv->setLayout( std::make_unique<WGridLayout>() );
+
   enterDiv->addStyleClass( "DoseEnterDiv" );
   answerDiv->addStyleClass( "DoseAnswerDiv" );
-  
-  WContainerWidget *workDiv = new WContainerWidget();
-  WGridLayout *workLayout = new WGridLayout( workDiv );
+
+  auto workDivOwned = std::make_unique<WContainerWidget>();
+  WContainerWidget *workDiv = workDivOwned.get();
+  WGridLayout *workLayout = workDiv->setLayout( std::make_unique<WGridLayout>() );
 
   if( narrowLayout )
   {
     addStyleClass( "NarrowDose" );
     answerLayout->setContentsMargins( 5, 1, 5, 1 );
     enterLayout->setContentsMargins( 5, 1, 5, 1 );
-    
-    workLayout->addWidget( enterDiv, 0, 0 );
-    workLayout->addWidget( answerDiv, 1, 0 );
+
+    workLayout->addWidget( std::move(enterDivOwned), 0, 0 );
+    workLayout->addWidget( std::move(answerDivOwned), 1, 0 );
     workLayout->setColumnStretch( 0, 1 );
     workLayout->setRowStretch( 0, 1 );
     workLayout->setRowStretch( 1, 1 );
@@ -401,9 +288,9 @@ void DoseCalcWidget::init()
   {
     answerLayout->setContentsMargins( 9, 1, 9, 5 );
     enterLayout->setContentsMargins( 9, 1, 9, 5 );
-    
-    workLayout->addWidget( enterDiv, 0, 0 );
-    workLayout->addWidget( answerDiv, 0, 1 );
+
+    workLayout->addWidget( std::move(enterDivOwned), 0, 0 );
+    workLayout->addWidget( std::move(answerDivOwned), 0, 1 );
     workLayout->setColumnStretch( 0, 1 );
     workLayout->setColumnStretch( 1, 1 );
   }
@@ -412,103 +299,109 @@ void DoseCalcWidget::init()
   workLayout->setVerticalSpacing( 0 );
   workLayout->setHorizontalSpacing( 0 );
   
-  WText *coltxt = 0;
   if( !isPhone )
   {
-    coltxt = new WText( WString::tr("dcw-inputs"), enterDiv );
+    WText *coltxt = enterLayout->addWidget( std::make_unique<WText>( WString::tr("dcw-inputs") ), 0, 0,
+                                            Wt::AlignmentFlag::Middle | Wt::AlignmentFlag::Top );
     coltxt->addStyleClass( "DoseColLabel" );
     coltxt->setInline( false );
-    enterLayout->addWidget( coltxt, 0, 0, AlignMiddle | AlignTop );
   }//if( !isPhone )
+
+  {
+    WText *coltxt = answerLayout->addWidget( std::make_unique<WText>( WString::tr("dcw-answer") ), 0, 0,
+                                             Wt::AlignmentFlag::Middle | Wt::AlignmentFlag::Top );
+    coltxt->addStyleClass( "DoseColLabel" );
+    coltxt->setInline( false );
+  }
   
-  coltxt = new WText( WString::tr("dcw-answer") );
-  coltxt->addStyleClass( "DoseColLabel" );
-  coltxt->setInline( false );
-  answerLayout->addWidget( coltxt, 0, 0, AlignMiddle | AlignTop );
   
-  
-  WContainerWidget *introDiv = new WContainerWidget();
+  auto introDivOwned = std::make_unique<WContainerWidget>();
+  WContainerWidget *introDiv = introDivOwned.get();
   introDiv->addStyleClass( "DoseIntroDiv" );
-  WGridLayout *intoTxtLayout = new WGridLayout( introDiv );
+  WGridLayout *intoTxtLayout = introDiv->setLayout( std::make_unique<WGridLayout>() );
   const char * const instr_key = narrowLayout ? "dcw-intro-instructions-vert-phone" : "dcw-intro-instructions";
-  WText *txt = new WText( WString::tr(instr_key) );
-  txt->addStyleClass( "DoseIntroTxtMain" );
-  
-  intoTxtLayout->addWidget( txt, 0, 0, AlignMiddle | AlignCenter );
-  
-  txt = new WText( WString::tr("dcw-intro-calc-desc") );
-  txt->addStyleClass( "DoseIntroTxtDetail" );
-  
-  intoTxtLayout->addWidget( txt, 1, 0, AlignCenter );
+  {
+    WText *txt = intoTxtLayout->addWidget( std::make_unique<WText>( WString::tr(instr_key) ), 0, 0,
+                                           Wt::AlignmentFlag::Middle | Wt::AlignmentFlag::Center );
+    txt->addStyleClass( "DoseIntroTxtMain" );
+  }
+  {
+    WText *txt = intoTxtLayout->addWidget( std::make_unique<WText>( WString::tr("dcw-intro-calc-desc") ), 1, 0,
+                                           Wt::AlignmentFlag::Center );
+    txt->addStyleClass( "DoseIntroTxtDetail" );
+  }
   intoTxtLayout->setRowStretch( 0, 10 );
-  
-  m_menu = new WMenu();
+
+  auto menuOwned = std::make_unique<WMenu>();
+  m_menu = menuOwned.get();
   m_menu->addStyleClass( "DoseCalcSideMenu" );
-  m_stack = new WStackedWidget();
+
+  auto stackOwned = std::make_unique<WStackedWidget>();
+  m_stack = stackOwned.get();
 //  m_stack->setTransitionAnimation( WAnimation(WAnimation::Fade, WAnimation::Linear, 500), false );
-  m_stack->addWidget( introDiv );
-  m_stack->addWidget( workDiv );
-  
-  
+  m_stack->addWidget( std::move(introDivOwned) );
+  m_stack->addWidget( std::move(workDivOwned) );
+
   if( narrowLayout )
   {
     m_menu->addStyleClass( "VerticalNavMenuPhone HeavyNavMenuPhone HorizontalMenu" );
-    
-    m_layout->addWidget( m_menu, 0, 0 );
-    m_layout->addWidget( m_stack, 1, 0 );
+
+    m_layout->addWidget( std::move(menuOwned), 0, 0 );
+    m_layout->addWidget( std::move(stackOwned), 1, 0 );
     m_layout->setColumnStretch( 0, 1 );
     m_layout->setRowStretch( 1, 1 );
   }else
   {
     // Phone is horizontal
-    m_menu->addStyleClass( isPhone ? "VerticalNavMenuPhone HeavyNavMenuPhone SideMenuPhone" 
+    m_menu->addStyleClass( isPhone ? "VerticalNavMenuPhone HeavyNavMenuPhone SideMenuPhone"
                                     : "VerticalNavMenu HeavyNavMenu SideMenu" );
-    m_layout->addWidget( m_menu, 0, 0 );
-    m_layout->addWidget( m_stack, 0, 1 );
+    m_layout->addWidget( std::move(menuOwned), 0, 0 );
+    m_layout->addWidget( std::move(stackOwned), 0, 1 );
     m_layout->setColumnStretch( 1, 1 );
   }//if( narrow ) / else horizontal
   
   //First need to put source capability in
   {
-    WContainerWidget *sourcDiv = new WContainerWidget();
+    auto sourcDivOwned = std::make_unique<WContainerWidget>();
+    WContainerWidget *sourcDiv = sourcDivOwned.get();
     sourcDiv->addStyleClass( "DoseEnterEl" );
-    
+
     if( !isPhone )
     {
-      WLabel *sourceLabel = new WLabel( WString::tr("dcw-source-label"), sourcDiv );
+      WLabel *sourceLabel = sourcDiv->addNew<WLabel>( WString::tr("dcw-source-label") );
       sourceLabel->addStyleClass( "DoseEnterInd" );
       sourceLabel->setInline( false );
     }//if( !isPhone )
-    
-    m_sourceType = new WButtonGroup( sourcDiv );
+
+    m_sourceType = std::make_shared<WButtonGroup>();
     m_sourceType->checkedChanged().connect( this, &DoseCalcWidget::handleSourceTypeChange );
-    
-    WContainerWidget *buttonDiv = new WContainerWidget( sourcDiv );
-    WRadioButton *gammaButton = new Wt::WRadioButton( WString::tr("Gamma"), buttonDiv );
-    gammaButton->setMargin( 7, Wt::Right );
+
+    WContainerWidget *buttonDiv = sourcDiv->addNew<WContainerWidget>();
+    WRadioButton *gammaButton = buttonDiv->addNew<Wt::WRadioButton>( WString::tr("Gamma") );
+    gammaButton->setMargin( 7, Wt::Side::Right );
     m_sourceType->addButton( gammaButton, 0 );
-    
-    WRadioButton *neutronButton = new Wt::WRadioButton( WString::tr("dcw-neutron"), buttonDiv );
+
+    WRadioButton *neutronButton = buttonDiv->addNew<Wt::WRadioButton>( WString::tr("dcw-neutron") );
     m_sourceType->addButton( neutronButton, 1 );
     neutronButton->disable();
     neutronButton->setToolTip( WString::tr("dcw-tt-neut-not-imp") );
-    neutronButton->setAttributeValue( "style", "color: grey;" );
-    
+    neutronButton->addStyleClass( "FainterTxt" );
+
     m_sourceType->setSelectedButtonIndex( 0 );
-    
-    enterLayout->addWidget( sourcDiv, 1, 0, AlignMiddle );
-    
-    m_gammaSourceDiv = new WContainerWidget( sourcDiv );
-    m_neutronSourceDiv = new WContainerWidget( sourcDiv );
+
+    enterLayout->addWidget( std::move(sourcDivOwned), 1, 0, Wt::AlignmentFlag::Middle );
+
+    m_gammaSourceDiv = sourcDiv->addNew<WContainerWidget>();
+    m_neutronSourceDiv = sourcDiv->addNew<WContainerWidget>();
     m_neutronSourceDiv->hide();
-    m_neutronSourceCombo = new WComboBox( m_neutronSourceDiv );
+    m_neutronSourceCombo = m_neutronSourceDiv->addNew<WComboBox>();
     m_neutronSourceCombo->addStyleClass( "DoseAnswerCombo" );
     m_neutronSourceCombo->addItem( "Ca252" );
     m_neutronSourceCombo->addItem( "WGPu" );
     m_neutronSourceCombo->addItem( "U238" );
     m_neutronSourceCombo->activated().connect( this, &DoseCalcWidget::updateResult );
-    
-    m_gammaSource = new NuclideSourceEnter( true, showToolTips, m_gammaSourceDiv );
+
+    m_gammaSource = m_gammaSourceDiv->addNew<NuclideSourceEnter>( true, showToolTips );
     m_gammaSource->changed().connect( this, &DoseCalcWidget::updateResult );
   }
   
@@ -526,14 +419,13 @@ void DoseCalcWidget::init()
     }//switch( i )
     
     WMenuItem *item = m_menu->addItem( WString::tr(label_key) );
-    item->clicked().connect( boost::bind(&right_select_item, m_menu, item) );
-    item->triggered().connect( boost::bind( &DoseCalcWidget::handleQuantityClick, this, i ) );
+    item->clicked().connect( this, [menu = m_menu, item](){ right_select_item( menu, item ); } );
+    item->triggered().connect( this, [this, i](){ handleQuantityClick( i ); } );
 
-    m_enterWidgets[i] = new WContainerWidget();
-    m_answerWidgets[i] = new WContainerWidget();
-    
-    enterLayout->addWidget( m_enterWidgets[i], i + 2, 0, AlignMiddle );
-    answerLayout->addWidget( m_answerWidgets[i], i + 1, 0, AlignMiddle );
+    m_enterWidgets[i] = enterLayout->addWidget( std::make_unique<WContainerWidget>(), i + 2, 0,
+                                                 Wt::AlignmentFlag::Middle );
+    m_answerWidgets[i] = answerLayout->addWidget( std::make_unique<WContainerWidget>(), i + 1, 0,
+                                                   Wt::AlignmentFlag::Middle );
 
     
     m_enterWidgets[i]->addStyleClass( "DoseEnterEl" );
@@ -543,33 +435,32 @@ void DoseCalcWidget::init()
     {
       case Dose:
       {
-        WLabel *doseLabel = new WLabel( WString::tr("dose-label"), m_enterWidgets[i] );
+        WLabel *doseLabel = m_enterWidgets[i]->addNew<WLabel>( WString::tr("dose-label") );
         doseLabel->addStyleClass( "DoseEnterInd" );
         if( !isPhone )
           doseLabel->setInline( false );
         else
           doseLabel->setAttributeValue( "style", "display: inline-block; width: 45px;" );
-        
-        WContainerWidget *unitdiv = new WContainerWidget( m_answerWidgets[i] );
-        WLabel *label = new WLabel( WString::tr("dcw-units-label"), unitdiv );
-        m_doseAnswerUnits = new WComboBox( unitdiv );
+
+        WContainerWidget *unitdiv = m_answerWidgets[i]->addNew<WContainerWidget>();
+        WLabel *label = unitdiv->addNew<WLabel>( WString::tr("dcw-units-label") );
+        m_doseAnswerUnits = unitdiv->addNew<WComboBox>();
         label->setBuddy( m_doseAnswerUnits );
-        
-        m_doseAnswer = new WText( m_answerWidgets[i] );
+
+        m_doseAnswer = m_answerWidgets[i]->addNew<WText>();
         m_doseAnswer->setInline( false );
         m_doseAnswer->addStyleClass( "DoseAnswerTxt" );
-        
+        m_doseAnswer->addStyleClass( "SelectAllTxt" );
+
         m_doseAnswerValue = 0.1 * PhysicalUnits::rem / PhysicalUnits::hour;
         m_doseAnswer->setText( "100 mR/hr" );
         m_doseAnswerUnits->addItem( "rem/hr" );
         m_doseAnswerUnits->addItem( "sievert/hr" );
 
-
-        m_doseEnter = new WLineEdit( m_enterWidgets[i] );
+        m_doseEnter = m_enterWidgets[i]->addNew<WLineEdit>();
         doseLabel->setBuddy( m_doseEnter );
 
         m_doseEnter->setAutoComplete( false );
-        m_doseEnter->setAttributeValue( "ondragstart", "return false" );
 #if( BUILD_AS_OSX_APP || IOS )
         m_doseEnter->setAttributeValue( "autocorrect", "off" );
         m_doseEnter->setAttributeValue( "spellcheck", "off" );
@@ -578,15 +469,15 @@ void DoseCalcWidget::init()
         m_doseEnter->setText( "100" );
         if( isPhone )
           m_doseEnter->setWidth( 50 );
-        
-        WDoubleValidator *val = new WDoubleValidator( m_doseEnter );
-        val->setBottom( 0.0 );
-        m_doseEnter->setValidator( val );
+
+        auto doseValidator = std::make_shared<WDoubleValidator>();
+        doseValidator->setBottom( 0.0 );
+        m_doseEnter->setValidator( doseValidator );
         m_doseEnter->changed().connect( this, &DoseCalcWidget::updateResult );
 //        m_doseEnter->blurred().connect( this, &DoseCalcWidget::updateResult );
 //        m_doseEnter->enterPressed().connect( this, &DoseCalcWidget::updateResult );
 
-        m_doseEnterUnits = new WComboBox( m_enterWidgets[i] );
+        m_doseEnterUnits = m_enterWidgets[i]->addNew<WComboBox>();
         
         
         for( const auto &u : PhysicalUnits::sm_doseRateUnitHtmlNameValues )
@@ -604,43 +495,40 @@ void DoseCalcWidget::init()
         
       case Activity:
       {
-        WLabel *activityLabel = new WLabel( WString::tr("activity-label") );
+        WLabel *activityLabel = m_enterWidgets[i]->addNew<WLabel>( WString::tr("activity-label") );
         activityLabel->addStyleClass( "DoseEnterInd" );
         if( !isPhone )
           activityLabel->setInline( false );
         else
           activityLabel->setAttributeValue( "style", "display: inline-block; width: 45px;" );
 
-        m_enterWidgets[i]->addWidget( activityLabel );
-
-        WContainerWidget *unitdiv = new WContainerWidget( m_answerWidgets[i] );
-        WLabel *label = new WLabel( WString::tr("dcw-units-label"), unitdiv );
-        m_activityAnswerUnits = new WComboBox( unitdiv );
+        WContainerWidget *unitdiv = m_answerWidgets[i]->addNew<WContainerWidget>();
+        WLabel *label = unitdiv->addNew<WLabel>( WString::tr("dcw-units-label") );
+        m_activityAnswerUnits = unitdiv->addNew<WComboBox>();
         label->setBuddy( m_activityAnswerUnits );
 
-        m_activityEnter = new WLineEdit( m_enterWidgets[i] );
+        m_activityEnter = m_enterWidgets[i]->addNew<WLineEdit>();
         activityLabel->setBuddy( m_activityEnter );
         m_activityEnter->addStyleClass( "DoseEnterTxt" );
-        
+
         m_activityEnter->setAutoComplete( false );
-        m_activityEnter->setAttributeValue( "ondragstart", "return false" );
 #if( BUILD_AS_OSX_APP || IOS )
         m_activityEnter->setAttributeValue( "autocorrect", "off" );
         m_activityEnter->setAttributeValue( "spellcheck", "off" );
 #endif
         if( isPhone )
           m_activityEnter->setWidth( 50 );
-        
-        WRegExpValidator *val = new WRegExpValidator( PhysicalUnits::sm_activityUnitOptionalRegex, this );
-        val->setFlags( Wt::MatchCaseInsensitive );
-//        WDoubleValidator *val = new WDoubleValidator();
-        m_activityEnter->setValidator( val );
-//        val->setBottom( 0.0 );
-        m_activityEnter->setText( "100" );  
-        m_activityEnter->blurred().connect( boost::bind( &DoseCalcWidget::updateResult, this ) );
-        m_activityEnter->enterPressed().connect( boost::bind( &DoseCalcWidget::updateResult, this ) );
 
-        m_activityEnterUnits = new WComboBox( m_enterWidgets[i] );
+        auto actValidator = std::make_shared<WRegExpValidator>( PhysicalUnits::sm_activityUnitOptionalRegex );
+        actValidator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
+//        auto actValidator = std::make_shared<WDoubleValidator>();
+        m_activityEnter->setValidator( actValidator );
+//        actValidator->setBottom( 0.0 );
+        m_activityEnter->setText( "100" );
+        m_activityEnter->blurred().connect( this, [this](){ updateResult(); } );
+        m_activityEnter->enterPressed().connect( this, [this](){ updateResult(); } );
+
+        m_activityEnterUnits = m_enterWidgets[i]->addNew<WComboBox>();
 
         for( const auto &u : PhysicalUnits::sm_activityUnitHtmlNameValues )
         {
@@ -663,7 +551,7 @@ void DoseCalcWidget::init()
         else
           m_activityAnswerUnits->setCurrentIndex( 0 );
         
-        m_activityAnswer = new WText( m_answerWidgets[i] );
+        m_activityAnswer = m_answerWidgets[i]->addNew<WText>();
         m_activityAnswer->setInline( false );
 
 		    string actstr = useBq ? "1 MBq" : "200 &mu;Ci";
@@ -672,55 +560,50 @@ void DoseCalcWidget::init()
 
         m_activityAnswer->setText( WString::fromUTF8(actstr) );
         m_activityAnswer->addStyleClass( "DoseAnswerTxt" );
+        m_activityAnswer->addStyleClass( "SelectAllTxt" );
         
-        m_activityEnterUnits->activated().connect( boost::bind( &DoseCalcWidget::updateResult, this ) );
-        m_activityAnswerUnits->activated().connect( boost::bind( &DoseCalcWidget::updateResult, this ) );
+        m_activityEnterUnits->activated().connect( this, [this]( int ){ updateResult(); } );
+        m_activityAnswerUnits->activated().connect( this, [this]( int ){ updateResult(); } );
         break;
       }//case Activity:
         
       case Distance:
       {
-        WLabel *distanceLabel = new WLabel( WString::tr("distance-label") );
+        WLabel *distanceLabel = m_enterWidgets[i]->addNew<WLabel>( WString::tr("distance-label") );
         distanceLabel->addStyleClass( "DoseEnterInd" );
         if( !isPhone )
           distanceLabel->setInline( false );
         else
           distanceLabel->setAttributeValue( "style", "display: inline-block; width: 45px;" );
 
-        m_enterWidgets[i]->addWidget( distanceLabel );
-
-        m_distanceAnswer = new WText();
+        m_distanceAnswer = m_answerWidgets[i]->addNew<WText>();
         m_distanceAnswer->setInline( false );
         m_distanceAnswer->addStyleClass( "DoseAnswerTxt" );
         m_distanceAnswer->addStyleClass( "DoseDistanceAnswer" );
-        m_answerWidgets[i]->addWidget( m_distanceAnswer );
+        m_distanceAnswer->addStyleClass( "SelectAllTxt" );
 
-
-        m_distanceEnter = new WLineEdit( "100 cm" );
+        m_distanceEnter = m_enterWidgets[i]->addNew<WLineEdit>( "100 cm" );
         distanceLabel->setBuddy( m_distanceEnter );
 
         m_distanceEnter->setAutoComplete( false );
-        m_distanceEnter->setAttributeValue( "ondragstart", "return false" );
 #if( BUILD_AS_OSX_APP || IOS )
         m_distanceEnter->setAttributeValue( "autocorrect", "off" );
         m_distanceEnter->setAttributeValue( "spellcheck", "off" );
 #endif
         m_distanceEnter->addStyleClass( "DoseEnterTxt" );
-        
+
         if( isPhone )
           m_distanceEnter->setWidth( 50 );
-        
+
 //        m_distanceEnter->setTextSize( 10 );
-        WRegExpValidator *validator = new WRegExpValidator( PhysicalUnits::sm_distanceUnitOptionalRegex, this );
-        validator->setFlags( Wt::MatchCaseInsensitive );
-        m_distanceEnter->setValidator( validator );
+        auto distValidator = std::make_shared<WRegExpValidator>( PhysicalUnits::sm_distanceUnitOptionalRegex );
+        distValidator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
+        m_distanceEnter->setValidator( distValidator );
         HelpSystem::attachToolTipOn( m_distanceEnter, WString::tr("dcw-tt-distance"), showToolTips );
-        
-        m_distanceEnter->changed().connect( boost::bind( &DoseCalcWidget::updateResult, this ) );
-        m_distanceEnter->blurred().connect( boost::bind( &DoseCalcWidget::updateResult, this ) );
-        m_distanceEnter->enterPressed().connect( boost::bind( &DoseCalcWidget::updateResult, this ) );
-        
-        m_enterWidgets[i]->addWidget( m_distanceEnter );
+
+        m_distanceEnter->changed().connect( this, [this](){ updateResult(); } );
+        m_distanceEnter->blurred().connect( this, [this](){ updateResult(); } );
+        m_distanceEnter->enterPressed().connect( this, [this](){ updateResult(); } );
         break;
       }//case Distance:
         
@@ -728,26 +611,23 @@ void DoseCalcWidget::init()
       {
         if( !isPhone )
         {
-          WLabel *shieldingLabel = new WLabel( WString::tr("shielding-label") );
+          WLabel *shieldingLabel = m_enterWidgets[i]->addNew<WLabel>( WString::tr("shielding-label") );
           shieldingLabel->addStyleClass( "DoseEnterInd" );
           shieldingLabel->setInline( false );
-          m_enterWidgets[i]->addWidget( shieldingLabel );
         }
-        
-        m_enterShieldingSelect = new ShieldingSelect( m_materialDB, m_materialSuggest );
-        m_answerShieldingSelect = new ShieldingSelect( m_materialDB, m_materialSuggest );
+
+        m_enterShieldingSelect = m_enterWidgets[i]->addNew<ShieldingSelect>();
+        m_answerShieldingSelect = m_answerWidgets[i]->addNew<ShieldingSelect>();
         m_answerShieldingSelect->setSphericalThicknessEditEnabled(false);
         m_answerShieldingSelect->arealDensityEdit()->disable();
-        m_enterWidgets[i]->addWidget( m_enterShieldingSelect );
-        m_answerWidgets[i]->addWidget( m_answerShieldingSelect );
-        m_enterShieldingSelect->materialModified().connect( boost::bind( &DoseCalcWidget::updateResult, this ) );
-        m_enterShieldingSelect->materialChanged().connect( boost::bind( &DoseCalcWidget::updateResult, this ) );
-        m_answerShieldingSelect->materialModified().connect( boost::bind( &DoseCalcWidget::updateResult, this ) );
-        m_answerShieldingSelect->materialChanged().connect( boost::bind( &DoseCalcWidget::updateResult, this ) );
+        m_enterShieldingSelect->materialModified().connect( this, [this]( ShieldingSelect * ){ updateResult(); } );
+        m_enterShieldingSelect->materialChanged().connect( this, [this]( ShieldingSelect * ){ updateResult(); } );
+        m_answerShieldingSelect->materialModified().connect( this, [this]( ShieldingSelect * ){ updateResult(); } );
+        m_answerShieldingSelect->materialChanged().connect( this, [this]( ShieldingSelect * ){ updateResult(); } );
         
         if( isPhone )
         {
-          m_enterShieldingSelect->materialEdit()->setEmptyText( WString::tr("dcw-shield-empty-text") );
+          m_enterShieldingSelect->materialEdit()->setPlaceholderText( WString::tr("dcw-shield-empty-text") );
         }
         
         break;
@@ -766,13 +646,13 @@ void DoseCalcWidget::init()
   
   
   
-  m_stayTime = new WContainerWidget();
   const int stayRow = answerLayout->rowCount();
-  answerLayout->addWidget( m_stayTime, stayRow, 0 );
-  
-  m_issueTxt = new WText();
+  m_stayTime = answerLayout->addWidget( std::make_unique<WContainerWidget>(), stayRow, 0 );
+
+  m_issueTxt = answerLayout->addWidget( std::make_unique<WText>(), answerLayout->rowCount(), 0,
+                                        Wt::AlignmentFlag::Bottom );
   m_issueTxt->addStyleClass( "DoseIssueTxt" );
-  answerLayout->addWidget( m_issueTxt, answerLayout->rowCount(), 0, AlignBottom );
+  m_issueTxt->addStyleClass( "SelectableTxt" );
   
   if( !narrowLayout )
   {
@@ -792,22 +672,23 @@ void DoseCalcWidget::init()
     introDiv->clear();
     introDiv->setStyleClass( "DoseCalcRuntimeCheckFailMsg" );
     
-    auto errorintro = new WText( WString::tr("dcw-runtime-checks-failed"), introDiv );
+    auto errorintro = introDiv->addNew<WText>( WString::tr("dcw-runtime-checks-failed") );
     errorintro->setInline( false );
     errorintro->setStyleClass( "DoseCalcRuntimeCheckFailHdr" );
-    
-    auto errortxt = new WText( e.what(), introDiv );
+
+    auto errortxt = introDiv->addNew<WText>( WString(e.what()) );
     errortxt->setInline( false );
     errortxt->setStyleClass( "DoseCalcRuntimeCheckMsgTxt" );
-    
-    auto furthermsg = new WText( WString::tr("dcw-runtime-check-msg"), introDiv );
+
+    auto furthermsg = introDiv->addNew<WText>( WString::tr("dcw-runtime-check-msg") );
     furthermsg->setStyleClass( "DoseCalcRuntimeCheckInstuct" );
     furthermsg->setInline( false );
-    
-    auto *errordiv = new WText( WString::tr("dcw-runtime-check-err-div") );
-    errordiv->setStyleClass( "DoseCalcRuntimeCheckFailBanner" );
+
     const int row = m_layout->rowCount();
-    m_layout->addWidget( errordiv, row, 0, 1, m_layout->columnCount(), AlignCenter );
+    WText *errordiv = m_layout->addWidget( std::make_unique<WText>( WString::tr("dcw-runtime-check-err-div") ),
+                                           row, 0, 1, m_layout->columnCount(),
+                                           Wt::AlignmentFlag::Center );
+    errordiv->setStyleClass( "DoseCalcRuntimeCheckFailBanner" );
   }//try / caltch runtime sanity check
   
 }//void DoseCalcWidget::init()
@@ -912,9 +793,13 @@ void DoseCalcWidget::handleAppUrl( std::string path, std::string query_str )
   if( dose_iter != end(parts) && !dose_iter->second.empty() && (dose_in_unit_index < 0) )
     throw runtime_error( "Dose Calc tool URI does not contain dose unit info." );
   
-  m_menu->select( static_cast<int>(calcQuantity) );
-  handleQuantityClick( calcQuantity );
-  
+  // `WMenu::select()` emits triggered() -> handleQuantityClick() itself, but only when the index
+  //  actually changes - so only call the handler directly when it does not.
+  if( m_menu->currentIndex() == static_cast<int>(calcQuantity) )
+    handleQuantityClick( calcQuantity );
+  else
+    m_menu->select( static_cast<int>(calcQuantity) );
+
   if( act_in_unit_index >= 0 )
     m_activityEnterUnits->setCurrentIndex( act_in_unit_index );
   if( act_out_unit_index >= 0 )
@@ -1033,7 +918,7 @@ std::string DoseCalcWidget::encodeStateToUrl() const
 }//std::string encodeStateToUrl() const;
 
 
-void DoseCalcWidget::runtime_sanity_checks( const GadrasScatterTable * const scatter )
+void DoseCalcWidget::runtime_sanity_checks( const GadrasShieldScatter * const scatter )
 {
   if( !scatter )
     throw runtime_error( "Full spectrum transport source matrix not initiated." );
@@ -1063,7 +948,7 @@ void DoseCalcWidget::runtime_sanity_checks( const GadrasScatterTable * const sca
                                             areal_density, atomic_number,
                                                   distance, *scatter );
     
-    //Check within 1% of expected (1% is arbitrary)
+    //Check within 2% of expected (2% is arbitrary)
     if( fabs(computed - expected) > 0.02*std::max(computed,expected) )
       throw runtime_error( "Failed " + nuclabel + " with shielding {AN="
                            + std::to_string(atomic_number) + ", AD="
@@ -1076,13 +961,18 @@ void DoseCalcWidget::runtime_sanity_checks( const GadrasScatterTable * const sca
                            + PhysicalUnits::printToBestEquivalentDoseRateUnits(expected,4,false)
                            + ".  Not performing further tests.");
   };//check_nuc lambda
-  
+
+  // Expected values are this code's own output, with the shield and the air as separate layers
+  //  (2026-11-30); the GADRAS values are noted for comparison.  Separating the layers moved the
+  //  shielded cases by -0.5% to +0.2%, and exact (N, O, Ar) air attenuation the unshielded ones by
+  //  under 0.01%, except U238 (-0.3%, many low-energy lines).  Na22 behind Z=5 moved +0.2% when
+  //  the scatter table stopped extrapolating below carbon (2026-12-06).
   string nuclide = "Co60";
   double age = 0.5*PhysicalUnits::year;
   float distance = 100.0*PhysicalUnits::cm;
   float areal_density = 0.0f;
   float atomic_number = 26.0f;
-  double expected = 115.42E-6 * PhysicalUnits::rem/PhysicalUnits::hour; //Other program gives 115.4
+  double expected = 115.0899E-6 * PhysicalUnits::rem/PhysicalUnits::hour; //GADRAS gives 115.07
   check_nuc( nuclide, age, distance, areal_density, atomic_number, expected );
   
   
@@ -1091,15 +981,15 @@ void DoseCalcWidget::runtime_sanity_checks( const GadrasScatterTable * const sca
   distance = 100.0*PhysicalUnits::cm;
   areal_density = 0.0f * PhysicalUnits::gram / PhysicalUnits::cm2;
   atomic_number = 26.0f;
-  expected = 29.70E-6 * PhysicalUnits::rem/PhysicalUnits::hour;  //Other program gives 29.7 uRem/h
+  expected = 29.5969E-6 * PhysicalUnits::rem/PhysicalUnits::hour;  //GADRAS gives 29.52 uRem/h
   check_nuc( nuclide, age, distance, areal_density, atomic_number, expected );
   
   areal_density = 5.0f * static_cast<float>(PhysicalUnits::gram / PhysicalUnits::cm2);
-  expected = 25.19E-6 * PhysicalUnits::rem/PhysicalUnits::hour;  //Other program gives 23.9 uRem/h
+  expected = 25.3814E-6 * PhysicalUnits::rem/PhysicalUnits::hour;  //GADRAS gives 25.34 uRem/h
   check_nuc( nuclide, age, distance, areal_density, atomic_number, expected );
   
   areal_density = 50.0f * static_cast<float>(PhysicalUnits::gram / PhysicalUnits::cm2);
-  expected = 2.59E-6 * PhysicalUnits::rem/PhysicalUnits::hour;  //Other program gives 0.842 uRem/h
+  expected = 2.9420E-6 * PhysicalUnits::rem/PhysicalUnits::hour;  //GADRAS gives 2.90 uRem/h
   check_nuc( nuclide, age, distance, areal_density, atomic_number, expected );
   
   
@@ -1108,11 +998,11 @@ void DoseCalcWidget::runtime_sanity_checks( const GadrasScatterTable * const sca
   distance = 100.0*PhysicalUnits::cm;
   areal_density = 0.0f * PhysicalUnits::gram / PhysicalUnits::cm2;
   atomic_number = 60.0f;
-  expected = 1.86E-6 * PhysicalUnits::rem/PhysicalUnits::hour; //Other program gives 1.8 uRem/h
+  expected = 1.5378E-6 * PhysicalUnits::rem/PhysicalUnits::hour; //GADRAS gives 1.81 uRem/h (older Th-234 gammas, +air)
   check_nuc( nuclide, age, distance, areal_density, atomic_number, expected );
-  
+
   areal_density = 2.0f * static_cast<float>(PhysicalUnits::gram / PhysicalUnits::cm2);
-  expected = 2.34E-6 * PhysicalUnits::rem/PhysicalUnits::hour; //Other program gives 0.78 uRem/h
+  expected = 0.79429E-6 * PhysicalUnits::rem/PhysicalUnits::hour; //GADRAS gives 0.79658 uRem/h
   check_nuc( nuclide, age, distance, areal_density, atomic_number, expected );
   
   
@@ -1121,16 +1011,22 @@ void DoseCalcWidget::runtime_sanity_checks( const GadrasScatterTable * const sca
   distance = 10.0 * static_cast<float>(PhysicalUnits::cm);
   areal_density = 13.0f * static_cast<float>( PhysicalUnits::gram / PhysicalUnits::cm2 );
   atomic_number = 5.0f;
-  expected = 7.66E-3 * PhysicalUnits::rem/PhysicalUnits::hour;  //Other program gives 6.1 uRem/h
+  expected = 7.5347E-3 * PhysicalUnits::rem/PhysicalUnits::hour;  //GADRAS gives 6.97 mRem/h
   check_nuc( nuclide, age, distance, areal_density, atomic_number, expected );
   
-  
+  age = 0.0*PhysicalUnits::year;
+  distance = 10.0 * static_cast<float>(PhysicalUnits::cm);
+  areal_density = 0.0;
+  expected = 10.8142E-3 * PhysicalUnits::rem/PhysicalUnits::hour;  //GADRAS gives 10.8176 mRem/h
+  check_nuc( nuclide, age, distance, areal_density, atomic_number, expected );
+
+
   nuclide = "F18";
   age = 0.0*PhysicalUnits::year;
   distance = 200.0*PhysicalUnits::cm;
   areal_density = 0.0f * PhysicalUnits::gram / PhysicalUnits::cm2;
   atomic_number = 5.0f;
-  expected = 13.29E-6 * PhysicalUnits::rem/PhysicalUnits::hour; //Other program gives 13.3 uRem/h
+  expected = 13.1929E-6 * PhysicalUnits::rem/PhysicalUnits::hour; //GADRAS gives 13.19 uRem/h
   check_nuc( nuclide, age, distance, areal_density, atomic_number, expected );
   
   
@@ -1140,11 +1036,11 @@ void DoseCalcWidget::runtime_sanity_checks( const GadrasScatterTable * const sca
   distance = 10.0*PhysicalUnits::cm;
   areal_density = 0.0f * PhysicalUnits::gram / PhysicalUnits::cm2;
   atomic_number = 82.0f;
-  expected = 2.44E-3 * PhysicalUnits::rem/PhysicalUnits::hour; //Other program gives 2.4 mRem/h
+  expected = 2.4416E-3 * PhysicalUnits::rem/PhysicalUnits::hour; //Other program gives 2.44 mRem/h
   check_nuc( nuclide, age, distance, areal_density, atomic_number, expected );
   
   areal_density = 10.0f * static_cast<float>(PhysicalUnits::gram / PhysicalUnits::cm2);
-  expected = 134.09E-6 * PhysicalUnits::rem/PhysicalUnits::hour; //Other program gives 111 uRem/h
+  expected = 133.919E-6 * PhysicalUnits::rem/PhysicalUnits::hour; //Other program gives 129.76 uRem/h
   check_nuc( nuclide, age, distance, areal_density, atomic_number, expected );
   
   
@@ -1187,8 +1083,15 @@ void DoseCalcWidget::handleQuantityClick( const DoseCalcWidget::Quantity q )
   //}//if( isDeselect )
   
   m_currentCalcQuantity = q;
-  
+
   m_stack->setCurrentIndex( (q == NumQuantity) ? 0 : 1 );
+
+  // Going back to the intro page must also clear the menu selection.  Otherwise the menu keeps
+  //  highlighting the quantity we just left, and because `WMenu::select()` only emits when the index
+  //  *changes*, clicking that still-highlighted item would then do nothing at all - leaving the tool
+  //  stuck on the intro page.  Reachable from undo, and from `interspec://dose/intro`.
+  if( q == NumQuantity )
+    m_menu->select( -1 );
   
   for( Quantity i = Quantity(0); i < NumQuantity; i = Quantity(i+1) )
   {
@@ -1331,7 +1234,7 @@ void DoseCalcWidget::updateResultForGammaSource()
     }
     
     if( doflash )
-      doJavaScript( "$('#" + m_enterShieldingSelect->id() + "').fadeIn(100).fadeOut(100).fadeIn(100).fadeOut(100).fadeIn(100);" );
+      doJavaScript( "var el=document.getElementById('" + m_enterShieldingSelect->id() + "'); el.classList.remove('interspec-flash'); void el.offsetWidth; el.classList.add('interspec-flash');" );
   }catch(...)
   {
     
@@ -1373,8 +1276,9 @@ void DoseCalcWidget::updateResultForGammaSource()
     return;
   }
   
-  //XXX - should change this from {AN,AD} to getting mu for the material specifically.
-  float shielding_an = 14.0f;
+  // A real material is passed on whole, so its attenuation is computed from its elements; a
+  //  generic shield is just {AN, AD}.
+  DoseCalc::ShieldMaterial shield = DoseCalc::ShieldMaterial::generic( 14.0f );
   float shielding_ad = 0.0f;
   
   try
@@ -1385,7 +1289,7 @@ void DoseCalcWidget::updateResultForGammaSource()
       if( !m_enterShieldingSelect->atomicNumberEdit()->text().empty()
          && !m_enterShieldingSelect->arealDensityEdit()->text().empty() )
       {
-        shielding_an = m_enterShieldingSelect->atomicNumber();
+        shield = DoseCalc::ShieldMaterial::generic( m_enterShieldingSelect->atomicNumber() );
         shielding_ad = m_enterShieldingSelect->arealDensity();
       }
     }else
@@ -1393,7 +1297,7 @@ void DoseCalcWidget::updateResultForGammaSource()
       std::shared_ptr<const Material> mat = m_enterShieldingSelect->material();
       if( mat )
       {
-        shielding_an = mat->massWeightedAtomicNumber();
+        shield = DoseCalc::ShieldMaterial::from_material( *mat );
         shielding_ad = mat->density * m_enterShieldingSelect->thickness();
       }//if( mat )
     }//if( m_enterShieldingSelect->isGenericMaterial() ) / else
@@ -1412,11 +1316,12 @@ void DoseCalcWidget::updateResultForGammaSource()
   
   //Set to zero shielding if we are goign to calculate shielding
   //  Or if the user has explicitly requested zero shielding
+  const float shielding_an = shield.effective_atomic_number();
   if( (quantity == Shielding) || (shielding_an <= 1.0 && shielding_ad <= 0.0) )
   {
-    shielding_an = 14.0;
+    shield = DoseCalc::ShieldMaterial::generic( 14.0f );
     shielding_ad = 0.0;
-  }else if( shielding_an <= 1.0 )
+  }else if( shielding_an < 1.0 )  //Hydrogen (AN 1) is a valid shield
   {
     m_issueTxt->setText( WString::tr("dcw-generic-shield-invalid") );
     return;
@@ -1449,7 +1354,7 @@ void DoseCalcWidget::updateResultForGammaSource()
   try
   {
     dose_from_source = DoseCalc::gamma_dose_with_shielding( energies, intensities,
-                                        shielding_ad, shielding_an, distance, *m_scatter );
+                                        shield, shielding_ad, distance, *m_scatter );
   }catch( std::exception &e )
   {
     m_issueTxt->setText( WString::tr("dcw-err-other") );
@@ -1529,7 +1434,7 @@ void DoseCalcWidget::updateResultForGammaSource()
         // Make a lambda to easily compute dose for a trial distance
         auto dose_root_calc = [=]( const double radius ) -> double {
           const double dose = DoseCalc::gamma_dose_with_shielding( energies, intensities,
-                                                  shielding_ad, shielding_an, radius, *m_scatter );
+                                                  shield, shielding_ad, radius, *m_scatter );
           return user_entered_dose - dose;
         };//dose_root_calc lamda
         
@@ -1581,7 +1486,7 @@ void DoseCalcWidget::updateResultForGammaSource()
           throw runtime_error( WString::tr("dcw-got-neg-dist").arg(distance).toUTF8() );
         
         //const double final_dose = DoseCalc::gamma_dose_with_shielding( energies, intensities,
-        //                                        shielding_ad, shielding_an, distance, *m_scatter );
+        //                                        shield, shielding_ad, distance, *m_scatter );
         //cout << "Took " << num_iters << " to get distance in range ["
         //     << PhysicalUnits::printToBestLengthUnits(bracketing_dists.first)
         //     << "," << PhysicalUnits::printToBestLengthUnits(bracketing_dists.second) << "]"
@@ -1606,10 +1511,11 @@ void DoseCalcWidget::updateResultForGammaSource()
       {
         std::shared_ptr<const Material> mat;
         const bool isGeneric = m_answerShieldingSelect->isGenericMaterial();
+        DoseCalc::ShieldMaterial answer_shield;
       
         if( isGeneric )
         {
-          shielding_an = m_answerShieldingSelect->atomicNumber();
+          answer_shield = DoseCalc::ShieldMaterial::generic( m_answerShieldingSelect->atomicNumber() );
           m_answerShieldingSelect->arealDensityEdit()->setText( "" );
         }else
         {
@@ -1619,21 +1525,22 @@ void DoseCalcWidget::updateResultForGammaSource()
           if( !mat )
             throw runtime_error( WString::tr("dcw-material-not-valid").toUTF8() );
           
-          shielding_an = mat->massWeightedAtomicNumber();
+          answer_shield = DoseCalc::ShieldMaterial::from_material( *mat );
         }//if( isGeneric ) / else
       
-  
-        if( shielding_an < 1.0 || shielding_an > 98.0 )
+        const float answer_an = answer_shield.effective_atomic_number();
+        if( answer_an < 1.0 || answer_an > 98.0 )
         {
           if( isGeneric )
             m_issueTxt->setText( WString::tr("dcw-no-an-entered") );
           else
             m_issueTxt->setText( WString::tr("dcw-no-shield-name") );
           return;
-        }//if( shielding_an < 1.0 )
+        }//if( answer_an < 1.0 || answer_an > 98.0 )
       
       
-        const double adfit = fit_ad( energies, intensities, shielding_an, user_entered_dose, distance, *m_scatter );
+        const double adfit = DoseCalc::fit_areal_density( energies, intensities, answer_shield,
+                                                          user_entered_dose, distance, *m_scatter );
         
         if( isGeneric )
         {
@@ -1778,7 +1685,7 @@ void DoseCalcWidget::updateResultForNeutronSource()
 
 void DoseCalcWidget::updateResult()
 {
-  if( m_sourceType->id( m_sourceType->selectedButton() ) == 0 )
+  if( m_sourceType->id( m_sourceType->checkedButton() ) == 0 )
     updateResultForGammaSource();
   else
     updateResultForNeutronSource();
@@ -1833,13 +1740,14 @@ void DoseCalcWidget::updateStayTime()
     if( !m_stayTime->hasStyleClass( "DoseStayTime" ) )
       m_stayTime->addStyleClass( "DoseStayTime" );
     
-    WText *header = new WText( WString::tr("dcw-stay-time"), m_stayTime );
+    WText *header = m_stayTime->addNew<WText>( WString::tr("dcw-stay-time") );
     header->setInline( false );
     header->addStyleClass( "DoseStayTimeHeader" );
-    
-    WContainerWidget *tableDiv = new WContainerWidget( m_stayTime );
+
+    WContainerWidget *tableDiv = m_stayTime->addNew<WContainerWidget>();
     tableDiv->addStyleClass( "DoseStayTimeTable" );
-    WGridLayout *table = new WGridLayout( tableDiv );
+    tableDiv->addStyleClass( "SelectableTxt" );
+    WGridLayout *table = tableDiv->setLayout( std::make_unique<WGridLayout>() );
     table->setHorizontalSpacing( 0 );
     table->setVerticalSpacing( 0 );
     table->setContentsMargins( 0, 0, 0, 0 );
@@ -1904,22 +1812,19 @@ void DoseCalcWidget::updateStayTime()
       const string timestr = PhysicalUnitsLocalized::printToBestTimeUnits(time);
       
       //Add to the table here
-      WContainerWidget *labelDiv = new WContainerWidget();
+      const int row = table->rowCount();
+      WContainerWidget *labelDiv = table->addWidget( std::make_unique<WContainerWidget>(), row, 0 );
       labelDiv->addStyleClass( "DoseStayLabelDiv" );
-      WText *txt = new WText( dosestr, labelDiv );
+      WText *txt = labelDiv->addNew<WText>( WString::fromUTF8(dosestr) );
       txt->setInline( false );
       txt->addStyleClass( "DoseStayDose" );
-      
-      txt = new WText( descestr, labelDiv );
+
+      txt = labelDiv->addNew<WText>( descestr );
       txt->setInline( false );
       txt->addStyleClass( "DoseStayDesc" );
-      
-      const int row = table->rowCount();
-      table->addWidget( labelDiv, row, 0 );
-      
-      txt = new WText( timestr );
+
+      txt = table->addWidget( std::make_unique<WText>( WString::fromUTF8(timestr) ), row, 1 );
       txt->addStyleClass( "DoseStayTimeAnsw" );
-      table->addWidget( txt, row, 1 );
       
       ++nprinted;
     }//for( loop over ref_doses )

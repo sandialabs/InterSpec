@@ -179,6 +179,30 @@ BOOST_AUTO_TEST_CASE( testStringToDistance ) {
 }//BOOST_AUTO_TEST_CASE( testStringToDistance )
 
 
+// Positions (a source behind the detector-face plane) can be negative: the plain parser still refuses
+//  a sign, the signed one applies it to the whole value, and printing picks the unit by magnitude.
+BOOST_AUTO_TEST_CASE( testSignedDistance ) {
+  using namespace PhysicalUnits;
+
+  BOOST_CHECK_THROW( stringToDistance( "-5 cm" ), std::exception );
+  BOOST_CHECK_CLOSE_FRACTION( stringToSignedDistance( " -5 cm" ), -5.0*cm, 1.0E-12 );
+  BOOST_CHECK_CLOSE_FRACTION( stringToSignedDistance( "-1m 20cm" ), -1.2*m, 1.0E-12 );
+  BOOST_CHECK_CLOSE_FRACTION( stringToSignedDistance( "+3 in" ), 3.0*2.54*cm, 1.0E-12 );
+  BOOST_CHECK_EQUAL( stringToSignedDistance( "-0" ), 0.0 );
+  BOOST_CHECK_THROW( stringToSignedDistance( "--5 cm" ), std::exception );
+
+  BOOST_CHECK_EQUAL( printToBestLengthUnits( 25.0*cm ), "25.00 cm" );
+  BOOST_CHECK_EQUAL( printToBestLengthUnits( -25.0*cm ), "-25.00 cm" );
+  BOOST_CHECK_EQUAL( printToBestLengthUnits( -2.5*mm ), "-2.50 mm" );
+  BOOST_CHECK_EQUAL( printToBestLengthUnits( -1.5*m ), "-1.50 m" );
+  BOOST_CHECK_EQUAL( printToBestLengthUnitsCompact( -20.0*cm ), "-20 cm" );
+  BOOST_CHECK( printToBestLengthUnits( -25.0*cm, 1.0*cm, 1 ) == L"-25.0 (\x00B1" L"1.0) cm" );
+
+  for( const double d : { -1.234567*m, -20.0*cm, -3.3*mm, 0.0, 7.5*cm } )
+    BOOST_CHECK_CLOSE_FRACTION( stringToSignedDistance( printToBestLengthUnits( d, 6 ) ) + 1.0, d + 1.0, 1.0E-9 );
+}//BOOST_AUTO_TEST_CASE( testSignedDistance )
+
+
 BOOST_AUTO_TEST_CASE( testStringToTimeDuration ) {
   map<string,double> validCases;
 
@@ -647,3 +671,25 @@ BOOST_AUTO_TEST_CASE( test_printToBestSpecificActivityUnits ) {
   BOOST_CHECK( printToBestSpecificActivityUnits(1.23456*1.0E16*actUnit/massUnit,nSigFigs,useCurry) == "1.23e+16 Ci/g" );
 }//printToBestSpecificActivityUnits
 
+
+BOOST_AUTO_TEST_CASE( test_printValueWithUncertainty )
+{
+  using PhysicalUnits::printValueWithUncertainty;
+
+  BOOST_CHECK_EQUAL( printValueWithUncertainty( 1.23456, 0.0123, 3 ), "1.23 \xC2\xB1 0.012" );
+  BOOST_CHECK_EQUAL( printValueWithUncertainty( 0.0, 0.0, 3 ), "0 \xC2\xB1 0" );
+
+  // Negative values (e.g., a fit peak with a negative amplitude) used to print "-nan \xC2\xB1 -nan"
+  BOOST_CHECK_EQUAL( printValueWithUncertainty( -1.23456, 0.0123, 3 ), "-1.23 \xC2\xB1 0.012" );
+  const double values[] = { 0.0414897, 1.23456E-6, 5.5, 987654.3 };
+  for( const double value : values )
+  {
+    for( const double rel_uncert : { 1.0E-5, 0.01, 0.9, 3.0 } )
+    {
+      const std::string pos = printValueWithUncertainty( value, rel_uncert*value, 4 );
+      const std::string neg = printValueWithUncertainty( -value, rel_uncert*value, 4 );
+      BOOST_CHECK_MESSAGE( neg == ("-" + pos), "'" << neg << "' is not '-" << pos << "'" );
+      BOOST_CHECK( neg.find( "nan" ) == std::string::npos );
+    }
+  }
+}//BOOST_AUTO_TEST_CASE( test_printValueWithUncertainty )

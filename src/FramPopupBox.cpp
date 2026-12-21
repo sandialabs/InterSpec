@@ -1,7 +1,13 @@
 #include "InterSpec/FramPopupBox.h"
 
+#include <Wt/WText.h>
+#include <Wt/WColor.h>
+#include <Wt/WWidget.h>
+#include <Wt/WContainerWidget.h>
+#include <Wt/WCssDecorationStyle.h>
+
 FRAMPopupBox::FRAMPopupBox()
-  : Wt::WPopupWidget(new Wt::WContainerWidget())
+  : Wt::WPopupWidget( std::make_unique<Wt::WContainerWidget>() )
 {
   setTransient(true, 200);
   m_box = static_cast<Wt::WContainerWidget *>(implementation());
@@ -18,7 +24,8 @@ FRAMPopupBox::FRAMPopupBox()
     "z-index:10000;"
   );
 
-  m_text = new Wt::WText(m_box);
+  m_text = m_box->addNew<Wt::WText>();
+  m_text->setTextFormat( Wt::TextFormat::XHTML );
 }
 
 void FRAMPopupBox::showFor(Wt::WWidget *anchor, const Wt::WString& html)

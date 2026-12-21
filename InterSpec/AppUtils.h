@@ -28,7 +28,9 @@
 #include <map>
 #include <string>
 #include <vector>
+#include <cstdint>
 #include <utility>
+#include <functional>
 
 
 namespace AppUtils
@@ -66,6 +68,26 @@ namespace AppUtils
   
   /** Similar to #query_str_key_values, but keeps key-value pairs in original order, allows duplicates, and empty values. */
   // std::vector<std::pair<std::string,std::string>> query_key_values( const std::string &query );
+  
+  
+  /** Encodes binary data as unpadded RFC 4648 base32 ("A"-"Z" and "2"-"7").
+   
+   Unlike base64url, and unlike SpecUtils' base45, every character of the result is both in the QR
+   "Alphanumeric" set and safe in a URL query with no percent-escaping - base45 spends six of its
+   45 characters (' ', '$', '%', '+', '/', ':') on ones a URL has to escape, which costs more than
+   its higher density returns.  That makes this the encoding to use for a binary blob carried in an
+   app-URL destined for a QR code.
+   
+   Padding is omitted because '=' is neither QR-alphanumeric nor safe in a query string.
+   */
+  InterSpec_API std::string base32_encode( const std::vector<uint8_t> &input );
+  
+  /** Reverses #base32_encode.
+   
+   Lower-case input is accepted.  Throws std::runtime_error if the input contains a character
+   outside the base32 alphabet, or has a length that no input could have produced.
+   */
+  InterSpec_API std::vector<uint8_t> base32_decode( const std::string &input );
   
   /** Sanatizes a string so it can be a CSS class name. */
   //std::string sanitize_css_class_name( const std::string &src_name );
@@ -120,6 +142,12 @@ namespace AppUtils
    Returns if it looks like things where successful.
    */
   InterSpec_API bool showFileInOsFileBrowser( const std::string &filepath );
+
+  /** The directories the desktop builds of InterSpec keep per-user data in (preferences, detectors,
+   LLM configuration, ...), most common first; for programs that share them with an installed
+   InterSpec (the batch tool, the stdio MCP server).  Whether they exist is not checked.
+   */
+  InterSpec_API std::vector<std::string> candidate_user_data_dirs();
 #endif //#if( !ANDROID && !IOS && !BUILD_FOR_WEB_DEPLOYMENT )
   
   InterSpec_API std::string file_contents( const std::string &filename );
@@ -139,6 +167,35 @@ namespace AppUtils
    @returns The full path to the localized XML file that exists, or the base + ".xml" as fallback
    */
   InterSpec_API std::string find_localized_xml_file( const std::string &resource_base );
+
+  /** Posts `work` to the Wt IO service worker pool.  When it returns (or throws),
+   posts `on_session_complete` back to the originating Wt session; the completion
+   runs under the session's `WApplication::UpdateLock` (acquired automatically by
+   `Wt::WServer::post`) and `WApplication::triggerUpdate()` is called after it.
+
+   The session id is captured at call time from `Wt::WApplication::instance()`.
+   If the session has gone away by the time work completes, Wt drops the
+   completion silently.
+
+   `work` should handle its own exceptions (typically by stashing a message in
+   shared state the completion can inspect).  Anything that leaks is caught here
+   so the IO thread is not poisoned; the completion still runs.
+
+   Intended use is to decouple long-running background work from the
+   "please wait" `SimpleDialog` shown during it: the dialog is owned by the
+   call site, referenced from only the completion lambda, and the worker never
+   touches it.
+
+   IMPORTANT: neither `work` nor `on_session_complete` may capture a
+   `Wt::Core::observing_ptr` (or an `observable::bindSafe` functor).  `WServer::post()`
+   takes its task by const-ref and copy-constructs the `std::function` on the worker
+   thread, and every copy/destroy of an `observing_ptr` mutates
+   `Wt::Core::observable::observers_`, which has no mutex or atomic - so that copy races
+   the session thread's `~observable`.  Capture a `WidgetUtils::WidgetHandle` (an inert
+   id string) instead and `resolve()` it inside the completion.
+   */
+  InterSpec_API void run_on_ioservice( std::function<void()> work,
+                                       std::function<void()> on_session_complete );
   
 #ifdef _WIN32
 /** Get command line arguments encoded as UTF-8.
@@ -156,8 +213,11 @@ InterSpec_API void getUtf8Args( int &argc, wchar_t **argvw, char **&argv );
 /** Frees the memory allopcated by #getUtf8Args */
 InterSpec_API void cleanupUtf8Args( int &argc, char **&argv );
 
-/** Returns the standard user data directory from the OS
-C:\Users\username\AppData\Roaming\InterSpec
+/** Returns the user's roaming application-data directory (%APPDATA%), e.g.
+ C:\Users\username\AppData\Roaming - InterSpec's own directory is the "InterSpec" directory in it
+ (see `candidate_user_data_dirs()`).
+
+ @throws std::runtime_error if it can not be determined.
 */
 InterSpec_API std::string user_data_dir();
 #endif

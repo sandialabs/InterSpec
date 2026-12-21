@@ -1,26 +1,19 @@
 .SpecFileQueryConditions {
-  border: 1px solid black;
+  border: 1px solid var(--interspec-outline-color);
   border-radius: 2px;
   overflow-y: auto;
   overflow-x: hidden;
 }
   
 .SpecFileQueryResults {
-  border: 1px solid black;
+  border: 1px solid var(--interspec-outline-color);
   border-radius: 2px;
 }
   
 
 .SpecFileQueryErrorTxt {
     font-weight: bold;
-    color: red;
-}
-
-.SpecFileQueryPathTxt {
-  font: 1em 'Andale Mono', Consolas, 'Courier New';
-  text-overflow: ellipsis;
-  overflow: hidden;
-  display: inline-block;
+    color: var(--interspec-error-color);
 }
 
 .SpecFileQueryOptionsBtn, .SpecFileQueryOptionsBtn:hover{

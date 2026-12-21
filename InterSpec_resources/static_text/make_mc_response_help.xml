@@ -1,0 +1,52 @@
+<div align="center">
+  <h1 id="make-mc-response"><b>Characterize Detector by Monte Carlo</b></h1>
+  <hr />
+</div>
+
+<div style="display:table-row">
+<h4>Overview</h4>
+<p>
+Describes the physical geometry of a detector - crystal shape, material and dimensions, dead layer,
+endcap/housing layers, an optional collimator - and produces a response that can be evaluated for a
+source at any distance and angle, not only on the detector axis in the far field as the flat-disk
+model assumes.
+</p>
+<p>
+Three methods are offered under <em>Location Support</em>, plus a fourth for a detector imported
+from a Genie/ISOCS .par file:
+</p>
+<ul>
+  <li><b>No MC support (instant, from measured curve)</b>: no Monte Carlo is run.  The detector's
+      measured efficiency curve is held fixed at its measurement distance and transferred to other
+      positions by the ratio of ray-traced, attenuation-weighted solid angles (the EFFTRAN idea).
+      This is the default, and is what a DRF made with a geometry in the &quot;Create Detector
+      Response Function&quot; tool carries.</li>
+  <li><b>Quick MC</b>: Monte Carlo along the detector axis only (plus a few angles), transferred
+      elsewhere as above.  A fraction of the cost of a full characterization.</li>
+  <li><b>Full MC</b>: Monte Carlo over energy, angle and distance.  Takes minutes, and is the choice
+      when sources will be measured well off-axis or in contact with the detector.</li>
+  <li><b>Imported efficiency grid</b>: only offered for a detector imported from a .par file, and
+      selected by default for one.  The file&apos;s full-energy-peak efficiency grid (energy,
+      distance and angle) is used as-is.  The file has no total efficiency, so cascade-summing
+      corrections need one: <b>Generate Total Efficiency</b> computes it by Monte Carlo of the
+      geometry shown, corrected to agree with the grid&apos;s full-energy-peak efficiency.  The
+      <b>General</b> profile also measures it close to the detector, where summing matters most;
+      <b>Far-field only</b> is several times quicker, but is then a few percent less accurate
+      within a few centimeters of the detector, especially well off-axis.  The
+      geometry can be edited first - a DETECTOR.txt cannot describe the crystal&apos;s core, for
+      example, so the imported core is a guess - without changing the grid&apos;s efficiencies, which
+      stay tied to the imported geometry; <b>Revert to Imported Geometry</b> undoes the edits.
+      Building or generating another kind of response replaces the grid.</li>
+</ul>
+<p>
+When the detector has measured efficiency points, a generated response is corrected to them
+(&quot;grounded&quot;), so it reproduces your calibration while adding the geometry physics between
+and beyond it.  The <em>Response preview</em> shows the efficiency for several source angles at a
+distance you choose.
+</p>
+<p>
+Monte-Carlo characterization is worth it when measurements are made closer than a few detector
+diameters, or noticeably off the detector axis; for far-field, on-axis work the instant
+measured-curve transfer already gives the same answer.
+</p>
+</div>

@@ -28,6 +28,9 @@
 #include <fstream>
 #include <iostream>
 
+#include <boost/asio/thread_pool.hpp>
+#include <boost/asio/post.hpp> // For boost::asio::post
+
 #include "SpecUtils/DateTime.h"
 #include "SpecUtils/SpecFile.h"
 #include "SpecUtils/Filesystem.h"
@@ -45,6 +48,7 @@
 #include "PeakFitImprove.h"
 #include "InitialFit_GA.h"
 #include "CandidatePeak_GA.h"
+#include "ClassifyDetType_GA.h"
 
 using namespace std;
 
@@ -60,6 +64,7 @@ bool sm_has_been_called = false;
 bool sm_set_best_genes = false;
 InitialFit_GA::InitialFitSolution sm_best_genes;
 double sm_best_total_cost = 1.0E99;
+
 }//namespace
 
 
@@ -69,18 +74,12 @@ namespace InitialFit_GA
 vector<PeakDef> initial_peak_find_and_fit( const InitialPeakFindSettings &fit_settings,
                               const FindCandidateSettings &candidate_settings,
                               const shared_ptr<const SpecUtils::Measurement> &data,
-                                          const bool multithread,
+                              const PeakFitUtils::CoarseResolutionType det_type,
+                              const bool multithread,
                               size_t &num_add_candidates_fit_for,  //Only for eval purposes
                               size_t &num_add_candidates_accepted //Only for eval purposes
                               )
 {
-  assert( RETURN_PeakDef_Candidates ); //dont want to do a static_assert - since I am still compiling all this code both ways...
-  if( !RETURN_PeakDef_Candidates )
-  {
-    cerr << "Please change 'RETURN_PeakDef_Candidates' to true and recompile (needed for evaluating peak-fits)." << endl;
-    exit(1);
-  }
-
   num_add_candidates_fit_for = 0;
   num_add_candidates_accepted = 0;
 
@@ -106,50 +105,26 @@ vector<PeakDef> initial_peak_find_and_fit( const InitialPeakFindSettings &fit_se
 
   const vector<float> &channel_counts = *data->gamma_counts();
 
-  vector<tuple<float,float,float>> dummy;
-  const vector<PeakDef> candidate_peaks = CandidatePeak_GA::find_candidate_peaks( data, 0, 0, dummy, candidate_settings );
+  const vector<PeakDef> candidate_peaks = CandidatePeak_GA::find_candidate_peaks( data, 0, 0, candidate_settings );
 
+  //return candidate_peaks;
+  //cout << "Initial candidate_peaks:" << endl;
+  //for( const PeakDef &p : candidate_peaks )
+  //  cout << "    {" << p.mean() << ", " << p.fwhm() << ", " << p.lowerX() << "-" << p.upperX() << "}" << endl;
+  //cout << endl;
 
-#warning "initial_peak_find_and_fit: always assuming HPGe right now - for dev"
-  //bool isHPGe = (data->num_gamma_channels() > 5000); // This will be wrong a lot...
-  const bool isHPGe = true;
-  // TODO: improve selection of HPGe here
+  if( PeakFitImprove::debug_upper_energy > PeakFitImprove::debug_lower_energy )
+  {
+    for( const PeakDef &p : candidate_peaks )
+    {
+      if( (p.mean() > PeakFitImprove::debug_lower_energy) && (p.mean() < PeakFitImprove::debug_upper_energy) )
+        cout << "Candidate debug peak mean=" << p.mean() << ", area=" << p.amplitude() << " += " << p.amplitudeUncert() << endl;
+    }
+  }//if( debug_upper_energy > debug_lower_energy )
 
   bool amplitudeOnly = false;
   vector<PeakDef> zeroth_fit_results, initial_fit_results;
 
-  if( false )
-  {//Begin optimization block - delte when done optimizing `fitPeaks(...)`
-    const double start_wall = SpecUtils::get_wall_time();
-    const double start_cpu = SpecUtils::get_cpu_time();
-
-    for( size_t i = 0; i < 20; ++i )
-    //while( true )
-    {
-      vector<PeakDef> zeroth_fit_results, initial_fit_results;
-#if( USE_CERES_PEAK_FITTING )
-      vector<shared_ptr<const PeakDef>> results_tmp, input_peaks_tmp;
-      for( const auto &p : candidate_peaks )
-        input_peaks_tmp.push_back( make_shared<PeakDef>(p) );
-
-      PeakFitLM::fit_peaks_LM( results_tmp, input_peaks_tmp, data,
-                              fit_settings.initial_stat_threshold, fit_settings.initial_hypothesis_threshold,
-                              amplitudeOnly, isHPGe );
-      for( const auto &p : results_tmp )
-        zeroth_fit_results.push_back( *p );
-#else
-      fitPeaks( candidate_peaks,
-               fit_settings.initial_stat_threshold, fit_settings.initial_hypothesis_threshold,
-               data, zeroth_fit_results, amplitudeOnly, isHPGe );
-#endif
-    }
-
-    const double end_wall = SpecUtils::get_wall_time();
-    const double end_cpu = SpecUtils::get_cpu_time();
-
-    cout << "Eval took " << (end_wall - start_wall) << " s, wall and " << (end_cpu - start_cpu) << " s cpu" << endl;
-    exit(1);
-  }//End optimization block
 
   /* For some reason calling `fitPeaksInRange(...)` works a lot better than directly calling
    `fitPeaks(...)`, even though it is what `fitPeaksInRange` calls/uses.
@@ -163,58 +138,43 @@ vector<PeakDef> initial_peak_find_and_fit( const InitialPeakFindSettings &fit_se
   //                fit_settings.initial_stat_threshold, fit_settings.initial_hypothesis_threshold,
   //                                     candidate_peaks, data, dummy_fixedpeaks, amplitudeOnly, isHPGe );
 
-  auto fit_peaks_per_roi = [&fit_settings, &data, isHPGe, multithread]( const vector<PeakDef> &input_peaks ) -> vector<PeakDef> {
+  auto fit_peaks_per_roi = [&fit_settings, &data, det_type, multithread]( const vector<PeakDef> &input_peaks ) -> vector<PeakDef> {
 
-    const bool amplitudeOnly = false;
+    const Wt::WFlags<PeakFitLM::PeakFitLMOptions> lm_fit_options;
 
     map<const PeakContinuum *,vector<PeakDef>> roi_to_peaks_map;
     for( const PeakDef &p : input_peaks )
       roi_to_peaks_map[p.continuum().get()].push_back( p );
 
     vector<vector<PeakDef>> fit_rois( roi_to_peaks_map.size() );
-#if( USE_CERES_PEAK_FITTING )
     vector<vector<shared_ptr<const PeakDef>>> fit_rois_tmp( roi_to_peaks_map.size() );
-#endif
 
-    if( multithread )
+    if( multithread && (PeakFitImprove::sm_num_threads_per_individual > 1) )
     {
-      SpecUtilsAsync::ThreadPool threadpool;
+      boost::asio::thread_pool pool(PeakFitImprove::sm_num_threads_per_individual);
 
       size_t fit_rois_index = 0;
       for( auto &roi_peaks : roi_to_peaks_map )
       {
         const vector<PeakDef> &peaks = roi_peaks.second;
 
-#if( USE_CERES_PEAK_FITTING )
         vector<shared_ptr<const PeakDef>> &results = fit_rois_tmp[fit_rois_index];
         vector<shared_ptr<const PeakDef>> input_peaks_tmp;
         for( const auto &p : peaks )
           input_peaks_tmp.push_back( make_shared<PeakDef>(p) );
 
-        threadpool.post( boost::bind( &PeakFitLM::fit_peaks_LM,
+        boost::asio::post(pool, boost::bind( &PeakFitLM::fit_peaks_LM,
                                      boost::ref(results),
                                      input_peaks_tmp,
                                      data,
                                      fit_settings.initial_stat_threshold,
                                      fit_settings.initial_hypothesis_threshold,
-                                     amplitudeOnly,
-                                     isHPGe ) );
-#else
-        vector<PeakDef> &results = fit_rois[fit_rois_index];
-
-        threadpool.post( boost::bind( &fitPeaks,
-                                     boost::cref(peaks),
-                                     fit_settings.initial_stat_threshold,
-                                     fit_settings.initial_hypothesis_threshold,
-                                     data,
-                                     boost::ref( results ),
-                                     amplitudeOnly,
-                                     isHPGe ) );
-#endif
+                                     lm_fit_options,
+                                     det_type ) );
         fit_rois_index += 1;
       }//for( auto &roi_peaks : roi_to_peaks_map )
 
-      threadpool.join();
+      pool.join();
     }else
     {
       size_t fit_rois_index = 0;
@@ -222,7 +182,6 @@ vector<PeakDef> initial_peak_find_and_fit( const InitialPeakFindSettings &fit_se
       {
         const vector<PeakDef> &peaks = roi_peaks.second;
 
-#if( USE_CERES_PEAK_FITTING )
         vector<shared_ptr<const PeakDef>> &results = fit_rois_tmp[fit_rois_index];
         vector<shared_ptr<const PeakDef>> input_peaks_tmp;
         for( const auto &p : peaks )
@@ -230,17 +189,11 @@ vector<PeakDef> initial_peak_find_and_fit( const InitialPeakFindSettings &fit_se
 
         PeakFitLM::fit_peaks_LM( results, input_peaks_tmp, data,
                                 fit_settings.initial_stat_threshold, fit_settings.initial_hypothesis_threshold,
-                                amplitudeOnly, isHPGe );
-#else
-        vector<PeakDef> &results = fit_rois[fit_rois_index];
-        fitPeaks( peaks, fit_settings.initial_stat_threshold, fit_settings.initial_hypothesis_threshold,
-                 data, results, amplitudeOnly, isHPGe );
-#endif
+                                lm_fit_options, det_type );
         fit_rois_index += 1;
       }//for( auto &roi_peaks : roi_to_peaks_map )
     }//if( multithread ) / else
 
-#if( USE_CERES_PEAK_FITTING )
     for( size_t i = 0; i < fit_rois.size(); ++i )
     {
       vector<PeakDef> &to_fil = fit_rois[i];
@@ -249,7 +202,31 @@ vector<PeakDef> initial_peak_find_and_fit( const InitialPeakFindSettings &fit_se
       for( const auto &p : to_fill_from )
         to_fil.push_back( *p );
     }
-#endif
+
+    if( PeakFitImprove::debug_upper_energy > PeakFitImprove::debug_lower_energy )
+    {
+      size_t fit_rois_index = 0;
+      for( auto &roi_peaks : roi_to_peaks_map )
+      {
+        const vector<PeakDef> &peaks = roi_peaks.second;
+        bool any_in_range = false;
+        for( const PeakDef &p : peaks )
+          any_in_range |= ((p.mean() > PeakFitImprove::debug_lower_energy) && (p.mean() < PeakFitImprove::debug_upper_energy));
+        if( any_in_range )
+        {
+          cout << "Debbug peaks fit from [";
+          for( const PeakDef &p : peaks )
+            cout << "{" << p.mean() << ", " << p.fwhm() << ", " << p.amplitude() << " +- " << p.amplitudeUncert()
+            << ", [" << p.lowerX() << ", " << p.upperX() << "]}, ";
+          cout << "], to [";
+          for( const PeakDef &p : fit_rois[fit_rois_index] )
+            cout << "{" << p.mean() << ", " << p.fwhm() << ", " << p.amplitude() << " +- " << p.amplitudeUncert() << "}, ";
+          cout << "]" << endl;
+        }
+
+        fit_rois_index += 1;
+      }
+    }
 
     vector<PeakDef> fit_results;
     fit_results.reserve( input_peaks.size() );
@@ -271,8 +248,12 @@ vector<PeakDef> initial_peak_find_and_fit( const InitialPeakFindSettings &fit_se
   {
     PeakDef &peak = zeroth_fit_results[i];
 
+    const bool debug_peak = ((peak.mean() > PeakFitImprove::debug_lower_energy) && (peak.mean() < PeakFitImprove::debug_upper_energy));
+    if( debug_peak )
+      cout << "zeroth fit peak at " << peak.mean() << " has area " << peak.amplitude() << " +- " << peak.amplitudeUncert() << endl;
+
     // We wont mess with multi peak ROIs right now
-    if( (i > 0) && (peak.continuum() == zeroth_fit_results[i].continuum()) )
+    if( (i > 0) && (peak.continuum() == zeroth_fit_results[i - 1].continuum()) )
       continue;
 
     if( ((i + 1) < zeroth_fit_results.size()) && (peak.continuum() == zeroth_fit_results[i+1].continuum()) )
@@ -315,6 +296,12 @@ vector<PeakDef> initial_peak_find_and_fit( const InitialPeakFindSettings &fit_se
   //                fit_settings.initial_stat_threshold, fit_settings.initial_hypothesis_threshold,
   //                zeroth_fit_results, data, dummy_fixedpeaks, amplitudeOnly, isHPGe );
   initial_fit_results = fit_peaks_per_roi( zeroth_fit_results );
+
+
+  //cout << "Initial peak:" << endl;
+  //for( const PeakDef &p : initial_fit_results )
+  //  cout << "    {" << p.mean() << ", " << p.fwhm() << ", " << p.lowerX() << "-" << p.upperX() << "}" << endl;
+  //cout << endl;
 
   //vector<PeakDef> refit_results;
   //fitPeaks( initial_fit_results,
@@ -402,10 +389,6 @@ vector<PeakDef> initial_peak_find_and_fit( const InitialPeakFindSettings &fit_se
 #endif
     }
 
-#warning "initial_peak_find_and_fit: always assuming HPGe right now - for dev"
-    //const bool isHPGe = (coarse_res_type == PeakFitUtils::CoarseResolutionType::High)
-
-    DetectorPeakResponse::ResolutionFnctForm form = DetectorPeakResponse::ResolutionFnctForm::kSqrtPolynomial;
     if( initial_fit_results.size() <= 2 )
       fwhm_eqn_form = DetectorPeakResponse::ResolutionFnctForm::kGadrasResolutionFcn;
 
@@ -426,7 +409,7 @@ vector<PeakDef> initial_peak_find_and_fit( const InitialPeakFindSettings &fit_se
       MakeDrfFit::performResolutionFit( peaks, fwhm_eqn_form, fwhm_poly_eqn_order,
                                        fwhm_coeffs, fwhm_coeff_uncerts );
 
-      cs137_fwhm = DetectorPeakResponse::peakResolutionFWHM( 661, form, fwhm_coeffs );
+      cs137_fwhm = DetectorPeakResponse::peakResolutionFWHM( 661, fwhm_eqn_form, fwhm_coeffs );
     }//if( IsNan(cs137_fwhm) && (initial_fit_results.size() > 1) )
 
     if( IsNan(cs137_fwhm) || ((100*cs137_fwhm/661) < 0.05) )
@@ -439,12 +422,7 @@ vector<PeakDef> initial_peak_find_and_fit( const InitialPeakFindSettings &fit_se
       vector<pair<double,shared_ptr<const PeakDef>>> distances;
       for( const auto &p : *peaks )
       {
-        double pred_fwhm = 0.0;
-        const double mean_MeV = 0.001 * p->mean();  //kSqrtPolynomial
-        for( size_t i = 0; i < fwhm_coeffs.size(); ++i )
-          pred_fwhm += fwhm_coeffs[i] * std::pow( mean_MeV, 1.0*i );
-        pred_fwhm = sqrt( pred_fwhm );
-        //pred_fwhm = fwhm_coeffs[0] + fwhm_coeffs[1]*sqrt( p->mean() ); //
+        const double pred_fwhm = DetectorPeakResponse::peakResolutionFWHM( p->mean(), fwhm_eqn_form, fwhm_coeffs );
 
         const double frac_diff = fabs( p->fwhm() - pred_fwhm ) / p->fwhm();
         if( !IsNan(frac_diff) && !IsInf(frac_diff) )
@@ -462,7 +440,7 @@ vector<PeakDef> initial_peak_find_and_fit( const InitialPeakFindSettings &fit_se
       const size_t max_remove = static_cast<size_t>( std::ceil( 0.2*distances.size() ) );
       for( size_t index = 0; index < distances.size(); ++index )
       {
-        if( (distances[index].first < 0.25) || (index > max_remove) )
+        if( (distances[index].first < 0.25) || (index >= max_remove) )
           new_peaks->push_back( distances[index].second );
       }
 
@@ -470,7 +448,7 @@ vector<PeakDef> initial_peak_find_and_fit( const InitialPeakFindSettings &fit_se
                                        fwhm_coeffs, fwhm_coeff_uncerts );
     }//if( peaks->size() > 5 )
 
-    cs137_fwhm = DetectorPeakResponse::peakResolutionFWHM( 661, form, fwhm_coeffs );
+    cs137_fwhm = DetectorPeakResponse::peakResolutionFWHM( 661, fwhm_eqn_form, fwhm_coeffs );
 
     if( IsNan(cs137_fwhm) || ((100*cs137_fwhm/661) < 0.05) )
       throw std::runtime_error( "Failed to fit valid FWHM function." );
@@ -487,6 +465,36 @@ vector<PeakDef> initial_peak_find_and_fit( const InitialPeakFindSettings &fit_se
     fwhm_eqn_form = DetectorPeakResponse::ResolutionFnctForm::kNumResolutionFnctForm;
   }//try / catch to fit a FWHM functional form
 
+
+  // If a peak is really narrow, or really wide, relative to expected, we'll apply a little higher standards to
+  // somewhere between initial_stat_threshold and search_stat_threshold, based on how far away from "expected"
+  // FWHM the peak is
+  //  --> This doesnt turn out to be great at this stage - after the final fit it would be a lot more effective
+  /*
+  if( (fwhm_eqn_form != DetectorPeakResponse::ResolutionFnctForm::kNumResolutionFnctForm) && !fwhm_coeffs.empty() )
+  {
+    for( const PeakDef &p : initial_fit_results )
+    {
+      const double mean = p.mean();
+      if( mean < 40 || mean > 3000 )
+        continue;
+
+      const double fwhm = p.fwhm();
+      const double expected_fwhm = DetectorPeakResponse::peakResolutionFWHM( mean, fwhm_eqn_form, fwhm_coeffs );
+      const double frac_off = fabs(fwhm - expected_fwhm) / std::max( fwhm, expected_fwhm );
+      if( frac_off > 0.5 )
+      {
+        const double distance = (fwhm < expected_fwhm) ? std::min( frac_off/0.8, 1.0) : std::min( 1.0*frac_off, 1.0 );
+
+        const double significance = p.peakArea() / p.peakAreaUncert();
+        const double threshold = fit_settings.initial_stat_threshold
+                                + distance*(fit_settings.search_stat_threshold - fit_settings.initial_stat_threshold);
+        if( significance < threshold )
+          cerr << "Would eliminate peak at mean=" << mean << ", with significance=" << significance << ", and threshold=" << threshold << ", frac_off=" << frac_off << endl;
+      }
+    }
+  }//if( fwhm_eqn_form != DetectorPeakResponse::ResolutionFnctForm::kNumResolutionFnctForm )
+   */
 
   // Now go through and find peaks we may have missed.
   //  We have the following three variables to help us with this:
@@ -535,7 +543,7 @@ vector<PeakDef> initial_peak_find_and_fit( const InitialPeakFindSettings &fit_se
 
       if( (fwhm < 0.0001) || IsNan(fwhm) )
       {
-        if( isHPGe )
+        if( det_type == PeakFitUtils::CoarseResolutionType::High )
           fwhm = PeakFitUtils::hpge_fwhm_fcn( energy );
         else
           fwhm = PeakFitUtils::nai_fwhm_fcn( energy );
@@ -768,6 +776,11 @@ vector<PeakDef> initial_peak_find_and_fit( const InitialPeakFindSettings &fit_se
 
     assert( !peaks_in_roi.empty() );
 
+
+    bool debug_peak = false;
+    for( const auto &p : peaks_in_roi )
+      debug_peak |= ((p->mean() > PeakFitImprove::debug_lower_energy) && (p->mean() < PeakFitImprove::debug_upper_energy));
+
     const double old_lower_energy = orig_continuum->lowerEnergy();
     const double old_upper_energy = orig_continuum->upperEnergy();
 
@@ -796,9 +809,56 @@ vector<PeakDef> initial_peak_find_and_fit( const InitialPeakFindSettings &fit_se
       continue;
     }
 
-    const size_t start_chnl = old_roi_lower_chnl - num_extra_chnl;
-    const size_t end_chnl = old_roi_upper_chnl + num_extra_chnl;
+    // Although we will look for peaks in `num_extra_chnl` channels on either side of the ROI - we dont want to
+    //  bump into other ROIs.
+    size_t start_chnl = (old_roi_lower_chnl > num_extra_chnl) ? (old_roi_lower_chnl - num_extra_chnl) : size_t(0);
+    if( cont_peak_index > 0 )
+    {
+      auto &prev_roi_peaks = roi_to_peaks[cont_peak_index - 1];
+      const double prev_roi_upper = prev_roi_peaks.first->upperEnergy();
+      const size_t prev_roi_uchannel = data->find_gamma_channel( static_cast<float>(prev_roi_upper) );
 
+      if( old_lower_energy < prev_roi_upper )
+      {
+        start_chnl = prev_roi_uchannel + 1;
+      }else
+      {
+        const size_t half_between = (prev_roi_uchannel + old_roi_lower_chnl) / 2;
+        start_chnl = std::max( start_chnl, half_between + 1 );
+      }
+
+      start_chnl = std::min( start_chnl, old_roi_lower_chnl );
+    }//if( cont_peak_index > 0 )
+
+    size_t end_chnl = std::min( old_roi_upper_chnl + num_extra_chnl, data->num_gamma_channels() );
+    if( (cont_peak_index + 1) < roi_to_peaks.size() )
+    {
+      auto &next_roi_peaks = roi_to_peaks[cont_peak_index + 1];
+      const double next_roi_lower = next_roi_peaks.first->lowerEnergy();
+
+      if( debug_peak )
+      {
+        cout << "Next ROI from [" << roi_to_peaks[cont_peak_index].first->lowerEnergy() << ", " << roi_to_peaks[cont_peak_index].first->upperEnergy()
+        << "] is [" << next_roi_lower << ", " << next_roi_peaks.first->upperEnergy() << "] keV" << endl;
+      }
+
+      const size_t next_roi_lchannel = data->find_gamma_channel( static_cast<float>(next_roi_lower) );
+      if( old_upper_energy > next_roi_lower )
+      {
+        end_chnl = (next_roi_lchannel > 1) ? (next_roi_lchannel - 1) : next_roi_lchannel;
+      }else
+      {
+        const size_t half_between = (next_roi_lchannel + old_roi_upper_chnl) / 2;
+        end_chnl = std::min( end_chnl, (half_between > 0) ? (half_between-1) : half_between );
+      }
+
+      if( debug_peak )
+      {
+        cout << "Will search up to " << data->gamma_channel_lower(end_chnl) << " keV" << endl;
+      }
+
+      end_chnl = std::max( end_chnl, old_roi_upper_chnl );
+    }
 
     double avrg_gaus_sigma = 0.0, max_significance = 0.0;
     vector<double> means, sigmas;
@@ -836,7 +896,7 @@ vector<PeakDef> initial_peak_find_and_fit( const InitialPeakFindSettings &fit_se
         continue;
 
       const double other_lower_roi = other_cont->lowerEnergy() - 7*avrg_gaus_sigma;
-      const double other_upper_roi = other_cont->lowerEnergy() + 7*avrg_gaus_sigma;
+      const double other_upper_roi = other_cont->upperEnergy() + 7*avrg_gaus_sigma;
 
       if( (other_lower_roi < old_upper_energy) && (other_upper_roi > old_lower_energy) )
       {
@@ -845,6 +905,10 @@ vector<PeakDef> initial_peak_find_and_fit( const InitialPeakFindSettings &fit_se
       }
     }//for( const auto &other_c_p : roi_to_peaks )
 
+    if( debug_peak )
+    {
+      cout << "Will scan ROI for extra peaks from " << data->gamma_channel_lower(start_chnl) << " to " << data->gamma_channel_upper(end_chnl) << " keV" << endl;
+    }
 
     for( size_t chnl = start_chnl; chnl < end_chnl; ++chnl )
     {
@@ -860,7 +924,12 @@ vector<PeakDef> initial_peak_find_and_fit( const InitialPeakFindSettings &fit_se
       }
 
       if( to_close )
+      {
+        if( debug_peak )
+          cout << "To close: " << added_mean << " keV" << endl;
+
         continue;
+      }
 
       // We can probably use some simple logic to significantly reduce CPU time, but we'll
       //  leave this for later
@@ -872,37 +941,91 @@ vector<PeakDef> initial_peak_find_and_fit( const InitialPeakFindSettings &fit_se
 
       assert( trial_start_chnl < num_channels || trial_end_chnl < num_channels );
       if( trial_start_chnl >= num_channels || trial_end_chnl >= num_channels )
+      {
+        if( debug_peak )
+          cout << "trial_start_chnl: " << trial_start_chnl << " or trial_end_chnl=" << trial_end_chnl << " past num_channels=" << num_channels << endl;
+
         continue;
+      }
 
       assert( trial_end_chnl > trial_start_chnl );
       if( (trial_start_chnl + 4) > trial_end_chnl )
-        continue;
+      {
+        if( debug_peak )
+          cout << "trial_start_chnl: " << trial_start_chnl << " + 4 > trial_end_chnl=" << trial_end_chnl << endl;
 
+        continue;
+      }
+
+      if( debug_peak )
+      {
+        cout << "\nadded_mean=" << added_mean << ", old_roi_lower_chnl=" << old_roi_lower_chnl
+        << ", trial_start_chnl=" << trial_start_chnl << ", old_roi_upper_chnl=" << old_roi_upper_chnl
+        << ", trial_end_chnl=" << trial_end_chnl << endl;
+      }
 
       // Lets check the other ROIs and see if we are overlapping with them
       //double edge_ish = (chnl < lowest_mean_channel) ? added_mean - 2.0*avrg_gaus_sigma : added_mean + 2.0*avrg_gaus_sigma;
 
       bool overlaps = false;
+      size_t other_roi_lowest_peak_channel = 0;
       for( const auto &other_c_p : roi_to_peaks )
       {
         const shared_ptr<const PeakContinuum> &other_cont = other_c_p.first;
         if( other_cont == orig_continuum )
           continue;
 
-        //if( (edge_ish > other_cont->lowerEnergy())
-        //    && (edge_ish < other_cont->upperEnergy()) )
-        if( (added_mean > other_cont->lowerEnergy())
-           && (added_mean < other_cont->upperEnergy()) )
+        const double this_center = 0.5*(orig_continuum->upperEnergy() + orig_continuum->lowerEnergy());
+        const double other_center = 0.5*(other_cont->upperEnergy() + other_cont->lowerEnergy());
+
+        if( chnl > lowest_mean_channel )
         {
-          overlaps = true;
-          break;
+          // We are looking on the right-side of this ROI.
+
+          // If other ROI center is to the left of our current center - we will not consider this an overlap
+          if( this_center > other_center )
+          {
+            // The other ROI is to the left of us - so lets not worry about overlaps
+          }else
+          {
+            if( (added_mean > other_cont->lowerEnergy())
+               && (added_mean < other_cont->upperEnergy()) )
+            {
+              overlaps = true;
+              break;
+            }
+          }
+        }else
+        {
+          // We are looking on the left-side of this ROI
+          if( this_center < other_center )
+          {
+            // The other ROI is to the right of us - so lets not worry about overlaps
+          }else
+          {
+            if( (added_mean > other_cont->lowerEnergy())
+               && (added_mean < other_cont->upperEnergy()) )
+            {
+              overlaps = true;
+              break;
+            }
+          }
         }
       }//for( const auto &other_c_p : roi_to_peaks )
+
+      if( debug_peak )
+        cout << "Overlaps: " << overlaps << endl;
 
       if( overlaps )
       {
         if( chnl > lowest_mean_channel )
+        {
+          if( debug_peak )
+            cout << "chnl > lowest_mean_channel (" << chnl << " < " << lowest_mean_channel << ")" << endl;
+
           break;
+        }
+
         continue;
       }
 
@@ -912,23 +1035,31 @@ vector<PeakDef> initial_peak_find_and_fit( const InitialPeakFindSettings &fit_se
       {
         assert( orig_continuum->isPolynomial() );
 
-        const int num_prev_poly = orig_continuum->isPolynomial() ? static_cast<int>(orig_continuum->parameters().size()) : 2;
-
         const float * const energies = &(channel_energies[trial_start_chnl]);
         const float * const data_cnts = &(channel_counts[trial_start_chnl]);
-        int num_polynomial_terms = std::max( num_prev_poly, 2 );
 
         //Really high stat HPGe peaks that have a "step" in them are susceptible to getting a bunch
         //  of peaks added on in the low-energy range.  So for these we'll make the continuum
         //  step-functions - either flat, or if higher-stat, linear.
         //  These threshold are pure guesses - but its maybe not worth the effort to include in the optimization?
         const double significance_for_flat_step_continuum = 40;
-        const double significance_for_linear_step_continuum = 60;
 
-        bool step_continuum = (PeakContinuum::is_step_continuum( orig_continuum->type() )
-                                    || (max_significance > significance_for_flat_step_continuum));
-        if( significance_for_linear_step_continuum > 50 )
-          num_polynomial_terms = std::max( num_polynomial_terms, 3 );
+        PeakContinuum::OffsetType cont_type = orig_continuum->type();
+        if( !PeakContinuum::is_step_continuum( cont_type )
+          && (max_significance > significance_for_flat_step_continuum) )
+        {
+          cont_type = PeakContinuum::OffsetType::FlatStep;
+        }
+
+        // Ensure at least a Linear continuum
+        if( !PeakContinuum::is_step_continuum( cont_type )
+          && (PeakContinuum::num_parameters( cont_type ) < 2) )
+        {
+          cont_type = PeakContinuum::OffsetType::Linear;
+        }
+
+        if( debug_peak )
+          cout << "  cont_type=" << PeakContinuum::offset_type_str( cont_type ) << endl;
 
         const double ref_energy = orig_continuum->referenceEnergy();
         vector<double> trial_means = means, trial_sigmas = sigmas;
@@ -939,7 +1070,7 @@ vector<PeakDef> initial_peak_find_and_fit( const InitialPeakFindSettings &fit_se
         vector<double> amplitudes, continuum_coeffs, amplitudes_uncerts, continuum_coeffs_uncerts;
 
         const double without_new_peak_chi2 = fit_amp_and_offset( energies, data_cnts,
-                              num_trial_channel, num_polynomial_terms, step_continuum, ref_energy,
+                              num_trial_channel, cont_type, ref_energy,
                               trial_means, trial_sigmas, nearbyOtherRoiPeaks, PeakDef::SkewType::NoSkew,
                               skew_parameters, amplitudes, continuum_coeffs,
                               amplitudes_uncerts, continuum_coeffs_uncerts );
@@ -949,7 +1080,7 @@ vector<PeakDef> initial_peak_find_and_fit( const InitialPeakFindSettings &fit_se
         trial_means.push_back( added_mean );
         trial_sigmas.push_back( avrg_gaus_sigma );
         const double with_new_peak_chi2 = fit_amp_and_offset( energies, data_cnts,
-                              num_trial_channel, num_polynomial_terms, step_continuum, ref_energy,
+                              num_trial_channel, cont_type, ref_energy,
                               trial_means, trial_sigmas, nearbyOtherRoiPeaks, PeakDef::SkewType::NoSkew,
                               skew_parameters, amplitudes, continuum_coeffs,
                               amplitudes_uncerts, continuum_coeffs_uncerts );
@@ -971,6 +1102,9 @@ vector<PeakDef> initial_peak_find_and_fit( const InitialPeakFindSettings &fit_se
           const double peak_area = amplitudes[existing_index];
           const double peak_area_uncert = amplitudes_uncerts[existing_index];
 
+          if( debug_peak )
+            cout << "  peak sig(" << trial_means[existing_index] << "): " << peak_area << " +- " << peak_area_uncert << endl;
+
           assert( peak_area_uncert >= 0.0 );
 
           if( (peak_area < 0.0) || (peak_area_uncert < 0.0)
@@ -981,6 +1115,9 @@ vector<PeakDef> initial_peak_find_and_fit( const InitialPeakFindSettings &fit_se
           }
         }//for( loop over existing_index )
 
+        if( debug_peak )
+          cout << "a_peak_is_insignificant: " << a_peak_is_insignificant << endl;
+
         if( a_peak_is_insignificant )
           continue;
 
@@ -988,16 +1125,22 @@ vector<PeakDef> initial_peak_find_and_fit( const InitialPeakFindSettings &fit_se
         const double new_peak_uncert = amplitudes_uncerts.back();
         const double nsigma = new_peak_area / new_peak_uncert;
 
-        const size_t ndof = (num_trial_channel - amplitudes.size()) - num_polynomial_terms;
+        const size_t ndof = (num_trial_channel - amplitudes.size()) - PeakContinuum::num_parameters( cont_type );
         const double chi2_improve = (without_new_peak_chi2 - with_new_peak_chi2);
         const double chi2_dof_improve = chi2_improve / ndof;
         // Note/TODO: The Chi2/Dof wont improve as much when adding a peak to a wide ROI - maybe there is a better measure to use?
 
-        if( (nsigma > max_stat_sig)
-           && (nsigma > fit_settings.ROI_add_nsigma_required)
-           && (chi2_dof_improve > fit_settings.ROI_add_chi2dof_improve)
-           && ((nsigma < significance_for_linear_step_continuum) || (chi2_dof_improve > 2*fit_settings.ROI_add_chi2dof_improve) ) //This is totally ad-hoc, and not tested
-           )
+        const bool do_add = ( (nsigma > max_stat_sig)
+                             && (nsigma > fit_settings.ROI_add_nsigma_required)
+                             && (chi2_dof_improve > fit_settings.ROI_add_chi2dof_improve)
+                             && ((nsigma < significance_for_flat_step_continuum /*significance_for_linear_step_continuum*/) || (chi2_dof_improve > 2*fit_settings.ROI_add_chi2dof_improve) ) //This is totally ad-hoc, and not tested
+                             );
+
+        if( debug_peak )
+          cout << "do_add: " << do_add << endl;
+
+
+        if( do_add )
         {
           max_stat_sig = nsigma;
 
@@ -1020,52 +1163,24 @@ vector<PeakDef> initial_peak_find_and_fit( const InitialPeakFindSettings &fit_se
           auto cont = max_sig_peaks.front()->continuum();
           cont->setRange( channel_energies[trial_start_chnl], channel_energies[trial_end_chnl+1] );
 
-          if( step_continuum )
-          {
-            if( num_polynomial_terms == 2 )
-              cont->setType( PeakContinuum::OffsetType::FlatStep );
-            else if( num_polynomial_terms == 3 )
-              cont->setType( PeakContinuum::OffsetType::LinearStep );
-            else if( num_polynomial_terms == 4 )
-              cont->setType( PeakContinuum::OffsetType::BiLinearStep );
-            else
-            {
-              assert( 0 );
-              throw logic_error( "Unknown step cont type" );
-            }
-          }else
-          {
-            if( num_polynomial_terms == 0 )
-              cont->setType( PeakContinuum::OffsetType::NoOffset );
-            else if( num_polynomial_terms == 1 )
-              cont->setType( PeakContinuum::OffsetType::Constant );
-            else if( num_polynomial_terms == 2 )
-              cont->setType( PeakContinuum::OffsetType::Linear );
-            else if( num_polynomial_terms == 3 )
-              cont->setType( PeakContinuum::OffsetType::Quadratic );
-            else if( num_polynomial_terms == 4 )
-              cont->setType( PeakContinuum::OffsetType::Cubic );
-            else
-            {
-              assert( 0 );
-              throw logic_error( "Unknown cont type" );
-            }
-          }//if( step_continuum ) / else
+          cont->setType( cont_type );
 
           cont->setParameters( ref_energy, continuum_coeffs, continuum_coeffs_uncerts );
 
           // Anything else to set?
-        }//if( nsigma > max_stat_sig )
+        }//if( do_add )
 
         //if( (mean > 950 && mean < 975) || (mean > 1080 && mean < 1100) )
-        if( false )
+        //if( false )
+        if( debug_peak )
         {
-          cout << "At " << added_mean << " keV, before adding peak, chi2=" << without_new_peak_chi2
+          cout << "At " << added_mean << " keV, " << (do_add ? "did add" : "did NOT add") << " peak; before peak, chi2=" << without_new_peak_chi2
           << ", and after adding chi2=" << with_new_peak_chi2
           << " - new-peak amp is " << amplitudes.back() << " +- " << amplitudes_uncerts.back()
           << " (" << ((nsigma > fit_settings.ROI_add_nsigma_required) ? "accept" : "reject") << ")" << endl
           << "\tThe chi2 improvements was " << chi2_improve
           << " and impr/dof=" << chi2_dof_improve << " (" << ((chi2_dof_improve > fit_settings.ROI_add_chi2dof_improve) ? "accept" : "reject") << ")" << endl
+          << ", ROI=[" << channel_energies[trial_start_chnl] << ", " << channel_energies[trial_end_chnl+1] << "]"
           << endl;
           cout << endl;
         }
@@ -1085,7 +1200,8 @@ vector<PeakDef> initial_peak_find_and_fit( const InitialPeakFindSettings &fit_se
       // We already checked that this candidate set of peaks is good to go, so we'll use them.
       added_any_peaks = true;
 
-      if( PeakFitImprove::debug_printout )
+      //if( PeakFitImprove::debug_printout )
+      if( debug_peak )
       {
         shared_ptr<PeakDef> added_peak = max_sig_peaks.back();
 
@@ -1130,8 +1246,172 @@ vector<PeakDef> initial_peak_find_and_fit( const InitialPeakFindSettings &fit_se
     std::sort( begin(initial_fit_results), end(initial_fit_results), &PeakDef::lessThanByMean );
   }//if( added_any_peaks )
 
+  //cout << "Initial initial_fit_results:" << endl;
+  //for( const PeakDef &p : initial_fit_results )
+  //  cout << "    {" << p.mean() << ", " << p.fwhm() << ", " << p.lowerX() << "-" << p.upperX() << " - "
+  //  << PeakContinuum::offset_type_str(p.continuum()->type()) << "}" << endl;
+  //cout << endl;
+
   return initial_fit_results;
 }//vector<PeakDef> initial_peak_find_and_fit(...)
+
+
+PeakFindAndFitWeights calculate_peak_find_weights(
+  const std::vector<PeakDef> &fit_peaks,
+  const std::vector<ExpectedPhotopeakInfo> &expected_photopeaks,
+  const double num_sigma_contribution,
+  const PeakFitUtils::CoarseResolutionType det_type )
+{
+  using namespace std;
+
+  const JudgmentThresholds &thresholds = JudgmentThresholds::for_det_type( det_type );
+
+  vector<PeakDef> found_not_expected;
+  map<const ExpectedPhotopeakInfo *,vector<PeakDef>> found_maybe_wanted, found_def_wanted;
+
+  // Match found peaks to expected photopeaks
+  for( const PeakDef &found_peak : fit_peaks )
+  {
+    const double found_energy = found_peak.mean();
+    const double found_sigma = found_peak.sigma();
+    const double peak_lower_contrib = found_energy - num_sigma_contribution*found_sigma;
+    const double peak_upper_contrib = found_energy + num_sigma_contribution*found_sigma;
+
+    const ExpectedPhotopeakInfo *nearest_expected_peak = nullptr;
+    for( const ExpectedPhotopeakInfo &expected_peak : expected_photopeaks )
+    {
+      const double expected_energy = expected_peak.effective_energy;
+
+      if( (expected_energy >= peak_lower_contrib) && (expected_energy <= peak_upper_contrib) )
+      {
+        if( !nearest_expected_peak
+           || fabs(nearest_expected_peak->effective_energy - found_energy) > fabs(expected_energy - found_energy) )
+        {
+          nearest_expected_peak = &expected_peak;
+        }
+      }
+    }//for( const ExpectedPhotopeakInfo &expected_peak : expected_photopeaks )
+
+    if( nearest_expected_peak )
+    {
+      if( (nearest_expected_peak->nsigma_over_background >= thresholds.def_want_nsigma)
+         && (nearest_expected_peak->peak_area > thresholds.min_def_wanted_counts) )
+      {
+        found_def_wanted[nearest_expected_peak].push_back( found_peak );
+      }else
+      {
+        found_maybe_wanted[nearest_expected_peak].push_back( found_peak );
+      }
+    }else
+    {
+      found_not_expected.push_back( found_peak );
+    }//if( nearest_expected_peak )
+  }//for( const PeakDef &found_peak : fit_peaks )
+
+  // Calculate find_weight score
+  double score = static_cast<double>( found_def_wanted.size() );
+
+  // Add partial credit for maybe_wanted peaks
+  for( const auto &pp : found_maybe_wanted )
+  {
+    const ExpectedPhotopeakInfo * epi = pp.first;
+    if( epi->nsigma_over_background > thresholds.lower_want_nsigma )
+    {
+      if( epi->peak_area > thresholds.min_def_wanted_counts )
+      {
+        const double amount_short = thresholds.def_want_nsigma - epi->nsigma_over_background;
+        const double fraction_short = amount_short / (thresholds.def_want_nsigma - thresholds.lower_want_nsigma);
+        assert( (fraction_short >= 0.0) && (fraction_short <= 1.0) );
+        score += thresholds.min_initial_fit_maybe_want_score + (1.0 - thresholds.min_initial_fit_maybe_want_score)*(1 - fraction_short);
+      }else
+      {
+        const double fraction_short = 1.0 - (epi->peak_area / thresholds.min_def_wanted_counts);
+        assert( (fraction_short >= 0.0) && (fraction_short <= 1.0) );
+        score += thresholds.min_initial_fit_maybe_want_score + (1.0 - thresholds.min_initial_fit_maybe_want_score)*(1 - fraction_short);
+      }
+    }else
+    {
+      score += 0.0; //No punishment, but no reward.
+    }
+  }//for( const ExpectedPhotopeakInfo * epi : found_maybe_wanted )
+
+  size_t num_found_not_expected = found_not_expected.size();
+
+  // Remove annihilation and escape peaks from unexpected peak penalty
+  for( const auto &p : found_not_expected )
+  {
+    if( SpecUtils::icontains(p.userLabel(), "S.E.")
+             || SpecUtils::icontains(p.userLabel(), "D.E.")
+             || SpecUtils::icontains(p.userLabel(), "Annih.") )
+    {
+      if( num_found_not_expected > 0 )
+        num_found_not_expected -= 1;
+    }
+  }
+
+  score -= thresholds.initial_fit_extra_peak_punishment * num_found_not_expected;
+
+  // Calculate area weights (mean and median)
+  const auto sum_area_weight = []( const map<const ExpectedPhotopeakInfo *,vector<PeakDef>> &data ) -> pair<double,double> {
+    if( data.empty() )
+      return {numeric_limits<double>::max(), numeric_limits<double>::max()};
+
+    vector<double> weights;
+    weights.reserve( data.size() );
+
+    double area_weight = 0;
+    for( const auto &pp : data )
+    {
+      const ExpectedPhotopeakInfo * epi = pp.first;
+      double fit_area = 0;
+      for( const PeakDef &p : pp.second )
+        fit_area += p.amplitude();
+      const double sigma = (epi->peak_area < 10000.0) ? sqrt(epi->peak_area) : 0.01*epi->peak_area;
+      const double weight = fabs(epi->peak_area - fit_area) / sigma;
+      area_weight += weight;
+      weights.push_back(weight);
+    }
+
+    std::sort( begin(weights), end(weights) );
+
+    return {area_weight / data.size(), weights[weights.size()/2] };
+  };//sum_area_weight lambda
+
+  vector<double> not_wanted_area_weights;
+  double not_wanted_area_weight = 0.0;
+  for( const PeakDef &p : found_not_expected )
+  {
+    if( ((p.peakAreaUncert() > 0.001) && (p.amplitude() < 10.0*p.peakAreaUncert())) || (p.amplitude() > 25) )
+    {
+      not_wanted_area_weights.push_back( sqrt(p.peakArea()) );
+      not_wanted_area_weight += sqrt( p.peakArea() );
+    }
+  }
+
+  // Build result
+  PeakFindAndFitWeights answer;
+  answer.find_weight = score;
+
+  const pair<double,double> def_want_weights = sum_area_weight( found_def_wanted );
+  answer.def_wanted_area_weight = def_want_weights.first;
+  answer.def_wanted_area_median_weight = def_want_weights.second;
+
+  const pair<double,double> maybe_want_weights = sum_area_weight( found_maybe_wanted );
+  answer.maybe_wanted_area_weight = maybe_want_weights.first;
+  answer.maybe_wanted_area_median_weight = maybe_want_weights.second;
+
+  if( not_wanted_area_weights.size() )
+  {
+    answer.not_wanted_area_weight = not_wanted_area_weight;
+    answer.not_wanted_area_median_weight = not_wanted_area_weights[not_wanted_area_weights.size()/2];
+  }else
+  {
+    answer.not_wanted_area_weight = 0.0;
+    answer.not_wanted_area_median_weight = 0.0;
+  }
+
+  return answer;
+}//calculate_peak_find_weights(...)
 
 
 PeakFindAndFitWeights eval_initial_peak_find_and_fit( const InitialPeakFindSettings &fit_settings,
@@ -1140,9 +1420,10 @@ PeakFindAndFitWeights eval_initial_peak_find_and_fit( const InitialPeakFindSetti
                                                      const bool multithread )
 {
   const InjectSourceInfo &src = src_info.src_info;
-  assert( src.src_spectra.size() >= 12 );
-  if( src.src_spectra.size() < 12 )
-    throw runtime_error( "Unexpected number of measurements." );
+  assert( src.from_compact_data || (src.src_spectra.size() >= 12) );
+  assert( src.src_spectra.size() >= 1 );
+  if( src.src_spectra.empty() )
+    throw runtime_error( "No measurements available." );
 
   const shared_ptr<const SpecUtils::Measurement> &data = src.src_spectra.front(); // TODO: we cold loop over all 16 of these histograms
 
@@ -1150,10 +1431,12 @@ PeakFindAndFitWeights eval_initial_peak_find_and_fit( const InitialPeakFindSetti
   //  line, after the initial peak candidate find and fit.
   size_t num_add_candidates_fit_for = 0, num_add_candidates_accepted = 0;
 
+  const PeakFitUtils::CoarseResolutionType det_type = src_info.det_type;
+
   // `initial_peaks` not const for initial development
   vector<PeakDef> initial_peaks
-                        = InitialFit_GA::initial_peak_find_and_fit( fit_settings, candidate_settings, data, multithread,
-                                          num_add_candidates_fit_for, num_add_candidates_accepted);
+                        = InitialFit_GA::initial_peak_find_and_fit( fit_settings, candidate_settings, data, det_type,
+                                          multithread, num_add_candidates_fit_for, num_add_candidates_accepted);
 
   const vector<ExpectedPhotopeakInfo> &expected_photopeaks = src_info.expected_photopeaks;
 
@@ -1484,7 +1767,7 @@ string InitialFitSolution::to_string( const string &separator ) const
   + separator + "initial_max_nsigma_roi: "       + std::to_string(initial_max_nsigma_roi)
   + separator + "fwhm_fcn_form: "                + std::to_string(fwhm_fcn_form)
   + separator + "search_roi_nsigma_deficit: "    + std::to_string(search_roi_nsigma_deficit)
-  + separator + "search_stat_threshold: "        + std::to_string(search_stat_threshold)
+  //+ separator + "search_stat_threshold: "        + std::to_string(search_stat_threshold)
   + separator + "search_hypothesis_threshold: "  + std::to_string(search_hypothesis_threshold)
   + separator + "search_stat_significance: "     + std::to_string(search_stat_significance)
   + separator + "ROI_add_nsigma_required: "      + std::to_string(ROI_add_nsigma_required)
@@ -1513,7 +1796,7 @@ InitialPeakFindSettings genes_to_settings( const InitialFitSolution &solution )
          );
 
   settings.search_roi_nsigma_deficit = solution.search_roi_nsigma_deficit;
-  settings.search_stat_threshold = solution.search_stat_threshold;
+  //settings.search_stat_threshold = solution.search_stat_threshold;
   settings.search_hypothesis_threshold = solution.search_hypothesis_threshold;
   settings.search_stat_significance = solution.search_stat_significance;
   settings.ROI_add_nsigma_required = solution.ROI_add_nsigma_required;
@@ -1532,9 +1815,9 @@ void init_genes(InitialFitSolution& p,const std::function<double(void)> &rnd01)
   p.initial_max_nsigma_roi       = 4.0 + 8*rnd01();
   p.fwhm_fcn_form                = static_cast<int>( InitialPeakFindSettings::FwhmFcnForm::SqrtPolynomialTwoCoefs ); //0+3*rnd01();
   p.search_roi_nsigma_deficit    = 3.0 + 7*rnd01();
-  p.search_stat_threshold        = 1.0 + 8*rnd01();
+  //p.search_stat_threshold        = 1.0 + 8*rnd01();
   p.search_hypothesis_threshold  = -0.1+10.1*rnd01();
-  p.search_stat_significance     = 1.0 + 5*rnd01();
+  p.search_stat_significance     = 1.0 + 8*rnd01();
   p.ROI_add_nsigma_required      = 1.0 + 7*rnd01();
   p.ROI_add_chi2dof_improve      = 0.0 + 8*rnd01();
 }
@@ -1566,7 +1849,7 @@ InitialFitSolution mutate( const InitialFitSolution& X_base,
 {
   InitialFitSolution X_new;
   const double mu = 0.2*shrink_scale; // mutation radius (adjustable)
-  const double mutate_threshold = 0.15;
+  const double mutate_threshold = PeakFitImprove::sm_ga_mutate_threshold;  //one paper suggest 20%
   bool in_range;
 
   size_t num_tries = 0;
@@ -1625,11 +1908,11 @@ InitialFitSolution mutate( const InitialFitSolution& X_base,
       in_range=in_range&&(X_new.search_roi_nsigma_deficit>=3 && X_new.search_roi_nsigma_deficit < 10.0);
     }
 
-    if( rnd01() < mutate_threshold )
-    {
-      X_new.search_stat_threshold+=mu*(rnd01()-rnd01());
-      in_range=in_range&&(X_new.search_stat_threshold>=1 && X_new.search_stat_threshold<9);
-    }
+    //if( rnd01() < mutate_threshold )
+    //{
+    //  X_new.search_stat_threshold+=mu*(rnd01()-rnd01());
+    //  in_range=in_range&&(X_new.search_stat_threshold>=1 && X_new.search_stat_threshold<9);
+    //}
 
     if( rnd01() < mutate_threshold )
     {
@@ -1662,7 +1945,7 @@ InitialFitSolution crossover( const InitialFitSolution& X1,
                              const InitialFitSolution& X2,
                              const std::function<double(void)> &rnd01 )
 {
-  const double crossover_threshold = 0.25;
+  const double crossover_threshold = PeakFitImprove::sm_ga_crossover_threshold;  //One paper suggest 80% crossover rate
 
   InitialFitSolution X_new;
   X_new = X1;
@@ -1722,14 +2005,14 @@ InitialFitSolution crossover( const InitialFitSolution& X1,
     X_new.search_roi_nsigma_deficit = X2.search_roi_nsigma_deficit;
   }
 
-  if( rnd01() < crossover_threshold )
-  {
-    r=rnd01();
-    X_new.search_stat_threshold=r*X1.search_stat_threshold+(1.0-r)*X2.search_stat_threshold;
-  }else if( rnd01() < 0.5 )
-  {
-    X_new.search_stat_threshold = X2.search_stat_threshold;
-  }
+  //if( rnd01() < crossover_threshold )
+  //{
+  //  r=rnd01();
+  //  X_new.search_stat_threshold=r*X1.search_stat_threshold+(1.0-r)*X2.search_stat_threshold;
+  //}else if( rnd01() < 0.5 )
+  //{
+  //  X_new.search_stat_threshold = X2.search_stat_threshold;
+  //}
 
   if( rnd01() < crossover_threshold )
   {
@@ -1827,13 +2110,6 @@ InitialPeakFindSettings do_ga_eval( std::function<double( const InitialPeakFindS
 
   sm_has_been_called = true;
 
-  assert( RETURN_PeakDef_Candidates ); //dont want to do a static_assert - since I am still compiling all this code both ways...
-  if( !RETURN_PeakDef_Candidates )
-  {
-    cerr << "Please change 'RETURN_PeakDef_Candidates' to true and recompile." << endl;
-    exit(1);
-  }
-
   assert( !!ga_eval_fcn );
   if( !ga_eval_fcn )
     throw runtime_error( "Invalid eval function passed in." );
@@ -1850,21 +2126,21 @@ InitialPeakFindSettings do_ga_eval( std::function<double( const InitialPeakFindS
   ga_obj.problem_mode=EA::GA_MODE::SOGA;
   ga_obj.multi_threading = true;
   ga_obj.idle_delay_us = 1; // switch between threads quickly
-  ga_obj.dynamic_threading = true;
+  ga_obj.dynamic_threading = (PeakFitImprove::sm_ga_population > PeakFitImprove::sm_num_optimization_threads);
   ga_obj.verbose = false;
-  ga_obj.population = 250;
-  ga_obj.generation_max = 450;
+  ga_obj.population = static_cast<unsigned int>(PeakFitImprove::sm_ga_population);
+  ga_obj.N_threads = static_cast<int>(PeakFitImprove::sm_num_optimization_threads);
+  ga_obj.generation_max = static_cast<int>(PeakFitImprove::sm_ga_generation_max);
   ga_obj.calculate_SO_total_fitness=calculate_SO_total_fitness;
   ga_obj.init_genes=init_genes;
   ga_obj.eval_solution=eval_solution;
   ga_obj.mutate=mutate;
   ga_obj.crossover=crossover;
   ga_obj.SO_report_generation=SO_report_generation;
-  ga_obj.crossover_fraction=0.7;
-  ga_obj.mutation_rate=0.4;
-  ga_obj.best_stall_max=10;
-  ga_obj.elite_count=20;
-  ga_obj.N_threads = 8; //Keep some free cores on my M1 max so I can still use the computer
+  ga_obj.crossover_fraction = PeakFitImprove::sm_ga_crossover_fraction; //This *looks* to be the fraction of individuals that will have crossover applied to them
+  ga_obj.mutation_rate=PeakFitImprove::sm_ga_mutation_rate; //This *looks* to be the fraction of individuals that will have mutattion applied to them
+  ga_obj.best_stall_max = static_cast<int>(PeakFitImprove::sm_ga_best_stall_max);
+  ga_obj.elite_count = static_cast<int>(PeakFitImprove::sm_ga_elite_count);
   EA::StopReason stop_reason = ga_obj.solve();
 
   cout<<"The problem is optimized in "<<timer.toc()<<" seconds."<<endl;

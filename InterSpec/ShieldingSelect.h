@@ -30,33 +30,17 @@
 #include <mutex>
 #include <utility>
 
-#if( INCLUDE_ANALYSIS_TEST_SUITE )
+#if( INCLUDE_ANALYSIS_TEST_SUITE || PERFORM_DEVELOPER_CHECKS || BUILD_AS_UNIT_TEST_SUITE )
 #include <boost/optional.hpp>
 #endif
 
-#include <Wt/WRectF>
-#include <Wt/WColor>
-#include <Wt/WPainter>
-#include <Wt/WModelIndex>
-#include <Wt/WGridLayout>
-#include <Wt/WContainerWidget>
-#include <Wt/WAbstractItemModel>
-#include <Wt/Chart/WCartesianChart>
+#include <Wt/WContainerWidget.h>
 
 #include "InterSpec/ShieldingSourceFitCalc.h"
 
 //Forward declarations
-class PeakDef;
 struct Material;
-class PeakModel;
-class AuxWindow;
 class MaterialDB;
-class PopupDivMenu;
-class SwitchCheckbox;
-class DetectorDisplay;
-class PopupDivMenuItem;
-class DetectorPeakResponse;
-struct ShieldingSourceModel;
 #if( INCLUDE_ANALYSIS_TEST_SUITE )
 class SpectrumViewerTester;
 #endif
@@ -92,6 +76,7 @@ class SourceFitModel;
 class TraceSrcDisplay;
 class NativeFloatSpinBox;
 class ShieldingSourceDisplay;
+class ShieldMaterialSuggestion;
 
 namespace GammaInteractionCalc
 {
@@ -109,7 +94,7 @@ class SourceCheckbox : public Wt::WContainerWidget
 {
 public:
   SourceCheckbox( const SandiaDecay::Nuclide *nuclide,
-                  double massFrac, Wt::WContainerWidget *parent = 0 );
+                  double massFrac );
   virtual ~SourceCheckbox();
 
   double massFraction() const;
@@ -152,22 +137,14 @@ public:
   /** ShieldingSelect constructor for use when you arent fitting material thickness or AN/AD - e.g., everywhere except in
    ShieldingSourceDisplay.
    */
-  ShieldingSelect( MaterialDB *materialDB,
-                   Wt::WSuggestionPopup *materialSuggest,
-                   Wt::WContainerWidget *parent = 0 );
-  
+  ShieldingSelect();
+
   //ShieldingSelect constructor: if forFitting==true, then the checkboxes
   //  that tell if a quantity should be fit for, are constructed.  if
   //  forFitting==false, then any calls; also if true then cursor focus will
   //  to the material edit
-  //
-  //  If materialSuggest does not have an object name, one will be assigned to
-  //  it, to allow safe removing of the suggest from the edit in the destructor.
-  ShieldingSelect( MaterialDB *materialDB,
-                   SourceFitModel *sourceModel,
-                   Wt::WSuggestionPopup *materialSuggest,
-                   const ShieldingSourceDisplay *shieldSource,
-                   Wt::WContainerWidget *parent = 0 );
+  ShieldingSelect( SourceFitModel *sourceModel,
+                   const ShieldingSourceDisplay *shieldSource );
   
   virtual ~ShieldingSelect();
 
@@ -260,24 +237,21 @@ public:
   //  be created in memorry.  Otherwise, the previously existing Material in
   //  memmorry will be returned - unmodified.  Call handleMaterialChange() and
   //  handleIsotopicChange(...) to deal with modifying materials.
-  // TODO: should the returned pointer be made const, or maybe unique?
+  //  The returned material may have a user-modified density, so it is not
+  //  necessarily identical to the MaterialDB entry of the same name.
   std::shared_ptr<const Material> material();
-  
+
   /** Returns the current m_currentMaterial.
-   
+
    Does not update material if description has been changed.
-   
-   Note that although the pointer returned is const, it points to the same object as m_currentMaterial,
-   which is non-const, so may be modified.
    */
   std::shared_ptr<const Material> currentMaterial() const;
 
   //material( string ) returns the material for the text passed in.  Does not
   //  change the material represented by the widget, but will add the material
   //  passed in to the possible suggestions if it is a chemical formula.
-  //  Returns a pointer to an object managed by m_materialDB.
   //  Returns null on error.
-  const Material *material( const std::string &text );
+  std::shared_ptr<const Material> material( const std::string &text );
   
   //remove() is the signal emitted when the user clicks the close button
   Wt::Signal<ShieldingSelect *> &remove();
@@ -478,7 +452,12 @@ public:
                                    const double activity,
                                    const double uncertainty,
                                    const bool emit_change );
-  
+
+  /** The activity edit of the trace source for `nuc`, or nullptr if not a trace source; for styling, e.g.,
+   marking an in-progress fit value.  Set the activity with #setTraceSourceTotalActivity, not the edit.
+   */
+  Wt::WLineEdit *traceSourceActivityEdit( const SandiaDecay::Nuclide *nuc );
+
   
   /** Returns the current display activity for the specified trace source nuclide; e.g., might be total activity, or activity per cm^3, or
    per gram.
@@ -545,7 +524,7 @@ public:
   ShieldingSourceFitCalc::ShieldingInfo toShieldingInfo() const;
   void fromShieldingInfo( const ShieldingSourceFitCalc::ShieldingInfo &info );
   
-#if( INCLUDE_ANALYSIS_TEST_SUITE )
+#if( INCLUDE_ANALYSIS_TEST_SUITE || PERFORM_DEVELOPER_CHECKS || BUILD_AS_UNIT_TEST_SUITE )
   boost::optional<double> truthThickness; //Spherical thickness, radial thickness (cylindrical), or rectagular width
   boost::optional<double> truthThicknessTolerance;
   boost::optional<double> truthAD;
@@ -603,7 +582,18 @@ protected:
   
   //This simply toggles the generic, and calls handleMaterialChange()
   void handleToggleGeneric();
-  
+
+  /** Handles the user clicking one of the two segments of the material/generic
+   type toggle.  Switches to the requested type (calling #handleToggleGeneric)
+   only when it differs from the current state, then records an undo/redo step.
+   */
+  void handleMaterialTypeToggle( const bool wantGeneric );
+
+  /** Sets the "on" style on whichever segment (material or generic) matches the
+   current #m_isGenericMaterial state.  Cheap; safe to call any time.
+   */
+  void updateMaterialTypeToggle();
+
   void displayInputsForCurrentGeometry();
   
   //handleMaterialChange(): handles when the user changes or modifies the
@@ -612,6 +602,26 @@ protected:
   //  Emits either the materialChanged() or materialModified() signals depending
   //  on what has been done.
   void handleMaterialChange();
+
+  /** The part of #handleMaterialChange that reacts to #m_currentMaterial having (possibly) been
+   replaced: updates the summary, trace sources, and self-attenuating source checkboxes, then
+   emits materialChanged() if `previous` is the same material (e.g., only its density changed),
+   or materialModified() if it is a different one (which also rebuilds the source checkboxes).
+   */
+  void updateForNewMaterial( const std::shared_ptr<const Material> &previous );
+
+  /** Handles the user editing the density shown in the material summary.
+
+   A value of zero or less (i.e., a blank entry) restores the materials default density.
+   Replaces #m_currentMaterial with a density-modified copy, and updates everything as for a
+   material change.
+   */
+  void handleUserChangedDensity( const float density_g_cm3 );
+
+  /** Refreshes the material summary (density input, effective atomic number, invalid-material
+   text, and tooltip) from #m_currentMaterial.
+   */
+  void updateMaterialSummary();
   
   /** Handles when `m_materialEdit` emits the `changed()` or `enterPressed()` signals.
    
@@ -704,18 +714,34 @@ protected:
   /** Pointer to the ShieldingSourceDisplay this ShieldingSelect belongs to - if it belongs to this tool, otherwise will be nullptr. */
   const ShieldingSourceDisplay *m_shieldSrcDisp;
   
-  Wt::WImage* m_toggleImage;
+  /** The material/generic type toggle - a small segmented control with two
+   icon buttons (shield = material, atom = generic).  Replaces the old single
+   click-to-toggle shield image, to make the type choice obvious.
+   */
+  Wt::WContainerWidget *m_typeToggle;
+  Wt::WPushButton *m_materialTypeBtn;
+  Wt::WPushButton *m_genericTypeBtn;
   const bool m_forFitting;
-  MaterialDB *m_materialDB;
   SourceFitModel *m_sourceModel;
   
   GammaInteractionCalc::GeometryType m_geometry;
 
-  Wt::WSuggestionPopup *m_materialSuggest;  //Not owned by this object
+  ShieldMaterialSuggestion *m_materialSuggest;  //Owned by this widget; created in constructor.
   
   Wt::WLineEdit *m_materialEdit;
   bool m_isGenericMaterial;
-  Wt::WText *m_materialSummary;
+
+  /** The "ρ=7.87 g/cm³" summary; see #updateMaterialSummary.  Holds #m_densityEdit,
+   #m_materialSummaryAn, and #m_materialSummaryErr.
+   */
+  Wt::WContainerWidget *m_materialSummary;
+  /** The density, styled as text, but editable by the user. */
+  NativeFloatSpinBox *m_densityEdit;
+  /** The effective atomic number; only when #m_forFitting, otherwise nullptr. */
+  Wt::WText *m_materialSummaryAn;
+  /** Shown instead of the density when the material text is invalid. */
+  Wt::WText *m_materialSummaryErr;
+
   Wt::WPushButton *m_closeIcon;
   Wt::WPushButton *m_addIcon;
   Wt::WPushButton *m_addTraceSrcBtn;
@@ -769,9 +795,18 @@ protected:
   
   
   std::string m_currentMaterialDescrip;
-  
-  // TODO: should m_currentMaterial be made a const pointer?
+
+  /** The material currently represented; a private copy of the database material (or a parsed
+   chemical formula), so it may carry a user-modified density - see #handleUserChangedDensity.
+   */
   std::shared_ptr<const Material> m_currentMaterial;
+
+  /** The material #m_currentMaterialDescrip resolves to, before any user density edit - i.e.,
+   what #m_currentMaterial is a copy of.  Used to tell if the density has been overridden, and
+   to restore the default.  Same as #m_currentMaterial when the name isnt resolvable (e.g., a
+   material restored from a file that is no longer in the database).
+   */
+  std::shared_ptr<const Material> m_baseMaterial;
 
   Wt::Signal<ShieldingSelect *> m_removeSignal;
   Wt::Signal<ShieldingSelect *> m_addShieldingBefore;

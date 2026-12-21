@@ -24,14 +24,19 @@
 #include "InterSpec_config.h"
 
 #include <set>
+#include <cstdlib>
+#include <cstring>
 #include <thread>
 #include <chrono>
 #include <vector>
 #include <memory>
+#include <iomanip>
 #include <optional>
 #include <iostream>
 
-#include <Wt/WApplication>
+#include <boost/math/distributions/chi_squared.hpp>
+
+#include <Wt/WApplication.h>
 
 #ifdef _MSC_VER
 #undef isinf
@@ -57,6 +62,7 @@
 #include "InterSpec/PeakDef.h"
 #include "InterSpec/MaterialDB.h"
 #include "InterSpec/RelActCalc.h"
+#include "InterSpec/CeresUtils.hpp"
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/ReactionGamma.h"
 #include "InterSpec/UserPreferences.h"
@@ -81,6 +87,75 @@ struct DoWorkOnDestruct
   ~DoWorkOnDestruct(){ if(m_worker) m_worker(); }
 };//struct DoWorkOnDestruct
 
+
+/** Console-chatter gate for the solver: set the INTERSPEC_RELACT_DEBUG environment variable to a
+ non-"0" value to re-enable Ceres iteration progress and the solver diagnostic printouts.  An
+ env-var (rather than a compile flag) so it can be flipped on a production GUI server without a
+ rebuild - and so debug builds stay quiet for tests.
+ */
+bool debug_printout()
+{
+  static const bool s_debug = [](){
+    const char * const env_val = std::getenv( "INTERSPEC_RELACT_DEBUG" );
+    return env_val && env_val[0] && strcmp(env_val, "0");
+  }();
+
+  return s_debug;
+}//bool debug_printout()
+
+
+/** Whether this Physical Model shielding contributes any Ceres parameters: it has a material,
+ or its atomic number is being fit, or it has a valid fixed atomic number in [1,98].
+
+ These are the canonical thresholds - previously several call sites re-implemented this
+ predicate with slightly different cutoffs (0.99 / 0.999 / 1.0), which only agreed because
+ `PhysicalModelShieldInput::check_valid()` forbids AN in (0,1).  Any drift between call sites
+ is a parameter-index-shift bug, so use these helpers everywhere.
+ */
+bool shield_is_present( const RelActCalc::PhysicalModelShieldInput * const opt )
+{
+  if( !opt )
+    return false;
+
+  return opt->material || opt->fit_atomic_number
+         || ((opt->atomic_number >= 1.0) && (opt->atomic_number <= 98.0));
+}//bool shield_is_present(...)
+
+bool shield_is_present( const std::shared_ptr<const RelActCalc::PhysicalModelShieldInput> &opt )
+{
+  return shield_is_present( opt.get() );
+}
+
+/** Whether the shields atomic number is a fitted Ceres parameter (no material, and AN fit). */
+bool shield_fits_an( const RelActCalc::PhysicalModelShieldInput * const opt )
+{
+  return opt && !opt->material && opt->fit_atomic_number;
+}
+
+bool shield_fits_an( const std::shared_ptr<const RelActCalc::PhysicalModelShieldInput> &opt )
+{
+  return shield_fits_an( opt.get() );
+}
+
+
+/** The fluorescence production profile of `fluor` in a self-attenuator of `areal_density`, where `rel_act(name)`
+ gives the relative activity of each exciting source.
+ */
+template<typename T, typename RelActFcn>
+RelActCalc::FluorescenceDepthProfile<T> fluorescence_profile( const RelActCalcManual::FluorescenceDepthSource &fluor,
+                                                            const T &areal_density, const RelActFcn &rel_act )
+{
+  const RelActCalc::FluorescenceDepthModel &model = fluor.m_model;
+  assert( model.exciting_base_weight.size() == fluor.m_exciting_sources.size() );
+
+  std::vector<T> weights;
+  weights.reserve( model.exciting_base_weight.size() );
+  for( size_t i = 0; i < model.exciting_base_weight.size(); ++i )
+    weights.push_back( T(model.exciting_base_weight[i]) * rel_act( fluor.m_exciting_sources[i] ) );
+
+  return RelActCalc::fluorescence_depth_profile( model.exciting_mu, weights, areal_density );
+}//fluorescence_profile(...)
+
 /** We can either use a residual to force the normalization of the R.E. curve to 1.0 at the lowest
  * energy.  Or we can manually force the average measured relative efficiency to 1.0.
  * This does not apply to `RelEffEqnForm::FramPhysicalModel`.
@@ -88,6 +163,61 @@ struct DoWorkOnDestruct
 #define USE_RESIDUAL_TO_BREAK_DEGENERACY 0
 
   
+/** Computes the linear-least-squares parameter covariance `C = (A^T A)^{-1}` from the (thin) SVD of
+ `A = U*S*V^T`, using the numerically-stable pseudo-inverse `C = V * S^{-2} * V^T`.  Singular values
+ below `tol*sigma_max` are dropped (treated as 1/s^2 -> 0), so this avoids forming `A^T A` (which
+ squares the condition number) and yields a finite, minimum-norm covariance for rank-deficient `A`
+ instead of a blow-up or a slightly-negative diagonal.
+
+ The covariance is only ever needed in double precision: the auto-differentiation (`ceres::Jet`)
+ residual path passes a null covariance pointer (it is unused there, and a Jet matrix pseudo-inverse
+ would be expensive and is not needed).  The `static_assert` makes that a compile-time requirement for
+ any future caller. */
+template<typename T>
+Eigen::MatrixX<T> lls_covariance_from_svd( const Eigen::MatrixX<T> &V,
+                                           const Eigen::VectorX<T> &singular_values,
+                                           const Eigen::Index num_rows )
+{
+  static_assert( std::is_same_v<T, double>,
+    "lls_covariance_from_svd: covariance is computed in double precision only.  The auto-diff"
+    " (ceres::Jet) path passes a null covariance pointer (it is unused there); the SVD pseudo-inverse"
+    " is neither needed nor implemented for Jet types." );
+
+  const Eigen::Index p = V.rows();          // parameter dimension (covariance is p x p)
+  const Eigen::Index num_sv = singular_values.size();
+
+  // Eigen returns singular values in descending order, so element 0 is the largest.
+  const double sigma_max = (num_sv > 0) ? singular_values(0) : 0.0;
+  const double tol = std::numeric_limits<double>::epsilon()
+                       * static_cast<double>( std::max<Eigen::Index>( num_rows, p ) )
+                       * sigma_max;
+
+  Eigen::MatrixX<T> C = Eigen::MatrixX<T>::Zero( p, p );
+  for( Eigen::Index k = 0; k < num_sv; ++k )
+  {
+    const double s = singular_values(k);
+    if( s > tol )
+      C.noalias() += (1.0 / (s*s)) * (V.col(k) * V.col(k).transpose());
+  }//for( loop over singular values )
+
+  return C;
+}//lls_covariance_from_svd(...)
+
+
+/** Smooth, gradient-preserving lower bound: ~`value` for `value >> floor_val`, ~`floor_val` for
+ `value << floor_val`, with slope always in (0,1).  Used to keep a quantity strictly positive before
+ a log()/division without zeroing a `ceres::Jet` derivative (a hard clamp `value = floor_val` would
+ zero it, re-creating the bound-trap the physical-model AD code avoids). */
+template<typename T>
+T smooth_lower_bound( const T &value, const double floor_val )
+{
+  using namespace std;
+  using namespace ceres;
+  const T d = value - floor_val;
+  return floor_val + 0.5*( d + sqrt( d*d + floor_val*floor_val ) );
+}//smooth_lower_bound(...)
+
+
 template<typename T>
 void fit_rel_eff_eqn_lls_imp( const RelActCalc::RelEffEqnForm fcn_form,
                               const size_t order,
@@ -192,7 +322,7 @@ void fit_rel_eff_eqn_lls_imp( const RelActCalc::RelEffEqnForm fcn_form,
           //y = a + b*ln(x) + c*(ln(x))^2 + d*(ln(x))^3 + ...
           // and
           //ln(y) = a + b*(lnx) + c*(lnx)^2 + d*(lnx)^3 + ...
-          A(row,col) = pow(log(energy), static_cast<T>(col)) / uncertainty;
+          A(row,col) = pow(log(energy), static_cast<double>(col)) / uncertainty;
           break;
           
         case RelActCalc::RelEffEqnForm::LnY:
@@ -227,9 +357,13 @@ void fit_rel_eff_eqn_lls_imp( const RelActCalc::RelEffEqnForm fcn_form,
 
   // deprecated way to compute the BDCSVD matrix
   //const Eigen::BDCSVD<Eigen::MatrixX<T>> bdc = A.bdcSvd(Eigen::ComputeThinU | Eigen::ComputeThinV);
-  // What I think is the updated way.
-  Eigen::BDCSVD<Eigen::MatrixX<T>,Eigen::ComputeThinU | Eigen::ComputeThinV> bdc;
-  bdc.compute(A);
+  // What I think is the updated way.  (The Options template parameter arrived in the 3.4.90
+  //  development series that became Eigen 5; the 3.4.1 release still has the old API.)
+#if( EIGEN_VERSION_AT_LEAST( 3, 4, 90 ) )
+  const Eigen::BDCSVD<Eigen::MatrixX<T>,Eigen::ComputeThinU | Eigen::ComputeThinV> bdc( A );
+#else
+  const Eigen::BDCSVD<Eigen::MatrixX<T>> bdc( A, Eigen::ComputeThinU | Eigen::ComputeThinV );
+#endif
   const Eigen::VectorX<T> solution = bdc.solve(b);
   
   assert( solution.size() == (order + 1) );
@@ -241,26 +375,34 @@ void fit_rel_eff_eqn_lls_imp( const RelActCalc::RelEffEqnForm fcn_form,
   // Only compute covariance if it is wanted
   if( covariance )
   {
-    // TODO: I'm sure Eigen::BDCSVD has the uncertainty matrix in it somewhere already computed, but
-    //       for the moment (See pg 796 in Numerical Recipes for hint - probably has something to do
-    //       with bdc.singularValues(), bdc.matrixV(), or bdc.matrixU()) we'll just be dumb and do
-    //       extra (unstable?) work.
-    const Eigen::MatrixX<T> A_transpose = A.transpose();
-    const Eigen::MatrixX<T> alpha = Eigen::Product<Eigen::MatrixX<T>,Eigen::MatrixX<T>>( A_transpose, A ); //A_transpose * A;
-    const Eigen::MatrixX<T> C = alpha.inverse();
-    
-    assert( C.rows() == solution.size() );
-    assert( C.cols() == solution.size() );
-    
-    covariance->resize( solution.size() );
-    
-    for( size_t i = 0; i <= order; ++i )
+    if constexpr ( std::is_same_v<T, double> )
     {
-      vector<T> &row = (*covariance)[i];
-      row.resize( solution.size() );
-      for( size_t j = 0; j <= order; ++j )
-        row[j] = C(i,j);
-    }//for( loop over coefficients index )
+      // Covariance C = (A^T A)^{-1}, computed as the SVD pseudo-inverse V*S^{-2}*V^T (see helper);
+      //  this avoids forming A^T A (which squares the condition number) and stays finite for
+      //  rank-deficient A.
+      const Eigen::MatrixX<T> C = lls_covariance_from_svd<T>( bdc.matrixV(), bdc.singularValues(),
+                                                            static_cast<Eigen::Index>(num_peaks) );
+
+      assert( C.rows() == solution.size() );
+      assert( C.cols() == solution.size() );
+
+      covariance->resize( solution.size() );
+
+      for( size_t i = 0; i <= order; ++i )
+      {
+        vector<T> &row = (*covariance)[i];
+        row.resize( solution.size() );
+        for( size_t j = 0; j <= order; ++j )
+          row[j] = C(i,j);
+      }//for( loop over coefficients index )
+    }else
+    {
+      // The auto-diff (ceres::Jet) residual path passes covariance==nullptr (it is unused there),
+      //  so this is unreachable; we never want to differentiate through a matrix pseudo-inverse.
+      assert( 0 );
+      throw std::logic_error( "fit_rel_eff_eqn_lls_imp: covariance output is not supported for"
+                              " ceres::Jet types - pass a null covariance pointer." );
+    }//if constexpr( T is double ) / else
   }//if( covariance )
 }//fit_rel_eff_eqn_lls_imp(...)
 
@@ -315,41 +457,65 @@ void fit_rel_eff_eqn_lls_imp( const RelActCalc::RelEffEqnForm fcn_form,
     for( const RelActCalcManual::GenericLineInfo &line : peak.m_source_gammas )
     {
       const auto iso_pos = std::lower_bound( std::begin(isotopes), std::end(isotopes), line.m_isotope );
-      assert( iso_pos != std::end(isotopes) );
-      
-      if( iso_pos == std::end(isotopes) )
-        throw std::logic_error( "fit_rel_eff_eqn_lls: missing nuclide" );
-      
+
+      // `lower_bound` requires `isotopes` sorted (the public overload sorts caller input), and
+      //  without the equality check a missing isotope would silently take the next entry's
+      //  activity.  Reachable from the public API with bad input, so throw rather than assert.
+      if( (iso_pos == std::end(isotopes)) || ((*iso_pos) != line.m_isotope) )
+        throw std::logic_error( "fit_rel_eff_eqn_lls: peak source '" + line.m_isotope
+                                + "' is not in the isotope list" );
+
       const size_t iso_index = static_cast<size_t>( iso_pos - std::begin(isotopes) );
       const T rel_act_value = rel_acts[iso_index];
       
       raw_rel_counts += line.m_yield * rel_act_value;
     }//for( const GenericLineInfo &line : peak.m_source_gammas )
 
-    //assert( raw_rel_counts > 0.0 );
-    if( raw_rel_counts <= std::numeric_limits<double>::epsilon() )
-    {
-      string rel_cnts_str;
-      if constexpr ( !std::is_same_v<T, double> )
-        rel_cnts_str = to_string(raw_rel_counts.a);
-      else
-        rel_cnts_str = to_string(raw_rel_counts);
-      throw runtime_error( "fit_rel_eff_eqn_lls_imp: predicted counts for peak " + to_string(peak.m_energy)
-                          + " is " + rel_cnts_str + " vs actual " + to_string(peak.m_counts)
-                          + "; this will cause computation to fail." );
-    }
+    // The optimizer is free to probe zero relative activity (activities are bounded below by 0),
+    //  which drives `raw_rel_counts` to zero for any peak fed only by that source.  This used to
+    //  throw, which the Ceres functor turned into a failed evaluation and hence a trust-region
+    //  shrink - an expensive way to say "that point is bad", and it happens on ordinary LnX fits.
+    //  Instead floor it smoothly: the point stays evaluable with a finite, correctly-signed
+    //  gradient, so the optimizer walks away from it on its own.
+    //
+    //  The floor is scale-free (tied to the peak's own counts) and matches the clamp the Ceres
+    //  twin already uses in `eval_internal_nl_rel_eff`.  Note the weighted least-squares row is
+    //  well behaved in the limit: `measured_rel_eff` and `measured_rel_eff_uncert` both scale as
+    //  1/raw_rel_counts, so their ratio - the pull this peak exerts - stays at counts/counts_uncert
+    //  while the design-matrix row shrinks toward zero, i.e. the peak simply stops constraining
+    //  the curve rather than blowing up the normal equations.
+    const double raw_rel_counts_floor = 1.0E-6 * (std::max)( 1.0, counts );
+    raw_rel_counts = smooth_lower_bound( raw_rel_counts, raw_rel_counts_floor );
 
     T measured_rel_eff = counts / raw_rel_counts;
     T measured_rel_eff_uncert = counts_uncert / raw_rel_counts;
-    
-    // We will clamp rel eff to zero or above ... this is a workaround since Eigens LM doesnt
-    //  seem to allow constraining parameter ranges.
-    if( (measured_rel_eff <= static_cast<double>(numeric_limits<float>::epsilon()))
-       || isinf(measured_rel_eff)
-       || isinf(measured_rel_eff) )
+
+    // Keep rel-eff in a usable range (workaround since Eigen's LM doesn't constrain parameter ranges).
+    //  The log-based forms take log(measured_rel_eff) and divide by it downstream, so a non-positive
+    //  or non-finite value poisons the fit; use a smooth, gradient-preserving floor for those (a hard
+    //  clamp to a constant would zero the ceres::Jet derivative w.r.t. the activities - the same
+    //  bound-trap the physical-model AD code deliberately avoids).  LnX uses rel-eff linearly, so a
+    //  hard clamp to zero remains valid there.
+    const double rel_eff_floor = static_cast<double>(numeric_limits<float>::epsilon());
+    const bool log_form = (fcn_form == RelActCalc::RelEffEqnForm::LnY)
+                          || (fcn_form == RelActCalc::RelEffEqnForm::LnXLnY)
+                          || (fcn_form == RelActCalc::RelEffEqnForm::FramEmpirical);
+
+    if( log_form )
+    {
+      if( isnan(measured_rel_eff) || isinf(measured_rel_eff) )
+      {
+        // raw_rel_counts ~ 0: no usable measurement (no meaningful derivative either) - floor and down-weight.
+        measured_rel_eff = T( rel_eff_floor );
+        measured_rel_eff_uncert = T( 1.0 );
+      }else
+      {
+        measured_rel_eff = smooth_lower_bound( measured_rel_eff, rel_eff_floor );
+      }
+    }else if( (measured_rel_eff <= rel_eff_floor) || isinf(measured_rel_eff) || isnan(measured_rel_eff) )
     {
       measured_rel_eff = T( 0.0 );
-      if( peak.m_base_rel_eff_uncert > static_cast<double>(numeric_limits<float>::epsilon()) )
+      if( peak.m_base_rel_eff_uncert > rel_eff_floor )
         measured_rel_eff_uncert = T( 0.0 );
       else
         measured_rel_eff_uncert = T( 1.0 );
@@ -397,18 +563,18 @@ void fit_rel_eff_eqn_lls_imp( const RelActCalc::RelEffEqnForm fcn_form,
   
   
 #if( !USE_RESIDUAL_TO_BREAK_DEGENERACY )
-#pragma message( "Double check how measured rel eff are being pinned to 1.0 - is there a better way?  Probably is!" )
-  
+  // Pin the measured rel-eff points to an average of 1.0; this is what breaks the overall
+  //  activities-vs-curve scale degeneracy in the LLS fit mode (the counts-space residuals then
+  //  penalize any deviation of the average from 1).  The uncertainties are divided by the same
+  //  factor so absolute (non-log) uncertainty use stays consistent with the normalized values.
+  //  See also ManualGenericRelActFunctor::average_measured_rel_eff(), which must compute the
+  //  identical normalization.
   const T sum_re = std::accumulate( begin(meas_rel_eff), end(meas_rel_eff), T(0.0) ); //Previous to 20250110, a value of 1,0 was used to initialize accumulate - not sure want that was, should probably check on this again
   const T average_re = sum_re / static_cast<double>( meas_rel_eff.size() );
-  //const double first_re = meas_rel_eff[0];
   for( T &re : meas_rel_eff )
-  {
     re /= average_re;
-    //re -= average_re;        // This could go negative
-    //re -= (first_re - 1.0);  // Seems to
-    //re -= (meas_rel_eff[meas_rel_eff.size()-1] - 1.0);
-  }
+  for( T &re_uncert : meas_rel_eff_uncert )
+    re_uncert /= average_re;
 #endif
   
   
@@ -508,7 +674,7 @@ void fit_rel_eff_eqn_lls_imp( const RelActCalc::RelEffEqnForm fcn_form,
     GammaInteractionCalc::ShieldingSourceChi2Fcn::cluster_peak_activities( energy_gammas_map,
                                                                           energy_widths, mixture, n.rel_activity, n.age,
                                                                           photopeakClusterSigma, energyToCluster,
-                                                                          accountForDecayDuringMeas, realTime, nullptr, nullptr );
+                                                                          accountForDecayDuringMeas, realTime, nullptr );
   }//for( const auto &n : nuclides )
   
   // Convert energy_gammas_map to a vector for convenience
@@ -573,9 +739,12 @@ void setup_physical_model_shield_par_manual( vector<int> &constant_parameters,
                                             size_t &index,
                                             const std::shared_ptr<const RelActCalc::PhysicalModelShieldInput> &opt )
 {
+  // Note: deliberately narrower than `shield_is_present()` - an *invalid* fixed AN (e.g. 0.5)
+  //  falls through to check_valid() below for a clean error, instead of being silently skipped.
+  //  For inputs check_valid() accepts, this condition is exactly `!shield_is_present(opt)`.
   if( !opt || (!opt->material && (opt->atomic_number == 0.0) && !opt->fit_atomic_number) )
     return;
-  
+
   opt->check_valid();
   
   if( opt->material )
@@ -657,7 +826,7 @@ void setup_physical_model_shield_par_manual( vector<int> &constant_parameters,
 /** Functor for minimizing the relative activities; relative efficiency is fit for each set of
  activities via the #fit_rel_eff_eqn_lls function.
  */
-struct ManualGenericRelActFunctor  /* : ROOT::Minuit2::FCNBase() */
+struct ManualGenericRelActFunctor
 {
   /** The form of relative efficiency equation to use. */
   //const RelActCalc::RelEffEqnForm m_eqn_form;
@@ -695,10 +864,189 @@ struct ManualGenericRelActFunctor  /* : ROOT::Minuit2::FCNBase() */
 
   /** Warnings from setting up the problem - does not include problems evaluating things. */
   std::vector<std::string> m_setup_warnings;
-  
+
+  /** For a line of a fluorescing element: its index in `m_input.phys_model_fluorescence`, and the
+   self-attenuator's attenuation coefficient at the peak energy.
+   */
+  struct LineFluorescence
+  {
+    int model_index = -1;
+    double mu = 0.0;
+  };
+
+  /** Indexed by peak, then line, of `m_input.peaks`; empty if there are no fluorescence corrections. */
+  std::vector<std::vector<LineFluorescence>> m_line_fluorescence;
+
+
+  /** The fluorescence production profile of each of `m_input.phys_model_fluorescence`, at parameters `x`, for the
+   self-attenuator areal density `self_atten_ad` (`std::nullopt` if no self-attenuator).
+   */
+  template<typename T>
+  std::vector<RelActCalc::FluorescenceDepthProfile<T>> fluorescence_profiles( const std::vector<T> &x,
+                                                                const std::optional<T> &self_atten_ad ) const
+  {
+    std::vector<RelActCalc::FluorescenceDepthProfile<T>> profiles;
+    if( !self_atten_ad.has_value() )
+      return profiles;
+
+    for( const RelActCalcManual::FluorescenceDepthSource &fluor : m_input.phys_model_fluorescence )
+      profiles.push_back( fluorescence_profile( fluor, *self_atten_ad,
+                            [this,&x]( const std::string &src ){ return relative_activity( src, x ); } ) );
+    return profiles;
+  }//fluorescence_profiles(...)
+
+
+  /** The factor on the efficiency of line `line_index` of peak `peak_index`: its fluorescence source-depth
+   correction for a fluorescing element (see `RelEffInput::phys_model_fluorescence`), else 1.0.
+   */
+  template<typename T>
+  T line_eff_multiple( const std::vector<RelActCalc::FluorescenceDepthProfile<T>> &profiles,
+                       const size_t peak_index, const size_t line_index ) const
+  {
+    if( m_line_fluorescence.empty() || profiles.empty() )
+      return T(1.0);
+
+    assert( peak_index < m_line_fluorescence.size() );
+    assert( line_index < m_line_fluorescence[peak_index].size() );
+    const LineFluorescence &info = m_line_fluorescence[peak_index][line_index];
+    if( info.model_index < 0 )
+      return T(1.0);
+
+    assert( static_cast<size_t>(info.model_index) < profiles.size() );
+    return RelActCalc::fluorescence_self_atten_correction( profiles[info.model_index], info.mu );
+  }//line_eff_multiple(...)
+
+#if( USE_REL_ACT_MANUAL_MASS_FRACTION_CONSTRAINT )
+  /** Per-element sigma-block for mass-fraction constraints - the Manual mirror of
+   RelActCalcAutoImp::RelActAutoCostFcn::MassFracBlock, sharing the exact decode in
+   RelActCalc_imp.hpp (RelActCalc::decode_mass_frac_block; this replaced the former soft-cap).
+
+   The CARRIER (first range-constrained isotope, roster order) parameter holds `t in [0,1]`
+   (Manual parameters use offset 0.5, i.e. bounds [0.5, 1.5]) mapping to the range-constrained
+   TOTAL fraction `sigma`; remaining range slots hold the `g_k` distribution values.  When every
+   isotope of the element is constrained, `sigma` is constant and the carrier slot instead holds
+   the elements total relative mass (`scale_multiple * x`, `x >= 0`).
+   */
+  struct ManualMassFracBlock
+  {
+    RelActCalc::MassFracBlockSpec spec;
+
+    /** Index into m_isotopes (== parameter index) of the carrier; max() when no carrier is
+     needed (a fixed-only element that still has unconstrained isotopes). */
+    size_t carrier_index = std::numeric_limits<size_t>::max();
+
+    /** Parameter indices of the g_k distribution values (range isotopes 1..). */
+    std::vector<size_t> dist_indices;
+
+    /** Range-constrained isotopes, in block order (carrier first; parallel to spec.lower/upper). */
+    std::vector<std::string> range_isos;
+
+    /** Fixed (lower == upper) constrained isotopes, and their pinned fractions. */
+    std::vector<std::string> fixed_isos;
+    std::vector<double> fixed_fractions;
+
+    /** The elements isotope roster: isotope -> specific activity (from the constraints). */
+    std::map<std::string,double> specific_activities;
+
+    /** For `spec.all_constrained` only: element total rel mass per unit of x[carrier_index]. */
+    double scale_multiple = 1.0;
+  };//struct ManualMassFracBlock
+
+  std::vector<ManualMassFracBlock> m_mass_frac_blocks;
+#endif //USE_REL_ACT_MANUAL_MASS_FRACTION_CONSTRAINT
+
   /** just for debug purposes, we'll keep track of how many times the eval function gets called. */
   mutable std::atomic<size_t> m_ncalls;
-  
+
+  /** Profile-likelihood penalty channel state; see `number_residuals()` and #arm_profile.
+   Index into `m_input.profile_targets` of the quantity currently being driven, or -1 for
+   "disarmed" (the extra residual is then identically zero, so the nominal fit is untouched).
+
+   These are mutable so they can be changed on the const functor Ceres holds - but they are
+   written ONLY between `ceres::Solve` calls, never during one: Ceres may evaluate the functor
+   from several threads within a single solve.
+   */
+  mutable int m_profile_active = -1;
+  mutable double m_profile_target = 0.0;
+  mutable double m_profile_weight = 0.0;
+  mutable double m_profile_denom_floor = 0.0;
+
+  /** Point the penalty channel at `target_index`'s quantity, pulling it toward `target_value`
+   with weight `weight` (residual `weight*(g(x) - target_value)`).  `denom_floor` smoothly floors
+   the quantity's denominator so a vanishing element/denominator activity cannot make it NaN.
+   Call with a negative index to disarm.  Not thread safe - see the note above.
+   */
+  void arm_profile( const int target_index, const double target_value,
+                    const double weight, const double denom_floor ) const
+  {
+    assert( target_index < static_cast<int>(m_input.profile_targets.size()) );
+    m_profile_active = target_index;
+    m_profile_target = target_value;
+    m_profile_weight = weight;
+    m_profile_denom_floor = denom_floor;
+  }//void arm_profile(...)
+
+  /** Whether reported relative activities carry the LLS-gauge multiple `average_measured_rel_eff`
+   - i.e. the Ceres-fit empirical forms, where only the product (curve x activities) is determined
+   by the data.
+
+   Seeded from the equation form in the constructor, but `solve_relative_efficiency` OVERWRITES it
+   with the decision it actually used: that decision has a fallback (a non-finite average, or a
+   peak left with no fitted source activity) which the form alone cannot predict.  Re-deriving it
+   here instead would let the profiled quantity apply a gauge multiple the reported activities do
+   not, so the two would silently disagree.
+   */
+  mutable bool m_gauge_normalizes_activities = false;
+
+  bool gauge_normalizes_activities() const
+  {
+    return m_gauge_normalizes_activities;
+  }//bool gauge_normalizes_activities() const
+
+  void set_gauge_normalizes_activities( const bool normalizes ) const
+  {
+    m_gauge_normalizes_activities = normalizes;
+  }
+
+
+  /** The value of a profile target's quantity at parameters `x`.
+
+   Every form is invariant under the overall activity<->curve scale gauge: the ratio forms because
+   the scale cancels, and `RelativeActivity` because it carries the same `average_measured_rel_eff`
+   multiple the reported activities do.  All of them go through `relative_activity()`, so
+   act-ratio chains and mass-fraction block decodes are automatically respected.
+   */
+  template<typename T>
+  T profile_quantity( const RelActCalcManual::ProfileTarget &target, const std::vector<T> &x,
+                      const double denom_floor ) const
+  {
+    if( target.m_type == RelActCalcManual::ProfileTarget::Type::RelativeActivity )
+    {
+      const T act = relative_activity( target.m_nuclide, x );
+      return gauge_normalizes_activities() ? (average_measured_rel_eff( x ) * act) : act;
+    }//if( RelativeActivity )
+
+    if( target.m_type == RelActCalcManual::ProfileTarget::Type::ActivityRatio )
+    {
+      const T numer = relative_activity( target.m_nuclide, x );
+      const T denom = relative_activity( target.m_denom_nuclide, x );
+      return numer / smooth_lower_bound( denom, denom_floor );
+    }//if( ActivityRatio )
+
+    // Mass fraction of the element roster: (A_t/s_t) / sum_roster(A_i/s_i)
+    T total_mass( 0.0 ), target_mass( 0.0 );
+    for( const std::map<std::string,double>::value_type &iso_sa : target.m_specific_activities )
+    {
+      const T mass = relative_activity( iso_sa.first, x ) / iso_sa.second;
+      total_mass += mass;
+      if( iso_sa.first == target.m_nuclide )
+        target_mass = mass;
+    }
+
+    return target_mass / smooth_lower_bound( total_mass, denom_floor );
+  }//T profile_quantity(...)
+
+
   /** Constructor for this functior.
    
    Will throw exception on error.
@@ -714,9 +1062,13 @@ struct ManualGenericRelActFunctor  /* : ROOT::Minuit2::FCNBase() */
     m_setup_warnings{},
     m_ncalls( 0 )
   {
-    if( m_input.peaks.size() < 2 )
-      throw runtime_error( "You must use at least two peaks." );
-    
+    if( m_input.peaks.size() < 1 )
+      throw runtime_error( "You must use at least one peak." );
+
+    m_gauge_normalizes_activities = (m_input.eqn_form != RelActCalc::RelEffEqnForm::FramPhysicalModel)
+                                     && m_input.use_ceres_to_fit_eqn;
+
+    size_t num_rel_eff_pars_fit = 0;
     if( m_input.eqn_form == RelActCalc::RelEffEqnForm::FramPhysicalModel )
     {
       if( m_input.eqn_order != 0 )
@@ -724,17 +1076,38 @@ struct ManualGenericRelActFunctor  /* : ROOT::Minuit2::FCNBase() */
       if( !m_input.phys_model_detector )
         throw runtime_error( "ManualGenericRelActFunctor: detector must be specified for FramPhysicalModel." );
 
+      if( m_input.phys_model_use_hoerl )
+        num_rel_eff_pars_fit += 2;
+
       try
       {
         if( m_input.phys_model_self_atten )
-          m_input.phys_model_self_atten->check_valid();  
+        {
+          m_input.phys_model_self_atten->check_valid();
 
-        for( const auto &opt : m_input.phys_model_external_attens )
+          if( shield_is_present(m_input.phys_model_self_atten) )
+          {
+            if( m_input.phys_model_self_atten->fit_areal_density )
+              num_rel_eff_pars_fit += 1;
+            if( shield_fits_an(m_input.phys_model_self_atten) )
+              num_rel_eff_pars_fit += 1;
+          }
+        }//if( m_input.phys_model_self_atten )
+
+        for( const shared_ptr<const RelActCalc::PhysicalModelShieldInput> &opt : m_input.phys_model_external_attens )
         {
           if( !opt )
             throw runtime_error( "ManualGenericRelActFunctor: external attenuation may not be nullptr for FramPhysicalModel." );
           opt->check_valid();
-        }
+
+          if( shield_is_present(opt) )
+          {
+            if( opt->fit_areal_density )
+              num_rel_eff_pars_fit += 1;
+            if( shield_fits_an(opt) )
+              num_rel_eff_pars_fit += 1;
+          }
+        }//for( loop over m_input.phys_model_external_attens )
       }catch( const std::exception &e )
       {
         throw runtime_error( "ManualGenericRelActFunctor: attenuation input is invalid: " + std::string(e.what()) );
@@ -743,8 +1116,8 @@ struct ManualGenericRelActFunctor  /* : ROOT::Minuit2::FCNBase() */
     {
       // Apply some sanity checks to the eqn_order.  Realistically eqn_order should probably be
       //  between 3 and 6, but we'll allow an arbitrary amount of slop here.
-      if( (m_input.eqn_order < 0) || (m_input.eqn_order >= 10) )
-        throw runtime_error( "ManualGenericRelActFunctor: equation order must be at least 1 and less than 10." );
+      if( m_input.eqn_order >= 10 )
+        throw runtime_error( "ManualGenericRelActFunctor: equation order must be 9 or less." );
 
 #if( USE_RESIDUAL_TO_BREAK_DEGENERACY )
       std::sort( begin(m_input.peaks), end(m_input.peaks),
@@ -752,6 +1125,11 @@ struct ManualGenericRelActFunctor  /* : ROOT::Minuit2::FCNBase() */
         return lhs.m_energy < rhs.m_energy;
         } );
 #endif
+
+      num_rel_eff_pars_fit += m_input.eqn_order;  //We actually fit one more paramater than `eqn_order`, but since we force to an average of 1, we effectively have one less.
+      if( static_cast<int>(m_input.peaks.size()) < m_input.eqn_order )
+        throw runtime_error( "You must use at least as many peaks as the equation order." );
+
     }//if( m_input.eqn_form == RelActCalc::RelEffEqnForm::FramPhysicalModel ) / else
 
     const size_t num_peaks = m_input.peaks.size();
@@ -759,7 +1137,9 @@ struct ManualGenericRelActFunctor  /* : ROOT::Minuit2::FCNBase() */
     // We will check that we arent being passed in a ridiculous number of peak.
     const size_t max_allowed_peaks = 2000; // Arbitrarily chosen value
     if( num_peaks > max_allowed_peaks )
-      throw std::runtime_error( "ManualGenericRelActFunctor: equation order must be at least 1 and less than 10." );
+      throw std::runtime_error( "ManualGenericRelActFunctor: too many peaks ("
+                                + std::to_string(num_peaks) + ") for the manual rel. eff. solver (max "
+                                + std::to_string(max_allowed_peaks) + ")." );
     
     bool unweighted_fit = false;
     
@@ -924,16 +1304,13 @@ struct ManualGenericRelActFunctor  /* : ROOT::Minuit2::FCNBase() */
     vector<double> mod_activities;
 
 #if( USE_REL_ACT_MANUAL_MASS_FRACTION_CONSTRAINT )
-      //TODO: To model mass-fraction constraints, should switch to a paramter that gives total RelAct of an element, and then use a ceres::Manifold to make all the nuclides of the element add up to 1.0 (eg, on a surface).
+      // Mass-fraction constraints solve through the per-element sigma-block (see
+      //  #ManualMassFracBlock and RelActCalc::decode_mass_frac_block) - the fit itself handles
+      //  fixed and range constraints exactly, including all-constrained elements.  This PRE-fit
+      //  estimate stays simpler: range-constrained isotopes are fit freely (their windows are
+      //  ignored for the start), and fixed ones are excluded below.
       if( !m_input.mass_fraction_constraints.empty() )
       {
-        m_setup_warnings.push_back( "Mass fraction constraints have only barely been tested, and the implementation is less than ideal." );
-
-        std::cerr << "\n\nWarning: ManualGenericRelActFunctor: mass fraction constraints have not been tested, and the implementation is less than ideal.\n\n\n";
-        
-        //TODO: This is less than ideal, but well fit just the activities of the non-mass-fraction constrained isotopes.
-        //  To do it properly, we would need to do a non-linear fit for the activities of the constrained isotopes,
-        //  which is maybe a bit beyond this initial go.
         for( const RelActCalcManual::MassFractionConstraint &constraint : m_input.mass_fraction_constraints )
         {
           // If we are not fixing the mass-fraction to a certain value, then we will freely fit things, totally
@@ -963,17 +1340,24 @@ struct ManualGenericRelActFunctor  /* : ROOT::Minuit2::FCNBase() */
       }//if( !m_input.mass_fraction_constraints.empty() )
 #endif  //USE_REL_ACT_MANUAL_MASS_FRACTION_CONSTRAINT
 
-      if( est_eqn_form == RelActCalc::RelEffEqnForm::FramPhysicalModel )
+      // Every isotope may have been excluded from the free pre-fit (e.g., an all-FIXED
+      //  mass-fraction-constrained element, where only the element total is fit) - then there is
+      //  nothing to estimate here, and the LLS below would reduce an empty matrix; the norms
+      //  simply fall back to 1.0 in the loop below.
+      if( !mod_isotopes.empty() )
       {
-        RelActCalcManual::fit_act_to_phys_rel_eff( m_input, mod_isotopes, mod_peaks,
-                            mod_activities, dummy_rel_act_norm_uncerts );
-      }else
-      {
-        const vector<double> flat_rel_eff_coefs{ (est_eqn_form==RelActCalc::RelEffEqnForm::LnX ? 1.0 : 0.0), 0.0 };
-        RelActCalcManual::fit_act_to_rel_eff( est_eqn_form, flat_rel_eff_coefs,
-                           mod_isotopes, mod_peaks,
-                           mod_activities, dummy_rel_act_norm_uncerts );
-      }
+        if( est_eqn_form == RelActCalc::RelEffEqnForm::FramPhysicalModel )
+        {
+          RelActCalcManual::fit_act_to_phys_rel_eff( m_input, mod_isotopes, mod_peaks,
+                              mod_activities, dummy_rel_act_norm_uncerts );
+        }else
+        {
+          const vector<double> flat_rel_eff_coefs{ (est_eqn_form==RelActCalc::RelEffEqnForm::LnX ? 1.0 : 0.0), 0.0 };
+          RelActCalcManual::fit_act_to_rel_eff( est_eqn_form, flat_rel_eff_coefs,
+                             mod_isotopes, mod_peaks,
+                             mod_activities, dummy_rel_act_norm_uncerts );
+        }
+      }//if( !mod_isotopes.empty() )
 
       assert( mod_activities.size() == mod_isotopes.size() );
       m_rel_act_norms.resize( m_isotopes.size() );
@@ -983,16 +1367,22 @@ struct ManualGenericRelActFunctor  /* : ROOT::Minuit2::FCNBase() */
         const auto pos = std::find( begin(mod_isotopes), end(mod_isotopes), iso );
         if( pos == end(mod_isotopes) )  
         {
-          m_rel_act_norms[i] = -1.0;
+          // This nuclide was removed from the free fit because it is constrained.  Act-ratio-controlled
+          //  nuclides keep the -1.0 sentinel; a *fixed* (lower==upper) mass-fraction constraint is also removed
+          //  here, but takes a norm of 1.0 - the same value range mass-fraction constraints get, and the value
+          //  release already settles on via the normalization loop below - so the norm invariant in
+          //  mass_fraction() stays consistent.  (Range constraints are not removed from mod_isotopes, so any
+          //  mass-fraction-constrained nuclide reaching this branch is necessarily a fixed one.)
+          bool is_mass_constrained = false;
+#if( USE_REL_ACT_MANUAL_MASS_FRACTION_CONSTRAINT )
+          for( size_t j = 0; !is_mass_constrained && (j < m_input.mass_fraction_constraints.size()); ++j )
+            is_mass_constrained = (m_input.mass_fraction_constraints[j].m_nuclide == iso);
+#endif
+          m_rel_act_norms[i] = is_mass_constrained ? 1.0 : -1.0;
 #ifndef NDEBUG
-          bool has_constrained = false;
+          bool has_constrained = is_mass_constrained;
           for( size_t j = 0; !has_constrained && (j < m_input.act_ratio_constraints.size()); ++j )
             has_constrained = (m_input.act_ratio_constraints[j].m_constrained_nuclide == iso);
-
-#if( USE_REL_ACT_MANUAL_MASS_FRACTION_CONSTRAINT )
-          for( size_t j = 0; !has_constrained && (j < m_input.mass_fraction_constraints.size()); ++j )
-            has_constrained = (m_input.mass_fraction_constraints[j].m_nuclide == iso);
-#endif
           assert( has_constrained );
 #endif
         }else
@@ -1017,7 +1407,119 @@ struct ManualGenericRelActFunctor  /* : ROOT::Minuit2::FCNBase() */
     }//if( !m_input.act_ratio_constraints.empty() )
 
     assert( m_isotopes.size() == m_rel_act_norms.size() );
-    
+
+    // Map each peak line of a fluorescing element to its source-depth model.
+    if( !m_input.phys_model_fluorescence.empty() )
+    {
+      if( (m_input.eqn_form != RelActCalc::RelEffEqnForm::FramPhysicalModel)
+         || !m_input.phys_model_self_atten || !m_input.phys_model_self_atten->material )
+        throw runtime_error( "ManualGenericRelActFunctor: fluorescence source-depth corrections require the"
+                             " Physical Model with a self-attenuating material." );
+
+      for( const RelActCalcManual::FluorescenceDepthSource &fluor : m_input.phys_model_fluorescence )
+      {
+        if( !std::binary_search( begin(m_isotopes), end(m_isotopes), fluor.m_element )
+           || (fluor.m_material != m_input.phys_model_self_atten->material.get())
+           || fluor.m_model.mu_at_energy.empty()
+           || (fluor.m_exciting_sources.size() != fluor.m_model.exciting_mu.size())
+           || (fluor.m_model.exciting_base_weight.size() != fluor.m_model.exciting_mu.size()) )
+          throw runtime_error( "ManualGenericRelActFunctor: invalid fluorescence model for '" + fluor.m_element + "'." );
+
+        for( const string &exciter : fluor.m_exciting_sources )
+        {
+          if( !std::binary_search( begin(m_isotopes), end(m_isotopes), exciter ) )
+            throw runtime_error( "ManualGenericRelActFunctor: fluorescence of '" + fluor.m_element
+                                 + "' is excited by '" + exciter + "', which is not in the problem." );
+        }
+      }//for( loop over fluorescing sources )
+
+      m_line_fluorescence.resize( m_input.peaks.size() );
+      for( size_t peak_index = 0; peak_index < m_input.peaks.size(); ++peak_index )
+      {
+        const RelActCalcManual::GenericPeakInfo &peak = m_input.peaks[peak_index];
+        for( const RelActCalcManual::GenericLineInfo &line : peak.m_source_gammas )
+        {
+          LineFluorescence info;
+          for( size_t i = 0; i < m_input.phys_model_fluorescence.size(); ++i )
+          {
+            const RelActCalcManual::FluorescenceDepthSource &fluor = m_input.phys_model_fluorescence[i];
+            if( fluor.m_element == line.m_isotope )
+            {
+              info.model_index = static_cast<int>( i );
+              info.mu = fluor.m_model.mu_at( peak.m_energy );
+            }
+          }//for( loop over fluorescing sources )
+
+          m_line_fluorescence[peak_index].push_back( info );
+        }//for( loop over peak lines )
+      }//for( loop over peaks )
+    }//if( !m_input.phys_model_fluorescence.empty() )
+
+#if( USE_REL_ACT_MANUAL_MASS_FRACTION_CONSTRAINT )
+    // Group the mass-fraction constraints into per-element sigma-blocks (see #ManualMassFracBlock).
+    //  The roster (m_specific_activities) identifies an element; check_nuclide_constraints() already
+    //  validated the rosters are consistent and the windows feasible.
+    for( const RelActCalcManual::MassFractionConstraint &constraint : m_input.mass_fraction_constraints )
+    {
+      const auto already_pos = std::find_if( begin(m_mass_frac_blocks), end(m_mass_frac_blocks),
+        [&constraint]( const ManualMassFracBlock &b ) -> bool {
+          return b.specific_activities.count( constraint.m_nuclide );
+        } );
+      if( already_pos != end(m_mass_frac_blocks) )
+        continue; //this constraints element already has its block
+
+      ManualMassFracBlock block;
+      block.specific_activities = constraint.m_specific_activities;
+
+      size_t num_constrained = 0;
+      std::vector<std::pair<double,double>> windows;
+      for( const std::map<std::string,double>::value_type &iso_sa : block.specific_activities )
+      {
+        const string &iso = iso_sa.first;
+        const auto c_pos = std::find_if( begin(m_input.mass_fraction_constraints), end(m_input.mass_fraction_constraints),
+          [&iso]( const RelActCalcManual::MassFractionConstraint &c ) -> bool { return c.m_nuclide == iso; } );
+        if( c_pos == end(m_input.mass_fraction_constraints) )
+          continue;
+
+        num_constrained += 1;
+        if( c_pos->m_mass_fraction_lower == c_pos->m_mass_fraction_upper )
+        {
+          block.fixed_isos.push_back( iso );
+          block.fixed_fractions.push_back( c_pos->m_mass_fraction_lower );
+        }else
+        {
+          block.range_isos.push_back( iso );
+          windows.push_back( {c_pos->m_mass_fraction_lower, c_pos->m_mass_fraction_upper} );
+        }
+      }//for( const auto &iso_sa : block.specific_activities )
+
+      double fixed_sum = 0.0;
+      for( const double f : block.fixed_fractions )
+        fixed_sum += f;
+
+      const bool all_constrained = (num_constrained >= block.specific_activities.size());
+
+      block.spec = RelActCalc::make_mass_frac_block_spec( windows, fixed_sum, all_constrained );
+
+      if( block.range_isos.empty() )
+      {
+        assert( !block.fixed_isos.empty() );
+        if( all_constrained )
+          block.carrier_index = iso_index( block.fixed_isos[0] );
+      }else
+      {
+        block.carrier_index = iso_index( block.range_isos[0] );
+        for( size_t k = 1; k < block.range_isos.size(); ++k )
+          block.dist_indices.push_back( iso_index( block.range_isos[k] ) );
+      }
+
+      // TODO: for all-constrained elements a better `scale_multiple` (element rel mass) start
+      //  could come from the pre-fit activities; the solver refines it from 1.0 fine so far.
+      m_mass_frac_blocks.push_back( std::move(block) );
+    }//for( const RelActCalcManual::MassFractionConstraint &constraint : ... )
+#endif //USE_REL_ACT_MANUAL_MASS_FRACTION_CONSTRAINT
+
+    size_t num_fit_activities = 0;
     for( size_t i = 0; i < m_rel_act_norms.size(); ++i )
     {
       bool is_controlled = false;
@@ -1027,8 +1529,8 @@ struct ManualGenericRelActFunctor  /* : ROOT::Minuit2::FCNBase() */
       if( is_controlled )
         m_rel_act_norms[i] = -1.0;// JIC
 
+      bool is_mass_constrained = false; //declared outside the #if guard - also used below it
 #if( USE_REL_ACT_MANUAL_MASS_FRACTION_CONSTRAINT )
-      bool is_mass_constrained = false;
       for( size_t j = 0; !is_mass_constrained && (j < m_input.mass_fraction_constraints.size()); ++j )
         is_mass_constrained = (m_input.mass_fraction_constraints[j].m_nuclide == m_isotopes[i]);
       assert( !is_mass_constrained || (m_rel_act_norms[i] == 1.0) );
@@ -1036,39 +1538,52 @@ struct ManualGenericRelActFunctor  /* : ROOT::Minuit2::FCNBase() */
         m_rel_act_norms[i] = 1.0; // JIC
 #endif
 
-      if( !is_controlled && ((m_rel_act_norms[i] < 1.0) || IsInf(m_rel_act_norms[i]) || IsNan(m_rel_act_norms[i])) )
+      // Only replace unusable (non-positive / non-finite) initial estimates: a legitimately
+      //  small pre-fit activity (CPS-scaled data, trace isotopes) is a good starting scale, and
+      //  flooring it at 1.0 used to leave that nuclides Ceres parameter far from O(1).
+      if( !is_controlled && ((m_rel_act_norms[i] <= 0.0) || IsInf(m_rel_act_norms[i]) || IsNan(m_rel_act_norms[i])) )
       {
         m_setup_warnings.push_back( "The initial activity estimate for " + m_isotopes[i]
                                     + " was " + std::to_string(m_rel_act_norms[i])
                                     + ", so will use 1.0 instead.");
         m_rel_act_norms[i] = 1.0;
-      }//if( m_rel_act_norms[i] < 1.0 )
+      }//if( initial activity estimate is unusable )
+
+      if( !is_mass_constrained && !is_controlled )
+        num_fit_activities += 1;
     }//for( size_t i = 0; i < m_rel_act_norms.size(); ++i )
-    
-    if( num_isotopes > m_input.peaks.size() )
+
+    //assert( mod_activities.size() == num_fit_activities );
+
+    if( (num_fit_activities + num_rel_eff_pars_fit) > m_input.peaks.size() )
       throw std::runtime_error( "ManualGenericRelActFunctor: you must have at least as many peaks as"
                                " parameters you are fitting for." );
   }//ManualGenericRelActFunctor constructor
   
   size_t number_residuals() const
   {
+    // One extra channel, present for the life of the functor, when profile-likelihood intervals
+    //  were asked for; it is inert (identically zero) until armed between solves.  Ceres needs a
+    //  constant residual count, hence "allocate up front, arm later".
+    const size_t num_profile = m_input.profile_targets.empty() ? 0 : 1;
+
 #if( USE_RESIDUAL_TO_BREAK_DEGENERACY )
     if( m_input.eqn_form == RelActCalc::RelEffEqnForm::FramPhysicalModel )
-      return m_input.peaks.size();
-    return m_input.peaks.size() + 1;
+      return m_input.peaks.size() + num_profile;
+    return m_input.peaks.size() + 1 + num_profile;
 #else
-    return m_input.peaks.size();
+    return m_input.peaks.size() + num_profile;
 #endif
   }//size_t number_residuals() const
   
   size_t iso_index( const std::string &iso ) const
   {
     const auto iso_pos = std::lower_bound( std::begin(m_isotopes), std::end(m_isotopes), iso );
-    assert( iso_pos != std::end(m_isotopes) );
-    
-    if( iso_pos == std::end(m_isotopes) )
-      throw std::logic_error( "ManualGenericRelActFunctor: missing nuclide" );
-    
+    assert( (iso_pos != std::end(m_isotopes)) && ((*iso_pos) == iso) );
+
+    if( (iso_pos == std::end(m_isotopes)) || ((*iso_pos) != iso) )
+      throw std::logic_error( "ManualGenericRelActFunctor: missing nuclide '" + iso + "'" );
+
     return static_cast<size_t>( iso_pos - std::begin(m_isotopes) );
   }
   
@@ -1095,127 +1610,95 @@ struct ManualGenericRelActFunctor  /* : ROOT::Minuit2::FCNBase() */
     }//if( constraint_index >= 0 )
 
 #if( USE_REL_ACT_MANUAL_MASS_FRACTION_CONSTRAINT )
-    for( const RelActCalcManual::MassFractionConstraint &constraint : m_input.mass_fraction_constraints )
+    for( const ManualMassFracBlock &block : m_mass_frac_blocks )
     {
-      if( constraint.m_nuclide == iso )
+      // Is `iso` one of this blocks constrained isotopes (fixed or range)?
+      int range_pos = -1;
+      bool is_fixed = false;
+      T this_frac( 0.0 );
+
+      for( size_t i = 0; !is_fixed && (i < block.fixed_isos.size()); ++i )
       {
-        // Now what we need to do is get the mass fraction of the non mass-fraction-constrained isotopes.
-        const std::map<std::string, double> &specific_activities_for_el = constraint.m_specific_activities;
-        const auto this_nuc_pos = specific_activities_for_el.find( iso );
-        assert( this_nuc_pos != end(specific_activities_for_el) );
-        if( this_nuc_pos == end(specific_activities_for_el) )
-          throw std::logic_error( "ManualGenericRelActFunctor: missing nuclide in constraint.m_specific_activities???" );
-
-        // Next we'll check that the sum of mass fractions for this element is less than 1.0
-        T el_constrained_sum( 0.0 );
-        for( const map<std::string, double>::value_type &nucs_sa : specific_activities_for_el )
+        if( block.fixed_isos[i] == iso )
         {
-          const string &inner_nuc = nucs_sa.first;
-          const RelActCalcManual::MassFractionConstraint *inner_constraint = nullptr;
-          for( const RelActCalcManual::MassFractionConstraint &constraint : m_input.mass_fraction_constraints )
-          {
-            if( constraint.m_nuclide == inner_nuc )
-            {
-              inner_constraint = &(constraint);
-              break;
-            }
-          }//for( loop over m_input.mass_fraction_constraints )
+          is_fixed = true;
+          this_frac = T( block.fixed_fractions[i] ); //fixed constraints decode to exactly their pinned fraction
+        }
+      }//for( loop over fixed-constrained isotopes )
 
-          if( !inner_constraint )
-            continue;
+      for( size_t i = 0; !is_fixed && (range_pos < 0) && (i < block.range_isos.size()); ++i )
+      {
+        if( block.range_isos[i] == iso )
+          range_pos = static_cast<int>( i );
+      }
 
-          const double &lower_frac = inner_constraint->m_mass_fraction_lower;
-          const double &upper_frac = inner_constraint->m_mass_fraction_upper;
+      if( !is_fixed && (range_pos < 0) )
+        continue; //`iso` is not part of this elements block
 
-          if( lower_frac == upper_frac )
-          {
-            el_constrained_sum += lower_frac;
-          }else
-          {
-            const size_t inner_index = iso_index( inner_nuc );
-            const T frac = x[inner_index] - 0.5;
-            assert( (frac > -0.0002) && (frac < 1.0001) );
-            el_constrained_sum += lower_frac + frac*(upper_frac - lower_frac);
-          }//if( inner_constraint->m_mass_fraction_lower == inner_constraint->m_mass_fraction_upper )
-        }//for( const map<std::string, double>::value_type &nucs_sa : specific_activities_for_el )
+      const auto this_sa_pos = block.specific_activities.find( iso );
+      assert( this_sa_pos != end(block.specific_activities) );
+      if( this_sa_pos == end(block.specific_activities) )
+        throw std::logic_error( "ManualGenericRelActFunctor: missing nuclide in constraint.m_specific_activities???" );
 
-        if( (el_constrained_sum < 0.0) || (el_constrained_sum > 1.0) )
-          throw runtime_error( "Invalid paramaters - mass-fraction sum over 1." );
+      const size_t num_range = block.range_isos.size();
 
-        // Sum the relative masses of the other nuclides of this element
-        // and sum the mass-constrained portion of this element.
-        T sum_unconstrained_rel_mass_of_el( 0.0 ); //Note this is rel act divide by specific activity, and does not add up to one
-        T sum_constrained_frac_rel_mass_of_el( 0.0 ); // This will include `constraint.m_nuclide`, and be less than 1.0
+      // The range-constrained total mass fraction, from the carrier parameter; a hard box bound
+      //  keeps `fixed_sum + sigma <= 1 - delta` (this replaced the former soft-cap decode, whose
+      //  0.95-of-budget knee compressed the top of every window - see RelActCalc::MassFracBlockSpec).
+      T sigma( block.spec.sig_lo );
+      if( block.spec.all_constrained )
+      {
+        sigma = T( block.spec.sig_hi ); //== 1 - fixed_sum; the carrier slot holds the element scale instead
+      }else if( num_range > 0 )
+      {
+        const T t = x[block.carrier_index] - 0.5; //box-bounded to [0.5, 1.5]
+        assert( (t > -0.02) && (t < 1.02) ); //leave some room for numerical differentiation
+        sigma = block.spec.sig_lo + t*(block.spec.sig_hi - block.spec.sig_lo);
+      }
 
-
-        for( const std::map<std::string, double>::value_type &iso_act : specific_activities_for_el )
+      if( range_pos >= 0 )
+      {
+        // Decode all the blocks range fractions through the shared exact sigma-block decode.
+        vector<T> gs( (num_range > 1) ? (num_range - 1) : size_t(0), T(0.0) );
+        vector<T> fractions( num_range, T(0.0) );
+        for( size_t k = 1; k < num_range; ++k )
         {
-          const string &iso = iso_act.first;
-          const double specific_act = iso_act.second;
-
-          auto constraint_pos = std::find_if( begin(m_input.mass_fraction_constraints), end(m_input.mass_fraction_constraints),
-            [&iso]( const RelActCalcManual::MassFractionConstraint &c ) -> bool {
-              return c.m_nuclide == iso;
-            } );
-
-          if( constraint_pos == end(m_input.mass_fraction_constraints) )
-          {
-            // `iso` is not mass-constrained
-            sum_unconstrained_rel_mass_of_el += (relative_activity( iso, x ) / specific_act);
-          }else
-          {
-            // `iso` is mass-constrained
-            const size_t src_index = iso_index( iso );
-
-            T mass_fraction;
-            assert( constraint_pos->m_mass_fraction_lower >= 0.0 );
-            assert( constraint_pos->m_mass_fraction_lower <= 1.0 );
-            assert( constraint_pos->m_mass_fraction_upper >= 0.0 );
-            assert( constraint_pos->m_mass_fraction_upper <= 1.0 );
-
-            const double &lower_frac = constraint_pos->m_mass_fraction_lower;
-            const double &upper_frac = constraint_pos->m_mass_fraction_upper;
-
-            if( lower_frac == upper_frac )
-            {
-              assert( abs(x[src_index] - -1.0) < 1.0E-6 );
-              mass_fraction = T(lower_frac);
-            }else
-            {
-              const T dist = x[src_index] - 0.5;
-              assert( (dist > -0.02) && (dist < 1.02) ); //should be between 0 and 1, but will leave some room for numerical diff
-              mass_fraction = lower_frac + dist*(upper_frac - lower_frac);
-            }
-            sum_constrained_frac_rel_mass_of_el += mass_fraction;
-          }
-        }//for( [ const string &iso, const double &activity] : element_specific_activities )
-          
-
-        assert( sum_constrained_frac_rel_mass_of_el <= 1.00001 );
-        assert( sum_constrained_frac_rel_mass_of_el >= -0.00001 );
-        assert( sum_constrained_frac_rel_mass_of_el == el_constrained_sum );
-        const T unconstrained_rel_mass_frac_of_el = 1.0 - sum_constrained_frac_rel_mass_of_el;
-
-        T iso_mass_fraction;
-        if( constraint.m_mass_fraction_lower == constraint.m_mass_fraction_upper )
-        {
-          assert( abs(x[index] - -1.0) < 1.0E-6 );
-          iso_mass_fraction = T(constraint.m_mass_fraction_lower);
-        }else
-        {
-          const T dist = x[index] - 0.5;
-          assert( (dist > -0.02) && (dist < 1.02) ); //should be between 0 and 1, but will leave some room for numerical diff
-          iso_mass_fraction = constraint.m_mass_fraction_lower
-               + dist * (constraint.m_mass_fraction_upper - constraint.m_mass_fraction_lower);
+          gs[k-1] = x[ block.dist_indices[k-1] ] - 0.5; //box-bounded to [0.5, 1.5]
+          assert( (gs[k-1] > -0.02) && (gs[k-1] < 1.02) );
         }
 
-        const T total_rel_mass = sum_unconstrained_rel_mass_of_el / unconstrained_rel_mass_frac_of_el;
-        const T this_rel_mass = total_rel_mass * iso_mass_fraction;
-        const T this_rel_act = this_rel_mass * this_nuc_pos->second;
+        RelActCalc::decode_mass_frac_block( block.spec, sigma, gs.data(), fractions.data() );
+        this_frac = fractions[range_pos];
+      }//if( range_pos >= 0 )
 
-        return this_rel_act;
-      }//if( constraint.m_nuclide == iso )
-    }//for( const RelActCalcManual::MassFractionConstraint &constraint : m_input.mass_fraction_constraints )
+      if( block.spec.all_constrained )
+      {
+        // Every isotope of the element is constrained: no unconstrained isotopes carry the
+        //  elements absolute scale, so the carrier slot holds the total relative mass (x >= 0).
+        const T el_rel_mass = block.scale_multiple * x[block.carrier_index];
+        return el_rel_mass * this_frac * this_sa_pos->second;
+      }//if( block.spec.all_constrained )
+
+      // Sum the relative masses of the elements unconstrained isotopes (rel act / specific
+      //  activity); together they make up the `1 - sum_constrained` remainder of the element
+      //  mass - strictly positive, by the hard bound on the carrier.
+      const T sum_constrained = T(block.spec.fixed_sum) + sigma;
+      T sum_unconstrained_rel_mass_of_el( 0.0 );
+      for( const std::map<std::string, double>::value_type &iso_sa : block.specific_activities )
+      {
+        if( std::count( begin(block.fixed_isos), end(block.fixed_isos), iso_sa.first )
+            || std::count( begin(block.range_isos), end(block.range_isos), iso_sa.first ) )
+          continue; //constrained isotopes are folded into sum_constrained
+
+        sum_unconstrained_rel_mass_of_el += (relative_activity( iso_sa.first, x ) / iso_sa.second);
+      }//for( const auto &iso_sa : block.specific_activities )
+
+      const T unconstrained_rel_mass_frac_of_el = 1.0 - sum_constrained;
+      const T total_rel_mass = sum_unconstrained_rel_mass_of_el / unconstrained_rel_mass_frac_of_el;
+      const T this_rel_mass = total_rel_mass * this_frac;
+
+      return this_rel_mass * this_sa_pos->second;
+    }//for( const ManualMassFracBlock &block : m_mass_frac_blocks )
 #endif
 
 
@@ -1259,10 +1742,7 @@ struct ManualGenericRelActFunctor  /* : ROOT::Minuit2::FCNBase() */
     answer.det = input.phys_model_detector;
     
     size_t shield_index = 0;
-    if( input.phys_model_self_atten
-       && (input.phys_model_self_atten->material
-           || ((input.phys_model_self_atten->atomic_number >= 1.0) && (input.phys_model_self_atten->atomic_number <= 98.0))
-           || input.phys_model_self_atten->fit_atomic_number) )
+    if( shield_is_present( input.phys_model_self_atten ) )
     {
       RelActCalc::PhysModelShield<T> self_atten;
 
@@ -1300,9 +1780,9 @@ struct ManualGenericRelActFunctor  /* : ROOT::Minuit2::FCNBase() */
     for( size_t i = 0; i < input.phys_model_external_attens.size(); ++i )
     {
       const auto &a = input.phys_model_external_attens[i];
-      if( !a->material && ((a->atomic_number < 1.0) || (a->atomic_number > 98)))
+      if( !shield_is_present(a) )
         continue;
-      
+
       RelActCalc::PhysModelShield<T> atten;
       atten.material = a->material;
       if( !atten.material )
@@ -1375,8 +1855,54 @@ struct ManualGenericRelActFunctor  /* : ROOT::Minuit2::FCNBase() */
                                             input.det.get(), input.hoerl_b, input.hoerl_c );
     };
   }//std::function<T(double)> rel_eff_fcn( const std::vector<T> &x ) const
-  
-  
+
+
+  /** The plain average, over all peaks, of the measured relative efficiency implied by the
+   activities `x`: (1/P) * sum_p( C_p / sum_i( A_i(x)*y_pi ) ).
+
+   This is the normalization `fit_rel_eff_eqn_lls_imp(...)` divides out of the measured rel-eff
+   points in the LLS fit mode; it is used to place Ceres-fit empirical-form solutions in that
+   same gauge (average measured rel. eff. == 1), so the two fit modes report directly comparable
+   activities.  Note m(x)*A_i(x) is exactly invariant under the scale orbit (activities times k,
+   curve divided by k).
+
+   The denominator carries the same smooth floor `fit_rel_eff_eqn_lls_imp` applies: this is not
+   only evaluated once at a converged solution - the profile-likelihood penalty channel calls it
+   for `Type::RelativeActivity` targets, so it sees whatever trial point the optimizer probes,
+   including ones where a source's activity has been driven to its lower bound of zero.  Without
+   the floor that is a division by zero, i.e. a non-finite residual.
+   */
+  template<typename T>
+  T average_measured_rel_eff( const std::vector<T> &x, bool *any_peak_floored = nullptr ) const
+  {
+    assert( !m_input.peaks.empty() );
+
+    if( any_peak_floored )
+      *any_peak_floored = false;
+
+    T sum( 0.0 );
+    for( const RelActCalcManual::GenericPeakInfo &peak : m_input.peaks )
+    {
+      T rel_src_counts( 0.0 );
+      for( const RelActCalcManual::GenericLineInfo &line : peak.m_source_gammas )
+        rel_src_counts += relative_activity( line.m_isotope, x ) * line.m_yield;
+
+      const double floor_val = 1.0E-6 * (std::max)( 1.0, peak.m_counts );
+
+      // Report, but do not hide, a floored peak.  The floor keeps this evaluable, but a peak whose
+      //  only source has been driven to zero contributes ~1e6 rather than the infinity it used to,
+      //  which is finite enough to sail through a caller's isinf() check while being just as
+      //  meaningless - see where the reporting gauge is computed.
+      if( any_peak_floored && (rel_src_counts < 10.0*floor_val) )
+        *any_peak_floored = true;
+
+      sum += peak.m_counts / smooth_lower_bound( rel_src_counts, floor_val );
+    }//for( loop over peaks )
+
+    return sum / static_cast<double>( m_input.peaks.size() );
+  }//T average_measured_rel_eff( const std::vector<T> &x, bool *any_peak_floored ) const
+
+
   template<typename T>
   void eval_internal_lls_rel_eff( const std::vector<T> &x, T *residuals ) const
   {
@@ -1406,15 +1932,16 @@ struct ManualGenericRelActFunctor  /* : ROOT::Minuit2::FCNBase() */
     }
 
     vector<T> eqn_coefficients;
-    vector<vector<T>> eqn_cov;
+    // Note: we deliberately pass nullptr for the covariance: it is unused here, and requesting it
+    //  would force a (ceres::Jet) matrix pseudo-inverse on every residual evaluation.  The final
+    //  covariance is computed once, in double precision, where the solution is extracted.
     fit_rel_eff_eqn_lls_imp<T>( m_input.eqn_form, m_input.eqn_order,
                                 m_isotopes,
                                 rel_activities,
                                 m_input.peaks,
-                                eqn_coefficients, &eqn_cov );
-    
+                                eqn_coefficients, nullptr );
+
     assert( eqn_coefficients.size() == (m_input.eqn_order + 1) );
-    assert( eqn_cov.size() == (m_input.eqn_order + 1) );
     
     
     std::function<T(double)> rel_eff_curve = make_rel_eff_fcn<T>( eqn_coefficients );
@@ -1426,6 +1953,9 @@ struct ManualGenericRelActFunctor  /* : ROOT::Minuit2::FCNBase() */
       
       const T curve_val = rel_eff_curve( peak.m_energy );
       
+      if( isnan(curve_val) || isinf(curve_val) )
+        throw std::runtime_error( "Perpective Rel. Eff. curve value invalid at " + std::to_string(peak.m_energy) + " keV" );
+      
       T rel_src_counts( 0.0 );
       for( const RelActCalcManual::GenericLineInfo &line : peak.m_source_gammas )
       {
@@ -1433,6 +1963,8 @@ struct ManualGenericRelActFunctor  /* : ROOT::Minuit2::FCNBase() */
         rel_src_counts += rel_activity * line.m_yield;
       }//for( const GenericLineInfo &line : peak.m_source_gammas )
       
+      if( isnan(rel_src_counts) || isinf(rel_src_counts) )
+        throw std::runtime_error( "Perpective source counts value invalid at " + std::to_string(peak.m_energy) + " keV" );
       
 #if( USE_RESIDUAL_TO_BREAK_DEGENERACY )
       if( (index == 0) && (m_input.eqn_form != RelActCalc::RelEffEqnForm::FramPhysicalModel) )
@@ -1458,7 +1990,7 @@ struct ManualGenericRelActFunctor  /* : ROOT::Minuit2::FCNBase() */
         // Avoid dividing by zero, so make sure rel_src_counts isnt really close to zero.
         // TODO: - need to evaluate using a different formulation where \c rel_src_counts being zero isnt a problem (I think its fine, but need to check before making the change - and make sure it wont effect how we use the covariances).
         if( ((rel_src_counts < 1.0E-8) && (rel_src_counts < (1.0E-6*peak.m_counts)))
-           || (rel_src_counts < static_cast<double>(std::numeric_limits<float>::epsilon())) )
+           || (rel_src_counts < numeric_limits<T>::epsilon()) ) //keep consistent with the eval_internal_nl_rel_eff twin
         {
           rel_src_counts = T(1.0E-6) * peak.m_counts;
         }
@@ -1504,6 +2036,7 @@ struct ManualGenericRelActFunctor  /* : ROOT::Minuit2::FCNBase() */
     const size_t num_isos = num_isotopes();
   
     std::function<T (double)> rel_eff_fcn;
+    std::optional<T> self_atten_ad; //Only used for fluorescence source-depth corrections
     if( m_input.eqn_form == RelActCalc::RelEffEqnForm::FramPhysicalModel )
     {
       size_t par_num = num_isos;
@@ -1512,16 +2045,10 @@ struct ManualGenericRelActFunctor  /* : ROOT::Minuit2::FCNBase() */
       const DetectorPeakResponse * const det = m_input.phys_model_detector.get();
       
       std::optional<RelActCalc::PhysModelShield<T>> self_atten;
-      
-      assert( !m_input.phys_model_self_atten
-             || m_input.phys_model_self_atten->material
-              || m_input.phys_model_self_atten->fit_atomic_number
-              || ((m_input.phys_model_self_atten->atomic_number >= 1.0) && (m_input.phys_model_self_atten->atomic_number <= 98.0)) );
-      
-      if( m_input.phys_model_self_atten
-         && (m_input.phys_model_self_atten->material
-             || m_input.phys_model_self_atten->fit_atomic_number
-             || ((m_input.phys_model_self_atten->atomic_number > 0.99) && (m_input.phys_model_self_atten->atomic_number < 98.001))) )
+
+      assert( !m_input.phys_model_self_atten || shield_is_present(m_input.phys_model_self_atten) );
+
+      if( shield_is_present( m_input.phys_model_self_atten ) )
       {
         RelActCalc::PhysModelShield<T> att;
         att.material = m_input.phys_model_self_atten->material;
@@ -1532,7 +2059,13 @@ struct ManualGenericRelActFunctor  /* : ROOT::Minuit2::FCNBase() */
         }else if( m_input.phys_model_self_atten->fit_atomic_number )
         {
           T an = x[par_num] * RelActCalc::ns_an_ceres_mult;
-          att.atomic_number = fmin( fmax(an, 1.0), 98.0);
+          // Do NOT clamp `an` with fmin/fmax: that zeroes the ceres::Jet derivative at the [1,98]
+          //  bound, re-creating the bound-trap the areal-density AD path deliberately avoids (see
+          //  RelActCalc_imp.hpp).  The AN parameter is already Ceres-bounded (to [lower_an,upper_an]/
+          //  ns_an_ceres_mult), and get_atten_coef_for_an interpolates *on* the bounds themselves -
+          //  where the optimizer sits when it pins AN - keeping the gradient non-zero there.  Only
+          //  strictly outside [1,98] does it clamp to the table endpoint.
+          att.atomic_number = an;
           par_num += 1;
         }else
         {
@@ -1542,6 +2075,7 @@ struct ManualGenericRelActFunctor  /* : ROOT::Minuit2::FCNBase() */
         att.areal_density = x[par_num] * PhysicalUnits::g_per_cm2;
         par_num += 1;
         
+        self_atten_ad = att.areal_density;
         self_atten = std::move(att);
       }//if( use internal attenuation shielding )
       
@@ -1552,28 +2086,30 @@ struct ManualGenericRelActFunctor  /* : ROOT::Minuit2::FCNBase() */
         if( !ext_atten )
           continue;
         
-        assert( ext_atten->material
-                || ext_atten->fit_atomic_number
-                || ((ext_atten->atomic_number >= 1.0) && (ext_atten->atomic_number <= 98.0)) );
-        
-        if( !ext_atten->material
-           && !ext_atten->fit_atomic_number
-           && ((ext_atten->atomic_number < 0.999) || (ext_atten->atomic_number > 98.001)) )
+        assert( shield_is_present(ext_atten) );
+
+        if( !shield_is_present(ext_atten) )
         {
           assert( 0 );
           continue;
         }
-        
+
         RelActCalc::PhysModelShield<T> att;
         att.material = ext_atten->material;
-        
+
         if( att.material )
         {
           att.atomic_number = T(0.0);
         }else if( ext_atten->fit_atomic_number )
         {
           T an = x[par_num] * RelActCalc::ns_an_ceres_mult;
-          att.atomic_number = fmin( fmax(an, 1.0), 98.0);
+          // Do NOT clamp `an` with fmin/fmax: that zeroes the ceres::Jet derivative at the [1,98]
+          //  bound, re-creating the bound-trap the areal-density AD path deliberately avoids (see
+          //  RelActCalc_imp.hpp).  The AN parameter is already Ceres-bounded (to [lower_an,upper_an]/
+          //  ns_an_ceres_mult), and get_atten_coef_for_an interpolates *on* the bounds themselves -
+          //  where the optimizer sits when it pins AN - keeping the gradient non-zero there.  Only
+          //  strictly outside [1,98] does it clamp to the table endpoint.
+          att.atomic_number = an;
           par_num += 1;
         }else
         {
@@ -1610,6 +2146,9 @@ struct ManualGenericRelActFunctor  /* : ROOT::Minuit2::FCNBase() */
       };
     }
     
+    const std::vector<RelActCalc::FluorescenceDepthProfile<T>> fluor_profiles
+                                                     = fluorescence_profiles( x, self_atten_ad );
+
     for( size_t index = 0; index < m_input.peaks.size(); ++index )
     {
       const RelActCalcManual::GenericPeakInfo &peak = m_input.peaks[index];
@@ -1617,11 +2156,15 @@ struct ManualGenericRelActFunctor  /* : ROOT::Minuit2::FCNBase() */
       T curve_val = rel_eff_fcn( peak.m_energy );
       
       T rel_src_counts{}; //scalar part of Jet will be default constructed to 0.0
-      for( const RelActCalcManual::GenericLineInfo &line : peak.m_source_gammas )
+      for( size_t line_index = 0; line_index < peak.m_source_gammas.size(); ++line_index )
       {
+        const RelActCalcManual::GenericLineInfo &line = peak.m_source_gammas[line_index];
         const T rel_activity = relative_activity( line.m_isotope, x );
-        rel_src_counts += rel_activity * line.m_yield;
-      }//for( const GenericLineInfo &line : peak.m_source_gammas )
+        if( fluor_profiles.empty() )
+          rel_src_counts += rel_activity * line.m_yield;
+        else
+          rel_src_counts += rel_activity * line.m_yield * line_eff_multiple( fluor_profiles, index, line_index );
+      }//for( loop over peak.m_source_gammas )
       
       
 #if( USE_RESIDUAL_TO_BREAK_DEGENERACY )
@@ -1650,7 +2193,7 @@ struct ManualGenericRelActFunctor  /* : ROOT::Minuit2::FCNBase() */
         if( ((rel_src_counts < 1.0E-8) && (rel_src_counts < (1.0E-6*peak.m_counts)))
            || (rel_src_counts < numeric_limits<T>::epsilon()) )
         {
-          rel_src_counts = exp(T{}) * 1.0E-6 * peak.m_counts;
+          rel_src_counts = T(1.0E-6) * peak.m_counts;
         }
         
         residuals[index] = (peak.m_counts / rel_src_counts) - curve_val;
@@ -1672,7 +2215,7 @@ struct ManualGenericRelActFunctor  /* : ROOT::Minuit2::FCNBase() */
         //       #fit_rel_eff_eqn_lls.
         const double add_uncert = peak.m_counts * peak.m_base_rel_eff_uncert;
         const double uncert = sqrt( pow(peak.m_counts_uncert,2.0) + pow(add_uncert,2.0) );
-        
+
         residuals[index] = (peak.m_counts - pred_counts) / uncert;
       }
     }//for( loop over energies to evaluate at )
@@ -1713,6 +2256,24 @@ struct ManualGenericRelActFunctor  /* : ROOT::Minuit2::FCNBase() */
     else
       eval_internal_lls_rel_eff<T>( x, residuals );
 
+    // The profile-likelihood penalty channel (last residual); zero unless armed, so the nominal
+    //  fit is bit-for-bit what it would be without profiling.
+    if( !m_input.profile_targets.empty() )
+    {
+      const size_t profile_index = number_residuals() - 1;
+
+      if( m_profile_active < 0 )
+      {
+        residuals[profile_index] = T(0.0);
+      }else
+      {
+        assert( static_cast<size_t>(m_profile_active) < m_input.profile_targets.size() );
+        const RelActCalcManual::ProfileTarget &target = m_input.profile_targets[m_profile_active];
+        residuals[profile_index] = m_profile_weight
+                    * (profile_quantity( target, x, m_profile_denom_floor ) - m_profile_target);
+      }
+    }//if( the penalty channel exists )
+
 
 #ifndef NDEBUG
     for( size_t index = 0; index < number_residuals(); ++index )
@@ -1739,33 +2300,6 @@ struct ManualGenericRelActFunctor  /* : ROOT::Minuit2::FCNBase() */
   }
   
 
-  /*
-  virtual double operator()( const std::vector<double> &x ) const
-  {
-    vector<double> residuals( number_residuals(), 0.0 );
-    try
-    {
-      eval( x, residuals.data() );
-    }catch( std::exception &e )
-    {
-      cerr << "ManualGenericRelActFunctor::operator() caught: " << e.what() << endl;
-      return std::numeric_limits<double>::max();
-    }
-    
-    double chi2 = 0.0;
-    for( size_t i = 0; i < m_input.peaks.size(); ++i )
-      chi2 += residuals[i]*residuals[i];
-    
-    return chi2;
-  }//operator() - for minuit
-  
-  
-  // For Minuit2
-  virtual double Up() const
-  {
-    return 1.0;
-  }
-   */
 
   size_t num_isotopes() const
   {
@@ -1780,29 +2314,19 @@ struct ManualGenericRelActFunctor  /* : ROOT::Minuit2::FCNBase() */
     
     if( m_input.eqn_form == RelActCalc::RelEffEqnForm::FramPhysicalModel )
     {
-      const auto &self_atten = m_input.phys_model_self_atten;
-      if( self_atten
-         && (self_atten->material
-             || ((self_atten->atomic_number >= 0.999) && (self_atten->atomic_number <= 98.001))
-             || self_atten->fit_atomic_number) )
+      if( shield_is_present( m_input.phys_model_self_atten ) )
       {
-        if( self_atten->fit_atomic_number )
+        if( shield_fits_an( m_input.phys_model_self_atten ) )
           num_pars += 1; //AN is only a parameter if being fit
         num_pars += 1; //AD is always a paramater
       }
-      
+
       for( const auto &atten : m_input.phys_model_external_attens )
       {
         assert( atten );
-        if( !atten )
-          continue;
-        
-        assert( atten->material || ((atten->atomic_number >= 0.999) && (atten->atomic_number <= 98.001)) );
-        if( atten->material
-           || ((atten->atomic_number >= 0.999) && (atten->atomic_number <= 98.001))
-           || atten->fit_atomic_number )
+        if( shield_is_present( atten ) )
         {
-          if( atten->fit_atomic_number )
+          if( shield_fits_an( atten ) )
             num_pars += 1;
           num_pars += 1;
         }
@@ -1868,7 +2392,9 @@ struct ManualGenericRelActFunctor  /* : ROOT::Minuit2::FCNBase() */
       eval( pars, residuals );
     }catch( std::exception &e )
     {
+#ifndef NDEBUG
       cerr << "ManualGenericRelActFunctor::operator() caught: " << e.what() << endl;
+#endif
       return false;
     }
     
@@ -1876,6 +2402,93 @@ struct ManualGenericRelActFunctor  /* : ROOT::Minuit2::FCNBase() */
   };//bool operator() - for Ceres
 
 };//class ManualGenericRelActFunctor
+
+
+/** Covariance of the fit as the truncated pseudo-inverse of J^T J, from the SVD of the
+ column-equilibrated Jacobian (van der Sluis: J~ = J*D, D = diag(1/||col||), so
+ (J^T J)^+ = D (J~^T J~)^+ D) - the same computation RelActCalcAuto uses.
+
+ Directions with sigma_i/sigma_max below `sv_ratio_cutoff` are treated as null space (zero
+ variance).  Equilibrating first makes that cutoff independent of parameter units: the raw
+ Jacobian of a Ceres-fit LnX curve has column norms spanning ~7 decades (activity multiples ~1,
+ the ln(E)^4 coefficient ~1e6), so a cutoff on the raw spectrum discarded well-constrained
+ activity directions and reported activity uncertainties ~1e5x too small (spec184, LnX order 4).
+ When nothing is dropped, the result is identical to the raw pseudo-inverse.
+
+ \param jacobian Row-major, `num_residuals` x `num_parameters`.
+ \param constant_parameters Parameters held fixed; their covariance rows and columns are zero.
+ \param covariance Output, `num_parameters` x `num_parameters`.
+ \returns The number of free-parameter directions dropped as degenerate.
+
+ Throws on a degenerate input (no free parameters, or a non-finite/zero spectrum).
+ */
+size_t equilibrated_covariance( const vector<double> &jacobian,
+                                const size_t num_residuals,
+                                const size_t num_parameters,
+                                const vector<int> &constant_parameters,
+                                const double sv_ratio_cutoff,
+                                vector<vector<double>> &covariance )
+{
+  assert( jacobian.size() == (num_residuals * num_parameters) );
+
+  vector<size_t> free_pars;
+  for( size_t i = 0; i < num_parameters; ++i )
+  {
+    if( !std::count( begin(constant_parameters), end(constant_parameters), static_cast<int>(i) ) )
+      free_pars.push_back( i );
+  }
+
+  if( free_pars.empty() )
+    throw runtime_error( "No free parameters to compute a covariance for." );
+
+  const Eigen::Index num_free = static_cast<Eigen::Index>( free_pars.size() );
+  Eigen::MatrixXd jacobian_eq( static_cast<Eigen::Index>(num_residuals), num_free );
+  Eigen::VectorXd inv_col_norm( num_free );
+  for( Eigen::Index col = 0; col < num_free; ++col )
+  {
+    const size_t par_index = free_pars[static_cast<size_t>(col)];
+    for( size_t row = 0; row < num_residuals; ++row )
+      jacobian_eq( static_cast<Eigen::Index>(row), col ) = jacobian[row*num_parameters + par_index];
+
+    // A zero-norm column has no gradient at all: zero variance, and counted as dropped below.
+    const double col_norm = jacobian_eq.col(col).norm();
+    inv_col_norm(col) = (col_norm > 0.0) ? (1.0 / col_norm) : 0.0;
+    jacobian_eq.col(col) *= inv_col_norm(col);
+  }//for( Eigen::Index col = 0; col < num_free; ++col )
+
+#if( EIGEN_VERSION_AT_LEAST( 3, 4, 90 ) )
+  const Eigen::JacobiSVD<Eigen::MatrixXd,Eigen::ComputeFullV> svd( jacobian_eq );
+#else
+  const Eigen::JacobiSVD<Eigen::MatrixXd> svd( jacobian_eq, Eigen::ComputeFullV );
+#endif
+  const Eigen::VectorXd &sing_vals = svd.singularValues(); //sorted decreasing
+  if( !sing_vals.size() || !(sing_vals(0) > 0.0) || IsInf(sing_vals(0)) || IsNan(sing_vals(0)) )
+    throw runtime_error( "Jacobian SVD produced a non-finite or zero spectrum." );
+
+  // Fewer residuals than free parameters leaves a rectangular null space, also dropped.
+  size_t num_dropped = static_cast<size_t>( num_free - sing_vals.size() );
+  Eigen::VectorXd inv_s2( sing_vals.size() );
+  for( Eigen::Index i = 0; i < sing_vals.size(); ++i )
+  {
+    const bool keep = (sing_vals(i) > (sv_ratio_cutoff * sing_vals(0)));
+    inv_s2(i) = keep ? (1.0 / (sing_vals(i) * sing_vals(i))) : 0.0;
+    num_dropped += !keep;
+  }
+
+  // C_free = D * V * S^-2 * V^T * D   (dropped directions contribute zero)
+  const Eigen::MatrixXd V = svd.matrixV().leftCols( sing_vals.size() );
+  const Eigen::MatrixXd cov_free = inv_col_norm.asDiagonal() * V * inv_s2.asDiagonal()
+                                   * V.transpose() * inv_col_norm.asDiagonal();
+
+  covariance.assign( num_parameters, vector<double>(num_parameters, 0.0) );
+  for( Eigen::Index row = 0; row < num_free; ++row )
+  {
+    for( Eigen::Index col = 0; col < num_free; ++col )
+      covariance[free_pars[static_cast<size_t>(row)]][free_pars[static_cast<size_t>(col)]] = cov_free(row,col);
+  }
+
+  return num_dropped;
+}//size_t equilibrated_covariance(...)
 }//namespace
 
 
@@ -1987,7 +2600,33 @@ void fit_rel_eff_eqn_lls( const RelActCalc::RelEffEqnForm fcn_form,
                            std::vector<double> &fit_pars,
                            std::vector<std::vector<double>> *covariance )
 {
-  fit_rel_eff_eqn_lls_imp( fcn_form, order, isotopes, rel_acts, peak_infos, fit_pars, covariance );
+  // The implementation looks isotopes up with std::lower_bound, so the (index-paired) isotope
+  //  and activity lists must be sorted together; dont rely on the caller for that.
+  assert( isotopes.size() == rel_acts.size() );
+  if( isotopes.size() != rel_acts.size() )
+    throw std::logic_error( "fit_rel_eff_eqn_lls: isotopes and rel_acts sizes dont match" );
+
+  if( std::is_sorted( std::begin(isotopes), std::end(isotopes) ) )
+  {
+    fit_rel_eff_eqn_lls_imp( fcn_form, order, isotopes, rel_acts, peak_infos, fit_pars, covariance );
+  }else
+  {
+    std::vector<size_t> order_index( isotopes.size() );
+    for( size_t i = 0; i < order_index.size(); ++i )
+      order_index[i] = i;
+    std::sort( std::begin(order_index), std::end(order_index),
+               [&isotopes]( const size_t lhs, const size_t rhs ){ return isotopes[lhs] < isotopes[rhs]; } );
+
+    std::vector<std::string> sorted_isotopes( isotopes.size() );
+    std::vector<double> sorted_rel_acts( rel_acts.size() );
+    for( size_t i = 0; i < order_index.size(); ++i )
+    {
+      sorted_isotopes[i] = isotopes[order_index[i]];
+      sorted_rel_acts[i] = rel_acts[order_index[i]];
+    }
+
+    fit_rel_eff_eqn_lls_imp( fcn_form, order, sorted_isotopes, sorted_rel_acts, peak_infos, fit_pars, covariance );
+  }//if( already sorted ) / else
 }
   
   
@@ -2011,7 +2650,16 @@ vector<GenericPeakInfo> add_nuclides_to_peaks( const std::vector<GenericPeakInfo
     
     energy_widths.push_back( {p.m_energy, p.m_fwhm / 2.35482} );
   }
-  
+
+  // `cluster_peak_activities(...)` looks peaks up with std::lower_bound, so the energy/width
+  //  list must be sorted by energy - the caller's peak ordering is not otherwise required to be.
+  //  (The per-peak yield write-back below is keyed by energy, so `answer` keeps caller order.)
+  std::sort( begin(energy_widths), end(energy_widths),
+             []( const pair<double,double> &lhs, const pair<double,double> &rhs ){
+               return lhs.first < rhs.first;
+             } );
+
+
   set<const void *> nuclides_seen;
   for( const auto &n : nuclides )
   {
@@ -2024,7 +2672,7 @@ vector<GenericPeakInfo> add_nuclides_to_peaks( const std::vector<GenericPeakInfo
     }else if( n.element )
     {
       src_ptr = static_cast<const void *>(n.element);
-      name = n.element->name;
+      name = n.element->symbol;
     }else if( n.reaction )
     {
       src_ptr = static_cast<const void *>(n.reaction);
@@ -2056,7 +2704,7 @@ vector<GenericPeakInfo> add_nuclides_to_peaks( const std::vector<GenericPeakInfo
       
       GammaInteractionCalc::ShieldingSourceChi2Fcn::cluster_peak_activities( energy_gammas_map,
                                                                             energy_widths, mixture, activity, n.age, cluster_sigma, -1,
-                                                                            decay_correct, real_time, nullptr, nullptr );
+                                                                            decay_correct, real_time, nullptr );
     }else if( n.element )
     {
       for( const pair<double,double> &p : energy_widths )
@@ -2089,20 +2737,21 @@ vector<GenericPeakInfo> add_nuclides_to_peaks( const std::vector<GenericPeakInfo
       }//for( const auto &p : peaks )
     }
     
-    // Convert energy_gammas_map to a vector for convenience
-    vector<pair<double,double>> energy_gammas;
-    for( const auto &ec : energy_gammas_map )
-      energy_gammas.push_back( ec );
-    
-    assert( energy_gammas.size() == answer.size() );
-    
-    for( size_t peak_index = 0; peak_index < energy_gammas.size(); ++peak_index )
+    // Write the per-peak yields back keyed by ENERGY: `energy_gammas_map` iterates in ascending
+    //  energy order, while `answer` preserves the caller's peak ordering, so a positional zip
+    //  would silently mis-assign yields whenever the input peaks are not energy-sorted.
+    //  (Duplicate energies were rejected above, so the lookup is unambiguous; keys were inserted
+    //  as the exact same peak-energy doubles, so exact find() is safe.)
+    assert( energy_gammas_map.size() == answer.size() );
+
+    for( GenericPeakInfo &peak : answer )
     {
-      GenericPeakInfo &peak = answer[peak_index];
-      const double yield = energy_gammas[peak_index].second;
+      const map<double,double>::const_iterator pos = energy_gammas_map.find( peak.m_energy );
+      assert( pos != end(energy_gammas_map) );
+      const double yield = (pos == end(energy_gammas_map)) ? 0.0 : pos->second;
       if( yield > numeric_limits<float>::min() )
         peak.m_source_gammas.emplace_back( yield, name );
-    }//for( size_t row = 0; row < num_peaks; ++row )
+    }//for( GenericPeakInfo &peak : answer )
   }//for( const auto &n : nuclides )
   
   // an alternate way to do this, but they dont match exactly
@@ -2278,7 +2927,7 @@ void fit_rel_eff_eqn_lls( const RelActCalc::RelEffEqnForm fcn_form,
     GammaInteractionCalc::ShieldingSourceChi2Fcn::cluster_peak_activities( energy_gammas_map,
                                             energy_widths, mixture, n.rel_activity, n.age,
                                             photopeakClusterSigma, energyToCluster,
-                                            accountForDecayDuringMeas, realTime, nullptr, nullptr );
+                                            accountForDecayDuringMeas, realTime, nullptr );
   }//for( const auto &n : nuclides )
   
   // Convert energy_gammas_map to a vector for convenience
@@ -2481,24 +3130,28 @@ void fit_act_to_rel_eff( const std::function<double(double)> &eff_fcn,
     
     if( IsNan(rel_eff) || IsInf(rel_eff) )
       throw runtime_error( "fit_act_to_rel_eff: invalid rel eff at " + to_string(energy) + " keV." );
-    
-    const double rel_act = (counts / rel_eff);
-    const double rel_act_uncert = rel_act * (counts_uncert / counts);
-    
-    b(row) = rel_act / rel_act_uncert;
-    
-    
+
+    if( counts_uncert <= 0.0 )
+      throw runtime_error( "fit_act_to_rel_eff: peak counts uncertainty must be > 0 at "
+                          + to_string(energy) + " keV." );
+
+    // The per-peak weighted least-squares row is (sum_iso yield*rel_eff*act - counts)/counts_uncert.
+    //  Writing b and A directly - instead of via rel_act = counts/rel_eff and
+    //  rel_act_uncert = rel_act*counts_uncert/counts - avoids dividing by rel_eff and by counts; the
+    //  algebra is identical (b = counts/counts_uncert, A = yield*rel_eff/counts_uncert), so the
+    //  solution and covariance are unchanged, but a zero rel_eff or zero counts no longer produce NaN.
+    b(row) = counts / counts_uncert;
+
     for( const GenericLineInfo &info : peak.m_source_gammas )
     {
       const auto pos = std::find( begin(isotopes), end(isotopes), info.m_isotope );
       assert( pos != end(isotopes) ); //we already checked this.
-      
+
       const int column = static_cast<int>( pos - begin(isotopes) );
       assert( (column >= 0) && (column < static_cast<int>(isotopes.size())) ); //sometimes re-assurance is good
-      
-      // rel efficiency is just something like cps/rel_act
+
       assert( A(row,column) == 0.0 );
-      A(row,column) = info.m_yield / rel_act_uncert;
+      A(row,column) = (info.m_yield * rel_eff) / counts_uncert;
     }//for( const GenericLineInfo &info : peak.m_source_gammas )
   }//for( size_t row = 0; row < num_peaks; ++row )
   
@@ -2506,7 +3159,7 @@ void fit_act_to_rel_eff( const std::function<double(double)> &eff_fcn,
   //const Eigen::VectorXd solution = A.colPivHouseholderQr().solve(b);
   
   //const Eigen::BDCSVD<Eigen::MatrixX<double>> bdc = A.bdcSvd(Eigen::ComputeThinU | Eigen::ComputeThinV); //depreciated.
-#if( EIGEN_VERSION_AT_LEAST( 3, 4, 1 ) )
+#if( EIGEN_VERSION_AT_LEAST( 3, 4, 90 ) )
     const Eigen::JacobiSVD<Eigen::MatrixX<double>,Eigen::ComputeThinU | Eigen::ComputeThinV> bdc(A); //slow, but best decomposition
 #else
     const Eigen::BDCSVD<Eigen::MatrixX<double>> bdc(A, Eigen::ComputeThinU | Eigen::ComputeThinV );
@@ -2516,21 +3169,18 @@ void fit_act_to_rel_eff( const std::function<double(double)> &eff_fcn,
   
   assert( solution.size() == num_isotopes );
   
-  // TODO: I'm sure Eigen::BDCSVD has the uncertainty matrix in it somewhere already computed, but
-  //       for the moment (See pg 796 in Numerical Recipes for hint - probably has something to do
-  //       with bdc.singularValues(), bdc.matrixV(), or bdc.matrixU()) we'll just be dumb and do
-  //       extra (unstable?) work.
-  const Eigen::MatrixX<double> A_transpose = A.transpose();
-  const Eigen::MatrixX<double> alpha = Eigen::Product<Eigen::MatrixX<double>,Eigen::MatrixX<double>>( A_transpose, A ); //A_transpose * A;
-  const Eigen::MatrixX<double> C = alpha.inverse();
-  
+  // Covariance C = (A^T A)^{-1} via the SVD pseudo-inverse V*S^{-2}*V^T (see helper): avoids forming
+  //  A^T A (which squares the condition number) and stays finite for rank-deficient A.
+  const Eigen::MatrixX<double> C = lls_covariance_from_svd<double>( bdc.matrixV(), bdc.singularValues(),
+                                                            static_cast<Eigen::Index>(num_peaks) );
+
   fit_rel_acts.resize( solution.size() );
   fit_uncerts.resize( solution.size() );
-  
+
   for( size_t i = 0; i < num_isotopes; ++i )
   {
     fit_rel_acts[i] = solution(i);
-    fit_uncerts[i] = std::sqrt( C(i,i) );
+    fit_uncerts[i] = std::sqrt( std::max( 0.0, C(i,i) ) );
   }
 }//fit_act_to_rel_eff(...)
 
@@ -2649,6 +3299,135 @@ void RelEffInput::check_nuclide_constraints() const
     }//while( found_constroller )
   }//for( size_t outer_index = 0; outer_index < act_ratio_constraints.size(); ++outer_index )
 
+#if( USE_REL_ACT_MANUAL_MASS_FRACTION_CONSTRAINT )
+  // Guard against unbounded recursion between act-ratio chains and mass-fraction blocks:
+  //  relative_activity() of an act-ratio constrained nuclide recurses to its (terminal)
+  //  controller; if that controller is mass-fraction constrained, its sigma-block decode sums
+  //  the element's non-mass-fraction-constrained isotopes by calling relative_activity() on
+  //  each - and if such an isotope's own act-ratio chain terminates back on a nuclide of the
+  //  same (or a mutually-referencing) block, the evaluation never terminates (a stack-overflow
+  //  crash, not an exception).  Model each distinct element roster as a node, add an edge
+  //  A -> B when decoding block A requires a chain that terminates on a nuclide mass-fraction
+  //  constrained in block B, and reject any cycle.
+  if( !act_ratio_constraints.empty() && !mass_fraction_constraints.empty() )
+  {
+    // Distinct element rosters ("blocks"); constraints sharing a nuclide are validated (below)
+    //  to carry identical rosters, so keying on the sorted isotope set is well-defined.
+    vector<set<string>> rosters;
+    const auto roster_index_of_constraint = [&rosters]( const MassFractionConstraint &mfc ) -> size_t {
+      set<string> roster;
+      for( const auto &iso_act : mfc.m_specific_activities )
+        roster.insert( iso_act.first );
+      for( size_t i = 0; i < rosters.size(); ++i )
+        if( rosters[i] == roster )
+          return i;
+      rosters.push_back( roster );
+      return rosters.size() - 1;
+    };
+
+    const auto mass_frac_constraint_for = [this]( const string &iso ) -> const MassFractionConstraint * {
+      for( const MassFractionConstraint &mfc : mass_fraction_constraints )
+        if( mfc.m_nuclide == iso )
+          return &mfc;
+      return nullptr;
+    };
+
+    const auto terminal_of_chain = [this]( const string &iso ) -> const string * {
+      // Walk act-ratio links until the current nuclide is not itself constrained; cycles among
+      //  the act-ratio constraints were already rejected above, so this terminates.
+      const string *current = &iso;
+      bool moved = true;
+      while( moved )
+      {
+        moved = false;
+        for( const ManualActRatioConstraint &link : act_ratio_constraints )
+        {
+          if( link.m_constrained_nuclide == (*current) )
+          {
+            current = &(link.m_controlling_nuclide);
+            moved = true;
+            break;
+          }
+        }
+      }//while( moved )
+      return current;
+    };
+
+    vector<size_t> constraint_roster( mass_fraction_constraints.size() );
+    for( size_t i = 0; i < mass_fraction_constraints.size(); ++i )
+      constraint_roster[i] = roster_index_of_constraint( mass_fraction_constraints[i] );
+
+    // Edges between blocks, plus the member/terminal names that created them (for the message).
+    vector<set<size_t>> edges( rosters.size() );
+    vector<map<size_t,pair<string,string>>> edge_reason( rosters.size() );
+    for( size_t a = 0; a < rosters.size(); ++a )
+    {
+      for( const string &member : rosters[a] )
+      {
+        if( mass_frac_constraint_for(member) )
+          continue; //the block decode does not recurse into mass-fraction constrained members
+
+        const string * const terminal = terminal_of_chain( member );
+        if( (*terminal) == member )
+          continue; //not act-ratio constrained
+
+        const MassFractionConstraint * const term_mfc = mass_frac_constraint_for( *terminal );
+        if( !term_mfc )
+          continue; //chain ends on a plain nuclide - evaluation terminates
+
+        // Look the roster up WITHOUT inserting: growing `rosters` here would invalidate the
+        //  range-for above (and leave `edges`, sized from `rosters`, too short).  Every
+        //  constraint was already seeded into `rosters` by the loop above, so a miss is
+        //  impossible; skip defensively rather than risk it.
+        size_t b = rosters.size();
+        {
+          set<string> terminal_roster;
+          for( const auto &iso_specact : term_mfc->m_specific_activities )
+            terminal_roster.insert( iso_specact.first );
+          for( size_t r = 0; r < rosters.size(); ++r )
+            if( rosters[r] == terminal_roster )
+              b = r;
+        }
+        assert( b < rosters.size() );
+        if( b >= rosters.size() )
+          continue;
+        edges[a].insert( b );
+        edge_reason[a].emplace( b, make_pair(member, *terminal) );
+      }//for( const string &member : rosters[a] )
+    }//for( size_t a = 0; a < rosters.size(); ++a )
+
+    // Reject any cycle (including a self-loop) via a simple bounded walk from each node.
+    for( size_t start = 0; start < rosters.size(); ++start )
+    {
+      set<size_t> visited{ start };
+      vector<size_t> to_visit( begin(edges[start]), end(edges[start]) );
+      while( !to_visit.empty() )
+      {
+        const size_t node = to_visit.back();
+        to_visit.pop_back();
+        if( node == start )
+        {
+          // The cycle may close through an intermediate block, so report the edge that leaves
+          //  `start` (there is at least one, or we would not be walking).
+          assert( !edge_reason[start].empty() );
+          const pair<string,string> &reason = edge_reason[start].count(node)
+                                                ? edge_reason[start][node]
+                                                : begin(edge_reason[start])->second;
+          throw logic_error( "RelEffInput: evaluating mass-fraction constrained element containing '"
+              + reason.first + "' requires the activity of '" + reason.second
+              + "' (through an activity-ratio constraint chain), which is mass-fraction"
+              " constrained in a way that recurses back to the same element - this configuration"
+              " is not supported." );
+        }
+        if( visited.count(node) )
+          continue;
+        visited.insert( node );
+        to_visit.insert( end(to_visit), begin(edges[node]), end(edges[node]) );
+      }//while( !to_visit.empty() )
+    }//for( size_t start = 0; start < rosters.size(); ++start )
+  }//if( have both act-ratio and mass-fraction constraints )
+#endif // USE_REL_ACT_MANUAL_MASS_FRACTION_CONSTRAINT
+
 
 #if( USE_REL_ACT_MANUAL_MASS_FRACTION_CONSTRAINT )
   // Check that mass fraction constraints are valid
@@ -2703,8 +3482,10 @@ void RelEffInput::check_nuclide_constraints() const
     bool has_this_nuc = false;
     for( const auto &specific_activity : constraint.m_specific_activities )
     {
-      if( specific_activity.second <= 0.0 )
-        throw logic_error( "RelEffInput: Mass fraction constraint specific activity is less than or equal to 0." );
+      if( (specific_activity.second <= 0.0)
+          || isnan(specific_activity.second) || isinf(specific_activity.second) )
+        throw logic_error( "RelEffInput: Mass fraction constraint specific activity must be a"
+                           " positive, finite number." );
 
       if( !check_iso_in_curve( specific_activity.first ) )
         throw logic_error( "RelEffInput: Mass fraction constraint specific activity nuclide is not in any peak." );
@@ -2741,10 +3522,12 @@ void RelEffInput::check_nuclide_constraints() const
     }//for( const RelActCalcManual::MassFractionConstraint &other_constraint : mass_fraction_constraints )
 
 
-    // Check that there is at least one nuclide in `constraint.m_specific_activities` that is not mass-fraction-constrained.
-    // Check that the summ of mass-fraction-constrained nuclides for this element is less than 1.0
+    // Feasibility of the elements constrained windows: with unconstrained isotopes remaining, the
+    //  constrained lower bounds must leave them a positive mass remainder; an all-constrained
+    //  element (supported via the sigma-block element-scale parameter) instead needs its windows
+    //  able to sum to exactly 1.  (Mirrors RelActCalcAuto::RelEffCurveInput::check_nuclide_constraints.)
     size_t num_not_mass_frac_constrained = 0;
-    double sum_lower_mass_frac_constrained = 0.0;
+    double sum_lower_mass_frac_constrained = 0.0, sum_upper_mass_frac_constrained = 0.0;
     for( const auto &specific_activity : constraint.m_specific_activities )
     {
       const auto mass_frac_pos = std::find_if( begin(mass_fraction_constraints), end(mass_fraction_constraints),
@@ -2752,18 +3535,31 @@ void RelEffInput::check_nuclide_constraints() const
         {
           return mfc.m_nuclide == specific_activity.first;
         } );
-        
-      if( mass_frac_pos == end(mass_fraction_constraints) )
-        ++num_not_mass_frac_constrained;
-      else
-        sum_lower_mass_frac_constrained += mass_frac_pos->m_mass_fraction_lower;
-    }//for( const auto &specific_activity : constraint.m_specific_activities )
-    
-    if( num_not_mass_frac_constrained == 0 )
-      throw logic_error( "RelEffInput: There is no elements nuclide that is not mass fraction constrainted." );
 
-    if( sum_lower_mass_frac_constrained >= 1.0 )
-      throw logic_error( "RelEffInput: The sum of lower mass fraction constraints is greater than 1.0." );
+      if( mass_frac_pos == end(mass_fraction_constraints) )
+      {
+        ++num_not_mass_frac_constrained;
+      }else
+      {
+        sum_lower_mass_frac_constrained += mass_frac_pos->m_mass_fraction_lower;
+        sum_upper_mass_frac_constrained += mass_frac_pos->m_mass_fraction_upper;
+      }
+    }//for( const auto &specific_activity : constraint.m_specific_activities )
+
+    if( num_not_mass_frac_constrained == 0 )
+    {
+      if( (sum_lower_mass_frac_constrained > (1.0 + 1.0E-6))
+          || (sum_upper_mass_frac_constrained < (1.0 - 1.0E-6)) )
+        throw logic_error( "RelEffInput: All of an elements isotopes are mass-fraction constrained,"
+                           " but the windows can not sum to exactly 1 (sum of lower limits="
+                           + std::to_string(sum_lower_mass_frac_constrained) + ", sum of upper limits="
+                           + std::to_string(sum_upper_mass_frac_constrained) + ")." );
+    }else
+    {
+      if( sum_lower_mass_frac_constrained >= (1.0 - 1.0E-6) )
+        throw logic_error( "RelEffInput: The sum of lower mass fraction constraints leaves no mass"
+                           " for the elements unconstrained isotopes." );
+    }//if( all-constrained element ) / else
   }//for( const RelActCalcManual::MassFractionConstraint &constraint : mass_fraction_constraints )
 
 #endif // USE_REL_ACT_MANUAL_MASS_FRACTION_CONSTRAINT
@@ -2880,7 +3676,16 @@ bool RelEffSolution::walk_to_controlling_nuclide( size_t &iso_index, double &mul
 
   
 #ifndef NDEBUG
-  assert( fabs((multiple * m_rel_activities[iso_index].m_rel_activity_uncert) - m_rel_activities[original_iso_index].m_rel_activity_uncert) < 1e-6 );
+  // A controlled nuclide's uncertainty is its controller's, times the chain multiple.  This now
+  //  comes out of two separate J*C*J^T accumulations rather than being exact by construction, so
+  //  compare relatively; and it says nothing when no covariance was computed (both are -1).
+  if( (m_rel_activities[iso_index].m_rel_activity_uncert > 0.0)
+     && (m_rel_activities[original_iso_index].m_rel_activity_uncert > 0.0) )
+  {
+    const double expected = multiple * m_rel_activities[iso_index].m_rel_activity_uncert;
+    const double actual = m_rel_activities[original_iso_index].m_rel_activity_uncert;
+    assert( fabs(expected - actual) <= 1.0E-6*(std::max)(fabs(expected), fabs(actual)) );
+  }
 #endif
 
   return found_controller;
@@ -2889,124 +3694,54 @@ bool RelEffSolution::walk_to_controlling_nuclide( size_t &iso_index, double &mul
 
 double RelEffSolution::activity_ratio_uncert( const size_t iso1_index, const size_t iso2_index ) const
 {
-  assert( iso1_index != iso2_index );
-  assert( iso1_index < m_nonlin_covariance.size() );
-  assert( iso2_index < m_nonlin_covariance.size() );
-  assert( iso1_index < m_rel_activities.size() );
-  assert( iso2_index < m_rel_activities.size() );
-  assert( m_nonlin_covariance.size() >= m_rel_activities.size() );
-  assert( m_input.use_ceres_to_fit_eqn || (m_nonlin_covariance.size() == m_rel_activities.size()) );
-  
   if( (iso1_index == iso2_index)
      || (iso1_index >= m_rel_activities.size())
      || (iso2_index >= m_rel_activities.size()) )
-  {
-    //throw runtime_error( "RelEffSolution::activity_ratio_uncert: invalid iso number" );
-    return -1;
-  }
+    throw runtime_error( "RelEffSolution::activity_ratio_uncert: invalid isotope index" );
 
-  // If we have constrined either nuclide, then we need to find the ultimate controlling nuclides
-  // and use those indices, as well as keep track of the activity ratios we used to get to them.
-  double iso1_mult = 1.0, iso2_mult = 1.0;
-  size_t iso1 = iso1_index, iso2 = iso2_index;
+  if( m_rel_act_covariance.empty() )
+    throw runtime_error( "RelEffSolution::activity_ratio_uncert: covariance not available" );
 
-  if( m_input.act_ratio_constraints.size() > 0 )
+  assert( m_rel_act_covariance.size() == m_rel_activities.size() );
+
+  // Nuclides tied (possibly through a chain) to the same ultimate controller have an exactly
+  //  fixed ratio, with zero uncertainty.
+  if( !m_input.act_ratio_constraints.empty() )
   {
+    double iso1_mult = 1.0, iso2_mult = 1.0;
+    size_t iso1 = iso1_index, iso2 = iso2_index;
     walk_to_controlling_nuclide( iso1, iso1_mult );
     walk_to_controlling_nuclide( iso2, iso2_mult );
 
     if( iso1 == iso2 )
       return 0.0;
-  }//if( m_input.act_ratio_constraints.size() > 0 )
+  }//if( !m_input.act_ratio_constraints.empty() )
 
-#if( USE_REL_ACT_MANUAL_MASS_FRACTION_CONSTRAINT )
-  if( m_input.mass_fraction_constraints.size() > 0 )
-  {
-    // If this is iso1 or iso2, then 
-    const auto constraint_begin = begin(m_input.mass_fraction_constraints);
-    const auto constraint_end = end(m_input.mass_fraction_constraints);
-    const auto iso1_constraint_pos 
-      = std::find_if( constraint_begin, constraint_end, [&]( const RelActCalcManual::MassFractionConstraint &mfc ){
-        return mfc.m_nuclide == m_rel_activities[iso1].m_isotope;
-      } );
-    const auto iso2_constraint_pos = std::find_if( constraint_begin, constraint_end,
-        [&]( const RelActCalcManual::MassFractionConstraint &mfc ){
-        return mfc.m_nuclide == m_rel_activities[iso2].m_isotope;
-      } );
-      
-    if( (iso1_constraint_pos == constraint_end) && (iso2_constraint_pos == constraint_end) )
-    {
-      // Neither nuclide is mass fraction constrained - nothing to do here
-    }else if( (iso1_constraint_pos != constraint_end) && (iso2_constraint_pos != constraint_end) )
-    {
-      // Both nuclides are mass fraction constrained.
-#ifdef _MSC_VER
-#pragma message( "TODO: RelEffSolution::activity_ratio_uncert: calculating activity_ratio_uncert is not implemented when both nuclides are mass fraction constrained." )
-#else
-#warning "TODO: RelEffSolution::activity_ratio_uncert: calculating activity_ratio_uncert is not implemented when both nuclides are mass fraction constrained."
-#endif
-      cerr << "RelEffSolution::activity_ratio_uncert: both nuclides are mass fraction constrained - calculating activity_ratio_uncert is not implemented." << endl;
-      return -1.0;
-    }else if( (iso1_constraint_pos != constraint_end) && (iso2_constraint_pos == constraint_end) )
-    {
-      // Only one isotope is mass fraction constrained.
-#ifdef _MSC_VER
-#pragma message( "TODO: RelEffSolution::activity_ratio_uncert: calculating activity_ratio_uncert is not implemented when only one isotope is mass fraction constrained." )
-#else
-#warning "TODO: RelEffSolution::activity_ratio_uncert: calculating activity_ratio_uncert is not implemented when only one isotope is mass fraction constrained."
-#endif
-      cerr << "RelEffSolution::activity_ratio_uncert: only one isotope is mass fraction constrained - calculating activity_ratio_uncert is not implemented." << endl;
-      return -1.0;
-    }
-  }//if( m_input.mass_fraction_constraints.size() > 0 )
-#endif // USE_REL_ACT_MANUAL_MASS_FRACTION_CONSTRAINT
+  // `m_rel_act_covariance` is the full-Jacobian covariance of the final relative activities, so
+  //  activity norms, act-ratio constraint chains, and mass-fraction constraints are all already
+  //  accounted for; first-order propagation of the ratio is all that is left.
+  const double act_1 = m_rel_activities[iso1_index].m_rel_activity;
+  const double act_2 = m_rel_activities[iso2_index].m_rel_activity;
 
-  const double norm_1 = m_activity_norms[iso1];
-  const double norm_2 = m_activity_norms[iso2];
-  
-  // Divide the relative activities by their norms, to go back to the actual values fit for.
-  const double fit_act_1 = m_rel_activities[iso1].m_rel_activity / norm_1;
-  const double fit_act_2 = m_rel_activities[iso2].m_rel_activity / norm_2;
-  
-  const double cov_1_1 = m_nonlin_covariance[iso1][iso1];
-  const double cov_1_2 = m_nonlin_covariance[iso1][iso2];
-  const double cov_2_2 = m_nonlin_covariance[iso2][iso2];
-  
-  // TODO: I think if we have constraints, all we need to do is multiply the ratio by the activity ratios
-  //       of the constraints.... but not checked as of 20250316.
+  // Relative activities are bounded below by zero, so a nuclide with no real signal can land
+  //  exactly at 0 - the relative-uncertainty form below would then produce inf/NaN rather than
+  //  failing, and NaN would flow all the way to the displayed "+-" (callers guard by catching).
+  if( (act_1 <= 0.0) || (act_2 <= 0.0) )
+    throw runtime_error( "RelEffSolution::activity_ratio_uncert: a relative activity is zero,"
+                         " so their ratio's uncertainty is not defined" );
 
-#ifdef _MSC_VER
-#pragma message( "TODO: Need to check if we are computing activity ratio uncertainties correctly when there are constraints (looks correct with a simple example)." )
-#else
-#warning "TODO: Need to check if we are computing activity ratio uncertainties correctly when there are constraints (looks correct with a simple example)."
-#endif
-  if( m_input.act_ratio_constraints.size() > 0 )
-    cerr << "Need to check if we are computing activity ratio uncertainties correctly when there are constraints." << endl;
-  
-  const double ratio = (iso1_mult * m_rel_activities[iso1].m_rel_activity)
-                          / (iso2_mult * m_rel_activities[iso2].m_rel_activity);
-  
-  // TODO: I think this is the right way to compute ratio, taking into account correlations, given
-  //       we actually fit for the values that multiplied m_activity_norms[],... need to double check
-  const double uncert = fabs(ratio)
-  * sqrt( (cov_1_1 / fit_act_1 / fit_act_1)
-         + (cov_2_2 / fit_act_2 / fit_act_2)
-         - (2.0 * cov_1_2 / fit_act_1 / fit_act_2) );
-  
-#ifndef NDEBUG
-  {// Begin print out comparison between this result, and if we hadnt taken into account correlation
-    const double iso1_uncert_frac = m_rel_activities[iso1].m_rel_activity_uncert / m_rel_activities[iso1].m_rel_activity;
-    const double iso2_uncert_frac = m_rel_activities[iso2].m_rel_activity_uncert / m_rel_activities[iso2].m_rel_activity;
-    const double niave_uncert = ratio * sqrt( iso1_uncert_frac*iso1_uncert_frac + iso2_uncert_frac*iso2_uncert_frac );
-    
-    cout
-    << "Ratio " << m_rel_activities[iso1].m_isotope << "/" << m_rel_activities[iso2].m_isotope
-    << " = " << ratio << " +- " << uncert << " (would be +- "
-    << niave_uncert << " w/ no correlation)" << endl;
-  }// End print out comparison between this result, and if we hadnt taken into account correlation
-#endif
-  
-  return uncert;
+  const double ratio = act_1 / act_2;
+
+  const double cov_1_1 = m_rel_act_covariance[iso1_index][iso1_index];
+  const double cov_1_2 = m_rel_act_covariance[iso1_index][iso2_index];
+  const double cov_2_2 = m_rel_act_covariance[iso2_index][iso2_index];
+
+  // The correlation term can drive the radicand negative for strongly correlated isotopes;
+  // clamp to zero rather than producing NaN.
+  return fabs(ratio) * sqrt( std::max( 0.0,
+                    (cov_1_1 / (act_1 * act_1))
+                    + (cov_2_2 / (act_2 * act_2))
+                    - (2.0 * cov_1_2 / (act_1 * act_2)) ) );
 }
 
 
@@ -3036,7 +3771,7 @@ double RelEffSolution::mass_fraction( const std::string &nuclide ) const
     
     if( nuc == wanted_nuc )
     {
-      assert( nuc_rel_mas = -1.0 );
+      assert( nuc_rel_mas == -1.0 );
       nuc_rel_mas = rel_mass;
     }
   }//for( size_t index = 0; index < m_rel_activities.size(); ++index )
@@ -3059,111 +3794,64 @@ double RelEffSolution::mass_fraction( const std::string &nuclide, const double n
   if( !wanted_nuc ) //Will be nullptr for reactions and x-rays
     throw runtime_error( "RelEffSolution::mass_fraction('" + nuclide + "', num_sigma): invalid nuclide" );
   
-  //assert( !m_nonlin_covariance.empty() ); // Failing to compute the activity covarances can happen sometimes
-  if( m_nonlin_covariance.empty() )
+  //assert( !m_rel_act_covariance.empty() ); // Failing to compute the activity covarances can happen sometimes
+  if( m_rel_act_covariance.empty() )
     throw runtime_error( "RelEffSolution::mass_fraction('" + nuclide + "', num_sigma): no valid covariance." );
-  
-  assert( m_nonlin_covariance.size() >= m_activity_norms.size() );
-  assert( m_input.use_ceres_to_fit_eqn || (m_nonlin_covariance.size() == m_rel_activities.size()) );
-  
-  const size_t input_nuc_index = std::find_if( begin(m_rel_activities), end(m_rel_activities),
+
+  assert( m_rel_act_covariance.size() == m_rel_activities.size() );
+
+  const size_t nuc_index = std::find_if( begin(m_rel_activities), end(m_rel_activities),
                           [&nuclide]( const IsotopeRelativeActivity &val ) {
     return val.m_isotope == nuclide;
   }) - begin(m_rel_activities);
-  
-  assert( input_nuc_index < m_nonlin_covariance.size() );
-  assert( input_nuc_index < m_rel_activities.size() );
-  
-  if( input_nuc_index >= m_rel_activities.size() )
+
+  // Note: asking for a nuclide that isnt in the solution is a legitimate query (callers ask for
+  //  e.g. "U235" without knowing what was fit, inside a try/catch), so this must throw - dont
+  //  assert on it ahead of the check, which would abort debug builds.
+  if( nuc_index >= m_rel_activities.size() )
     throw runtime_error( "RelEffSolution::mass_fraction('" + nuclide + "', "
                         + std::to_string(num_sigma) + "): nuclide not in solution set" );
-  
 
-// If this nuclide was constrained, then we need to find the ultimate controlling nuclide.
-  double nuc_mult = 1.0;
-  size_t nuc_index = input_nuc_index;
-  const bool nuc_was_constrained = walk_to_controlling_nuclide( nuc_index, nuc_mult );
-#pragma message( "Need to check if we are computing mass_fraction with uncertainties correctly when there are constraints (looks correct with a simple example)." )
-  if( nuc_was_constrained )
-    cerr << "Need to check if we are computing mass_fraction with uncertainties correctly when there are constraints." << endl;
+  assert( nuc_index < m_rel_act_covariance.size() );
 
-  // The Covariance matrix is in terms of fit activities - however, we had divided out
-  //  a normalization to bring them all near-ish 1.0 (before actually fitting for things
-  //  though).
-  const double norm_for_nuc = m_activity_norms[nuc_index] / nuc_mult;
-  const double cov_nuc_nuc = nuc_mult*nuc_mult*m_nonlin_covariance[nuc_index][nuc_index];
-  const double sqrt_cov_nuc_nuc = sqrt(cov_nuc_nuc);
-  //const double fit_act_for_nuc = m_rel_activities[nuc_index].m_rel_activity / norm_for_nuc;
-  
-  // Check that relative activity uncertainties have been computed compatible with what we are
-  //  assuming here (and no funny business has happened).
-  if( (norm_for_nuc * sqrt_cov_nuc_nuc) != m_rel_activities[nuc_index].m_rel_activity_uncert )
-  {
-    cout << "norm_for_nuc = " << norm_for_nuc << ", sqrt_cov_nuc_nuc = " << sqrt_cov_nuc_nuc << " (="<< norm_for_nuc*sqrt_cov_nuc_nuc << ")" << endl;
-    cout << "m_rel_activities[nuc_index].m_rel_activity_uncert = " << m_rel_activities[nuc_index].m_rel_activity_uncert << endl;
-    cout << "m_rel_activities[nuc_index].m_rel_activity = " << m_rel_activities[nuc_index].m_rel_activity << endl;
-  }
-  assert( (fabs((norm_for_nuc * sqrt_cov_nuc_nuc) - m_rel_activities[nuc_index].m_rel_activity_uncert)
-            < 1.0E-6*m_rel_activities[nuc_index].m_rel_activity_uncert)
-         || (fabs((norm_for_nuc * sqrt_cov_nuc_nuc) - m_rel_activities[nuc_index].m_rel_activity_uncert) < 1.0E-3) );
+  // Vary the target nuclides activity by num_sigma of its uncertainty, moving every other
+  //  activity along its regression slope cov_kn/var_n (the conditional mean of the joint
+  //  Gaussian) - a linearized profile.  `m_rel_act_covariance` is the full-Jacobian covariance
+  //  of the final relative activities, so all constraint co-movements (act-ratio chains,
+  //  mass-fraction block decodes) are already encoded in the slopes: e.g., a fixed
+  //  mass-fraction nuclide automatically stays at its pinned within-element fraction, since its
+  //  activity co-varies proportionally with the rest of its element.
+  const double var_n = m_rel_act_covariance[nuc_index][nuc_index];
+  if( var_n <= 0.0 ) // an exactly-pinned (or degenerate) activity: no variation to propagate
+    return mass_fraction( nuclide );
+
+  const double sqrt_var_n = sqrt( var_n );
 
   double sum_rel_mass = 0.0, nuc_rel_mas = -1.0;
-  for( size_t loop_index = 0; loop_index < m_rel_activities.size(); ++loop_index )
+  for( size_t index = 0; index < m_rel_activities.size(); ++index )
   {
-    size_t index = loop_index;
-    assert( m_nonlin_covariance[index].size() >= m_rel_activities.size() );
-    
     const IsotopeRelativeActivity &act = m_rel_activities[index];
     const SandiaDecay::Nuclide * const nuc = db->nuclide( act.m_isotope );
     if( !nuc ) //For example when an x-ray or reaction
       continue;
 
-    double loop_nuc_mult = 1.0;
-    const bool was_constrolled = walk_to_controlling_nuclide( index, loop_nuc_mult );
+    const double shifted_act = act.m_rel_activity
+                               + (num_sigma * m_rel_act_covariance[index][nuc_index] / sqrt_var_n);
+    const double rel_mass = shifted_act / nuc->activityPerGram();
 
-    const double norm_for_index = m_activity_norms[index];
-    if( !was_constrolled )
-    {
-#ifndef NDEBUG
-      bool was_fixed_mass_frac = false, was_mass_frac_constrained = false;
-      for( const MassFractionConstraint &constraint : m_input.mass_fraction_constraints )
-      {
-        if( constraint.m_nuclide == act.m_isotope )
-        {
-          was_mass_frac_constrained = true;
-          was_fixed_mass_frac = (constraint.m_mass_fraction_lower == constraint.m_mass_fraction_upper);
-          assert( norm_for_index == 1.0 );
-          break;
-        }
-      }//
-
-      assert( !was_mass_frac_constrained || was_fixed_mass_frac || (norm_for_index == 1.0) );
-      assert( !was_fixed_mass_frac || (norm_for_index == -1.0) );
-#endif
-    }//if( !was_constrolled )
-
-    const double fit_act_for_index = loop_nuc_mult * m_rel_activities[index].m_rel_activity / norm_for_index;
-    
-    const double cov_nuc_index = loop_nuc_mult*m_nonlin_covariance[nuc_index][index];
-    const double varied_fit_act_for_index = fit_act_for_index
-                                  + (cov_nuc_index / cov_nuc_nuc) * num_sigma * sqrt_cov_nuc_nuc;
-    
-    const double rel_act = varied_fit_act_for_index * norm_for_index;
-    const double rel_mass = rel_act / nuc->activityPerGram();
-    
     sum_rel_mass += (std::max)( rel_mass, 0.0 );
-    
-    if( loop_index == input_nuc_index )
+
+    if( index == nuc_index )
     {
       assert( nuc == wanted_nuc );
-      
+
       nuc_rel_mas = rel_mass;
-    }//if( loop_index == input_nuc_index )
+    }//if( index == nuc_index )
   }//for( size_t index = 0; index < m_rel_activities.size(); ++index )
-  
+
   if( nuc_rel_mas < 0.0 ) // This can happen when we go down a couple sigma
     return 0.0;
-    
+
   return nuc_rel_mas / sum_rel_mass;
 }//double mass_fraction( const std::string &iso, const double num_sigma ) const
     
@@ -3182,37 +3870,27 @@ std::string RelEffSolution::parameter_name( const size_t par_num ) const
     if( working_par_num )
       working_par_num -= 1;
     
-    if( m_input.phys_model_self_atten
-       && (m_input.phys_model_self_atten->material
-           || m_input.phys_model_self_atten->fit_atomic_number
-           || ((m_input.phys_model_self_atten->atomic_number > 0.99) && (m_input.phys_model_self_atten->atomic_number < 98.001))) )
+    if( shield_is_present( m_input.phys_model_self_atten ) )
     {
-      if( !m_input.phys_model_self_atten->material && m_input.phys_model_self_atten->fit_atomic_number )
+      if( shield_fits_an( m_input.phys_model_self_atten ) )
       {
         working_par_num += 1;
         if( working_par_num == par_num )
           return "SAtt(AN)";
       }
-      
+
       working_par_num += 1;
       if( working_par_num == par_num )
         return "SAtt(AD)";
     }//if( use internal attenuation shielding )
-    
+
     for( size_t i = 0; i < m_input.phys_model_external_attens.size(); ++i )
     {
       const auto &ext_atten = m_input.phys_model_external_attens[i];
-      if( !ext_atten )
+      if( !shield_is_present( ext_atten ) )
         continue;
-      
-      if( !ext_atten->material
-         && !ext_atten->fit_atomic_number
-         && ((ext_atten->atomic_number < 0.999) || (ext_atten->atomic_number > 98.001)) )
-      {
-        continue;
-      }
-      
-      if( !ext_atten->material && ext_atten->fit_atomic_number )
+
+      if( shield_fits_an( ext_atten ) )
       {
         working_par_num += 1;
         if( working_par_num == par_num )
@@ -3344,7 +4022,7 @@ std::ostream &RelEffSolution::print_summary( std::ostream &strm ) const
               = ManualGenericRelActFunctor::make_phys_eqn_input( m_input, m_rel_eff_eqn_coefficients );
         
         function_val = RelActCalc::eval_physical_model_eqn( peak.m_energy, input.self_atten,
-                            input.external_attens, input.det.get(), input.hoerl_b, input.hoerl_b );
+                            input.external_attens, input.det.get(), input.hoerl_b, input.hoerl_c );
       }//if( m_input.eqn_form != RelActCalc::RelEffEqnForm::FramPhysicalModel ) / else
     }//if( !m_rel_eff_eqn_coefficients.empty() )
 
@@ -3366,7 +4044,8 @@ std::ostream &RelEffSolution::print_summary( std::ostream &strm ) const
       if( !m_rel_activities.empty() )
         rel_act = relative_activity(iso);
       
-      const double contrib_counts = rel_act * yield * function_val;
+      const double contrib_counts = rel_act * yield * function_val
+                                    * fluorescence_correction( iso, peak.m_energy );
       total_contrib_counts += contrib_counts;
       strm << (i ? ", " : "") << iso << ": fit " << contrib_counts << " counts";
     }//for( const RelActCalc::GammaLineInfo &line : peak.m_source_gammas )
@@ -3397,7 +4076,7 @@ void RelEffSolution::get_mass_fraction_table( std::ostream &results_html ) const
                  " <th scope=\"col\">Rel. Act.</th>"
                  " <th scope=\"col\">Mass Frac.</th>"
                  //" <th scope=\"col\" title=\"This is percentage uncertainty - i.e., the percent error on the reported percent.\">Uncert.</th>"
-                 " <th scope=\"col\" >2&sigma; range</th>"
+                 " <th scope=\"col\" >2&sigma; interval</th>"
                  " </tr></thead>\n";
   results_html << "  <tbody>\n";
   
@@ -3412,8 +4091,7 @@ void RelEffSolution::get_mass_fraction_table( std::ostream &results_html ) const
   for( size_t index = 0; index < m_rel_activities.size(); ++index )
   {
     const IsotopeRelativeActivity &act = m_rel_activities[index];
-    const double uncert_percent = 100.0 * act.m_rel_activity_uncert / act.m_rel_activity;  //"percentage uncertainty"
-    
+
     results_html << "  <tr><td>" << act.m_isotope << "</td>"
     << "<td title=\"The normalized relative activity (i.e., divided by largest rel. act.) is "
     << SpecUtils::printCompact( act.m_rel_activity / largest_rel_act, nsigfig + 1)
@@ -3428,28 +4106,29 @@ void RelEffSolution::get_mass_fraction_table( std::ostream &results_html ) const
       results_html << "<td>N.A.</td>";
     }
     
-    // We need to do a better job of calculating mass fraction uncertainties.
-    //  Maybe an okay way to go is increase activity by 1-sigma, then recalculate
-    //  mass fraction, then re-normalize by new total mass
-    
+    // Convention: report the asymmetric 1-sigma interval, with the symmetric sigma defined as
+    //  the interval half-width, 0.5*(|delta_plus| + |delta_minus|) - the same convention the
+    //  chart-title enrichment uses.  (Check the "Profile uncert." checkbox of a nuclide for a
+    //  profile-likelihood interval, which is also valid near the physical bounds.)
     string error_tt;
     try
     {
       const double frac_mass = mass_fraction(act.m_isotope);
-      
+
       const double frac_mass_plus1 = mass_fraction(act.m_isotope, 1.0);
       const double frac_mass_minus1 = mass_fraction(act.m_isotope, -1.0);
-       
+
       const double delta_plus1 = frac_mass_plus1 - frac_mass;
       const double delta_minus1 = frac_mass_minus1 - frac_mass;
-      const double max_delta = (std::max)( fabs(delta_plus1), fabs(delta_minus1) );
-      const double uncert_percent = 100.0 * max_delta / frac_mass;
-      
-      error_tt = "The 1-sigma mass fraction range is ["
+      const double half_width = 0.5*( fabs(delta_plus1) + fabs(delta_minus1) );
+      const double uncert_percent = 100.0 * half_width / frac_mass;
+
+      error_tt = "The 1-sigma mass fraction interval is ["
       + SpecUtils::printCompact(100.0*frac_mass_minus1, nsigfig+1)
       + "% to "
       + SpecUtils::printCompact(100.0*frac_mass_plus1, nsigfig+1)
-      + "%]. \nThe 1-sigma percentage uncertainty (i.e., the percent of the percent value) is "
+      + "%]. \nThe symmetric 1-sigma percentage uncertainty (interval half-width, as percent of"
+      " the reported percent) is "
       + SpecUtils::printCompact(uncert_percent, nsigfig+1)
       + "%";
     }catch( std::exception & )
@@ -3464,8 +4143,7 @@ void RelEffSolution::get_mass_fraction_table( std::ostream &results_html ) const
     {
       const double frac_mass_plus2 = mass_fraction(act.m_isotope, 2.0);
       const double frac_mass_minus2 = mass_fraction(act.m_isotope, -2.0);
-      
-      const double frac_mass = mass_fraction(act.m_isotope);
+
       results_html << SpecUtils::printCompact(100.0*frac_mass_minus2, nsigfig-1)
       << "%, "
       << SpecUtils::printCompact( 100.0*frac_mass_plus2, nsigfig-1)
@@ -3480,7 +4158,91 @@ void RelEffSolution::get_mass_fraction_table( std::ostream &results_html ) const
   }
   results_html << "  </tbody>\n"
   << "</table>\n\n";
+
+  // Profile-likelihood intervals, when they were asked for (see RelEffInput::profile_targets);
+  //  these lines serve both the in-app results tab and the HTML report.
+  for( const ProfileResult &profile : m_profile_results )
+  {
+    if( profile.intervals.empty() )
+      continue;
+
+    const bool is_mass_frac = (profile.target.m_type == ProfileTarget::Type::MassFraction);
+    const double disp_mult = is_mass_frac ? 100.0 : 1.0;
+    const char * const units = is_mass_frac ? "%" : "";
+
+    results_html << "<div class=\"profileuncert\">Profile likelihood " << profile.target.m_nuclide;
+    switch( profile.target.m_type )
+    {
+      case ProfileTarget::Type::MassFraction:
+        results_html << " mass fraction (of its element): ";
+        break;
+      case ProfileTarget::Type::ActivityRatio:
+        results_html << "/" << profile.target.m_denom_nuclide << " activity ratio: ";
+        break;
+      case ProfileTarget::Type::RelativeActivity:
+        results_html << " relative activity: ";
+        break;
+    }//switch( profile.target.m_type )
+    results_html << SpecUtils::printCompact(disp_mult*profile.nominal_value, 4) << units;
+
+    for( const ProfileInterval &interval : profile.intervals )
+    {
+      // Mark the individual end that is not a chi2 crossing, rather than tagging the whole
+      //  interval: that end is only as far as the scan got, so the true end-point lies beyond it -
+      //  hence the inequality - and which of the two it is changes how the number should be read.
+      results_html << "; " << SpecUtils::printCompact(100.0*interval.confidence_level, 4)
+                   << "% CL in ["
+                   << (interval.lower_at_bound ? "&lt;" : "")
+                   << SpecUtils::printCompact(disp_mult*interval.lower_value, 4) << units
+                   << (interval.lower_at_bound ? " (limit)" : "")
+                   << ", "
+                   << (interval.upper_at_bound ? "&gt;" : "")
+                   << SpecUtils::printCompact(disp_mult*interval.upper_value, 4) << units
+                   << (interval.upper_at_bound ? " (limit)" : "")
+                   << "]";
+    }//for( const ProfileInterval &interval : profile.intervals )
+
+    results_html << "</div>\n";
+
+    for( const std::string &warning : profile.warnings )
+      results_html << "<div class=\"profileuncert profileuncertwarn\">" << warning << "</div>\n";
+  }//for( const ProfileResult &profile : m_profile_results )
 }//void get_mass_fraction_table( std::ostream &strm ) const
+
+
+void RelEffSolution::get_phys_model_shield_text( std::ostream &strm ) const
+{
+  if( m_input.eqn_form != RelActCalc::RelEffEqnForm::FramPhysicalModel )
+    return;
+
+  // The shield AD/AN uncertainties (computed from the parameter covariance, including the
+  //  chi2/dof inflation) were previously computed but shown nowhere.
+  const auto print_shield = [&strm]( const PhysModelShieldFit &shield, const std::string &label ){
+    strm << "<div class=\"shieldfit\">" << label << ": ";
+    if( shield.m_material )
+      strm << shield.m_material->name;
+    else
+    {
+      strm << "AN=" << SpecUtils::printCompact( shield.m_atomic_number, 4 );
+      if( shield.m_atomic_number_uncert > 0.0 )
+        strm << " &plusmn; " << SpecUtils::printCompact( shield.m_atomic_number_uncert, 3 );
+    }
+
+    strm << ", AD=" << SpecUtils::printCompact( shield.m_areal_density/PhysicalUnits::g_per_cm2, 4 );
+    if( shield.m_areal_density_uncert > 0.0 )
+      strm << " &plusmn; " << SpecUtils::printCompact( shield.m_areal_density_uncert/PhysicalUnits::g_per_cm2, 3 );
+    strm << " g/cm<sup>2</sup></div>\n";
+  };//print_shield
+
+  if( m_phys_model_self_atten_shield )
+    print_shield( *m_phys_model_self_atten_shield, "Self-atten" );
+
+  for( size_t i = 0; i < m_phys_model_external_atten_shields.size(); ++i )
+  {
+    if( m_phys_model_external_atten_shields[i] )
+      print_shield( *m_phys_model_external_atten_shields[i], "Ext-atten " + std::to_string(i+1) );
+  }
+}//void get_phys_model_shield_text( std::ostream &strm ) const
 
 
 void RelEffSolution::get_mass_ratio_table( std::ostream &results_html ) const
@@ -3510,12 +4272,9 @@ void RelEffSolution::get_mass_ratio_table( std::ostream &results_html ) const
       const SandiaDecay::Nuclide * const nuc_i = db->nuclide( nuc_i_str );
       const SandiaDecay::Nuclide * const nuc_j = db->nuclide( nuc_j_str );
       
+      // Ratios with a reaction or an x-ray element's (free) activity are not meaningful.
       if( !nuc_i || !nuc_j )
-      {
-        results_html << "<tr><td>" << nuc_i_str << "/" << nuc_j_str << "</td><td>--</td><td>--</td></tr>\n";
-        results_html << "<tr><td>" << nuc_j_str << "/" << nuc_i_str << "</td><td>--</td><td>--</td></tr>\n";
         continue;
-      }
       
       const double act_i = relative_activity( nuc_i_str );
       const double act_j = relative_activity( nuc_j_str );
@@ -3532,13 +4291,24 @@ void RelEffSolution::get_mass_ratio_table( std::ostream &results_html ) const
       const double i_to_j_mass_ratio = i_to_j_act_ratio * j_to_i_specific_act;
       const double j_to_i_mass_ratio = j_to_i_act_ratio * i_to_j_specific_act;
       
-      if( !m_nonlin_covariance.empty() )
+      // activity_ratio_uncert(...) throws when the covariance was not successfully computed
+      //  (or an index is invalid); fall back to the "n/a" cells in that case.
+      bool have_uncerts = false;
+      double i_to_j_act_ratio_uncert = -1.0, j_to_i_act_ratio_uncert = -1.0;
+      try
       {
-        const double i_to_j_act_ratio_uncert = activity_ratio_uncert( nuc_i_str, nuc_j_str );
-        const double j_to_i_act_ratio_uncert = activity_ratio_uncert( nuc_j_str, nuc_i_str );
+        i_to_j_act_ratio_uncert = activity_ratio_uncert( nuc_i_str, nuc_j_str );
+        j_to_i_act_ratio_uncert = activity_ratio_uncert( nuc_j_str, nuc_i_str );
+        have_uncerts = true;
+      }catch( std::exception & )
+      {
+      }
+
+      if( have_uncerts )
+      {
         const double i_to_j_mass_ratio_uncert = i_to_j_act_ratio_uncert * j_to_i_specific_act;
         const double j_to_i_mass_ratio_uncert = j_to_i_act_ratio_uncert * i_to_j_specific_act;
-        
+
         results_html << "<tr><td>" << nuc_i->symbol << "/" << nuc_j->symbol
         << "</td><td>" << PhysicalUnits::printValueWithUncertainty( i_to_j_mass_ratio, i_to_j_mass_ratio_uncert, nsigfig )
         << "</td><td>" << PhysicalUnits::printValueWithUncertainty( i_to_j_act_ratio, i_to_j_act_ratio_uncert, nsigfig )
@@ -3580,507 +4350,129 @@ double RelEffSolution::rel_eff_eqn_value( const double energy ) const
 }
 
 
+double RelEffSolution::fluorescence_correction( const std::string &source, const double energy ) const
+{
+  if( (m_status != ManualSolutionStatus::Success) || m_rel_activities.empty()
+     || (m_input.eqn_form != RelActCalc::RelEffEqnForm::FramPhysicalModel) )
+    return 1.0;
+
+  for( const FluorescenceDepthSource &fluor : m_input.phys_model_fluorescence )
+  {
+    if( fluor.m_element != source )
+      continue;
+
+    const ManualGenericRelActFunctor::PhysModelRelEqnDef<double> input
+                = ManualGenericRelActFunctor::make_phys_eqn_input( m_input, m_rel_eff_eqn_coefficients );
+    if( !input.self_atten.has_value() )
+      return 1.0;
+
+    const RelActCalc::FluorescenceDepthProfile<double> profile = fluorescence_profile( fluor,
+                          input.self_atten->areal_density,
+                          [this]( const std::string &src ){ return relative_activity( src ); } );
+
+    return RelActCalc::fluorescence_self_atten_correction( profile, fluor.m_model.mu_at( energy ) );
+  }//for( loop over fluorescing sources )
+
+  return 1.0;
+}//double fluorescence_correction( const std::string &source, const double energy ) const
+
+
+std::vector<GenericPeakInfo> RelEffSolution::peaks_with_effective_yields() const
+{
+  std::vector<GenericPeakInfo> peaks = m_input.peaks;
+  if( m_input.phys_model_fluorescence.empty() )
+    return peaks;
+
+  for( GenericPeakInfo &peak : peaks )
+  {
+    for( GenericLineInfo &line : peak.m_source_gammas )
+      line.m_yield *= fluorescence_correction( line.m_isotope, peak.m_energy );
+  }
+
+  return peaks;
+}//std::vector<GenericPeakInfo> peaks_with_effective_yields() const
+
+
 double RelEffSolution::rel_eff_eqn_uncert( const double energy ) const
 {
-  // Check if we use least linear squares to fit the equation; if so, use the covariance matrix directly
-  if( !m_input.use_ceres_to_fit_eqn && (m_input.eqn_form != RelActCalc::RelEffEqnForm::FramPhysicalModel) )
-  {
-    if( m_rel_eff_eqn_covariance.empty() )
-      throw std::runtime_error( "RelEffSolution::rel_eff_eqn_uncert: Rel. Eff. Eqn. covariances not available." );
+  if( m_rel_eff_eqn_covariance.empty() )
+    throw std::runtime_error( "RelEffSolution::rel_eff_eqn_uncert: Rel. Eff. Eqn. covariances not available." );
 
+  assert( m_rel_eff_eqn_covariance.size() == m_rel_eff_eqn_coefficients.size() );
+  if( m_rel_eff_eqn_covariance.size() != m_rel_eff_eqn_coefficients.size() )
+    throw std::logic_error( "RelEffSolution::rel_eff_eqn_uncert: covariance matrix does not match expected." );
+
+  // I think we would be safe skipping this following check, at least on non-debug builds, but whatever
+  for( size_t i = 0; i < m_rel_eff_eqn_covariance.size(); ++i )
+  {
+    assert( m_rel_eff_eqn_covariance[i].size() == m_rel_eff_eqn_covariance.size() );
+    if( m_rel_eff_eqn_covariance[i].size() != m_rel_eff_eqn_covariance.size() )  //JIC for release builds
+      throw std::runtime_error( "RelEffSolution::rel_eff_eqn_uncert: covariance not a square matrix." );
+  }//for( size_t i = 0; i < m_rel_eff_eqn_covariance.size(); ++i )
+
+  if( m_input.eqn_form != RelActCalc::RelEffEqnForm::FramPhysicalModel )
+  {
+    // We can delegate to RelActCalc::eval_eqn_uncertainty() no matter whether the covariance
+    //  came from the log-space LLS fit (use_ceres_to_fit_eqn == false), or from Ceres fitting
+    //  the coefficients directly: LnX is linear in its coefficients, and for the exponential
+    //  forms (LnY, LnXLnY, FramEmpirical) ln(y) is linear in the *same* coefficients in both
+    //  parameterizations, so sigma_y = y*sqrt(t^T*C*t) is the identical quadratic form either
+    //  way (the non-log Jacobian factors, y*t_i, just pull y^2 outside the double sum).
     const double val = RelActCalc::eval_eqn_uncertainty( energy, m_input.eqn_form,
                                             m_rel_eff_eqn_coefficients, m_rel_eff_eqn_covariance );
     if( isnan(val) )
       throw std::runtime_error( "RelEffSolution::rel_eff_eqn_uncert: NaN value for uncertainty." );
 
     return val;
-  }//if( we can call eval_eqn_uncertainty )
-  
-  if( m_rel_eff_eqn_covariance.empty() )
-    throw std::runtime_error( "RelEffSolution::rel_eff_eqn_uncert: nonlinear covariances not available." );
+  }//if( an empirical eqn form )
 
+  // FramPhysicalModel: compute the gradient of the rel. eff. curve with respect to the
+  //  Ceres-space parameters (i.e., AN/ns_an_ceres_mult, AD as the g/cm2 number, and the
+  //  offset Hoerl b/c values), using automatic differentiation, then contract it with
+  //  `m_rel_eff_eqn_covariance` - which is the raw Ceres covariance sub-block in those same
+  //  units.  `make_phys_eqn_input` applies all unit transforms internally, exactly like the
+  //  cost functor does during the fit, so the chain rule to parameter space is automatic.
+  //  Parameters held constant during the fit have all-zero covariance rows/columns, so their
+  //  gradient components contribute nothing.
   assert( m_input.use_ceres_to_fit_eqn );
 
-  assert( m_nonlin_covariance.size() == m_fit_parameters.size() );
-  assert( m_rel_eff_eqn_covariance.size() == m_rel_eff_eqn_coefficients.size() );
-  if( m_rel_eff_eqn_covariance.size() != m_rel_eff_eqn_coefficients.size() )
-    throw std::logic_error( "RelEffSolution::rel_eff_eqn_uncert: covariance matrix does not match expected." );
-  
-  // I think we would be safe skipping this following check, at least on non-debug builds, but whatever
-  for( size_t i = 0; i < m_rel_eff_eqn_covariance.size(); ++i )
+  const size_t num_pars = m_rel_eff_eqn_coefficients.size();
+  vector<double> gradient( num_pars, 0.0 );
+
+  for( size_t chunk_start = 0; chunk_start < num_pars; chunk_start += 8 )
   {
-    assert( m_rel_eff_eqn_covariance[i].size() == m_rel_eff_eqn_covariance.size() );
-    if( m_rel_eff_eqn_covariance[i].size() != m_rel_eff_eqn_covariance.size() )  //JIC for release builds
-      throw runtime_error( "eval_eqn_uncertainty: covariance not a square matrix." );
-  }//for( size_t i = 0; i < m_rel_eff_eqn_covariance.size(); ++i )
+    typedef ceres::Jet<double,8> JetType;
+
+    vector<JetType> jet_coefs( num_pars );
+    for( size_t i = 0; i < num_pars; ++i )
+      jet_coefs[i] = JetType( m_rel_eff_eqn_coefficients[i] );
+
+    const size_t num_seed = std::min( num_pars - chunk_start, size_t(8) );
+    for( size_t k = 0; k < num_seed; ++k )
+      jet_coefs[chunk_start + k].v[k] = 1.0;
+
+    const ManualGenericRelActFunctor::PhysModelRelEqnDef<JetType> eqn_input
+                        = ManualGenericRelActFunctor::make_phys_eqn_input( m_input, jet_coefs );
+
+    const JetType eval_val = RelActCalc::eval_physical_model_eqn_imp<JetType>( energy,
+                        eqn_input.self_atten, eqn_input.external_attens, eqn_input.det.get(),
+                        eqn_input.hoerl_b, eqn_input.hoerl_c );
+
+    for( size_t k = 0; k < num_seed; ++k )
+      gradient[chunk_start + k] = eval_val.v[k];
+  }//for( loop over stride-8 chunks of parameters )
 
   double uncert_sq = 0.0;
-
-  switch( m_input.eqn_form )
+  for( size_t i = 0; i < num_pars; ++i )
   {
-    case RelActCalc::RelEffEqnForm::LnX:
-    {
-      // y = a + b*ln(x) + c*(ln(x))^2 + d*(ln(x))^3 + ...
-      // We use/fit the same form where we use least linear squares, or Ceres, so we could just
-      //  use the function we made for LLS fit
-      const double log_energy = std::log(energy);
-      for( size_t i = 0; i < m_rel_eff_eqn_covariance.size(); ++i )
-      {
-        for( size_t j = 0; j < m_rel_eff_eqn_covariance.size(); ++j )
-          uncert_sq += std::pow(log_energy,1.0*i) * m_rel_eff_eqn_covariance[i][j] * std::pow(log_energy,1.0*j);
-      }//for( size_t i = 0; i < coefs.size(); ++i )
-      
-      assert( uncert_sq >= 0.0 );
-      
-      return sqrt(uncert_sq);
-    }//case RelEffEqnForm::LnX:
-      
-      
-    case RelActCalc::RelEffEqnForm::LnY:
-    {
-      // y = exp( a + b*x + c/x + d/x^2 + e/x^3 + ... )
-      const double eval_val = eval_eqn( energy, m_input.eqn_form, m_rel_eff_eqn_coefficients );
-      
-      const auto eval_derivative = [energy, eval_val]( const size_t order ) -> double {
-        switch( order )
-        {
-          case 0:  return 1.0 * eval_val;
-          case 1:  return energy * eval_val;
-          default:
-            break;
-        }//switch( order )
-        
-        return eval_val * std::pow( energy, 1.0 - order );
-      };//eval_derivative
-      
-      for( size_t i = 0; i < m_rel_eff_eqn_covariance.size(); ++i )
-      {
-        for( size_t j = 0; j < m_rel_eff_eqn_covariance.size(); ++j )
-          uncert_sq += eval_derivative(i) * m_rel_eff_eqn_covariance[i][j] * eval_derivative(j);
-      }//for( size_t i = 0; i < coefs.size(); ++i )
-    }//case RelEffEqnForm::LnY:
-      
-    case RelActCalc::RelEffEqnForm::LnXLnY:
-    {
-      // y = exp(a  + b*(lnx) + c*(lnx)^2 + d*(lnx)^3 + ... )
-      const double log_energy = std::log(energy);
-      const double eval_val = eval_eqn( energy, m_input.eqn_form, m_rel_eff_eqn_coefficients );
-      
-      for( size_t i = 0; i < m_rel_eff_eqn_covariance.size(); ++i )
-      {
-        for( size_t j = 0; j < m_rel_eff_eqn_covariance.size(); ++j )
-          uncert_sq += (eval_val * std::pow(log_energy,1.0*i)) * m_rel_eff_eqn_covariance[i][j] * (eval_val * std::pow(log_energy,1.0*j));
-      }//for( size_t i = 0; i < coefs.size(); ++i )
-      
-    }//case RelEffEqnForm::LnXLnY:
-      
-    case RelActCalc::RelEffEqnForm::FramEmpirical:
-    {
-      // y = exp( a + b/x^2 + c*(lnx) + d*(lnx)^2 + e*(lnx)^3 )
-      const double log_energy = std::log(energy);
-      const double eval_val = eval_eqn( energy, m_input.eqn_form, m_rel_eff_eqn_coefficients );
-      
-      double uncert_sq = 0.0;
-      
-      for( size_t i = 0; i < m_rel_eff_eqn_covariance.size(); ++i )
-      {
-        double i_component = 0.0;
-        switch( i )
-        {
-          case 0:  i_component = eval_val;  break;
-          case 1:  i_component = eval_val / (energy*energy); break;
-          default: i_component = eval_val * std::pow(log_energy, i - 1.0); break;
-        }//switch( i )
-        
-        for( size_t j = 0; j < m_rel_eff_eqn_covariance.size(); ++j )
-        {
-          double j_component = 0.0;
-          switch( j )
-          {
-            case 0:  j_component = eval_val;  break;
-            case 1:  j_component = eval_val / (energy*energy); break;
-            default: j_component = eval_val * std::pow(log_energy, j - 1.0); break;
-          }//switch( i )
-          
-          uncert_sq += i_component * m_rel_eff_eqn_covariance[i][j] * j_component;
-        }
-      }//for( size_t i = 0; i < coefs.size(); ++i )
-    }//case RelEffEqnForm::FramEmpirical:
-      
-    case RelActCalc::RelEffEqnForm::FramPhysicalModel:
-    {
-      // y = [(1 - exp(-mu(AN_0,E)*x_j))/(mu(AN_0,E)*x_j)]
-      //     * [exp(-mu(AN_1,E)*x_1) * exp(-mu(AN_2,E)*x_2) * ...]
-      //     * [(E/1000)^b * c^(1000/E)]
-      //     * [Det Eff]
-      //
-      // https://www.derivative-calculator.net
-      // let f   = [(1 - exp(-function_m(x_0)*x_1))/(function_m(x_0)*x_1)]
-      //           * [exp(-function_m(x_2)*x_3)*exp(-function_m(x_4)*x_5)]
-      //           * ((E/1000)^(x_6)) * ((x_7)^(1000/E))
-      //----------------------------------------------------------------------
-      // df/dx_0 = ((E/1000)^x_6 * x_7^(1000 / E) * e^(-x_1 * function_m(x_0) - function_m(x_4) * x_5 - function_m(x_2) * x_3) * (x_1 * function_m(x_0) - e^(x_1 * function_m(x_0)) + 1) * function_m'(x_0))
-      //    / (x_1 * function_m(x_0)^2)
-      //
-      // df/dx_1 = -(E^x_6 * x_7^(1000 / E) * (e^(function_m(x_0) * x_1) - function_m(x_0) * x_1 - 1) * e^(-function_m(x_0) * x_1 - function_m(x_4) * x_5 - function_m(x_2) * x_3))
-      //    / (function_m(x_0) * 1000^x_6 * x_1^2)
-      //
-      // df/dx_2 = -(E^x_6 * (1 - e^(-function_m(x_0) * x_1)) * x_3 * x_7^(1000 / E) * e^(-x_3 * function_m(x_2) - function_m(x_4) * x_5) * function_m'(x_2))
-      //    / (function_m(x_0) * x_1 * 1000^x_6)
-      //
-      // df/dx_3 = -(E^x_6 * (1 - e^(-function_m(x_0) * x_1)) * function_m(x_2) * x_7^(1000 / E) * e^(-function_m(x_2) * x_3 - function_m(x_4) * x_5))
-      //    / (function_m(x_0) * x_1 * 1000^x_6)
-      //
-      // df/dx_4 = -(E^x_6 * (1 - e^(-function_m(x_0) * x_1)) * x_5 * x_7^(1000 / E) * e^(-x_5 * function_m(x_4) - function_m(x_2) * x_3) * function_m'(x_4))
-      //    / (function_m(x_0) * x_1 * 1000^x_6)
-      //
-      // df/dx_5 = -(E^x_6 * (1 - e^(-function_m(x_0) * x_1)) * function_m(x_4) * x_7^(1000 / E) * e^(-function_m(x_4) * x_5 - function_m(x_2) * x_3))
-      //    / (function_m(x_0) * x_1 * 1000^x_6)
-      //
-      // df/dx_6 = (E^x_6 * (ln(E) - ln(1000)) * (e^(function_m(x_0) * x_1) - 1) * e^(-function_m(x_4) * x_5 - function_m(x_2) * x_3 - function_m(x_0) * x_1) * x_7^(1000 / E))
-      //    / (function_m(x_0) * x_1 * 1000^x_6)
-      //
-      // df/dx_7 = (E^(x_6 - 1) * (1 - e^(-function_m(x_0) * x_1)) * e^(-function_m(x_4) * x_5 - function_m(x_2) * x_3) * 1000^(1 - x_6) * x_7^(1000 / E - 1))
-      //    / (function_m(x_0) * x_1)
-      
-      const auto is_valid_shield = []( const PhysModelShieldFit * const result,
-                              const RelActCalc::PhysicalModelShieldInput * const input ) -> bool {
-        if( !result || !input )
-          return false;
-        assert( (!result->m_material) == (!input->material) );
-        if( result->m_material )
-          return true;
-        return (input->fit_atomic_number || ((result->m_atomic_number >= 1.0) && (result->m_atomic_number <= 98.0)));
-      };//is_valid_shield(...)
-      
-      const auto an_was_fit = []( const RelActCalc::PhysicalModelShieldInput * const input ) -> bool {
-        return input && input->fit_atomic_number;
-      };
-      
-      const auto ad_was_fit = []( const RelActCalc::PhysicalModelShieldInput * const input ) -> bool {
-        return input && input->fit_areal_density;
-      };
-      
-      assert( (!m_phys_model_self_atten_shield) == (!m_input.phys_model_self_atten) );
-      if( (!m_phys_model_self_atten_shield) != (!m_input.phys_model_self_atten) )
-        throw runtime_error( "eval_eqn_uncertainty: result/input mismatch" );
-      
-      assert( m_phys_model_external_atten_shields.size() == m_input.phys_model_external_attens.size() );
-      if( m_phys_model_external_atten_shields.size() != m_input.phys_model_external_attens.size() )
-        throw runtime_error( "eval_eqn_uncertainty: result/input mismatch" );
-      
-      
-      
-      // Since the meaning of parameters doesnt map to their index, its a little awkward, we'll
-      //  expand things so we can do a fixed mapping, but also track which variables we should skip.
-      const size_t max_num_par = 2 + 2*m_phys_model_external_atten_shields.size() + 2;
-      const size_t num_actual_pars = m_rel_eff_eqn_coefficients.size();
-      vector<size_t> par_index( max_num_par, num_actual_pars ); //m
-      vector<double> expanded_pars( max_num_par, 0.0 );
-      vector<bool> is_used_parameter( max_num_par, false ), is_fit_parameter( max_num_par, false );
-      size_t working_actual_index = 0; //indexes into `m_rel_eff_eqn_coefficients` and/or `m_rel_eff_eqn_covariance`
-      
-      // Fill out info on self-atten shielding
-      if( is_valid_shield(m_phys_model_self_atten_shield.get(), m_input.phys_model_self_atten.get()) )
-      {
-        assert( !!m_input.phys_model_self_atten && !!m_phys_model_self_atten_shield );
-        if( m_input.phys_model_self_atten->fit_atomic_number )
-        {
-          par_index[0] = working_actual_index;
-          expanded_pars[0] = m_phys_model_self_atten_shield->m_atomic_number;
-          is_used_parameter[0] = true;
-          is_fit_parameter[0] = true;
-          working_actual_index += 1;
-        }
-        
-        is_used_parameter[1] = true;
-        is_fit_parameter[1] = m_input.phys_model_self_atten->fit_areal_density;
-        expanded_pars[1] = m_phys_model_self_atten_shield->m_areal_density;
-        working_actual_index += 1;
-      }//if( is_valid_shield(m_phys_model_self_atten_shield.get(), m_input.phys_model_self_atten.get()) )
-      
-      // Fill out info on external shieldings
-      assert( m_input.phys_model_external_attens.size() == m_phys_model_external_atten_shields.size() );
-      for( size_t i = 0; i < m_phys_model_external_atten_shields.size(); ++i )
-      {
-        const size_t expanded_an_index = 2 + 2*i;
-        const size_t expanded_ad_index = expanded_an_index + 1;
-        
-        const auto &input = m_input.phys_model_external_attens[i];
-        const auto &result = m_phys_model_external_atten_shields[i];
-        assert( is_valid_shield(result.get(), input.get()) );
-        if( !is_valid_shield(result.get(), input.get()) )
-          continue;
-        
-        if( input->fit_atomic_number )
-        {
-          par_index[expanded_an_index] = working_actual_index;
-          expanded_pars[expanded_an_index] = result->m_atomic_number;
-          is_used_parameter[expanded_an_index] = true;
-          is_fit_parameter[expanded_an_index] = true;
-          working_actual_index += 1;
-        }
-        
-        is_used_parameter[expanded_ad_index] = true;
-        is_fit_parameter[expanded_ad_index] = input->fit_areal_density;
-        expanded_pars[expanded_ad_index] = result->m_areal_density;
-        working_actual_index += 1;
-      }//for( size_t i = 0; i < m_phys_model_external_atten_shields.size(); ++i )
-      
-      // Fill out info on modified Hoerl function
-      if( m_input.phys_model_use_hoerl )
-      {
-        assert( (working_actual_index + 1) < m_rel_eff_eqn_coefficients.size() );
-        
-        const size_t expanded_b_index = 2 + 2*m_phys_model_external_atten_shields.size();
-        const size_t expanded_c_index = expanded_b_index + 1;
-        assert( (expanded_c_index+1) == max_num_par );
-        
-        is_used_parameter[expanded_b_index] = true;
-        is_fit_parameter[expanded_b_index] = true;
-        expanded_pars[expanded_b_index] = m_rel_eff_eqn_coefficients.at(working_actual_index);
-        par_index[expanded_b_index] = working_actual_index;
-        working_actual_index += 1;
-        
-        
-        is_used_parameter[expanded_c_index] = true;
-        is_fit_parameter[expanded_c_index] = true;
-        expanded_pars[expanded_c_index] = m_rel_eff_eqn_coefficients.at(working_actual_index);
-        par_index[expanded_c_index] = working_actual_index;
-        working_actual_index += 1;
-      }//if( m_input.phys_model_use_hoerl )
-      
-      assert( working_actual_index == num_actual_pars );
-      if( working_actual_index != num_actual_pars )
-        throw std::logic_error( "eval_eqn_uncertainty:  working_actual_index != num_actual_pars" );
-      
-      const float energyf = static_cast<float>(energy);
-      
-      // Returns attenuation coefficient, mu, for expanded parameter number passed in
-      //  lambda name corresponds to notation used to get the derivatives in the online derivative
-      //  tool.
-      const auto function_m = [&]( size_t expanded_index ) -> double {
-        assert( (expanded_index % 2) == 0 );
-        
-        assert( (expanded_index == 0)
-               || ((expanded_index - 2)/2) < m_phys_model_external_atten_shields.size() );
-        if( (expanded_index != 0)
-               && ((expanded_index - 2)/2) >= m_phys_model_external_atten_shields.size() )
-          throw std::logic_error( "(expanded_index - 2)/2) >= m_phys_model_external_atten_shields.size()" );
-          
-        
-        const auto &shield = (expanded_index == 0) ? m_phys_model_self_atten_shield
-                                                     : m_phys_model_external_atten_shields[(expanded_index - 2)/2];
-        assert( shield );
-        if( !shield )
-          throw std::logic_error( "logic error: !shield" );
-        
-        const auto &mat = shield->m_material;
-        if( mat )
-          return GammaInteractionCalc::transmition_length_coefficient( mat.get(), energyf ) / mat->density;
-        return RelActCalc::get_atten_coef_for_an<double>( shield->m_atomic_number , energyf );
-      };//const auto function_m
-      
-      const auto derivative_function_m = [&]( size_t expanded_index ) -> double {
-        assert( (expanded_index == 0)
-               || ((expanded_index - 2)/2) < m_phys_model_external_atten_shields.size() );
-        if( (expanded_index != 0)
-               && ((expanded_index - 2)/2) >= m_phys_model_external_atten_shields.size() )
-          throw std::logic_error( "(expanded_index - 2)/2) >= m_phys_model_external_atten_shields.size()" );
-        
-        const auto &shield = (expanded_index == 0) ? m_phys_model_self_atten_shield
-                                                     : m_phys_model_external_atten_shields[(expanded_index - 2)/2];
-        assert( shield && !shield->m_material );
-        
-        ceres::Jet<double, 1> x(shield->m_atomic_number, 0); // x = AN, derivative index = 0
-        ceres::Jet<double, 1> y = RelActCalc::get_atten_coef_for_an( x, energyf );
-        //double value = y.a; // The function value at AN
-        const double derivative = y.v[0]; // The derivative at AN
-        
-        //Printing things out, like below, confirms we are getting the correct derivative
-        //cout << "Derivative for energy=" << energy << ", AN=" << shield->m_atomic_number << ", mu=" << y.a << " is: " << derivative << endl;
-        //if( shield->m_atomic_number > 2 && shield->m_atomic_number < 96 )
-        //{
-        //  const int lower_an = std::max( 1, static_cast<int>( std::floor(shield->m_atomic_number) ) );
-        //  const int upper_an = lower_an + 1;
-        //  cout << "mu(" << lower_an << ")= " << MassAttenuation::massAttenuationCoeficient(lower_an, energy) 
-        //       << ", mu(" << upper_an << ")= " << MassAttenuation::massAttenuationCoeficient(upper_an, energy) 
-        //       << " (diff=" << (MassAttenuation::massAttenuationCoeficient(lower_an, energy) - MassAttenuation::massAttenuationCoeficient(upper_an, energy)) << ")" 
-        //       << endl;
-        //}
-        
-        return derivative;
-      };//derivative_function_m(...)
-      
-      
-      
-      // Get derivative of f, with respect to parameter `expanded_index`.
-      //  As of 20250114, totally untested
-      auto df_dp = [&]( const size_t expanded_index ) -> double {
-        assert( expanded_index < is_used_parameter.size() );
-        assert( is_used_parameter[expanded_index] && is_fit_parameter[expanded_index] );
-        
-        const double det_eff = (m_input.phys_model_detector && m_input.phys_model_detector->isValid())
-                                ? m_input.phys_model_detector->intrinsicEfficiency(energyf)
-                                : 1.0f;
-        
-        double self_atten_val = 1.0;
-        if( is_used_parameter[1] )
-        {
-          const double mu_0 = function_m(0);
-          const double x_1 = expanded_pars[1];
-          self_atten_val = ((1 - exp(-mu_0 * x_1)) / (mu_0 * x_1));
-        }
-        
-        double hoerl_val = 1.0;
-        if( m_input.phys_model_use_hoerl )
-        {
-          const size_t expanded_b_index = 2 + 2*m_phys_model_external_atten_shields.size();
-          const size_t expanded_c_index = expanded_b_index + 1;
-          const double b = (expanded_pars[expanded_b_index] - RelActCalc::ns_decay_hoerl_b_offset) * RelActCalc::ns_decay_hoerl_b_multiple;
-          const double c = (expanded_pars[expanded_c_index] - RelActCalc::ns_decay_hoerl_c_offset) * RelActCalc::ns_decay_hoerl_c_multiple;
+    for( size_t j = 0; j < num_pars; ++j )
+      uncert_sq += gradient[i] * m_rel_eff_eqn_covariance[i][j] * gradient[j];
+  }//for( size_t i = 0; i < num_pars; ++i )
 
-          hoerl_val = std::pow( (energy/1000.0), b) * std::pow( c, (1000.0 / energy) );
-        }
-        
-        double ext_atten_exp_arg = 0.0;
-        for( size_t ext_shield_ind = 0; ext_shield_ind < m_phys_model_external_atten_shields.size(); ++ext_shield_ind )
-        {
-          const size_t an_index = 2 + 2*ext_shield_ind;
-          const size_t ad_index = an_index + 1;
-          ext_atten_exp_arg -= function_m(an_index) * expanded_pars[ad_index];
-        }
-        const double ext_atten_val = exp( ext_atten_exp_arg );
-        
-        
-        if( expanded_index == 0 )
-        {
-          // We want the derivative with respect to self-attenuating AN
-          const double x_1 = expanded_pars[1]; //self-atten AD
-          const double mu_0 = function_m(0);
-          double exp_arg = -x_1 * mu_0;
-          for( size_t ext_ind = 0; ext_ind < m_phys_model_external_atten_shields.size(); ++ext_ind )
-          {
-            const size_t expanded_an_index = 2 + 2*ext_ind;
-            const size_t expanded_ad_index = expanded_an_index + 1;
-            exp_arg -= function_m(expanded_an_index) * expanded_pars[expanded_ad_index];
-          }
-          
-          double answer = det_eff * (exp(exp_arg) * (x_1 * mu_0 - exp(x_1 * mu_0) + 1) * derivative_function_m(0))*hoerl_val
-                          / (x_1 * mu_0 * mu_0);
-          
-          return answer;
-        }else if( expanded_index == 1 )
-        {
-          // We want the derivative with respect to self-attenuating AD
-          const double x_1 = expanded_pars[1]; //self-atten AD
-          const double mu_0 = function_m(0);
-          
-          double exp_arg = -mu_0 * x_1;
-          for( size_t ext_ind = 0; ext_ind < m_phys_model_external_atten_shields.size(); ++ext_ind )
-          {
-            const size_t expanded_an_index = 2 + 2*ext_ind;
-            const size_t expanded_ad_index = expanded_an_index + 1;
-            exp_arg -= function_m(expanded_an_index) * expanded_pars[expanded_ad_index];
-          }
-      
-          double answer = -det_eff * (exp(mu_0 * x_1) - mu_0 * x_1 - 1) * exp( exp_arg ) * hoerl_val
-                          / (mu_0 * x_1*x_1);
-          
-          return answer;
-        }else if( expanded_index < (2 + 2*m_phys_model_external_atten_shields.size()) )
-        {
-          const size_t ext_shield_num = (expanded_index - 2) / 2;
-          
-          double answer = -det_eff * hoerl_val * self_atten_val * ext_atten_val;
-          
-          if( ((expanded_index % 2) == 0) )
-          {
-            //External shield AN
-            const double x_ad = expanded_pars[expanded_index + 1];
-            answer *= x_ad * derivative_function_m(expanded_index);
-          }else
-          {
-            //External shield AD
-            answer *= function_m(expanded_index-1);
-          }
-          
-          return answer;
-        }
-        
-        //Modified Hoerl function
-        if( ((expanded_index % 2) == 0) )
-        {
-          //df/dx_6 = (E^x_6 * (ln(E) - ln(1000)) * (e^(function_m(x_0) * x_1) - 1) * e^(-function_m(x_4) * x_5 - function_m(x_2) * x_3 - function_m(x_0) * x_1) * x_7^(1000 / E))
-          //    / (function_m(x_0) * x_1 * 1000^x_6)
-          
-          double answer = det_eff * ext_atten_val * self_atten_val * hoerl_val * (log(energy) - log(1000));
-          return answer;
-        }
-        
-        const size_t expanded_b_index = 2 + 2*m_phys_model_external_atten_shields.size();
-        const size_t expanded_c_index = expanded_b_index + 1;
-        const double b = expanded_pars[expanded_b_index];
-        const double c = expanded_pars[expanded_c_index];
-          
-        double answer = det_eff * ext_atten_val * self_atten_val * std::pow( (energy/1000.0), b);
-        answer *= (1000.0/energy)*std::pow(c, (1000.0/energy) - 1.0 );
-          
-        return answer;
-      };//auto df_dp = ...
-      
-      
-      size_t i_working = 0;
-      for( size_t i_expanded = 0; i_expanded < max_num_par; ++i_expanded )
-      {
-        if( !is_used_parameter[i_expanded] )
-          continue;
-        
-        if( !is_fit_parameter[i_expanded] ) //We only include AN as a parameter when we fit it
-        {
-          assert( m_rel_eff_eqn_covariance[i_working][i_working] == 0.0 );
-          
-          i_working += 1;
-          continue;
-        }
-        
-        size_t j_working = 0;
-        for( size_t j_expanded  = 0; j_expanded < max_num_par; ++j_expanded )
-        {
-          if( !is_used_parameter[j_expanded] )
-            continue;
-          
-          if( !is_fit_parameter[j_expanded] ) //We only include AN as a parameter when we fit it
-          {
-            j_working += 1;
-            continue;
-          }
-          
-          const double i_component = df_dp( i_expanded );
-          const double j_component = df_dp( j_expanded );
-          
-          uncert_sq += i_component * m_rel_eff_eqn_covariance[i_working][j_working] * j_component;
-          
-          j_working += 1;
-        }//for( size_t j_expanded  = 0; j_expanded < max_num_par; ++j_expanded )
-        assert( j_working == num_actual_pars );
-        
-        i_working += 1;
-      }//for( size_t i_expanded  = 0; i_expanded < max_num_par; ++i_expanded )
-      assert( i_working == num_actual_pars );
-      
-      break;
-    }//case RelActCalc::RelEffEqnForm::FramPhysicalModel:
-  }//switch( eqn_form )
-
-  const double eval_val = rel_eff_eqn_value( energy );
-  //cout << "Phys Model Rel Eff: energy=" << energy << "keV, val=" << eval_val << " uncert_sq=" << uncert_sq << " --> uncert=" << sqrt(uncert_sq) << endl;
-
-  //assert( uncert_sq >= 0.0 );
   if( uncert_sq < 0.0 )
     throw std::runtime_error( "RelEffSolution::rel_eff_eqn_uncert: negative squared uncertainty." );
-  
-  return sqrt(uncert_sq);
+
+  return sqrt( uncert_sq );
 }//double rel_eff_eqn_uncert( const double energy ) const
 
 
@@ -4171,7 +4563,7 @@ string RelEffSolution::rel_eff_eqn_txt( const bool html_format ) const
     const ManualGenericRelActFunctor::PhysModelRelEqnDef input
           = ManualGenericRelActFunctor::make_phys_eqn_input( m_input, m_rel_eff_eqn_coefficients );
     return RelActCalc::physical_model_rel_eff_eqn_text( input.self_atten,
-                input.external_attens, input.det, input.hoerl_b, input.hoerl_b, html_format );
+                input.external_attens, input.det, input.hoerl_b, input.hoerl_c, html_format );
   }
   
   return RelActCalc::rel_eff_eqn_text( m_input.eqn_form, m_rel_eff_eqn_coefficients );
@@ -4197,7 +4589,8 @@ void RelEffSolution::print_html_report( ostream &output_html_file,
                                        shared_ptr<const SpecUtils::Measurement> spectrum,
                                        vector<shared_ptr<const PeakDef>> display_peaks,
                                        shared_ptr<const SpecUtils::Measurement> background,
-                                       double background_normalization ) const
+                                       double background_normalization,
+                                       vector<shared_ptr<const PeakDef>> background_peaks ) const
 {
   const SandiaDecay::SandiaDecayDataBase *db = DecayDataBaseServer::database();
   assert( db );
@@ -4209,15 +4602,18 @@ void RelEffSolution::print_html_report( ostream &output_html_file,
   
   stringstream results_html;
   results_html << "<div>&chi;<sup>2</sup>=" << SpecUtils::printCompact(m_chi2, nsigfig)
-  << " and there were " << m_dof << " DOF; &chi;<sup>2</sup>/dof="
-  << SpecUtils::printCompact(m_chi2/m_dof, nsigfig)
-  << " </div>\n";
+  << " and there were " << m_dof << " DOF";
+  if( m_dof > 0 ) //m_dof can legitimately be zero
+    results_html << "; &chi;<sup>2</sup>/dof=" << SpecUtils::printCompact(m_chi2/m_dof, nsigfig);
+  results_html << " </div>\n";
   
   results_html << "<div class=\"releffeqn\">Rel. Eff. Eqn: y = ";
   results_html << rel_eff_eqn_txt( true );
-  
+
   results_html << "</div>\n";
-  
+
+  get_phys_model_shield_text( results_html );
+
   get_mass_fraction_table( results_html );
   get_mass_ratio_table( results_html );
   
@@ -4259,9 +4655,10 @@ void RelEffSolution::print_html_report( ostream &output_html_file,
         results_html << "<tr><td></td>";
       
       const double rel_act = relative_activity(line.m_isotope);
+      const double fluor_corr = fluorescence_correction( line.m_isotope, info.m_energy );
       const double counts_over_yield = info.m_counts / line.m_yield;
       const double counts_uncert_percent = 100.0*(info.m_counts_uncert / info.m_counts);
-      const double meas_rel_eff = info.m_counts / (line.m_yield * rel_act);
+      const double meas_rel_eff = info.m_counts / (line.m_yield * rel_act * fluor_corr);
       const double meas_rel_eff_uncert = 100* info.m_counts_uncert / info.m_counts;
       
       results_html << "<td>" << line.m_isotope
@@ -4281,8 +4678,9 @@ void RelEffSolution::print_html_report( ostream &output_html_file,
         {
           double sum_counts = 0.0;
           for( const GenericLineInfo &sum_line : info.m_source_gammas )
-            sum_counts += relative_activity(sum_line.m_isotope) * sum_line.m_yield;
-          const double contrib_percent = 100.0*(rel_act*line.m_yield) / sum_counts;
+            sum_counts += relative_activity(sum_line.m_isotope) * sum_line.m_yield
+                          * fluorescence_correction( sum_line.m_isotope, info.m_energy );
+          const double contrib_percent = 100.0*(rel_act*line.m_yield*fluor_corr) / sum_counts;
           results_html << SpecUtils::printCompact( contrib_percent, nsigfig ) << "%";
         }
       }//if( any_peak_has_multiple_srcs )
@@ -4325,7 +4723,10 @@ void RelEffSolution::print_html_report( ostream &output_html_file,
     SpecUtils::ireplace_all( val, ">", "&gt;" );
     SpecUtils::ireplace_all( val, "'", "&#39;" );
     SpecUtils::ireplace_all( val, "\"", "&quot;" );
+    SpecUtils::ireplace_all( val, "$", "&#36;" );  // so "${...}" isn't a template placeholder
   };
+  
+  html_sanitize( spectrum_title );  // goes into the page text and <title>
   
   results_html << "</div>\n";
   
@@ -4364,10 +4765,13 @@ void RelEffSolution::print_html_report( ostream &output_html_file,
   //  want to go back
   //stringstream add_rel_eff_plot_css;
   
+  // Effective yields include any fluorescence source-depth correction, so x-ray points sit on the curve.
+  const vector<GenericPeakInfo> plot_peaks = peaks_with_effective_yields();
+
   rel_eff_plot_values << "[";
-  for( size_t index = 0; index < m_input.peaks.size(); ++index )
+  for( size_t index = 0; index < plot_peaks.size(); ++index )
   {
-    const GenericPeakInfo &peak = m_input.peaks[index];
+    const GenericPeakInfo &peak = plot_peaks[index];
     
     string isotopes_json;
     double src_counts = 0.0;
@@ -4549,7 +4953,10 @@ void RelEffSolution::print_html_report( ostream &output_html_file,
       spec_options.spectrum_type = SpecUtils::SpectrumType::Background;
       spec_options.line_color = "steelblue";
       spec_options.display_scale_factor = 1.0;
-      
+      if( !background_peaks.empty() )
+        spec_options.peaks_json = PeakDef::peak_json( background_peaks, background, Wt::WColor(0,51,255), 255 );
+
+
       if( (background_normalization <= 0.0f)
          || IsNan(background_normalization)
          || IsInf(background_normalization) )
@@ -4581,8 +4988,6 @@ void RelEffSolution::print_html_report( ostream &output_html_file,
     
     SpecUtils::ireplace_all( html, "${SPECTRUM_CHART_DIV}",
                             "<div id=\"specchart\" style=\"height: 30vw; flex: 1 2; overflow: hidden;\" class=\"SpecChart\"></div>" );
-    SpecUtils::ireplace_all( html, "${SPECTRUM_CHART_INIT_JS}", set_js_str.str().c_str() );
-    
     
     const string spectrum_chart_d3_js = load_file_contents( "SpectrumChartD3.js" );
     const string spectrum_chart_d3_css = load_file_contents( "SpectrumChartD3.css" );
@@ -4592,6 +4997,9 @@ void RelEffSolution::print_html_report( ostream &output_html_file,
     
     SpecUtils::ireplace_all( html, "${CHART_SPACER_LEFT}", "" );
     SpecUtils::ireplace_all( html, "${CHART_SPACER_RIGHT}", "" );
+    
+    // Last, so placeholder text in a spectrum title isn't substituted
+    SpecUtils::ireplace_all( html, "${SPECTRUM_CHART_INIT_JS}", set_js_str.str().c_str() );
   }else
   {
     SpecUtils::ireplace_all( html, "${SPECTRUM_CHART_DIV}", "" );
@@ -4616,14 +5024,163 @@ RelEffSolution solve_relative_efficiency( const RelEffInput &input_orig )
   // I assume that we could avoid this with a proper implementation of DynamicCostFunction.
 #define SCAN_AN_FOR_BEST_FIT 1
 
-
-#if( SCAN_AN_FOR_BEST_FIT )
-  RelEffInput input = input_orig; //tmp copy for trying hack
-#else
-  const RelEffInput &input = input_orig;
-#endif
+  // A mutable copy: the AN scan replaces the self-attenuator with its best-fit one, and the
+  //  profile-target resolution below fills in element rosters.
+  RelEffInput input = input_orig;
 
   input.check_nuclide_constraints();
+
+  // Resolve the profile targets (see RelEffInput::profile_targets) against the nuclides actually
+  //  in the problem, before the cost functor - which allocates the penalty residual channel for
+  //  them - is built.  A target we cannot make sense of is dropped with a warning rather than
+  //  failing the whole fit; the covariance-based uncertainties remain as the fallback.
+  vector<string> profile_setup_warnings;
+  if( !input.profile_targets.empty() )
+  {
+    set<string> problem_isotopes;
+    for( const GenericPeakInfo &peak : input.peaks )
+      for( const GenericLineInfo &line : peak.m_source_gammas )
+        problem_isotopes.insert( line.m_isotope );
+
+    // `database()` THROWS on failure rather than returning null, and this runs outside the
+    //  try/catch that turns problems into a solution status - so catch it here and let the
+    //  per-target `db` guards below drop what they cannot resolve.
+    const SandiaDecay::SandiaDecayDataBase *db = nullptr;
+    try
+    {
+      db = DecayDataBaseServer::database();
+    }catch( std::exception & )
+    {
+      db = nullptr;
+    }
+
+    vector<ProfileTarget> resolved;
+    for( ProfileTarget target : input.profile_targets )
+    {
+      const string what = "profile of " + target.m_nuclide;
+
+      if( !problem_isotopes.count(target.m_nuclide) )
+      {
+        profile_setup_warnings.push_back( "Skipped the " + what + ": it is not in the fit." );
+        continue;
+      }
+
+      if( target.m_type == ProfileTarget::Type::RelativeActivity )
+      {
+        resolved.push_back( std::move(target) );
+        continue;
+      }//if( RelativeActivity )
+
+      if( target.m_type == ProfileTarget::Type::ActivityRatio )
+      {
+        if( !problem_isotopes.count(target.m_denom_nuclide) )
+        {
+          profile_setup_warnings.push_back( "Skipped the " + what + "/" + target.m_denom_nuclide
+                                            + " activity ratio: the denominator is not in the fit." );
+          continue;
+        }
+
+        if( target.m_denom_nuclide == target.m_nuclide )
+        {
+          profile_setup_warnings.push_back( "Skipped the " + what + " activity ratio: the"
+                                            " numerator and denominator are the same nuclide." );
+          continue;
+        }
+
+        resolved.push_back( std::move(target) );
+        continue;
+      }//if( ActivityRatio )
+
+      // A mass fraction pinned by a fixed constraint cannot move, so there is nothing to profile.
+#if( USE_REL_ACT_MANUAL_MASS_FRACTION_CONSTRAINT )
+      bool is_pinned = false;
+      for( const MassFractionConstraint &mfc : input.mass_fraction_constraints )
+        is_pinned |= ((mfc.m_nuclide == target.m_nuclide)
+                      && (mfc.m_mass_fraction_lower == mfc.m_mass_fraction_upper));
+      if( is_pinned )
+      {
+        profile_setup_warnings.push_back( "Skipped the " + what + " mass fraction: it is fixed by"
+                                          " a mass-fraction constraint." );
+        continue;
+      }
+
+      // A constraint on the target already names the element roster the fraction is relative to.
+      if( target.m_specific_activities.empty() )
+      {
+        for( const MassFractionConstraint &mfc : input.mass_fraction_constraints )
+          if( mfc.m_nuclide == target.m_nuclide )
+            target.m_specific_activities = mfc.m_specific_activities;
+      }
+#endif //USE_REL_ACT_MANUAL_MASS_FRACTION_CONSTRAINT
+
+      const SandiaDecay::Nuclide * const target_nuc = db ? db->nuclide( target.m_nuclide ) : nullptr;
+      if( target.m_specific_activities.empty() && target_nuc )
+      {
+        for( const string &iso : problem_isotopes )
+        {
+          const SandiaDecay::Nuclide * const nuc = db->nuclide( iso );
+          if( nuc && (nuc->atomicNumber == target_nuc->atomicNumber) )
+            target.m_specific_activities[iso] = nuc->activityPerGram();
+        }
+      }//if( no roster from the caller or a constraint )
+
+      // The roster must be a subset of the fitted nuclides: an isotope that is not fit has no
+      //  activity to contribute, and asking the functor for one would throw.
+      for( map<string,double>::iterator iter = begin(target.m_specific_activities);
+           iter != end(target.m_specific_activities); /**/ )
+      {
+        if( problem_isotopes.count(iter->first) && (iter->second > 0.0) )
+          ++iter;
+        else
+          iter = target.m_specific_activities.erase( iter );
+      }
+
+      if( target.m_specific_activities.size() < 2 )
+      {
+        profile_setup_warnings.push_back( "Skipped the " + what + " mass fraction: fewer than two"
+                    " isotopes of its element are in the fit, so the fraction is 1 by definition." );
+        continue;
+      }
+
+      if( !target.m_specific_activities.count(target.m_nuclide) )
+      {
+        profile_setup_warnings.push_back( "Skipped the " + what + " mass fraction: it is not in"
+                                          " the roster the fraction would be relative to." );
+        continue;
+      }
+
+      resolved.push_back( std::move(target) );
+    }//for( ProfileTarget target : input.profile_targets )
+
+    input.profile_targets.swap( resolved );
+  }//if( !input.profile_targets.empty() )
+
+  // Estimate the additional per-peak fractional uncertainty from the data, if asked to.  The
+  //  estimate needs a fitted model to measure deviations against, so: solve, estimate, apply,
+  //  and repeat (the weights change the fit a little, which changes the estimate a little).
+  //  Converges in a couple of rounds; sub-solves skip the covariance work.
+  // Widen the peak uncertainties by one common factor estimated from the data, if asked to.
+  //  The estimate needs a fitted model to measure deviations against, so solve once first.  A
+  //  single pass suffices: scaling every peak by the same factor cannot move the fit, so
+  //  re-estimating afterwards would only ever return 1.
+  double auto_stat_multiple = -1.0;
+  if( input.auto_estimate_add_uncert )
+  {
+    RelEffInput trial_input = input;
+    trial_input.auto_estimate_add_uncert = false;
+    trial_input.point_estimate_only = true;
+    trial_input.profile_targets.clear(); //only the final solve profiles
+
+    const RelEffSolution trial_solution = solve_relative_efficiency( trial_input );
+    if( trial_solution.m_status == ManualSolutionStatus::Success )
+      auto_stat_multiple = estimate_stat_uncert_multiple( trial_solution );
+
+    if( auto_stat_multiple >= 1.0 )
+    {
+      for( GenericPeakInfo &peak : input.peaks )
+        peak.m_counts_uncert *= auto_stat_multiple;
+    }
+  }//if( input.auto_estimate_add_uncert )
 
   const std::vector<GenericPeakInfo> &peak_infos = input.peaks;
   const RelActCalc::RelEffEqnForm eqn_form = input.eqn_form;
@@ -4644,10 +5201,26 @@ RelEffSolution solve_relative_efficiency( const RelEffInput &input_orig )
   solution.m_warnings.insert( begin(solution.m_warnings),
                       begin(input.prep_warnings), end(input.prep_warnings) );
 
+  solution.m_warnings.insert( end(solution.m_warnings),
+                      begin(profile_setup_warnings), end(profile_setup_warnings) );
+
+  if( input.auto_estimate_add_uncert )
+  {
+    solution.m_auto_stat_uncert_multiple = auto_stat_multiple;
+    if( auto_stat_multiple < 0.0 )
+      solution.m_warnings.push_back( "Could not estimate how much to widen the peak uncertainties"
+                                     " from the data; using them as they are." );
+    else if( auto_stat_multiple >= 24.9 ) //i.e. it ran into estimate_stat_uncert_multiple's cap
+      solution.m_warnings.push_back( "The peaks disagree with any achievable relative efficiency"
+                " curve so badly that the estimated uncertainty widening hit its limit - treat this"
+                " fit, and its uncertainties, with suspicion." );
+  }//if( input.auto_estimate_add_uncert )
+
 #if( SCAN_AN_FOR_BEST_FIT )
-  const bool scan_an_for_best_fit = (eqn_form == RelActCalc::RelEffEqnForm::FramPhysicalModel 
+  const bool scan_an_for_best_fit = (eqn_form == RelActCalc::RelEffEqnForm::FramPhysicalModel
                                       && input.phys_model_self_atten
-                                      && input.phys_model_self_atten->fit_atomic_number );
+                                      && input.phys_model_self_atten->fit_atomic_number
+                                      && !input.skip_an_scan );
   if( scan_an_for_best_fit )
   {
     SpecUtilsAsync::ThreadPool threadpool;
@@ -4655,16 +5228,39 @@ RelEffSolution solve_relative_efficiency( const RelEffInput &input_orig )
     double best_chi2 = std::numeric_limits<double>::max();
     double best_an = 0.0, best_ad = 0.0;
     
-    const auto do_work = [&input, &best_chi2, &best_an, &best_ad, &best_chi2_mutex]( const double an ){
+    // Run serial when the per-solve thread budget is 1 (e.g. concurrent GA
+    // solves) so we don't stack a thread-pool on top of the outer parallelism
+    // and exhaust the OS thread limit.
+    const bool multithread = (RelActCalc::max_solve_threads() > 1);
+
+    const auto do_work = [&input, &best_chi2, &best_an, &best_ad, &best_chi2_mutex](
+                                        const double an, const double start_ad_gcm2 ){
       RelEffInput new_input = input;
       auto new_self_atten = std::make_shared<RelActCalc::PhysicalModelShieldInput>(*input.phys_model_self_atten);
       new_self_atten->fit_atomic_number = false;
       new_self_atten->atomic_number = an;
+      if( (start_ad_gcm2 > 0.0) && new_self_atten->fit_areal_density )
+      {
+        // Only use the multi-start AD if it is inside the callers allowed fit range (Ceres
+        //  requires the initial value within bounds).
+        double lower_ad = new_self_atten->lower_fit_areal_density / PhysicalUnits::g_per_cm2;
+        double upper_ad = new_self_atten->upper_fit_areal_density / PhysicalUnits::g_per_cm2;
+        if( (lower_ad == 0.0) && (upper_ad == 0.0) )
+          upper_ad = RelActCalc::PhysicalModelShieldInput::sm_upper_allowed_areal_density_in_g_per_cm2;
+        if( (start_ad_gcm2 >= lower_ad) && (start_ad_gcm2 <= upper_ad) )
+          new_self_atten->areal_density = start_ad_gcm2 * PhysicalUnits::g_per_cm2;
+      }
       new_input.phys_model_self_atten = new_self_atten;
+      new_input.point_estimate_only = true; //scan only reads m_chi2 and the fitted AD - skip covariance work
+      new_input.profile_targets.clear(); //only the final solve profiles
+      // The peaks already carry any auto-estimated additional uncertainty (it is applied before
+      //  this scan runs); re-estimating it per scan point would both cost several solves each and
+      //  make the scan compare chi2 values computed with different weights.
+      new_input.auto_estimate_add_uncert = false;
       RelEffSolution solution = solve_relative_efficiency( new_input );
-      
+
       std::lock_guard<std::mutex> lock(best_chi2_mutex);
-      
+
       if( (solution.m_status==ManualSolutionStatus::Success) && (solution.m_chi2 < best_chi2) )
       {
         best_chi2 = solution.m_chi2;
@@ -4674,29 +5270,57 @@ RelEffSolution solve_relative_efficiency( const RelEffInput &input_orig )
       }
     };//do_work
 
+    const auto dispatch = [&threadpool, &do_work, multithread]( const double an, const double start_ad ){
+      if( multithread )
+        threadpool.post( [&do_work, an, start_ad](){ do_work(an, start_ad); } );
+      else
+        do_work( an, start_ad );
+    };//dispatch
+
     double an_step = 5.0;
     double min_an = input.phys_model_self_atten->lower_fit_atomic_number;
     double max_an = input.phys_model_self_atten->upper_fit_atomic_number;
-    
+
+    // A (0,0) fit range means "use the default range" - the same convention the bounds-setting
+    //  lambda applies; without this the scan would degenerate to the single point AN = 0.
+    if( (min_an == 0.0) && (max_an == 0.0) )
+    {
+      min_an = 1.0;
+      max_an = 98.0;
+    }
+
+    // AD is the other known local-minimum axis, so the coarse pass can additionally be
+    //  multi-started over areal-density decades (add e.g. 0.5, 5.0, 50.0 below).  Measured on
+    //  the spec184 problem with a fit-AN self attenuator (20260816): the decade multi-start
+    //  tripled the scan cost (3.7 -> 11.1 CPU-seconds) and reached the identical chi2 and
+    //  enrichment, so only the caller's own starting AD is used until a problem shows a benefit.
+    //  (A start of 0 keeps the caller's input AD.)
+    const double coarse_start_ads[] = { 0.0 }; //g/cm2
     for( double an = min_an; an <= max_an; an += an_step )
-      threadpool.post( [&do_work, an](){ do_work(an); } );
+    {
+      for( const double start_ad : coarse_start_ads )
+        dispatch( an, start_ad );
+    }
     threadpool.join();
 
     if( best_chi2 != std::numeric_limits<double>::max() )
     {
-      cout << "Initial best AN = " << best_an << " AD = " << best_ad << endl;
+      if( debug_printout() )
+        cout << "Initial best AN = " << best_an << " AD = " << best_ad << endl;
+      const double refine_start_ad = best_ad;
       best_chi2 = std::numeric_limits<double>::max();
       min_an = std::max( min_an, best_an - an_step );
       max_an = std::min( max_an, best_an + an_step );
       an_step = 1.0;
       for( double an = min_an; an <= max_an; an += an_step )
-        threadpool.post( [&do_work, an](){ do_work(an); } );
+        dispatch( an, refine_start_ad );
       threadpool.join();
     }
     
     if( best_chi2 != std::numeric_limits<double>::max() )
     {
-      cout << "Final best AN = " << best_an << " AD = " << best_ad << endl;
+      if( debug_printout() )
+        cout << "Final best AN = " << best_an << " AD = " << best_ad << endl;
       auto new_self_atten = std::make_shared<RelActCalc::PhysicalModelShieldInput>(*input.phys_model_self_atten);
       //new_self_atten->fit_atomic_number = input.use_ceres_to_fit_eqn ? false : true;
       new_self_atten->atomic_number = best_an;
@@ -4718,11 +5342,53 @@ RelEffSolution solve_relative_efficiency( const RelEffInput &input_orig )
       if( !input.phys_model_detector || !input.phys_model_detector->isValid() )
         throw runtime_error( "You must specify a detector for the Physical Model." );
       
-      // TODO: instead look at number of nuclides, and number of fit parameters, and use that to decide
-      //       if we are okay - because maybe we want to use a single peak to get a curve, but not
-      //       actually fit anything
-      if( peak_infos.size() < 2 )
-        throw runtime_error( "You must specify at least two peaks for the Physical Model." );
+      // Count the number of parameters being fit to ensure we have enough peaks
+      // Count unique nuclides in peaks
+      std::set<std::string> unique_nuclides;
+      for( const GenericPeakInfo &peak : peak_infos )
+      {
+        for( const GenericLineInfo &line : peak.m_source_gammas )
+          unique_nuclides.insert( line.m_isotope );
+      }
+
+      size_t num_fit_parameters = unique_nuclides.size();
+
+      // Count self-attenuation parameters
+      if( input.phys_model_self_atten )
+      {
+        if( input.phys_model_self_atten->fit_areal_density )
+          num_fit_parameters += 1; // atomic number
+        if( !input.phys_model_self_atten->material && input.phys_model_self_atten->fit_atomic_number )
+          num_fit_parameters += 1; 
+      }
+
+      // Count external attenuation parameters
+      for( const std::shared_ptr<const RelActCalc::PhysicalModelShieldInput> &ext_atten : input.phys_model_external_attens )
+      {
+        if( ext_atten )
+        {
+          if( ext_atten->fit_areal_density )
+            num_fit_parameters += 1; // atomic number
+          if( !ext_atten->material && ext_atten->fit_atomic_number )
+            num_fit_parameters += 1;
+        }
+      }
+
+      // Count Hoerl equation parameters (b and c)
+      if( input.phys_model_use_hoerl )
+        num_fit_parameters += 2;
+
+      // Ensure we have at least as many peaks as parameters being fit
+      if( peak_infos.size() < num_fit_parameters )
+      {
+        string msg = "You must specify at least " + std::to_string(num_fit_parameters) + " peak"
+          + string(num_fit_parameters > 1 ? "s" : "")
+          + " for the Physical Model (currently have " + std::to_string(peak_infos.size())
+          + "), since you are fitting " + std::to_string(num_fit_parameters) + " parameter"
+          + string(num_fit_parameters > 1 ? "s" : "")
+          + ".";
+        throw runtime_error( msg );
+      }
 
       if( !input.use_ceres_to_fit_eqn )
         throw logic_error( "You must specify to use Ceres to fit Rel. Eff. equation for the Physical Model." );
@@ -4768,6 +5434,21 @@ RelEffSolution solve_relative_efficiency( const RelEffInput &input_orig )
   const size_t num_peaks = cost_functor->m_input.peaks.size();
   const size_t num_nuclides = cost_functor->m_isotopes.size();
   const size_t num_parameters = cost_functor->num_parameters();
+
+  // The chi2 of the DATA channels alone, at the given parameters.  Everything that reports or
+  //  differences a chi2 goes through here, so an armed profile-likelihood penalty channel (see
+  //  RelEffInput::profile_targets) can never leak into a reported number: 2*Ceres' cost would
+  //  include it.  With the channel disarmed this equals 2*CeresUtils::cost_at_solution(...), to
+  //  rounding.
+  const auto peaks_only_chi2 = [cost_functor, num_peaks]( const vector<double> &pars ) -> double {
+    vector<double> residuals( cost_functor->number_residuals(), 0.0 );
+    cost_functor->eval( pars, residuals.data() );
+
+    double chi2 = 0.0;
+    for( size_t i = 0; i < num_peaks; ++i )
+      chi2 += residuals[i]*residuals[i];
+    return chi2;
+  };//peaks_only_chi2 lambda
 
   solution.m_activity_norms = cost_functor->m_rel_act_norms;
 
@@ -4822,10 +5503,30 @@ RelEffSolution solve_relative_efficiency( const RelEffInput &input_orig )
   
   ceres::Problem problem;
   
-  // TODO: investigate using a LossFunction - probably really need it
-  //       The Huber and Cauchy functions dont seem to help a  ton on a single problem; probably need to define our own, probably based on Huber
+  // Robust/outlier-tolerant fitting has been investigated repeatedly (most recently 20260816,
+  //  in the detail below) and is deliberately NOT adopted.  Earlier passes reached the same
+  //  conclusion from the other direction: the stock Huber and Cauchy losses change little on any
+  //  single problem, which the mechanism in (1) explains.  Do not re-open without new evidence.
+  //
+  //  1) A ceres::LossFunction cannot do it here.  Ceres applies the loss to the squared norm of a
+  //     whole RESIDUAL BLOCK, and this problem adds one block holding every peak, so rho() acts
+  //     on the total chi2 - a monotone transform of the cost, which leaves the minimum exactly
+  //     where it was.  Measured: HuberLoss(3.5) moved the enrichment by 1e-4 percentage points
+  //     (i.e., nothing), while perturbing the reported uncertainties.
+  //  2) Genuine per-peak robustification (Huber influence applied to each residual inside the
+  //     cost functor, so peaks past N sigma contribute linearly) was implemented and measured at
+  //     N = 4, 3, 2, and 1.5 sigma.  It moved the enrichment by at most 0.08 percentage points -
+  //     and slightly AWAY from the reference value - while shrinking the reported uncertainties,
+  //     which is the wrong direction: those outlying peaks reflect real peak-fit/model error that
+  //     belongs in the error budget.
+  //
+  //  Spectra used: `manual_rel_eff/spec184_235U_12.9543.n42` (IAEA IDB reference spectrum,
+  //  12.9543 wt% U235, HPGe, 13.2M counts / 693 s live time, 24 fit peaks spanning 72-1001 keV),
+  //  fit both with the Physical Model and with an empirical LnX order-4 curve.  In both cases the
+  //  chi2 excess comes from a handful of individually mis-fit peaks; that is handled where it
+  //  belongs - in the uncertainty scale (see the outlier-insensitive `m_cov_scale` below) and by
+  //  telling the user which peaks to re-fit - rather than by down-weighting data in the fit.
   ceres::LossFunction *lossfcn = nullptr;
-  //ceres::LossFunction *lossfcn = new ceres::HuberLoss(3.5);
   //ceres::LossFunction *lossfcn = new ceres::CauchyLoss(1.0);
 
   problem.AddResidualBlock( cost_function, lossfcn, pars );
@@ -4895,9 +5596,19 @@ RelEffSolution solve_relative_efficiency( const RelEffInput &input_orig )
       {
         if( constraint.m_nuclide == cost_functor->m_isotopes[i] )
         {
-          assert( std::find( begin(constant_parameters), end(constant_parameters), i ) == end(constant_parameters) );
-          constant_parameters.push_back( i );
-          pars[i] = -1.0; //so we can assert on this later to make sure things are reasonable
+          // Fixed constraints decode to their pinned fraction, so the slot is constant - EXCEPT
+          //  when it is an all-constrained elements carrier, which holds the element scale (a
+          //  live parameter; see #ManualMassFracBlock) - configured in the bounds loop below.
+          bool is_all_const_carrier = false;
+          for( const auto &block : cost_functor->m_mass_frac_blocks )
+            is_all_const_carrier |= (block.spec.all_constrained && (block.carrier_index == static_cast<size_t>(i)));
+
+          if( !is_all_const_carrier )
+          {
+            assert( std::find( begin(constant_parameters), end(constant_parameters), i ) == end(constant_parameters) );
+            constant_parameters.push_back( i );
+            pars[i] = -1.0; //so we can assert on this later to make sure things are reasonable
+          }
           break;
         }
       }//for( int i = 0; i < static_cast<int>(num_nuclides); ++i )
@@ -4908,11 +5619,8 @@ RelEffSolution solve_relative_efficiency( const RelEffInput &input_orig )
   }//for( const ManualMassFractionConstraint &constraint : input.mass_fraction_constraints )
 #endif // USE_REL_ACT_MANUAL_MASS_FRACTION_CONSTRAINT
   
-  if( !constant_parameters.empty() )
-  {
-    ceres::Manifold *subset_manifold = new ceres::SubsetManifold( static_cast<int>(num_parameters), constant_parameters );
-    problem.SetManifold( pars, subset_manifold ); //Looks like it takes ownership of subset_manifold
-  }
+  // Note: the SubsetManifold holding `constant_parameters` fixed is created below, after the
+  //  Ceres-fit empirical-form coefficient seeding, which adds a gauge-pinned coefficient.
 
   // Set a lower bound on relative activities to be 0, unless it is constrained
   for( size_t i = 0; i < num_nuclides; ++i )
@@ -4925,8 +5633,24 @@ RelEffSolution solve_relative_efficiency( const RelEffInput &input_orig )
     }
 
 #if( USE_REL_ACT_MANUAL_MASS_FRACTION_CONSTRAINT )
+    // An all-constrained elements carrier holds the element total-rel-mass scale: start 1.0,
+    //  bounded below by 0, no upper bound (regardless of whether its own constraint is fixed).
+    for( const auto &block : cost_functor->m_mass_frac_blocks )
+    {
+      if( block.spec.all_constrained && (block.carrier_index == i) )
+      {
+        pars[i] = 1.0;
+        is_mass_frac_constrained = true;
+        problem.SetParameterLowerBound( pars, static_cast<int>(i), 0.0 );
+        break;
+      }
+    }//for( const auto &block : cost_functor->m_mass_frac_blocks )
+
     for( const auto &constraint : input.mass_fraction_constraints )
     {
+      if( is_mass_frac_constrained )
+        break;
+
       if( constraint.m_nuclide == cost_functor->m_isotopes[i] )
       {
         if( constraint.m_mass_fraction_lower == constraint.m_mass_fraction_upper )
@@ -4934,6 +5658,8 @@ RelEffSolution solve_relative_efficiency( const RelEffInput &input_orig )
           is_fixed = true;
         }else
         {
+          // A sigma-block `t` (carrier) or `g_k` (distribution) value - box [0.5, 1.5], start at
+          //  the midpoint (t = g = 0.5).
           pars[i] = 1.0;
           is_mass_frac_constrained = true;
           problem.SetParameterLowerBound( pars, static_cast<int>(i), 0.5 );
@@ -4953,7 +5679,9 @@ RelEffSolution solve_relative_efficiency( const RelEffInput &input_orig )
   if( eqn_form == RelActCalc::RelEffEqnForm::FramPhysicalModel )
   {
     const auto set_bounds = [&problem, num_nuclides, pars]( const shared_ptr<const RelActCalc::PhysicalModelShieldInput> &opt, size_t &index ){
-      if( !opt || (!opt->material && ((opt->atomic_number < 0.999) || (opt->atomic_number > 98.001))) )
+      // Note: the previous inline predicate here skipped a fit-AN shield whose atomic_number
+      //  was 0 (valid per check_valid), mis-aligning every subsequent parameter bound.
+      if( !shield_is_present(opt) )
         return;
 
       if( opt->fit_atomic_number )
@@ -5025,6 +5753,25 @@ RelEffSolution solve_relative_efficiency( const RelEffInput &input_orig )
       assert( parameters.size() == (cost_functor->m_isotopes.size() + eqn_order + 1) );
       for( size_t i = 0; i < (eqn_order + 1); ++i )
         parameters[num_nuclides + i] = fit_pars[i];
+
+      // The counts-space residuals are exactly invariant under scaling all activities by k while
+      //  dividing the curve by k (LnX: all coefficients divided by k; exponential forms:
+      //  c0 -> c0 - ln(k)), leaving the Jacobian rank-deficient by one - and the unweighted
+      //  residual variant is actively driven toward k -> infinity.  Pin the gauge by holding one
+      //  coefficient at its LLS-seeded value; after the solve the reported activities and
+      //  coefficients are re-expressed in the LLS-mode convention (average measured rel. eff.
+      //  == 1; see `average_measured_rel_eff`), so both fit methods agree in values and
+      //  uncertainties.
+      size_t held_coef_index = 0; // exponential forms: only c0 is on the scale orbit
+      if( eqn_form == RelActCalc::RelEffEqnForm::LnX )
+      {
+        // For LnX the orbit scales ALL coefficients, so hold the largest-magnitude one.  (If
+        //  every seeded coefficient were zero the data are degenerate and the solve fails anyway.)
+        for( size_t i = 0; i < (eqn_order + 1); ++i )
+          if( fabs(parameters[num_nuclides + i]) > fabs(parameters[num_nuclides + held_coef_index]) )
+            held_coef_index = i;
+      }
+      constant_parameters.push_back( static_cast<int>(num_nuclides + held_coef_index) );
     }catch( std::exception &e )
     {
       solution.m_status = ManualSolutionStatus::ErrorInitializing;
@@ -5033,15 +5780,24 @@ RelEffSolution solve_relative_efficiency( const RelEffInput &input_orig )
     }
   }//if( eqn_form == RelActCalc::RelEffEqnForm::FramPhysicalModel ) / else if( input.use_ceres_to_fit_eqn )
 
+  if( !constant_parameters.empty() )
+  {
+    ceres::Manifold *subset_manifold = new ceres::SubsetManifold( static_cast<int>(num_parameters), constant_parameters );
+    problem.SetManifold( pars, subset_manifold ); //Looks like it takes ownership of subset_manifold
+  }
+
   // Okay - we've set our problem up
   ceres::Solver::Options ceres_options;
   ceres_options.minimizer_type = ceres::TRUST_REGION; //ceres::LINE_SEARCH
   ceres_options.trust_region_strategy_type = ceres::LEVENBERG_MARQUARDT; //ceres::DOGLEG
   ceres_options.linear_solver_type = ceres::DENSE_QR;
-  ceres_options.logging_type = ceres::PER_MINIMIZER_ITERATION; //ceres::SILENT;
-  ceres_options.minimizer_progress_to_stdout = true; //false; //true;
+  ceres_options.logging_type = debug_printout() ? ceres::PER_MINIMIZER_ITERATION : ceres::SILENT;
+  ceres_options.minimizer_progress_to_stdout = debug_printout();
   ceres_options.max_num_iterations = 1000;
-  ceres_options.max_solver_time_in_seconds = 60.0;
+  // Wall-clock cap is a pathological-case backstop only; the deterministic terminator is
+  //  max_num_iterations.  A cap that trips during a normal solve stops after a load-dependent
+  //  iteration count => run-to-run nondeterminism, so keep it large.  [determinism fix 2026-07-19]
+  ceres_options.max_solver_time_in_seconds = 1200.0;
   //ceres_options.min_trust_region_radius = 1e-10;
   
   ceres_options.use_nonmonotonic_steps = true;
@@ -5053,11 +5809,13 @@ RelEffSolution solve_relative_efficiency( const RelEffInput &input_orig )
   //double function_tolerance = 1e-6;
   //int max_num_consecutive_invalid_steps = 5;
   
-  // Setting ceres_options.num_threads >1 doesnt seem to do much (any?) good
-  ceres_options.num_threads = std::thread::hardware_concurrency();
-  assert( ceres_options.num_threads );
-  if( !ceres_options.num_threads )
-    ceres_options.num_threads = 4;
+  // The problem is a single residual block (see AddResidualBlock above) solved
+  // with DENSE_QR.  Ceres only parallelizes evaluation across residual blocks
+  // (there is one) and DENSE_QR is not threaded, so num_threads>1 has nothing to
+  // do here.  Forcing 1 also keeps concurrent solves (e.g. the peak-fit GA) from
+  // each spinning up a hardware_concurrency-sized Ceres pool and exhausting the
+  // OS thread limit (pthread_create -> EAGAIN, "Resource temporarily unavailable").
+  ceres_options.num_threads = 1;
   
   //cout << "Starting parameter values: {";
   //for( size_t i = 0; i < num_parameters; ++i )
@@ -5069,7 +5827,7 @@ RelEffSolution solve_relative_efficiency( const RelEffInput &input_orig )
   try
   {
     ceres::Solve(ceres_options, &problem, &summary);
-    
+
     solution.m_num_function_eval_solution = static_cast<int>( cost_functor->m_ncalls );
     
     switch( summary.termination_type )
@@ -5097,116 +5855,345 @@ RelEffSolution solve_relative_efficiency( const RelEffInput &input_orig )
   }//try / catch to fit the solution
   
   
-  std::cout << summary.BriefReport() << "\n";
-  //std::cout << summary.FullReport() << "\n";
-  const auto nmicro = std::chrono::duration<double, std::micro>(std::chrono::high_resolution_clock::now() - start_time).count();
-  cout << "Took " << solution.m_num_function_eval_solution << " calls and " << setprecision(6) << nmicro << " us to solve." << endl;
-  cout << "Final parameter values: {";
-  for( size_t i = 0; i < num_parameters; ++i )
-    cout << (i ? ", " : "") << parameters[i];
-  cout << "}\n";
-  cout << "Chi2=" << summary.final_cost << " (from initial value " << summary.initial_cost << ")\n\n";
-  
+  if( debug_printout() )
+  {
+    std::cout << summary.BriefReport() << "\n";
+    //std::cout << summary.FullReport() << "\n";
+    const auto nmicro = std::chrono::duration<double, std::micro>(std::chrono::high_resolution_clock::now() - start_time).count();
+    cout << "Took " << solution.m_num_function_eval_solution << " calls and " << setprecision(6) << nmicro << " us to solve." << endl;
+    cout << "Final parameter values: {";
+    for( size_t i = 0; i < num_parameters; ++i )
+      cout << (i ? ", " : "") << parameters[i];
+    cout << "}\n";
+    cout << "Chi2=" << 2.0*CeresUtils::cost_at_solution( summary ) << " (from initial value " << 2.0*summary.initial_cost << ")\n\n";
+  }//if( debug_printout() )
+
 
   solution.m_fit_parameters = parameters;
 
+  // Chi2 under the weights actually minimized (i.e., including any
+  //  GenericPeakInfo::m_base_rel_eff_uncert).  Note the gauge pin for Ceres-fit empirical forms
+  //  is a constant parameter, not an extra residual, so the data channels are the whole cost
+  //  here; `peaks_only_chi2` (2x Ceres' cost at the solution on this path, to rounding) is used
+  //  so this and the profile scan's chi2 values are produced by the identical expression.
+  solution.m_chi2_fit_weights = peaks_only_chi2( parameters );
+#if( !USE_RESIDUAL_TO_BREAK_DEGENERACY && !defined(NDEBUG) )
+  // Check that `m_chi2_fit_weights` is the objective Ceres minimized, at the parameters it returned:
+  //  1) Every residual Ceres minimizes is a peak (e.g., a profile penalty channel is disarmed): the
+  //     full residual vector and `peaks_only_chi2`, both from the `double` evaluation, agree exactly.
+  //  2) `parameters` is the best accepted iterate (`CeresUtils::cost_at_solution`, not
+  //     `summary.final_cost`, which can describe a rejected trial step): Ceres takes each accepted
+  //     iterate's cost from its Jacobian evaluation - the `ceres::Jet` instantiation of the functor -
+  //     so compare with that same evaluation here, which `Problem::Evaluate` gives when asked for the
+  //     gradient.  The `double` and `ceres::Jet` instantiations compute the same chi2 with different
+  //     rounding (e.g., Eigen's SVD in the LLS fit of the curve is vectorized for `double`, scalar for
+  //     Jets), and an ill-conditioned LLS fit amplifies that: on a near-degenerate input (a peak
+  //     attributed to a line of yield 1E-9) they differed by 1E-6 relative, and by 10x on a fit
+  //     where chi2 ~ 1E-6 - so the two must not be compared with each other at a tight tolerance.
+  {
+    vector<double> all_residuals( cost_functor->number_residuals(), 0.0 );
+    cost_functor->eval( parameters, all_residuals.data() );
+    double all_chi2 = 0.0;
+    for( const double r : all_residuals )
+      all_chi2 += r*r;
+    assert( fabs(all_chi2 - solution.m_chi2_fit_weights) <= 1.0E-12*(std::max)(1.0, all_chi2) );
+
+    double jet_cost = 0.0;
+    vector<double> gradient;
+    if( problem.Evaluate( ceres::Problem::EvaluateOptions(), &jet_cost, nullptr, &gradient, nullptr ) )
+    {
+      const double ceres_cost = CeresUtils::cost_at_solution( summary );
+      assert( fabs(jet_cost - ceres_cost) <= 1.0E-9*(std::max)(1.0E-300, fabs(ceres_cost)) );
+    }
+  }
+#endif
+
+  // Count the effective number of fitted parameters once, from the same bookkeeping the solver
+  //  used: `constant_parameters` holds act-ratio controlled and fixed mass-fraction slots,
+  //  non-fit shield parameters, and (for Ceres-fit empirical forms) the gauge-pinned
+  //  coefficient.  In the LLS fit mode the (eqn_order + 1) curve coefficients are profiled by
+  //  the inner LLS fit, with one combination fixed by the average-measured-rel-eff
+  //  normalization convention, so they add a further (eqn_order + 1) - 1 effective parameters.
+  //  The residual count deliberately does NOT enter here: `number_residuals()` may include
+  //  channels that are not data (the profile-likelihood penalty channel), and the DOF of the fit
+  //  is set by the peaks.
+  {
+    size_t num_effective_pars = num_parameters - constant_parameters.size();
+    if( (eqn_form != RelActCalc::RelEffEqnForm::FramPhysicalModel) && !input.use_ceres_to_fit_eqn )
+      num_effective_pars += eqn_order;  // == (eqn_order + 1) - 1
+    assert( cost_functor->m_input.peaks.size() == num_peaks );
+    solution.m_dof = static_cast<int>( num_peaks ) - static_cast<int>( num_effective_pars );
+  }
+
+  // For the Ceres-fit empirical forms, results are reported in the LLS-mode gauge (average
+  //  measured rel. eff. == 1): activities are multiplied by m(x), and the curve coefficients
+  //  compensated, below.  m(x)*A_i(x) is exactly invariant along the scale orbit, so the
+  //  derived rel-act covariance is well-defined and directly comparable between fit methods.
+  bool gauge_normalize = (eqn_form != RelActCalc::RelEffEqnForm::FramPhysicalModel)
+                         && input.use_ceres_to_fit_eqn;
+  double gauge_mult = 1.0;
+  if( gauge_normalize )
+  {
+    bool any_peak_floored = false;
+    gauge_mult = cost_functor->average_measured_rel_eff( parameters, &any_peak_floored );
+
+    // `any_peak_floored` matters as much as the finiteness test: a nuclide fitted to zero activity
+    //  that owns a peak makes that peak's term ~1e6 instead of infinite, so the average comes back
+    //  finite and would silently scale every reported activity by ~1e5.
+    if( any_peak_floored || (gauge_mult <= 0.0) || isnan(gauge_mult) || isinf(gauge_mult) )
+    {
+      //shouldnt happen; leave results in the solver gauge if it somehow does
+      gauge_mult = 1.0;
+      gauge_normalize = false;
+      if( any_peak_floored )
+        solution.m_warnings.push_back( "At least one peak has no fitted source activity left to"
+              " explain it, so the relative activities are reported in the solver's own"
+              " normalization rather than the usual one; compare ratios, not absolute values." );
+    }
+  }
+
+  // Whatever was decided above is what "reported activity" means from here on - including for a
+  //  ProfileTarget::Type::RelativeActivity scan.
+  cost_functor->set_gauge_normalizes_activities( gauge_normalize );
+
   try
   {
-    ceres::Covariance::Options cov_options;
-    //cov_options.algorithm_type = ceres::CovarianceAlgorithmType::SPARSE_QR; //faster, but not capable of computing the covariance if the Jacobian is rank deficient.
-    cov_options.algorithm_type = ceres::CovarianceAlgorithmType::DENSE_SVD;
-    cov_options.null_space_rank = -1;
-    cov_options.num_threads = ceres_options.num_threads;
-    
     vector<double> uncertainties( num_nuclides, 0.0 ), uncerts_squared( num_nuclides, 0.0 );
-    
-    ceres::Covariance covariance(cov_options);
-    vector<const double*> parameter_blocks;
-    vector<pair<const double*, const double*> > covariance_blocks;
 
-    parameter_blocks.push_back( pars );
-    covariance_blocks.push_back( {pars, pars} );
-    
-    solution.m_nonlin_covariance.clear();
-    if( !covariance.Compute(covariance_blocks, &problem) )
+    // Jacobian of every residual at the solution (row-major): the covariance below uses all of
+    //  them, and its peak rows are kept as `m_nonlin_jacobian`.
+    const size_t num_residuals = cost_functor->number_residuals();
+    vector<double> jacobian;
+    if( !input.point_estimate_only )
     {
-      cerr << "Failed to compute final covariances!" << endl;
+      try
+      {
+        vector<double> residuals( num_residuals );
+        jacobian.resize( num_parameters * num_residuals );
+
+        const double * const parameters_ptr = parameters.data();
+        double *jacobians_ptr = jacobian.data();  //We only have a single paramater block; the pointer passed into Ceres expects first index to index into parameter block
+
+        const bool success = cost_function->Evaluate( &parameters_ptr, residuals.data(), &jacobians_ptr );
+        if( !success )
+          throw std::runtime_error( "Failed to evaluate the cost function." );
+
+        // Keep only the peak rows, so the k-index stays the peak index no matter which extra
+        //  channels the functor carries (profile-likelihood penalty, degeneracy pin).
+        solution.m_nonlin_jacobian.resize( num_peaks, vector<double>(num_parameters, 0.0) );
+        for( size_t k = 0; k < num_peaks; ++k )
+        {
+          for( size_t i = 0; i < num_parameters; ++i )
+            solution.m_nonlin_jacobian[k][i] = jacobian[k*num_parameters + i];
+        }
+      }catch( const std::exception &e )
+      {
+        jacobian.clear();
+        solution.m_nonlin_jacobian.clear();
+        cerr << "Failed to compute final Jacobian! - " << e.what() << endl;
+        solution.m_warnings.push_back( "Failed to compute Jacobian: " + string(e.what()) );
+      }//try / catch to compute Jacobian
+    }//if( !input.point_estimate_only )
+
+    // Drop near-null directions (sigma_i/sigma_max < 1e-6, on the column-equilibrated Jacobian -
+    //  see `equilibrated_covariance`) from the covariance instead of letting their ~1/sigma^2
+    //  variances blow up the reported uncertainties; these are the structurally near-degenerate
+    //  directions (e.g., self-AD vs ext-AD vs Hoerl tilt in the physical model).
+    size_t num_degenerate_dirs = 0;
+
+    solution.m_nonlin_covariance.clear();
+    if( !input.point_estimate_only && !jacobian.empty() )
+    {
+      try
+      {
+        num_degenerate_dirs = equilibrated_covariance( jacobian, num_residuals, num_parameters,
+                                                       constant_parameters, 1.0E-6,
+                                                       solution.m_nonlin_covariance );
+      }catch( const std::exception &e )
+      {
+        cerr << "Failed to compute final covariances! - " << e.what() << endl;
+        solution.m_nonlin_covariance.clear();
+      }
+    }//if( !input.point_estimate_only && !jacobian.empty() )
+
+    if( input.point_estimate_only )
+    {
+      // Skip all covariance work: derived uncertainties carry their "not available" sentinels
+      //  (empty matrices, -1 uncertainties), but point estimates, chi2, DOF, and the shield fit
+      //  values below are still produced.  Used by the AN scan and profile-likelihood sub-solves.
+    }else if( solution.m_nonlin_covariance.empty() )
+    {
       solution.m_warnings.push_back( "Failed to compute final covariances." );
     }else
     {
-      // row-major order: the elements of the first row are consecutively given, followed by second
-      //                  row contents, etc
-      vector<double> row_major_covariance( num_parameters * num_parameters );
-      
-      const bool success = covariance.GetCovarianceMatrix( parameter_blocks, row_major_covariance.data() );
-      assert( success );
-      if( !success )
-        throw runtime_error( "Failed to get covariance matrix - maybe didnt add all covariance blocks?" );
-      
-      solution.m_nonlin_covariance.resize( num_parameters, vector<double>(num_parameters,0.0) );
-      for( size_t row = 0; row < num_parameters; ++row )
+      // Inflate the covariance when the data scatter about the model exceeds the assumed
+      //  uncertainties (the classic "variance of unit weight" / Birge rescale): the raw
+      //  covariance then systematically understates the parameter uncertainties.  Never shrink
+      //  (a scale below 1 is clamped away), and skip it entirely for unweighted fits.
+      //
+      //  We deliberately do NOT use the usual chi2/dof for the scale.  In this problem the
+      //  excess is usually NOT a uniform underestimate of the peak uncertainties - it is a
+      //  handful of individually mis-fit peaks (wrong continuum type, insufficient skew, an
+      //  unmodeled interference).  Those land many sigma off when the peak is high-statistics,
+      //  yet barely move the enrichment; using the mean of the squared pulls would let them
+      //  inflate EVERY reported uncertainty.  Measured on the spec184 problem 20260816: with a
+      //  LnX order-4 fit the median |pull| is 0.93 (i.e. the typical peak fits fine) while the
+      //  top 3 of 24 peaks carry 55% of the chi2 - chi2/dof = 6.1 would inflate sigmas by 2.5x,
+      //  where the robust estimator below gives 1.7x.  When the excess really is broad, the two
+      //  agree: the same spectrum's physical-model fit gives 2.12x (mean) vs 2.06x (robust).
+      //
+      //  The robust estimator is the median of the squared pulls, scaled by the median of a
+      //  chi2(1) variate (0.4549) so it equals 1 for well-behaved data, and by n/dof to undo
+      //  the variance the fit itself removes from the residuals (average leverage; makes the
+      //  estimator unbiased in the no-outlier Gaussian case).
+      //  \sa RelActCalcAuto::RelActAutoSolution::m_cov_scale, which uses the chi2/dof form.
       {
-        for( size_t col = 0; col < num_parameters; ++col )
-          solution.m_nonlin_covariance[row][col] = row_major_covariance[row*num_parameters + col];
-      }//for( size_t row = 0; row < num_nuclides; ++row )
+        bool any_unweighted = false;
+        for( const GenericPeakInfo &peak : cost_functor->m_input.peaks )
+          any_unweighted |= (peak.m_base_rel_eff_uncert < -1.0E-9);
 
-      // If we had any mass-constrained sources, that were not fixed values, we need to convert the
-      //  covariance matrix from the paramter that goes between 0.5 and 1.5, to relative activity,
-      //  since this is what we will expect from the covariance matrix
-      for( const MassFractionConstraint &mass_constraint : input.mass_fraction_constraints )
+        solution.m_cov_scale = 1.0;
+
+        if( (solution.m_dof > 0) && !any_unweighted && input.widen_uncerts_for_scatter )
+        {
+          // Peak channels only - a profile-likelihood penalty channel, or the
+          //  USE_RESIDUAL_TO_BREAK_DEGENERACY normalization channel, is not data and would drag
+          //  the median of the squared pulls.
+          const size_t num_resids = num_peaks;
+          vector<double> residuals( cost_functor->number_residuals(), 0.0 );
+          cost_functor->eval( parameters, residuals.data() );
+
+          vector<double> sq_pulls( num_resids );
+          for( size_t i = 0; i < num_resids; ++i )
+            sq_pulls[i] = residuals[i]*residuals[i];
+
+          vector<double> sorted_sq = sq_pulls;
+          std::sort( begin(sorted_sq), end(sorted_sq) );
+          const double median_sq = (num_resids % 2)
+                  ? sorted_sq[num_resids/2]
+                  : 0.5*(sorted_sq[num_resids/2 - 1] + sorted_sq[num_resids/2]);
+
+          const double chi2_1_median = 0.4549364; //median of a chi-squared(1) distribution
+          const double leverage_corr = static_cast<double>(num_resids) / solution.m_dof;
+          solution.m_cov_scale = (std::max)( 1.0, median_sq * leverage_corr / chi2_1_median );
+
+          // Point at the peaks driving the misfit - the actionable cure is re-fitting those
+          //  peaks, not accepting a wider error bar.
+          vector<pair<double,double>> abs_pull_and_energy; //|pull|, energy
+          for( size_t i = 0; (i < num_resids) && (i < cost_functor->m_input.peaks.size()); ++i )
+            abs_pull_and_energy.emplace_back( fabs(residuals[i]),
+                                              cost_functor->m_input.peaks[i].m_energy );
+          std::sort( begin(abs_pull_and_energy), end(abs_pull_and_energy),
+                     []( const pair<double,double> &l, const pair<double,double> &r ){
+                       return l.first > r.first;
+                     } );
+
+          if( !abs_pull_and_energy.empty() && (abs_pull_and_energy[0].first > 3.0) )
+          {
+            string msg = "Some peaks are much further from the fit than their uncertainties allow:";
+            for( size_t i = 0; (i < 3) && (i < abs_pull_and_energy.size()); ++i )
+            {
+              if( abs_pull_and_energy[i].first <= 3.0 )
+                break;
+              msg += " " + SpecUtils::printCompact(abs_pull_and_energy[i].second, 5) + " keV ("
+                     + SpecUtils::printCompact(abs_pull_and_energy[i].first, 2) + "&sigma;)";
+            }
+            msg += ".  This usually indicates a peak-fit issue (continuum type, peak skew, or an"
+                   " unmodeled interference) rather than a source-composition effect - checking"
+                   " those peak fits is worthwhile.  Reported uncertainties use an"
+                   " outlier-insensitive estimate of the scatter, so a few such peaks do not"
+                   " inflate every uncertainty.";
+            solution.m_warnings.push_back( msg );
+          }//if( there are strongly deviating peaks )
+        }//if( we can estimate the scatter )
+
+        if( solution.m_cov_scale > 1.0 )
+        {
+          for( vector<double> &row : solution.m_nonlin_covariance )
+            for( double &val : row )
+              val *= solution.m_cov_scale;
+        }
+
+        if( solution.m_cov_scale > 2.25 ) // i.e., sigmas inflated by more than 1.5x
+          solution.m_warnings.push_back( "The scatter of the data about the fitted model exceeds"
+                " the statistical (plus any additional) uncertainties, in a way that is spread"
+                " across the peaks rather than confined to a few: reported uncertainties have"
+                " been inflated by " + SpecUtils::printCompact( std::sqrt(solution.m_cov_scale), 3 )
+                + "x (chi2/dof = "
+                + SpecUtils::printCompact( solution.m_chi2_fit_weights / solution.m_dof, 3 )
+                + " under the fit weights)." );
+      }
+
+      // Compute the full Jacobian of the reported relative activities with respect to the fit
+      //  parameters, d(RelAct_i)/d(par_j), by automatic differentiation, and from it the
+      //  relative-activity covariance C_relact = J * C * J^T.  Every derived uncertainty
+      //  (per-isotope sigmas, activity ratios, mass-fraction variations) is computed from this
+      //  one matrix, so activity norms, act-ratio constraint chains, and mass-fraction block
+      //  decodes (a constrained nuclides activity co-varying with the rest of its element) are
+      //  all consistently accounted for.  `m_nonlin_covariance` itself stays pristine in
+      //  parameter space.  Parameters held constant (SubsetManifold) have all-zero covariance
+      //  rows, so seeding them costs nothing.
+      if constexpr ( use_auto_diff )
       {
-        // Fixed - we dont need to worry about this
-        if( mass_constraint.m_mass_fraction_lower == mass_constraint.m_mass_fraction_upper )
-          continue;
+        solution.m_rel_act_jacobian.assign( num_nuclides, vector<double>(num_parameters, 0.0) );
 
-        const size_t par_index = cost_functor->iso_index( mass_constraint.m_nuclide );
-
-        if constexpr ( use_auto_diff )
+        for( size_t chunk_start = 0; chunk_start < num_parameters; chunk_start += auto_diff_stride )
         {
           vector<ceres::Jet<double,auto_diff_stride>> input_jets( begin(parameters), end(parameters) );
-          input_jets[par_index].v[0] = 1.0; //It doesnt matter which element of `v` we use to get the derivative, so we'll just use the first one.
-          ceres::Jet<double,auto_diff_stride> rel_act_jet = cost_functor->relative_activity(mass_constraint.m_nuclide, input_jets);
+          const size_t num_seed = std::min( num_parameters - chunk_start, static_cast<size_t>(auto_diff_stride) );
+          for( size_t k = 0; k < num_seed; ++k )
+            input_jets[chunk_start + k].v[k] = 1.0;
 
-          const double derivative = rel_act_jet.v[0];
-          for( size_t i = 0; i < solution.m_nonlin_covariance.size(); ++i )
+          // In the LLS-reporting gauge the reported activity is m(x)*A_i(x) (see
+          //  `gauge_normalize` above), so differentiate that product.
+          const ceres::Jet<double,auto_diff_stride> chunk_gauge = gauge_normalize
+                     ? cost_functor->average_measured_rel_eff( input_jets )
+                     : ceres::Jet<double,auto_diff_stride>( 1.0 );
+
+          for( size_t i = 0; i < num_nuclides; ++i )
           {
-            solution.m_nonlin_covariance[i][par_index] *= derivative;
-            solution.m_nonlin_covariance[par_index][i] *= derivative;
+            const ceres::Jet<double,auto_diff_stride> rel_act
+                     = chunk_gauge * cost_functor->relative_activity( cost_functor->m_isotopes[i], input_jets );
+            for( size_t k = 0; k < num_seed; ++k )
+              solution.m_rel_act_jacobian[i][chunk_start + k] = rel_act.v[k];
           }
-        }else
-        {
-          // dont expect to ever not use auto-diff, so wont worry about this case
-          static_assert( use_auto_diff, "Numeric diff not implemented for RelEffManual to convert covariance of mass-constrained nuclides" );
-        }
-      }//for( const MassFractionConstraint &mass_constraint : input.mass_fraction_constraints )
-    }//if( we failed to get covariance ) / else
-    
-    // Compute the Jacobian
-    try
-    {
-      const size_t num_residuals = cost_functor->number_residuals();
-      vector<double> residuals( num_residuals );
-      vector<double> jacobian( num_parameters * num_residuals ); 
+        }//for( loop over stride-sized chunks of parameters )
 
-      const double * const parameters_ptr = parameters.data();
-      double * const residuals_ptr = &(residuals[0]);
-      double * jacobians_ptr = &(jacobian[0]);  //We only have a single paramater block; the pointer passed into Ceres expects first index to index into parameter block
+        // C_relact = J * C * J^T  (problem sizes are tiny, so plain loops are fine)
+        vector<vector<double>> jac_cov( num_nuclides, vector<double>(num_parameters, 0.0) );
+        for( size_t i = 0; i < num_nuclides; ++i )
+          for( size_t l = 0; l < num_parameters; ++l )
+            for( size_t k = 0; k < num_parameters; ++k )
+              jac_cov[i][k] += solution.m_rel_act_jacobian[i][l] * solution.m_nonlin_covariance[l][k];
 
-      const bool success = cost_function->Evaluate( &parameters_ptr, residuals_ptr, &jacobians_ptr );
-      if( !success )
-        throw std::runtime_error( "Failed to evaluate the cost function." );
-
-      solution.m_nonlin_jacobian.resize( num_residuals, vector<double>(num_parameters, 0.0) );
-      for( size_t k = 0; k < num_residuals; ++k )
+        solution.m_rel_act_covariance.assign( num_nuclides, vector<double>(num_nuclides, 0.0) );
+        for( size_t i = 0; i < num_nuclides; ++i )
+          for( size_t j = 0; j < num_nuclides; ++j )
+            for( size_t k = 0; k < num_parameters; ++k )
+              solution.m_rel_act_covariance[i][j] += jac_cov[i][k] * solution.m_rel_act_jacobian[j][k];
+      }else
       {
-        for( size_t i = 0; i < num_parameters; ++i )
-          solution.m_nonlin_jacobian[k][i] = jacobian[k*num_parameters + i];
+        // dont expect to ever not use auto-diff, so wont worry about this case
+        static_assert( use_auto_diff, "Numeric diff not implemented for computing the manual solver rel. act. covariance" );
       }
-    }catch(const std::exception& e)
+    }//if( we failed to get covariance ) / else
+
+    // Warn about effectively-unconstrained (near-degenerate) directions: the ones the covariance
+    //  above dropped (same equilibrated spectrum and cutoff), so the per-parameter uncertainties
+    //  omit exactly these directions.
+    if( num_degenerate_dirs > 0 )
     {
-      cerr << "Failed to compute final Jacobian! - " << e.what() << endl;
-      solution.m_warnings.push_back( "Failed to compute Jacobian: " + string(e.what()) );
-    }//try / catch to compute Jacobian
+      size_t num_free_pars = 0;
+      for( size_t i = 0; i < num_parameters; ++i )
+        num_free_pars += !std::count( begin(constant_parameters), end(constant_parameters), static_cast<int>(i) );
+
+      solution.m_warnings.push_back( "The fit is rank-deficient: "
+                + std::to_string(num_degenerate_dirs) + " of " + std::to_string(num_free_pars)
+                + " fitted parameters are effectively unconstrained by the data"
+                " (near-degenerate directions).  Per-parameter uncertainties omit these"
+                " directions, so uncertainties of quantities that depend on them may be"
+                " understated." );
+    }//if( num_degenerate_dirs > 0 )
 
 
     // Compute the relative activities
@@ -5219,26 +6206,82 @@ RelEffSolution solve_relative_efficiency( const RelEffInput &input_orig )
     {
       solution.m_rel_eff_eqn_coefficients = {pars + num_nuclides, pars + num_parameters };
 
-      if( !solution.m_nonlin_covariance.empty() )
+      if( gauge_normalize )
       {
-        // The covariance matrix for the relative efficiency equation is the lower-right
-        //  submatrix of the full covariance matrix.
-        const size_t num_rel_eff_params = num_parameters - num_nuclides;
-        assert( solution.m_nonlin_covariance.size() == num_parameters );
-
-        solution.m_rel_eff_eqn_covariance.resize( num_rel_eff_params, vector<double>(num_rel_eff_params, 0.0) );
-        for( size_t i = num_nuclides; i < num_parameters; ++i )
+        // Re-express the curve in the LLS-mode gauge: the reported activities are multiplied by
+        //  `gauge_mult` (below), so the curve is divided by it.
+        if( eqn_form == RelActCalc::RelEffEqnForm::LnX )
         {
-          assert( solution.m_nonlin_covariance[i].size() == num_parameters );
-          for( size_t j = num_nuclides; j < num_parameters; ++j )
-            solution.m_rel_eff_eqn_covariance[i-num_nuclides][j-num_nuclides] = solution.m_nonlin_covariance[i][j];
+          for( double &coef : solution.m_rel_eff_eqn_coefficients )
+            coef /= gauge_mult;
+        }else
+        {
+          solution.m_rel_eff_eqn_coefficients[0] -= std::log( gauge_mult );
         }
-      }//if( we have the covariance matrix )
+      }//if( gauge_normalize )
+
+      if( eqn_form == RelActCalc::RelEffEqnForm::FramPhysicalModel )
+      {
+        if( !solution.m_nonlin_covariance.empty() )
+        {
+          // The covariance matrix for the relative efficiency equation is the lower-right
+          //  submatrix of the full covariance matrix.  For the Physical Model this marginal
+          //  covariance is the right thing: the DRF fixes the curve's absolute scale, so the
+          //  shield/Hoerl parameters are identifiable on their own.
+          const size_t num_rel_eff_params = num_parameters - num_nuclides;
+          assert( solution.m_nonlin_covariance.size() == num_parameters );
+
+          solution.m_rel_eff_eqn_covariance.resize( num_rel_eff_params, vector<double>(num_rel_eff_params, 0.0) );
+          for( size_t i = num_nuclides; i < num_parameters; ++i )
+          {
+            assert( solution.m_nonlin_covariance[i].size() == num_parameters );
+            for( size_t j = num_nuclides; j < num_parameters; ++j )
+              solution.m_rel_eff_eqn_covariance[i-num_nuclides][j-num_nuclides] = solution.m_nonlin_covariance[i][j];
+          }
+        }//if( we have the covariance matrix )
+      }else if( !input.point_estimate_only )
+      {
+        // Empirical forms: use the coefficient covariance CONDITIONAL on the fitted activities -
+        //  i.e., the same one the LLS fit mode produces - rather than the marginal sub-block of
+        //  the joint covariance.
+        //
+        //  For these forms only the PRODUCT (rel. eff. curve x activities) is determined by the
+        //  data; the split between them is a gauge choice (fixed here by normalizing the average
+        //  measured rel. eff. to 1).  The marginal coefficient covariance therefore contains the
+        //  curve<->activity trade, and using it for the plotted band gives absurd widths -
+        //  measured on spec184 20260816, at 186 keV the band went from 0.047 (conditional) to
+        //  4.5 (LnX), 25 (LnXLnY) and 1.8 (FRAM Empirical), on a curve whose value is ~1.1.
+        //  It would also double-count: the plotted data points are themselves computed with the
+        //  fitted activities, so they move WITH the curve under that trade.  The band the chart
+        //  wants is "how well does this curve describe these points", which is the conditional
+        //  one.  (A refinement would be to take the conditional covariance from the coefficient
+        //  block of the Ceres Jacobian instead of re-fitting; that is exact for the counts-space
+        //  objective, but changes band values, so it is left for a deliberate change.)
+        vector<double> band_coefficients;
+        fit_rel_eff_eqn_lls( eqn_form, eqn_order, cost_functor->m_isotopes, rel_activities, peak_infos,
+                            band_coefficients, &(solution.m_rel_eff_eqn_covariance) );
+
+        if( solution.m_cov_scale > 1.0 )
+        {
+          for( vector<double> &row : solution.m_rel_eff_eqn_covariance )
+            for( double &val : row )
+              val *= solution.m_cov_scale;
+        }
+      }//if( FramPhysicalModel ) / else
     }else
     {
       fit_rel_eff_eqn_lls( eqn_form, eqn_order, cost_functor->m_isotopes, rel_activities, peak_infos,
                           solution.m_rel_eff_eqn_coefficients, &(solution.m_rel_eff_eqn_covariance) );
       assert( solution.m_rel_eff_eqn_coefficients.size() == (eqn_order + 1) );
+
+      // Propagate the chi2/dof covariance inflation to the LLS-fit curve covariance too, so the
+      //  plotted uncertainty band is consistent with the (inflated) activity uncertainties.
+      if( solution.m_cov_scale > 1.0 )
+      {
+        for( vector<double> &row : solution.m_rel_eff_eqn_covariance )
+          for( double &val : row )
+            val *= solution.m_cov_scale;
+      }
     }
     
     for( size_t i = 0; i < cost_functor->m_isotopes.size(); ++i )
@@ -5247,70 +6290,25 @@ RelEffSolution solve_relative_efficiency( const RelEffInput &input_orig )
       
       IsotopeRelativeActivity rel_act;
       rel_act.m_isotope = iso;
+
+      // `gauge_mult` is 1.0 except for Ceres-fit empirical forms (LLS-gauge reporting)
+      rel_act.m_rel_activity = gauge_mult * cost_functor->relative_activity( iso, parameters );
       
-      rel_act.m_rel_activity = cost_functor->relative_activity( iso, parameters );
-      
-      if( solution.m_nonlin_covariance.empty() )
+      if( solution.m_rel_act_covariance.empty() )
       {
         rel_act.m_rel_activity_uncert = -1.0;
       }else
       {
-        assert( i < solution.m_nonlin_covariance.size() );
-        assert( i < solution.m_nonlin_covariance[i].size() );
+        assert( i < solution.m_rel_act_covariance.size() );
+        assert( i < solution.m_rel_act_covariance[i].size() );
 
-        bool is_constrolled = false;
-        for( size_t j = 0; !is_constrolled && (j < input.act_ratio_constraints.size()); ++j )
-          is_constrolled = (input.act_ratio_constraints[j].m_constrained_nuclide == iso);
-
-#if( USE_REL_ACT_MANUAL_MASS_FRACTION_CONSTRAINT )
-        const MassFractionConstraint *mass_frac_constraint = nullptr;
-        for( size_t j = 0; j < input.mass_fraction_constraints.size(); ++j )
-        {
-          if( input.mass_fraction_constraints[j].m_nuclide == iso )
-          {
-            mass_frac_constraint = &(input.mass_fraction_constraints[j]);
-            break;
-          }
-        }//for( size_t j = 0; j < input.mass_fraction_constraints.size(); ++j )
-#endif // USE_REL_ACT_MANUAL_MASS_FRACTION_CONSTRAINT
-        
-        if( !is_constrolled && !mass_frac_constraint )
-        {
-          const double rel_act_norm = cost_functor->m_rel_act_norms[i];
-          rel_act.m_rel_activity_uncert = rel_act_norm * std::sqrt( solution.m_nonlin_covariance[i][i] );
-        }
-#if( USE_REL_ACT_MANUAL_MASS_FRACTION_CONSTRAINT )
-        else if( mass_frac_constraint )
-        {
-          if( mass_frac_constraint->m_mass_fraction_lower == mass_frac_constraint->m_mass_fraction_upper )
-          {
-            rel_act.m_rel_activity_uncert = 0.0; //TODO: is there maybe somehow some actual uncert here?
-          }else
-          {
-            // `m_nonlin_covariance` elements have already been multiplied by the derivative RelAct wrt RelAct parameter
-            rel_act.m_rel_activity_uncert = std::sqrt( solution.m_nonlin_covariance[i][i] );
-          }
-        }
-#endif
-        else
-        {
-          assert( is_constrolled );
-          assert( fabs(parameters[i] - -1.0) < 1.0E-6 );
-          assert( parameters.size() == solution.m_nonlin_covariance.size() );
-
-          // Use the cost_functor's walk_to_controlling_nuclide function to find the ultimate
-          // controlling nuclide and calculate the uncertainty
-          size_t ultimate_controller_index = i;
-          double multiple = 1.0;
-          const bool found_controller = cost_functor->walk_to_controlling_nuclide( ultimate_controller_index, multiple );
-          assert( found_controller );
-
-          const double par_uncert = std::sqrt( solution.m_nonlin_covariance[ultimate_controller_index][ultimate_controller_index] );
-          rel_act.m_rel_activity_uncert = multiple * cost_functor->m_rel_act_norms[ultimate_controller_index] * par_uncert;
-          assert( (fabs(rel_act.m_rel_activity - multiple*cost_functor->relative_activity( cost_functor->m_isotopes[ultimate_controller_index], parameters )) < 1.0E-5*rel_act.m_rel_activity)
-                  || (fabs(rel_act.m_rel_activity - multiple*cost_functor->relative_activity( cost_functor->m_isotopes[ultimate_controller_index], parameters )) < 1.0E-3) );
-        }//if( input.act_ratio_constraints.empty() ) / else
-      }//if( input.act_ratio_constraints.empty() ) / else
+        // The full-Jacobian relative-activity covariance already accounts for activity norms,
+        //  act-ratio constraint chains, and mass-fraction block decodes (a constrained nuclide
+        //  co-varying with the rest of its element), so this one expression covers every
+        //  constraint case - including a fixed mass-fraction nuclide in a mixed element, whose
+        //  relative activity still varies with the element total.
+        rel_act.m_rel_activity_uncert = std::sqrt( std::max( 0.0, solution.m_rel_act_covariance[i][i] ) );
+      }//if( no covariance ) / else
       
       solution.m_rel_activities.push_back( std::move(rel_act) );
     }//for( loop over relative activities )
@@ -5319,12 +6317,8 @@ RelEffSolution solve_relative_efficiency( const RelEffInput &input_orig )
     {
       const auto get_res = [num_nuclides, &parameters, &solution]( const RelActCalc::PhysicalModelShieldInput &orig_opt, 
                                                               size_t &shield_index ) -> unique_ptr<RelEffSolution::PhysModelShieldFit> {
-        if( !orig_opt.material
-           && ((orig_opt.atomic_number < 1.0) || (orig_opt.atomic_number > 98.0))
-           && !orig_opt.fit_atomic_number )
-        {
+        if( !shield_is_present(&orig_opt) )
           return nullptr;
-        }
         
         assert( solution.m_nonlin_covariance.empty()
                 || (solution.m_nonlin_covariance.size() > shield_index) );
@@ -5344,7 +6338,7 @@ RelEffSolution solve_relative_efficiency( const RelEffInput &input_orig )
                      || (solution.m_nonlin_covariance[shield_index][shield_index] == 0.0) );
               
               if( orig_opt.fit_atomic_number )
-                shield_result->m_atomic_number_uncert = sqrt( solution.m_nonlin_covariance[shield_index][shield_index] ) * RelActCalc::ns_an_ceres_mult;
+                shield_result->m_atomic_number_uncert = sqrt( std::max(0.0, solution.m_nonlin_covariance[shield_index][shield_index]) ) * RelActCalc::ns_an_ceres_mult;
             }//if( !solution.m_nonlin_covariance.empty()  )
           
             shield_index += 1;
@@ -5363,7 +6357,7 @@ RelEffSolution solve_relative_efficiency( const RelEffInput &input_orig )
           //        || (solution.m_nonlin_covariance[shield_index][shield_index] == 0.0) );
           
           if( orig_opt.fit_areal_density )
-            shield_result->m_areal_density_uncert = sqrt( solution.m_nonlin_covariance[shield_index][shield_index] ) * PhysicalUnits::g_per_cm2;
+            shield_result->m_areal_density_uncert = sqrt( std::max(0.0, solution.m_nonlin_covariance[shield_index][shield_index]) ) * PhysicalUnits::g_per_cm2;
         }//if( !solution.m_nonlin_covariance.empty()  )
         
         shield_index += 1; //increment for areal density
@@ -5389,50 +6383,32 @@ RelEffSolution solve_relative_efficiency( const RelEffInput &input_orig )
     //  (i.e., we ignore #GenericPeakInfo::m_base_rel_eff_uncert)
     solution.m_chi2 = 0.0;
     
-    // TODO: The DOF is probably off by one - need to think on this and come back to it
-    //assert( cost_functor->m_peak_infos.size() >= ((eqn_order+1) + (cost_functor->m_isotopes.size() - 1)) );
-    if( cost_functor->m_input.peaks.size() < ((eqn_order+1) + (cost_functor->m_isotopes.size() - 1)) )
+    // Note: `m_dof` was computed from the solver parameter bookkeeping right after the solve
+    //  (num peaks minus effective fitted parameters); it can legitimately be 0.
+    if( solution.m_dof < 0 )
       throw runtime_error( "There are only " + std::to_string(cost_functor->m_input.peaks.size())
-                          + " peaks, but you are asking to fit " + std::to_string(eqn_order+1)
-                          + " rel. eff. parameters, and "
-                          + std::to_string(cost_functor->m_isotopes.size())
-                          + " isotope rel. act."
-                          );
-    
-    const int num_peaks = static_cast<int>(cost_functor->m_input.peaks.size());
-    const int num_isotopes = static_cast<int>(cost_functor->m_isotopes.size());
-    if( eqn_form == RelActCalc::RelEffEqnForm::FramPhysicalModel )
-    {
-      solution.m_dof = num_peaks - (num_isotopes - 1);
-      if( input.phys_model_self_atten )
-      {
-        solution.m_dof -= static_cast<int>(input.phys_model_self_atten->fit_areal_density);
-        if( !input.phys_model_self_atten->material )
-          solution.m_dof -= static_cast<int>(input.phys_model_self_atten->fit_atomic_number);
-      }
+                          + " peaks, but the fit has "
+                          + std::to_string( static_cast<int>(cost_functor->m_input.peaks.size()) - solution.m_dof )
+                          + " effective parameters." );
 
-      for( const auto &opt : input.phys_model_external_attens )
-      {
-        solution.m_dof -= static_cast<int>(opt->fit_areal_density);
-        if( !opt->material )
-          solution.m_dof -= static_cast<int>(opt->fit_atomic_number);
-      }
 
-      solution.m_dof -= (input.phys_model_use_hoerl ? 2 : 1); // for b and c
-    }else
-    {
-      solution.m_dof = static_cast<int>( num_peaks - (eqn_order + 1) - (num_isotopes - 1) );
-    }
-
-    
     const vector<double> &rel_eff_coefs = solution.m_rel_eff_eqn_coefficients;
     ManualGenericRelActFunctor::PhysModelRelEqnDef<double> phys_mode_rel_eqn_input;
     if( eqn_form == RelActCalc::RelEffEqnForm::FramPhysicalModel )
       phys_mode_rel_eqn_input = ManualGenericRelActFunctor::make_phys_eqn_input( input, rel_eff_coefs );
     
+    std::optional<double> self_atten_ad;
+    if( phys_mode_rel_eqn_input.self_atten.has_value() )
+      self_atten_ad = phys_mode_rel_eqn_input.self_atten->areal_density;
+    const vector<RelActCalc::FluorescenceDepthProfile<double>> fluor_profiles
+                                      = cost_functor->fluorescence_profiles( parameters, self_atten_ad );
+
     bool used_unweighted = false, used_add_uncert = false;
-    for( const GenericPeakInfo &peak : cost_functor->m_input.peaks )
+    solution.m_predicted_peak_counts.clear();
+    solution.m_predicted_peak_counts.reserve( cost_functor->m_input.peaks.size() );
+    for( size_t peak_index = 0; peak_index < cost_functor->m_input.peaks.size(); ++peak_index )
     {
+      const GenericPeakInfo &peak = cost_functor->m_input.peaks[peak_index];
       double curve_val;
       if( eqn_form == RelActCalc::RelEffEqnForm::FramPhysicalModel )
       {
@@ -5451,16 +6427,30 @@ RelEffSolution solve_relative_efficiency( const RelEffInput &input_orig )
       used_unweighted |= (peak.m_base_rel_eff_uncert < -1.0E-9);
       
       double expected_src_counts = 0.0;
-      for( const GenericLineInfo &line : peak.m_source_gammas )
+      for( size_t line_index = 0; line_index < peak.m_source_gammas.size(); ++line_index )
       {
-        const double rel_activity = cost_functor->relative_activity( line.m_isotope, parameters );
-        expected_src_counts += rel_activity * line.m_yield;
-      }//for( const RelActCalc::GammaLineInfo &line : peak.m_source_gammas )
+        const GenericLineInfo &line = peak.m_source_gammas[line_index];
+        // `gauge_mult` (1.0 except Ceres-fit empirical forms) keeps the activities consistent
+        //  with the gauge-rescaled curve coefficients; their product is gauge-invariant.
+        const double rel_activity = gauge_mult * cost_functor->relative_activity( line.m_isotope, parameters );
+        expected_src_counts += rel_activity * line.m_yield
+                               * cost_functor->line_eff_multiple( fluor_profiles, peak_index, line_index );
+      }//for( loop over peak.m_source_gammas )
       
       const double expected_counts = expected_src_counts * curve_val;
-      solution.m_chi2 += std::pow( (expected_counts - peak.m_counts) / peak.m_counts_uncert, 2.0 );
+      solution.m_predicted_peak_counts.push_back( expected_counts );
+      if( peak.m_counts_uncert > 0.0 ) //unweighted fits can carry zero statistical uncert
+        solution.m_chi2 += std::pow( (expected_counts - peak.m_counts) / peak.m_counts_uncert, 2.0 );
     }//for( loop over energies to evaluate at )
     
+    // `m_chi2` is documented as being in terms of the peaks' STATISTICAL uncertainties.  When the
+    //  automatic estimate widened those uncertainties by a common multiple, undo it here so the
+    //  displayed chi2/dof still reports how far the data sit from the model in counting-statistics
+    //  terms - that number is the diagnostic that the model does not describe the data, and
+    //  ballooning the uncertainties should not hide it.
+    if( auto_stat_multiple > 1.0 )
+      solution.m_chi2 *= (auto_stat_multiple * auto_stat_multiple);
+
     if( used_add_uncert )
       solution.m_warnings.push_back( "Additional uncertainties were applied to peaks"
                                      " - the result uncertainties include these, so may not be"
@@ -5479,10 +6469,615 @@ RelEffSolution solve_relative_efficiency( const RelEffInput &input_orig )
     solution.m_error_message = e.what();
     cerr << "RelActCalcManual::solve_relative_efficiency: Failed to get solution after solving: "
          << e.what() << endl;
-    
+
     return solution;
   }//try / catch to get the solution
-  
+
+
+  // Profile-likelihood (asymmetric) intervals - see RelEffInput::profile_targets.
+  //
+  //  Each scan point re-solves this same `problem`, from the parameters the nominal solve landed
+  //  on, with one extra residual `w*(g(x) - target)` armed in the cost functor.  At the optimum
+  //  of `C(x) + w^2*(g(x) - target)^2` we have `grad C = -lambda*grad g`, which is exactly the
+  //  stationarity condition of "minimise C subject to g == g(x*)" - so the point is an EXACT
+  //  point of the profile curve at the ACHIEVED g, whatever `w` was.  We therefore record the
+  //  achieved value and discard the requested one, which is what lets `w` stay small (no
+  //  penalty-method ill-conditioning) and removes any need to iterate onto exact targets.
+  //
+  //  Fixing the parameter instead would NOT work: that gives `grad C` parallel to a coordinate
+  //  axis, which is stationary for the wrong constraint, and yields intervals that are too narrow.
+  if( (solution.m_status == ManualSolutionStatus::Success) && !input.profile_targets.empty() )
+  {
+    const vector<double> nominal_parameters = parameters;
+
+    // Restoring `parameters` is load-bearing: `pars` points into it, so without this everything
+    //  downstream would see the last trial point rather than the solution.
+    DoWorkOnDestruct restore_nominal( [&parameters, &nominal_parameters, cost_functor](){
+      std::copy( begin(nominal_parameters), end(nominal_parameters), begin(parameters) );
+      cost_functor->arm_profile( -1, 0.0, 0.0, 0.0 );
+    } );
+
+    // Same iteration budget as the nominal solve: a scan point is only usable if it CONVERGED (a
+    //  point that ran out of iterations is not stationary, so it sits above the profile curve),
+    //  and the Ceres-fit empirical forms genuinely need a few hundred iterations on some steps -
+    //  cutting the budget just turns those steps into "at bound".  Warm starts mean the usual
+    //  step takes a handful.
+    ceres::Solver::Options profile_options = ceres_options;
+
+    // The covariance-based uncertainties carry the max(1, scatter) inflation (see m_cov_scale);
+    //  scale the chi2 thresholds by the same factor so the two agree in the Gaussian limit -
+    //  i.e. the profile also reads over-scatter as under-stated per-peak errors, rather than as
+    //  a sharper likelihood.
+    const double chi2_scale = (std::max)( 1.0, solution.m_cov_scale );
+
+    double max_quantile = 0.0;
+    vector<double> quantiles;
+    for( const double cl : input.profile_confidence_levels )
+    {
+      // Central two-sided interval: the chi2(1 dof) CDF at delta_chi2 already folds both Gaussian
+      //  tails, so quantile(chi_squared(1), CL) is the threshold (a one-sided limit would instead
+      //  use 2*CL - 1; see DetectionLimitCalc::decon_limit_delta for that convention).
+      const double q = ((cl > 0.0) && (cl < 1.0))
+              ? boost::math::quantile( boost::math::chi_squared_distribution<double>(1.0), cl )
+              : -1.0;
+      quantiles.push_back( q );
+      max_quantile = (std::max)( max_quantile, q );
+    }
+
+    if( max_quantile <= 0.0 )
+    {
+      solution.m_warnings.push_back( "No valid confidence level was given for the"
+                                     " profile-likelihood scan." );
+    }else
+    {
+      for( size_t target_index = 0; target_index < input.profile_targets.size(); ++target_index )
+      {
+        const ProfileTarget &target = input.profile_targets[target_index];
+        const bool is_mass_frac = (target.m_type == ProfileTarget::Type::MassFraction);
+        const bool is_rel_act = (target.m_type == ProfileTarget::Type::RelativeActivity);
+
+        ProfileResult result;
+        result.target = target;
+        result.nominal_chi2 = solution.m_chi2_fit_weights;
+
+        try
+        {
+          std::copy( begin(nominal_parameters), end(nominal_parameters), begin(parameters) );
+
+          // The floor keeps a vanishing denominator (whole element, or the ratio denominator,
+          //  going to zero) from making the quantity - and its gradient - non-finite.  A plain
+          //  relative activity has no denominator; its "denom" below is just the scale the
+          //  first-order sigma is expressed against, i.e. the activity itself.
+          double denom_nominal = 0.0;
+          if( is_mass_frac )
+          {
+            for( const map<string,double>::value_type &iso_sa : target.m_specific_activities )
+              denom_nominal += cost_functor->relative_activity( iso_sa.first, parameters ) / iso_sa.second;
+          }else
+          {
+            denom_nominal = cost_functor->relative_activity(
+                          is_rel_act ? target.m_nuclide : target.m_denom_nuclide, parameters );
+          }
+
+          if( !(denom_nominal > 0.0) )
+            throw runtime_error( "the quantity is zero at the solution, so it cannot be profiled"
+                                 " (the scan is multiplicative about the fitted value)" );
+
+          const double denom_floor = 1.0E-8 * denom_nominal;
+          result.nominal_value = cost_functor->profile_quantity( target, parameters, denom_floor );
+
+          if( !(result.nominal_value > 0.0) || isinf(result.nominal_value) )
+            throw runtime_error( "the quantity is not positive at the solution" );
+
+          // With a reporting gauge multiple and only ONE nuclide in the fit, the reported activity
+          //  is `(1/P)*sum_p C_p/y_p` exactly - every `A_t` cancels out of `m(x)*A_t` - so it is a
+          //  constant of the data with no dependence on the fit at all.  (Its covariance-based
+          //  sigma is ~0 for the same reason: the derivative row is identically zero.)  There is
+          //  nothing to profile, and saying so beats reporting a zero-width interval.
+          if( is_rel_act && cost_functor->gauge_normalizes_activities()
+              && (cost_functor->m_isotopes.size() == 1) )
+            throw runtime_error( "with an empirical equation fit by Ceres, the reported activity of"
+                    " the only nuclide in the problem is fixed by the reporting normalization and"
+                    " carries no information from the fit; use the LnX form or the physical model"
+                    " for an absolute activity uncertainty" );
+
+          // A RelativeActivity scan must walk exactly the number the solution reports - if the
+          //  functor's gauge decision ever drifted from the reporting one, this is where it shows.
+          assert( !is_rel_act
+                  || (fabs(result.nominal_value - gauge_mult*cost_functor->relative_activity(target.m_nuclide, parameters))
+                      <= 1.0E-9*result.nominal_value) );
+
+          // First-order (covariance) sigma of the quantity, used only to size the first step - the
+          //  scan re-estimates it from the first solved point, so a crude value is fine.  Note this
+          //  carries the m_cov_scale inflation, which is divided back out to get the RAW-chi2 sigma
+          //  the thresholds are expressed in.
+          double sigma_raw = 0.0;
+          if( !solution.m_rel_act_covariance.empty() )
+          {
+            // `m_rel_act_covariance` is the covariance of the REPORTED activities, which for
+            //  Ceres-fit empirical forms are `gauge_mult` times the functor's raw ones.  The two
+            //  ratio forms are unaffected by that factor, so only the denominator their
+            //  derivatives divide by needs it; the RelativeActivity form does not use this at all
+            //  (its derivative is just 1).
+            const double denom_reported = gauge_mult * denom_nominal;
+
+            // d(g)/d(A_i): mass fraction g = m_t/M with m_i = A_i/s_i gives (delta_it - g)/(s_i*M);
+            //  activity ratio g = A_n/A_d gives 1/A_d for the numerator and -g/A_d for the
+            //  denominator; a plain relative activity is just the identity.
+            vector<double> dg( num_nuclides, 0.0 );
+            for( size_t i = 0; i < num_nuclides; ++i )
+            {
+              const string &iso = cost_functor->m_isotopes[i];
+              if( is_mass_frac )
+              {
+                const map<string,double>::const_iterator pos = target.m_specific_activities.find( iso );
+                if( pos != end(target.m_specific_activities) )
+                  dg[i] = ((iso == target.m_nuclide) ? (1.0 - result.nominal_value) : -result.nominal_value)
+                          / (pos->second * denom_reported);
+              }else if( iso == target.m_nuclide )
+              {
+                dg[i] = is_rel_act ? 1.0 : (1.0 / denom_reported);
+              }else if( !is_rel_act && (iso == target.m_denom_nuclide) )
+              {
+                dg[i] = -result.nominal_value / denom_reported;
+              }
+            }//for( size_t i = 0; i < num_nuclides; ++i )
+
+            double var = 0.0;
+            for( size_t i = 0; i < num_nuclides; ++i )
+              for( size_t j = 0; j < num_nuclides; ++j )
+                var += dg[i] * dg[j] * solution.m_rel_act_covariance[i][j];
+
+            if( (var > 0.0) && !isinf(var) )
+              sigma_raw = std::sqrt( var / chi2_scale );
+          }//if( we have the relative-activity covariance )
+
+          if( !(sigma_raw > 0.0) || isinf(sigma_raw) )
+            sigma_raw = is_mass_frac ? (std::max)( 0.02, 0.25*result.nominal_value )
+                                     : 0.25*result.nominal_value;
+
+          const double max_delta_chi2 = chi2_scale * max_quantile;
+          const double s_max = std::sqrt( max_delta_chi2 ); //target displacement, in sigma_raw units
+
+          // Weight: with `w = K/sigma`, a request `t` away from nominal lands at `K^2/(1+K^2)` of
+          //  the way there (from `grad C = -grad penalty` with a locally quadratic C), so K = 4
+          //  tracks requests to ~94% while adding only ~K^2 to the curvature in that one direction.
+          const double weight_k = 4.0;
+
+          vector<pair<double,double>> scan; //(achieved value, peaks-only chi2)
+          scan.emplace_back( result.nominal_value, result.nominal_chi2 );
+
+          // Why each side stopped short of the widest threshold, if it did; used to explain the
+          //  `*_at_bound` ends below.  Indexed [0] = lower, [1] = upper.
+          string stop_reasons[2];
+
+          for( const int direction : { -1, 1 } )
+          {
+            //each side starts from the nominal basin
+            std::copy( begin(nominal_parameters), end(nominal_parameters), begin(parameters) );
+            double sigma_est = sigma_raw, prev_value = result.nominal_value, prev_s = 0.0;
+            string &stop_reason = stop_reasons[(direction < 0) ? 0 : 1];
+            stop_reason = "the allowed number of re-fits ran out";
+
+            // A step the solver cannot use - it did not converge or went non-finite - is RETRIED
+            //  by bisecting toward the last accepted request rather than ending the side.
+            //  Abandoning instead throws away the whole remaining range: measured on a
+            //  Br82/K42/Na24 spectrum, one 0.85-sigma overshoot ended a walk at 2.64 when the
+            //  data constrain the quantity near 0.5.
+            // Requests are anchored on the previous REQUEST, not on the previous achieved value,
+            //  and a rejected request is retried by bisecting toward the last accepted one.  The
+            //  achieved value lags its request by an amount comparable to the whole remaining
+            //  range near a domain edge, so a ladder anchored on it can step BACKWARDS after a
+            //  retry - which then reads as the profile going flat when nothing of the sort
+            //  happened.  Bisection is monotone by construction.
+            double good_request = result.nominal_value;
+            double bad_request = 0.0;
+            bool have_bad = false;
+
+            // Retries are counted separately from productive steps: a retry buys no ground, so
+            //  charging it to the step budget would let a couple of overshoots end the walk short
+            //  of the range the data actually constrain.  The second counter is only a
+            //  runaway-loop backstop.
+            size_t retries = 0;
+            const size_t max_retries = 2*input.profile_max_solves_per_side;
+
+            for( size_t step = 0; (step < input.profile_max_solves_per_side) && (retries <= max_retries); )
+            {
+              // Step outward from where the LAST solve landed, not from the nominal.  `sigma_est`
+              //  is revised as the walk proceeds, and a ladder built on the nominal plus a
+              //  multiple of the revised sigma can ask for a point INSIDE the previous one (any
+              //  shrink of more than 2x does it) - which then looks exactly like the profile
+              //  going flat, when all that moved was the ladder.
+              //
+              //  Deliberately NOT clamped to the quantity's physical range: the target is only a
+              //  knob - the achieved value is what gets recorded - and clamping caps how hard the
+              //  penalty can pull, so the walk stalls short of the real crossing and misreports it
+              //  as a bound.  The bound is enforced where it belongs, by the parameter bounds.
+              const double requested = have_bad
+                          ? 0.5*(good_request + bad_request)
+                          : (good_request + direction * 0.4 * s_max * sigma_est);
+
+              // The bracket has closed without finding a usable point.
+              if( have_bad && (fabs(bad_request - good_request) < 1.0E-3*fabs(sigma_est)) )
+                break;
+
+              cost_functor->arm_profile( static_cast<int>(target_index), requested,
+                                         weight_k / sigma_est, denom_floor );
+
+              ceres::Solver::Summary profile_summary;
+              ceres::Solve( profile_options, &problem, &profile_summary );
+
+              // Only a CONVERGED penalized solve is a point of the profile curve: the whole
+              //  argument above is a statement about optima, and a solve that merely ran out of
+              //  iterations or time sits ABOVE the curve at its achieved g - which would pull the
+              //  interpolated crossing inward and report a too-narrow interval as if it were a real
+              //  one.  (The nominal solve treats NO_CONVERGENCE as an error for the same reason.)
+              if( (profile_summary.termination_type != ceres::CONVERGENCE)
+                  && (profile_summary.termination_type != ceres::USER_SUCCESS) )
+              {
+                if( debug_printout() )
+                  cout << "Profile " << target.m_nuclide << " step " << step << " dir " << direction
+                       << ": " << profile_summary.BriefReport() << endl;
+
+                bad_request = requested;
+                have_bad = true;
+                retries += 1;
+                stop_reason = "a re-fit did not converge";
+                continue;
+                break;
+              }
+
+              const double achieved = cost_functor->profile_quantity( target, parameters, denom_floor );
+              const double chi2 = peaks_only_chi2( parameters );
+
+              if( isnan(achieved) || isinf(achieved) || isnan(chi2) || isinf(chi2) )
+              {
+                if( debug_printout() )
+                  cout << "Profile " << target.m_nuclide << " step " << step << " dir " << direction
+                       << ": non-finite at requested " << requested << endl;
+
+                bad_request = requested;
+                have_bad = true;
+                retries += 1;
+                stop_reason = "a re-fit gave a non-finite result";
+                continue;
+              }
+
+              // For the Ceres-fit empirical forms the reported activity carries the
+              //  average-measured-rel-eff multiple, and that average divides by each peak's source
+              //  counts.  Exactly, this makes a reported activity unable to fall below
+              //  `(1/P)*sum over peaks owned by t of (C_p/y_p)` - the `A_t` cancels.  Only the
+              //  smooth floor inside `average_measured_rel_eff` lets it through that wall, and
+              //  then the end-point is decided by the floor constant rather than by the data.
+              //  Stop instead: the floor exists to keep the fit evaluable, not to produce answers.
+              if( is_rel_act && cost_functor->gauge_normalizes_activities() )
+              {
+                bool any_peak_floored = false;
+                cost_functor->average_measured_rel_eff( parameters, &any_peak_floored );
+                if( any_peak_floored )
+                {
+                  if( debug_printout() )
+                    cout << "Profile " << target.m_nuclide << " step " << step << " dir " << direction
+                         << ": at the structural floor, requested " << requested << endl;
+
+                  // A request below the structural floor has no minimum to find: the optimizer
+                  //  just drives the activity to zero, where the smooth floor - not the data -
+                  //  decides the answer.  Stop; the zero-activity anchor solve below is the
+                  //  correct end-point for this side, and it is exact.
+                  stop_reason = "the reported activity reached its structural floor, where this"
+                                " nuclide's peaks are entirely unexplained";
+                  break;
+                }
+              }//if( the reported activity carries the gauge multiple )
+
+              scan.emplace_back( achieved, chi2 );
+
+              if( debug_printout() )
+                cout << "Profile " << target.m_nuclide << " step " << step << " dir " << direction
+                     << ": requested " << requested << ", achieved " << achieved
+                     << ", chi2 " << chi2 << " (nominal " << result.nominal_chi2 << ")" << endl;
+
+              const double delta_chi2 = chi2 - result.nominal_chi2;
+
+              // Calibrate the step scale from THIS step before diagnosing anything with it.  For a
+              //  locally quadratic C the penalized optimum lands at `K^2/(K^2 + r^2)` of the way to
+              //  the request, with `r = sigma_est/sigma_true` - so the achieved fraction measures
+              //  `r` directly, and one badly seeded step can be corrected instead of being read as
+              //  a verdict.  Without this, both diagnoses below fire on step 0 for a seed off by
+              //  more than ~100x (which the covariance-free fallback seed can be) and report a
+              //  confident "unbounded" or "at a bound" that is purely an artifact of the seed.
+              //  Measured against a real step: predicted 16/17 = 0.9412, achieved 0.9409.
+              const double asked = requested - prev_value;
+              if( fabs(asked) > 0.0 )
+              {
+                const double frac = (achieved - prev_value) / asked;
+                if( (frac > 1.0E-6) && (frac < 1.0) )
+                {
+                  const double r = weight_k * std::sqrt( 1.0/frac - 1.0 );
+                  if( (r > 0.0) && !isinf(r) )
+                    sigma_est = (std::max)( 0.02*sigma_est, (std::min)( 50.0*sigma_est, sigma_est/r ) );
+                }
+              }
+
+              // The quantity stopped responding: it is against a bound (activity at zero, a mass
+              //  fraction at 0/1, a constraint-window edge), so no stronger pull will move it.
+              //  This is NOT the flat case below - the fit is still resisting, something else is
+              //  simply holding the quantity - so it is diagnosed separately and first.
+              if( fabs(achieved - prev_value) < 1.0E-3*sigma_est )
+              {
+                stop_reason = "it ran into a bound before the chi2 rose that far";
+                break;
+              }
+
+              // Has the profile gone flat?  Each step aims to buy a fixed amount of sqrt(chi2)
+              //  - `0.4*s_max` - so a step that buys almost none of it means the likelihood has
+              //  stopped resisting and the quantity is simply running away.  A "crossing"
+              //  interpolated from points out there is decided by numerical noise rather than by
+              //  the data: measured on a Br82/K42/Na24 spectrum the last two points differed by
+              //  0.05 in chi2 across a 2.8x change in activity, so an asymptote at 4.02 reported
+              //  a finite 2-sigma bound where one at 3.99 would have reported none.  (Healthy
+              //  profiles are nowhere near this: on that same spectrum the K42 and Na24 walks
+              //  bought 57-94% of the intended amount every step, against 4% for flat Br82.)
+              //  Skipped when the fit got BETTER than nominal - `s` is pinned at 0 there, which
+              //  would read as flat while what actually happened is the re-anchoring case below.
+              const double s_now = std::sqrt( (std::max)( 0.0, delta_chi2 ) );
+              const bool went_flat = (delta_chi2 > 0.0)
+                                     && ((s_now - prev_s) < 0.10*0.4*s_max);
+              prev_s = s_now;
+
+              // The flat verdict is taken BEFORE "we reached the threshold", not after.  The whole
+              //  point is the knife-edge: an asymptote settling at 4.02 would otherwise be reported
+              //  as a finite bound while one settling at 3.99 is reported as unbounded, which is a
+              //  1% difference in the data deciding the entire character of the answer.  A step
+              //  that crosses the threshold while buying almost none of the sqrt(chi2) it aimed for
+              //  has crossed on noise, so it is a limit either way.  A healthy crossing is nowhere
+              //  near this: measured, the well-behaved walks bought 38-94% of the aim on the step
+              //  that crossed, against 4% for a genuinely flat direction.
+              if( went_flat )
+              {
+                stop_reason = "the fit stopped resisting further change, so it is unbounded on"
+                              " this side";
+                break;
+              }
+
+              if( delta_chi2 >= max_delta_chi2 )
+              {
+                stop_reason.clear();  //this side is properly bracketed
+                break;
+              }
+
+              // Also fold in the chi2 actually bought, which measures the sigma of the profile
+              //  itself rather than the local response to the penalty; the two agree for a
+              //  quadratic profile and this one keeps the walk moving on a flattening one.
+              if( delta_chi2 > 0.05 )
+              {
+                const double measured = fabs(achieved - result.nominal_value) / std::sqrt(delta_chi2);
+                if( (measured > 0.0) && !isinf(measured) )
+                  sigma_est = (std::max)( 0.2*sigma_est, (std::min)( 5.0*sigma_est, measured ) );
+              }
+
+              prev_value = achieved;
+              good_request = requested;
+              have_bad = false;
+              step += 1;
+            }//for( loop over steps out from the nominal )
+          }//for( const int direction : { -1, 1 } )
+
+          cost_functor->arm_profile( -1, 0.0, 0.0, 0.0 );
+          std::copy( begin(nominal_parameters), end(nominal_parameters), begin(parameters) );
+
+          // The lower end of a relative-activity profile IS the zero-activity hypothesis - "none of
+          //  this nuclide" - and the walk cannot reach it.  With the reporting gauge the quantity
+          //  has a hard floor there (`m(x)*A_t` tends to `(1/P)*sum over peaks owned by t of
+          //  C_p/y_p` as `A_t` goes to zero), which the penalty can only approach; past it the
+          //  smooth floor inside `average_measured_rel_eff` decides the answer instead of the data.
+          //  So solve it directly: cap the activity just above zero and re-fit everything else.
+          //  What comes back is an ordinary point of the profile curve, so the crossing logic
+          //  needs no special case - and it is the point that decides whether "absent" is inside
+          //  the interval, i.e. whether the nuclide is detected at that confidence level.
+          //  (chi2 at the floor is essentially the nuclide's detection significance squared, so
+          //  for a well-detected nuclide the anchor sits far outside every threshold and changes
+          //  nothing.)
+          //  Only where the reporting gauge applies.  Without it the profiled quantity is the raw
+          //  activity, which has no hard floor - the walk reaches the soft one the LLS
+          //  normalization imposes on its own, and forcing the activity to zero instead sails past
+          //  it into the region where that normalization blows the chi2 up (measured: 47401
+          //  against the 4.04 this nuclide's significance predicts).
+          if( is_rel_act && cost_functor->gauge_normalizes_activities() )
+          {
+            const size_t act_index = cost_functor->iso_index( target.m_nuclide );
+            const bool is_free_activity =
+                  (act_index < cost_functor->m_rel_act_norms.size())
+                  && (cost_functor->m_rel_act_norms[act_index] > 0.0)
+                  && !std::count( begin(constant_parameters), end(constant_parameters),
+                                  static_cast<int>(act_index) )
+                  && (nominal_parameters[act_index] > 0.0);
+
+            if( is_free_activity )
+            {
+              const double saved_upper = problem.GetParameterUpperBound( pars, static_cast<int>(act_index) );
+              const double cap = 1.0E-4 * nominal_parameters[act_index];
+
+              parameters[act_index] = cap;  //Ceres requires a feasible starting point
+              problem.SetParameterUpperBound( pars, static_cast<int>(act_index), cap );
+
+              ceres::Solver::Summary anchor_summary;
+              ceres::Solve( profile_options, &problem, &anchor_summary );
+
+              problem.SetParameterUpperBound( pars, static_cast<int>(act_index), saved_upper );
+
+              const bool anchor_ok = (anchor_summary.termination_type == ceres::CONVERGENCE)
+                                     || (anchor_summary.termination_type == ceres::USER_SUCCESS);
+              const double anchor_value = anchor_ok
+                        ? cost_functor->profile_quantity( target, parameters, denom_floor ) : 0.0;
+              const double anchor_chi2 = anchor_ok ? peaks_only_chi2( parameters ) : 0.0;
+
+              if( anchor_ok && !isnan(anchor_value) && !isinf(anchor_value)
+                  && !isnan(anchor_chi2) && !isinf(anchor_chi2)
+                  && (anchor_value < result.nominal_value) )
+              {
+                scan.emplace_back( anchor_value, anchor_chi2 );
+                stop_reasons[0] = "the lower end is the zero-activity hypothesis: the data do not"
+                        " exclude this nuclide being absent at this level (with an empirical"
+                        " equation the reporting normalization expresses 'absent' as that value,"
+                        " not as 0)";
+
+                if( debug_printout() )
+                  cout << "Profile " << target.m_nuclide << " zero-activity anchor: value "
+                       << anchor_value << ", chi2 " << anchor_chi2
+                       << " (nominal " << result.nominal_chi2 << ")" << endl;
+              }
+
+              std::copy( begin(nominal_parameters), end(nominal_parameters), begin(parameters) );
+            }//if( is_free_activity )
+          }//if( is_rel_act )
+
+          // Nothing moved the quantity at all, on either side: it is not a free function of the
+          //  fitted parameters (an act-ratio chain that ties the whole roster together, an element
+          //  whose other isotopes are all pinned, a zero-width constraint window, ...).  Reporting a
+          //  zero-width "(limit)" interval at the nominal would read as a confident answer, so say
+          //  what happened instead and leave the covariance-based uncertainty as the answer.
+          //  Note the stalled point IS recorded before the walk gives up, so this cannot be a test
+          //  on how many points there are - it has to be on how far any of them got.
+          double largest_move = 0.0;
+          for( const pair<double,double> &pt : scan )
+            largest_move = (std::max)( largest_move, fabs(pt.first - result.nominal_value) );
+
+          if( largest_move <= 1.0E-6*result.nominal_value )
+            throw runtime_error( "the quantity is fixed by the problem's constraints, so there is"
+                                 " nothing to profile" );
+
+          const pair<double,double> nominal_point( result.nominal_value, result.nominal_chi2 );
+
+          std::sort( begin(scan), end(scan),
+                     []( const pair<double,double> &l, const pair<double,double> &r ){
+                       return l.first < r.first;
+                     } );
+          result.scan_points = scan;
+
+          // If a scan point fit the data better than the nominal solve did, the nominal was a local
+          //  minimum; reference the interval to the better point.  The reference is always the scan
+          //  minimum (so `nominal_chi2` really is what the delta-chi2 is measured from, as its
+          //  documentation says); only the warning is gated on the improvement being meaningful.
+          double ref_chi2 = result.nominal_chi2;
+          for( const pair<double,double> &pt : scan )
+            ref_chi2 = (std::min)( ref_chi2, pt.second );
+
+          if( ref_chi2 < (result.nominal_chi2 - 0.5) )
+            result.warnings.push_back( "The profile scan found a better fit (chi2 "
+                + SpecUtils::printCompact(ref_chi2, 5) + " vs nominal "
+                + SpecUtils::printCompact(result.nominal_chi2, 5) + ") - the nominal solution may be"
+                " a local minimum; the profile interval is referenced to the scan minimum." );
+          result.nominal_chi2 = ref_chi2;
+
+          // Interval end-points: the crossings of sqrt(chi2 - ref_chi2) = sqrt(delta_chi2), found by
+          //  linear interpolation in (value, sqrt(delta chi2)) - which is exact for a quadratic
+          //  likelihood, so a handful of points suffices.
+          for( size_t cl_index = 0; cl_index < input.profile_confidence_levels.size(); ++cl_index )
+          {
+            if( quantiles[cl_index] <= 0.0 )
+              continue;
+
+            ProfileInterval interval;
+            interval.confidence_level = input.profile_confidence_levels[cl_index];
+            interval.delta_chi2 = chi2_scale * quantiles[cl_index];
+
+            const double s_target = std::sqrt( interval.delta_chi2 );
+
+            bool degenerate = false;
+
+            for( const int direction : { -1, 1 } )
+            {
+              // The scan points on this side, ordered from the nominal outward.  The nominal is
+              //  prepended rather than selected by value, so a stalled step that landed exactly on
+              //  it cannot end up ahead of it (`scan` is sorted on the value alone).
+              vector<pair<double,double>> side{ nominal_point };
+              for( const pair<double,double> &pt : scan )
+              {
+                if( (direction < 0) ? (pt.first < result.nominal_value)
+                                    : (pt.first > result.nominal_value) )
+                  side.push_back( pt );
+              }
+              if( direction < 0 )
+                std::reverse( begin(side) + 1, end(side) ); //keep the nominal first
+
+              double crossing = result.nominal_value;
+              bool crossed = false;
+
+              // The nominal point already past the threshold means the scan re-anchored to a better
+              //  minimum elsewhere, and there is no interval around the nominal to report.
+              if( std::sqrt( (std::max)( 0.0, side[0].second - ref_chi2 ) ) >= s_target )
+              {
+                degenerate = true;
+              }else for( size_t k = 0; !crossed && ((k + 1) < side.size()); ++k )
+              {
+                const double s_i = std::sqrt( (std::max)( 0.0, side[k].second - ref_chi2 ) );
+                const double s_j = std::sqrt( (std::max)( 0.0, side[k+1].second - ref_chi2 ) );
+
+                if( (s_i <= s_target) && (s_j >= s_target) )
+                {
+                  crossing = (s_j > s_i)
+                       ? (side[k].first + (side[k+1].first - side[k].first)*(s_target - s_i)/(s_j - s_i))
+                       : side[k+1].first;
+                  crossed = true;
+                }
+              }//for( walk outward looking for a bracketing pair )
+
+              if( !crossed && !degenerate )
+                crossing = side.back().first; //furthest the quantity actually got
+
+              if( direction < 0 )
+              {
+                interval.lower_value = crossing;
+                interval.lower_at_bound = !crossed;
+              }else
+              {
+                interval.upper_value = crossing;
+                interval.upper_at_bound = !crossed;
+              }
+            }//for( const int direction : { -1, 1 } )
+
+            if( degenerate )
+              result.warnings.push_back( "The value the fit landed on is itself excluded at the "
+                      + SpecUtils::printCompact(100.0*interval.confidence_level, 4) + "% level by the"
+                      " profile scan (a better fit was found elsewhere), so no interval could be"
+                      " formed around it." );
+
+            // Explain each end that came back a limit, at the confidence level it actually applies
+            //  to.  Emitting this from the walk instead would over-claim: a side can stop short of
+            //  the 2-sigma threshold having crossed the 1-sigma one perfectly well, and a blanket
+            //  "this side is unbounded" would then contradict the 1-sigma interval beside it.
+            if( !degenerate )
+            {
+              const bool ends_at_bound[2] = { interval.lower_at_bound, interval.upper_at_bound };
+              for( size_t side = 0; side < 2; ++side )
+              {
+                if( ends_at_bound[side] && !stop_reasons[side].empty() )
+                  result.warnings.push_back( string("The ") + (side ? "upper" : "lower") + " "
+                          + SpecUtils::printCompact(100.0*interval.confidence_level, 4)
+                          + "% end for " + target.m_nuclide + " is a limit, not a measured bound: "
+                          + stop_reasons[side] + "." );
+              }
+            }//if( !degenerate )
+
+            result.intervals.push_back( interval );
+          }//for( loop over confidence levels )
+        }catch( std::exception &e )
+        {
+          cost_functor->arm_profile( -1, 0.0, 0.0, 0.0 );
+          std::copy( begin(nominal_parameters), end(nominal_parameters), begin(parameters) );
+          result.intervals.clear();
+          solution.m_warnings.push_back( "Profile-likelihood scan for " + target.m_nuclide
+                                         + " failed: " + string(e.what()) );
+          continue;
+        }//try / catch around one profile target
+
+        solution.m_profile_results.push_back( std::move(result) );
+      }//for( loop over profile targets )
+    }//else (we have at least one valid confidence level)
+  }//if( profile-likelihood intervals were asked for )
+
+
   /*
   if( (solution.m_status == ManualSolutionStatus::Success)
      && !solution.m_nonlin_covariance.empty() && !solution.m_fit_parameters.empty() )
@@ -5505,6 +7100,122 @@ RelEffSolution solve_relative_efficiency( const RelEffInput &input_orig )
   
   return solution;
 }//solve_relative_efficiency(...)
+
+
+double estimate_stat_uncert_multiple( const RelEffSolution &solution, const double max_multiple )
+{
+  if( solution.m_status != ManualSolutionStatus::Success )
+    return -1.0;
+
+  const vector<GenericPeakInfo> &peaks = solution.m_input.peaks;
+  if( peaks.size() < 4 )  //a median over fewer than this is not meaningful
+    return -1.0;
+
+  vector<double> sq_pulls;
+  for( const GenericPeakInfo &peak : peaks )
+  {
+    if( peak.m_base_rel_eff_uncert < -1.0E-9 ) //unweighted fit - no statistical scale to work from
+      return -1.0;
+
+    if( (peak.m_counts <= 0.0) || (peak.m_counts_uncert <= 0.0) )
+      return -1.0;
+
+    double src_counts = 0.0;
+    for( const GenericLineInfo &line : peak.m_source_gammas )
+      src_counts += solution.relative_activity( line.m_isotope ) * line.m_yield
+                    * solution.fluorescence_correction( line.m_isotope, peak.m_energy );
+
+    const double predicted = src_counts * solution.rel_eff_eqn_value( peak.m_energy );
+
+    // Deliberately against the peak's STATISTICAL uncertainty: `k` is the multiple of that
+    //  quantity we are solving for, whatever else may have been folded into the fit weights.
+    const double pull = (predicted - peak.m_counts) / peak.m_counts_uncert;
+    sq_pulls.push_back( pull * pull );
+  }//for( const GenericPeakInfo &peak : peaks )
+
+  const size_t num_peaks = sq_pulls.size();
+  std::sort( begin(sq_pulls), end(sq_pulls) );
+  const double median_sq = (num_peaks % 2) ? sq_pulls[num_peaks/2]
+                                    : 0.5*(sq_pulls[num_peaks/2 - 1] + sq_pulls[num_peaks/2]);
+
+  const double chi2_1_median = 0.4549364; //median of a chi-squared(1) distribution
+  const double leverage_corr = static_cast<double>(num_peaks) / (std::max)( solution.m_dof, 1 );
+  const double variance_multiple = median_sq * leverage_corr / chi2_1_median;
+
+  return (std::min)( max_multiple, (std::max)( 1.0, std::sqrt(variance_multiple) ) );
+}//double estimate_stat_uncert_multiple( const RelEffSolution &solution, const double max_multiple )
+
+
+void add_fluorescence_depth_models( RelEffInput &input, const std::vector<SandiaDecayNuc> &sources,
+                                    const double measurement_duration )
+{
+  input.phys_model_fluorescence.clear();
+
+  if( (input.eqn_form != RelActCalc::RelEffEqnForm::FramPhysicalModel)
+     || !input.phys_model_self_atten || !input.phys_model_self_atten->material )
+    return;
+
+  const Material &material = *input.phys_model_self_atten->material;
+
+  // The energies of the peaks each source has lines in.
+  map<string,vector<double>> source_peak_energies;
+  for( const GenericPeakInfo &peak : input.peaks )
+  {
+    for( const GenericLineInfo &line : peak.m_source_gammas )
+      source_peak_energies[line.m_isotope].push_back( peak.m_energy );
+  }
+
+  // The problem's nuclides excite the fluorescence; their photons per Bq of the parent at its age - computed
+  //  the same way as the yields of their peaks (see PeakCsvInput::fill_in_nuclide_info(...)), so the fit
+  //  activities scale both alike.
+  vector<string> exciting_names;
+  vector<vector<pair<double,double>>> exciting_lines;
+  for( const SandiaDecayNuc &src : sources )
+  {
+    if( !src.nuclide || !source_peak_energies.count( src.nuclide->symbol ) )
+      continue;
+
+    const double age = (src.age >= 0.0) ? src.age : PeakDef::defaultDecayTime( src.nuclide );
+    const double ref_act = 1.0*SandiaDecay::MBq;
+    SandiaDecay::NuclideMixture mix;
+    mix.addNuclideByActivity( src.nuclide, ref_act / std::exp( -age * src.nuclide->decayConstant() ) );
+
+    const bool decay_correct = (src.correct_for_decay_during_meas && (measurement_duration > 0.0));
+    const vector<SandiaDecay::EnergyRatePair> photons = decay_correct
+            ? GammaInteractionCalc::decay_during_meas_corrected_gammas( mix, age, measurement_duration )
+            : mix.photons( age, SandiaDecay::NuclideMixture::OrderByEnergy );
+
+    vector<pair<double,double>> lines;
+    for( const SandiaDecay::EnergyRatePair &photon : photons )
+      lines.emplace_back( photon.energy, photon.numPerSecond / ref_act );
+
+    exciting_names.push_back( src.nuclide->symbol );
+    exciting_lines.push_back( std::move(lines) );
+  }//for( loop over sources to find exciting nuclides )
+
+  for( const SandiaDecayNuc &src : sources )
+  {
+    const auto pos = src.element ? source_peak_energies.find( src.element->symbol ) : end(source_peak_energies);
+    if( pos == end(source_peak_energies) )
+      continue;
+
+    std::optional<RelActCalc::FluorescenceDepthModel> model
+                  = RelActCalc::fluorescence_depth_model( material, *src.element, pos->second, exciting_lines );
+    if( !model )
+      continue;
+
+    FluorescenceDepthSource fluor;
+    fluor.m_element = src.element->symbol;
+    fluor.m_material = &material;
+    for( const size_t index : model->exciting_source )
+      fluor.m_exciting_sources.push_back( exciting_names[index] );
+    fluor.m_model = std::move( *model );
+
+    input.phys_model_fluorescence.push_back( std::move(fluor) );
+  }//for( loop over sources to find fluorescing elements )
+}//void add_fluorescence_depth_models( RelEffInput &input, const std::vector<SandiaDecayNuc> &sources )
+
+
 
 
 
@@ -6189,8 +7900,15 @@ vector<RelActCalcManual::GenericPeakInfo> peak_csv_to_peaks( istream &csv )
     case PeakCsvFormat::Unknown:
       throw runtime_error( "Not a peak CSV file." );
   }//switch( csv_format )
-  
-  
+
+
+  // Validate the column indices we'll use are reachable in the minimum
+  //  field count we'll later require for each row (at least 9 fields).
+  //  Indices that are 0 (unused / not-applicable) are allowed.
+  const size_t required_fields = std::max( static_cast<size_t>(9),
+        std::max({ energy_index, amplitude_index, amplitude_sigma_index, fwhm_kev_index })
+        + 1 );
+
   vector<RelActCalcManual::GenericPeakInfo> answer;
   
   while( std::getline(csv, line) )
@@ -6205,18 +7923,25 @@ vector<RelActCalcManual::GenericPeakInfo> peak_csv_to_peaks( istream &csv )
     const size_t nfields = fields.size();
     if( nfields == 0 )
       continue;
-    
-    if( nfields < 9 )
+
+    if( nfields < required_fields )
       throw runtime_error( "Encountered line in GADRAS CSV file with only "
                           + std::to_string(nfields) + " fields.\n\tLine: \"" + line + "\"" );
     
     try
     {
+      auto parse_field = []( const std::string &field, const char *what ) -> double {
+        double val = 0.0;
+        if( !SpecUtils::parse_double( field.c_str(), field.size(), val ) )
+          throw runtime_error( std::string(what) + ": expected a number, but got '" + field + "'" );
+        return val;
+      };
+
       RelActCalcManual::GenericPeakInfo info;
-      info.m_mean = info.m_energy = std::stod( fields[energy_index] );
-      info.m_fwhm = stod( fields[fwhm_kev_index] );
-      info.m_counts = std::stod( fields[amplitude_index] );
-      info.m_counts_uncert = std::stod( fields[amplitude_sigma_index] );
+      info.m_mean = info.m_energy = parse_field( fields[energy_index], "energy" );
+      info.m_fwhm = parse_field( fields[fwhm_kev_index], "FWHM" );
+      info.m_counts = parse_field( fields[amplitude_index], "amplitude" );
+      info.m_counts_uncert = parse_field( fields[amplitude_sigma_index], "amplitude uncertainty" );
       
       //cout << "Found peak at " << info.m_energy << " keV"
       //     << ", with Amp=" << info.m_counts << " +- " << info.m_counts_uncert
@@ -6236,7 +7961,11 @@ vector<RelActCalcManual::GenericPeakInfo> peak_csv_to_peaks( istream &csv )
         if( !nuc )
           throw runtime_error( "Invalid Nuclide ID: " + fields[nuclide_index] );
         
-        const double nuc_energy = stod( fields[nuclide_energy_index] );
+        double nuc_energy = 0.0;
+        if( !SpecUtils::parse_double( fields[nuclide_energy_index].c_str(),
+                                      fields[nuclide_energy_index].size(), nuc_energy ) )
+          throw runtime_error( "nuclide energy: expected a number, but got '"
+                              + fields[nuclide_energy_index] + "'" );
         info.m_energy = nuc_energy;
         
         const double age = PeakDef::defaultDecayTime( nuc, nullptr );

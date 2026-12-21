@@ -5,9 +5,8 @@
 
 .simple-dialog.InjaLogDialog .body
 {
-  /* The 95vh is from .simple-dialog, and the 90px is the header and footer height. */
-  max-height: calc( 95vh - 90px );
-  max-width: calc(95vw - 30px);
+  /* The bodys max-height comes from SimpleDialog::updateBodySizeForWindow() - Wt 4 discards a
+     max-height set here. */
   overflow-y: hidden;
   overflow-x: hidden;
   padding-top: 16px;
@@ -48,7 +47,7 @@
 
 .simple-dialog.InjaLogDialog .body .InjaLogDialogIFrameHolder
 {
-  border: solid 1px #e1e1e1;
+  border: solid 1px var(--interspec-border-color);
   border-radius: 5px;
   display: block;
   flex-grow: 1;
@@ -59,5 +58,5 @@
 .simple-dialog.InjaLogDialog .body .InjaLogDialogInjaError,
 .simple-dialog.InjaLogDialog .body .InjaLogDialogMiscError
 {
-  color: red;
+  color: var(--interspec-error-color);
 }

@@ -1,8 +1,18 @@
+/** Returns if a drag is of files (or folders, which also report 'Files'), as opposed to text or links. */
+function isFileDrag(event){
+  const types = (event && event.dataTransfer) ? event.dataTransfer.types : null;
+  return !!types && (Array.prototype.indexOf.call(types, 'Files') >= 0);
+}
+
+
 /** Called when files  */
 function onDragOverStart(event){
   event.preventDefault(); // to allow dropping
   event.stopPropagation(); // stop event from bubbling up
-  
+
+  if( !isFileDrag(event) )
+    return;
+
   try {
     const domRoot = document.querySelector('.Wt-domRoot');
     const idsList = JSON.parse(domRoot.dataset.batchUploadIds);
@@ -78,11 +88,15 @@ function removeOnDragEnterDom( target_id_list ){
 
 
 
-function BatchInputDropUploadSetup( target, uploadURL )
+/** @param multiple If true, clicking the target to browse allows choosing more than one file
+                    (dropping more than one is always allowed). */
+function BatchInputDropUploadSetup( target, uploadURL, multiple )
 {
   // Add a hidden <input type="file"... /> element so we can have the user click on the div and manually select a file.
   const fileInput = document.createElement("input");
   fileInput.setAttribute("type", "file");
+  if( multiple )
+    fileInput.setAttribute("multiple", "");
   fileInput.style.display = "none";
   target.appendChild(fileInput);
 
@@ -93,23 +107,24 @@ function BatchInputDropUploadSetup( target, uploadURL )
         target.classList.remove( "Uploading" );
         onDragOverEnd(null);
         // Clear the time-out timer, if we have one
-        clearTimeout( $('.Wt-domRoot').data('BatchUploadTimer') );
-        $('.Wt-domRoot').data( 'BatchUploadTimer', null );
+        clearTimeout( window._IS && window._IS.BatchUploadTimer );
+        if( window._IS ) window._IS.BatchUploadTimer = null;
         fileInput.value = '';
       };
 
 
       /* Lets set a 1-minute timeout so we will eventually remove the uploading cover if no traffic. */
       function setUploadTimer(){
-        clearTimeout( $('.Wt-domRoot').data('BatchUploadTimer') );
+        clearTimeout( window._IS && window._IS.BatchUploadTimer );
         const coverTimer = setTimeout( function(){
           console.error("The request to upload file timed out.");
           removeUploading();
         }, 60000 );
-        $('.Wt-domRoot').data( 'BatchUploadTimer', coverTimer );
+        window._IS = window._IS || {};
+        window._IS.BatchUploadTimer = coverTimer;
       };
 
-      function errfcn(){
+      function errfcn( xhr ){
         removeUploading();
         alert( "Error uploading file:" + "\n\t" + xhr.statusText + "\n\tResponse code " + xhr.status + "\n\t" + xhr.responseText );
       }
@@ -163,7 +178,7 @@ function BatchInputDropUploadSetup( target, uploadURL )
           if( (typeof file.path === "string") && file.path.length > 3 ){
             fspath = file.path;
           }else{
-            const fns = $(document).data('dragOverFilePaths');
+            const fns = window._IS && window._IS.dragOverFilePaths;
             if( fns && Array.isArray(fns.filenames) && fns.time && (Math.abs(fns.time - (new Date())) < 30000) ){
               for( let i = 0; i < fns.filenames.length; ++i ) {
                 if( encodeURIComponent(fns.filenames[i]).endsWith(filename_uri) ){
@@ -171,7 +186,7 @@ function BatchInputDropUploadSetup( target, uploadURL )
                   //remove this filename from the array, incase there are multiple files with same leaf-name, but diff paths
                   fns.filenames.splice(i,1);
                   if( fns.filenames.length === 0 )
-                    $(document).data('dragOverFilePaths', null);
+                    if( window._IS ) window._IS.dragOverFilePaths = null;
                   break;
                 }//if( native fn ends with browsers fn )
               }//for( loop over fns.filenames.length )
@@ -213,11 +228,11 @@ function BatchInputDropUploadSetup( target, uploadURL )
           }//if( have full path on Electron or macOS build )
         }//if( file.name && (file.name.length > 3) )
 
-        xhr.onerror = errfcn;
+        xhr.onerror = function(){ errfcn( xhr ); };
         xhr.onload = function(){
           //console.log( 'xhr.readyState=' + xhr.readyState + ', xhr.status=' + xhr.status );
           if( (xhr.readyState === 4) && (xhr.status !== 200) )
-            errfcn();
+            errfcn( xhr );
 
           if( xhr.readyState === 4 )
             uploadNextFile();
@@ -289,12 +304,14 @@ function BatchInputDropUploadSetup( target, uploadURL )
 
   target.addEventListener("dragenter", function(event){
     event.preventDefault();
-    target.classList.add("DragedOver");
+    if( isFileDrag(event) )
+      target.classList.add("DragedOver");
   }, false);
 
   target.addEventListener("dragover", function(event){
     event.preventDefault();
-    target.classList.add("DragedOver");
+    if( isFileDrag(event) )
+      target.classList.add("DragedOver");
   }, false);
   
   fileInput.addEventListener('change', function(event){

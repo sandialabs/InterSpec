@@ -41,32 +41,45 @@
 #include <libloaderapi.h>
 #endif
 
+#include <boost/version.hpp>
+#if( BOOST_VERSION >= 108800 )
+// Boost 1.88 made Process v2 the default; this code uses the v1 API, which this define puts back
+//  into the boost::process namespace.
+#define BOOST_PROCESS_VERSION 1
+#include <boost/process/v1.hpp>
+#if( defined(_WIN32) )
+#include <boost/process/v1/windows.hpp>
+#endif
+#else
 #include <boost/process.hpp>
-#include <boost/filesystem.hpp>
 #if( defined(_WIN32) )
 #include <boost/process/windows.hpp>
 #endif
+#endif
+#include <boost/filesystem.hpp>
 #endif //#if( !ANDROID && !IOS && !BUILD_FOR_WEB_DEPLOYMENT )
 
 
-#include <Wt/Utils>
-#include <Wt/WMenu>
-#include <Wt/WLabel>
-#include <Wt/WServer>
-#include <Wt/WCheckBox>
-#include <Wt/WComboBox>
-#include <Wt/WLineEdit>
-#include <Wt/WMenuItem>
-#include <Wt/WResource>
-#include <Wt/WIOService>
-#include <Wt/WGridLayout>
-#include <Wt/WJavaScript>
-#include <Wt/WPushButton>
-#include <Wt/WApplication>
-#include <Wt/Http/Request>
-#include <Wt/Http/Response>
-#include <Wt/WStackedWidget>
-#include <Wt/WRegExpValidator>
+#include <Wt/Utils.h>
+#include <Wt/WMenu.h>
+#include <Wt/WLabel.h>
+#include <Wt/WServer.h>
+#include <Wt/WCheckBox.h>
+#include <Wt/WComboBox.h>
+#include <Wt/WLineEdit.h>
+#include <Wt/WMenuItem.h>
+#include <Wt/WResource.h>
+#include <Wt/WIOService.h>
+#include <Wt/WGridLayout.h>
+#include <Wt/WJavaScript.h>
+#include <Wt/WPushButton.h>
+#include <Wt/WApplication.h>
+#include <Wt/Http/Client.h>
+#include <Wt/Http/Request.h>
+#include <Wt/Http/Response.h>
+#include <Wt/WStackedWidget.h>
+#include <Wt/WContainerWidget.h>
+#include <Wt/WRegExpValidator.h>
 
 #include "SpecUtils/DateTime.h"
 #include "SpecUtils/SpecFile.h"
@@ -193,6 +206,29 @@ std::string run_external_command( const string &exe, const vector<string> &args 
 }//namespace
 
 
+bool RemoteRid::isValidRestUrl( const std::string &url )
+{
+  if( url.empty() )
+    return false;
+
+  // Raw whitespace, controls, and JavaScript quoting characters do not belong
+  // in an HTTP URL. Their percent-encoded forms remain supported.
+  for( const unsigned char c : url )
+  {
+    if( (c <= 0x20) || (c == 0x7f) || (c == '\'') || (c == '"') || (c == '\\') )
+      return false;
+  }
+
+  Wt::Http::Client::URL parsed;
+  if( !Wt::Http::Client::parseUrl(url, parsed) )
+    return false;
+
+  return !parsed.host.empty()
+         && (SpecUtils::iequals_ascii(parsed.protocol, "http")
+             || SpecUtils::iequals_ascii(parsed.protocol, "https"));
+}//bool RemoteRid::isValidRestUrl(...)
+
+
 namespace RestRidImp
 {
 class ExternalRidWidget;
@@ -304,7 +340,7 @@ class RestRidInputResource : public Wt::WResource
   InterSpec *m_interspec;
   
 public:
-  RestRidInputResource( InterSpec *interspec, WObject* parent = 0 );
+  RestRidInputResource( InterSpec *interspec );
   
   void setAnaFlags( Wt::WFlags<RemoteRid::AnaFileOptions> flags );
   void setDrf( const std::string &drf );
@@ -336,7 +372,7 @@ public:
   RestRidInputResource *m_resource;
   
 public:
-  RestRidInterface( InterSpec *viewer, Wt::WContainerWidget *parent );
+  RestRidInterface( InterSpec *viewer );
   void setAnaFlags( Wt::WFlags<RemoteRid::AnaFileOptions> flags );
   void setDrf( const string &drf );
   void startRestAnalysis( const string ana_service_url );
@@ -489,8 +525,8 @@ public:
   }//std::string mostRecentUserUrl()
   
 public:
-  ExternalRidWidget( const ServiceType type, RemoteRid *remoterid, InterSpec *interspec, WContainerWidget *parent = 0 )
-  : WContainerWidget( parent ),
+  ExternalRidWidget( const ServiceType type, RemoteRid *remoterid, InterSpec *interspec )
+  : WContainerWidget(),
    m_interspec( interspec ),
    m_remote_rid( remoterid ),
    m_type( type ),
@@ -512,44 +548,44 @@ public:
   {
     assert( m_remote_rid );
     assert( interspec );
-    
+    if( !m_remote_rid || !interspec )
+      throw std::runtime_error( "ExternalRidWidget constructed with null RemoteRid or InterSpec" );
+
     addStyleClass( "ExternalRidWidget" );
     
-    WGridLayout *layout = new WGridLayout( this );
+    WGridLayout *layout = setLayout( std::make_unique<WGridLayout>() );
     layout->setContentsMargins( 0, 0, 0, 0 );
     layout->setVerticalSpacing( 0 );
     layout->setHorizontalSpacing( 0 );
-    
+
     WString url_label;
     switch( m_type )
     {
       case ServiceType::Rest:
         url_label = WString::tr("rr-mi-url");
         break;
-        
+
       case ServiceType::Exe:
         url_label = WString::tr("rr-mi-executable-path");
         break;
     }//switch( m_type )
-    
-    WLabel *label = new WLabel( url_label );
-    layout->addWidget( label, 0, 0, AlignMiddle );
-    m_url = new WLineEdit();
+
+    WLabel *label = layout->addWidget( std::make_unique<WLabel>( url_label ), 0, 0, Wt::AlignmentFlag::Middle );
+    m_url = layout->addWidget( std::make_unique<WLineEdit>(), 0, 1, Wt::AlignmentFlag::Middle );
     label->setBuddy( m_url );
     m_url->changed().connect( this, &ExternalRidWidget::urlChanged );
     m_url->enterPressed().connect( this, &ExternalRidWidget::urlChanged );
-    
+
     switch( m_type )
     {
       case ServiceType::Rest:
       {
-        const char *url_regex = "^(http(s)?:\\/\\/)[\\w.-]+(?:\\.[\\w\\.-]+)*[\\w\\-\\._~:/?#[\\]@!\\$&'\\(\\)\\*\\+,;=.]+$";
-        WRegExpValidator *validator = new WRegExpValidator( url_regex, m_url );
-        m_url->setValidator( validator );
+        const char *url_regex = "^(http(s)?:\\/\\/)[\\w.-]+(?:\\.[\\w\\.-]+)*[\\w\\-\\._~:/?#[\\]@!\\$&\\(\\)\\*\\+,;=%]+$";
+        m_url->setValidator( std::make_shared<WRegExpValidator>( url_regex ) );
         m_url->setPlaceholderText( WString::tr("rr-url-empty-text") );
         break;
       }//case ServiceType::Rest:
-        
+
       case ServiceType::Exe:
       {
         // TODO: need to implement path validator, and actually for macOS and Electron builds implement allowing to select executable!
@@ -557,82 +593,80 @@ public:
         break;
       }//case ServiceType::Exe:
     }//switch( m_type )
-    
+
     m_prev_url = WString::fromUTF8( mostRecentUserUrl(m_type,m_interspec) );
     m_url->setText( m_prev_url );
-    
-    layout->addWidget( m_url, 0, 1, AlignMiddle );
-    layout->setColumnStretch( 1, 1 );
-  
 
-    m_drf_stack = new WStackedWidget();
+    layout->setColumnStretch( 1, 1 );
+
+
+    m_drf_stack = layout->addWidget( std::make_unique<WStackedWidget>(), 1, 0, 1, 2 );
     m_drf_stack->addStyleClass( "DrfStack" );
-    layout->addWidget( m_drf_stack, 1, 0, 1, 2 );
-    
-    WContainerWidget *container = new WContainerWidget();
-    WGridLayout *sub_layout = new WGridLayout( container );
-    m_retrieve_drfs_btn = new WPushButton( WString::tr("rr-get-detectors") );
-    sub_layout->addWidget( m_retrieve_drfs_btn, 0, 0, AlignCenter | AlignMiddle );
-    m_retrieve_drfs_btn->clicked().connect( this, &ExternalRidWidget::requestServiceInfo );
-    
-    m_drf_stack->addWidget( container );
-    
-    container = new WContainerWidget();
-    sub_layout = new WGridLayout( container );
-    label = new WLabel( WString::tr("rr-detectors-label") );
-    sub_layout->addWidget( label, 0, 0 );
-    m_drf_select = new WComboBox();
-    sub_layout->addWidget( m_drf_select, 0, 1 );
-    sub_layout->setColumnStretch( 1, 1 );
-    m_current_drf_index = -1;
-    m_drf_select->activated().connect( this, &ExternalRidWidget::handleUserChangedDrf );
-    
-    m_drf_stack->addWidget( container );
+
+    {
+      auto container = std::make_unique<WContainerWidget>();
+      WGridLayout *sub_layout = container->setLayout( std::make_unique<WGridLayout>() );
+      m_retrieve_drfs_btn = sub_layout->addWidget( std::make_unique<WPushButton>( WString::tr("rr-get-detectors") ), 0, 0, Wt::AlignmentFlag::Center | Wt::AlignmentFlag::Middle );
+      m_retrieve_drfs_btn->clicked().connect( this, &ExternalRidWidget::requestServiceInfo );
+      m_drf_stack->addWidget( std::move(container) );
+    }
+
+    {
+      auto container = std::make_unique<WContainerWidget>();
+      WGridLayout *sub_layout = container->setLayout( std::make_unique<WGridLayout>() );
+      WLabel *drfLabel = sub_layout->addWidget( std::make_unique<WLabel>( WString::tr("rr-detectors-label") ), 0, 0 );
+      m_drf_select = sub_layout->addWidget( std::make_unique<WComboBox>(), 0, 1 );
+      sub_layout->setColumnStretch( 1, 1 );
+      m_current_drf_index = -1;
+      m_drf_select->activated().connect( this, &ExternalRidWidget::handleUserChangedDrf );
+      m_drf_stack->addWidget( std::move(container) );
+    }
     m_drf_stack->setCurrentIndex( 0 );
-    
-    m_status_stack = new WStackedWidget();
+
+    m_status_stack = layout->addWidget( std::make_unique<WStackedWidget>(), 2, 0, 1, 2 );
     m_status_stack->addStyleClass( "RestRidInfoStack" );
-    layout->addWidget( m_status_stack, 2, 0, 1, 2 );
-    
-    m_error = new WText();
+    m_status_stack->addStyleClass( "SelectableTxt" );
+
+    // Wt4's WStackedWidget ctor sets an inline `overflow:hidden`, which beats the `overflow-y`
+    //  our stylesheet sets on this stack (Wt3's ctor only added the style class, so the CSS
+    //  worked).  Set it through the API so we win on specificity, else content taller than the
+    //  container is clipped with no scrollbar.
+    m_status_stack->setOverflow( Wt::Overflow::Auto, Wt::Orientation::Vertical );
+    m_status_stack->setOverflow( Wt::Overflow::Hidden, Wt::Orientation::Horizontal );
+
+    m_error = m_status_stack->addNew<WText>();
     m_error->addStyleClass( "RestRidError" );
     m_error->setInline( false );
-    m_status_stack->addWidget( m_error );
-    
-    m_status = new WText();
+
+    m_status = m_status_stack->addNew<WText>();
     m_status->addStyleClass( "RestRidStatus" );
     m_status->setInline( false );
-    m_status_stack->addWidget( m_status );
-    
-    m_result = new WText( WString::tr("rr-url-instructions") );
+
+    m_result = m_status_stack->addNew<WText>( WString::tr("rr-url-instructions") );
     m_result->addStyleClass( "RestRidResult" );
     m_result->setInline( false );
-    m_status_stack->addWidget( m_result );
-    
+
     m_status_stack->setCurrentIndex( m_status_stack->indexOf(m_result) );
-    
-    
-    m_onlyDisplayedSamples = new WCheckBox( WString::tr("rr-only-disp-samples-cb") );
+
+
+    m_onlyDisplayedSamples = layout->addWidget( std::make_unique<WCheckBox>( WString::tr("rr-only-disp-samples-cb") ), 3, 0, 1, 2 );
     m_onlyDisplayedSamples->setToolTip( WString::tr("rr-tt-only-disp-samples") );
     m_onlyDisplayedSamples->addStyleClass( "AlwaysSubmitAna" );
-    layout->addWidget( m_onlyDisplayedSamples, 3, 0, 1, 2 );
     auto meas = m_interspec->measurment(SpecUtils::SpectrumType::Foreground);
     m_onlyDisplayedSamples->setHidden( !meas || !meas->passthrough() );
-    
-    
-    m_submit = new WPushButton( WString::tr("rr-submit-ana-btn") );
-    layout->addWidget( m_submit, 4, 0, 1, 2, AlignCenter );
+
+
+    m_submit = layout->addWidget( std::make_unique<WPushButton>( WString::tr("rr-submit-ana-btn") ), 4, 0, 1, 2, Wt::AlignmentFlag::Center );
     m_submit->clicked().connect( this, &ExternalRidWidget::submitForAnalysis );
     m_submit->disable();
-    
-    WContainerWidget *cb_row = new WContainerWidget();
+
+    WContainerWidget *cb_row = layout->addWidget( std::make_unique<WContainerWidget>(), 5, 0, 1, 2 );
     cb_row->addStyleClass( "RidOptionCbRow" );
-    layout->addWidget( cb_row, 5, 0, 1, 2 );
-    
-    m_alwaysDoAnalysisCb = new WCheckBox( WString::tr("rr-always-call-cb"), cb_row );
+
+    m_alwaysDoAnalysisCb = cb_row->addNew<WCheckBox>( WString::tr("rr-always-call-cb") );
     m_alwaysDoAnalysisCb->addStyleClass( "AlwaysSubmitAna" );
-    
-    m_autoAnaInDialog = new WCheckBox( WString::tr("rr-show-dialog-cb"), cb_row );
+
+    m_autoAnaInDialog = cb_row->addNew<WCheckBox>( WString::tr("rr-show-dialog-cb") );
     m_autoAnaInDialog->addStyleClass( "ShowDialogOpt" );
     m_autoAnaInDialog->setToolTip( WString::tr("rr-tt-show-dialog") );
     m_autoAnaInDialog->hide();
@@ -691,8 +725,7 @@ public:
     
     if( m_type == ServiceType::Rest )
     {
-      m_rest_interface = new RestRidInterface( m_interspec, nullptr );
-      layout->addWidget( m_rest_interface, 6, 0, 1, 2 );
+      m_rest_interface = layout->addWidget( std::make_unique<RestRidInterface>( m_interspec ), 6, 0, 1, 2 );
       
       m_rest_interface->m_info_response_signal.connect( this, &ExternalRidWidget::handleInfoResponse );
       m_rest_interface->m_info_error_signal.connect( this, &ExternalRidWidget::handleInfoResponseError );
@@ -870,8 +903,14 @@ protected:
   void receiveExeAnalysis( std::shared_ptr<int> rcode, std::shared_ptr<string> result, std::shared_ptr<std::mutex> m )
   {
     assert( rcode && result && m );
-    assert( WApplication::instance() );
-    
+    if( !rcode || !result || !m )
+      return;
+
+    WApplication * const app = WApplication::instance();
+    assert( app );
+    if( !app )
+      return;
+
     std::lock_guard<mutex> lock( *m );
     
     const int code = *rcode;
@@ -883,8 +922,8 @@ protected:
     {
       handleResultResponseError( res );
     }
-    
-    wApp->triggerUpdate();
+
+    app->triggerUpdate();
   }//void receiveExeAnalysis( std::shared_ptr<string> result )
 #endif  //#if( !ANDROID && !IOS && !BUILD_FOR_WEB_DEPLOYMENT )
 
@@ -964,7 +1003,7 @@ public:
         
         const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
         assert( db );
-        if( results )
+        if( results && db )
         {
           for( auto &iso : results->isotopes )
           {
@@ -994,14 +1033,14 @@ public:
         const string msg_html = msg_html_strm.str();
           
         wApp->useStyleSheet( "InterSpec_resources/RemoteRid.css" );
-        SimpleDialog *dialog = new SimpleDialog( WString::tr("rr-rid-results-window-title") );
+        SimpleDialog *dialog = SimpleDialog::make( WString::tr("rr-rid-results-window-title") );
         
-        WText *contents = new WText( msg_html, dialog->contents() );
+        WText *contents = dialog->contents()->addNew<WText>( msg_html );
         contents->addStyleClass( "content RestRidResult" );
         contents->setInline( false );
         
-        WPushButton *btn = dialog->addButton( WString::tr("Close") );
-        btn->clicked().connect( std::bind( [rcode,result,m](){
+        WPushButton *btn = dialog->addButton( WString::tr("Close"), WidgetUtils::ButtonRole::Dismiss );
+        btn->clicked().connect( btn, [rcode,result,m](){
           UndoRedoManager *undoRedo = UndoRedoManager::instance();
           if( undoRedo && undoRedo->canAddUndoRedoNow() )
           {
@@ -1013,16 +1052,16 @@ public:
             };
             undoRedo->addUndoRedoStep( std::move(undo), std::move(redo), "Close external RID dialog" );
           }
-        } ) );//Close button clicked
+        } );//Close button clicked
           
-        btn = dialog->addButton( WString::tr("rr-rid-tool-btn") );
-        btn->clicked().connect( std::bind([=](){
+        btn = dialog->addButton( WString::tr("rr-rid-tool-btn"), WidgetUtils::ButtonRole::Affirm );
+        btn->clicked().connect( btn, [=](){
           InterSpec *interspec = InterSpec::instance();
           assert( interspec );
           if( !interspec )
             return;
           interspec->createRemoteRidWindow();
-          
+
           UndoRedoManager *undoRedo = UndoRedoManager::instance();
           if( undoRedo && undoRedo->canAddUndoRedoNow() )
           {
@@ -1042,7 +1081,7 @@ public:
             };
             undoRedo->addUndoRedoStep( std::move(undo), std::move(redo), "Close external RID dialog" );
           }
-        }));//RID Tool button clicked
+        } );//RID Tool button clicked
         
         
         interspec->setAutoRemoteRidResultDialog( dialog );
@@ -1064,7 +1103,7 @@ public:
       }else
       {
         WStringStream js;
-        js << message.toUTF8();
+        js << Wt::Utils::htmlEncode( message, Wt::Utils::HtmlEncodingFlag::EncodeNewLines ).toUTF8();
         
         js << "<div class=\"RemoteRidToastButtons\">";
         if( !nuclides.empty() )
@@ -1074,14 +1113,14 @@ public:
             nucstr += (i ? "," : "") + nuclides[i];
           
           js <<
-          "<div onclick=\"Wt.emit( $('.specviewer').attr('id'), {name:'miscSignal'}, 'showRemoteRidRefLines-" << nucstr << "');"
-          "try{$(this.parentElement.parentElement.parentElement).remove();}catch(e){}"
+          "<div onclick=\"Wt.emit( document.querySelector('.specviewer').id, {name:'miscSignal'}, 'showRemoteRidRefLines-" << nucstr << "');"
+          "try{this.parentElement.parentElement.parentElement.remove();}catch(e){}"
           "return false;\">Show Ref. Lines</div>";
         }//if( !nuclides.empty() )
         
         js <<
-        "<div onclick=\"Wt.emit( $('.specviewer').attr('id'), {name:'miscSignal'}, 'openRemoteRidTool');"
-        "try{$(this.parentElement.parentElement.parentElement).remove();}catch(e){}"
+        "<div onclick=\"Wt.emit( document.querySelector('.specviewer').id, {name:'miscSignal'}, 'openRemoteRidTool');"
+        "try{this.parentElement.parentElement.parentElement.remove();}catch(e){}"
         "return false;\">Open Remote RID</div>";
         
         js << "</div>";
@@ -1103,14 +1142,14 @@ public:
       }
       
       WStringStream js;
-      js << msg
+      js << Wt::Utils::htmlEncode( msg, Wt::Utils::HtmlEncodingFlag::EncodeNewLines )
          <<
       "<div class=\"RemoteRidToastButtons\">"
-      "<div onclick=\"Wt.emit( $('.specviewer').attr('id'),{name:'miscSignal'}, 'openRemoteRidTool');"
-      "try{$(this.parentElement.parentElement.parentElement).remove();}catch(e){}"
+      "<div onclick=\"Wt.emit( document.querySelector('.specviewer').id,{name:'miscSignal'}, 'openRemoteRidTool');"
+      "try{this.parentElement.parentElement.parentElement.remove();}catch(e){}"
       "return false;\">Open Remote RID</div>"
-      "<div onclick=\"Wt.emit( $('.specviewer').attr('id'),{name:'miscSignal'}, 'disableRemoteRid');"
-      "try{$(this.parentElement.parentElement.parentElement).remove();}catch(e){}"
+      "<div onclick=\"Wt.emit( document.querySelector('.specviewer').id,{name:'miscSignal'}, 'disableRemoteRid');"
+      "try{this.parentElement.parentElement.parentElement.remove();}catch(e){}"
       "return false;\">Disable Remote RID</div>"
       "</div>";
       
@@ -1141,7 +1180,7 @@ public:
       if( parent )
       {
         parent->m_status_stack->setCurrentIndex( parent->m_status_stack->indexOf(parent->m_error) );
-        parent->m_error->setText(  WString::tr("rr-err-locating-exe").arg(exe_path) );
+        parent->m_error->setText( WString::tr("rr-err-locating-exe").arg( Wt::Utils::htmlEncode(exe_path) ) );
       }else
       {
         cerr << __func__ << ": Error locating executable: '" + exe_path + "'" << endl;
@@ -1189,18 +1228,34 @@ public:
     }//end writing temp file
     
     arguments.push_back( tmpfilename );
-    
-    
-    const string appsession = WApplication::instance()->sessionId();
+
+
+    WApplication * const app = WApplication::instance();
+    if( !app )
+    {
+      assert( 0 );
+      SpecUtils::remove_file( tmpfilename );
+      return;
+    }
+    const string appsession = app->sessionId();
     auto result = std::make_shared<string>();
     auto rcode = std::make_shared<int>(-1);
     auto m = make_shared<mutex>();
-    boost::function<void()> doUpdateFcn;
+    std::function<void()> doUpdateFcn;
     
     if( parent )
-      doUpdateFcn = wApp->bind( boost::bind( &ExternalRidWidget::receiveExeAnalysis, parent, rcode, result, m ) );
-    else
-      doUpdateFcn = boost::bind( &ExternalRidWidget::displayAutoRidAnaResult, rcode, result, m );
+    {
+      // Wt4: the worker re-posts this to the session thread; `parent` may be destroyed (Remote RID
+      //  window closed) by then.  Re-resolve via findById() instead of capturing a raw pointer -
+      //  thread-safe (plain id string; the std::function is copied onto the worker thread).
+      const string parentid = parent->id();
+      doUpdateFcn = [parentid, rcode, result, m](){
+        ExternalRidWidget *p = dynamic_cast<ExternalRidWidget *>( wApp->domRoot() ? wApp->domRoot()->findById(parentid) : nullptr );
+        if( p )
+          p->receiveExeAnalysis( rcode, result, m );
+      };
+    }else
+      doUpdateFcn = [rcode, result, m](){ ExternalRidWidget::displayAutoRidAnaResult( rcode, result, m ); };
     
     auto commandRunner = [tmpfilename,exe_path,arguments,doUpdateFcn,rcode,result,m,appsession](){
       try
@@ -1232,7 +1287,7 @@ public:
         server->post( appsession, doUpdateFcn );
     };//commandRunner lamda
     
-    WServer::instance()->ioService().boost::asio::io_service::post( commandRunner );
+    boost::asio::post( WServer::instance()->ioService(), commandRunner );
   }//void startExeAnalysis()
 #endif
   
@@ -1277,8 +1332,14 @@ public:
   void receiveExeDrfInfo( std::shared_ptr<int> success, std::shared_ptr<string> result, std::shared_ptr<std::mutex> m )
   {
     assert( success && result && m );
-    assert( WApplication::instance() );
-    
+    if( !success || !result || !m )
+      return;
+
+    WApplication * const app = WApplication::instance();
+    assert( app );
+    if( !app )
+      return;
+
     std::lock_guard<mutex> lock( *m );
     
     const int successval = *success;
@@ -1292,20 +1353,33 @@ public:
     {
       handleInfoResponseError( res );
     }
-    
-    wApp->triggerUpdate();
+
+    app->triggerUpdate();
   }//void receiveExeDrfInfo( std::shared_ptr<string> result )
   
   
   void requestExeInfo()
   {
     const string exe_path = m_url->text().toUTF8();
-    
-    const string appsession = WApplication::instance()->sessionId();
+
+    WApplication * const app = WApplication::instance();
+    if( !app )
+    {
+      assert( 0 );
+      return;
+    }
+    const string appsession = app->sessionId();
     auto result = std::make_shared<string>();
     auto success = std::make_shared<int>(0);
     auto m = make_shared<mutex>();
-    auto doUpdateFcn = wApp->bind( boost::bind( &ExternalRidWidget::receiveExeDrfInfo, this, success, result, m ) );
+    // Wt4: the worker re-posts this to the session thread; this widget may be destroyed (Remote RID
+    //  window closed) by then.  Re-resolve via findById() instead of capturing a raw `this` (thread-safe).
+    const string thisid = id();
+    auto doUpdateFcn = std::function<void()>( [thisid, success, result, m](){
+      ExternalRidWidget *self = dynamic_cast<ExternalRidWidget *>( wApp->domRoot() ? wApp->domRoot()->findById(thisid) : nullptr );
+      if( self )
+        self->receiveExeDrfInfo( success, result, m );
+    } );
     
     auto commandRunner = [exe_path,doUpdateFcn,result,success,m,appsession](){
       try
@@ -1332,7 +1406,7 @@ public:
         server->post( appsession, doUpdateFcn );
     };//commandRunner lamda
     
-    WServer::instance()->ioService().boost::asio::io_service::post( commandRunner );
+    boost::asio::post( WServer::instance()->ioService(), commandRunner );
   }//void requestExeInfo()
 #endif //#if( !ANDROID && !IOS && !BUILD_FOR_WEB_DEPLOYMENT )
   
@@ -1418,14 +1492,17 @@ public:
         }
         
         const Json::Value &name = option.get("name");
-        if( name != "drf" )
+        const std::string &namestr = name;
+        if( namestr != "drf" )
           continue;
-        
+
+        //const std::string &
+
         const Json::Array &possibleValues = option.get("possibleValues");
         for( size_t i = 0; i < possibleValues.size(); ++i )
         {
           const Json::Value &value = possibleValues[i];
-          if( value.type() != Wt::Json::Type::StringType)
+          if( value.type() != Wt::Json::Type::String)
              continue;
              
           const WString val = value;
@@ -1450,7 +1527,8 @@ public:
         for( const string &name : versions.names() )
         {
           const WString val = versions.get(name).toString();
-          infotxt += name + ": " + val.toUTF8() + "<br />";
+          infotxt += Wt::Utils::htmlEncode( name ) + ": "
+                   + Wt::Utils::htmlEncode( val.toUTF8() ) + "<br />";
         }
       }//if( result.contains("versions") )
       
@@ -1474,32 +1552,32 @@ public:
     {
       m_current_drf_index = -1;
       m_drf_select->clear();
-      m_retrieve_drfs_btn->disable();
+      m_retrieve_drfs_btn->enable();
       m_status_stack->setCurrentIndex( m_status_stack->indexOf(m_error) );
       m_result->setText( "" );
       m_status->setText( "" );
-      m_error->setText( WString::tr("rr-error-parsing-service-info").arg(e.what()) );
+      m_error->setText( WString::tr("rr-error-parsing-service-info").arg( Wt::Utils::htmlEncode(std::string(e.what())) ) );
     }//try / catch
   }//void handleInfoResponse()
   
   
   void handleInfoResponseError( std::string msg )
   {
-    WString errtxt = WString::fromUTF8( msg );
+    WString errtxt = WString::fromUTF8( Wt::Utils::htmlEncode(msg) );
     m_current_drf_index = -1;
     m_drf_select->clear();
     m_drf_stack->setCurrentIndex( 0 );
-    m_retrieve_drfs_btn->disable();
+    m_retrieve_drfs_btn->enable();
     m_result->setText( "" );
     m_status->setText( "" );
-    
+
     if( SpecUtils::icontains( msg , "Failed to fetch") //chrome
        || SpecUtils::icontains( msg , "Load failed")   //Safari
        || SpecUtils::icontains( msg , "NetworkError when attempting") ) //Firefox
     {
       errtxt = WString::tr("rr-incorrect-url");
     }
-    
+
     m_error->setText( WString::tr("rr-err-requesting-service-info").arg(errtxt) );
     m_status_stack->setCurrentIndex( m_status_stack->indexOf(m_error) );
   }//void handleInfoResponseError()
@@ -1616,26 +1694,26 @@ public:
       *results = json_to_results( msg );
     }catch( std::exception &e )
     {
-      m_error->setText( "Error parsing analysis results: <code>" + string(e.what()) + "</code>" );
+      m_error->setText( "Error parsing analysis results: " + Wt::Utils::htmlEncode(std::string(e.what())) );
       m_status_stack->setCurrentIndex( m_status_stack->indexOf(m_error) );
     }
-    
+
     try
     {
       if( !results->errorMessage.empty() )
         throw runtime_error( "Analysis service returned error message: " + results->errorMessage );
-      
+
       WStringStream rslttxt;
       rslttxt << "<div class=\"ResultLabel\">Results:</div>";
       generateResultHtml( rslttxt, *results );
-      
+
       m_result->setText( rslttxt.str() );
       m_status_stack->setCurrentIndex( m_status_stack->indexOf(m_result) );
-      
+
       m_interspec->externalRidResultsRecieved().emit( results );
     }catch( std::exception &e )
     {
-      m_error->setText( e.what() );
+      m_error->setText( Wt::Utils::htmlEncode(std::string(e.what())) );
       m_status_stack->setCurrentIndex( m_status_stack->indexOf(m_error) );
     }
   }//void handleResultResponse()
@@ -1646,15 +1724,15 @@ public:
     m_submit->enable();
     m_result->setText( "" );
     m_status->setText( "" );
-    
+
     if( SpecUtils::icontains( msg , "Failed to fetch") //chrome
        || SpecUtils::icontains( msg , "Load failed")   //Safari
        || SpecUtils::icontains( msg , "NetworkError when attempting") ) //Firefox
     {
       msg = "incorrect URL or no internet.";
     }
-    
-    m_error->setText( msg );
+
+    m_error->setText( Wt::Utils::htmlEncode(msg) );
     m_status_stack->setCurrentIndex( m_status_stack->indexOf(m_error) );
   }//void handleResultResponseError()
   
@@ -1689,12 +1767,12 @@ public:
       {
         switch( m_url->validate() )
         {
-          case Wt::WValidator::Invalid:
-          case Wt::WValidator::InvalidEmpty:
+          case Wt::ValidationState::Invalid:
+          case Wt::ValidationState::InvalidEmpty:
             return false;
-            
-          case Wt::WValidator::Valid:
-            return true;
+
+          case Wt::ValidationState::Valid:
+            return RemoteRid::isValidRestUrl( m_url->text().toUTF8() );
         }//switch( m_url->validate() )
         
         break;
@@ -1742,12 +1820,12 @@ public:
 #else
     switch( m_url->validate() )
     {
-      case Wt::WValidator::Invalid:
-      case Wt::WValidator::InvalidEmpty:
+      case Wt::ValidationState::Invalid:
+      case Wt::ValidationState::InvalidEmpty:
         return false;
 
-      case Wt::WValidator::Valid:
-        return true;
+      case Wt::ValidationState::Valid:
+        return RemoteRid::isValidRestUrl( m_url->text().toUTF8() );
     }//switch( m_url->validate() )
 #endif
 
@@ -1946,13 +2024,13 @@ public:
 
 
 
-RestRidInterface::RestRidInterface( InterSpec *viewer, Wt::WContainerWidget *parent )
-: Wt::WContainerWidget( parent ),
+RestRidInterface::RestRidInterface( InterSpec *viewer )
+: Wt::WContainerWidget(),
 m_info_response_signal( this, "info_response", false ),
 m_info_error_signal( this, "info_error", false ),
 m_analysis_results_signal( this, "analysis_results", false ),
 m_analysis_error_signal( this, "analysis_error", false ),
-m_resource( new RestRidInputResource(viewer, this) )
+m_resource( addChild( std::make_unique<RestRidInputResource>(viewer) ) )
 {
   setPositionScheme( PositionScheme::Absolute ); //or Fixed
   setWidth( 0 );
@@ -1973,6 +2051,8 @@ void RestRidInterface::setDrf( const string &drf )
 void RestRidInterface::startRestAnalysis( const string ana_service_url )
 {
   const string &resource_url = m_resource->url();
+  const string analysis_url = WString::fromUTF8( ana_service_url + "/analysis" ).jsStringLiteral('\'');
+  const string resource_url_literal = WString::fromUTF8( resource_url ).jsStringLiteral('\'');
   
   // Note: the JS is defined in the C++ to avoid having a separate JS file that will end up being
   // packaged in builds that wont use it (i.e., most InterSpec builds); I dont like having various
@@ -1981,7 +2061,7 @@ void RestRidInterface::startRestAnalysis( const string ana_service_url )
   js <<
   "\n(function(){"
   "let sendAnaRequest = function(formData){\n"
-  "  fetch('" << ana_service_url << "/analysis', {method: 'POST', body: formData})\n"
+  "  fetch(" << analysis_url << ", {method: 'POST', body: formData})\n"
   "    .then(response => {\n"
   "       if( !response.ok ) {\n"
   "         throw new Error('Server returned status ' + response.status);\n"
@@ -1996,18 +2076,18 @@ void RestRidInterface::startRestAnalysis( const string ana_service_url )
   "    .then(json_results => {\n"
   //"      console.log( 'Got JSON analysis response:', json_results );\n"
   "      const result_str = JSON.stringify(json_results);\n"
-  "      " << m_analysis_results_signal.createCall("result_str") << "\n"
+  "      " << m_analysis_results_signal.createCall({"result_str"}) << "\n"
   "    })\n"
   "  .catch( error => {\n"
   "    console.error( 'Error retrieving results from server:', error);\n"
   "    const error_str = 'Error retrieving results from server: ' + error.toString();\n"
-  "  " << m_analysis_error_signal.createCall( "error_str" ) << ";\n"
+  "  " << m_analysis_error_signal.createCall({"error_str"}) << ";\n"
   "  });\n"
   "};\n";
   
   js <<
   "\n"
-  "fetch('" << resource_url << "', {method: 'POST'})\n"
+  "fetch(" << resource_url_literal << ", {method: 'POST'})\n"
   "  .then( response => response.formData() )\n"
   "  .then( data => {\n"
   //"  console.log( 'Got FormData wt app!' );\n"
@@ -2016,7 +2096,7 @@ void RestRidInterface::startRestAnalysis( const string ana_service_url )
   "  .catch( error => {\n"
   "    console.error( 'Error getting analysis input:', error);\n"
   "    const error_str = 'Error getting analysis input:' + error.toString();\n"
-  "    " << m_analysis_error_signal.createCall( "error_str" ) << ";\n"
+  "    " << m_analysis_error_signal.createCall({"error_str"}) << ";\n"
   "});\n})();";
   
   doJavaScript( js.str() );
@@ -2025,19 +2105,20 @@ void RestRidInterface::startRestAnalysis( const string ana_service_url )
 void RestRidInterface::requestRestServiceInfo( const string url )
 {
   WStringStream js;
+  const string info_url = WString::fromUTF8( url + "/info" ).jsStringLiteral('\'');
   
   js <<
-  "fetch('" << url << "/info', {method: 'POST'})\n"
+  "fetch(" << info_url << ", {method: 'POST'})\n"
   "  .then( response => response.json() )\n"
   "  .then( data => {\n"
 //            << "console.log( 'Got service info data:', data );"
   "    const data_str = JSON.stringify(data);\n"
-  "    " << m_info_response_signal.createCall( "data_str" ) << ";\n"
+  "    " << m_info_response_signal.createCall({"data_str"}) << ";\n"
   "  })\n"
   "  .catch( error => {\n"
   "  console.error( 'Error retrieving info:', error);\n"
   "  const error_str = error.toString();\n"
-  "  " << m_info_error_signal.createCall( "error_str" ) << ";\n"
+  "  " << m_info_error_signal.createCall({"error_str"}) << ";\n"
   "});";
   
   doJavaScript( js.str() );
@@ -2060,14 +2141,20 @@ void RestRidInterface::deleteSelfForToast()
   RestRidInterface *instance = this;
   
   // I think its fine to just call `delete this`, but we'll do a little delay, "just because"
-  WServer::instance()->schedule( 1000, wApp->sessionId(), [rest_id, instance](){
+  WServer::instance()->schedule( std::chrono::milliseconds(1000), wApp->sessionId(), [rest_id, instance](){
     assert( wApp );
     WWidget *w = wApp->domRoot()->findById( rest_id );
     RestRidInterface *ww = dynamic_cast<RestRidInterface *>( w );
     
     // IF the user did a "Clear Session..." the widget could already be deleted
     if( ww && (ww == instance) )
-      delete instance;
+    {
+      // Wt4_TODO: In Wt 4, deleting a widget directly via 'delete' is not preferred;
+      //           use removeWidget on the parent instead.  However, domRoot is the parent here,
+      //           so we use removeWidget to let unique_ptr handle deletion.
+      auto owner = static_cast<Wt::WContainerWidget *>(wApp->domRoot())->removeWidget( instance );
+      (void)owner; // owner goes out of scope here, deleting the widget
+    }
     else
       cerr << "When deleting RestRidInterface, got w = " << w << ", ww = " << ww << ", instance = " << instance << endl;
   } );
@@ -2097,15 +2184,17 @@ void RestRidInterface::handleAutoAnaResultFailure( string response )
 
 
 
-RestRidInputResource::RestRidInputResource( InterSpec *interspec, WObject* parent )
-: WResource( parent ),
-m_flags( 0 ),
+RestRidInputResource::RestRidInputResource( InterSpec *interspec )
+: WResource(),
+m_flags(),
 m_drf( "auto" ),
 m_drf_flags_mutex{},
 m_app( WApplication::instance() ),
 m_interspec( interspec )
 {
   assert( m_app && m_interspec );
+  if( !m_app || !m_interspec )
+    throw std::runtime_error( "RestRidInputResource constructed outside of a Wt session" );
 }
 
 RestRidInputResource::~RestRidInputResource()
@@ -2271,7 +2360,7 @@ SimpleDialog *RemoteRid::startRemoteRidDialog( InterSpec *viewer,
   
   wApp->useStyleSheet( "InterSpec_resources/RemoteRid.css" );
   
-  SimpleDialog *dialog = new SimpleDialog( "Warning" );
+  SimpleDialog *dialog = SimpleDialog::make( "Warning" );
   dialog->addStyleClass( "ExternalRidWarningDialog" );
   dialog->setWidth( 300 );
   
@@ -2282,29 +2371,29 @@ SimpleDialog *RemoteRid::startRemoteRidDialog( InterSpec *viewer,
   " a remote URL that you will enter.</p>"
   "<p>Are you sure you would like to continue?</p>"
   ;
-  WText *txt = new WText( warntxt, dialog->contents() );
+  WText *txt = dialog->contents()->addNew<WText>( warntxt );
   txt->addStyleClass( "content" );
   txt->setInline( false );
-  
-  WCheckBox *cb = new WCheckBox( "Don't show again", dialog->contents() );
-  cb->addStyleClass( "NoShowAgain" );
+
+  WCheckBox *cb = dialog->contents()->addNew<WCheckBox>( "Don't show again" );
+  cb->addStyleClass( "NoShowAgain DialogOptions" );
   cb->setInline( false );
   
-  Wt::WPushButton *btn = dialog->addButton( WString::tr("Cancel") );
-  btn->clicked().connect( std::bind([callback](){
+  Wt::WPushButton *btn = dialog->addButton( WString::tr("Cancel"), WidgetUtils::ButtonRole::Dismiss );
+  btn->clicked().connect( btn, [callback](){
     if( callback )
       callback( nullptr, nullptr );
-  }) );
+  } );
   
-  btn = dialog->addButton( WString::tr("Continue") );
-  btn->clicked().connect( std::bind([viewer,callback,cb](){
+  btn = dialog->addButton( WString::tr("Continue"), WidgetUtils::ButtonRole::Affirm );
+  btn->clicked().connect( btn, [viewer,callback,cb](){
     if( cb->isChecked() )
       UserPreferences::setPreferenceValue("ExternalRidWarn", false, viewer );
       
     auto res = RemoteRid::createDialog( viewer );
     if( callback )
       callback( res.first, res.second );
-  }) );
+  } );
   
   return dialog;
 }//void startRemoteRidDialog( viewer, callback )
@@ -2312,7 +2401,7 @@ SimpleDialog *RemoteRid::startRemoteRidDialog( InterSpec *viewer,
 
 pair<AuxWindow *, RemoteRid *> RemoteRid::createDialog( InterSpec *viewer )
 {
-  AuxWindow *window = new AuxWindow( WString::tr("window-title-external-rid"),
+  AuxWindow *window = AuxWindow::make( WString::tr("window-title-external-rid"),
                                     (AuxWindowProperties::DisableCollapse
                                      | AuxWindowProperties::SetCloseable
                                      | AuxWindowProperties::TabletNotFullScreen)
@@ -2322,19 +2411,19 @@ pair<AuxWindow *, RemoteRid *> RemoteRid::createDialog( InterSpec *viewer )
   close->clicked().connect( window, &AuxWindow::hide );
   window->addHelpInFooter( window->footer(), "external-rid" );
   
-  RemoteRid *w = new RemoteRid( viewer, window->contents() );
+  RemoteRid *w = window->contents()->addNew<RemoteRid>( viewer );
   
   window->resizeToFitOnScreen();
   window->centerWindowHeavyHanded();
   
   
 #if( USE_QR_CODES )
-  WPushButton *qr_btn = new WPushButton( window->footer() );
+  WPushButton *qr_btn = window->footer()->addNew<WPushButton>();
   qr_btn->setText( "QR Code" );
   qr_btn->setIcon( "InterSpec_resources/images/qr-code.svg" );
   qr_btn->setStyleClass( "LinkBtn DownloadBtn DialogFooterQrBtn" );
   qr_btn->clicked().preventPropagation();
-  qr_btn->clicked().connect( std::bind( [w](){
+  qr_btn->clicked().connect( qr_btn, [w](){
     try
     {
       const string url = "interspec://remoterid/?" + Wt::Utils::urlEncode(w->encodeStateToUrl());
@@ -2343,15 +2432,15 @@ pair<AuxWindow *, RemoteRid *> RemoteRid::createDialog( InterSpec *viewer )
     {
       passMessage(WString::tr("app-qr-err").arg(e.what()), WarningWidget::WarningMsgHigh );
     }
-  }) );
+  } );
 #endif //USE_QR_CODES
   
   return { window, w };
 }//RemoteRid::createDialog(...)
 
 
-RemoteRid::RemoteRid( InterSpec *viewer, Wt::WContainerWidget *parent )
-: WContainerWidget( parent ),
+RemoteRid::RemoteRid( InterSpec *viewer )
+: WContainerWidget(),
   m_interspec( viewer ),
   m_rest_rid( nullptr )
 #if( !ANDROID && !IOS && !BUILD_FOR_WEB_DEPLOYMENT )
@@ -2368,55 +2457,53 @@ RemoteRid::RemoteRid( InterSpec *viewer, Wt::WContainerWidget *parent )
   
   addStyleClass( "RemoteRid" );
   
-  m_rest_rid = new RestRidImp::ExternalRidWidget( RestRidImp::ExternalRidWidget::ServiceType::Rest, this, viewer );
-  
-  WGridLayout *layout = new WGridLayout( this );
+  WGridLayout *layout = setLayout( std::make_unique<WGridLayout>() );
   layout->setVerticalSpacing( 0 );
   layout->setHorizontalSpacing( 0 );
   layout->setRowStretch( 0, 1 );
-  
-  
+
+
 #if( !ANDROID && !IOS && !BUILD_FOR_WEB_DEPLOYMENT )
-  m_exe_rid = new RestRidImp::ExternalRidWidget( RestRidImp::ExternalRidWidget::ServiceType::Exe, this, viewer );
-  
-  WStackedWidget *stack = new WStackedWidget();
+  auto stackOwner = std::make_unique<WStackedWidget>();
+  WStackedWidget *stack = stackOwner.get();
   stack->addStyleClass( "UseInfoStack" );
-  stack->setOverflow( WContainerWidget::OverflowAuto );
-  
-  stack->addWidget( m_rest_rid );
-  stack->addWidget( m_exe_rid );
-  
-  WAnimation animation(Wt::WAnimation::Fade, Wt::WAnimation::Linear, 200);
+  stack->setOverflow( Wt::Overflow::Auto );
+
+  WAnimation animation( Wt::AnimationEffect::Fade, Wt::TimingFunction::Linear, 200 );
   stack->setTransitionAnimation( animation, true );
-  
-  m_menu = new WMenu( stack, Wt::Vertical );
+
+  m_menu = layout->addWidget( std::make_unique<WMenu>( stack ), 0, 0, Wt::AlignmentFlag::Left );
   //const bool is_phone = m_interspec->isPhone();
   //const char *style_class = is_phone ? "VerticalNavMenuPhone HeavyNavMenuPhone"
   //                                   : "VerticalNavMenu HeavyNavMenu SideMenu";
   const char * const style_class = "VerticalNavMenu HeavyNavMenu SideMenu";
   m_menu->addStyleClass( style_class );
-  
-  
-  WMenuItem *item = new WMenuItem( "Remote URL", m_rest_rid );
-  m_menu->addItem( item );
-  
-  item->clicked().connect( std::bind([item,this](){
-    m_menu->select( item );
-    item->triggered().emit( item );
-  }) );
-  
-  item = new WMenuItem( "Executable", m_exe_rid );
-  m_menu->addItem( item );
-  item->clicked().connect( std::bind([item,this](){
-    m_menu->select( item );
-    item->triggered().emit( item );
-  }) );
-  
-  
+
+
+  {
+    auto restRidOwner = std::make_unique<RestRidImp::ExternalRidWidget>( RestRidImp::ExternalRidWidget::ServiceType::Rest, this, viewer );
+    WMenuItem *item = m_menu->addItem( "Remote URL", std::move(restRidOwner), ContentLoading::Eager );
+    m_rest_rid = dynamic_cast<RestRidImp::ExternalRidWidget *>( item->contents() );
+    item->clicked().connect( this, [item,this](){
+      m_menu->select( item );
+      item->triggered().emit( item );
+    } );
+  }
+
+  {
+    auto exeRidOwner = std::make_unique<RestRidImp::ExternalRidWidget>( RestRidImp::ExternalRidWidget::ServiceType::Exe, this, viewer );
+    WMenuItem *item = m_menu->addItem( "Executable", std::move(exeRidOwner), ContentLoading::Eager );
+    m_exe_rid = dynamic_cast<RestRidImp::ExternalRidWidget *>( item->contents() );
+    item->clicked().connect( this, [item,this](){
+      m_menu->select( item );
+      item->triggered().emit( item );
+    } );
+  }
+
+
   layout->setContentsMargins( 9, 0, 9, 0 );
-  layout->addWidget( m_menu, 0, 0, AlignLeft );
-  
-  layout->addWidget( stack, 0, 1 );
+
+  layout->addWidget( std::move(stackOwner), 0, 1 );
   layout->setColumnStretch( 1, 1 );
   
   // If we have it setup to always call the EXE, then show this tab, otherwise show REST tab.
@@ -2442,7 +2529,7 @@ RemoteRid::RemoteRid( InterSpec *viewer, Wt::WContainerWidget *parent )
   UndoRedoManager *undoRedo = UndoRedoManager::instance();
   if( undoRedo )
   {
-    m_menu->itemSelected().connect( std::bind([](){
+    m_menu->itemSelected().connect( this, [](){
       UndoRedoManager *undoRedo = UndoRedoManager::instance();
       if( !undoRedo || !undoRedo->canAddUndoRedoNow() )
         return;
@@ -2453,13 +2540,16 @@ RemoteRid::RemoteRid( InterSpec *viewer, Wt::WContainerWidget *parent )
           rid->m_menu->select( rid->m_menu->currentIndex() ? 0 : 1 );
       };
       undoRedo->addUndoRedoStep( undo_redo, undo_redo, "Change RID location menu" );
-    }) );
+    } );
   }//if( undoRedo )
   
 #else
   layout->setContentsMargins( 0, 0, 0, 0 );
   layout->setColumnStretch( 0, 1 );
-  layout->addWidget( m_rest_rid, 0, 0 );
+  {
+    auto restRidOwner = std::make_unique<RestRidImp::ExternalRidWidget>( RestRidImp::ExternalRidWidget::ServiceType::Rest, this, viewer );
+    m_rest_rid = layout->addWidget( std::move(restRidOwner), 0, 0 );
+  }
 #endif
 }//RemoteRid constructor
 
@@ -2517,7 +2607,7 @@ std::shared_ptr<SpecUtils::SpecFile> RemoteRid::fileForAnalysis( InterSpec *inte
     };//clear_meta_info lambda
     
     
-    if( foreground_file->passthrough() && !flags.testFlag(OnlyDisplayedSearchSamples) )
+    if( foreground_file->passthrough() && !flags.test(OnlyDisplayedSearchSamples) )
     {
       clear_meta_info( answer );
       return answer;
@@ -2619,7 +2709,7 @@ void RemoteRid::startAutomatedOnLoadAnalysis( InterSpec *interspec,
   {
     case RestRidImp::ExternalRidWidget::ServiceType::Rest:
     {
-      RestRidImp::RestRidInterface *rest = new RestRidImp::RestRidInterface( interspec, wApp->domRoot() );
+      RestRidImp::RestRidInterface *rest = static_cast<Wt::WContainerWidget *>(wApp->domRoot())->addNew<RestRidImp::RestRidInterface>( interspec );
       rest->m_resource->setAnaFlags( flags );
       rest->m_resource->setDrf( "auto" );
       rest->m_analysis_results_signal.connect( rest, &RestRidImp::RestRidInterface::handleAutoAnaResultSuccess );
@@ -2759,11 +2849,14 @@ void RemoteRid::handleAppUrl( std::string query_str )
   
   string exe_path = parts.count("PATH") ? Wt::Utils::urlDecode(parts["PATH"]) : string();
   const string url_path = parts.count("URL") ? Wt::Utils::urlDecode(parts["URL"]) : string();
+
+  if( !url_path.empty() && !isValidRestUrl(url_path) )
+    throw runtime_error( "RemoteRid::handleAppUrl: invalid HTTP(S) service URL." );
   
   // No matter what value is given for "&none=...", or what other parameters are specified, we will try to reset things
   if( parts.count("NONE") || (url_path.empty() && exe_path.empty()) )
   {
-    SimpleDialog *dialog = new SimpleDialog( "Stop using External-RID?",
+    SimpleDialog *dialog = SimpleDialog::make( "Stop using External-RID?",
                                             "This will reset you External-RID preferences.<br />"
                                             "Any URL"
 #if( !ANDROID && !IOS && !BUILD_FOR_WEB_DEPLOYMENT )
@@ -2771,8 +2864,8 @@ void RemoteRid::handleAppUrl( std::string query_str )
 #endif
                                             " you have entered will be removed, and the External-RID"
                                             " service will no longer be used." );
-    WPushButton *cont = dialog->addButton( "Continue" );
-    cont->clicked().connect( std::bind([](){
+    WPushButton *cont = dialog->addButton( "Continue", WidgetUtils::ButtonRole::Affirm );
+    cont->clicked().connect( cont, [](){
       InterSpec *interspec = InterSpec::instance();
       assert( interspec );
       if( !interspec )
@@ -2782,8 +2875,8 @@ void RemoteRid::handleAppUrl( std::string query_str )
       UserPreferences::setPreferenceValue( "ExternalRidUrl", string(), interspec );
       UserPreferences::setPreferenceValue( "ExternalRidExe", string(), interspec );
       passMessage( "External-RID preferences have been reset.", WarningWidget::WarningMsgInfo );
-    }) );
-    dialog->addButton( "Cancel" );
+    } );
+    dialog->addButton( "Cancel", WidgetUtils::ButtonRole::Dismiss );
     
     return;
   }//if( parts.count("NONE") )
@@ -2804,8 +2897,9 @@ void RemoteRid::handleAppUrl( std::string query_str )
 #endif
   
   const string title = "Use External-RID Service?";
+  const string display_endpoint = Wt::Utils::htmlEncode( exe_path.empty() ? url_path : exe_path );
   const string desc = "Are you sure you would like to use the '"
-  + (exe_path.empty() ? url_path : exe_path) + "' service to call"
+  + display_endpoint + "' service to call"
   + (always_call ? " whenever spectrum files are loaded" : " when the External-RID tool is used")
   + "?<br />"
   + (show_dialog ? "A modal-dialog with results will be shown." : "")
@@ -2815,8 +2909,8 @@ void RemoteRid::handleAppUrl( std::string query_str )
   + (exe_path.empty() ? "service" : "executable") + " - it just blindly sends it your spectroscopy data."
   "<br />If you are unsure, select <b>No</b>.";
   
-  SimpleDialog *dialog = new SimpleDialog( title, desc );
-  WPushButton *btn = dialog->addButton( "Yes" );
+  SimpleDialog *dialog = SimpleDialog::make( title, desc );
+  WPushButton *btn = dialog->addButton( "Yes", WidgetUtils::ButtonRole::Affirm );
   
   const auto set_to_new_prefs = [exe_path,url_path,always_call,show_dialog](){
     InterSpec *interspec = InterSpec::instance();
@@ -2884,16 +2978,16 @@ void RemoteRid::handleAppUrl( std::string query_str )
   };//set_to_old_prefs
   
   
-  btn->clicked().connect( std::bind([set_to_old_prefs,set_to_new_prefs](){
+  btn->clicked().connect( btn, [set_to_old_prefs,set_to_new_prefs](){
     set_to_new_prefs();
-    
+
     UndoRedoManager *undoRedo = UndoRedoManager::instance();
     if( !undoRedo || undoRedo->isInUndoOrRedo() )
       return;
     undoRedo->addUndoRedoStep( set_to_old_prefs, set_to_new_prefs, "Set Remote-RID from URI." );
-  }) );
+  } );
   
-  dialog->addButton( "No" );
+  dialog->addButton( "No", WidgetUtils::ButtonRole::Dismiss );
 }//void handleAppUrl( std::string query_str )
 
 

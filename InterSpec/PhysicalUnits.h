@@ -163,6 +163,14 @@ namespace PhysicalUnits
   std::wstring printToBestLengthUnits( double length, double uncert,
                                       int maxNpostDecimal = 2,
                                       const double cm_definition = cm );
+
+  /** Like #printToBestLengthUnits, but formats the numeric part with #SpecUtils::printCompact
+   (a given number of significant figures, trailing zeros trimmed) instead of a fixed number of
+   decimals - so 100 cm prints as "1 m" rather than "1.000000 m", and floating-point noise such
+   as 1.0000000001 m prints as "1 m".  Same magnitude-based unit selection (nm/um/mm/cm/m/km). */
+  std::string printToBestLengthUnitsCompact( double length,
+                                             size_t sig_figs = 6,
+                                             double cm_definition = cm );
   std::string printToBestActivityUnits( double activity,
                                         int maxNpostDecimal = 2,
                                         bool useCuries = true, //or else use becquerel
@@ -232,6 +240,11 @@ namespace PhysicalUnits
   //  e.x. '41.3 (+-19.9) cm 1.0 (+-0.1) cm' returns 42.3 cm
   //Throws std::runtime_exception on failure.
   double stringToDistance( std::string str, double cm_definition = cm );
+
+  /** As #stringToDistance, but a leading '-' (or '+') sign is allowed and applied to the whole
+   value - for positions that can be on either side of a reference, e.g. a source behind the
+   detector-face plane.  Throws std::runtime_exception on failure. */
+  double stringToSignedDistance( const std::string &str, double cm_definition = cm );
 
   /** Converts a string into absorbed dose.
    

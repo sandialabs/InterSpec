@@ -23,6 +23,9 @@
 
 #include "InterSpec_config.h"
 
+#include <map>
+#include <set>
+#include <array>
 #include <deque>
 #include <vector>
 #include <string>
@@ -30,7 +33,9 @@
 #include <sstream>
 #include <fstream>
 #include <numeric>
+#include <limits>
 #include <iostream>
+#include <algorithm>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -39,64 +44,63 @@
 #pragma warning(disable:4308) // warning C4308: negative integral constant converted to unsigned type
 #pragma warning(disable:4355) // warning C4308: negative integral constant converted to unsigned type
 
-#include <boost/any.hpp>
+#include <Wt/WAny.h>
 #include <boost/range.hpp>
 #include <boost/scope_exit.hpp>
 #include <boost/system/error_code.hpp>
 #include <boost/asio/deadline_timer.hpp>
 
-#include <Wt/WLink>
-#include <Wt/WText>
-#include <Wt/Utils>
-#include <Wt/WImage>
-#include <Wt/WLabel>
-#include <Wt/WTable>
-#include <Wt/WAnchor>
-#include <Wt/WString>
-#include <Wt/WServer>
-#include <Wt/WBorder>
-#include <Wt/WServer>
-#include <Wt/WTextArea>
-#include <Wt/WIconPair>
-#include <Wt/WTabWidget>
-#include <Wt/WTableCell>
-#include <Wt/WIOService>
-#include <Wt/Chart/WAxis>
+#include <Wt/WLink.h>
+#include <Wt/WText.h>
+#include <Wt/Utils.h>
+#include <Wt/WImage.h>
+#include <Wt/WLabel.h>
+#include <Wt/WTable.h>
+#include <Wt/WAnchor.h>
+#include <Wt/WString.h>
+#include <Wt/WServer.h>
+#include <Wt/WBorder.h>
+#include <Wt/WServer.h>
+#include <Wt/WTextArea.h>
+#include <Wt/WIconPair.h>
+#include <Wt/WTabWidget.h>
+#include <Wt/WTableCell.h>
+#include <Wt/WIOService.h>
+#include <Wt/Chart/WAxis.h>
 
-#include <Wt/WGroupBox>
-#include <Wt/WResource>
-#include <Wt/WDateTime>
-#include <Wt/WGroupBox>
-#include <Wt/WComboBox>
-#include <Wt/WBoxLayout>
+#include <Wt/WResource.h>
+#include <Wt/WDateTime.h>
+#include <Wt/WCheckBox.h>
+#include <Wt/WComboBox.h>
+#include <Wt/WLineEdit.h>
+#include <Wt/WBoxLayout.h>
 
-#include <Wt/WGridLayout>
-#include <Wt/WPushButton>
-#include <Wt/WGridLayout>
-#include <Wt/WModelIndex>
-#include <Wt/WFileUpload>
-#include <Wt/WButtonGroup>
-#include <Wt/WRadioButton>
-#include <Wt/WEnvironment>
-#include <Wt/WApplication>
-#include <Wt/WProgressBar>
-#include <Wt/WStandardItem>
-#include <Wt/WSelectionBox>
-#include <Wt/Http/Response>
-#include <Wt/WItemDelegate>
-#include <Wt/WBorderLayout>
-#include <Wt/Dbo/QueryModel>
-#include <Wt/WMemoryResource>
-#include <Wt/WStringListModel>
-#include <Wt/WContainerWidget>
-#include <Wt/WRegExpValidator>
+#include <Wt/WGridLayout.h>
+#include <Wt/WPushButton.h>
+#include <Wt/WGridLayout.h>
+#include <Wt/WModelIndex.h>
+#include <Wt/WFileUpload.h>
+#include <Wt/WButtonGroup.h>
+#include <Wt/WRadioButton.h>
+#include <Wt/WEnvironment.h>
+#include <Wt/WApplication.h>
+#include <Wt/WProgressBar.h>
+#include <Wt/WStandardItem.h>
+#include <Wt/WSelectionBox.h>
+#include <Wt/Http/Response.h>
+#include <Wt/WItemDelegate.h>
+#include <Wt/WBorderLayout.h>
+#include <Wt/Dbo/QueryModel.h>
+#include <Wt/WMemoryResource.h>
+#include <Wt/WStringListModel.h>
+#include <Wt/WContainerWidget.h>
 #if( HAS_WTDBOMYSQL )
-#include <Wt/Dbo/backend/MySQL>
+#include <Wt/Dbo/backend/MySQL.h>
 #endif
-#include <Wt/WStandardItemModel>
-#include <Wt/WAbstractItemModel>
-#include <Wt/WCssDecorationStyle>
-#include <Wt/Dbo/backend/Sqlite3>
+#include <Wt/WStandardItemModel.h>
+#include <Wt/WAbstractItemModel.h>
+#include <Wt/WCssDecorationStyle.h>
+#include <Wt/Dbo/backend/Sqlite3.h>
 
 #include "rapidxml/rapidxml.hpp"
 #include "rapidxml/rapidxml_utils.hpp"
@@ -106,11 +110,14 @@
 #include "SpecUtils/Filesystem.h"
 #include "SpecUtils/StringAlgo.h"
 #include "SpecUtils/ParseUtils.h"
+#if( USE_QR_CODES )
 #include "SpecUtils/UriSpectrum.h"
+#endif
 
 
+#include "InterSpec/WidgetUtils.h"
 #include "InterSpec/MakeDrf.h"
-#include "InterSpec/DrfChart.h"
+#include "InterSpec/AppUtils.h"
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/PopupDiv.h"
 #include "InterSpec/EnergyCal.h"
@@ -118,24 +125,36 @@
 #include "InterSpec/PeakModel.h"
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/DrfSelect.h"
+#include "InterSpec/DrfImport.h"
+#include "InterSpec/UserLibrary.h"
+#include "InterSpec/UserLibraryPackage.h"
+#include "InterSpec/UserLibraryImportDialog.h"
+#include "InterSpec/DrfImportWidget.h"
+#include "InterSpec/ColorTheme.h"
 #include "InterSpec/ZipArchive.h"
 #include "InterSpec/HelpSystem.h"
 #include "InterSpec/SimpleDialog.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/DataBaseUtils.h"
+#include "InterSpec/DecayBatchCalc.h"
 #include "InterSpec/EnergyCalTool.h"
 #include "InterSpec/MakeDrfSrcDef.h"
 #include "InterSpec/WarningWidget.h"
+#include "InterSpec/PeakFitDetPrefs.h"
 #include "InterSpec/ExportSpecFile.h"
 #include "InterSpec/SpecMeasManager.h"
 #include "InterSpec/UndoRedoManager.h"
+#include "InterSpec/ColorThemeWindow.h"
+#include "InterSpec/EnergyCalUndoRedo.h"
 #include "InterSpec/UserPreferences.h"
 #include "InterSpec/SpectraFileModel.h"
 #include "InterSpec/LocalTimeDelegate.h"
 #include "InterSpec/PeakSearchGuiUtils.h"
 #include "InterSpec/RowStretchTreeView.h"
 #include "InterSpec/FileDragUploadResource.h"
+#include "InterSpec/GroupBox.h"
 #include "InterSpec/ShieldingSourceDisplay.h"
+#include "InterSpec/DecayBatchCalcWidget.h"
 
 #if( USE_DB_TO_STORE_SPECTRA )
 #include "InterSpec/DbFileBrowser.h"
@@ -143,6 +162,11 @@
 
 #if( USE_REL_ACT_TOOL )
 #include "InterSpec/RelActAutoGui.h"
+#endif
+
+#if( USE_LLM_INTERFACE )
+#include "InterSpec/LlmConfig.h"
+#include "InterSpec/LlmToolGui.h"
 #endif
 
 #if( USE_QR_CODES )
@@ -160,12 +184,6 @@
 
 using namespace Wt;
 using namespace std;
-
-
-#if( ANDROID )
-// Defined in target/android/android.cpp
-extern void android_download_workaround( Wt::WResource *resource, std::string description );
-#endif
 
 
 const int ForeBtnInd = 0;//static_cast<int>(SpecUtils::SpectrumType::Foreground);
@@ -194,6 +212,73 @@ SpectrumType typeFromInt( int id ){ return SpectrumType(id); }
 
 namespace
 {
+  /** Item delegate whose line-edit editor also saves when it loses focus (the stock one only saves on
+   Enter), so a name typed into the Spectrum Manager table isnt silently dropped.
+   */
+  class SaveOnBlurItemDelegate : public WItemDelegate
+  {
+  protected:
+    virtual std::unique_ptr<WWidget> createEditor( const WModelIndex &index,
+                                                  WFlags<ViewItemRenderFlag> flags ) const override
+    {
+      std::unique_ptr<WWidget> editor = WItemDelegate::createEditor( index, flags );
+      
+      WContainerWidget * const container = dynamic_cast<WContainerWidget *>( editor.get() );
+      WLineEdit * const edit = (container && container->count())
+                                 ? dynamic_cast<WLineEdit *>( container->widget(0) ) : nullptr;
+      assert( edit );
+      if( edit )
+      {
+        WWidget * const editorPtr = editor.get();
+        edit->blurred().connect( this, [this, editorPtr](){ closeEditor().emit( editorPtr, true ); } );
+
+        // Select the existing text, so typing replaces it (e.g., a generated "Combination-..." name).
+        edit->focussed().connect( "function(o,e){ o.select(); }" );
+      }
+      
+      return editor;
+    }//createEditor(...)
+  };//class SaveOnBlurItemDelegate
+  
+  
+  /** Text as a single-line input gives it back (browsers drop line breaks from `<input>` values),
+   without leading/trailing whitespace; comparing names/titles this way keeps opening and leaving an
+   editor, without changing anything, from editing the file.
+   */
+  std::string as_edited_text( std::string text )
+  {
+    text.erase( std::remove_if( begin(text), end(text), []( const char c ){ return (c == '\r') || (c == '\n'); } ),
+                end(text) );
+    SpecUtils::trim( text );
+    return text;
+  }//as_edited_text(...)
+  
+  
+  /** Largest file recognized as Batch Decay input when dropped on the app.  Every input becomes a row
+   of widgets, so this bounds the work; it is ~10x the largest real file seen (1400 rows, 110 kB).
+   */
+  const size_t sm_max_batch_decay_file_size = 1024 * 1024;
+
+
+  struct ZipSecurityLimits
+  {
+    ZipArchive::ExtractionLimits member;
+    size_t aggregate;
+  };
+
+  ZipSecurityLimits zip_security_limits()
+  {
+#if( defined(MAX_SPECTRUM_MEMMORY_SIZE_MB) && (MAX_SPECTRUM_MEMMORY_SIZE_MB > 0) )
+    const size_t member_limit = size_t(MAX_SPECTRUM_MEMMORY_SIZE_MB) * 1024u * 1024u;
+#else
+    const size_t member_limit = 256u * 1024u * 1024u;
+#endif
+    const size_t aggregate_limit = (member_limit > (std::numeric_limits<size_t>::max() / 2u))
+                                   ? std::numeric_limits<size_t>::max()
+                                   : (2u * member_limit);
+    return { {member_limit, 100u}, aggregate_limit };
+  }
+
 #if( USE_DB_TO_STORE_SPECTRA )
   class PreviousDbEntry : public WContainerWidget
   {
@@ -211,15 +296,13 @@ namespace
       m_header( header )
     {
       addStyleClass( "PreviousDbEntry" );
-      if( dialog )
-        container->addWidget( this );
       string msg = "Uploaded: "
                 + dbentry->uploadTime.toString( DATE_TIME_FORMAT_STR ).toUTF8();
       if( dbentry->userHasModified )
         msg += ", was modified";
-      WText *txt = new WText( msg, this );
+      WText *txt = addNew<WText>( msg );
       txt->addStyleClass( "PreviousDbEntryTxt" );
-      WPushButton *button = new WPushButton( "Resume From", this );
+      WPushButton *button = addNew<WPushButton>( "Resume From" );
       button->addStyleClass( "PreviousDbEntryButton" );
       button->clicked().connect( this, &PreviousDbEntry::dorevert );
       button->setFocus();
@@ -316,6 +399,7 @@ namespace
 
   class FileUploadDialog : public AuxWindow
   {
+    friend class AuxWindow;
     //Class used to upload spectrum files.  Specialization of AuxWindow
     //  needed to manage InterSpec::displayedSpectrumChanged() connection.
     
@@ -323,8 +407,9 @@ namespace
     WFileUpload *m_fileUpload;
     SpecMeasManager *m_manager;
     SpecUtils::SpectrumType m_type;
-    
-  public:
+
+  protected:
+    // Constructor is protected; use AuxWindow::make<FileUploadDialog>() to create.
     FileUploadDialog( InterSpec *viewer,
                       SpecMeasManager *manager )
     : AuxWindow( "", (AuxWindowProperties::IsModal
@@ -361,45 +446,44 @@ namespace
       
       if( !instructions.empty() )
       {
-        txt = new WText( instructions );
-        layout->addWidget( txt, layout->rowCount(), 0 );
+        txt = layout->addWidget( std::make_unique<WText>( instructions ), layout->rowCount(), 0 );
       }
-      
+
       if( !noForeground )
       {
-        WGroupBox *buttons = new WGroupBox( WString::tr("fud-btn-grp-title") );
-      
-        layout->addWidget( buttons, layout->rowCount(), 0 );
-        
-        WButtonGroup *group = new WButtonGroup( buttons );
-        
-        WRadioButton *foreground = new WRadioButton( WString::tr("Foreground"), buttons );
+        GroupBox *buttons = layout->addWidget( std::make_unique<GroupBox>( WString::tr("fud-btn-grp-title") ), layout->rowCount(), 0 );
+
+        auto group = std::make_shared<WButtonGroup>();
+
+        WRadioButton *foreground = buttons->addNew<WRadioButton>( WString::tr("Foreground") );
         foreground->setInline( false );
         foreground->setChecked( true );
         group->addButton( foreground, toint(SpectrumType::Foreground) );
-        
-        WRadioButton *background = new WRadioButton( WString::tr("Background"), buttons );
+
+        WRadioButton *background = buttons->addNew<WRadioButton>( WString::tr("Background") );
         background->setInline( false );
         group->addButton( background, toint(SpectrumType::Background) );
-        
-        WRadioButton *secondary = new WRadioButton( WString::tr("Secondary"), buttons );
+
+        WRadioButton *secondary = buttons->addNew<WRadioButton>( WString::tr("Secondary") );
         secondary->setInline( false );
         group->addButton( secondary, toint(SpectrumType::SecondForeground) );
         
-        group->checkedChanged().connect( std::bind( [this,group](){
+        group->checkedChanged().connect( this, [this,group](){
           m_type = typeFromInt( group->checkedId() );
-        } ) );
+        } );
       }//if( !noForeground )
 
     
-      m_fileUpload = new WFileUpload();
+      {
+        auto uploadOwned = std::make_unique<WFileUpload>();
+        m_fileUpload = uploadOwned.get();
 #if( BUILD_FOR_WEB_DEPLOYMENT )
-      m_fileUpload->setProgressBar( new WProgressBar() );
+        m_fileUpload->setProgressBar( std::make_unique<WProgressBar>() );
 #endif
-    
-      layout->addWidget( m_fileUpload, layout->rowCount(), 0, AlignMiddle | AlignCenter );
+        layout->addWidget( std::move(uploadOwned), layout->rowCount(), 0, Wt::AlignmentFlag::Middle | Wt::AlignmentFlag::Center );
+      }
       layout->setRowStretch( layout->rowCount()-1, 1 );
-      
+
       WString msg = "";
       if( !viewer->isMobile() )
       {
@@ -412,20 +496,25 @@ namespace
               "</span>";
       }
 
-      WText *friendlyMsg = new WText( msg );
-      friendlyMsg->setStyleClass( "startQuickUploadMsg" );
-      
-      layout->addWidget( friendlyMsg, layout->rowCount(), 0, AlignMiddle | AlignBottom );
-      
-      
-      WPushButton *cancel = new WPushButton( WString::tr("Cancel"), footer() );
+      {
+        WText *friendlyMsg = layout->addWidget( std::make_unique<WText>( msg ), layout->rowCount(), 0, Wt::AlignmentFlag::Middle | Wt::AlignmentFlag::Bottom );
+        friendlyMsg->setStyleClass( "startQuickUploadMsg" );
+      }
+
+      WPushButton *cancel = footer()->addNew<WPushButton>( WString::tr("Cancel") );
+      WidgetUtils::applyButtonRole( cancel, WidgetUtils::ButtonRole::Dismiss );
       
       cancel->clicked().connect( this, &FileUploadDialog::userCanceled );
       m_fileUpload->changed().connect( m_fileUpload, &Wt::WFileUpload::upload );
       m_fileUpload->uploaded().connect( this, &FileUploadDialog::finishUpload );
-      m_fileUpload->fileTooLarge().connect( boost::bind( &FileUploadDialog::toLarge, this,
-                                                        boost::placeholders::_1 ) );
-      m_specChangedConection = viewer->displayedSpectrumChanged().connect( this, &AuxWindow::emitReject );
+      m_fileUpload->fileTooLarge().connect( this, [this]( const ::int64_t size_tried ){ toLarge( size_tried ); } );
+      // Close this dialog if the displayed spectrum changes while it is open.  Route through
+      //  hide(), not emitReject(): see the note in EnergyCalPreserveWindow - emitReject() suppresses
+      //  its deferred finished() emit unless the dialog is already hidden, so calling it from a
+      //  signal that does not hide the dialog silently does nothing.  hide() also defers the
+      //  finished()->userCanceled()->deleteAuxWindow() teardown out of the
+      //  displayedSpectrumChanged emission we are inside.
+      m_specChangedConection = viewer->displayedSpectrumChanged().connect( this, &AuxWindow::hide );
       
       finished().connect( this, &FileUploadDialog::userCanceled );
       
@@ -448,19 +537,20 @@ namespace
         centerWindow();
       }
     }//FileUploadDialog constructor
-    
+
+  public:
     void toLarge( const ::int64_t size_tried )
     {
       m_manager->fileTooLarge( size_tried );
       
-      if( m_specChangedConection.connected() )
+      if( m_specChangedConection.isConnected() )
         m_specChangedConection.disconnect();
       AuxWindow::deleteAuxWindow( this );
     }
     
     void userCanceled()
     {
-      if( m_specChangedConection.connected() )
+      if( m_specChangedConection.isConnected() )
         m_specChangedConection.disconnect();
       
       AuxWindow::deleteAuxWindow( this );
@@ -468,7 +558,7 @@ namespace
     
     void finishUpload()
     {
-      if( m_specChangedConection.connected() )
+      if( m_specChangedConection.isConnected() )
         m_specChangedConection.disconnect();
       
       m_manager->finishQuickUpload( m_fileUpload, m_type );
@@ -477,7 +567,7 @@ namespace
     
     virtual ~FileUploadDialog()
     {
-      if( m_specChangedConection.connected() )
+      if( m_specChangedConection.isConnected() )
         m_specChangedConection.disconnect();
     }//~FileUploadDialog()
     
@@ -507,10 +597,10 @@ void displayQrDialog( const vector<QRSpectrum::QrCodeEncodedSpec> urls, const si
   
   if( (index + 1) < urls.size() )
   {
-    WPushButton *btn = dialog->addButton( WString::tr("smm-next-qr") );
-    btn->clicked().connect( std::bind([=](){
+    WPushButton *btn = dialog->addButton( WString::tr("smm-next-qr"), WidgetUtils::ButtonRole::Neutral );
+    btn->clicked().connect( btn, [=](){
       displayQrDialog( urls, index + 1, type );
-    }) );
+    } );
   }//if( (index + 1) < urls.size() )
 }//void displayQr( vector<QRSpectrum::QrCodeEncodedSpec> urls )
 
@@ -522,11 +612,13 @@ void displayQrDialog( const vector<QRSpectrum::QrCodeEncodedSpec> urls, const si
  */
 class MultiUrlSpectrumDialog : public SimpleDialog
 {
+  friend class SimpleDialog;
   SpecMeasManager *m_manager;
   InterSpec *m_interspec;
   vector<SpecUtils::EncodedSpectraInfo> m_urls;
-  
-public:
+
+protected:
+  // Constructor is protected; use SimpleDialog::make<MultiUrlSpectrumDialog>() to create.
   MultiUrlSpectrumDialog( SpecMeasManager *manager, InterSpec *viewer )
   : SimpleDialog( WString::tr("musd-dialog-title"), "&nbsp;" ),
     m_manager( manager ),
@@ -536,9 +628,9 @@ public:
     assert( viewer );
 
 #if( IOS || ANDROID )
-    WPushButton *btn = addButton( WString::tr("Cancel") );
+    WPushButton *btn = addButton( WString::tr("Cancel"), WidgetUtils::ButtonRole::Dismiss );
 #else
-    addButton( WString::tr("Cancel") );
+    addButton( WString::tr("Cancel"), WidgetUtils::ButtonRole::Dismiss );
 #endif
     
     finished().connect( m_manager, &SpecMeasManager::multiSpectrumDialogDone );
@@ -563,8 +655,9 @@ public:
     }//try / catch get previous results
 #endif //#if( IOS || ANDROID )
   }//MultiUrlSpectrumDialog
-  
-  
+
+public:
+
 #if( IOS || ANDROID )
   static std::string prevUrlFile()
   {
@@ -663,7 +756,8 @@ public:
         auto specmeas = make_shared<SpecMeas>();
         {
           shared_ptr<SpecUtils::SpecFile> specfile = SpecUtils::to_spec_file( specs );
-          reinterpret_cast<SpecUtils::SpecFile &>( *specmeas ) = *specfile;
+          // Copy only the SpecFile base subobject; SpecMeas-specific state is left at defaults.
+          static_cast<SpecUtils::SpecFile &>( *specmeas ) = *specfile;
         }
         
         m_manager->multiSpectrumDialogDone();
@@ -933,14 +1027,19 @@ protected:
   WText *m_qrCodeStatusTxt;
   
   JSignal<int,std::string> m_qrDecodeSignal;
-  boost::function<void()> m_close_parent_dialog;
+#if( USE_LLM_INTERFACE )
+  JSignal<std::string, std::string, int, int> m_resizedImageForLlmSignal;
+#endif
+  std::function<void()> m_close_parent_dialog;
   
-  /** We'll make some (lifetime safe) cleanup function to delete sub-dialogs
-    created from this widget, when this widget destructs.
-    The functions put in `m_cleanups` need to be made with `wApp->bind( boost::bind(WWidget...) )`
-    so we dont try to delete widgets that have already been deleted.
+  /** Cleanup functions for sub-dialogs (e.g., QR-scan result dialogs) spawned by this
+    widget, run from the destructor.  Each lambda must capture a
+    `Wt::Core::observing_ptr<SimpleDialog>` (not a raw pointer) so it safely no-ops if
+    the user already dismissed that sub-dialog — `SimpleDialog` self-destructs on
+    `finished()`, so by the time this widget dies, those dialogs may already be gone.
+    (Pre-Wt4 this was achieved via `wApp->bind( boost::bind(...) )`, which Wt4 removed.)
    */
-  vector<boost::function<void()>> m_cleanups;
+  vector<std::function<void()>> m_cleanups;
   
   void close_parent_dialog()
   {
@@ -953,6 +1052,7 @@ protected:
     if( uris.empty() )
       return;
     
+#if( USE_QR_CODES )
     // For spectrum files, we could just call `m_viewer->handleAppUrl( uri );`, but then we
     //  cant preserve if the user dropped it in as a foreground, background, or secondary,
     //  and also I'm not sure how multi-qr-code URIs would work out, so we'll decode and
@@ -1037,6 +1137,7 @@ protected:
         cerr << "Failed to decode spectrum URI from image - will let handleAppUrl() deal with things: " << e.what() << endl;
       }
     }//if( a spectrum URI )
+#endif //USE_QR_CODES
     
     // If we are here - its not valid spectrum file URIs, so we'll just handle them as if the OS
     //  had past them off to the app.
@@ -1091,12 +1192,17 @@ protected:
         }
       }//if( (num_qr == 0) && b64_value.empty() )
       
-      SimpleDialog *dialog = new SimpleDialog( title, content );
-      dialog->addButton( WString::tr("Okay") );
-      
-      // If we delete this UploadedImgDisplay, then dont leave QR-code dialogs dangling
-      m_cleanups.push_back( wApp->bind( boost::bind( &WDialog::done, dialog, Wt::WDialog::DialogCode::Accepted ) ) );
-      
+      SimpleDialog *dialog = SimpleDialog::make( title, content );
+      dialog->addButton( WString::tr("Okay"), WidgetUtils::ButtonRole::Affirm );
+
+      // If we delete this UploadedImgDisplay, then dont leave QR-code dialogs dangling.
+      // observing_ptr auto-nulls if the user already dismissed `dialog`.
+      Wt::Core::observing_ptr<SimpleDialog> dlg_obs( dialog );
+      m_cleanups.push_back( [dlg_obs](){
+        if( dlg_obs )
+          dlg_obs->done( Wt::DialogCode::Accepted );
+      } );
+
       return;
     }//if( num_qr <= 0 )
     
@@ -1140,12 +1246,17 @@ protected:
         return;
       }
       
-      SimpleDialog *dialog = new SimpleDialog( WString::tr("uid-invalid-uri"), content );
-      dialog->addButton( WString::tr("Okay") );
-      
-      // If we delete this UploadedImgDisplay, then dont leave QR-code dialogs dangling
-      m_cleanups.push_back( wApp->bind( boost::bind( &WDialog::done, dialog, Wt::WDialog::DialogCode::Accepted ) ) );
-      
+      SimpleDialog *dialog = SimpleDialog::make( WString::tr("uid-invalid-uri"), content );
+      dialog->addButton( WString::tr("Okay"), WidgetUtils::ButtonRole::Affirm );
+
+      // If we delete this UploadedImgDisplay, then dont leave QR-code dialogs dangling.
+      // observing_ptr auto-nulls if the user already dismissed `dialog`.
+      Wt::Core::observing_ptr<SimpleDialog> dlg_obs( dialog );
+      m_cleanups.push_back( [dlg_obs](){
+        if( dlg_obs )
+          dlg_obs->done( Wt::DialogCode::Accepted );
+      } );
+
       return;
     }//if( cleaned_up_uris.size() != initial_uris.size() )
     
@@ -1171,15 +1282,20 @@ protected:
         m_qrCodeStatusTxt->setText( WString::tr("uid-found-qr") );
     }//if( cleaned_up_uris.size() > 1 )
     
-    SimpleDialog *dialog = new SimpleDialog( title, content );
-    WPushButton *btn = dialog->addButton( WString::tr("Yes") );
-    btn->clicked().connect( boost::bind(&UploadedImgDisplay::apply_uris, this, cleaned_up_uris)  );
+    SimpleDialog *dialog = SimpleDialog::make( title, content );
+    WPushButton *btn = dialog->addButton( WString::tr("Yes"), WidgetUtils::ButtonRole::Affirm );
+    btn->clicked().connect( this, [this, cleaned_up_uris](){ apply_uris( cleaned_up_uris ); } );
     btn->clicked().connect( this, &UploadedImgDisplay::close_parent_dialog );
     
-    btn = dialog->addButton( WString::tr("No") );
-    
-    // If we delete this UploadedImgDisplay, then dont leave QR-code dialogs dangling
-    m_cleanups.push_back( wApp->bind( boost::bind( &WDialog::done, dialog, Wt::WDialog::DialogCode::Accepted ) ) );
+    btn = dialog->addButton( WString::tr("No"), WidgetUtils::ButtonRole::Dismiss );
+
+    // If we delete this UploadedImgDisplay, then dont leave QR-code dialogs dangling.
+    // observing_ptr auto-nulls if the user already dismissed `dialog`.
+    Wt::Core::observing_ptr<SimpleDialog> dlg_obs( dialog );
+    m_cleanups.push_back( [dlg_obs](){
+      if( dlg_obs )
+        dlg_obs->done( Wt::DialogCode::Accepted );
+    } );
   }//void qr_check_result( const int num_qr, const string b64_value )
   
   
@@ -1187,9 +1303,57 @@ protected:
   {
     LOAD_JAVASCRIPT(wApp, "SpecMeasManager.cpp", "SpecMeasManager", wtjsSearchForQrUsingCanvas);
     wApp->require( "InterSpec_resources/assets/js/zxing-cpp-wasm/zxing_reader.js", "zxing_reader.js" );
-    
+
     this->doJavaScript( "Wt.WT.SearchForQrUsingCanvas('" + this->id() + "'," + m_image->jsRef() + ", 5);" );
   }//void check_for_qr_from_canvas()
+
+
+#if( USE_LLM_INTERFACE )
+  void sendToLlm()
+  {
+    if( !m_image || !m_resource )
+      return;
+
+    // JavaScript: draw image to canvas at reduced size (max 2048px), export as base64
+    const string js =
+      "(function(){"
+      "  var img = " + m_image->jsRef() + ";"
+      "  if(!img) return;"
+      "  var canvas = document.createElement('canvas');"
+      "  var maxSize = 2048;"
+      "  var w = img.naturalWidth, h = img.naturalHeight;"
+      "  if(w > maxSize || h > maxSize){"
+      "    var scale = maxSize / Math.max(w, h);"
+      "    w = Math.round(w * scale);"
+      "    h = Math.round(h * scale);"
+      "  }"
+      "  canvas.width = w;"
+      "  canvas.height = h;"
+      "  var ctx = canvas.getContext('2d');"
+      "  ctx.drawImage(img, 0, 0, w, h);"
+      "  var mime = '" + m_mimetype + "';"
+      "  var outMime = (mime === 'image/png') ? 'image/png' : 'image/jpeg';"
+      "  var quality = (outMime === 'image/jpeg') ? 0.85 : undefined;"
+      "  var dataUrl = canvas.toDataURL(outMime, quality);"
+      "  var base64 = dataUrl.split(',')[1];"
+      "  " + m_resizedImageForLlmSignal.createCall( {"base64", "outMime", "w", "h"} ) + ";"
+      "})();";
+
+    doJavaScript( js );
+  }//void sendToLlm()
+
+
+  void handleResizedImageForLlm( const string &base64, const string &mime,
+                                  int w, int h )
+  {
+    LlmToolGui *llmTool = m_viewer->currentLlmTool();
+    if( llmTool )
+    {
+      llmTool->stageImage( base64, mime, m_display_name, w, h );
+      m_close_parent_dialog();
+    }
+  }//void handleResizedImageForLlm(...)
+#endif
   
   
   void embed_in_n42()
@@ -1231,8 +1395,7 @@ protected:
     
     passMessage( WString::tr("uid-image-embed-conf"), WarningWidget::WarningMsgInfo );
           
-    //wApp->doJavaScript( "$('#" + dialog->id() + "').hide(); $('.Wt-dialogcover').hide();" );
-    wApp->doJavaScript( "$('.Wt-dialogcover').hide();" );
+    wApp->doJavaScript( "document.querySelectorAll('.Wt-dialogcover').forEach(function(e){e.style.display='none';});" );
       
     m_close_parent_dialog();
   }//void embed_in_n42()
@@ -1246,7 +1409,7 @@ public:
                      std::ifstream &infile,
                      SimpleDialog *dialog,
                      SpecUtils::SpectrumType type )
-    : WContainerWidget( dialog->contents() ),
+    : WContainerWidget(),
   m_viewer( interspec ),
   m_display_name( display_name ),
   m_mimetype( mimetype ),
@@ -1257,62 +1420,83 @@ public:
   m_checkForQrCodeBtn( nullptr ),
   m_qrCodeStatusTxt( nullptr ),
   m_qrDecodeSignal( this, "QrDecodedFromImg", false)
+#if( USE_LLM_INTERFACE )
+  , m_resizedImageForLlmSignal( this, "ResizedImageForLlm", false )
+#endif
   {
-    m_close_parent_dialog = wApp->bind( boost::bind( &SimpleDialog::done, dialog, Wt::WDialog::DialogCode::Accepted ) );
-    
+    // Capture the parent dialog by observing_ptr.  In normal operation the parent
+    // outlives this child widget (children destruct first), but using observing_ptr
+    // keeps the capture safe if that invariant is ever broken.
+    Wt::Core::observing_ptr<SimpleDialog> parent_obs( dialog );
+    m_close_parent_dialog = [parent_obs](){
+      if( parent_obs )
+        parent_obs->done( Wt::DialogCode::Accepted );
+    };
+
     // Incase we find a QR code in the image, lets avoid `dialog` being called to front of view
     //  multiple times, which can cause some jank since there will be a dialog asking if the
     //  user wants to use the URL in the QR code.  Even with this call, the dialog will be brought
     //  forward a single time
     dialog->doNotUseMultpleBringstoFront();
-    
-    WText *t = new WText( WString::tr("uid-image-not-spectrum"), this );
+
+    WText *t = addNew<WText>( WString::tr("uid-image-not-spectrum") );
     t->addStyleClass( "NonSpecOtherFile" );
-    
+
     const size_t max_disp_size = 16*1024*1024;
-    
+
     if( filesize > max_disp_size )
     {
-      WText *errort = new WText( WString::tr("uid-err-to-large"), this );
+      WText *errort = addNew<WText>( WString::tr("uid-err-to-large") );
       errort->addStyleClass( "NonSpecError" );
       return;
     }//if( filesize > max_disp_size )
-      
+
     vector<uint8_t> totaldata( filesize );
     const bool success = infile.read( (char *)&(totaldata[0]), filesize ).good();
-      
+
     if( !success )
     {
-      WText *errort = new WText( WString::tr("uid-err-reading-upload"), this );
+      WText *errort = addNew<WText>( WString::tr("uid-err-reading-upload") );
       errort->addStyleClass( "NonSpecError" );
       return;
     }//if( !success )
-    
-    m_resource = new WMemoryResource( mimetype, this );
+
+    auto resourceOwned = std::make_unique<WMemoryResource>( mimetype );
+    m_resource = resourceOwned.get();
     m_resource->setData( totaldata );
-        
-    m_image = new WImage();
-    m_image->setImageLink( WLink(m_resource) );
+    addChild( std::move(resourceOwned) );
+
+    auto imageOwned = std::make_unique<WImage>();
+    m_image = imageOwned.get();
+    m_image->setImageLink( WLink(m_resource->url()) );
     m_image->addStyleClass( "NonSpecImgFile" );
-    addWidget( m_image );
-        
-    WContainerWidget *btn_div = new WContainerWidget( this );
+    addWidget( std::move(imageOwned) );
+
+    // Wt centers the dialog at first render, when the image hasn't loaded yet and
+    // the dialog is still title-height only.  Once the image arrives the dialog
+    // grows downward from that origin, ending up well below center.  Re-trigger
+    // centerDialog on the parent SimpleDialog once the <img> reports it has loaded.
+    m_image->imageLoaded().connect( "function(){"
+      "const dlg = document.getElementById('" + dialog->id() + "');"
+      "if(dlg && dlg.wtObj && dlg.wtObj.centerDialog) dlg.wtObj.centerDialog();"
+    "}" );
+
+    WContainerWidget *btn_div = addNew<WContainerWidget>();
     btn_div->addStyleClass( "ImgFileBtnBar" );
-        
+
     if( m_autoQrCodeSearch )
     {
-      m_qrCodeStatusTxt = new WText( btn_div );
+      m_qrCodeStatusTxt = btn_div->addNew<WText>();
       HelpSystem::attachToolTipOn( m_qrCodeStatusTxt, WString::tr("uid-tt-auto-qr"),
-                                  true, HelpSystem::ToolTipPosition::Right );
+                                  true );
     }else
     {
-      m_checkForQrCodeBtn = new WPushButton( WString::tr("uid-check-for-qr-btn"), btn_div );
+      m_checkForQrCodeBtn = btn_div->addNew<WPushButton>( WString::tr("uid-check-for-qr-btn") );
       m_checkForQrCodeBtn->setStyleClass( "LinkBtn NonSpecQrCodeBtn" );
     }//if( m_autoQrCodeSearch ) / else
     
     
-    m_qrDecodeSignal.connect( boost::bind( &UploadedImgDisplay::qr_check_result, this,
-                                          boost::placeholders::_1, boost::placeholders::_2 ) );
+    m_qrDecodeSignal.connect( this, [this]( int num_qr, std::string b64_value ){ qr_check_result( num_qr, b64_value ); } );
     
     // We will draw the image to a canvas, and use that
     if( m_autoQrCodeSearch )
@@ -1326,7 +1510,7 @@ public:
       // If `imageLoaded()` is never called, it means the image couldnt be displayed, for example
       //  if image file is invalid, or a HEIC on Windows.
       m_image->imageLoaded().connect( "function(){ Wt.WT.SearchForQrUsingCanvas('" + this->id() + "'," + m_image->jsRef() + ", 5); }" );
-      m_image->imageLoaded().connect( boost::bind( &WText::setText, m_qrCodeStatusTxt, WString("Looking for QR-codes.") ) );
+      m_image->imageLoaded().connect( this, [this](){ m_qrCodeStatusTxt->setText( WString("Looking for QR-codes.") ); } );
     }else
     {
       m_checkForQrCodeBtn->clicked().connect( this, &UploadedImgDisplay::check_for_qr_from_canvas );
@@ -1337,10 +1521,27 @@ public:
         
     if( m_viewer->measurment( SpecUtils::SpectrumType::Foreground ) )
     {
-      WPushButton *embedbtn = new WPushButton( WString::tr("uid-embed-image-btn"), btn_div );
+      WPushButton *embedbtn = btn_div->addNew<WPushButton>( WString::tr("uid-embed-image-btn") );
       embedbtn->setStyleClass( "LinkBtn NonSpecEmbedBtn" );
       embedbtn->clicked().connect( this, &UploadedImgDisplay::embed_in_n42 );
     }//if( m_viewer->measurment( SpecUtils::SpectrumType::Foreground ) )
+
+#if( USE_LLM_INTERFACE )
+    {
+      LlmToolGui *llmTool = m_viewer->currentLlmTool();
+      if( llmTool && llmTool->canAcceptImages() )
+      {
+        m_resizedImageForLlmSignal.connect( this, [this]( std::string b64, std::string mime,
+                                                          int w, int h ){
+          handleResizedImageForLlm( std::move(b64), std::move(mime), w, h );
+        } );
+
+        WPushButton *sendToLlmBtn = btn_div->addNew<WPushButton>( WString::tr("uid-send-to-llm-btn") );
+        sendToLlmBtn->setStyleClass( "LinkBtn NonSpecSendToLlmBtn" );
+        sendToLlmBtn->clicked().connect( this, &UploadedImgDisplay::sendToLlm );
+      }
+    }
+#endif
   }//UploadedImgDisplay constructor
   
   
@@ -1360,7 +1561,10 @@ public:
 
 class UploadBrowser : public AuxWindow
 {
-public:
+  friend class AuxWindow;
+
+protected:
+  // Constructor is protected; use AuxWindow::make<UploadBrowser>() to create.
   UploadBrowser( SpecMeasManager *manager )
   : AuxWindow( "Import Spectrum Files",
                (AuxWindowProperties::IsModal
@@ -1368,46 +1572,47 @@ public:
                 | AuxWindowProperties::EnableResize) ),
   m_manager( manager )
   {
-    WGridLayout *layout = new Wt::WGridLayout();
-    contents()->setLayout(layout);
-    
-    WLabel *uploadText = new WLabel( WString::tr("foreground-label") );
-    WFileUpload *m_fileUpload = new WFileUpload(  );
-    m_fileUpload->changed().connect( m_fileUpload, &Wt::WFileUpload::upload );
-    m_fileUpload->uploaded().connect( boost::bind( &SpecMeasManager::dataUploaded2, m_manager, m_fileUpload, SpectrumType::Foreground));
-    m_fileUpload->fileTooLarge().connect( boost::bind( &SpecMeasManager::fileTooLarge,
-                                                      boost::placeholders::_1 ) );
+    auto layoutOwned = std::make_unique<Wt::WGridLayout>();
+    WGridLayout *layout = layoutOwned.get();
+    contents()->setLayout( std::move(layoutOwned) );
 
-    WLabel *uploadText2 = new WLabel( WString::tr("background-label") );
-    WFileUpload *m_fileUpload2 = new WFileUpload(  );
+    auto uploadText = std::make_unique<WLabel>( WString::tr("foreground-label") );
+    auto fileUploadOwned = std::make_unique<WFileUpload>();
+    WFileUpload *m_fileUpload = fileUploadOwned.get();
+    m_fileUpload->changed().connect( m_fileUpload, &Wt::WFileUpload::upload );
+    m_fileUpload->uploaded().connect( this, [this, m_fileUpload](){ m_manager->dataUploaded2( m_fileUpload, SpectrumType::Foreground ); } );
+    m_fileUpload->fileTooLarge().connect( this, []( const ::int64_t size_tried ){ SpecMeasManager::fileTooLarge( size_tried ); } );
+
+    auto uploadText2 = std::make_unique<WLabel>( WString::tr("background-label") );
+    auto fileUpload2Owned = std::make_unique<WFileUpload>();
+    WFileUpload *m_fileUpload2 = fileUpload2Owned.get();
     m_fileUpload2->changed().connect( m_fileUpload2, &Wt::WFileUpload::upload );
-    m_fileUpload2->uploaded().connect( boost::bind( &SpecMeasManager::dataUploaded2, m_manager, m_fileUpload2, SpectrumType::Background));
-    m_fileUpload2->fileTooLarge().connect( boost::bind( &SpecMeasManager::fileTooLarge,
-                                                       boost::placeholders::_1 ) );
-    
-    WLabel *uploadText3 = new WLabel( WString::tr("secondary-label") );
-    WFileUpload *m_fileUpload3 = new WFileUpload(  );
+    m_fileUpload2->uploaded().connect( this, [this, m_fileUpload2](){ m_manager->dataUploaded2( m_fileUpload2, SpectrumType::Background ); } );
+    m_fileUpload2->fileTooLarge().connect( this, []( const ::int64_t size_tried ){ SpecMeasManager::fileTooLarge( size_tried ); } );
+
+    auto uploadText3 = std::make_unique<WLabel>( WString::tr("secondary-label") );
+    auto fileUpload3Owned = std::make_unique<WFileUpload>();
+    WFileUpload *m_fileUpload3 = fileUpload3Owned.get();
     m_fileUpload3->changed().connect( m_fileUpload3, &Wt::WFileUpload::upload );
-    m_fileUpload3->uploaded().connect( boost::bind( &SpecMeasManager::dataUploaded2, m_manager, m_fileUpload3, SpectrumType::SecondForeground));
-    m_fileUpload3->fileTooLarge().connect( boost::bind( &SpecMeasManager::fileTooLarge,
-                                                       boost::placeholders::_1 ) );
-    
-    layout->addWidget( uploadText, 0, 0 );
-    layout->addWidget( m_fileUpload, 0, 1 );
-    layout->addWidget( uploadText2, 1, 0 );
-    layout->addWidget( m_fileUpload2, 1, 1 );
-    layout->addWidget( uploadText3, 2, 0 );
-    layout->addWidget( m_fileUpload3, 2, 1 );
-    layout->addWidget( new WText(""),3,0);
+    m_fileUpload3->uploaded().connect( this, [this, m_fileUpload3](){ m_manager->dataUploaded2( m_fileUpload3, SpectrumType::SecondForeground ); } );
+    m_fileUpload3->fileTooLarge().connect( this, []( const ::int64_t size_tried ){ SpecMeasManager::fileTooLarge( size_tried ); } );
+
+    layout->addWidget( std::move(uploadText), 0, 0 );
+    layout->addWidget( std::move(fileUploadOwned), 0, 1 );
+    layout->addWidget( std::move(uploadText2), 1, 0 );
+    layout->addWidget( std::move(fileUpload2Owned), 1, 1 );
+    layout->addWidget( std::move(uploadText3), 2, 0 );
+    layout->addWidget( std::move(fileUpload3Owned), 2, 1 );
+    layout->addWidget( std::make_unique<WText>(""), 3, 0 );
     
     
     WPushButton *cancel = addCloseButtonToFooter();
-    cancel->clicked().connect( boost::bind( &AuxWindow::hide, this ) );
+    cancel->clicked().connect( this, [this](){ hide(); } );
 
     layout->setRowStretch( 3, 1 );
-    
+
     rejectWhenEscapePressed();
-    finished().connect( boost::bind( &AuxWindow::deleteAuxWindow, this ) );
+    finished().connect( this, [this](){ AuxWindow::deleteAuxWindow( this ); } );
     
     
     rejectWhenEscapePressed();
@@ -1415,7 +1620,8 @@ public:
     centerWindow();
     show();
   }//UploadBrowser
-  
+
+public:
   virtual ~UploadBrowser()
   {
   }
@@ -1428,8 +1634,9 @@ protected:
 SpecMeasManager::SpecMeasManager( InterSpec *viewer )
   : WObject(),
     m_spectrumManagerWindow( nullptr ),
-    m_treeView( NULL ),
-    m_fileModel( NULL ),
+    m_treeView( nullptr ),
+    m_parkedTreeView( nullptr ),
+    m_fileModel( nullptr ),
     m_fileUpload( NULL ),
     m_viewer( viewer ),
     m_setButton ( NULL),
@@ -1444,9 +1651,9 @@ SpecMeasManager::SpecMeasManager( InterSpec *viewer )
     m_removeForeButton ( NULL),
     m_removeBackButton ( NULL),
     m_removeFore2Button ( NULL),
-    m_foregroundDragNDrop( new FileDragUploadResource(this) ),
-    m_secondForegroundDragNDrop( new FileDragUploadResource(this) ),
-    m_backgroundDragNDrop( new FileDragUploadResource(this) ),
+    m_foregroundDragNDrop( std::make_unique<FileDragUploadResource>() ),
+    m_secondForegroundDragNDrop( std::make_unique<FileDragUploadResource>() ),
+    m_backgroundDragNDrop( std::make_unique<FileDragUploadResource>() ),
 #if( USE_BATCH_GUI_TOOLS )
     m_batchDragNDrop( nullptr ),
 #endif
@@ -1469,10 +1676,22 @@ SpecMeasManager::SpecMeasManager( InterSpec *viewer )
   if( viewer )
     viewer->useMessageResourceBundle( "SpecMeasManager" );
   
-  m_treeView = new RowStretchTreeView();
-  m_fileModel = new SpectraFileModel( m_treeView );
+  // The table is owned by `m_parkedTreeView` while the Spectrum Manager window isnt showing
+  std::unique_ptr<RowStretchTreeView> treeView = std::make_unique<RowStretchTreeView>();
+  m_treeView = treeView.get();
+  m_parkedTreeView = std::move( treeView );
+  m_fileModel = std::make_shared<SpectraFileModel>();
   m_treeView->setModel( m_fileModel );
-  m_treeView->selectionChanged().connect( boost::bind( &SpecMeasManager::selectionChanged, this ) );
+  m_treeView->selectionChanged().connect( this, [this](){ selectionChanged(); } );
+  
+  // File names and titles can be edited in the table; see `SpectraFileModel::isEditable(...)`.
+  //  Not `EditOption::SaveWhenClosed`, which would make Escape save instead of cancel; the delegate
+  //  saves when the editor loses focus, and `deleteSpectrumManager()` saves any open editor.
+  m_treeView->setEditTriggers( EditTrigger::DoubleClicked );
+  m_treeView->setEditOptions( EditOption::SingleEditor );
+  // One delegate per column, as the view connects to each delegates `closeEditor()` per column set.
+  m_treeView->setItemDelegateForColumn( SpectraFileModel::kDisplayName, make_shared<SaveOnBlurItemDelegate>() );
+  m_treeView->setItemDelegateForColumn( SpectraFileModel::kTitle, make_shared<SaveOnBlurItemDelegate>() );
 
   // TODO: (20241028) it doesn't appear necessary to show and then delete the spectrum manager window - but leaving until after v1.0.13 release
   startSpectrumManager(); //initializes
@@ -1480,32 +1699,42 @@ SpecMeasManager::SpecMeasManager( InterSpec *viewer )
     
   m_sql = viewer->sql();
 
-  m_foregroundDragNDrop->fileDrop().connect( boost::bind( &SpecMeasManager::handleFileDrop, this,
-                                                         boost::placeholders::_1,
-                                                         boost::placeholders::_2,
-                                                         SpectrumType::Foreground ) );
-  m_secondForegroundDragNDrop->fileDrop().connect( boost::bind( &SpecMeasManager::handleFileDrop,
-                                                               this, boost::placeholders::_1,
-                                                               boost::placeholders::_2,
-                                                               SpectrumType::SecondForeground ) );
-  m_backgroundDragNDrop->fileDrop().connect( boost::bind( &SpecMeasManager::handleFileDrop, this,
-                                                         boost::placeholders::_1,
-                                                         boost::placeholders::_2,
-                                                         SpectrumType::Background ) );
-  
-  m_foregroundDragNDrop->dataReceived().connect( boost::bind( &SpecMeasManager::handleDataRecievedStatus, this,
-                                      boost::placeholders::_1, boost::placeholders::_2, SpectrumType::Foreground ) );
-  
-  m_secondForegroundDragNDrop->dataReceived().connect( boost::bind( &SpecMeasManager::handleDataRecievedStatus, this,
-                                      boost::placeholders::_1, boost::placeholders::_2, SpectrumType::SecondForeground ) );
-  
-  m_backgroundDragNDrop->dataReceived().connect( boost::bind( &SpecMeasManager::handleDataRecievedStatus, this,
-                                      boost::placeholders::_1, boost::placeholders::_2, SpectrumType::Background ) );
+  // Every displayed spectrum file should be in m_fileModel; this catches any code path that
+  //  displays a SpecMeas without adding it (or after removing it).
+  viewer->displayedSpectrumChanged().connect( this, [this]( SpecUtils::SpectrumType,
+                    std::shared_ptr<SpecMeas> meas, std::set<int>, std::vector<std::string> ){
+    ensureInFileModel( meas );
+  } );
+
+  m_foregroundDragNDrop->fileDrop().connect( this, [this]( const std::string &name, const std::string &spoolName ){
+    handleFileDrop( name, spoolName, SpectrumType::Foreground );
+  } );
+  m_secondForegroundDragNDrop->fileDrop().connect( this, [this]( const std::string &name, const std::string &spoolName ){
+    handleFileDrop( name, spoolName, SpectrumType::SecondForeground );
+  } );
+  m_backgroundDragNDrop->fileDrop().connect( this, [this]( const std::string &name, const std::string &spoolName ){
+    handleFileDrop( name, spoolName, SpectrumType::Background );
+  } );
+
+  m_foregroundDragNDrop->dataReceived().connect( this, [this]( uint64_t num_bytes_recieved, uint64_t num_bytes_total ){
+    handleDataRecievedStatus( num_bytes_recieved, num_bytes_total, SpectrumType::Foreground );
+  } );
+
+  m_secondForegroundDragNDrop->dataReceived().connect( this, [this]( uint64_t num_bytes_recieved, uint64_t num_bytes_total ){
+    handleDataRecievedStatus( num_bytes_recieved, num_bytes_total, SpectrumType::SecondForeground );
+  } );
+
+  m_backgroundDragNDrop->dataReceived().connect( this, [this]( uint64_t num_bytes_recieved, uint64_t num_bytes_total ){
+    handleDataRecievedStatus( num_bytes_recieved, num_bytes_total, SpectrumType::Background );
+  } );
 
 #if( USE_BATCH_GUI_TOOLS )
-  m_batchDragNDrop = new FileDragUploadResource( this );
+  m_batchDragNDrop = std::make_unique<FileDragUploadResource>();
   m_batchDragNDrop->fileDrop().connect( this, &SpecMeasManager::showBatchDialog );
 #endif
+
+  m_drfDragNDrop = std::make_unique<FileDragUploadResource>();
+  m_drfDragNDrop->fileDrop().connect( this, &SpecMeasManager::handleDrfFileDrop );
 }// SpecMeasManager
 
 //Moved what use to be SpecMeasManager, out to a startSpectrumManager() to correct modal issues
@@ -1522,7 +1751,7 @@ void SpecMeasManager::startSpectrumManager()
     return;
   }//if( m_spectrumManagerWindow )
   
-    m_spectrumManagerWindow = new AuxWindow( WString::tr("smm-window-title"),
+    m_spectrumManagerWindow = AuxWindow::make( WString::tr("smm-window-title"),
                     (AuxWindowProperties::IsModal
                      | AuxWindowProperties::TabletNotFullScreen
                      | AuxWindowProperties::DisableCollapse
@@ -1533,62 +1762,87 @@ void SpecMeasManager::startSpectrumManager()
     WContainerWidget *title = m_spectrumManagerWindow->titleBar();
     title->addStyleClass( "SpectraFileManagerHeader" );
     
-    m_spectrumManagerWindow->finished().connect( boost::bind( &SpecMeasManager::displayIsBeingHidden, this ) );
-    // collapsed().connect( boost::bind( &SpecMeasManager::displayIsBeingHidden, this ) );
-    m_spectrumManagerWindow->expanded().connect( boost::bind( &SpecMeasManager::displayIsBeingShown, this ) );
+    m_spectrumManagerWindow->finished().connect( this, [this](){ displayIsBeingHidden(); } );
+    // collapsed().connect( this, [this](){ displayIsBeingHidden(); } );
+    m_spectrumManagerWindow->expanded().connect( this, [this](){ displayIsBeingShown(); } );
     
-    WContainerWidget *uploadDiv = new WContainerWidget( );
+    auto uploadDivOwned = std::make_unique<WContainerWidget>();
+    WContainerWidget *uploadDiv = uploadDivOwned.get();
     uploadDiv->setStyleClass( "uploadDiv" );
-    
-    //WText* spec =
-    new WText( WString::tr("smm-load-spec-from"), uploadDiv);
-    //spec->setIcon( "InterSpec_resources/images/plus_min_white.svg" );
-    
-    Wt::WPushButton* uploadButton = new Wt::WPushButton( WString::tr("app-mi-file-open"),uploadDiv);
+
+    uploadDiv->addNew<WText>( WString::tr("smm-load-spec-from") );
+
+    Wt::WPushButton* uploadButton = uploadDiv->addNew<Wt::WPushButton>( WString::tr("app-mi-file-open") );
     uploadButton->clicked().connect(  this, &SpecMeasManager::uploadSpectrum );
     HelpSystem::attachToolTipOn(uploadButton, WString::tr("smm-tt-upload-file"),
-                                showToolTips, HelpSystem::ToolTipPosition::Bottom );
+                                showToolTips );
     uploadButton->setIcon( "InterSpec_resources/images/file_search.png" );
-    uploadButton->setMargin(10,Wt::Left);
-    
+    uploadButton->setMargin(10, Wt::Side::Left);
+
 #if( USE_DB_TO_STORE_SPECTRA )
-    Wt::WPushButton* importButton = new Wt::WPushButton( WString::tr("app-mi-file-prev"), uploadDiv );
-    importButton->clicked().connect( boost::bind( &SpecMeasManager::browsePrevSpectraAndStatesDb, this ) );
-    HelpSystem::attachToolTipOn(importButton, WString::tr("app-mi-tt-file-prev"), 
-                                showToolTips, HelpSystem::ToolTipPosition::Bottom );
+    Wt::WPushButton* importButton = uploadDiv->addNew<Wt::WPushButton>( WString::tr("app-mi-file-prev") );
+    importButton->clicked().connect( this, [this](){ browsePrevSpectraAndStatesDb(); } );
+    HelpSystem::attachToolTipOn(importButton, WString::tr("app-mi-tt-file-prev"),
+                                showToolTips );
     importButton->setIcon( "InterSpec_resources/images/db_small_white.png" );
-    importButton->setMargin(2,Wt::Left);
-    
+    importButton->setMargin(2, Wt::Side::Left);
+
 #endif
     
+    // Lets the user choose which table columns are shown; saved as the "SpecMgrColumns" preference.
+    WPushButton *columnsBtn = uploadDiv->addNew<WPushButton>();
+    columnsBtn->setStyleClass( "SpecMgrColumnsBtn" );
+    HelpSystem::attachToolTipOn( columnsBtn, WString::tr("smm-tt-columns-menu"), showToolTips );
+    {
+      // A plain WPopupMenu, like "Display as", so it stays a compact dropdown on phones too.
+      //  The items are not checkable ones - Wt toggles those twice when their checkbox is clicked
+      //  (once for the checkbox, once for the click reaching the item) - instead each click toggles
+      //  the column, and the "ColShown" style class draws a check mark.
+      auto columnsMenuOwned = std::make_unique<WPopupMenu>();
+      columnsMenuOwned->setHideOnSelect( false );
+      columnsMenuOwned->addStyleClass( "SpecMgrColumnsMenu" );
+      const vector<bool> shown = shownColumns();
+      for( int col = SpectraFileModel::kDisplayName + 1; col < SpectraFileModel::NumDisplayFields; ++col )
+      {
+        WMenuItem *item = columnsMenuOwned->addItem( Wt::asString( m_fileModel->headerData( col ) ) );
+        item->toggleStyleClass( "ColShown", shown[col] );
+        item->triggered().connect( this, [this, col, item](){
+          setColumnShown( col, !shownColumns()[col] );
+          item->toggleStyleClass( "ColShown", shownColumns()[col] );
+        } );
+      }
+      columnsBtn->setMenu( std::move(columnsMenuOwned) );
+    }
+
     Wt::WContainerWidget *treeDiv   = createTreeViewDiv();
     Wt::WContainerWidget *buttonBar = createButtonBar();
-    
-    WContainerWidget * content = m_spectrumManagerWindow->contents();
-  
+
+    WContainerWidget *content = m_spectrumManagerWindow->contents();
+
     WGridLayout *layout = m_spectrumManagerWindow->stretcher();
-    layout->addWidget(uploadDiv, 0,0);
-    layout->addWidget( treeDiv,       1, 0 );
-    layout->addWidget( buttonBar,     2, 0 );
+    layout->addWidget( std::move(uploadDivOwned), 0, 0 );
+    layout->addWidget( std::unique_ptr<WWidget>(treeDiv), 1, 0 );
+    layout->addWidget( std::unique_ptr<WWidget>(buttonBar), 2, 0 );
     layout->setRowStretch( 1, 10 );
-    
+
     layout->setVerticalSpacing( 0 );
     layout->setHorizontalSpacing( 0 );
     layout->setContentsMargins( 5, 5, 5, 5 );
+
+    if( auto *parentWidget = dynamic_cast<WWebWidget *>(content) )
+      parentWidget->setHiddenKeepsGeometry(true);
     
-    dynamic_cast<WWebWidget *>(layout->parent())->setHiddenKeepsGeometry(true);
-    
-    content->setOverflow(WContainerWidget::OverflowVisible,Orientation::Vertical); //necessary for menu to not be covered by footer
+    content->setOverflow(Overflow::Visible,Orientation::Vertical); //necessary for menu to not be covered by footer
     //content->setStyleClass("filemanageroverflow");
     
     
     WPushButton *cancel = m_spectrumManagerWindow->addCloseButtonToFooter();
-    cancel->clicked().connect( m_spectrumManagerWindow, &AuxWindow::hide );
+    cancel->clicked().connect( m_spectrumManagerWindow.get(), &AuxWindow::hide );
     
     
     // Make it so it can't be totally deformed
     //  setMinimumSize( 500, 400 );
-    m_spectrumManagerWindow->finished().connect( boost::bind( &SpecMeasManager::deleteSpectrumManager, this ) );
+    m_spectrumManagerWindow->finished().connect( this, [this](){ deleteSpectrumManager(); } );
     m_spectrumManagerWindow->rejectWhenEscapePressed();
     m_spectrumManagerWindow->resizeWindow( 800, 550 );
     m_spectrumManagerWindow->centerWindow();
@@ -1596,7 +1850,7 @@ void SpecMeasManager::startSpectrumManager()
     selectionChanged();
   
   if( m_viewer && m_viewer->undoRedoManager() && m_viewer->undoRedoManager()->canAddUndoRedoNow() )
-    new UndoRedoManager::BlockGuiUndoRedo( m_spectrumManagerWindow ); // BlockGuiUndoRedo is WObject, so this `new` doesnt leak
+    m_spectrumManagerWindow->addChild( std::make_unique<UndoRedoManager::BlockGuiUndoRedo>() ); // BlockGuiUndoRedo is WObject, so this `new` doesnt leak
   
   UndoRedoManager *undoRedo = m_viewer->undoRedoManager();
   if( undoRedo && undoRedo->canAddUndoRedoNow() )
@@ -1624,9 +1878,27 @@ SpecMeasManager::~SpecMeasManager()
   std::lock_guard<std::mutex> lock( *m_destructMutex );
   
   (*m_destructed) = true;
-  
+
   if( m_nonSpecFileDialog )
-    delete m_nonSpecFileDialog;
+    closeNonSpecFileDialog();
+
+#if( USE_DB_TO_STORE_SPECTRA )
+  // The window refers back to this manager.
+  closePrevSpectraAndStatesDb();
+#endif
+
+  // The session is ending, so there is no need for the headers to write the files they track to
+  //  temporary files when the SpecMeas objects are destructed (e.g., when `m_tempSpectrumInfoCache`
+  //  is destructed below) - the headers would just delete the files right after.
+  for( int row = 0; m_fileModel && (row < m_fileModel->rowCount()); ++row )
+  {
+    const shared_ptr<SpectraFileHeader> header = m_fileModel->fileHeader( row );
+    if( header && header->m_aboutToBeDeletedConnection.isConnected() )
+      header->m_aboutToBeDeletedConnection.disconnect();
+  }//for( loop over files )
+
+  // These WResources are solely owned by this manager (no widget parent); the unique_ptr members free
+  //  them (and any temp files they hold) when the manager is destroyed.
 } // SpecMeasManager::~SpecMeasManager()
 
 
@@ -1635,11 +1907,11 @@ FileDragUploadResource *SpecMeasManager::dragNDrop( SpecUtils::SpectrumType type
   switch( type )
   {
     case SpectrumType::Foreground:
-      return m_foregroundDragNDrop;
+      return m_foregroundDragNDrop.get();
     case SpectrumType::SecondForeground:
-      return m_secondForegroundDragNDrop;
+      return m_secondForegroundDragNDrop.get();
     case SpectrumType::Background:
-      return m_backgroundDragNDrop;
+      return m_backgroundDragNDrop.get();
   }//switch( type )
 
   throw std::runtime_error( "Serious problem in SpecMeasManager::dragNDrop(..)" );
@@ -1648,25 +1920,31 @@ FileDragUploadResource *SpecMeasManager::dragNDrop( SpecUtils::SpectrumType type
 
 FileDragUploadResource *SpecMeasManager::foregroundDragNDrop()
 {
-  return m_foregroundDragNDrop;
+  return m_foregroundDragNDrop.get();
 }
 
 FileDragUploadResource *SpecMeasManager::secondForegroundDragNDrop()
 {
-  return m_secondForegroundDragNDrop;
+  return m_secondForegroundDragNDrop.get();
 }
 
 FileDragUploadResource *SpecMeasManager::backgroundDragNDrop()
 {
-  return m_backgroundDragNDrop;
+  return m_backgroundDragNDrop.get();
 }
 
 #if( USE_BATCH_GUI_TOOLS )
 FileDragUploadResource *SpecMeasManager::batchDragNDrop()
 {
-  return m_batchDragNDrop;
+  return m_batchDragNDrop.get();
 }
 #endif
+
+
+FileDragUploadResource *SpecMeasManager::drfDragNDrop()
+{
+  return m_drfDragNDrop.get();
+}
 
 
 void SpecMeasManager::extractAndOpenFromZip( const std::string &spoolName,
@@ -1694,6 +1972,11 @@ void SpecMeasManager::extractAndOpenFromZip( const std::string &spoolName,
     
     const string tmppath = SpecUtils::temp_dir();
     string tmpfile = SpecUtils::temp_file_name( "", tmppath );
+    BOOST_SCOPE_EXIT(&tmpfile)
+    {
+      if( !tmpfile.empty() )
+        SpecUtils::remove_file( tmpfile );
+    } BOOST_SCOPE_EXIT_END
     
     ifstream zipfilestrm( spoolName.c_str(), ios::in | ios::binary );
     
@@ -1703,8 +1986,6 @@ void SpecMeasManager::extractAndOpenFromZip( const std::string &spoolName,
     if( !headers.count(fileInZip) )
       throw runtime_error( "Couldnt find file in zip" );
 
-    size_t nbytewritten = 0;
-    
     {
 #ifdef _WIN32
       const std::wstring wtmpfile = SpecUtils::convert_from_utf8_to_utf16(tmpfile);
@@ -1712,18 +1993,18 @@ void SpecMeasManager::extractAndOpenFromZip( const std::string &spoolName,
 #else
       ofstream tmpfilestrm( tmpfile.c_str(), ios::out | ios::binary );
 #endif
-      nbytewritten = read_file_from_zip( zipfilestrm, headers[fileInZip], tmpfilestrm );
+      const ZipSecurityLimits limits = zip_security_limits();
+      ZipArchive::read_file_from_zip( zipfilestrm, headers[fileInZip], tmpfilestrm, limits.member );
     }
     
-    handleFileDropWorker( fileInZip, tmpfile, type, nullptr, wApp );
-    
-    SpecUtils::remove_file( tmpfile );
+    handleFileDropWorker( fileInZip, tmpfile, type, wApp );
+
   }catch( std::exception & )
   {
     passMessage( WString::tr("smm-err-zip"), 2 );
   }//try / catch
   
-  delete window;
+  if( window ) AuxWindow::deleteAuxWindow( window );
 }//SpecMeasManager::extractAndOpenFromZip(...)
 
 
@@ -1755,6 +2036,8 @@ bool SpecMeasManager::handleZippedFile( const std::string &name,
     ifstream zipfilestrm( spoolName.c_str(), ios::in | ios::binary );
     
     ZipArchive::FilenameToZipHeaderMap headers = ZipArchive::open_zip_file( zipfilestrm );
+    const ZipSecurityLimits limits = zip_security_limits();
+    ZipArchive::validate_archive_for_extraction( headers, limits.member, limits.aggregate );
     
     
     vector<string> filenames;
@@ -1772,39 +2055,48 @@ bool SpecMeasManager::handleZippedFile( const std::string &name,
     WString txt = WString::tr( name.size() ? "smm-zip-sel-file" : "smm-zip-sel-file-no-name")
                   .arg( name )
                   .arg( (m_viewer->isPhone() ? "" : "<br />") );
-    WText *t = new WText( txt );
+    auto tOwned = std::make_unique<WText>( txt );
+    WText *t = tOwned.get();
     //WSelectionBox *selection = new WSelectionBox();
-    
-    RowStretchTreeView *table = new RowStretchTreeView();
+
+    auto tableOwned = std::make_unique<RowStretchTreeView>();
+    RowStretchTreeView *table = tableOwned.get();
     table->setRootIsDecorated( false );
     table->setAlternatingRowColors( true );
-    table->setSelectionMode( Wt::SingleSelection );
+    table->setSelectionMode( Wt::SelectionMode::Single );
     table->addStyleClass( "FilesInZipTable" );
-    WStandardItemModel *model = new WStandardItemModel( table );
-    table->setModel( model );
+    auto modelShared = std::make_shared<WStandardItemModel>();
+    WStandardItemModel *model = modelShared.get();
+    table->setModel( modelShared );
     model->insertColumns( 0, 2 );
-    model->setHeaderData(  0, Horizontal, WString::tr("smm-zip-filename-hdr"), DisplayRole );
-    model->setHeaderData(  1, Horizontal, WString::tr("smm-zip-kilobyte-hdr"), DisplayRole );
-    WItemDelegate *delegate = new WItemDelegate( table );
-    delegate->setTextFormat( "%.1f" );
-    table->setItemDelegateForColumn( 1, delegate );
-    
-    
-    WContainerWidget *typecb = new WContainerWidget();
-    WGridLayout *cblayout = new WGridLayout( typecb );
+    model->setHeaderData( 0, Wt::Orientation::Horizontal, WString::tr("smm-zip-filename-hdr"), Wt::ItemDataRole::Display );
+    model->setHeaderData( 1, Wt::Orientation::Horizontal, WString::tr("smm-zip-kilobyte-hdr"), Wt::ItemDataRole::Display );
+    auto delegateShared = std::make_shared<WItemDelegate>();
+    delegateShared->setTextFormat( "%.1f" );
+    table->setItemDelegateForColumn( 1, delegateShared );
+
+
+    auto typecbOwned = std::make_unique<WContainerWidget>();
+    WContainerWidget *typecb = typecbOwned.get();
+    auto cblayoutOwned = std::make_unique<WGridLayout>();
+    WGridLayout *cblayout = cblayoutOwned.get();
     cblayout->setContentsMargins( 2, 0, 0, 0 );
     cblayout->setVerticalSpacing( 0 );
     cblayout->setHorizontalSpacing( 0 );
-    WButtonGroup *group = new WButtonGroup(typecb);
-    Wt::WRadioButton *button = new WRadioButton( WString::tr("Foreground") );
-    cblayout->addWidget( button, 0, 0, AlignCenter );
+    typecb->setLayout( std::move(cblayoutOwned) );
+    auto group = std::make_shared<WButtonGroup>();
+    auto btn0 = std::make_unique<Wt::WRadioButton>( WString::tr("Foreground") );
+    Wt::WRadioButton *button = btn0.get();
     group->addButton(button, toint(SpectrumType::Foreground) );
-    button = new WRadioButton( WString::tr("Background"), typecb);
-    cblayout->addWidget( button, 0, 1, AlignCenter );
+    cblayout->addWidget( std::move(btn0), 0, 0, Wt::AlignmentFlag::Center );
+    auto btn1 = std::make_unique<WRadioButton>( WString::tr("Background") );
+    button = btn1.get();
     group->addButton(button, toint(SpectrumType::Background) );
-    button = new Wt::WRadioButton( WString::tr("Secondary"), typecb);
-    cblayout->addWidget( button, 0, 2, AlignCenter );
+    cblayout->addWidget( std::move(btn1), 0, 1, Wt::AlignmentFlag::Center );
+    auto btn2 = std::make_unique<Wt::WRadioButton>( WString::tr("Secondary") );
+    button = btn2.get();
     group->addButton(button, toint(SpectrumType::SecondForeground) );
+    cblayout->addWidget( std::move(btn2), 0, 2, Wt::AlignmentFlag::Center );
     
     if( validtype )
     {
@@ -1819,14 +2111,14 @@ bool SpecMeasManager::handleZippedFile( const std::string &name,
       group->setCheckedButton( group->button(toint(SpectrumType::Foreground)) );
     }
     
-    AuxWindow *window = new AuxWindow( WString::tr("smm-zip-window-title"),
+    AuxWindow *window = AuxWindow::make( WString::tr("smm-zip-window-title"),
                   (AuxWindowProperties::IsModal
                    | AuxWindowProperties::TabletNotFullScreen
                    | AuxWindowProperties::EnableResize) );
-    window->stretcher()->addWidget( t, 0, 0 );
+    window->stretcher()->addWidget( std::move(tOwned), 0, 0 );
     //window->stretcher()->addWidget( selection, 1, 0 );
-    window->stretcher()->addWidget( table, 1, 0 );
-    window->stretcher()->addWidget( typecb, 2, 0 );
+    window->stretcher()->addWidget( std::move(tableOwned), 1, 0 );
+    window->stretcher()->addWidget( std::move(typecbOwned), 2, 0 );
     window->stretcher()->setRowStretch( 1, 1 );
     window->stretcher()->setContentsMargins( 9, 9, 9, 2 );
     
@@ -1843,27 +2135,28 @@ bool SpecMeasManager::handleZippedFile( const std::string &name,
         continue;
       //selection->addItem( n );
       
-      WStandardItem *item = new WStandardItem();
-      item->setText( n );
-      model->setItem( static_cast<int>(i), 0, item );
-      item = new WStandardItem();
-      
-      const double sizekb = uncompresssize[i]/1024.0;
-      
-      //item->setText( buff );
-      item->setData( sizekb, DisplayRole );
-      model->setItem( static_cast<int>(i), 1, item );
+      {
+        auto item = std::make_unique<WStandardItem>();
+        item->setText( n );
+        model->setItem( static_cast<int>(i), 0, std::move(item) );
+      }
+      {
+        auto item = std::make_unique<WStandardItem>();
+        const double sizekb = uncompresssize[i]/1024.0;
+        item->setData( sizekb, Wt::ItemDataRole::Display );
+        model->setItem( static_cast<int>(i), 1, std::move(item) );
+      }
     }//for( size_t i = 0; i < filenames.size(); ++i )
     
     //if( selection->count() == 0 )
     if( model->rowCount() == 0 )
     {
-      delete window;
+      if( window ) AuxWindow::deleteAuxWindow( window );
       return false;
     //}if( selection->count() == 1 )
     }else if( model->rowCount() == 1 && validtype )
     {
-      extractAndOpenFromZip( spoolName, group, table, window, model->index(0,0) );
+      extractAndOpenFromZip( spoolName, group.get(), table, window, model->index(0,0) );
       return (uncompresssize[0] > 0);
 
 /*
@@ -1879,24 +2172,24 @@ bool SpecMeasManager::handleZippedFile( const std::string &name,
       {
         nbytes = ZipArchive::read_file_from_zip( zipfilestrm,
                                         headers.begin()->second, tmpfilestrm );
-        handleFileDropWorker( fileInZip, tmpfile.string<string>(), type, nullptr, nullptr );
+        handleFileDropWorker( fileInZip, tmpfile.string<string>(), type, Wt::WApplication::instance() );
       }catch( std::exception & )
       {
       }
       
       SpecUtils::remove_file( tmpfile.string<string>() );
       
-      delete window;
-      
+      if( window ) AuxWindow::deleteAuxWindow( window );
+
       return (nbytes > 0);
 */
     }
     
     //Fix the width of column 1, so it is independant of window width
-    table->Wt::WTreeView::setColumnWidth( 1, WLength(5,WLength::FontEm) );
+    table->Wt::WTreeView::setColumnWidth( 1, WLength(5,WLength::Unit::FontEm) );
     
     //Set column 0 to have a stretchy width so it will expand to full width.
-    table->setColumnWidth( 0, 150 /*WLength(maxnumchars,WLength::FontEx)*/ );
+    table->setColumnWidth( 0, 150 /*WLength(maxnumchars,WLength::Unit::FontEx)*/ );
     
     if( !m_viewer->isPhone() )
     {
@@ -1922,21 +2215,21 @@ bool SpecMeasManager::handleZippedFile( const std::string &name,
     }//if( !m_viewer->isPhone() )
     
     window->rejectWhenEscapePressed();
-    Wt::WPushButton *closeButton = window->addCloseButtonToFooter( WString::tr("Cancel"),true);
-    closeButton->clicked().connect( boost::bind( &AuxWindow::deleteAuxWindow, window ) );
-    window->finished().connect( boost::bind( &AuxWindow::deleteAuxWindow, window ) );
-    
-    WPushButton *openButton = new WPushButton( WString::tr("smm-zip-display-btn") );
+    Wt::WPushButton *closeButton = window->addCloseButtonToFooter( WString::tr("Cancel"));
+    closeButton->clicked().connect( window, [window](){ AuxWindow::deleteAuxWindow( window ); } );
+    window->finished().connect( window, [window](){ AuxWindow::deleteAuxWindow( window ); } );
+
+    WPushButton *openButton = window->footer()->addNew<WPushButton>( WString::tr("smm-zip-display-btn") );
+    WidgetUtils::applyButtonRole( openButton, WidgetUtils::ButtonRole::Affirm );
     openButton->disable();
     //selection->activated().connect( openButton, &WPushButton::enable );
     table->clicked().connect( openButton, &WPushButton::enable );
-    table->doubleClicked().connect( boost::bind( &SpecMeasManager::extractAndOpenFromZip, this,
-                                                spoolName, group, table, window,
-                                                boost::placeholders::_1 ) );
-    window->footer()->addWidget( openButton );
-    
-    //openButton->clicked().connect( boost::bind( &SpecMeasManager::extractAndOpenFromZip, this, spoolName, type, selection, window ) );
-    openButton->clicked().connect( boost::bind( &SpecMeasManager::extractAndOpenFromZip, this, spoolName, group, table, window, WModelIndex() ) );
+    table->doubleClicked().connect( this, [this, spoolName, group, table, window]( const WModelIndex &index ){
+      extractAndOpenFromZip( spoolName, group.get(), table, window, index );
+    } );
+
+    //openButton->clicked().connect( this, [this, spoolName, group, table, window](){ extractAndOpenFromZip( spoolName, type, selection, window ); } );
+    openButton->clicked().connect( this, [this, spoolName, group, table, window](){ extractAndOpenFromZip( spoolName, group.get(), table, window, WModelIndex() ); } );
     
     window->centerWindow();
     window->disableCollapse();
@@ -1961,44 +2254,28 @@ bool check_magic_number( const uint8_t (&magic_num)[N], const uint8_t (&data)[M]
 }
 
 
-bool SpecMeasManager::handleNonSpectrumFile( const std::string &displayName,
-                                             const std::string &fileLocation,
-                                             SpecUtils::SpectrumType type )
+SpecMeasManager::NonSpecFileClassification
+SpecMeasManager::classifyNonSpecFileHeader( const uint8_t *header,
+                                            const size_t headerLen,
+                                            const size_t fileSize ) const
 {
-#ifdef _WIN32
-  const std::wstring wpathstr = SpecUtils::convert_from_utf8_to_utf16(fileLocation);
-  std::ifstream infile( wpathstr.c_str(), ios::in | ios::binary );
-#else
-  std::ifstream infile( fileLocation.c_str(), ios::in | ios::binary );
-#endif
-  
-  if( !infile )
-    return false;
- 
-  //get the filesize
-  infile.seekg(0, ios::end);
-  const size_t filesize = infile.tellg();
-  infile.seekg(0);
-  
-  if( filesize <= 128 )
-  {
-    passMessage( WString::tr("smm-empty-file"), 2 );
-    return true;
-  }
-  
-  uint8_t data[1024] = { 0x0 };
-  
-  if( !infile.read( (char *)data, std::min(sizeof(data), filesize) ) )
-  {
-    passMessage( WString::tr("smm-failed-reading-nonspec-file"), 2 );
-    return true;
-  }
-  infile.seekg(0);
-  
-  //Case insensitive search of 'term' in the header 'data'
-  auto position_in_header = [&data]( const std::string &term ) -> int {
-    const char * const char_start = (const char *)data;
-    const char * const char_end = (const char *)(data + boost::size(data));
+  NonSpecFileClassification result;
+
+  // --- Case-insensitive search of `term` in the header buffer. ---
+  auto header_contains = [header, headerLen]( const std::string &term ) -> bool {
+    const char * const char_start = (const char *)header;
+    const char * const char_end = char_start + headerLen;
+    const auto pos = std::search( char_start, char_end, begin(term), end(term),
+                                 [](unsigned char a, unsigned char b) -> bool {
+      return (std::tolower(a) == std::tolower(b));
+    } );
+    return (pos != char_end);
+  };
+
+  // --- Case-sensitive search; returns byte offset or -1. ---
+  auto position_in_header = [header, headerLen]( const std::string &term ) -> int {
+    const char * const char_start = (const char *)header;
+    const char * const char_end = char_start + headerLen;
     const auto pos = std::search( char_start, char_end, begin(term), end(term),
                                  [](unsigned char a, unsigned char b) -> bool {
       return (a == b);
@@ -2006,206 +2283,75 @@ bool SpecMeasManager::handleNonSpectrumFile( const std::string &displayName,
     if( pos == char_end )
       return -1;
     return static_cast<int>( pos - char_start );
-  };//position_in_header lambda
-  
-  auto header_contains = [&data]( const std::string &term ) -> bool {
-    const char * const char_start = (const char *)data;
-    const char * const char_end = (const char *)(data + boost::size(data));
-    const auto pos = std::search( char_start, char_end, begin(term), end(term),
-                                 [](unsigned char a, unsigned char b) -> bool {
-      return (std::tolower(a) == std::tolower(b));
-    } );
-    return (pos != char_end);
-  };//header_contains lambda
-  
-  // SpecMeasManager will keep track of this next dialog, so we can do undo/redo a little better
-  SimpleDialog *dialog = new SimpleDialog();
-  
-  if( m_nonSpecFileDialog )
-  {
-    delete m_nonSpecFileDialog; //The `destroyed()` signal will set `m_nonSpecFileDialog` to nullptr
-    cerr << "m_nonSpecFileDialog was not nullptr" << endl;
-  }
-  assert( !m_nonSpecFileDialog );
-  
-  m_nonSpecFileDialog = dialog;
-  
-  // The dialog may get deleted, and never accepted, so we will hook up to the
-  //  `destroyed()` signal to keep track of `m_nonSpecFileDialog`
-  m_nonSpecFileDialog->destroyed().connect( std::bind([dialog](){
-    InterSpec *interspec = InterSpec::instance();
-    SpecMeasManager *manager = interspec ? interspec->fileManager() : nullptr;
-    assert( manager );
-    if( !manager )
-      return;
-    
-    assert( !manager->m_nonSpecFileDialog || (dialog == manager->m_nonSpecFileDialog) );
-    
-    manager->m_nonSpecFileDialog = nullptr;
-  }) );
-  
-  dialog->addButton( WString::tr("Close") );
-  WContainerWidget *contents = dialog->contents();
-  contents->addStyleClass( "NonSpecDialogBody" );
-  WText *title = new WText( WString::tr("smm-not-spec-file"), contents );
-  title->addStyleClass( "title" );
-  
-  auto add_undo_redo = [dialog, displayName, filesize, &infile, type](){
-    UndoRedoManager *undoRedo = UndoRedoManager::instance();
-    if( !undoRedo )
-      return;
-    
-    auto closeDialog = [](){
-      InterSpec *interspec = InterSpec::instance();
-      SpecMeasManager *manager = interspec ? interspec->fileManager() : nullptr;
-      assert( manager );
-      if( manager )
-        manager->closeNonSpecFileDialog();
-    };
-    
-    std::function<void()> reOpenDialog;
-    
-    // If input size isnt too horrible large, we'll save it in memory and create a redo point
-    if( filesize <= 10*1024*1024 )
+  };
+
+  // --- Both `term1` and `term2` appear on the same comma/tab-delimited line. ---
+  auto header_line_has_both = [header, headerLen]( const std::string &term1,
+                                                   const std::string &term2 ) -> bool {
+    const char *buf = (const char *)header;
+    size_t buf_len = strnlen( buf, headerLen );
+
+    // Skip past UTF-8 BOM if present
+    if( (buf_len >= 3)
+       && (static_cast<uint8_t>(buf[0]) == 0xEF)
+       && (static_cast<uint8_t>(buf[1]) == 0xBB)
+       && (static_cast<uint8_t>(buf[2]) == 0xBF) )
     {
-      infile.clear();
-      infile.seekg(0, std::ios::beg);
-        
-      auto file_data = make_shared<vector<uint8_t>>( filesize, '\0' );
-      infile.read( (char *)(&((*file_data)[0])), static_cast<streamsize>(filesize) );
-      infile.clear();
-      infile.seekg(0, std::ios::beg);
-      
-      // If file is more than 64 kb (arbitrarily chosen), we will only keep the data in memory for
-      //  ~5 minutes
-      std::weak_ptr<vector<uint8_t>> wk_ptr = file_data;
-      if( filesize > 64*1024 )
-      {
-        shared_ptr<vector<uint8_t>> data_ptr = file_data;
-        file_data = nullptr;
-        
-        auto clear_mem = [data_ptr](){
-          cout << "Clearing memory of file: " << data_ptr.use_count() << endl;
-        };
-        
-        const int milliSeconds = 5*60*1000;
-        WServer::instance()->schedule( milliSeconds, wApp->sessionId(), clear_mem, clear_mem );
-      }//if( filesize > 64*1024 )
-      
-      const std::string dispname = displayName;
-      
-      reOpenDialog = [wk_ptr, file_data, dispname, type](){
-        
-        shared_ptr<vector<uint8_t>> data_ptr = wk_ptr.lock();
-        if( !data_ptr )
-        {
-          cout << "Was NOT able to get `file_data` - must have been cleared in memory" << endl;
-          return;
-        }else
-        {
-          // Not sure if we need to force the compiler to potentially keep `file_data` around
-          cout << "file_data.use_count=" << file_data.use_count() << endl;
-        }
-        
-        InterSpec *interspec = InterSpec::instance();
-        SpecMeasManager *manager = interspec ? interspec->fileManager() : nullptr;
-        assert( interspec && manager );
-        if( !manager )
-          return;
-        
-        const string tmpdir = SpecUtils::temp_dir();
-        const string tmpname = SpecUtils::temp_file_name( "non_spec_file", tmpdir );
-        assert( !SpecUtils::is_file(tmpname) );
-        
-        if( SpecUtils::is_file(tmpname) )
-        {
-          cerr << "Unexpectedly tmp filename is a file: '" << tmpname << "'." << endl;
-          return;
-        }
-        
-        bool wrote_tmp_file = false;
-          
-        {//begin write tmp file
-#ifdef _WIN32
-          const std::wstring wtmpfile = SpecUtils::convert_from_utf8_to_utf16(tmpname);
-          ofstream outfilestrm( wtmpfile.c_str(), ios::out | ios::binary );
-#else
-          ofstream outfilestrm( tmpname.c_str(), ios::out | ios::binary );
-#endif
-          wrote_tmp_file = (outfilestrm
-                              && outfilestrm.write( (char *)data_ptr->data(), data_ptr->size()) );
-        }//end write tmp file
-          
-        if( wrote_tmp_file )
-        {
-          try
-          {
-            manager->handleNonSpectrumFile( dispname, tmpname, type );
-          }catch( std::exception &e )
-          {
-            cerr << "Unexpected exception from `handleNonSpectrumFile(...)`" << endl;
-          }
-            
-          SpecUtils::remove_file( tmpname );
-        }else
-        {
-          cerr << "Failed to write '" << dispname << "' to temporary file." << endl;
-        }
-      };//redo lambda
-    }//if( filesize <= 256*1024 )
-    
-    if( undoRedo->canAddUndoRedoNow() )
-      undoRedo->addUndoRedoStep( closeDialog, reOpenDialog, "Open non-spectrum file dialog." );
-    
-    // Find close/cancel button
-    vector<WWidget *> btns;
-    if( dialog->footer() )
-      btns = dialog->footer()->children();
-    for( WWidget *w : btns )
+      buf += 3;
+      buf_len -= 3;
+    }
+
+    const string header_str( buf, buf_len );
+
+    vector<string> lines;
+    SpecUtils::split( lines, header_str, "\r\n" );
+
+    for( const string &line : lines )
     {
-      WPushButton *btn = dynamic_cast<WPushButton *>( w );
-      if( !btn || ((btn->text().key() != "Close") && (btn->text().key() != "Cancel")) )
-      {
-        // TODO: We could add this undo/redo step for all buttons, so in the case the
-        //       user accepted the DRF, or peaks to fit, or whatever, that action should already
-        //       be hooked up to undo/redo, but right now if we hooked it up, they would have to do
-        //       undo again...  maybe when we aggregate multiple undo/redo steps into a single one
-        //       every WApplication event loop, then we can enable this.
+      vector<string> fields;
+      SpecUtils::split( fields, line, ",\t" );
+      if( fields.size() < 2 )
         continue;
+
+      bool has_term1 = false, has_term2 = false;
+      for( const string &field : fields )
+      {
+        const string f = SpecUtils::to_lower_ascii_copy( field );
+        if( SpecUtils::istarts_with( f, term1.c_str() ) )
+          has_term1 = true;
+        if( SpecUtils::istarts_with( f, term2.c_str() ) )
+          has_term2 = true;
       }
-      
-      btn->clicked().connect( std::bind([=](){
-        // The `undo` call wont do anything, since it is currently bound to a now deleted dialog,
-        //  but leaving in in case we upgrade things a bit in the future to have the dialog tracked
-        //  by SpecMeasManager
-        undoRedo->addUndoRedoStep( reOpenDialog, closeDialog, "Close non-spectrum file dialog." );
-      }) );
-    }//for( WWidget *w : btns )
-  };//add_undo_redo
-  
-  //Check if ICD2 file
-  if( std::find( boost::begin(data), boost::end(data), uint8_t(60)) != boost::end(data) )
+
+      if( has_term1 && has_term2 )
+        return true;
+    }
+    return false;
+  };
+
+  // Matches `magic` against the start of the header (case sensitive).
+  auto starts_with_bytes = [header, headerLen]( const uint8_t *magic, size_t magic_len ) -> bool {
+    return (headerLen >= magic_len) && (0 == memcmp(header, magic, magic_len));
+  };
+
+  // --- ICD2 check: an XML file containing N42-derivative-of-ICD2 markers. ---
+  //  Treated as unambiguous: ICD2 files contain '<' early on and would otherwise be
+  //  misclassified as a DRF/ShieldingSource XML.  Return immediately with one candidate.
+  if( std::find( header, header + headerLen, uint8_t(60) /* '<' */ ) != (header + headerLen) )
   {
-    string datastr;
-    datastr.resize( boost::size(data) + 1, '\0' );
-    memcpy( &(datastr[0]), (const char *)&data[0], boost::size(data) );
-    
-    if( SpecUtils::icontains( datastr, "n42ns:")
+    string datastr( (const char *)header, headerLen );
+    if( SpecUtils::icontains( datastr, "n42ns:" )
        || SpecUtils::icontains( datastr, "AnalysisResults" )
        || SpecUtils::icontains( datastr, "AlarmInformation" )
        || SpecUtils::icontains( datastr, "DNDOARSchema" )
-       || SpecUtils::icontains( datastr, "DNDOEWSchema" )
-       || SpecUtils::icontains( datastr, "DNDOARSchema" ) )
+       || SpecUtils::icontains( datastr, "DNDOEWSchema" ) )
     {
-      WText *t = new WText( WString::tr("smm-icd2"), contents );
-      t->addStyleClass( "NonSpecOtherFile" );
-      add_undo_redo();
-      return true;
+      result.candidates.push_back( NonSpecFileKind::Icd2 );
+      return result;
     }
-  }//if( might be ICD2 )
-  
-  
-  
+  }
+
+  // --- Magic-number checks for compressed/archive/image/document formats. ---
   const uint8_t zip_mn[]    = { 0x50, 0x4B, 0x03, 0x04 };
   const uint8_t rar4_mn[]   = { 0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x00 };
   const uint8_t rar5_mn[]   = { 0x52, 0x61, 0x72, 0x21, 0x1A, 0x07, 0x01, 0x00 };
@@ -2213,8 +2359,6 @@ bool SpecMeasManager::handleNonSpectrumFile( const std::string &displayName,
   const uint8_t zip7_mn[]   = { 0x37, 0x7A, 0xBC, 0xAF, 0x27, 0x1C };
   const uint8_t gz_mn[]     = { 0x1F, 0x8B };
 
-  
-  //\sa Wt::Utils::guessImageMimeTypeData(...)
   const uint8_t gifold_mn[] = { 0x47, 0x49, 0x46, 0x38, 0x37, 0x61 };
   const uint8_t gifnew_mn[] = { 0x47, 0x49, 0x46, 0x38, 0x39, 0x61 };
   const uint8_t tiffle_mn[] = { 0x49, 0x49, 0x2A, 0x00 };
@@ -2226,295 +2370,883 @@ bool SpecMeasManager::handleNonSpectrumFile( const std::string &displayName,
   const uint8_t jpeg5_mn[]  = { 0x69, 0x66, 0x00, 0x00 };
   const uint8_t png_mn[]    = { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A };
   const uint8_t bmp_mn[]    = { 0x42, 0x4D };
-  const uint8_t heic_mn[]     = { 0x66, 0x74, 0x79, 0x70, 0x68, 0x65, 0x69, 0x63 }; //HEIC (apple) pictures have "ftypheic" at offset 4
-  
+  // HEIC pictures have "ftypheic" at offset 4
+  const uint8_t heic_mn[]   = { 0x66, 0x74, 0x79, 0x70, 0x68, 0x65, 0x69, 0x63 };
+
   const uint8_t pdf_mn[]    = { 0x25, 0x50, 0x44, 0x46 };
   const uint8_t ps_mn[]     = { 0x25, 0x21, 0x50, 0x53 };
-  
-  const bool iszip = check_magic_number( data, zip_mn );
-  
-  const bool israr = (check_magic_number( data, rar4_mn ) || check_magic_number( data, rar5_mn ));
-  const bool istar = check_magic_number( data, tar_mn );
-  const bool iszip7 = check_magic_number( data, zip7_mn );
-  const bool isgz = check_magic_number( data, gz_mn );
-  
-  const bool ispdf = check_magic_number( data, pdf_mn );
-  const bool isps = check_magic_number( data, ps_mn );
-  const bool istif = (check_magic_number( data, tiffle_mn ) || check_magic_number( data, tiffbe_mn ));
-  
-  const bool isgif = (check_magic_number( data, gifold_mn ) || check_magic_number( data, gifnew_mn ));
-  const bool isjpg = (check_magic_number( data, jpeg1_mn )
-                      || check_magic_number( data, jpeg2_mn )
-                      || check_magic_number( data, jpeg3_mn )
-                      || check_magic_number( data, jpeg4_mn )
-                      || check_magic_number( data, jpeg5_mn ));
-  const bool ispng = check_magic_number( data, png_mn );
-  const bool isbmp = check_magic_number( data, bmp_mn );
+
+  // Binary magic-number matches are unambiguous: return immediately with a single candidate.
+  if( starts_with_bytes( zip_mn, sizeof(zip_mn) ) )
+  {
+    result.candidates.push_back( NonSpecFileKind::ArchiveZip );
+    return result;
+  }
+
+  if( starts_with_bytes( rar4_mn, sizeof(rar4_mn) )
+     || starts_with_bytes( rar5_mn, sizeof(rar5_mn) )
+     || starts_with_bytes( tar_mn,  sizeof(tar_mn) )
+     || starts_with_bytes( zip7_mn, sizeof(zip7_mn) )
+     || starts_with_bytes( gz_mn,   sizeof(gz_mn) ) )
+  {
+    result.candidates.push_back( NonSpecFileKind::ArchiveOther );
+    return result;
+  }
+
+  if( starts_with_bytes( pdf_mn, sizeof(pdf_mn) )
+     || starts_with_bytes( ps_mn, sizeof(ps_mn) )
+     || starts_with_bytes( tiffle_mn, sizeof(tiffle_mn) )
+     || starts_with_bytes( tiffbe_mn, sizeof(tiffbe_mn) ) )
+  {
+    result.candidates.push_back( NonSpecFileKind::Document );
+    return result;
+  }
+
+  const bool isgif = (starts_with_bytes( gifold_mn, sizeof(gifold_mn) )
+                      || starts_with_bytes( gifnew_mn, sizeof(gifnew_mn) ));
+  const bool isjpg = (starts_with_bytes( jpeg1_mn, sizeof(jpeg1_mn) )
+                      || starts_with_bytes( jpeg2_mn, sizeof(jpeg2_mn) )
+                      || starts_with_bytes( jpeg3_mn, sizeof(jpeg3_mn) )
+                      || starts_with_bytes( jpeg4_mn, sizeof(jpeg4_mn) )
+                      || starts_with_bytes( jpeg5_mn, sizeof(jpeg5_mn) ));
+  const bool ispng = starts_with_bytes( png_mn, sizeof(png_mn) );
+  const bool isbmp = starts_with_bytes( bmp_mn, sizeof(bmp_mn) );
   const bool issvg = header_contains( "<svg" );
-  const bool isheic = (0 == memcmp( heic_mn, data + 4, sizeof(heic_mn) ));
-  
-  
-  // Wt::Utils::guessImageMimeTypeData(<#const std::vector<unsigned char> &header#>)
-  
-  if( iszip )
-  {
-    //zip (but can be xlsx, pptx, docx, odp, jar, apk) 50 4B 03 04
-    WText *t = new WText( WString::tr("smm-invalid-zip"), contents );
-    t->addStyleClass( "NonSpecOtherFile" );
-    
-    add_undo_redo();
-    return true;
-  }//if( iszip )
-  
-  if( israr || istar || iszip7 || isgz )
-  {
-    WText *t = new WText( WString::tr("smm-unsupported-archive"), contents );
-    t->addStyleClass( "NonSpecOtherFile" );
-    
-    add_undo_redo();
-    
-    return true;
-  }//if( israr || istar || iszip7 || isgz )
-  
-  
-  if( ispdf | isps | istif )
-  {
-    WText *t = new WText( WString::tr("smm-unsupported-document"), contents );
-    t->addStyleClass( "NonSpecOtherFile" );
-    
-    add_undo_redo();
-    
-    return true;
-  }//if( ispdf | isps | istif )
-  
-  
+  const bool isheic = (headerLen >= 4 + sizeof(heic_mn))
+                       && (0 == memcmp( heic_mn, header + 4, sizeof(heic_mn) ));
+
   if( isgif || isjpg || ispng || isbmp || issvg || isheic )
   {
-    const bool decode_raw = (isgif || isjpg || ispng);
-    
-    const char *mimetype = "";
-    if( isgif ) mimetype = "image/gif";
-    else if( isjpg ) mimetype = "image/jpeg";
-    else if( ispng ) mimetype = "image/png";
-    else if( isbmp ) mimetype = "image/bmp";
-    else if( issvg ) mimetype = "image/svg+xml";
-    else if( isheic ) mimetype = "image/heic";
-    
-    title->setText( WString::tr("smm-image-file") );
-    
-    new UploadedImgDisplay( m_viewer, displayName, mimetype, filesize, infile, dialog, type );
-    
-    add_undo_redo();
-    
-    return true;
-  }//if( isgif || isjpg || ispng || isbmp )
+    result.candidates.push_back( NonSpecFileKind::Image );
+    if( isgif )       result.imageMimeType = "image/gif";
+    else if( isjpg )  result.imageMimeType = "image/jpeg";
+    else if( ispng )  result.imageMimeType = "image/png";
+    else if( isbmp )  result.imageMimeType = "image/bmp";
+    else if( issvg )  result.imageMimeType = "image/svg+xml";
+    else if( isheic ) result.imageMimeType = "image/heic";
+    return result;
+  }
 
-  //Check if CSV giving peak ROIs.
-  auto currdata = m_viewer->displayedHistogram(SpecUtils::SpectrumType::Foreground);
-  
-  const bool possible_peak_csv = ( currdata
-                                  //&& SpecUtils::icontains( SpecUtils::file_extension(displayName), "csv" )
-                                  && header_contains("Centroid")
-                                  && header_contains("Net_Area")
-                                  && header_contains("FWHM") );
-  
-  const bool possible_gadras_peak_csv = ( currdata
-                                  //&& SpecUtils::icontains( SpecUtils::file_extension(displayName), "csv" )
-                                  && header_contains("Energy(keV)")
-                                  && header_contains("Rate(cps)")
-                                  && header_contains("FWHM(keV)")
-                                  && header_contains("Centroid"));
-  
-  
-  if( possible_peak_csv || possible_gadras_peak_csv )
-  {
-    try
-    {
-      const std::string seessionid = wApp->sessionId();
-      const vector<PeakDef> orig_peaks = m_viewer->peakModel()->peakVec();
-      
-      if( possible_peak_csv )
-      {
-        const vector<PeakDef> candidate_peaks
-                                      = PeakModel::csv_to_candidate_fit_peaks(currdata, infile);
-        
-        // For peaks from a InterSpec/PeakEasy CSV file, we will re-fit the peaks, as in practice
-        //  they might not be from this exact spectrum file.
-        Wt::WServer::instance()->ioService().boost::asio::io_service::post( std::bind( [this, currdata, candidate_peaks, orig_peaks, seessionid](){
-          PeakSearchGuiUtils::fit_template_peaks( m_viewer, currdata, candidate_peaks,
-                                                 orig_peaks, PeakSearchGuiUtils::PeakTemplateFitSrc::CsvFile, seessionid );
-        } ) );
-      }else
-      {
-        assert( possible_gadras_peak_csv );
-        
-        const vector<PeakDef> candidate_peaks = PeakModel::gadras_peak_csv_to_peaks(currdata, infile);
-        
-        Wt::WServer::instance()->ioService().boost::asio::io_service::post( std::bind( [=](){
-          PeakSearchGuiUtils::prepare_and_add_gadras_peaks( currdata, candidate_peaks,
-                                                 orig_peaks, seessionid );
-        } ) );
-      }//if( possible_peak_csv )
-      
-      
-      delete dialog;
+  // Below: content-pattern matches (XML markers / CSV column patterns / heuristic text
+  // checks).  Each match is appended to `candidates` in priority order; the dispatcher
+  // will try them in turn, advancing on parse-failure (handler returning `false`).
 
-      return true;
-    }catch( exception &e )
-    {
-      WText *errort = new WText( WString::tr("smm-invalid-peak-csv"), contents );
-      errort->addStyleClass( "NonSpecError" );
-      
-      errort = new WText( string(e.what()), contents );
-      errort->setAttributeValue( "style", "color: red; " );
-      
-      add_undo_redo();
-      
-      return true;
-    }//try / catch get candidate peaks )
-  }//if( we could possible care about propagating peaks from a CSV file )
-  
-  
-  // Check if this is an InterSpec exported DRF CSV, or XML file.
-  const bool rel_eff_csv_drf = header_contains( "# Detector Response Function" );
-  const int xml_drf_pos = position_in_header( "<DetectorPeakResponse" );
-  
-  if( rel_eff_csv_drf || ((xml_drf_pos >= 0) && (xml_drf_pos <= 20)) )
+  // --- Peak CSV (InterSpec/PeakEasy or GADRAS). State-gate (currdata) is checked by caller. ---
+  if( header_contains("Energy(keV)")
+     && header_contains("Rate(cps)")
+     && header_contains("FWHM(keV)")
+     && header_contains("Centroid") )
   {
-    shared_ptr<DetectorPeakResponse> det;
-    
-    if( rel_eff_csv_drf )
-    {
-      det = DrfSelect::parseInterSpecRelEffCsvFile( fileLocation );
-    }else
-    {
-      try
-      {
-        if( filesize > 100*1024 ) //if larger than 100 KB, probably not a DRF
-          throw runtime_error( "To large to be XML file" );
-          
-        rapidxml::file<char> input_file( infile );
-        
-        rapidxml::xml_document<char> doc;
-        doc.parse<rapidxml::parse_default>( input_file.data() );
-        auto *node = doc.first_node( "DetectorPeakResponse" );
-        if( !node )
-          throw runtime_error( "No DetectorPeakResponse node" );
-        
-        det = make_shared<DetectorPeakResponse>();
-        det->fromXml( node );
-      }catch( std::exception &e )
-      {
-        det.reset();
-        log("info") << "Failed to parse perspective XML DRF file as DRF: " << e.what();
-      }
-    }//if( rel_eff_csv_drf ) / else XML DRF
-    
-    if( det && det->isValid() )
-    {
-      // TODO: generate a eff plot, and basic info, and display; probably by refactoring DrfSelect::updateChart()
-      // TODO: Ask user if they want to use DRF; if so save to `InterSpec::writableDataDirectory() + "UploadedDrfs"`
-      // TODO: handle GADRAS style Efficiency.csv files
-      // TODO: allow users to rename the DRF.
-      
-      const string name = Wt::Utils::htmlEncode( det->name() );
-      DrfSelect::createChooseDrfDialog( {det}, WString::tr("smm-file-is-drf").arg(name), "" );
-      
-      delete dialog;
-      
-      return true;
-    }
-  }//if( maybe a drf )
-  
-  
-  // Check if this is TSV/CSV file containing multiple DRFs
-  if( header_contains( "Relative Eff" )
-     && handleMultipleDrfCsv(infile, displayName, fileLocation) )
-  {
-    delete dialog;
-    return true;
+    result.candidates.push_back( NonSpecFileKind::PeakCsvGadras );
   }
-  
-  // Check if this is TSV/CSV file containing multiple DRFs
-  if( header_contains( "Detector ID" )
-     && handleGammaQuantDrfCsv(infile, displayName, fileLocation) )
+  if( header_contains("Centroid")
+     && header_contains("Net_Area")
+     && header_contains("FWHM") )
   {
-    delete dialog;
-    return true;
+    result.candidates.push_back( NonSpecFileKind::PeakCsvInterSpec );
   }
-  
-  // Check if this is a PeakEasy CALp file
-  if( currdata
-     && header_contains( "CALp File" )
-     && handleCALpFile(infile, dialog, false) )
+
+  // --- Standalone PeakFitDetPrefs XML ---
   {
-    return true;
+    const int pfp_pos = position_in_header( "<PeakFitDetPrefs" );
+    if( (pfp_pos >= 0) && (pfp_pos <= 20) && (fileSize < 10*1024) )
+      result.candidates.push_back( NonSpecFileKind::PeakFitDetPrefsXml );
   }
-  
-#if( USE_REL_ACT_TOOL )
-  if( currdata
-     && header_contains( "<RelActCalcAuto " )
-     && handleRelActAutoXmlFile(infile, dialog) )
+
+  // --- Single DRF: InterSpec rel-eff CSV or <DetectorPeakResponse> XML ---
+  if( header_contains( "# Detector Response Function" ) )
+    result.candidates.push_back( NonSpecFileKind::DrfRelEffCsv );
+
   {
-    return true;
+    const int xml_drf_pos = position_in_header( "<DetectorPeakResponse" );
+    if( (xml_drf_pos >= 0) && (xml_drf_pos <= 20) )
+      result.candidates.push_back( NonSpecFileKind::DrfXml );
   }
+
+  // --- Multi-DRF / GammaQuant DRF CSV ---
+  if( header_contains( "Relative Eff" ) )
+    result.candidates.push_back( NonSpecFileKind::DrfMultipleCsv );
+
+  if( header_contains( "Detector ID" ) )
+    result.candidates.push_back( NonSpecFileKind::DrfGammaQuantCsv );
+
+  // --- CALp file. State-gate (currdata) is checked by caller. ---
+  if( header_contains( "CALp File" ) )
+    result.candidates.push_back( NonSpecFileKind::CalpFile );
+
+#if( USE_LLM_INTERFACE )
+  // --- `llm_config.xml` for the LLM assistant ---
+  if( header_contains( "<LlmConfig" ) )
+    result.candidates.push_back( NonSpecFileKind::LlmConfigXml );
 #endif
-  
-  // Check if a .ECC file from ISOCS
-  if( (header_contains("SGI_template") || header_contains("ISOCS_file_name"))
-     && handleEccFile(infile, dialog) )
-  {
-    add_undo_redo();
-    
-    return true;
-  }//if( a .ECC file from ISOCS )
-  
-  if( header_contains("<ShieldingSourceFit") && header_contains("<Geometry")
-     && (filesize > 128) && (filesize < 1024*1024)
-     && handleShieldingSourceFile(infile, dialog) )
-  {
-    add_undo_redo();
-    
-    return true;
-  }//if( Shielding/Source fit XML file )
 
-  if( m_viewer->makeDrfWindow() )
+  // --- Color theme JSON from the "Color Themes" window.  ColorTheme::toJson writes keys in sorted
+  //  order, so "JsonVersion" leads the file, and nothing else we read uses that key. ---
   {
-    //Check if source lib file.  These are text files, with each line defining a source,
-    //  and looking like:
-    //  "22NA_01551910  5.107E+04  25-Aug-2022 Some Remarks
-    string datastr;
-    datastr.resize( boost::size(data) + 1, '\0' );
-    memcpy( &(datastr[0]), (const char *)&data[0], boost::size(data) );
-    
-    stringstream strm(datastr);
-    if( SrcLibLineInfo::is_candidate_src_lib( strm )
-       && handleSourceLibFile(infile, dialog) )
+    size_t pos = 0;
+    while( (pos < headerLen) && std::isspace( header[pos] ) )
+      ++pos;
+    if( (pos < headerLen) && (header[pos] == '{') && (position_in_header( "\"JsonVersion\"" ) >= 0) )
+      result.candidates.push_back( NonSpecFileKind::ColorThemeJson );
+  }
+
+  
+
+#if( USE_REL_ACT_TOOL )
+  // --- Isotopics-by-nuclide RelActCalcAuto XML.  State-gate (currdata) checked by caller. ---
+  if( header_contains( "<RelActCalcAuto " ) )
+    result.candidates.push_back( NonSpecFileKind::RelActAutoXml );
+#endif
+
+  // --- A DRF file with options: ISOCS .ecc, ANGLE, efficiency CSV, GADRAS Detector.dat, .par grid
+  //  or its DETECTOR.txt.  (Complete DRFs - XML, rel-eff CSVs - are matched above.) ---
+  {
+    const vector<DrfImport::FileKind> drf_kinds = DrfImport::candidateKinds( header, headerLen, fileSize );
+    for( const DrfImport::FileKind kind : drf_kinds )
     {
-      return true;
-    }//if( candidate source lib file )
-    
-  }//if( m_viewer->makeDrfWindow() )
+      if( !DrfImport::isCompleteDrfKind( kind ) )
+      {
+        result.candidates.push_back( NonSpecFileKind::DrfImportFile );
+        break;
+      }
+    }
+  }
 
-  
-  delete dialog;
-  
+  // --- Shielding/Source fit XML ---
+  if( header_contains("<ShieldingSourceFit") && header_contains("<Geometry")
+     && (fileSize > 128) && (fileSize < 1024*1024) )
+  {
+    result.candidates.push_back( NonSpecFileKind::ShieldingSourceXml );
+  }
+
+  // --- Source.lib (last-ditch heuristic; state-gate on MakeDRF window is in caller). ---
+  {
+    const string datastr( (const char *)header, headerLen );
+    stringstream strm( datastr );
+    if( SrcLibLineInfo::is_candidate_src_lib( strm ) )
+      result.candidates.push_back( NonSpecFileKind::SourceLib );
+  }
+
+  // --- Batch Decay nuclide/activity list.  Last, as the loosest pattern - a lone "Cs137, 1 uCi" line
+  //  qualifies - but every complete line of the header must parse, and the handler then requires the
+  //  same of the whole file.
+  if( (fileSize <= sm_max_batch_decay_file_size)
+     && DecayBatchCalc::is_candidate_file( string( (const char *)header, headerLen ),
+                                           (headerLen >= fileSize) ) )
+  {
+    result.candidates.push_back( NonSpecFileKind::BatchDecayCsv );
+  }
+
+  return result;
+}
+
+
+bool SpecMeasManager::handleNonSpectrumFile( const std::string &displayName,
+                                             const std::string &fileLocation,
+                                             SpecUtils::SpectrumType type )
+{
+#ifdef _WIN32
+  const std::wstring wpathstr = SpecUtils::convert_from_utf8_to_utf16(fileLocation);
+  std::ifstream infile( wpathstr.c_str(), ios::in | ios::binary );
+#else
+  std::ifstream infile( fileLocation.c_str(), ios::in | ios::binary );
+#endif
+
+  if( !infile )
+    return false;
+
+  infile.seekg( 0, ios::end );
+  const size_t filesize = infile.tellg();
+  infile.seekg( 0 );
+
+  if( filesize <= 128 )
+  {
+    // Too short for anything else, but a hand-written batch-decay list can be ("Cs137, 1 uCi").
+    if( tryOpenBatchDecayCsv( infile, filesize ) )
+      return true;
+
+    passMessage( WString::tr("smm-empty-file"), 2 );
+    return true;
+  }
+
+  uint8_t header[1024] = { 0x0 };
+  const size_t headerLen = std::min( sizeof(header), filesize );
+
+  if( !infile.read( (char *)header, headerLen ) )
+  {
+    passMessage( WString::tr("smm-failed-reading-nonspec-file"), 2 );
+    return true;
+  }
+  infile.seekg( 0 );
+
+  const NonSpecFileClassification cls
+                = classifyNonSpecFileHeader( header, headerLen, filesize );
+
+  const shared_ptr<const SpecUtils::Measurement> currdata
+                = m_viewer->displayedHistogram( SpecUtils::SpectrumType::Foreground );
+
+  // Dispatch loop: classifier produced an ordered list of candidate kinds.  Each iteration
+  // tries one candidate; if its handler returns `false` (parse failed or state gate not met),
+  // we reset the stream and try the next.  This preserves the pre-refactor fall-through
+  // behavior — most real files match only one kind, but ambiguous content-pattern matches
+  // (e.g., file that looks like both an XML DRF and an XML PeakFitDetPrefs) cleanly cascade.
+  for( const NonSpecFileKind kind : cls.candidates )
+  {
+    // Reset stream before each attempt.  Handlers leave it in arbitrary state.
+    infile.clear();
+    infile.seekg( 0 );
+
+    bool handled = false;
+    switch( kind )
+    {
+      case NonSpecFileKind::Icd2:
+        showNonSpecInfoDialog( WString::tr("smm-icd2"), displayName, filesize, infile, type );
+        handled = true;
+        break;
+
+      case NonSpecFileKind::ArchiveZip:
+        showNonSpecInfoDialog( WString::tr("smm-invalid-zip"), displayName, filesize, infile, type );
+        handled = true;
+        break;
+
+      case NonSpecFileKind::ArchiveOther:
+        showNonSpecInfoDialog( WString::tr("smm-unsupported-archive"), displayName, filesize, infile, type );
+        handled = true;
+        break;
+
+      case NonSpecFileKind::Document:
+        showNonSpecInfoDialog( WString::tr("smm-unsupported-document"), displayName, filesize, infile, type );
+        handled = true;
+        break;
+
+      case NonSpecFileKind::Image:
+        showImageDialog( displayName, cls.imageMimeType, filesize, infile, type );
+        handled = true;
+        break;
+
+      case NonSpecFileKind::PeakCsvInterSpec:
+      case NonSpecFileKind::PeakCsvGadras:
+        if( currdata )
+          handled = tryFitPeaksFromCsv( kind, infile, displayName, filesize, type );
+        break;
+
+      case NonSpecFileKind::PeakFitDetPrefsXml:
+        handled = tryLoadPeakFitDetPrefsXml( infile );
+        break;
+
+      case NonSpecFileKind::DrfRelEffCsv:
+      case NonSpecFileKind::DrfXml:
+        handled = tryLoadSingleDrf( kind, fileLocation, infile );
+        break;
+
+      case NonSpecFileKind::DrfMultipleCsv:
+        handled = handleMultipleDrfCsv( infile, displayName, fileLocation );
+        break;
+
+      case NonSpecFileKind::DrfGammaQuantCsv:
+        handled = handleGammaQuantDrfCsv( infile, displayName, fileLocation );
+        break;
+
+      case NonSpecFileKind::CalpFile:
+        if( currdata )
+        {
+          handled = runWithNonSpecDialog( displayName, filesize, infile, type, /*undoRedo=*/false,
+            [this, &infile]( SimpleDialog *d ){ return handleCALpFile( infile, d, false ); } );
+        }
+        break;
+
+#if( USE_REL_ACT_TOOL )
+      case NonSpecFileKind::RelActAutoXml:
+        if( currdata )
+        {
+          handled = runWithNonSpecDialog( displayName, filesize, infile, type, /*undoRedo=*/false,
+            [this, &infile]( SimpleDialog *d ){ return handleRelActAutoXmlFile( infile, d ); } );
+        }
+        break;
+#else
+      case NonSpecFileKind::RelActAutoXml:
+        break;  // Classifier never produces this kind when USE_REL_ACT_TOOL is off.
+#endif
+
+      case NonSpecFileKind::DrfImportFile:
+      {
+        shared_ptr<const string> data;
+        try
+        {
+          data = DrfImport::readFile( fileLocation );
+        }catch( std::exception & )
+        {
+          break;
+        }
+
+        handled = openDrfImportDialog( displayName, data, infile, type );
+        break;
+      }//case NonSpecFileKind::DrfImportFile:
+
+      case NonSpecFileKind::ShieldingSourceXml:
+        handled = runWithNonSpecDialog( displayName, filesize, infile, type, /*undoRedo=*/true,
+          [this, &infile]( SimpleDialog *d ){ return handleShieldingSourceFile( infile, d ); } );
+        break;
+
+      case NonSpecFileKind::SourceLib:
+        if( m_viewer->makeDrfWindow() )
+        {
+          handled = runWithNonSpecDialog( displayName, filesize, infile, type, /*undoRedo=*/false,
+            [this, &infile]( SimpleDialog *d ){ return handleSourceLibFile( infile, d ); } );
+        }
+        break;
+
+      case NonSpecFileKind::BatchDecayCsv:
+        handled = tryOpenBatchDecayCsv( infile, filesize );
+        break;
+
+      case NonSpecFileKind::ColorThemeJson:
+        handled = tryImportColorThemeJson( infile, filesize );
+        break;
+
+#if( USE_LLM_INTERFACE )
+      case NonSpecFileKind::LlmConfigXml:
+        // Open the provider settings window pre-loaded with this config (the user installs it by
+        //  accepting), instead of the generic non-spectrum message dialog.  Validate it parses
+        //  first, so a malformed file gets a real error rather than an empty settings window.
+        try
+        {
+          LlmConfig::loadApiAndMcpConfigs( fileLocation );
+          m_viewer->openLlmConfigForImport( fileLocation );
+        }catch( std::exception & )
+        {
+          SimpleDialog *errdialog = SimpleDialog::make<SimpleDialog>(
+                                              WString::tr("smm-llm-config-invalid-title") );
+          errdialog->contents()->addNew<WText>( WString::tr("smm-llm-config-invalid-msg") );
+          errdialog->addButton( WString::tr("Close"), WidgetUtils::ButtonRole::Dismiss );
+        }//try / catch
+        handled = true;
+        break;
+#endif //USE_LLM_INTERFACE
+
+      case NonSpecFileKind::Empty:
+      case NonSpecFileKind::ReadFailed:
+      case NonSpecFileKind::Unknown:
+        // Classifier never appends these to `candidates`.
+        break;
+    }//switch( kind )
+
+    if( handled )
+      return true;
+  }//for( each candidate )
+
   return false;
-}//void handleNonSpectrumFile(...)
+}//bool handleNonSpectrumFile(...)
+
 
 
 void SpecMeasManager::closeNonSpecFileDialog()
 {
-  //assert( m_nonSpecFileDialog );
   if( !m_nonSpecFileDialog )
     return;
 
   const string dialog_id = m_nonSpecFileDialog->id();
-  wApp->doJavaScript( "$('#" + dialog_id + "').hide(); $('.Wt-dialogcover').hide();" );
-  
-  m_nonSpecFileDialog->accept(); //This will delete the dialog, and cause `m_nonSpecFileDialog` to be set to nullptr
-  m_nonSpecFileDialog = nullptr;
+  // The dialog-hide and cover-hide JS are queued for the next client response.  Wt's own
+  // teardown of the dialog (triggered by `accept()` below) may also run `Wt.remove(<id>)`
+  // in the same response — and may emit it *before* this snippet — so guard the
+  // getElementById result against null.
+  wApp->doJavaScript( "{var d=document.getElementById('" + dialog_id + "');"
+                      " if(d) d.style.display='none';"
+                      " document.querySelectorAll('.Wt-dialogcover').forEach(function(e){e.style.display='none';});}" );
+
+  // `accept()` synchronously fires `finished()`, whose handlers will (a) null out
+  // `m_nonSpecFileDialog` (the lambda registered when the dialog was created) and
+  // (b) schedule `SimpleDialog::deleteSelf` via WServer::post.  No explicit
+  // `= nullptr;` is needed here — the observing_ptr auto-clears.
+  m_nonSpecFileDialog->accept();
 }//void closeNonSpecFileDialog()
+
+
+void SpecMeasManager::registerNonSpecDialogUndoRedo( SimpleDialog *dialog,
+                                                     const std::string &displayName,
+                                                     const size_t fileSize,
+                                                     std::ifstream &infile,
+                                                     const SpecUtils::SpectrumType type )
+{
+  UndoRedoManager *undoRedo = UndoRedoManager::instance();
+  if( !undoRedo )
+    return;
+
+  auto closeDialog = [](){
+    InterSpec *interspec = InterSpec::instance();
+    SpecMeasManager *manager = interspec ? interspec->fileManager() : nullptr;
+    assert( manager );
+    if( manager )
+      manager->closeNonSpecFileDialog();
+  };
+
+  std::function<void()> reOpenDialog;
+
+  // If input size isnt too horrible large, we'll save it in memory and create a redo point
+  if( fileSize <= 10*1024*1024 )
+  {
+    infile.clear();
+    infile.seekg(0, std::ios::beg);
+
+    auto file_data = make_shared<vector<uint8_t>>( fileSize, '\0' );
+    infile.read( (char *)(&((*file_data)[0])), static_cast<streamsize>(fileSize) );
+    infile.clear();
+    infile.seekg(0, std::ios::beg);
+
+    // If file is more than 64 kb (arbitrarily chosen), we will only keep the data in memory for
+    //  ~5 minutes
+    std::weak_ptr<vector<uint8_t>> wk_ptr = file_data;
+    if( fileSize > 64*1024 )
+    {
+      shared_ptr<vector<uint8_t>> data_ptr = file_data;
+      file_data = nullptr;
+
+      auto clear_mem = [data_ptr](){
+        cout << "Clearing memory of file: " << data_ptr.use_count() << endl;
+      };
+
+      WServer::instance()->schedule( std::chrono::milliseconds(5*60*1000), wApp->sessionId(), clear_mem, clear_mem );
+    }
+
+    const std::string dispname = displayName;
+
+    reOpenDialog = [wk_ptr, file_data, dispname, type](){
+      shared_ptr<vector<uint8_t>> data_ptr = wk_ptr.lock();
+      if( !data_ptr )
+      {
+        cout << "Was NOT able to get `file_data` - must have been cleared in memory" << endl;
+        return;
+      }else
+      {
+        // Not sure if we need to force the compiler to potentially keep `file_data` around
+        cout << "file_data.use_count=" << file_data.use_count() << endl;
+      }
+
+      InterSpec *interspec = InterSpec::instance();
+      SpecMeasManager *manager = interspec ? interspec->fileManager() : nullptr;
+      assert( interspec && manager );
+      if( !manager )
+        return;
+
+      const string tmpdir = SpecUtils::temp_dir();
+      const string tmpname = SpecUtils::temp_file_name( "non_spec_file", tmpdir );
+
+      bool wrote_tmp_file = false;
+
+      {
+#ifdef _WIN32
+        const std::wstring wtmpfile = SpecUtils::convert_from_utf8_to_utf16(tmpname);
+        ofstream outfilestrm( wtmpfile.c_str(), ios::out | ios::binary );
+#else
+        ofstream outfilestrm( tmpname.c_str(), ios::out | ios::binary );
+#endif
+        wrote_tmp_file = (outfilestrm
+                            && outfilestrm.write( (char *)data_ptr->data(), data_ptr->size()) );
+      }
+
+      if( wrote_tmp_file )
+      {
+        try
+        {
+          manager->handleNonSpectrumFile( dispname, tmpname, type );
+        }catch( std::exception &e )
+        {
+          cerr << "Unexpected exception from `handleNonSpectrumFile(...)`" << endl;
+        }
+
+        SpecUtils::remove_file( tmpname );
+      }else
+      {
+        cerr << "Failed to write '" << dispname << "' to temporary file." << endl;
+      }
+    };//reOpenDialog
+  }//if( fileSize <= 10 MB )
+
+  if( undoRedo->canAddUndoRedoNow() )
+    undoRedo->addUndoRedoStep( closeDialog, reOpenDialog, "Open non-spectrum file dialog." );
+
+  // Find close/cancel button to register the inverse step when the user actively closes.
+  vector<WWidget *> btns;
+  if( dialog->footer() )
+    btns = dialog->footer()->children();
+  for( WWidget *w : btns )
+  {
+    WPushButton *btn = dynamic_cast<WPushButton *>( w );
+    if( !btn || ((btn->text().key() != "Close") && (btn->text().key() != "Cancel")) )
+    {
+      // TODO: We could add this undo/redo step for all buttons, so in the case the
+      //       user accepted the DRF, or peaks to fit, or whatever, that action should already
+      //       be hooked up to undo/redo, but right now if we hooked it up, they would have to
+      //       do undo again...  maybe when we aggregate multiple undo/redo steps into a single
+      //       one every WApplication event loop, then we can enable this.
+      continue;
+    }
+
+    btn->clicked().connect( btn, [=](){
+      // The `undo` call wont do anything, since it is currently bound to a now deleted dialog,
+      //  but leaving in in case we upgrade things a bit in the future to have the dialog tracked
+      //  by SpecMeasManager.
+      undoRedo->addUndoRedoStep( reOpenDialog, closeDialog, "Close non-spectrum file dialog." );
+    } );
+  }//for( WWidget *w : btns )
+}//registerNonSpecDialogUndoRedo
+
+
+SimpleDialog *SpecMeasManager::createBareNonSpecDialog()
+{
+  if( m_nonSpecFileDialog )
+    closeNonSpecFileDialog();
+
+  SimpleDialog *dialog = SimpleDialog::make();
+  m_nonSpecFileDialog = dialog;
+
+  m_nonSpecFileDialog->finished().connect( dialog, [dialog]( Wt::DialogCode ){
+    InterSpec *interspec = InterSpec::instance();
+    SpecMeasManager *manager = interspec ? interspec->fileManager() : nullptr;
+    if( manager && manager->m_nonSpecFileDialog.get() == dialog )
+      manager->m_nonSpecFileDialog = nullptr;
+  } );
+
+  return dialog;
+}//createBareNonSpecDialog()
+
+
+SimpleDialog *SpecMeasManager::showNonSpecInfoDialog( const Wt::WString &bodyText,
+                                                      const std::string &displayName,
+                                                      const size_t fileSize,
+                                                      std::ifstream &infile,
+                                                      const SpecUtils::SpectrumType type )
+{
+  SimpleDialog *dialog = createBareNonSpecDialog();
+
+  dialog->addButton( WString::tr("Close"), WidgetUtils::ButtonRole::Dismiss );
+
+  WContainerWidget *contents = dialog->contents();
+  contents->addStyleClass( "NonSpecDialogBody" );
+
+  WText *title = contents->addNew<WText>( WString::tr("smm-not-spec-file") );
+  title->addStyleClass( "title" );
+
+  WText *body = contents->addNew<WText>( bodyText );
+  body->addStyleClass( "NonSpecOtherFile" );
+
+  registerNonSpecDialogUndoRedo( dialog, displayName, fileSize, infile, type );
+
+  return dialog;
+}//showNonSpecInfoDialog(...)
+
+
+SimpleDialog *SpecMeasManager::showImageDialog( const std::string &displayName,
+                                                const char *mimeType,
+                                                const size_t fileSize,
+                                                std::ifstream &infile,
+                                                const SpecUtils::SpectrumType type )
+{
+  SimpleDialog *dialog = createBareNonSpecDialog();
+
+  dialog->addButton( WString::tr("Close"), WidgetUtils::ButtonRole::Dismiss );
+
+  WContainerWidget *contents = dialog->contents();
+  contents->addStyleClass( "NonSpecDialogBody" );
+
+  WText *title = contents->addNew<WText>( WString::tr("smm-image-file") );
+  title->addStyleClass( "title" );
+
+  contents->addNew<UploadedImgDisplay>( m_viewer, displayName, mimeType, fileSize, infile, dialog, type );
+
+  registerNonSpecDialogUndoRedo( dialog, displayName, fileSize, infile, type );
+
+  return dialog;
+}//showImageDialog(...)
+
+
+bool SpecMeasManager::runWithNonSpecDialog( const std::string &displayName,
+                                            const size_t fileSize,
+                                            std::ifstream &infile,
+                                            const SpecUtils::SpectrumType type,
+                                            const bool registerUndoRedoOnSuccess,
+                                            std::function<bool(SimpleDialog *)> body )
+{
+  SimpleDialog *dialog = createBareNonSpecDialog();
+
+  const bool accepted = body( dialog );
+
+  if( !accepted )
+  {
+    closeNonSpecFileDialog();
+    return false;
+  }
+
+  if( registerUndoRedoOnSuccess )
+    registerNonSpecDialogUndoRedo( dialog, displayName, fileSize, infile, type );
+
+  return true;
+}//runWithNonSpecDialog(...)
+
+
+bool SpecMeasManager::tryFitPeaksFromCsv( const NonSpecFileKind kind,
+                                          std::ifstream &infile,
+                                          const std::string &displayName,
+                                          const size_t fileSize,
+                                          const SpecUtils::SpectrumType type )
+{
+  const shared_ptr<const SpecUtils::Measurement> currdata
+                      = m_viewer->displayedHistogram(SpecUtils::SpectrumType::Foreground);
+  assert( currdata );  // caller gates on foreground presence
+  if( !currdata )
+    return false;
+
+  try
+  {
+    const std::string sessionid = wApp->sessionId();
+    const vector<PeakDef> orig_peaks = m_viewer->peakModel()->peakVec();
+
+    // Capture destruction sentinels by value: the io_service tasks below run later,
+    // after this function returns and UpdateLock is released.  If the user clears the
+    // session in the meantime, `this` (SpecMeasManager) is dangling.  The sentinels
+    // survive (they're shared_ptr's) and gate the work.  `fit_template_peaks` and
+    // `prepare_and_add_gadras_peaks` resolve the live `InterSpec *` inside their own
+    // `WServer::post(sessionid, ...)` callbacks rather than carrying a pointer across
+    // threads, so no `m_viewer` capture is needed here.
+    std::shared_ptr<std::mutex> destruct_mutex = m_destructMutex;
+    std::shared_ptr<bool> destructed = m_destructed;
+
+    if( kind == NonSpecFileKind::PeakCsvInterSpec )
+    {
+      const vector<PeakDef> candidate_peaks
+                              = PeakModel::csv_to_candidate_fit_peaks( currdata, infile );
+
+      // For peaks from a InterSpec/PeakEasy CSV file, we re-fit the peaks, as in practice
+      //  they might not be from this exact spectrum file.
+      const shared_ptr<SpecMeas> fgMeas = m_viewer->measurment( SpecUtils::SpectrumType::Foreground );
+      shared_ptr<const PeakFitDetPrefs> csvFitPrefs = fgMeas ? fgMeas->peakFitDetPrefs() : nullptr;
+      if( !csvFitPrefs && fgMeas && fgMeas->detector() )
+        csvFitPrefs = fgMeas->detector()->peakFitDetPrefs();
+      boost::asio::post( Wt::WServer::instance()->ioService(),
+        [currdata, candidate_peaks, orig_peaks, csvFitPrefs, sessionid,
+         destruct_mutex, destructed]()
+      {
+        std::lock_guard<std::mutex> guard( *destruct_mutex );
+        if( *destructed )
+          return;
+        PeakSearchGuiUtils::fit_template_peaks( currdata, candidate_peaks,
+                                               orig_peaks, PeakSearchGuiUtils::PeakTemplateFitSrc::CsvFile, csvFitPrefs, sessionid );
+      } );
+    }
+    else
+    {
+      assert( kind == NonSpecFileKind::PeakCsvGadras );
+
+      const vector<PeakDef> candidate_peaks = PeakModel::gadras_peak_csv_to_peaks( currdata, infile );
+
+      const shared_ptr<SpecMeas> gadrasFgMeas = m_viewer->measurment( SpecUtils::SpectrumType::Foreground );
+      shared_ptr<const PeakFitDetPrefs> gadrasFitPrefs = gadrasFgMeas ? gadrasFgMeas->peakFitDetPrefs() : nullptr;
+      const shared_ptr<const DetectorPeakResponse> gadrasDrf = gadrasFgMeas ? gadrasFgMeas->detector() : nullptr;
+      if( !gadrasFitPrefs && gadrasDrf )
+        gadrasFitPrefs = gadrasDrf->peakFitDetPrefs();
+      boost::asio::post( Wt::WServer::instance()->ioService(),
+        [currdata, candidate_peaks, orig_peaks, gadrasFitPrefs, gadrasDrf, sessionid,
+         destruct_mutex, destructed]()
+      {
+        std::lock_guard<std::mutex> guard( *destruct_mutex );
+        if( *destructed )
+          return;
+        PeakSearchGuiUtils::prepare_and_add_gadras_peaks( currdata, candidate_peaks,
+                                               orig_peaks, gadrasFitPrefs, gadrasDrf, sessionid );
+      } );
+    }
+
+    return true;
+  }
+  catch( std::exception &e )
+  {
+    // Parse failure — show a dialog with the standard "Not a spectrum file" title plus the
+    // error text styled in red, and register the undo/redo step so the user can redo to
+    // re-see the error.
+    SimpleDialog *dialog = createBareNonSpecDialog();
+    dialog->addButton( WString::tr("Close"), WidgetUtils::ButtonRole::Dismiss );
+
+    WContainerWidget *contents = dialog->contents();
+    contents->addStyleClass( "NonSpecDialogBody" );
+
+    WText *title = contents->addNew<WText>( WString::tr("smm-not-spec-file") );
+    title->addStyleClass( "title" );
+
+    WText *errort = contents->addNew<WText>( WString::tr("smm-invalid-peak-csv") );
+    errort->addStyleClass( "NonSpecError" );
+
+    WText *detail = contents->addNew<WText>( string(e.what()) );
+    detail->addStyleClass( "ErrorTxt" );
+
+    registerNonSpecDialogUndoRedo( dialog, displayName, fileSize, infile, type );
+
+    return true;
+  }
+}//tryFitPeaksFromCsv(...)
+
+
+bool SpecMeasManager::tryLoadPeakFitDetPrefsXml( std::ifstream &infile )
+{
+  try
+  {
+    rapidxml::file<char> input_file( infile );
+    rapidxml::xml_document<char> doc;
+    doc.parse<rapidxml::parse_default>( input_file.data() );
+
+    const rapidxml::xml_node<char> *node = doc.first_node( "PeakFitDetPrefs" );
+    if( !node )
+      throw runtime_error( "No PeakFitDetPrefs node" );
+
+    shared_ptr<PeakFitDetPrefs> prefs = make_shared<PeakFitDetPrefs>();
+    prefs->fromXml( node );
+    prefs->m_source = PeakFitDetPrefs::LoadingSource::UserInputInGui;
+
+    const shared_ptr<SpecMeas> foreground = m_viewer
+        ? m_viewer->measurment( SpecUtils::SpectrumType::Foreground )
+        : nullptr;
+
+    if( !foreground )
+    {
+      passMessage( WString::tr( "smm-no-foreground-for-prefs" ), 2 );
+    }
+    else
+    {
+      foreground->setPeakFitDetPrefs( prefs );
+      m_viewer->peakFitDetPrefsChanged().emit();
+      passMessage( WString::tr( "smm-loaded-peak-fit-prefs" ), 0 );
+    }
+
+    return true;
+  }
+  catch( std::exception & )
+  {
+    infile.clear();
+    infile.seekg( 0 );
+    return false;
+  }
+}//tryLoadPeakFitDetPrefsXml(...)
+
+
+bool SpecMeasManager::tryLoadSingleDrf( const NonSpecFileKind kind,
+                                        const std::string &fileLocation,
+                                        std::ifstream &infile )
+{
+  shared_ptr<DetectorPeakResponse> det;
+
+  if( kind == NonSpecFileKind::DrfRelEffCsv )
+  {
+    det = DrfSelect::parseInterSpecRelEffCsvFile( fileLocation );
+  }
+  else
+  {
+    assert( kind == NonSpecFileKind::DrfXml );
+
+    // Re-read fileSize from the stream; the classifier checked the marker offset only.
+    infile.clear();
+    infile.seekg( 0, ios::end );
+    const size_t filesize = static_cast<size_t>( infile.tellg() );
+    infile.clear();
+    infile.seekg( 0 );
+
+    try
+    {
+      // The classifier already saw "<DetectorPeakResponse" at the very start of the file, so the
+      //  only question is whether it is sane to read whole: a Monte-Carlo characterized detector
+      //  carries ~100 KB of response tables, so the cap has to be well above that.
+      if( filesize > 16*1024*1024 )
+        throw runtime_error( "To large to be a DRF XML file" );
+
+      rapidxml::file<char> input_file( infile );
+
+      rapidxml::xml_document<char> doc;
+      doc.parse<rapidxml::parse_default>( input_file.data() );
+      const rapidxml::xml_node<char> *node = doc.first_node( "DetectorPeakResponse" );
+      if( !node )
+        throw runtime_error( "No DetectorPeakResponse node" );
+
+      det = make_shared<DetectorPeakResponse>();
+      det->fromXml( node );
+    }
+    catch( std::exception &e )
+    {
+      det.reset();
+      log("info") << "Failed to parse perspective XML DRF file as DRF: " << e.what();
+    }
+  }
+
+  if( !det || !det->isValid() )
+    return false;
+
+  // TODO: generate a eff plot, and basic info, and display; probably by refactoring DrfSelect::updateChart()
+  // TODO: Ask user if they want to use DRF; if so save to `InterSpec::writableDataDirectory() + "UploadedDrfs"`
+  // TODO: handle GADRAS style Efficiency.csv files
+  // TODO: allow users to rename the DRF.
+
+  const string name = Wt::Utils::htmlEncode( det->name() );
+  DrfSelect::createChooseDrfDialog( {det}, WString::tr("smm-file-is-drf").arg(name), "" );
+
+  return true;
+}//tryLoadSingleDrf(...)
+
+
+bool SpecMeasManager::tryOpenBatchDecayCsv( std::ifstream &infile, const size_t fileSize )
+{
+  if( (fileSize == 0) || (fileSize > sm_max_batch_decay_file_size) )
+    return false;
+
+  string contents( fileSize, '\0' );
+  if( !infile.read( &(contents[0]), static_cast<std::streamsize>(fileSize) ) )
+    return false;
+
+  // The classifier only saw the start of the file; all of it has to parse.
+  if( !DecayBatchCalc::is_candidate_file( contents, true ) )
+    return false;
+
+  DecayBatchCalcWindow * const window = m_viewer->createDecayBatchCalcWindow();
+  if( !window )
+    return false;
+
+  try
+  {
+    window->loadCsvContents( contents );
+  }catch( std::exception &e )
+  {
+    // Not expected, since `contents` just parsed - but nothing may throw out of the drop handler.
+    assert( 0 );
+    passMessage( WString::fromUTF8( e.what() ), WarningWidget::WarningMsgHigh );
+  }
+
+  return true;
+}//tryOpenBatchDecayCsv(...)
+
+
+bool SpecMeasManager::tryImportColorThemeJson( std::ifstream &infile, const size_t fileSize )
+{
+  // Same limit as the "Color Themes" window's upload button
+  if( (fileSize == 0) || (fileSize > 64*1024) )
+    return false;
+
+  string contents( fileSize, '\0' );
+  if( !infile.read( &(contents[0]), static_cast<std::streamsize>(fileSize) ) )
+    return false;
+
+  const shared_ptr<ColorTheme> theme = make_shared<ColorTheme>();
+  try
+  {
+    ColorTheme::fromJson( contents, *theme );
+  }catch( std::exception & )
+  {
+    return false; // Not a valid theme; let the next candidate, or the "not a spectrum" message, have it
+  }
+
+  ColorThemeWindow * const window = m_viewer->showColorThemeWindow();
+  if( !window )
+    return false;
+
+  window->confirmThemeImport( theme );
+
+  return true;
+}//tryImportColorThemeJson(...)
 
 
 bool SpecMeasManager::handleMultipleDrfCsv( std::istream &input,
@@ -2567,9 +3299,8 @@ bool SpecMeasManager::handleMultipleDrfCsv( std::istream &input,
       if( orig_extension.size() )
         filename = filename.substr( 0, filename.size() - orig_extension.size() );
       
-      const int offset = wApp->environment().timeZoneOffset();
       auto now = chrono::time_point_cast<chrono::microseconds>( chrono::system_clock::now() );
-      now += chrono::seconds(60*offset);
+      now += wApp->environment().timeZoneOffset();
       
       string timestr = SpecUtils::to_vax_string(now); //"2014-Sep-19 14:12:01.62"
       const string::size_type pos = timestr.find( ' ' );
@@ -2601,6 +3332,9 @@ bool SpecMeasManager::handleMultipleDrfCsv( std::istream &input,
         throw runtime_error( "Failed writing '" + outputname + "'" );
       }//
       
+      outfilestrm.close();
+      UserLibrary::recordLooseImport( outputname, SpecUtils::filename( displayName ) );
+
       passMessage( WString::tr("smm-saved-drf-conf").arg(filename), WarningWidget::WarningMsgInfo );
     }catch( std::exception &e )
     {
@@ -2671,7 +3405,7 @@ bool SpecMeasManager::handleGammaQuantDrfCsv( std::istream &input,
     for( const string &s : warnings )
     {
       if( !s.empty() )
-        creditsHtml += "<div style=\"color: red\"><b>Warning</b>: " + Wt::Utils::htmlEncode(s) + "</div>";
+        creditsHtml += "<div class=\"WarnTxt\"><b>Warning</b>: " + Wt::Utils::htmlEncode(s) + "</div>";
     }
   }//if( !warnings.empty() )
   
@@ -2683,99 +3417,95 @@ bool SpecMeasManager::handleGammaQuantDrfCsv( std::istream &input,
 
 bool SpecMeasManager::handleCALpFile( std::istream &infile, SimpleDialog *dialog, bool autoApply )
 {
+  // Replace whatever the dialog currently holds with our standard CALp frame:
+  // an empty WGridLayout under a "Not a spectrum file" title, plus a Close button.
+  // The clear() calls are no-ops when called from `runWithNonSpecDialog` (which passes a
+  // bare dialog) but are essential when called from EnergyCalTool's CALp-upload dialog
+  // (which arrives pre-populated with "Select a CALp file" / a file upload).
   WGridLayout *stretcher = nullptr;
   WPushButton *closeButton = nullptr;
-  
-  // Make a lamda to clear dialog, if we are going to alter it
-  auto clear_dialog = [&](){
+  auto build_dialog_frame = [&](){
     dialog->contents()->clear();
     dialog->footer()->clear();
-    
-    closeButton = dialog->addButton( WString::tr("Close") );
-    stretcher = new WGridLayout();
-    
+
+    closeButton = dialog->addButton( WString::tr("Close"), WidgetUtils::ButtonRole::Dismiss );
+    auto stretcherOwned = std::make_unique<WGridLayout>();
+    stretcher = stretcherOwned.get();
+
     // If we set the contents margins to 0, then scroll-bars may appear.
     //  However doing just the below looks okay, and the scroll bars dont seem to appear
     stretcher->setContentsMargins( 9, 2, 9, 2 );
-    dialog->contents()->setOverflow( WContainerWidget::Overflow::OverflowHidden, Wt::Orientation::Horizontal );
-    
-    dialog->contents()->setLayout( stretcher );
-    WText *title = new WText( WString::tr("smm-not-spec-file") );
-    title->addStyleClass( "title" );
-    stretcher->addWidget( title, 0, 0 );
-  };//clear_dialog lamda
-  
-  
-  auto currdata = m_viewer->displayedHistogram(SpecUtils::SpectrumType::Foreground);
+    dialog->contents()->setOverflow( Overflow::Hidden, Wt::Orientation::Horizontal );
+
+    dialog->contents()->setLayout( std::move(stretcherOwned) );
+    WText *titleText = stretcher->addWidget( std::make_unique<WText>( WString::tr("smm-not-spec-file") ), 0, 0 );
+    titleText->addStyleClass( "title" );
+  };//build_dialog_frame lambda
+
+  // Helper: add a centered WText row to the stretcher.
+  auto add_centered_text = [&]( const WString &msg ){
+    WText *t = stretcher->addWidget( std::make_unique<WText>( msg ), stretcher->rowCount(), 0,
+                                      Wt::AlignmentFlag::Center | Wt::AlignmentFlag::Middle );
+    t->setTextAlignment( Wt::AlignmentFlag::Center );
+    return t;
+  };
+
+
+  const shared_ptr<const SpecUtils::Measurement> currdata
+                = m_viewer->displayedHistogram( SpecUtils::SpectrumType::Foreground );
   if( !currdata )
   {
-    clear_dialog();
-    assert( stretcher && closeButton );
-    
-    WText *t = new WText( WString::tr("smm-CALp-no-fore") );
-    stretcher->addWidget( t, stretcher->rowCount(), 0, AlignCenter | AlignMiddle );
-    t->setTextAlignment( Wt::AlignCenter );
-    
+    build_dialog_frame();
+    add_centered_text( WString::tr("smm-CALp-no-fore") );
     return true;
-  }//if( !currdata )
-  
-  set<string> fore_gamma_dets;
+  }
+
   const shared_ptr<SpecMeas> foreground = m_viewer->measurment( SpecUtils::SpectrumType::Foreground );
   const set<int> &fore_samples = m_viewer->displayedSamples( SpecUtils::SpectrumType::Foreground );
   const vector<string> fore_dets = m_viewer->detectorsToDisplay( SpecUtils::SpectrumType::Foreground );
-  
+
   if( !foreground )
     return false;
 
   bool any_new_cal_is_poly_ish = false;
   const size_t num_display_channel = currdata->num_gamma_channels();
   map<string,shared_ptr<const SpecUtils::EnergyCalibration>> det_to_cal;
-  
+
   const std::streampos start_pos = infile.tellg();
-  
+
   while( infile.good() )
   {
     string name;
-    
+
     // Note that num_display_channel is for the displayed data - the individual detectors may
     //  have different numbers of channels - we'll fix this up after initially loading the cal
     //  (we need to know the detectors name the cal is for in order to fix it up)
     shared_ptr<SpecUtils::EnergyCalibration> cal;
-    
+
     try
     {
       cal = SpecUtils::energy_cal_from_CALp_file( infile, num_display_channel, name );
       assert( cal && cal->valid() );
-    }catch( std::exception &e )
+    }
+    catch( std::exception & )
     {
       // Display message to user to let them know it was a CALp file, but we couldn't use it.
-      //  TODO: improve this error message with details, ex if it was a lower-channel-energy CALp, and number of channels didnt match, we should display this to the user
-      
-      if( det_to_cal.empty() /* && SpecUtils::iends_with( displayName, "CALp" ) */ )
+      //  TODO: improve this error message with details, ex if it was a lower-channel-energy CALp,
+      //  and number of channels didnt match, we should display this to the user.
+      if( det_to_cal.empty() )
       {
         infile.seekg( start_pos, ios::beg );
-        
-        clear_dialog();
-        assert( stretcher && closeButton );
-        
-        WText *t = new WText( WString::tr("smm-CALp-invalid") );
-        stretcher->addWidget( t, stretcher->rowCount(), 0, AlignCenter | AlignMiddle );
-        t->setTextAlignment( Wt::AlignCenter );
-        dialog->contents()->setOverflow( WContainerWidget::Overflow::OverflowVisible,
-                                         Wt::Horizontal | Wt::Vertical );
+
+        build_dialog_frame();
+        add_centered_text( WString::tr("smm-CALp-invalid") );
+        dialog->contents()->setOverflow( Overflow::Visible,
+                                         Wt::Orientation::Horizontal | Wt::Orientation::Vertical );
         return true;
-      }//if( we didnt get any calibrations )
-      
+      }
+
       break;
     }//try / catch
 
-    
-    if( !cal->valid() )
-    {
-      assert( 0 );
-      continue;
-    }
-    
     // The calibration may not be for the correct number of channels, for files that have detectors
     //  with different num channels; we'll check for this here and fix the calibration up for this
     //  case.
@@ -2784,94 +3514,167 @@ bool SpecMeasManager::handleCALpFile( std::istream &infile, SimpleDialog *dialog
     {
       for( const int sample_num : fore_samples )
       {
-        const auto m = foreground->measurement(sample_num, name);
+        const shared_ptr<const SpecUtils::Measurement> m = foreground->measurement( sample_num, name );
         const size_t nchan = m ? m->num_gamma_channels() : size_t(0);
-        if( nchan > 3 )
+        if( nchan <= 3 )
+          continue;
+
+        if( nchan != num_display_channel )
         {
-          if( nchan != num_display_channel )
+          try
           {
-            try
+            switch( cal->type() )
             {
-              switch( cal->type() )
-              {
-                case SpecUtils::EnergyCalType::Polynomial:
-                case SpecUtils::EnergyCalType::UnspecifiedUsingDefaultPolynomial:
-                  cal->set_polynomial( nchan, cal->coefficients(), cal->deviation_pairs() );
-                  break;
-                  
-                case SpecUtils::EnergyCalType::FullRangeFraction:
-                  cal->set_full_range_fraction( nchan, cal->coefficients(), cal->deviation_pairs() );
-                  break;
-                  
-                case SpecUtils::EnergyCalType::LowerChannelEdge:
-                case SpecUtils::EnergyCalType::InvalidEquationType:
-                  break;
-              }//switch( cal->type() )
-            }catch( std::exception &e )
-            {
-              cerr << "Failed to change number of channels for energy calibration: " << e.what() << endl;
+              case SpecUtils::EnergyCalType::Polynomial:
+              case SpecUtils::EnergyCalType::UnspecifiedUsingDefaultPolynomial:
+                cal->set_polynomial( nchan, cal->coefficients(), cal->deviation_pairs() );
+                break;
+
+              case SpecUtils::EnergyCalType::FullRangeFraction:
+                cal->set_full_range_fraction( nchan, cal->coefficients(), cal->deviation_pairs() );
+                break;
+
+              case SpecUtils::EnergyCalType::LowerChannelEdge:
+              case SpecUtils::EnergyCalType::InvalidEquationType:
+                break;
             }
-          }//if( m->num_gamma_channels() != num_display_channel )
-          
-          break;
-        }//if( nchan > 3 )
-      }//for( const int sample_num : fore_samples )
+          }
+          catch( std::exception &e )
+          {
+            cerr << "Failed to change number of channels for energy calibration: " << e.what() << endl;
+          }
+        }//if( nchan != num_display_channel )
+
+        break;
+      }//for( sample_num )
     }//if( !name.empty() )
-    
+
     det_to_cal[name] = cal;
-  }//while( true )
-  
+  }//while( infile.good() )
+
   if( det_to_cal.empty() )
   {
     infile.seekg( start_pos, ios::beg );
     return false;
   }
-  
-  clear_dialog();
-  assert( stretcher && closeButton );
 
-  
-  // We will grab calibrations from our current foreground, to slightly better inform the user
-  //  TODO: do a similar thing for background and secondary spectra.
-  
+
+  // Decide which checkboxes (if any) we will need to present.  When `autoApply` is true and
+  // no checkboxes are needed, we can short-circuit and apply the calibration without ever
+  // building the dialog UI.
+  const shared_ptr<SpecMeas> back = m_viewer->measurment( SpecUtils::SpectrumType::Background );
+  const shared_ptr<SpecMeas> second = m_viewer->measurment( SpecUtils::SpectrumType::SecondForeground );
+
+  const bool needDisplaySamplesOnlyCb = (fore_samples.size() != foreground->sample_numbers().size());
+  const bool needApplyForegroundCb = ((back && (back != foreground)) || (second && (second != foreground)));
+  const bool needApplyBackgroundCb = (back && (back != foreground));
+  const bool needApplySecondaryCb = (second && (second != foreground) && (second != back));
+  const bool anyCheckboxes = (needDisplaySamplesOnlyCb || needApplyForegroundCb
+                              || needApplyBackgroundCb || needApplySecondaryCb);
+
+
+  // applyCalibration: applied either auto (no UI) or via the "Yes" button.  `cbs` carries the
+  // four optional checkbox pointers; when null, the corresponding spectrum gets the calibration
+  // unconditionally (foreground) or not at all (background/secondary).
+  struct ApplyCbs
+  {
+    WCheckBox *displaySamplesOnly = nullptr;
+    WCheckBox *foreground = nullptr;
+    WCheckBox *background = nullptr;
+    WCheckBox *secondary = nullptr;
+  };
+
+  auto applyCalibration = [det_to_cal]( const ApplyCbs &cbs ){
+    InterSpec *interspec = InterSpec::instance();
+    if( !interspec )
+      return;
+
+    int napplied = 0;
+
+    try
+    {
+      const bool all_detectors = true; // TODO: give user option whether to apply to all detectors or not
+      const bool all_samples = (!cbs.displaySamplesOnly || !cbs.displaySamplesOnly->isChecked());
+
+      EnergyCalTool *caltool = interspec->energyCalTool();
+      assert( caltool );
+      if( !caltool )
+        throw runtime_error( "Invalid EnergyCalTool" );
+
+      // Make applying to the foreground/background/secondary a single undo/redo step
+      EnergyCalImp::EnergyCalUndoRedoSentry undo_sentry;
+
+      if( !cbs.foreground || cbs.foreground->isChecked() )
+      {
+        caltool->applyCALpEnergyCal( det_to_cal, SpecUtils::SpectrumType::Foreground, all_detectors, all_samples );
+        napplied += 1;
+      }
+
+      if( cbs.background && cbs.background->isChecked() )
+      {
+        caltool->applyCALpEnergyCal( det_to_cal, SpecUtils::SpectrumType::Background, all_detectors, all_samples );
+        napplied += 1;
+      }
+
+      if( cbs.secondary && cbs.secondary->isChecked() )
+      {
+        caltool->applyCALpEnergyCal( det_to_cal, SpecUtils::SpectrumType::SecondForeground, all_detectors, all_samples );
+        napplied += 1;
+      }
+    }
+    catch( std::exception &e )
+    {
+      const char *key = (napplied == 1) ? "smm-CALp-err-applying-single" : "smm-CALp-err-applying-mult";
+      passMessage( WString::tr(key).arg( e.what() ), WarningWidget::WarningMsgHigh );
+    }
+  };//applyCalibration lambda
+
+
+  if( autoApply && !anyCheckboxes )
+  {
+    applyCalibration( ApplyCbs{} );
+    dialog->done( Wt::DialogCode::Accepted );
+    return true;
+  }
+
+
+  // Build the description that goes between the title and the checkboxes.
   set<shared_ptr<const SpecUtils::EnergyCalibration>> fore_energy_cals;
-  //map<string,set<shared_ptr<const SpecUtils::EnergyCalibration>>> fore_meas_cals;
-  
+  set<string> fore_gamma_dets;
+
   for( const string &det_name : fore_dets )
   {
     for( const int sample : fore_samples )
     {
-      const auto m = foreground->measurement( sample, det_name );
-      if( m && m->num_gamma_channels() > 3 )
+      const shared_ptr<const SpecUtils::Measurement> m = foreground->measurement( sample, det_name );
+      if( m && (m->num_gamma_channels() > 3) )
       {
         fore_gamma_dets.insert( m->detector_name() );
         fore_energy_cals.insert( m->energy_calibration() );
-        //fore_meas_cals[det_name].insert( m->energy_calibration() );
       }
-    }//for( const int sample : fore_samples )
-  }//for( const string &det_name : fore_dets )
-  
+    }
+  }
+
   bool have_cal_for_all_dets = true;
   for( const string &det_name : fore_gamma_dets )
   {
-    if( !det_to_cal.count(det_name) )
+    if( !det_to_cal.count( det_name ) )
       have_cal_for_all_dets = false;
   }
-  
+
   // If we only have one calibration for our current data, or only one named detector, lets not
   //  care about matching names up exactly.
   if( (det_to_cal.size() == 1) && ((fore_energy_cals.size() == 1) || (fore_dets.size() == 1)) )
     have_cal_for_all_dets = true;
-  
-  WString msg = WString::tr("smm-CALp-contains-energy-cal");
-  
-  
+
+  WString msg = WString::tr( "smm-CALp-contains-energy-cal" );
+
   if( (det_to_cal.size() == 1) && det_to_cal.begin()->second )
   {
-    shared_ptr<const SpecUtils::EnergyCalibration> cal = det_to_cal.begin()->second;
+    const shared_ptr<const SpecUtils::EnergyCalibration> cal = det_to_cal.begin()->second;
     assert( cal );
     const SpecUtils::EnergyCalType type = cal->type();
-    
+
     switch( type )
     {
       case SpecUtils::EnergyCalType::Polynomial:
@@ -2881,33 +3684,31 @@ bool SpecMeasManager::handleCALpFile( std::istream &infile, SimpleDialog *dialog
         any_new_cal_is_poly_ish = true;
 
         msg += "<p>";
-        if( type == SpecUtils::EnergyCalType::FullRangeFraction )
-          msg += "FullRangeFrac:";
-        else
-          msg += "Polynomial:";
-        
+        msg += (type == SpecUtils::EnergyCalType::FullRangeFraction) ? "FullRangeFrac:" : "Polynomial:";
+
         for( size_t i = 0; i < cal->coefficients().size() && i < 4; ++i )
           msg += SpecUtils::printCompact( cal->coefficients()[i], 4 );
         if( cal->coefficients().size() > 4 )
           msg += "...";
-        
+
         if( cal->deviation_pairs().size() )
-          msg += "<br />Plus " + std::to_string(cal->deviation_pairs().size()) + " deviation pairs";
-        
+          msg += "<br />Plus " + std::to_string( cal->deviation_pairs().size() ) + " deviation pairs";
+
         msg += "</p>";
         break;
-      }//case polynomial or FRF
-        
+      }
+
       case SpecUtils::EnergyCalType::LowerChannelEdge:
         msg += "<p>Lower channel energies.</p>";
         break;
-      
+
       case SpecUtils::EnergyCalType::InvalidEquationType:
         break;
-    }//switch( type )
-  }else
+    }
+  }
+  else
   {
-    msg += WString::tr("smm-CALp-multi-dets").arg( static_cast<int>(det_to_cal.size()) );
+    msg += WString::tr( "smm-CALp-multi-dets" ).arg( static_cast<int>(det_to_cal.size()) );
 
     for( const auto &name_cal : det_to_cal )
     {
@@ -2915,130 +3716,55 @@ bool SpecMeasManager::handleCALpFile( std::istream &infile, SimpleDialog *dialog
                                   && name_cal.second->valid()
                                   && (name_cal.second->type() != SpecUtils::EnergyCalType::LowerChannelEdge));
     }
-  }//if( (det_to_cal.size() == 1) && det_to_cal.begin()->second ) / else
+  }
 
   if( !have_cal_for_all_dets )
     msg += WString::tr( (det_to_cal.size() == 1) ? "smm-warn-single-for-multi" : "smm-warn-multi-for-single" );
-  
-  WText *t = new WText( msg );
-  stretcher->addWidget( t, stretcher->rowCount(), 0, AlignCenter | AlignMiddle );
-  t->setTextAlignment( Wt::AlignCenter );
-  
-  WCheckBox *applyOnlyCurrentlyVisible = nullptr;
-  WCheckBox *applyForeground = nullptr, *applyBackground = nullptr, *applySecondary = nullptr;
-  
-  if( fore_samples.size() != foreground->sample_numbers().size() )
-  {
-    applyOnlyCurrentlyVisible = new WCheckBox( WString::tr("smm-CALp-cb-disp-samples-only") );
-    applyOnlyCurrentlyVisible->addStyleClass( "CbNoLineBreak" );
-    stretcher->addWidget( applyOnlyCurrentlyVisible, stretcher->rowCount(), 0, AlignLeft );
-  }//if( not displaying all foreground samples )
-  
-  const auto back = m_viewer->measurment( SpecUtils::SpectrumType::Background );
-  const auto second = m_viewer->measurment( SpecUtils::SpectrumType::SecondForeground );
-  
-  //Only have
-  if( (back && (back != foreground)) || (second && (second != foreground)) )
-  {
-    applyForeground = new WCheckBox( WString::tr("smm-CALp-cb-apply-to-fore") );
-    applyForeground->setChecked( true );
-    applyForeground->addStyleClass( "CbNoLineBreak" );
-    stretcher->addWidget( applyForeground, stretcher->rowCount(), 0, AlignLeft );
-  }
-  
-  if( back && (back != foreground) )
-  {
-    applyBackground = new WCheckBox( WString::tr("smm-CALp-cb-apply-to-back") );
-    applyBackground->setChecked( true );
-    applyBackground->addStyleClass( "CbNoLineBreak" );
-    stretcher->addWidget( applyBackground, stretcher->rowCount(), 0, AlignLeft );
-  }
-  
-  if( second && (second != foreground) && (second != back) )
-  {
-    applySecondary = new WCheckBox( WString::tr("smm-CALp-cb-apply-to-second") );
-    applySecondary->setChecked( true );
-    applySecondary->addStyleClass( "CbNoLineBreak" );
-    stretcher->addWidget( applySecondary, stretcher->rowCount(), 0, AlignLeft );
-  }
-  
-  
-  t = new WText( WString::tr("smm-CALp-like-to-use") );
-  stretcher->addWidget( t, stretcher->rowCount(), 0, AlignCenter | AlignMiddle );
-  t->setTextAlignment( Wt::AlignCenter );
 
-  // Sometimes detectors that provide lower channel energy calibration wont have a consistent binning
-  //  structure, but the uploaded CALp may be assuming that, so we'll give a warning in this case.
-  if( currdata
-     && currdata->energy_calibration()
+
+  // Build the UI.
+  build_dialog_frame();
+  add_centered_text( msg );
+
+  ApplyCbs cbs;
+
+  auto add_checkbox = [&]( const char *labelKey, bool initChecked ) -> WCheckBox * {
+    WCheckBox *cb = stretcher->addWidget( std::make_unique<WCheckBox>( WString::tr(labelKey) ),
+                                           stretcher->rowCount(), 0, Wt::AlignmentFlag::Left );
+    cb->addStyleClass( "CbNoLineBreak" );
+    cb->setChecked( initChecked );
+    return cb;
+  };
+
+  if( needDisplaySamplesOnlyCb )
+    cbs.displaySamplesOnly = add_checkbox( "smm-CALp-cb-disp-samples-only", false );
+  if( needApplyForegroundCb )
+    cbs.foreground = add_checkbox( "smm-CALp-cb-apply-to-fore", true );
+  if( needApplyBackgroundCb )
+    cbs.background = add_checkbox( "smm-CALp-cb-apply-to-back", true );
+  if( needApplySecondaryCb )
+    cbs.secondary = add_checkbox( "smm-CALp-cb-apply-to-second", true );
+
+  add_centered_text( WString::tr("smm-CALp-like-to-use") );
+
+  // Sometimes detectors that provide lower channel energy calibration wont have a consistent
+  // binning structure, but the uploaded CALp may be assuming that, so we'll give a warning here.
+  if( currdata->energy_calibration()
      && (currdata->energy_calibration()->type() == SpecUtils::EnergyCalType::LowerChannelEdge)
      && any_new_cal_is_poly_ish )
   {
-    t = new WText( WString::tr("smm-CALp-prev-is-channel-lower-energy") );
-    stretcher->addWidget( t, stretcher->rowCount(), 0, AlignCenter | AlignMiddle );
-    t->setTextAlignment( Wt::AlignCenter );
+    add_centered_text( WString::tr("smm-CALp-prev-is-channel-lower-energy") );
   }
 
   dialog->contents()->addStyleClass( "CALp" );
   // TODO: ask if they want to update deviation pairs - maybe?
-  
-  const auto applyLambda = [=](){
-    InterSpec *interspec = InterSpec::instance();
-    if( !interspec )
-      return;
-    
-    
-    int napplied = 0;
-    
-    try
-    {
-      const bool all_detectors = true; // TODO: give user option wether to apply to all detectors or not
-      const bool all_samples = (!applyOnlyCurrentlyVisible
-                                || !applyOnlyCurrentlyVisible->isChecked());
-      
-      EnergyCalTool *caltool = interspec->energyCalTool();
-      assert( caltool ); //should always be valid
-      if( !caltool )
-        throw runtime_error( "Invalid EnergyCalTool" );
-      
-      if( !applyForeground || applyForeground->isChecked() )
-      {
-        caltool->applyCALpEnergyCal( det_to_cal, SpecUtils::SpectrumType::Foreground, all_detectors, all_samples );
-        napplied += 1;
-      }
-      
-      if( applyBackground && applyBackground->isChecked() )
-      {
-        caltool->applyCALpEnergyCal( det_to_cal, SpecUtils::SpectrumType::Background, all_detectors, all_samples );
-        napplied += 1;
-      }
-      
-      if( applySecondary && applySecondary->isChecked() )
-      {
-        caltool->applyCALpEnergyCal( det_to_cal, SpecUtils::SpectrumType::SecondForeground, all_detectors, all_samples );
-        napplied += 1;
-      }
-    }catch( std::exception &e )
-    {
-      const char *key = (napplied == 1) ? "smm-CALp-err-applying-single" : "smm-CALp-err-applying-mult";
-      passMessage( WString::tr(key).arg( e.what() ), WarningWidget::WarningMsgHigh );
-    }//try / catch
-  };//applyLambda(...)
-  
-  
-  if( autoApply && !applyOnlyCurrentlyVisible && !applyForeground && !applyBackground && !applySecondary )
-  {
-    applyLambda();
-    dialog->done( Wt::WDialog::DialogCode::Accepted );
-    return true;
-  }
-  
-  dialog->addButton( WString::tr("No") ); //no further action necessary if user clicks no; dialog will close
+
+  dialog->addButton( WString::tr("No"), WidgetUtils::ButtonRole::Dismiss ); //no further action necessary if user clicks no; dialog will close
   closeButton->setText( WString::tr("Yes") );
-  closeButton->clicked().connect( std::bind( applyLambda ) );
-  
+  closeButton->clicked().connect( this, [applyCalibration, cbs](){ applyCalibration( cbs ); } );
+
   return true;
-}//void handleCALpFile( std::istream &input )
+}//bool handleCALpFile(...)
 
 
 #if( USE_REL_ACT_TOOL )
@@ -3066,11 +3792,11 @@ bool SpecMeasManager::handleRelActAutoXmlFile( std::istream &input, SimpleDialog
     
     RelActAutoGui *tool = m_viewer->relActAutoWindow( true );
     if( !tool )
-      throw runtime_error( "Could not create <em>Isotopics by nuclide</em> tool." );
+      throw runtime_error( "Could not create <em>Isotopics by nuclides</em> tool." );
     
-    tool->setGuiStateFromXml( &doc );
+    tool->setGuiStateFromXml( &doc, "Load 'Isotopics by nuclides' config file." );
     
-    dialog->done( Wt::WDialog::DialogCode::Accepted );
+    dialog->done( Wt::DialogCode::Accepted );
     return true;
   }catch( rapidxml::parse_error &e )
   {
@@ -3092,304 +3818,95 @@ bool SpecMeasManager::handleRelActAutoXmlFile( std::istream &input, SimpleDialog
   {
     error_msg = WString::tr("smm-err-load-iso-by-nuc").arg( e.what() ).toUTF8();
   }//try / cat to read the XML
-  
-  
-  dialog->contents()->clear();
-  dialog->footer()->clear();
-    
-  WPushButton *closeButton = dialog->addButton( WString::tr("Close") );
-  WGridLayout *stretcher = new WGridLayout();
-    
+
+
+  // Dialog arrives empty from the dispatcher (runWithNonSpecDialog).
+  WPushButton *closeButton = dialog->addButton( WString::tr("Close"), WidgetUtils::ButtonRole::Dismiss );
+  auto stretcherOwned2 = std::make_unique<WGridLayout>();
+  WGridLayout *stretcher = stretcherOwned2.get();
+
   // If we set the contents margins to 0, then scroll-bars may appear.
   //  However doing just the below looks okay, and the scroll bars dont seem to appear
   stretcher->setContentsMargins( 9, 2, 9, 2 );
-  //dialog->contents()->setOverflow( WContainerWidget::Overflow::OverflowHidden );
-    
-  dialog->contents()->setLayout( stretcher );
-  WText *title = new WText( WString::tr("smm-err-iso-by-nuc-window-title") );
-  title->addStyleClass( "title" );
-  stretcher->addWidget( title, 0, 0 );
-  
-  WText *content = new WText( error_msg );
-  content->addStyleClass( "content" );
-  stretcher->addWidget( content, 1, 0 );
+  //dialog->contents()->setOverflow( Overflow::Hidden );
+
+  dialog->contents()->setLayout( std::move(stretcherOwned2) );
+  auto titleOwned2 = std::make_unique<WText>( WString::tr("smm-err-iso-by-nuc-window-title") );
+  titleOwned2->addStyleClass( "title" );
+  stretcher->addWidget( std::move(titleOwned2), 0, 0 );
+
+  auto contentOwned = std::make_unique<WText>( error_msg );
+  contentOwned->addStyleClass( "content" );
+  stretcher->addWidget( std::move(contentOwned), 1, 0 );
   
   return true;
 }//bool handleRelActAutoXmlFile( std::istream &input, SimpleDialog *dialog );
 #endif
 
 
-bool SpecMeasManager::handleEccFile( std::istream &input, SimpleDialog *dialog )
+bool SpecMeasManager::openDrfImportDialog( const std::string &displayName,
+                                           std::shared_ptr<const std::string> data,
+                                           std::ifstream &infile,
+                                           const SpecUtils::SpectrumType type )
 {
-  const size_t start_pos = input.tellg();
-  
-  shared_ptr<DetectorPeakResponse> det;
-  double source_area = 0.0, source_mass = 0.0;
+  // Parsed before the dialog is made, as making it closes any other one.
+  shared_ptr<const DrfImport::ParsedFile> parsed;
   try
   {
-    tuple<shared_ptr<DetectorPeakResponse>,double,double> det_area_mass
-      = DetectorPeakResponse::parseEccFile( input );
-    
-    det = get<0>(det_area_mass);
-    source_area = get<1>(det_area_mass);
-    source_mass = get<2>(det_area_mass);
-    
-    assert( det && det->isValid() );
-    if( !det || !det->isValid() )
-      throw std::logic_error( "DRF returned from DetectorPeakResponse::parseEccFile() should be valid." );
-  }catch( std::exception &e )
+    parsed = DrfImport::parseFile( SpecUtils::filename( displayName ), data, false );
+  }catch( std::exception & )
   {
-    input.seekg( start_pos );
     return false;
-  }//try / catch
-  
-  dialog->addStyleClass( "EccDrfDialog" );
-  
-  assert( dialog );
-  
-  dialog->contents()->clear();
-  dialog->footer()->clear();
-  
-  int chartw = 350, charth = 200;
-  if( m_viewer->renderedWidth() > 500 )
-    chartw = std::min( ((3*m_viewer->renderedWidth()/4) - 50), 500 );
-  if( m_viewer->renderedHeight() > 400 )
-    charth = std::min( m_viewer->renderedHeight()/4, (4*chartw)/7 );
-  chartw = std::max( chartw, 300 );
-  charth = std::max( charth, 175 );
-  
-  WText *title = new WText( WString::tr("smm-ecc-curve"), dialog->contents() );
-  title->addStyleClass( "title" );
-  title->setInline( false );
-  
-  DrfChart *chart = new DrfChart( dialog->contents() );
-  chart->setMinimumSize( 300, 175 );
-  chart->resize( chartw, charth );
-  chart->updateChart( det );
-  
-  const string name = Wt::Utils::htmlEncode( det->name() );
-  const string desc = Wt::Utils::htmlEncode( det->description() );
-    
-  string txt_css = "style=\"text-align: left;"
-  " max-width: " + std::to_string(chartw-5) + "px;"
-  " white-space: nowrap;"
-  " text-overflow: ellipsis;"
-  " overflow-x: hidden;"
-  "\"";
-  
-  string msg =
-    //"<p style=\"white-space: nowrap;\">You can use this .ECC file as a DRF.</p>"
-    "<p " + txt_css + ">"
-      "Name: " + name +
-  "</p>";
-  if( !desc.empty() )
-    msg += "<p " + txt_css + ">"
-        "Desc: " + desc +
-    "</p>";
-  //msg += "<p>Would you like to use this DRF?</p>";
-  
-  WText *txt = new WText( msg, TextFormat::XHTMLText, dialog->contents() );
+  }
 
-  WContainerWidget *btn_div = new WContainerWidget( dialog->contents() );
-  btn_div->addStyleClass( "HowToUseGrp" );
-  
-  map<int,DetectorPeakResponse::EffGeometryType> index_to_geom;
-  
-  WLabel *geom_label = new WLabel( WString::tr("smm-ecc-how-to-interpret"), btn_div );
-  WComboBox *geom_combo = new WComboBox( btn_div );
-  geom_combo->addItem( WString::tr("smm-ecc-far-field") );
-  index_to_geom[geom_combo->count() - 1] = DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic;
-  
-  geom_combo->addItem( WString::tr("smm-ecc-fix-geom-total-act") );
-  index_to_geom[geom_combo->count() - 1] = DetectorPeakResponse::EffGeometryType::FixedGeomTotalAct;
-  
-  if( source_area > 0.0 )
+  // `infile` is only read for the undo/redo step, which re-opens the dialog from these bytes.
+  return runWithNonSpecDialog( displayName, parsed->data->size(), infile, type, /*undoRedo=*/true,
+    [this, parsed]( SimpleDialog *d ){
+      m_drfImportWidget = DrfImportWidget::setupDropDialog( d, parsed );
+      return !!m_drfImportWidget;
+    } );
+}//bool openDrfImportDialog(...)
+
+
+void SpecMeasManager::handleDrfFileDrop( const std::string &displayName, const std::string &spoolName )
+{
+  shared_ptr<const DrfImport::ParsedFile> parsed;
+  try
   {
-    geom_combo->addItem( WString::tr("smm-ecc-fix-geom-act-cm2") );
-    index_to_geom[geom_combo->count() - 1] = DetectorPeakResponse::EffGeometryType::FixedGeomActPerCm2;
-    
-    geom_combo->addItem( WString::tr("smm-ecc-fix-geom-act-m2") );
-    index_to_geom[geom_combo->count() - 1] = DetectorPeakResponse::EffGeometryType::FixedGeomActPerM2;
-  }//if( source_area > 0.0 )
-  
-  if( source_mass > 0 )
+    parsed = DrfImport::parseFile( SpecUtils::filename( displayName ),
+                                   DrfImport::readFile( spoolName ), false );
+  }catch( std::exception & )
   {
-    geom_combo->addItem( WString::tr("smm-ecc-fix-geom-act-gram") );
-    index_to_geom[geom_combo->count() - 1] = DetectorPeakResponse::EffGeometryType::FixedGeomActPerGram;
-  }//if( source_mass > 0 )
-  
-  geom_combo->setCurrentIndex( 1 );
-    
-  WTable *far_field_opt = new WTable( dialog->contents() );
-  //far_field_opt->setHiddenKeepsGeometry( true );
-  far_field_opt->addStyleClass( "FarFieldOptTbl" );
-  
-  WRegExpValidator *dist_validator = new WRegExpValidator( PhysicalUnits::sm_distanceRegex, this );
-  dist_validator->setFlags( Wt::MatchCaseInsensitive );
-  dist_validator->setInvalidBlankText( "0.0 cm" );
-  dist_validator->setMandatory( true );
-    
-  WTableCell *cell = far_field_opt->elementAt( 0, 0 );
-  WLabel *label = new WLabel( WString::tr("smm-ecc-det-diam"), cell );
-  cell = far_field_opt->elementAt( 0, 1 );
-  WLineEdit *diameter_edit = new WLineEdit( "", cell );
-  label->setBuddy( diameter_edit );
-  diameter_edit->setValidator( dist_validator );
-  diameter_edit->setEmptyText( "0 cm" );
-  
-  cell = far_field_opt->elementAt( 1, 0 );
-  label = new WLabel( WString::tr("smm-ecc-dist"), cell );
-  cell = far_field_opt->elementAt( 1, 1 );
-  WLineEdit *distance_edit = new WLineEdit( "", cell );
-  label->setBuddy( distance_edit );
-  distance_edit->setValidator( dist_validator );
-  distance_edit->setEmptyText( "0 cm" );
-  
-  // TODO: make option to correct for air-attenuation
-  
-  far_field_opt->hide();
-  
-  auto fore = InterSpec::instance()->measurment( SpecUtils::SpectrumType::Foreground );
-  shared_ptr<DetectorPeakResponse> prev = fore ? fore->detector() : nullptr;
-  
-  // TODO: make option to make DRF default for detector model, or serial number
-  
-  dialog->addButton( WString::tr("Cancel") );
-  WPushButton *accept = dialog->addButton( WString::tr("smm-ecc-use-drf") );
-  
-  
-  auto try_create_farfield = [=]() -> shared_ptr<DetectorPeakResponse> {
-    const double distance = PhysicalUnits::stringToDistance( distance_edit->text().toUTF8() );
-    const double diameter = PhysicalUnits::stringToDistance( diameter_edit->text().toUTF8() );
-      
-    if( distance < 0.0 )
-      throw runtime_error( "dist < 0" );
-    if( diameter <= 0.0 )
-      throw runtime_error( "diam <= 0" );
-    
-    const bool correct_for_air_atten = true;
-    return det->reinterpretAsFarFieldAbsEfficiency( diameter, distance, correct_for_air_atten );
-  };//try_create_farfield
-  
-  auto update_state = [=](){
-    const int index = geom_combo->currentIndex();
-    const auto pos = index_to_geom.find(index);
-    assert( pos != end(index_to_geom) );
-    if( pos == end(index_to_geom) )
-      throw logic_error( "SpecMeasManager::handleEccFile: unexpected index" );
-    
-    const DetectorPeakResponse::EffGeometryType geom_type = pos->second;
-    
-    try
-    {
-      shared_ptr<DetectorPeakResponse> new_drf = det;
-      
-      far_field_opt->setHidden( (geom_type != DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic)
-                               && (geom_type != DetectorPeakResponse::EffGeometryType::FarFieldAbsolute) );
-      
-      switch( geom_type )
-      {
-        case DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic:
-        case DetectorPeakResponse::EffGeometryType::FarFieldAbsolute:
-          new_drf = try_create_farfield();
-          break;
-          
-        case DetectorPeakResponse::EffGeometryType::FixedGeomTotalAct:
-          break;
-          
-        case DetectorPeakResponse::EffGeometryType::FixedGeomActPerCm2:
-        case DetectorPeakResponse::EffGeometryType::FixedGeomActPerM2:
-          new_drf = det->convertFixedGeometryType( source_area, geom_type );
-          break;
-          
-        case DetectorPeakResponse::EffGeometryType::FixedGeomActPerGram:
-          new_drf = det->convertFixedGeometryType( source_mass, geom_type );
-          break;
-      }//switch( geom_type )
-        
-      chart->updateChart( new_drf );
-      accept->enable();
-    }catch( std::exception & )
-    {
-      chart->updateChart( nullptr );
-      accept->disable();
-    }
-  };//update_state lambda
-  
-  geom_combo->activated().connect( std::bind(update_state) );
-  distance_edit->textInput().connect( std::bind(update_state) );
-  diameter_edit->textInput().connect( std::bind(update_state) );
-  
-  
-  accept->clicked().connect( std::bind( [=](){
-    const int index = geom_combo->currentIndex();
-    const auto pos = index_to_geom.find(index);
-    assert( pos != end(index_to_geom) );
-    if( pos == end(index_to_geom) )
-      throw logic_error( "SpecMeasManager::handleEccFile: unexpected index" );
-    
-    const DetectorPeakResponse::EffGeometryType geom_type = pos->second;
-    
-    auto new_drf = det;
-    try
-    {
-      switch( geom_type )
-      {
-        case DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic:
-        case DetectorPeakResponse::EffGeometryType::FarFieldAbsolute:
-          new_drf = try_create_farfield();
-          break;
-          
-        case DetectorPeakResponse::EffGeometryType::FixedGeomTotalAct:
-          break;
-          
-        case DetectorPeakResponse::EffGeometryType::FixedGeomActPerCm2:
-        case DetectorPeakResponse::EffGeometryType::FixedGeomActPerM2:
-          new_drf = det->convertFixedGeometryType( source_area, geom_type );
-          break;
-          
-        case DetectorPeakResponse::EffGeometryType::FixedGeomActPerGram:
-          new_drf = det->convertFixedGeometryType( source_mass, geom_type );
-          break;
-      }//switch( geom_type )
-    }catch( std::exception &e )
-    {
-      passMessage( WString::tr("smm-ecc-error").arg(e.what()), WarningWidget::WarningMsgHigh );
-      return;
-    }//try / catch
-    
-    auto interspec = InterSpec::instance();
-    if( !new_drf || !interspec )
-      return;
-      
-    shared_ptr<DataBaseUtils::DbSession> sql = interspec->sql();
-    const Wt::Dbo::ptr<InterSpecUser> &user = interspec->user();
-    DrfSelect::updateLastUsedTimeOrAddToDb( new_drf, user.id(), sql );
-    interspec->detectorChanged().emit( new_drf ); //This loads it to the foreground spectrum file
-    
-    UndoRedoManager *undoManager = InterSpec::instance()->undoRedoManager();
-    if( undoManager && undoManager->canAddUndoRedoNow() )
-    {
-      auto undo = [prev](){
-        InterSpec *viewer = InterSpec::instance();
-        if( viewer )
-          viewer->detectorChanged().emit( prev );
-      };
-      
-      auto redo = [new_drf](){
-        InterSpec *viewer = InterSpec::instance();
-        if( viewer )
-          viewer->detectorChanged().emit( new_drf );
-      };
-       
-      // This next undo/redo wont bring up the dialog, but it will at least get us back
-      //  to the original detector.
-      undoManager->addUndoRedoStep( undo, redo, "Change to ECC DRF" );
-    }
-  }) );
-    
-  return true;
-}//bool handleEccFile( std::istream &input, SimpleDialog *dialog )
+    // The file names looked like a detector definition, but this is not one; open it as if
+    //  dropped normally (it may still be a spectrum file).
+    handleFileDrop( displayName, spoolName, SpecUtils::SpectrumType::Foreground );
+    return;
+  }
+
+  // The second file of a dropped pair joins the first in its dialog.
+  if( m_drfImportWidget )
+  {
+    m_drfImportWidget->addFile( parsed );
+  }else
+  {
+#ifdef _WIN32
+    const std::wstring wspool = SpecUtils::convert_from_utf8_to_utf16( spoolName );
+    std::ifstream infile( wspool.c_str(), ios::in | ios::binary );
+#else
+    std::ifstream infile( spoolName.c_str(), ios::in | ios::binary );
+#endif
+
+    runWithNonSpecDialog( displayName, parsed->data->size(), infile,
+                          SpecUtils::SpectrumType::Foreground, /*undoRedo=*/true,
+      [this, parsed]( SimpleDialog *d ){
+        m_drfImportWidget = DrfImportWidget::setupDropDialog( d, parsed );
+        return !!m_drfImportWidget;
+      } );
+  }//if( m_drfImportWidget ) / else
+
+  // Like the other drop resources, spooled files are left for the resource to delete at session
+  //  end - a non-DRF file above may still be being read, asynchronously, by handleFileDrop.
+}//void handleDrfFileDrop(...)
 
 
 bool SpecMeasManager::handleShieldingSourceFile( std::istream &input, SimpleDialog *dialog )
@@ -3419,33 +3936,27 @@ bool SpecMeasManager::handleShieldingSourceFile( std::istream &input, SimpleDial
     xml_doc->parse<flags>( &((*data)[0]) );
     
   
-    MaterialDB *material_db = m_viewer->materialDataBase();
-    PeakModel *peak_model = m_viewer->peakModel();
-    WSuggestionPopup *shield_suggest = m_viewer->shieldingSuggester();
-      
     ShieldingSourceDisplay::ShieldingSourceDisplayState test_state;
-    test_state.deSerialize( xml_doc->first_node(), material_db );
+    test_state.deSerialize( xml_doc->first_node() );
     
     assert( dialog );
-    dialog->contents()->clear();
-    dialog->footer()->clear();
-    
-    WText *title = new WText( WString::tr("smm-act-shield-xml"), dialog->contents() );
+    // Dialog arrives empty from the dispatcher (runWithNonSpecDialog).
+
+    WText *title = dialog->contents()->addNew<WText>( WString::tr("smm-act-shield-xml") );
     title->addStyleClass( "title" );
     title->setInline( false );
-    
-    WText *content = new WText( WString::tr("smm-act-shield-use"), dialog->contents() );
+
+    WText *content = dialog->contents()->addNew<WText>( WString::tr("smm-act-shield-use") );
     content->addStyleClass( "content" );
     content->setInline( false );
-    
-    dialog->footer()->clear();
-    dialog->addButton( WString::tr("Cancel") );
-    WPushButton *btn = dialog->addButton( WString::tr("Yes") );
-    btn->clicked().connect( std::bind([this,data,test_state](){
+
+    dialog->addButton( WString::tr("Cancel"), WidgetUtils::ButtonRole::Dismiss );
+    WPushButton *btn = dialog->addButton( WString::tr("Yes"), WidgetUtils::ButtonRole::Affirm );
+    btn->clicked().connect( this, [this,data,test_state](){
       InterSpec *viewer = InterSpec::instance();
       if( !viewer || !data )
         return;
-      
+
       try
       {
         ShieldingSourceDisplay *display = viewer->shieldingSourceFit();
@@ -3455,7 +3966,7 @@ bool SpecMeasManager::handleShieldingSourceFile( std::istream &input, SimpleDial
       {
         passMessage( WString::tr("smm-err-act-shield").arg(e.what()), WarningWidget::WarningMsgHigh );
       }
-    }) );
+    } );
   }catch( std::exception &e )
   {
     input.seekg( start_pos );
@@ -3486,19 +3997,16 @@ bool SpecMeasManager::handleSourceLibFile( std::istream &input, SimpleDialog *di
       src_ptrs.push_back( make_shared<SrcLibLineInfo>(info) );
     
     assert( dialog );
-    dialog->contents()->clear();
-    dialog->footer()->clear();
-    
-    WText *title = new WText( WString::tr("smm-source-lib-title"), dialog->contents() );
+    // Dialog arrives empty from the dispatcher (runWithNonSpecDialog).
+
+    WText *title = dialog->contents()->addNew<WText>( WString::tr("smm-source-lib-title") );
     title->addStyleClass( "title" );
     title->setInline( false );
-    
-    WText *content = new WText( WString::tr("smm-source-source-use"), dialog->contents() );
+
+    WText *content = dialog->contents()->addNew<WText>( WString::tr("smm-source-source-use") );
     content->addStyleClass( "content" );
     content->setInline( false );
-    
-    dialog->footer()->clear();
-    
+
     auto setter = [src_ptrs]( const bool autopopulate ){
       InterSpec *viewer = InterSpec::instance();
       MakeDrfWindow *tool = viewer ? viewer->makeDrfWindow() : nullptr;
@@ -3507,13 +4015,13 @@ bool SpecMeasManager::handleSourceLibFile( std::istream &input, SimpleDialog *di
         tool->tool()->useSourceLibrary( src_ptrs, autopopulate );
     };
     
-    WPushButton *btn = dialog->addButton( WString::tr("Yes") );
-    btn->clicked().connect( std::bind([setter](){ setter(true); }) );
+    WPushButton *btn = dialog->addButton( WString::tr("Yes"), WidgetUtils::ButtonRole::Affirm );
+    btn->clicked().connect( this, [setter](){ setter(true); } );
+
+    btn = dialog->addButton( WString::tr("No"), WidgetUtils::ButtonRole::Neutral );
+    btn->clicked().connect( this, [setter](){ setter(false); } );
     
-    btn = dialog->addButton( WString::tr("No") );
-    btn->clicked().connect( std::bind([setter](){ setter(false); }) );
-    
-    dialog->addButton( WString::tr("Cancel") );
+    dialog->addButton( WString::tr("Cancel"), WidgetUtils::ButtonRole::Dismiss );
   }catch( std::exception &e )
   {
     input.seekg( start_pos );
@@ -3526,11 +4034,11 @@ bool SpecMeasManager::handleSourceLibFile( std::istream &input, SimpleDialog *di
 
 void SpecMeasManager::handleCancelPreviousStatesDialog( AuxWindow *dialog )
 {
-  assert( dialog == m_previousStatesDialog );
+  assert( dialog == m_previousStatesDialog.get() );
   if( !dialog )
     return;
-  
-  if( dialog != m_previousStatesDialog )
+
+  if( dialog != m_previousStatesDialog.get() )
   {
     cerr << "SpecMeasManager::handleCancelPreviousStatesDialog: dialog passed in isnt as expected"
     << " - not doing anything." << endl;
@@ -3555,7 +4063,7 @@ void SpecMeasManager::checkCloseUploadDialog( SimpleDialog *dialog, WApplication
   if( !lock )
     return;
   
-  if( dialog != m_processingUploadDialog )
+  if( dialog != m_processingUploadDialog.get() )
     return;
   
   if( m_processingUploadTimer )
@@ -3569,7 +4077,7 @@ void SpecMeasManager::checkCloseUploadDialog( SimpleDialog *dialog, WApplication
   
   if( m_processingUploadDialog )
   {
-    m_processingUploadDialog->done(WDialog::DialogCode::Accepted);
+    m_processingUploadDialog->done(DialogCode::Accepted);
     m_processingUploadDialog = nullptr;
   }//if( m_processingUploadDialog )
   
@@ -3599,7 +4107,7 @@ void SpecMeasManager::handleDataRecievedStatus( uint64_t num_bytes_recieved, uin
     Wt::WServer *server = Wt::WServer::instance();
     if( !server )
       return;
-    
+
     if( m_processingUploadTimer )
     {
       boost::system::error_code ec;
@@ -3608,11 +4116,21 @@ void SpecMeasManager::handleDataRecievedStatus( uint64_t num_bytes_recieved, uin
         cerr << "SpecMeasManager::handleDataRecievedStatus(): error cancelling timer: " << ec.message() << endl;
       m_processingUploadTimer.reset();
     }//if( m_processingUploadTimer )
-    
-    auto timeoutfcn = app->bind( boost::bind(&SpecMeasManager::checkCloseUploadDialog, this, dialog, app) );
+
+    const std::string sessionId = app->sessionId();
     m_processingUploadTimer = make_unique<boost::asio::deadline_timer>( server->ioService() );
     m_processingUploadTimer->expires_from_now( boost::posix_time::seconds(120) );
-    m_processingUploadTimer->async_wait( [timeoutfcn](const boost::system::error_code &ec){ if(!ec) timeoutfcn(); } );
+    // Capture an observing_ptr so the deferred timer callback safely no-ops if the
+    //  dialog was destroyed before the timer fires.
+    // Only the widget id crosses the thread boundary: WServer::post() copy-constructs the
+    //  completion on the worker thread, and copying an observing_ptr there would race the session
+    //  thread on Wt::Core::observable's unsynchronized observer list.
+    const WidgetUtils::WidgetHandle dialog_obs( dialog );
+    m_processingUploadTimer->async_wait( [this, dialog_obs, app, sessionId, server]( const boost::system::error_code &ec ){
+      if( !ec )
+        server->post( sessionId, [this, dialog_obs, app](){
+          checkCloseUploadDialog( dialog_obs.resolve_as<SimpleDialog>(), app ); } );
+    } );
   };//make_timer lamda
   
   
@@ -3622,7 +4140,7 @@ void SpecMeasManager::handleDataRecievedStatus( uint64_t num_bytes_recieved, uin
     
     // TODO: could occasionally (every few seconds) update dialog text with current status
     
-    make_timer( m_processingUploadDialog );
+    make_timer( m_processingUploadDialog.get() );
     return;
   }//if( m_processingUploadDialog )
   
@@ -3658,9 +4176,9 @@ void SpecMeasManager::handleDataRecievedStatus( uint64_t num_bytes_recieved, uin
     }//switch( type )
   }//end codeblock to add file size to string
    
-  m_processingUploadDialog = new SimpleDialog( title, msg );
+  m_processingUploadDialog = SimpleDialog::make( title, msg );
   
-  make_timer( m_processingUploadDialog );
+  make_timer( m_processingUploadDialog.get() );
   
   app->triggerUpdate();
 }//void handleDataRecievedStatus(...)
@@ -3669,45 +4187,44 @@ void SpecMeasManager::handleDataRecievedStatus( uint64_t num_bytes_recieved, uin
 void SpecMeasManager::handleFileDropWorker( const std::string &name,
                      const std::string &spoolName,
                      SpecUtils::SpectrumType type,
-                     SimpleDialog *dialog,
                      Wt::WApplication *app )
 {
-  // We are outside of the application loop here - we could parse the spectrum file here, instead
-  //  of during the loop - but this
-  
+  // May run on the IO service worker thread (the large-file path in
+  //  handleFileDrop posts us there); on that thread `WApplication::instance()`
+  //  is null until `UpdateLock` binds it, so the caller passes `app` in.
+  //  The caller owns any "please wait" UI and dismisses it from its
+  //  completion lambda; this worker does not.
   if( !app )
-    app = WApplication::instance();
-  
+    app = Wt::WApplication::instance();
   WApplication::UpdateLock lock( app );
- 
+
   if( app && !lock )
   {
     cerr << "\n\nFailed to get WApplication::UpdateLock in "
             "SpecMeasManager::handleFileDropWorker(...) - this really shouldnt happen.\n" << endl;
     return;
   }//if( !lock )
- 
+
   assert( WApplication::instance() );
-  
-  // Make sure we trigger a app update
-  BOOST_SCOPE_EXIT(app,dialog){
-    
-    // TODO: there is a bit of a delay between upload completing, and showing the dialog - should check into that
-    // TODO: check that the dialog is actually deleted correctly in all cases.
-    if( dialog )
-    {
-      auto accept = boost::bind(&SimpleDialog::accept, dialog);
-      WServer::instance()->post( wApp->sessionId(), std::bind([accept](){
-        accept();
-        WApplication::instance()->triggerUpdate();
-      }) );
-      dialog = nullptr;
-    }//if( dialog )
-    
-    WApplication::instance()->triggerUpdate();
+
+  // Flush UI updates on return.
+  BOOST_SCOPE_EXIT(void){
+    Wt::WApplication *a = Wt::WApplication::instance();
+    if( a )
+      a->triggerUpdate();
   } BOOST_SCOPE_EXIT_END
   
  
+#if( USE_USER_LIBRARY )
+  // A user library package (by extension, or a .zip with a package manifest at its root) - checked
+  //  before the spectrum-zip handling below.
+  if( UserLibrary::available() && UserLibraryPackage::looksLikePackage( name, spoolName ) )
+  {
+    UserLibraryImportDialog::start( spoolName, name );
+    return;
+  }
+#endif
+
   if( (name.length() > 4)
      && (SpecUtils::iequals_ascii( name.substr(name.length()-4), ".zip")
          || SpecUtils::iequals_ascii( name.substr(name.length()-4), ".tfa"))
@@ -3754,37 +4271,69 @@ void SpecMeasManager::handleFileDrop( const std::string &name,
   
   if( m_processingUploadDialog )
   {
-    m_processingUploadDialog->done(WDialog::DialogCode::Accepted);
+    m_processingUploadDialog->done(DialogCode::Accepted);
     m_processingUploadDialog = nullptr;
   }//if( m_processingUploadDialog )
   
   if( m_previousStatesDialog )
-    handleCancelPreviousStatesDialog( m_previousStatesDialog );
+    handleCancelPreviousStatesDialog( m_previousStatesDialog.get() );
   
   // If file is small, and not csv/txt (these are really slow to parse), dont display the parsing
   //  message.
   if( (SpecUtils::file_size(spoolName) < 512*1024)
      && !SpecUtils::iends_with(name, ".csv") && !SpecUtils::iends_with(name, ".txt") )
   {
-    handleFileDropWorker( name, spoolName, type, nullptr, wApp );
+    handleFileDropWorker( name, spoolName, type, wApp );
     return;
   }
-  
+
   // Its a larger file - display a message letting the user know its being parsed.
-  auto dialog = new SimpleDialog( WString::tr("smm-window-title-parsing"),
+  SimpleDialog *dialog = SimpleDialog::make( WString::tr("smm-window-title-parsing"),
                                  WString::tr("smm-window-msg-parsing") );
-  
+
   wApp->triggerUpdate();
-  
-// When using WServer::instance()->post(...) it seems the "Parsing File" isnt always shown, but
-//  posting to the ioService and explicitly taking the WApplication::UpdateLock seems to work a
-//  little more reliable - I didnt look into why this is, or how true it is
-//  WServer::instance()->post( wApp->sessionId(),
-//                             boost::bind( &SpecMeasManager::handleFileDropWorker, this,
-//                                          name, spoolName, type, dialog, wApp ) );
-  
-  WServer::instance()->ioService().boost::asio::io_service::post( boost::bind( &SpecMeasManager::handleFileDropWorker, this,
-                                                    name, spoolName, type, dialog, wApp ) );
+
+  // Capture `app` here on the session thread; on the IO service worker thread
+  //  `WApplication::instance()` is null until `UpdateLock` binds it.  Only the
+  //  session-thread completion captures the dialog (via observing_ptr, so the
+  //  dismiss is a safe no-op if the user closed it meanwhile).
+  //
+  // We also capture the SpecMeasManager's destruction sentinels by value: when
+  // the user clears the session between scheduling this lambda and the IO
+  // worker picking it up, `this` becomes dangling.  Lock order is UpdateLock
+  // first, then destruct mutex — matching the destructor, which always runs
+  // under the session-thread's UpdateLock.  While we hold UpdateLock the
+  // destructor cannot proceed, so once the destructed-check passes, `this`
+  // is safe for the rest of this call.
+  // Only the widget id crosses the thread boundary: WServer::post() copy-constructs the
+  //  completion on the worker thread, and copying an observing_ptr there would race the session
+  //  thread on Wt::Core::observable's unsynchronized observer list.
+  const WidgetUtils::WidgetHandle dialog_obs( dialog );
+  Wt::WApplication * const app = wApp;
+  std::shared_ptr<std::mutex> destruct_mutex = m_destructMutex;
+  std::shared_ptr<bool> destructed = m_destructed;
+
+  AppUtils::run_on_ioservice(
+    [this, name, spoolName, type, app, destruct_mutex, destructed]()
+    {
+      Wt::WApplication::UpdateLock lock( app );
+      if( !lock )
+        return;
+
+      {
+        std::lock_guard<std::mutex> guard( *destruct_mutex );
+        if( *destructed )
+          return;
+      }
+
+      handleFileDropWorker( name, spoolName, type, app );
+    },
+    [dialog_obs]()
+    {
+      SimpleDialog * const dlg = dialog_obs.resolve_as<SimpleDialog>();
+      if( dlg )
+        dlg->accept();
+    } );
 }//handleFileDrop(...)
 
 
@@ -3794,10 +4343,46 @@ void SpecMeasManager::showBatchDialog()
   if( m_batchDialog )
     return;
 
-  m_batchDialog = BatchGuiDialog::createDialog( m_batchDragNDrop );
+  m_batchDialog = BatchGuiDialog::createDialog( m_batchDragNDrop.get(), false );
   m_batchDialog->finished().connect( this, &SpecMeasManager::handleBatchDialogFinished );
   wApp->triggerUpdate();
 }//void showBatchDialog()
+
+
+void SpecMeasManager::showBatchDialogForFile( std::shared_ptr<SpecMeas> meas )
+{
+  if( !m_batchDialog )
+  {
+    m_batchDialog = BatchGuiDialog::createDialog( m_batchDragNDrop.get(), true );
+    m_batchDialog->finished().connect( this, &SpecMeasManager::handleBatchDialogFinished );
+
+    // The link that gets us here is only offered for files with several foreground records, which
+    //  is exactly the case the default handling refuses to analyze - so start out set to analyze
+    //  each record.
+    m_batchDialog->widget()->setMultiSampleHandling(
+                              BatchSampleSelect::MultiSampleHandling::EachSampleSeparately );
+  }else
+  {
+    m_batchDialog->show();
+  }
+
+  if( meas )
+  {
+    // Prefer the name shown everywhere else in the app for this file
+    std::string display_name = meas->filename();
+    const Wt::WModelIndex index = m_fileModel ? m_fileModel->index( meas ) : Wt::WModelIndex();
+    if( index.isValid() )
+    {
+      const std::shared_ptr<SpectraFileHeader> header = m_fileModel->fileHeader( index.row() );
+      if( header && !header->displayName().empty() )
+        display_name = header->displayName().toUTF8();
+    }//if( index.isValid() )
+
+    m_batchDialog->widget()->addInMemoryFiles( { std::make_tuple( display_name, std::string(), meas ) } );
+  }//if( meas )
+
+  wApp->triggerUpdate();
+}//void showBatchDialogForFile( std::shared_ptr<SpecMeas> meas )
 
 void SpecMeasManager::handleBatchDialogFinished()
 {
@@ -3811,7 +4396,7 @@ void SpecMeasManager::handleSpectrumUrl( std::string &&unencoded )
   try
   {
     if( m_previousStatesDialog )
-      handleCancelPreviousStatesDialog( m_previousStatesDialog );
+      handleCancelPreviousStatesDialog( m_previousStatesDialog.get() );
     
     //Remove everything leading up to "RADDATA://G0/"
     const size_t uri_pos = SpecUtils::ifind_substr_ascii( unencoded, "RADDATA://" );
@@ -3868,16 +4453,16 @@ void SpecMeasManager::handleSpectrumUrl( std::string &&unencoded )
       m_viewer->userOpenFile( specmeas, display_name );
     }else
     {
-      auto dialog = dynamic_cast<MultiUrlSpectrumDialog *>( m_multiUrlSpectrumDialog );
+      auto dialog = dynamic_cast<MultiUrlSpectrumDialog *>( m_multiUrlSpectrumDialog.get() );
       if( !dialog )
-        m_multiUrlSpectrumDialog = dialog = new MultiUrlSpectrumDialog( this, m_viewer );
+        m_multiUrlSpectrumDialog = dialog = SimpleDialog::make<MultiUrlSpectrumDialog>( this, m_viewer );
       dialog->addUrl( unencoded );
     }
   }catch( std::exception &e )
   {
-    auto dialog = new SimpleDialog( WString::tr("Error"), 
+    auto dialog = SimpleDialog::make( WString::tr("Error"), 
                                    WString::tr("smm-qr-err-decode").arg(e.what()) );
-    dialog->addButton( WString::tr("Close") );
+    dialog->addButton( WString::tr("Close"), WidgetUtils::ButtonRole::Dismiss );
   }//try /catch
 }//void handleSpectrumUrl( const std::string &url );
 
@@ -3975,17 +4560,17 @@ void SpecMeasManager::displaySpectrumQrCode( const SpecUtils::SpectrumType type 
     
     if( urls.empty() )
     {
-      auto dialog = new SimpleDialog( WString::tr("Error"), WString::tr("smm-qr-couldnt-encode") );
-      dialog->addButton( WString::tr("Close") );
+      auto dialog = SimpleDialog::make( WString::tr("Error"), WString::tr("smm-qr-couldnt-encode") );
+      dialog->addButton( WString::tr("Close"), WidgetUtils::ButtonRole::Dismiss );
       return;
     }//if( urls.empty() )
     
     displayQrDialog( urls, 0, type );
   }catch( std::exception &e )
   {
-    auto dialog = new SimpleDialog( WString::tr("Error"),
+    auto dialog = SimpleDialog::make( WString::tr("Error"),
                                    WString::tr("smm-qr-encode-fail").arg(e.what()) );
-    dialog->addButton( WString::tr("Close") );
+    dialog->addButton( WString::tr("Close"), WidgetUtils::ButtonRole::Dismiss );
   }//try catch
 }//void displaySpectrumQrCode( const SpecUtils::SpectrumType type )
 
@@ -4014,144 +4599,108 @@ void SpecMeasManager::displayInvalidFileMsg( std::string filename, std::string e
   
   WString msg = WString::tr("smm-err-parse-spec").arg(lastpart).arg(errormsg);
   
-  SimpleDialog *dialog = new SimpleDialog( WString::tr("smm-err-parse-spec-title"), msg );
-  dialog->addButton( WString::tr("Close") );
+  SimpleDialog *dialog = SimpleDialog::make( WString::tr("smm-err-parse-spec-title"), msg );
+  dialog->addButton( WString::tr("Close"), WidgetUtils::ButtonRole::Dismiss );
   wApp->triggerUpdate();
 }//void displayInvalidFileMsg( std::string filename, std::string errormsg )
 
 
+std::map<std::shared_ptr<SpectraFileHeader>,std::set<int>>
+                    SpecMeasManager::samplesForIndexes( const WModelIndexSet &indexes ) const
+{
+  // A file row means all of its records, unless some of its record rows are also in `indexes`,
+  //  so we'll collect file rows separately, and only use them after we know about records rows.
+  set<shared_ptr<SpectraFileHeader>> whole_files;
+  map<shared_ptr<SpectraFileHeader>,set<int>> answer;
+
+  for( const WModelIndex &index : indexes )
+  {
+    switch( m_fileModel->level( index ) )
+    {
+      case SpectraFileModel::FileHeaderLevel:
+      {
+        const shared_ptr<SpectraFileHeader> header = m_fileModel->fileHeader( index.row() );
+        if( header )
+          whole_files.insert( header );
+        break;
+      }//case SpectraFileModel::FileHeaderLevel:
+
+      case SpectraFileModel::SampleLevel:
+      {
+        const shared_ptr<SpectraFileHeader> header = m_fileModel->fileHeader( index.parent().row() );
+        const int row = index.row();
+        if( header && (row >= 0) && (row < static_cast<int>(header->m_samples.size())) )
+          answer[header].insert( header->m_samples[row].sample_number );
+        break;
+      }//case SpectraFileModel::SampleLevel:
+
+      case SpectraFileModel::InvalidLevel:
+        break;
+    }//switch( m_fileModel->level( index ) )
+  }//for( const WModelIndex &index : indexes )
+
+  for( const shared_ptr<SpectraFileHeader> &header : whole_files )
+  {
+    if( answer.count( header ) )
+      continue; // Some of the files records were specifically selected; only use those
+
+    set<int> &samples = answer[header];
+    for( const SpectraHeader &spectra : header->m_samples )
+      samples.insert( spectra.sample_number );
+  }//for( const shared_ptr<SpectraFileHeader> &header : whole_files )
+
+  return answer;
+}//samplesForIndexes(...)
+
+
 std::set<int> SpecMeasManager::selectedSampleNumbers() const
 {
-  std::set<int> sample_nums;
-  const WModelIndexSet selected = m_treeView->selectedIndexes();
+  if( !m_treeView )
+    return std::set<int>{};
 
-  std::shared_ptr<SpectraFileHeader> header;
+  const map<shared_ptr<SpectraFileHeader>,set<int>> files
+                                          = samplesForIndexes( m_treeView->selectedIndexes() );
 
-  for( const WModelIndex &index : selected )
-  {
-    const int row = index.row();
-    if( row < 0 )
-      continue;
-
-    const SpectraFileModel::Level indexLevel = m_fileModel->level(index);
-    switch( indexLevel )
-    {
-      case SpectraFileModel::FileHeaderLevel:
-        header = m_fileModel->fileHeader( index.row() );
-        if( header )
-        {
-          for( const SpectraHeader &spectra : header->m_samples )
-            sample_nums.insert( spectra.sample_number );
-        }//if( header )
-      break;
-
-      case SpectraFileModel::SampleLevel:
-        header = m_fileModel->fileHeader( index.parent().row() );
-        if( header && (row<static_cast<int>(header->m_samples.size()) ) )
-          sample_nums.insert( header->m_samples[row].sample_number );
-      break;
-
-      case SpectraFileModel::InvalidLevel:
-      break;
-    } // switch( level(index) )
-  } // for( const WModelIndex &index : selected )
-
-  return sample_nums;
+  return (files.size() == 1) ? files.begin()->second : std::set<int>{};
 } // std::set<int> SpecMeasManager::selectedSampleNumbers()
 
-/**
-Returns a vector of all the selected files.  If you just need one, use selectedFile()
- 
- Also, only returns FileHeaderLevel files.  No longer returns SampleLevel or InvalidLevels.  This will thus only return the main file, and not say, sample files like in passthrough.
-**/
+
 vector<std::shared_ptr<SpectraFileHeader> > SpecMeasManager::getSelectedFiles() const
 {
-  const WModelIndexSet selected = m_treeView->selectedIndexes();
-  vector<std::shared_ptr<SpectraFileHeader> >  ret;
-  
-  if( selected.empty() )
+  vector<std::shared_ptr<SpectraFileHeader> > ret;
+  if( !m_treeView )
     return ret;
-  
-  for( WModelIndexSet::iterator iter = selected.begin(); iter!=selected.end(); ++iter )
-  {
-    std::shared_ptr<SpectraFileHeader> header;
-    
-    const WModelIndex &index = *(iter);
-    
-    const SpectraFileModel::Level indexLevel = m_fileModel->level(index);
-    switch( indexLevel )
-    {
-      case SpectraFileModel::FileHeaderLevel:
-        header = m_fileModel->fileHeader( index.row() );
-        break;
-        
-      case SpectraFileModel::SampleLevel:
-        //Do not return SampleLevel
-        continue;
-        //header = m_fileModel->fileHeader( index.parent().row() );
-        break;
-        
-      case SpectraFileModel::InvalidLevel:
-        continue;
-        break;
-    }// switch( level(index) )
-    ret.push_back(header);
-  }//for( loop over selected )
-  
-  return ret;
-}//std::shared_ptr<SpectraFileHeader> SpecMeasManager::selectedFile() const
 
-
-//Only returns the first selected file.  use getSelectedFiles() for more than 1
-std::shared_ptr<SpectraFileHeader> SpecMeasManager::selectedFile() const
-{
   const WModelIndexSet selected = m_treeView->selectedIndexes();
-
-  std::shared_ptr<SpectraFileHeader> header;
-
-  if( selected.empty() )
-    return header;
-
-  const WModelIndex &index = *(selected.begin());
-
-  const SpectraFileModel::Level indexLevel = m_fileModel->level(index);
-  switch( indexLevel )
-  {
-    case SpectraFileModel::FileHeaderLevel:
-      header = m_fileModel->fileHeader( index.row() );
-    break;
-
-    case SpectraFileModel::SampleLevel:
-      header = m_fileModel->fileHeader( index.parent().row() );
-    break;
-
-    case SpectraFileModel::InvalidLevel:
-    break;
-  } // switch( level(index) )
-
-  // XXX a logic check that should be removed!
   for( const WModelIndex &index : selected )
   {
-    std::shared_ptr<SpectraFileHeader> checkheader;
-    if( !index.parent().isValid() )
-    {
-      checkheader = m_fileModel->fileHeader( index.row() );
-    }else checkheader = m_fileModel->fileHeader( index.parent().row() );
-    if( checkheader != header )
-    {
-      passMessage( "Currently cant load samples from multiple files, sorry, will is lazy.", 3 );
-      return std::shared_ptr<SpectraFileHeader>();
-    }
-    
-  }//for( const WModelIndex &index : selected )
+    if( m_fileModel->level( index ) != SpectraFileModel::FileHeaderLevel )
+      continue;
 
-  return header;
+    const shared_ptr<SpectraFileHeader> header = m_fileModel->fileHeader( index.row() );
+    if( header && (std::find( begin(ret), end(ret), header ) == end(ret)) )
+      ret.push_back( header );
+  }//for( loop over selected )
+
+  return ret;
+}//std::vector<std::shared_ptr<SpectraFileHeader>> getSelectedFiles() const
+
+
+std::shared_ptr<SpectraFileHeader> SpecMeasManager::selectedFile() const
+{
+  if( !m_treeView )
+    return nullptr;
+
+  const map<shared_ptr<SpectraFileHeader>,set<int>> files
+                                          = samplesForIndexes( m_treeView->selectedIndexes() );
+
+  return (files.size() == 1) ? files.begin()->first : nullptr;
 }//shared_ptr<SpectraFileHeader> SpecMeasManager::selectedFile() const
 
 
 void SpecMeasManager::unDisplay( SpecUtils::SpectrumType type )
 {
-  m_viewer->setSpectrum( nullptr, {}, type, 0 );
+  m_viewer->setSpectrum( nullptr, {}, type );
   selectionChanged(); // update buttons
 } // void SpecMeasManager::unDisplay( SpecUtils::SpectrumType type );
 
@@ -4171,9 +4720,19 @@ void SpecMeasManager::loadSelected( const SpecUtils::SpectrumType type,
 void SpecMeasManager::loadSelected( const SpecUtils::SpectrumType type,
                                     const bool doPreviousEnergyRangeCheck )
 {
-  std::shared_ptr<SpectraFileHeader> header = selectedFile();
-  std::shared_ptr<SpecMeas> meas = header ? header->parseFile() : nullptr;
-  const set<int> displaySampleNums = selectedSampleNumbers();
+  const map<shared_ptr<SpectraFileHeader>,set<int>> files
+                         = samplesForIndexes( m_treeView ? m_treeView->selectedIndexes() : WModelIndexSet() );
+  const std::shared_ptr<SpectraFileHeader> header = (files.size() == 1) ? files.begin()->first : nullptr;
+  const std::shared_ptr<SpecMeas> meas = header ? header->parseFile() : nullptr;
+  const set<int> displaySampleNums = header ? files.begin()->second : set<int>{};
+
+  // Dont un-load the current spectrum if the selection isnt a single file (the buttons that call
+  //  this function should be disabled in this case anyway); use `unDisplay(...)` to un-load.
+  if( !meas || displaySampleNums.empty() )
+  {
+    passMessage( WString::tr("smm-select-single-file"), WarningWidget::WarningMsgHigh );
+    return;
+  }
 
   WFlags<InterSpec::SetSpectrumOptions> options;
   if( doPreviousEnergyRangeCheck )
@@ -4192,14 +4751,18 @@ void SpecMeasManager::loadSelected( const SpecUtils::SpectrumType type,
 
 void SpecMeasManager::startQuickUpload()
 {
-  auto window = new FileUploadDialog( m_viewer, this );
+  auto window = AuxWindow::make<FileUploadDialog>( m_viewer, this );
   UndoRedoManager *undoRedo = m_viewer->undoRedoManager();
-  
+
   if( undoRedo && undoRedo->canAddUndoRedoNow() )
   {
-    auto closer = wApp->bind( boost::bind(&AuxWindow::hide, window) );
+    // Capture via observing_ptr so undo is a no-op if the dialog was already closed.
     // We wont use a redo step, because this would be a bit weird to redo.
-    undoRedo->addUndoRedoStep( closer, nullptr, "Show file upload dialog" );
+    Wt::Core::observing_ptr<FileUploadDialog> obsWin = window;
+    undoRedo->addUndoRedoStep( [obsWin](){
+      if( obsWin )
+        obsWin->hide();
+    }, nullptr, "Show file upload dialog" );
   }
 }//void startQuickUpload( SpecUtils::SpectrumType type )
 
@@ -4215,10 +4778,8 @@ void SpecMeasManager::finishQuickUpload( Wt::WFileUpload *upload,
     std::shared_ptr<SpecMeas> measurement;
     std::shared_ptr<SpectraFileHeader> header;
     const int result = setFile( display_name, spool_path, header, measurement, SpecUtils::ParserType::Auto );
-    WModelIndexSet selected;
-    WModelIndex index = m_fileModel->index( result, 0 );
-    selected.insert( index );
-    m_treeView->setSelectedIndexes( WModelIndexSet() );
+    if( m_treeView )
+      m_treeView->setSelectedIndexes( WModelIndexSet() );
 
     const bool checkIfPreviouslyOpened = true;
     const bool doPreviousEnergyRangeCheck = true;
@@ -4375,7 +4936,8 @@ void SpecMeasManager::selectDerivedDataChoice( const SpecMeasManager::DerivedDat
 
 
 
-void SpecMeasManager::selectVirtualDetectorChoice( const std::set<std::string> tokeep,
+void SpecMeasManager::selectVirtualDetectorChoice( const std::set<std::string> to_hide,
+                         const bool remove_data,
                          std::shared_ptr<SpectraFileHeader> header,
                          std::shared_ptr<SpecMeas> meas,
                          const SpecUtils::SpectrumType type,
@@ -4392,28 +4954,47 @@ void SpecMeasManager::selectVirtualDetectorChoice( const std::set<std::string> t
     return;
   }//if( !index.isValid() )
   
-  if( !tokeep.empty() )
+  // We either remove the unwanted detectors data, or for the foreground we can keep all the data,
+  //  and just not display the unwanted detectors, so the user can change their mind with the
+  //  "View" -> "Detectors" menu (only the foreground has its own choice of detectors).
+  const bool display_choice_only = (!remove_data && (type == SpecUtils::SpectrumType::Foreground));
+  
+  if( !to_hide.empty() && !display_choice_only )
   {
-    set<string> dets_to_remove;
-    for( const string &name : meas->gamma_detector_names() )
-    {
-      if( SpecUtils::istarts_with(name, "VD") && !tokeep.count(name) )
-        dets_to_remove.insert( name );
-    }
-    
-    meas->remove_detectors_data( dets_to_remove );
+    meas->remove_detectors_data( to_hide );
     
     // Trigger a refresh of row info and selected rows in File Manager
     m_fileModel->removeRows( index.row(), 1 );
     header->setMeasurmentInfo( meas );
     m_fileModel->addRow( header );
     index = m_fileModel->index( header );
-  }//if( !tokeep.empty() )
+  }//if( !to_hide.empty() && !display_choice_only )
   
   const VariantChecksToDo furtherChecks = VariantChecksToDo::None;
   
   displayFile( index.row(), meas, type, checkIfPreviouslyOpened, doPreviousEnergyRangeCheck,
               furtherChecks );
+  
+  // Note: we set the displayed detectors even if `to_hide` is empty, since detectors that are sums
+  //  of others arent displayed by default (see InterSpec::updateGuiForPrimarySpecChange).
+  if( display_choice_only && (m_viewer->measurment(type) == meas) )
+  {
+    vector<string> to_display;
+    for( const string &name : meas->detector_names() )
+    {
+      if( !to_hide.count(name) )
+        to_display.push_back( name );
+    }
+    
+    try
+    {
+      m_viewer->setDetectorsToDisplay( to_display );
+    }catch( std::exception &e )
+    {
+      cerr << "SpecMeasManager::selectVirtualDetectorChoice: failed to set detectors to display: "
+           << e.what() << endl;
+    }
+  }//if( set which detectors to display )
 }//void selectVirtualDetectorChoice(...)
 
 
@@ -4436,7 +5017,7 @@ bool SpecMeasManager::checkForAndPromptUserForDisplayOptions( std::shared_ptr<Sp
   
   bool derivedData = false, energyCal = false;
   if( viewingChecks == VariantChecksToDo::DerivedDataAndMultiEnergyAndMultipleVirtualDets )
-    derivedData = (meas->contains_derived_data() && meas->contains_non_derived_data());
+    derivedData = (SpecMeas::contains_derived_sample_data( *meas ) && meas->contains_non_derived_data());
   
   set<string> cals;
   
@@ -4450,24 +5031,26 @@ bool SpecMeasManager::checkForAndPromptUserForDisplayOptions( std::shared_ptr<Sp
      || (!energyCal && (viewingChecks == VariantChecksToDo::MultiEnergyCalsAndMultiVirtualDets))
      || (viewingChecks == VariantChecksToDo::MultiVirtualDets) )
   {
+    const vector<string> &gamma_dets = meas->gamma_detector_names();
+    
+    // Detectors that SpecUtils found to be sums of other detectors (e.g., RSI "VD3" = VD1 + VD2)
+    const map<string,string> summed_dets = SpecMeas::summed_detectors( *meas );
+    
     vector<string> virtual_detectors;
-    for( const string &name : meas->gamma_detector_names() )
+    for( const string &name : gamma_dets )
     {
       if( SpecUtils::istarts_with( name, "VD" ) )
         virtual_detectors.push_back( name );
     }
     
-    if( virtual_detectors.size() > 1 )
+    if( !summed_dets.empty() || (virtual_detectors.size() > 1) )
     {
-      WString msgtxt = WString::tr("smm-vd-load-msg");
-      if( virtual_detectors.size() > 5 )
-        msgtxt.arg( WString::tr("smm-vd-gt-5dets").arg( static_cast<int>(virtual_detectors.size()) ) );
-      else
-        msgtxt.arg( "" );
+      SimpleDialog *dialog = nullptr;
       
-      SimpleDialog *dialog = new SimpleDialog( WString::tr("smm-vd-load-title"), msgtxt );
-      
-      auto add_button = [this, dialog, header, meas, type, checkIfPreviouslyOpened, doPreviousEnergyRangeCheck]( string btn_txt, const set<string> &dets, size_t max_txt_size ){
+      // Adds a button that uses all detectors, except `to_hide`
+      auto add_button = [this, &dialog, header, meas, type, checkIfPreviouslyOpened, doPreviousEnergyRangeCheck](
+                            string btn_txt, const set<string> &to_hide, const bool remove_data,
+                            size_t max_txt_size, const WidgetUtils::ButtonRole role ){
         if( btn_txt.size() > max_txt_size )
         {
           SpecUtils::utf8_limit_str_size( btn_txt, max_txt_size - 1 );
@@ -4475,31 +5058,111 @@ bool SpecMeasManager::checkForAndPromptUserForDisplayOptions( std::shared_ptr<Sp
         }
         btn_txt = Wt::Utils::htmlEncode( btn_txt );
           
-        WPushButton *button = dialog->addButton( btn_txt );
-        button->clicked().connect( boost::bind( &SpecMeasManager::selectVirtualDetectorChoice, this,
-                                               dets, header, meas, type,
-                                               checkIfPreviouslyOpened, doPreviousEnergyRangeCheck ) );
+        WPushButton *button = dialog->addButton( btn_txt, role );
+        button->clicked().connect( this, [this, to_hide, remove_data, header, meas, type, checkIfPreviouslyOpened, doPreviousEnergyRangeCheck](){
+          selectVirtualDetectorChoice( to_hide, remove_data, header, meas, type, checkIfPreviouslyOpened, doPreviousEnergyRangeCheck );
+        } );
       };//add_button
       
-      add_button( WString::tr("smm-vd-all-btn").toUTF8(), set<string>{}, 6 );
+      const WidgetUtils::ButtonRole neutral = WidgetUtils::ButtonRole::Neutral;
+      
+      if( !summed_dets.empty() )
+      {
+        // Some detectors are sums of others, so using all of them would double-count; we'll offer
+        //  the individual detectors (the default), the sums (in place of their parts), or
+        //  everything.  We only display the choice (keeping all data), so the user can change it in
+        //  the "View" -> "Detectors" menu, which also defaults to not displaying the sums.
+        map<string,set<string>> sum_parts;
+        for( const pair<const string,string> &det_parts : summed_dets )
+        {
+          vector<string> parts;
+          SpecUtils::split( parts, det_parts.second, "+" );
+          for( string &part : parts )
+            SpecUtils::trim( part );
+          sum_parts[det_parts.first].insert( begin(parts), end(parts) );
+        }//for( loop over summed detectors )
+        
+        // For "Sums" we hide the parts of the sums, as well as sums that are part of a larger sum
+        //  (e.g., VD1 = VD3 + VD4, when there is also VD0 = VD2 + VD3 + VD4).
+        set<string> sums, sum_choice_hide;
+        for( const pair<const string,set<string>> &sum_and_parts : sum_parts )
+        {
+          sums.insert( sum_and_parts.first );
+          sum_choice_hide.insert( begin(sum_and_parts.second), end(sum_and_parts.second) );
+          
+          for( const pair<const string,set<string>> &other : sum_parts )
+          {
+            if( (other.first != sum_and_parts.first)
+               && (other.second.size() > sum_and_parts.second.size())
+               && std::includes( begin(other.second), end(other.second),
+                                 begin(sum_and_parts.second), end(sum_and_parts.second) ) )
+            {
+              sum_choice_hide.insert( sum_and_parts.first );
+            }
+          }//for( loop over other sums )
+        }//for( loop over sums )
+        
+        string sums_txt;
+        size_t nlisted = 0;
+        for( const pair<const string,string> &det_parts : summed_dets )
+        {
+          if( ++nlisted > 5 )
+          {
+            sums_txt += "<div>...</div>";
+            break;
+          }
+          sums_txt += "<div style=\"margin-left: 15px;\">" + Wt::Utils::htmlEncode( det_parts.first ) + " = "
+                      + Wt::Utils::htmlEncode( det_parts.second.empty() ? string("?") : det_parts.second ) + "</div>";
+        }//for( loop over summed detectors )
+        
+        dialog = SimpleDialog::make( WString::tr("smm-det-sums-title"),
+                                     WString::tr("smm-det-sums-msg").arg( sums_txt ) );
+        
+        add_button( WString::tr("smm-det-sums-individual-btn").toUTF8(), sums, false, 32, WidgetUtils::ButtonRole::Affirm );
+        add_button( WString::tr("smm-det-sums-sums-btn").toUTF8(), sum_choice_hide, false, 32, neutral );
+        add_button( WString::tr("smm-vd-all-btn").toUTF8(), set<string>{}, false, 32, neutral );
+        
+        return true;
+      }//if( !summed_dets.empty() )
+      
+      WString msgtxt = WString::tr("smm-vd-load-msg");
+      if( virtual_detectors.size() > 5 )
+        msgtxt.arg( WString::tr("smm-vd-gt-5dets").arg( static_cast<int>(virtual_detectors.size()) ) );
+      else
+        msgtxt.arg( "" );
+      
+      dialog = SimpleDialog::make( WString::tr("smm-vd-load-title"), msgtxt );
+      
+      // Returns the virtual detectors not in `tokeep`
+      const auto vds_except = [&virtual_detectors]( const set<string> &tokeep ) -> set<string> {
+        set<string> to_hide;
+        for( const string &name : virtual_detectors )
+        {
+          if( !tokeep.count(name) )
+            to_hide.insert( name );
+        }
+        return to_hide;
+      };//vds_except
+      
+      add_button( WString::tr("smm-vd-all-btn").toUTF8(), set<string>{}, true, 6, neutral );
       
       for( size_t i = 0; (i < 5) && (i < virtual_detectors.size()); ++i )
       {
-        add_button( virtual_detectors[i], set<string>{virtual_detectors[i]}, 6 );
+        add_button( virtual_detectors[i], vds_except({virtual_detectors[i]}), true, 6, neutral );
       }//for( size_t i = 0; (i < 5) && (i < virtual_detectors.size()); ++i )
       
       // If three detectors, let them choose any 1, any 2, or all
       if( virtual_detectors.size() == 3 )
       {
         string btn_txt = virtual_detectors[0] + "+" + virtual_detectors[1];
-        add_button( btn_txt, {virtual_detectors[0], virtual_detectors[1]}, 9 );
+        add_button( btn_txt, vds_except({virtual_detectors[0], virtual_detectors[1]}), true, 9, neutral );
         
         btn_txt = virtual_detectors[1] + "+" + virtual_detectors[2];
-        add_button( btn_txt, {virtual_detectors[1], virtual_detectors[2]}, 9 );
+        add_button( btn_txt, vds_except({virtual_detectors[1], virtual_detectors[2]}), true, 9, neutral );
       }//if( virtual_detectors.size() <= 3 )
       
       return true;
-    }//if( virtual_detectors.size() > 1 )
+    }//if( !summed_dets.empty() || (virtual_detectors.size() > 1) )
   }//if( viewingChecks == VariantChecksToDo::DerivedDataAndMultiEnergyAndMultipleVirtualDets )
   
   
@@ -4509,23 +5172,23 @@ bool SpecMeasManager::checkForAndPromptUserForDisplayOptions( std::shared_ptr<Sp
   
   if( derivedData )
   {
-    SimpleDialog *dialog = new SimpleDialog( WString::tr("smm-derived-window-title"),
+    SimpleDialog *dialog = SimpleDialog::make( WString::tr("smm-derived-window-title"),
                                             WString::tr("smm-derived-window-txt") );
-    WPushButton *button = dialog->addButton( WString::tr("smm-derived-all") );
+    WPushButton *button = dialog->addButton( WString::tr("smm-derived-all"), WidgetUtils::ButtonRole::Affirm );
     
-    button->clicked().connect( boost::bind( &SpecMeasManager::selectDerivedDataChoice, this,
-                                           DerivedDataToKeep::All, header, meas, type,
-                                           checkIfPreviouslyOpened, doPreviousEnergyRangeCheck ) );
-    
-    button = dialog->addButton( WString::tr("smm-derived-raw") );
-    button->clicked().connect( boost::bind( &SpecMeasManager::selectDerivedDataChoice, this,
-                                           DerivedDataToKeep::RawOnly, header, meas, type,
-                                           checkIfPreviouslyOpened, doPreviousEnergyRangeCheck ) );
-    
-    button = dialog->addButton( WString::tr("smm-derived-derived") );
-    button->clicked().connect( boost::bind( &SpecMeasManager::selectDerivedDataChoice, this,
-                                           DerivedDataToKeep::DerivedOnly, header, meas, type,
-                                           checkIfPreviouslyOpened, doPreviousEnergyRangeCheck ) );
+    button->clicked().connect( this, [this, header, meas, type, checkIfPreviouslyOpened, doPreviousEnergyRangeCheck](){
+      selectDerivedDataChoice( DerivedDataToKeep::All, header, meas, type, checkIfPreviouslyOpened, doPreviousEnergyRangeCheck );
+    } );
+
+    button = dialog->addButton( WString::tr("smm-derived-raw"), WidgetUtils::ButtonRole::Neutral );
+    button->clicked().connect( this, [this, header, meas, type, checkIfPreviouslyOpened, doPreviousEnergyRangeCheck](){
+      selectDerivedDataChoice( DerivedDataToKeep::RawOnly, header, meas, type, checkIfPreviouslyOpened, doPreviousEnergyRangeCheck );
+    } );
+
+    button = dialog->addButton( WString::tr("smm-derived-derived"), WidgetUtils::ButtonRole::Neutral );
+    button->clicked().connect( this, [this, header, meas, type, checkIfPreviouslyOpened, doPreviousEnergyRangeCheck](){
+      selectDerivedDataChoice( DerivedDataToKeep::DerivedOnly, header, meas, type, checkIfPreviouslyOpened, doPreviousEnergyRangeCheck );
+    } );
     
     return true;
   }//if( derivedData )
@@ -4542,74 +5205,71 @@ bool SpecMeasManager::checkForAndPromptUserForDisplayOptions( std::shared_ptr<Sp
   
   if( cals.size() > 3 )
   {
-    SimpleDialog *dialog = new SimpleDialog( WString::tr(title_key) );
+    SimpleDialog *dialog = SimpleDialog::make( WString::tr(title_key) );
     
     int ncolwide = (derivedData ? 3 : static_cast<int>(cals.size() + 1));
     if( ncolwide > 4 )
       ncolwide = 4;
   
-    WTable *table = new WTable( dialog->contents() );
-  
-    WText *msg = new WText( WString::tr(msgtxt_key), XHTMLText );
-    //layout->addWidget( msg, 0, 0, 1, ncolwide );
+    WTable *table = dialog->contents()->addNew<WTable>();
+
     WTableCell *cell = table->elementAt( 0, 0 );
-    cell->addWidget( msg );
+    cell->addNew<WText>( WString::tr(msgtxt_key), TextFormat::XHTML );
     cell->setColumnSpan( ncolwide );
-    
-    WPushButton *button = new WPushButton( WString::tr("smm-multiple-binnings-keep-all-btn") );
+
     cell = table->elementAt( 1, 0 );
-    cell->addWidget( button );
-    button->setWidth( WLength(95.0,WLength::Percentage) );
+    WPushButton *button = cell->addNew<WPushButton>( WString::tr("smm-multiple-binnings-keep-all-btn") );
+    button->setWidth( WLength(95.0,WLength::Unit::Percentage) );
   
-    button->clicked().connect( boost::bind( &SimpleDialog::reject, dialog ) );
-    button->clicked().connect( boost::bind( &SpecMeasManager::selectEnergyBinning, this,
-                                           string("Keep All"), header, meas, type,
-                                           checkIfPreviouslyOpened, doPreviousEnergyRangeCheck ) );
-    
+    button->clicked().connect( dialog, [dialog](){ dialog->reject(); } );
+    button->clicked().connect( this, [this, header, meas, type, checkIfPreviouslyOpened, doPreviousEnergyRangeCheck](){
+      selectEnergyBinning( string("Keep All"), header, meas, type, checkIfPreviouslyOpened, doPreviousEnergyRangeCheck );
+    } );
+
     int calnum = 1;
     for( set<string>::const_iterator iter = cals.begin(); iter != cals.end(); ++iter, ++calnum )
     {
       const int row = 1 + (calnum / ncolwide);
       const int col = (calnum % ncolwide);
-      
+
       //Make sure the calbration ID isnt too long
       string label = *iter;
       SpecUtils::utf8_limit_str_size( label, 15 );
-      
-      button = new WPushButton( label );
-      //layout->addWidget( button, row, col );
+
       cell = table->elementAt( row, col );
-      cell->addWidget( button );
-      button->setWidth( WLength(95.0,WLength::Percentage) );
-      
-      button->clicked().connect( boost::bind( &SimpleDialog::reject, dialog ) );
+      button = cell->addNew<WPushButton>( label );
+      button->setWidth( WLength(95.0,WLength::Unit::Percentage) );
+
+      button->clicked().connect( dialog, [dialog](){ dialog->reject(); } );
       //Note, using *iter instead of label below.
-      button->clicked().connect( boost::bind( &SpecMeasManager::selectEnergyBinning, this,
-                                             *iter, header, meas, type,
-                                             checkIfPreviouslyOpened, doPreviousEnergyRangeCheck ) );
+      const string cal_name = *iter;
+      button->clicked().connect( this, [this, cal_name, header, meas, type, checkIfPreviouslyOpened, doPreviousEnergyRangeCheck](){
+        selectEnergyBinning( cal_name, header, meas, type, checkIfPreviouslyOpened, doPreviousEnergyRangeCheck );
+      } );
     }//for( loop over calibrations )
   }else  //if( cals.size() > 3 )
   {
-    SimpleDialog *dialog = new SimpleDialog( WString::tr(title_key) );
-    
-    WText *msg = new WText( WString::tr(msgtxt_key), XHTMLText, dialog->contents() );
+    SimpleDialog *dialog = SimpleDialog::make( WString::tr(title_key) );
+
+    WText *msg = dialog->contents()->addNew<WText>( WString::tr(msgtxt_key), TextFormat::XHTML );
     msg->addStyleClass( "content" );
-    
-    WPushButton *button = dialog->addButton( WString::tr("smm-multiple-binnings-keep-all-btn") );
-    button->clicked().connect( boost::bind( &SpecMeasManager::selectEnergyBinning, this,
-                                           string("Keep All"), header, meas, type,
-                                           checkIfPreviouslyOpened, doPreviousEnergyRangeCheck ) );
-    
+
+    WPushButton *button = dialog->addButton( WString::tr("smm-multiple-binnings-keep-all-btn"), WidgetUtils::ButtonRole::Affirm );
+    button->clicked().connect( this, [this, header, meas, type, checkIfPreviouslyOpened, doPreviousEnergyRangeCheck](){
+      selectEnergyBinning( string("Keep All"), header, meas, type, checkIfPreviouslyOpened, doPreviousEnergyRangeCheck );
+    } );
+
     for( set<string>::const_iterator iter = cals.begin(); iter != cals.end(); ++iter )
     {
       //Make sure the calbration ID isnt too long
       string label = *iter;
       SpecUtils::utf8_limit_str_size( label, 15 );
-      
-      button = dialog->addButton( label );
-      button->clicked().connect( boost::bind( &SpecMeasManager::selectEnergyBinning, this,
-                                             *iter, header, meas, type,
-                                             checkIfPreviouslyOpened, doPreviousEnergyRangeCheck ) );
+
+      button = dialog->addButton( label, WidgetUtils::ButtonRole::Neutral );
+      const string cal_name = *iter;
+      button->clicked().connect( this, [this, cal_name, header, meas, type, checkIfPreviouslyOpened, doPreviousEnergyRangeCheck](){
+        selectEnergyBinning( cal_name, header, meas, type, checkIfPreviouslyOpened, doPreviousEnergyRangeCheck );
+      } );
     }//for( loop over calibrations )
   }// if( cals.size() > 3 ) / else
   
@@ -4669,6 +5329,10 @@ void SpecMeasManager::displayFile( int row,
 
   WModelIndex index = m_fileModel->index( row, 0, WModelIndex() );
   
+  // Set to None if we switch to a copy of the file that is already open, since that copy has
+  //  already been through these checks (and its variants are what the user chose to keep).
+  VariantChecksToDo checksToDo = viewingChecks;
+  
   if( checkIfPreviouslyOpened && wApp )
   {
     //Lets check to see if the user has loaded this same spectrum in this same
@@ -4680,29 +5344,51 @@ void SpecMeasManager::displayFile( int row,
     {
       std::shared_ptr<SpectraFileHeader> oldheader
                                           = m_fileModel->fileHeader( testrow );
-      if( oldheader != header
-          && oldheader->m_uuid == header->m_uuid
+      if( oldheader && (oldheader != header)
+          && !header->m_uuid.empty()
+          && (oldheader->m_uuid == header->m_uuid)
           && oldheader->m_fileDbEntry
           && !oldheader->m_fileDbEntry->userHasModified )
       {
+        // If the old copy cant be read back (e.g., from its temporary file), we'll just use the
+        //  just-opened copy.
+        std::shared_ptr<SpecMeas> oldmeas;
+        try
+        {
+          oldmeas = oldheader->parseFile();
+        }catch( std::exception &e )
+        {
+          cerr << "SpecMeasManager::displayFile: failed to read previously opened copy: "
+               << e.what() << endl;
+        }
+        
+        if( !oldmeas )
+          continue;
+        
         cerr << "We found a copy of this file in memmorry that hasnt been "
              << "modified, switching to that" << endl;
+        // The just-opened copy hasnt been displayed, so we can just drop it, and from here on
+        //  use the old header, and its SpecMeas, for everything (including any background
+        //  loaded from the file below), so that whatever we display is in the model.
+        removeFromSpectrumInfoCache( measement_ptr, false );
         m_fileModel->removeRows( row, 1 );
-        row = testrow;
-        index = m_fileModel->index( row, 0, WModelIndex() );
-        measement_ptr = header->parseFile();
+        header = oldheader;
+        measement_ptr = oldmeas;
+        index = m_fileModel->index( header );
+        row = index.row();
         checkIfPreviouslyOpened = false;
+        checksToDo = VariantChecksToDo::None;
         break;
       }
     }//for( int row = 0; row < m_model->rowCount(); ++row )
   }//if( header && checkIfPreviouslyOpened )
   
   
-  if( viewingChecks != VariantChecksToDo::None )
+  if( checksToDo != VariantChecksToDo::None )
   {
     if( checkForAndPromptUserForDisplayOptions( header, measement_ptr,
                                 type, checkIfPreviouslyOpened,
-                                doPreviousEnergyRangeCheck, viewingChecks ) )
+                                doPreviousEnergyRangeCheck, checksToDo ) )
     {
       return;
     }
@@ -4752,37 +5438,39 @@ void SpecMeasManager::displayFile( int row,
               
             case SpecUtils::SourceType::Foreground:
             {
-              ++numForeground;
-              childrow = static_cast<int>( i );
-              const vector<shared_ptr<const SpecUtils::Measurement>> fores
+              // Show the first foreground sample (in preference to an earlier Unknown one)
+              if( !numForeground )
+              {
+                childrow = static_cast<int>( i );
+                const vector<shared_ptr<const SpecUtils::Measurement>> fores
                                       = measement_ptr->sample_measurements(spechead.sample_number);
-              assert( !fores.empty() );
-              for( const shared_ptr<const SpecUtils::Measurement> &f : fores )
-                foreground_start_time = std::max( foreground_start_time, f->start_time() );
-              
-              //i = header->m_samples.size();  //first foreground, terminate loop
+                assert( !fores.empty() );
+                for( const shared_ptr<const SpecUtils::Measurement> &f : fores )
+                  foreground_start_time = std::max( foreground_start_time, f->start_time() );
+              }//if( first foreground sample )
+
+              ++numForeground;
               break;
             }//case SpecUtils::SourceType::Foreground:
-              
+
             case SpecUtils::SourceType::Background:
             {
+              // We keep looping, so `numbackground` counts all background samples - one is only
+              //  loaded along with the foreground if it is unambiguous.
               ++numbackground;
               backrow = static_cast<int>( i );
-              
+
               if( old_back )
               {
                 back_start_time = SpecUtils::time_point_t{};
-                
+
                 const vector<shared_ptr<const SpecUtils::Measurement>> backs
                                       = measement_ptr->sample_measurements(spechead.sample_number);
                 assert( !backs.empty() );
                 for( const shared_ptr<const SpecUtils::Measurement> &b : backs )
                   back_start_time = std::max( back_start_time, b->start_time() );
               }//if( numForeground )
-                
-              if( numForeground )
-                i = header->m_samples.size();  //We have foreground and background, terminate loop
-              
+
               break;
             }//case SpecUtils::SourceType::Background:
             
@@ -4861,7 +5549,7 @@ void SpecMeasManager::displayFile( int row,
 
       if( passthrough )
       {
-        const bool hasDerived = measement_ptr ? measement_ptr->contains_derived_data() : false;
+        const bool hasDerived = measement_ptr ? SpecMeas::contains_derived_sample_data( *measement_ptr ) : false;
         const bool hasNonDerived = measement_ptr ? measement_ptr->contains_non_derived_data() : true;
         
         int nspectra_header = static_cast<int>( header->m_samples.size() );
@@ -4909,33 +5597,95 @@ void SpecMeasManager::displayFile( int row,
 
     case SpecUtils::SpectrumType::Background:
     {
-      int nspectra_header = static_cast<int>( header->m_samples.size() );
+      const int nspectra_header = static_cast<int>( header->m_samples.size() );
 
       if( nspectra_header > 1 )
       {
-        bool foundBackground = false;
+        // If the file being loaded as the background is a *different* file from the
+        //  currently displayed foreground, prefer this file's Foreground record.  A common
+        //  workflow is to take a representative background as a foreground-style measurement
+        //  in its own file - in that file the tagged "Background" record is often an
+        //  irrelevant factory/internal background while the "Foreground" record is the
+        //  measurement the user actually wants treated as background.  If the file being
+        //  loaded is the same file as the current foreground, keep the original behavior
+        //  of preferring the file's Background record.
+        const std::shared_ptr<SpecMeas> fore_meas
+                            = m_viewer->measurment( SpecUtils::SpectrumType::Foreground );
+        const bool different_file = ( !fore_meas || (fore_meas != measement_ptr) );
+
+        int foreRow = -1, backRow = -1, unknownRow = -1;
         for( int sample = 0; sample < nspectra_header; ++sample )
         {
           const SpectraHeader &spectra = header->m_samples[sample];
-          foundBackground = (spectra.spectra_type == SpecUtils::SourceType::Background);
-          if( foundBackground )
+          switch( spectra.spectra_type )
           {
-            warningmsgLevel = max( WarningWidget::WarningMsgLow, warningmsgLevel );
-            warningmsg << WString::tr("smm-multi-spectra-using-back").toUTF8();
-            selected.clear();
-            selected.insert( index.child(sample,0) );
-            break;
-          }//if( foundBackground )
-        } // for( int sample = 0; sample < nsamples; ++sample )
+            case SpecUtils::SourceType::Foreground:
+              if( foreRow < 0 )
+                foreRow = sample;
+              break;
 
-        if( !foundBackground )
+            case SpecUtils::SourceType::Background:
+              if( backRow < 0 )
+                backRow = sample;
+              break;
+
+            case SpecUtils::SourceType::Unknown:
+              if( unknownRow < 0 )
+                unknownRow = sample;
+              break;
+
+            case SpecUtils::SourceType::IntrinsicActivity:
+            case SpecUtils::SourceType::Calibration:
+              // never auto-pick these for the background slot
+              break;
+          }//switch( spectra.spectra_type )
+        }//for( int sample = 0; sample < nspectra_header; ++sample )
+
+        // Pick the record:
+        //  Same file as foreground (unchanged):  Background -> (fallback to first sample)
+        //  Different file (new):                 Foreground -> Unknown -> Background
+        //                                        -> (fallback to first sample)
+        int chosenRow = -1;
+        const char *warning_key = nullptr;
+
+        if( different_file )
         {
-          warningmsgLevel = max(WarningWidget::WarningMsgHigh, warningmsgLevel );
+          if( foreRow >= 0 )
+          {
+            chosenRow = foreRow;
+            warning_key = "smm-multi-spectra-using-fore-as-back";
+          }else if( unknownRow >= 0 )
+          {
+            chosenRow = unknownRow;
+            warning_key = "smm-multi-spectra-using-first";
+          }else if( backRow >= 0 )
+          {
+            chosenRow = backRow;
+            warning_key = "smm-multi-spectra-using-back";
+          }
+        }else if( backRow >= 0 )
+        {
+          chosenRow = backRow;
+          warning_key = "smm-multi-spectra-using-back";
+        }//if( different_file ) / else
+
+        if( chosenRow >= 0 )
+        {
+          warningmsgLevel = max( WarningWidget::WarningMsgLow, warningmsgLevel );
+          WString msg = WString::tr( warning_key );
+          if( strcmp( warning_key, "smm-multi-spectra-using-first" ) == 0 )
+            msg.arg( nspectra_header );
+          warningmsg << msg.toUTF8();
+          selected.clear();
+          selected.insert( index.child(chosenRow,0) );
+        }else
+        {
+          warningmsgLevel = max( WarningWidget::WarningMsgHigh, warningmsgLevel );
           warningmsg << WString::tr("smm-multi-spectra-using-first").arg(nspectra_header).toUTF8();
           selected.clear();
           selected.insert( index.child(0,0) );
-        }//if( !foundBackground )
-      } // if( !passthrough && (nsamples > 1) )
+        }//if( chosenRow >= 0 ) / else
+      } // if( nspectra_header > 1 )
       break;
     } // case SpecUtils::SpectrumType::Background:
   } // switch( type )
@@ -4966,12 +5716,26 @@ void SpecMeasManager::displayFile( int row,
     background_sample_numbers.clear();
   }//if( selected.empty() )
   
-  m_treeView->setSelectedIndexes( selected );
+  // Show what we're loading as selected in the Spectrum Manager (only for the user; nothing below
+  //  depends on the tables selection).
+  if( m_treeView )
+    m_treeView->setSelectedIndexes( selected );
 
   if( warningmsg.str().size() )
     passMessage( warningmsg.str(), warningmsgLevel );
   
-  loadSelected( type, doPreviousEnergyRangeCheck );
+  const set<int> sample_numbers = samplesForIndexes( selected )[header];
+  
+  WFlags<InterSpec::SetSpectrumOptions> options;
+  if( doPreviousEnergyRangeCheck )
+  {
+    options |= InterSpec::SetSpectrumOptions::CheckToPreservePreviousEnergyCal;
+    options |= InterSpec::SetSpectrumOptions::CheckForRiidResults;
+  }
+  
+  m_viewer->setSpectrum( measement_ptr, sample_numbers, type, options );
+  addToTempSpectrumInfoCache( measement_ptr );
+  selectionChanged(); // update buttons
 
 //if 'old_meas' is the last reference to the SpecMeas object, lets go ahead
 //  and try to save it to disk for later access
@@ -5018,11 +5782,17 @@ void SpecMeasManager::displayFile( int row,
   WApplication *app = wApp;
   if( checkIfPreviouslyOpened && !!header && app )
   {
-    boost::function<void(void)> worker = app->bind(
-                      boost::bind( &SpecMeasManager::checkIfPreviouslyOpened,
-                                   this, app->sessionId(), header, type, m_destructMutex, m_destructed ) );
-//    WServer::instance()->post( app->sessionId(), worker );
-    WServer::instance()->ioService().boost::asio::io_service::post( worker );
+    // Capture the destruction sentinels by value, so they can be checked after `this` is gone.
+    const std::string sessionId = app->sessionId();
+    WServer::instance()->post( sessionId, [this, sessionId, header, type,
+                                           mutex = m_destructMutex, destructed = m_destructed](){
+      {// This runs in the session, so `this` cant be destructed after this check
+        std::lock_guard<std::mutex> lock( *mutex );
+        if( *destructed )
+          return;
+      }
+      this->checkIfPreviouslyOpened( sessionId, header, type, mutex, destructed );
+    } );
   }//if( checkIfPreviouslyOpened )
 #endif //#if( USE_DB_TO_STORE_SPECTRA )
 }//void displayFile(...)
@@ -5035,35 +5805,85 @@ void SpecMeasManager::setDisplayedToSelected()
 
 
 
+void SpecMeasManager::removeFile( const std::shared_ptr<SpectraFileHeader> &header,
+                                  const bool undisplay )
+{
+  const WModelIndex index = m_fileModel->index( header );
+  if( !index.isValid() )
+    return;
+
+#if( USE_DB_TO_STORE_SPECTRA )
+  // If the file is part of a saved state, "Store"-ing that state now drops it.
+  m_viewer->stateFileRemoved( header );
+#endif
+
+  const std::shared_ptr<SpecMeas> meas = header->measurementIfInMemory();
+  if( meas )
+  {
+    if( undisplay )
+    {
+      for( const SpecUtils::SpectrumType type : { SpecUtils::SpectrumType::Foreground,
+                                                  SpecUtils::SpectrumType::Background,
+                                                  SpecUtils::SpectrumType::SecondForeground } )
+      {
+        if( meas == m_viewer->measurment(type) )
+          unDisplay( type );
+      }
+    }//if( undisplay )
+
+    removeFromSpectrumInfoCache( meas, false );
+  }//if( meas )
+
+  // So the SpecMeas wont be written to a temporary file, if/when it is destructed
+  if( header->m_aboutToBeDeletedConnection.isConnected() )
+    header->m_aboutToBeDeletedConnection.disconnect();
+
+  // Undisplaying above may have changed things, so we'll get the row again
+  const WModelIndex current_index = m_fileModel->index( header );
+  if( current_index.isValid() )
+    m_fileModel->removeRows( current_index.row(), 1 );
+}//void removeFile(...)
+
+
+void SpecMeasManager::displayInPlaceOf( const std::shared_ptr<SpecMeas> &replaced,
+                                        const std::shared_ptr<SpecMeas> &replacement )
+{
+  if( !replaced || !replacement || (replaced == replacement) )
+    return;
+
+  WFlags<InterSpec::SetSpectrumOptions> options;
+  options |= InterSpec::SetSpectrumOptions::SkipParseWarnings;
+#if( USE_REMOTE_RID )
+  options |= InterSpec::SetSpectrumOptions::SkipExternalRid;
+#endif
+
+  for( const SpecUtils::SpectrumType type : { SpecUtils::SpectrumType::Foreground,
+                                              SpecUtils::SpectrumType::Background,
+                                              SpecUtils::SpectrumType::SecondForeground } )
+  {
+    if( m_viewer->measurment(type) != replaced )
+      continue;
+
+    set<int> samples = m_viewer->displayedSamples( type );
+    const set<int> &available = replacement->sample_numbers();
+    const bool haveAllSamples = std::all_of( begin(samples), end(samples),
+                                    [&available]( const int sample ){ return (available.count( sample ) > 0); } );
+    if( !haveAllSamples )
+      samples.clear();
+
+    m_viewer->setSpectrum( replacement, samples, type, options );
+  }//for( loop over spectrum types )
+}//void displayInPlaceOf(...)
+
+
 void SpecMeasManager::removeSpecMeas( std::shared_ptr<const SpecMeas> meas, const bool undisplay )
 {
-  for( int row = 0; row < m_fileModel->rowCount(); ++row )
-  {
-    std::shared_ptr<SpectraFileHeader> header = m_fileModel->fileHeader( row );
-    if( header->measurementIfInMemory() == meas )
-    {
-      std::shared_ptr<SpecMeas> meas = header->measurementIfInMemory();
-      
-      if( undisplay )
-      {
-        //also unassign if it was assigned to foreground/2ndf/background
-        if( meas == m_viewer->measurment(SpecUtils::SpectrumType::Foreground) )
-          unDisplay(SpecUtils::SpectrumType::Foreground);
-        if( meas== m_viewer->measurment(SpecUtils::SpectrumType::SecondForeground) )
-          unDisplay(SpecUtils::SpectrumType::SecondForeground);
-        if( meas == m_viewer->measurment(SpecUtils::SpectrumType::Background) )
-          unDisplay(SpecUtils::SpectrumType::Background);
-      }//if( undisplay )
-      
-      if( header->m_aboutToBeDeletedConnection.connected() )
-        header->m_aboutToBeDeletedConnection.disconnect();
-      
-      //This seems to cause problems, so taking this out for now
-      //removeFromSpectrumInfoCache( meas, false );
-      m_fileModel->removeRows( row, 1 );
-      return;
-    }// header->dbEntry()==remove
-  }//for( int row = 0 row < m_fileModel->rowCount(); ++row )
+  if( !meas )
+    return;
+
+  const WModelIndex index = m_fileModel->index( meas );
+  if( index.isValid() )
+    removeFile( m_fileModel->fileHeader( index.row() ), undisplay );
 }//void removeSpecMeas( std::shared_ptr<const SpecMeas> meas )
 
 
@@ -5071,83 +5891,35 @@ void SpecMeasManager::removeSpecMeas( std::shared_ptr<const SpecMeas> meas, cons
 // Used to unassign and unload spectrums just deleted from the Spectrum Manager
 void SpecMeasManager::removeSpecMeas(Dbo::ptr<UserFileInDb> remove )
 {
-  //Goes through each loaded state and checks if it's the same one as
-  //the removed UserFileInDb
+  // Collect the matching files first, since removing them changes the rows
+  vector<shared_ptr<SpectraFileHeader>> to_remove;
   for( int row = 0; row < m_fileModel->rowCount(); ++row )
   {
-    std::shared_ptr<SpectraFileHeader>  header = m_fileModel->fileHeader( row );
-    if (header->dbEntry()==remove) {
-      std::shared_ptr<SpecMeas> meas = header->measurementIfInMemory();
-
-      
-      //also unassign if it was assigned to foreground/2ndf/background
-      if (meas==m_viewer->measurment(SpecUtils::SpectrumType::Foreground))
-        unDisplay(SpecUtils::SpectrumType::Foreground);
-
-      if (meas==m_viewer->measurment(SpecUtils::SpectrumType::SecondForeground))
-        unDisplay(SpecUtils::SpectrumType::SecondForeground);
-      
-      if (meas==m_viewer->measurment(SpecUtils::SpectrumType::Background))
-        unDisplay(SpecUtils::SpectrumType::Background);
-        
-        //This seems to cause problems, so taking this out for now
-        //removeFromSpectrumInfoCache( meas, false );
-      m_fileModel->removeRows( row, 1 );
-    }// header->dbEntry()==remove
+    const shared_ptr<SpectraFileHeader> header = m_fileModel->fileHeader( row );
+    if( header && (header->dbEntry() == remove) )
+      to_remove.push_back( header );
   }//for( int row = 0 row < m_fileModel->rowCount(); ++row )
-} // void SpecMeasManager::removeSelected()
+  
+  for( const shared_ptr<SpectraFileHeader> &header : to_remove )
+    removeFile( header, true );
+} // void SpecMeasManager::removeSpecMeas( Dbo::ptr<UserFileInDb> remove )
 #endif //#if( USE_DB_TO_STORE_SPECTRA )
 
 
-/**
- Now supports removing multiple selected spectra
-**/
 void SpecMeasManager::removeSelected()
 {
-    const WModelIndexSet selected = m_treeView->selectedIndexes();
-    WModelIndexSet selectedFiles;
-        
-    for( const WModelIndex &index : selected )
-    {
-        const SpectraFileModel::Level indexLevel = m_fileModel->level(index);
-        if( indexLevel == SpectraFileModel::FileHeaderLevel )
-            selectedFiles.insert( index );
-    } //for( const WModelIndex &index : selected )
-    
-    if( selectedFiles.size() < 1 )
-    {
-        cerr << "SpecMeasManager::removeSelected()\n\tThere are " << selectedFiles.size()
-        << " selected files" << endl;
-        return;
-    } // if( selectedFiles.size() != 1 )
+  // Only files whose file-row is selected are removed (the "Unload" button is only shown then)
+  const vector<shared_ptr<SpectraFileHeader>> selectedHeaders = getSelectedFiles();
+  if( selectedHeaders.empty() )
+    return;
 
-    std::vector<std::shared_ptr<SpectraFileHeader> >  selectedHeaders = getSelectedFiles();
-    
-    for( vector<std::shared_ptr<SpectraFileHeader> > ::iterator iter = selectedHeaders.begin(); iter!=selectedHeaders.end();iter++)
-    {
-        if( *iter )
-        {
-            std::shared_ptr<SpecMeas> meas = (*iter)->measurementIfInMemory();
-            removeFromSpectrumInfoCache( meas, false );
-            
-            //also unassign if it was assigned to foreground/2ndf/background
-            if (meas==m_viewer->measurment(SpecUtils::SpectrumType::Foreground))
-                unDisplay(SpecUtils::SpectrumType::Foreground);
-            
-            if (meas==m_viewer->measurment(SpecUtils::SpectrumType::SecondForeground))
-                unDisplay(SpecUtils::SpectrumType::SecondForeground);
-            
-            if (meas==m_viewer->measurment(SpecUtils::SpectrumType::Background))
-                unDisplay(SpecUtils::SpectrumType::Background);
-        } // if( selectedHeader )
-    } //for( vector<std::shared_ptr<SpectraFileHeader> > ::iterator iter = selectedHeaders.begin(); iter!=selectedHeaders.end();iter++)
- 
+  if( m_treeView )
     m_treeView->setSelectedIndexes( WModelIndexSet() );
-    for( WModelIndexSet::reverse_iterator saveiter = selectedFiles.rbegin(); saveiter != selectedFiles.rend(); ++saveiter )
-    {
-        cout<<saveiter->row()<<endl;
-        m_fileModel->removeRows( saveiter->row(), 1 );
-    } //for( WModelIndexSet::reverse_iterator saveiter = selectedFiles.rbegin(); saveiter != selectedFiles.rend(); ++saveiter )
+
+  for( const shared_ptr<SpectraFileHeader> &header : selectedHeaders )
+    removeFile( header, true );
+
+  selectionChanged(); // update buttons
 } // void SpecMeasManager::removeSelected()
 
 
@@ -5166,7 +5938,7 @@ void SpecMeasManager::removeAllFiles()
 
 std::shared_ptr<SpecMeas> SpecMeasManager::selectedToSpecMeas() const
 {
-  const WModelIndexSet selected = m_treeView->selectedIndexes();
+  const WModelIndexSet selected = m_treeView ? m_treeView->selectedIndexes() : WModelIndexSet();
 
   if( selected.empty() )
     throw runtime_error( "No files or samples are selected" );
@@ -5176,34 +5948,10 @@ std::shared_ptr<SpecMeas> SpecMeasManager::selectedToSpecMeas() const
   // Note that currently the Spectrum Manager only shows records at the "sample" level, and
   //  not the {sample,detector} level.
   map<std::shared_ptr<const SpecMeas>,set<int>> files_involved;
-  for( const WModelIndex &index : selected )
+  for( const pair<const shared_ptr<SpectraFileHeader>,set<int>> &header_samples : samplesForIndexes( selected ) )
   {
-    const SpectraFileModel::Level index_level = m_fileModel->level(index);
-    
-    shared_ptr<SpectraFileHeader> header;
-    switch( index_level )
-    {
-      case SpectraFileModel::FileHeaderLevel:
-        header = m_fileModel->fileHeader( index.row() );
-        break;
-        
-      case SpectraFileModel::SampleLevel:
-        header = m_fileModel->fileHeader( index.parent().row() );
-        break;
-        
-      case SpectraFileModel::InvalidLevel:
-        break;
-    }//switch( index_level )
-    
-    if( !header )
-    {
-#if( PERFORM_DEVELOPER_CHECKS )
-      const string msg = "Failed to get header for row " + std::to_string( index.row() );
-      log_developer_error( __func__, msg.c_str() );
-#endif
-      continue;
-    }//if( !header )
-    
+    const shared_ptr<SpectraFileHeader> &header = header_samples.first;
+    const set<int> &samples = header_samples.second;
     
     const shared_ptr<const SpecMeas> file = header->parseFile();
     if( !file )
@@ -5215,42 +5963,16 @@ std::shared_ptr<SpecMeas> SpecMeasManager::selectedToSpecMeas() const
       continue;
     }//if( !file )
     
-    
-    switch( index_level )
-    {
-      case SpectraFileModel::FileHeaderLevel:
-      {
-        set<int> &samples = files_involved[file];
-        samples = file->sample_numbers();
-        
-        break;
-      }//case SpectraFileModel::FileHeaderLevel
-        
-      
-      case SpectraFileModel::SampleLevel:
-      {
-        assert( index.row() >= 0 );
-        if( index.row() < 0 )
-          continue;
-        
-        const size_t row = static_cast<size_t>( index.row() );
-        
-        assert( row < header->m_samples.size() );
-        if( row >= header->m_samples.size() )
-          continue;
-        
-        set<int> &samples = files_involved[file];
-        samples.insert( header->m_samples[row].sample_number );
-        break;
-      }//case SpectraFileModel::SampleLevel:
-        
-      case SpectraFileModel::InvalidLevel:
-        break;
-    }//switch( indexLevel )
-  }//for( const WModelIndex &index : selected )
+    if( !samples.empty() )
+      files_involved[file] = samples;
+  }//for( loop over selected files )
   
   if( files_involved.empty() )
     throw runtime_error( "[logic error] Unable to determine contents to use." );
+  
+  // Make sure changes in the open analysis tools are in the foreground file, so they come along.
+  if( m_viewer )
+    m_viewer->syncToolStatesToForegroundSpecMeas();
   
   const string current_time = WDateTime::currentDateTime().toString("yyyyMMdd hh:mm:ss").toUTF8();
   
@@ -5266,6 +5988,8 @@ std::shared_ptr<SpecMeas> SpecMeasManager::selectedToSpecMeas() const
     shared_ptr<SpecMeas> newspec = make_shared<SpecMeas>();
     newspec->uniqueCopyContents( *parent_file );
     newspec->set_uuid( "" );
+    // Note: `uniqueCopyContents` does not copy the database state connection, so the copy wont
+    //  refer to the parent files states in the database.
     
     if( samples_to_use == parent_file->sample_numbers() )
       return newspec;
@@ -5287,12 +6011,8 @@ std::shared_ptr<SpecMeas> SpecMeasManager::selectedToSpecMeas() const
     if( !parent_file->filename().empty() )
       newspec->set_filename( "Subset " + current_time + " " + parent_file->filename() );
     
+    // Removes peaks, tool states, etc. for sample numbers that werent all kept.
     newspec->cleanup_orphaned_info();
-    newspec->setShieldingSourceModel( nullptr );
-#if( USE_REL_ACT_TOOL )
-    newspec->setRelActManualGuiState( nullptr );
-    newspec->setRelActAutoGuiState( nullptr );
-#endif
     newspec->displayedSpectrumChangedCallback( SpecUtils::SpectrumType::Foreground, newspec, {}, {} );
     
     return newspec;
@@ -5302,7 +6022,7 @@ std::shared_ptr<SpecMeas> SpecMeasManager::selectedToSpecMeas() const
   // If we are here, we are combining multiple file.
   //  We could probably to a little better preserving the detection system level "meta-info", but
   //  for the moment it isnt clear what the best thing to do is, in general.
-  //  Also, we arent preserving any peaks, which maybe we could do.
+  //  Peaks and tool states for sample numbers whose records are all kept, are preserved.
   shared_ptr<SpecMeas> newspec = make_shared<SpecMeas>();
   
   
@@ -5311,6 +6031,16 @@ std::shared_ptr<SpecMeas> SpecMeasManager::selectedToSpecMeas() const
   //  after cleanup, and its sample numbers who peaks belong to)
   map<set<shared_ptr<SpecUtils::Measurement>>,
       shared_ptr<deque<shared_ptr<const PeakDef>>> > peaks_to_keep;
+  
+  // Similarly for tool states, most recently used first, for each tool.
+  typedef pair<set<shared_ptr<SpecUtils::Measurement>>,SampleKeyedToolStates::DocPtr> MeasToToolState;
+  const size_t num_tool_types = static_cast<size_t>( SpecMeas::ToolState::NumToolStates );
+  array<vector<MeasToToolState>,num_tool_types> tool_states_to_keep;
+
+  // For each tool: how many files have states, and the most recently used state of a file if it
+  //  wasnt for samples that are all kept - samples without a state of their own inherit it.
+  array<size_t,num_tool_types> num_files_with_states{};
+  array<SampleKeyedToolStates::DocPtr,num_tool_types> inherited_state{};
   
   // We'll try to preserve some of the file-level meta information, if it makes sense.
   //  Although using set<string> like below will re-order things, which maybe isnt what we want.
@@ -5358,30 +6088,51 @@ std::shared_ptr<SpecMeas> SpecMeasManager::selectedToSpecMeas() const
     }//for( const int sample : samples )
     
     
+    // The new Measurements for the given sample numbers of `meas`, or empty if not all of them were kept.
+    const auto new_meas_for_samples = [&meas, &old_to_new_meas]( const set<int> &orig_samples )
+                                                  -> set<shared_ptr<SpecUtils::Measurement>> {
+      set<shared_ptr<SpecUtils::Measurement>> new_meas_set;
+      for( const int sample : orig_samples )
+      {
+        for( const auto m : meas->sample_measurements(sample) )
+        {
+          const auto pos = old_to_new_meas.find( m );
+          if( pos == end(old_to_new_meas) )
+            return {};
+          new_meas_set.insert( pos->second );
+        }//for( const auto m : meas->sample_measurements(sample) )
+      }//for( const int sample : orig_samples )
+      return new_meas_set;
+    };//new_meas_for_samples lambda
+    
+    // Tool states saved for sample numbers that are all kept.
+    for( size_t type = 0; type < tool_states_to_keep.size(); ++type )
+    {
+      const vector<SampleKeyedToolStates::Entry> entries
+                       = meas->toolStates( static_cast<SpecMeas::ToolState>(type) ).entries();
+      for( size_t i = 0; i < entries.size(); ++i )
+      {
+        const SampleKeyedToolStates::Entry &entry = entries[i];
+        const set<shared_ptr<SpecUtils::Measurement>> new_meas_set = new_meas_for_samples( entry.samples );
+        const bool keep = (!entry.samples.empty() && !new_meas_set.empty());
+        if( keep )
+          tool_states_to_keep[type].emplace_back( new_meas_set, entry.doc );
+        else if( i == 0 )
+          inherited_state[type] = entry.doc;
+      }//for( size_t i = 0; i < entries.size(); ++i )
+      
+      if( !entries.empty() )
+        num_files_with_states[type] += 1;
+    }//for( loop over tool types )
+    
     for( const set<int> &peakssamples : meas->sampleNumsWithPeaks() )
     {
       shared_ptr<const deque<shared_ptr<const PeakDef>>> peaks = meas->peaks(peakssamples);
       if( !peaks || peaks->empty() )
         continue;
       
-      bool will_keep_all_meas = true;
-      set<shared_ptr<SpecUtils::Measurement>> new_meas_set;
-      
-      for( const int sample : peakssamples )
-      {
-        for( const auto m : meas->sample_measurements(sample) )
-        {
-          if( old_to_new_meas.count(m) )
-          {
-            new_meas_set.insert( old_to_new_meas[m] );
-          }else
-          {
-            will_keep_all_meas = false;
-          }
-        }//for( const auto m : meas->sample_measurements(sample) )
-      }//for( const int sample : peakssamples )
-      
-      if( !will_keep_all_meas )
+      const set<shared_ptr<SpecUtils::Measurement>> new_meas_set = new_meas_for_samples( peakssamples );
+      if( new_meas_set.empty() )
         continue;
       
       
@@ -5479,6 +6230,27 @@ std::shared_ptr<SpecMeas> SpecMeasManager::selectedToSpecMeas() const
       newspec->setPeaks( *peaks, sample_nums );
   }//for( auto meas_to_peaks : peaks_to_keep )
   
+  // Set the tool states least-recently used first, so the most recently used ends up first.
+  for( size_t type = 0; type < tool_states_to_keep.size(); ++type )
+  {
+    SampleKeyedToolStates states;
+    const vector<MeasToToolState> &to_keep = tool_states_to_keep[type];
+    for( auto iter = to_keep.rbegin(); iter != to_keep.rend(); ++iter )
+    {
+      set<int> sample_nums;
+      for( const shared_ptr<SpecUtils::Measurement> &m : iter->first )
+        sample_nums.insert( m->sample_number() );
+      states.set( sample_nums, iter->second );
+    }//for( loop over states to keep )
+    
+    // If only one of the files had states, its samples without a state of their own still inherit
+    //  its most recently used state.  (With several files, there is no "most recently used".)
+    if( (num_files_with_states[type] == 1) && inherited_state[type] )
+      states.set( set<int>{}, inherited_state[type] );
+    
+    if( !states.empty() )
+      newspec->setToolStates( static_cast<SpecMeas::ToolState>(type), states );
+  }//for( loop over tool types )
   
   return newspec;
 }//std::shared_ptr<SpecMeas> SpecMeasManager::selectedToSpecMeas()
@@ -5499,11 +6271,15 @@ void SpecMeasManager::newFileFromSelection()
       m_treeView->setSelectedIndexes( selected );
       selectionChanged();
       
-      m_treeView->scrollTo( index, WAbstractItemView::ScrollHint::EnsureVisible );
+      m_treeView->scrollTo( index, Wt::ScrollHint::EnsureVisible );
+      
+      // So the user can replace the generated name right away.
+      m_treeView->edit( index );
     }// if( index.isValid() )
   }catch( std::exception &e )
   {
-    passMessage( WString::tr("smm-failed-combine").arg(e.what()), WarningWidget::WarningMsgHigh );
+    passMessage( WString::tr("smm-failed-combine").arg( Wt::Utils::htmlEncode( std::string(e.what()) ) ),
+                 WarningWidget::WarningMsgHigh );
     
 #if( PERFORM_DEVELOPER_CHECKS )
     log_developer_error( __func__, WString::tr("smm-failed-combine").arg(e.what()).toUTF8().c_str() );
@@ -5516,13 +6292,24 @@ void SpecMeasManager::sumSelectedSpectra()
 {
   try
   {
-    shared_ptr<SpecMeas> meas = selectedToSpecMeas();
-    assert( meas );
+    const shared_ptr<SpecMeas> selection = selectedToSpecMeas();
+    assert( selection );
       
-    shared_ptr<SpecUtils::Measurement> spec = meas->sum_measurements( meas->sample_numbers(), meas->detector_names(), nullptr );
+    const shared_ptr<SpecUtils::Measurement> spec
+          = selection->sum_measurements( selection->sample_numbers(), selection->detector_names(), nullptr );
+    if( !spec )
+      throw runtime_error( WString::tr("smm-nothing-to-sum").toUTF8() );
     spec->set_sample_number( 1 );
+    
+    // The selections peaks, displayed samples, analysis tool states, etc., are keyed to the original
+    //  sample numbers, so only those for exactly the summed samples apply to the sum.
+    const shared_ptr<SpecMeas> meas = make_shared<SpecMeas>();
+    meas->uniqueCopyContents( *selection );
+    meas->rekeySampleKeyedInfoForSum( selection->sample_numbers(), spec->sample_number() );
     meas->remove_measurements( meas->measurements() );
     meas->add_measurement( spec, true );
+    meas->cleanup_orphaned_info();
+    meas->set_uuid( "" );
     meas->set_filename( "summed" );
     
     shared_ptr<SpectraFileHeader> header = addFile( meas->filename(), meas );
@@ -5535,11 +6322,14 @@ void SpecMeasManager::sumSelectedSpectra()
       m_treeView->setSelectedIndexes( selected );
       selectionChanged();
       
-      m_treeView->scrollTo( index, WAbstractItemView::ScrollHint::EnsureVisible );
+      m_treeView->scrollTo( index, Wt::ScrollHint::EnsureVisible );
+      
+      // So the user can replace the generated name right away.
+      m_treeView->edit( index );
     }// if( index.isValid() )
   }catch( std::exception &e )
   {
-    WString msg = WString::tr("smm-failed-sum").arg(e.what());
+    WString msg = WString::tr("smm-failed-sum").arg( Wt::Utils::htmlEncode( std::string(e.what()) ) );
     passMessage( msg, WarningWidget::WarningMsgHigh );
     
 #if( PERFORM_DEVELOPER_CHECKS )
@@ -5548,6 +6338,144 @@ void SpecMeasManager::sumSelectedSpectra()
   }//try / catch
 }//void SpecMeasManager::sumSelectedSpectra()
 
+
+
+std::vector<bool> SpecMeasManager::shownColumns() const
+{
+  try
+  {
+    return SpectraFileModel::visibleColumnsFromString(
+                            UserPreferences::preferenceValue<std::string>( "SpecMgrColumns", m_viewer ) );
+  }catch( std::exception &e )
+  {
+    Wt::log("error") << "Failed to get SpecMgrColumns preference: " << e.what();
+  }
+  
+  return vector<bool>( SpectraFileModel::NumDisplayFields, true );
+}//std::vector<bool> shownColumns() const
+
+
+void SpecMeasManager::setColumnShown( const int column, const bool shown )
+{
+  if( (column <= SpectraFileModel::kDisplayName) || (column >= SpectraFileModel::NumDisplayFields) )
+    return;
+  
+  vector<bool> columns = shownColumns();
+  columns[column] = shown;
+  
+  try
+  {
+    UserPreferences::setPreferenceValue( "SpecMgrColumns",
+                                         SpectraFileModel::visibleColumnsToString( columns ), m_viewer );
+  }catch( std::exception &e )
+  {
+    Wt::log("error") << "Failed to set SpecMgrColumns preference: " << e.what();
+  }
+  
+  updateColumnLayout();
+}//void setColumnShown( const int column, const bool shown )
+
+
+void SpecMeasManager::updateColumnLayout()
+{
+  if( !m_treeView )
+    return;
+  
+  const vector<bool> shown = shownColumns();
+  
+  for( int col = 0; col < SpectraFileModel::NumDisplayFields; ++col )
+  {
+    double width = 14.0; // In units of FontEx
+    switch( SpectraFileModel::DisplayFields(col) )
+    {
+      case SpectraFileModel::kDisplayName:     width = 17.0; break;
+      case SpectraFileModel::kTitle:           width = 20.0; break;
+      case SpectraFileModel::kNumMeasurements: width = 10.0; break;
+      case SpectraFileModel::kLiveTime:        width = 14.0; break;
+      case SpectraFileModel::kRealTime:        width = 14.0; break;
+      case SpectraFileModel::kGammaCounts:     width = 15.0; break;
+      case SpectraFileModel::kGammaCps:        width = 13.0; break;
+      case SpectraFileModel::kNeutronCounts:   width = 15.0; break;
+      case SpectraFileModel::kNeutronCps:      width = 13.0; break;
+      case SpectraFileModel::kSpectrumTime:    width = 18.0; break;
+      case SpectraFileModel::kNumDetectors:    width = 10.0; break;
+      case SpectraFileModel::kSourceType:      width = 14.0; break;
+      case SpectraFileModel::kNumChannels:     width = 11.0; break;
+      case SpectraFileModel::kInstrument:      width = 18.0; break;
+      case SpectraFileModel::kSerialNumber:    width = 14.0; break;
+      case SpectraFileModel::kLocationName:    width = 16.0; break;
+      case SpectraFileModel::kRiidResult:      width = 16.0; break;
+      case SpectraFileModel::kUploadTime:      width = 16.0; break;
+      case SpectraFileModel::NumDisplayFields: break;
+    }//switch( col )
+    
+    m_treeView->setColumnHidden( col, !shown[col] );
+    
+    // Set the width after hiding: `WTreeView::setColumnHidden(...)` sets Wt's 150px default for
+    //  a column it doesnt have a width for, which `RowStretchTreeView` would take as its share.
+    m_treeView->setColumnWidth( col, WLength( width, WLength::Unit::FontEx ) );
+  }//for( loop over columns )
+  
+  m_treeView->refreshColWidthLayout();
+}//void updateColumnLayout()
+
+
+bool SpecMeasManager::setFileName( const std::shared_ptr<SpecMeas> &meas, const std::string &name )
+{
+  if( !meas )
+    return false;
+  
+  const string newName = as_edited_text( name );
+  const string oldName = meas->filename();
+  if( newName.empty() || (newName == as_edited_text( oldName )) )
+    return false;
+  
+  return m_viewer->applySpecMeasMetaEdit( meas,
+                                          [newName]( SpecMeas &m ){ m.set_filename( newName ); },
+                                          [oldName]( SpecMeas &m ){ m.set_filename( oldName ); },
+                                          false, WString::tr("smm-undo-rename-file").toUTF8() );
+}//bool setFileName(...)
+
+
+bool SpecMeasManager::setSampleTitle( const std::shared_ptr<SpecMeas> &meas, const int sample,
+                                      const std::string &title )
+{
+  if( !meas )
+    return false;
+  
+  const string newTitle = as_edited_text( title );
+  
+  // Records are looked up by detector name when undo/redo executes, so we dont hold onto them.
+  string shownTitle; //The first non-empty title, which is what the displays show, and editors start with
+  vector<pair<string,string>> oldTitles; //{detector name, title}
+  for( const shared_ptr<const SpecUtils::Measurement> &m : meas->sample_measurements( sample ) )
+  {
+    oldTitles.emplace_back( m->detector_name(), m->title() );
+    if( shownTitle.empty() )
+      shownTitle = m->title();
+  }
+  
+  // An unchanged title leaves the records alone, even if their titles differ from each other.
+  if( oldTitles.empty() || (newTitle == as_edited_text( shownTitle )) )
+    return false;
+  
+  const auto setTitles = [sample, newTitle]( SpecMeas &m ){
+    for( const shared_ptr<const SpecUtils::Measurement> &r : m.sample_measurements( sample ) )
+      m.set_title( newTitle, r );
+  };
+  
+  const auto restoreTitles = [sample, oldTitles]( SpecMeas &m ){
+    for( const pair<string,string> &det_title : oldTitles )
+    {
+      const shared_ptr<const SpecUtils::Measurement> r = m.measurement( sample, det_title.first );
+      if( r )
+        m.set_title( det_title.second, r );
+    }
+  };
+  
+  return m_viewer->applySpecMeasMetaEdit( meas, setTitles, restoreTitles, false,
+                                          WString::tr("smm-undo-set-title").toUTF8() );
+}//bool setSampleTitle(...)
 
 
 void SpecMeasManager::selectionChanged()
@@ -5569,8 +6497,6 @@ void SpecMeasManager::selectionChanged()
     m_setButton->hide();
   }else
   {
-    m_deleteButton->show();
-    
     set<shared_ptr<const SpectraFileHeader>> files;
     bool fullFileSelected = false;
     for( const WModelIndex &index : selected )
@@ -5672,6 +6598,9 @@ void SpecMeasManager::selectionChanged()
       m_saveButton->setHidden( !enableSave );
     } // if( selectedFiles.size() == 1 )
     
+    // "Unload" removes whole files, so is only offered when a file row is selected
+    m_deleteButton->setHidden( selectedFiles.empty() );
+    
     if( selected.size() != toSelect.size() )
       m_treeView->setSelectedIndexes( toSelect );
   }//if( selected.empty() ) / else
@@ -5697,9 +6626,15 @@ void SpecMeasManager::deleteSpectrumManager()
   if( !m_spectrumManagerWindow )
     return;
   
-  m_spectrumManagertreeDiv->removeWidget(m_treeView);
-  AuxWindow::deleteAuxWindow(m_spectrumManagerWindow);
-  m_spectrumManagerWindow = nullptr;
+  // Save any in-progress name/title edit (its undo/redo step is added once the window is gone).
+  if( m_treeView )
+    m_treeView->closeEditors( true );
+  
+  // Take the table back from the window before deleting it, so it survives for reuse.
+  if( m_treeView )
+    m_parkedTreeView = m_spectrumManagertreeDiv->removeWidget( m_treeView.get() );
+  AuxWindow::deleteAuxWindow( m_spectrumManagerWindow.get() );
+  assert( !m_spectrumManagerWindow );
   
   UndoRedoManager *undoRedo = m_viewer->undoRedoManager();
   if( undoRedo && undoRedo->canAddUndoRedoNow() )
@@ -5729,28 +6664,20 @@ WContainerWidget *SpecMeasManager::createTreeViewDiv()
 
   m_spectrumManagertreeDiv = new WContainerWidget();
   m_spectrumManagertreeDiv->setStyleClass( "treeDiv" );
-  m_spectrumManagertreeDiv->setOverflow( WContainerWidget::OverflowAuto );
+  m_spectrumManagertreeDiv->setOverflow( Overflow::Auto );
 
-  m_treeView->setHeight( WLength(98.0,WLength::Percentage) );
-  m_spectrumManagertreeDiv->addWidget( m_treeView );
+  assert( m_parkedTreeView && (m_parkedTreeView.get() == m_treeView.get()) );
+  m_treeView->setHeight( WLength(98.0,WLength::Unit::Percentage) );
+  m_spectrumManagertreeDiv->addWidget( std::move(m_parkedTreeView) );
 
   
 
   m_treeView->setSortingEnabled( true );
-  m_treeView->setSelectionMode( ExtendedSelection /*SingleSelection*/ );
-  m_treeView->setColumn1Fixed( false );
-  m_treeView->setColumnWidth( SpectraFileModel::kDisplayName,     WLength( 17, WLength::FontEx ) );
-  m_treeView->setColumnWidth( SpectraFileModel::kUploadTime,      WLength( 16, WLength::FontEx ) );
-  m_treeView->setColumnWidth( SpectraFileModel::kRiidResult,      WLength( 16, WLength::FontEx ) );
-  m_treeView->setColumnWidth( SpectraFileModel::kNumMeasurements, WLength( 10, WLength::FontEx ) );
-  m_treeView->setColumnWidth( SpectraFileModel::kLiveTime,        WLength( 14, WLength::FontEx ) );
-  m_treeView->setColumnWidth( SpectraFileModel::kRealTime,        WLength( 14, WLength::FontEx ) );
-  m_treeView->setColumnWidth( SpectraFileModel::kGammaCounts,     WLength( 15, WLength::FontEx ) );
-  m_treeView->setColumnWidth( SpectraFileModel::kNeutronCounts,   WLength( 15, WLength::FontEx ) );
-  m_treeView->setColumnWidth( SpectraFileModel::kSpectrumTime,    WLength( 18, WLength::FontEx ) );
-  m_treeView->setColumnWidth( SpectraFileModel::kNumDetectors,    WLength( 10, WLength::FontEx ) );
+  m_treeView->setSelectionMode( Wt::SelectionMode::Extended /*SingleSelection*/ );
+  //m_treeView->setColumn1Fixed( false );  // setColumn1Fixed not available in Wt4
+  updateColumnLayout();
 
-  WItemDelegate *delegate = new WItemDelegate( m_treeView );
+  auto delegate = std::make_shared<WItemDelegate>();
   delegate->setTextFormat( "%.2f" );
   m_treeView->setItemDelegateForColumn( SpectraFileModel::kLiveTime, delegate );
   m_treeView->setItemDelegateForColumn( SpectraFileModel::kRealTime, delegate );
@@ -5765,89 +6692,92 @@ WContainerWidget *SpecMeasManager::createButtonBar()
   WContainerWidget *buttonBar = new WContainerWidget();
   buttonBar->setStyleClass( "SpectraFileManagerButtonDiv" );
 
-  WGridLayout *buttonAlignment = new WGridLayout();
+  auto buttonAlignmentOwned = std::make_unique<WGridLayout>();
+  WGridLayout *buttonAlignment = buttonAlignmentOwned.get();
   buttonAlignment->setContentsMargins( 0, 0, 0, 0 );
-  WContainerWidget* buttonHost = new WContainerWidget( buttonBar );
-  buttonHost->setLayout( buttonAlignment );
-  
+  WContainerWidget *buttonHost = buttonBar->addNew<WContainerWidget>();
+  buttonHost->setLayout( std::move(buttonAlignmentOwned) );
+
   // ---- try new bar ----
-  WContainerWidget *m_newDiv = new WContainerWidget( );
-  buttonAlignment->addWidget( m_newDiv, 1, 0 );
+  auto newDiv1Owned = std::make_unique<WContainerWidget>();
+  WContainerWidget *m_newDiv = newDiv1Owned.get();
+  buttonAlignment->addWidget( std::move(newDiv1Owned), 1, 0 );
   m_newDiv->setStyleClass( "LoadSpectrumUploadDiv" );
-  new WLabel( WString::tr("smm-selected-spec-label"), m_newDiv );
-  
-  m_setButton = new WPushButton( WString::tr("smm-disp-as-btn"), m_newDiv);
+  m_newDiv->addNew<WLabel>( WString::tr("smm-selected-spec-label") );
+
+  m_setButton = m_newDiv->addNew<WPushButton>( WString::tr("smm-disp-as-btn") );
   m_setButton->setIcon( "InterSpec_resources/images/bullet_arrow_down.png" );
-  
-  WPopupMenu *setPopup = new WPopupMenu();
-  m_setAsForeground = setPopup->addItem( WString::tr("Foreground") );
-  m_setAsForeground->triggered().connect( boost::bind( &SpecMeasManager::loadSelected, this, SpecUtils::SpectrumType::Foreground, true) );
-  m_setAsBackground = setPopup->addItem( WString::tr("Background") );
-  m_setAsBackground->triggered().connect( boost::bind( &SpecMeasManager::loadSelected, this, SpecUtils::SpectrumType::Background, true) );
-  m_setAsSecForeground = setPopup->addItem( WString::tr("second-foreground") );
-  m_setAsSecForeground->triggered().connect( boost::bind( &SpecMeasManager::loadSelected, this, SpecUtils::SpectrumType::SecondForeground, true ) );
-  m_setButton->setMenu(setPopup);
+
+  {
+    auto setPopupOwned = std::make_unique<WPopupMenu>();
+    WPopupMenu *setPopup = setPopupOwned.get();
+    m_setAsForeground = setPopup->addItem( WString::tr("Foreground") );
+    m_setAsForeground->triggered().connect( this, [this](){ loadSelected( SpecUtils::SpectrumType::Foreground, true ); } );
+    m_setAsBackground = setPopup->addItem( WString::tr("Background") );
+    m_setAsBackground->triggered().connect( this, [this](){ loadSelected( SpecUtils::SpectrumType::Background, true ); } );
+    m_setAsSecForeground = setPopup->addItem( WString::tr("second-foreground") );
+    m_setAsSecForeground->triggered().connect( this, [this](){ loadSelected( SpecUtils::SpectrumType::SecondForeground, true ); } );
+    m_setButton->setMenu( std::move(setPopupOwned) );
+  }
   m_setButton->hide();
 
   // Note: the only difference between the m_combineToNewFileButton and
   //  m_subsetOfMeasToNewFileButton buttons are the icons, and a slight difference in text, but the
   //  functionality they trigger is the same either way.
-  m_combineToNewFileButton = new WPushButton( WString::tr("smm-to-new-file"), m_newDiv );
+  m_combineToNewFileButton = m_newDiv->addNew<WPushButton>( WString::tr("smm-to-new-file") );
   m_combineToNewFileButton->setToolTip( WString::tr("smm-tt-to-new-file") );
   m_combineToNewFileButton->addStyleClass("InvertInDark");
   m_combineToNewFileButton->setIcon( "InterSpec_resources/images/arrow_join.svg" );
-  m_combineToNewFileButton->clicked().connect( boost::bind( &SpecMeasManager::newFileFromSelection, this ) );
+  m_combineToNewFileButton->clicked().connect( this, [this](){ newFileFromSelection(); } );
   m_combineToNewFileButton->hide();
-  
-  m_subsetOfMeasToNewFileButton = new WPushButton( WString::tr("smm-as-new-file"), m_newDiv );
+
+  m_subsetOfMeasToNewFileButton = m_newDiv->addNew<WPushButton>( WString::tr("smm-as-new-file") );
   m_subsetOfMeasToNewFileButton->setToolTip( WString::tr("smm-tt-as-new-file") );
   m_subsetOfMeasToNewFileButton->addStyleClass("InvertInDark");
   m_subsetOfMeasToNewFileButton->setIcon( "InterSpec_resources/images/partial.svg" );
-  m_subsetOfMeasToNewFileButton->clicked().connect( boost::bind( &SpecMeasManager::newFileFromSelection, this ) );
+  m_subsetOfMeasToNewFileButton->clicked().connect( this, [this](){ newFileFromSelection(); } );
   m_subsetOfMeasToNewFileButton->hide();
-  
-  
-  m_sumSpectraButton = new WPushButton( WString::tr("smm-sum-spectra"), m_newDiv );
+
+  m_sumSpectraButton = m_newDiv->addNew<WPushButton>( WString::tr("smm-sum-spectra") );
   m_sumSpectraButton->setToolTip( WString::tr("smm-tt-sum-spectra") );
   m_sumSpectraButton->addStyleClass("InvertInDark");
   m_sumSpectraButton->setIcon( "InterSpec_resources/images/sum_symbol.svg" );
-  m_sumSpectraButton->clicked().connect( boost::bind( &SpecMeasManager::sumSelectedSpectra, this ) );
+  m_sumSpectraButton->clicked().connect( this, [this](){ sumSelectedSpectra(); } );
   m_sumSpectraButton->hide();
-  
-  
-  m_saveButton = new WPushButton( WString::tr("smm-export-btn"), m_newDiv );
+
+  m_saveButton = m_newDiv->addNew<WPushButton>( WString::tr("smm-export-btn") );
   m_saveButton->clicked().connect( this, &SpecMeasManager::startSaveSelected );
   m_saveButton->hide();
-  
-  
-  m_deleteButton = new WPushButton( WString::tr("smm-unload-btn"), m_newDiv);
+
+  m_deleteButton = m_newDiv->addNew<WPushButton>( WString::tr("smm-unload-btn") );
   m_deleteButton->setIcon( "InterSpec_resources/images/minus_min_white.png" );
-  m_deleteButton->clicked().connect( boost::bind( &SpecMeasManager::removeSelected, this ) );
+  m_deleteButton->clicked().connect( this, [this](){ removeSelected(); } );
   m_deleteButton->hide();
-  
+
   // ---- try new bar 2 ----
-  WContainerWidget *m_newDiv2 = new WContainerWidget( );
-  buttonAlignment->addWidget( m_newDiv2, 2, 0);
+  auto newDiv2Owned = std::make_unique<WContainerWidget>();
+  WContainerWidget *m_newDiv2 = newDiv2Owned.get();
+  buttonAlignment->addWidget( std::move(newDiv2Owned), 2, 0 );
   m_newDiv2->setStyleClass( "LoadSpectrumUploadDiv" );
 
   //WLabel *text =
-  new WLabel( WString::tr("smm-unassign-label"), m_newDiv2 );
-  
-  m_removeForeButton = new WPushButton( WString::tr("Foreground"), m_newDiv2 );
+  m_newDiv2->addNew<WLabel>( WString::tr("smm-unassign-label") );
+
+  m_removeForeButton = m_newDiv2->addNew<WPushButton>( WString::tr("Foreground") );
 //      m_removeForeButton->setIcon( "InterSpec_resources/images/minus_min.png" );
-  m_removeForeButton->clicked().connect( boost::bind( &SpecMeasManager::unDisplay, this, SpecUtils::SpectrumType::Foreground) );
-  m_removeForeButton  ->setHidden( true, WAnimation() );
+  m_removeForeButton->clicked().connect( this, [this](){ unDisplay( SpecUtils::SpectrumType::Foreground ); } );
+  m_removeForeButton->setHidden( true, WAnimation() );
 //  m_removeForeButton->setHiddenKeepsGeometry( true );
-  
-  m_removeBackButton = new WPushButton( WString::tr("Background"), m_newDiv2 );
+
+  m_removeBackButton = m_newDiv2->addNew<WPushButton>( WString::tr("Background") );
 //          m_removeBackButton->setIcon( "InterSpec_resources/images/minus_min.png" );
-  m_removeBackButton->clicked().connect( boost::bind( &SpecMeasManager::unDisplay, this, SpecUtils::SpectrumType::Background ) );
-  m_removeBackButton  ->setHidden( true, WAnimation() );
+  m_removeBackButton->clicked().connect( this, [this](){ unDisplay( SpecUtils::SpectrumType::Background ); } );
+  m_removeBackButton->setHidden( true, WAnimation() );
 //  m_removeBackButton->setHiddenKeepsGeometry( true );
-  
-  m_removeFore2Button = new WPushButton( WString::tr("second-foreground"), m_newDiv2 );
+
+  m_removeFore2Button = m_newDiv2->addNew<WPushButton>( WString::tr("second-foreground") );
 //              m_removeFore2Button->setIcon( "InterSpec_resources/images/minus_min.png" );
-  m_removeFore2Button->clicked().connect( boost::bind( &SpecMeasManager::unDisplay, this, SpecUtils::SpectrumType::SecondForeground ) );
+  m_removeFore2Button->clicked().connect( this, [this](){ unDisplay( SpecUtils::SpectrumType::SecondForeground ); } );
   m_removeFore2Button->setHidden( true, WAnimation() );
 //  m_removeFore2Button->setHiddenKeepsGeometry( true );
   
@@ -5859,24 +6789,30 @@ WContainerWidget *SpecMeasManager::createButtonBar()
 
 SpectraFileModel *SpecMeasManager::model()
 {
-  return m_fileModel;
+  return m_fileModel.get();
 } // SpectraFileModel *SpecMeasManager::model()
 
 
 const SpectraFileModel *SpecMeasManager::model() const
 {
-  return m_fileModel;
+  return m_fileModel.get();
 } // const SpectraFileModel *SpecMeasManager::model() const
+
+
+std::shared_ptr<SpectraFileModel> SpecMeasManager::modelShared()
+{
+  return m_fileModel;
+} // std::shared_ptr<SpectraFileModel> SpecMeasManager::modelShared()
 
 
 RowStretchTreeView *SpecMeasManager::treeView()
 {
-  return m_treeView;
+  return m_treeView.get();
 } // RowStretchTreeView *SpecMeasManager::treeView()
 
 const RowStretchTreeView *SpecMeasManager::treeView() const
 {
-  return m_treeView;
+  return m_treeView.get();
 } // const RowStretchTreeView *SpecMeasManager::treeView() const
 
 
@@ -5913,17 +6849,17 @@ void SpecMeasManager::saveToDatabase( std::shared_ptr<const SpecMeas> input ) co
       return;
     
     std::shared_ptr<SpecMeas> meas = header->parseFile();
-    boost::function<void(void)> worker
-                      = wApp->bind( boost::bind( &SpectraFileHeader::saveToDatabaseWorker, meas, header ) );
+    std::function<void(void)> worker
+                      = [meas, header](){ SpectraFileHeader::saveToDatabaseWorker( meas, header ); };
     
     // Instead of posting immediately, we'll
     //WServer::instance()->post( wApp->sessionId(), worker );
     
-    boost::function<void ()> fallback = [](){
+    std::function<void ()> fallback = [](){
       cerr << "Failed to save file to database." << endl;
     };
     
-    WServer::instance()->schedule( 50, wApp->sessionId(), worker, fallback );
+    WServer::instance()->schedule( std::chrono::milliseconds(50), wApp->sessionId(), worker, fallback );
   }//if( headermeas && (headermeas==meas) )
 }//void saveToDatabase( std::shared_ptr<const SpecMeas> meas ) const
 
@@ -5954,15 +6890,15 @@ void SpecMeasManager::userCanceledResumeFromPreviousOpened( shared_ptr<SpectraFi
 {
   std::shared_ptr<SpecMeas> meas = header->measurementIfInMemory();
   
-  boost::function<void(void)> f;
+  std::function<void(void)> f;
   
   if( meas )
-    f = boost::bind( &SpectraFileHeader::saveToDatabaseWorker, meas, header );
+    f = [meas, header](){ SpectraFileHeader::saveToDatabaseWorker( meas, header ); };
   else
-    f = boost::bind( &SpectraFileHeader::saveToDatabaseFromTempFileWorker, header );
+    f = [header](){ if( header ) header->saveToDatabaseFromTempFileWorker(); };
   
   WServer::instance()->post( wApp->sessionId(), f );
-  //WServer::instance()->ioService().boost::asio::io_service::post( f );
+  //boost::asio::post( WServer::instance()->ioService(), f );
 }//userCanceledResumeFromPreviousOpened(..)
 
 
@@ -6007,9 +6943,9 @@ void SpecMeasManager::showPreviousSpecFileUsesDialog( std::shared_ptr<SpectraFil
   }//if( unModifiedFiles.size() )
 
   if( m_previousStatesDialog )
-    handleCancelPreviousStatesDialog( m_previousStatesDialog );
+    handleCancelPreviousStatesDialog( m_previousStatesDialog.get() );
   
-  AuxWindow *window = new AuxWindow( WString::tr("smm-prev-states-window-title"),
+  AuxWindow *window = AuxWindow::make( WString::tr("smm-prev-states-window-title"),
                                     (AuxWindowProperties::DisableCollapse
                                      | AuxWindowProperties::EnableResize
                                      | AuxWindowProperties::TabletNotFullScreen
@@ -6020,78 +6956,75 @@ void SpecMeasManager::showPreviousSpecFileUsesDialog( std::shared_ptr<SpectraFil
   cancel->clicked().connect( window, &AuxWindow::hide );
   
   //bool auto_save_states = false;
-  SnapshotBrowser *snapshots = nullptr;
-  AutosavedSpectrumBrowser *auto_saved = nullptr;
-  
+  std::unique_ptr<SnapshotBrowser> snapshotsOwned;
+  std::unique_ptr<AutosavedSpectrumBrowser> auto_savedOwned;
+
   try
   {
     //auto_save_states = UserPreferences::preferenceValue<bool>( "AutoSaveSpectraToDb", m_viewer );
-    
+
     if( userStatesWithFile.size() )
     {
       // TODO: pass userStatesWithFile into SnapshotBrowser
-      snapshots = new SnapshotBrowser( this, m_viewer, header, nullptr, nullptr );
-      snapshots->finished().connect( boost::bind( &SpecMeasManager::handleClosePreviousStatesDialogAfterSelect,
-                                      this, window) );
+      snapshotsOwned = std::make_unique<SnapshotBrowser>( this, m_viewer, header );
+      snapshotsOwned->finished().connect( this, [this, window](){ handleClosePreviousStatesDialogAfterSelect( window ); } );
     }//if( userStatesWithFile.size() )
-    
-    
+
+
     if( !modifiedFiles.empty() )
     {
-      auto_saved = new AutosavedSpectrumBrowser( modifiedFiles, type, m_fileModel, this, header );
-      auto_saved->loadedASpectrum().connect( boost::bind( &SpecMeasManager::handleClosePreviousStatesDialogAfterSelect,
-                                                         this, window) );
-      
+      auto_savedOwned = std::make_unique<AutosavedSpectrumBrowser>( modifiedFiles, type, m_fileModel.get(), this, header );
+      auto_savedOwned->loadedASpectrum().connect( this, [this, window](){ handleClosePreviousStatesDialogAfterSelect( window ); } );
+
       if( unModifiedFiles.empty() )
       {
-        window->finished().connect( boost::bind( &SpecMeasManager::userCanceledResumeFromPreviousOpened,
-                                                this, header ) );
+        window->finished().connect( this, [this, header](){ userCanceledResumeFromPreviousOpened( header ); } );
       }
     }//if( !modifiedFiles.empty() )
   }catch( std::exception &e )
   {
-    if( snapshots )
-      delete snapshots;
-    if( auto_saved )
-      delete auto_saved;
+    snapshotsOwned.reset();
+    auto_savedOwned.reset();
     if( window )
-      delete window;
-    
-    snapshots = nullptr;
-    auto_saved = nullptr;
+      AuxWindow::deleteAuxWindow( window );
     window = nullptr;
-    
+
     WString msg = WString::tr("smm-err-prev-state-unexpected").arg( e.what() );
     passMessage( msg, WarningWidget::WarningMsgLevel::WarningMsgHigh)
     return;
   }// try / catch
-  
+
+  SnapshotBrowser *snapshots = snapshotsOwned.get();
+  AutosavedSpectrumBrowser *auto_saved = auto_savedOwned.get();
+
   if( !snapshots && !auto_saved )
   {
     assert( 0 );
-    delete window;
+    if( window ) AuxWindow::deleteAuxWindow( window );
     return;
   }
-  
+
   WGridLayout *layout = window->stretcher();
   if( snapshots && auto_saved )
   {
-    WTabWidget *tabbed = new WTabWidget();
-    layout->addWidget( tabbed, 0, 0 );
-    
-    tabbed->addTab( snapshots, WString::tr("smm-tab-saved-states"), WTabWidget::LoadPolicy::PreLoading );
-    tabbed->addTab( auto_saved, WString::tr("smm-tab-auto-saved"), WTabWidget::LoadPolicy::PreLoading );
+    auto tabbedOwned = std::make_unique<WTabWidget>();
+    WTabWidget *tabbed = tabbedOwned.get();
+    layout->addWidget( std::move(tabbedOwned), 0, 0 );
+
+    tabbed->addTab( std::move(snapshotsOwned), WString::tr("smm-tab-saved-states"), ContentLoading::Eager );
+    tabbed->addTab( std::move(auto_savedOwned), WString::tr("smm-tab-auto-saved"), ContentLoading::Eager );
   }else
   {
     if( snapshots )
-      layout->addWidget( snapshots, 0, 0 );
+      layout->addWidget( std::move(snapshotsOwned), 0, 0 );
     else
-      layout->addWidget( auto_saved, 0, 0 );
+      layout->addWidget( std::move(auto_savedOwned), 0, 0 );
   }//if( snapshots && auto_saved ) / else
-  
-  WCheckBox *cb = new WCheckBox( WString::tr("smm-auto-check-prev-cb") );
+
+  auto cbOwned = std::make_unique<WCheckBox>( WString::tr("smm-auto-check-prev-cb") );
+  WCheckBox *cb = cbOwned.get();
   cb->addStyleClass( "PrefCb CbNoLineBreak" );
-  layout->addWidget( cb, 1, 0 );
+  layout->addWidget( std::move(cbOwned), 1, 0 );
   layout->setRowStretch( 0, 1 );
   
   UserPreferences::associateWidget( "CheckForPrevOnSpecLoad", cb, m_viewer );
@@ -6105,7 +7038,7 @@ void SpecMeasManager::showPreviousSpecFileUsesDialog( std::shared_ptr<SpectraFil
   window->show();
   
   m_previousStatesDialog = window;
-  window->finished().connect( boost::bind( &SpecMeasManager::handleCancelPreviousStatesDialog, this, window ) );
+  window->finished().connect( this, [this, window](){ handleCancelPreviousStatesDialog( window ); } );
   
   wApp->triggerUpdate();
 }//void showPreviousSpecFileUsesDialog(..)
@@ -6214,7 +7147,7 @@ void SpecMeasManager::checkIfPreviouslyOpened( const std::string sessionID,
           .arg( limit_size );
 
         WServer::instance()->post( sessionID,
-                  boost::bind( &postErrorMessage, msg, WarningWidget::WarningMsgMedium ) );
+                  [msg](){ postErrorMessage( msg, WarningWidget::WarningMsgMedium ); } );
       }
       return;
     }//if( this is a new-to-us file )
@@ -6229,25 +7162,39 @@ void SpecMeasManager::checkIfPreviouslyOpened( const std::string sessionID,
            << dbentry->uploadTime.toString(DATE_TIME_FORMAT_STR).toUTF8()
            << endl;
       
-      WServer::instance()->post( sessionID, boost::bind( &setHeadersDbEntry, header, dbentry) );
+      WServer::instance()->post( sessionID, [header, dbentry](){ setHeadersDbEntry( header, dbentry ); } );
       
       return;
     }//if( user has opened the file, but didnt modify or save it )
     
     
     // If we are here, the user has either modified the file, or has it as part of the save-state.
+#if( USE_LLM_INTERFACE )
+    // Don't interrupt an automated LLM benchmark run with the "previously stored
+    //  states" dialog - the benchmark re-loads spectra it has seen before.
+    LlmToolGui * const llmTool = m_viewer ? m_viewer->currentLlmTool() : nullptr;
+    if( llmTool && llmTool->isBenchmarkRunning() )
+      return;
+#endif
+
     WServer::instance()->post( sessionID,
-                              boost::bind( &SpecMeasManager::showPreviousSpecFileUsesDialog,
-                                          this, header, type, modifiedFiles, unModifiedFiles,
-                                          userStatesWithFile ) );
+                              [this, header, type, modifiedFiles, unModifiedFiles, userStatesWithFile, mutex, destructed](){
+                                {// Runs in the session; make sure we havent been destructed since posting
+                                  std::lock_guard<std::mutex> lock( *mutex );
+                                  if( *destructed )
+                                    return;
+                                }
+                                showPreviousSpecFileUsesDialog( header, type, modifiedFiles, unModifiedFiles, userStatesWithFile );
+                              } );
     
   }catch( std::exception &e )
   {
     cerr << "Error checking if this file had been opened previously: " << e.what() << endl;
     WServer::instance()->post( sessionID,
-                              boost::bind( &postErrorMessage,
-              WString("Error checking if this file had been opened previously"),
-              WarningWidget::WarningMsgHigh ) );
+                              [](){ postErrorMessage(
+                                WString("Error checking if this file had been opened previously"),
+                                WarningWidget::WarningMsgHigh );
+                              } );
   }//try / catch
 }//void checkIfPreviouslyOpened(...)
 #endif  //#if( USE_DB_TO_STORE_SPECTRA )
@@ -6258,16 +7205,37 @@ std::shared_ptr<SpectraFileHeader> SpecMeasManager::addFile( const std::string &
 {
   if( !measurement )
     throw runtime_error( "SpecMeasManager::addFile(): invalid input" );
-  
+
+  // Dont add a second row for a file already in the model
+  const WModelIndex existing = m_fileModel->index( measurement );
+  if( existing.isValid() )
+    return m_fileModel->fileHeader( existing.row() );
+
   std::shared_ptr<SpectraFileHeader> header
         = std::make_shared<SpectraFileHeader>( false, m_viewer );
   header->setMeasurmentInfo( measurement );
-  
+
   addToTempSpectrumInfoCache( measurement );
   m_fileModel->addRow( header );
-  
+
   return header;
 }//std::shared_ptr<SpectraFileHeader> SpecMeasManager::addFile(...)
+
+
+void SpecMeasManager::ensureInFileModel( const std::shared_ptr<SpecMeas> &meas )
+{
+  if( !meas || m_fileModel->index( meas ).isValid() )
+    return;
+
+#if( PERFORM_DEVELOPER_CHECKS && !BUILD_AS_UNIT_TEST_SUITE )
+  const string msg = "A displayed spectrum file ('" + meas->filename() + "') was not in the"
+                     " file model; adding it.  Whatever displayed it should have added it first.";
+  log_developer_error( __func__, msg.c_str() );
+#endif
+
+  // `setMeasurmentInfo(...)` (in `addFile(...)`) will set the header display name from the filename
+  addFile( meas->filename(), meas );
+}//void ensureInFileModel( const std::shared_ptr<SpecMeas> &meas )
 
 
 int SpecMeasManager::setFile( const std::string &displayName,
@@ -6320,10 +7288,28 @@ int SpecMeasManager::dataUploaded( Wt::WFileUpload *upload )
 bool SpecMeasManager::loadFromFileSystem( const string &name, SpecUtils::SpectrumType type,
                                          SpecUtils::ParserType parseType )
 {
+  return loadFromFileSystem( name, type, parseType,
+                             VariantChecksToDo::DerivedDataAndMultiEnergyAndMultipleVirtualDets );
+}
+
+
+bool SpecMeasManager::loadFromFileSystem( const string &name, SpecUtils::SpectrumType type,
+                                         SpecUtils::ParserType parseType,
+                                         const VariantChecksToDo viewingChecks )
+{
   if( m_previousStatesDialog )
-    handleCancelPreviousStatesDialog( m_previousStatesDialog );
+    handleCancelPreviousStatesDialog( m_previousStatesDialog.get() );
   
   const string origName = SpecUtils::filename( name );
+
+#if( USE_USER_LIBRARY )
+  // A user library package opened from the file system (e.g. "open with").
+  if( UserLibrary::available() && UserLibraryPackage::looksLikePackage( origName, name ) )
+  {
+    UserLibraryImportDialog::start( name, origName );
+    return true;
+  }
+#endif
   
   try
   {
@@ -6333,14 +7319,10 @@ bool SpecMeasManager::loadFromFileSystem( const string &name, SpecUtils::Spectru
     if( row < 0 )
       throw runtime_error( "invalid file" );
      
-    WModelIndexSet selected;
-    WModelIndex index = m_fileModel->index( row, 0 );
-    selected.insert( index );
-    m_treeView->setSelectedIndexes( WModelIndexSet() );    
-//    passMessage( "Successfully uploaded file.", 0 );
+    if( m_treeView )
+      m_treeView->setSelectedIndexes( WModelIndexSet() );
 
-    displayFile( row, measurement, type, true, true, 
-              SpecMeasManager::VariantChecksToDo::DerivedDataAndMultiEnergyAndMultipleVirtualDets );
+    displayFile( row, measurement, type, true, true, viewingChecks );
   }catch( const std::exception &e )
   {
     {
@@ -6369,7 +7351,7 @@ bool SpecMeasManager::loadFromFileSystem( const string &name, SpecUtils::Spectru
 int SpecMeasManager::dataUploaded( Wt::WFileUpload *upload, std::shared_ptr<SpecMeas> &measurement )
 {
   if( m_previousStatesDialog )
-    handleCancelPreviousStatesDialog( m_previousStatesDialog );
+    handleCancelPreviousStatesDialog( m_previousStatesDialog.get() );
   
   const string fileName = upload->spoolFileName();
   const WString clientFileName = upload->clientFileName();
@@ -6379,10 +7361,8 @@ int SpecMeasManager::dataUploaded( Wt::WFileUpload *upload, std::shared_ptr<Spec
   {
     std::shared_ptr<SpectraFileHeader> header;
     int result = setFile( origName, fileName, header, measurement, SpecUtils::ParserType::Auto );
-    WModelIndexSet selected;
-    WModelIndex index = m_fileModel->index( result, 0 );
-    selected.insert( index );
-    m_treeView->setSelectedIndexes( WModelIndexSet() );
+    if( m_treeView )
+      m_treeView->setSelectedIndexes( WModelIndexSet() );
 
     //passMessage( "Successfully opened file.", 0 );
 
@@ -6526,7 +7506,7 @@ void SpecMeasManager::fileTooLarge( const ::int64_t size_tried )
 
 
 void SpecMeasManager::uploadSpectrum() {
-  new UploadBrowser(this/*, m_viewer*/);
+  AuxWindow::make<UploadBrowser>(this/*, m_viewer*/);
 }
 
 
@@ -6538,33 +7518,32 @@ void SpecMeasManager::startSaveSelected()
   // We shouldnt see these error messages (unless there is a logic error), so we
   //  wont internationalize.
   
-  vector<shared_ptr<SpectraFileHeader>> files = getSelectedFiles();
-  if( files.empty() )
+  // The selection may be of the file row, or just some of its records
+  const map<shared_ptr<SpectraFileHeader>,set<int>> files
+                       = samplesForIndexes( m_treeView ? m_treeView->selectedIndexes() : WModelIndexSet() );
+  if( files.size() != 1 )
   {
-    passMessage( "No files selected for export.", WarningWidget::WarningMsgHigh );
+    passMessage( WString::tr("smm-select-single-file"), WarningWidget::WarningMsgHigh );
     return;
   }
   
-  if( files.size() > 1 )
+  const shared_ptr<SpectraFileHeader> &header = files.begin()->first;
+  const set<int> &sample_numbers = files.begin()->second;
+  
+  shared_ptr<SpecMeas> spec;
+  try
   {
-    passMessage( "More than one files selected for export; not allowed.", WarningWidget::WarningMsgHigh );
+    spec = header ? header->parseFile() : nullptr;
+  }catch( std::exception &e )
+  {
+    passMessage( WString::tr("smm-err-export").arg( Wt::Utils::htmlEncode( std::string(e.what()) ) ),
+                 WarningWidget::WarningMsgHigh );
     return;
   }
   
-  shared_ptr<SpectraFileHeader> header = files.front();
-  
-  
-  shared_ptr<SpecMeas> spec = header ? header->parseFile() : nullptr;
-  if( !spec )
+  if( !spec || sample_numbers.empty() )
   {
     passMessage( "Programming logic error: couldn't locate spectrum file to export.", WarningWidget::WarningMsgHigh );
-    return;
-  }
-  
-  const set<int> sample_numbers = selectedSampleNumbers();
-  if( sample_numbers.empty() )
-  {
-    passMessage( "Error determining sample numbers to export.", WarningWidget::WarningMsgHigh );
     return;
   }
   
@@ -6587,17 +7566,33 @@ void SpecMeasManager::startSaveSelected()
 void SpecMeasManager::browsePrevSpectraAndStatesDb()
 {
   // TODO: Make this be the same implementation as SpecMeasManager::showPreviousSpecFileUsesDialog; but to do that, need to make AutosavedSpectrumBrowser be a MVC widget so we dont put like a million elements into the DOM
-  DbFileBrowser *browser = new DbFileBrowser( this, m_viewer, nullptr );
-  
+
+  // An open window lists what was in the database when it was opened; replace it with a current one.
+  closePrevSpectraAndStatesDb();
+  m_dbFileBrowser = AuxWindow::make<DbFileBrowser>( this, m_viewer, nullptr );
+
   UndoRedoManager *undoRedo = m_viewer->undoRedoManager();
   if( undoRedo && undoRedo->canAddUndoRedoNow() )
   {
-    auto closer = wApp->bind( boost::bind( &AuxWindow::hide, browser ) );
-    undoRedo->addUndoRedoStep( closer, nullptr, "Show browse previous spectra." );
+    // Look the window up when undoing (see UndoRedoManager::addUndoRedoStep), rather than capture it.
+    undoRedo->addUndoRedoStep( [](){
+      InterSpec * const viewer = InterSpec::instance();
+      SpecMeasManager * const manager = viewer ? viewer->fileManager() : nullptr;
+      if( manager )
+        manager->closePrevSpectraAndStatesDb();
+    }, nullptr, "Show browse previous spectra." );
   }//if( add undo )
 }//void browsePrevSpectraAndStatesDb()
 
 
+void SpecMeasManager::closePrevSpectraAndStatesDb()
+{
+  if( !m_dbFileBrowser )
+    return;
+
+  AuxWindow::deleteAuxWindow( m_dbFileBrowser.get() );
+  assert( !m_dbFileBrowser );
+}//void closePrevSpectraAndStatesDb()
+
+
 #endif //#if( USE_DB_TO_STORE_SPECTRA )
-
-

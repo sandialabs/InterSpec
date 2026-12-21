@@ -26,22 +26,23 @@
 #include <string>
 #include <fstream>
 
-#include <Wt/WText>
-#include <Wt/WTree>
-#include <Wt/WTimer>
-#include <Wt/WImage>
-#include <Wt/WString>
-#include <Wt/WTemplate>
-#include <Wt/WTreeNode>
-#include <Wt/WLineEdit>
-#include <Wt/Json/Value>
-#include <Wt/Json/Array>
-#include <Wt/WPushButton>
-#include <Wt/WGridLayout>
-#include <Wt/Json/Object>
-#include <Wt/Json/Parser>
-#include <Wt/WContainerWidget>
-#include <Wt/WMessageResourceBundle>
+#include <Wt/WText.h>
+#include <Wt/WTree.h>
+#include <Wt/WTimer.h>
+#include <Wt/WImage.h>
+#include <Wt/WString.h>
+#include <Wt/WTemplate.h>
+#include <Wt/WTreeNode.h>
+#include <Wt/WLineEdit.h>
+#include <Wt/Json/Value.h>
+#include <Wt/Json/Array.h>
+#include <Wt/WPushButton.h>
+#include <Wt/WGridLayout.h>
+#include <Wt/WVBoxLayout.h>
+#include <Wt/Json/Object.h>
+#include <Wt/Json/Parser.h>
+#include <Wt/WContainerWidget.h>
+#include <Wt/WMessageResourceBundle.h>
 
 #include "SpecUtils/DateTime.h"
 #include "SpecUtils/StringAlgo.h"
@@ -49,12 +50,18 @@
 
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/HelpSystem.h"
+#include "InterSpec/SimpleDialog.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/UndoRedoManager.h"
 
 #if( USE_OSX_NATIVE_MENU )
 #include "InterSpec/PopupDiv.h"
-#include "target/osx/NativeMenu.h"
+#include "target/macos/NativeMenu.h"
+#endif
+
+#if( USING_ELECTRON_NATIVE_MENU )
+#include "InterSpec/PopupDiv.h"
+#include "target/electron/NativeMenu.h"
 #endif
 
 
@@ -64,35 +71,6 @@ using namespace Wt;
 
 namespace
 {
-  /** A class used to track when the widget that a qtip (tool tip created by
-      attachToolTipOn(..) ) is attached to, gets deleted.  When the original
-      widget gets deleted, we should delete the qtip from the client-side DOM.
-      Therefore, everytime we attach a qtip, we will create an instance of
-      RmHelpFromDom as the child of the widget getting the tooltip attached,
-      then from the destructor of RmHelpFromDom, we will issue the JS to cleanup
-      the DOM.  This all requires the 'id' of the qtip is set to the 'id' of
-      this class (the qtip library will append a 'qtip-' to the id, so there
-      will be no DOM conflicts).
-   */
-  class RmHelpFromDom : public Wt::WObject
-  {
-  public:
-    RmHelpFromDom( WObject *parent )
-    : WObject( parent )
-    {
-    }
-    
-    virtual ~RmHelpFromDom()
-    {
-      WApplication *app = wApp;
-      if( !app || !app->domRoot() )
-        return;
-      
-      const string js = "try{ $('#qtip-" + id() + "').qtip('destroy', true);}catch(error){}";  //I dont think try/catch is necessary, but JIC
-      app->doJavaScript( js );
-    }
-  };//RmHelpFromDom
-  
   /** Returns the contents of the localized, specified file, as a string.
    
    It doesn't directly open the file you specify, but uses the same logic as wt-3.7.1/src/Wt/WMessageResources.C
@@ -171,15 +149,22 @@ namespace HelpSystem
                  | AuxWindowProperties::IsHelpWindow
                  | AuxWindowProperties::EnableResize
                  | AuxWindowProperties::SetCloseable) ),
-     m_tree ( new Wt::WTree() ),
-     m_searchText( new Wt::WLineEdit() )
+     m_helpWindowContent( nullptr ),
+     m_tree( nullptr ),
+     m_searchText( nullptr ),
+     m_phoneLayout( false ),
+     m_selectingInCode( false ),
+     m_phoneTopicsPage( nullptr ),
+     m_phoneAllTopicsButton( nullptr )
   {
     UndoRedoManager::BlockUndoRedoInserts undo_blocker;
+
+    InterSpecApp *app = dynamic_cast<InterSpecApp *>(wApp);
+    InterSpec * const viewer = (app ? app->viewer() : nullptr);
+    m_phoneLayout = (viewer && viewer->isPhone());
     
     wApp->useStyleSheet( "InterSpec_resources/HelpWindow.css" );
     InterSpec::instance()->useMessageResourceBundle( "HelpSystem" );
-    
-    m_tree->setSelectionMode(Wt::SingleSelection);
     
     //To Do add in special
     //"help-xml"
@@ -187,10 +172,10 @@ namespace HelpSystem
     //"help-xml-mobile"
     //"help-xml-phone"
     //"help-xml-tablet"
-    
+
     const string docroot = wApp->docRoot();
     const std::string help_json = SpecUtils::append_path(docroot,"InterSpec_resources/static_text/help.json");
-    
+
     try
     {
       m_helpLookupTable = getInternationalizedFileContents(help_json);
@@ -198,87 +183,131 @@ namespace HelpSystem
     {
       passMessage( WString::tr("hw-err-opening-json").arg(help_json), 2 );
     }
-    
-    initialize();
-    
-    m_helpWindowContent = new WContainerWidget();
-    m_helpWindowContent->setPadding(WLength(10,WLength::Pixel));
-    
-    m_tree->setMargin(WLength(0,WLength::Pixel));
-    m_tree->addStyleClass("helpTree"); //both need to scroll
-    m_helpWindowContent->addStyleClass("helpTree"); //both need to scroll
-    m_tree->itemSelectionChanged().connect(boost::bind( &HelpWindow::selectHelpToShow, this ) );
-    
-    setTopic( preselect );
-    
-    //contents()->setMargin(0);
-    //contents()->setPadding(0);
-    
-    contents()->keyPressed().connect( this, &HelpWindow::handleArrowPress );
-    WGridLayout *layout = stretcher();
-    m_searchText->setStyleClass("searchBox");
-    m_searchText->setPlaceholderText( WString::tr("hw-search-empty-text") );
-    m_searchText->setMinimumSize(Wt::WLength::Auto, WLength(1.5,Wt::WLength::FontEm));
-    m_searchText->setMargin(WLength(5,WLength::Pixel));
-//    m_searchText->keyPressed().connect( this, &HelpWindow::initialize );
-    m_searchText->keyWentDown().connect( this, &HelpWindow::handleKeyPressInSearch );
-//    m_searchText->keyWentUp().connect( this, &HelpWindow::initialize );
-    
-//    m_searchText->keyWentUp	().connect(std::bind([=] (const Wt::WKeyEvent& e) {
-// //      if (e.key()==Wt::Key_Space || e.key()==Wt::Key_Enter || e.key()==Wt::Key_Delete|| e.key()==Wt::Key_Backspace)
-//        initialize();
-//    }, std::placeholders::_1));
 
-//    m_searchText->keyWentUp().connect(std::bind([=]() {
-//      if (m_searchText->text().empty())
-//        initialize();
-//    }));
-    layout->addWidget( m_searchText, 0, 0 );
-    layout->addWidget( m_tree, 1, 0 );
-    layout->addWidget( m_helpWindowContent, 0, 1, 2, 1 );
-    layout->setContentsMargins(0,0,0,0);
-    layout->setRowStretch( 1, 1 );
-    layout->setColumnResizable( 0, true, WLength(25,WLength::FontEx) );
-    
+    {
+      auto treeOwner = std::make_unique<Wt::WTree>();
+      m_tree = treeOwner.get();
+      m_tree->setSelectionMode( Wt::SelectionMode::Single );
+      m_tree->setMargin( WLength(0,WLength::Unit::Pixel) );
+      m_tree->addStyleClass( "helpTree" );
+      m_tree->itemSelectionChanged().connect( this, [this](){ selectHelpToShow(); } );
+
+      auto contentOwner = std::make_unique<WContainerWidget>();
+      m_helpWindowContent = contentOwner.get();
+      m_helpWindowContent->setPadding( WLength(m_phoneLayout ? 8 : 10,WLength::Unit::Pixel) );
+      m_helpWindowContent->addStyleClass( "helpTree HelpContent" );
+      m_helpWindowContent->addStyleClass( "SelectableTxt" );
+
+      auto searchOwner = std::make_unique<Wt::WLineEdit>();
+      m_searchText = searchOwner.get();
+      m_searchText->setStyleClass( "searchBox" );
+      m_searchText->setPlaceholderText( WString::tr("hw-search-empty-text") );
+      m_searchText->setMinimumSize( Wt::WLength::Auto, WLength(1.5,Wt::WLength::Unit::FontEm) );
+      m_searchText->setMargin( WLength(5,WLength::Unit::Pixel) );
+      m_searchText->keyWentDown().connect( this, &HelpWindow::handleKeyPressInSearch );
+
+      // initialize() must be called after m_helpWindowContent and m_searchText are set up,
+      // since it calls m_tree->select() which triggers selectHelpToShow()
+      initialize();
+
+      setTopic( preselect );
+
+      WGridLayout *layout = stretcher();
+      layout->setContentsMargins( 0, 0, 0, 0 );
+
+      if( m_phoneLayout )
+      {
+        // There is not room for the topic list and a topics contents side-by-side, so each fills the
+        //  window, one at a time: the "All Topics" header button (added below) shows the list, and
+        //  choosing a topic shows its contents - see showPhoneTopics().
+        addStyleClass( "HelpWindowPhone" );
+
+        auto topicsOwner = std::make_unique<WContainerWidget>();
+        m_phoneTopicsPage = topicsOwner.get();
+        m_phoneTopicsPage->addStyleClass( "HelpPhoneTopics" );
+        WVBoxLayout *topicsLayout = m_phoneTopicsPage->setLayout( std::make_unique<WVBoxLayout>() );
+        topicsLayout->setContentsMargins( 0, 0, 0, 0 );
+        topicsLayout->setSpacing( 0 );
+        topicsLayout->addWidget( std::move(searchOwner) );
+        topicsLayout->addWidget( std::move(treeOwner), 1 );
+
+        // The link to the welcome screen goes at the bottom of the list, rather than crowding the header.
+        if( viewer )
+        {
+          auto welcome = std::make_unique<WPushButton>( WString::tr("hw-welcome-link") );
+          welcome->setStyleClass( "LinkBtn HelpPhoneWelcomeLink" );
+          welcome->clicked().connect( viewer, [viewer](){ viewer->showWelcomeDialog( true ); } );
+          topicsLayout->addWidget( std::move(welcome) );
+        }
+
+        // The two pages each fill the window, and are shown one at a time.  (Not in a box layout, as
+        //  that keeps space for a hidden item.)
+        m_phoneTopicsPage->setHeight( WLength(100, WLength::Unit::Percentage) );
+        m_helpWindowContent->setHeight( WLength(100, WLength::Unit::Percentage) );
+        WContainerWidget *pages = layout->addWidget( std::make_unique<WContainerWidget>(), 0, 0 );
+        pages->addWidget( std::move(topicsOwner) );
+        pages->addWidget( std::move(contentOwner) );
+        layout->setRowStretch( 0, 1 );
+        layout->setColumnStretch( 0, 1 );
+      }else
+      {
+        layout->addWidget( std::move(searchOwner), 0, 0 );
+        layout->addWidget( std::move(treeOwner), 1, 0 );
+        layout->addWidget( std::move(contentOwner), 0, 1, 2, 1 );
+        layout->setRowStretch( 1, 1 );
+        layout->setColumnResizable( 0, true, WLength(25,WLength::Unit::FontEx) );
+      }//if( m_phoneLayout ) / else
+    }
+
     WContainerWidget *bottom = footer();
   //  bottom->setStyleClass("modal-footer");
     //bottom->resize( WLength::Auto, 50 );
-    
-    InterSpecApp *app = dynamic_cast<InterSpecApp *>(wApp);
-    if( app && app->viewer() )
+
+    if( m_phoneLayout )
+    {
+      // Floated right in the phone header, opposite the close button.
+      m_phoneAllTopicsButton = bottom->addNew<WPushButton>( WString::tr("hw-all-topics") );
+      m_phoneAllTopicsButton->addStyleClass( "HelpAllTopicsBtn" );
+      m_phoneAllTopicsButton->setFloatSide( Wt::Side::Right );
+      m_phoneAllTopicsButton->clicked().connect( this, [this](){ showPhoneTopics( true ); } );
+    }else if( app && app->viewer() )
     {
       if( app->viewer()->isMobile() )
       {
-        WPushButton *ancor = new WPushButton( bottom );
+        InterSpec * const viewer = app->viewer();
+        WPushButton *ancor = bottom->addNew<WPushButton>();
         ancor->setText( WString::tr("hw-welcome-link") );
         ancor->setStyleClass( "LinkBtn" );
-        ancor->setFloatSide( Wt::Right );
-        ancor->clicked().connect( boost::bind( &InterSpec::showWelcomeDialog, app->viewer(), true ) );
+        ancor->setFloatSide( Wt::Side::Right );
+        ancor->clicked().connect( viewer, [viewer](){ viewer->showWelcomeDialog( true ); } );
       }
       else
       {
-          WAnchor *anchor = new WAnchor( WLink(), WString::tr("hw-tutorials-link"), bottom );
-          anchor->setFloatSide( Wt::Left );
-          anchor->addStyleClass( "InfoLink" );
-          anchor->clicked().connect( boost::bind( &AuxWindow::hide, this ) );
-          anchor->clicked().connect( boost::bind( &InterSpec::showWelcomeDialog, app->viewer(), true ) );
+        InterSpec * const viewer = app->viewer();
+        WAnchor *anchor = bottom->addNew<WAnchor>( WLink(), WString::tr("hw-tutorials-link") );
+        anchor->setFloatSide( Wt::Side::Left );
+        anchor->addStyleClass( "InfoLink" );
+        anchor->clicked().connect( this, [this](){ hide(); } );
+        anchor->clicked().connect( viewer, [viewer](){ viewer->showWelcomeDialog( true ); } );
       }
     }//if( app && app->viewer() )
-    
-    
+
+
     WPushButton *ok = addCloseButtonToFooter();
-    ok->clicked().connect( boost::bind( &AuxWindow::hide, this ) );
-    
-    if( !preselect.empty() || (app && app->isMobile()) )  //Keep keyboard from popping up
-      ok->setFocus();
+    ok->clicked().connect( this, [this](){ hide(); } );
     
     rejectWhenEscapePressed();
     
     show();
-    setMinimumSize(500,400);
+    if( !m_phoneLayout )  // (full-screen on phones)
+      setMinimumSize(500,400);
     resizeScaledWindow(0.85, 0.85);
     resizeToFitOnScreen();
     centerWindow();
+
+    // Phones start on the requested topic, or the topic list if none was requested.
+    if( m_phoneLayout )
+      showPhoneTopics( m_displayedTopicName.empty() );
     //centerWindowHeavyHanded();  //why not?
   } //void HelpSystem::showHelpDialog()
   
@@ -294,10 +323,34 @@ namespace HelpSystem
     
     const auto pos = m_treeLookup.find(preselect);
     if( pos != end(m_treeLookup) )
+    {
       m_tree->select( pos->second ); // This will trigger the call to #HelpWindow::selectHelpToShow
-    else
-      passMessage( "The help instructions does not have an entry for " + preselect, 2 );
+      if( m_phoneLayout )
+        showPhoneTopics( false );
+    }else
+    {
+      passMessage( WString::tr("hw-err-no-help-entry").arg(preselect), 2 );
+    }
   }//void setTopic( const std::string &preselect )
+
+
+  void HelpWindow::showPhoneTopics( const bool showTopics )
+  {
+    if( !m_phoneTopicsPage || !m_helpWindowContent )
+      return;
+
+    m_phoneTopicsPage->setHidden( !showTopics );
+    m_helpWindowContent->setHidden( showTopics );
+    if( m_phoneAllTopicsButton )
+      m_phoneAllTopicsButton->setHidden( showTopics );
+
+    // The list is long, so bring the current topic into view.
+    if( showTopics )
+      m_tree->doJavaScript( "setTimeout(function(){"
+                              "var t=" + m_tree->jsRef() + ", s=(t ? t.querySelector('.Wt-selected') : null);"
+                              "if(s) s.scrollIntoView({block:'center'});"
+                            "},0);" );
+  }//void showPhoneTopics( const bool showTopics )
   
   
   const std::string &HelpWindow::currentTopic() const
@@ -306,130 +359,32 @@ namespace HelpSystem
   }//const std::string &currentTopic() const;
   
   
-  WTreeNode *first_child( WTreeNode *node )
-  {
-    const vector<WTreeNode *> &kids = node->childNodes();
-    
-    for( size_t i = 0; i < kids.size(); ++i )
-      if( kids[i]->isVisible() )
-        return first_child( kids[i] );
-    return node;
-  }
-  
-  void HelpWindow::handleArrowPress( const Wt::WKeyEvent e )
-  {
-    //This function not yet working!
-    const Wt::Key key = e.key();
-    
-    const set<WTreeNode *> &selected = m_tree->selectedNodes();
-    if( selected.empty() )
-    {
-      m_tree->select( first_child(m_tree->treeRoot()) );
-      return;
-    }
-    
-    WTreeNode *current = *selected.begin();
-    WTreeNode *parent = current->parentNode();
-    
-    if( !parent || (parent==m_tree->treeRoot()) )
-      return;
-    
-    const vector<WTreeNode *> &kids = current->childNodes();
-    const vector<WTreeNode *> &siblings = parent->childNodes();
-    const size_t pos = std::find(siblings.begin(), siblings.end(), current)
-                       - siblings.begin();
-    
-    switch( key )
-    {
-      case Wt::Key_Left:
-      {
-        m_tree->select( parent );
-        break;
-      }//case Wt::Key_Left:
-        
-      case Wt::Key_Up:
-      {
-        WTreeNode *toselect = parent;
-        
-        for( int index = static_cast<int>(pos) - 1; !toselect && index >= 0; --index )
-        {
-          if( siblings[index]->isVisible() )
-            toselect = siblings[index];
-        }
-        
-        m_tree->select( toselect );
-      }//case Wt::Key_Up:
-        
-      case Wt::Key_Right:
-      {
-        for( size_t i = 0; i < kids.size(); ++i )
-        {
-          if( kids[i]->isVisible() )
-          {
-            m_tree->select( kids[i] );
-            break;
-          }
-        }
-      }//case Wt::Key_Right:
-        
-      case Wt::Key_Down:
-      {
-        WTreeNode *firstkid = first_child( current );
-        
-        WTreeNode *toselect = (firstkid==current ? (WTreeNode *)0 : firstkid);
-        
-        for( size_t index = pos+1; !toselect && index < siblings.size(); ++index )
-          if( siblings[index]->isVisible() )
-            toselect = siblings[index];
-      
-        if( !toselect && parent->parentNode() )
-        {
-          const vector<WTreeNode *> &uncles = parent->parentNode()->childNodes();
-          const size_t pos = std::find(uncles.begin(), uncles.end(), parent)
-                             - uncles.begin();
-          for( size_t i = pos; !toselect && i < uncles.size(); ++i )
-          {
-            if( uncles[i]->isVisible() )
-              toselect = uncles[i];
-          }
-        }
-        
-        if( toselect )
-          m_tree->select( toselect );
-        
-        break;
-      }//case Wt::Key_Down:
-        
-      default:
-        break;
-    }//switch( key )
-  }//void HelpWindow::handleArrowPress( const Wt::Key key )
-  
-  void HelpWindow::handleKeyPressInSearch( const Wt::WKeyEvent e )
+  void HelpWindow::handleKeyPressInSearch( const Wt::WKeyEvent &e )
   {
     switch( e.key() )
     {
-      case Wt::Key_Left: case Wt::Key_Up: case Wt::Key_Right: case Wt::Key_Down:
-        handleArrowPress( e );
-        break;
-      
-      case Wt::Key_Home: case Wt::Key_Alt: case Wt::Key_Control:
-      case Wt::Key_Shift: case Wt::Key_Tab: case Wt::Key_unknown:
-      case Wt::Key_PageUp: case Wt::Key_PageDown:
+      case Wt::Key::Left: case Wt::Key::Up: case Wt::Key::Right: case Wt::Key::Down:
+      case Wt::Key::Home: case Wt::Key::Alt: case Wt::Key::Control:
+      case Wt::Key::Shift: case Wt::Key::Tab: case Wt::Key::Unknown:
+      case Wt::Key::PageUp: case Wt::Key::PageDown:
         return;
-        
+
       default:
         initialize();
         break;
     }//switch( e.key() )
-  }//void handleKeyPressInSearch( const Wt::WKeyEvent e )
+  }//void handleKeyPressInSearch( const Wt::WKeyEvent &e )
   
   void HelpWindow::initialize()
   {
-    Wt::WTreeNode *node = new Wt::WTreeNode("Help");
-    m_tree->setTreeRoot( node );
-    node->label()->setTextFormat( Wt::PlainText );
-    node->setLoadPolicy( Wt::WTreeNode::NextLevelLoading );
+    // The selections we make while (re)building the tree are not the user choosing a topic.
+    m_selectingInCode = true;
+
+    auto nodeOwner = std::make_unique<Wt::WTreeNode>("Help");
+    Wt::WTreeNode *node = nodeOwner.get();
+    node->label()->setTextFormat( Wt::TextFormat::Plain );
+    node->setLoadPolicy( Wt::ContentLoading::Lazy );
+    m_tree->setTreeRoot( std::move(nodeOwner) );
     m_tree->select( node ); //select first node
     
     try
@@ -442,7 +397,7 @@ namespace HelpSystem
       //Lets show the first result
       const vector<WTreeNode *> &kids = node->childNodes();
       if( !m_searchText->text().empty() && !kids.empty() )
-        m_tree->select( first_child( kids[0] ) );
+        m_tree->select( kids[0] );
     }catch( std::exception &e )
     {
       cerr << "showHelpDialog() caught: " << e.what() << endl
@@ -452,6 +407,8 @@ namespace HelpSystem
     node->setNodeVisible( false ); //hide the root note, not necessary
     
     m_tree->refresh();
+
+    m_selectingInCode = false;
   }//void initialize()
   
   
@@ -462,14 +419,18 @@ namespace HelpSystem
     
     if( m_tree->selectedNodes().empty() )
       return;
+
+    // On phones, the user choosing a topic in the list goes to its contents.
+    if( m_phoneLayout && !m_selectingInCode )
+      showPhoneTopics( false );
     
     WTreeNode * node = *(m_tree->selectedNodes().begin());
     
     m_helpWindowContent->clear();
     
     string topic_name;
-    Wt::WTemplate *content = nullptr;
-    
+    std::unique_ptr<WTemplate> content;
+
     for( const auto &nameToNode : m_treeLookup )
     {
       if( nameToNode.second == node )
@@ -477,22 +438,23 @@ namespace HelpSystem
         topic_name = nameToNode.first;
         if( topic_name == m_displayedTopicName )
         {
-          cout << "Help content for '" << topic_name << "' should already be displayed." << endl;
+          cerr << "Help content for '" << topic_name << "' should already be displayed." << endl;
           return;
         }
-        
+
         content = getContentToDisplay( nameToNode.first );
         break;
       }//if( nameToNode.second == node )
     }//for( const auto &nameToNode : m_treeLookup )
-    
+
     if( !content )
-      content = new WTemplate( WString::tr("hw-err-opening-xml") );
-    
-    m_helpWindowContent->addWidget( content );
+      content = std::make_unique<WTemplate>( WString::tr("hw-err-opening-xml") );
+
+    m_helpWindowContent->addWidget( std::move(content) );
     
     //Note: this keeps the new pages scrolled to the top.
     doJavaScript("document.body.scrollTop = document.documentElement.scrollTop = 0;");
+    m_helpWindowContent->doJavaScript( "var c=" + m_helpWindowContent->jsRef() + "; if(c) c.scrollTop=0;" );
     
     const string prevTopic = m_displayedTopicName;
     m_displayedTopicName = topic_name;
@@ -575,14 +537,14 @@ namespace HelpSystem
   }//std::string getHelpContents( const std::string &tag ) const
   
   
-  Wt::WTemplate *HelpWindow::getContentToDisplay( const std::string &tag ) const
+  std::unique_ptr<Wt::WTemplate> HelpWindow::getContentToDisplay( const std::string &tag ) const
   {
     const string helpStr = getHelpContents( tag );
-    
-    WTemplate *t = new WTemplate();
-    t->setTemplateText( WString(helpStr, UTF8), XHTMLUnsafeText );
+
+    auto t = std::make_unique<WTemplate>();
+    t->setTemplateText( WString::fromUTF8(helpStr), Wt::TextFormat::UnsafeXHTML );
     t->setInternalPathEncoding( true );
-    
+
     return t;
   }//WTemplate *getContent( WTreeNode *node )
   
@@ -630,13 +592,18 @@ namespace HelpSystem
       //  USE_SEARCH_MODE_3D_CHART, USE_GOOGLE_MAP
         
 
-      WTreeNode *insertNode = new Wt::WTreeNode( titlestr.toUTF8() );
-      
+      auto insertNodeOwner = std::make_unique<Wt::WTreeNode>( titlestr.toUTF8() );
+      WTreeNode *insertNode = parent->addChildNode( std::move(insertNodeOwner) );
+      parent->expand();
+
+      // Phones show the topic list and a topics contents one at a time; choosing a topic goes to
+      //  its contents (see selectHelpToShow()), and tapping the topic that is already selected (so
+      //  no selection change) goes back to it.
+      if( m_phoneLayout )
+        insertNode->label()->clicked().connect( this, [this](){ showPhoneTopics( false ); } );
+
       if( searching )
         insertNode->setHidden(true); //by default hidden, and just show nodes that need to be visible
-      
-      parent->addChildNode(insertNode);
-      parent->expand();
       
       if( !keywords.isNull() && searching )
       {
@@ -720,39 +687,34 @@ namespace HelpSystem
   void HelpWindow::setPathVisible(Wt::WTreeNode* parent)
   {
     parent->setHidden(false);
-    if (parent->parentNode()!=NULL)
+    if( parent->parentNode() != nullptr )
       setPathVisible(parent->parentNode());
   }//  void HelpWindow::setPathVisible(WTreeNode* parent)
   
   
 
-  /*
-   Attach a tooltip onto a widget.  Depending on preference, it might show immediately.
-   
-   */
   void attachToolTipOn( Wt::WWebWidget* widget, const Wt::WString &text,
                         const bool enableShowing,
-                        const ToolTipPosition position,
                         const ToolTipPrefOverride forceShowing )
   {
-    attachToolTipOn( {widget}, text, enableShowing, position, forceShowing );
+    attachToolTipOn( {widget}, text, enableShowing, forceShowing );
   }
-  
+
   void attachToolTipOn( std::initializer_list<Wt::WWebWidget*> widgets,
                        const Wt::WString &text,
                         const bool enableShowing,
-                        const ToolTipPosition position,
                         const ToolTipPrefOverride forceShowing )
   {
     assert( widgets.size() );
     if( !widgets.size() )
       return;
-    
-    //if is gesture controlled, we do not want to add tooltips to objects
+
+    // No tooltips on touch-based interfaces
     InterSpecApp *app = dynamic_cast<InterSpecApp *>( wApp );
-    if (app && app->isMobile())
+    if( app && app->isMobile() )
        return;
-    
+
+
 #if( USE_OSX_NATIVE_MENU )
     for( Wt::WWebWidget *w : widgets )
     {
@@ -764,92 +726,35 @@ namespace HelpSystem
       }//if( menuitem )
     }//for( Wt::WWebWidget *w : widgets )
 #endif
-    
-    //get the InterSpecApp so we can access the value set (from the preferences) whether
-    //we want to display the tooltips immediately for beginners.  Pro users also hide
-    //the tooltip when they start typing.
-    
-    const bool overrideShow = (forceShowing == ToolTipPrefOverride::AlwaysShow);
-    const bool instantShow = (forceShowing == ToolTipPrefOverride::InstantAlways);
-    
-    //Create popup notifications
-    Wt::WStringStream strm;
-    
-    //need to escape the ' in the text message, and also remove new-lines from the string
-    std::string val = text.toUTF8();
-    boost::replace_all(val, "'", "\\'");
-    boost::replace_all( val, "\r", "" );
-    boost::replace_all( val, "\n", "" );
-    
-    string pos = "";
-    
-    switch( position )
-    {
-      case ToolTipPosition::Top:    pos = "my: 'bottom center', at: 'top center', "; break;
-      case ToolTipPosition::Bottom: pos = "my: 'top center', at: 'bottom center', "; break;
-      case ToolTipPosition::Right:  pos = "my: 'left center', at: 'right center', "; break;
-      case ToolTipPosition::Left:   pos = "my: 'right center', at: 'left center', "; break;
-    }//switch( position )
-    
-    string selector;
-    Wt::WWebWidget *first_widget = nullptr;
+
+#if( USING_ELECTRON_NATIVE_MENU )
     for( Wt::WWebWidget *w : widgets )
     {
-      if( w )
+      PopupDivMenuItem *menuitem = dynamic_cast<PopupDivMenuItem *>( w );
+      if( menuitem && !menuitem->nativeMenuItemId().empty() )
       {
-        if( !first_widget )
-          first_widget = w;
-        selector += (selector.empty() ? "#" : ",#") + w->id();
-      }
-    }//for( Wt::WWebWidget *w : widgets )
-    
-    assert( first_widget );
-    if( !first_widget )
-      return;
-    
-    RmHelpFromDom *remover = new RmHelpFromDom( first_widget );
-    
-    //Note: need to pre-render, as toggling requires tooltip already rendered.
-    strm << "$('"<< selector <<"').qtip({ "
-        "id: '" << remover->id() << "',"
-        "prerender: true, "
-        "content:  { text: '" << val << "'}, "
-        "position: { " << pos <<
-                    "viewport: $(window), "
-                    "adjust: { "
-                        "method: 'flipinvert flipinvert', "
-                        "x:5} "
-                    "},"
-        "show:  {  event: '" << (enableShowing ? (string("mouseenter") + (overrideShow ? " focus" : "")) : string(""))
-                << "', delay: " << string(instantShow ? "0" : "500") << " },"
-        "hide:  {  fixed: true, event: 'mouseleave focusout" << string(instantShow ? "" : " keypress click") << "'  },"
-        "style: { classes: 'qtip-rounded qtip-shadow" << string(overrideShow ? "" : " canDisableTt") << "',"
-                  "tip: {"
-                        "corner: true, "
-                        "width: 18, "
-                        "height: 12}"
-                "}"
-        "});";
-    
-    first_widget->doJavaScript( strm.str() );
-  }//void attachToolTipOn( Wt::WWebWidget* widget, const std::string &text, bool force)
-
-
-  void removeToolTipOn( WWebWidget* widget )
-  {
-    if( !widget )
-      return;
-
-    const vector<Wt::WObject *> &children = static_cast<WObject *>(widget)->children();
-    for( WObject *child : children )
-    {
-      RmHelpFromDom *rm = dynamic_cast<RmHelpFromDom *>( child );
-      if( rm )
-      {
-        delete rm;
+        addElectronMenuItemToolTip( menuitem->nativeMenuItemId(), text.toUTF8().c_str() );
         return;
-      }
-    }//for( loop over children )
-  }//void removeToolTipOn( WWebWidget* widget )
+      }//if( menuitem )
+    }//for( Wt::WWebWidget *w : widgets )
+#endif
+
+    const bool overrideShow = (forceShowing == ToolTipPrefOverride::AlwaysShow);
+
+    for( Wt::WWebWidget *w : widgets )
+    {
+      if( !w )
+        continue;
+
+      w->setToolTip( text, Wt::TextFormat::XHTML );
+      w->showToolTipOnHover( enableShowing || overrideShow );
+
+      // Mark widgets that respect the global tooltip preference toggle, so
+      // InterSpec::toggleToolTip() can find them via querySelectorAll('.canDisableTt')
+      if( !overrideShow )
+        w->addStyleClass( "canDisableTt" );
+    }//for( Wt::WWebWidget *w : widgets )
+  }//void attachToolTipOn(...)
+
 
 } //namespace HelpSystem

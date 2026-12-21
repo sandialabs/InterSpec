@@ -27,9 +27,13 @@
   <message id="smm-zip-filename-hdr">Filename</message>
   <message id="smm-zip-kilobyte-hdr">kb</message>
   <message id="smm-zip-display-btn">Display</message>
+  <message id="smm-loaded-peak-fit-prefs">Loaded peak fitting preferences from file.</message>
+  <message id="smm-no-foreground-for-prefs">Load a foreground spectrum before applying peak fitting preferences.</message>
   <message id="smm-empty-file">File was probably an empty file - not a spectrum file.</message>
   <message id="smm-failed-reading-nonspec-file">Failed to read non-spectrum file.</message>
   <message id="smm-not-spec-file">Not a spectrum file</message>
+  <message id="smm-llm-config-invalid-title">Invalid LLM configuration file</message>
+  <message id="smm-llm-config-invalid-msg">This file looks like an LLM assistant configuration, but it could not be read. It may be malformed or from an incompatible version.</message>
   <message id="smm-image-file">Image File Selected</message>
   <message id="smm-icd2">This looks to be an N42 ICD2 file that contains analysis results
     rather than raw spectra.
@@ -49,15 +53,6 @@
   </message>
   <message id="smm-unsupported-document">This file looks to be a document file, and not supported by InterSpec.</message>
   <message id="smm-invalid-peak-csv">Uploaded file looked like a Peak CSV file, but was invalid.</message>
-  <message id="smm-file-is-drf">
-    <p style="white-space: nowrap;">
-      This file looks to be a Detector Response Function.
-    </p>
-    <p style="text-align: left; white-space: nowrap;">
-      Name: {1}
-    </p>
-   <p>Would you like to use this DRF?</p>
-  </message>
   <message id="smm-saved-drf-conf">
     Saved '{1}' for later use, and will be available in the
     "<em>Rel. Eff.</em>" portion of the "<em>Detector Response Function Select</em>" tool.
@@ -122,20 +117,16 @@
   </message>
 
   <!-- Text for dialog that appears when user drag-n-drops a .ECC file onto InterSpec -->
-  <message id="smm-err-load-iso-by-nuc">Error loading <em>Isotopics by nuclide</em> XML config file: {1}</message>
+  <message id="smm-err-load-iso-by-nuc">Error loading <em>Isotopics by nuclides</em> XML config file: {1}</message>
   <message id="smm-err-load-xml-iso-by-nuc">Error parsing config XML: {1}{2}</message>
-  <message id="smm-err-iso-by-nuc-window-title">Invalid <em>Isotopics by nuclide</em> XML config file.</message>
-  <message id="smm-ecc-curve">ISOCS Efficiency Calibration Curve DRF</message>
-  <message id="smm-ecc-how-to-interpret">How to interpret</message>
-  <message id="smm-ecc-far-field">Far Field DRF</message>
-  <message id="smm-ecc-fix-geom-total-act">Fixed Geometry - total activity</message>
-  <message id="smm-ecc-fix-geom-act-cm2">Fixed Geometry - activity per cm2</message>
-  <message id="smm-ecc-fix-geom-act-m2">Fixed Geometry - activity per m2</message>
-  <message id="smm-ecc-fix-geom-act-gram">Fixed Geometry - activity per gram</message>
-  <message id="smm-ecc-det-diam">Detector diam.</message>
-  <message id="smm-ecc-dist">Distance</message>
-  <message id="smm-ecc-use-drf">Use DRF</message>
-  <message id="smm-ecc-error">Error creating DRF from ECC: {1}</message>
+  <message id="smm-err-iso-by-nuc-window-title">Invalid <em>Isotopics by nuclides</em> XML config file.</message>
+
+  <!-- Text for dialog when user drag-n-drop an ANGLE .outx file onto app -->
+  <!-- The generic entry does not import anything on Accept: it opens the Modify Detector
+       Response dialog, and only "Use" there creates the detector.  Say so if that dialog is
+       closed, rather than letting the import vanish silently. -->
+
+  <!-- Text for dialog when user drag-n-drop an efficiency CSV file onto app -->
 
   <!-- Text for dialog when user drag-n-drop the Activity/Shielding fit file onto app -->
   <message id="smm-act-shield-xml">Activity/Shielding XML</message>
@@ -169,6 +160,9 @@
   </message>
   <message id="smm-failed-combine">Failed in combining files: {1}</message>
   <message id="smm-failed-sum">Failed summing spectra: {1}</message>
+  <message id="smm-nothing-to-sum">there were no spectra to sum</message>
+  <message id="smm-select-single-file">Please select records from a single spectrum file.</message>
+  <message id="smm-err-export">Error exporting the selected spectra: {1}</message>
 
   <!-- URI entry -->
   <message id="smm-qr-no-meas">No gamma measurements in URL/QR code</message>
@@ -198,6 +192,20 @@
     <div>There are {1} VDs, only "All" or first 5 selectable.</div>
   </message>
   <message id="smm-vd-all-btn">All</message>
+
+  <!-- Detectors that are the sum of other detectors (e.g., RSI "VD3" = VD1 + VD2) -->
+  <message id="smm-det-sums-title">Summed Detectors</message>
+  <message id="smm-det-sums-msg">
+    <div>Some detectors in this file are the sum of other detectors:</div>
+    {1}
+    <div style="margin-top: 10px;">Using them all together would double-count.</div>
+    <div>You can change this later in the <b>View</b>→<b>Detectors</b> menu.</div>
+    <div style="margin-top: 20px; margin-bottom: 5px; white-space: nowrap; font-weight: bold;">
+      Which detectors would you like to use?
+    </div>
+  </message>
+  <message id="smm-det-sums-individual-btn">Individual</message>
+  <message id="smm-det-sums-sums-btn">Sums</message>
 
   <!-- Derived data related text-->
   <message id="smm-derived-window-title">Use Derived Data?</message>
@@ -235,13 +243,13 @@
   <message id="smm-multi-cal-it">It</message>
   <message id="smm-multi-cal-they">They</message>
   <message id="smm-multi-spectra-using-back">File has multiple spectra, so only the background spectrum has been displayed.</message>
+  <message id="smm-multi-spectra-using-fore-as-back">File has multiple spectra; using its foreground record as the background spectrum.</message>
   <message id="smm-multi-spectra-using-first">The uploaded file contained {1} samples so
     <br />
     am displaying the first one.
     <br />
     Use the <b>File Manager</b> to change this.
   </message>
-
 
   <!-- The visual components of the Spectrum Measurement Manager GUI -->
   <message id="smm-selected-spec-label">Selected Spectrum: </message>
@@ -255,7 +263,6 @@
   <message id="smm-export-btn">Export...</message>
   <message id="smm-unload-btn">Unload</message>
   <message id="smm-unassign-label">Unassign: </message>
-
 
   <message id="smm-prev-states-window-title">Previously Stored States</message>
   <message id="smm-err-prev-state-unexpected">Unexpected issue displaying available save-states: {1}</message>
@@ -315,9 +322,7 @@
   <message id="musd-err-decoding-url">Error decoding URL: {1}</message>
   <message id="musd-received-urls-list">Have received urls {1} of {2}.<p>Waiting on more URLS/QR-codes</p></message>
 
-
   <message id="uid-qr-code-pic">QR-code Picture</message>
-  <message id="uid-no-qr-found">No QR-codes found ⓘ</message>
   <message id="uid-no-qr-found-title">No QR-code found</message>
   <message id="uid-no-qr-content">
     <p>
@@ -352,6 +357,7 @@
   <message id="uid-err-to-large">Uploaded file was too large to try and display.</message>
   <message id="uid-err-reading-upload">Couldn't read uploaded file.</message>
   <message id="uid-embed-image-btn">Embed image in spectrum file</message>
+  <message id="uid-send-to-llm-btn">Send to LLM Assistant</message>
   <message id="uid-no-qr-found">QR-code not found ⓘ</message>
   <message id="uid-looking-for-qr">Looking for QR-codes.</message>
   <message id="uid-check-for-qr-btn">Check for Qr-code</message>
@@ -378,4 +384,15 @@
   <message id="sfm-col-n-dets">N-Dets.</message>
   <message id="sfm-col-loaded">Loaded</message>
   <message id="sfm-col-file-rid">File RID</message>
+  <message id="sfm-col-title">Title</message>
+  <message id="sfm-col-gam-cps">Gam. CPS</message>
+  <message id="sfm-col-neut-cps">Neut. CPS</message>
+  <message id="sfm-col-src-type">Spec. Type</message>
+  <message id="sfm-col-n-channels">Channels</message>
+  <message id="sfm-col-instrument">Instrument</message>
+  <message id="sfm-col-serial-num">Serial #</message>
+  <message id="sfm-col-location">Location</message>
+  <message id="smm-tt-columns-menu">Choose which columns the table shows.</message>
+  <message id="smm-undo-rename-file">Rename spectrum file</message>
+  <message id="smm-undo-set-title">Set spectrum title</message>
 </messages>

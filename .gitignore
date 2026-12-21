@@ -1,4 +1,5 @@
 #Project and CMake specific files
+peak_fit_accuracy_inject/
 data/sandia.decay.xml
 InterSpec/InterSpec.entitlements
 #target/ios/InterSpec/InterSpec.xcodeproj
@@ -17,11 +18,39 @@ target/android/InterSpec/app/build/
 target/electron/node_modules/
 target/electron/node_modules*/
 target/electron/release-builds
+# electron-builder's default output directory (see target/electron/electron-builder.js)
+target/electron/dist/
 InterSpec_resources/SpectrumChartD3StandAlone.css
 infer-out/
+output_n42/
 InterSpec_resources/app_text/convert_xml_to_csv.py
 InterSpec_resources/app_text/convert_csv_to_xml.py
 InterSpec_resources/app_text/InterSpec_string*.csv
+peak_fit_accuracy_inject_compact
+ca-bundle.trust-with-zscaler.crt
+GEMINI.md
+CLAUDE.md
+AGENT.md
+TODO.md
+# CeeLo's TODO.md is its tracked list of open items (CeeLo is developed here).
+!external_libs/CeeLo/TODO.md
+scratch
+scratch/
+renamed_*
+devcontainer_prefix
+*.back
+det_response_report/
+test_datasets/
+.codex/
+# Dev-container setups are per-developer; example dockerfiles live in target/docker/
+.devcontainer*/
+.opencode*/
+
+data/llm_knowledge/*
+!data/llm_knowledge/README.md
+data/gamma_spec_skills
+
+IDB*
 
 *OUO*
 *ouo*
@@ -36,11 +65,26 @@ InterSpec_resources/app_text/InterSpec_string*.csv
 .svnignore
 .bin
 .vs
+.claude
+*.PAR
+*.par
+DETECTOR.txt
+# ...except the CeeLo-generated mock (NOT vendor data; see WriteMockParFiles in test_DetectorEffG2kPar.cpp)
+!target/testing/test_data/det_eff/mock.par
 WtsRsrcs
 XcodeFiles
 build
 build_*
 build-*
+# ...but the checked-in build scripts share that prefix.  Without this exception a new
+#  target/electron/build_*.sh is silently left out of commits, and CI then fails somewhere far
+#  from the cause.  (The existing ones only survive because they were tracked before the rule.)
+!target/**/build_*.sh
+!target/**/build_*.bat
+#  Same trap for the CI workflows: .github/workflows/build_app.yml and friends only survive
+#  because they predate the rule, so a newly added build_*.yml there is silently uncommittable.
+!.github/workflows/build_*.yml
+!.github/workflows/build_*.yaml
 release-builds*
 package-lock.json
 node_modules
@@ -56,7 +100,6 @@ CMakeSettings.json
 interspec_messages_to_users.txt
 rebin_by_lower_edge_error.txt
 
-CLAUDE.md
 .cursor*
 .playwright*
 CmakePresets.json
@@ -106,8 +149,8 @@ InterSpec_resources/SpectrumChartD3.js
 InterSpec_resources/SpectrumChartD3.css
 InterSpecUserData.db
 InterSpec_resources/d3.v3.min.js
-target/macOsQuickLook/SpecFilePreview/SpecFilePreview.xcodeproj/project.xcworkspace/xcshareddata/IDEWorkspaceChecks.plist
+target/macos/quicklook/SpecFilePreview/SpecFilePreview.xcodeproj/project.xcworkspace/xcshareddata/IDEWorkspaceChecks.plist
 
-target/wxWidgets/3rd_party
-.devcontainer/devcontainer.json
+target/wxwidgets/3rd_party
 *.bak
+

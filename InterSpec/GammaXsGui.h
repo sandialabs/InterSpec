@@ -29,11 +29,10 @@
 #include <vector>
 #include <utility>
 
-#include <Wt/WContainerWidget>
+#include <Wt/WContainerWidget.h>
 
 #include "InterSpec/AuxWindow.h"
 #include "InterSpec/InterSpec.h"
-#include "InterSpec/MassAttenuationTool.h" //for USE_SNL_GAMMA_ATTENUATION_VALUES
 #include "InterSpec/DetectorPeakResponse.h"
 
 
@@ -54,6 +53,7 @@ namespace SandiaDecay
 
 class MaterialDB;
 class DetectorDisplay;
+class ShieldMaterialSuggestion;
 
 class GammaXsGui : public Wt::WContainerWidget
 {
@@ -63,10 +63,7 @@ class GammaXsGui : public Wt::WContainerWidget
 public:
   //GammaXsGui(...) assumes `tool` is valid and remains accessible throughout
   //  the life of the GammaXsGui - also assumes no multithread issues with it
-  GammaXsGui( MaterialDB *materialDB,
-              Wt::WSuggestionPopup *materialSuggestion,
-              InterSpec *specViewer,
-              Wt::WContainerWidget *parent = 0 );
+  GammaXsGui( InterSpec *specViewer );
   virtual ~GammaXsGui();
   
   void updateDetectorCalc();
@@ -107,16 +104,14 @@ protected:
   void checkAndAddUndoRedo();
   
   Wt::WLineEdit *m_energyEdit;
-  Wt::WDoubleValidator *m_energyValidator;
+  std::shared_ptr<Wt::WDoubleValidator> m_energyValidator;
   Wt::WLineEdit *m_materialEdit;
-  Wt::WSuggestionPopup *m_materialSuggestion; //not owned by this object
+  ShieldMaterialSuggestion *m_materialSuggestion; //owned by this widget; created in constructor
   Wt::WText *m_effectiveZ;
 
   Wt::WText *m_totalAttenuation;
   Wt::WText *m_compton;
-#if( !USE_SNL_GAMMA_ATTENUATION_VALUES )
   Wt::WText *m_rayleigh;
-#endif
   Wt::WText *m_photoElectric;
   Wt::WText *m_conversion;
 
@@ -126,8 +121,6 @@ protected:
   float m_transmissionFractionVal;  //will be negative if not defined
 
   Wt::WGridLayout *m_layout;
-  
-  MaterialDB *m_materialDB;       //not owned by this object
   
   InterSpec* m_specViewer; //the reference holding the detector
   DetectorDisplay *m_detectorDisplay;
@@ -150,18 +143,20 @@ protected:
 
 class GammaXsWindow : public AuxWindow
 {
+  friend class AuxWindow;
 /*
   This class creates a popup window to display the GammaXsGui.
   When the user closes the window all memmorry is cleaned up.
 */
 public:
-  GammaXsWindow( MaterialDB *materialDB,
-                 Wt::WSuggestionPopup *materialSuggestion,
-                 InterSpec* viewer );
   virtual ~GammaXsWindow();
-  
+
   GammaXsGui *xstool();
+
 protected:
+  // Constructor is protected; use AuxWindow::make<GammaXsWindow>() to create.
+  GammaXsWindow( InterSpec* viewer );
+
   
   GammaXsGui *m_tool;
 };//class GammaXsWindow

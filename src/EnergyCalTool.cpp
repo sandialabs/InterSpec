@@ -24,27 +24,31 @@
 #include "InterSpec_config.h"
 
 #include <map>
+#include <array>
 #include <string>
 #include <vector>
 #include <ctime>
 #include <memory>
 #include <iostream>
+#include <algorithm>
+#include <functional>
 
-#include <Wt/WMenu>
-#include <Wt/WText>
-#include <Wt/WLabel>
-#include <Wt/WAnchor>
-#include <Wt/WResource>
-#include <Wt/WCheckBox>
-#include <Wt/WFileUpload>
-#include <Wt/WGridLayout>
-#include <Wt/WPushButton>
-#include <Wt/WApplication>
-#include <Wt/Http/Request>
-#include <Wt/Http/Response>
-#include <Wt/WItemDelegate>
-#include <Wt/WStackedWidget>
-#include <Wt/WContainerWidget>
+#include <Wt/Utils.h>
+#include <Wt/WMenu.h>
+#include <Wt/WText.h>
+#include <Wt/WLabel.h>
+#include <Wt/WAnchor.h>
+#include <Wt/WResource.h>
+#include <Wt/WCheckBox.h>
+#include <Wt/WFileUpload.h>
+#include <Wt/WGridLayout.h>
+#include <Wt/WPushButton.h>
+#include <Wt/WApplication.h>
+#include <Wt/Http/Request.h>
+#include <Wt/Http/Response.h>
+#include <Wt/WItemDelegate.h>
+#include <Wt/WStackedWidget.h>
+#include <Wt/WContainerWidget.h>
 
 #include "SandiaDecay/SandiaDecay.h"
 
@@ -58,6 +62,7 @@
 #include "InterSpec/EnergyCal.h"
 #include "InterSpec/PeakModel.h"
 #include "InterSpec/AuxWindow.h"
+#include "InterSpec/WidgetUtils.h"
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/HelpSystem.h"
 #include "InterSpec/SimpleDialog.h"
@@ -69,6 +74,8 @@
 #include "InterSpec/SpectraFileModel.h"
 #include "InterSpec/NativeFloatSpinBox.h"
 #include "InterSpec/EnergyCalGraphical.h"
+#include "InterSpec/EnergyCalUndoRedo.h"
+#include "InterSpec/EnergyCalDevPairWidget.h"
 #include "InterSpec/RowStretchTreeView.h"
 #include "InterSpec/EnergyCalAddActions.h"
 #include "InterSpec/IsotopeSelectionAids.h"
@@ -77,383 +84,23 @@
 using namespace std;
 using namespace Wt;
 
-#if( ANDROID )
-// Defined in target/android/android.cpp
-extern void android_download_workaround( Wt::WResource *resource, std::string description );
-#endif
-
+using EnergyCalImp::meas_old_new_cal_t;
+using EnergyCalImp::meas_old_new_peaks_t;
+using EnergyCalImp::EnergyCalUndoRedoSentry;
 
 namespace
 {
-template<class T> struct index_compare_assend
-{
-  index_compare_assend(const T arr) : arr(arr) {} //pass the actual values you want sorted into here
-  bool operator()(const size_t a, const size_t b) const
-  {
-    return arr[a] < arr[b];
-  }
-  const T arr;
-};//struct index_compare
-  
-}// namepsace
-
-
-namespace
-{
-  // For undo/redo, we will use a `EnergyCalUndoRedoSentry` struct to combine mutliple operations
-  //  (like multiple calls to #EnergyCalTool::setEnergyCal or #EnergyCalTool::addDeviationPair)
-  //  as part of a single user operation.  #EnergyCalUndoRedoSentry is a thread local object that
-  //  allows you to construct as many of them as you would like, and any changes from any of them,
-  //  will be combined together, and when the last #EnergyCalUndoRedoSentry destructs, an undo/redo
-  //  step will be inserted into the history.
-  //
-  
-  // For undo/redo, we will need to store the mappings, for each measurement, from old to new
-  //  energy calibration.  Using weak ptrs for Measurement, although I dont think it is strickly
-  //  necassary.
-  //  TODO: store energy calibration a little more compactly; could store just the coefficients, and not the channel lower-energies
-  typedef vector< tuple<weak_ptr<const SpecUtils::Measurement>, \
-            shared_ptr<const SpecUtils::EnergyCalibration>, \
-            shared_ptr<const SpecUtils::EnergyCalibration>> > \
-          meas_old_new_cal_t;
-  
-  // For undo/redo, keep track of new and old peaks
-  //  TODO: translate peaks on-the-fly, to reduce memory use, but will need to track pre-post energy cal to enable this
-  typedef vector< tuple< set<int>, \
-          deque< std::shared_ptr<const PeakDef> >, \
-          deque< std::shared_ptr<const PeakDef> > > >
-        meas_old_new_peaks_t;
-  
-  /** Function that actually does the work of undo/redo. */
-  void do_undo_or_redo( const bool is_undo,
-                        const SpecUtils::SpectrumType type,
-                        const meas_old_new_peaks_t &meas_old_new_peaks,
-                        const meas_old_new_peaks_t &meas_old_new_hint_peaks,
-                        const meas_old_new_cal_t &meas_old_new_cal,
-                        const std::weak_ptr<SpecMeas> &specfile_weak )
-  {
-    using namespace SpecUtils;
-    
-    const shared_ptr<SpecMeas> specfile = specfile_weak.lock();
-    assert( specfile );
-    InterSpec * const viewer = InterSpec::instance();
-    assert( viewer );
-    if( !viewer )
-      return;
-
-    const shared_ptr<SpecMeas> specfile_now = viewer ? viewer->measurment( type ) : nullptr;
-    assert( specfile == specfile_now );
-    if( !specfile || (specfile != specfile_now) )
-    {
-      Wt::log("error") << "SpecFile not same, as was expected during undo/redo.";
-      return;
-    }
-    
-    const shared_ptr<SpecMeas> foreground = viewer->measurment( SpecUtils::SpectrumType::Foreground );
-    const set<int> &foreSamples = viewer->displayedSamples( SpecUtils::SpectrumType::Foreground );
-    
-    const shared_ptr<SpecMeas> background = viewer->measurment( SpecUtils::SpectrumType::Background );
-    const set<int> &backSamples = viewer->displayedSamples( SpecUtils::SpectrumType::Background );
-    
-    const shared_ptr<SpecMeas> secondary = viewer->measurment( SpecUtils::SpectrumType::SecondForeground );
-    const set<int> &secoSamples = viewer->displayedSamples( SpecUtils::SpectrumType::SecondForeground );
-    
-  
-    EnergyCalTool *tool = viewer->energyCalTool();
-    PeakModel *peakModel = viewer->peakModel();
-    assert( tool && peakModel );
-    if( !tool || !peakModel )
-    {
-      Wt::log("error") << "Failed to get EnergyCalTool or PeakModel during undo/redo of dev. pairs.";
-      return;
-    }
-    
-    for( const auto &m_o_n : meas_old_new_cal )
-    {
-      const shared_ptr<const Measurement> lm = get<0>(m_o_n).lock();
-      assert( lm );
-      if( !lm )
-      {
-        Wt::log("error") << "Failed to get Measurement during undo/redo of dev. pairs.";
-        continue;
-      }
-      
-      const auto &from_cal = is_undo ? get<2>(m_o_n) : get<1>(m_o_n);
-      const auto &to_cal = is_undo ? get<1>(m_o_n) : get<2>(m_o_n);
-      assert( to_cal );
-      
-      shared_ptr<const Measurement> m = specfile->measurement( lm->sample_number(), lm->detector_name() );
-      assert( m && (lm == m) );
-      
-      if( lm != m )
-      {
-        Wt::log("error") << "Failed to update a Measurement during undo/redo of dev. pairs.";
-        continue;
-      }
-      
-      assert( lm && (lm->energy_calibration() == from_cal) );
-      specfile->set_energy_calibration( to_cal, m );
-    }//for( const auto &m_o_n : meas_old_new_cal )
-      
-    
-    for( const auto &m_o_n : meas_old_new_peaks )
-    {
-      const set<int> &samples = get<0>(m_o_n);
-      //const deque<shared_ptr<const PeakDef>> &from_peaks = is_undo ? get<2>(m_o_n) : get<1>(m_o_n);
-      const deque<shared_ptr<const PeakDef>> &to_peaks = is_undo ? get<1>(m_o_n) : get<2>(m_o_n);
-      
-      specfile->setPeaks( to_peaks, samples );
-      if( peakModel && (specfile == foreground) && (samples == foreSamples) )
-        peakModel->setPeakFromSpecMeas( foreground, foreSamples, SpecUtils::SpectrumType::Foreground );
-      else if( peakModel && (specfile == background) && (samples == backSamples) )
-        peakModel->setPeakFromSpecMeas( background, backSamples, SpecUtils::SpectrumType::Background );
-      else if( peakModel && (specfile == secondary) && (samples == secoSamples) )
-        peakModel->setPeakFromSpecMeas( secondary, secoSamples, SpecUtils::SpectrumType::SecondForeground );
-    }//for( loop over changed peaks )
-    
-    for( const auto &m_o_n : meas_old_new_hint_peaks )
-    {
-      const set<int> &samples = get<0>(m_o_n);
-      const deque<shared_ptr<const PeakDef>> &to_peaks = is_undo ? get<1>(m_o_n) : get<2>(m_o_n);
-      
-      auto peaks = make_shared<deque<shared_ptr<const PeakDef>>>( to_peaks );
-      specfile->setAutomatedSearchPeaks( samples, peaks );
-    }//for( loop over changed peaks )
-    
-    viewer->refreshDisplayedCharts();
-    tool->refreshGuiFromFiles();
-  }//void do_undo_or_redo(...)
-  
-  
-  /** We may make multiple calls to #EnergyCalTool::setEnergyCal and or #EnergyCalTool::addDeviationPair, or other function, for
-   a single user-instigated change.  We want to combine multiple of these calls, so its a single user undo/redo operation, so we'll use
-   thread-local storage, and this `EnergyCalUndoRedoSentry` object to aggregate all the changes, for a single user operation,
-   and have the destructor of #EnergyCalUndoRedoSentry actually insert the undo/redo step.
-  */
-  
-  typedef map<weak_ptr<SpecMeas>,meas_old_new_cal_t,owner_less<weak_ptr<SpecMeas>>> SpecMeasToCalHistoryMap;
-  typedef map<weak_ptr<SpecMeas>,meas_old_new_peaks_t,owner_less<weak_ptr<SpecMeas>>> SpecMeasToPeakHistoryMap;
-  
-  // If we were using c++17, we could declare the following as `inline` variables of
-  //  EnergyCalUndoRedoSentry, but for the moment we will just declare outside the class.
-  //  (or instead we could make `cal_info` and `peak_info` static functions, but this defaeats
-  //   thier purpose a bit)
-  thread_local static int sm_undo_redo_level;
-  thread_local static unique_ptr<SpecMeasToCalHistoryMap> sm_meas_old_new_cal_map;
-  thread_local static unique_ptr<SpecMeasToPeakHistoryMap> sm_meas_old_new_peaks_map;
-  thread_local static unique_ptr<SpecMeasToPeakHistoryMap> sm_meas_old_new_hint_peaks_map;
-  
-  struct EnergyCalUndoRedoSentry
-  {
-    EnergyCalUndoRedoSentry()
-    {
-      if( !sm_meas_old_new_cal_map )
-      {
-        sm_undo_redo_level = 1;
-        sm_meas_old_new_cal_map = make_unique<SpecMeasToCalHistoryMap>();
-        sm_meas_old_new_peaks_map = make_unique<SpecMeasToPeakHistoryMap>();
-        sm_meas_old_new_hint_peaks_map = make_unique<SpecMeasToPeakHistoryMap>();
-      }else
-      {
-        sm_undo_redo_level += 1;
-        assert( sm_meas_old_new_peaks_map && sm_meas_old_new_hint_peaks_map );
-      }
-    }//EnergyCalUndoRedoSentry()
-      
-    meas_old_new_cal_t &cal_info( const shared_ptr<SpecMeas> &meas )
-    {
-      assert( sm_meas_old_new_cal_map );
-      if( !sm_meas_old_new_cal_map )
-        throw logic_error( "EnergyCalUndoRedoSentry: cal info not initied?" );
-      
-      SpecMeasToCalHistoryMap &m = *sm_meas_old_new_cal_map;
-      return m[meas];
-    }
-    
-    meas_old_new_peaks_t &peak_info( const shared_ptr<SpecMeas> &meas )
-    {
-      assert( sm_meas_old_new_peaks_map );
-      if( !sm_meas_old_new_peaks_map )
-        throw logic_error( "EnergyCalUndoRedoSentry: peak info not inited?" );
-      
-      SpecMeasToPeakHistoryMap &m = *sm_meas_old_new_peaks_map;
-      return m[meas];
-    }
-    
-    meas_old_new_peaks_t &hint_peak_info( const shared_ptr<SpecMeas> &meas )
-    {
-      assert( sm_meas_old_new_hint_peaks_map );
-      if( !sm_meas_old_new_hint_peaks_map )
-        throw logic_error( "EnergyCalUndoRedoSentry: hint peak info not inited?" );
-      
-      SpecMeasToPeakHistoryMap &m = *sm_meas_old_new_hint_peaks_map;
-      return m[meas];
-    }
-    
-    
-    ~EnergyCalUndoRedoSentry()
-    {
-      using namespace SpecUtils;
-      
-      sm_undo_redo_level -= 1;
-      assert( sm_meas_old_new_cal_map && sm_meas_old_new_peaks_map && sm_meas_old_new_hint_peaks_map );
-      if( !sm_meas_old_new_cal_map || !sm_meas_old_new_peaks_map || !sm_meas_old_new_hint_peaks_map )
-        return;
-      
-      if( sm_undo_redo_level > 0 )
-        return;
-      
-      assert( sm_undo_redo_level == 0 );
-      
-      // Note, with C++14, we could capture unique_ptr into the lambdas, but we'll worry about that later
-      const SpecMeasToCalHistoryMap meas_old_new_cal_map( std::move(*sm_meas_old_new_cal_map) );
-      const SpecMeasToPeakHistoryMap meas_old_new_peaks_map( std::move(*sm_meas_old_new_peaks_map) );
-      const SpecMeasToPeakHistoryMap meas_old_new_hint_peaks_map( std::move(*sm_meas_old_new_hint_peaks_map) );
-      
-      sm_meas_old_new_cal_map.reset();
-      sm_meas_old_new_peaks_map.reset();
-      sm_meas_old_new_hint_peaks_map.reset();
-      
-      // No changes registered.
-      if( meas_old_new_cal_map.empty() 
-         && meas_old_new_peaks_map.empty()
-         && meas_old_new_hint_peaks_map.empty() )
-      {
-        return;
-      }
-      
-      InterSpec *viewer = InterSpec::instance();
-      assert( viewer );
-      UndoRedoManager *undoManager = viewer ? viewer->undoRedoManager() : nullptr;
-      if( !undoManager )
-        return;
-      
-      
-      // Create a map from SpecMeas to SpectrumType; although this is only used as a check
-      //  in do_undo_or_redo.
-      map<weak_ptr<SpecMeas>,SpecUtils::SpectrumType,std::owner_less<std::weak_ptr<SpecMeas>>> meas_to_type;
-      const SpectrumType types[] = {
-        SpectrumType::SecondForeground,
-        SpectrumType::Background,
-        SpectrumType::Foreground
-      };
-      for( const SpectrumType type : types )
-      {
-        const shared_ptr<SpecMeas> m = viewer->measurment(type);
-        if( m && (meas_old_new_cal_map.count(m) 
-                  || meas_old_new_peaks_map.count(m)
-                  || meas_old_new_hint_peaks_map.count(m)) )
-        {
-          meas_to_type[m] = type;
-        }
-      }
-      
-      if( meas_to_type.empty() )
-        return;
-      
-      // Lets avoid creating two copies of everything, and create a ptr to the undo/redo fcn
-      auto doUndoOrRedo = make_shared<function<void(bool)>>(
-        [meas_to_type, meas_old_new_peaks_map, 
-         meas_old_new_hint_peaks_map, meas_old_new_cal_map]( const bool is_undo ){
-          
-          size_t num_peak_sets_used = 0;
-          for( const auto &key : meas_old_new_cal_map )
-          {
-            const weak_ptr<SpecMeas> &specfile_weak = key.first;
-            const meas_old_new_cal_t &meas_old_new_cal = key.second;
-            
-            meas_old_new_peaks_t meas_old_new_peaks;
-            const auto peak_iter = meas_old_new_peaks_map.find(specfile_weak);
-            if( peak_iter != end(meas_old_new_peaks_map) )
-            {
-              num_peak_sets_used += 1;
-              meas_old_new_peaks = peak_iter->second;
-            }
-            
-            meas_old_new_peaks_t meas_old_new_hint_peaks;
-            const auto hint_peak_iter = meas_old_new_hint_peaks_map.find(specfile_weak);
-            if( hint_peak_iter != end(meas_old_new_hint_peaks_map) )
-            {
-              //num_peak_sets_used += 1;
-              meas_old_new_hint_peaks = hint_peak_iter->second;
-            }
-            
-            SpecUtils::SpectrumType type = SpecUtils::SpectrumType::Foreground;
-            const auto type_iter = meas_to_type.find(specfile_weak);
-            assert( type_iter != end(meas_to_type) );
-            if( type_iter != end(meas_to_type) )
-              type = type_iter->second;
-            
-            do_undo_or_redo( is_undo, type, meas_old_new_peaks, 
-                            meas_old_new_hint_peaks, meas_old_new_cal, specfile_weak );
-          }//for( const meas_old_new_cal_t &meas_old_new_cal : meas_old_new_cal_map )
-          
-          assert( num_peak_sets_used == meas_old_new_peaks_map.size() );
-      } );//create doUndoOrRedo function
-      
-      auto undo = [doUndoOrRedo](){ doUndoOrRedo->operator()( true ); };
-      auto redo = [doUndoOrRedo](){ doUndoOrRedo->operator()( false ); };
-      
-      undoManager->addUndoRedoStep( undo, redo, "Edit energy cal" );
-    }//~EnergyCalUndoRedoSentry()
-  };//struct EnergyCalUndoRedoSentry
-  
+  // The EnergyCalUndoRedoSentry (and its do_undo_or_redo machinery) used to live here; it
+  //  is now shared with EnergyCalMultiFile, in EnergyCalUndoRedo.{h,cpp}
+  // The DevPair / DeviationPairDisplay widgets (and the index_compare_assend sort helper) used
+  //  to live here too; they are now shared with EnergyCalMultiFile, in EnergyCalDevPairWidget.{h,cpp}
 }//namespace
 
 
 namespace EnergyCalImp
 {
 
-  class DeviationPairDisplay;
-  class DevPair : public Wt::WContainerWidget
-  {
-  protected:
-    DevPair( Wt::WContainerWidget *parent = 0 );
-    void setDevPair( const std::pair<float,float> &d );
-    std::pair<float,float> devPair() const;
-    void visuallyIndicateChanged();
-    //Wt::WDoubleSpinBox *m_energy, *m_offset;
-    NativeFloatSpinBox *m_energy, *m_offset;
-    Wt::WContainerWidget *m_delete;
-    friend class DeviationPairDisplay;
-  };//class DevPair
-    
-  class DeviationPairDisplay : public Wt::WContainerWidget
-  {
-  public:
-    DeviationPairDisplay( Wt::WContainerWidget *parent = 0 );
-    void setDeviationPairs( std::vector< std::pair<float,float> > d );
-    std::vector< std::pair<float,float> > deviationPairs() const;
-    void removeDevPair( DevPair *devpair );
-    DevPair *newDevPair( const bool emitChangedNow );
-    void setInvalidValues();
-    void setValidValues();
-    
-    //void setMsg( const string &msg );
-    
-    enum class UserFieldChanged : int
-    {
-      AddedDeviationPair,
-      RemovedDeviationPair,
-      EnergyChanged,
-      OffsetChanged
-    };//enum UserFieldChanged
-    
-    /** Signal that gets emited when dev pair is added, deleted, or changed.
-     Int argument is of type UserFieldChanged endum
-     */
-    Wt::Signal<int> &changed();
-    
-  protected:
-    void sortDisplayOrder( const bool indicateVisually );
-    
-    void emitChanged( const UserFieldChanged whatChanged );
-      
-    Wt::Signal<int> m_changed;
-    Wt::WContainerWidget *m_pairs;
-    //Wt::WText *m_msg;
-  };//class DeviationPairDisplay
-
+// DevPair and DeviationPairDisplay are defined in EnergyCalDevPairWidget.{h,cpp}
 
 class CALpDownloadResource : public Wt::WResource
 {
@@ -462,12 +109,19 @@ class CALpDownloadResource : public Wt::WResource
   EnergyCalTool *m_tool;
   
 public:
-  CALpDownloadResource( EnergyCalTool *tool, InterSpec *viewer, WObject* parent = nullptr )
-  : WResource( parent ), m_app( WApplication::instance() ), m_interspec( viewer ), m_tool( tool )
+  CALpDownloadResource( EnergyCalTool *tool, InterSpec *viewer )
+  : WResource(), m_app( WApplication::instance() ), m_interspec( viewer ), m_tool( tool )
   {
     assert( m_app );
     assert( m_tool );
     assert( m_interspec );
+
+    // Have Wt hold the session lock across handleRequest instead of dropping it for us: by
+    //  default `WResource::handle` unlocks before invoking us, so the session thread can be
+    //  inside `~WResource`'s `beingDeleted()` - waiting on our use-count - while we block
+    //  acquiring the lock it holds.  That is a deadlock.  Free: the `WApplication::UpdateLock`
+    //  in handleRequest already spanned the whole body, so this only moves it earlier.
+    setTakesUpdateLock( true );
   }
   
   virtual ~CALpDownloadResource()
@@ -479,9 +133,11 @@ public:
   {
     assert( m_app );
     assert( m_interspec );
-    
+
     try
     {
+      // setTakesUpdateLock(true) in the ctor means Wt already holds the session lock here, so this
+      //  is a same-thread no-op (WApplication::UpdateLock detects that and returns immediately).
       WApplication::UpdateLock lock( m_app );
       
       if( !lock )
@@ -508,7 +164,7 @@ public:
           *it = ' ';
       }
       
-      suggestFileName( filename, WResource::Attachment );
+      suggestFileName( filename, ContentDisposition::Attachment );
       response.setMimeType( "application/octet-stream" );
       
       // First loop over visible measurements, adding calibrations for each new detector name,
@@ -605,273 +261,36 @@ public:
 };//class CalFileDownloadResource
 
 
-DevPair::DevPair( Wt::WContainerWidget *parent )
-  : WContainerWidget( parent ),
-    //m_energy( new WDoubleSpinBox() ),
-    //m_offset( new WDoubleSpinBox() ),
-    m_energy( new NativeFloatSpinBox() ),
-    m_offset( new NativeFloatSpinBox() ),
-    m_delete( new WContainerWidget() )
-{
-  WGridLayout* layout = new WGridLayout();
-  layout->setContentsMargins(0, 0, 0, 0);
-  layout->setVerticalSpacing( 0 );
-  
-  setLayout(layout);
-  setStyleClass( "DevPair" );
-  
-  layout->addWidget(m_energy,0,0);
-  layout->addWidget(m_offset,0,1);
-  layout->addWidget(m_delete,0,2);
-  layout->setColumnStretch(0, 1);
-  layout->setColumnStretch(1, 1);
-  layout->setColumnStretch(2, 0);
-          
-  m_energy->setStyleClass( "DevEnergy" );
-  m_offset->setStyleClass( "DevOffset" );
-  m_energy->setPlaceholderText( "Energy" );
-  m_offset->setPlaceholderText( "Offset" );
-  m_energy->setValueText( "" );
-  m_offset->setValueText( "" );
-          
-  m_delete->addStyleClass( "Wt-icon DeleteDevPair" );
-}//DevPair constructor
+// DevPair and DeviationPairDisplay implementations moved to EnergyCalDevPairWidget.cpp
 
 
-void DevPair::setDevPair( const std::pair<float,float> &d )
-{
-  m_energy->setValue( d.first );
-  m_offset->setValue( d.second );
-  
-  auto printval = []( float val ) -> std::string {
-    char buffer[64];
-    const float fraction = val - std::floor(val);
-    if( fraction == 0.0 )
-      snprintf( buffer, sizeof(buffer), "%.0f", val );
-    else if( fabs(fraction - 0.1f) < 1.0E-4f )
-      snprintf( buffer, sizeof(buffer), "%.1f", val );
-    else
-      snprintf( buffer, sizeof(buffer), "%.2f", val );
-    return buffer;
-  };
- 
-  m_energy->setText( printval(d.first) );
-  m_offset->setText( printval(d.second) );
-}
-
-
-std::pair<float,float> DevPair::devPair() const
-{
-  const float energy = m_energy->value();
-  const float offset = m_offset->value();
-  return std::make_pair( energy, offset );
-}
-
-
-void DevPair::visuallyIndicateChanged()
-{
-  doJavaScript( "$('#" + id() + "').fadeIn(100).fadeOut(100).fadeIn(100).fadeOut(100).fadeIn(100);" );
-}//void visuallyIndicateChanged();
-
-
-DeviationPairDisplay::DeviationPairDisplay( Wt::WContainerWidget *parent )
-  : WContainerWidget( parent ),
-    m_pairs( NULL )
-    //, m_msg( nullptr )
-{
-  addStyleClass( "DevPairDisplay" );
-  WLabel *title = new WLabel( WString::tr("ect-deviation-pairs"), this );
-  title->setStyleClass( "Wt-itemview Wt-header Wt-label DevPairTitle" );
-  title->setInline( false );
-
-  m_pairs = new WContainerWidget(this);
-  m_pairs->setStyleClass( "DevPairsContainer" );
-          
-  //m_msg = new WText( "&nbsp;", this );
-  //m_msg->addStyleClass( "DevPairMsg" );
-  //m_msg->setHidden( true );
-  
-  auto footer = new WContainerWidget(this);
-  footer->setStyleClass( "DevPairsFooter" );
-  
-  auto addBtn = new WContainerWidget( footer );
-  addBtn->addStyleClass( "Wt-icon AddDevPair" );
-  addBtn->clicked().connect( boost::bind(&DeviationPairDisplay::newDevPair, this, true) );
-  addBtn->setToolTip( "Add another deviation pair" );
-}//DeviationPairDisplay constructor
-
-/*
-void DeviationPairDisplay::setMsg( const string &msg )
-{
-  if( msg == m_msg->text().toUTF8() )
-    return;
-  
-  const bool wasHidden = m_msg->isHidden();
-  const bool shouldBeHidden = msg.empty();
-  if( wasHidden != shouldBeHidden )
-  {
-    //WAnimation anim (WAnimation::AnimationEffect::Fade | WAnimation::AnimationEffect::SlideInFromBottom, WAnimation::Linear, 200);
-    m_msg->setHidden( shouldBeHidden, anim );
-  }
-  m_msg->setText( WString::fromUTF8(msg) );
-}
+/** The label (and tooltip) for a coefficient row; for lower-channel-energy calibrations the two
+ rows are the {offset, gain} adjustments relative to the sessions original channel energies (see
+ #EnergyCal::adjust_lower_channel_energy_cal), so get their own labels/explanations.
  */
-
-void DeviationPairDisplay::setDeviationPairs( vector< pair<float,float> > d )
+WString coef_disp_label_txt( const size_t order, const bool lower_channel )
 {
-  m_pairs->clear();
-  std::sort( d.begin(), d.end() );
-  
-  for( size_t i = 0; i < d.size(); ++i )
+  if( lower_channel )
+    return (order == 0) ? WString::tr("ect-offset-label") : WString::tr("ect-lce-gain-label");
+
+  switch( order )
   {
-    DevPair *dev = newDevPair( false );
-    dev->setDevPair( d[i] );
-  }//for( size_t i = 0; i < d.size(); ++i )
-  
-  sortDisplayOrder(false);
-}//setDeviationPairs(...)
+    case 0:  return WString::tr("ect-offset-label");
+    case 1:  return WString::tr("ect-linear-label");
+    case 2:  return WString::tr("ect-quad-label");
+    case 3:  return WString::tr("ect-cubic-label");
+  }//switch( order )
+
+  return WString::tr("ect-nth-label").arg( static_cast<int>(order) );
+}//coef_disp_label_txt(...)
 
 
-void DeviationPairDisplay::sortDisplayOrder( const bool indicateVisually )
+WString coef_disp_tooltip_txt( const size_t order, const bool lower_channel )
 {
-  vector<size_t> sort_indices;
-  vector<DevPair *> displays;
-  
-  vector<float> offsets;
-  const vector<WWidget *> childs = m_pairs->children();
-  for( WWidget *t : childs )
-  {
-    DevPair *p = dynamic_cast<DevPair *>( t );
-    if( p )
-    {
-      const size_t index = sort_indices.size();
-      offsets.push_back( p->devPair().first );
-      displays.push_back( p );
-      sort_indices.push_back( index );
-    }
-  }//for( WWidget *t : childs )
-  
-  std::stable_sort( sort_indices.begin(), sort_indices.end(),
-                    index_compare_assend<vector<float>&>(offsets) );
-
-  bool order_changed = false;
-  for( size_t i = 0; i < sort_indices.size(); ++i )
-    order_changed |= (sort_indices[i] != i );
-  
-  if( !order_changed )
-    return;
-          
-  for( size_t i = 0; i < displays.size(); ++i )
-    m_pairs->removeWidget( displays[i] );
-    
-  for( size_t i = 0; i < displays.size(); ++i )
-  {
-    DevPair *p = displays[ sort_indices[i] ];
-    m_pairs->addWidget( p );
-    if( indicateVisually && (i != sort_indices[i]) )
-      p->visuallyIndicateChanged();
-  }
-}//void sortDisplayOrder()
-
-
-void DeviationPairDisplay::emitChanged( const UserFieldChanged whatChanged )
-{
-  m_changed.emit( static_cast<int>(whatChanged) );
-}
-
-
-vector< pair<float,float> > DeviationPairDisplay::deviationPairs() const
-{
-  vector< pair<float,float> > answer;
-  const vector<WWidget *> childs = m_pairs->children();
-  for( const WWidget *t : childs )
-  {
-    const DevPair *p = dynamic_cast<const DevPair *>( t );
-    
-    if( !p )
-      continue;
-    
-    // We will only insert a deviation pair if both fields have text entered.
-    if( p->m_energy->text().empty() || p->m_offset->text().empty() )
-      continue;
-    
-    answer.push_back( p->devPair() );
-  }//for( WWidget *t : childs )
-  
-  std::sort( answer.begin(), answer.end() );
-  
-  // The EnergyCalibration code implicitly will add in a {0,0} deviation pair if its needed, so
-  //  might as well just add it in now so it isnt implict to the user
-  //if( (answer.size() == 1) && (answer[0].first > 0.01f) )
-  //  answer.insert( begin(answer), {0.0f,0.0f} );
-  
-  // Remove duplicates, usually {0,0}
-  //const double epsilon = 1.0;
-  //for( size_t i = 1; i < answer.size(); ++i )
-  //{
-  //  const auto &prev = answer[i-1];
-  //  if( (fabs(answer[i].first - prev.first) < epsilon)
-  //      && (fabs(answer[i].second - prev.second) < epsilon) )
-  //    answer.erase( begin(answer) + i );
-  //}
-  
-  return answer;
-}//deviationPairs()
-
-
-void DeviationPairDisplay::removeDevPair( DevPair *devpair )
-{
-  if( !devpair )
-    return;
-  
-  const vector<WWidget *> childs = m_pairs->children();
-  for( WWidget *t : childs )
-  {
-    auto tt = dynamic_cast<DevPair *>( t ); //dynamic_cast prob not necessary
-    if( devpair == tt )
-    {
-      delete devpair;
-      sortDisplayOrder(false);
-      emitChanged( UserFieldChanged::RemovedDeviationPair );
-      return;
-    }
-  }//for( WWidget *t : childs )
-}//removeDevPair(...)
-
-
-void DeviationPairDisplay::setInvalidValues()
-{
-  addStyleClass( "InvalidDevPairs" );
-}
-
-
-void DeviationPairDisplay::setValidValues()
-{
-  removeStyleClass( "InvalidDevPairs" );
-}
-
-
-
-DevPair *DeviationPairDisplay::newDevPair( const bool emitChangedNow )
-{
-  DevPair *dev = new DevPair( m_pairs );
-  dev->m_delete->clicked().connect( boost::bind( &DeviationPairDisplay::removeDevPair, this, dev ) );
-  //dev->m_energy->valueChanged().connect( this, &DeviationPairDisplay::emitChanged );
-  //dev->m_offset->valueChanged().connect( this, &DeviationPairDisplay::emitChanged );
-  dev->m_energy->valueChanged().connect( boost::bind( &DeviationPairDisplay::emitChanged, this, UserFieldChanged::EnergyChanged ) );
-  dev->m_offset->valueChanged().connect( boost::bind( &DeviationPairDisplay::emitChanged, this, UserFieldChanged::OffsetChanged ) );
-  dev->m_energy->blurred().connect( boost::bind(&DeviationPairDisplay::sortDisplayOrder, this, true) );
-  
-  if( emitChangedNow )
-    emitChanged( UserFieldChanged::AddedDeviationPair );
-  
-  return dev;
-}//newDevPair()
-
-Wt::Signal<int> &DeviationPairDisplay::changed()
-{
-  return m_changed;
-}
+  if( lower_channel )
+    return (order == 0) ? WString::tr("ect-tt-lce-offset") : WString::tr("ect-tt-lce-gain");
+  return WString();
+}//coef_disp_tooltip_txt(...)
 
 
 class CoefDisplay : public WContainerWidget
@@ -881,33 +300,39 @@ public:
   WLabel *m_label;
   WCheckBox *m_fit;
   NativeFloatSpinBox *m_value;
-  
-  CoefDisplay( const size_t order, WContainerWidget *parent = nullptr )
-  : WContainerWidget( parent ),
+
+  CoefDisplay( const size_t order )
+  : WContainerWidget(),
     m_order( order ),
     m_label( nullptr ),
     m_fit( nullptr ),
     m_value( nullptr )
   {
     addStyleClass( "CoefDisplay" );
-    
-    switch( order )
-    {
-      case 0:  m_label = new WLabel( WString::tr("ect-offset-label"), this );         break;
-      case 1:  m_label = new WLabel( WString::tr("ect-linear-label"), this );         break;
-      case 2:  m_label = new WLabel( WString::tr("ect-quad-label"), this );           break;
-      case 3:  m_label = new WLabel( WString::tr("ect-cubic-label"), this );          break;
-      default: m_label = new WLabel( WString::tr("ect-nth-label").arg(static_cast<int>(order)), this ); break;
-    }//switch( order )
-    
+
+    m_label = this->addNew<WLabel>( coef_disp_label_txt(order, false) );
     m_label->addStyleClass( "CoefLabel" );
-    
-    m_value = new NativeFloatSpinBox( this );
+
+    m_value = this->addNew<NativeFloatSpinBox>();
     m_value->setSpinnerHidden( true );
-    
-    m_fit = new WCheckBox( "Fit", this );
+
+    m_fit = this->addNew<WCheckBox>( "Fit" );
     m_fit->addStyleClass( "CoefFit CbNoLineBreak" );
   }//CoefDisplay
+
+  /** Sets the rows label and tooltip, only updating the DOM if they actually changed (a display
+   can flip between polynomial/FRF and lower-channel-energy labeling when the file changes).
+   */
+  void setLabeling( const bool lower_channel )
+  {
+    const WString txt = coef_disp_label_txt( m_order, lower_channel );
+    if( m_label->text() != txt )
+      m_label->setText( txt );
+
+    const WString tooltip = coef_disp_tooltip_txt( m_order, lower_channel );
+    if( m_label->toolTip() != tooltip )
+      m_label->setToolTip( tooltip );
+  }//setLabeling(...)
 };//class CoefDisplay
 
 class CalDisplay : public WContainerWidget
@@ -931,7 +356,14 @@ class CalDisplay : public WContainerWidget
   
 #if( IMP_COEF_FIT_BTN_NEAR_COEFS )
   WPushButton *m_fitCoeffs;
+  WText *m_fitHint;
 #endif
+
+  /** Whether the per-coefficient "Fit" checkboxes are disabled; they are disabled on displays
+   whose checkboxes are never consulted (fitting always uses the foreground displays selections;
+   the checkbox states are kept in sync across all displays).
+   */
+  bool m_fitCbsDisabled;
   
 #if( IMP_CALp_BTN_NEAR_COEFS )
   WPushButton *m_downloadCALp;
@@ -944,9 +376,8 @@ public:
   CalDisplay( EnergyCalTool *tool,
              const SpecUtils::SpectrumType type,
              const std::string &detname,
-             const bool isWideLayout,
-             WContainerWidget *parent = nullptr )
-  : WContainerWidget( parent ),
+             const bool isWideLayout )
+  : WContainerWidget(),
    m_tool( tool ),
    m_cal_type( type ),
    m_det_name( detname ),
@@ -958,8 +389,10 @@ public:
    , m_addPairs( nullptr )
 #endif
 #if( IMP_COEF_FIT_BTN_NEAR_COEFS )
-  , m_fitCoeffs( nullptr )
+  , m_fitCoeffs( nullptr ),
+   m_fitHint( nullptr )
 #endif
+  , m_fitCbsDisabled( false )
 #if( IMP_CALp_BTN_NEAR_COEFS )
   , m_downloadCALp( nullptr )
   , m_uploadCALp( nullptr )
@@ -967,76 +400,84 @@ public:
   {
     addStyleClass( "CalDisplay" );
     
-    WGridLayout *layout = new WGridLayout( this );
+    WGridLayout *layout = setLayout( std::make_unique<WGridLayout>() );
     layout->setContentsMargins( 0, 0, 0, 0 );
     layout->setVerticalSpacing( 0 );
     layout->setHorizontalSpacing( 0 );
     
-    WContainerWidget *coefDiv = new WContainerWidget();
+    WContainerWidget *coefDiv = layout->addWidget( std::make_unique<WContainerWidget>(), 0, 0 );
     coefDiv->addStyleClass( "CoefCol" );
-    layout->addWidget( coefDiv, 0, 0 );
     
-    m_type = new WText( "&nbsp;", coefDiv );
+    m_type = coefDiv->addNew<WText>( "&nbsp;" );
     m_type->setInline( false );
     m_type->addStyleClass( "Wt-itemview Wt-header Wt-label CalType" );
     
-    m_coefficients = new WContainerWidget( coefDiv );
+    m_coefficients = coefDiv->addNew<WContainerWidget>();
     m_coefficients->addStyleClass( "CoefContent" );
     
 #if( IMP_COEF_FIT_BTN_NEAR_COEFS || IMP_CALp_BTN_NEAR_COEFS )
-    WContainerWidget *btndiv = new WContainerWidget();
+    WContainerWidget *btndiv = layout->addWidget( std::make_unique<WContainerWidget>(), 1, 0 );
     btndiv->addStyleClass( "CalCoefsBtnDiv" );
   
 #if( IMP_CALp_BTN_NEAR_COEFS )
-    
-    WResource *csv = m_model->peakCsvResource();
+
 #if( BUILD_AS_OSX_APP || IOS )
-    m_downloadCALp = new WAnchor( WLink(m_tool->calpResources()), btndiv );
-    m_downloadCALp->setTarget( AnchorTarget::TargetNewWindow );
+    {
+      WLink calpLink( m_tool->calpResources() );
+      calpLink.setTarget( Wt::LinkTarget::NewWindow );
+      m_downloadCALp = btndiv->addNew<WAnchor>( calpLink );
+    }
     m_downloadCALp->setStyleClass( "LinkBtn DownloadLink" );
 #else
-    m_downloadCALp = new WPushButton( btndiv );
+    m_downloadCALp = btndiv->addNew<WPushButton>();
     m_downloadCALp->setIcon( "InterSpec_resources/images/download_small.svg" );
-    m_downloadCALp->setLink( WLink( m_tool->calpResources() ) );
-    m_downloadCALp->setLinkTarget( Wt::TargetNewWindow );
+    {
+      WLink calpLink( m_tool->calpResources() );
+      calpLink.setTarget( Wt::LinkTarget::NewWindow );
+      m_downloadCALp->setLink( calpLink );
+    }
     m_downloadCALp->setStyleClass( "LinkBtn DownloadBtn CALp" );
-    
-#if( ANDROID )
-    // Using hacked saving to temporary file in Android, instead of via network download of file.
-    m_downloadCALp->clicked().connect( std::bind([this](){
-      android_download_workaround(m_tool->calpResources(), "energy_cal.CALp");
-    }) );
-#endif //ANDROID
     
 #endif //#if( BUILD_AS_OSX_APP || IOS ) / #else
 
     m_downloadCALp->setText( "CALp" );
     
-    m_uploadCALp = new WPushButton( btndiv );
+    m_uploadCALp = btndiv->addNew<WPushButton>();
     m_uploadCALp->setIcon( "InterSpec_resources/images/upload_small.svg" );
     m_uploadCALp->setStyleClass( "LinkBtn UploadBtn CALp" );
     m_uploadCALp->clicked().connect( m_tool, &EnergyCalTool::handleRequestToUploadCALp );
 #endif //#if( IMP_CALp_BTN_NEAR_COEFS )
     
-    WContainerWidget *spacer = new WContainerWidget( btndiv );
+    WContainerWidget *spacer = btndiv->addNew<WContainerWidget>();
     spacer->addStyleClass( "Spacer" );
-    
+
 #if( IMP_COEF_FIT_BTN_NEAR_COEFS )
-    m_fitCoeffs = new WPushButton( WString::tr("ect-fit-coeff-btn"), btndiv );
+    // The hint lives inside the flex spacer, absolutely positioned to fill it, so its text wraps
+    //  within the leftover space and can never change the column width or move the button.
+    m_fitHint = spacer->addNew<WText>();
+    m_fitHint->addStyleClass( "FitCoefHint" );
+    m_fitHint->hide();
+
+    m_fitCoeffs = btndiv->addNew<WPushButton>( WString::tr("ect-fit-coeff-btn") );
     m_fitCoeffs->addStyleClass( "CalCoefFitBtn" );
+
+    const bool showToolTips = UserPreferences::preferenceValue<bool>( "ShowTooltips",
+                                                                      InterSpec::instance() );
+    HelpSystem::attachToolTipOn( m_fitCoeffs, WString::tr("ect-tt-fit-coeff-btn"), showToolTips );
 #endif
     
-    layout->addWidget( btndiv, 1, 0 );
     layout->setRowStretch( 0, 1 );
 #endif //#if( IMP_COEF_FIT_BTN_NEAR_COEFS || IMP_CALp_BTN_NEAR_COEFS )
     
-    m_devPairs = new DeviationPairDisplay();
+    auto devPairsOwned = std::make_unique<DeviationPairDisplay>();
+    m_devPairs = devPairsOwned.get();
     
 #if( HIDE_EMPTY_DEV_PAIRS )
     //For files with multiple detectors, the "Add dev. pairs" buttons doesnt show up right
     // for the detectors not currently showing - I guess should toggle dev pairs for all detectors.
     m_devPairs->setHidden( true );
-    m_addPairs = new WPushButton( "Add dev. pairs" );
+    auto addPairsOwned = std::make_unique<WPushButton>("Add dev. pairs");
+    m_addPairs = addPairsOwned.get();
     m_addPairs->addStyleClass( "LinkBtn" );
     //m_addPairs->setIcon( "InterSpec_resources/images/plus_min_white.svg" );
     m_addPairs->setHidden( true );
@@ -1046,28 +487,29 @@ public:
     if( isWideLayout )
     {
 #if( IMP_COEF_FIT_BTN_NEAR_COEFS || IMP_CALp_BTN_NEAR_COEFS )
-      layout->addWidget( m_devPairs, 0, 1, 2, 1 );
+      layout->addWidget( std::move(devPairsOwned), 0, 1, 2, 1 );
 #else
-      layout->addWidget( m_devPairs, 0, 1 );
+      layout->addWidget( std::move(devPairsOwned), 0, 1 );
 #endif
       
 #if( HIDE_EMPTY_DEV_PAIRS )
-      layout->addWidget( m_addPairs, 1, 0, AlignmentFlag::AlignRight );
+      layout->addWidget( std::move(addPairsOwned), 1, 0, AlignmentFlag::Right );
       layout->setRowStretch( 0, 1 );
 #endif
     }else
     {
 #if( HIDE_EMPTY_DEV_PAIRS )
-      layout->addWidget( m_addPairs, layout->rowCount(), 0, AlignmentFlag::AlignCenter );
-      layout->addWidget( m_devPairs, layout->rowCount(), 0 );
+      layout->addWidget( std::move(addPairsOwned), layout->rowCount(), 0, AlignmentFlag::Center );
+      layout->addWidget( std::move(devPairsOwned), layout->rowCount(), 0 );
 #else
-      layout->addWidget( m_devPairs, layout->rowCount(), 0 );
+      layout->addWidget( std::move(devPairsOwned), layout->rowCount(), 0 );
 #endif
       m_devPairs->setHeight( 100 );
     }
     
-    m_devPairs->changed().connect( boost::bind( &EnergyCalTool::userChangedDeviationPair, m_tool, this,
-                                               boost::placeholders::_1 ) );
+    m_devPairs->changed().connect( this, [this]( const int a1 ){
+      m_tool->userChangedDeviationPair( this, a1 );
+    } );
   }//CalDisplay( constructor )
   
   SpecUtils::SpectrumType spectrumType() const { return m_cal_type; }
@@ -1080,7 +522,7 @@ public:
   //}//void setDeviationPairMsg( const std::string &msg )
   
   
-  shared_ptr<const SpecUtils::EnergyCalibration> lastSetCalibration()
+  shared_ptr<const SpecUtils::EnergyCalibration> lastSetCalibration() const
   {
     return m_cal;
   }
@@ -1096,12 +538,35 @@ public:
         ww->m_fit->setChecked( fitfor.count(ww->m_order) );
     }//for( auto w : m_coefficients->children() )
   }//void setFitFor( const set<size_t> &fitfor )
-  
+
+
+  /** Enable/disable the per-coefficient "Fit" checkboxes.  They are disabled on displays whose
+   checkboxes are never consulted (fitting always uses the foreground displays selections; the
+   checkbox states are kept in sync across all displays).
+   */
+  void setFitCheckboxesDisabled( const bool disabled )
+  {
+    m_fitCbsDisabled = disabled;
+
+    const WString tip = disabled ? WString::tr("ect-tt-fit-cb-disabled") : WString();
+    for( auto w : m_coefficients->children() )
+    {
+      auto ww = dynamic_cast<CoefDisplay *>( w );
+      assert( ww );
+      if( ww && (ww->m_fit->isDisabled() != disabled) )
+      {
+        ww->m_fit->setDisabled( disabled );
+        ww->m_fit->setToolTip( tip );
+      }
+    }//for( auto w : m_coefficients->children() )
+  }//void setFitCheckboxesDisabled( const bool disabled )
+
+
 #if( HIDE_EMPTY_DEV_PAIRS )
   void showDevPairs()
   {
     m_addPairs->setHidden( true );
-    m_devPairs->setHidden( false, WAnimation(WAnimation::Fade, WAnimation::Linear, 200) );
+    m_devPairs->setHidden( false, WAnimation(AnimationEffect::Fade, TimingFunction::Linear, 200) );
   }
 #endif
   
@@ -1186,10 +651,10 @@ public:
       case SpecUtils::EnergyCalType::Polynomial:
       case SpecUtils::EnergyCalType::FullRangeFraction:
       case SpecUtils::EnergyCalType::UnspecifiedUsingDefaultPolynomial:
+      case SpecUtils::EnergyCalType::LowerChannelEdge:
         fitCoeffsVisible = true;
         break;
-        
-      case SpecUtils::EnergyCalType::LowerChannelEdge:
+
       case SpecUtils::EnergyCalType::InvalidEquationType:
         fitCoeffsVisible = false;
         break;
@@ -1198,6 +663,8 @@ public:
 #if( IMP_COEF_FIT_BTN_NEAR_COEFS )
     if( m_fitCoeffs )
       m_fitCoeffs->setHidden( !fitCoeffsVisible );
+    if( m_fitHint && !fitCoeffsVisible && !m_fitHint->isHidden() )
+      m_fitHint->hide();
 #endif
     
 #if( IMP_CALp_BTN_NEAR_COEFS )
@@ -1234,7 +701,6 @@ public:
     
     switch( m_cal->type() )
     {
-      case SpecUtils::EnergyCalType::LowerChannelEdge:
       case SpecUtils::EnergyCalType::InvalidEquationType:
         m_coefficients->clear();
         m_devPairs->setDeviationPairs( {} );
@@ -1245,18 +711,33 @@ public:
         {
           if( auto p = dynamic_cast<WContainerWidget *>( m_type->parent() ) )
           {
-            m_convertMsg = new WText( WString::tr("ect-convert-to-poly-msg"), p );
+            m_convertMsg = p->addNew<WText>( WString::tr("ect-convert-to-poly-msg") );
             m_convertMsg->addStyleClass( "ConvertToPolyMsg" );
             m_convertMsg->setInline( false );
           }
         }//if( !m_convertMsg )
-        
+
 #if( HIDE_EMPTY_DEV_PAIRS )
         m_addPairs->setHidden( true );
         m_devPairs->setHidden( true );
 #endif
         return;
-              
+
+      case SpecUtils::EnergyCalType::LowerChannelEdge:
+        // Lower channel energy calibrations dont have deviation pairs, but their {offset, gain}
+        //  adjustments (relative to the sessions original channel energies) are editable
+        if( !m_devPairs->isHidden() )
+          m_devPairs->hide();
+#if( HIDE_EMPTY_DEV_PAIRS )
+        m_addPairs->setHidden( true );
+#endif
+        if( m_convertMsg )
+        {
+          WidgetUtils::removeWidgetNow( m_convertMsg );
+          m_convertMsg = nullptr;
+        }
+        break;
+
       case SpecUtils::EnergyCalType::Polynomial:
       case SpecUtils::EnergyCalType::FullRangeFraction:
       case SpecUtils::EnergyCalType::UnspecifiedUsingDefaultPolynomial:
@@ -1266,21 +747,35 @@ public:
 #endif
         if( m_convertMsg )
         {
-          delete m_convertMsg;
+          WidgetUtils::removeWidgetNow( m_convertMsg );
           m_convertMsg = nullptr;
         }
         break;
     }//switch( m_cal->type() )
-    
-    const auto &devpairs = m_cal->deviation_pairs();
-    const vector<float> &coeffs = m_cal->coefficients();
+
+    const bool lower_channel = (m_cal->type() == SpecUtils::EnergyCalType::LowerChannelEdge);
+
+    vector<pair<float,float>> devpairs;
+    vector<float> coeffs;
+
+    if( lower_channel )
+    {
+      // The two displayed "coefficients" are the cumulative {offset, gain} adjustments applied
+      //  this session, relative to the original channel energies
+      const LowerChanCalOriginal info = m_tool->lowerChannelOriginal( m_cal );
+      coeffs = { static_cast<float>(info.offset), static_cast<float>(info.gain) };
+    }else
+    {
+      devpairs = m_cal->deviation_pairs();
+      coeffs = m_cal->coefficients();
+    }
     
 #if( HIDE_EMPTY_DEV_PAIRS )
     // Once deviation pairs are showing, we will leave them showing, even if there are no deviation
     //  pairs; this is because if you click to add deviation pairs, dont add any, then adjust the
     //  the gain, the deviation pair display getting hidden, causing a layout update, is really
     //  jarring.
-    const auto anim = hadCal ? WAnimation(WAnimation::Fade, WAnimation::Linear, 200) : WAnimation{};
+    const auto anim = hadCal ? WAnimation(AnimationEffect::Fade, TimingFunction::Linear, 200) : WAnimation{};
     if( m_devPairs->isHidden() && !devpairs.empty() )
       m_devPairs->setHidden( false, anim );
     m_addPairs->setHidden( !m_devPairs->isHidden(), anim );
@@ -1289,43 +784,55 @@ public:
     m_devPairs->setDeviationPairs( devpairs );
     //m_devPairs->changed().connect( std::bind( &EnergyCalTool::userChangedDeviationPair, m_tool, this) );
     
-    const size_t num_coef_disp = std::max( coeffs.size(), sm_min_coef_display );
+    const size_t num_coef_disp = lower_channel ? coeffs.size()
+                                               : std::max( coeffs.size(), sm_min_coef_display );
     vector<CoefDisplay *> coef_disps( num_coef_disp, nullptr );
-    
+
     size_t coefnum = 0;
     const auto existing = m_coefficients->children();
     for( size_t i = 0; i < existing.size(); ++i )
     {
       auto ww = dynamic_cast<CoefDisplay *>( existing[i] );
       assert( ww || !existing[i] );
-      
+
       if( ww )
       {
         if( coefnum >= num_coef_disp )
         {
-          m_coefficients->removeWidget( existing[i] );
-          delete existing[i];
+          // Wt4: removeWidget() hands back ownership; the unique_ptr destroys it here.
+          const std::unique_ptr<WWidget> doomed = m_coefficients->removeWidget( existing[i] );
         }else
         {
           assert( coefnum < coef_disps.size() );
           coef_disps[coefnum] = ww;
+          ww->setLabeling( lower_channel );
           const float value = (coefnum < coeffs.size()) ? coeffs[coefnum] : 0.0f;
-          ww->m_value->setValue( value );
+          // Only write the value if it actually changed: NativeFloatSpinBox::setValue always
+          //  re-formats and re-sets the DOM text, which would lose the cursor position, and
+          //  clobber the formatting, of the value the user just typed in.
+          if( ww->m_value->value() != value )
+            ww->m_value->setValue( value );
         }
-        
+
         ++coefnum;
       }//if( ww )
     }//for( size_t i = 0; i < existing.size(); ++i )
-    
+
     for( ; coefnum < num_coef_disp; ++coefnum )
     {
-      CoefDisplay *disp = new CoefDisplay( coefnum, m_coefficients );
+      CoefDisplay *disp = m_coefficients->addNew<CoefDisplay>( coefnum );
       coef_disps[coefnum] = disp;
+      disp->setLabeling( lower_channel );
       const float value = (coefnum < coeffs.size()) ? coeffs[coefnum] : 0.0f;
       disp->m_value->setValue( value );
       disp->m_fit->setChecked( (coefnum < 2) );
-      
-      disp->m_fit->changed().connect( m_tool, &EnergyCalTool::updateFitButtonStatus );
+      if( m_fitCbsDisabled )
+      {
+        disp->m_fit->disable();
+        disp->m_fit->setToolTip( WString::tr("ect-tt-fit-cb-disabled") );
+      }
+
+      disp->m_fit->changed().connect( this, [this](){ m_tool->fitCheckboxChanged( this ); } );
       
       /* Note: if the user uses the up.down arrows in a NativeFloatSpinBox to change values, things
                get all messed up (new values get set via c++ messing  up current values, or the
@@ -1333,7 +840,9 @@ public:
                than everything can keep up, and just generally poor working), so for now I have
                disabled these spinners via #NativeFloatSpinBox::setSpinnerHidden()
        */
-      disp->m_value->valueChanged().connect( boost::bind(&EnergyCalTool::userChangedCoefficient, m_tool, coefnum, this) );
+      disp->m_value->valueChanged().connect( this, [this,coefnum](){
+        m_tool->userChangedCoefficient( coefnum, this );
+      } );
     }
     
     
@@ -1377,14 +886,23 @@ public:
   }//updateToGui(...)
 
 #if( IMP_COEF_FIT_BTN_NEAR_COEFS )
-  void setFitButtonEnabled( const bool canFitCeofs )
+  /** Sets the "Fit Coeffs" button enabled state, and when disabled, shows a short hint of why
+   fitting isnt possible (pass an empty hint to show nothing).
+   */
+  void setFitStatus( const bool canFitCoefs, const Wt::WString &hint )
   {
     if( !m_cal )
       return;
-      
-    if( m_fitCoeffs->isEnabled() != canFitCeofs )
-      m_fitCoeffs->setEnabled( canFitCeofs );
-  }
+
+    if( m_fitCoeffs->isEnabled() != canFitCoefs )
+      m_fitCoeffs->setEnabled( canFitCoefs );
+
+    const bool showHint = (!canFitCoefs && !hint.empty() && !m_fitCoeffs->isHidden());
+    if( showHint && (m_fitHint->text() != hint) )
+      m_fitHint->setText( hint );
+    if( m_fitHint->isHidden() == showHint )
+      m_fitHint->setHidden( !showHint );
+  }//void setFitStatus( const bool canFitCoefs, const Wt::WString &hint )
   
   Wt::EventSignal<Wt::WMouseEvent> &doFitCoeffs()
   {
@@ -1400,11 +918,11 @@ const size_t CalDisplay::sm_min_coef_display = 4;
 }//namespace
 
 
-EnergyCalTool::EnergyCalTool( InterSpec *viewer, PeakModel *peakModel, WContainerWidget *parent )
-: WContainerWidget( parent ),
+EnergyCalTool::EnergyCalTool( InterSpec *viewer, std::shared_ptr<PeakModel> peakModel )
+: WContainerWidget(),
   m_interspec( viewer ),
-  m_peakModel( peakModel ),
-  m_calpResource( new EnergyCalImp::CALpDownloadResource(this, viewer, this) ),
+  m_peakModel( std::move(peakModel) ),
+  m_calpResource(),
   m_tallLayoutContent( nullptr ),
   m_peakTable( nullptr ),
   m_specTypeMenu( nullptr ),
@@ -1432,6 +950,9 @@ EnergyCalTool::EnergyCalTool( InterSpec *viewer, PeakModel *peakModel, WContaine
   m_lastGraphicalRecalType( EnergyCalGraphicalConfirm::NumRecalTypes ),
   m_lastGraphicalRecalEnergy( -999.0f ),
   m_graphicalRecal( nullptr ),
+  m_haveRelayoutSelection( false ),
+  m_relayoutSelectionType( SpecUtils::SpectrumType::Foreground ),
+  m_relayoutSelectionDet(),
   m_addActionWindow( nullptr )
 {
   wApp->useStyleSheet( "InterSpec_resources/EnergyCalTool.css" );
@@ -1440,6 +961,8 @@ EnergyCalTool::EnergyCalTool( InterSpec *viewer, PeakModel *peakModel, WContaine
   viewer->useMessageResourceBundle( "EnergyCalTool" );
     
   addStyleClass( "EnergyCalTool" );
+
+  m_calpResource = std::make_shared<EnergyCalImp::CALpDownloadResource>( this, m_interspec );
   
   initWidgets( EnergyCalTool::LayoutType::Wide );
 }
@@ -1454,28 +977,52 @@ void EnergyCalTool::initWidgets( EnergyCalTool::LayoutType layoutType )
   
   if( m_graphicalRecal )
   {
-    AuxWindow::deleteAuxWindow( m_graphicalRecal );
-    m_graphicalRecal = nullptr;
+    AuxWindow::deleteAuxWindow( m_graphicalRecal.get() );
+    assert( !m_graphicalRecal );   //observing_ptr auto-clears
   }//if( m_graphicalRecal )
-  
-  
-  
+
+  // Keep the users "Apply Changes To" selections, and the selected calibration display (which
+  //  "Indep. Dets." acts on), when switching between wide/tall layouts (i.e., when the tool
+  //  is moved between the tool tabs and its own window).
+  const ApplyToSelection prevApplyTo = currentApplyToSelection();
+  {
+    const EnergyCalImp::CalDisplay *current = m_calInfoDisplayStack
+          ? dynamic_cast<const EnergyCalImp::CalDisplay *>( m_calInfoDisplayStack->currentWidget() )
+          : nullptr;
+    m_haveRelayoutSelection = !!current;
+    if( current )
+    {
+      m_relayoutSelectionType = current->spectrumType();
+      m_relayoutSelectionDet = current->detectorName();
+    }
+  }
+
   if( wide )
   {
     removeStyleClass( "TallEnergyCal" );
     if( m_tallLayoutContent )
-      delete m_tallLayoutContent;
-    m_tallLayoutContent = nullptr;
-    
-    m_layout = new WGridLayout( this );
+    {
+      // Wt4: removeWidget() hands back ownership; the unique_ptr destroys it here.
+      auto p = removeWidget( m_tallLayoutContent );
+      m_tallLayoutContent = nullptr;
+    }
+
+    m_layout = setLayout( std::make_unique<WGridLayout>() );
   }else
   {
     addStyleClass( "TallEnergyCal" );
-    if( m_layout )
-      delete m_layout;
-    
-    m_tallLayoutContent = new WContainerWidget( this );
-    m_layout = new WGridLayout( m_tallLayoutContent );
+
+    // We must drop any layout we already have on `this` BEFORE adding m_tallLayoutContent:
+    //  WContainerWidget renders only its layout's widgets when a layout is set, so a plain child
+    //  added while the wide layout is still installed would never get a DOM element (and the stale
+    //  wide widgets would keep rendering, wired to the same handlers).
+    //  setLayout(nullptr) -> setLogicalLayout() -> clear(), which destroys the old layout and all
+    //  the widgets it managed exactly once.
+    setLayout( std::unique_ptr<WLayout>() );
+    m_layout = nullptr;
+
+    m_tallLayoutContent = addNew<WContainerWidget>();
+    m_layout = m_tallLayoutContent->setLayout( std::make_unique<WGridLayout>() );
   }//if( wide ) / else
   
   
@@ -1511,39 +1058,39 @@ void EnergyCalTool::initWidgets( EnergyCalTool::LayoutType layoutType )
   m_layout->setVerticalSpacing( 0 );
   m_layout->setHorizontalSpacing( 0 );
   
-  m_noCalTxt = new WText( WString::tr("ect-no-spec") );
+  auto noCalTxtOwned = std::make_unique<WText>(WString::tr("ect-no-spec"));
+  m_noCalTxt = noCalTxtOwned.get();
   m_noCalTxt->addStyleClass( "NoCalContentTxt" );
   if( wide )
-    m_layout->addWidget( m_noCalTxt, 0, 0, AlignmentFlag::AlignCenter | AlignmentFlag::AlignMiddle );
+    m_layout->addWidget( std::move(noCalTxtOwned), 0, 0, AlignmentFlag::Center | AlignmentFlag::Middle );
   else
-    m_layout->addWidget( m_noCalTxt, 0, 0, 1, 2, AlignmentFlag::AlignCenter | AlignmentFlag::AlignMiddle );
+    m_layout->addWidget( std::move(noCalTxtOwned), 0, 0, 1, 2, AlignmentFlag::Center | AlignmentFlag::Middle );
   
   //Create the more actions column...
-  m_moreActionsColumn = new WContainerWidget();
+  auto oreActionsColumnOwned = std::make_unique<WContainerWidget>();
+  m_moreActionsColumn = oreActionsColumnOwned.get();
   m_moreActionsColumn->addStyleClass( "ToolTabTitledColumn MoreActionCol" );
   if( wide )
-    m_layout->addWidget( m_moreActionsColumn, 0, 1 );
+    m_layout->addWidget( std::move(oreActionsColumnOwned), 0, 1 );
   else
-    m_layout->addWidget( m_moreActionsColumn, 3, 0 );
+    m_layout->addWidget( std::move(oreActionsColumnOwned), 3, 0 );
   
-  WGridLayout *collayout = new WGridLayout( m_moreActionsColumn );
+  WGridLayout *collayout = m_moreActionsColumn->setLayout( std::make_unique<WGridLayout>() );
   collayout->setContentsMargins( 0, 0, 0, 0 );
   collayout->setVerticalSpacing( 0 );
   collayout->setHorizontalSpacing( 0 );
   collayout->setRowStretch( 1, 1 );
   
-  WText *header = new WText( WString::tr("ect-more-act") );
+  WText *header = collayout->addWidget( std::make_unique<WText>(WString::tr("ect-more-act")), 0, 0 );
   header->addStyleClass( "ToolTabColumnTitle" );
-  collayout->addWidget( header, 0, 0 );
   
   //We will put the apply-to list inside a div so we can style consistently with other rows
   // (a <ul> element doesnt accept same css as <div>, apparently).
-  WContainerWidget *moreActionsDiv = new WContainerWidget();
+  WContainerWidget *moreActionsDiv = collayout->addWidget( std::make_unique<WContainerWidget>(), 1, 0 );
   moreActionsDiv->addStyleClass( "ToolTabTitledColumnContent MoreActionsMenuContent" );
-  collayout->addWidget( moreActionsDiv, 1, 0 );
   collayout->setRowStretch( 1, 1 );
   
-  WContainerWidget *moreActionsList = new WContainerWidget( moreActionsDiv );
+  WContainerWidget *moreActionsList = moreActionsDiv->addNew<WContainerWidget>();
   moreActionsList->addStyleClass( "MoreActionsMenuList" );
   moreActionsList->setList( true );
   
@@ -1584,60 +1131,70 @@ void EnergyCalTool::initWidgets( EnergyCalTool::LayoutType layoutType )
         label = "ect-multi-file";
         tooltip = "ect-tt-multi-file";
         break;
-        
+
+      case MoreActionsIndex::GainMatch:
+        label = "ect-gain-match";
+        tooltip = "ect-tt-gain-match";
+        break;
+
+      case MoreActionsIndex::GuessGain:
+        label = "ect-guess-gain";
+        tooltip = "ect-tt-guess-gain";
+        break;
+
       case MoreActionsIndex::NumMoreActionsIndex:
         assert(0);
         break;
     }//switch( index )
     
-    WContainerWidget *holder = new WContainerWidget( moreActionsList );
-    m_moreActions[static_cast<int>(index)] = new WAnchor( WLink(), WString::tr(label), holder );
-    m_moreActions[static_cast<int>(index)]->clicked().connect( boost::bind(&EnergyCalTool::moreActionBtnClicked, this, index) );
+    WContainerWidget *holder = moreActionsList->addNew<WContainerWidget>();
+    m_moreActions[static_cast<int>(index)] = holder->addNew<WAnchor>( WLink(), WString::tr(label) );
+    m_moreActions[static_cast<int>(index)]->clicked().connect( this, [this,index](){
+      moreActionBtnClicked( index );
+    } );
     
     assert( tooltip );
     if( tooltip )
       HelpSystem::attachToolTipOn( holder, WString::tr(tooltip), showToolTips );
   }//for( loop over more actions )
   
-  WContainerWidget *btndiv = new WContainerWidget();
+  WContainerWidget *btndiv = collayout->addWidget( std::make_unique<WContainerWidget>(), 2, 0 );
   btndiv->addStyleClass( "BtmBtnDiv" );
-  collayout->addWidget( btndiv, 2, 0 );
   
-  auto helpBtn = new WContainerWidget( btndiv );
+  auto helpBtn = btndiv->addNew<WContainerWidget>();
   helpBtn->addStyleClass( "Wt-icon ContentHelpBtn" );
-  helpBtn->clicked().connect( boost::bind( &HelpSystem::createHelpWindow, "energy-calibration" ) );
+  helpBtn->clicked().connect( this, [](){ HelpSystem::createHelpWindow( "energy-calibration" ); } );
 
   
 #if( !IMP_CALp_BTN_NEAR_COEFS )
-  m_uploadCALp = new WPushButton( btndiv );
+  m_uploadCALp = btndiv->addNew<WPushButton>();
   m_uploadCALp->setIcon( "InterSpec_resources/images/upload_small.svg" );
   m_uploadCALp->setStyleClass( "LinkBtn UploadBtn CALp" );
   m_uploadCALp->clicked().connect( this, &EnergyCalTool::handleRequestToUploadCALp );
   
 #if( BUILD_AS_OSX_APP || IOS )
-  m_downloadCALp = new WAnchor( WLink(m_calpResource), btndiv );
-  m_downloadCALp->setTarget( AnchorTarget::TargetNewWindow );
+  {
+    WLink calpLink( m_calpResource );
+    calpLink.setTarget( Wt::LinkTarget::NewWindow );
+    m_downloadCALp = btndiv->addNew<WAnchor>( calpLink );
+  }
   m_downloadCALp->setStyleClass( "LinkBtn DownloadLink CALp" );
 #else
-  m_downloadCALp = new WPushButton( btndiv );
+  m_downloadCALp = btndiv->addNew<WPushButton>();
   m_downloadCALp->setIcon( "InterSpec_resources/images/download_small.svg" );
-  m_downloadCALp->setLink( WLink( m_calpResource ) );
-  m_downloadCALp->setLinkTarget( Wt::TargetNewWindow );
+  {
+    WLink calLink( m_calpResource );
+    calLink.setTarget( Wt::LinkTarget::NewWindow );
+    m_downloadCALp->setLink( calLink );
+  }
   m_downloadCALp->setStyleClass( "LinkBtn DownloadBtn CALp" );
-  
-#if( ANDROID )
-  // Using hacked saving to temporary file in Android, instead of via network download of file.
-  m_downloadCALp->clicked().connect( std::bind([this](){
-    android_download_workaround( m_calpResource, "energy_cal.CALp");
-  }) );
-#endif //ANDROID
   
 #endif
   m_downloadCALp->setText( "CALp" );
   
-  m_downloadCALp->clicked().connect( std::bind([this](){
+  m_downloadCALp->clicked().connect( this, [this](){
     m_interspec->logMessage( WString::tr("ect-export-CALp-msg"), WarningWidget::WarningMsgInfo );
-  }) );
+  } );
   HelpSystem::attachToolTipOn( m_downloadCALp, WString::tr("ect-tt-CALp"), showToolTips );
   
   m_downloadCALp->setHidden( true );
@@ -1646,7 +1203,7 @@ void EnergyCalTool::initWidgets( EnergyCalTool::LayoutType layoutType )
   
   
 #if( !IMP_COEF_FIT_BTN_NEAR_COEFS )
-  m_fitCalBtn = new WPushButton( WString::tr("ect-fit-coeff-btn"), btndiv );
+  m_fitCalBtn = btndiv->addNew<WPushButton>( WString::tr("ect-fit-coeff-btn") );
   m_fitCalBtn->addStyleClass( "FitCoefBtn" );
   m_fitCalBtn->clicked().connect( this, &EnergyCalTool::fitCoefficients );
   m_fitCalBtn->setDisabled( true );
@@ -1654,30 +1211,31 @@ void EnergyCalTool::initWidgets( EnergyCalTool::LayoutType layoutType )
 #endif // !IMP_COEF_FIT_BTN_NEAR_COEFS
   
   // Create the "Apply To" column that determines what to apply changes to
-  m_applyToColumn = new WContainerWidget();
+  auto applyToColumnOwned = std::make_unique<WContainerWidget>();
+  m_applyToColumn = applyToColumnOwned.get();
   m_applyToColumn->addStyleClass( "ToolTabTitledColumn ApplyToCol" );
   if( wide )
-    m_layout->addWidget( m_applyToColumn, 0, 2 );
+    m_layout->addWidget( std::move(applyToColumnOwned), 0, 2 );
   else
-    m_layout->addWidget( m_applyToColumn, 3, 1 );
+    m_layout->addWidget( std::move(applyToColumnOwned), 3, 1 );
   
-  collayout = new WGridLayout( m_applyToColumn );
+  collayout = m_applyToColumn->setLayout( std::make_unique<WGridLayout>() );
   collayout->setContentsMargins( 0, 0, 0, 0 );
   collayout->setVerticalSpacing( 0 );
   collayout->setHorizontalSpacing( 0 );
   collayout->setRowStretch( 1, 1 );
   
-  header = new WText( WString::tr("ect-apply-changes-to") );
+  auto headerOwned = std::make_unique<WText>(WString::tr("ect-apply-changes-to"));
+  header = headerOwned.get();
   header->addStyleClass( "ToolTabColumnTitle" );
-  collayout->addWidget( header, 0, 0 );
+  collayout->addWidget( std::move(headerOwned), 0, 0 );
   
   //We will put the apply-to list inside a div so we can style consistently with other rows
   // (a <ul> element doesnt accept same css as <div>, apparently).
-  WContainerWidget *applyToDiv = new WContainerWidget();
+  WContainerWidget *applyToDiv = collayout->addWidget( std::make_unique<WContainerWidget>(), 1, 0 );
   applyToDiv->addStyleClass( "ToolTabTitledColumnContent ApplyToMenuContent" );
-  collayout->addWidget( applyToDiv, 1, 0 );
   
-  WContainerWidget *applyToList = new WContainerWidget( applyToDiv );
+  WContainerWidget *applyToList = applyToDiv->addNew<WContainerWidget>();
   applyToList->addStyleClass( "ApplyToMenuList" );
   applyToList->setList( true );
   
@@ -1694,6 +1252,7 @@ void EnergyCalTool::initWidgets( EnergyCalTool::LayoutType layoutType )
       case ApplyToCbIndex::ApplyToSecondary:          label = "Secondary";        break;
       case ApplyToCbIndex::ApplyToDisplayedDetectors: label = "ect-disp-dets";    break;
       case ApplyToCbIndex::ApplyToAllDetectors:       label = "ect-all-dets";     break;
+      case ApplyToCbIndex::ApplyToSelectedDetOnly:    label = "ect-selected-det-only"; break;
       case ApplyToCbIndex::ApplyToDisplayedSamples:   label = "ect-disp-samples"; break;
       case ApplyToCbIndex::ApplyToAllSamples:         label = "ect-all-samples";  break;
       case ApplyToCbIndex::NumApplyToCbIndex:
@@ -1701,49 +1260,36 @@ void EnergyCalTool::initWidgets( EnergyCalTool::LayoutType layoutType )
         break;
     }//switch( index )
     
-    WContainerWidget *item = new WContainerWidget( applyToList );
+    WContainerWidget *item = applyToList->addNew<WContainerWidget>();
     item->addStyleClass( "ApplyToItem" );
-    auto cb = new WCheckBox( WString::tr(label), item );
+    auto cb = item->addNew<WCheckBox>( WString::tr(label) );
     cb->setWordWrap( false );
     cb->addStyleClass( "ApplyToItem CbNoLineBreak" );
+    cb->setChecked( prevApplyTo.checked[index] );  //defaults, or the previous layouts state
     
+    if( index == ApplyToCbIndex::ApplyToSelectedDetOnly )
+      HelpSystem::attachToolTipOn( item, WString::tr("ect-tt-selected-det-only"), showToolTips );
     
-    switch( index )
-    {
-      case ApplyToCbIndex::ApplyToForeground:
-      case ApplyToCbIndex::ApplyToBackground:
-      case ApplyToCbIndex::ApplyToSecondary:
-      case ApplyToCbIndex::ApplyToAllDetectors:
-      case ApplyToCbIndex::ApplyToAllSamples:
-        cb->setChecked( true );
-        break;
-        
-      case ApplyToCbIndex::ApplyToDisplayedDetectors:
-      case ApplyToCbIndex::ApplyToDisplayedSamples:
-      case ApplyToCbIndex::NumApplyToCbIndex:
-        cb->setChecked( false );
-        break;
-    }//switch( index )
-    
-    cb->checked().connect( boost::bind( &EnergyCalTool::applyToCbChanged, this, index ) );
-    cb->unChecked().connect( boost::bind( &EnergyCalTool::applyToCbChanged, this, index ) );
+    cb->checked().connect( this, [this,index](){ applyToCbChanged( index ); } );
+    cb->unChecked().connect( this, [this,index](){ applyToCbChanged( index ); } );
     
     m_applyToCbs[index] = cb;
   }//for( loop over ApplyToCbIndex )
   
-  WAnimation animation(Wt::WAnimation::Fade, Wt::WAnimation::Linear, 200);
+  WAnimation animation(Wt::AnimationEffect::Fade, Wt::TimingFunction::Linear, 200);
 
   
   // Create the "Coefficients" column that show the polynomial/FRF coefficents.
-  m_calColumn = new WContainerWidget();
+  auto calColumnOwned = std::make_unique<WContainerWidget>();
+  m_calColumn = calColumnOwned.get();
   m_calColumn->addStyleClass( "ToolTabTitledColumn CoefColumn" );
   if( wide )
-    m_layout->addWidget( m_calColumn, 0, 3 );
+    m_layout->addWidget( std::move(calColumnOwned), 0, 3 );
   else
-    m_layout->addWidget( m_calColumn, 1, 0, 1, 2 );
+    m_layout->addWidget( std::move(calColumnOwned), 1, 0, 1, 2 );
   
   
-  collayout = new WGridLayout( m_calColumn );
+  collayout = m_calColumn->setLayout( std::make_unique<WGridLayout>() );
   collayout->setContentsMargins( 0, 0, 0, 0 );
   collayout->setVerticalSpacing( 0 );
   collayout->setHorizontalSpacing( 0 );
@@ -1752,57 +1298,63 @@ void EnergyCalTool::initWidgets( EnergyCalTool::LayoutType layoutType )
   if( wide )
     collayout->setColumnStretch( 1, 1 );
   
-  header = new WText( WString::tr("ect-calib-coeffs") );
+  auto coefHeaderOwned = std::make_unique<WText>( WString::tr("ect-calib-coeffs") );
+  header = coefHeaderOwned.get();
   header->addStyleClass( "ToolTabColumnTitle" );
-  
-  collayout->addWidget( header, 0, 0, 1, 2 );
+
+  collayout->addWidget( std::move(coefHeaderOwned), 0, 0, 1, 2 );
   //collayout->addWidget( m_calInfoDisplayStack, 1, 0 );
   
   
   // Create the "Detector" column that determines which coefficients to show
-  m_detColumn = new WContainerWidget();
+  auto detColumnOwned = std::make_unique<WContainerWidget>();
+  m_detColumn = detColumnOwned.get();
   m_detColumn->addStyleClass( "DetCol" );
-  collayout->addWidget( m_detColumn, 1, 0 );
+  collayout->addWidget( std::move(detColumnOwned), 1, 0 );
   
-  m_detColLayout = new WGridLayout( m_detColumn );
+  m_detColLayout = m_detColumn->setLayout( std::make_unique<WGridLayout>() );
   m_detColLayout->setContentsMargins( 0, 0, 0, 0 );
   m_detColLayout->setVerticalSpacing( 0 );
   m_detColLayout->setHorizontalSpacing( 0 );
   
-  auto detheader = new WText( WString::tr("Detector") );
+  auto detheaderOwned = std::make_unique<WText>( WString::tr("Detector") );
+  WText *detheader = detheaderOwned.get();
   detheader->setInline( false );
   detheader->addStyleClass( "DetHdr Wt-itemview Wt-header Wt-label" );
   //detheader->resize( WLength::Auto, WLength(20,WLength::Unit::Pixel) );
-  //collayout->addWidget( detheader, 0, 0 );
-  m_detColLayout->addWidget( detheader, 0, 0  );
+  //collayout->addWidget( std::move(detheaderOwned), 0, 0 );
+  m_detColLayout->addWidget( std::move(detheaderOwned), 0, 0  );
   m_detColLayout->setRowStretch( 2, 1 );
   
   // Create the "Cal Peaks" table
-  m_peakTableColumn = new WContainerWidget();
+  auto peakTableColumnOwned = std::make_unique<WContainerWidget>();
+  m_peakTableColumn = peakTableColumnOwned.get();
   m_peakTableColumn->addStyleClass( "ToolTabTitledColumn PeakTableCol" );
   if( wide )
   {
-    m_layout->addWidget( m_peakTableColumn, 0, 4 );
+    m_layout->addWidget( std::move(peakTableColumnOwned), 0, 4 );
     m_layout->setColumnStretch( 4, 1 );
   }else
   {
-    m_layout->addWidget( m_peakTableColumn, 2, 0, 1, 2 );
+    m_layout->addWidget( std::move(peakTableColumnOwned), 2, 0, 1, 2 );
   }
 
-  collayout = new WGridLayout( m_peakTableColumn );
+  collayout = m_peakTableColumn->setLayout( std::make_unique<WGridLayout>() );
   collayout->setContentsMargins( 0, 0, 0, 0 );
   collayout->setVerticalSpacing( 0 );
   collayout->setHorizontalSpacing( 0 );
   if( wide )
     collayout->setRowStretch( 1, 1 );
   
-  header = new WText( WString::tr("ect-cal-peaks") );
+  auto peakHeaderOwned = std::make_unique<WText>( WString::tr("ect-cal-peaks") );
+  header = peakHeaderOwned.get();
   header->addStyleClass( "ToolTabColumnTitle" );
-  collayout->addWidget( header, 0, 0 );
+  collayout->addWidget( std::move(peakHeaderOwned), 0, 0 );
   
-  m_peakTable = new RowStretchTreeView();
+  auto peakTableOwned = std::make_unique<RowStretchTreeView>();
+  m_peakTable = peakTableOwned.get();
   m_peakTable->addStyleClass( "ToolTabTitledColumnContent PeakTable" );
-  collayout->addWidget( m_peakTable, 1, 0 );
+  collayout->addWidget( std::move(peakTableOwned), 1, 0 );
   collayout->setRowStretch( 1, 1 );
   
   m_peakTable->setRootIsDecorated( false ); //makes the tree look like a table! :)
@@ -1814,9 +1366,9 @@ void EnergyCalTool::initWidgets( EnergyCalTool::LayoutType layoutType )
   m_peakTable->setSortingEnabled( true );
   m_peakTable->setAlternatingRowColors( true );
   m_peakTable->setSelectable( true );
-  m_peakTable->setSelectionMode( SingleSelection );
-  m_peakTable->setEditTriggers( WAbstractItemView::SingleClicked
-                               | WAbstractItemView::DoubleClicked );
+  m_peakTable->setSelectionMode( SelectionMode::Single );
+  m_peakTable->setEditTriggers( Wt::EditTrigger::SingleClicked
+                               | Wt::EditTrigger::DoubleClicked );
   
   m_peakTable->setColumnHidden( PeakModel::kUseForCalibration, false );
   m_peakTable->setColumnHidden( PeakModel::kMean, false );
@@ -1825,22 +1377,22 @@ void EnergyCalTool::initWidgets( EnergyCalTool::LayoutType layoutType )
   m_peakTable->setColumnHidden( PeakModel::kDifference, false );
   
   
-  m_peakTable->setColumnWidth( PeakModel::kUseForCalibration, WLength(3.7, WLength::FontEm) );
-  m_peakTable->setColumnWidth( PeakModel::kMean, WLength(4.5, WLength::FontEm) );
-  m_peakTable->setColumnWidth( PeakModel::kIsotope, WLength(4.5, WLength::FontEm) );
-  m_peakTable->setColumnWidth( PeakModel::kPhotoPeakEnergy, WLength(6.25, WLength::FontEm) );
-  m_peakTable->setColumnWidth( PeakModel::kDifference, WLength(5, WLength::FontEm) );
+  m_peakTable->setColumnWidth( PeakModel::kUseForCalibration, WLength(3.7, WLength::Unit::FontEm) );
+  m_peakTable->setColumnWidth( PeakModel::kMean, WLength(4.5, WLength::Unit::FontEm) );
+  m_peakTable->setColumnWidth( PeakModel::kIsotope, WLength(4.5, WLength::Unit::FontEm) );
+  m_peakTable->setColumnWidth( PeakModel::kPhotoPeakEnergy, WLength(6.25, WLength::Unit::FontEm) );
+  m_peakTable->setColumnWidth( PeakModel::kDifference, WLength(5, WLength::Unit::FontEm) );
   
   
   
-  WItemDelegate *dblDelagate = new WItemDelegate( m_peakTable );
+  auto dblDelagate = std::make_shared<WItemDelegate>();
   dblDelagate->setTextFormat( "%.2f" );
   m_peakTable->setItemDelegateForColumn( PeakModel::kMean, dblDelagate );
   
-  PhotopeakDelegate *nuclideDelegate = new PhotopeakDelegate( PhotopeakDelegate::NuclideDelegate, true, m_peakTable );
+  auto nuclideDelegate = std::make_shared<PhotopeakDelegate>( PhotopeakDelegate::NuclideDelegate, true );
   m_peakTable->setItemDelegateForColumn( PeakModel::kIsotope, nuclideDelegate );
   
-  PhotopeakDelegate *photopeakDelegate = new PhotopeakDelegate( PhotopeakDelegate::GammaEnergyDelegate, true, m_peakTable );
+  auto photopeakDelegate = std::make_shared<PhotopeakDelegate>( PhotopeakDelegate::GammaEnergyDelegate, true );
   m_peakTable->setItemDelegateForColumn( PeakModel::kPhotoPeakEnergy, photopeakDelegate );
   
   m_peakModel->dataChanged().connect( this, &EnergyCalTool::updateFitButtonStatus );
@@ -1848,10 +1400,11 @@ void EnergyCalTool::initWidgets( EnergyCalTool::LayoutType layoutType )
   m_peakModel->rowsInserted().connect( this, &EnergyCalTool::updateFitButtonStatus );
   m_peakModel->layoutChanged().connect( this, &EnergyCalTool::updateFitButtonStatus );
   
-  m_interspec->displayedSpectrumChanged().connect(
-              boost::bind( &EnergyCalTool::displayedSpectrumChanged,
-                           this, boost::placeholders::_1, boost::placeholders::_2,
-                          boost::placeholders::_3, boost::placeholders::_4 ) );
+  m_interspec->displayedSpectrumChanged().connect( this,
+    [this]( const SpecUtils::SpectrumType a1, const std::shared_ptr<SpecMeas> a2,
+            const std::set<int> &a3, const std::vector<std::string> &a4 ){
+      displayedSpectrumChanged( a1, a2, a3, a4 );
+    } );
   
   m_renderFlags |= EnergyCalToolRenderFlags::FullGuiUpdate;
   scheduleRender();
@@ -1872,25 +1425,35 @@ void EnergyCalTool::setTallLayout()
 
 EnergyCalTool::~EnergyCalTool()
 {
-}
-  
+  // Both of these are AuxWindows created by `AuxWindow::make(...)`, so `wApp` owns them - they are
+  //  not our children and will not go away with us.  They hold a raw `EnergyCalTool*` back-pointer
+  //  they dereference from their Accept/Apply handlers (EnergyCalAddActions.cpp, EnergyCalGraphical.cpp),
+  //  so leaving them up after we die is a use-after-free waiting on a user click.
+  cancelMoreActionWindow();
 
-set<string> EnergyCalTool::gammaDetectorsForDisplayedSamples( const SpecUtils::SpectrumType type )
+  //  Note: deliberately not `deleteGraphicalRecalConfirmWindow()` - that also reads a user preference
+  //  through, and logs a message to, `m_interspec`.  We run when InterSpec destroys its widget
+  //  children, i.e. *after* the `~InterSpec` body, so `m_interspec` is already dangling.
+  if( m_graphicalRecal )
+  {
+    AuxWindow::deleteAuxWindow( m_graphicalRecal.get() );
+    assert( !m_graphicalRecal );   //observing_ptr auto-clears
+  }
+}//EnergyCalTool destructor
+
+
+set<string> EnergyCalTool::gamma_detectors_for_samples( const std::shared_ptr<const SpecMeas> &meas,
+                                                         const std::set<int> &samples )
 {
   //We want the names of just the detectors that have gamma calibration information, of the
-  //  currently displayed samples.
+  //  given samples.
   //  We will assume the first Measurement for a given named detector will have gamma data if
   //  any of the Measurements from that detector will.
   //  \TODO: evaluate if that is true.
-  
-  auto meas = m_interspec->measurment( type );
-  
   if( !meas )
     return {};
   
   const vector<string> &detnames = meas->gamma_detector_names();
-  const vector<string> displayedDets = m_interspec->detectorsToDisplay(type);
-  const set<int> &samples = m_interspec->displayedSamples(type);
   
   set<string> detectors, nongammadets;
   
@@ -1913,6 +1476,12 @@ set<string> EnergyCalTool::gammaDetectorsForDisplayedSamples( const SpecUtils::S
   }//for( const int sample : samples )
   
   return detectors;
+}//set<string> gamma_detectors_for_samples(...)
+
+
+set<string> EnergyCalTool::gammaDetectorsForDisplayedSamples( const SpecUtils::SpectrumType type )
+{
+  return gamma_detectors_for_samples( m_interspec->measurment(type), m_interspec->displayedSamples(type) );
 }//set<string> gammaDetectorsForDisplayedSamples( const SpecUtils::SpectrumType type )
 
 
@@ -1946,138 +1515,432 @@ vector<EnergyCalImp::CalDisplay *> EnergyCalTool::calDisplays()
 #endif
 
 
-
-
-
-vector<MeasToApplyCoefChangeTo> EnergyCalTool::measurementsToApplyCoeffChangeTo()
+EnergyCalImp::CalDisplay *EnergyCalTool::foregroundFitDisplay( int *menunum, Wt::WMenuItem **item )
 {
-  std::vector<MeasToApplyCoefChangeTo> answer;
+  if( menunum )
+    *menunum = -1;
+  if( item )
+    *item = nullptr;
+
+  const vector<string> displayed
+                       = m_interspec->detectorsToDisplay( SpecUtils::SpectrumType::Foreground );
+
+  for( int menuIndex = 0; menuIndex < 3; ++menuIndex )
+  {
+    WMenu * const detMenu = m_detectorMenu[menuIndex];
+    for( int i = 0; detMenu && (i < detMenu->count()); ++i )
+    {
+      WMenuItem * const thisitem = detMenu->itemAt(i);
+      auto display = thisitem ? dynamic_cast<EnergyCalImp::CalDisplay *>( thisitem->contents() )
+                              : nullptr;
+      if( display
+          && (display->spectrumType() == SpecUtils::SpectrumType::Foreground)
+          && (std::find(begin(displayed), end(displayed), display->detectorName()) != end(displayed)) )
+      {
+        if( menunum )
+          *menunum = menuIndex;
+        if( item )
+          *item = thisitem;
+        return display;
+      }//if( we found a displayed foreground detector )
+    }//for( loop over the menus items )
+  }//for( loop over the detector menus )
+
+  return nullptr;
+}//EnergyCalImp::CalDisplay *foregroundFitDisplay( int *menunum, Wt::WMenuItem **item )
+
+
+
+
+
+std::array<bool,EnergyCalTool::NumApplyToCbIndex> EnergyCalTool::applicable_apply_to_rows(
+                                                              const ApplyToDisplayState &state )
+{
+  std::array<bool,NumApplyToCbIndex> answer;
+  answer.fill( false );
   
-  //Lets loop over spectrum types (Foreground, Background, Secondary), and decide if we should apply
-  //  changes to that file, and if so, decide which sample numbers/detectors
+  if( !state.meas[0] )
+    return answer;  //No calibrations are shown (or editable) without a foreground
+  
+  answer[ApplyToForeground] = (state.meas[1] || state.meas[2]);
+  answer[ApplyToBackground] = !!state.meas[1];
+  answer[ApplyToSecondary] = !!state.meas[2];
+  
+  // "Displayed/All Detectors" only matter if some file has a gamma detector that isnt displayed;
+  //  "Indep. Dets." only if some file has more than one gamma detector (i.e., when the
+  //  "Detector" column lists detector names); and "Displayed/All Samples" only if some file has
+  //  samples that none of the spectrum types its displayed as, are displaying.
+  bool displayingAllDets = true, multipleDets = false;
+  map<shared_ptr<const SpecMeas>,set<int>> undisplayed;
+  
+  for( int i = 0; i < 3; ++i )
+  {
+    const shared_ptr<const SpecMeas> meas = state.meas[i];
+    if( !meas )
+      continue;
+    
+    const vector<string> &displayed = state.detectors[i];
+    for( const string &name : meas->gamma_detector_names() )
+    {
+      if( std::find( begin(displayed), end(displayed), name ) == end(displayed) )
+        displayingAllDets = false;
+    }
+    
+    multipleDets = (multipleDets || (gamma_detectors_for_samples(meas, state.samples[i]).size() > 1));
+    
+    if( !undisplayed.count(meas) )
+      undisplayed[meas] = meas->sample_numbers();
+    
+    set<int> &undispsamples = undisplayed[meas];
+    for( const int sample : state.samples[i] )
+      undispsamples.erase( sample );
+  }//for( loop over the types of spectrum files )
+  
+  bool displayingAllSamples = true;
+  for( const auto &p : undisplayed )
+    displayingAllSamples = (displayingAllSamples && p.second.empty());
+  
+  answer[ApplyToDisplayedDetectors] = answer[ApplyToAllDetectors] = !displayingAllDets;
+  answer[ApplyToSelectedDetOnly] = multipleDets;
+  answer[ApplyToDisplayedSamples] = answer[ApplyToAllSamples] = !displayingAllSamples;
+  
+  return answer;
+}//applicable_apply_to_rows(...)
+
+
+vector<MeasToApplyCoefChangeTo> EnergyCalTool::apply_to_scope( const ApplyToSelection &selection,
+                                                               const ApplyToDisplayState &state )
+{
+  const std::array<bool,NumApplyToCbIndex> applicable = applicable_apply_to_rows( state );
+  
+  // A checkbox that isnt applicable (and so isnt shown) is interpreted as being a no-op.
+  const bool type_selected[3] = {
+    (!applicable[ApplyToForeground] || selection.checked[ApplyToForeground]),
+    (!applicable[ApplyToBackground] || selection.checked[ApplyToBackground]),
+    (!applicable[ApplyToSecondary] || selection.checked[ApplyToSecondary])
+  };
+  
+  // The Displayed/All checkbox pairs are kept mutually exclusive by #applyToCbChanged; if they are
+  //  ever inconsistent, the detectors fall back to all detectors, and the samples are decided by
+  //  "All Samples" alone (as was previously done).
+  const bool only_displayed_dets = applicable[ApplyToDisplayedDetectors]
+                                   && selection.checked[ApplyToDisplayedDetectors]
+                                   && !selection.checked[ApplyToAllDetectors];
+  const bool only_selected_det = applicable[ApplyToSelectedDetOnly]
+                                 && selection.checked[ApplyToSelectedDetOnly];
+  const bool only_displayed_samples = applicable[ApplyToAllSamples]
+                                      && !selection.checked[ApplyToAllSamples];
+  
+  vector<MeasToApplyCoefChangeTo> answer;
+  
+  for( int i = 0; i < 3; ++i )
+  {
+    const shared_ptr<SpecMeas> &meas = state.meas[i];
+    if( !meas || !type_selected[i] )
+      continue;
+    
+    //It could be that the background SpecFile is the same as the foreground, so check if we
+    //  already have an entry for this file in answer, and if so, use it.  We dont want duplicate
+    //  entries for a SpecFile, since consumers assume each measurement is visited only once (they
+    //  would otherwise move peaks multiple times, or fail to look up already-updated calibrations).
+    //  Note: samples displayed by a spectrum type that is NOT selected get subtracted back out
+    //  below, after this loop; the remaining compromise is that *detector* scopes of multiple
+    //  selected types showing the same file get unioned (but since InterSpec uses a single
+    //  detector selection for all spectrum types of a file, they are the same anyway).
+    MeasToApplyCoefChangeTo *changes = nullptr;
+    for( size_t j = 0; !changes && (j < answer.size()); ++j )
+      changes = (answer[j].meas == meas) ? &(answer[j]) : nullptr;
+    
+    if( !changes )
+    {
+      answer.emplace_back();
+      changes = &(answer.back());
+      changes->meas = meas;
+    }
+    
+    // Note: we use all the gamma detectors of the file (not just the ones with data in the
+    //  displayed samples), so "All Samples" really does get every gamma measurement.
+    const vector<string> &gamma_dets = meas->gamma_detector_names();
+    const auto is_gamma_det = [&gamma_dets]( const string &name ) -> bool {
+      return (std::find( begin(gamma_dets), end(gamma_dets), name ) != end(gamma_dets));
+    };
+    
+    if( only_selected_det )
+    {
+      // Matched by name, so the same detector in the other selected files gets the change too
+      if( is_gamma_det(selection.selected_detector) )
+        changes->detectors.insert( selection.selected_detector );
+    }else if( only_displayed_dets )
+    {
+      for( const string &det : state.detectors[i] )
+      {
+        if( is_gamma_det(det) )
+          changes->detectors.insert( det );
+      }
+    }else
+    {
+      changes->detectors.insert( begin(gamma_dets), end(gamma_dets) );
+    }//if( only_selected_det ) / else if( only_displayed_dets ) / else
+    
+    if( only_displayed_samples )
+      changes->sample_numbers.insert( begin(state.samples[i]), end(state.samples[i]) );
+    else
+      changes->sample_numbers = meas->sample_numbers();
+  }//for( loop over spectrum types )
+  
+  
+  // Dont let a change bleed into the display of an un-selected spectrum type, when the same file
+  //  is displayed as multiple types.  E.g., with the foreground and background being different
+  //  sample numbers of the same file, and only "Background" selected, the samples the foreground
+  //  is displaying should be left alone (even when the sample scope is "all samples").
+  //  Samples displayed by both a selected and an un-selected type are kept - the change is to the
+  //  underlying measurements, so the un-selected display cant help but follow.
+  for( MeasToApplyCoefChangeTo &change : answer )
+  {
+    set<int> checked_disp, unchecked_disp;
+    for( int i = 0; i < 3; ++i )
+    {
+      if( state.meas[i] != change.meas )
+        continue;
+      
+      const set<int> &disp = state.samples[i];
+      set<int> &dest = type_selected[i] ? checked_disp : unchecked_disp;
+      dest.insert( begin(disp), end(disp) );
+    }//for( int i = 0; i < 3; ++i )
+    
+    for( const int sample : unchecked_disp )
+    {
+      if( !checked_disp.count(sample) )
+        change.sample_numbers.erase( sample );
+    }
+  }//for( MeasToApplyCoefChangeTo &change : answer )
+  
+  // Drop files left with nothing to change (e.g., "Indep. Dets.", and that file doesnt have
+  //  the selected detector)
+  answer.erase( std::remove_if( begin(answer), end(answer), []( const MeasToApplyCoefChangeTo &c ){
+    return c.detectors.empty() || c.sample_numbers.empty();
+  } ), end(answer) );
+  
+  return answer;
+}//apply_to_scope(...)
+
+
+vector<MeasToApplyCoefChangeTo> EnergyCalTool::deviation_pair_edit_scope( ApplyToSelection selection,
+                                                    const ApplyToDisplayState &state,
+                                                    const std::shared_ptr<const SpecMeas> &edited_meas,
+                                                    const std::string &edited_det )
+{
+  // Deviation pairs are usually unique to a detector, so the detector checkboxes dont apply
+  selection.checked[ApplyToCbIndex::ApplyToDisplayedDetectors] = false;
+  selection.checked[ApplyToCbIndex::ApplyToAllDetectors] = true;
+  selection.checked[ApplyToCbIndex::ApplyToSelectedDetOnly] = false;
+  
+  vector<MeasToApplyCoefChangeTo> answer = apply_to_scope( selection, state );
+  
+  // When files have only a single detector, the "Detector" column shows the spectrum type (not the
+  //  detector names), and the detectors are equivalent, regardless of their names
+  const bool edited_single_det = (edited_meas && (edited_meas->gamma_detector_names().size() == 1));
+  
+  for( MeasToApplyCoefChangeTo &change : answer )
+  {
+    const vector<string> &gamma_dets = change.meas->gamma_detector_names();
+    if( edited_single_det && (gamma_dets.size() == 1) )
+      continue;
+    
+    const bool has_det = change.detectors.count( edited_det );
+    change.detectors.clear();
+    if( has_det )
+      change.detectors.insert( edited_det );
+  }//for( MeasToApplyCoefChangeTo &change : answer )
+  
+  answer.erase( std::remove_if( begin(answer), end(answer), []( const MeasToApplyCoefChangeTo &c ){
+    return c.detectors.empty();
+  } ), end(answer) );
+  
+  return answer;
+}//deviation_pair_edit_scope(...)
+
+
+bool EnergyCalTool::scope_includes_displayed_foreground( const vector<MeasToApplyCoefChangeTo> &changemeas,
+                                                         const ApplyToDisplayState &state )
+{
+  const shared_ptr<SpecMeas> &fore = state.meas[0];
+  if( !fore )
+    return false;
+  
+  const vector<string> &disp_dets = state.detectors[0];
+  
+  for( const MeasToApplyCoefChangeTo &change : changemeas )
+  {
+    if( change.meas != fore )
+      continue;
+    
+    for( const int sample : state.samples[0] )
+    {
+      if( !change.sample_numbers.count(sample) )
+        continue;
+      
+      for( const string &det : change.detectors )
+      {
+        if( std::find( begin(disp_dets), end(disp_dets), det ) == end(disp_dets) )
+          continue;
+        
+        const shared_ptr<const SpecUtils::Measurement> m = fore->measurement( sample, det );
+        if( m && (m->num_gamma_channels() > 4) )
+          return true;
+      }//for( const string &det : change.detectors )
+    }//for( const int sample : state.samples[0] )
+  }//for( const MeasToApplyCoefChangeTo &change : changemeas )
+  
+  return false;
+}//scope_includes_displayed_foreground(...)
+
+
+EnergyCalTool::ApplyToDisplayState EnergyCalTool::currentApplyToDisplayState() const
+{
   const SpecUtils::SpectrumType spectypes[3] = {
     SpecUtils::SpectrumType::Foreground,
     SpecUtils::SpectrumType::Background,
     SpecUtils::SpectrumType::SecondForeground
   };
   
-  for( const auto spectype : spectypes )
+  ApplyToDisplayState state;
+  for( int i = 0; i < 3; ++i )
   {
-    auto meas = m_interspec->measurment( spectype );
-    if( !meas )
-      continue;
-    
-    switch( spectype )
+    state.meas[i] = m_interspec->measurment( spectypes[i] );
+    if( state.meas[i] )
     {
-      case SpecUtils::SpectrumType::Foreground:
-        if( !m_applyToCbs[ApplyToCbIndex::ApplyToForeground]->isChecked() )
-          continue;
-        break;
-        
-      case SpecUtils::SpectrumType::SecondForeground:
-        if( !m_applyToCbs[ApplyToCbIndex::ApplyToSecondary]->isChecked() )
-          continue;
-        break;
-        
-      case SpecUtils::SpectrumType::Background:
-        if( !m_applyToCbs[ApplyToCbIndex::ApplyToBackground]->isChecked() )
-          continue;
-        break;
-    }//switch( spectype )
-    
-    //If we're here, we should apply changes to this spectrum type.
-    
-    //It could be that the background SpecFile is the same as the foreground, so check if we
-    //  already have an entry for this file in answer, and if so, use it.  We dont want duplicate
-    //  entries for SpecFiles since this could cause us to maybe move peaks multiple times or
-    //  something
-    //  \TODO: if the background and foreground use different detectors (no overlap) or different
-    //         sample numbers (no overlap) should return multiple entries for the SpecFile to handle
-    //         the edge-case correctly
-    MeasToApplyCoefChangeTo *changes = nullptr;
-    for( size_t i = 0; !changes && i < answer.size(); ++i )
-      changes = (answer[i].meas == meas) ? &(answer[i]) : changes;
-    
-    if( !changes )
-    {
-      //We havent seen this SpecFile yet, create an entry in answer for it
-      answer.emplace_back();
-      changes = &(answer.back()); //C++14 returns a reference to the emplaced object.
-      changes->meas = meas;
+      state.samples[i] = m_interspec->displayedSamples( spectypes[i] );
+      state.detectors[i] = m_interspec->detectorsToDisplay( spectypes[i] );
     }
+  }//for( int i = 0; i < 3; ++i )
+  
+  return state;
+}//ApplyToDisplayState currentApplyToDisplayState() const
+
+
+EnergyCalTool::ApplyToSelection EnergyCalTool::currentApplyToSelection( const std::string *edited_det ) const
+{
+  ApplyToSelection selection;
+  for( int i = 0; i < NumApplyToCbIndex; ++i )
+  {
+    if( m_applyToCbs[i] )
+      selection.checked[i] = m_applyToCbs[i]->isChecked();
+  }
+  
+  if( edited_det )
+  {
+    selection.selected_detector = *edited_det;
+  }else
+  {
+    const EnergyCalImp::CalDisplay *display = m_calInfoDisplayStack
+          ? dynamic_cast<const EnergyCalImp::CalDisplay *>( m_calInfoDisplayStack->currentWidget() )
+          : nullptr;
     
-    assert( changes );
-    
-    //m_applyToCbs[ApplyToCbIndex::ApplyToDisplayedDetectors]->parent()->isHidden();
-    const set<string> detectors = gammaDetectorsForDisplayedSamples(spectype);
-    const vector<string> displayed_dets = m_interspec->detectorsToDisplay(spectype);
-    
-    bool displayingAllDets = true;
-    for( const auto &det : detectors )
+    if( display )
     {
-      if( std::find(begin(displayed_dets), end(displayed_dets), det) == end(displayed_dets) )
-        displayingAllDets = false;
-    }
-    
-    if( displayingAllDets )
-    {
-      //We will insert detector names since different SpecType from the same file could have
-      //  different detector names available.
-      // \TODO: if InterSpec class is upgraded to select detector by SpecType, we will have to
-      //        upgrade this part of the code.
-      for( const auto &det : detectors )
-        changes->detectors.insert( det );
+      selection.selected_detector = display->detectorName();
     }else
     {
-      const auto applyToAllCb = m_applyToCbs[ApplyToCbIndex::ApplyToAllDetectors];
-      const auto applyToDisplayedCb = m_applyToCbs[ApplyToCbIndex::ApplyToDisplayedDetectors];
-      
-      const bool toAll = (applyToAllCb->parent()
-                          && !applyToAllCb->parent()->isHidden()
-                          && applyToAllCb->isChecked());
-      const bool toDisplayed = (applyToDisplayedCb->parent()
-                                && !applyToDisplayedCb->parent()->isHidden()
-                                && applyToDisplayedCb->isChecked());
-      if( toAll == toDisplayed )
-      {
-        cerr << "EnergyCalTool::measurementsToApplyCoeffChangeTo:"
-                " got (toAll == toDisplayed) which shouldnt have happended" << endl;
-      }
-        
-      if( toAll || (toAll == toDisplayed) )
-      {
-        for( const auto &det : detectors )
-          changes->detectors.insert( det );
-      }else
-      {
-        for( const auto &dispdet : displayed_dets )
-        {
-          if( detectors.count(dispdet) )
-            changes->detectors.insert( dispdet );
-        }
-      }//if( apply to all detectors ) / else ( only displayed detectors )
-    }//if( displayingAllDets ) / else
-    
-    
-    const auto toAllSamplesCb = m_applyToCbs[ApplyToCbIndex::ApplyToAllSamples];
-    const bool onlyDispSamples = (toAllSamplesCb->parent()
-                                  && !toAllSamplesCb->parent()->isHidden()
-                                  && !toAllSamplesCb->isChecked());
-    
-    if( onlyDispSamples )
-    {
-      const set<int> &displayed_samples = m_interspec->displayedSamples(spectype);
-      for( const int sample : displayed_samples )
-        changes->sample_numbers.insert( sample );
-    }else
-    {
-      changes->sample_numbers = meas->sample_numbers();
-    }
-  }//for( const auto spectype : spectypes )
+      // The displays get created at render time; until then, use the detector that
+      //  #doRefreshFromFiles will initially select.
+      const set<string> dets = gamma_detectors_for_samples(
+                           m_interspec->measurment( SpecUtils::SpectrumType::Foreground ),
+                           m_interspec->displayedSamples( SpecUtils::SpectrumType::Foreground ) );
+      if( !dets.empty() )
+        selection.selected_detector = *begin(dets);
+    }//if( display ) / else
+  }//if( edited_det ) / else
   
-  
-  return answer;
+  return selection;
+}//ApplyToSelection currentApplyToSelection( const std::string *edited_det ) const
+
+
+vector<MeasToApplyCoefChangeTo> EnergyCalTool::measurementsToApplyCoeffChangeTo( const std::string *edited_det )
+{
+  return apply_to_scope( currentApplyToSelection(edited_det), currentApplyToDisplayState() );
 }//std::vector<MeasToApplyCoefChangeTo> measurementsToApplyCoeffChangeTo()
+
+
+LowerChanCalOriginal EnergyCalTool::lowerChannelOriginal(
+                        const std::shared_ptr<const SpecUtils::EnergyCalibration> &cal ) const
+{
+  assert( cal && cal->valid() && (cal->type() == SpecUtils::EnergyCalType::LowerChannelEdge) );
+
+  const auto pos = m_lowerChanOrigCals.find( cal );
+  if( pos != end(m_lowerChanOrigCals) )
+  {
+    assert( pos->second.original );
+    return pos->second;
+  }
+
+  //This calibration hasnt been adjusted this session - it IS the original
+  LowerChanCalOriginal answer;
+  answer.original = cal;
+  return answer;
+}//lowerChannelOriginal(...)
+
+
+void EnergyCalTool::registerLowerChannelAdjustment(
+                        const std::shared_ptr<const SpecUtils::EnergyCalibration> &new_cal,
+                        const LowerChanCalOriginal &info )
+{
+  assert( new_cal && info.original );
+  assert( new_cal->type() == SpecUtils::EnergyCalType::LowerChannelEdge );
+  assert( info.original->type() == SpecUtils::EnergyCalType::LowerChannelEdge );
+
+  if( !new_cal || !info.original || (new_cal == info.original) )
+    return;
+
+  m_lowerChanOrigCals[new_cal] = info;
+}//registerLowerChannelAdjustment(...)
+
+
+namespace
+{
+  /** The changes to set `new_cal` as the calibration of every gamma measurement in `change`;
+   throws if any of them have a different number of channels than `new_cal`.
+   */
+  EnergyCalTool::MeasToNewCalMap absolute_cal_changes( const MeasToApplyCoefChangeTo &change,
+                                    const shared_ptr<const SpecUtils::EnergyCalibration> &new_cal )
+  {
+    assert( change.meas && new_cal && new_cal->valid() );
+    
+    EnergyCalTool::MeasToNewCalMap answer;
+    try
+    {
+      for( const int sample : change.sample_numbers )
+      {
+        for( const string &detname : change.detectors )
+        {
+          const shared_ptr<const SpecUtils::Measurement> m = change.meas->measurement( sample, detname );
+          const shared_ptr<const SpecUtils::EnergyCalibration> old_cal = m ? m->energy_calibration() : nullptr;
+          if( !m || (m->num_gamma_channels() <= 4) || !old_cal || !old_cal->valid() )
+            continue;
+          
+          // TODO: maybe be a little more lenient on matching number of channels, by possible making
+          //       new energy calibrations when possible.
+          if( old_cal->num_channels() != new_cal->num_channels() )
+          {
+            throw runtime_error( WString::tr("ect-set-cal-invalid-nchan")
+                                .arg(sample)
+                                .arg(detname)
+                                .arg( static_cast<int>(old_cal->num_channels()) )
+                                .arg( static_cast<int>(new_cal->num_channels()) )
+                                .toUTF8() );
+          }
+          
+          answer[m] = new_cal;
+        }//for( const string &detname : change.detectors )
+      }//for( loop over sample numbers )
+    }catch( std::exception &e )
+    {
+      throw runtime_error( WString::tr("ect-error-setting-cal").arg(e.what()).toUTF8() );
+    }//try catch
+    
+    return answer;
+  }//absolute_cal_changes(...)
+}//namespace
 
 
 void EnergyCalTool::applyCALpEnergyCal( std::map<std::string,std::shared_ptr<const SpecUtils::EnergyCalibration>> det_to_cal,
@@ -2148,7 +2011,7 @@ void EnergyCalTool::applyCALpEnergyCal( std::map<std::string,std::shared_ptr<con
     
     if( tochange.detectors.size() == 1 )
     {
-      setEnergyCal( new_cal, tochange, true );
+      applyNewCalibrations( {tochange}, absolute_cal_changes( tochange, new_cal ) );
     }else
     {
       // Check to see if all detectors are using the same energy calibration, and if so, set the
@@ -2167,41 +2030,28 @@ void EnergyCalTool::applyCALpEnergyCal( std::map<std::string,std::shared_ptr<con
       
       if( old_energy_cals.size() > 1 )
       {
-        // Note: we ARE NOT updating the deviation pairs here... I'm not totally sure how to
-        //       make everything consistent from the users perspective... perhaps just ignoring
-        //       this corner case of using a CALp file with a single calibration, with data that
-        //       currently uses multiple calibrations is fine - after all all that is lost is the
-        //       deviation pairs, which its not clear that you do actually want the deviation pairs.
-        //       The work around from the user perspective would be to display a single detector at
-        //       a time, and then apply the CALp file.  I doubt anyone will ever actually hit this
-        //       corner case, and even if they did, the behaviour is probably what they want anyway.
+        // A single-calibration CALp is being applied to data whose detectors currently use
+        //  multiple calibrations: we propagate the *coefficient* change to each detector
+        //  (relative to the displayed calibration), and deliberately DO NOT apply the CALp
+        //  deviation pairs (there is no consistent way to combine them with each detectors own
+        //  pairs).  The workaround, if the deviation pairs are wanted, is to display a single
+        //  detector at a time and apply the CALp to each.  We let the user know the deviation
+        //  pairs got dropped, so the data loss isnt silent.
+        if( !new_cal->deviation_pairs().empty() )
+          m_interspec->logMessage( WString::tr("ect-calp-dev-pairs-dropped"), 2 );
+
         applyCalChange( old_disp_cal, new_cal, { tochange }, false );
       }else
       {
-        setEnergyCal( new_cal, tochange, true );
+        applyNewCalibrations( {tochange}, absolute_cal_changes( tochange, new_cal ) );
       }
     }//if( we are changing a single detector ) / else
   }else
   {
     // We will apply the input calibration on a detector-by-detector basis, requiring the
-    //  input to have info for every relevant detector.
-    //
-    //  We will only adjust peak positions if the detectors energy calibration is the
-    //   `suggested_sum_energy_calibration`, and even then, only once.
-    //   (note: not trusting disp_spec->energy_calibration() to be same as
-    //          `suggested_sum_energy_calibration` - but I think we could).
-    bool adjusted_peaks = false;
-    shared_ptr<const SpecUtils::EnergyCalibration> display_cal;
-    try
-    {
-      display_cal = tochange.meas->suggested_sum_energy_calibration( disp_samples, disp_detectors );
-    }catch( std::exception & )
-    {
-    }
-    
-    if( !display_cal )
-      display_cal = old_disp_cal;
-    
+    //  input to have info for every relevant detector.  All the detectors are changed together, so
+    //  the peaks get translated (by #applyNewCalibrations) only once, according to the new
+    //  calibration of the detector they are displayed with.
     string missing_dets, extra_dets;
     for( const auto &det : tochange.detectors )
     {
@@ -2230,8 +2080,8 @@ void EnergyCalTool::applyCALpEnergyCal( std::map<std::string,std::shared_ptr<con
       throw runtime_error( msg.toUTF8() );
     }//if( missing_dets.size() )
     
-    const set<string> detectors_to_apply = tochange.detectors;
-    for( const string &det : detectors_to_apply )
+    MeasToNewCalMap new_cals;
+    for( const string &det : tochange.detectors )
     {
       const auto pos = det_to_cal.find(det);
       
@@ -2270,42 +2120,48 @@ void EnergyCalTool::applyCALpEnergyCal( std::map<std::string,std::shared_ptr<con
                                .arg(det).toUTF8() );
       
       MeasToApplyCoefChangeTo det_specific_tochange = tochange;
-      
       det_specific_tochange.detectors.clear();
       det_specific_tochange.detectors.insert( det );
       
-      // We will adjust the peak energies, only if the calibrations being changed contain the
-      //  display energy calibration.
-      const bool adjust_peaks = !adjusted_peaks && (display_cal == old_cal);
-      adjusted_peaks |= adjust_peaks;
-      
-      setEnergyCal( new_cal, det_specific_tochange, adjust_peaks );
-    }//for( const string &det : detectors_to_apply )
+      const MeasToNewCalMap det_cals = absolute_cal_changes( det_specific_tochange, new_cal );
+      new_cals.insert( begin(det_cals), end(det_cals) );
+    }//for( const string &det : tochange.detectors )
+    
+    applyNewCalibrations( {tochange}, new_cals );
   }//if( det_to_cal.size() == 1 ) / else
   
-  
-  m_interspec->refreshDisplayedCharts();
-  doRefreshFromFiles();
+  // Note: #applyNewCalibrations refreshed the charts and this tool.
 }//void applyCALpEnergyCal(...)
 
 
 SpecUtils::SpectrumType EnergyCalTool::typeOfCurrentlyShowingCoefficients() const
 {
+  // Prefer the currently showing CalDisplay, which knows its own spectrum type; this matters
+  //  when every file has a single detector, and all the displays live in the foreground menu
+  //  labeled "Foreground"/"Background"/"Secondary" (so the spectrum-type menu index alone would
+  //  always say foreground).
+  if( m_calInfoDisplayStack )
+  {
+    auto display = dynamic_cast<const EnergyCalImp::CalDisplay *>( m_calInfoDisplayStack->currentWidget() );
+    if( display )
+      return display->spectrumType();
+  }//if( m_calInfoDisplayStack )
+
   assert( m_specTypeMenu );
-  
+
   const SpecUtils::SpectrumType spectypes[3] = {
     SpecUtils::SpectrumType::Foreground,
     SpecUtils::SpectrumType::Background,
     SpecUtils::SpectrumType::SecondForeground
   };
-  
+
   const int selectedType = m_specTypeMenu->currentIndex();
   if( selectedType < 0 || selectedType > 2 )
   {
     assert( 0 );  //shouldnt ever happen, right?
     throw runtime_error( "EnergyCalTool::typeOfCurrentlyShowingCoefficients(): invalid spec type" );
   }
-  
+
   return spectypes[selectedType];
 }//SpecUtils::SpectrumType typeOfCurrentlyShowingCoefficients() const
 
@@ -2343,7 +2199,7 @@ std::string EnergyCalTool::detectorNameOfCurrentlyShowingCoefficients() const
 */
 
 
-EnergyCalImp::CALpDownloadResource *EnergyCalTool::calpResources()
+std::shared_ptr<EnergyCalImp::CALpDownloadResource> EnergyCalTool::calpResources()
 {
   return m_calpResource;
 }
@@ -2352,38 +2208,32 @@ EnergyCalImp::CALpDownloadResource *EnergyCalTool::calpResources()
 
 void EnergyCalTool::handleRequestToUploadCALp()
 {
-  SimpleDialog *dialog = new SimpleDialog();
-  WPushButton *closeButton = dialog->addButton( "Cancel" );
-  WGridLayout *stretcher = new WGridLayout();
+  SimpleDialog *dialog = SimpleDialog::make<SimpleDialog>();
+  WPushButton *closeButton = dialog->addButton( "Cancel", WidgetUtils::ButtonRole::Dismiss );
+  WGridLayout *stretcher = dialog->contents()->setLayout( std::make_unique<WGridLayout>() );
   stretcher->setContentsMargins( 0, 0, 0, 0 );
-  dialog->contents()->setLayout( stretcher );
-  dialog->contents()->setOverflow( WContainerWidget::Overflow::OverflowVisible,
-                                  Wt::Horizontal | Wt::Vertical );
-  WText *title = new WText( WString::tr("ect-import-CALp") );
+  dialog->contents()->setOverflow( Overflow::Visible );
+  WText *title = stretcher->addWidget( std::make_unique<WText>(WString::tr("ect-import-CALp")), 0, 0 );
   title->addStyleClass( "title" );
-  stretcher->addWidget( title, 0, 0 );
   
-  WText *t = new WText( WString::tr("ect-select-CALp") );
-  stretcher->addWidget( t, stretcher->rowCount(), 0, AlignCenter | AlignMiddle );
-  t->setTextAlignment( Wt::AlignCenter );
+  WText *t = stretcher->addWidget( std::make_unique<WText>(WString::tr("ect-select-CALp")), stretcher->rowCount(), 0, AlignmentFlag::Center | AlignmentFlag::Middle );
+  t->setTextAlignment( Wt::AlignmentFlag::Center );
   
   
-  WFileUpload *upload = new WFileUpload();
-  upload->fileTooLarge().connect( std::bind( [=](){
+  WFileUpload *upload = stretcher->addWidget( std::make_unique<WFileUpload>(), stretcher->rowCount(), 0, AlignmentFlag::Center | AlignmentFlag::Middle );
+  upload->fileTooLarge().connect( upload, [=](){
     dialog->contents()->clear();
     dialog->footer()->clear();
     
-    WPushButton *closeButton = dialog->addButton( WString::tr("Close") );
-    WGridLayout *stretcher = new WGridLayout();
+    WPushButton *closeButton = dialog->addButton( WString::tr("Close"), WidgetUtils::ButtonRole::Dismiss );
+    WGridLayout *stretcher = dialog->contents()->setLayout( std::make_unique<WGridLayout>() );
     stretcher->setContentsMargins( 0, 0, 0, 0 );
-    dialog->contents()->setLayout( stretcher );
-    WText *title = new WText( WString::tr("ect-upload-CALp-to-large") );
+    WText *title = stretcher->addWidget( std::make_unique<WText>(WString::tr("ect-upload-CALp-to-large")), 0, 0 );
     title->addStyleClass( "title" );
-    stretcher->addWidget( title, 0, 0 );
-  }) );
+  } );
   
   upload->changed().connect( upload, &WFileUpload::upload );
-  upload->uploaded().connect( std::bind( [dialog,upload](){
+  upload->uploaded().connect( upload, [dialog,upload](){
     InterSpec *interspec = InterSpec::instance();
     SpecMeasManager *measmn = interspec ? interspec->fileManager() : nullptr;
     
@@ -2391,36 +2241,54 @@ void EnergyCalTool::handleRequestToUploadCALp()
     if( !measmn )
       return;
     
-    ifstream input( upload->spoolFileName().c_str(), ios::in | ios::binary );
-    
+    const string calp_spool_path = upload->spoolFileName();
+    const size_t calp_file_size = SpecUtils::file_size( calp_spool_path );
+    if( calp_file_size > 10 * 1024 * 1024 )
+    {
+      dialog->contents()->clear();
+      dialog->footer()->clear();
+
+      WPushButton *closeButton = dialog->addButton( WString::tr("Close"), WidgetUtils::ButtonRole::Dismiss );
+      WGridLayout *stretcher = dialog->contents()->setLayout( std::make_unique<WGridLayout>() );
+      stretcher->setContentsMargins( 0, 0, 0, 0 );
+      WText *title = stretcher->addWidget( std::make_unique<WText>(WString::tr("ect-upload-CALp-to-large")), 0, 0 );
+      title->addStyleClass( "title" );
+
+      return;
+    }
+
+#ifdef _WIN32
+    const std::wstring wcalp_path = SpecUtils::convert_from_utf8_to_utf16( calp_spool_path );
+    ifstream input( wcalp_path.c_str(), ios::in | ios::binary );
+#else
+    ifstream input( calp_spool_path.c_str(), ios::in | ios::binary );
+#endif
+
     if( !measmn->handleCALpFile( input, dialog, true ) )
     {
       dialog->contents()->clear();
       dialog->footer()->clear();
       
-      WPushButton *closeButton = dialog->addButton( WString::tr("Close") );
-      WGridLayout *stretcher = new WGridLayout();
+      WPushButton *closeButton = dialog->addButton( WString::tr("Close"), WidgetUtils::ButtonRole::Dismiss );
+      WGridLayout *stretcher = dialog->contents()->setLayout( std::make_unique<WGridLayout>() );
       stretcher->setContentsMargins( 0, 0, 0, 0 );
-      dialog->contents()->setLayout( stretcher );
-      WText *title = new WText( WString::tr("ect-invalid-CALp") );
+      WText *title = stretcher->addWidget( std::make_unique<WText>(WString::tr("ect-invalid-CALp")), 0, 0 );
       title->addStyleClass( "title" );
-      stretcher->addWidget( title, 0, 0 );
       
       return;
     }//if( was not a valid CALp file )
     
-    //wApp->doJavaScript( "$('.Wt-dialogcover').hide();" ); // JIC
     //dialog->done( Wt::WDialog::DialogCode::Accepted );
-  } ) );
+  } );
   
-  stretcher->addWidget( upload, stretcher->rowCount(), 0, AlignCenter | AlignMiddle );
   
   InterSpec *interspec = InterSpec::instance();
   if( interspec && !interspec->isPhone() )
   {
-    t = new WText( WString::tr("ect-CALp-drag-n-drop-note") );
-    stretcher->addWidget( t, stretcher->rowCount(), 0, AlignCenter | AlignMiddle );
-    t->setTextAlignment( Wt::AlignCenter );
+    auto tOwned = std::make_unique<WText>(WString::tr("ect-CALp-drag-n-drop-note"));
+    t = tOwned.get();
+    stretcher->addWidget( std::move(tOwned), stretcher->rowCount(), 0, AlignmentFlag::Center | AlignmentFlag::Middle );
+    t->setTextAlignment( Wt::AlignmentFlag::Center );
   }
   
   /*
@@ -2450,14 +2318,328 @@ void EnergyCalTool::handleRequestToUploadCALp()
 
 
 
+namespace
+{
+  /** Merges entries for the same SpecMeas (taking the union of their samples and detectors), since
+   the calibration change functions assume each measurement is only visited once.
+
+   Note: two entries for a file with different samples AND different detectors will then also cover
+   the cross combinations; no current caller passes such entries (they are either a scope from
+   #EnergyCalTool::apply_to_scope, which has one entry per file, or same-detector entries).
+   */
+  vector<MeasToApplyCoefChangeTo> merge_change_entries( const vector<MeasToApplyCoefChangeTo> &input )
+  {
+    vector<MeasToApplyCoefChangeTo> answer;
+    for( const MeasToApplyCoefChangeTo &change : input )
+    {
+      if( !change.meas )
+        continue;
+      
+      MeasToApplyCoefChangeTo *existing = nullptr;
+      for( size_t i = 0; !existing && (i < answer.size()); ++i )
+        existing = (answer[i].meas == change.meas) ? &(answer[i]) : nullptr;
+      
+      if( existing )
+      {
+        existing->sample_numbers.insert( begin(change.sample_numbers), end(change.sample_numbers) );
+        existing->detectors.insert( begin(change.detectors), end(change.detectors) );
+      }else
+      {
+        answer.push_back( change );
+      }
+    }//for( const MeasToApplyCoefChangeTo &change : input )
+    
+    return answer;
+  }//merge_change_entries(...)
+  
+  
+  /** Message context of which spectrum had an error, if it is necessary to say. */
+  WString spectrum_desc_for_error( InterSpec *viewer, const shared_ptr<SpecMeas> &meas )
+  {
+    const auto forgrnd = viewer->measurment(SpecUtils::SpectrumType::Foreground);
+    const auto backgrnd = viewer->measurment(SpecUtils::SpectrumType::Background);
+    const auto secgrnd = viewer->measurment(SpecUtils::SpectrumType::SecondForeground);
+    
+    if( (backgrnd && (backgrnd != meas)) || (secgrnd && (secgrnd != meas)) )
+    {
+      if( meas == forgrnd )
+        return WString::tr("ect-for-the-fore");
+      if( meas == backgrnd )
+        return WString::tr("ect-for-the-back");
+      if( meas == secgrnd )
+        return WString::tr("ect-for-the-sec");
+    }//if( it is necessary to say which spectrum had the error )
+    
+    return WString();
+  }//spectrum_desc_for_error(...)
+  
+  
+  /** Returns a new calibration with the same type, channel count, and coefficients as `cal`, but
+   with the given deviation pairs.
+   */
+  shared_ptr<const SpecUtils::EnergyCalibration> with_dev_pairs(
+                                      const shared_ptr<const SpecUtils::EnergyCalibration> &cal,
+                                      const vector<pair<float,float>> &dev_pairs )
+  {
+    assert( cal && cal->valid() );
+    
+    auto new_cal = make_shared<SpecUtils::EnergyCalibration>();
+    switch( cal->type() )
+    {
+      case SpecUtils::EnergyCalType::Polynomial:
+      case SpecUtils::EnergyCalType::UnspecifiedUsingDefaultPolynomial:
+        new_cal->set_polynomial( cal->num_channels(), cal->coefficients(), dev_pairs );
+        break;
+        
+      case SpecUtils::EnergyCalType::FullRangeFraction:
+        new_cal->set_full_range_fraction( cal->num_channels(), cal->coefficients(), dev_pairs );
+        break;
+        
+      case SpecUtils::EnergyCalType::LowerChannelEdge:
+      case SpecUtils::EnergyCalType::InvalidEquationType:
+        throw runtime_error( "Deviation pairs can not be set for this energy calibration type." );
+    }//switch( cal->type() )
+    
+    assert( new_cal->valid() );
+    return new_cal;
+  }//with_dev_pairs(...)
+}//namespace
+
+
+void EnergyCalTool::applyNewCalibrations( const vector<MeasToApplyCoefChangeTo> &input_changemeas,
+                                          const MeasToNewCalMap &new_cals )
+{
+  using namespace SpecUtils;
+  
+  const vector<MeasToApplyCoefChangeTo> changemeas = merge_change_entries( input_changemeas );
+  
+  const SpecUtils::SpectrumType spectypes[3] = {
+    SpecUtils::SpectrumType::Foreground,
+    SpecUtils::SpectrumType::Background,
+    SpecUtils::SpectrumType::SecondForeground
+  };
+  
+  shared_ptr<SpecMeas> specfiles[3];
+  for( int i = 0; i < 3; ++i )
+    specfiles[i] = m_interspec->measurment( spectypes[i] );
+  
+  // Calls `f( meas, m, new_cal )` for each measurement in `changemeas` that is getting a new cal
+  const auto for_each_change = [&changemeas,&new_cals]( const std::function<void(const shared_ptr<SpecMeas> &,
+                                                              const shared_ptr<const Measurement> &,
+                                                              const shared_ptr<const EnergyCalibration> &)> &f ){
+    for( const MeasToApplyCoefChangeTo &change : changemeas )
+    {
+      for( const int sample : change.sample_numbers )
+      {
+        for( const string &detname : change.detectors )
+        {
+          const shared_ptr<const Measurement> m = change.meas->measurement( sample, detname );
+          const auto pos = m ? new_cals.find( m ) : end(new_cals);
+          if( (pos != end(new_cals)) && pos->second && (pos->second != m->energy_calibration()) )
+            f( change.meas, m, pos->second );
+        }//for( loop over detector names )
+      }//for( loop over sample numbers )
+    }//for( const MeasToApplyCoefChangeTo &change : changemeas )
+  };//for_each_change
+  
+  size_t num_to_change = 0;
+  for_each_change( [&num_to_change]( const shared_ptr<SpecMeas> &, const shared_ptr<const Measurement> &m,
+                                     const shared_ptr<const EnergyCalibration> &cal ){
+    assert( cal->valid() && (cal->num_channels() == m->num_gamma_channels()) );
+    if( !cal->valid() || (cal->num_channels() != m->num_gamma_channels()) )
+      throw runtime_error( "Invalid energy calibration for '" + m->detector_name() + "' sample "
+                           + std::to_string(m->sample_number()) );
+    ++num_to_change;
+  } );
+  
+  if( !num_to_change )
+    throw runtime_error( WString::tr("ect-changed-cal-not-selected").toUTF8() );
+  
+  
+  // Translate the peaks, but we wont actually update them to the SpecMeas until we know we can
+  //  update all the peaks.
+  typedef deque<shared_ptr<const PeakDef>> PeakDeque;
+  map<shared_ptr<PeakDeque>,PeakDeque> updated_peaks;
+  map<shared_ptr<const PeakDeque>,PeakDeque> updated_hint_peaks;
+  
+  for( const MeasToApplyCoefChangeTo &change : changemeas )
+  {
+    // The peaks position (i.e., mean channel number) is determined by
+    //  #SpecFile::suggested_sum_energy_calibration of the displayed detectors, however we may be
+    //  applying an energy calibration change to one or two detectors, that arent that detector, in
+    //  which case we dont want to move the peaks.  This is why we dont just use change.detectors.
+    vector<string> display_detectors;
+    for( int i = 0; display_detectors.empty() && (i < 3); ++i )
+    {
+      if( specfiles[i] == change.meas )
+        display_detectors = m_interspec->detectorsToDisplay( spectypes[i] );
+    }
+    
+    if( display_detectors.empty() )  //File not displayed (shouldnt really happen)
+      display_detectors.insert( end(display_detectors), begin(change.detectors), end(change.detectors) );
+    
+    // Returns the {old, new} calibration to translate the peaks of `samples` with, or nullptrs if
+    //  they shouldnt be translated.  The peaks were fit to the sum of the displayed detectors, so
+    //  we only translate them if that whole sum moves: all of their sample numbers are being
+    //  updated, and every displayed gamma measurement of those samples is getting a new calibration.
+    //  When only some of the summed measurements change (e.g., "Indep. Dets.", or a
+    //  deviation pair edit of one detector) there is no right answer, so the peaks are left alone.
+    //  The translation is from the summed (displayed) calibration, to the new calibration of a
+    //  measurement that currently has it.
+    typedef pair<shared_ptr<const EnergyCalibration>,shared_ptr<const EnergyCalibration>> CalPair;
+    const auto peak_cals = [&]( const set<int> &samples ) -> CalPair {
+      for( const int sample : samples )
+      {
+        if( !change.sample_numbers.count(sample) )
+          return {};
+      }
+      
+      shared_ptr<const EnergyCalibration> oldcal;
+      try
+      {
+        oldcal = change.meas->suggested_sum_energy_calibration( samples, display_detectors );
+      }catch( std::exception & )
+      {
+      }
+      
+      if( !oldcal || !oldcal->valid() )
+        return {};
+      
+      CalPair answer;
+      for( const int sample : samples )
+      {
+        for( const string &detname : display_detectors )
+        {
+          const shared_ptr<const Measurement> m = change.meas->measurement( sample, detname );
+          const shared_ptr<const EnergyCalibration> cal = m ? m->energy_calibration() : nullptr;
+          if( !m || (m->num_gamma_channels() <= 4) || !cal || !cal->valid() )
+            continue;
+          
+          const MeasToNewCalMap::const_iterator pos = new_cals.find( m );
+          if( (pos == end(new_cals)) || !pos->second || (pos->second == cal) )
+            return {};  //Part of the displayed sum isnt changing
+          
+          if( !answer.second && (cal == oldcal) )
+            answer = { oldcal, pos->second };
+        }//for( const string &detname : display_detectors )
+      }//for( const int sample : samples )
+      
+      return answer;
+    };//peak_cals lambda
+    
+    for( const set<int> &samples : change.meas->sampleNumsWithPeaks() )
+    {
+      const shared_ptr<PeakDeque> oldpeaks = change.meas->peaks( samples );
+      if( !oldpeaks || oldpeaks->empty() )
+        continue;
+      
+      const CalPair cals = peak_cals( samples );
+      if( !cals.second )
+        continue;
+      
+      try
+      {
+        updated_peaks[oldpeaks] = EnergyCal::translatePeaksForCalibrationChange( *oldpeaks, cals.first, cals.second );
+      }catch( std::exception &e )
+      {
+        const string msg = "There was an issue translating peaks for this energy change;"
+                           " not applying change.  Error: " + string(e.what());
+#if( PERFORM_DEVELOPER_CHECKS )
+        log_developer_error( __func__, msg.c_str() );
+#endif
+        throw runtime_error( msg );
+      }//try / catch
+    }//for( const set<int> &samples : change.meas->sampleNumsWithPeaks() )
+    
+    for( const set<int> &samples : change.meas->sampleNumsWithAutomatedSearchPeaks() )
+    {
+      const shared_ptr<const PeakDeque> oldpeaks = change.meas->automatedSearchPeaks( samples );
+      if( !oldpeaks || oldpeaks->empty() )
+        continue;
+      
+      const CalPair cals = peak_cals( samples );
+      if( !cals.second )
+        continue;
+      
+      try
+      {
+        updated_hint_peaks[oldpeaks] = EnergyCal::translatePeaksForCalibrationChange( *oldpeaks, cals.first, cals.second );
+      }catch( std::exception &e )
+      {
+        // Hint peaks are not critical, so we will still apply the change
+#if( PERFORM_DEVELOPER_CHECKS )
+        const string msg = "There was an issue translating hint peaks for this energy change,"
+                           " still applying, Error: " + string(e.what());
+        log_developer_error( __func__, msg.c_str() );
+#endif
+      }//try / catch
+    }//for( const set<int> &samples : change.meas->sampleNumsWithAutomatedSearchPeaks() )
+  }//for( const MeasToApplyCoefChangeTo &change : changemeas )
+  
+  
+  // Now actually set the energy calibrations and peaks, recording them for undo/redo.
+  EnergyCalUndoRedoSentry undo_sentry;
+  
+  for_each_change( [&undo_sentry]( const shared_ptr<SpecMeas> &meas, const shared_ptr<const Measurement> &m,
+                                   const shared_ptr<const EnergyCalibration> &cal ){
+    undo_sentry.cal_info( meas ).emplace_back( m, m->energy_calibration(), cal );
+    meas->set_energy_calibration( cal, m );
+  } );
+  
+  for( const MeasToApplyCoefChangeTo &change : changemeas )
+  {
+    for( const set<int> &samples : change.meas->sampleNumsWithPeaks() )
+    {
+      const shared_ptr<PeakDeque> oldpeaks = change.meas->peaks( samples );
+      const auto pos = oldpeaks ? updated_peaks.find( oldpeaks ) : end(updated_peaks);
+      if( pos == end(updated_peaks) )
+        continue;
+      
+      undo_sentry.peak_info( change.meas ).emplace_back( samples, *oldpeaks, pos->second );
+      change.meas->setPeaks( pos->second, samples );
+      
+      for( int i = 0; m_peakModel && (i < 3); ++i )
+      {
+        if( (change.meas == specfiles[i]) && (samples == m_interspec->displayedSamples(spectypes[i])) )
+        {
+          m_peakModel->setPeakFromSpecMeas( specfiles[i], samples, spectypes[i] );
+          break;
+        }
+      }//for( loop over spectrum types to update the peak model for )
+    }//for( const set<int> &samples : change.meas->sampleNumsWithPeaks() )
+    
+    for( const set<int> &samples : change.meas->sampleNumsWithAutomatedSearchPeaks() )
+    {
+      const shared_ptr<const PeakDeque> oldpeaks = change.meas->automatedSearchPeaks( samples );
+      const auto pos = oldpeaks ? updated_hint_peaks.find( oldpeaks ) : end(updated_hint_peaks);
+      if( (pos == end(updated_hint_peaks)) || pos->second.empty() )
+        continue;
+      
+      undo_sentry.hint_peak_info( change.meas ).emplace_back( samples, *oldpeaks, pos->second );
+      change.meas->setAutomatedSearchPeaks( samples, make_shared<PeakDeque>( pos->second ) );
+    }//for( const set<int> &samples : change.meas->sampleNumsWithAutomatedSearchPeaks() )
+  }//for( const MeasToApplyCoefChangeTo &change : changemeas )
+  
+  // Any calibration change, other than the graphical one itself (which sets this state after
+  //  calling into here), invalidates preserving the last graphical calibration.
+  m_lastGraphicalRecal = 0;
+  m_lastGraphicalRecalType = EnergyCalGraphicalConfirm::NumRecalTypes;
+  m_lastGraphicalRecalEnergy = -999.0f;
+  
+  m_interspec->refreshDisplayedCharts();
+  refreshGuiFromFiles();
+}//applyNewCalibrations(...)
+
+
 void EnergyCalTool::applyCalChange( std::shared_ptr<const SpecUtils::EnergyCalibration> disp_prev_cal,
                                     std::shared_ptr<const SpecUtils::EnergyCalibration> new_disp_cal,
-                                    const vector<MeasToApplyCoefChangeTo> &changemeas,
+                                    const vector<MeasToApplyCoefChangeTo> &input_changemeas,
                                     const bool isOffsetOnly )
 {
   // We get here when:
   //  - we manually change a coefficiecnt on the GUI
   //  - we fit calibration coefficients
+  //  - we graphically recalibrate
   //  - sometimes when we load in a CALp file
   
   using namespace SpecUtils;
@@ -2465,49 +2647,20 @@ void EnergyCalTool::applyCalChange( std::shared_ptr<const SpecUtils::EnergyCalib
   assert( disp_prev_cal && disp_prev_cal->valid() );
   assert( new_disp_cal && new_disp_cal->valid() );
   
-  EnergyCalUndoRedoSentry undo_sentry;
-  
-  const auto forgrnd = m_interspec->measurment(SpecUtils::SpectrumType::Foreground);
-  const auto backgrnd = m_interspec->measurment(SpecUtils::SpectrumType::Background);
-  const auto secgrnd = m_interspec->measurment(SpecUtils::SpectrumType::SecondForeground);
-  
-  const set<int> &foresamples = m_interspec->displayedSamples( SpectrumType::Foreground );
-  const set<int> &backSamples = m_interspec->displayedSamples( SpecUtils::SpectrumType::Background );
-  const set<int> &secoSamples = m_interspec->displayedSamples( SpecUtils::SpectrumType::SecondForeground );
-  
+  const vector<MeasToApplyCoefChangeTo> changemeas = merge_change_entries( input_changemeas );
   
   // Create a cache of modified calibration both to save time/memory, but also keep it so previous
   //  samples that share a energy calibration will continue to do so (if possible based on what user
-  //  wanted calibration applied to).  Also, we wont set any new calibrations until we know all
-  //  updated calibrations and peaks are valid
+  //  wanted calibration applied to).
   //Note: we could take this oppritunity to share calibration across SpecFile objects by not just
   //      comparing pointers, but also the actual EnergyCalibration object.  But for now we'll
   //      skip this to avoid trouble, and it isnt clear that it would actually be overall beneficial
   map<shared_ptr<const EnergyCalibration>,shared_ptr<const EnergyCalibration>> old_to_new_cals;
+  MeasToNewCalMap new_cals;
   
-  // We will store updated peaks and not set any of them until we know all the energy calibrations
-  //  and peak shifts were successfully done.
-  map<shared_ptr<deque<shared_ptr<const PeakDef>>>,deque<shared_ptr<const PeakDef>>> updated_peaks;
-  map<shared_ptr<const deque<shared_ptr<const PeakDef>>>,deque<shared_ptr<const PeakDef>>> updated_hint_peaks;
-  
-  // const vector<MeasToApplyCoefChangeTo> changemeas = measurementsToApplyCoeffChangeTo();
-  
-  //We will loop over the changes to apply twice.  Once to calculate new calibrations, and make sure
-  //  they are valid, then a second time to actually set them.  If a new calibration is invalid,
-  //  an exception will be thrown so we will catch that.
   for( const MeasToApplyCoefChangeTo &change : changemeas )
   {
     assert( change.meas );
-    
-    //string dbgmsg = "For '" + change.meas->filename() + "' will apply changes to Detectors: {";
-    //for( auto iter = begin(change.detectors); iter != end(change.detectors); ++iter )
-    //  dbgmsg += (iter==begin(change.detectors) ? "" : ",") + (*iter);
-    //dbgmsg += "} and Samples: {";
-    //for( auto iter = begin(change.sample_numbers); iter != end(change.sample_numbers); ++iter )
-    //  dbgmsg += (iter==begin(change.sample_numbers) ? "" : ",") + std::to_string(*iter);
-    //dbgmsg += "}";
-    //cout << dbgmsg << endl;
-    //wApp->log("app:debug") << dbgmsg;
     
     try
     {
@@ -2527,14 +2680,75 @@ void EnergyCalTool::applyCalChange( std::shared_ptr<const SpecUtils::EnergyCalib
           
           //If we have already computed the new calibration for a EnergyCalibration object, lets not
           //  re-due it.
-          if( old_to_new_cals.count(meas_old_cal) )
+          const auto prev_pos = old_to_new_cals.find( meas_old_cal );
+          if( prev_pos != end(old_to_new_cals) )
+          {
+            new_cals[m] = prev_pos->second;
             continue;
+          }
           
           shared_ptr<const SpecUtils::EnergyCalibration> new_meas_cal;
           if( meas_old_cal == disp_prev_cal )
           {
             new_meas_cal = new_disp_cal;
-          }else if( isOffsetOnly )
+          }else if( meas_old_cal->type() == SpecUtils::EnergyCalType::LowerChannelEdge )
+          {
+            // Apply the SAME linear energy remap the user made to the displayed calibration, to
+            //  this lower-channel target - expressed relative to the targets own (session-tracked)
+            //  original channel energies, so its adjustment stays relative to its original.
+            //  The displayed change maps energies as E_new = A*E_prev + B; composing with the
+            //  targets current cumulative (off_t, gain_t) [E = off_t + gain_t*E_orig] gives
+            //    off_t_new = A*off_t + B,   gain_t_new = A*gain_t.
+            bool have_remap = false;
+            double remap_a = 1.0, remap_b = 0.0;
+            
+            // Both cals must be lower-channel-edge to trace back to a common original.  A change
+            //  that switches the calibration *type* (e.g. "Guess Gain", which always applies a
+            //  polynomial) has no shared original to remap through, and `lowerChannelOriginal()`
+            //  asserts on anything else - so fall through to the non-remap path.
+            if( (disp_prev_cal->type() == SpecUtils::EnergyCalType::LowerChannelEdge)
+                && new_disp_cal
+                && (new_disp_cal->type() == SpecUtils::EnergyCalType::LowerChannelEdge) )
+            {
+              const LowerChanCalOriginal previnfo = lowerChannelOriginal( disp_prev_cal );
+              const LowerChanCalOriginal newinfo = lowerChannelOriginal( new_disp_cal );
+              
+              // Only an offset/gain style change if both displayed cals trace to the same original
+              //  (e.g., not a CALp file with un-related exact channel energies)
+              if( (newinfo.original == previnfo.original) && (previnfo.gain != 0.0) )
+              {
+                have_remap = true;
+                remap_a = newinfo.gain / previnfo.gain;
+                remap_b = newinfo.offset - previnfo.offset*remap_a;
+              }
+            }else if( isOffsetOnly )
+            {
+              // Displayed cal is polynomial/FRF; for both, coefficient 0 is the keV offset (a
+              //  pure energy shift, so A = 1)
+              have_remap = true;
+              remap_a = 1.0;
+              remap_b = new_disp_cal->coefficients()[0] - disp_prev_cal->coefficients()[0];
+            }
+            
+            if( have_remap )
+            {
+              LowerChanCalOriginal info = lowerChannelOriginal( meas_old_cal );
+              info.offset = remap_a*info.offset + remap_b;
+              info.gain = remap_a*info.gain;
+              
+              const auto adjusted = EnergyCal::adjust_lower_channel_energy_cal( info.original,
+                                                                        info.offset, info.gain );
+              registerLowerChannelAdjustment( adjusted, info );
+              new_meas_cal = adjusted;
+            }else
+            {
+              // A general calibration change: the target gets re-derived by channel mapping, and
+              //  becomes the new nominal (it is deliberately NOT registered as an offset/gain
+              //  adjustment of its original)
+              new_meas_cal = EnergyCal::propogate_energy_cal_change( disp_prev_cal, new_disp_cal,
+                                                                     meas_old_cal );
+            }
+          }else if( isOffsetOnly && (disp_prev_cal->type() != SpecUtils::EnergyCalType::LowerChannelEdge) )
           {
             const vector<float> &new_disp_coefs = new_disp_cal->coefficients();
             const vector<float> &prev_disp_coefs = disp_prev_cal->coefficients();
@@ -2556,652 +2770,60 @@ void EnergyCalTool::applyCalChange( std::shared_ptr<const SpecUtils::EnergyCalib
                 break;
                 
               case SpecUtils::EnergyCalType::LowerChannelEdge:
-                cal->set_lower_channel_energy( meas_old_cal->num_channels(), new_coefs ); //eh, whatever
-                break;
-                
               case SpecUtils::EnergyCalType::InvalidEquationType:
-                assert( 0 );
+                assert( 0 );  //lower channel energy handled in its own branch above
                 break;
             }//switch( meas_old_cal->type() )
             
             new_meas_cal = cal;
           }else
           {
+            // Note: an offset-only change of a displayed lower-channel-energy calibration, onto a
+            //  polynomial/FRF target, also takes this path (the generalized
+            //  propogate_energy_cal_change handles lower-channel displayed calibrations)
             new_meas_cal = EnergyCal::propogate_energy_cal_change( disp_prev_cal, new_disp_cal, meas_old_cal );
           }
+          
           assert( new_meas_cal && new_meas_cal->valid() );
           old_to_new_cals[meas_old_cal] = new_meas_cal;
+          new_cals[m] = new_meas_cal;
         }//for( const string &detname : change.detectors )
       }//for( loop over sample numbers )
     }catch( std::exception &e )
     {
       WString msg = WString::tr("ect-change-made-invalid");
-      if( (backgrnd && (backgrnd != change.meas)) || (secgrnd && (secgrnd != change.meas)) )
-      {
-        if( change.meas == forgrnd )
-          msg.arg( WString::tr("ect-for-the-fore") );
-        else if( change.meas == backgrnd )
-          msg.arg( WString::tr("ect-for-the-back") );
-        else if( change.meas == secgrnd )
-          msg.arg( WString::tr("ect-for-the-sec") );
-        else
-          msg.arg( "" );
-      }else
-      {
-        msg.arg( "" );
-      }//if( it is necessary to say which spectrum had the error )
-      
+      msg.arg( spectrum_desc_for_error( m_interspec, change.meas ) );
       msg.arg( e.what() );
       
       throw runtime_error( msg.toUTF8() );
     }//try catch
-    
-    
-    // Now go through and translate the peaks, but we wont actually update them to the SpecMeas
-    //  until we know we can update all the peaks
-    
-    const set<set<int>> samples_with_peaks = change.meas->sampleNumsWithPeaks();
-    const set<set<int>> samples_with_hint_peaks = change.meas->sampleNumsWithAutomatedSearchPeaks();
-    
-    // We may not be updating all samples, so we will only update peaks who are owned
-    //  by sample numbers that are all in the samples being updated.
-    set<set<int>> peaksamples, hintPeakSamples;
-    
-    for( const set<int> &samples : samples_with_peaks )
-    {
-      bool all_samples = true;
-      
-      // Check if the peaks sample numbers are all getting re-calibrated
-      for( auto sample_num_iter = begin(samples);
-          all_samples && (sample_num_iter != end(samples));
-          ++sample_num_iter )
-      {
-        all_samples = (change.sample_numbers.count(*sample_num_iter) != 0u);
-      }
-      
-      if( all_samples )
-        peaksamples.insert( samples );
-    }//for( const set<int> &samples : samples_with_peaks )
-    
-    for( const set<int> &samples : samples_with_hint_peaks )
-    {
-      bool all_samples = true;
-
-      // Check if the peaks sample numbers are all getting re-calibrated
-      for( auto sample_num_iter = begin(samples);
-          all_samples && (sample_num_iter != end(samples));
-          ++sample_num_iter )
-      {
-        all_samples = (change.sample_numbers.count(*sample_num_iter) != 0u);
-      }
-      
-      if( all_samples )
-        hintPeakSamples.insert( samples );
-    }//for( const set<int> &samples : samples_with_peaks )
-    
-    
-    // The peaks position (i.e., mean channel number) is determined by
-    //  #SpecFile::suggested_sum_energy_calibration, however we may be applying an energy
-    //  calibration change to one or two detectors, that arent that detector, in which case we
-    //  dont want to move the peaks.
-    //  This is why we dont just use change.detectors.
-    vector<string> display_detectors;
-    if( change.meas == forgrnd )
-    {
-      display_detectors = m_interspec->detectorsToDisplay(SpecUtils::SpectrumType::Foreground);
-    }else if( change.meas == backgrnd )
-    {
-      display_detectors = m_interspec->detectorsToDisplay(SpecUtils::SpectrumType::Background);
-    }else if( change.meas == secgrnd )
-    {
-      display_detectors = m_interspec->detectorsToDisplay(SpecUtils::SpectrumType::SecondForeground);
-    }
-    
-    if( display_detectors.empty() )
-    {
-      // We probably shouldnt ever get here, but if we do, it will probably be fine to just use
-      //  change.detectors (
-      cerr << __func__ <<  ": Apparently no changing For/Back/Sec spectrum - doesnt seem right!" << endl;
-      assert(0);
-      display_detectors.insert( end(display_detectors), begin(change.detectors), end(change.detectors) );
-    }//if( foreground being change ) / else background / else
-    
-    
-    for( const set<int> &samples : peaksamples )
-    {
-      //If there is any overlap between 'samples' and 'change.sample_numbers', then apply the change
-      //  Note: this isnt correct, but I cant think of a better solution at the moment.
-      auto oldpeaks = change.meas->peaks(samples);
-      auto oldcal = change.meas->suggested_sum_energy_calibration( samples, display_detectors );
-      
-      if( !oldpeaks || oldpeaks->empty() || !oldcal || !oldcal->valid() )
-      {
-        if( !oldpeaks || !oldcal || !oldcal->valid() )
-        {
-          //development sanity check, shouldnt normally get here I dont think
-          cerr << __func__ << "Failed to get peaks or oldcal!" << endl; //just for sanity check
-          assert( 0 );
-        }
-        continue;
-      }
-      
-      const auto newcal_pos = old_to_new_cals.find(oldcal);
-      if( (newcal_pos == end(old_to_new_cals)) || !newcal_pos->second || !newcal_pos->second->valid() )
-      {
-        //development sanity check, shouldnt normally happen I dont think
-        cerr << __func__ << "Failed to get newcal for peaks shift!" << endl;
-        assert( 0 );
-        continue;
-      }
-      
-      const shared_ptr<const EnergyCalibration> newcal = newcal_pos->second;
-      assert( newcal && newcal->valid() );
-      
-      if( oldcal == newcal )
-      {
-        cerr << __func__ <<  ": oldcal == newcal - skipping shifting peak" << endl;
-        continue;
-      }
-      
-      try
-      {
-        auto newpeaks = EnergyCal::translatePeaksForCalibrationChange( *oldpeaks, oldcal, newcal );
-        updated_peaks[oldpeaks] = newpeaks;
-      }catch( std::exception &e )
-      {
-        string msg = "There was an issue translating peaks for this energy change;"
-        " not applying change.  Error: " + string(e.what());
-#if( PERFORM_DEVELOPER_CHECKS )
-        log_developer_error( __func__, msg.c_str() );
-#endif
-        
-        throw runtime_error( msg );
-      }//try / catch
-    }//for( const set<int> &samples : peaksampels )
-    
-    
-    // Do similar loop to the above, but for hint peaks
-    for( const set<int> &samples : hintPeakSamples )
-    {
-      auto oldHintPeaks = change.meas->automatedSearchPeaks(samples);
-      auto oldcal = change.meas->suggested_sum_energy_calibration( samples, display_detectors );
-      
-      if( !oldHintPeaks || oldHintPeaks->empty() || !oldcal || !oldcal->valid() )
-      {
-        if( !oldHintPeaks || !oldcal || !oldcal->valid() )
-        {
-          assert( 0 );  //shouldnt get here
-        }
-        continue;
-      }
-      
-      const auto newcal_pos = old_to_new_cals.find(oldcal);
-      if( (newcal_pos == end(old_to_new_cals)) || !newcal_pos->second || !newcal_pos->second->valid() )
-      {
-        assert( 0 ); //shouldnt get here
-        continue;
-      }
-      
-      const shared_ptr<const EnergyCalibration> newcal = newcal_pos->second;
-      assert( newcal && newcal->valid() );
-      if( oldcal == newcal )
-        continue;
-      
-      try
-      {
-        auto newpeaks = EnergyCal::translatePeaksForCalibrationChange( *oldHintPeaks, oldcal, newcal );
-        updated_hint_peaks[oldHintPeaks] = newpeaks;
-      }catch( std::exception &e )
-      {
-        string msg = "There was an issue translating hint peaks for this energy change,"
-        " still applying, Error: " + string(e.what());
-  #if( PERFORM_DEVELOPER_CHECKS )
-        log_developer_error( __func__, msg.c_str() );
-  #endif
-      }//try / catch
-    }//for( const set<int> &samples : hintPeakSamples )
   }//for( const MeasToApplyCoefChangeTo &change : changemeas )
   
-  if( old_to_new_cals.find(disp_prev_cal) == end(old_to_new_cals) )
-  {
-    //Shouldnt ever happen; check is for development
-    string msg = "There was an internal error updating energy calibration - energy cal"
-    " associated with GUI wasn't updated - energy calibration state is suspect";
-#if( PERFORM_DEVELOPER_CHECKS )
-    log_developer_error( __func__, msg.c_str() );
-#endif
-    
-    m_interspec->logMessage( msg, 3 );
-    
-#if( PERFORM_DEVELOPER_CHECKS )
-    assert( 0 );
-#endif
-  }//if( old_to_new_cals.find(disp_prev_cal) == end(old_to_new_cals) )
-  
-  // Now go through and actually set the energy calibrations; they should all be valid and computed,
-  //  as should all the shifted peaks.
-  for( const MeasToApplyCoefChangeTo &change : changemeas )
-  {
-    assert( change.meas );
-    
-    meas_old_new_cal_t &meas_old_new_cal = undo_sentry.cal_info( change.meas );
-    meas_old_new_peaks_t &meas_old_new_peaks = undo_sentry.peak_info( change.meas );
-    meas_old_new_peaks_t &meas_old_new_hint_peaks = undo_sentry.hint_peak_info( change.meas );
-    
-    
-    for( const int sample : change.sample_numbers )
-    {
-      for( const string &detname : change.detectors )
-      {
-        auto m = change.meas->measurement( sample, detname );
-        if( !m || m->num_gamma_channels() <= 4 )
-          continue;
-        
-        const auto measoldcal = m->energy_calibration();
-        assert( measoldcal );
-        
-        auto iter = old_to_new_cals.find( measoldcal );
-        if( iter == end(old_to_new_cals) )
-        {
-          //Shouldnt ever happen
-          string msg = "There was an internal error updating energy calibration - precomputed"
-          " calibration couldnt be found - energy calibration will not be fully updated";
-#if( PERFORM_DEVELOPER_CHECKS )
-          log_developer_error( __func__, msg.c_str() );
-#endif
-          
-          m_interspec->logMessage( msg, 3 );
-          assert( 0 );
-          continue;
-        }//if( we havent already computed a new energy cal )
-        
-        assert( iter->second );
-        assert( iter->second->num_channels() == m->num_gamma_channels() );
-        
-        meas_old_new_cal.emplace_back( m, measoldcal, iter->second );
-        
-        change.meas->set_energy_calibration( iter->second, m );
-      }//for( loop over detector names )
-    }//for( loop over sample numbers )
-    
-    
-    //Now actually set the updated peaks
-    const set<set<int>> peaksamples = change.meas->sampleNumsWithPeaks();
-    
-    for( const set<int> &samples : peaksamples )
-    {
-      auto oldpeaks = change.meas->peaks(samples);
-      if( oldpeaks )
-      {
-        const auto pos = updated_peaks.find(oldpeaks);
-        if( pos == end(updated_peaks) )
-        {
-          if( oldpeaks && !oldpeaks->empty() )
-            cerr << "Couldnt find an expected entry in updated_peaks" << endl;
-        }else
-        {
-          meas_old_new_peaks.emplace_back( samples, *oldpeaks, pos->second );
-          
-          change.meas->setPeaks( pos->second, samples );
-          if( m_peakModel && (change.meas == forgrnd) && (samples == foresamples) )
-            m_peakModel->setPeakFromSpecMeas( forgrnd, foresamples, SpecUtils::SpectrumType::Foreground );
-          else if( m_peakModel && (change.meas == backgrnd) && (samples == backSamples) )
-            m_peakModel->setPeakFromSpecMeas( backgrnd, backSamples, SpecUtils::SpectrumType::Background );
-          else if( m_peakModel && (change.meas == secgrnd) && (samples == secoSamples) )
-            m_peakModel->setPeakFromSpecMeas(secgrnd, secoSamples, SpecUtils::SpectrumType::SecondForeground );
-        }//if( pos == end(updated_peaks) ) / else
-      }//if( oldpeaks )
-    }//for( const set<int> &samples : peaksampels )
-    
-    
-    // Do similar thing for the hint peaks
-    const set<set<int>> hintPeakSamples = change.meas->sampleNumsWithAutomatedSearchPeaks();
-    for( const set<int> &samples : hintPeakSamples )
-    {
-      shared_ptr<const SpecMeas::PeakDeque> hintPeaks = change.meas->automatedSearchPeaks(samples);
-      assert( hintPeaks && !hintPeaks->empty() );
-      
-      if( hintPeaks && !hintPeaks->empty() )
-      {
-        const auto pos = updated_hint_peaks.find( hintPeaks );
-        if( pos == end(updated_hint_peaks) )
-        {
-          if( hintPeaks && !hintPeaks->empty() )
-            cerr << "Couldnt find an expected entry in updated_peaks" << endl;
-        }else if( !pos->second.empty() )
-        {
-          meas_old_new_hint_peaks.emplace_back( samples, *hintPeaks, pos->second );
-          
-          auto peaks = make_shared<deque<shared_ptr<const PeakDef>>>( pos->second );
-          change.meas->setAutomatedSearchPeaks( samples, peaks );
-        }//if( pos == end(updated_hint_peaks) ) / else
-      }//if( hintPeaks )
-    }//for( const set<int> &samples : hintPeakSamples )
-  }//for( loop over SpecFiles for change )
-  
-  m_interspec->refreshDisplayedCharts();
-  doRefreshFromFiles();
+  applyNewCalibrations( changemeas, new_cals );
 }//applyCalChange(...)
-
-
-void EnergyCalTool::setEnergyCal( shared_ptr<const SpecUtils::EnergyCalibration> new_cal,
-                   const MeasToApplyCoefChangeTo &changemeas, const bool adjust_peaks )
-{
-  // We get here from applying CALp to files, sometimes.
-  using namespace SpecUtils;
-  
-  assert( new_cal && new_cal->valid() );
-  
-  const auto forgrnd = m_interspec->measurment(SpecUtils::SpectrumType::Foreground);
-  const auto backgrnd = m_interspec->measurment(SpecUtils::SpectrumType::Background);
-  const auto secgrnd = m_interspec->measurment(SpecUtils::SpectrumType::SecondForeground);
-  
-  // Currently its pointless to map old energy calibrations to the new_cal being set, but in the
-  //  future we might be a little more lenient about matching number of channels or whatever, so
-  //  we'll just toss this mechanism in for now.
-  map<shared_ptr<const EnergyCalibration>,shared_ptr<const EnergyCalibration>> old_to_new_cals;
-  
-  // We will store updated peaks and not set any of them until we know all the energy calibrations
-  //  and peak shifts were successfully done.
-  map<shared_ptr<deque<shared_ptr<const PeakDef>>>,deque<shared_ptr<const PeakDef>>> updated_peaks;
-  map<shared_ptr<const deque<shared_ptr<const PeakDef>>>,deque<shared_ptr<const PeakDef>>> updated_hint_peaks;
-  
-  
-  // const vector<MeasToApplyCoefChangeTo> changemeas = measurementsToApplyCoeffChangeTo();
-  
-  //First calculate new calibrations, and make sure they are valid, then actually set them.
-  assert( changemeas.meas );
-  if( !changemeas.meas )
-    throw logic_error( "EnergyCalTool::setEnergyCal: nullptr measurement to change passed in." );
-  
-  SpecUtils::SpectrumType spectype;
-  if( changemeas.meas == forgrnd )
-    spectype = SpecUtils::SpectrumType::Foreground;
-  else if( changemeas.meas == backgrnd )
-    spectype = SpecUtils::SpectrumType::Background;
-  else if( changemeas.meas == secgrnd )
-    spectype = SpecUtils::SpectrumType::SecondForeground;
-  else
-  {
-    assert( 0 );
-    throw runtime_error( "EnergyCalTool::setEnergyCal: measurement to change must be foreground,"
-                         " background, or secondary spec displayed" );
-  }
-  
-  
-  const set<int> &dispsamples = m_interspec->displayedSamples( spectype );
-  const vector<string> dispdets = m_interspec->detectorsToDisplay( spectype );
-  const shared_ptr<const SpecUtils::EnergyCalibration> display_cal
-                       = changemeas.meas->suggested_sum_energy_calibration( dispsamples, dispdets );
-  
-  try
-  {
-    for( const int sample : changemeas.sample_numbers )
-    {
-      for( const string &detname : changemeas.detectors )
-      {
-        auto m = changemeas.meas->measurement( sample, detname );
-        if( !m || m->num_gamma_channels() <= 4 )
-          continue;
-          
-        const auto meas_old_cal = m->energy_calibration();
-        assert( meas_old_cal );
-          
-        if( !meas_old_cal || !meas_old_cal->valid() )
-          continue;
-          
-        // TODO: maybe be a little more lenient on matching number of channels, by possible making
-        //       new energy calibrations when possible.
-        
-        if( meas_old_cal->num_channels() != new_cal->num_channels() )
-        {
-          throw runtime_error( WString::tr("ect-set-cal-invalid-nchan")
-                              .arg(sample)
-                              .arg(detname)
-                              .arg( static_cast<int>(meas_old_cal->num_channels()) )
-                              .arg( static_cast<int>(new_cal->num_channels()) )
-                              .toUTF8() );
-        }
-        //if( display_cal == meas_old_cal )
-        //  adjust_peaks = true;
-        
-        old_to_new_cals[meas_old_cal] = new_cal;
-      }//for( const string &detname : change.detectors )
-    }//for( loop over sample numbers )
-  }catch( std::exception &e )
-  {
-    throw runtime_error( WString::tr("ect-error-setting-cal").arg(e.what()).toUTF8() );
-  }//try catch
-  
-  // Now go through and translate the peaks, but we wont actually update them to the SpecMeas
-  //  until we know we can update all the peaks
-  const set<set<int>> peaksamples = adjust_peaks ? changemeas.meas->sampleNumsWithPeaks()
-                                                 : set<set<int>>();
-    
-  // The peaks position (i.e., mean channel number) is determined by
-  //  #SpecFile::suggested_sum_energy_calibration, however we may be applying an energy
-  //  calibration change to one or two detectors, that arent that detector, in which case we
-  //  dont want to move the peaks.
-  for( const set<int> &samples : peaksamples )
-  {
-    //If there is any overlap between 'samples' and 'change.sample_numbers', then apply the change
-    //  Note: this isnt correct, but I cant think of a better solution at the moment.
-    auto oldpeaks = changemeas.meas->peaks(samples);
-    auto oldcal = changemeas.meas->suggested_sum_energy_calibration( samples, dispdets );
-      
-    if( !oldpeaks || oldpeaks->empty() || !oldcal || !oldcal->valid() )
-    {
-      if( !oldpeaks || !oldcal || !oldcal->valid() )
-      {
-        // we can get here if we dont have any display detectors
-        cerr << __func__ << "Failed to get peaks or oldcal!" << endl; //just for sanity check
-      }
-      continue;
-    }
-    
-    const auto newcal_pos = old_to_new_cals.find(oldcal);
-    if( (newcal_pos == end(old_to_new_cals)) || !newcal_pos->second || !newcal_pos->second->valid() )
-    {
-      cout << __func__ << ": not applying energy cal change to peaks." << endl;
-      continue;
-    }
-      
-    const shared_ptr<const EnergyCalibration> newcal = newcal_pos->second;
-    assert( newcal && newcal->valid() );
-      
-    if( oldcal == newcal )
-    {
-      assert( 0 );
-      continue;
-    }
-      
-    try
-    {
-      auto newpeaks = EnergyCal::translatePeaksForCalibrationChange( *oldpeaks, oldcal, newcal );
-      updated_peaks[oldpeaks] = newpeaks;
-    }catch( std::exception &e )
-    {
-      string msg = "There was an issue translating peaks for this energy change;"
-        " not applying change.  Error: " + string(e.what());
-#if( PERFORM_DEVELOPER_CHECKS )
-        log_developer_error( __func__, msg.c_str() );
-#endif
-        
-      throw runtime_error( msg );
-    }//try / catch
-  }//for( const set<int> &samples : peaksampels )
-  
-  
-  // Now do same thing as for peaks, but for the hint peaks
-  const set<set<int>> hintPeakSamples = adjust_peaks
-                                            ? changemeas.meas->sampleNumsWithAutomatedSearchPeaks()
-                                            : set<set<int>>();
-  for( const set<int> &samples : hintPeakSamples )
-  {
-    auto oldHintPeaks = changemeas.meas->automatedSearchPeaks( samples );
-    auto oldcal = changemeas.meas->suggested_sum_energy_calibration( samples, dispdets );
-      
-    if( !oldHintPeaks || oldHintPeaks->empty() || !oldcal || !oldcal->valid() )
-      continue;
-    
-    const auto newcal_pos = old_to_new_cals.find(oldcal);
-    if( (newcal_pos == end(old_to_new_cals)) || !newcal_pos->second || !newcal_pos->second->valid() )
-      continue;
-      
-    const shared_ptr<const EnergyCalibration> newcal = newcal_pos->second;
-    assert( newcal && newcal->valid() );
-      
-    if( !newcal || !newcal->valid() || (oldcal == newcal) )
-    {
-      assert( 0 );
-      continue;
-    }
-    
-    try
-    {
-      auto newpeaks = EnergyCal::translatePeaksForCalibrationChange( *oldHintPeaks, oldcal, newcal );
-      updated_hint_peaks[oldHintPeaks] = newpeaks;
-    }catch( std::exception &e )
-    {
-#if( PERFORM_DEVELOPER_CHECKS )
-      string msg = "There was an issue translating hint peaks for this energy change.  Error: "
-                   + string(e.what());
-      log_developer_error( __func__, msg.c_str() );
-#endif
-    }//try / catch
-  }//for( const set<int> &samples : hintPeakSamples )
-  
-    
-  // For undo/redo, store changes to energy cal, and peaks.
-  EnergyCalUndoRedoSentry undo_sentry;
-  
-  // Now go through and actually set the energy calibrations; they should all be valid and computed,
-  //  as should all the shifted peaks
-  for( const int sample : changemeas.sample_numbers )
-  {
-    meas_old_new_cal_t &meas_old_new_cal = undo_sentry.cal_info(changemeas.meas);
-    
-    for( const string &detname : changemeas.detectors )
-    {
-      auto m = changemeas.meas->measurement( sample, detname );
-      if( !m || m->num_gamma_channels() <= 4 )
-        continue;
-        
-      const auto measoldcal = m->energy_calibration();
-      assert( measoldcal );
-        
-      auto iter = old_to_new_cals.find( measoldcal );
-      if( iter == end(old_to_new_cals) )
-      {
-        //Shouldnt ever happen
-        string msg = "There was an internal error updating energy calibration - precomputed"
-        " calibration couldnt be found - energy calibration will not be fully updated";
-#if( PERFORM_DEVELOPER_CHECKS )
-        log_developer_error( __func__, msg.c_str() );
-#endif
-          
-        m_interspec->logMessage( msg, 3 );
-        assert( 0 );
-        continue;
-      }//if( we havent already computed a new energy cal )
-        
-      assert( iter->second );
-      assert( iter->second->num_channels() == m->num_gamma_channels() );
-        
-      meas_old_new_cal.emplace_back( m, measoldcal, iter->second );
-      
-      changemeas.meas->set_energy_calibration( iter->second, m );
-    }//for( loop over detector names )
-  }//for( loop over sample numbers )
-    
-    
-  //Now actually set the updated peaks
-  const set<int> &foreSamples = m_interspec->displayedSamples( SpecUtils::SpectrumType::Foreground );
-  const set<int> &backSamples = m_interspec->displayedSamples( SpecUtils::SpectrumType::Background );
-  const set<int> &secoSamples = m_interspec->displayedSamples( SpecUtils::SpectrumType::SecondForeground );
-  
-  for( const set<int> &samples : peaksamples )
-  {
-    auto oldpeaks = changemeas.meas->peaks(samples);
-    if( oldpeaks )
-    {
-      const auto pos = updated_peaks.find(oldpeaks);
-      if( pos == end(updated_peaks) )
-      {
-        if( oldpeaks && !oldpeaks->empty() )
-          cerr << "Couldnt find an expected entry in updated_peaks" << endl;
-      }else
-      {
-        meas_old_new_peaks_t &meas_old_new_peaks = undo_sentry.peak_info( changemeas.meas );
-        meas_old_new_peaks.emplace_back( samples, *oldpeaks, pos->second );
-        
-        changemeas.meas->setPeaks( pos->second, samples );
-        if( m_peakModel && (changemeas.meas == forgrnd) && (samples == foreSamples) )
-          m_peakModel->setPeakFromSpecMeas( forgrnd, foreSamples, SpecUtils::SpectrumType::Foreground );
-        else if( m_peakModel && (changemeas.meas == backgrnd) && (samples == backSamples) )
-          m_peakModel->setPeakFromSpecMeas( backgrnd, backSamples, SpecUtils::SpectrumType::Background );
-        else if( m_peakModel && (changemeas.meas == secgrnd) && (samples == secoSamples) )
-          m_peakModel->setPeakFromSpecMeas( secgrnd, secoSamples, SpecUtils::SpectrumType::SecondForeground );
-      }//if( pos == end(updated_peaks) ) / else
-    }//if( oldpeaks )
-  }//for( const set<int> &samples : peaksampels )
-  
-  // And set the updated hint peaks
-  for( const set<int> &samples : hintPeakSamples )
-  {
-    auto hintPeaks = changemeas.meas->automatedSearchPeaks(samples);
-    if( hintPeaks && !hintPeaks->empty() )
-    {
-      const auto pos = updated_hint_peaks.find(hintPeaks);
-      if( pos == end(updated_hint_peaks) )
-      {
-        if( hintPeaks && !hintPeaks->empty() )
-          cerr << "Couldnt find an expected entry in updated_hint_peaks" << endl;
-      }else
-      {
-        meas_old_new_peaks_t &meas_old_new_hint_peaks = undo_sentry.hint_peak_info( changemeas.meas );
-        meas_old_new_hint_peaks.emplace_back( samples, *hintPeaks, pos->second );
-        auto peaks = make_shared<deque<shared_ptr<const PeakDef>>>( pos->second );
-        changemeas.meas->setAutomatedSearchPeaks( samples, peaks );
-      }//if( pos == end(updated_hint_peaks) ) / else
-    }//if( hintPeaks && !hintPeaks->empty() )
-  }//for( const set<int> &samples : peaksampels )
-}//void setEnergyCal( new_cal, changemeas )
 
 
 void EnergyCalTool::addDeviationPair( const std::pair<float,float> &new_pair )
 {
-  // We get here when we graphically (i.e., cntrl+option+drag) add in a deviation pair
-  
+  addDeviationPair( new_pair, measurementsToApplyCoeffChangeTo() );
+}//void addDeviationPair( const std::pair<float,float> &new_pair )
+
+
+void EnergyCalTool::addDeviationPair( const std::pair<float,float> &new_pair,
+                                      const vector<MeasToApplyCoefChangeTo> &input_changemeas )
+{
+  // We get here when we graphically (i.e., cntrl+option+drag) add in a deviation pair; the pair
+  //  is added to each measurements own deviation pairs.
   using namespace SpecUtils;
   
-  const auto forgrnd = m_interspec->measurment(SpecUtils::SpectrumType::Foreground);
-  const auto backgrnd = m_interspec->measurment(SpecUtils::SpectrumType::Background);
-  const auto secgrnd = m_interspec->measurment(SpecUtils::SpectrumType::SecondForeground);
+  const vector<MeasToApplyCoefChangeTo> changemeas = merge_change_entries( input_changemeas );
   
-  const set<int> &foreSamples = m_interspec->displayedSamples( SpectrumType::Foreground );
-  const set<int> &backSamples = m_interspec->displayedSamples( SpectrumType::Background );
-  const set<int> &secoSamples = m_interspec->displayedSamples( SpectrumType::SecondForeground );
-  
-  // We will calculate all new energy calibrations, to make sure we actually can, befor setting them
   map<shared_ptr<const EnergyCalibration>,shared_ptr<const EnergyCalibration>> old_to_new_cals;
+  MeasToNewCalMap new_cals;
   
-  // We will also pre-calculate updated peaks
-  map<shared_ptr<deque<shared_ptr<const PeakDef>>>,deque<shared_ptr<const PeakDef>>> updated_peaks;
-  map<shared_ptr<const deque<shared_ptr<const PeakDef>>>,deque<shared_ptr<const PeakDef>>> updated_hint_peaks;
-  
-  const vector<MeasToApplyCoefChangeTo> changemeas = measurementsToApplyCoeffChangeTo();
-  
-  // For undo/redo, store changes to energy cal, and peaks.
-  EnergyCalUndoRedoSentry undo_sentry;
-  
-  // Do first loop to calculate new calibrations
   for( const MeasToApplyCoefChangeTo &change : changemeas )
   {
     assert( change.meas );
-    
-    meas_old_new_peaks_t &meas_old_new_peaks = undo_sentry.peak_info(change.meas);
-    meas_old_new_peaks_t &meas_old_new_hint_peaks = undo_sentry.hint_peak_info(change.meas);
     
     try
     {
@@ -3209,279 +2831,132 @@ void EnergyCalTool::addDeviationPair( const std::pair<float,float> &new_pair )
       {
         for( const string &detname : change.detectors )
         {
-          auto m = change.meas->measurement( sample, detname );
-          if( !m || m->num_gamma_channels() <= 4 )
-            continue;
-          
-          const auto old_cal = m->energy_calibration();
-          assert( old_cal );
+          const shared_ptr<const Measurement> m = change.meas->measurement( sample, detname );
+          const shared_ptr<const EnergyCalibration> old_cal = m ? m->energy_calibration() : nullptr;
           
           if( !m || (m->num_gamma_channels() <= 4) || !old_cal || !old_cal->valid()
              || (old_cal->type() == EnergyCalType::LowerChannelEdge) )
             continue;
           
-          //If we have already computed the new calibration for a EnergyCalibration object, lets not
-          //  re-due it.
-          if( old_to_new_cals.count(old_cal) )
-            continue;
-          
-          const size_t nchannel = old_cal->num_channels();
-          const vector<float> &coefs = old_cal->coefficients();
-          vector<pair<float,float>> dev_pairs = old_cal->deviation_pairs();
-          if( dev_pairs.empty() )
-            dev_pairs.push_back( {0.0f, 0.0f} );
-          dev_pairs.push_back( new_pair );
-          
-          std::sort( begin(dev_pairs), end(dev_pairs) );
-          
-          shared_ptr<EnergyCalibration> new_cal = make_shared<EnergyCalibration>();
-          
-          switch( old_cal->type() )
+          shared_ptr<const EnergyCalibration> &new_cal = old_to_new_cals[old_cal];
+          if( !new_cal )
           {
-            case SpecUtils::EnergyCalType::Polynomial:
-            case SpecUtils::EnergyCalType::UnspecifiedUsingDefaultPolynomial:
-              new_cal->set_polynomial( nchannel, coefs, dev_pairs );
-              break;
-              
-            case SpecUtils::EnergyCalType::FullRangeFraction:
-              new_cal->set_full_range_fraction( nchannel, coefs, dev_pairs );
-              break;
-              
-            case SpecUtils::EnergyCalType::LowerChannelEdge:
-            case SpecUtils::EnergyCalType::InvalidEquationType:
-              assert( 0 );
-              break;
-          }//switch( meas_old_cal->type() )
+            vector<pair<float,float>> dev_pairs = old_cal->deviation_pairs();
+            if( dev_pairs.empty() )
+              dev_pairs.push_back( {0.0f, 0.0f} );
+            dev_pairs.push_back( new_pair );
+            std::sort( begin(dev_pairs), end(dev_pairs) );
+            
+            new_cal = with_dev_pairs( old_cal, dev_pairs );
+          }//if( !new_cal )
           
-          assert( new_cal && new_cal->valid() );
-          old_to_new_cals[old_cal] = new_cal;
+          new_cals[m] = new_cal;
         }//for( const string &detname : change.detectors )
       }//for( loop over sample numbers )
     }catch( std::exception &e )
     {
       WString msg = WString::tr("ect-add-dev-pair-made-invalid");
-      if( (backgrnd && (backgrnd != change.meas)) || (secgrnd && (secgrnd != change.meas)) )
-      {
-        if( change.meas == forgrnd )
-          msg.arg( WString::tr("ect-for-the-fore") );
-        else if( change.meas == backgrnd )
-          msg.arg( WString::tr("ect-for-the-back") );
-        else if( change.meas == secgrnd )
-          msg.arg( WString::tr("ect-for-the-sec") );
-        else
-          msg.arg( "" );
-      }else
-      {
-        msg.arg( "" );
-      }//if( it is necessary to say which spectrum had the error ) / else
-      
+      msg.arg( spectrum_desc_for_error( m_interspec, change.meas ) );
       throw runtime_error( msg.arg(e.what()).toUTF8() );
     }//try catch
-    
-    
-    // Now go through and translate the peaks, but we wont actually update them to the SpecMeas
-    //  until we know we can update all the peaks
-    const set<set<int>> peaksamples = change.meas->sampleNumsWithPeaks();
-    const vector<string> detnamesv( begin(change.detectors), end(change.detectors) );
-    
-    for( const set<int> &samples : peaksamples )
-    {
-      //If there is any overlap between 'samples' and 'change.sample_numbers', then apply the change
-      //  Note: this isnt correct, but I cant think of a better solution at the moment.
-      auto oldpeaks = change.meas->peaks(samples);
-      auto oldcal = change.meas->suggested_sum_energy_calibration( samples, detnamesv );
-      
-      if( !oldpeaks || oldpeaks->empty()
-         || !oldcal || (oldcal->type() == EnergyCalType::InvalidEquationType) )
-      {
-        if( !oldpeaks || !oldcal || !oldcal->valid() )
-          cerr << "Failed to get peaks or oldcal!" << endl; //just for development
-        continue;
-      }
-      
-      const auto newcal_pos = old_to_new_cals.find(oldcal);
-      if( (newcal_pos == end(old_to_new_cals)) || !newcal_pos->second || !newcal_pos->second->valid() )
-      {
-        cerr << "Failed to get newcal for peaks shift!" << endl; //just for development, shouldnt happen I dont think
-        continue;
-      }
-      
-      const shared_ptr<const EnergyCalibration> newcal = newcal_pos->second;
-      assert( newcal && newcal->valid() );
-      
-      if( oldcal == newcal )
-      {
-        cerr << __func__ <<  ": oldcal == newcal - skipping shifting peak" << endl;
-        continue;
-      }
-      
-      try
-      {
-        auto newpeaks = EnergyCal::translatePeaksForCalibrationChange( *oldpeaks, oldcal, newcal );
-        updated_peaks[oldpeaks] = newpeaks;
-        
-        meas_old_new_peaks.push_back( {samples, *oldpeaks, newpeaks} );
-      }catch( std::exception &e )
-      {
-        string msg = "There was an issue translating peaks for this energy change;"
-        " not applying change.  Error: " + string(e.what());
-#if( PERFORM_DEVELOPER_CHECKS )
-        log_developer_error( __func__, msg.c_str() );
-#endif
-        
-        throw runtime_error( msg );
-      }//try / catch
-    }//for( const set<int> &samples : peaksampels )
-    
-    
-    //Now get new hint peaks
-    const set<set<int>> hintPeakSamples = change.meas->sampleNumsWithAutomatedSearchPeaks();
-    
-    for( const set<int> &samples : hintPeakSamples )
-    {
-      auto oldHintPeaks = change.meas->automatedSearchPeaks(samples);
-      auto oldcal = change.meas->suggested_sum_energy_calibration( samples, detnamesv );
-      
-      if( !oldHintPeaks || oldHintPeaks->empty()
-         || !oldcal || (oldcal->type() == EnergyCalType::InvalidEquationType) )
-      {
-        if( !oldHintPeaks || !oldcal || !oldcal->valid() )
-          cerr << "Failed to get peaks or oldcal!" << endl; //just for development
-        continue;
-      }
-      
-      const auto newcal_pos = old_to_new_cals.find(oldcal);
-      if( (newcal_pos == end(old_to_new_cals)) || !newcal_pos->second || !newcal_pos->second->valid() )
-      {
-        cerr << "Failed to get newcal for peaks shift!" << endl; //just for development, shouldnt happen I dont think
-        continue;
-      }
-      
-      const shared_ptr<const EnergyCalibration> newcal = newcal_pos->second;
-      assert( newcal && newcal->valid() );
-      if( !newcal || !newcal->valid() || (oldcal == newcal) )
-        continue;
-      
-      try
-      {
-        auto newpeaks = EnergyCal::translatePeaksForCalibrationChange( *oldHintPeaks, oldcal, newcal );
-        updated_hint_peaks[oldHintPeaks] = newpeaks;
-        
-        meas_old_new_hint_peaks.push_back( {samples, *oldHintPeaks, newpeaks} );
-      }catch( std::exception &e )
-      {
-        string msg = "There was an issue translating hint peaks for this energy change/"
-        "  Error: " + string(e.what());
-#if( PERFORM_DEVELOPER_CHECKS )
-        log_developer_error( __func__, msg.c_str() );
-#endif
-      }//try / catch
-    }//for( const set<int> &samples : peaksampels )
   }//for( const MeasToApplyCoefChangeTo &change : changemeas )
   
+  applyNewCalibrations( changemeas, new_cals );
+}//void addDeviationPair( const std::pair<float,float> &new_pair, changemeas );
+
+
+void EnergyCalTool::applyDeviationPairEdit( const vector<pair<float,float>> &new_dev_pairs,
+                                            const vector<MeasToApplyCoefChangeTo> &input_changemeas )
+{
+  using namespace SpecUtils;
   
-  // Now go through and actually set the energy calibrations; they should all be valid and computed,
-  //  as should all the shifted peaks.
+  const vector<MeasToApplyCoefChangeTo> changemeas = merge_change_entries( input_changemeas );
+  
+  map<shared_ptr<const EnergyCalibration>,shared_ptr<const EnergyCalibration>> old_to_new_cals;
+  MeasToNewCalMap new_cals;
+  
   for( const MeasToApplyCoefChangeTo &change : changemeas )
   {
-    assert( change.meas );
-    meas_old_new_cal_t &meas_old_new_cal = undo_sentry.cal_info( change.meas );
-    
     for( const int sample : change.sample_numbers )
     {
-      for( const string &detname : change.detectors )
+      for( const string &name : change.detectors )
       {
-        auto m = change.meas->measurement( sample, detname );
-        if( !m || m->num_gamma_channels() <= 4 )
+        const shared_ptr<const Measurement> m = change.meas->measurement( sample, name );
+        const shared_ptr<const EnergyCalibration> cal = m ? m->energy_calibration() : nullptr;
+        if( !m || (m->num_gamma_channels() <= 4) || !cal || !cal->valid()
+            || (cal->type() == EnergyCalType::LowerChannelEdge) )
           continue;
         
-        const auto measoldcal = m->energy_calibration();
-        assert( measoldcal );
-        
-        auto iter = old_to_new_cals.find( measoldcal );
-        if( iter == end(old_to_new_cals) )
-        {
-          //Shouldnt ever happen
-          string msg = "There was an internal error updating energy calibration - precomputed"
-          " calibration couldnt be found - energy calibation will not be fully updated";
-#if( PERFORM_DEVELOPER_CHECKS )
-          log_developer_error( __func__, msg.c_str() );
-#endif
-          
-          m_interspec->logMessage( msg, 3 );
-          assert( 0 );
-          continue;
-        }//if( we havent already computed a new energy cal )
-        
-        assert( iter->second );
-        assert( iter->second->num_channels() == m->num_gamma_channels() );
-        
-        change.meas->set_energy_calibration( iter->second, m );
-        
-        meas_old_new_cal.emplace_back( m, measoldcal, iter->second );
-      }//for( loop over detector names )
-    }//for( loop over sample numbers )
-    
-    
-    //Now actually set the updated peaks
-    const set<set<int>> peaksamples = change.meas->sampleNumsWithPeaks();
-    
-    for( const set<int> &samples : peaksamples )
-    {
-      auto oldpeaks = change.meas->peaks(samples);
-      if( !oldpeaks || oldpeaks->empty() )
-        continue;
-      
-      const auto pos = updated_peaks.find(oldpeaks);
-      if( pos == end(updated_peaks) )
-      {
-        if( oldpeaks && !oldpeaks->empty() )
-          cerr << "Couldnt find an expected entry in updated_peaks" << endl;
-        continue;
-      }
-      
-      change.meas->setPeaks( pos->second, samples );
-      if( m_peakModel && (change.meas == forgrnd) && (samples == foreSamples) )
-        m_peakModel->setPeakFromSpecMeas( forgrnd, foreSamples, SpectrumType::Foreground );
-      else if( m_peakModel && (change.meas == backgrnd) && (samples == backSamples) )
-        m_peakModel->setPeakFromSpecMeas( backgrnd, backSamples, SpecUtils::SpectrumType::Background );
-      else if( m_peakModel && (change.meas == secgrnd) && (samples == secoSamples) )
-        m_peakModel->setPeakFromSpecMeas( secgrnd, secoSamples, SpecUtils::SpectrumType::SecondForeground );
-    }//for( const set<int> &samples : peaksampels )
-    
-    // Also grab the updated hint peaks
-    const set<set<int>> hintPeakSamples = change.meas->sampleNumsWithAutomatedSearchPeaks();
-    for( const set<int> &samples : hintPeakSamples )
-    {
-      auto oldHintPeaks = change.meas->automatedSearchPeaks( samples );
-      if( !oldHintPeaks || oldHintPeaks->empty() )
-        continue;
-      
-      const auto pos = updated_hint_peaks.find(oldHintPeaks);
-      if( pos == end(updated_hint_peaks) )
-      {
-        if( oldHintPeaks && !oldHintPeaks->empty() )
-          cerr << "Couldnt find an expected entry in updated_hint_peaks" << endl;
-      }else
-      {
-        auto peaks = make_shared<deque<shared_ptr<const PeakDef>>>( pos->second );
-        change.meas->setAutomatedSearchPeaks( samples, peaks );
-      }
-    }//for( const set<int> &samples : peaksampels )
-  }//for( loop over SpecFiles for change )
+        shared_ptr<const EnergyCalibration> &new_cal = old_to_new_cals[cal];
+        if( !new_cal )
+          new_cal = with_dev_pairs( cal, new_dev_pairs );
+        new_cals[m] = new_cal;
+      }//for( const string &name : change.detectors )
+    }//for( const int sample : change.sample_numbers )
+  }//for( const MeasToApplyCoefChangeTo &change : changemeas )
   
+  applyNewCalibrations( changemeas, new_cals );
+}//applyDeviationPairEdit(...)
 
-  m_interspec->refreshDisplayedCharts();
-  refreshGuiFromFiles();
-}//void addDeviationPair( const std::pair<float,float> &new_pair );
 
+bool EnergyCalTool::applyingToForeground() const
+{
+  // Note: equivalent to `applicable_apply_to_rows(...)[ApplyToForeground]`, but this gets called
+  //  often (e.g., on every peak model change), so we avoid the work of computing every row
+  if( !m_interspec->measurment( SpecUtils::SpectrumType::Foreground ) )
+    return false;
+  
+  const bool haveOther = m_interspec->measurment( SpecUtils::SpectrumType::Background )
+                         || m_interspec->measurment( SpecUtils::SpectrumType::SecondForeground );
+  return !haveOther || m_applyToCbs[ApplyToCbIndex::ApplyToForeground]->isChecked();
+}//bool applyingToForeground() const
+
+
+bool EnergyCalTool::scopeIncludesDisplayedForeground( const vector<MeasToApplyCoefChangeTo> &changemeas ) const
+{
+  return scope_includes_displayed_foreground( changemeas, currentApplyToDisplayState() );
+}//bool scopeIncludesDisplayedForeground(...)
+
+
+bool EnergyCalTool::scopeIncludesDisplay( const vector<MeasToApplyCoefChangeTo> &changemeas,
+                                          const EnergyCalImp::CalDisplay *display ) const
+{
+  if( !display )
+    return false;
+  
+  const SpecUtils::SpectrumType type = display->spectrumType();
+  const string &detname = display->detectorName();
+  const shared_ptr<SpecMeas> meas = m_interspec->measurment( type );
+  const shared_ptr<const SpecUtils::EnergyCalibration> cal = display->lastSetCalibration();
+  if( !meas || !cal )
+    return false;
+  
+  for( const MeasToApplyCoefChangeTo &change : changemeas )
+  {
+    if( (change.meas != meas) || !change.detectors.count(detname) )
+      continue;
+    
+    // The display shows the calibration of the first displayed sample with gamma data, for the
+    //  detector, so require that one of the displayed samples, with that calibration, is included
+    for( const int sample : m_interspec->displayedSamples(type) )
+    {
+      if( !change.sample_numbers.count(sample) )
+        continue;
+      
+      const shared_ptr<const SpecUtils::Measurement> m = meas->measurement( sample, detname );
+      if( m && (m->energy_calibration() == cal) )
+        return true;
+    }//for( const int sample : m_interspec->displayedSamples(type) )
+  }//for( const MeasToApplyCoefChangeTo &change : changemeas )
+  
+  return false;
+}//bool scopeIncludesDisplay(...)
 
 
 void EnergyCalTool::userChangedCoefficient( const size_t coefnum, EnergyCalImp::CalDisplay *display )
 {
-  //cout << "EnergyCalTool::userChangedCoefficient" << endl;
   using namespace SpecUtils;
-  assert( coefnum < 10 );  //If we ever allow lower channel energy adjustment this will need to be removed
+  assert( coefnum < 10 );  //for lower channel energy cals, coefnum is 0 (offset) or 1 (gain)
   
   shared_ptr<const EnergyCalibration> disp_prev_cal = display->lastSetCalibration();
   if( !disp_prev_cal )
@@ -3492,49 +2967,15 @@ void EnergyCalTool::userChangedCoefficient( const size_t coefnum, EnergyCalImp::
     return;
   }//if( !disp_prev_cal )
   
-  
-  {// Begin check to make sure the changed energy cal is actually checked for it to be applied to...
-    bool willBeAppliedToDisplay = false;
-    const std::string &detname = display->detectorName();
-    const SpecUtils::SpectrumType type = display->spectrumType();
-    std::shared_ptr<SpecMeas> cal_disp_meas = m_interspec->measurment(type);
-    assert( cal_disp_meas );
-    
-    const vector<MeasToApplyCoefChangeTo> applyTo = measurementsToApplyCoeffChangeTo();
-    
-    for( const MeasToApplyCoefChangeTo &delta : applyTo )
-    {
-      const shared_ptr<SpecMeas> &meas = delta.meas;
-      if( meas != cal_disp_meas )
-        continue;
-      
-      const set<string> &detectors = delta.detectors;
-      if( !detectors.count(detname) )
-        continue;
-      
-      // Actually, I think if we're here, we're probably good, but we'll check a little deeper to
-      //   make sure check in EnergyCalTool::applyCalChange will be satisfied
-      const set<int> &samples = delta.sample_numbers;
-      for( const int sample : samples )
-      {
-        auto m = meas->measurement( sample, detname);
-        willBeAppliedToDisplay = (m && (m->energy_calibration() == disp_prev_cal));
-        if( willBeAppliedToDisplay )
-          break;
-      }//for( const int sample : samples )
-    
-      if( willBeAppliedToDisplay )
-        break;
-    }//for( loop over changes )
-    
-    if( !willBeAppliedToDisplay )
-    {
-      m_interspec->logMessage( WString::tr("ect-changed-cal-not-selected"), 2 );
-      doRefreshFromFiles();
-      return;
-    }
-  }// End check to make sure the changed energy cal is actually checked for it to be applied to...
-  
+  // Make sure the changed energy cal is actually selected for the change to be applied to
+  const vector<MeasToApplyCoefChangeTo> changemeas
+                                    = measurementsToApplyCoeffChangeTo( &display->detectorName() );
+  if( !scopeIncludesDisplay( changemeas, display ) )
+  {
+    m_interspec->logMessage( WString::tr("ect-changed-cal-not-selected"), 2 );
+    doRefreshFromFiles();
+    return;
+  }//if( the edited display wont have the change applied to it )
   
   m_lastGraphicalRecal = 0;
   m_lastGraphicalRecalType = EnergyCalGraphicalConfirm::NumRecalTypes;
@@ -3543,44 +2984,65 @@ void EnergyCalTool::userChangedCoefficient( const size_t coefnum, EnergyCalImp::
   vector<float> dispcoefs = display->displayedCoefficents();
   if( dispcoefs.size() <= coefnum )
     dispcoefs.resize( coefnum+1, 0.0f );
-  
-  vector<float> prev_disp_coefs = disp_prev_cal->coefficients();
-  if( prev_disp_coefs.size() <= coefnum )
-    prev_disp_coefs.resize( coefnum+1, 0.0f );
-  
-  vector<float> new_disp_coefs = prev_disp_coefs;
-  new_disp_coefs[coefnum] = dispcoefs[coefnum];
-  
-  const size_t dispnchannel = disp_prev_cal->num_channels();
-  const auto &disp_dev_pairs = disp_prev_cal->deviation_pairs();
-  
+
   shared_ptr<const EnergyCalibration> new_disp_cal;
   try
   {
-    auto cal = make_shared<EnergyCalibration>();
     switch( disp_prev_cal->type() )
     {
       case SpecUtils::EnergyCalType::Polynomial:
       case SpecUtils::EnergyCalType::UnspecifiedUsingDefaultPolynomial:
-        cal->set_polynomial( dispnchannel, new_disp_coefs, disp_dev_pairs );
-        break;
-        
       case SpecUtils::EnergyCalType::FullRangeFraction:
-        cal->set_full_range_fraction( dispnchannel, new_disp_coefs, disp_dev_pairs );
+      {
+        vector<float> prev_disp_coefs = disp_prev_cal->coefficients();
+        if( prev_disp_coefs.size() <= coefnum )
+          prev_disp_coefs.resize( coefnum+1, 0.0f );
+
+        vector<float> new_disp_coefs = prev_disp_coefs;
+        new_disp_coefs[coefnum] = dispcoefs[coefnum];
+
+        const size_t dispnchannel = disp_prev_cal->num_channels();
+        const auto &disp_dev_pairs = disp_prev_cal->deviation_pairs();
+
+        auto cal = make_shared<EnergyCalibration>();
+        if( disp_prev_cal->type() == SpecUtils::EnergyCalType::FullRangeFraction )
+          cal->set_full_range_fraction( dispnchannel, new_disp_coefs, disp_dev_pairs );
+        else
+          cal->set_polynomial( dispnchannel, new_disp_coefs, disp_dev_pairs );
+
+        new_disp_cal = cal;
         break;
-      
+      }//case polynomial or full range fraction
+
       case SpecUtils::EnergyCalType::LowerChannelEdge:
+      {
+        // The displayed {offset, gain} are the cumulative adjustments, relative to the sessions
+        //  ORIGINAL channel energies - so we always re-adjust from the original.
+        if( coefnum >= 2 )
+          throw runtime_error( "Unexpected lower channel energy coefficient number" );
+
+        dispcoefs.resize( 2, 0.0f );
+
+        LowerChanCalOriginal info = lowerChannelOriginal( disp_prev_cal );
+        info.offset = dispcoefs[0];
+        info.gain = dispcoefs[1];
+
+        const auto adjusted = EnergyCal::adjust_lower_channel_energy_cal( info.original,
+                                                                      info.offset, info.gain );
+        registerLowerChannelAdjustment( adjusted, info );
+        new_disp_cal = adjusted;
+        break;
+      }//case lower channel energy
+
       case SpecUtils::EnergyCalType::InvalidEquationType:
         throw runtime_error( "Invalid calibration type changed?  Something is way wack." );
         break;
     }//switch( disp_prev_cal->type() )
-    
-    new_disp_cal = cal;
   }catch( std::exception &e )
   {
     display->updateToGui( disp_prev_cal );
     m_interspec->logMessage( WString::tr("ect-change-made-invalid").arg("").arg(e.what()), 2 );
-    
+
     return;
   }//try / catch to create new_disp_cal
   
@@ -3588,7 +3050,6 @@ void EnergyCalTool::userChangedCoefficient( const size_t coefnum, EnergyCalImp::
   
   try
   {
-    const vector<MeasToApplyCoefChangeTo> changemeas = measurementsToApplyCoeffChangeTo();
     applyCalChange( disp_prev_cal, new_disp_cal, changemeas, coefnum==0 );
   }catch( std::exception &e )
   {
@@ -3601,42 +3062,25 @@ void EnergyCalTool::userChangedCoefficient( const size_t coefnum, EnergyCalImp::
 void EnergyCalTool::userChangedDeviationPair( EnergyCalImp::CalDisplay *display, const int fieldTypeChanged )
 {
   using namespace SpecUtils;
-  
+
   const auto field = EnergyCalImp::DeviationPairDisplay::UserFieldChanged( fieldTypeChanged );
-  
+
   switch( field )
   {
     case EnergyCalImp::DeviationPairDisplay::UserFieldChanged::AddedDeviationPair:
       return;  //hasnt been filled out yet; no need to do anything
-      
+
     case EnergyCalImp::DeviationPairDisplay::UserFieldChanged::RemovedDeviationPair:
     case EnergyCalImp::DeviationPairDisplay::UserFieldChanged::EnergyChanged:
     case EnergyCalImp::DeviationPairDisplay::UserFieldChanged::OffsetChanged:
       break;
   };//enum UserFieldChanged
 
-  
-  m_lastGraphicalRecal = 0;
-  m_lastGraphicalRecalType = EnergyCalGraphicalConfirm::NumRecalTypes;
-  m_lastGraphicalRecalEnergy = -999.0f;
-  
-  const shared_ptr<SpecMeas> foregrnd = m_interspec->measurment(SpecUtils::SpectrumType::Foreground);
-  const shared_ptr<SpecMeas> backgrnd = m_interspec->measurment(SpecUtils::SpectrumType::Background);
-  const shared_ptr<SpecMeas> secogrnd = m_interspec->measurment(SpecUtils::SpectrumType::SecondForeground);
-  
-  const set<int> &foreSamples = m_interspec->displayedSamples( SpectrumType::Foreground );
-  const set<int> &backSamples = m_interspec->displayedSamples( SpectrumType::Background );
-  const set<int> &secoSamples = m_interspec->displayedSamples( SpectrumType::SecondForeground );
-  
-  assert( foregrnd );
-  if( !foregrnd )
-    return;
-  
   const shared_ptr<const EnergyCalibration> old_cal = display->lastSetCalibration();
   const vector<pair<float,float>> old_dev_pairs = old_cal
                                         ? old_cal->deviation_pairs() : vector<pair<float,float>>{};
   const vector<pair<float,float>> new_dev_pairs = display->displayedDeviationPairs();
-  
+
   // After the user clicks to add a new deviation pair, and then fills in one of the fields, if the
   //  other field is not yet filled in, then the GUI wont insert that deviation pair; so for this
   //  case where the deviation pairs havent yet changed, lets skip doing anything yet
@@ -3649,302 +3093,54 @@ void EnergyCalTool::userChangedDeviationPair( EnergyCalImp::CalDisplay *display,
     if( equal )
       return;
   }//if( new_dev_pairs.size() == old_dev_pairs.size() )
-  
-  
+
   const SpectrumType type = display->spectrumType();
   const std::string &detname = display->detectorName();
-  
-  auto specfile = m_interspec->measurment( type );
-  if( !specfile )  //Shouldnt ever happen
+
+  const shared_ptr<SpecMeas> dispmeas = m_interspec->measurment( type );
+  if( !dispmeas || !old_cal )  //Shouldnt ever happen
   {
     display->updateToGui( old_cal );
     m_interspec->logMessage( "Internal error retrieving correct measurement", 2 );
     return;
   }
 
-  // We will store updated calibrations and not set any of them until we know they can all be
-  //  successfully altered
-  map<shared_ptr<const EnergyCalibration>,shared_ptr<const EnergyCalibration>> old_to_new_cal;
-  
+  // Deviation pairs are usually unique to a detector, so an edit is only applied to the edited
+  //  detector (matched by name in the other selected spectra), regardless of the detector choices
+  //  under "Apply Changes To"; the spectrum and sample choices still apply.  Each selected
+  //  measurements deviation pairs are REPLACED with the displayed list, keeping that measurements
+  //  own coefficients - a full-list edit has no well-defined per-measurement delta.
+  const vector<MeasToApplyCoefChangeTo> changemeas
+                          = deviation_pair_edit_scope( currentApplyToSelection( &detname ),
+                                                       currentApplyToDisplayState(), dispmeas, detname );
+
+  if( !scopeIncludesDisplay( changemeas, display ) )
+  {
+    display->updateToGui( old_cal );
+    m_interspec->logMessage( WString::tr("ect-changed-cal-not-selected"), 2 );
+    return;
+  }
+
+  m_lastGraphicalRecal = 0;
+  m_lastGraphicalRecalType = EnergyCalGraphicalConfirm::NumRecalTypes;
+  m_lastGraphicalRecalEnergy = -999.0f;
+
   try
   {
-    for( auto &m : specfile->measurements() )
-    {
-      if( (m->detector_name() != detname) || (m->num_gamma_channels() < 5) )
-        continue;
-      
-      const auto cal = m->energy_calibration();
-      if( !cal || !cal->valid() || (cal->type() == EnergyCalType::LowerChannelEdge) )
-        continue;
-      
-      if( old_to_new_cal.find(cal) != end(old_to_new_cal) )
-        continue;
-      
-      const size_t nchannel = cal->num_channels();
-      const vector<float> &coefficients = cal->coefficients();
-      
-      auto new_cal = make_shared<EnergyCalibration>();
-      switch( cal->type() )
-      {
-        case EnergyCalType::Polynomial:
-        case EnergyCalType::UnspecifiedUsingDefaultPolynomial:
-          new_cal->set_polynomial( nchannel, coefficients, new_dev_pairs );
-          break;
-          
-        case EnergyCalType::FullRangeFraction:
-          new_cal->set_full_range_fraction( nchannel, coefficients, new_dev_pairs );
-          break;
-          
-        case EnergyCalType::LowerChannelEdge:
-        case EnergyCalType::InvalidEquationType:
-          assert( 0 );
-          break;
-      }//switch( old_cal->type() )
-      
-      assert( new_cal->valid() );
-      old_to_new_cal[cal] = new_cal;
-    }//for( auto &m : specfile->measurements() )
+    applyDeviationPairEdit( new_dev_pairs, changemeas );
   }catch( std::exception &e )
   {
     display->updateToGui( old_cal );
-    //display->setDeviationPairsInvalid();
-    
     m_interspec->logMessage( WString::tr("ect-dev-pair-change-invalid").arg(e.what()), 2 );
-    
     return;
   }//try / catch
-  
-  // We will store updated peaks and not set any of them until we know all the energy calibrations
-  //  and peak shifts were sucessfully done.
-  map<shared_ptr<deque<shared_ptr<const PeakDef>>>,deque<shared_ptr<const PeakDef>>> updated_peaks;
-  map<shared_ptr<const deque<shared_ptr<const PeakDef>>>,deque<shared_ptr<const PeakDef>>> updated_hint_peaks;
-  
-  //const vector<string> &detnames = specfile->gamma_detector_names();
-  const vector<string> &detnames = m_interspec->detectorsToDisplay( type );
-  const set<set<int>> samplesWithPeaks = specfile->sampleNumsWithPeaks();
-  for( const set<int> &samples : samplesWithPeaks )
-  {
-    try
-    {
-      auto dispcal = specfile->suggested_sum_energy_calibration( samples, detnames );
-      
-      const auto dispcaliter = old_to_new_cal.find(dispcal);
-      if( dispcaliter == end(old_to_new_cal) )
-        continue;
-      
-      bool detInSample = false;
-      for( auto iter = begin(samples); !detInSample && (iter != end(samples)); ++iter )
-      {
-        auto m = specfile->measurement( *iter, detname );
-        detInSample = !!m;
-      }
-      
-      if( !detInSample )
-        continue;
-      
-      // I *think* that applying the update to deviation pairs shouldnt compound when you then apply
-      //  them to another detector since the dispaly energy cal should update, but could there be
-      //  any edge-cases?
-      auto oldpeaks = specfile->peaks(samples);
-      if( !oldpeaks || oldpeaks->empty() )
-        continue;
-      
-    
-      auto newpeaks = EnergyCal::translatePeaksForCalibrationChange( *oldpeaks, dispcaliter->first,
-                                                                     dispcaliter->second );
-      updated_peaks[oldpeaks] = newpeaks;
-    }catch( std::exception &e )
-    {
-      //display->updateToGui( old_cal );
-      display->setDeviationPairsInvalid();
-      
-      string msg = "There was an issue translating peaks for this deviation pair change;"
-                   " not applying change.  Error: " + string(e.what());
-#if( PERFORM_DEVELOPER_CHECKS )
-      log_developer_error( __func__, msg.c_str() );
-#endif
-      m_interspec->logMessage( msg, 2 );
-      
-      return;
-    }//try / catch
-  }//for( const set<int> &samples : samplesWithPeaks )
-  
-  
-  const set<set<int>> samplesWithHintPeaks = specfile->sampleNumsWithAutomatedSearchPeaks();
-  for( const set<int> &samples : samplesWithHintPeaks )
-  {
-    try
-    {
-      auto dispcal = specfile->suggested_sum_energy_calibration( samples, detnames );
-      
-      const auto dispcaliter = old_to_new_cal.find(dispcal);
-      if( dispcaliter == end(old_to_new_cal) )
-        continue;
-      
-      bool detInSample = false;
-      for( auto iter = begin(samples); !detInSample && (iter != end(samples)); ++iter )
-      {
-        auto m = specfile->measurement( *iter, detname );
-        detInSample = !!m;
-      }
-      
-      if( !detInSample )
-        continue;
-      
-      auto oldHintPeaks = specfile->automatedSearchPeaks(samples);
-      if( !oldHintPeaks || oldHintPeaks->empty() )
-        continue;
-      
-      auto newpeaks = EnergyCal::translatePeaksForCalibrationChange( *oldHintPeaks, dispcaliter->first,
-                                                                    dispcaliter->second );
-      updated_hint_peaks[oldHintPeaks] = newpeaks;
-    }catch( std::exception &e )
-    {
-#if( PERFORM_DEVELOPER_CHECKS )
-      string msg = "There was an issue translating hint peaks for this deviation pair change."
-      " Error: " + string(e.what());
-      log_developer_error( __func__, msg.c_str() );
-#endif
-    }//try / catch
-  }//for( const set<int> &samples : samplesWithHintPeaks )
-  
+
   display->setDeviationPairsValid();
-  
-  
-  size_t num_updated = 0;
-  
-  // Track some info for Undo/Redo
-  EnergyCalUndoRedoSentry undo_sentry;
-  meas_old_new_cal_t &meas_old_new_cal = undo_sentry.cal_info(foregrnd);
-  meas_old_new_peaks_t &meas_old_new_peaks = undo_sentry.peak_info(foregrnd);
-  meas_old_new_peaks_t &meas_old_new_hint_peaks = undo_sentry.hint_peak_info(foregrnd);
-  
-  for( auto &m : specfile->measurements() )
-  {
-    // I'm a little torn if we should update just the one energy calibration, or all occurances of
-    //  the detectors energy calibration.
-    //  Maybe we should update according to the checked GUI, but also restrict on name as well?
-    //auto cal = m->energy_calibration();
-    //if( cal == old_cal )
-    if( (m->detector_name() != detname) || (m->num_gamma_channels() < 5) )
-      continue;
-    
-    const auto cal = m->energy_calibration();
-    if( !cal || !cal->valid() || (cal->type() == EnergyCalType::LowerChannelEdge) )
-      continue;
-    
-    auto calpos = old_to_new_cal.find(cal);
-    if( (calpos == end(old_to_new_cal)) || !calpos->second || !calpos->second->valid() )
-    {
-#if( PERFORM_DEVELOPER_CHECKS )
-      log_developer_error( __func__, "Unexpectedly found invalid calibration in old_to_new_cal" );
-#endif
-      continue;
-    }//if( sanity check that new calibration is valid - should always be )
-    
-    meas_old_new_cal.emplace_back( m, cal, calpos->second );
-    
-    specfile->set_energy_calibration( calpos->second, m );
-    ++num_updated;
-  }//for( loop over measurements )
-  
-  if( num_updated == 0 )
-  {
-    display->updateToGui( old_cal );
-    m_interspec->logMessage( WString::tr("ect-set-dev-pair-err"), 2 );
-    return;
-  }
-  
-  // Now actually set the new peaks
-  for( const set<int> &samples : samplesWithPeaks )
-  {
-    auto oldpeaks = specfile->peaks(samples);
-    if( !oldpeaks || oldpeaks->empty() )
-      continue;
-    
-    const auto peakpos = updated_peaks.find(oldpeaks);
-    if( peakpos == end(updated_peaks) )
-    {
-#if( PERFORM_DEVELOPER_CHECKS )
-      log_developer_error( __func__, "Unexpectedly couldn't find peaks in updated_peaks" );
-#endif
-      continue;
-    }//if( sanity check that shouldnt ever happen )
-      
-    meas_old_new_peaks.emplace_back( samples, *oldpeaks, peakpos->second );
-    
-    specfile->setPeaks( peakpos->second, samples );
-    if( m_peakModel && (specfile == foregrnd) && (samples == foreSamples) )
-      m_peakModel->setPeakFromSpecMeas( foregrnd, foreSamples, SpecUtils::SpectrumType::Foreground );
-    else if( m_peakModel && (specfile == backgrnd) && (samples == backSamples) )
-      m_peakModel->setPeakFromSpecMeas( backgrnd, backSamples, SpecUtils::SpectrumType::Background );
-    else if( m_peakModel && (specfile == secogrnd) && (samples == secoSamples) )
-      m_peakModel->setPeakFromSpecMeas( secogrnd, secoSamples, SpecUtils::SpectrumType::SecondForeground );
-  }//for( const set<int> &samples : samplesWithPeaks )
-  
-  // And set the automated hint peaks
-  for( const set<int> &samples : samplesWithHintPeaks )
-  {
-    auto oldHintPeaks = specfile->automatedSearchPeaks(samples);
-    if( !oldHintPeaks || oldHintPeaks->empty() )
-      continue;
-    
-    const auto peakpos = updated_hint_peaks.find(oldHintPeaks);
-    if( peakpos == end(updated_hint_peaks) )
-    {
-#if( PERFORM_DEVELOPER_CHECKS )
-      log_developer_error( __func__, "Unexpectedly coudlnt find peaks in updated_peaks" );
-#endif
-      continue;
-    }//if( sanity check that shouldnt ever happen )
-    
-    meas_old_new_hint_peaks.emplace_back( samples, *oldHintPeaks, peakpos->second );
-    
-    auto peaks = make_shared<deque<shared_ptr<const PeakDef>>>( peakpos->second );
-    specfile->setAutomatedSearchPeaks( samples, peaks );
-  }//for( const set<int> &samples : samplesWithPeaks )
-  
-  const size_t ndets = specfile->gamma_detector_names().size();
-  const size_t nsamples = specfile->sample_numbers().size();
-  
-  if( (ndets > 1) || (nsamples > 1) )
-  {
-    WString msg;
-    if( (ndets > 1) && (nsamples > 1) )
-      msg = WString::tr("ect-dev-applied-dets-samples").arg(detname);
-    else if( nsamples > 1 )
-      msg = WString::tr("ect-dev-applied-to-samples");
-    
-    int nfiles = 0;
-    for( auto t : {0,1,2} )
-      nfiles += (m_interspec->measurment(static_cast<SpectrumType>(t)) != specfile);
-    
-    if( nfiles && !msg.empty() )
-    {
-      switch( type )
-      {
-        case SpectrumType::Foreground:       msg.arg( WString::tr("ect-of-the-fore") ); break;
-        case SpectrumType::SecondForeground: msg.arg( WString::tr("ect-of-the-sec") ); break;
-        case SpectrumType::Background:       msg.arg( WString::tr("ect-of-the-back") ); break;
-      }//switch( type )
-    }else if( !msg.empty() )
-    {
-      msg.arg( "" );
-    }//if( nfiles )
-  
-    /// \TODO: keep from issuing this message for ever single change!
-    if( !msg.empty() )
-      m_interspec->logMessage( msg, 1 );
-    
-    //Calling setDeviationPairMsg(...) is useless because we currently completely replace 
-    //display->setDeviationPairMsg( msg );
-  }else
-  {
-    //display->setDeviationPairMsg( "" );
-  }//if( more than one gamma detector and more than one sample number ) / else
-  
-  m_interspec->refreshDisplayedCharts();
-  refreshGuiFromFiles();
+
+  // Let the user know if the change may have applied beyond just the displayed spectrum
+  /// \TODO: keep from issuing this message for ever single change!
+  if( (dispmeas->sample_numbers().size() > 1) || (changemeas.size() > 1) )
+    m_interspec->logMessage( WString::tr("ect-dev-pairs-applied-scope").arg(detname), 1 );
 }//void userChangedDeviationPair( CalDisplay *display )
 
 
@@ -3982,6 +3178,8 @@ void EnergyCalTool::displayedSpectrumChanged( const SpecUtils::SpectrumType type
   
   m_currentSpecMeas[index] = meas;
   m_currentSampleNumbers[index] = samples;
+  
+  closeStaleMoreActionWindow();
   
   refreshGuiFromFiles();
 }//void displayedSpectrumChanged(...)
@@ -4026,59 +3224,87 @@ void EnergyCalTool::specTypeToDisplayForChanged()
 }//void specTypeToDisplayForChanged();
 
 
-bool EnergyCalTool::canDoEnergyFit()
+EnergyCalTool::CanFitCoefStatus EnergyCalTool::canDoEnergyFit()
 {
   // Check that "Apply Changes To" for the "Foreground" is checked, otherwise fitting makes no sense
-  if( !m_applyToCbs[ApplyToCbIndex::ApplyToForeground]->isChecked() )
-    return false;
-  
+  if( !applyingToForeground() )
+    return CanFitCoefStatus::ForegroundNotApplied;
+
   // Check if there are any peaks currently showing.
   shared_ptr<const deque<PeakModel::PeakShrdPtr>> peaks = m_peakModel->peaks();
   if( !peaks )
-    return false;
-  
+    return CanFitCoefStatus::NoPeaksToUse;
+
   size_t nPeaksToUse = 0;
   for( const PeakModel::PeakShrdPtr &p : *peaks )
     nPeaksToUse += (p && p->useForEnergyCalibration());
-  
+
   if( nPeaksToUse < 1 )
-    return false;
-  
+    return CanFitCoefStatus::NoPeaksToUse;
+
   if( !m_calInfoDisplayStack )
-    return false;
-  
-  // We are actually going to fit the coefficients for the currently showing CalDisplay, so only
-  //  consult the checkboxes on that one display.
+    return CanFitCoefStatus::InternalError;
+
   auto caldisp = dynamic_cast<EnergyCalImp::CalDisplay *>( m_calInfoDisplayStack->currentWidget() );
   if( !caldisp )
-    return false;
-  
+    return CanFitCoefStatus::InternalError;
+
   auto cal = caldisp->lastSetCalibration();
+  if( !cal || !cal->valid() )
+    return CanFitCoefStatus::InternalError;
+
+  // The peaks used for the fit are the foregrounds peaks, so the calibration being shown must
+  //  belong to the foreground - or at least be the foregrounds displayed calibration (e.g., when
+  //  the same file is loaded as multiple spectrum types).
+  if( caldisp->spectrumType() != SpecUtils::SpectrumType::Foreground )
+  {
+    const shared_ptr<const SpecUtils::Measurement> forehist
+                           = m_interspec->displayedHistogram( SpecUtils::SpectrumType::Foreground );
+    if( !forehist || (forehist->energy_calibration() != cal) )
+      return CanFitCoefStatus::NotForegroundCal;
+  }//if( the display being shown isnt for the foreground )
+
   switch( cal->type() )
   {
-    case SpecUtils::EnergyCalType::LowerChannelEdge:
     case SpecUtils::EnergyCalType::InvalidEquationType:
-      return false;
-      
+      return CanFitCoefStatus::InvalidCalType;
+
     case SpecUtils::EnergyCalType::Polynomial:
     case SpecUtils::EnergyCalType::FullRangeFraction:
     case SpecUtils::EnergyCalType::UnspecifiedUsingDefaultPolynomial:
+    case SpecUtils::EnergyCalType::LowerChannelEdge:  //fits {offset, gain} relative to original
       break;
   }//switch( cal->type() )
-  
+
+  // The "Fit" checkboxes actually used for the fit are the foreground fit-source displays (see
+  //  #fitCoefficients), which is `caldisp` itself, unless we are showing a non-foreground display
+  //  that shares the foregrounds calibration.
+  const vector<string> foredets
+                       = m_interspec->detectorsToDisplay( SpecUtils::SpectrumType::Foreground );
+  if( (caldisp->spectrumType() != SpecUtils::SpectrumType::Foreground)
+      || (std::find(begin(foredets), end(foredets), caldisp->detectorName()) == end(foredets)) )
+  {
+    caldisp = foregroundFitDisplay();
+    if( !caldisp )
+      return CanFitCoefStatus::InternalError;
+  }//if( the shown display isnt a displayed foreground detector )
+
   const set<size_t> ordersToFit = caldisp->fitForCoefficents();
-  if( ordersToFit.empty() || ordersToFit.size() > nPeaksToUse )
-    return false;
-  
-  return true;
-}//bool canDoEnergyFit()
+  if( ordersToFit.empty() )
+    return CanFitCoefStatus::NoCoefSelected;
+
+  if( ordersToFit.size() > nPeaksToUse )
+    return CanFitCoefStatus::MorePeaksNeeded;
+
+  return CanFitCoefStatus::CanFit;
+}//CanFitCoefStatus canDoEnergyFit()
 
 
 void EnergyCalTool::fitCoefficients()
 {
   try
   {
-    if( !canDoEnergyFit() )
+    if( canDoEnergyFit() != CanFitCoefStatus::CanFit )
     {
       m_interspec->logMessage( WString::tr("ect-err-not-enough-peaks"), 2 );
       return;
@@ -4096,58 +3322,43 @@ void EnergyCalTool::fitCoefficients()
     if( !caldisp )  //shouldnt ever happen, but JIC
       throw runtime_error( "Unexpected error determining current calibration" );
     
-    // The spectrum may not be displaying the detector we are currently seeing the calibration for
-    //  lets make sure of this, and if so, switch to one we are displaying
+    // The peaks we fit to are always the foregrounds peaks, so make sure the display we take the
+    //  calibration from (and that gets updated first) is a foreground display of a displayed
+    //  detector; #canDoEnergyFit has already checked the currently showing display is consistent
+    //  with the foregrounds calibration.
     string detname = caldisp->detectorName();
-    int previousSpecTypeInd = m_specTypeMenu ? m_specTypeMenu->currentIndex() : 0;
-    const auto type = (previousSpecTypeInd == 1)
-                          ? SpecUtils::SpectrumType::Background
-                          : (previousSpecTypeInd==2
-                            ? SpecUtils::SpectrumType::SecondForeground
-                            : SpecUtils::SpectrumType::Foreground);
-    const vector<string> displayed = m_interspec->detectorsToDisplay( type );
-    
-    if( std::find(begin(displayed), end(displayed), detname) == end(displayed) )
+    const vector<string> displayed = m_interspec->detectorsToDisplay( SpecUtils::SpectrumType::Foreground );
+
+    if( (caldisp->spectrumType() != SpecUtils::SpectrumType::Foreground)
+        || (std::find(begin(displayed), end(displayed), detname) == end(displayed)) )
     {
-      if( previousSpecTypeInd >= 0
-         && previousSpecTypeInd < 3
-         && m_detectorMenu[previousSpecTypeInd] )
-      {
-        for( WMenuItem *item : m_detectorMenu[previousSpecTypeInd]->items() )
-        {
-          const string thisdetname = item->text().toUTF8();
-          if( std::find(begin(displayed), end(displayed), thisdetname) != end(displayed) )
-          {
-            item->select();
-            cout << "Starting from " << caldisp << endl;
-            caldisp = dynamic_cast<EnergyCalImp::CalDisplay *>( m_calInfoDisplayStack->currentWidget() );
-            cout << "  we moved to " << caldisp << endl;
-            if( !caldisp )  //shouldnt ever happen, but JIC
-              throw runtime_error( "Unexpected error determining current calibration" );
-            
-            detname = caldisp->detectorName();
-          }//if( we found a displayed detector )
-        }//for( loop over menu items to find a displayed detector )
-      }else
-      {
+      int menunum = -1;
+      WMenuItem *item = nullptr;
+      EnergyCalImp::CalDisplay * const foredisp = foregroundFitDisplay( &menunum, &item );
+
+      if( !foredisp )
         throw runtime_error( WString::tr("ect-select-cal-of-disp-det").toUTF8() );
-      }
-    }//if( std::find(begin(displayed), end(displayed), detname) == end(displayed) )
-    
-        
+
+      // Select the found display, so the user sees the calibration that got fit
+      m_specTypeMenu->select( menunum );
+      item->select();
+
+      caldisp = foredisp;
+      detname = caldisp->detectorName();
+    }//if( the currently showing display isnt a displayed foreground detector )
+
+
     auto original_cal = caldisp->lastSetCalibration();
-    
-    
-    
+
     switch( original_cal->type() )
     {
-      case SpecUtils::EnergyCalType::LowerChannelEdge:
       case SpecUtils::EnergyCalType::InvalidEquationType:
         throw runtime_error( "Unexpected calibration type from display" ); //shouldnt ever happen, but JIC
-        
+
       case SpecUtils::EnergyCalType::Polynomial:
       case SpecUtils::EnergyCalType::FullRangeFraction:
       case SpecUtils::EnergyCalType::UnspecifiedUsingDefaultPolynomial:
+      case SpecUtils::EnergyCalType::LowerChannelEdge:
         break;
     }//switch( cal->type() )
     
@@ -4193,114 +3404,137 @@ void EnergyCalTool::fitCoefficients()
     if( orders_to_fit.size() > peakInfos.size() )
       throw runtime_error( WString::tr("ect-err-not-enough-peaks").toUTF8() );
     
-    auto answer = make_shared<SpecUtils::EnergyCalibration>();
-    
-    const size_t eqn_order = std::max( original_cal->coefficients().size(), (*orders_to_fit.rbegin()) + 1 );
-    const size_t nchannel = original_cal->num_channels();
-    const auto &devpairs = original_cal->deviation_pairs();
-    
+    shared_ptr<const SpecUtils::EnergyCalibration> answer;
     double chi2 = -999;
-    
-    try
+
+    if( original_cal->type() == SpecUtils::EnergyCalType::LowerChannelEdge )
     {
-      vector<bool> fitfor( eqn_order, false );
-      
-      for( auto order : orders_to_fit )
+      // Fit the {offset, gain} adjustment relative to the sessions original channel energies;
+      //  this problem is exactly linear in the fit parameters, so no iterative fallback needed.
+      const LowerChanCalOriginal previnfo = lowerChannelOriginal( original_cal );
+
+      vector<bool> fitfor( 2, false );
+      for( const size_t order : orders_to_fit )
       {
-        assert( order < fitfor.size() );
+        if( order > 1 )
+          throw runtime_error( "Unexpected coefficient order for lower channel energy cal" );
         fitfor[order] = true;
       }
-      
-      vector<float> coefficent_uncerts;
-      vector<float> coefficents = original_cal->coefficients();
-      if( coefficents.size() < eqn_order )
-        coefficents.resize( eqn_order, 0.0f );
-      
-      switch ( original_cal->type() )
-      {
-        case SpecUtils::EnergyCalType::Polynomial:
-        case SpecUtils::EnergyCalType::UnspecifiedUsingDefaultPolynomial:
-          chi2 = EnergyCal::fit_energy_cal_poly( peakInfos, fitfor, nchannel, devpairs,
-                                                coefficents, coefficent_uncerts );
-          answer->set_polynomial( nchannel, coefficents, devpairs );
-          break;
-          
-        case SpecUtils::EnergyCalType::FullRangeFraction:
-          chi2 = EnergyCal::fit_energy_cal_frf( peakInfos, fitfor, nchannel, devpairs,
-                                               coefficents, coefficent_uncerts );
-          answer->set_full_range_fraction( nchannel, coefficents, devpairs );
-          break;
-          
-        case SpecUtils::EnergyCalType::LowerChannelEdge:
-        case SpecUtils::EnergyCalType::InvalidEquationType:
-          throw runtime_error( "Didnt expect lower channel or invalid eqn type." );
-          break;
-      }//switch ( original_cal->type() )
-      
-      //Print some developer info to terminal
-      stringstream msg;
-      msg << "\nfit_energy_cal_poly gave chi2=" << chi2 << " with coefs={";
-      for( size_t i = 0; i < coefficents.size(); ++i )
-        msg << coefficents[i] << "+-" << coefficent_uncerts[i] << ", ";
-      msg << "}\n";
-      cout << msg.str() << endl;
-      
-    }catch( std::exception &e )
+
+      vector<float> coefs = { static_cast<float>(previnfo.offset),
+                              static_cast<float>(previnfo.gain) };
+      vector<float> coef_uncerts;
+      chi2 = EnergyCal::fit_energy_cal_lower_channel( peakInfos, previnfo.original, fitfor,
+                                                      coefs, coef_uncerts );
+
+      LowerChanCalOriginal info = previnfo;
+      info.offset = coefs[0];
+      info.gain = coefs[1];
+
+      const auto adjusted = EnergyCal::adjust_lower_channel_energy_cal( info.original,
+                                                                        info.offset, info.gain );
+      registerLowerChannelAdjustment( adjusted, info );
+      answer = adjusted;
+    }else
     {
-      cerr << "fit_energy_cal_poly threw: " << e.what() << endl;
+      auto fit_cal = make_shared<SpecUtils::EnergyCalibration>();
+
+      const size_t eqn_order = std::max( original_cal->coefficients().size(), (*orders_to_fit.rbegin()) + 1 );
+      const size_t nchannel = original_cal->num_channels();
+      const auto &devpairs = original_cal->deviation_pairs();
+
+      try
+      {
+        vector<bool> fitfor( eqn_order, false );
+
+        for( auto order : orders_to_fit )
+        {
+          assert( order < fitfor.size() );
+          fitfor[order] = true;
+        }
+
+        vector<float> coefficent_uncerts;
+        vector<float> coefficents = original_cal->coefficients();
+        if( coefficents.size() < eqn_order )
+          coefficents.resize( eqn_order, 0.0f );
+
+        switch ( original_cal->type() )
+        {
+          case SpecUtils::EnergyCalType::Polynomial:
+          case SpecUtils::EnergyCalType::UnspecifiedUsingDefaultPolynomial:
+            chi2 = EnergyCal::fit_energy_cal_poly( peakInfos, fitfor, nchannel, devpairs,
+                                                  coefficents, coefficent_uncerts );
+            fit_cal->set_polynomial( nchannel, coefficents, devpairs );
+            break;
+
+          case SpecUtils::EnergyCalType::FullRangeFraction:
+            chi2 = EnergyCal::fit_energy_cal_frf( peakInfos, fitfor, nchannel, devpairs,
+                                                 coefficents, coefficent_uncerts );
+            fit_cal->set_full_range_fraction( nchannel, coefficents, devpairs );
+            break;
+
+          case SpecUtils::EnergyCalType::LowerChannelEdge:
+          case SpecUtils::EnergyCalType::InvalidEquationType:
+            assert( 0 );  //lower channel energy handled in its own branch above
+            break;
+        }//switch ( original_cal->type() )
+
+      }catch( std::exception &e )
+      {
 #if( PERFORM_DEVELOPER_CHECKS )
-      char buffer[512] = { '\0' };
-      snprintf( buffer, sizeof(buffer)-1, "fit_energy_cal_poly threw: %s", e.what() );
-      log_developer_error( __func__, buffer );
+        char buffer[512] = { '\0' };
+        snprintf( buffer, sizeof(buffer)-1, "fit_energy_cal_poly threw: %s", e.what() );
+        log_developer_error( __func__, buffer );
 #endif
-    }//try / catch fit for coefficents using least linear squares
-    
-    
-    if( !answer->valid() )
-    {
-      vector<bool> fitfor( eqn_order, false );
-      
-      for( auto order : orders_to_fit )
-        fitfor[order] = true;
-      
-      vector<float> calib_coefs = original_cal->coefficients();
-      if( calib_coefs.size() < eqn_order )
-        calib_coefs.resize( eqn_order, 0.0f );
-      
-      std::string warning_msg;
-      std::vector<float> coefs, coefs_uncert;
-      chi2 = EnergyCal::fit_energy_cal_iterative( peakInfos, nchannel, original_cal->type(), fitfor,
-                                          calib_coefs, devpairs, coefs, coefs_uncert, warning_msg );
-      
-      if( warning_msg.size() )
-        m_interspec->logMessage( warning_msg, 3 );
-      
-      switch ( original_cal->type() )
+      }//try / catch fit for coefficents using least linear squares
+
+
+      if( !fit_cal->valid() )
       {
-        case SpecUtils::EnergyCalType::Polynomial:
-        case SpecUtils::EnergyCalType::UnspecifiedUsingDefaultPolynomial:
-          answer->set_polynomial( nchannel, coefs, devpairs );
-          break;
-          
-        case SpecUtils::EnergyCalType::FullRangeFraction:
-          answer->set_full_range_fraction( nchannel, coefs, devpairs );
-          break;
-          
-        case SpecUtils::EnergyCalType::LowerChannelEdge:
-        case SpecUtils::EnergyCalType::InvalidEquationType:
-          assert( 0 );
-          break;
-      }//switch ( original_cal->type() )
-    }//if( !fit_coefs )
-    
-    if( !answer->valid() )
-      throw runtime_error( WString::tr("ect-fail-min").toUTF8() );
-    
-  
+        // The linear least squares fit failed; fall back to a Ceres based non-linear fit
+        EnergyCal::EnergyCalCeresFitSetup ceres_setup;
+        ceres_setup.cal_type = original_cal->type();
+        ceres_setup.num_channels = nchannel;
+        ceres_setup.fitfor = vector<bool>( eqn_order, false );
+        for( auto order : orders_to_fit )
+          ceres_setup.fitfor[order] = true;
+        ceres_setup.starting_coefs = original_cal->coefficients();
+        if( ceres_setup.starting_coefs.size() < eqn_order )
+          ceres_setup.starting_coefs.resize( eqn_order, 0.0f );
+        ceres_setup.dev_pairs = devpairs;
+
+        const EnergyCal::EnergyCalCeresFitResult ceres_result
+                                      = EnergyCal::fit_energy_cal_ceres( peakInfos, ceres_setup );
+        chi2 = ceres_result.chi2;
+
+        if( !ceres_result.warning_msg.empty() )
+          m_interspec->logMessage( WString::fromUTF8(ceres_result.warning_msg), 3 );
+
+        switch ( original_cal->type() )
+        {
+          case SpecUtils::EnergyCalType::Polynomial:
+          case SpecUtils::EnergyCalType::UnspecifiedUsingDefaultPolynomial:
+            fit_cal->set_polynomial( nchannel, ceres_result.coefs, devpairs );
+            break;
+
+          case SpecUtils::EnergyCalType::FullRangeFraction:
+            fit_cal->set_full_range_fraction( nchannel, ceres_result.coefs, devpairs );
+            break;
+
+          case SpecUtils::EnergyCalType::LowerChannelEdge:
+          case SpecUtils::EnergyCalType::InvalidEquationType:
+            assert( 0 );
+            break;
+        }//switch ( original_cal->type() )
+      }//if( !fit_coefs )
+
+      answer = fit_cal;
+    }//if( lower channel energy cal ) / else
+
     if( !answer || !answer->valid() )
-      return;
-    
-    const vector<MeasToApplyCoefChangeTo> changemeas = measurementsToApplyCoeffChangeTo();
+      throw runtime_error( WString::tr("ect-fail-min").toUTF8() );
+
+    const vector<MeasToApplyCoefChangeTo> changemeas = measurementsToApplyCoeffChangeTo( &detname );
     applyCalChange( original_cal, answer, changemeas, false );
     
     
@@ -4311,14 +3545,41 @@ void EnergyCalTool::fitCoefficients()
       double dof = peakInfos.size() - 1;
       dof -= orders_to_fit.size();
       dof = (dof < 1) ? 1.0 : dof;
-      
+
       char buffer[64];
       snprintf( buffer, sizeof(buffer), " &chi;&sup2;/dof=%.2g", (chi2/dof) );
       msg += buffer;
     }
     */
-    
-    m_interspec->logMessage( WString::tr("ect-fit-successful"), 1 );
+
+    WString msg = WString::tr("ect-fit-successful");
+    try
+    {
+      // Summarize how much the fit improved things: the mean absolute offset of the used peaks
+      //  from their true energies, before and after the fit.
+      double pre_dev = 0.0, post_dev = 0.0;
+      for( const EnergyCal::RecalPeakInfo &info : peakInfos )
+      {
+        pre_dev += fabs( info.peakMean - info.photopeakEnergy );
+        post_dev += fabs( answer->energy_for_channel(info.peakMeanBinNumber) - info.photopeakEnergy );
+      }
+      pre_dev /= peakInfos.size();
+      post_dev /= peakInfos.size();
+
+      char prebuf[32], postbuf[32];
+      snprintf( prebuf, sizeof(prebuf), "%.3g", pre_dev );
+      snprintf( postbuf, sizeof(postbuf), "%.3g", post_dev );
+
+      msg = WString::tr("ect-fit-successful-detail")
+              .arg( static_cast<int>(peakInfos.size()) )
+              .arg( prebuf )
+              .arg( postbuf );
+    }catch( std::exception & )
+    {
+      //energy_for_channel can throw for out-of-range channels - just show the plain message
+    }
+
+    m_interspec->logMessage( msg, 1 );
   }catch( std::exception &e )
   {
     WString msg = WString::tr("ect-fail-fit").arg( e.what() );
@@ -4330,16 +3591,80 @@ void EnergyCalTool::fitCoefficients()
 
 void EnergyCalTool::updateFitButtonStatus()
 {
-  const bool canFit = canDoEnergyFit();
-  
+  const CanFitCoefStatus status = canDoEnergyFit();
+  const bool canFit = (status == CanFitCoefStatus::CanFit);
+
 #if( IMP_COEF_FIT_BTN_NEAR_COEFS )
+  WString hint;
+  switch( status )
+  {
+    case CanFitCoefStatus::CanFit:
+      break;
+
+    case CanFitCoefStatus::ForegroundNotApplied:
+      hint = WString::tr("ect-fit-hint-fore-deselected");
+      break;
+
+    case CanFitCoefStatus::NoPeaksToUse:
+      hint = WString::tr("ect-fit-hint-no-peaks");
+      break;
+
+    case CanFitCoefStatus::NotForegroundCal:
+      hint = WString::tr("ect-fit-hint-not-fore-cal");
+      break;
+
+    case CanFitCoefStatus::NoCoefSelected:
+      hint = WString::tr("ect-fit-hint-no-coefs");
+      break;
+
+    case CanFitCoefStatus::MorePeaksNeeded:
+      hint = WString::tr("ect-fit-hint-few-peaks");
+      break;
+
+    case CanFitCoefStatus::InvalidCalType:  //the convert-to-polynomial message covers this
+    case CanFitCoefStatus::InternalError:   //not user-actionable
+      break;
+  }//switch( status )
+
+  // The "Fit" checkboxes are only consulted on the foreground displayed-detector display (the
+  //  "fit source" - see #fitCoefficients), so disable them everywhere else to avoid implying they
+  //  have an independent effect (their states are kept in sync across displays).
+  const vector<string> foredets
+                       = m_interspec->detectorsToDisplay( SpecUtils::SpectrumType::Foreground );
+
   for( EnergyCalImp::CalDisplay *disp : calDisplays() )
-    disp->setFitButtonEnabled( canFit );
+  {
+    const bool fitSource = (disp->spectrumType() == SpecUtils::SpectrumType::Foreground)
+        && (std::find(begin(foredets), end(foredets), disp->detectorName()) != end(foredets));
+    disp->setFitCheckboxesDisabled( !fitSource );
+    disp->setFitStatus( canFit, hint );
+  }
 #else
   if( canFit != m_fitCalBtn->isEnabled() )
     m_fitCalBtn->setDisabled( !canFit );
 #endif
 }//void updateFitButtonStatus()
+
+
+void EnergyCalTool::fitCheckboxChanged( EnergyCalImp::CalDisplay *display )
+{
+#if( IMP_COEF_FIT_BTN_NEAR_COEFS )
+  // The selection of which coefficient orders to fit is a property of the fit itself - not of any
+  //  one detector - since the fit result gets propagated to all applicable detectors; so keep the
+  //  "Fit" checkboxes in sync (by coefficient order) across all displays.
+  if( display )
+  {
+    const set<size_t> fitfor = display->fitForCoefficents();
+    for( EnergyCalImp::CalDisplay *disp : calDisplays() )
+    {
+      if( disp != display )
+        disp->setFitFor( fitfor );
+    }
+  }//if( display )
+#endif
+
+  updateFitButtonStatus();
+}//void fitCheckboxChanged( EnergyCalImp::CalDisplay *display )
 
 
 #if( !IMP_CALp_BTN_NEAR_COEFS )
@@ -4389,7 +3714,7 @@ void EnergyCalTool::handleGraphicalRecalRequest( double xstart, double xfinish )
                                                                ? foreground->energy_calibration()
                                                                : nullptr;
     if( !energycal || !energycal->valid()
-        || (energycal->type() == SpecUtils::EnergyCalType::LowerChannelEdge) )
+        || (energycal->type() == SpecUtils::EnergyCalType::InvalidEquationType) )
       return;
   
     if( m_graphicalRecal )
@@ -4397,7 +3722,7 @@ void EnergyCalTool::handleGraphicalRecalRequest( double xstart, double xfinish )
       m_graphicalRecal->setEnergies( xstart, xfinish );
     }else
     {
-      m_graphicalRecal = new EnergyCalGraphicalConfirm( xstart, xfinish, this,
+      m_graphicalRecal = AuxWindow::make<EnergyCalGraphicalConfirm>( xstart, xfinish, this,
                                     m_lastGraphicalRecal,
                                     EnergyCalGraphicalConfirm::RecalTypes(m_lastGraphicalRecalType),
                                     m_lastGraphicalRecalEnergy );
@@ -4415,8 +3740,8 @@ void EnergyCalTool::deleteGraphicalRecalConfirmWindow()
 {
   if( m_graphicalRecal )
   {
-    AuxWindow::deleteAuxWindow( m_graphicalRecal );
-    m_graphicalRecal = nullptr;
+    AuxWindow::deleteAuxWindow( m_graphicalRecal.get() );
+    assert( !m_graphicalRecal );   //observing_ptr auto-clears
   }//if( m_graphicalRecal )
   
   const bool showToolTips = UserPreferences::preferenceValue<bool>( "ShowTooltips", m_interspec );
@@ -4431,19 +3756,21 @@ string EnergyCalTool::applyToSummaryTxt() const
 {
   string answer;
   
-  if( m_applyToColumn->isHidden() )
-    return answer;
+  const ApplyToSelection selection = currentApplyToSelection();
+  const std::array<bool,NumApplyToCbIndex> applicable
+                                        = applicable_apply_to_rows( currentApplyToDisplayState() );
+  const bool selectedDetOnly = applicable[ApplyToCbIndex::ApplyToSelectedDetOnly]
+                               && selection.checked[ApplyToCbIndex::ApplyToSelectedDetOnly];
   
   for( ApplyToCbIndex index = static_cast<ApplyToCbIndex>(0);
       index < ApplyToCbIndex::NumApplyToCbIndex;
       index = ApplyToCbIndex(index+1) )
   {
-    Wt::WCheckBox *cb = m_applyToCbs[index];
-    const auto cbparent = cb->parent();
-    assert( cbparent );
-    assert( dynamic_cast<WContainerWidget *>(cbparent) );
+    if( !applicable[index] || !selection.checked[index] )
+      continue;
     
-    if( cbparent->isHidden() || !cb->isChecked() )
+    if( selectedDetOnly && ((index == ApplyToCbIndex::ApplyToDisplayedDetectors)
+                            || (index == ApplyToCbIndex::ApplyToAllDetectors)) )
       continue;
     
     if( !answer.empty() )
@@ -4456,6 +3783,10 @@ string EnergyCalTool::applyToSummaryTxt() const
       case ApplyToCbIndex::ApplyToSecondary:          answer += WString::tr("secondary").toUTF8();  break;
       case ApplyToCbIndex::ApplyToDisplayedDetectors: answer += WString::tr("ect-lc-disp-dets").toUTF8(); break;
       case ApplyToCbIndex::ApplyToAllDetectors:       answer += WString::tr("ect-lc-all-dets").toUTF8(); break;
+      case ApplyToCbIndex::ApplyToSelectedDetOnly:
+        answer += WString::tr("ect-lc-selected-det-only")
+                    .arg( Wt::Utils::htmlEncode(selection.selected_detector) ).toUTF8();
+        break;
       case ApplyToCbIndex::ApplyToDisplayedSamples:   answer += WString::tr("ect-lc-disp-samples").toUTF8(); break;
       case ApplyToCbIndex::ApplyToAllSamples:         answer += WString::tr("ect-lc-all-samples").toUTF8(); break;
       case ApplyToCbIndex::NumApplyToCbIndex:
@@ -4467,419 +3798,178 @@ string EnergyCalTool::applyToSummaryTxt() const
 }//string applyToSummaryTxt() const
 
 
+namespace
+{
+  /** The info needed to create, or update, one CalDisplay entry in the detector menus; see
+   #EnergyCalTool::doRefreshFromFiles.
+   */
+  struct CalDisplayEntryInfo
+  {
+    SpecUtils::SpectrumType type;
+    std::string detname;
+    Wt::WString label;
+    std::shared_ptr<const SpecUtils::EnergyCalibration> cal;
+  };//struct CalDisplayEntryInfo
+}//namespace
+
+
+void EnergyCalTool::createCalDisplayWidgets()
+{
+  assert( !m_specTypeMenu && !m_specTypeMenuStack && !m_calInfoDisplayStack );
+  for( int i = 0; i < 3; ++i )
+  {
+    assert( !m_detectorMenu[i] );
+  }
+
+  //Labels for the vertical menu when you have multiple spectra shown, and at least one of them
+  //  has more than one detector.
+  const char * const spec_type_labels[3] = {"ect-short-fore","ect-short-back","ect-short-secondary"};
+
+  // Note: we deliberately dont set a transition animation on either of the stacks: in Wt 3.7.1 an
+  //  animated WStackedWidget::setCurrentIndex() only animates the previous/next widgets, and does
+  //  not reconcile the hidden state of its other children, so adding/removing children while
+  //  re-using the stack could leave the newly current widget invisible (this was the cause of the
+  //  "calibration coefficients wont show up" issue that previously forced re-creating all of
+  //  these widgets on nearly every update).
+  auto specTypeMenuStackOwned = std::make_unique<WStackedWidget>();
+  m_specTypeMenuStack = specTypeMenuStackOwned.get();
+  m_specTypeMenuStack->addStyleClass( "CalSpecStack" );
+
+  auto specTypeMenuOwned = std::make_unique<WMenu>(m_specTypeMenuStack);
+  m_specTypeMenu = specTypeMenuOwned.get();
+  m_specTypeMenu->addStyleClass( "CalSpecMenu" );
+  m_specTypeMenu->itemSelected().connect( this, &EnergyCalTool::specTypeToDisplayForChanged );
+  m_detColLayout->addWidget( std::move(specTypeMenuOwned), 1, 0 );
+  m_detColLayout->addWidget( std::move(specTypeMenuStackOwned), 2, 0 );
+
+  WGridLayout * const callayout = dynamic_cast<WGridLayout *>( m_calColumn->layout() );
+  assert( callayout );
+
+  auto calInfoDisplayStackOwned = std::make_unique<WStackedWidget>();
+  m_calInfoDisplayStack = calInfoDisplayStackOwned.get();
+  m_calInfoDisplayStack->addStyleClass( "ToolTabTitledColumnContent CalStack" );
+  callayout->addWidget( std::move(calInfoDisplayStackOwned), 1, 1 );
+
+  for( int i = 0; i < 3; ++i )
+  {
+    auto detMenuDivOwned = std::make_unique<WContainerWidget>();  //this holds the WMenu for this SpecFile
+    WContainerWidget *detMenuDiv = detMenuDivOwned.get();
+    detMenuDiv->addStyleClass( "DetMenuDiv" );
+
+    WMenuItem *item = m_specTypeMenu->addItem( WString::tr(spec_type_labels[i]),
+                                               std::move(detMenuDivOwned), ContentLoading::Eager );
+    //Fix issue, for Wt 3.3.4 at least, if user doesnt click exactly on the <a> element
+    item->clicked().connect( item, [item](){ item->select(); } );
+    item->setHidden( true );  //#doRefreshFromFiles will un-hide, as needed
+
+    m_detectorMenu[i] = detMenuDiv->addNew<WMenu>( m_calInfoDisplayStack );
+    m_detectorMenu[i]->addStyleClass( "VerticalNavMenu HeavyNavMenu DetCalMenu" );
+    m_detectorMenu[i]->itemSelected().connect( this, &EnergyCalTool::updateFitButtonStatus );
+  }//for( int i = 0; i < 3; ++i )
+}//void createCalDisplayWidgets()
+
+
 void EnergyCalTool::doRefreshFromFiles()
 {
-  //Labels for horizontal labels when you have multiple spectra shown, and at least one of them has
-  //  more than one detectors
-  const char * const spec_type_labels[3] = {"ect-short-fore","ect-short-back","ect-short-secondary"};
+  //Menu entry labels used when each displayed file has no more than a single detector
   const char * const spec_type_labels_vert[3] = {"Foreground", "Background", "Secondary"};
-  
-  string prevdet[3];
-  int previousSpecInd = m_specTypeMenu ? m_specTypeMenu->currentIndex() : 0;
-  
+
   const SpecUtils::SpectrumType spectypes[3] = {
     SpecUtils::SpectrumType::Foreground,
     SpecUtils::SpectrumType::Background,
     SpecUtils::SpectrumType::SecondForeground
   };
-  
+
   shared_ptr<const SpecMeas> specfiles[3];
   for( int i = 0; i < 3; ++i )
     specfiles[i] = m_interspec->measurment( spectypes[i] );
-  
-  set<string> specdetnames[3]; //Just the names of gamma detectors with at least 4 channels
-  
-/*
-  //Delete calibration contents and menu items - we will add in all the current ones below.
-  //  - this appears to not work well - the stacks need replacing...
-  for( int i = 0; i < 3; ++i)
+
+  // Prune expired entries from the lower-channel-energy original-calibration tracking (the
+  //  calibrations die when their file is unloaded and the undo/redo history lets go of them;
+  //  the adjusted calibration then just becomes the new nominal on any future load, which is
+  //  fine)
+  for( auto iter = begin(m_lowerChanOrigCals); iter != end(m_lowerChanOrigCals); )
   {
-    Wt::WMenu *menu = m_detectorMenu[i];
-    
-    if( menu->currentItem() )
-      prevdet[i] = menu->currentItem()->text().toUTF8();
-    
-    for( WMenuItem *item : menu->items() )
-    {
-      WWidget *content = item->contents();
-      assert( content );
-      menu->removeItem( item );
-      
-      delete item;
-      delete content;
-    }//
-  }//for( Wt::WMenu *menu : m_detectorMenu )
-*/
-  
+    if( iter->first.expired() )
+      iter = m_lowerChanOrigCals.erase( iter );
+    else
+      ++iter;
+  }
+
   const bool isWide = (m_tallLayoutContent ? false : true);
-  
-  //If each spectrum file has only a single detector, then instead of having vertical menu display
-  //  detector name, we will have "For.", "Back", "Sec."
-  bool specTypeInForgrndMenu = true;
-  
-  //If we try to re-use the menu and stacks, for some reason the calibration coefficents wont show
-  //  up if we alter which background/secondary spectra are showing... not sure why, but for the
-  //  moment we'll just re-create the menus and stacks... not great, but works, for the moment.
-  bool needStackRefresh = false;
-  
-  // Get the detector names, for the displayed sample numbers, for each spectrum type
+
+  // Get the gamma detector names, for the displayed sample numbers, of each spectrum type
   set<string> disp_det_names[3];
-  
+
+  //If each spectrum file has no more than a single displayed detector, then instead of having the
+  //  vertical menu display detector names, we will have "Foreground", "Background", "Secondary"
+  //  entries, all in the foreground detector menu.
+  bool specTypeInForgrndMenu = true;
+
   int nFilesWithCalInfo = 0;
-  
-  // We want to preserve wich "Fit" check boxes are set.
-  map< pair<SpecUtils::SpectrumType,string>, set<size_t> > set_fit_for_cbs;
-  
-  
-  {//begin code-block to see if we need to refresh stack
-    
-    //TODO: need to check that isWide hasnt changed, and if it has set needStackRefresh=true
-    
-    //Check if we can put "For.", "Back", "Sec." on the vertical menu instead of detector names
-    for( int i = 0; i < 3; ++i )
-    {
-      disp_det_names[i] = gammaDetectorsForDisplayedSamples( spectypes[i] );
-      specTypeInForgrndMenu = (specTypeInForgrndMenu && (disp_det_names[i].size() <= 1));
-      
-      if( !disp_det_names[i].empty() )
-        nFilesWithCalInfo += 1;
-    }//for( int i = 0; i < 3; ++i )
-    
-    if( !m_specTypeMenu )
-    {
-      //cout << "needStackRefresh: m_specTypeMenu == nullptr" << endl;
-      needStackRefresh = true;
-    }
-    
-    for( int i = 0; !needStackRefresh && (i < 3); ++i )
-    {
-      WMenuItem *typeItem = m_specTypeMenu->itemAt(i);
-      if( !typeItem )
-      {
-        //cout << "needStackRefresh: !typeItem" << endl;
-        needStackRefresh = true;
-        continue;
-      }
-      
-      WMenu *detMenu = m_detectorMenu[(specTypeInForgrndMenu ? 0 : i)];
-      
-      if( !detMenu )
-      {
-        //cout << "needStackRefresh: !detMenu" << endl;
-        needStackRefresh = true;
-        continue;
-      }
-      
-      if( !specTypeInForgrndMenu && ((!detMenu) != (!specfiles[i])) )
-      {
-        //cout << "needStackRefresh: (!detMenu != !specfiles[i])" << endl;
-        needStackRefresh = true;
-        continue;
-      }
-      
-      if( specTypeInForgrndMenu )
-      {
-        if( specfiles[i] )
-        {
-          //Make sure one of the widgets have spec_type_labels_vert[i] in it
-          needStackRefresh = true;
-          for( int w = 0; needStackRefresh && (w < detMenu->count()); ++w )
-          {
-            auto item = detMenu->itemAt(w);
-            needStackRefresh = !(item && (item->text() == WString::tr(spec_type_labels_vert[i])));
-          }
-          
-          //if( needStackRefresh )
-          //  cout << "needStackRefresh: Did not have a menu entry for specfile[" << i << "]" << endl;
-        }else
-        {
-          //Make sure none of the widgets have spec_type_labels_vert[i] in them
-          for( int w = 0; !needStackRefresh && (w < detMenu->count()); ++w )
-          {
-            auto item = detMenu->itemAt(w);
-            needStackRefresh = (!item || (item->text() == WString::tr(spec_type_labels_vert[i])));
-          }
-          
-          //if( needStackRefresh )
-          //  cout << "needStackRefresh: For empty place " << i << " had a menu entry, but no spectrum file" << endl;
-        }//if( specfiles[i] ) / else
-      }else
-      {
-        assert( m_specTypeMenu );
-        WMenuItem *item = m_specTypeMenu->itemAt(i);
-        assert( item );
-     
-        if( !item )
-        {
-          //Shouldnt ever get here I think
-          needStackRefresh = true;
-          continue;
-        }//if( !item )
-        
-        if( !specfiles[i] )
-        {
-          //If there is no spectrum file for index i, item should be hidden, and if not need a refresh
-          needStackRefresh = !item->isHidden();
-          //if( needStackRefresh )
-          //  cout << "needStackRefresh: item is not hidden for missing spectrum " << i << endl;
-          continue;
-        }//if( !specfiles[i] )
-        
-        if( item->isHidden() )
-        {
-          //If item is hidden, but here we do have a spectrum file, we need a refresh
-          //cout << "needStackRefresh: item is hidden for " << i << endl;
-          needStackRefresh = true;
-          continue;
-        }//if( item->isHidden() )
-        
-        //if( needStackRefresh )
-        //  cout << "needStackRefresh: New det names dont equal old for type=" << i << endl;
-      }//if( specTypeInForgrndMenu ) / else
-      
-      
-      //Need to check all the detectors are the same names
-      set<string> detsInMenu;
-      for( int j = 0; j < detMenu->count(); ++j )
-      {
-        auto detitem = detMenu->itemAt(j);
-        if( detitem )
-          detsInMenu.insert( detitem->text().toUTF8() );
-      }//for( int j = 0; j < detMenu->count(); ++j )
-      
-      needStackRefresh = (detsInMenu != disp_det_names[i]);
-    }//for( int i = 0; i < 3; ++i )
-  }//end code-block to see if we need to refresh stack
-  
+
+  for( int i = 0; i < 3; ++i )
+  {
+    disp_det_names[i] = gammaDetectorsForDisplayedSamples( spectypes[i] );
+    specTypeInForgrndMenu = (specTypeInForgrndMenu && (disp_det_names[i].size() <= 1));
+
+    if( !disp_det_names[i].empty() )
+      nFilesWithCalInfo += 1;
+  }//for( int i = 0; i < 3; ++i )
+
+  // The menus and stacks are created just once for each wide/tall layout (#initWidgets nulls the
+  //  pointers on a layout change); after that we only diff their contents against the currently
+  //  displayed spectra, updating the CalDisplay widgets in-place, and creating/deleting only the
+  //  widgets we need to.  This avoids the jitter, and losing the users cursor/focus, that
+  //  re-creating everything on each calibration edit used to cause.
+  if( !m_specTypeMenu )
+    createCalDisplayWidgets();
+
+  assert( m_specTypeMenu && m_specTypeMenuStack && m_calInfoDisplayStack );
+
   //Dont show spectype menu (the vertical "For.", "Back", "Sec." menu), if we dont need to
   const bool hideSpecType = ( specTypeInForgrndMenu
                              || (nFilesWithCalInfo < 2)
                              || ( (!specfiles[1] || (specfiles[0]==specfiles[1]))
                                  && (!specfiles[2] || (specfiles[0]==specfiles[2]))) );
-  
-  if( !m_specTypeMenu || (m_specTypeMenu->isHidden() != hideSpecType) )
-  {
-    //cout << "needStackRefresh: m_specTypeMenu->isHidden() != hideSpecType" << endl;
-    needStackRefresh = true;
-  }
-  
-  //cout << "needStackRefresh=" << needStackRefresh << endl;
-  
-  // TODO: instead of the above logic to catch when we need to refresh (\e.g., create all new)
-  //       widgets, should combine it with the logic to create new widgets, but only delte or create
-  
-  if( needStackRefresh )
-  {
-    for( int i = 0; i < 3; ++i )
-    {
-      if( m_detectorMenu[i] )
-      {
-        for( WMenuItem *item : m_detectorMenu[i]->items() )
-        {
-          /// \TODO: the item text isnt necassarily the detector name - when specTypeInForgrndMenu
-          ///        is true, this breaks down - need to fix this
-          const string detname = item->text().toUTF8();
-          auto display = dynamic_cast<EnergyCalImp::CalDisplay *>( item->contents() );
-          if( display )
-            set_fit_for_cbs[{spectypes[i],detname}] = display->fitForCoefficents();
-          else
-            cerr << "Unexpected widget type as a sub-menu!" << endl;
-        }//for( loop over menu types )
-        
-        if( m_detectorMenu[i]->currentItem() )
-          prevdet[i] = m_detectorMenu[i]->currentItem()->text().toUTF8();
-        delete m_detectorMenu[i];
-      }
-      m_detectorMenu[i] = nullptr;
-    }//for( int i = 0; i < 3; ++i )
-    
-    delete m_specTypeMenuStack;
-    delete m_specTypeMenu;
-    m_specTypeMenuStack = nullptr;
-    m_specTypeMenu = nullptr;
-    
-    WAnimation animation(Wt::WAnimation::Fade, Wt::WAnimation::Linear, 200);
-    
-    m_specTypeMenuStack = new WStackedWidget();
-    m_specTypeMenuStack->addStyleClass( "CalSpecStack" );
-    m_specTypeMenuStack->setTransitionAnimation( animation );
-    
-    auto callayout = dynamic_cast<WGridLayout *>( m_calColumn->layout() );
-    assert( callayout );
-    
-    m_specTypeMenu = new WMenu( m_specTypeMenuStack );
-    m_specTypeMenu->addStyleClass( "CalSpecMenu" );
-    m_specTypeMenu->itemSelected().connect( this, &EnergyCalTool::specTypeToDisplayForChanged );
-    m_detColLayout->addWidget( m_specTypeMenu, 1, 0 );  
-    m_detColLayout->addWidget( m_specTypeMenuStack, 2, 0 );
-    
-    if( m_calInfoDisplayStack )
-      delete m_calInfoDisplayStack;
-    m_calInfoDisplayStack = new WStackedWidget();
-    m_calInfoDisplayStack->addStyleClass( "ToolTabTitledColumnContent CalStack" );
-    m_calInfoDisplayStack->setTransitionAnimation( animation );
-    callayout->addWidget( m_calInfoDisplayStack, 1, 1 );
-    
-    /// \TODO: only create these menus when actually needed, so we wont need to
-    for( int i = 0; i < 3; ++i )
-    {
-      if( !specfiles[i] )
-      {
-        //Add a dummy entry into the menu or else the 'm_specTypeMenu->itemAt(i)' call below will
-        //  segfault or not necassarily give the wanted answer.
-        WContainerWidget *detMenuDiv = new WContainerWidget();
-        WMenuItem *item = m_specTypeMenu->addItem( "", detMenuDiv );
-        item->setHidden( true );
-        continue;
-      }
-      
-      WContainerWidget *detMenuDiv = new WContainerWidget();  //this holds the WMenu for this SpecFile
-      detMenuDiv->addStyleClass( "DetMenuDiv" );
-      
-      WMenuItem *item = m_specTypeMenu->addItem( WString::tr(spec_type_labels[i]), detMenuDiv, WMenuItem::LoadPolicy::PreLoading );
-      //Fix issue, for Wt 3.3.4 at least, if user doesnt click exactly on the <a> element
-      item->clicked().connect( boost::bind(&WMenuItem::select, item) );
-      
-      m_detectorMenu[i] = new WMenu( m_calInfoDisplayStack, detMenuDiv );
-      m_detectorMenu[i]->addStyleClass( "VerticalNavMenu HeavyNavMenu DetCalMenu" );
-      
-      m_detectorMenu[i]->itemSelected().connect( this, &EnergyCalTool::updateFitButtonStatus );
-    }//for( int i = 0; i < 3; ++i )
-  }//if( needStackRefresh )
 
-#if( !IMP_CALp_BTN_NEAR_COEFS )
-  updateCALpButtonsStatus();
-#endif
-  
-#if( IMP_COEF_FIT_BTN_NEAR_COEFS )
-  const bool canFitCeofs = canDoEnergyFit();
-#endif
-  
-  if( !specfiles[0] )
-  {
-    setShowNoCalInfo( true );
-#if( IMP_COEF_FIT_BTN_NEAR_COEFS )
-    for( EnergyCalImp::CalDisplay *disp : calDisplays() )
-      disp->setFitButtonEnabled( false );
-#else
-    m_fitCalBtn->disable();
-#endif
-    return;
-  }
-  
-  if( previousSpecInd < 0 ||  previousSpecInd > 2
-     || (previousSpecInd == 1 && !specfiles[1])
-     || (previousSpecInd == 2 && !specfiles[2])  )
-  {
-    previousSpecInd = 0;
-  }
-  
-  
-  bool selectedDetToShowCalFor = false;
+  // Figure out the CalDisplay entries each detector menu should end up with.  For each detector
+  //  we use the energy calibration of the first displayed sample that has gamma data.  If there
+  //  is no foreground, all the menus should become empty.
   bool hasFRFCal = false, hasPolyCal = false, hasLowerChanCal = false;
-  
-  
-  for( int i = 0; i < 3; ++i )
-  {
-    if( !specfiles[i] )
-      continue;
-    
-    Wt::WMenu *detMenu = m_detectorMenu[(specTypeInForgrndMenu ? 0 : i)];
-    if( !detMenu )
-      continue;
-    
-    WMenuItem *specItem = m_specTypeMenu->itemAt(i);
-    assert( specItem );
-    
-    const SpecUtils::SpectrumType type = spectypes[i];
-    shared_ptr<const SpecMeas> meas = specfiles[i];
-    assert( meas );
-    
-    const set<int> &samples = m_interspec->displayedSamples(type);
-    const set<string> &detectors = disp_det_names[i];
-    
-    specdetnames[i] = detectors;
-    
-    if( detectors.empty() )
-    {
-      if( m_specTypeMenu->currentIndex() == i )
-        m_specTypeMenu->select(0);
-      specItem->setHidden( true );
-      continue;
-    }
-    
 
-    assert( specItem );
-    specItem->setHidden( false );
-    
-    for( const string &detname : detectors )
+  vector<CalDisplayEntryInfo> wanted_entries[3];  //indexed by detector menu number
+  set<string> specdetnames[3]; //Just the names of gamma detectors with at least 5 channels
+
+  for( int i = 0; specfiles[0] && (i < 3); ++i )
+  {
+    if( !specfiles[i] || disp_det_names[i].empty() )
+      continue;
+
+    specdetnames[i] = disp_det_names[i];
+
+    const SpecUtils::SpectrumType type = spectypes[i];
+    const set<int> &samples = m_interspec->displayedSamples(type);
+    const int menu_index = (specTypeInForgrndMenu ? 0 : i);
+
+    for( const string &detname : disp_det_names[i] )
     {
       for( const int sample : samples )
       {
-        auto m = meas->measurement( sample, detname );
+        const shared_ptr<const SpecUtils::Measurement> m = specfiles[i]->measurement( sample, detname );
         if( !m || (m->num_gamma_channels() <= 4) )
           continue;
-        
-        shared_ptr<const SpecUtils::EnergyCalibration> energycal = m->energy_calibration();
-        
-        WString displayname = WString::fromUTF8( detname );
-        
-        if( specTypeInForgrndMenu )
-        {
-          /// \TODO: when specTypeInForgrndMenu is true, we may not match detector name because
-          ///        we are getting the menu item text above and assuming the detector name.
-          ///        should fix this.
-          displayname = WString::tr(spec_type_labels_vert[i]);
-        }//if( specTypeInForgrndMenu )
-        
-        WMenuItem *item = nullptr;
-        if( !needStackRefresh )
-        {
-          for( int j = 0; !item && (j < detMenu->count()); ++j )
-          {
-            auto jitem = detMenu->itemAt(j);
-            if( jitem && (jitem->text() == WString(displayname)) )
-              item = jitem;
-          }
-        }//if( !needStackRefresh )
-        
-        if( item )
-        {
-          WWidget *ww = item->contents();
-          EnergyCalImp::CalDisplay *calcontent = dynamic_cast<EnergyCalImp::CalDisplay *>(ww);
-          assert( calcontent );
-          if( calcontent )
-            calcontent->updateToGui( energycal );
-          else
-            item = nullptr;
-        }//if( item )
-        
-        if( !item )
-        {
-          auto calcontent = new EnergyCalImp::CalDisplay( this, type, detname, isWide );
-          item = detMenu->addItem( displayname, calcontent, WMenuItem::LoadPolicy::PreLoading );
-          //Fix issue, for Wt 3.3.4 at least, if user doesnt click exactly on the <a> element
-          item->clicked().connect( boost::bind(&WMenuItem::select, item) );
-          
-#if( IMP_COEF_FIT_BTN_NEAR_COEFS )
-          calcontent->setFitButtonEnabled( canFitCeofs );
-          calcontent->doFitCoeffs().connect( this, &EnergyCalTool::fitCoefficients );
-#endif
-          
-          calcontent->updateToGui( energycal );
-          
-          const auto fitfor_iter = set_fit_for_cbs.find( {type,displayname.toUTF8()} );
-          if( fitfor_iter != end(set_fit_for_cbs) )
-            calcontent->setFitFor( fitfor_iter->second );
-          
-          if( (displayname == prevdet[i]) && (i == previousSpecInd) )
-          {
-            m_specTypeMenu->select( previousSpecInd );
-            detMenu->select( item );
-            selectedDetToShowCalFor = true;
-          }
-        }//if( !item )
-        
+
+        const shared_ptr<const SpecUtils::EnergyCalibration> energycal = m->energy_calibration();
+
+        CalDisplayEntryInfo info;
+        info.type = type;
+        info.detname = detname;
+        info.label = specTypeInForgrndMenu ? WString::tr(spec_type_labels_vert[i])
+                                           : WString::fromUTF8(detname);
+        info.cal = energycal;
+        wanted_entries[menu_index].push_back( std::move(info) );
+
         if( energycal )
         {
           switch( energycal->type() )
@@ -4888,33 +3978,244 @@ void EnergyCalTool::doRefreshFromFiles()
             case SpecUtils::EnergyCalType::UnspecifiedUsingDefaultPolynomial:
               hasPolyCal = true;
               break;
-              
+
             case SpecUtils::EnergyCalType::FullRangeFraction:
               hasFRFCal = true;
               break;
-              
+
             case SpecUtils::EnergyCalType::LowerChannelEdge:
               hasLowerChanCal = true;
               break;
-            
+
             case SpecUtils::EnergyCalType::InvalidEquationType:
               break;
           }//switch( energycal->type() )
         }//if( energycal )
-      
+
         break;
-      }
-    }//for( const string &detname : detectors )
+      }//for( const int sample : samples )
+    }//for( const string &detname : disp_det_names[i] )
   }//for( int i = 0; i < 3; ++i )
-  
-  if( needStackRefresh && !selectedDetToShowCalFor && m_detectorMenu[0] && m_detectorMenu[0]->count() )
+
+  // Remember which CalDisplay is currently showing, so we can re-show it (or its re-created
+  //  equivalent) after the update.
+  bool haveCurrent = false;
+  SpecUtils::SpectrumType current_type = SpecUtils::SpectrumType::Foreground;
+  string current_det;
+
+  {//begin code-block to get the currently showing CalDisplay
+    auto current = dynamic_cast<EnergyCalImp::CalDisplay *>( m_calInfoDisplayStack->currentWidget() );
+    if( current )
+    {
+      haveCurrent = true;
+      current_type = current->spectrumType();
+      current_det = current->detectorName();
+    }else if( m_haveRelayoutSelection )
+    {
+      // The displays were just re-created for a layout change; re-select what was selected before
+      haveCurrent = true;
+      current_type = m_relayoutSelectionType;
+      current_det = m_relayoutSelectionDet;
+    }
+    
+    m_haveRelayoutSelection = false;
+  }//end code-block to get the currently showing CalDisplay
+
+  // We want to preserve which "Fit" check boxes are set for any CalDisplay we delete, but will
+  //  then re-create in another menu (i.e., when `specTypeInForgrndMenu` flipped because the
+  //  displayed files/detectors changed).
+  map< pair<SpecUtils::SpectrumType,string>, set<size_t> > set_fit_for_cbs;
+
+  // First pass: remove the CalDisplays that are no longer wanted in their menu.
+  //  Note: Wt4's WMenu::removeItem() pulls the (Eager) contents back out of the shared contents
+  //  stack and into the item, then hands us the owning unique_ptr for the item - so dropping that
+  //  unique_ptr destroys both the WMenuItem and its CalDisplay.  Deleting either explicitly is a
+  //  double-free.
+  for( int menu_index = 0; menu_index < 3; ++menu_index )
   {
-    m_specTypeMenu->select( 0 );
-    m_detectorMenu[0]->select( 0 );
-  }
-  
+    WMenu * const detMenu = m_detectorMenu[menu_index];
+    assert( detMenu );
+    if( !detMenu )
+      continue;
+
+    for( int j = detMenu->count() - 1; j >= 0; --j )
+    {
+      WMenuItem * const item = detMenu->itemAt(j);
+      auto display = item ? dynamic_cast<EnergyCalImp::CalDisplay *>( item->contents() ) : nullptr;
+      assert( display );
+      if( !display )
+        continue;
+
+      const pair<SpecUtils::SpectrumType,string> key{ display->spectrumType(), display->detectorName() };
+
+      bool iswanted = false;
+      for( size_t k = 0; !iswanted && (k < wanted_entries[menu_index].size()); ++k )
+      {
+        const CalDisplayEntryInfo &info = wanted_entries[menu_index][k];
+        iswanted = ((info.type == key.first) && (info.detname == key.second));
+      }
+
+      if( iswanted )
+        continue;
+
+      for( int other = 0; other < 3; ++other )
+      {
+        for( const CalDisplayEntryInfo &info : wanted_entries[other] )
+        {
+          if( (other != menu_index) && (info.type == key.first) && (info.detname == key.second) )
+            set_fit_for_cbs[key] = display->fitForCoefficents();
+        }
+      }//for( loop over the other menus )
+
+      const std::unique_ptr<WMenuItem> doomed = detMenu->removeItem( item );
+    }//for( loop backwards over the menus items )
+  }//for( int menu_index = 0; menu_index < 3; ++menu_index )
+
+  // Second pass: update the surviving CalDisplays in-place, and create the missing ones.
+  for( int menu_index = 0; menu_index < 3; ++menu_index )
+  {
+    WMenu * const detMenu = m_detectorMenu[menu_index];
+    if( !detMenu )
+      continue;
+
+    const vector<CalDisplayEntryInfo> &wanted = wanted_entries[menu_index];
+
+    for( size_t j = 0; j < wanted.size(); ++j )
+    {
+      const CalDisplayEntryInfo &info = wanted[j];
+
+      WMenuItem *item = nullptr;
+      for( int k = 0; !item && (k < detMenu->count()); ++k )
+      {
+        WMenuItem * const kitem = detMenu->itemAt(k);
+        auto display = kitem ? dynamic_cast<EnergyCalImp::CalDisplay *>( kitem->contents() ) : nullptr;
+        if( display && (display->spectrumType() == info.type)
+            && (display->detectorName() == info.detname) )
+          item = kitem;
+      }//for( look for an existing menu item for this entry )
+
+      if( item )
+      {
+        auto display = dynamic_cast<EnergyCalImp::CalDisplay *>( item->contents() );
+        assert( display );
+
+        if( item->text() != info.label )
+          item->setText( info.label );
+
+        if( display )
+          display->updateToGui( info.cal );
+      }else
+      {
+        auto displayOwned = std::make_unique<EnergyCalImp::CalDisplay>( this, info.type, info.detname, isWide );
+        auto display = displayOwned.get();
+        item = detMenu->insertItem( static_cast<int>(j), info.label, std::move(displayOwned),
+                                    ContentLoading::Eager );
+        //Fix issue, for Wt 3.3.4 at least, if user doesnt click exactly on the <a> element
+        item->clicked().connect( item, [item](){ item->select(); } );
+
+#if( IMP_COEF_FIT_BTN_NEAR_COEFS )
+        display->doFitCoeffs().connect( this, &EnergyCalTool::fitCoefficients );
+#endif
+
+        display->updateToGui( info.cal );
+
+        const auto fitfor_iter = set_fit_for_cbs.find( {info.type, info.detname} );
+        if( fitfor_iter != end(set_fit_for_cbs) )
+          display->setFitFor( fitfor_iter->second );
+      }//if( item ) / else
+    }//for( size_t j = 0; j < wanted.size(); ++j )
+
+#if( PERFORM_DEVELOPER_CHECKS )
+    // Check the menu ended up with exactly the wanted entries, in the wanted order (the relative
+    //  order of surviving entries always matches, since both old and new orderings derive from
+    //  the same sorted detector name sets).
+    assert( detMenu->count() == static_cast<int>(wanted.size()) );
+    for( int j = 0; j < detMenu->count(); ++j )
+    {
+      auto display = dynamic_cast<EnergyCalImp::CalDisplay *>( detMenu->itemAt(j)->contents() );
+      assert( display );
+      assert( !display || (display->spectrumType() == wanted[j].type) );
+      assert( !display || (display->detectorName() == wanted[j].detname) );
+    }
+#endif
+  }//for( int menu_index = 0; menu_index < 3; ++menu_index )
+
+#if( !IMP_CALp_BTN_NEAR_COEFS )
+  updateCALpButtonsStatus();
+#endif
+
+  if( !specfiles[0] )
+  {
+    setShowNoCalInfo( true );
+#if( IMP_COEF_FIT_BTN_NEAR_COEFS )
+    for( EnergyCalImp::CalDisplay *disp : calDisplays() )
+      disp->setFitStatus( false, WString() );  //silent - the whole cal column is hidden anyway
+#else
+    m_fitCalBtn->disable();
+#endif
+    return;
+  }//if( !specfiles[0] )
+
+  // Update which spectrum type ("For.", "Back", "Sec.") menu items are showing
+  for( int i = 0; i < 3; ++i )
+  {
+    WMenuItem * const specItem = m_specTypeMenu->itemAt(i);
+    assert( specItem );
+    if( specItem )
+      specItem->setHidden( disp_det_names[i].empty() );
+  }//for( int i = 0; i < 3; ++i )
+
+  // Re-select the previously showing CalDisplay (or its re-created equivalent), or else fallback
+  //  to the first available display.  We re-select even if the same item still looks current,
+  //  since this also re-syncs the (shared) contents stack (e.g., adding the first item to a menu
+  //  switches the stack to that widget).
+  int select_menu_index = -1;
+  WMenuItem *select_item = nullptr;
+
+  for( int i = 0; haveCurrent && !select_item && (i < 3); ++i )
+  {
+    WMenu * const detMenu = m_detectorMenu[i];
+    for( int j = 0; detMenu && !select_item && (j < detMenu->count()); ++j )
+    {
+      WMenuItem * const item = detMenu->itemAt(j);
+      auto display = item ? dynamic_cast<EnergyCalImp::CalDisplay *>( item->contents() ) : nullptr;
+      if( display && (display->spectrumType() == current_type)
+          && (display->detectorName() == current_det) )
+      {
+        select_menu_index = i;
+        select_item = item;
+      }
+    }//for( loop over the menus items )
+  }//for( loop over detector menus, looking for the previously showing display )
+
+  for( int i = 0; !select_item && (i < 3); ++i )
+  {
+    if( m_detectorMenu[i] && m_detectorMenu[i]->count() )
+    {
+      select_menu_index = i;
+      select_item = m_detectorMenu[i]->itemAt(0);
+    }
+  }//for( fallback to the first available display )
+
+  if( select_item )
+  {
+    assert( (select_menu_index >= 0) && (select_menu_index < 3) );
+    m_specTypeMenu->select( select_menu_index );
+    m_detectorMenu[select_menu_index]->select( m_detectorMenu[select_menu_index]->indexOf(select_item) );
+
+#if( PERFORM_DEVELOPER_CHECKS )
+    assert( m_calInfoDisplayStack->currentWidget() == select_item->contents() );
+#endif
+  }//if( select_item )
+
   setShowNoCalInfo( !nFilesWithCalInfo );
   m_specTypeMenu->setHidden( hideSpecType );
+  
+  // Show only the "Apply Changes To" rows that are applicable; the hidden rows are also set to
+  //  their no-op values, so when a row re-appears it shows what was actually being applied.
+  //  (#apply_to_scope interprets a non-applicable row as a no-op regardless of its state.)
+  const std::array<bool,NumApplyToCbIndex> applicable
+                                        = applicable_apply_to_rows( currentApplyToDisplayState() );
   
   bool anyApplyToCbShown = false;
   for( ApplyToCbIndex index = static_cast<ApplyToCbIndex>(0);
@@ -4926,142 +4227,70 @@ void EnergyCalTool::doRefreshFromFiles()
     assert( cbparent );
     assert( dynamic_cast<WContainerWidget *>(cbparent) );
     
-    bool hideRow = false;
+    const bool hideRow = !applicable[index];
+    
     switch( index )
     {
       case ApplyToCbIndex::ApplyToForeground:
-        hideRow = (!specfiles[0] || (!specfiles[1] && !specfiles[2]));
-        break;
-        
-      case ApplyToCbIndex::ApplyToBackground:
-        // We'll ignore case where foreground and background is same {SpecFile, Samples, Detectors}
-        hideRow = !specfiles[1];
-        break;
-        
-      case ApplyToCbIndex::ApplyToSecondary:
-        // We'll ignore case where secondary and background is same {SpecFile, Samples, Detectors}
-        hideRow = !specfiles[2];
+      case ApplyToCbIndex::ApplyToAllDetectors:
+      case ApplyToCbIndex::ApplyToAllSamples:
+        if( hideRow )
+          cb->setChecked( true );
         break;
         
       case ApplyToCbIndex::ApplyToDisplayedDetectors:
-      {
-        bool displayingAll = true;
-        for( int i = 0; displayingAll && (i < 3); ++i )
-        {
-          const auto meas = specfiles[i];
-          if( !meas )
-            continue;
-          
-          const auto type = spectypes[i];
-          const vector<string> displayed = m_interspec->detectorsToDisplay( type );
-          for( const auto &name : meas->gamma_detector_names() )
-          {
-            if( std::find( begin(displayed), end(displayed), name ) == end(displayed) )
-              displayingAll = false;
-          }//for( const auto &name : meas->gamma_detector_names() )
-        }//for( loop over the types of spectrum files )
-        
-        hideRow = displayingAll;
-        if( displayingAll )
-          cb->setChecked( false );
-        
-        break;
-      }//case ApplyToCbIndex::ApplyToDisplayedDetectors:
-        
-      case ApplyToCbIndex::ApplyToAllDetectors:
-      {
-        static_assert( ApplyToCbIndex::ApplyToDisplayedDetectors
-                       < ApplyToCbIndex::ApplyToAllDetectors, "" );
-        
-        const WCheckBox *dispDetsCb = m_applyToCbs[ApplyToCbIndex::ApplyToDisplayedDetectors];
-        assert( dispDetsCb->parent() );
-        
-        const bool dispDetsHid = dispDetsCb->parent()->isHidden();
-        
-        hideRow = dispDetsHid;
-        if( dispDetsHid )
-          cb->setChecked( true );
-        
-        if( dispDetsCb->isChecked() )
-          cb->setChecked( false );
-        
-        break;
-      }//case ApplyToAllDetectors:
-        
+      case ApplyToCbIndex::ApplyToSelectedDetOnly:
       case ApplyToCbIndex::ApplyToDisplayedSamples:
-      {
-        // We want to check that for each displayed unique SpecMeas we are displaying all samples.
-        /// \TODO: avoid allocating all the set<int>'s below, and then the looping threw every value
-        ///        Can probably easily use a hyristic to avoid most of the time, or change how
-        ///        things are tracked to avoid probably all the time (at the cost of adding
-        ///        complexity to the code)
-        map<shared_ptr<const SpecMeas>,set<int>> undisplayed;
-        for( int i = 0; i < 3; ++i )
-        {
-          const auto meas = specfiles[i];
-          if( !meas )
-            continue;
-          
-          if( !undisplayed.count(meas) )
-            undisplayed[meas] = meas->sample_numbers();
-          
-          set<int> &undispsamples = undisplayed[meas];
-          for( const int sample : m_interspec->displayedSamples(spectypes[i]) )
-            undispsamples.erase( sample );
-        }//for( loop over the types of spectrum files )
-        
-        bool displayingAll = true;
-        for( const auto &p : undisplayed )
-          displayingAll = (displayingAll && p.second.empty());
-        
-        hideRow = displayingAll;
-        if( displayingAll )
+        if( hideRow )
           cb->setChecked( false );
-        
         break;
-      }//case ApplyToDisplayedSamples:
         
-      case ApplyToCbIndex::ApplyToAllSamples:
-      {
-        static_assert( ApplyToCbIndex::ApplyToDisplayedSamples
-                         < ApplyToCbIndex::ApplyToAllSamples, "" );
-        
-        const WCheckBox *dispSamplesCb = m_applyToCbs[ApplyToCbIndex::ApplyToDisplayedSamples];
-        assert( dispSamplesCb->parent() );
-        const bool dispSamplesHid = dispSamplesCb->parent()->isHidden();
-        
-        hideRow = dispSamplesHid;
-        if( dispSamplesHid )
-          cb->setChecked( true );
-        
-        if( dispSamplesCb->isChecked() )
-          cb->setChecked( false );
-        
+      case ApplyToCbIndex::ApplyToBackground:
+      case ApplyToCbIndex::ApplyToSecondary:
+        // We'll ignore case where background/secondary is same {SpecFile, Samples, Detectors} as
+        //  the foreground; we also leave their state alone so a newly loaded background keeps the
+        //  users choice.
         break;
-      }//case ApplyToCbIndex::ApplyToAllSamples:
-        
         
       case ApplyToCbIndex::NumApplyToCbIndex:
         assert( 0 );
         break;
     }//switch( index )
     
-    cbparent->setHidden( hideRow );
+    // Keep the Displayed/All checkbox pairs mutually exclusive
+    static_assert( ApplyToCbIndex::ApplyToDisplayedDetectors < ApplyToCbIndex::ApplyToAllDetectors, "" );
+    static_assert( ApplyToCbIndex::ApplyToDisplayedSamples < ApplyToCbIndex::ApplyToAllSamples, "" );
+    if( (index == ApplyToCbIndex::ApplyToAllDetectors)
+        && m_applyToCbs[ApplyToCbIndex::ApplyToDisplayedDetectors]->isChecked() )
+      cb->setChecked( false );
+    if( (index == ApplyToCbIndex::ApplyToAllSamples)
+        && m_applyToCbs[ApplyToCbIndex::ApplyToDisplayedSamples]->isChecked() )
+      cb->setChecked( false );
+    
+    if( cbparent->isHidden() != hideRow )
+      cbparent->setHidden( hideRow );
     
     if( !hideRow )
       anyApplyToCbShown = true;
   }//for( loop over ApplyToCbIndex )
   
+  // With "Indep. Dets." checked, the Displayed/All Detectors choice doesnt apply
+  const bool selectedDetOnly = m_applyToCbs[ApplyToCbIndex::ApplyToSelectedDetOnly]->isChecked();
+  for( const ApplyToCbIndex index : {ApplyToDisplayedDetectors, ApplyToAllDetectors} )
+  {
+    if( m_applyToCbs[index]->isDisabled() != selectedDetOnly )
+      m_applyToCbs[index]->setDisabled( selectedDetOnly );
+  }
+  
   m_applyToColumn->setHidden( !anyApplyToCbShown );
   
-  bool hideDetCol = true;
-  if( specfiles[0] && specdetnames[0].size() > 1 )
-    hideDetCol = false;
-  if( specfiles[1] && (specfiles[0] != specfiles[1]) )
-    hideDetCol = false;
-  if( specfiles[2] && (specfiles[0] != specfiles[2]) )
-    hideDetCol = false;
-  
+  // Show the detector/spectrum-type selector whenever there is more than one CalDisplay to pick
+  //  from - multiple detectors, multiple files, or the same file displayed as multiple spectrum
+  //  types (whose displayed samples, and hence calibrations, can differ)
+  const size_t total_cal_displays = wanted_entries[0].size() + wanted_entries[1].size()
+                                    + wanted_entries[2].size();
+  const bool hideDetCol = (total_cal_displays < 2);
+
   m_detColumn->setHidden( hideDetCol );
   
   for( MoreActionsIndex index = MoreActionsIndex(0);
@@ -5112,7 +4341,25 @@ void EnergyCalTool::doRefreshFromFiles()
         aparent->setHidden( nRecordsWithPeaks < 2 );
         break;
       }//case MoreActionsIndex::MultipleFilesCal:
-        
+
+      case MoreActionsIndex::GainMatch:
+      {
+        // Show when the foreground has multiple gamma detectors, or when at least two
+        //  distinct files are being displayed (i.e., there is something to match).
+        bool show = specfiles[0] && (gammaDetectorsForDisplayedSamples(SpecUtils::SpectrumType::Foreground).size() > 1);
+        if( !show && specfiles[0] )
+          show = (specfiles[1] && (specfiles[1] != specfiles[0]))
+                 || (specfiles[2] && (specfiles[2] != specfiles[0]) && (specfiles[2] != specfiles[1]));
+        aparent->setHidden( !show );
+        break;
+      }//case MoreActionsIndex::GainMatch:
+
+      case MoreActionsIndex::GuessGain:
+        // Useful whenever a foreground is loaded - not only for cal-less files, since a file
+        //  may also carry a *wrong* calibration.
+        aparent->setHidden( !specfiles[0] );
+        break;
+
       case MoreActionsIndex::NumMoreActionsIndex:
         break;
     }//switch( index )
@@ -5121,8 +4368,6 @@ void EnergyCalTool::doRefreshFromFiles()
   // Update the "Fit Coeffs" button to be enabled/disabled
   updateFitButtonStatus();
   
-  //const int currentwidget = m_detectorMenu[0]->contentsStack()->currentIndex();
-  //cout << "currentwidget=" << currentwidget << endl;
 }//void doRefreshFromFiles()
 
 
@@ -5133,11 +4378,11 @@ void EnergyCalTool::moreActionBtnClicked( const MoreActionsIndex index )
 
   if( m_addActionWindow )
   {
-    AuxWindow::deleteAuxWindow( m_addActionWindow );
-    m_addActionWindow = nullptr;
+    AuxWindow::deleteAuxWindow( m_addActionWindow.get() );
+    assert( !m_addActionWindow );   //observing_ptr auto-clears
   }
   
-  m_addActionWindow = new EnergyCalAddActionsWindow( index, measToChange, this );
+  m_addActionWindow = AuxWindow::make<EnergyCalAddActionsWindow>( index, measToChange, this );
   m_addActionWindow->finished().connect( this, &EnergyCalTool::cancelMoreActionWindow );
   
   UndoRedoManager *undoManager = m_interspec->undoRedoManager();
@@ -5166,19 +4411,26 @@ void EnergyCalTool::cancelMoreActionWindow()
 {
   if( m_addActionWindow )
   {
-    AuxWindow::deleteAuxWindow( m_addActionWindow );
-    m_addActionWindow = nullptr;
+    AuxWindow::deleteAuxWindow( m_addActionWindow.get() );
+    assert( !m_addActionWindow );   //observing_ptr auto-clears
   }
 }//void cancelMoreActionWindow()
 
 
+void EnergyCalTool::closeStaleMoreActionWindow()
+{
+  if( m_addActionWindow && m_addActionWindow->usesApplyToSnapshot() )
+    cancelMoreActionWindow();
+}//void closeStaleMoreActionWindow()
+
+
 void EnergyCalTool::render( Wt::WFlags<Wt::RenderFlag> flags)
 {
-  //flags.testFlag(RenderFlag::RenderFull) will only be true on initial rending of widget, and
+  //flags.test(RenderFlag::RenderFull) will only be true on initial rending of widget, and
   //  after that only the RenderFlag::RenderUpdate flag will be set
   
-  if( flags.testFlag(Wt::RenderFlag::RenderFull)
-      || m_renderFlags.testFlag(EnergyCalToolRenderFlags::FullGuiUpdate) )
+  if( flags.test(Wt::RenderFlag::Full)
+      || m_renderFlags.test(EnergyCalToolRenderFlags::FullGuiUpdate) )
   {
     doRefreshFromFiles();
     m_renderFlags.clear( EnergyCalToolRenderFlags::FullGuiUpdate );
@@ -5191,7 +4443,7 @@ void EnergyCalTool::render( Wt::WFlags<Wt::RenderFlag> flags)
 void EnergyCalTool::applyToCbChanged( const EnergyCalTool::ApplyToCbIndex index )
 {
   // We only get here if the user checked/unchecked a checkbox, or in a undo/redo step.
-  assert( index >= 0 && index <= EnergyCalTool::NumApplyToCbIndex );
+  assert( index >= 0 && index < EnergyCalTool::NumApplyToCbIndex );
   WCheckBox *cb = m_applyToCbs[index];
   const bool isChecked = cb->isChecked();
   
@@ -5226,6 +4478,12 @@ void EnergyCalTool::applyToCbChanged( const EnergyCalTool::ApplyToCbIndex index 
       m_applyToCbs[EnergyCalTool::ApplyToDisplayedDetectors]->setChecked( !isChecked );
       break;
       
+    case EnergyCalTool::ApplyToSelectedDetOnly:
+      // The Displayed/All Detectors choice doesnt apply while only changing the selected detector
+      m_applyToCbs[EnergyCalTool::ApplyToDisplayedDetectors]->setDisabled( isChecked );
+      m_applyToCbs[EnergyCalTool::ApplyToAllDetectors]->setDisabled( isChecked );
+      break;
+      
     case EnergyCalTool::ApplyToDisplayedSamples:
       m_applyToCbs[EnergyCalTool::ApplyToAllSamples]->setChecked( !isChecked );
       break;
@@ -5237,6 +4495,8 @@ void EnergyCalTool::applyToCbChanged( const EnergyCalTool::ApplyToCbIndex index 
     case EnergyCalTool::NumApplyToCbIndex:
       break;
   }//switch( index )
+  
+  closeStaleMoreActionWindow();
   
   UndoRedoManager *undoManager = m_interspec->undoRedoManager();
   if( !undoManager || undoManager->isInUndoOrRedo() )

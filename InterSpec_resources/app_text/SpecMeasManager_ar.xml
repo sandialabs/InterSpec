@@ -49,20 +49,12 @@
   </message>
   <message id="smm-unsupported-document">يبدو أن هذا الملف ملف وثيقة، وغير مدعوم من InterSpec.</message>
   <message id="smm-invalid-peak-csv">الملف المرفوع بدا وكأنه ملف Peak CSV، لكنه كان غير صالح.</message>
-  <message id="smm-file-is-drf">
-    <p style="white-space: nowrap;">
-      يبدو أن هذا الملف دالة استجابة كاشف.
-    </p>
-    <p style="text-align: left; white-space: nowrap;">
-      الاسم: {1}
-    </p>
-   <p>هل تريد استخدام DRF هذا؟</p>
-  </message>
   <message id="smm-saved-drf-conf">
     تم حفظ '{1}' للاستخدام لاحقًا، وسيكون متاحًا في
     جزء "<em>الكفاءة النسبية</em>" من أداة "<em>اختيار دالة استجابة الكاشف</em>".
   </message>
   <message id="smm-err-saving-drf">خطأ في حفظ ملف DRF للاستخدام لاحقًا.</message>
+  <message id="smm-file-is-drf">يبدو أن هذا الملف دالة استجابة كاشف.</message>
   <message id="smm-file-is-multi-drf">هذا الملف يحتوي على دوال استجابة كاشف متعددة.</message>
 
   <!-- Text for dialog that appears when user drag-n-drop a .CALp file onto InterSpec -->
@@ -124,17 +116,10 @@
   <message id="smm-err-load-iso-by-nuc">خطأ في تحميل ملف تكوين XML <em>النظائر حسب النواة</em>: {1}</message>
   <message id="smm-err-load-xml-iso-by-nuc">خطأ في تحليل XML التكوين: {1}{2}</message>
   <message id="smm-err-iso-by-nuc-window-title">ملف تكوين XML <em>النظائر حسب النواة</em> غير صالح.</message>
-  <message id="smm-ecc-curve">DRF منحنى معايرة كفاءة ISOCS</message>
-  <message id="smm-ecc-how-to-interpret">كيفية التفسير</message>
-  <message id="smm-ecc-far-field">DRF المجال البعيد</message>
-  <message id="smm-ecc-fix-geom-total-act">هندسة ثابتة - النشاط الإجمالي</message>
-  <message id="smm-ecc-fix-geom-act-cm2">هندسة ثابتة - النشاط لكل سم2</message>
-  <message id="smm-ecc-fix-geom-act-m2">هندسة ثابتة - النشاط لكل م2</message>
-  <message id="smm-ecc-fix-geom-act-gram">هندسة ثابتة - النشاط لكل جرام</message>
-  <message id="smm-ecc-det-diam">قطر الكاشف</message>
-  <message id="smm-ecc-dist">المسافة</message>
-  <message id="smm-ecc-use-drf">استخدام DRF</message>
-  <message id="smm-ecc-error">خطأ في إنشاء DRF من ECC: {1}</message>
+
+  <!-- Text for dialog when user drag-n-drop an ANGLE .outx file onto app -->
+
+  <!-- Text for dialog when user drag-n-drop an efficiency CSV file onto app -->
 
   <!-- Text for dialog when user drag-n-drop the Activity/Shielding fit file onto app -->
   <message id="smm-act-shield-xml">XML النشاط/التدريع</message>
@@ -241,7 +226,6 @@
     استخدم <b>مدير الملفات</b> لتغيير هذا.
   </message>
 
-
   <!-- The visual components of the Spectrum Measurement Manager GUI -->
   <message id="smm-selected-spec-label">الطيف المختار: </message>
   <message id="smm-disp-as-btn">عرض كـ</message>
@@ -254,7 +238,6 @@
   <message id="smm-export-btn">تصدير...</message>
   <message id="smm-unload-btn">إلغاء تحميل</message>
   <message id="smm-unassign-label">إلغاء تخصيص: </message>
-
 
   <message id="smm-prev-states-window-title">الحالات المخزنة مسبقًا</message>
   <message id="smm-err-prev-state-unexpected">مشكلة غير متوقعة في عرض الحالات المحفوظة المتاحة: {1}</message>
@@ -314,9 +297,7 @@
   <message id="musd-err-decoding-url">خطأ في فك تشفير URL: {1}</message>
   <message id="musd-received-urls-list">تم استلام urls {1} من {2}.<p>في انتظار المزيد من URLS/رموز QR</p></message>
 
-
   <message id="uid-qr-code-pic">صورة رمز QR</message>
-  <message id="uid-no-qr-found">لم يتم العثور على رموز QR ⓘ</message>
   <message id="uid-no-qr-found-title">لم يتم العثور على رمز QR</message>
   <message id="uid-no-qr-content">
     <p>
@@ -377,4 +358,15 @@
   <message id="sfm-col-n-dets">ع-كاشفات</message>
   <message id="sfm-col-loaded">محمل</message>
   <message id="sfm-col-file-rid">RID ملف</message>
+  <message id="sfm-col-title">العنوان</message>
+  <message id="sfm-col-gam-cps">معدل غاما</message>
+  <message id="sfm-col-neut-cps">معدل النيوترون</message>
+  <message id="sfm-col-src-type">نوع الطيف</message>
+  <message id="sfm-col-n-channels">القنوات</message>
+  <message id="sfm-col-instrument">الجهاز</message>
+  <message id="sfm-col-serial-num">الرقم التسلسلي</message>
+  <message id="sfm-col-location">الموقع</message>
+  <message id="smm-tt-columns-menu">اختر الأعمدة التي يعرضها الجدول.</message>
+  <message id="smm-undo-rename-file">إعادة تسمية ملف الطيف</message>
+  <message id="smm-undo-set-title">تعيين عنوان الطيف</message>
 </messages>

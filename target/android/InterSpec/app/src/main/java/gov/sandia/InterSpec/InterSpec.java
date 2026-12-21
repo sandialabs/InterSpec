@@ -24,11 +24,19 @@
 package gov.sandia.InterSpec;
 
 import android.app.Activity;
+import android.content.res.AssetFileDescriptor;
 import android.content.res.AssetManager;
 import android.content.res.Configuration;
+import android.os.Build;
 import android.os.Bundle;
 
+import androidx.core.graphics.Insets;
+import androidx.core.view.ViewCompat;
+import androidx.core.view.WindowCompat;
+import androidx.core.view.WindowInsetsCompat;
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.core.view.OnApplyWindowInsetsListener;
+import androidx.core.view.WindowInsetsControllerCompat;
 
 import android.webkit.*;
 import android.net.*;
@@ -37,11 +45,13 @@ import android.util.*;
 import android.view.View;
 import android.graphics.Rect;
 import android.view.ViewTreeObserver;
+import android.os.Message;
 import android.os.ParcelFileDescriptor;
 
 import java.io.BufferedInputStream;
 import java.io.OutputStream;
 import java.util.ArrayList;
+import java.util.List;
 import java.util.Scanner;
 import java.io.FileInputStream;
 import java.io.File;
@@ -51,21 +61,32 @@ import java.io.FileOutputStream;
 
 import android.database.Cursor;
 import android.provider.OpenableColumns;
+import android.util.Base64;
 import android.widget.Toast;
 
 import java.io.InputStream;
-import java.util.Random;
+import java.security.SecureRandom;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.zip.ZipEntry;
 import java.util.zip.ZipInputStream;
 
 
+/** Native -> Java callback invoked when the C++ side has written a download
+ * to a temporary file and we should now show the system Save As dialog. */
 interface CallbackFromNativeInterface {
-  public void callback();
+  void callback( String tempFilePath, String displayName );
 }
 
 public class InterSpec extends AppCompatActivity
 {
-  private int httpPort = 0;
+  // The Wt server is a process-level singleton -- it binds a TCP port once and stays up for
+  // the lifetime of the process, surviving Activity recreations.  Keeping httpPort static is
+  // what lets onCreate run on a recreated Activity without trying to start a second server
+  // (which would either fail to bind, or succeed and silently leak the old one).
+  private static int sHttpPort = 0;
+  private static final Object sServerLock = new Object();
+
   private String interspecID = "";
   private View mDecorView;
   /** File upload callback for platform versions prior to Android 5.0 */
@@ -77,19 +98,20 @@ public class InterSpec extends AppCompatActivity
 
   private final static int SAVE_AS_CODE = 9821341;
 
-  // We're keeping \c mUrlToDownload around for the moment, in hopes we can undo the Android specific
-  //  hack for downloading files
-  private String mUrlToDownload;
+  // When the C++ side finishes writing a download to a temporary file it calls back via JNI;
+  // we then launch the system Save As intent and stash the temp file location here until the
+  // user picks a destination in onActivityResult.  Initialized to "" so .isEmpty() never NPEs.
+  private String mTempFileToSave = "";
+  private String mTempFileDisplayName = "";
 
-  // Using hacked saving to temporary file in Android, instead of via network download of file.
-  //   These next two variables keep track of the temporary  file made by the c++ we will need to
-  //   copy over to where the user selects.
-  private String mTempFileToSave;
-  private String mTempFileDisplayName;
-
-  private boolean mOrientationJustChanged = false;
   private ViewTreeObserver.OnGlobalLayoutListener mLayoutListener;
   private WebView webview;
+
+  // Single-threaded background executor for file I/O that would otherwise ANR on the UI
+  // thread: copying picked URIs into the app cache (potentially tens of MB), and writing
+  // export bytes back out to the user-chosen save URI.  Serialized so two concurrent
+  // exports don't race on the same destination fd.
+  private final ExecutorService mIoExecutor = Executors.newSingleThreadExecutor();
 
   /** Define a class whose member functions we can call from JavaScript. */
   class CallbackFromJavaScriptInterface {
@@ -165,6 +187,35 @@ public class InterSpec extends AppCompatActivity
       return true;
     }
 
+    /** Intercept target='_blank' / window.open() navigations so we can route Wt download links
+     *  through the native save path.  Wt sets target='_blank' on its WLink-as-anchor downloads,
+     *  which would otherwise produce a do-nothing onCreateWindow with no URL exposed.  Trick:
+     *  create a throwaway WebView, attach a WebViewClient whose shouldOverrideUrlLoading captures
+     *  the URL, and hand the new view back to the framework so the load actually starts.  We
+     *  then route that captured URL through nativeDownloadUrl() and abort the load. */
+    @Override
+    public boolean onCreateWindow( WebView view, boolean isDialog, boolean isUserGesture, Message resultMsg )
+    {
+      Log.d("onCreateWindow", "Intercepting target=_blank navigation");
+
+      final WebView captureView = new WebView( view.getContext() );
+      captureView.setWebViewClient( new WebViewClient() {
+        @Override
+        public boolean shouldOverrideUrlLoading( WebView v, String url )
+        {
+          Log.d("onCreateWindow", "captured url=" + url);
+          handlePossibleDownloadUrl( url );
+          v.destroy();
+          return true;
+        }
+      } );
+
+      final WebView.WebViewTransport transport = (WebView.WebViewTransport) resultMsg.obj;
+      transport.setWebView( captureView );
+      resultMsg.sendToTarget();
+      return true;
+    }
+
     @Override
     public boolean onConsoleMessage (ConsoleMessage consoleMessage)
     {
@@ -174,13 +225,36 @@ public class InterSpec extends AppCompatActivity
   }//public final class WtWebChromeClient extends WebChromeClient 
 
 
-  public static void saveFileFromTempLocation( String location, String displayName )
+  /** Route a URL captured from the WebView (target=_blank or DownloadListener) through the
+   *  native download-to-save path.  Only localhost URLs are treated as downloads; anything else
+   *  is logged and ignored.  External links could be opened in the system browser in a future
+   *  enhancement (compare the wxWidgets target). */
+  private void handlePossibleDownloadUrl( String url )
   {
-    // This function can probably get deleted See TRY_TO_CALL_JAVA_FROM_CPP in android.cpp for notes
-    Log.d("fromCpp", "Being called from C++ location=" + location + ", diaplyName=" + displayName );
+    if( url == null || url.isEmpty() )
+      return;
+
+    final Uri u;
+    try {
+      u = Uri.parse( url );
+    } catch( Exception e ) {
+      Log.w("download", "Could not parse url='" + url + "': " + e);
+      return;
+    }
+
+    final String host = (u != null) ? u.getHost() : null;
+    if( "127.0.0.1".equals(host) || "localhost".equals(host) )
+    {
+      Log.d("download", "Routing localhost url through native save: " + url);
+      nativeDownloadUrl( url );
+    }
+    else
+    {
+      Log.w("download", "Ignoring non-localhost download url='" + url + "' (host='" + host + "')");
+    }
   }
 
-  public String getDisplayFileName( Uri result ) 
+  public String getDisplayFileName( Uri result )
   {
     String name = null;
     Cursor cursor = InterSpec.this.getContentResolver().query(result, null, null, null, null, null);
@@ -197,285 +271,234 @@ public class InterSpec extends AppCompatActivity
     return name;
   }//public String getDisplayFileName( Uri result ) 
 
-  public String copyUriToTmpDir( Uri result, final String displayName ) 
+  /** Copies a content:// URI into the app's cache directory and returns the on-disk path.
+   *  IO-heavy and must be called from a worker thread (use mIoExecutor); throws on UI thread
+   *  for large files. */
+  private String copyUriToTmpDir( Uri result, final String displayName )
   {
-	  String outputname = null;
-  	try
-  	{
-      Log.d("copyUriToTmpDir", "About to open ParcelFileDescriptor" );
-      ParcelFileDescriptor parcelFD = InterSpec.this.getContentResolver().openFileDescriptor(result, "r");
-      Log.d("copyUriToTmpDir", "Got ParcelFileDescriptor" );
-
-      File tmpDir = getCacheDir();
-      File outputFile = File.createTempFile("spectrum", ".tmp", tmpDir);
-      outputFile.deleteOnExit();
-
-      InputStream input = new FileInputStream( parcelFD.getFileDescriptor() );
-      FileOutputStream output = new FileOutputStream( outputFile );
-
-      byte[] buffer = new byte[1024];
-      int length;
-      while((length = input.read(buffer)) > 0)
+    try
+    {
+      Log.d("copyUriToTmpDir", "About to open ParcelFileDescriptor for " + result );
+      final ParcelFileDescriptor parcelFD = getContentResolver().openFileDescriptor(result, "r");
+      if( parcelFD == null )
       {
-        output.write(buffer, 0, length);
+        Log.w("copyUriToTmpDir", "openFileDescriptor returned null for " + result);
+        return null;
       }
 
-      output.flush();
-      input.close();
-      output.close();
+      final File tmpDir = getCacheDir();
+      // A package is recognized by its extension (its manifest supplies its name), so keep that.
+      final boolean isPackage = (displayName != null)
+                       && displayName.toLowerCase(java.util.Locale.ROOT).endsWith(".ispkg");
+      final File outputFile = File.createTempFile("spectrum", (isPackage ? ".ispkg" : ".tmp"), tmpDir);
+      outputFile.deleteOnExit();
 
-      outputname = outputFile.getAbsolutePath();
+      try( InputStream input = new FileInputStream( parcelFD.getFileDescriptor() );
+           FileOutputStream output = new FileOutputStream( outputFile ) )
+      {
+        final byte[] buffer = new byte[64 * 1024];
+        int length;
+        while( (length = input.read(buffer)) > 0 )
+          output.write(buffer, 0, length);
+        output.flush();
+      }
+      finally
+      {
+        parcelFD.close();
+      }
 
-      Log.d("copyUriToTmpDir", "Done copying file to temp file" );
-    }catch( java.io.IOException e )
-	  {
-        Context context = getApplicationContext();
-        Toast.makeText(context, "Error copying file into InterSpec.", Toast.LENGTH_SHORT).show();
-      Log.d("copyUriToTmpDir", "IOException copying file" );
-	    return null;
-	  }catch( java.lang.NullPointerException e )  //possibly thrown by the parcelFD.getFileDescriptor() line
+      Log.d("copyUriToTmpDir", "Done copying " + result + " -> " + outputFile.getAbsolutePath() );
+      return outputFile.getAbsolutePath();
+    }
+    catch( IOException e )
     {
-      Context context = getApplicationContext();
-      Toast.makeText(context, "Error (2) copying file into InterSpec.", Toast.LENGTH_SHORT).show();
-      Log.d("copyUriToTmpDir", "NullPointerException" );
+      Log.w("copyUriToTmpDir", "IOException copying " + result, e);
+      runOnUiThread( new Runnable() { public void run() {
+        Toast.makeText(getApplicationContext(), "Error copying file into InterSpec.", Toast.LENGTH_SHORT).show();
+      } } );
       return null;
     }
-	
-    return outputname;
-  }//public void copyUriToTmpDir( Uri result ) 
-  
-  public void openFileInInterSpec( Uri result )
+    catch( NullPointerException e )
+    {
+      Log.w("copyUriToTmpDir", "NPE copying " + result, e);
+      runOnUiThread( new Runnable() { public void run() {
+        Toast.makeText(getApplicationContext(), "Error (2) copying file into InterSpec.", Toast.LENGTH_SHORT).show();
+      } } );
+      return null;
+    }
+  }
+
+  /** Dispatches the URI copy + InterSpec open onto the IO executor.  Safe to call from the
+   *  UI thread; large spectrum files (tens of MB) won't ANR. */
+  public void openFileInInterSpec( final Uri result )
   {
-    Log.d("openFileInInterSpec", "Got URI and interspecID='" + interspecID + "', httpPort=" + httpPort );
+    Log.d("openFileInInterSpec", "Got URI and interspecID='" + interspecID + "', httpPort=" + sHttpPort );
 
     if( result == null )
       return;
 
-
-
-    String scheme = result.getScheme().toLowerCase();
-    if( scheme.contentEquals("interspec") || scheme.contentEquals("raddata") )
+    final String scheme = (result.getScheme() != null) ? result.getScheme().toLowerCase() : "";
+    if( "interspec".equals(scheme) || "raddata".equals(scheme) )
     {
-      Log.d("openFileInInterSpec", "Got scheme of " + scheme + ", url: " + result.toString()  );
+      Log.d("openFileInInterSpec", "Scheme=" + scheme + ", url=" + result );
       openAppUrl( interspecID, result.toString() );
       return;
     }
 
-    String displayName = getDisplayFileName( result );
-    Log.d("openFileInInterSpec", "displayName=" + displayName );
+    mIoExecutor.execute( new Runnable() { public void run() {
+      String displayName = getDisplayFileName( result );
+      if( displayName == null )
+        displayName = "unnamedfile";
 
-    if( displayName == null )
-      displayName = "unamedfile";
-    String pathname = copyUriToTmpDir( result, displayName );
-		
-    if( pathname != null )
-    {
-      //now we should tell InterSpec to open pathname.
-      //  The only problem is we dont know if it should be foreground, secondary, or background
-		  
-	  Log.d("openFileInInterSpec", "Will send the following to InterSpec: " + pathname);
-      int status = openFile( interspecID, pathname );
+      final String pathname = copyUriToTmpDir( result, displayName );
+      if( pathname == null )
+        return;
 
+      Log.d("openFileInInterSpec", "Will send to InterSpec: " + pathname);
+      final int status = openFile( interspecID, pathname );
       if( status <= 0 )
-      {
-        Log.d("onActivityResult", "Failed to open file with status: " + status );
-      }
-
-      Log.d("onActivityResult", "Open file status: " + pathname);
-
-      // We could delete the file here..., but since copyUriToTmpDir() has marked the file to
-      //  be cleaned up at app exit anyway, we wont bother.
-	}//if( pathname != null )
-  }//public void openFileInInterSpec( Uri result )
+        Log.w("openFileInInterSpec", "openFile failed with status=" + status + " for " + pathname);
+      // The temp file is deleteOnExit-marked, so no explicit cleanup here.
+    } } );
+  }
 
   @Override
   protected void onActivityResult( int requestCode, int resultCode, Intent intent )
   {
     super.onActivityResult(requestCode, resultCode, intent);
 
-    if( (requestCode == SAVE_AS_CODE) ){
-      // Using hacked saving to temporary file in Android, instead of via network download of file.
-
-      if( resultCode != Activity.RESULT_OK ) {
-        if( !mTempFileToSave.isEmpty() ){
-          File file = new File( mTempFileToSave );
-          if( file.delete() )
-            Log.d("DD run", "Deleted temporary file: " + mTempFileToSave );
-          else
-            Log.d("DD run", "Failed to delete temporary file: " + mTempFileToSave );
-        }// if( we have a temporary file we need to cleanup )
-        return;
-      }//if( user decided to not save file )
-
-      final Uri uri = intent.getData();
-
-       // Downloading the link via the DownloadManager, or the below manual connection always fails;
-       //  we get zero bytes.
-       //  I'm guessing the failure is due to Wt's session management; I would think this would be
-       //  either using cookies, or the session-id; however, the session-id is already in the
-       //  download URL, and we are setting the cookie - so I really dont know why it isnt working.
-       //  I basically gave up and am hacking in having the c++ copy files to temporary files, and
-       //  then copying those to the URI the user selects.
-
-      /*
-       // This is code I would *think* should work to copy the data from a download URL; leaving in
-       //  for future investigations.
-       // Using hacked saving to temporary file in Android, instead of via network download of file.
-       WebView webview = (WebView)findViewById(R.id.webview);
-       final String appUrl = webview.getUrl();
-       final String url = mUrlToDownload;
-       String cookie = CookieManager.getInstance().getCookie(url);
-       String userAgent = webview.getSettings().getUserAgentString();
-
-      ExecutorService myExecutor = Executors.newCachedThreadPool();
-      myExecutor.execute(() -> {
-        Log.d("DD run", "Will download: " + url + " to " + uri.getPath() );
-
-        Context context = getApplicationContext();
-        try
-        {
-          OutputStream output = context.getContentResolver().openOutputStream(uri);
-
-          HttpURLConnection con = (HttpURLConnection) new URL(url).openConnection();
-          con.setRequestMethod("GET");
-          con.addRequestProperty("Cookie", cookie );
-          con.addRequestProperty("User-Agent", userAgent );
-          BufferedReader in = new BufferedReader(new InputStreamReader(con.getInputStream()));
-
-          //All of this is crap - I cant figure out how to download a local url - its amazing
-          //  Next step is to really start thinking terribly and differently.
-
-          // Diff buffer types...I to keep things happy; I dont know.
-          byte dataBuffer[] = new byte[8*1024];
-          char charBuffer[] = new char[8*1024];
-
-          int bytesRead, totalBytes = 0;
-
-          while ((bytesRead = in.read(charBuffer, 0, 8*1024)) != -1) {
-            for( int i = 0; i < bytesRead; ++i )
-              dataBuffer[i] = (byte)charBuffer[i];
-            output.write(dataBuffer, 0, bytesRead);
-            totalBytes += bytesRead;
-          }
-
-          output.flush();
-          output.close();
-          Log.d("DD run", "Done writing from URL: " + url + " - " + totalBytes + " total bytes." );
-
-          //String filename = uri.getLastPathSegment();
-          //Log.d("DD run", "Will make: " + filename + " visible to user." );
-
-          //Make it so user can actually see the file in the Downloads folder
-          //DownloadManager downloadManager=(DownloadManager)getSystemService(DOWNLOAD_SERVICE);
-          //downloadManager.addCompletedDownload( uri.getPath(), "Spectrum File", true, "application/octet-stream", filename, totalBytes, true);
-
-        } catch (IOException e) {
-          Toast.makeText(context, "Error writing output file", Toast.LENGTH_SHORT).show();
-        }
-      });
-*/
-
-      // Using hacked saving to temporary file in Android, instead of via network download of file.
-      Log.d("DD run", "Got location: " + mTempFileToSave + " and displayName:" + mTempFileDisplayName );
-
-      Context context = getApplicationContext();
-
-      if( mTempFileToSave.isEmpty() )
-      {
-        Toast.makeText(context, "No output file to copy to destination - sorry!", Toast.LENGTH_SHORT).show();
-        return;
-      }
-
-      try
-      {
-        // Copy file to URI, then delete temp file
-        Log.d("DD run", "About to open URI to save to" );
-        OutputStream output = context.getContentResolver().openOutputStream(uri);
-        Log.d("DD run", "Opened URI to save to; about to open temp file - " + mTempFileToSave );
-        FileInputStream is = new FileInputStream(mTempFileToSave);
-        Log.d("DD run", "Opened temp file " + mTempFileToSave );
-        byte[] buffer = new byte[1024];
-        int length, totalBytes = 0;
-        while ((length = is.read(buffer)) > 0) {
-          output.write(buffer, 0, length);
-          totalBytes += length;
-        }
-        Log.d("DD run", "Done writing temp file." );
-
-        output.flush();
-        output.close();
-        is.close();
-
-        Log.d("DD run", "Done writing: " + mTempFileToSave + " - " + totalBytes + " total bytes - to dest" );
-
-        // Right now the file wont show up in the Downloads app; we would have to call
-        //  downloadManager.addCompletedDownload(...) below, but we dont actually have the filename
-        //  or path, and it appears nigh impossible to get this from the URI (i.e., the URI may
-        //  not even point to a file on the filesystem), so I guess we just wont notify the
-        //  download manager (and the DownloadManager only takes in "file" URIs).
-        //DownloadManager downloadManager=(DownloadManager)getSystemService(DOWNLOAD_SERVICE);
-        //downloadManager.addCompletedDownload( uri.getPath(), "Spectrum File", true, "application/octet-stream", mTempFileDisplayName, totalBytes, true);
-
-        Toast.makeText(context, "Done writing file.", Toast.LENGTH_SHORT).show();
-      } catch (IOException e) {
-        Toast.makeText(context, "Error writing output file.", Toast.LENGTH_SHORT).show();
-      }
-
-      if( !mTempFileToSave.isEmpty() )
-      {
-        File file = new File( mTempFileToSave );
-        if (file.delete()) {
-          Log.d("DD run", "Deleted temporary file: " + mTempFileToSave );
-        }
-        else {
-          Log.d("DD run", "Failed to delete temporary file: " + mTempFileToSave );
-        }
-      }//if( !mTempFileToSave.isEmpty() )
-
-      mTempFileDisplayName = "";
+    if( requestCode == SAVE_AS_CODE )
+    {
+      final String tempPath = mTempFileToSave;
       mTempFileToSave = "";
+      mTempFileDisplayName = "";
+
+      if( resultCode != Activity.RESULT_OK )
+      {
+        // User cancelled.  Clean up the temp file C++ wrote for them.
+        if( !tempPath.isEmpty() )
+        {
+          final File file = new File( tempPath );
+          Log.d("SAVE_AS", "User cancelled; deleted temp=" + file.delete() + " path=" + tempPath );
+        }
+        return;
+      }
+
+      if( tempPath.isEmpty() )
+      {
+        Toast.makeText( getApplicationContext(),
+                        "No output file to copy to destination - sorry!",
+                        Toast.LENGTH_SHORT ).show();
+        return;
+      }
+
+      final Uri destUri = intent.getData();
+      if( destUri == null )
+      {
+        Log.w("SAVE_AS", "RESULT_OK but intent.getData() was null");
+        return;
+      }
+
+      // Copy temp -> user-chosen URI on the IO executor; toast back from the UI thread.
+      // Large spectrum/N42 exports can be tens of MB so doing this synchronously on the UI
+      // thread would ANR.
+      mIoExecutor.execute( new Runnable() { public void run() {
+        final Context context = getApplicationContext();
+        long totalBytes = 0;
+        boolean ok = false;
+
+        try( OutputStream output = context.getContentResolver().openOutputStream(destUri);
+             FileInputStream is = new FileInputStream(tempPath) )
+        {
+          if( output == null )
+            throw new IOException("openOutputStream returned null for " + destUri);
+
+          final byte[] buffer = new byte[64 * 1024];
+          int length;
+          while( (length = is.read(buffer)) > 0 )
+          {
+            output.write(buffer, 0, length);
+            totalBytes += length;
+          }
+          output.flush();
+          ok = true;
+          Log.d("SAVE_AS", "Wrote " + totalBytes + " bytes from " + tempPath + " -> " + destUri);
+        }
+        catch( IOException e )
+        {
+          Log.w("SAVE_AS", "Failed writing " + destUri, e);
+        }
+        finally
+        {
+          final File tmp = new File(tempPath);
+          if( !tmp.delete() )
+            Log.w("SAVE_AS", "Failed to delete temp file " + tempPath );
+        }
+
+        final boolean success = ok;
+        runOnUiThread( new Runnable() { public void run() {
+          Toast.makeText( context,
+                          success ? "Done writing file." : "Error writing output file.",
+                          Toast.LENGTH_SHORT ).show();
+        } } );
+      } } );
 
       return;
     }//if( this is result of save as dialog )
 
-    if (requestCode == FILECHOOSER_RESULTCODE) {
-      if (null != mUploadMessage) {
-        Log.d("onActivityRe", "null != mUploadMessage");
-
-        Uri result = intent == null || resultCode != RESULT_OK ? null : intent.getData();
-
-        openFileInInterSpec(result);
-
-        mUploadMessage.onReceiveValue(result);
+    if( requestCode == FILECHOOSER_RESULTCODE )
+    {
+      // The single-URI callback (pre-API 21) wants exactly one Uri.
+      if( mUploadMessage != null )
+      {
+        final Uri result = (intent == null || resultCode != RESULT_OK) ? null : intent.getData();
+        Log.d("onActivityRe", "single-upload result=" + result);
+        openFileInInterSpec( result );
+        mUploadMessage.onReceiveValue( result );
         mUploadMessage = null;
-      } else if (mUploadMessageMult != null) {
-        Log.d("onActivityRe", "mUploadMessageMult != null");
-
-        Uri[] dataUris;
-        if (intent != null) {
-          try {
-            dataUris = new Uri[]{Uri.parse(intent.getDataString())};
-          } catch (Exception e) {
-            Log.d("onActivityRes", "Failed to parse dataUris");
-            dataUris = null;
-          }
-
-          Log.d("onActivityRes", "dataUris.length=" + dataUris.length);
-          for (int i = 0; i < dataUris.length; i++) {
-            openFileInInterSpec(dataUris[i]);
-          }
-
-          mUploadMessageMult.onReceiveValue(dataUris);
-        } else {
-          mUploadMessageMult.onReceiveValue(null);
-        }//if( intent != null )
-
-
-        mUploadMessageMult = null;
-      } else {
-        Log.d("onActivityRe", "Neither upload messages were non - null - unexpected!");
       }
-    }//if( pathname != null )
+      // The multi-URI callback (API 21+) accepts any number of Uris.  Multi-select picks come
+      // back in intent.getClipData(); a single-file pick comes back in intent.getData().  The
+      // original code only ever looked at getData(), so even when the user selected three
+      // files in the system picker, only the first one made it through.
+      else if( mUploadMessageMult != null )
+      {
+        Uri[] dataUris = null;
+        if( intent != null && resultCode == RESULT_OK )
+        {
+          final List<Uri> uris = new ArrayList<>();
+          final ClipData clip = intent.getClipData();
+          if( clip != null )
+          {
+            for( int i = 0; i < clip.getItemCount(); i++ )
+            {
+              final Uri u = clip.getItemAt(i).getUri();
+              if( u != null )
+                uris.add(u);
+            }
+          }
+          else if( intent.getData() != null )
+          {
+            uris.add( intent.getData() );
+          }
+          if( !uris.isEmpty() )
+            dataUris = uris.toArray(new Uri[0]);
+        }
+
+        Log.d("onActivityRe", "multi-upload count=" + (dataUris == null ? 0 : dataUris.length));
+        if( dataUris != null )
+        {
+          for( Uri u : dataUris )
+            openFileInInterSpec(u);
+        }
+        mUploadMessageMult.onReceiveValue( dataUris );
+        mUploadMessageMult = null;
+      }
+      else
+      {
+        Log.w("onActivityRe", "FILECHOOSER_RESULTCODE with neither upload callback set");
+      }
+    }//if( requestCode == FILECHOOSER_RESULTCODE )
 
     if (requestCode == OPEN_FILE_CODE) {
       Log.d("onActivityRe", "Picked file based on starting from JS");
@@ -489,13 +512,19 @@ public class InterSpec extends AppCompatActivity
   @Override
   public void onConfigurationChanged(Configuration newConfig) {
     super.onConfigurationChanged(newConfig);
-
-    mOrientationJustChanged = true; // Set a flag
+    // The configChanges= attribute in AndroidManifest.xml lists everything we want to handle
+    // without recreating the Activity; the WebView itself responds to layout changes via
+    // the OnGlobalLayoutListener registered in onStart, so there's nothing to do here.
   }
 
   @Override
   public void onCreate( Bundle savedInstanceState )
   {
+    // super.onCreate must run before anything else so AppCompatActivity wires up properly;
+    // if any conditional below threw before we called super, the framework would raise
+    // SuperNotCalledException and the app would crash on every config change.
+    super.onCreate(savedInstanceState);
+
     Log.d("onCreate", "Starting");
 
     Intent intent = getIntent();
@@ -508,74 +537,102 @@ public class InterSpec extends AppCompatActivity
     else
       Log.d("onCreate", "data: null" );
 
-    Random rn = new Random();
-    interspecID = "session" + Integer.toString(rn.nextInt(9999999));
+    // SecureRandom + 128 bits of entropy: the Wt server binds to 127.0.0.1, which on Android
+    // is shared between all installed apps, so any app on the device can poke at the port.
+    // The original java.util.Random + nextInt(9999999) gave ~10^7 guesses and a predictable
+    // time-based seed -- trivially brute-forceable.  Base64 URL-safe encoding stays inside
+    // the character set Wt's session-token validator accepts.
+    final SecureRandom secureRandom = new SecureRandom();
+    final byte[] tokenBytes = new byte[16];
+    secureRandom.nextBytes(tokenBytes);
+    interspecID = "session" + Base64.encodeToString(tokenBytes,
+                                                    Base64.URL_SAFE | Base64.NO_WRAP | Base64.NO_PADDING);
 
     addPrimarySessionToken( interspecID );
 
-    if( httpPort == 0 )
-    {
-      initNative();
+    // Re-register the JNI -> Java save-file callback on every onCreate so it captures *this*
+    // Activity instance.  On Activity recreation the old anonymous class instance closes over
+    // the previous (now destroyed) Activity and runOnUiThread / startActivityForResult on it
+    // are no-ops or crashes.  setFileSaveCallback replaces the previous global ref C++-side.
+    setFileSaveCallback( new CallbackFromNativeInterface() {
+      public void callback( final String tempFilePath, final String displayName ) {
+        Log.d("fileSaveCallback", "tempFilePath='" + tempFilePath + "', displayName='" + displayName + "'");
 
-      setFileSaveCallback( new CallbackFromNativeInterface() {
-        public void callback() {
-          // This function is called from the C++ `android_save_file_in_temp` function (which is
-          // called from the `android_download_workaround` function) - we will start the save
-          // process here - eventually it would be better to properly implement
-          // `shouldOverrideUrlLoading` below - but this is above my abilities in Java, atm.
-          Log.d("callback", "Being called-back when file is to be saved");
-
-          String[] spoolAndDisplay = mostRecentSaveLocation();
-          if( spoolAndDisplay.length == 0 )
-          {
-            Log.d("callback", "In callback from c++ android hack: no files avaleable.");
-            runOnUiThread(new Runnable() {
-              public void run() {
-                Toast.makeText(getApplicationContext(), "In callback from c++ android save-file hack: no files available - sorry this is an error.", Toast.LENGTH_SHORT).show();
-              }
-            });
-          }else
-          {
-            Log.d("callback", "In callback from c++ android hack: Files Avaiable!");
-
-            // We need to run the save-as dialog from a GUI thread
-            runOnUiThread(new Runnable() {
-              public void run() {
-                //Toast.makeText(getApplicationContext(), "In callback from c++ android hack: Files Avaiable!", Toast.LENGTH_SHORT).show();
-
-                String location = spoolAndDisplay[0];
-                String displayName = spoolAndDisplay[1];
-                mTempFileToSave = location;
-                mTempFileDisplayName = displayName;
-                Log.d("shouldOverrideUrlLoad", "Got location: " + location + " and displayName:" + displayName );
-
-                Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
-                intent.addCategory(Intent.CATEGORY_OPENABLE);
-                intent.setType("*/*"); //not needed, but maybe usefull
-                intent.putExtra(Intent.EXTRA_TITLE, displayName); //not needed, but maybe usefull
-                startActivityForResult(intent, SAVE_AS_CODE);
-              }
-            });
-          }
+        if( tempFilePath == null || tempFilePath.isEmpty() ) {
+          runOnUiThread(new Runnable() {
+            public void run() {
+              Toast.makeText( getApplicationContext(),
+                              "Internal error: native download produced no file.",
+                              Toast.LENGTH_SHORT ).show();
+            }
+          });
+          return;
         }
-      });
 
-      setTempDir( getCacheDir().getPath() );
+        runOnUiThread(new Runnable() {
+          public void run() {
+            mTempFileToSave = tempFilePath;
+            mTempFileDisplayName = (displayName != null) ? displayName : "download";
 
-      Log.i("onCreate", "Starting server");
-      super.onCreate(savedInstanceState);
-    
-      this.requestWindowFeature( android.view.Window.FEATURE_NO_TITLE ); //Android API <33
-      this.supportRequestWindowFeature( android.view.Window.FEATURE_NO_TITLE ); //API >= 33
+            Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+            intent.addCategory(Intent.CATEGORY_OPENABLE);
+            intent.setType("*/*");
+            intent.putExtra(Intent.EXTRA_TITLE, mTempFileDisplayName);
+            startActivityForResult(intent, SAVE_AS_CODE);
+          }
+        });
+      }
+    });
 
-      httpPort = startWt(this);
-    
+
+    // No-title / no-action-bar is set declaratively via Theme.AppCompat.DayNight.NoActionBar
+    // in res/values/styles.xml (AppTheme), so no programmatic requestWindowFeature is needed.
+
+    {
       setContentView(R.layout.main);
-        
+
+      // Android 15 (API 35) lays apps targeting SDK 35 out edge-to-edge, so our window spans the
+      // status bar and the gesture/navigation bar.  Nothing in the web UI accounts for those, so
+      // pad the content view by the system-bar and display-cutout insets to keep the WebView in
+      // the safe area.  We deliberately do not consume the insets - the soft-keyboard tracking in
+      // onGlobalLayout() still needs to see them.
+      ViewCompat.setOnApplyWindowInsetsListener( findViewById( android.R.id.content ),
+        new OnApplyWindowInsetsListener()
+        {
+          @Override
+          public WindowInsetsCompat onApplyWindowInsets( View v, WindowInsetsCompat windowInsets )
+          {
+            final Insets bars = windowInsets.getInsets( WindowInsetsCompat.Type.systemBars()
+                                                        | WindowInsetsCompat.Type.displayCutout() );
+            v.setPadding( bars.left, bars.top, bars.right, bars.bottom );
+            return windowInsets;
+          }//onApplyWindowInsets(...)
+        } );
+
+      // Now that the content is inset, the window background shows behind the system bars, so the
+      // bar icons need to contrast against it rather than against page content.  uiMode is not
+      // listed in configChanges=, so a day/night switch recreates the Activity and re-runs this.
+      final WindowInsetsControllerCompat barAppearance
+                 = WindowCompat.getInsetsController( getWindow(), getWindow().getDecorView() );
+      if( barAppearance != null )
+      {
+        final int uiMode = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK);
+        final boolean nightMode = (uiMode == Configuration.UI_MODE_NIGHT_YES);
+        barAppearance.setAppearanceLightStatusBars( !nightMode );
+        barAppearance.setAppearanceLightNavigationBars( !nightMode );
+      }
+
       webview = (WebView)findViewById(R.id.webview);
       WebSettings settings = webview.getSettings();
-      settings.setCacheMode(WebSettings.LOAD_NO_CACHE);
-      settings.setSupportMultipleWindows(false);
+      // LOAD_DEFAULT lets the WebView cache Wt's static assets (CSS, JS, fonts), which on a
+      // cold start is the difference between an instant render and a multi-second hourglass.
+      // Wt versions assets with their fingerprints so cache invalidation happens naturally.
+      settings.setCacheMode(WebSettings.LOAD_DEFAULT);
+      // Must be true so that target='_blank' navigations (which Wt sets on its download
+      // anchors) reach WebChromeClient.onCreateWindow, where we capture the URL and route it
+      // through nativeDownloadUrl().  If false, the WebView silently drops them.
+      settings.setSupportMultipleWindows(true);
+      settings.setJavaScriptCanOpenWindowsAutomatically(true);
       settings.setJavaScriptEnabled(true);
       //settings.setLoadWithOverviewMode(true);
       //settings.setUseWideViewPort(true);
@@ -596,75 +653,72 @@ public class InterSpec extends AppCompatActivity
       webview.addJavascriptInterface(jsInterface, "interspecJava");
 
       webview.setWebChromeClient( new WtWebChromeClient() );
-/*
-      // Using hacked saving to temporary file in Android, instead of via network download of file.
-      DownloadListener ourDownloadListner = new DownloadListener() {
+      // Belt-and-suspenders download intercept: if Wt ever serves a resource that hits the WebView's
+      // download manager directly (Content-Disposition: attachment on a same-window navigation),
+      // capture it here and route through the native save path.  The primary path for Wt downloads
+      // is target='_blank' anchors, which arrive via WebChromeClient.onCreateWindow above.
+      webview.setDownloadListener( new DownloadListener() {
         @Override
-        public void onDownloadStart(final String url, final String userAgent, String contentDisposition, String mimetype, long contentLength)
+        public void onDownloadStart( String url, String userAgent, String contentDisposition,
+                                     String mimetype, long contentLength )
         {
-          Log.d("onDownloadStart", "Entering onDownloadStart: url=" + url + ", Length: " + contentLength );
-          ... have user select location ... and get the data ...
-      };//new DownloadListener(){...}
+          Log.d("onDownloadStart", "url=" + url + ", length=" + contentLength
+                                   + ", contentDisposition='" + contentDisposition + "'");
+          handlePossibleDownloadUrl( url );
+        }
+      } );
 
-      webview.setDownloadListener( ourDownloadListner );
-*/
       webview.setFocusable(true);
       webview.setFocusableInTouchMode(true);
       webview.requestFocus(View.FOCUS_DOWN);
 
-      // TODO: I think see https://stackoverflow.com/questions/3926629/downloadlistener-not-working to get download listner working
       WebViewClient ourWebClient = new WebViewClient(){
-
-        // you tell the webclient you want to catch when a url is about to load
         @Override
-        public boolean shouldOverrideUrlLoading(WebView  view, String  url){
-          Log.d("shouldOverrideUrlLoad", "shouldOverrideUrlLoading: " + url + " - currntly bailing from this funciton." );
-
-          // Currently we will just return true that we should override the URL (when user clicks
-          //  on a link do save a file) - right now saving the actual file is done from the
-          //  callback given in `setFileSaveCallback`, but it would eventually be nice to download
-          //  and save the file in this function, so we dont need android-specific hacks everywhere
-          //  in the C++ where a user can download a file.
+        public boolean shouldOverrideUrlLoading( WebView view, String url )
+        {
+          // Wt is an all-Ajax framework: legitimate page state never arrives via a top-level
+          // navigation in our WebView -- only the initial webview.loadUrl() does that, and
+          // shouldOverrideUrlLoading is not consulted for it.  Any other URL load here is a
+          // Wt internal anchor or form submit that would replace the current page and
+          // re-trigger saved-state restoration (which can fire long-running fits, etc.).
+          // Returning true blocks that.  Downloads still work via onCreateWindow (target=_blank)
+          // and the DownloadListener.
+          Log.d("shouldOverrideUrlLoad", "blocking top-level nav to url=" + url);
           return true;
-
-          /*
-          // Using hacked saving to temporary file in Android, instead of via network download of file.
-          //  Once we use the callback (set via setFileSaveCallback) to trigger saving of file (after
-          //  some more testing), then this function of overriding URL
-          String[] spoolAndDisplay = mostRecentSaveLocation();
-          if( spoolAndDisplay.length == 0 )
-          {
-            Toast.makeText( getApplicationContext(), "Error writing output file - perhaps Android workaround for saving files isnt implemented in the C++ for this case.", Toast.LENGTH_SHORT).show();
-            return true;
-          }
-
-          String location = spoolAndDisplay[0];
-          String displayName = spoolAndDisplay[1];
-          mTempFileToSave = location;
-          mTempFileDisplayName = displayName;
-          Log.d("shouldOverrideUrlLoad", "Got location: " + location + " and displayName:" + displayName );
-
-          Intent intent = new Intent(Intent.ACTION_CREATE_DOCUMENT);
-          intent.addCategory(Intent.CATEGORY_OPENABLE);
-           */
-          //intent.setType("*/*"); //not needed, but maybe usefull
-          /*
-          intent.putExtra(Intent.EXTRA_TITLE, displayName); //not needed, but maybe usefull
-          mUrlToDownload = url;
-          startActivityForResult(intent, SAVE_AS_CODE);
-
-          // Using hacked saving to temporary file in Android, instead of via network download of file.
-          //view.loadUrl(url);
-          //view.setDownloadListener(ourDownloadListner);
-          //... let user select where to save ... and download file
-
-          return true;
-           */
         }
       };
       webview.setWebViewClient( ourWebClient );
 
 
+
+      // Starting the Wt server unpacks interspec-assets.zip (~6 s on a first run, or after an
+      // update) and binds the HTTP port.  Doing that on the main thread produced an "Input
+      // dispatching timed out" ANR on first launch, so it runs on mIoExecutor.  Everything below
+      // depends on the port -- the intent handling calls into native code, and the WebView needs
+      // the URL -- so it all lives in this task; only loadUrl() is posted back to the UI thread.
+      // Query this on the UI thread, before we hand off to the executor.
+      final int webViewVersion = webViewChromeVersion( this );
+      Log.i("onCreate", "System WebView reports Chrome version " + webViewVersion);
+
+      mIoExecutor.execute( new Runnable(){ public void run(){
+
+      // Start the Wt server exactly once per process.  sHttpPort survives Activity recreation
+      // (config change, theme switch, etc.) so we don't try to bind a new port -- which would
+      // fail if the previous instance's port is still held, or worse, succeed and leak it.
+      synchronized( sServerLock )
+      {
+        if( sHttpPort == 0 )
+        {
+          Log.i("onCreate", "First-time server start");
+          initNative();
+          setTempDir( getCacheDir().getPath() );
+          sHttpPort = startWt( InterSpec.this );
+        }
+        else
+        {
+          Log.i("onCreate", "Server already running on port " + sHttpPort);
+        }
+      }
 
       if( Intent.ACTION_VIEW.equals(action)
               || Intent.ACTION_EDIT.equals(action)
@@ -715,17 +769,39 @@ public class InterSpec extends AppCompatActivity
 
       else if( Intent.ACTION_SEND_MULTIPLE.equals(action) && type != null )
       {
-        Log.d("onCreate", "ACTION_SEND_MULTIPLE"); // Need to handle multiple files here
+        Log.d("onCreate", "ACTION_SEND_MULTIPLE");
+        final ArrayList<Uri> fileUris = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
+        if( fileUris != null )
+        {
+          for( Uri u : fileUris )
+            openFileInInterSpec(u);
+        }
       }else
       {
         Log.d("onCreate", "Another Action: " + action );
       }
 
-      Log.d("onCreate", "Will load 'http://127.0.0.1:" + httpPort + "/?apptoken=" + interspecID + "'");
-      webview.loadUrl("http://127.0.0.1:" + httpPort + "/?apptoken=" + interspecID );
+      Log.d("onCreate", "Will load 'http://127.0.0.1:" + sHttpPort + "/?apptoken=" + interspecID + "'");
+      runOnUiThread( new Runnable(){ public void run(){
+        if( isFinishing() || isDestroyed() )
+          return;
+
+        if( (webViewVersion > 0) && (webViewVersion < MIN_WEBVIEW_CHROME_VERSION) )
+        {
+          Log.w("onCreate", "System WebView is Chrome " + webViewVersion + ", need at least "
+                            + MIN_WEBVIEW_CHROME_VERSION + " - showing upgrade notice instead.");
+          webview.loadDataWithBaseURL( null, unsupportedWebViewHtml(webViewVersion),
+                                       "text/html", "utf-8", null );
+          return;
+        }
+
+        webview.loadUrl("http://127.0.0.1:" + sHttpPort + "/?apptoken=" + interspecID );
+      }} );
+
+      }} );  // mIoExecutor.execute( ... ) -- deferred server start
 
       // WebView.setWebContentsDebuggingEnabled(true);
-    }//if( httpPort == 0 )
+    }
 
     Log.d("onCreate", "done starting server ish");
 
@@ -735,112 +811,201 @@ public class InterSpec extends AppCompatActivity
 
     mLayoutListener = new ViewTreeObserver.OnGlobalLayoutListener() {
 
-      /// When the soft-keyboard shows, we'll query the position of the input element
-      /// asynchronously using JavaScript, so when we get a result, we will store it
-      /// in this next variable, then request a layout, and then move things when
-      /// that translate the WebView when that happens (it looks like we can only translate
-      /// the WebView after a layout cycle completes).
-      private double mInputYFromJS = 0.0;
+      /// Position of the focused <input>, in device pixels relative to the top of the WebView,
+      /// fetched asynchronously via JavaScript.  We need a layout pass between getting these and
+      /// applying the translation, so they are stashed here and used on the next onGlobalLayout().
+      /// Negative means "not yet known" / "no input focused".
+      private double mInputTopFromJS = -1.0;
+      private double mInputBottomFromJS = -1.0;
 
-      // We'll track the keyboard showing, but we dont actually use this right now
       private boolean mShowingKeyboard = false;
-      /// I cant get Android to move the WebView so that the input is visible, and we dont want to
-      /// resize the WebView when the soft keyboard shows, so we will watch for layout changes, and
-      /// detect the keyboard there.
-      /// For Android 11 (API level 30), and newer, there is a WindowInsets API that would be better
-      /// to use, but this would leave out too many users right now.
+
+      /// The soft keyboard covers the bottom of the WebView, and we do not want to resize the
+      /// WebView (that would re-layout the whole Wt app), so instead we slide the WebView up just
+      /// far enough to keep the focused input visible.
       @Override
       public void onGlobalLayout() {
-        Rect r = new Rect();
+        final Rect r = new Rect();
         mActivityRootView.getWindowVisibleDisplayFrame(r);
 
-        int activityH = mActivityRootView.getHeight(); // This is app area, minus top and bottom OS bars.  Not affected if keyboard is shown.
-        int visibleH = (r.bottom - r.top); // This is app area, accounting for keyboard being shown (so height doesnt include keyboard height, just the visible part of the app)
-        int heightDiff = activityH - visibleH;
-
-        int screenHeight = mActivityRootView.getRootView().getHeight(); // Includes the OS top and bottom bars
-        Context context = getApplicationContext();
-        //Toast.makeText(context, String.format("screenHeight: %d, activityHeight: %d, visibleHeight: %d, heightDiff: %d", screenHeight, activityH, visibleH, heightDiff), Toast.LENGTH_SHORT ).show();
-
-        // heightDiff is zero, if the keyboard is not showing, but at least a few hundred px if it is showing
-        if (heightDiff > 100) {
-          mShowingKeyboard = true;
-
-          // We may be here either when the keyboard is first showing, OR as a result of us
-          // requesting a layout below when we get the input element position from the WebView via JS
-          if( mInputYFromJS > 0.0 ) {
-            // If mInputYFromJS is greater than zero, then we are here as a result of getting the
-            // element position from the JS, and we can now slide the WebView up the right amount
-
-            // We'll assume element is 20px high, and add another 20px padding
-            double posToMakeVisibleDbl = r.top + mInputYFromJS + 20.0 + 20.0;
-            int posToMakeVisible = (int) Math.round(posToMakeVisibleDbl);
-
-            //On phone when keyboard shows: screenHeight: 1280, activityH: 1136, visibleH: 634, posToMakeVisible: 743
-            //Toast.makeText(context, String.format("screenHeight: %d, activityH: %d, visibleH: %d, posToMakeVisible: %d", screenHeight, activityH, visibleH, posToMakeVisible), Toast.LENGTH_SHORT ).show();
-
-            if( posToMakeVisible > visibleH )
-            {
-              int delta = visibleH - posToMakeVisible;
-              webview.setTranslationY( delta );
-            }else
-            {
-              //Toast.makeText(context, String.format("Setting translation to zero, posToMakeVisible=%d, visibleH=%d", posToMakeVisible, visibleH), Toast.LENGTH_SHORT).show();
-              webview.setTranslationY( 0 );
-            }
-          } else {
-            // If mInputYFromJS is zero, then the keyboard just appeared, and we dont have the input
-            // element position, and we need to get it.
-
-            webview.evaluateJavascript(
-                    "(function() { " +
-                            "  const el = document.activeElement; " +
-                            "  if( !el || (el.tagName != 'INPUT') ) return '-1';" +
-                            "  const rect = el.getBoundingClientRect(); " +
-                            "  return '' + rect.top;" +
-                            "})()",
-                    value -> {
-                      //Toast.makeText(context, "WebView returned: " + value, Toast.LENGTH_SHORT).show();
-                      try {
-                        double top = Double.parseDouble(value.replaceAll("[\"']", "")); //value is something like "\"519.667\"", so we need to get rid of leading/trailing quote
-
-                        if( top < 0.0 ) {
-                          mInputYFromJS = (float)top; // There was an error.
-                        }else{
-                          // The JavaScript returns density-independent pixels, but we need to deal
-                          // in actual displayed pixels, so we need to convert.
-                          float pxValue = TypedValue.applyDimension(
-                                  TypedValue.COMPLEX_UNIT_DIP,
-                                  (float) top,
-                                  getResources().getDisplayMetrics()
-                          );
-
-                          mInputYFromJS = pxValue;
-                        }
-
-                        // We cant access the WebView from here, and even if we evaluate on the GUI
-                        //  thread, thats not good enough to alter the layout, instead we have to
-                        //  request the layout to be computed, which will call the onGlobalLayout()
-                        //  where we can then set the Y translation
-                        webview.requestLayout();
-                      } catch (NumberFormatException e) {
-                        Log.e("WebView", "Error parsing position", e);
-                        Toast.makeText(context, "Error parsing result from webview, returned: '" + value + "', errmsg=" + e.toString(), Toast.LENGTH_SHORT).show();
-                      }
-                    }); //webview.evaluateJavascript(...)
-            webview.setTranslationY( 0 ); // JIC
-            mInputYFromJS = 0.0; //JIC
-          }//if( mInputYFromJS > 0.0 ) / else
-        } else {
-          // Reset translation back to zero when keyboard is hidden
+        if( !isSoftKeyboardShowing(mActivityRootView, r) )
+        {
+          // Keyboard is hidden: undo any slide, and forget the input position so that the next
+          // time the keyboard appears we re-query it rather than reusing a stale value.
           webview.setTranslationY( 0 );
-          mInputYFromJS = 0.0;
+          mInputTopFromJS = mInputBottomFromJS = -1.0;
           mShowingKeyboard = false;
+          return;
         }
+
+        mShowingKeyboard = true;
+
+        if( mInputBottomFromJS >= 0.0 )
+        {
+          // We are here because the JS callback below stashed a position and asked for a layout.
+
+          // Where the WebView *would* sit with no translation applied.
+          final int[] loc = new int[2];
+          webview.getLocationOnScreen( loc );
+          final int webviewTop = loc[1] - (int)Math.round( webview.getTranslationY() );
+
+          final float density = mActivityRootView.getResources().getDisplayMetrics().density;
+          final int margin = (int)Math.round( 8 * density );
+
+          // Screen coordinates of the input.  Note r.bottom is a screen coordinate too -- the
+          // previous code compared against (r.bottom - r.top), a *height*, and so scrolled an
+          // extra r.top pixels.
+          final int inputTop = (int)Math.round( webviewTop + mInputTopFromJS );
+          final int inputBottom = (int)Math.round( webviewTop + mInputBottomFromJS ) + margin;
+
+          int delta = 0;
+          if( inputBottom > r.bottom )
+            delta = r.bottom - inputBottom;   // negative -> slide up
+
+          // Never slide so far that the input goes off the top; better to leave it partly
+          // covered than to push it out of the window entirely.
+          if( (inputTop + delta) < r.top )
+            delta = r.top - inputTop;
+
+          webview.setTranslationY( Math.min( delta, 0 ) );
+        }else
+        {
+          // Keyboard just appeared and we do not know where the input is; ask the page.
+
+          // Ask JS for the active input's screen-pixel top and bottom by multiplying its CSS-pixel
+          // bounding-rect by window.devicePixelRatio in the WebView itself, so we don't have to
+          // guess whether to apply the system DisplayMetrics density on the Java side.  The old
+          // code used TypedValue.applyDimension(COMPLEX_UNIT_DIP, ...), which only matches when
+          // the WebView's devicePixelRatio equals the system density -- not true on tablets that
+          // set their own viewport meta or initial scale.
+          webview.evaluateJavascript(
+                  "(function() { " +
+                          "  const el = document.activeElement; " +
+                          "  if( !el || (el.tagName != 'INPUT') ) return '-1,-1';" +
+                          "  const rect = el.getBoundingClientRect(); " +
+                          "  const dpr = (window.devicePixelRatio || 1); " +
+                          "  return '' + (rect.top * dpr) + ',' + (rect.bottom * dpr);" +
+                          "})()",
+                  value -> {
+                    try {
+                      final String[] fields = value.replaceAll("[\"']", "").split(",");
+                      final double topPx = Double.parseDouble( fields[0] );
+                      final double bottomPx = Double.parseDouble( fields[1] );
+
+                      if( (topPx < 0.0) || (bottomPx <= topPx) )
+                        return;  // no input focused - leave things alone
+
+                      mInputTopFromJS = topPx;
+                      mInputBottomFromJS = bottomPx;
+
+                      // We cant alter the layout from here, so request a layout pass, which will
+                      // call onGlobalLayout() again, where we apply the translation.
+                      webview.requestLayout();
+                    } catch( NumberFormatException e ) {
+                      Log.e("WebView", "Error parsing input position from '" + value + "'", e);
+                    } catch( ArrayIndexOutOfBoundsException e ) {
+                      Log.e("WebView", "Unexpected input-position result '" + value + "'", e);
+                    }
+                  }); //webview.evaluateJavascript(...)
+        }//if( we know where the input is ) / else
       }
     };
 
   }//public void onCreate(Bundle savedInstanceState)
+
+
+  /** Minimum Chromium major version the web UI needs.
+   *
+   * Set by what stops the app *starting*: SpectrumChartD3.js uses optional chaining, a parse error
+   * below Chrome 80, so the script never runs and the user just sees a white page.
+   *
+   * Two later features are deliberately not enforced here, as they degrade rather than block:
+   * flexbox `gap` (Chrome 84, ~27 of our CSS files) collapses spacing, and logical assignment
+   * (??=, &&=) in the lazy-loaded zxing_reader.js (Chrome 85) breaks only QR-from-image decoding.
+   *
+   * WebView has been updatable through Play since Android 5.0, so in practice this only bites
+   * devices without Play services, or with WebView updates disabled.
+   */
+  private static final int MIN_WEBVIEW_CHROME_VERSION = 80;
+
+  /** Chromium major version of the system WebView, or -1 if it could not be determined.
+   *
+   * Returning -1 (rather than 0) matters: we only block on a version we positively know is too
+   * old, so an unparsable user-agent lets the app start normally.
+   */
+  private static int webViewChromeVersion( Context context )
+  {
+    try
+    {
+      final String ua = WebSettings.getDefaultUserAgent( context );
+      final int idx = (ua != null) ? ua.indexOf("Chrome/") : -1;
+      if( idx < 0 )
+        return -1;
+
+      int end = idx + 7;
+      while( (end < ua.length()) && Character.isDigit(ua.charAt(end)) )
+        end += 1;
+
+      if( end == (idx + 7) )
+        return -1;
+
+      return Integer.parseInt( ua.substring(idx + 7, end) );
+    }catch( Exception e )
+    {
+      Log.w("webViewChromeVersion", "Could not determine system WebView version", e);
+    }
+
+    return -1;
+  }//webViewChromeVersion(...)
+
+
+  /** Stand-in page shown when the system WebView is too old to parse our JavaScript.
+   *
+   * Deliberately plain HTML/ASCII: the apps normal localization lives in the web UI, which is
+   * exactly what cannot load here.
+   */
+  private static String unsupportedWebViewHtml( int version )
+  {
+    return "<html><head><meta name='viewport' content='width=device-width, initial-scale=1'></head>"
+         + "<body style='font-family:sans-serif;margin:2em;line-height:1.5;color:#222'>"
+         + "<h2>InterSpec cannot start</h2>"
+         + "<p>This device&#39;s <b>Android System WebView</b> is version " + version
+         + ", but InterSpec needs version " + MIN_WEBVIEW_CHROME_VERSION + " or newer.</p>"
+         + "<p>Please update <b>Android System WebView</b> from the Google Play Store, then "
+         + "restart InterSpec.</p>"
+         + "</body></html>";
+  }//unsupportedWebViewHtml(...)
+
+
+  /** Whether the soft keyboard is currently covering part of the window.
+   *
+   * On API 30+ the IME is a first-class WindowInset, so we just ask.  Below that we fall back to
+   * comparing the visible frame against the window, but we have to discount the system bars: when
+   * the app is laid out edge-to-edge (which Android 15 forces on apps targeting SDK 35), the
+   * window spans the status and navigation bars while the visible frame does not, so the two
+   * differ by ~200px with no keyboard at all.  The old `heightDiff > 100` test read that as a
+   * permanently-showing keyboard, which meant the "keyboard hidden" reset never ran and a stale
+   * input position was reused for whatever field was focused next.
+   */
+  private boolean isSoftKeyboardShowing( View rootView, Rect visibleFrame )
+  {
+    final WindowInsetsCompat insets = ViewCompat.getRootWindowInsets( rootView );
+
+    if( (insets != null) && (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) )
+      return insets.isVisible( WindowInsetsCompat.Type.ime() );
+
+    int obscured = rootView.getHeight() - (visibleFrame.bottom - visibleFrame.top);
+    if( insets != null )
+    {
+      final Insets bars = insets.getInsets( WindowInsetsCompat.Type.systemBars() );
+      obscured -= (bars.top + bars.bottom);
+    }
+
+    // Use dp, not raw pixels: 100px is ~38dp here, but ~100dp on an mdpi device.  No real IME is
+    // under ~120dp tall.
+    final float density = rootView.getResources().getDisplayMetrics().density;
+    return (obscured > (int)Math.round( 120 * density ));
+  }//isSoftKeyboardShowing(...)
 
   @Override
   protected void onStart() {
@@ -900,10 +1065,11 @@ public class InterSpec extends AppCompatActivity
         openFileInInterSpec( fileUri );
     }else if( Intent.ACTION_SEND_MULTIPLE.equals(action) && type != null )
     {
-      ArrayList<Uri> fileUris = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
+      final ArrayList<Uri> fileUris = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
       if( fileUris != null )
       {
-        // TODO: Need to handle multiple files here
+        for( Uri u : fileUris )
+          openFileInInterSpec(u);
       }
     } else
     //Intent.ACTION_QUICK_VIEW.equals(action)
@@ -915,8 +1081,19 @@ public class InterSpec extends AppCompatActivity
   
 
   @Override
-  protected void onDestroy() 
+  protected void onDestroy()
   {
+    // Tell the Wt server to drop our session token; otherwise an Activity recreation would
+    // register a new token without ever releasing the old one (a server-side leak that adds
+    // up over many config changes in a long-running session).
+    if( interspecID != null && !interspecID.isEmpty() )
+    {
+      try {
+        removeSessionToken( interspecID );
+      } catch( Throwable t ) {
+        Log.w("onDestroy", "removeSessionToken failed for " + interspecID, t);
+      }
+    }
     super.onDestroy();
   }
   
@@ -1011,12 +1188,15 @@ public class InterSpec extends AppCompatActivity
       e.printStackTrace();
     }
 
-    //Note: as of 20190311, the getExternalFilesDir() or getFilesDir() calls have not been tested.
-    String userDataDir = activity.getExternalFilesDir(null).getAbsolutePath();
+    // getExternalFilesDir(null) returns null when external storage is not mounted (no SD card,
+    // emulated storage unavailable, or media ejected) -- the fall back to getFilesDir() below was
+    // always intended, but only tested for an empty string, so we NPE'd before reaching it.
+    final File externalFilesDir = activity.getExternalFilesDir(null);
+    String userDataDir = (externalFilesDir != null) ? externalFilesDir.getAbsolutePath() : "";
     if( userDataDir.isEmpty() )
       userDataDir = activity.getFilesDir().getAbsolutePath();
 
-    String xml_config_path = wtAssetsDir + "/data/config/wt_config_android.xml";
+    String xml_config_path = wtAssetsDir + "/data/config/wt_config_mobile.xml";
 
     // TODO: need to change wt_error_log.log to go into cache directory
 
@@ -1042,127 +1222,125 @@ public class InterSpec extends AppCompatActivity
     // if interspect-assets.zip has changed size since last time, and only extract it if it has.
     // I know this isnt quite right, but close enough for now.
 
-    boolean needToExtract = !(new File(wtAssetsDir).exists());
+    final File parent_dir = new File(wtAssetsDir);
+    final File sizeMarker = new File(wtAssetsDir + "/asset_size.txt");
 
-    if( !needToExtract )
+    // Bundled-asset size is obtained from the AssetFileDescriptor in O(1) when the zip is
+    // stored uncompressed in the APK (see noCompress 'zip' in app/build.gradle).  Older builds
+    // had it compressed -- openFd then throws -- so fall back to a stream-and-skip pass that
+    // still beats the original code's "open the zip twice and count" by 2x.
+    long bundledZipLen = -1;
+    try( AssetFileDescriptor afd = am.openFd("interspec-assets.zip") )
     {
-      Log.d("copyWtAssets", "initially wtAssetsDir exists");
-      needToExtract = !(new File(wtAssetsDir + "/asset_size.txt").exists());
-      Log.d("copyWtAssets", "then needToExtract=" + needToExtract );
+      bundledZipLen = afd.getLength();
     }
+    catch( IOException e )
+    {
+      Log.d("copyWtAssets", "openFd failed (zip is APK-compressed); falling back to stream size");
+      try( InputStream desc = am.open("interspec-assets.zip", AssetManager.ACCESS_RANDOM) )
+      {
+        long total = 0, n;
+        while( (n = desc.skip(1024L * 1024 * 1024)) > 0 )
+          total += n;
+        bundledZipLen = total;
+      }
+    }
+    Log.d("copyWtAssets", "interspec-assets.zip is " + bundledZipLen + " bytes");
 
+    // Decide whether to extract: only if assets don't exist yet, or the bundled size differs
+    // from the previously-recorded size.
+    boolean needToExtract = !parent_dir.exists() || !sizeMarker.exists();
     if( !needToExtract )
     {
-      Log.d("copyWtAssets", "In !needToExtract" );
-
-      try
+      try( Scanner reader = new Scanner(sizeMarker) )
       {
-        Log.d("copyWtAssets", "Will check size of interspect-assets.zip");
-
-        InputStream desc = am.open("interspec-assets.zip", AssetManager.ACCESS_RANDOM );
-
-        //Only takes ~1/10 second to get the filesize this way
-        long ziplen = 0, nread = 0;
-        while( (nread = desc.skip(1024*1024*1024)) != 0 ) {
-          ziplen += nread;
-        }
-        Log.d("copyWtAssets", "ziplen = " + ziplen + " bytes");
-
-        //Takes ~1/10 second to read in the previous file size.
-        Scanner reader = new Scanner(new File(wtAssetsDir + "/asset_size.txt"));
-        long i = reader.nextLong();
-        Log.d("copyWtAssets", "previous ziplen = " + i + " bytes" );
-        needToExtract = (i != ziplen);
-      }catch( Exception e )
+        final long prev = reader.nextLong();
+        needToExtract = (prev != bundledZipLen);
+        Log.d("copyWtAssets", "previous zip size=" + prev + ", current=" + bundledZipLen
+                            + ", needToExtract=" + needToExtract);
+      }
+      catch( Exception e )
       {
-        Log.d("copyWtAssets", "Caught exception trying to compare sizes" );
+        Log.w("copyWtAssets", "Could not read previous asset size, will re-extract", e);
         needToExtract = true;
       }
     }
 
-
-    if( needToExtract )
+    if( !needToExtract )
     {
-      Log.d("copyWtAssets", "We do need to extract" );
-      File parent_dir = new File(wtAssetsDir);
-      if( parent_dir.exists() ) {
-        try{
-          new File(parent_dir, "data").delete();
-          new File(parent_dir, "InterSpec_resources").delete();
-          new File(parent_dir, "resources").delete();
-          new File(parent_dir, "example_spectra").delete();
-        }catch( Exception e ){
-          //Only happens when security manager deinfined - i guess.
-          Log.d("copyWtAssets", "Caught exception trying delete previous resource directory" );
-        }
-      }else {
-        parent_dir.mkdir();
-      }
-
-      long ziplen = 0;
-      {
-        InputStream desc = am.open("interspec-assets.zip", AssetManager.ACCESS_RANDOM );
-        long nread = 0;
-
-        while( (nread = desc.skip(1024*1024*1024)) != 0 ) {
-          ziplen += nread;
-        }
-
-        Log.d("copyWtAssets", "interspec-assets.zip declared length is " + ziplen + " bytes" );
-      }
-
-      BufferedInputStream bis = new BufferedInputStream(am.open("interspec-assets.zip"));
-
-      ZipInputStream zis = new ZipInputStream(bis);
-      try
-      {
-        String parent_canonical = parent_dir.getCanonicalPath();
-
-        byte[] buffer = new byte[1024];
-        int count;
-
-        ZipEntry ze;
-
-        while ((ze = zis.getNextEntry()) != null)
-        {
-          String filename = wtAssetsDir + ze.getName();
-          File file = new File(parent_dir, ze.getName());
-
-          // Implement a check required by google Play, even though we know this zip file is safe
-          String canonicalPath = file.getCanonicalPath();
-          if (!canonicalPath.startsWith(parent_canonical)) {
-            throw new SecurityException("Zip-file contains path traversal issue; path='" + canonicalPath + "', for parent='" + parent_canonical + "'");
-          }
-
-          if (ze.isDirectory())
-          {
-            file.mkdirs();
-          } else
-          {
-            FileOutputStream fos = new FileOutputStream(file);
-            while ((count = zis.read(buffer)) != -1)
-            {
-              fos.write(buffer, 0, count);
-            }
-            fos.close();
-          }
-        }
-      } finally
-      {
-        zis.close();
-      }
-
-      Log.d("copyWtAssets", "Finished extracting interspec-assets.zip");
-
-      FileWriter wr = new FileWriter(wtAssetsDir + "/asset_size.txt");
-      wr.write(ziplen + "");
-      wr.close();
-
-      Log.d("copyWtAssets", "Wrote asset_size.txt");
-    } else
-    {
-      Log.d("copyWtAssets", "No need to extract interspec-assets.zip, " + wtAssetsDir + " already exists" );
+      Log.d("copyWtAssets", "No need to extract; " + wtAssetsDir + " already current");
+      return;
     }
+
+    Log.d("copyWtAssets", "Extracting interspec-assets.zip into " + wtAssetsDir);
+
+    // Recursive-delete the existing assets so files removed in a new version of the zip don't
+    // linger.  The old code called File.delete() on the four top-level subdirs, which returns
+    // false silently for non-empty dirs -- meaning the cleanup never happened in practice.
+    if( parent_dir.exists() )
+      deleteRecursive(parent_dir);
+    parent_dir.mkdirs();
+
+    final String parent_canonical = parent_dir.getCanonicalPath();
+    final String parent_prefix = parent_canonical + File.separator;
+
+    try( BufferedInputStream bis = new BufferedInputStream(am.open("interspec-assets.zip"));
+         ZipInputStream zis = new ZipInputStream(bis) )
+    {
+      final byte[] buffer = new byte[64 * 1024];
+      ZipEntry ze;
+      while( (ze = zis.getNextEntry()) != null )
+      {
+        final File file = new File(parent_dir, ze.getName());
+        // Zip-slip guard: ensure the resolved path stays under parent_canonical, comparing
+        // against (parent_canonical + File.separator) so that a sibling like "wt-assets2" can't
+        // satisfy startsWith("wt-assets") and escape.
+        final String canonicalPath = file.getCanonicalPath();
+        if( !canonicalPath.equals(parent_canonical) && !canonicalPath.startsWith(parent_prefix) )
+          throw new SecurityException("Zip path traversal blocked: '" + canonicalPath
+                                      + "' is outside '" + parent_canonical + "'");
+
+        if( ze.isDirectory() )
+        {
+          file.mkdirs();
+        }
+        else
+        {
+          final File p = file.getParentFile();
+          if( p != null ) p.mkdirs();
+          try( FileOutputStream fos = new FileOutputStream(file) )
+          {
+            int count;
+            while( (count = zis.read(buffer)) != -1 )
+              fos.write(buffer, 0, count);
+          }
+        }
+      }
+    }
+
+    Log.d("copyWtAssets", "Extraction complete");
+
+    try( FileWriter wr = new FileWriter(sizeMarker) )
+    {
+      wr.write(Long.toString(bundledZipLen));
+    }
+    Log.d("copyWtAssets", "Wrote asset_size.txt");
+  }
+
+  /** Recursively deletes a file or directory and all its contents.  Returns true if everything
+   *  was removed successfully.  Java 7 / API 21 compatible (no Files.walkFileTree). */
+  private static boolean deleteRecursive( File f )
+  {
+    if( f.isDirectory() )
+    {
+      final File[] children = f.listFiles();
+      if( children != null )
+      {
+        for( File child : children )
+          deleteRecursive(child);
+      }
+    }
+    return f.delete();
   }
 
 
@@ -1172,11 +1350,18 @@ public class InterSpec extends AppCompatActivity
   public static native boolean openAppUrl( String sessionToken, String url );
   public static native boolean killServer();
   public static native boolean setTempDir( String tmpdir );
-  public static native boolean setRequireSessionToken( String require );
+  /** Java side previously declared this as (String require) while the JNI implementation took
+   *  jboolean; calling it would have passed a jstring pointer where a jboolean was expected
+   *  (undefined behavior).  Fixed signature: boolean in -> boolean out. */
+  public static native boolean setRequireSessionToken( boolean require );
   public static native boolean addPrimarySessionToken( String token );
   public static native boolean addExternalSessionToken( String token );
   public static native int removeSessionToken( String token );
   public static native int setInitialFileToLoad( String token, String filepath );
-  public static native String[] mostRecentSaveLocation();
+  /** Routes a Wt-served download URL through InterSpecServer::download_to_native_save, which
+   *  fetches the response in-process via Wt::Http::Client and pipes the bytes back through
+   *  the native file-save handler registered in startServingInterSpec.  That handler in turn
+   *  calls our CallbackFromNativeInterface, which launches the ACTION_CREATE_DOCUMENT save dialog. */
+  public static native void nativeDownloadUrl( String url );
   static native void setFileSaveCallback(CallbackFromNativeInterface cb);
 }

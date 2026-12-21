@@ -15,7 +15,7 @@
   <message id="dsfs-all-peaks-cb">Semua Puncak</message>
   
   <message id="md-det-diam">Diameter Det.</message>
-  <message id="md-eff-type">Tipe Efisiensi</message>
+  <message id="md-det-setback">Setback Det.</message>
   <message id="md-eqn-in-kev">Persamaan dalam keV</message>
   <message id="md-eqn-in-mev">Persamaan dalam MeV</message>
   <message id="md-geom-intrinsic-eff">Eff. Intrinsik</message>
@@ -30,7 +30,7 @@
     mengubah jarak deteksi untuk menskalakan 1/r2.<br />
     <br />
     Geometri Tetap: Untuk ketika geometri data karakterisasi dan jarak sesuai dengan pengukuran,
-    dan Anda ingin menghitung aktivitas total sumber (mis. Marinelli beaker).\n
+    dan Anda ingin menghitung aktivitas total sumber (mis. Marinelli beaker).<br />
     <br />
     Tetap per cm2: mirip dengan aktivitas total, tetapi ketika data kalibrasi dan pengukuran adalah
     untuk kontaminasi permukaan, dengan nilai yang diberikan per sentimeter persegi.<br />
@@ -39,7 +39,6 @@
     <br />
     Tetap per gram: mirip dengan per cm2, tetapi untuk per gram sumber.
   </message>
-  <message id="md-fwhm-eqn-form-label">Persamaan FWHM</message>
   <message id="md-fwhm-gadras">Persamaan Gadras</message>
   <message id="md-sqrt-series">Deret Pangkat Akar</message>
   <message id="md-atten-for-air-cb">Atenuasi untuk udara</message>
@@ -50,9 +49,6 @@
     Ini adalah efek yang lebih besar pada energi yang lebih rendah, atau jarak kalibrasi yang lebih besar.
   </message>
   <message id="md-show-fwhm-markers">Tampilkan titik FWHM</message>
-  <message id="md-display-energy-lower-label">Tampilkan Energi, Bawah:</message>
-  <message id="md-display-energy-upper-label">Atas:</message>
-  <message id="md-mi-chart-phone">Grafik/Opsi</message>
   <message id="md-mi-peaks-phone">Puncak untuk Digunakan</message>
   <message id="md-export-btn">Simpan/Ekspor...</message>
   <message id="md-export-window-title">Simpan/Ekspor DRF</message>
@@ -94,8 +90,7 @@
   <message id="md-saved-to-db">Disimpan '{1}' ke database internal.</message>
   <message id="md-peak-counts">{1} {2} keV, Puncak {3} hitungan</message>
   <message id="md-peak-no-nuc">Tidak ada nuklida terkait, {1} keV, Puncak {2} hitungan</message>
-  <message id="md-err-det-diam-invalid">Diameter detektor tidak valid - mengasumsikan 2,54 cm.</message>
-  <message id="md-err-some-src">Beberapa sumber memiliki kesalahan.</message>
+  
   <message id="md-n-fit-pars">{1} Parameter Pencocokan</message>
   <message id="md-html-eff-table-caption">Efisiensi Deteksi Energi Penuh (% total gamma)</message>
   <message id="md-html-Intrinsic">Intrinsik</message>

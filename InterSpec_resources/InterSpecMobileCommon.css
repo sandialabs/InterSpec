@@ -1,7 +1,9 @@
 
 .MobileMenuButton, .MobileMenuButton:hover
 {
-  background: grey url(images/hamburger.png);
+  /* Boxed-hamburger SVG; its own rounded frame serves as the button outline, so no background fill
+     or border is needed.  Dark themes flip it to white through --interspec-icon-filter. */
+  background: url(images/hamburger-menu.svg) center / contain no-repeat;
   margin:0;
   padding:0;
   position:fixed;
@@ -10,7 +12,7 @@
   width: 32px;
   height: 34px;
   opacity: 0.55;
-  border: 1px solid #e6e6e6 !important;
+  border: none !important;
   -webkit-tap-highlight-color: rgba(0,0,0,0) !important;
   -webkit-touch-callout: none !important;
   /* outline: none; //havent tried this, but this would be standards way to remove the tap highlight... */
@@ -31,7 +33,7 @@
   white-space:nowrap;
   margin-top: 0;
   text-align: right;
-  background-color: #FAFAFA;
+  background-color: var(--interspec-panel-background);
 }
 
 
@@ -76,7 +78,6 @@
 
 .MobileMenuButton.active
 {
-  /*  background: white url(images/hamburger.png);*/
   opacity: 1.0;
 }
 
@@ -109,22 +110,6 @@
   border: 1px solid rgba(0,0,0,0) !important;
 }
 
-.modal-footer.MobileConfirmFooter
-{
-  padding-top: 0px;
-  padding-bottom: 0px;
-}
-
-.ModalConfirmBtn, .ModalConfirmBtn:hover
-{
-  /* Button in the footer (not header) of mobile confirmation windows. */
-  border: none;
-  padding: 0;
-  margin: 0;
-  color: rgb(0,122,255);
-  text-decoration: underline;
-  height: 100%
-}
 
 
 .SideMenuPhone > li
@@ -138,28 +123,9 @@
   border-radius: 5px;
 }
 
-ul.HorizontalMenu {
-  font-size: 12px;
-  margin: 0px;
-  padding-top: 5px;
-  padding-left: 1px;
-  padding-right:1px;
-  padding-bottom: 2px;
-  height: 25px;
-  display: block;
-}
-
-ul.HorizontalMenu > li {
-  display: inline;
-  margin-right: 5px;
-  
-  font-weight: bold;
-  padding-top: 4px;
-  padding-left: 4px;
-  padding-right: 4px;
-  padding-bottom: 2px;
-  border-radius: 5px;
-}
+/* ul.HorizontalMenu moved to InterSpec.css - it is the horizontal counterpart of .SideMenu, and is
+   also wanted by narrow *desktop* windows, which never load this stylesheet.
+*/
 
 .SideMenuPhone > li.PhoneSideMenuTextItem
 {
@@ -171,21 +137,16 @@ ul.HorizontalMenu > li {
 .HeavyNavMenuPhone > li
 {
   vertical-align:middle;
-  color: #ffffff;
+  color: var(--interspec-button-text-color);
 }
 
 
 
-
-
-.IsotopePeaksMobileWindowContents
-{
-}
 
 
 .HeavyNavMenuPhone > .itemselected
 {
-  background: #C6C6C6;
+  background: var(--interspec-selected-background);
 }
 
 
@@ -265,8 +226,8 @@ table.RecalibCoefTable
 
 .PopupDivMenuPhone
 {
-  border: solid 1px #e1e1e1;
-  background-color: #FAFAFA;
+  border: solid 1px var(--interspec-border-color);
+  background-color: var(--interspec-popup-background);
   height: 100%;
   width: 220px;
   overflow-y: auto;
@@ -291,10 +252,27 @@ table.RecalibCoefTable
   height: 0px;
 }
 
+/* Menu items are activated through their <a> element, which normally only wraps
+ the label text - stretch it over the entire <li> (including the <li> padding,
+ via the negative margins) so a tap/click anywhere on the row works.
+ Rows whose interactive content sits beside the (empty) anchor - added widgets
+ (.PopupDivMenuWidget) and checkbox rows (a direct <label> child) - are excluded,
+ so the anchor doesnt cover and block them.
+ The padding-left re-creates the 10px <li> padding plus the 24px .Wt-padded
+ margin, keeping the label text where it was. */
+ul.PopupDivMenuPhone.Wt-popupmenu > li:not(.PopupDivMenuWidget):not(:has(> label)) > a
+{
+  display: block;
+  box-sizing: border-box;
+  height: calc(100% + 10px);
+  margin: -10px -10px 0 -10px;
+  padding: 10px 0 0 34px;
+}
+
 
 .PhoneMenuBack, .PhoneMenuClose
 {
-  background: #E6E6E6;
+  background: var(--interspec-panel-background);
 }
 
 

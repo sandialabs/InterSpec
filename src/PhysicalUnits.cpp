@@ -23,6 +23,7 @@
 
 #include "InterSpec_config.h"
 
+#include <cmath>
 #include <string>
 #include <cctype>
 
@@ -260,25 +261,48 @@ std::string printToBestLengthUnits( double length, int maxNpostDecimal,
 {
   using namespace std;
   length *= cm / cm_definition;
+  const double magnitude = fabs( length );  //the unit follows the magnitude; a negative keeps its sign
 
   char formatflag[32], buffer[64];
   snprintf(formatflag, sizeof(formatflag), "%%.%if %%s", maxNpostDecimal );
-  
-  if( length < (1000.0 * nm) )
+
+  if( magnitude < (1000.0 * nm) )
     snprintf(buffer, sizeof(buffer), formatflag, (length/nm), "nm" );
-  else if( length < (1000.0 * um) )
+  else if( magnitude < (1000.0 * um) )
     snprintf(buffer, sizeof(buffer), formatflag, (length/um), "um" );
-  else if( length < (10.0 * mm) )
+  else if( magnitude < (10.0 * mm) )
     snprintf(buffer, sizeof(buffer), formatflag, (length/mm), "mm" );
-  else if( length < (100.0 * cm) )
+  else if( magnitude < (100.0 * cm) )
     snprintf(buffer, sizeof(buffer), formatflag, (length/cm), "cm" );
-  else if( length < (1000.0 * m) )
+  else if( magnitude < (1000.0 * m) )
     snprintf(buffer, sizeof(buffer), formatflag, (length/m), "m" );
   else
     snprintf(buffer, sizeof(buffer), formatflag, (length/(1000.0*m)), "km" );
 
   return buffer;
 }//std::string printToBestLengthUnits( ... )
+
+std::string printToBestLengthUnitsCompact( double length, size_t sig_figs,
+                                           const double cm_definition )
+{
+  using namespace std;
+  length *= cm / cm_definition;
+
+  // Same magnitude-based unit selection as printToBestLengthUnits, but the number is formatted
+  //  with SpecUtils::printCompact (significant figures, trailing zeros trimmed) instead of a
+  //  fixed number of decimals.
+  const double magnitude = fabs( length );
+  double value;
+  const char *unit;
+  if( magnitude < (1000.0 * nm) )      { value = length / nm;            unit = "nm"; }
+  else if( magnitude < (1000.0 * um) ) { value = length / um;            unit = "um"; }
+  else if( magnitude < (10.0 * mm) )   { value = length / mm;            unit = "mm"; }
+  else if( magnitude < (100.0 * cm) )  { value = length / cm;            unit = "cm"; }
+  else if( magnitude < (1000.0 * m) )  { value = length / m;             unit = "m";  }
+  else                              { value = length / (1000.0 * m);  unit = "km"; }
+
+  return SpecUtils::printCompact( value, sig_figs ) + " " + unit;
+}//std::string printToBestLengthUnitsCompact( ... )
 
 std::wstring printToBestLengthUnits( double length, double uncert,
                                      int maxNpostDecimal,
@@ -287,35 +311,36 @@ std::wstring printToBestLengthUnits( double length, double uncert,
   using namespace std;
   length *= cm / cm_definition;
   uncert *= cm / cm_definition;
-  
+  const double magnitude = fabs( length );
+
   double unit = 1000.0*m;
   wstring unitLabel = L" km";
-  
-  if( length < (1000.0 * nm) )
+
+  if( magnitude < (1000.0 * nm) )
   {
     unit = nm;
     unitLabel = L" nm";
-  }else if( length < (1000.0 * um) )
+  }else if( magnitude < (1000.0 * um) )
   {
     unit = um;
     unitLabel = L" um";
-  }else if( length < (10.0 * mm) )
+  }else if( magnitude < (10.0 * mm) )
   {
     unit = mm;
     unitLabel = L" mm";
-  }else if( length < (100.0 * cm) )
+  }else if( magnitude < (100.0 * cm) )
   {
     unit = cm;
     unitLabel = L" cm";
-  }else if( length < (1000.0 * m) )
+  }else if( magnitude < (1000.0 * m) )
   {
     unit = m;
     unitLabel = L" m";
   }
-  
+
   wstringstream txt;
   txt << setprecision(maxNpostDecimal) << fixed << (length/unit) << L" (\x00B1";
-  if( ((uncert > 100.0*length) || (uncert < length/100.0)) && uncert!=0.0 )
+  if( ((uncert > 100.0*magnitude) || (uncert < magnitude/100.0)) && uncert!=0.0 )
     txt << setprecision(maxNpostDecimal) << scientific << (uncert/unit) << ")";
   else
     txt << setprecision(maxNpostDecimal) << fixed << (uncert/unit) << ")";
@@ -404,7 +429,7 @@ std::string printToBestActivityUnitsWithUncert( double activity,
   else if( activity < 1.0 )
     snprintf(buffer, sizeof(buffer), formatflag, (activity*1.0E3), (uncert*1.0E3), "m" );
   else if( activity < 1.0E3 )
-    snprintf(buffer, sizeof(buffer), formatflag, activity, "" );
+    snprintf(buffer, sizeof(buffer), formatflag, activity, uncert, "" );
   else if( activity < 1.0E6 )
     snprintf(buffer, sizeof(buffer), formatflag, (activity*1.0E-3), (uncert*1.0E-3), "k" );
   else if( activity < 1.0E9 )
@@ -1209,6 +1234,19 @@ double stringToDistance( std::string str, double cm_definition )
 }//double stringToDistance( std::string str )
 
 
+double stringToSignedDistance( const std::string &str, const double cm_definition )
+{
+  string trimmed = str;
+  SpecUtils::trim( trimmed );
+  if( !trimmed.empty() && ((trimmed[0] == '-') || (trimmed[0] == '+')) )
+  {
+    const double magnitude = stringToDistance( trimmed.substr( 1 ), cm_definition );
+    return (trimmed[0] == '-') ? -magnitude : magnitude;
+  }
+  return stringToDistance( trimmed, cm_definition );
+}//double stringToSignedDistance(...)
+
+
 double stringToAbsorbedDose( const std::string &str, const double gray_definition )
 {
   /*
@@ -1482,27 +1520,50 @@ double stringToEnergy( const std::string &str, const double keV_def )
 
 std::string printValueWithUncertainty( double value, double uncert, size_t unsigfig )
 {
-  // We will explicitly round value/uncert, 
+  // We will explicitly round value/uncert,
   //cout << "Value=" << value << ", uncert=" << uncert << ", nsigfig=" << nsigfig << endl;
   const int nsigfig = std::max(1,static_cast<int>(unsigfig));
-  
-  //Get the exponent
-  double valorder = std::floor( std::log10(value) );  //1.2345E-06 will give value -6
+
+  // The normalize-then-round path below requires value != 0; log10(0) = -inf, and the
+  //  subsequent 0 * inf produces NaN, yielding "nan ± nan".  Handle the zero-value case
+  //  directly so callers (e.g. activity/ratio reporters, peak CPS) never see NaN strings.
+  if( value == 0.0 )
+  {
+    char buffer[64] = {'\0'};
+    if( uncert == 0.0 )
+    {
+      snprintf( buffer, sizeof(buffer), "0 \xC2\xB1 0" );
+    }else
+    {
+      // Round uncert to nsigfig digits using its own scale.
+      const double uncertorder = std::floor( std::log10(std::fabs(uncert)) );
+      const double uncertnorm = std::pow( 10.0, -uncertorder );
+      double rounduncert = std::fabs(uncert) * uncertnorm;
+      rounduncert = std::floor(rounduncert * std::pow(10.0,nsigfig-1) + 0.5) / std::pow(10.0,nsigfig-1);
+      rounduncert /= uncertnorm;
+      snprintf( buffer, sizeof(buffer), "0 \xC2\xB1 %.*g", nsigfig, rounduncert );
+    }
+    return buffer;
+  }
+
+  //Get the exponent; work with the magnitude so negative values (e.g., a fit peak with a negative
+  //  amplitude) do not give "-nan"
+  double valorder = std::floor( std::log10(std::fabs(value)) );  //1.2345E-06 will give value -6
   //cout << "\tvalorder=" << valorder << endl;
   double normalizer = std::pow( 10.0, -valorder );
   //cout << "\tnormalizer=" << normalizer << endl;
-  double roundedval = value * normalizer;  //value will now be like 1.2345
+  double roundedval = std::fabs(value) * normalizer;  //value will now be like 1.2345
   //cout << "\troundedval_0=" << roundedval << endl;
   roundedval = std::floor(roundedval * std::pow(10.0,nsigfig-1) + 0.5) / std::pow(10.0,nsigfig-1);
   //cout << "\troundedval_1=" << roundedval << endl;
-  roundedval /= normalizer;
+  roundedval = std::copysign( roundedval / normalizer, value );
   //cout << "\troundedval_2=" << roundedval << endl;
   
   // \TODO: Currently, if value uncertainty and uncerainty "overlap" with more than one digit, then
   //        we will only print uncertainty out to the same decimal order as the value; if they only
   //        "overlap" by one digit, or not at all, then we will print out one more decimal point
   //        than value
-  double uncertorder = std::floor( std::log10(uncert) );
+  double uncertorder = std::floor( std::log10(std::fabs(uncert)) );
   const double numoverlap = nsigfig - (valorder - uncertorder);
   //cout << "\tnumoverlap=" << numoverlap << endl;
   //cout << "\t(valorder - uncertorder)=" << (valorder - uncertorder) << ", (nsigfig - 1)=" << (nsigfig - 1) << endl;

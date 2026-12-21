@@ -1,0 +1,354 @@
+/* Styling for the "Characterize Detector Response by Monte Carlo" tool
+   (MakeMcResponseForDrf + DetectorGeometryInput). */
+
+.MakeMcResponseForDrf
+{
+  padding: 4px 8px;
+  overflow-y: auto;
+}
+
+.MakeMcResponseForDrf .McGeomBox,
+.MakeMcResponseForDrf .McOptsBox
+{
+  margin-bottom: 6px;
+  /* A fieldset defaults to min-width:min-content, which lets a long unwrapped child push it past
+     its container instead of shrinking; without this the max-width on the tables inside cannot
+     take effect. */
+  min-width: 0;
+}
+
+.DetectorGeometryInput .DgiTable td,
+.MakeMcResponseForDrf .McOptsTable td
+{
+  padding: 1px 4px;
+}
+
+/* Keep the inputs next to their labels, and the label column a fixed width - otherwise the column
+   re-sizes (and every input jumps sideways) as the per-method rows come and go.
+
+   `width: auto` shrink-wraps the table to its widest cell, so the max-width is what stops the
+   full-width prose rows (upgrade note, grounding info, node estimate) from setting the table's
+   width and pushing the whole section past the edge of the panel. */
+.MakeMcResponseForDrf .McOptsTable
+{
+  width: auto;
+  max-width: 100%;
+}
+
+.MakeMcResponseForDrf .McOptsTable td:first-child
+{
+  width: 8.5em;
+  min-width: 8.5em;
+  white-space: nowrap;
+}
+
+/* The prose rows span both columns; they wrap, rather than widening the table. */
+.MakeMcResponseForDrf .McOptsTable td[colspan]
+{
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.DetectorGeometryInput .DgiLayers
+{
+  margin-top: 4px;
+}
+
+.DetectorGeometryInput .DgiLayersTable td
+{
+  padding: 1px 4px;
+  font-size: smaller;
+  white-space: nowrap;  /* the "Front thickness" / "Side thickness" headers stay on one line */
+}
+
+.DetectorGeometryInput .DgiCollimator > label
+{
+  margin-left: 6px;
+}
+
+/* The rounded-tip checkbox shares the bore cell with the diameter/depth edits,
+   so it follows the bore row's show/hide for free; keep it on their baseline. */
+.DetectorGeometryInput .DgiBoreRounded
+{
+  margin-left: 8px;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+
+/* The three "pay attention to this" notes below.  `--interspec-warning-color` is not one of the
+   variables ColorTheme defines (it sets nine, none of them a warning colour), so the fallback is
+   what actually applies - and #a35d00 against the dark theme's rgb(44,45,48) is ~2.7:1, under the
+   legibility minimum.  Fall back to the theme's own text colour, which is readable in every theme
+   by construction, and carry "this is a note" with italics rather than with hue.  If a warning
+   colour is ever added to ColorTheme, these pick it up with no further change. */
+.DetectorGeometryInput .DgiNote
+{
+  color: var(--interspec-warning-color);
+  font-style: italic;
+  font-size: smaller;
+}
+
+.MakeMcResponseForDrf .McEstimate
+{
+  font-size: smaller;
+  color: var(--interspec-fainter-text-color);
+}
+
+.MakeMcResponseForDrf .McUpgradeNote
+{
+  font-size: smaller;
+  color: var(--interspec-warning-color);
+  font-style: italic;
+  margin: 2px 0 4px 0;
+}
+
+.MakeMcResponseForDrf .McAnchorInfo
+{
+  font-size: smaller;
+  margin: 2px 0;
+}
+
+.MakeMcResponseForDrf .McChartBox
+{
+  margin-top: 6px;
+}
+
+.MakeMcResponseForDrf .McChartCtrlRow
+{
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+.MakeMcResponseForDrf .McChart
+{
+  width: 100%;
+  height: 260px;
+}
+
+/* Inside the Location Support box: status on the left, run/cancel floated right. */
+.MakeMcResponseForDrf .McRunRow
+{
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.MakeMcResponseForDrf .McRunRow .McStatus
+{
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;  /* the progress line is long; wrap beside the Cancel button */
+}
+
+.MakeMcResponseForDrf .McRunRow > button
+{
+  flex: 0 0 auto;
+  margin-left: auto;
+}
+
+.MakeMcResponseForDrf .McRunRow > button ~ button
+{
+  margin-left: 0;
+}
+
+.MakeMcResponseForDrf .Wt-progressbar
+{
+  width: 100%;
+  margin-top: 4px;
+}
+
+.MakeMcResponseForDrf .McStatus
+{
+  font-size: smaller;
+}
+
+
+/* DrfModifyWidget: the consolidated "Modify Detector" editor */
+.DrfModifyWidget { padding: 4px 6px; }
+.DrfModifyWidget .DrfModifyStack { padding-top: 6px; }
+
+/* Sizing for the section nav; the layout/coloring comes from .VerticalNavMenu + .HeavyNavMenu, and
+   the orientation from .SideMenu (wide) or ul.HorizontalMenu (narrow) - see InterSpec.css.
+*/
+.DrfModifyMenu { width: 8.5em; }
+.DrfModifyMenu li { height: 1.6em; padding-top: 5px; padding-bottom: 5px; }
+.DrfModifyMenuHorizontal { }
+
+.DrfModifyPanel { padding: 6px 4px; overflow-y: auto; }
+.DrfModifyRow { margin-bottom: 6px; display: flex; align-items: center; }
+.DrfModifyRow > label { min-width: 90px; }
+
+/* Name / Description: one grid for both pairs, so the labels share a column (sized to the widest)
+   and the fields line up on the left and stretch to a common right edge. */
+.DrfModifyFieldGrid
+{
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 8px;
+  align-items: center;
+  margin-bottom: 6px;
+}
+.DrfModifyFieldGrid > label { justify-self: end; }
+.DrfModifyFieldGrid > input,
+.DrfModifyFieldGrid > textarea { width: 100%; box-sizing: border-box; }
+/* The instrument's icon and 3D model (DrfAppearance), in the same grid. */
+.DrfModifyAppearance { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+.DrfModifyPileupTau { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; }
+.DrfModifyAppearanceBtns { display: flex; flex-wrap: wrap; gap: 0px 10px; }
+.DrfModifyAppearanceError { flex-basis: 100%; color: var(--interspec-error-color); }
+.DrfModifyAppearanceNote { margin-bottom: 8px; max-width: 480px; }
+/* General tab: the live efficiency/FWHM chart and the summary of what the detector carries. */
+.DrfModifyWidget .DrfModifyGeneralChart { width: 100%; height: 220px; margin-top: 4px; }
+.DrfModifyInfoTable { margin-top: 8px; font-size: smaller; }
+.DrfModifyInfoTable td { padding: 2px 6px; vertical-align: top; }
+.DrfModifyInfoTable .DrfModifyInfoLabel { font-weight: bold; white-space: nowrap; }
+/* General tab: the offer to extend a Monte-Carlo characterization that falls short of the current use. */
+.DrfModifyMcUpgrade { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; margin-top: 8px;
+  padding: 6px 8px; font-size: smaller; border-left: 3px solid var(--interspec-warning-border-color);
+  background: var(--interspec-warning-background); }
+.DrfModifyMcUpgrade > span { flex: 1 1 280px; }
+
+/* Geom & MC tab: the panel wrapping the mode toggle + the embedded MC tool. */
+.DrfModifyGeomPanel { padding: 6px 4px; overflow-y: auto; }
+.DrfModifyModeRow { margin-bottom: 6px; }
+
+/* Anchor tab.  The point table is the only substantial content, so let it take the height the
+   panel has and scroll inside itself, centered horizontally.  `inline-table` inside a
+   `text-align:center` wrapper centers without the flex-centering bug where a too-wide child gets
+   its left edge clipped and unreachable. */
+.DrfModifyStack > .DrfModifyAnchorPanel { height: 100%; box-sizing: border-box; }
+.DrfModifyAnchorPanel { display: flex; flex-direction: column; overflow: hidden; }
+.DrfModifyAnchorPanel > .DrfModifyAnchor { display: flex; flex-direction: column; min-height: 0; flex: 1 1 auto; }
+.DrfModifyAnchorPanel > .DrfModifyAnchor > .EccUncertOptions { flex: 0 0 auto; }
+/* The panel itself does not scroll (the point table's wrapper takes the leftover height), so the
+   coefficient and formula editors have to scroll internally or their lower controls - the keV/MeV
+   selector among them - are clipped at the dialog's minimum height. */
+.DrfModifyAnchorPanel > .DrfModifyCoefs,
+.DrfModifyAnchorPanel > .DrfModifyFormula { min-height: 0; overflow-y: auto; }
+.DrfModifyAnchorPanel > .DrfModifyCoefs { flex: 1 1 auto; }
+.DrfModifyAnchorPanel > .DrfModifyEffUnitsRow { flex: 0 0 auto; }
+
+/* Point editor. */
+.DrfModifyAnchor { margin-top: 8px; }
+.DrfModifyAnchor .DrfModifyRow > label { min-width: 120px; }
+.DrfModifyAnchorTableWrap { flex: 1 1 auto; min-height: 0; overflow: auto; text-align: center; margin: 6px 0; }
+.DrfModifyAnchorTable { display: inline-table; text-align: left; }
+.DrfModifyAnchorTable td { padding: 1px 4px; }
+/* A formula curve's rows carry uncertainty only - the formula supplies the efficiency. */
+.DrfModifyAnchorTable.DrfNoEffCol td.DrfEffCol { display: none; }
+
+/* An editor's Add/Remove row; "Remove anchor" (when offered) leads it, pushed to the far left. */
+.DrfModifyAnchorBtnRow { display: flex; align-items: center; flex-wrap: wrap; gap: 0 4px; }
+.DrfModifyAnchorBtnRow > .DrfRemoveAnchorBtn { margin-right: auto; }
+.DrfModifyAnchorRemoved { margin-top: 8px; }
+
+/* Efficiency-equation coefficients: a row of labelled spin boxes, as the FWHM tool lays them out. */
+.DrfModifyCoefs { margin-top: 8px; }
+.DrfModifyCoefParams { display: flex; flex-wrap: wrap; gap: 6px 12px; margin: 4px 0; }
+.DrfModifyCoefParams .ParDiv { display: flex; align-items: center; gap: 4px; }
+
+/* Efficiency formula. */
+.DrfModifyFormula { margin-top: 8px; }
+.DrfModifyFormula .DrfModifyRow { align-items: flex-start; }
+.DrfModifyFormula .DrfModifyRow > label { min-width: 120px; }
+
+/* σ/ρ node-covariance matrix editor: a grid of small inputs, energies down column 0 and echoed
+   across the header, the diagonal carrying σ (%) and the off-diagonal the correlation ρ. */
+/* No .DrfModifyCov rule: the covariance table now lives inside .DrfModifyCoefs. */
+.DrfModifyBandTable td,
+.DrfModifyCovTable td { padding: 1px 4px; }
+.DrfModifyAnchorPanel .DrfModifyBandTable,
+.DrfModifyAnchorPanel .DrfModifyCovTable { display: block; max-height: 260px; overflow: auto; margin: 6px 0; }
+.DrfModifyCovTable td { text-align: center; white-space: nowrap; }
+.DrfModifyCovTable tr:first-child td,
+.DrfModifyCovTable td:first-child { font-size: smaller; color: var(--interspec-fainter-text-color); }
+.DrfModifyCovTable input { text-align: right; }
+/* The diagonal (σ) stands out; the lower-triangle mirror is muted and non-interactive. */
+.DrfModifyCovTable input.DrfCovDiag { font-weight: bold; }
+.DrfModifyCovTable input.DrfCovMirror
+{
+  color: var(--interspec-fainter-text-color);
+  background: transparent;
+  border-color: transparent;
+}
+
+.DrfModifyNote
+{
+  margin-top: 4px;
+  padding: 3px 6px;
+  font-size: smaller;
+  color: var(--interspec-fainter-text-color);
+  border-top: 1px solid var(--interspec-outline-color);
+}
+
+/* Footer: the export note on the left, the "Generate Response" button (Geometry-Modeled only) on
+   the right. */
+.DrfModifyFooterRow
+{
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.DrfModifyFooterRow .DrfModifyNote
+{
+  flex: 1 1 auto;
+  min-width: 0;
+  margin-top: 0;
+  border-top: none;
+}
+.DrfModifyFooterRow .DrfModifyGenerateBtn { flex: 0 0 auto; margin-left: auto; }
+/* Why the generate button is disabled; stands in for the export tip while it applies. */
+.DrfModifyFooterRow .DrfModifyGenerateHint { color: var(--interspec-warning-color);
+  font-style: italic; }
+
+/* Import notes, with an owner's links (e.g. "Import geometry from file...") at the right of the
+   first one - or on a line of their own, when there are no notes or the column is too narrow.
+   Clears the floated "More geometry..." link (compact mode), which would otherwise squeeze it. */
+.DetectorGeometryInput .DgiNotesRow
+{
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  column-gap: 8px;
+  clear: both;
+}
+.DetectorGeometryInput .DgiImportNotes { flex: 1 1 12em; min-width: 0; }
+.DetectorGeometryInput .DgiFooterActions { flex: 0 0 auto; margin-left: auto; }
+.DetectorGeometryInput .DgiFooterActions .LinkBtn { float: none; padding: 0; }
+
+/* The import-geometry dialog's body: a drop area, and click to browse.  BatchGuiWidget.js toggles
+   DomIsDrugOver (a file drag over the app), DragedOver (over this area) and Uploading. */
+.McImportGeomDrop
+{
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 120px;
+  max-width: 420px;
+  padding: 16px;
+  box-sizing: border-box;
+  text-align: center;
+  cursor: pointer;
+  border: 2px dashed var(--interspec-outline-color);
+  border-radius: 8px;
+}
+.McImportGeomDrop .McImportGeomDropSub
+{
+  font-size: smaller;
+  color: var(--interspec-fainter-text-color);
+}
+.McImportGeomDrop.DomIsDrugOver { background-color: var(--interspec-hover-background); }
+.McImportGeomDrop.DragedOver,
+.McImportGeomDrop.Uploading { border-color: var(--interspec-success-color); background-color: transparent; }
+.McImportGeomDrop.Uploading { animation: McImportGeomBlink 1s infinite; }
+@keyframes McImportGeomBlink
+{
+  0%   { opacity: 1; }
+  50%  { opacity: 0.5; }
+  100% { opacity: 1; }
+}

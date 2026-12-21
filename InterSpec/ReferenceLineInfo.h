@@ -27,19 +27,15 @@
 
 #include <set>
 #include <tuple>
+#include <memory>
 #include <vector>
 #include <string>
 
-#include <Wt/WColor>
+#include <Wt/WColor.h>
+
+#include "SandiaDecay/SandiaDecay.h"
 
 #include "InterSpec/ReactionGamma.h"
-
-namespace SandiaDecay
-{
-  struct Nuclide;
-  struct Element;
-  struct Transition;
-}
 
 namespace rapidxml
 {
@@ -49,6 +45,12 @@ namespace rapidxml
 
 class MaterialDB;
 class DetectorPeakResponse;
+namespace ceelo{ struct DirectionMoments; }
+
+namespace ReferenceLinePredef
+{
+  struct NucMix;
+}
 
 enum class OtherRefLineType
 {
@@ -124,8 +126,26 @@ struct RefLineInput
   bool m_showBetas;
   bool m_showCascades;
   bool m_showEscapes;
-  
-  
+
+  /** Show the random (pile-up) sums of a nuclide's lines that its decays never emit together, so
+   that only pile-up can make them (e.g., Eu-152's 121.8 + 344.3 keV, from its EC and beta- branches).
+   These are the sum peaks the Activity/Shielding fit can fit the pile-up resolving time from.
+   Only for single-nuclide sources.
+   */
+  bool m_showRandomSums;
+
+  /** The default #m_cascade_distance: a near contact geometry, where summing is
+   large enough to be worth showing.
+   */
+  static const char * const sm_default_cascade_distance;
+
+  /** The assumed source-to-detector distance used for cascade (true-coincidence)
+   summing, as a user-entered distance string (e.g. "2.54 cm").  An empty or
+   unparseable value is treated as #sm_default_cascade_distance.  Serialized.
+   */
+  std::string m_cascade_distance = sm_default_cascade_distance;
+
+
   /** The name of the detector to display as having had the reference
    lines modulated with.
    */
@@ -182,12 +202,67 @@ struct RefLineInput
   std::string m_shielding_ad;
   
   /** Function to return the shielding attenuation factor, as a function of energy.
-   
+
    I.e., returns values between 0 (all gammas stopped), and 1.0 (no attenuation).
-   
+
    May be nullptr.
    */
   std::function<double( float )> m_shielding_att;
+
+  /** Absolute full-energy-peak (photopeak) efficiency at the fixed cascade-summing
+   distance, folding in the uncollided shielding transmission.  Used only for
+   true-coincidence (cascade) summing.
+
+   I.e., the per-decay probability a gamma of the given energy is fully detected.
+
+   May be nullptr (e.g. for non-nuclide sources).  NOT serialized (same policy as
+   #m_det_intrinsic_eff / #m_shielding_att).
+   */
+  std::function<double( double )> m_summing_fep_eff;
+
+  /** Absolute total (any-deposit) efficiency at the cascade-summing distance,
+   including the uncollided shielding transmission plus GADRAS down-scatter.  Used
+   only for cascade summing-out.
+
+   Null (or returns 0) when the detector has no total-efficiency information, in
+   which case summing-out is disabled.  NOT serialized.
+   */
+  std::function<double( double )> m_summing_total_eff;
+
+  /** The acceptance-weighted direction moments of a photon of the given energy at the same
+   detector and distance (`fep`: full-energy detection, else any deposit), for the gamma-gamma
+   angular correlation over the detector's finite solid angle
+   (GammaInteractionCalc::CascadeSummingCalc::detectorDirectionMoments).  Null, or a false return,
+   means the geometry is unknown and the correlation takes its collinear limit W(0).  NOT serialized.
+   */
+  std::function<bool( double energy, bool fep, ceelo::DirectionMoments &moments )> m_summing_direction_moments;
+
+  /** Whether cascade (true-coincidence) summing should be computed.  This is the
+   resolved capability: the user checkbox (#m_showCascades) is ON and a usable
+   efficiency was found for #m_summing_fep_eff.  Set by whoever fills in the
+   efficiency functors (ReferencePhotopeakDisplay::userInput); NOT serialized.
+   */
+  bool m_do_cascade_summing = false;
+
+  /** Which detector efficiency the cascade summing used - so the GUI can warn the
+   user when it is not their actual detector.  NOT serialized. */
+  enum class SummingDetSource : int
+  {
+    None,                    ///< no summing / no efficiency
+    Current,                 ///< the loaded detector (has total efficiency)
+    CurrentFepExampleTotal,  ///< loaded detector FEP, example detector total (scaled)
+    Example                  ///< example detector for everything (no usable DRF)
+  };
+  SummingDetSource m_summing_det_source = SummingDetSource::None;
+
+  /** Shielding parameters for the GADRAS shield-scatter augmentation of the
+   total efficiency (cascade summing-out): effective atomic number, areal
+   density in g/cm2, and hydrogen mass fraction.  #m_summing_shield_ad <= 0 means
+   no shield (no scatter augmentation).  NOT serialized.
+   */
+  float m_summing_shield_an = 0.0f;
+  float m_summing_shield_ad = 0.0f;
+  float m_summing_shield_fracH = 0.0f;
   
   /** Serializes member variables to xml, appending a <RefLineInput> element onto the
    passed in node.
@@ -210,7 +285,7 @@ struct RefLineInput
    
    Throw std::exception on failure, in which case #m_shielding_att wont be changed. 
    */
-  void setShieldingAttFcn( const MaterialDB *db );
+  void setShieldingAttFcn();
 };//struct RefLineInput
 
 
@@ -229,6 +304,13 @@ struct ReferenceLineInfo
    to determine success status of the call.
    */
   static std::shared_ptr<ReferenceLineInfo> generateRefLineInfo( RefLineInput input );
+
+  /** The shipped example HPGe response (a CeeLo full Monte Carlo response, with total efficiency)
+   used where a calculation needs a detector and none is loaded: cascade summing, and the relative
+   heights of the "Random Sums" lines.  The same object as `CascadeSummingCalc::exampleDetector()`;
+   nullptr if the data file can not be read.  Thread safe.
+   */
+  static std::shared_ptr<const DetectorPeakResponse> exampleDetector();
   
   /** The additional nuclide mixtures and one-off sources defined in `data/add_ref_line.xml` */
   static std::vector<std::string> additional_ref_line_sources();
@@ -267,6 +349,16 @@ struct ReferenceLineInfo
     */
     double m_normalized_intensity;
 
+    /** The display height this line would have WITHOUT cascade-summing applied,
+     in the same normalized [0,1] units as #m_normalized_intensity.
+
+     Equal to #m_normalized_intensity when no summing correction applies.  When
+     summing-out dominates a real line, #m_normalized_intensity is less than
+     #m_uncorrected_intensity, and the chart shades the region between the two
+     tops to indicate the amplitude lost to coincidence summing.
+     */
+    double m_uncorrected_intensity;
+
     /** The detectors intrinsic efficiency.
      Should be between in range [0,1], with it being 1.0 if no DRF is being used.
      */
@@ -288,7 +380,7 @@ struct ReferenceLineInfo
 
     /** This is a string that describes to the user where this particle was generated.
      Examples:
-     - "Cascade sum Pa234 to U234 (131.3 + 456.7 leV, coinc=0.0514) decay"
+     - "Cascade sum Ba133 (276.4 + 81.0 keV)"
      - "Th234 to Pa234m via Beta decay"
      */
     std::string m_decaystr;
@@ -371,6 +463,12 @@ struct ReferenceLineInfo
     Will be reaction peak is assigned to, if non-null. 
     */
     const ReactionGamma::Reaction *m_reaction;
+
+    /** For a sum line (#RefGammaType::CoincidenceSumPeak or #RefGammaType::SumGammaPeak) of two
+     photons: their energies (keV), so a peak can be marked as their sum (PeakDef::setSumPeak).
+     Both zero otherwise, including for a sum of three photons.
+     */
+    float m_sum_energies[2] = { 0.0f, 0.0f };
   };//struct RefLine
 
   /** Enum to provide status of the validity of the #RefLineInput in generating reference lines */
@@ -451,6 +549,11 @@ struct ReferenceLineInfo
    */
   std::set<const ReactionGamma::Reaction *> m_reactions;
   
+  /* The nuclide mixture information
+   
+   non-empty only if m_source_type==SourceType::NuclideMixture.
+   */
+  const ReferenceLinePredef::NucMix *m_nuc_mix;
   
   ReferenceLineInfo();
   void reset();
@@ -475,6 +578,65 @@ struct ReferenceLineInfo
   
   void sortByEnergy();
 };//struct ReferenceLineInfo
+
+
+/** The type of fission, for computing fission-product photon lines. */
+enum class FissionType
+{
+  Thermal,
+  FourteenMeV,
+  Fast,
+  Spontaneous
+};//enum class FissionType
+
+
+/** Holds information for a single gamma/x-ray/positron line, resulting from the fission decay chain.
+
+ Note: for `particle_type == SandiaDecay::PositronParticle`, `energy` is the positron (beta+)
+ end-point energy, not 511 keV, and `relative_amplitude` already includes the factor of two for
+ the two annihilation photons.
+ */
+struct FissionLine
+{
+  const SandiaDecay::Nuclide *parent = nullptr;
+  const SandiaDecay::Transition *transition = nullptr;
+  SandiaDecay::ProductType particle_type = SandiaDecay::ProductType::GammaParticle;
+  double energy = 0.0;
+  double relative_amplitude = 0.0;
+};//struct FissionLine
+
+
+/** Returns the photon lines from fission products of the given nuclide.
+
+ \param nuc The fissioning nuclide; must have a file in `data/fission_yields/` with yields for `type`.
+ \param type The fission type.
+ \param irradiation_time_seconds For induced fission, the duration of (constant rate) irradiation,
+        in InterSpec units (i.e., `PhysicalUnits::second`).  Ignored for spontaneous fission.
+ \param cool_off_time For induced fission, the time after the end of irradiation; for spontaneous
+        fission, the age of the source (fission products accumulate over this time).
+
+ For induced fission, amplitudes are relative (normalized so 1 uCi of Cs-137 would be produced, if
+ present, before integration over irradiation time); for spontaneous fission, amplitudes are photons
+ per second, per Bq of current parent activity.
+
+ Throws if the nuclide does not have fission yield data for the type, or no lines result.
+ Results are sorted by energy, are at most 2200 lines (largest amplitudes kept), and are cached.
+ */
+std::shared_ptr<const std::vector<FissionLine>> fission_photons( const SandiaDecay::Nuclide *nuc,
+                                                                 const FissionType type,
+                                                                 const double irradiation_time_seconds,
+                                                                 const double cool_off_time );
+
+/** Parses fission-source text like "Fission U238 Fast, 1y buildup", "Fission U235 Thermal 3d",
+ "Fission Pu239 14 MeV, 1h buildup", "Cf252 + Spontaneous Fission", or "Fission Cf252 Spontaneous".
+
+ Returns false (leaving outputs unchanged) if the text does not contain "Fission", or the nuclide or
+ fission type can not be determined; on success `buildup_time` is set (in `PhysicalUnits` time units)
+ if a buildup was given, otherwise it is set to 0 (callers should pick a default for induced fission).
+ Does not check that fission-yield data exists for the nuclide (fission_photons(...) will throw).
+ */
+bool parse_fission_source_text( const std::string &text, const SandiaDecay::Nuclide *&nuc,
+                                FissionType &type, double &buildup_time );
 
 
 #endif

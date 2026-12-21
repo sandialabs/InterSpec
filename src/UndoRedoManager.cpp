@@ -25,8 +25,9 @@
 #include <atomic>
 #include <string>
 #include <iostream>
+#include <algorithm>
 
-#include <Wt/WServer>
+#include <Wt/WServer.h>
 
 #include "SpecUtils/SpecFile.h"
 #include "SpecUtils/StringAlgo.h"
@@ -93,20 +94,23 @@ bool UndoRedoManager::spec_key_equal( const spec_key_t &lhs, const spec_key_t &r
 
 
 UndoRedoManager::UndoRedoManager( InterSpec *parent )
- : Wt::WObject( parent ),
+ : Wt::WObject(),
   m_state( UndoRedoManager::State::Neither ),
   m_steps{},
   m_step_offset{ 0 },
+  m_event_loop_depth( 0 ),
+  m_collected_steps{},
   m_current_specs{ nullptr },
   m_current_samples{},
   m_current_detectors{},
   m_num_steps_in_mem( 0 ),
   m_prev{},
   m_interspec( parent ),
-  m_undoMenuDisableUpdate( this ),
-  m_redoMenuDisableUpdate( this ),
-  m_undoMenuToolTipUpdate( this ),
-  m_redoMenuToolTipUpdate( this ),
+  m_undoMenuDisableUpdate(),
+  m_redoMenuDisableUpdate(),
+  m_undoMenuToolTipUpdate(),
+  m_redoMenuToolTipUpdate(),
+  m_undoOrRedoExecuted(),
   m_PeakModelChange_counter( 0 ),
   m_PeakModelChange_starting_peaks{},
   m_PeakModelChange_starting_background_peaks{},
@@ -133,9 +137,10 @@ UndoRedoManager::UndoRedoManager( InterSpec *parent )
   }
     
   m_interspec->displayedSpectrumChanged().connect(
-                boost::bind( &UndoRedoManager::handleSpectrumChange, this,
-                             boost::placeholders::_1, boost::placeholders::_2,
-                            boost::placeholders::_3, boost::placeholders::_4 ) );
+                [this]( const SpecUtils::SpectrumType a1, const std::shared_ptr<SpecMeas> a2,
+                        const std::set<int> a3, const std::vector<std::string> a4 ){
+                  handleSpectrumChange( a1, a2, a3, a4 );
+                } );
 }//UndoRedoManager
 
 
@@ -163,7 +168,7 @@ void UndoRedoManager::PeakModelChange::setToCurrentPeaks()
   start_secondary_peaks.clear();
   
   // Get foreground peaks from PeakModel
-  PeakModel *pmodel = interspec->peakModel();
+  const std::shared_ptr<PeakModel> pmodel = interspec->peakModel();
   assert( pmodel );
   if( pmodel )
   {
@@ -243,7 +248,7 @@ UndoRedoManager::PeakModelChange::~PeakModelChange()
   
   // Get final foreground peaks
   vector<shared_ptr<const PeakDef>> final_peaks;
-  PeakModel *pmodel = interspec->peakModel();
+  const std::shared_ptr<PeakModel> pmodel = interspec->peakModel();
   assert( pmodel );
   if( pmodel )
   {
@@ -319,7 +324,7 @@ UndoRedoManager::PeakModelChange::~PeakModelChange()
     // Restore foreground peaks
     if( foreground_changed )
     {
-      PeakModel *pmodel = viewer->peakModel();
+      const std::shared_ptr<PeakModel> pmodel = viewer->peakModel();
       assert( pmodel );
       if( pmodel )
         pmodel->setPeaks( is_undo ? starting_peaks : final_peaks );
@@ -414,8 +419,8 @@ UndoRedoManager::BlockUndoRedoInserts::~BlockUndoRedoInserts()
 }//~BlockUndoRedoInserts()
 
 
-UndoRedoManager::BlockGuiUndoRedo::BlockGuiUndoRedo( Wt::WObject *parent )
-  : Wt::WObject( parent ),
+UndoRedoManager::BlockGuiUndoRedo::BlockGuiUndoRedo()
+  : Wt::WObject(),
     m_valid( false ),
     m_peak_change( nullptr )
 {
@@ -452,8 +457,54 @@ UndoRedoManager::BlockGuiUndoRedo::~BlockGuiUndoRedo()
     manager->m_BlockGuiUndoRedo_counter -= 1;
   
   if( manager->m_BlockGuiUndoRedo_counter == 0 )
+  {
+    // Add the steps held back while blocked; this is before `m_peak_change` destructs and adds its
+    //  step.  Each held step is from a separate, earlier, user action, so they are inserted as
+    //  separate steps, rather than being combined with each other, and with whatever else this
+    //  event loop adds (e.g., closing the dialog), like #addUndoRedoStep would do.
+    std::vector<UndoRedoStep> held;
+    held.swap( manager->m_steps_after_gui_block );
+    if( !held.empty() && manager->canAddUndoRedoNow() && (ns_max_steps >= 0) )
+    {
+      manager->flushCollectedSteps();
+      for( UndoRedoStep &step : held )
+        manager->insertStepInternal( std::move(step) );
+    }//if( we can add the held steps )
+    
     manager->updateMenuItemStates();
+  }//if( manager->m_BlockGuiUndoRedo_counter == 0 )
 }//BlockGuiUndoRedo destructor
+
+
+UndoRedoManager::EventLoopSentry::EventLoopSentry()
+ : m_invalidated( false )
+{
+  // Look the manager up fresh (rather than caching the pointer) so we are robust to the manager
+  //  being created or destroyed during a notify.  If the manager we increment here gets destroyed
+  //  mid-notify (e.g. "Clear Session..."), `InterSpecApp::notify` calls #invalidate so our destructor
+  //  skips the matching #endEventLoop on the freshly created manager.
+  UndoRedoManager *manager = UndoRedoManager::instance();
+  if( manager )
+    manager->beginEventLoop();
+}//EventLoopSentry constructor
+
+
+void UndoRedoManager::EventLoopSentry::invalidate()
+{
+  // Called when the manager we incremented was destroyed mid-notify; skip #endEventLoop on destruction.
+  m_invalidated = true;
+}//void invalidate()
+
+
+UndoRedoManager::EventLoopSentry::~EventLoopSentry()
+{
+  if( m_invalidated )
+    return;  // manager we incremented was destroyed mid-notify (e.g. Clear Session) - nothing to balance
+
+  UndoRedoManager *manager = UndoRedoManager::instance();
+  if( manager )
+    manager->endEventLoop();  // endEventLoop -> flushCollectedSteps never throws
+}//~EventLoopSentry()
 
 
 UndoRedoManager *UndoRedoManager::instance()
@@ -483,7 +534,8 @@ void UndoRedoManager::setMaxUndoRedoSteps( const int steps )
 
 void UndoRedoManager::addUndoRedoStep( std::function<void()> undo,
                                        std::function<void()> redo,
-                                       const std::string &description )
+                                       const std::string &description,
+                                       std::function<bool()> isValid )
 {
   assert( undo || redo );
   
@@ -522,9 +574,70 @@ void UndoRedoManager::addUndoRedoStep( std::function<void()> undo,
     Wt::log("debug") << "UndoRedoManager::addUndoRedoStep(): undo/redo disabled app-wide.";
     return;
   }
+
+  UndoRedoStep step{ std::move(undo), std::move(redo), description,
+                     std::chrono::system_clock::now(), std::move(isValid) };
+
+  if( m_event_loop_depth > 0 )
+  {
+    // Inside an InterSpecApp::notify(...) event loop - collect the step now; all steps collected
+    //  during this loop are combined into a single step when the loop finishes (#flushCollectedSteps).
+    m_collected_steps.push_back( std::move(step) );
+    return;
+  }//if( m_event_loop_depth > 0 )
+
+  // Not inside a notify event loop (e.g., a WResource::handleRequest(...) that grabbed a fresh
+  //  WApplication::UpdateLock on a worker thread) - insert immediately, as we always have.
+  insertStepInternal( std::move(step) );
+}//void addUndoRedoStep(...)
+
+
+void UndoRedoManager::addUndoRedoStepAfterGuiBlock( std::function<void()> undo,
+                                                    std::function<void()> redo,
+                                                    const std::string &description,
+                                                    std::function<bool()> isValid )
+{
+  const bool otherwiseAllowed = (m_steps && (m_state == State::Neither)
+                                 && (m_BlockUndoRedoInserts_counter == 0) && (ns_max_steps >= 0));
+  if( (m_BlockGuiUndoRedo_counter > 0) && otherwiseAllowed )
+  {
+    m_steps_after_gui_block.push_back( UndoRedoStep{ std::move(undo), std::move(redo), description,
+                                                    std::chrono::system_clock::now(), std::move(isValid) } );
+    return;
+  }//if( blocked only by the GUI block )
   
+  addUndoRedoStep( std::move(undo), std::move(redo), description, std::move(isValid) );
+}//void addUndoRedoStepAfterGuiBlock(...)
+
+
+bool UndoRedoManager::stepIsUsable( const UndoRedoStep &step, const bool undo )
+{
+  if( !(undo ? step.m_undo : step.m_redo) )
+    return false;
+  
+  try
+  {
+    return !step.m_isValid || step.m_isValid();
+  }catch( std::exception &e )
+  {
+    Wt::log("error") << "UndoRedoManager: error checking step validity: " << e.what();
+  }
+  
+  return false;
+}//bool stepIsUsable( const UndoRedoStep &step, const bool undo )
+
+
+void UndoRedoManager::insertStepInternal( UndoRedoStep step )
+{
+  assert( m_steps );
+  if( !m_steps )
+    return;
+
+  assert( m_step_offset <= m_steps->size() );
+
+  const int max_steps = ns_max_steps;
   const size_t num_steps = m_steps->size();
-  
+
   if( (m_step_offset != 0) && (m_step_offset <= num_steps) )
   {
     // If we are here, we have hit 'undo' one or more times, and now we are making a new edit
@@ -534,30 +647,160 @@ void UndoRedoManager::addUndoRedoStep( std::function<void()> undo,
     //  the undo steps.
     for( size_t index = 0; index < m_step_offset; ++index )
     {
-      UndoRedoStep step = (*m_steps)[num_steps - 1 - index];
-      std::swap( step.m_redo, step.m_undo );
+      UndoRedoStep prev_step = (*m_steps)[num_steps - 1 - index];
+      std::swap( prev_step.m_redo, prev_step.m_undo );
       m_num_steps_in_mem += 1;
-      m_steps->push_back( step );
+      m_steps->push_back( prev_step );
     }//
   }//if( m_step_offset != 0 )
-  
+
   m_step_offset = 0;
   m_num_steps_in_mem += 1;
-  m_steps->push_back( {undo, redo, description, std::chrono::system_clock::now()} );
-  
+  m_steps->push_back( std::move(step) );
+
   m_undoMenuDisableUpdate.emit( false );
-  m_undoMenuToolTipUpdate.emit( Wt::WString::fromUTF8(description) );
+  m_undoMenuToolTipUpdate.emit( Wt::WString::fromUTF8(m_steps->back().m_description) );
   m_redoMenuDisableUpdate.emit( true );
   m_redoMenuToolTipUpdate.emit( Wt::WString() );
-  
-  
+
+
   // Cleaning up the history isnt a super-cheap operation, so we'll We'll wait until we
   //  are #ns_nsteps_histerious over the max limit, to bother to clean things up.
   //  Also, we'll clean things up outside of the main event loop
   if( (max_steps != 0) && (m_num_steps_in_mem > (max_steps + ns_nsteps_histerious)) )
-    Wt::WServer::instance()->schedule( 100, wApp->sessionId(),
-                                  boost::bind( &UndoRedoManager::limitTotalStepsInMemory, this ) );
-}//void addUndoRedoStep(...)
+    Wt::WServer::instance()->schedule( std::chrono::milliseconds(100), wApp->sessionId(),
+                                  [this](){ limitTotalStepsInMemory(); } );
+}//void insertStepInternal( UndoRedoStep step )
+
+
+void UndoRedoManager::beginEventLoop()
+{
+  m_event_loop_depth += 1;
+}//void beginEventLoop()
+
+
+void UndoRedoManager::endEventLoop()
+{
+  assert( m_event_loop_depth > 0 );
+  if( m_event_loop_depth == 0 )  // underflow guard: manager may have been created mid-notify
+    return;
+
+  m_event_loop_depth -= 1;
+
+  if( m_event_loop_depth == 0 )
+  {
+    const bool had_steps = !m_collected_steps.empty();
+    flushCollectedSteps();
+
+    // `InterSpecApp::notify(...)` ends the loop after Wt has rendered its response, so push the
+    //  undo/redo menu changes made by the flush, instead of leaving them for the next request.
+    Wt::WApplication * const app = Wt::WApplication::instance();
+    if( had_steps && app && app->updatesEnabled() )
+      app->triggerUpdate();
+  }//if( m_event_loop_depth == 0 )
+}//void endEventLoop()
+
+
+void UndoRedoManager::flushCollectedSteps()
+{
+  if( m_collected_steps.empty() )
+    return;
+
+  try
+  {
+    if( m_collected_steps.size() == 1 )
+    {
+      // Single step: insert it unchanged (this path is byte-for-byte the pre-coalescing behavior).
+      insertStepInternal( std::move(m_collected_steps[0]) );
+    }else
+    {
+      // Description: join the unique sub-step descriptions (in first-seen order) with " & ", capping
+      //  the number shown so the menu tooltip doesnt grow without bound.
+      const size_t max_desc_parts = 3;
+      vector<string> desc_parts;
+      for( const UndoRedoStep &s : m_collected_steps )
+      {
+        if( s.m_description.empty() )
+          continue;
+        if( std::find(begin(desc_parts), end(desc_parts), s.m_description) != end(desc_parts) )
+          continue;
+        desc_parts.push_back( s.m_description );
+      }//for( const UndoRedoStep &s : m_collected_steps )
+
+      string description;
+      const size_t nparts = std::min( desc_parts.size(), max_desc_parts );
+      for( size_t i = 0; i < nparts; ++i )
+        description += (i ? " & " : "") + desc_parts[i];
+      if( desc_parts.size() > max_desc_parts )
+        description += " & ...";
+
+      const std::chrono::time_point<std::chrono::system_clock> when = m_collected_steps.back().m_time;
+
+      const shared_ptr<vector<UndoRedoStep>> steps
+                       = make_shared<vector<UndoRedoStep>>( std::move(m_collected_steps) );
+
+      bool any_undo = false, any_redo = false, all_have_validity = true;
+      for( const UndoRedoStep &s : *steps )
+      {
+        any_undo = (any_undo || static_cast<bool>(s.m_undo));
+        any_redo = (any_redo || static_cast<bool>(s.m_redo));
+        all_have_validity = (all_have_validity && static_cast<bool>(s.m_isValid));
+      }
+
+      // The combined step is valid while any sub-step is (a sub-step without a test is always valid).
+      std::function<bool()> combined_valid;
+      if( all_have_validity )
+      {
+        combined_valid = [steps]() -> bool {
+          for( const UndoRedoStep &s : *steps )
+          {
+            if( stepIsUsable( s, true ) || stepIsUsable( s, false ) )
+              return true;
+          }
+          return false;
+        };
+      }//if( all_have_validity )
+
+      // Undo runs the collected steps' undos in reverse order; redo runs the redos in forward order.
+      //  Each sub-step is wrapped so one failure doesnt prevent reverting/replaying the rest.
+      std::function<void()> combined_undo;
+      if( any_undo )
+      {
+        combined_undo = [steps](){
+          for( size_t i = steps->size(); i > 0; --i )
+          {
+            const std::function<void()> &fcn = (*steps)[i-1].m_undo;
+            if( !stepIsUsable( (*steps)[i-1], true ) )
+              continue;
+            try{ fcn(); }catch( std::exception &e ){ Wt::log("error") << "Error in combined undo step: " << e.what(); }
+          }
+        };
+      }//if( any_undo )
+
+      std::function<void()> combined_redo;
+      if( any_redo )
+      {
+        combined_redo = [steps](){
+          for( size_t i = 0; i < steps->size(); ++i )
+          {
+            const std::function<void()> &fcn = (*steps)[i].m_redo;
+            if( !stepIsUsable( (*steps)[i], false ) )
+              continue;
+            try{ fcn(); }catch( std::exception &e ){ Wt::log("error") << "Error in combined redo step: " << e.what(); }
+          }
+        };
+      }//if( any_redo )
+
+      insertStepInternal( UndoRedoStep{ std::move(combined_undo), std::move(combined_redo),
+                                        description, when, std::move(combined_valid) } );
+    }//if( m_collected_steps.size() == 1 ) / else
+  }catch( std::exception &e )
+  {
+    Wt::log("error") << "UndoRedoManager::flushCollectedSteps(): error inserting combined step: " << e.what();
+  }//try / catch
+
+  m_collected_steps.clear();
+}//void flushCollectedSteps()
 
 
 bool UndoRedoManager::canUndo() const
@@ -594,7 +837,7 @@ void UndoRedoManager::executeUndo()
     UndoRedoStep *this_step = &((*m_steps)[m_steps->size() - 1 - m_step_offset]);
     m_step_offset += 1;
     
-    if( this_step->m_undo )
+    if( stepIsUsable( *this_step, true ) )
     {
       step = this_step;
       break;
@@ -621,8 +864,9 @@ void UndoRedoManager::executeUndo()
     Wt::log("error") << message;
     passMessage( message, WarningWidget::WarningMsgHigh );
   }// try / catch
-  
+
   updateMenuItemStates();
+  m_undoOrRedoExecuted.emit();
 }//UndoRedoManager::executeUndo()
 
 
@@ -653,7 +897,7 @@ void UndoRedoManager::executeRedo()
     UndoRedoStep *this_step = &((*m_steps)[m_steps->size() - m_step_offset]);
     m_step_offset -= 1;
     
-    if( this_step->m_redo )
+    if( stepIsUsable( *this_step, false ) )
     {
       step = this_step;
       break;
@@ -679,8 +923,9 @@ void UndoRedoManager::executeRedo()
     Wt::log("error") << message;
     passMessage( message, WarningWidget::WarningMsgHigh );
   }// try / catch
-  
+
   updateMenuItemStates();
+  m_undoOrRedoExecuted.emit();
 }//void UndoRedoManager::executeRedo()
 
 
@@ -744,11 +989,20 @@ Wt::Signal<Wt::WString> &UndoRedoManager::redoMenuToolTipUpdate()
 }
 
 
+Wt::Signal<> &UndoRedoManager::undoOrRedoExecuted()
+{
+  return m_undoOrRedoExecuted;
+}
+
+
 void UndoRedoManager::clearUndoRedu()
 {
+  m_collected_steps.clear();
+  m_steps_after_gui_block.clear();
+
   if( m_steps )
     m_steps->clear();
-  
+
   updateMenuItemStates();
 }//void clearUndoRedu()
 
@@ -770,9 +1024,9 @@ void UndoRedoManager::updateMenuItemStates()
   UndoRedoStep *undo_step = nullptr;
   for( size_t offset = m_step_offset; (offset < m_steps->size()) && !undo_step; ++offset )
   {
-    UndoRedoStep *this_step = &((*m_steps)[m_steps->size() - 1 - m_step_offset]);
+    UndoRedoStep *this_step = &((*m_steps)[m_steps->size() - 1 - offset]);
     
-    if( this_step->m_undo )
+    if( stepIsUsable( *this_step, true ) )
       undo_step = this_step;
   }//while( m_step_offset < m_steps->size() )
   
@@ -782,7 +1036,7 @@ void UndoRedoManager::updateMenuItemStates()
   {
     UndoRedoStep *this_step = &((*m_steps)[m_steps->size() - offset]);
     
-    if( this_step->m_redo )
+    if( stepIsUsable( *this_step, false ) )
       redo_step = this_step;
   }//while( m_step_offset > 0 )
   
@@ -833,7 +1087,13 @@ void UndoRedoManager::handleSpectrumChange( const SpecUtils::SpectrumType type,
     {
       UndoRedoManager::PeakModelChange::setToCurrentPeaks();
     }
-    
+
+    // Any undo/redo steps collected so far during this event loop belong to the spectrum context we
+    //  are about to leave - insert them into the current m_steps before we park/replace it (this is
+    //  an intentional flush while m_event_loop_depth may be > 0; it only touches m_steps/offset/menu).
+    if( !m_collected_steps.empty() )
+      flushCollectedSteps();
+
     if( m_steps && !m_steps->empty() )
     {
       const spec_key_t key{ prev_weak, prev_samples };
@@ -918,8 +1178,8 @@ void UndoRedoManager::limitTotalStepsInMemory()
   assert( m_state == State::Neither );
   if( m_state != State::Neither )
   {
-    Wt::WServer::instance()->schedule( 1000, wApp->sessionId(),
-                                  boost::bind( &UndoRedoManager::limitTotalStepsInMemory, this ) );
+    Wt::WServer::instance()->schedule( std::chrono::milliseconds(1000), wApp->sessionId(),
+                                  [this](){ limitTotalStepsInMemory(); } );
     return;
   }
     

@@ -36,6 +36,10 @@
   <message id="rpd-opt-alphas">إظهار جسيمات ألفا</message>
   <message id="rpd-opt-betas">إظهار جسيمات بيتا</message>
   <message id="rpd-opt-cascade">مجاميع متتالية</message>
+  <message id="rpd-cascade-dist">المسافة:</message>
+  <message id="rpd-tt-cascade-dist">المسافة المفترضة بين المصدر والكاشف لتقدير الجمع بالتزامن؛ كلما قلّت المسافة زاد الجمع.  أدخل مسافة مع الوحدة، مثل 2.54 cm.</message>
+  <message id="rpd-warn-cascade-example-drf">لا كاشف؛ يستخدم الجمع كفاءة HPGe نموذجية.</message>
+  <message id="rpd-warn-cascade-approx-drf">كفاءة الجمع الكلية من كاشف نموذجي.</message>
   <message id="rpd-opt-escapes">ذروات الهروب</message>
   <message id="rpd-prev-nucs">النويدات السابقة</message>
   <message id="rpd-det-nucs">نويدات RID الكاشف</message>
@@ -43,22 +47,37 @@
   <message id="rpd-suggestions">اقتراحات</message>
   <message id="rpd-feature-markers">علامات الميزات</message>
 
+  <!-- Reference line thickness options -->
+  <message id="rpd-line-thick-light">خطوط رفيعة</message>
+  <message id="rpd-line-thick-normal">سماكة قياسية</message>
+  <message id="rpd-line-thick-thick">خطوط سميكة</message>
+  <message id="rpd-line-thick-thicker">خطوط أسمك</message>
+
+  <!-- Reference lines visual verbosity options. -->
+  <message id="rpd-line-verb-none">خطوط بسيطة</message>
+  <message id="rpd-line-verb-hover">خط مرجعي دليلي</message>
+  <message id="rpd-line-verb-major">كل الخطوط الرئيسية</message>
 
   <message id="rpd-csv-export-msg">توفر أداة 'معلومات تحلل النويدات' إمكانات إضافية لتصدير معلومات النويدات، ومنتجات التحلل، والتحلل إلى ملفات CSV.</message>
   <message id="rpd-changed-age">تم تغيير العمر إلى قيمة أكثر منطقية لـ {1} من '{2}' إلى '{3}'</message>
+  <message id="rpd-changed-age-fission">تم تغيير العمر إلى {1}، ليكون صالحًا.</message>
   <message id="rpd-det-id">معرف الكاشف</message>
   <message id="rpd-ext-rid">RID خارجي</message>
   <message id="rpd-prev">السابق</message>
-  <message id="rpd-warn-cascade-xrays">الأشعة السينية غير متضمنة في التتابعات</message>
 
-  <message id="rpd-tbl-iso">Iso</message>  <message id="rpd-tbl-el-cap">e.c.</message> <message id="rpd-tbl-proton">بروتون</message>
-  <message id="rpd-tbl-spont-fis">s.f.</message> <message id="rpd-tbl-xray">الأشعة السينية</message>
+  <!-- Values in the table on this tool -->
+  <message id="rpd-tbl-iso">Iso</message>  <!-- a.k.a meta-stable state of nuclide -->
+  <message id="rpd-tbl-el-cap">e.c.</message> <!-- a.k.a electron capture -->
+  <message id="rpd-tbl-proton">بروتون</message>
+  <message id="rpd-tbl-spont-fis">s.f.</message> <!-- Spontaneous Fission-->
+  <message id="rpd-tbl-xray">الأشعة السينية</message>
   <message id="rpd-tbl-reaction">تفاعل</message>
   <message id="rpd-tbl-norm">NORM</message>
   <message id="rpd-tbl-cascade-sum">مجموع متتالي</message>
 
   <message id="rpd-tbl-hdr-energy">الطاقة (keV)</message>
-  <message id="rpd-tbl-hdr-br">B.R.</message> <message id="rpd-tbl-hdr-parent">الأصل</message>
+  <message id="rpd-tbl-hdr-br">B.R.</message> <!-- branching ratio -->
+  <message id="rpd-tbl-hdr-parent">الأصل</message>
   <message id="rpd-tbl-hdr-mode">الوضع</message>
   <message id="rpd-tbl-hdr-particle">الجسيم</message>
   <message id="rpd-tbl-hdr-tt-energy">طاقة الجسيم الناتج</message>
@@ -66,7 +85,12 @@
   <message id="rpd-tbl-hdr-tt-trans">النويدة الفعلية التي تحللت لتعطي هذا الجسيم.</message>
   <message id="rpd-tbl-hdr-tt-trans-mode">وضع تحلل النويدة الأم، الذي أنتج هذا الجسيم.</message>
   <message id="rpd-tbl-hdr-tt-type">نوع الجسيم الناتج</message>
-  <message id="rpd-tbl-hdr-tt-"></message>
 
+  <!-- Fit Sources (peak fitting from displayed reference lines) -->
+  <message id="rpd-fit-source">ملاءمة المصدر</message>
+  <message id="rpd-fit-sources">ملاءمة المصادر</message>
+  <message id="rpd-fit-sources-menu-auto">تلقائي</message>
+  <message id="rpd-fit-sources-menu-advanced">متقدم</message>
+  
 
 </messages>

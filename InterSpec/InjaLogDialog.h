@@ -31,7 +31,7 @@
 #include <utility>
 #include <functional>
 
-#include <Wt/WString>
+#include <Wt/WString.h>
 
 #include <nlohmann/json.hpp>
 
@@ -44,6 +44,7 @@
 namespace Wt
 {
   class WText;
+  class WAnchor;
   class WComboBox;
   class WResource;
   class WPushButton;
@@ -61,6 +62,7 @@ namespace Wt
  */
 class InjaLogDialog : public SimpleDialog
 {
+  friend class SimpleDialog;
 public:
   /** Enum to specify the type of log content. */
   enum class LogType
@@ -76,6 +78,18 @@ public:
   static const char * const sm_txt_log_pre_wrapper;
   static const char * const sm_txt_log_post_wrapper;
 
+  virtual ~InjaLogDialog();
+
+  const std::string &current_content() const;
+  const std::string current_suggested_name() const;
+
+  /** Show or hide the toolbar containing the template selector and download button.
+   @param show If true, toolbar is shown; if false, toolbar is hidden
+   */
+  void setToolbarVisible( const bool show );
+
+protected:
+  // Constructor is protected; use SimpleDialog::make<InjaLogDialog>() to create.
   /** Constructor for InjaLogDialog.
 
    @param title The dialog title
@@ -96,17 +110,6 @@ public:
                  const nlohmann::json &data,
                  std::vector<std::tuple<Wt::WString, std::string, LogType, std::function<std::string(inja::Environment&, const nlohmann::json&)>>> template_options );
 
-  virtual ~InjaLogDialog();
-
-  const std::string &current_content() const;
-  const std::string current_suggested_name() const;
-
-  /** Show or hide the toolbar containing the template selector and download button.
-   @param show If true, toolbar is shown; if false, toolbar is hidden
-   */
-  void setToolbarVisible( const bool show );
-
-protected:
   /** Update the displayed content using the currently selected template. */
   void updateDisplay();
 
@@ -123,7 +126,16 @@ private:
 
   Wt::WContainerWidget *m_toolbar;
   Wt::WComboBox *m_template_selector;
+
+  /** On macOS/iOS the WKWebView only intercepts downloads from real anchor clicks, so we must use
+   a WAnchor there, rather than a WPushButton (which emits a `window.open(...)` that goes nowhere).
+   */
+#if( BUILD_AS_OSX_APP || IOS )
+  Wt::WAnchor *m_download_button;
+#else
   Wt::WPushButton *m_download_button;
+#endif
+
   Wt::WText *m_iframe_holder;
   Wt::WResource *m_current_resource;
   std::string m_current_content;

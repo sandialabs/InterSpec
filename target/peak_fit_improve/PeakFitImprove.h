@@ -28,19 +28,15 @@
 #include <string>
 #include <vector>
 
+#include "InterSpec/PeakDef.h"
+#include "InterSpec/PeakFitUtils.h"
+#include "InterSpec/PeakFitSpecImp.h"
+
 namespace SpecUtils
 {
   class SpecFile;
   class Measurement;
 }
-
-// While optimizing `FindCandidateSettings`, its better to not return a bunch of PeakDefs,
-//  so while we're transitioning phases here we will return the vector of tuple results, as
-//  well as PeakDefs
-#define RETURN_PeakDef_Candidates 1
-
-
-#define USE_CERES_PEAK_FITTING 1
 
 
 #define WRITE_ALL_SPEC_TO_HTML 0
@@ -48,6 +44,25 @@ namespace SpecUtils
 namespace PeakFitImprove
 {
 const bool debug_printout = false;
+
+const double debug_lower_energy = 250;
+const double debug_upper_energy = 240;
+
+extern size_t sm_num_optimization_threads;
+extern size_t sm_num_threads_per_individual;
+extern size_t sm_ga_population;
+extern size_t sm_ga_generation_max;
+extern size_t sm_ga_best_stall_max;
+extern size_t sm_ga_elite_count;
+extern double sm_ga_crossover_fraction;
+extern double sm_ga_mutation_rate;
+extern double sm_ga_mutate_threshold;
+extern double sm_ga_crossover_threshold;
+
+/** Prefix for output summary files, derived from --det-type option (e.g., "HPGe_", "NaI_").
+ Empty string when using all detector types.
+ */
+extern std::string sm_output_file_prefix;
 }
 
 
@@ -102,6 +117,11 @@ struct InjectSourceInfo
 
   /** Background, with no Poisson variation. */
   std::shared_ptr<const SpecUtils::Measurement> background_no_poisson;
+
+  /** Whether this data was loaded from the compact data format (4 measurements per PCF,
+   pre-computed truth info) vs the original format (16 measurements per PCF, CSV truth).
+   */
+  bool from_compact_data = false;
 };//struct InjectSourceInfo
 
 
@@ -138,9 +158,19 @@ struct DataSrcInfo
   std::string location_name;
   std::string live_time_name;
 
+  /** The coarse resolution type for this detector (HPGe, MedRes, Low, etc.). */
+  PeakFitUtils::CoarseResolutionType det_type = PeakFitUtils::CoarseResolutionType::Unknown;
+
+  /** The skew type to use for peak fitting with this detector.
+   Currently: DoubleSidedCrystalBall for CZT/MedRes, NoSkew for everything else.
+   */
+  PeakDef::SkewType skew_type = PeakDef::SkewType::NoSkew;
+
   InjectSourceInfo src_info;
 
   std::vector<ExpectedPhotopeakInfo> expected_photopeaks;
+  std::vector<ExpectedPhotopeakInfo> expected_signal_photopeaks;
+  std::vector<ExpectedPhotopeakInfo> expected_background_photopeaks;
 };//struct DataSrcInfo
 
 
@@ -148,63 +178,54 @@ struct DataSrcInfo
 /** The weights and limits to apply to the various optimizations.
 
  These are all chosen using 'expert judgment', which means they may not be that well chosen.
+
+ Thresholds are now detector-type dependent: for NaI and other low-resolution detectors,
+ the nsigma thresholds need to be higher because wide peaks are harder to reliably distinguish
+ from continuum curvature, even when statistically significant.
  */
-namespace JudgmentFactors
+struct JudgmentThresholds
 {
   // Lets not worry about super-small peaks, even where there is little to no background
-  const double min_truth_peak_area = 5;
+  double min_truth_peak_area = 5;
 
   //Photopeak clusters below this next number of sigma will be discarded, since we really
   //  shouldnt find these peaks.
-  //  i.e., The threshold at which we will start punishing if a peak is not expected at this
-  //  threshold; these source photopeaks have already been removed.
+  double min_truth_nsigma = 1.0;
+
+  double def_want_nsigma = 4;          // Above this sigma, lets weight all peaks the same
+  double min_def_wanted_counts = 15;   // Below this area, we wont punish for not finding
+  double lower_want_nsigma = 2.5;      // Above this sigma, we will positively reward finding
+
+  double found_extra_punishment = 0.5;
+  double min_initial_fit_maybe_want_score = 0.25;
+  double initial_fit_extra_peak_punishment = 0.75;
+  double extra_add_fits_punishment = 1.0;
+
+  /** Returns the appropriate thresholds for a given detector resolution type. */
+  static const JudgmentThresholds &for_det_type( PeakFitUtils::CoarseResolutionType det_type );
+};//struct JudgmentThresholds
+
+
+/** Backward-compatible namespace alias providing the HPGe default thresholds.
+ Use `JudgmentThresholds::for_det_type(...)` for detector-specific thresholds.
+ */
+namespace JudgmentFactors
+{
+  // HPGe defaults (backwards compatibility for code that doesnt have det_type context)
+  const double min_truth_peak_area = 5;
   const double min_truth_nsigma = 1.0;
-
-  const double def_want_nsigma = 4;   // i.e., above 4 sigma, lets weight all peaks the same
-  const double min_def_wanted_counts = 15; //i.e., if expected peak area is below 15 counts, we wont punish for not finding
-  const double lower_want_nsigma = 2; // The number of sigma above which we will positively reward finding a peak
-  // Between `def_want_nsigma` and `lower_want_nsigma` we will linearly weight for not finding a peak
-
-  const double found_extra_punishment = 0.25; // 1/this-value gives the trade-off of finding extra peaks, verses not finding peaks
-
-  // When a peak between lower_want_nsigma and def_want_nsigma is found, the minimum value we should assign
+  const double def_want_nsigma = 4;
+  const double min_def_wanted_counts = 15;
+  const double lower_want_nsigma = 2.5;
+  const double found_extra_punishment = 0.5;
   const double min_initial_fit_maybe_want_score = 0.25;
-
-  // Cost for fitting an extra peak after the initial proper fit
   const double initial_fit_extra_peak_punishment = 0.75;
-
-  // Multiple for the fraction of additional candidates tried, that didnt stick around
-  //  E.g., with a value of 1.0, if 100% of tried peaks failed, this would be equivalent of not
-  //    finding one peaks
   const double extra_add_fits_punishment = 1.0;
 }//namespace JudgmentFactors
 
 
-struct FindCandidateSettings
-{
-  int num_smooth_side_channels = 4; // low res more
-  int smooth_polynomial_order = 3;  // highres 3, lowres 2
-  double threshold_FOM = 1.3;  // accept peaks higher than this FOM
-  double more_scrutiny_FOM_threshold = 3.5; // Peaks bellow this get extra scrutiny
-  float pos_sum_threshold_sf = -0.01f;
-
-  /** For second-derivative, how many channels are required to be above threshold, in-order to signal a transition */
-  size_t num_chan_fluctuate = 2;
-
-  //float min_counts_per_channel = 1.0f;
-  float more_scrutiny_coarser_FOM = 5.0f;
-
-  /** The minimum Chi2 required, of at least one channel in ROI, to be above a straight
-   line predicted by the channels on either side of the ROI.
-   */
-  float more_scrutiny_min_dev_from_line = 4.0;
-
-  float amp_to_apply_line_test_below = 40;
-
-  std::string print( const std::string &var_name ) const;
-
-  std::string to_json() const;
-};//struct FindCandidateSettings
+/** Alias to the production FindCandidateSettings in PeakFitSpecImp.h. */
+using FindCandidateSettings = PeakFitSpec::FindCandidateSettings;
 
 
 struct InitialPeakFindSettings
@@ -220,9 +241,11 @@ struct InitialPeakFindSettings
    in order to keep the peak.  The higher this number, the more like a gaussian it must be. It is actually the ratio of
    the null hypothesis chi2 to the test hypothesis chi2.  A reasonable search range of values is maybe between -0.1 and 10.
    */
-  double initial_stat_threshold, initial_hypothesis_threshold;
+  double initial_stat_threshold = 1.951264;
+  double initial_hypothesis_threshold = 0.673169;
 
-  double initial_min_nsigma_roi, initial_max_nsigma_roi;
+  double initial_min_nsigma_roi = 2.246770;
+  double initial_max_nsigma_roi = 6.378162;
 
   enum class FwhmFcnForm : int {
     Gadras,
@@ -247,15 +270,19 @@ struct InitialPeakFindSettings
    `search_roi_nsigma_deficit`: Reasonable search range of 1 to 10.
    `search_stat_threshold`: Reasonable search range of 0 and 8.
    `search_hypothesis_threshold`: Reasonable search range of 0 and 8. -0.1 and 10.
-   `search_stat_significance`: Reasonable search range of 1 and 6.
+   `search_stat_significance`: Reasonable search range of 1 and 8.
    */
-  double search_roi_nsigma_deficit, search_stat_threshold, search_hypothesis_threshold, search_stat_significance;
+  double search_roi_nsigma_deficit = 4.241748;
+  //double search_stat_threshold = 8.051485;
+  double search_hypothesis_threshold = 3.342207;
+  double search_stat_significance = 2.025582;
 
   /** Add peaks to ROIs.  WIP.
    `ROI_add_nsigma_required`: required previous and new peaks to be better than. Reasonable search range: 1 to 8
    `ROI_add_chi2dof_improve`: Reasonable search range: 0 to 8
    */
-  double ROI_add_nsigma_required, ROI_add_chi2dof_improve;
+  double ROI_add_nsigma_required = 3.526017;
+  double ROI_add_chi2dof_improve = 0.516229;
 
   std::string print( const std::string &var_name ) const;
 };//struct InitialPeakFindSettings
@@ -267,7 +294,19 @@ struct FinalPeakFitSettings
 
    Reasonable search range of 1 to 10
    */
-  double combine_nsigma_near;
+  double combine_nsigma_near_;
+
+  /** Some very rough guesses as to what we should about expect
+
+    < 0.8 FWHMMust combineSingle peak artifact
+   0.8-2.0 FWHM - Should combineStrong interference
+   2.0-3.0 FWHM - Prefer combineContinuum sharing
+   3.0-4.0 FWHM - Either OKWeak interference
+     > 4.0 FWHM - Prefer separateIndependent peaks
+  */
+  double require_combine_num_fwhm_near;
+  double not_allow_combine_num_fwhm_near;
+
 
   /** Combine ROIs, based on how much initial ROIs are overlapping.
    
@@ -339,39 +378,27 @@ struct FinalPeakFitSettings
   /** Determine ROI left and right base-widths for single peak ROIs.
    Width will be modified based on stat uncert of initial fit.
 
-   Reasonable search range: 0.5 to 7. ???
+   Reasonable search range: 0.5 to 7 - nominal ~2.5 FWHM
   */
-  double roi_extent_low_num_fwhm_base, roi_extent_high_num_fwhm_base;
+  double roi_extent_low_num_fwhm_base_highstat, roi_extent_high_num_fwhm_base_highstat;
 
-  /** How to add/subtract based the multiple based of statistical significance.
+  double roi_extent_low_num_fwhm_base_lowstat, roi_extent_high_num_fwhm_base_lowstat;
+
+  double high_stat_threshold;
+
+  /** The maximum amount extra FWHM beyond `roi_extent_low/high_num_fwhm_base` that the ROI can extend */
+  double roi_extent_low_num_fwhm_extra;
+  double roi_extent_high_num_fwhm_extra;
+
+  /** We will walk away from the extent minimum, towards the extent maximum, but if we detect a second derivative
+   that is above this statisticaly significant, we'll stop, and not include that channel.
    */
-  enum class RoiExtentMultType : int
-  {
-    Linear, Sqrt
-  };
+  double roi_end_second_deriv_thresh;
 
-  RoiExtentMultType roi_extent_mult_type;
-
-  /** The multiple to add/subtract from ROI width
-
-   The multiple can be peak-area within +-1 FWHM, and continuum-area in +- 1 FWHM
-
-   This does not apply to stepped continua.
-
-   Reasonable search range: 0 to 1. ???
-   */
-  double roi_extent_lower_side_stat_multiple, roi_extent_upper_side_stat_multiple;
-
-  //- Add in upper-bounds on stat uncert for peak (e.g., no differenace above 60 sigma or something)
-  //- Or maybe it should be height mult or divided by stat significance
-
-  /** The multiple to add/subtract from multiple-peak ROI widths
-
-   Use single peak peak value for starting, then have an additional add/subtract on each side
-
-   Reasonable search range: -1 to 2. ???
-   */
-  double multi_roi_extent_lower_side_fwhm_mult, multi_roi_extent_upper_side_fwhm_mult;
+  /** If data is this number of statistical below away from fit continuum + peak, the multi-peak ROI will be broken up, but only if
+   the resultant Chi2Dof improves by `break_multi_roi_up_required_chi2dof_improve`. */
+  double break_multi_roi_up_continuum_away_sigma;
+  double break_multi_roi_up_required_chi2dof_improve;
 
   std::string print( const std::string &var_name ) const;
 };//struct FinalPeakFitSettings

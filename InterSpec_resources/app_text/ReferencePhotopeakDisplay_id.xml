@@ -37,6 +37,10 @@
   <message id="rpd-opt-alphas">Tampilkan Alfa</message>
   <message id="rpd-opt-betas">Tampilkan Beta</message>
   <message id="rpd-opt-cascade">Jumlah Cascade</message>
+  <message id="rpd-cascade-dist">Jarak:</message>
+  <message id="rpd-tt-cascade-dist">Jarak sumber-ke-detektor yang diasumsikan untuk perkiraan penjumlahan koinsidensi; semakin dekat, semakin besar penjumlahan.  Masukkan jarak dengan satuan, mis. 2.54 cm.</message>
+  <message id="rpd-warn-cascade-example-drf">Tanpa detektor; penjumlahan memakai efisiensi HPGe contoh.</message>
+  <message id="rpd-warn-cascade-approx-drf">Efisiensi total penjumlahan dari detektor contoh.</message>
   <message id="rpd-opt-escapes">Puncak Lepas</message>
   <message id="rpd-prev-nucs">Nuc. Sebelumnya</message>
   <message id="rpd-det-nucs">Nuc. RID Det.</message>
@@ -61,7 +65,6 @@
   <message id="rpd-det-id">ID Detektor</message>
   <message id="rpd-ext-rid">RID Eksternal</message>
   <message id="rpd-prev">Sebelumnya</message>
-  <message id="rpd-warn-cascade-xrays">sinar-x tidak termasuk dalam cascade</message>
 
   <!-- Values in the table on this tool -->
   <message id="rpd-tbl-iso">Iso</message>  <!-- a.k.a meta-stable state of nuclide -->
@@ -83,8 +86,12 @@
   <message id="rpd-tbl-hdr-tt-trans">Nuklida aktual yang meluruh untuk menghasilkan partikel ini.</message>
   <message id="rpd-tbl-hdr-tt-trans-mode">Mode peluruhan nuklida induk, yang menghasilkan partikel ini.</message>
   <message id="rpd-tbl-hdr-tt-type">Jenis partikel yang dihasilkan</message>
-  <message id="rpd-tbl-hdr-tt-"></message>
 
+  <!-- Fit Sources (peak fitting from displayed reference lines) -->
+  <message id="rpd-fit-source">Sesuaikan Sumber</message>
+  <message id="rpd-fit-sources">Sesuaikan Sumber</message>
+  <message id="rpd-fit-sources-menu-auto">Otomatis</message>
+  <message id="rpd-fit-sources-menu-advanced">Lanjutan</message>
 
 </messages>
 

@@ -1,3 +1,8 @@
+# InterSpec as a multi-session MCP analysis server
+The container that runs InterSpec as a multi-session MCP server is now built from
+[target/mcp_http](../mcp_http/README.md) (`docker build -t interspec-mcp-agent -f target/mcp_http/Containerfile .`).
+
+
 # Instructions 20250422 for building InterSpec using FetchContent for serving over the web
 Please note that security is not consided at all (e.g., InterSpec is currently running as root in container), and no testing has been done for the web-deployment build.
 
@@ -61,7 +66,7 @@ apk add --no-cache alpine-sdk cmake patch linux-headers suitesparse-dev patch cu
 cmake -B ./build_alpine -DInterSpec_FETCH_DEPENDENCIES=ON -DCMAKE_BUILD_TYPE=Release -DBUILD_FOR_WEB_DEPLOYMENT=ON -DUSE_REL_ACT_TOOL=ON -DBUILD_AS_LOCAL_SERVER=OFF -DBoost_INCLUDE_DIR=./build/_deps/boost-src/libs -DUSE_SEARCH_MODE_3D_CHART=ON -DUSE_QR_CODES=ON -DUSE_DETECTION_LIMIT_TOOL=ON -DUSE_BATCH_CLI_TOOLS=OFF -DUSE_BATCH_GUI_TOOLS=OFF -DCMAKE_EXE_LINKER_FLAGS="-static -static-libgcc -static-libstdc++" -DCMAKE_FIND_LIBRARY_SUFFIXES=".a" ./src/
 
 # Or if you prefer, you can build a "prefix" you can use in later Docker sessions, via:
-#./target/patches/dep_build_linux.sh /work/src/ /tmp/ /work/src/alpine_prefix
+#./target/dep_build/dep_build_linux.sh /work/src/ /tmp/ /work/src/alpine_prefix
 # cmake -B ./build_alpine -DInterSpec_FETCH_DEPENDENCIES=OFF -DCMAKE_PREFIX_PATH=/work/src/alpine_prefix .....
 
 cmake --build build_alpine -j8
@@ -69,6 +74,20 @@ cmake --build build_alpine -j8
 
 cmake --install ./build_alpine --prefix ./InterSpec
 ./InterSpec/bin/InterSpec --config src/data/config/wt_config_web.xml --http-address 0.0.0.0 --http-port 8078 --docroot InterSpec/share/interspec/ --userdatadir /tmp
+```
+
+
+## Dev containers
+[alpine_devcontainer.dockerfile](alpine_devcontainer.dockerfile) and [debian_devcontainer.dockerfile](debian_devcontainer.dockerfile) are starting points for a VS Code dev container.  The repository does not ship a `.devcontainer/` (it is gitignored), so each developer can keep their own; to use one of these, create `.devcontainer/devcontainer.json` at the repository root along the lines of:
+```json
+{
+  "name": "InterSpec (Alpine)",
+  "build": {
+    "dockerfile": "../target/docker/alpine_devcontainer.dockerfile",
+    "context": ".."
+  },
+  "forwardPorts": [8078]
+}
 ```
 
 

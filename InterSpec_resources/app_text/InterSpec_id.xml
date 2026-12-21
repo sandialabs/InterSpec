@@ -16,6 +16,7 @@
   <message id="Apply">Terapkan</message>
   <message id="Accept">Terima</message>
   <message id="Okay">Oke</message>
+  <message id="Reject">Tolak</message>
   <message id="Foreground">Latar Depan</message>
   <message id="Background">Latar Belakang</message>
   <message id="Secondary">Sekunder</message>
@@ -82,6 +83,7 @@
   <message id="x-ray">sinar-x</message>
   <message id="Live Time">Waktu Hidup</message>
   <message id="Real Time">Waktu Nyata</message>
+  <message id="Speed">Kecepatan</message>
   <message id="Geometry">Geometri</message>
   <message id="Load">Muat</message>
   <message id="Mass">Massa</message>
@@ -156,7 +158,7 @@
   <message id="window-title-select-det-eff-fcn">Pemilih Fungsi Respons Detektor</message>
   <message id="window-title-add-fwhm">Tambah FWHM ke Fungsi Respons Detektor</message>
   <message id="window-title-create-drf">Buat Fungsi Respons Detektor</message>
-  <message id="window-title-file-parameters">Parameter Berkas</message>
+  <message id="window-title-file-meta-info">Meta-Info Berkas</message>
   <message id="window-title-energy-range-sum">Jumlah Rentang Energi</message>
   <message id="window-title-external-rid">RID Eksternal</message>
   <message id="window-title-license-credit">Penafian, Lisensi, Kredit, dan Kontak</message>
@@ -262,6 +264,14 @@
   <message id="app-mi-view-compact-x">Sumbu-X Kompak</message>
   <message id="app-mi-view-normal-x">Sumbu-X Normal</message>
   <message id="app-mi-view-show-leg">Tampilkan Legenda Spektrum</message>
+  <message id="app-mi-view-leg-titles">Legenda: Tampilkan Judul Spektrum</message>
+  <message id="app-mi-view-leg-types">Legenda: Tampilkan Latar Depan/Belakang</message>
+  <message id="app-mi-view-leg-compact">Legenda Ringkas</message>
+  <message id="app-mi-view-leg-full">Legenda Rinci</message>
+  <message id="legend-tt-title">Judul: {1}</message>
+  <message id="legend-tt-file">File: {1}</message>
+  <message id="legend-tt-samples">Sampel: {1}</message>
+  <message id="legend-tt-dets">Detektor: {1}</message>
   <message id="app-mi-view-show-slider">Tampilkan Penggeser Energi</message>
   <message id="app-mi-view-hide-slider">Sembunyikan Penggeser Energi</message>
   <message id="app-mi-view-show-scaler">Tampilkan Skala Sumbu-Y</message>
@@ -277,6 +287,8 @@
   <message id="app-mi-tt-view-rid">Menampilkan hasil analisis ID detektor yang disertakan dalam berkas spektrum.</message>
   <message id="app-mi-view-img">Tampilkan Gambar</message>
   <message id="app-mi-tt-view-img">Menampilkan gambar yang disertakan dalam berkas spektrum.</message>
+  <message id="app-mi-view-file-meta">Meta-Info Berkas</message>
+  <message id="app-mi-tt-view-file-meta">Lihat meta-informasi berkas spektrum - instrumen, waktu pengukuran, posisi, catatan, peringatan pembacaan, dan hasil RID instrumen - serta, secara opsional, edit.</message>
   <message id="app-mi-view-feature-markers">Penanda Fitur...</message>
   <message id="app-mi-view-hide-feature-markers">Sembunyikan Penanda Fitur</message>
   <message id="app-mi-view-enable-dynamic-ref-lines">Tampilkan Garis Referensi Dinamis</message>
@@ -297,8 +309,8 @@
   <message id="app-mi-view-lbl-nuc-en">Tampilkan Energi Nuklida</message>
 
   <!-- The Detectors sub-menu under View -->
-  <message id="app-mi-det-no-name">Det. {1} ({2})</message>
-  <message id="app-mi-det-with-name">Det. {1}</message>
+  <message id="app-mi-det-no-name">Det. {1}</message>
+  <message id="app-mi-det-with-name">Det. {1} ({2})</message>
 
   
   <!-- Items in the "Tools" menu -->
@@ -340,8 +352,6 @@
   <message id="app-mi-tt-tools-select-drf">Memungkinkan pengguna untuk mengubah fungsi respons detektor.</message>
   <message id="app-mi-tools-make-drf">Buat Respons Detektor</message>
   <message id="app-mi-tt-tools-make-drf">Membuat fungsi respons detektor dari data karakterisasi.</message>
-  <message id="app-mi-tools-file-par">Parameter Berkas</message>
-  <message id="app-mi-tt-tools-file-par">Memungkinkan pengguna untuk melihat/mengedit parameter berkas. Jika aplikasi tidak dapat merender perhitungan aktivitas, gunakan alat ini untuk memberikan parameter yang tidak disediakan berkas asli; <code>InterSpec</code> memerlukan semua parameter untuk perhitungan aktivitas.</message>
   <message id="app-mi-tools-en-sum">Jumlah Rentang Energi</message>
   <message id="app-mi-tt-tools-en-sum">Menjumlahkan jumlah gamma dalam wilayah yang diminati (ROI). Juga dapat diakses dengan menyeret kiri-klik di atas ROI sambil menahan tombol <kbd><b>ALT</b></kbd> dan <kbd><b>SHIFT</b></kbd>.</message>
   <message id="app-mi-tools-query">Alat Kueri Berkas</message>
@@ -363,6 +373,7 @@
   <message id="app-mi-help-pref-show-tt"> Tampilkan tooltip</message>
   <message id="app-mi-help-pref-prop-peak"> Tanya untuk Propagasi Puncak</message>
   <message id="app-mi-help-pref-preserve-ene-cal"> Tanya untuk mempertahankan kal. energi.</message>
+  <message id="app-mi-help-pref-auto-accept-fit-sources"> Terima hasil fit secara otomatis</message>
   <message id="app-mi-help-pref-disp-bq"> Tampilkan dalam Becquerel</message>
   <message id="app-mi-help-pref-def-drfs"> Gunakan DRF default</message>
   <message id="app-mi-help-pref-desktop"> Antarmuka Desktop</message>
@@ -391,6 +402,7 @@
     dari berkas baru berbeda dari berkas lama, tanya apakah kalibrasi energi dari berkas lama harus
     diterapkan ke berkas baru.
   </message>
+  <message id="app-mi-tt-help-pref-auto-accept-fit-sources">Saat menyesuaikan puncak dari garis fotopik referensi, tambahkan puncak yang disesuaikan secara otomatis tanpa menampilkan dialog konfirmasi.</message>
   <message id="app-mi-tt-help-pref-disp-bq">Tampilkan aktivitas dalam satuan becquerel, bukan curie.</message>
   <message id="app-mi-tt-help-def-drfs">Ketika spektrum dimuat, dan Anda belum sebelumnya
     mengasosiasikan fungsi respons detektor dengan model
@@ -484,6 +496,9 @@
   <message id="pct-flat-step">Langkah Datar</message>
   <message id="pct-linear-step">Langkah Linear</message>
   <message id="pct-bilinear-step">Langkah Bi-linear</message>
+  <message id="pct-flat-step-cdf">Flat Step (CDF)</message>
+  <message id="pct-linear-step-cdf">Linear Step (CDF)</message>
+  <message id="pct-bilinear-step-cdf">Langkah Bi-linear (CDF)</message>
   <message id="pct-global">Kont. Global</message>
 
   <!-- populateNuclideSelects() in PeakSearchGuiUtils.cpp -->
@@ -578,8 +593,6 @@
 
   <!-- The detector display.  Defined here so we dont have to load a whole new XML file for just these few entries. -->
   <message id="app-tt-det-disp">Detektor yang saat ini dipilih. Klik untuk memilih detektor yang berbeda, atau memodifikasi yang ini.</message>
-  <message id="app-det-select-txt">klik untuk memilih</message>
-  <message id="app-det-select-txt-mobile">ketuk untuk memilih</message>
   <message id="app-default-manual-det-name">Detektor yang Ditentukan Pengguna</message>
 
 

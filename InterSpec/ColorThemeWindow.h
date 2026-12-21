@@ -26,8 +26,11 @@
 #include "InterSpec_config.h"
 
 #include <memory>
+#include <string>
+#include <vector>
 
-#include <Wt/WContainerWidget>
+#include <Wt/WContainerWidget.h>
+#include <Wt/Core/observing_ptr.hpp>
 
 #include "InterSpec/AuxWindow.h"
 
@@ -42,6 +45,7 @@ namespace Wt
 
 class InterSpec;
 struct ColorTheme;
+class SimpleDialog;
 class ColorThemeWidget;
 
 /** This widget is a window that displays the default and database saved color
@@ -56,12 +60,9 @@ class ColorThemeWidget;
  */
 class ColorThemeWindow : public AuxWindow
 {
+  friend class AuxWindow;
+
 public:
-  /** ColorThemeWindow constructor
-   \param interspec Pointer to the owning InterSpec instance for this widget.
-          Must be valid.
-   */
-  ColorThemeWindow( InterSpec *interspec );
   virtual ~ColorThemeWindow();
   
   /** Called when the user selects a new theme. */
@@ -78,7 +79,36 @@ public:
   /** Returns JSON for current theme. */
   std::string currentThemeJson();
   
+  /** Opens a modal dialog previewing `theme` and asking the user if they want to import it; if they
+   do, it is saved to the database and selected in this window.  Used when a color theme JSON file
+   is drag-n-dropped (or otherwise opened) onto the app.
+   */
+  void confirmThemeImport( std::shared_ptr<ColorTheme> theme );
+  
+  /** If closing this window left a "Save changes?" prompt pending, removes it, so the window can be
+   shown again (the edits are kept, so the next close will ask again).  Without this, answering the
+   stale prompt would delete the window out from under the user.
+   */
+  void dismissSaveChangesPrompt();
+
+#if( USE_USER_LIBRARY )
+  /** A colour theme from a file the user library knows (a package's, or one in the user data folder's
+   `color_themes/`), given relative to the user data folder - as the "ColorThemeFile" preference
+   holds it.  Null if the file is gone, disabled, or unreadable.  Such themes are used as they are
+   (not copied into the database), so a package update changes them; "make a copy" gives an
+   editable one.
+   */
+  static std::shared_ptr<ColorTheme> themeFromFile( const std::string &userRelativePath );
+#endif
+  
 protected:
+  // Constructor is protected; use AuxWindow::make<ColorThemeWindow>() to create.
+  /** ColorThemeWindow constructor
+   \param interspec Pointer to the owning InterSpec instance for this widget.
+          Must be valid.
+   */
+  ColorThemeWindow( InterSpec *interspec );
+
   /** Called when the user edits the current theme. */
   void themEditedCallback();
   
@@ -97,6 +127,24 @@ protected:
   void cloneThemeCallback();
   void removeThemeCallback();
   void uploadThemeCallback();
+
+  /** Adds a theme the user can edit (one in the database): before the themes from packages and
+   files, if any are listed, so the user's own stay together.
+   */
+  Wt::WMenuItem *addEditableItem( std::unique_ptr<Wt::WMenuItem> item );
+
+  /** Hides #m_fileThemesSeparator when no database themes are above it (it would follow the
+   built-in themes' separator directly).
+   */
+  void updateFileThemesSeparator();
+  
+  /** Adds the import preview, and a "Yes" button that saves the theme to the database and selects
+   it, to `window`; renames `theme` first if its name is already in use.
+   */
+  void populateImportConfirm( AuxWindow *window, std::shared_ptr<ColorTheme> theme );
+  
+  /** Returns `name` if no listed theme has it, otherwise "{name} (imported)", "{name} (imported 2)", ... */
+  Wt::WString uniqueThemeName( const Wt::WString &name ) const;
   
   /** To work around Wt (at least <=3.3.4) bug where user had to click on the
    text of the menu item; this fixes to anywhere on the menu item.
@@ -112,6 +160,23 @@ private:
   
   Wt::WContainerWidget *m_removeIcn;
   Wt::WContainerWidget *m_addIcn;
+  
+  /** Shown above the editor for themes that cant be edited (built-in, or from a package or file),
+   pointing users to cloning; `m_readOnlyText` says which of those it is. */
+  Wt::WContainerWidget *m_readOnlyNote;
+  Wt::WText *m_readOnlyText;
+
+  /** The separator above the themes from packages and files; nullptr if there are none. */
+  Wt::WMenuItem *m_fileThemesSeparator;
+  
+  /** The upload, import-confirm, and delete-confirm dialogs this window opened; they are owned by
+   wApp, so we delete any still open when this window goes away, or their buttons would act on a
+   deleted window.
+   */
+  std::vector<Wt::Core::observing_ptr<AuxWindow>> m_childDialogs;
+  
+  /** The "Save changes?" prompt shown when closing with unsaved edits, while it is pending. */
+  Wt::Core::observing_ptr<SimpleDialog> m_savePrompt;
   
   Wt::WPushButton  *m_close;
   Wt::WPushButton  *m_save;

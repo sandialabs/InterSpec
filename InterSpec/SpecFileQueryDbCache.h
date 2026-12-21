@@ -34,8 +34,8 @@
 #include <vector>
 #include <condition_variable>
 
-#include <Wt/Dbo/Dbo>
-#include <Wt/Dbo/WtSqlTraits>
+#include <Wt/Dbo/Dbo.h>
+#include <Wt/Dbo/WtSqlTraits.h>
 
 #include "SpecUtils/SpecFile.h"
 #include "SpecUtils/EnergyCalibration.h"
@@ -44,7 +44,6 @@
 
 #include "FramResults.h"
 
-class MaterialDB;
 
 
 //Forward declarations and Wt::Dbo::overhead ish.
@@ -180,7 +179,15 @@ struct SpecFileInfoToQuery
 {
   SpecFileInfoToQuery();
   void reset();
-  void fill_info_from_file( const std::string filepath, const Farm::FarmOptions &farm_options, MaterialDB *materialDB );
+  /** Fills out the info from the file at `filepath`, and when FARM analysis is enabled in
+   `farm_options`, runs the requested analyses.
+
+   @param gadras_drf_paths Directories (separated by semicolons or newlines) to look for GADRAS DRFs
+          in, if a DRF is needed and one cant be found otherwise; see
+          #DrfSelect::gadrasDrfSearchPaths.
+   */
+  void fill_info_from_file( const std::string filepath, const Farm::FarmOptions &farm_options,
+                            const std::string &gadras_drf_paths );
   void fill_event_xml_filter_values( const std::string &filepath,
                                 const std::vector<EventXmlFilterInfo> &xmlfilters );
   
@@ -367,11 +374,14 @@ public:
   /**
    @param use_db_caching Determines if a temporary database will be used to
           store the results of parsing spectrum files.
+   @param gadras_drf_paths The GADRAS DRF search paths (see #DrfSelect::gadrasDrfSearchPaths),
+          used to find a DRF for FARM analysis; the caller gets these on the session thread, since
+          the file parsing happens on worker threads.
    */
   SpecFileQueryDbCache( const bool use_db_caching,
                         const std::string &base_path,
                         const std::vector<EventXmlFilterInfo> &xmlfilters,
-                        MaterialDB *materialDb,
+                        const std::string &gadras_drf_paths,
                         const Farm::FarmOptions &farm_opts );
 
   /** Class detructor makes sure that if #cache_results is running in another
@@ -460,7 +470,8 @@ protected:
   const std::vector<EventXmlFilterInfo> m_xmlfilters;
   Farm::FarmOptions m_farm_options;
 
-  MaterialDB *m_materialDb;
+  /** GADRAS DRF search paths; see #DrfSelect::gadrasDrfSearchPaths. */
+  const std::string m_gadras_drf_paths;
 };//class SpecFileQueryDbCache
 
 

@@ -24,44 +24,58 @@
 #include "InterSpec_config.h"
 
 #include <deque>
+#include <mutex>
 #include <string>
+#include <future>
 #include <memory>
+#include <thread>
+#include <iomanip>
+#include <sstream>
+#include <algorithm>
 #include <functional>
 
-#include <Wt/WText>
-#include <Wt/WTable>
-#include <Wt/WPanel>
-#include <Wt/WServer>
-#include <Wt/WPainter>
-#include <Wt/WComboBox>
-#include <Wt/WCheckBox>
-#include <Wt/WSvgImage>
-#include <Wt/WAnimation>
-#include <Wt/WIOService>
-#include <Wt/WTableCell>
-#include <Wt/WGridLayout>
-#include <Wt/WPushButton>
-#include <Wt/WApplication>
-#include <Wt/Chart/WDataSeries>
+#include <Wt/WText.h>
+#include <Wt/WTable.h>
+#include <Wt/WPanel.h>
+#include <Wt/WTimer.h>
+#include <Wt/WServer.h>
+#include <Wt/WPainter.h>
+#include <Wt/WComboBox.h>
+#include <Wt/WCheckBox.h>
+#include <Wt/WSvgImage.h>
+#include <Wt/WAnimation.h>
+#include <Wt/WIOService.h>
+#include <Wt/WTableCell.h>
+#include <Wt/WGridLayout.h>
+#include <Wt/WPushButton.h>
+#include <Wt/WApplication.h>
+#include <Wt/Core/observing_ptr.hpp>
+#include <Wt/Chart/WDataSeries.h>
 
 #include "SpecUtils/SpecFile.h"
 #include "SpecUtils/Filesystem.h"
 #include "SpecUtils/StringAlgo.h"
 
+#include "InterSpec/WidgetUtils.h"
 #include "InterSpec/PeakDef.h"
 #include "InterSpec/PeakFit.h"
+#include "InterSpec/AppUtils.h"
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/PeakModel.h"
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/PeakFitLM.h"
 #include "InterSpec/ColorTheme.h"
 #include "InterSpec/PeakFitUtils.h"
+#include "InterSpec/PeakRoiPolicy.h"
+#include "InterSpec/PeakFitDetPrefs.h"
 #include "InterSpec/SimpleDialog.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/SpectrumChart.h"
 #include "InterSpec/WarningWidget.h"
 #include "InterSpec/MakeFwhmForDrf.h"
 #include "InterSpec/RefLineDynamic.h"
+#include "InterSpec/GammaInteractionCalc.h"
+#include "InterSpec/D3SpectrumDisplayDiv.h"
 #include "InterSpec/PeakInfoDisplay.h"
 #include "InterSpec/UndoRedoManager.h"
 #include "InterSpec/SpectrumDataModel.h"
@@ -116,6 +130,8 @@ namespace
  */
 class PeakSelectorWindow : public AuxWindow
 {
+  friend class AuxWindow;
+
   InterSpec *m_viewer;
   Wt::WTable *m_table;
   int m_previewChartColumn;
@@ -136,6 +152,40 @@ class PeakSelectorWindow : public AuxWindow
   vector<WComboBox *> m_nuc_select_combos;
   vector<WCheckBox *> m_dont_change_nuc_cbs;
   vector<bool> m_peak_updated;
+
+  /** What a nuclide select item assigns to a peak; kept so the select text doesnt have to be parsed. */
+  struct SourceChoice
+  {
+    const SandiaDecay::Nuclide *nuclide = nullptr;
+    /** The decay that emits the photon (may be of a descendant of #nuclide); nullptr if unknown. */
+    const SandiaDecay::Transition *transition = nullptr;
+    const SandiaDecay::Element *element = nullptr;
+    const ReactionGamma::Reaction *reaction = nullptr;
+    PeakDef::SourceGammaType type = PeakDef::NormalGamma;
+    /** Photon energy, in keV; for S.E. and D.E. this is the full-energy gamma. */
+    double energy = 0.0;
+    /** The select item text, without the intensity; only parsed if none of the source pointers are set. */
+    std::string label;
+  };//struct SourceChoice
+
+  /** Parallel to #m_nuc_select_combos; entry [i][j] is what item j of select i assigns (item 0 is "No Source"). */
+  vector<vector<SourceChoice>> m_nuc_select_choices;
+  
+  /** A reference line a peak can be assigned to. */
+  struct RefLineChoice
+  {
+    SourceChoice choice;
+    /** The select item text; the choice label, plus the intensity. */
+    std::string text;
+    /** Where the line is in the spectrum (i.e., the escape energy for S.E. and D.E.). */
+    double energy = 0.0;
+    /** How close the peaks assigned energy must be, for this to be its current choice. */
+    double allowed_diff = 0.001;
+    bool is_background = false;
+  };//struct RefLineChoice
+  
+  /** All the reference lines peaks can be assigned to; built by #populateNuclideSelects on first use. */
+  vector<RefLineChoice> m_ref_line_choices;
   
   /** For each entry the first peak is a previously existing peak (before either
    the nuclide ID or peak search); the second peak is the new peak (either found
@@ -150,8 +200,9 @@ class PeakSelectorWindow : public AuxWindow
      searching for peaks or doing ID.
    */
   bool m_cancelOperation;
-  
-public:
+
+protected:
+  // Constructor is protected; use AuxWindow::make<PeakSelectorWindow>() to create.
   /** PeakSelectorWindow constructor.
    
    @param viewer The InterSpec instance to create this dialog for.
@@ -280,18 +331,18 @@ public:
     {
       case PeakSelectorWindowReason::PeakSearch:
         if( m_displayed.size() )
-          txt = new WText( WString::tr("psw-search-instruct-adjust"), contents() );
+          txt = contents()->addNew<WText>( WString::tr("psw-search-instruct-adjust") );
         else
-          txt = new WText( WString::tr("psw-search-instruct-unselect"), contents() );
+          txt = contents()->addNew<WText>( WString::tr("psw-search-instruct-unselect") );
         break;
-        
+
       case PeakSelectorWindowReason::NuclideId:
-        txt = new WText( WString::tr("psw-search-instruct-assign"), contents() );
+        txt = contents()->addNew<WText>( WString::tr("psw-search-instruct-assign") );
         break;
-        
+
       case PeakSelectorWindowReason::PeaksFromPreviousSpectrum:
       case PeakSelectorWindowReason::PeaksFromCsvFile:
-        txt = new WText( WString::tr("psw-search-instruct-keep"), contents() );
+        txt = contents()->addNew<WText>( WString::tr("psw-search-instruct-keep") );
         break;
     }//switch( m_reason )
     
@@ -301,9 +352,9 @@ public:
     switch( m_reason )
     {
       case PeakSelectorWindowReason::NuclideId:
-        m_showAllPeaks = new WCheckBox( WString::tr("psw-show-all-peaks"), contents() );
+        m_showAllPeaks = contents()->addNew<WCheckBox>( WString::tr("psw-show-all-peaks") );
         break;
-        
+
       case PeakSelectorWindowReason::PeakSearch:
       case PeakSelectorWindowReason::PeaksFromCsvFile:
       {
@@ -313,36 +364,36 @@ public:
           for( size_t i = 0; !anyNonAssignedPeaks && i < m_old_to_new_peaks.size(); ++i )
             if( m_old_to_new_peaks[i].second )
               anyNonAssignedPeaks = !m_old_to_new_peaks[i].second->hasSourceGammaAssigned();
-          
+
           if( anyNonAssignedPeaks )
           {
             string srcs;
             for( size_t i = 0; i < m_displayed.size(); ++i )
             {
               if( i && ((i+1) == m_displayed.size()) )
-                srcs + " or ";
+                srcs += " or ";
               else if( i )
-                srcs + ", ";
+                srcs += ", ";
               srcs += m_displayed[i]->m_input.m_input_txt;
             }
             WString msg = WString::tr("psw-keep-only-assigned-peaks").arg(srcs);
-            m_keepRefLinePeaksOnly = new WCheckBox( msg, contents() );
+            m_keepRefLinePeaksOnly = contents()->addNew<WCheckBox>( msg );
             m_keepRefLinePeaksOnly->setInline( false );
             m_keepRefLinePeaksOnly->checked().connect( this, &PeakSelectorWindow::keepOnlyRefLinesCbChanged );
             m_keepRefLinePeaksOnly->unChecked().connect( this, &PeakSelectorWindow::keepOnlyRefLinesCbChanged );
-            m_keepRefLinePeaksOnly->setMargin( 10, Wt::Top );
+            m_keepRefLinePeaksOnly->setMargin( 10, Wt::Side::Top );
             m_keepRefLinePeaksOnly->addStyleClass( "KeepRefLinPeaksOnlyCb CbNoLineBreak" );
           }//if( anyNonAssignedPeaks )
         }//if( we searched for peaks, and there were reference lines )
-        
+
         if( orig_peaks.size() )
-          m_showAllPeaks = new WCheckBox( WString::tr("psw-show-prev-peaks"), contents() );
+          m_showAllPeaks = contents()->addNew<WCheckBox>( WString::tr("psw-show-prev-peaks") );
         break;
       }//case PeakSelectorWindowReason::PeakSearch:
-        
+
       case PeakSelectorWindowReason::PeaksFromPreviousSpectrum:
         if( final_peaks.size() != orig_peaks.size() )
-          m_showAllPeaks = new WCheckBox( WString::tr("psw-show-missing-peaks"), contents() );
+          m_showAllPeaks = contents()->addNew<WCheckBox>( WString::tr("psw-show-missing-peaks") );
         break;
     }//switch ( m_reason )
     
@@ -354,7 +405,7 @@ public:
       m_showAllPeaks->checked().connect( this, &PeakSelectorWindow::showAllPeaksCbChanged );
       m_showAllPeaks->unChecked().connect( this, &PeakSelectorWindow::showAllPeaksCbChanged );
       if( !m_keepRefLinePeaksOnly )
-        m_showAllPeaks->setMargin( 10, Wt::Top );
+        m_showAllPeaks->setMargin( 10, Wt::Side::Top );
     }//if( m_showAllPeaks )
     
     
@@ -362,13 +413,14 @@ public:
     // Potentially create a rel eff chart to help the user decide about interferences and such
     setupRelEffChart();
 #endif
-    contents()->setOverflow( WContainerWidget::Overflow::OverflowAuto, Orientation::Vertical );
-    m_table = new WTable( contents() );
+    contents()->setOverflow( Wt::Overflow::Auto, Orientation::Vertical );
+    m_table = contents()->addNew<WTable>();
     m_table->addStyleClass( "PeakSelectorTable" );
-    m_table->setHeaderCount( 1, Wt::Horizontal );
+    m_table->setHeaderCount( 1, Wt::Orientation::Horizontal );
     
     m_keep_peak_cbs.resize( m_old_to_new_peaks.size(), nullptr );
     m_nuc_select_combos.resize( m_old_to_new_peaks.size(), nullptr );
+    m_nuc_select_choices.resize( m_old_to_new_peaks.size() );
     m_dont_change_nuc_cbs.resize( m_old_to_new_peaks.size(), nullptr );
     m_peak_updated.resize( m_old_to_new_peaks.size(), false );
     
@@ -395,7 +447,11 @@ public:
                                 || (oldpeak->xrayElement() != newpeak->xrayElement())
                                 || (oldpeak->xrayElement() && (oldpeak->xrayEnergy() != newpeak->xrayEnergy()))
                                 || (oldpeak->reaction() != newpeak->reaction())
-                                || (oldpeak->reaction() && (oldpeak->reactionEnergy() != newpeak->reactionEnergy())) );
+                                || (oldpeak->reaction() && (oldpeak->reactionEnergy() != newpeak->reactionEnergy()))
+                                || (oldpeak->isSumPeak() != newpeak->isSumPeak())
+                                || (newpeak->isSumPeak()
+                                    && ((oldpeak->sumPeakEnergies() != newpeak->sumPeakEnergies())
+                                        || (oldpeak->sourceName() != newpeak->sourceName()))) );
       return has_changed;
     };//nucs_changed();
     
@@ -487,33 +543,33 @@ public:
       cell = m_table->elementAt(0,keepPeakIndex);
       // We will add in some space so the "Keep Peak" text will have enough room to be next to the
       //  actual check box, and they wont be on separate lines.
-      txt = new WText( WString::tr("psw-keep-peak-q"), cell );
+      txt = cell->addNew<WText>( WString::tr("psw-keep-peak-q") );
       txt->setWordWrap( false );
     }
-    
+
     if( peakEnergyIndex >= 0 )
     {
       cell = m_table->elementAt(0,peakEnergyIndex);
       WString labeltxt = WString("{1}, {2}").arg( WString::tr("Energy") ).arg( WString::tr("FWHM") );
-      new WText( labeltxt, cell );
+      cell->addNew<WText>( labeltxt );
     }
-    
+
     if( origColumnIndex >= 0 )
     {
       cell = m_table->elementAt(0,origColumnIndex);
-      new WText( WString::tr("psw-orig-nuc"), cell );
+      cell->addNew<WText>( WString::tr("psw-orig-nuc") );
     }
-    
+
     if( newColumnIndex >= 0 )
     {
       cell = m_table->elementAt(0,newColumnIndex);
-      new WText( WString::tr("psw-assigned-nuc"), cell );
+      cell->addNew<WText>( WString::tr("psw-assigned-nuc") );
     }
-    
+
     if( previewIndex >= 0 )
     {
       cell = m_table->elementAt(0,previewIndex);
-      new WText( WString::tr("psw-peak-preview"), cell );
+      cell->addNew<WText>( WString::tr("psw-peak-preview") );
     }
     
     
@@ -543,10 +599,10 @@ public:
         if( (m_reason == PeakSelectorWindowReason::PeaksFromPreviousSpectrum)
             && !m_old_to_new_peaks[i].second )
         {
-          new WText( WString::tr("psw-not-found"), cbcell );
+          cbcell->addNew<WText>( WString::tr("psw-not-found") );
         }else if( has_changed )
         {
-          WCheckBox *cb = new WCheckBox( WString::tr("psw-keep-peak"), cbcell );
+          WCheckBox *cb = cbcell->addNew<WCheckBox>( WString::tr("psw-keep-peak") );
           cb->setWordWrap(false);
           cb->addStyleClass( "CbNoLineBreak" );
           cb->setChecked(true);
@@ -561,7 +617,7 @@ public:
         const string origstr = makeSourceDesciption( m_old_to_new_peaks[i].first );
         WTableCell *origNucCell = m_table->elementAt( table_row, origColumnIndex );
         origNucCell->addStyleClass( "OrigNucCell" );
-        new WText( origstr, origNucCell );
+        origNucCell->addNew<WText>( origstr );
       }
       
       if( newColumnIndex >= 0 )
@@ -573,23 +629,23 @@ public:
             && m_reason!=PeakSelectorWindowReason::PeaksFromPreviousSpectrum
             && m_reason!=PeakSelectorWindowReason::PeaksFromCsvFile )
         {
-          m_nuc_select_combos[i] = new WComboBox(newNucCell);
+          m_nuc_select_combos[i] = newNucCell->addNew<WComboBox>();
           m_nuc_select_combos[i]->setInline( false );
-          m_nuc_select_combos[i]->changed().connect( boost::bind( &PeakSelectorWindow::nucSelectChanged, this, i ) );
-          
+          m_nuc_select_combos[i]->changed().connect( this, [this, i](){ nucSelectChanged( i ); } );
+
           // Only show the "Don't change" checkbox if this is a previously existing peak
           if( m_old_to_new_peaks[i].first )
           {
-            m_dont_change_nuc_cbs[i] = new WCheckBox( WString::tr("psw-dont-change"), newNucCell );
+            m_dont_change_nuc_cbs[i] = newNucCell->addNew<WCheckBox>( WString::tr("psw-dont-change") );
             m_dont_change_nuc_cbs[i]->addStyleClass( "DontAssignCb" );
             m_dont_change_nuc_cbs[i]->setInline( false );
-            m_dont_change_nuc_cbs[i]->checked().connect( boost::bind( &PeakSelectorWindow::dontChangeNucCbChanged, this, i ) );
-            m_dont_change_nuc_cbs[i]->unChecked().connect( boost::bind( &PeakSelectorWindow::dontChangeNucCbChanged, this, i ) );
+            m_dont_change_nuc_cbs[i]->checked().connect( this, [this, i](){ dontChangeNucCbChanged( i ); } );
+            m_dont_change_nuc_cbs[i]->unChecked().connect( this, [this, i](){ dontChangeNucCbChanged( i ); } );
           }//if( m_old_to_new_peaks[i].first )
         }else
         {
           const string origstr = makeSourceDesciption( m_old_to_new_peaks[i].second );
-          new WText( origstr, newNucCell );
+          newNucCell->addNew<WText>( origstr );
         }
       }//if( newColumnIndex >= 0 )
       
@@ -615,7 +671,7 @@ public:
         
         WTableCell *peakene = m_table->elementAt( table_row, peakEnergyIndex );
         peakene->addStyleClass( "PeakEnergyCell" );
-        new WText( buffer, peakene );
+        peakene->addNew<WText>( buffer );
       }
       
       if( displayPeak && (previewIndex>=0) )
@@ -626,6 +682,23 @@ public:
     
     if( m_showAllPeaks )
       m_showAllPeaks->setHidden( all_peaks_modified );
+    
+    //If this was a peak-search operation leading to this dialog, and the old
+    //  peak did not have any source identified, then dont identify a source
+    //  for the new peak either.  If the old peak did have a source, then that
+    //  would not have been changed by the ID part of the search anyway.
+    //  (done here, and not in populateNuclideSelects(), so re-populating the
+    //  selects wont undo the users selections)
+    if( m_reason == PeakSelectorWindowReason::PeakSearch )
+    {
+      for( size_t i = 0; i < m_old_to_new_peaks.size(); ++i )
+      {
+        const shared_ptr<PeakDef> &oldpeak = m_old_to_new_peaks[i].first;
+        const shared_ptr<PeakDef> &newpeak = m_old_to_new_peaks[i].second;
+        if( m_nuc_select_combos[i] && oldpeak && newpeak && !oldpeak->hasSourceGammaAssigned() )
+          newpeak->clearSources();
+      }
+    }//if( m_reason == PeakSelectorWindowReason::PeakSearch )
     
     populateNuclideSelects();
     
@@ -639,9 +712,9 @@ public:
       case PeakSelectorWindowReason::NuclideId:
         if( !some_nuclides_changed )
         {
-          txt = new WText( WString("<strong>{1}</strong>").arg( WString::tr("psw-no-nuc-changed") ), contents() );
-          txt->setPadding( 10, Wt::Top | Wt::Bottom );
-          txt->setTextAlignment( Wt::AlignmentFlag::AlignCenter );
+          txt = contents()->addNew<WText>( WString("<strong>{1}</strong>").arg( WString::tr("psw-no-nuc-changed") ) );
+          txt->setPadding( 10, Wt::Side::Top | Wt::Side::Bottom );
+          txt->setTextAlignment( Wt::AlignmentFlag::Center );
           txt->setInline( false );
         }
         break;
@@ -653,41 +726,24 @@ public:
     refreshRelEffChart();
 #endif
     
-    WPushButton *acceptButton = addCloseButtonToFooter( WString::tr("Accept"), true );
-    acceptButton->clicked().connect( boost::bind( &AuxWindow::hide, this ) );
-    
-    acceptButton->clicked().connect( std::bind( [viewer, orig_peaks, final_peaks](){
-      
-      auto undo = [viewer, orig_peaks](){
-        PeakModel *pmodel = viewer->peakModel();
-        if( pmodel )
-          pmodel->setPeaks( orig_peaks );
-      };
-      
-      auto redo = [viewer, final_peaks](){
-        PeakModel *pmodel = viewer->peakModel();
-        if( pmodel )
-          pmodel->setPeaks( final_peaks );
-      };
-      
-      UndoRedoManager *undoManager = viewer->undoRedoManager();
-      if( undoManager )
-        undoManager->addUndoRedoStep( undo, redo, "Accept automated peak search." );
-    } ) );
-                                               
-    
-    
+    WPushButton *acceptButton = addCloseButtonToFooter( WString::tr("Accept"), WidgetUtils::ButtonRole::Affirm );
+    acceptButton->clicked().connect( this, [this](){ hide(); } );
+    // Undo/redo for the accept action is registered inside doFinish(), so it can capture
+    //  the actually-committed peaks (post-edits from "Keep peak" checkboxes and the
+    //  nuclide combo boxes), not the unedited constructor-time `final_peaks`.
+
     WPushButton *cancelButton = nullptr;
     if( viewer->isPhone() )
     {
-      cancelButton = new WPushButton( WString::tr("Cancel"), footer() );
-      cancelButton->setFloatSide( Wt::Right );
+      cancelButton = footer()->addNew<WPushButton>( WString::tr("Cancel") );
+      WidgetUtils::applyButtonRole( cancelButton, WidgetUtils::ButtonRole::Dismiss );
+      cancelButton->setFloatSide( Wt::Side::Right );
     }else
     {
-      cancelButton = addCloseButtonToFooter( WString::tr("Cancel"), true );
+      cancelButton = addCloseButtonToFooter( WString::tr("Cancel"));
     }
-    
-    cancelButton->clicked().connect( boost::bind( &PeakSelectorWindow::cancelOperation, this ) );
+
+    cancelButton->clicked().connect( this, [this](){ cancelOperation(); } );
     
     finished().connect( this, &PeakSelectorWindow::doFinish );
     
@@ -699,23 +755,27 @@ public:
     
     
     {// Begin handle undo when the dialog is showing, and the user hasnt accepted it
-      auto cancel = wApp->bind( boost::bind( &PeakSelectorWindow::cancelOperation, this ) );
-      
-      auto undo = [cancel](){
-        cancel();
+      // The undo step may outlive the dialog (e.g., user accepts, then undoes past the
+      // "Accept" step into this "Reject" step).  Capture an observing_ptr so that if the
+      // dialog has already been destroyed via deleteAuxWindow, the undo is a safe no-op.
+      Wt::Core::observing_ptr<PeakSelectorWindow> self_obs( this );
+      auto undo = [self_obs](){
+        if( self_obs )
+          self_obs->cancelOperation();
       };
       auto redo = [](){
         //We just wont do anything - we could create a PeakSelectorWindow, but we will
         //  have to avoid undo<-->redo cycles, etc, so it makes the most sense to just
         //  skip redo, and use that effort making other actions better.
       };
-      
+
       UndoRedoManager *undoManager = viewer->undoRedoManager();
       if( undoManager )
         undoManager->addUndoRedoStep( undo, redo, "Reject automated peak search." );
     }// End handle undo when the dialog is showing, and the user hasnt accepted it
   }//PeakSelector constructor
-  
+
+public:
   //Only consider normal nuclides, and normal gammas (n xrays, or escape peaks)
   static bool eligible_for_rel_eff_chart( const shared_ptr<PeakDef> &p )
   {
@@ -764,23 +824,22 @@ public:
     if( (max_peaks < 2) || (num_peaks.size() != 1) )
       return;
     
-    m_chartPanel = new WPanel( contents() );
+    m_chartPanel = contents()->addNew<WPanel>();
     m_chartPanel->addStyleClass( "PeakSelectRelEffPanel" );
     m_chartPanel->setCollapsible( true );
     m_chartPanel->setCollapsed( true );
     m_chartPanel->setTitle( WString::tr("psw-rel-eff-plot-title") );
-    m_chartPanel->setAnimation( WAnimation(WAnimation::SlideInFromTop, WAnimation::EaseOut, 100) );
-    
-    WContainerWidget *holder = new WContainerWidget();
-    m_chartPanel->setCentralWidget( holder );
-    WGridLayout *layout = new WGridLayout();
-    holder->setLayout( layout );
+    m_chartPanel->setAnimation( WAnimation(AnimationEffect::SlideInFromTop, TimingFunction::EaseOut, 100) );
+
+    auto holderOwner = std::make_unique<WContainerWidget>();
+    WContainerWidget *holder = holderOwner.get();
+    WGridLayout *layout = holder->setLayout( std::make_unique<WGridLayout>() );
     layout->setContentsMargins( 0, 0, 0, 0 );
-    
-    m_rel_eff_chart = new RelEffChart();
+
+    m_rel_eff_chart = layout->addWidget( std::make_unique<RelEffChart>(), 0, 0 );
     m_rel_eff_chart->setHeight( 250 );
     m_rel_eff_chart->setYAxisTitle( WString::tr("psw-rel-eff-plot-y-axis-title").toUTF8() );
-    layout->addWidget( m_rel_eff_chart, 0, 0 );
+    m_chartPanel->setCentralWidget( std::move(holderOwner) );
   }//void setupRelEffChart()
  
   
@@ -1071,40 +1130,44 @@ public:
       preview->clear();
       if( !preview->hasStyleClass("PeakPreviewCell") )
         preview->addStyleClass( "PeakPreviewCell" );
-      new WText( strm.str(), Wt::XHTMLUnsafeText, preview );
+      new WText( strm.str(), Wt::TextFormat::UnsafeXHTML, preview );
     }
      */
     
     
+    const bool isPhone = m_viewer && m_viewer->isPhone();
+    const int previewW = isPhone ? 180 : 225;
+    const int previewH = isPhone ?  90 : 125;
+
     SpectrumChart *chart = PeakSearchGuiUtils::createFixedSpectrumDisplay( m_data,
                                                     peaks_for_plotting, m_displayed,
                                                     lowerx, upperx,
-                                                    225, 125, theme );
+                                                    previewW, previewH, theme );
     if( chart )
     {
 #if( !DYNAMICALLY_ADJUST_LEFT_CHART_PADDING )
-      chart->setPlotAreaPadding( 14, Wt::Left );
+      chart->setPlotAreaPadding( 14, Wt::Side::Left );
 #endif
-      chart->setPlotAreaPadding( 22, Wt::Bottom );
-      chart->setPlotAreaPadding( 0, Wt::Right );
-      chart->setPlotAreaPadding( 0, Wt::Top );
+      chart->setPlotAreaPadding( 22, Wt::Side::Bottom );
+      chart->setPlotAreaPadding( 0, Wt::Side::Right );
+      chart->setPlotAreaPadding( 0, Wt::Side::Top );
       
-      WFont labelFont( WFont::Default );
+      WFont labelFont;
       labelFont.setSize(WFont::Size::XXSmall);
-      chart->axis(Chart::XAxis).setLabelFont( labelFont );
+      chart->axis(Chart::Axis::X).setLabelFont( labelFont );
       
       // The y-axis label font doesnt seem to be respected (and instead a 10pt font is always used)
       //  Rendering the axis is done in SpectrumChart.cpp, and it isnt clear what the problem is,
       //  so we'll just leave off the y-axis labels for now.  Not a great solution, but its time
       //  to move on to more effective ways to spend time.
-      chart->axis(Chart::YAxis).setLabelFont( labelFont ); //doesnt seem to be obeyed
-      chart->axis(Chart::YAxis).setLabelFormat( " " );
+      chart->axis(Chart::Axis::Y).setLabelFont( labelFont ); //doesnt seem to be obeyed
+      chart->axis(Chart::Axis::Y).setLabelFormat( " " );
       
       WTableCell *preview = m_table->elementAt( static_cast<int>(i+1), m_previewChartColumn );
       preview->clear();
       if( !preview->hasStyleClass("PeakPreviewCell") )
         preview->addStyleClass( "PeakPreviewCell" );
-      preview->addWidget( chart );
+      preview->addWidget( std::unique_ptr<SpectrumChart>(chart) );
     }//if( previewChart )
   }//void updatePreviewPlot( size_t i )
   
@@ -1174,15 +1237,20 @@ public:
   
   
   
-  std::string nuclideDesc( const SandiaDecay::Nuclide *nuc,
-                           const SandiaDecay::RadParticle *particle,
-                           const PeakDef::SourceGammaType type )
+  /** Returns like "Ra226 (Pb214, 53.2 keV)" when a descendant of \p nuc emits the photon, or like
+   "Co60 1332.5 keV" when \p nuc itself does, or the emitter is unknown.
+
+   \p energy is the full-energy photon (i.e., 2614.5 keV for the Th232 S.E. line).
+   */
+  static std::string nuclideLineLabel( const SandiaDecay::Nuclide *nuc,
+                                       const SandiaDecay::Transition *transition,
+                                       const double energy,
+                                       const PeakDef::SourceGammaType type )
   {
-    if( !nuc || !particle )
+    assert( nuc );
+    if( !nuc )
       return "---";
-    
-    const ReferenceLineInfo *refline = nullptr;
-    
+
     const char *gamtype = "";
     switch( type )
     {
@@ -1192,9 +1260,51 @@ public:
       case PeakDef::AnnihilationGamma: gamtype = " Annih."; break;
       case PeakDef::DoubleEscapeGamma: gamtype = " D.E.";   break;
       case PeakDef::SingleEscapeGamma: gamtype = " S.E.";   break;
-    }//switch( displayPeak->sourceGammaType() )
+      case PeakDef::SumPeak:           gamtype = " sum";    break;
+    }//switch( type )
+
+    // Annihilation photons may come from several decays in the chain, so we wont name an emitter
+    const SandiaDecay::Nuclide * const emitter
+                 = (transition && (type != PeakDef::AnnihilationGamma)) ? transition->parent : nullptr;
+
+    char buffer[128] = { '\0' };
+    if( emitter && (emitter != nuc) )
+      snprintf( buffer, sizeof(buffer), "%s (%s, %.1f keV%s)",
+               nuc->symbol.c_str(), emitter->symbol.c_str(), energy, gamtype );
+    else
+      snprintf( buffer, sizeof(buffer), "%s %.1f keV%s", nuc->symbol.c_str(), energy, gamtype );
+
+    return buffer;
+  }//std::string nuclideLineLabel(...)
+
+
+  /** Returns like ", I=0.051%", or ", I=194%"; i.e., avoids exponents for larger intensities. */
+  static std::string intensityTxt( const double fraction )
+  {
+    const double percent = 100.0*fraction;
+    char buffer[32] = { '\0' };
+    if( percent >= 10.0 )
+      snprintf( buffer, sizeof(buffer), ", I=%.0f%%", percent );
+    else
+      snprintf( buffer, sizeof(buffer), ", I=%.2g%%", percent );
+    return buffer;
+  }//std::string intensityTxt( const double fraction )
+  
+  
+  std::string nuclideDesc( const SandiaDecay::Nuclide *nuc,
+                           const SandiaDecay::Transition *transition,
+                           const SandiaDecay::RadParticle *particle,
+                           const PeakDef::SourceGammaType type )
+  {
+    // For annihilation, `particle` is the positron (if there is only one in the chain), or null
+    const bool is_annih = (type == PeakDef::AnnihilationGamma);
+    if( !nuc || (!particle && !is_annih) )
+      return "---";
     
-    
+    const double energy = is_annih ? 510.9989 : particle->energy;
+
+    const ReferenceLineInfo *refline = nullptr;
+
     for( const auto &d : m_displayed )
     {
       if( nuc == d->m_nuclide )
@@ -1217,13 +1327,12 @@ public:
         break;
     }//for( const auto &d : m_displayed )
     
-    char buffer[256] = { '\0' };
+    double intensity = 0.0;
     if( refline )
     {
-      double intensity = 0.0;
       for( const ReferenceLineInfo::RefLine &line : refline->m_ref_lines )
       {
-        if( fabs(line.m_energy - particle->energy) >= 0.01 )
+        if( fabs(line.m_energy - energy) >= 0.01 )
           continue;
         
         // We are only interested i ngammas and x-rays
@@ -1257,9 +1366,6 @@ public:
         
         intensity += line.m_decay_intensity;
       }//for( loop over ref line particles )
-      
-      snprintf( buffer, sizeof(buffer), "%s %.1f keV%s, I=%.2g%%",
-               nuc->symbol.c_str(), particle->energy, gamtype, 100.0*intensity );
     }else
     {
       const double activity = 1.0E-3*SandiaDecay::curie;
@@ -1268,20 +1374,15 @@ public:
       SandiaDecay::NuclideMixture mix;
       mix.addAgedNuclideByActivity( nuc, activity, age );
       const auto gammas = mix.gammas(0.0, SandiaDecay::NuclideMixture::OrderByEnergy, true );
-      double intensity = 0.0;
       for( const auto &g : gammas )
       {
-        if( fabs(g.energy - particle->energy) < 0.01 )
+        if( fabs(g.energy - energy) < 0.01 )
           intensity += g.numPerSecond;
       }
       intensity /= activity;
-      
-      snprintf( buffer, sizeof(buffer), "%s %.1f keV%s, I=%.2g%%",
-               nuc->symbol.c_str(), particle->energy, gamtype, 100.0*intensity );
     }//if( source is a reference line ) / else
     
-    
-    return buffer;
+    return nuclideLineLabel( nuc, transition, energy, type ) + intensityTxt( intensity );
   }//std::string nuclideDesc(...)
   
   
@@ -1293,14 +1394,10 @@ public:
     const SandiaDecay::EnergyIntensityPair *xrayIntensity = PeakDef::findNearestXray(el, energy);
     
     char buffer[256] = { '\0' };
+    snprintf( buffer, sizeof(buffer), "%s %.1f keV xray", el->symbol.c_str(), energy );
+    
     if( xrayIntensity && fabs(xrayIntensity->energy - energy) < 0.1 )
-    {
-      snprintf( buffer, sizeof(buffer), "%s %.1f keV xray, I=%.2g%%)",
-               el->symbol.c_str(), energy, 100.0*xrayIntensity->intensity );
-    }else
-    {
-      snprintf( buffer, sizeof(buffer), "%s %.1f keV xray", el->symbol.c_str(), energy );
-    }
+      return buffer + intensityTxt( xrayIntensity->intensity );
     
     return buffer;
   }//std::string xrayDesc( const SandiaDecay::Element *el )
@@ -1320,6 +1417,7 @@ public:
       case PeakDef::AnnihilationGamma: gamtype = " Annih."; break;
       case PeakDef::DoubleEscapeGamma: gamtype = " D.E.";   break;
       case PeakDef::SingleEscapeGamma: gamtype = " S.E.";   break;
+      case PeakDef::SumPeak:           gamtype = " sum";    break;
     }//switch( displayPeak->sourceGammaType() )
     
     
@@ -1330,10 +1428,9 @@ public:
       if( fabs(g.energy - energy) < 0.1 )
         intensity += g.abundance;
     
-    snprintf( buffer, sizeof(buffer), "%s %.1f keV%s, I=%.2g%%",
-              rctn->name().c_str(), energy, gamtype, 100.0*intensity );
+    snprintf( buffer, sizeof(buffer), "%s %.1f keV%s", rctn->name().c_str(), energy, gamtype );
     
-    return buffer;
+    return buffer + intensityTxt( intensity );
   }//std::string reactionDesc(...)
   
   
@@ -1342,10 +1439,21 @@ public:
     
     if( !p )
       return "---";
-    
-    if( p->parentNuclide() && p->decayParticle() )
+
+    // As the sum-peak grammar reads it back (PeakDef::sumPeakFromUserInput)
+    if( p->isSumPeak() )
     {
-      return nuclideDesc( p->parentNuclide(), p->decayParticle(), p->sourceGammaType() );
+      const std::array<float,2> e = p->sumPeakEnergies();
+      char buffer[128];
+      snprintf( buffer, sizeof(buffer), "%s%s %.2f+%.2f keV", p->sourceName().c_str(),
+                p->sourceName().empty() ? "Sum" : " sum", e[0], e[1] );
+      return buffer;
+    }//if( p->isSumPeak() )
+    
+    if( p->parentNuclide()
+       && (p->decayParticle() || (p->sourceGammaType() == PeakDef::AnnihilationGamma)) )
+    {
+      return nuclideDesc( p->parentNuclide(), p->nuclearTransition(), p->decayParticle(), p->sourceGammaType() );
     }else if( p->xrayElement() )
     {
       return xrayDesc( p->xrayElement(), p->xrayEnergy() );
@@ -1356,8 +1464,167 @@ public:
     
     return "---";
   }//std::string makeSourceDesciption( const shared_ptr<PeakDef> &p )
-  
-  
+
+
+  /** Returns what assigning a peak to \p line would set; the line must be a gamma or x-ray, and not
+   a sum line, as a peak cant be assigned to those.
+   */
+  static SourceChoice sourceChoiceFromRefLine( const ReferenceLineInfo &ref,
+                                               const ReferenceLineInfo::RefLine &line )
+  {
+    const bool is_xray = (line.m_particle_type == ReferenceLineInfo::RefLine::Particle::Xray);
+    assert( is_xray || (line.m_particle_type == ReferenceLineInfo::RefLine::Particle::Gamma) );
+
+    SourceChoice choice;
+    choice.energy = line.m_energy;
+
+    switch( line.m_source_type )
+    {
+      case ReferenceLineInfo::RefLine::RefGammaType::Normal:
+        choice.type = is_xray ? PeakDef::XrayGamma : PeakDef::NormalGamma;
+        break;
+
+      case ReferenceLineInfo::RefLine::RefGammaType::Annihilation:
+        choice.type = PeakDef::AnnihilationGamma;
+        break;
+
+      // Escape lines are at the escape energy, but peaks are assigned the full-energy gamma
+      case ReferenceLineInfo::RefLine::RefGammaType::SingleEscape:
+        choice.type = PeakDef::SingleEscapeGamma;
+        choice.energy += 510.9989;
+        break;
+
+      case ReferenceLineInfo::RefLine::RefGammaType::DoubleEscape:
+        choice.type = PeakDef::DoubleEscapeGamma;
+        choice.energy += 2.0*510.9989;
+        break;
+
+      case ReferenceLineInfo::RefLine::RefGammaType::CoincidenceSumPeak:
+      case ReferenceLineInfo::RefLine::RefGammaType::SumGammaPeak:
+        assert( 0 );
+        break;
+    }//switch( line.m_source_type )
+
+    if( line.m_parent_nuclide )
+    {
+      choice.nuclide = line.m_parent_nuclide;
+      choice.transition = line.m_transition;
+
+      // Background lines dont record their transition, so look it up to know what emits the line
+      //  (there can be thousands of background lines, so we scan the chain directly, rather than
+      //  use the much slower PeakDef::findNearestPhotopeak).
+      if( !choice.transition && (choice.type != PeakDef::AnnihilationGamma) )
+      {
+        const SandiaDecay::ProductType wanted_type = is_xray ? SandiaDecay::XrayParticle
+                                                             : SandiaDecay::GammaParticle;
+        double best_diff = 0.1, best_energy = choice.energy; //Background line energies may be rounded a little
+        for( const SandiaDecay::Nuclide *desc : choice.nuclide->descendants() )
+        {
+          for( const SandiaDecay::Transition *trans : desc->decaysToChildren )
+          {
+            for( const SandiaDecay::RadParticle &particle : trans->products )
+            {
+              const double diff = fabs( particle.energy - choice.energy );
+              if( (particle.type == wanted_type) && (diff < best_diff) )
+              {
+                best_diff = diff;
+                best_energy = particle.energy;
+                choice.transition = trans;
+              }
+            }//for( loop over transition products )
+          }//for( loop over decays of descendant )
+        }//for( loop over descendants )
+
+        choice.energy = best_energy;
+      }//if( !choice.transition )
+
+      choice.label = nuclideLineLabel( choice.nuclide, choice.transition, choice.energy, choice.type );
+      return choice;
+    }//if( line.m_parent_nuclide )
+
+    string label = ref.m_input.m_input_txt;
+    if( line.m_element )
+    {
+      choice.element = line.m_element;
+      label = line.m_element->symbol;
+    }else if( line.m_reaction )
+    {
+      choice.reaction = line.m_reaction;
+
+      //We wont set label to reaction, because the user may have input an element, but this
+      //  particular line might be an isotope of the element.
+      if( SpecUtils::icontains(label, "background") )
+        label = line.m_reaction->name();
+    }
+
+    char buffer[128] = { '\0' };
+    snprintf( buffer, sizeof(buffer), "%s %.1f keV", label.c_str(), line.m_energy );
+    choice.label = buffer;
+
+    return choice;
+  }//SourceChoice sourceChoiceFromRefLine(...)
+
+
+  /** Assigns \p choice as the source of \p peak, including which descendant emits the photon. */
+  static PeakModel::SetGammaSource assignSource( PeakDef &peak, const SourceChoice &choice )
+  {
+    if( choice.element )
+      return PeakModel::setXray( peak, choice.element, choice.energy );
+
+    if( choice.reaction )
+    {
+      // We set the reaction directly, as `PeakModel::setReaction` looks it up by name, which is
+      //  element-level (ex., "O(a,n)"), so could give a different isotopes reaction.
+      const bool same_rctn = ((peak.reaction() == choice.reaction)
+                              && (peak.sourceGammaType() == choice.type)
+                              && (fabs(peak.reactionEnergy() - choice.energy) < 0.1));
+      
+      // PeakDef::setReaction throws for AnnihilationGamma; reaction lines shouldnt ever be this
+      assert( choice.type != PeakDef::AnnihilationGamma );
+      const PeakDef::SourceGammaType type = (choice.type == PeakDef::AnnihilationGamma)
+                                             ? PeakDef::NormalGamma : choice.type;
+      peak.setReaction( choice.reaction, static_cast<float>(choice.energy), type );
+      
+      return same_rctn ? PeakModel::SetGammaSource::NoSourceChange : PeakModel::SetGammaSource::SourceChange;
+    }//if( choice.reaction )
+
+    if( !choice.nuclide )
+      return PeakModel::setNuclideXrayReaction( peak, choice.label, 0.0 );
+
+    const PeakModel::SetGammaSource result
+                    = PeakModel::setNuclide( peak, choice.type, choice.nuclide, choice.energy, 0.0 );
+
+    // `setNuclide` uses the chains line nearest in energy, which may be from a different
+    //  descendant than the user selected (ex., same energy x-rays), so pin the transition.
+    const SandiaDecay::Transition * const trans = choice.transition;
+    if( trans
+       && (peak.parentNuclide() == choice.nuclide)
+       && (peak.nuclearTransition() != trans)
+       && (peak.sourceGammaType() != PeakDef::AnnihilationGamma) )
+    {
+      const SandiaDecay::ProductType wanted_type = (choice.type == PeakDef::XrayGamma)
+                                                    ? SandiaDecay::XrayParticle
+                                                    : SandiaDecay::GammaParticle;
+      for( size_t index = 0; index < trans->products.size(); ++index )
+      {
+        const SandiaDecay::RadParticle &particle = trans->products[index];
+        if( (particle.type == wanted_type) && (fabs(particle.energy - choice.energy) < 0.001) )
+        {
+          // Keep S.E. or D.E., but otherwise make the type agree with the particle we pinned
+          PeakDef::SourceGammaType type = peak.sourceGammaType();
+          if( (type == PeakDef::NormalGamma) || (type == PeakDef::XrayGamma) )
+            type = (wanted_type == SandiaDecay::XrayParticle) ? PeakDef::XrayGamma : PeakDef::NormalGamma;
+          
+          peak.setNuclearTransition( choice.nuclide, trans, static_cast<int>(index), type );
+          break;
+        }
+      }//for( loop over transition products )
+    }//if( setNuclide picked a different transition than selected )
+
+    return result;
+  }//PeakModel::SetGammaSource assignSource(...)
+
+
   void nucSelectChanged( const size_t i )
   {
     assert( i < m_dont_change_nuc_cbs.size() );
@@ -1434,13 +1701,16 @@ public:
       return;
     }//if( no source )
     
-    string newnucstr = combo->currentText().toUTF8();
-    const size_t intens_pos = newnucstr.find( ", I=" );
-    if( intens_pos != string::npos )
-      newnucstr = newnucstr.substr( 0, intens_pos );
+    const vector<SourceChoice> &choices = m_nuc_select_choices[i];
+    assert( static_cast<size_t>(index) < choices.size() );
+    if( static_cast<size_t>(index) >= choices.size() ) //shouldnt ever happen
+    {
+      populateNuclideSelects();
+      return;
+    }
 
-    const auto result = PeakModel::setNuclideXrayReaction( *newpeak, newnucstr, 0.0 );
-    
+    const PeakModel::SetGammaSource result = assignSource( *newpeak, choices[index] );
+
     switch( result )
     {
       case PeakModel::SetGammaSource::NoSourceChange:
@@ -1536,19 +1806,79 @@ public:
   void populateNuclideSelects()
   {
     assert( m_old_to_new_peaks.size() == m_nuc_select_combos.size() );
+    assert( m_old_to_new_peaks.size() == m_nuc_select_choices.size() );
+    
+    // The choices dont depend on the peak, or change while the dialog is showing, and there can be
+    //  thousands of them (ex., background lines), so only build them once, and only if needed.
+    bool any_selects = false;
+    for( const WComboBox *combo : m_nuc_select_combos )
+      any_selects = (any_selects || combo);
+    
+    vector<RefLineChoice> &ref_choices = m_ref_line_choices;
+    const bool build_choices = (any_selects && ref_choices.empty());
+    for( size_t ref_index = 0; build_choices && (ref_index < m_displayed.size()); ++ref_index )
+    {
+      const shared_ptr<const ReferenceLineInfo> &ref = m_displayed[ref_index];
+      
+      // Make sure we can assign the peak to the source type.
+      switch( ref->m_source_type )
+      {
+        case ReferenceLineInfo::SourceType::Nuclide:
+        case ReferenceLineInfo::SourceType::FluorescenceXray:
+        case ReferenceLineInfo::SourceType::Reaction:
+        case ReferenceLineInfo::SourceType::Background:
+        case ReferenceLineInfo::SourceType::NuclideMixture:
+        case ReferenceLineInfo::SourceType::OneOffSrcLines:
+        case ReferenceLineInfo::SourceType::FissionRefLines:
+          break;
+        
+        case ReferenceLineInfo::SourceType::CustomEnergy:
+        case ReferenceLineInfo::SourceType::None:
+          continue;
+          break;
+      }//switch( ref->m_source_type )
+      
+      for( const ReferenceLineInfo::RefLine &line : ref->m_ref_lines )
+      {
+        if( (line.m_particle_type != ReferenceLineInfo::RefLine::Particle::Gamma)
+            && (line.m_particle_type != ReferenceLineInfo::RefLine::Particle::Xray) )
+          continue;
+        
+        // A peak cant be assigned to a sum of gammas
+        if( (line.m_source_type == ReferenceLineInfo::RefLine::RefGammaType::CoincidenceSumPeak)
+           || (line.m_source_type == ReferenceLineInfo::RefLine::RefGammaType::SumGammaPeak) )
+          continue;
+        
+        RefLineChoice rc;
+        rc.choice = sourceChoiceFromRefLine( *ref, line );
+        rc.energy = line.m_energy;
+        rc.is_background = (ref->m_source_type == ReferenceLineInfo::SourceType::Background);
+        
+        // If we are assigning from a nuclide, we should be pretty close, but OneOffSrcLines energies
+        //  may not exactly match the decay data
+        rc.allowed_diff = (ref->m_source_type == ReferenceLineInfo::SourceType::OneOffSrcLines) ? 0.05 : 0.001;
+        
+        const double intensity = line.m_decay_intensity; //Before DRF and Shielding
+        rc.text = rc.choice.label + intensityTxt( intensity );
+        
+        ref_choices.push_back( std::move(rc) );
+      }//for( const ReferenceLineInfo::RefLine &line : ref->m_ref_lines )
+    }//for( loop over m_displayed )
+    
     
     for( size_t i = 0; i < m_old_to_new_peaks.size(); ++i )
     {
       if( !m_nuc_select_combos[i] )
         continue;
       
+      vector<SourceChoice> &choices = m_nuc_select_choices[i];
+      choices.assign( 1, SourceChoice{} ); // "No Source"
       m_nuc_select_combos[i]->clear();
       m_nuc_select_combos[i]->addItem( WString::tr("psd-no-source") );
       
       shared_ptr<PeakDef> &p = m_old_to_new_peaks[i].second;
       if( !p )
         continue;
-      shared_ptr<PeakDef> &oldpeak = m_old_to_new_peaks[i].first;
       
       const double peakmean = p->mean();
       double energy = peakmean;
@@ -1558,128 +1888,104 @@ public:
         energy = p->gammaParticleEnergy();
       }else if( p->parentNuclide() )
       {
-        if( p->decayParticle() )
+        // For annihilation, the decay particle (if any) is the positron, so use the 511 keV
+        if( p->decayParticle() && (p->sourceGammaType() != PeakDef::AnnihilationGamma) )
           energy = p->decayParticle()->energy;  // Use this so the 511 or 1022 keV wont be subtracted off for S.E. or D.E.
         else
           energy = p->gammaParticleEnergy();    //Annihilation gammas make it here
       }
       
       
-      //This string will store the description of what is currently assigned to
-      //  the peak so we can make it the current selection
-      //  I'm a little un-easy about how this is determined... but seems to work
-      string currentstr;
       
-      //If this was a peak-search operation leading to this dialog, and the old
-      //  peak did not have any source identified, then dont identify a source
-      //  for the new peak either.  If the old peak did have a source, then that
-      //  would not have been changed by the ID part of the search anyway.
-      switch( m_reason )
-      {
-        case PeakSelectorWindowReason::PeakSearch:
-          if( oldpeak && !oldpeak->hasSourceGammaAssigned() )
-            p->clearSources();
-          break;
-          
-        case PeakSelectorWindowReason::NuclideId:
-          break;
-          
-        case PeakSelectorWindowReason::PeaksFromPreviousSpectrum:
-          break;
-          
-        case PeakSelectorWindowReason::PeaksFromCsvFile:
-          break;
-      }//switch( m_reason )
-
+      
+      //This string will store the description of what is currently assigned to
+      //  the peak so we can make it the current selection.  We rank how well each
+      //  line matches the peaks source, as there can be several lines at the same
+      //  energy (ex, the S.E. and full-energy line, or from different descendants).
+      string currentstr;
+      int current_rank = 0;
       
       //We'll sort the select by distance away from current nuclide, or peak mean
       //  - will probably miss some weird edgecase, but what ever for the moment.
-      map<double,set<string>> distToDescs;
-      for( const auto &ref : m_displayed )
+      //  Maps distance to {item text, index into `ref_choices`}.
+      map<double,map<string,size_t>> distToChoices;
+      for( size_t index = 0; index < ref_choices.size(); ++index )
       {
-        // Make sure we can assign the peak to the source type.
-        switch( ref->m_source_type )
-        {
-          case ReferenceLineInfo::SourceType::Nuclide:
-          case ReferenceLineInfo::SourceType::FluorescenceXray:
-          case ReferenceLineInfo::SourceType::Reaction:
-          case ReferenceLineInfo::SourceType::Background:
-          case ReferenceLineInfo::SourceType::NuclideMixture:
-          case ReferenceLineInfo::SourceType::OneOffSrcLines:
-          case ReferenceLineInfo::SourceType::FissionRefLines:
-            break;
-          
-          case ReferenceLineInfo::SourceType::CustomEnergy:
-          case ReferenceLineInfo::SourceType::None:
-            continue;
-            break;
-        }//switch( ref->m_source_type )
+        const RefLineChoice &rc = ref_choices[index];
+        const SourceChoice &c = rc.choice;
         
-        for( const ReferenceLineInfo::RefLine &line : ref->m_ref_lines )
+        const double diff_from_mean = fabs( rc.energy - peakmean );
+        const double diff_from_assigned = fabs( c.energy - energy );
+        
+        const bool same_source = ((c.nuclide && (c.nuclide == p->parentNuclide()))
+                                  || (c.element && (c.element == p->xrayElement()))
+                                  || (c.reaction && (c.reaction == p->reaction())));
+        
+        int rank = 0;
+        if( same_source && (diff_from_assigned < rc.allowed_diff) )
         {
-          if( (line.m_particle_type != ReferenceLineInfo::RefLine::Particle::Gamma)
-              && (line.m_particle_type != ReferenceLineInfo::RefLine::Particle::Xray) )
-            continue;
-          
-          const double refenergy = line.m_energy;
-          const double intensity = line.m_decay_intensity; //Before DRF and Shielding
-          
-          string label = ref->m_input.m_input_txt;
-          if( line.m_parent_nuclide )
-          {
-            label = line.m_parent_nuclide->symbol;
-          }else if( line.m_element )
-          {
-            label = line.m_element->symbol;
-          }else if( line.m_reaction )
-          {
-            //We wont set label to reaction, because the user may have input an element, but this
-            //  particular line might be an isotope of the element.
-            if( SpecUtils::icontains(label, "background") )
-              label = line.m_reaction->name();
-          }
-          
-          char buffer[128];
-          snprintf( buffer, sizeof(buffer), "%s %.1f keV, I=%.2g%%",
-                    label.c_str(), refenergy, 100.0*intensity );
-          
-          const double diff_from_mean = fabs( refenergy - peakmean );
-          const double diff_from_assigned = fabs( refenergy - energy );
-          
-          // If we are assigning from a nuclide, we should be pretty close, but if OneOffSrcLines,
-          //  we might be off by even a
-          const double allowed_diff = (ref->m_source_type == ReferenceLineInfo::SourceType::OneOffSrcLines) ? 0.05 : 0.001;
-          
-          if( (diff_from_assigned < allowed_diff) //May need to decrease
-             && ((p->parentNuclide() && (line.m_parent_nuclide==p->parentNuclide()))
-                 || (p->xrayElement() && (line.m_element==p->xrayElement()))
-                 || (p->reaction() && (line.m_reaction ==p->reaction()))
-             ))
-          {
-#if( PERFORM_DEVELOPER_CHECKS )
-            if( currentstr.size() )  //shouldnt ever happen, right?
-              log_developer_error( __func__, ("PeakSelectorWindow::populateNuclideSelects(): Found mutliple matches of select strings for a nuclide: '" + string(buffer) + "'").c_str() );
-#endif
-            currentstr = buffer;
-          }else if( (ref->m_source_type == ReferenceLineInfo::SourceType::Background)
-                   && (diff_from_assigned < 0.1) )
-          {
-            currentstr = buffer;
-          }
-          
-          //Use the minimum of distance between the reference line and either
-          //  the peak mean, or currently assigned source, to sort select
-          //  contents by.
-          const double diff = min( diff_from_mean, diff_from_assigned );
-          
-          distToDescs[diff].insert( buffer );
-        }//for( size_t i = 0; i < ref.energies.size(); ++i )
-      }//for( const auto &ref : m_displayed )
+          rank = 2 + ((c.type == p->sourceGammaType()) ? 2 : 0)
+                   + ((c.transition && (c.transition == p->nuclearTransition())) ? 1 : 0);
+        }else if( rc.is_background && p->hasSourceGammaAssigned() && (diff_from_assigned < 0.1) )
+        {
+          rank = 1;
+        }
+        
+        if( rank > current_rank )
+        {
+          current_rank = rank;
+          currentstr = rc.text;
+        }
+        
+        //Use the minimum of distance between the reference line and either
+        //  the peak mean, or currently assigned source, to sort select
+        //  contents by.
+        const double diff = min( diff_from_mean, diff_from_assigned );
+        
+        distToChoices[diff].emplace( rc.text, index );
+      }//for( size_t index = 0; index < ref_choices.size(); ++index )
       
       int currentitem = -1;
+
+      // A peak assigned as an escape peak, when the escape lines arent displayed, would otherwise
+      //  show the full-energy line as selected (and become it, if re-selected); so we'll list the
+      //  actual assignment first.
+      const bool is_escape = ((p->sourceGammaType() == PeakDef::SingleEscapeGamma)
+                              || (p->sourceGammaType() == PeakDef::DoubleEscapeGamma));
+      // Likewise a sum peak: there is no sum choice among the lines, so list its assignment (which
+      //  `assignSource` sets back through the sum-peak grammar), else accepting would clear it.
+      if( p->isSumPeak() )
+      {
+        SourceChoice assigned;
+        assigned.type = PeakDef::SumPeak;
+        assigned.energy = p->gammaParticleEnergy();
+        assigned.label = makeSourceDesciption( p );
+
+        m_nuc_select_combos[i]->addItem( assigned.label );
+        choices.push_back( assigned );
+        currentitem = m_nuc_select_combos[i]->count() - 1;
+        currentstr.clear();
+      }//if( p->isSumPeak() )
+
+      if( is_escape && (current_rank < 4)
+         && ((p->parentNuclide() && p->decayParticle()) || p->reaction()) )
+      {
+        SourceChoice assigned;
+        assigned.type = p->sourceGammaType();
+        assigned.nuclide = p->parentNuclide();
+        assigned.transition = p->nuclearTransition();
+        assigned.reaction = assigned.nuclide ? nullptr : p->reaction();
+        assigned.energy = assigned.nuclide ? p->decayParticle()->energy : p->reactionEnergy();
+
+        m_nuc_select_combos[i]->addItem( makeSourceDesciption( p ) );
+        choices.push_back( assigned );
+        currentitem = m_nuc_select_combos[i]->count() - 1;
+        currentstr.clear();
+      }//if( peak is an escape peak, without a matching reference line )
+
       size_t nitems = 0;
       const double fwhm = p->fwhm();
-      for( auto iter = begin(distToDescs); iter != end(distToDescs); ++iter )
+      for( auto iter = begin(distToChoices); iter != end(distToChoices); ++iter )
       {
         const double energydiff = iter->first;
         //Put at most 30 items into the select, or if we have 15 items, keep
@@ -1691,11 +1997,14 @@ public:
         ++nitems;
         for( const auto &s : iter->second )
         {
-          m_nuc_select_combos[i]->addItem( s );
-          if( s == currentstr )
+          m_nuc_select_combos[i]->addItem( s.first );
+          choices.push_back( ref_choices[s.second].choice );
+          if( s.first == currentstr )
             currentitem = m_nuc_select_combos[i]->count() - 1;
         }
-      }//for( auto iter = begin(distToDescs); iter != end(distToDescs); ++iter )
+      }//for( auto iter = begin(distToChoices); iter != end(distToChoices); ++iter )
+      
+      assert( choices.size() == static_cast<size_t>(m_nuc_select_combos[i]->count()) );
       
       m_nuc_select_combos[i]->setCurrentIndex( std::max(0, currentitem) );
     }//for( size_t i = 0; i < m_old_to_new_peaks.size(); ++i )
@@ -1753,39 +2062,63 @@ public:
       }
     }//for( size_t i = 0; i < peaks.size(); ++i )
     
-    auto peakModel = m_viewer->peakModel();
-    if( peakModel )
+    // The PeakModel is left untouched while the dialog is open; on cancel we have nothing
+    //  to commit (originals are still installed), on accept we install the user-edited
+    //  vector and register the undo step against those same edited peaks.
+    const std::shared_ptr<PeakModel> peakModel = m_viewer->peakModel();
+    if( peakModel && !m_cancelOperation )
     {
       vector<PeakDef> final_peaks;
-      for( const auto &i : m_old_to_new_peaks )
+      for( const std::pair<std::shared_ptr<PeakDef>,std::shared_ptr<PeakDef>> &i : m_old_to_new_peaks )
       {
         switch( m_reason )
         {
           case PeakSelectorWindowReason::NuclideId:
           case PeakSelectorWindowReason::PeakSearch:
-            if( i.second && !m_cancelOperation )
+            if( i.second )
               final_peaks.push_back( *i.second );
             else if( i.first )
               final_peaks.push_back( *i.first );
           break;
-          
+
           case PeakSelectorWindowReason::PeaksFromPreviousSpectrum:
-            if( i.second && !m_cancelOperation )
+            if( i.second )
               final_peaks.push_back( *i.second );
           break;
-            
+
           case PeakSelectorWindowReason::PeaksFromCsvFile:
             if( i.first )
               final_peaks.push_back( *i.first );
-            else if( i.second && !m_cancelOperation )
+            else if( i.second )
               final_peaks.push_back( *i.second );
           break;
         }//switch( m_reason )
       }//for( const auto &i : m_old_to_new_peaks )
-      
+
       peakModel->setPeaks( final_peaks );
-    }//if( peakModel )
-    
+
+      UndoRedoManager * const undoManager = m_viewer->undoRedoManager();
+      if( undoManager )
+      {
+        InterSpec * const viewer = m_viewer;
+        const std::vector<PeakDef> orig_peaks = m_orig_peaks;
+        const std::vector<PeakDef> accepted_peaks = final_peaks;
+
+        auto undo = [viewer, orig_peaks](){
+          const std::shared_ptr<PeakModel> pmodel = viewer->peakModel();
+          if( pmodel )
+            pmodel->setPeaks( orig_peaks );
+        };
+        auto redo = [viewer, accepted_peaks](){
+          const std::shared_ptr<PeakModel> pmodel = viewer->peakModel();
+          if( pmodel )
+            pmodel->setPeaks( accepted_peaks );
+        };
+
+        undoManager->addUndoRedoStep( undo, redo, "Accept automated peak search." );
+      }//if( undoManager )
+    }//if( peakModel && !m_cancelOperation )
+
     AuxWindow::deleteAuxWindow( this );
   }//void doFinish()
   
@@ -1804,23 +2137,22 @@ void set_peaks_from_search( InterSpec *viewer,
                             vector<ReferenceLineInfo> displayed,
                             std::shared_ptr<std::vector<std::shared_ptr<const PeakDef> > > peaks,
                             std::shared_ptr<const SpecUtils::Measurement> originaldata,
-                            std::vector<PeakDef> originalPeaks,
-                            boost::function<void(void)> guiupdater )
+                            std::vector<PeakDef> originalPeaks )
 {
   if( !viewer )
     return;
-  
+
   viewer->useMessageResourceBundle( "PeakSearchGuiUtils" );
-  
+
   auto currentdata = viewer->displayedHistogram( SpecUtils::SpectrumType::Foreground );
-  
+
   if( (currentdata != originaldata) || !peaks )
   {
     passMessage( WString::tr("psgu-peaks-not-updated-no-change-msg"), WarningWidget::WarningMsgHigh );
     viewer->automatedPeakSearchCompleted();
     return;
   }
-  
+
 
   vector<std::shared_ptr<const PeakDef> > filtered_peaks;
   for( size_t i = 0; i < peaks->size(); ++i )
@@ -1829,60 +2161,23 @@ void set_peaks_from_search( InterSpec *viewer,
     if( fabs(p->mean()) > 0.1 && fabs(p->amplitude()) > 0.1 )
       filtered_peaks.push_back( p );
   }
-  
-  PeakModel *peakModel = viewer->peakModel();
-  
-  peakModel->setPeaks( filtered_peaks );
-  
-  if( !guiupdater.empty() )
-    guiupdater();
-  
+
   viewer->automatedPeakSearchCompleted();
-  
+
   passMessage( WString::tr("psgu-peaks-updated-msg"), WarningWidget::WarningMsgInfo );
-  
-  ReferencePhotopeakDisplay *refLineDisplay = viewer->referenceLinesWidget();
-  
-  //InterSpec::addPeak(...) is what normally associations nuclides with peaks
-  vector<string> showingRefLines;
-  if( refLineDisplay )
-  {
-    const ReferenceLineInfo &showingLines = refLineDisplay->currentlyShowingNuclide();
-    if( !showingLines.m_input.m_input_txt.empty() )
-      showingRefLines.push_back( showingLines.m_input.m_input_txt );
-    
-    for( const ReferenceLineInfo &line : refLineDisplay->persistedNuclides() )
-    {
-      if( !line.m_input.m_input_txt.empty() )
-        showingRefLines.push_back( line.m_input.m_input_txt );
-    }
-  }//if( m_referenceNuclideLines )
-  
-  if( showingRefLines.empty() && viewer->isMobile() )
-  {
-    auto undo = [peakModel, originalPeaks](){
-      peakModel->setPeaks(originalPeaks);
-    };
-    auto redo = [peakModel, filtered_peaks](){
-      peakModel->setPeaks(filtered_peaks);
-    };
-    UndoRedoManager *undoManager = viewer->undoRedoManager();
-    
-    if( undoManager )
-      undoManager->addUndoRedoStep( undo, redo, "Automated peak search." );
-    
-    // Add undo/redo point here
-    wApp->triggerUpdate();
-    return;
-  }
-  
+
+  // The PeakModel is intentionally not modified here; PeakSelectorWindow commits the
+  //  user-accepted peaks (or no-op on cancel) in its doFinish().  The mobile bypass that
+  //  used to immediately apply peaks has been removed so mobile and desktop both go
+  //  through the review dialog.
+
   vector<PeakDef> result_peaks;
-  for( const auto &p : filtered_peaks )
+  for( const std::shared_ptr<const PeakDef> &p : filtered_peaks )
     result_peaks.push_back( *p );
-  
-  new PeakSelectorWindow( viewer, PeakSelectorWindowReason::PeakSearch, originalPeaks,
+
+  AuxWindow::make<PeakSelectorWindow>( viewer, PeakSelectorWindowReason::PeakSearch, originalPeaks,
                           originaldata, result_peaks, displayed );
-  
+
   wApp->triggerUpdate();
 }//void set_peaks_from_search( const vector<PeakDef> &peaks )
 }//namespace
@@ -1905,31 +2200,29 @@ namespace PeakSearchGuiUtils
     if( !inmeas )
       return nullptr;
     
-    auto meas = std::make_shared<SpecUtils::Measurement>( *inmeas );
-    std::shared_ptr<SpecMeas> specmeas = std::make_shared<SpecMeas>();
-    specmeas->add_measurement( meas, true );
-    if( peaks )
-      specmeas->setPeaks( *peaks, specmeas->sample_numbers() );
+    const std::shared_ptr<const SpecUtils::Measurement> &meas = inmeas;
     
     std::unique_ptr<SpectrumChart> chart( new SpectrumChart() );
     chart->setWidth( width );
     chart->setHeight( height );
-    PeakModel *peakmodel = new PeakModel( chart.get() );
-    SpectrumDataModel *dataModel = new SpectrumDataModel( chart.get() );
-    
+    auto dataModel = std::make_shared<SpectrumDataModel>();
+
     chart->setModel( dataModel );
-    chart->setPeakModel( peakmodel );
-    peakmodel->setForeground( meas );
-    peakmodel->setPeakFromSpecMeas( specmeas, specmeas->sample_numbers(), SpecUtils::SpectrumType::Foreground );
-    
+    chart->setPeaks( peaks );
+
     dataModel->setDataHistogram( meas );
-    
-    const vector<Chart::WDataSeries> series = dataModel->suggestDataSeries();
-    chart->setSeries( series );
+
+    {
+      const vector<Chart::WDataSeries> rawSeries = dataModel->suggestDataSeries();
+      vector<std::unique_ptr<Chart::WDataSeries>> series;
+      for( const Chart::WDataSeries &s : rawSeries )
+        series.push_back( std::make_unique<Chart::WDataSeries>(s) );
+      chart->setSeries( std::move(series) );
+    }
     
     //chart.enableLegend( true );
     
-    chart->axis(Chart::YAxis).setScale( Chart::LogScale );
+    chart->axis(Chart::Axis::Y).setScale( Chart::AxisScale::Log );
     
     for( size_t i = displayed.size(); i > 1; --i )
     {
@@ -1949,15 +2242,10 @@ namespace PeakSearchGuiUtils
     
     chart->setXAxisRange( lowx, upperx );
     
-    const size_t displayednbin = meas->find_gamma_channel( upperx )
-                              - meas->find_gamma_channel( lowx );
     const int plotAreaWidth = width 
-                              - chart->plotAreaPadding(Left)
-                              - chart->plotAreaPadding(Right);
-    const float bins_per_pixel = float(displayednbin) / float(plotAreaWidth);
-    const int factor = max( static_cast<int>(ceil(bins_per_pixel)), 1 );
-    
-    dataModel->setRebinFactor( factor );
+                              - chart->plotAreaPadding(Wt::Side::Left)
+                              - chart->plotAreaPadding(Wt::Side::Right);
+    dataModel->setRebinFactor( SpectrumChart::displayRebinFactor( meas, lowx, upperx, plotAreaWidth ) );
     
     chart->setAutoYAxisRange();
     
@@ -1966,7 +2254,13 @@ namespace PeakSearchGuiUtils
       dataModel->setForegroundSpectrumColor( theme->foregroundLine );
       dataModel->setBackgroundSpectrumColor( theme->backgroundLine );
       dataModel->setSecondarySpectrumColor( theme->secondaryLine );
-      chart->setSeries( dataModel->suggestDataSeries() );
+      {
+        const vector<Chart::WDataSeries> rawSeries = dataModel->suggestDataSeries();
+        vector<std::unique_ptr<Chart::WDataSeries>> series;
+        for( const Chart::WDataSeries &s : rawSeries )
+          series.push_back( std::make_unique<Chart::WDataSeries>(s) );
+        chart->setSeries( std::move(series) );
+      }
       
       chart->setDefaultPeakColor( theme->defaultPeakLine );
       
@@ -1998,27 +2292,27 @@ namespace PeakSearchGuiUtils
     
     if( compact )
     {
-      chart->axis(Chart::XAxis).setTitle("");
-      chart->axis(Chart::YAxis).setTitle("");
+      chart->axis(Chart::Axis::X).setTitle("");
+      chart->axis(Chart::Axis::Y).setTitle("");
       //chart->setLeftYAxisPadding(double width, <#double height#>)
-      chart->setPlotAreaPadding( 35, Wt::Left );
-      chart->setPlotAreaPadding( 16, Wt::Bottom );
-      chart->setPlotAreaPadding( 0, Wt::Right );
-      chart->setPlotAreaPadding( 0, Wt::Top );
+      chart->setPlotAreaPadding( 35, Wt::Side::Left );
+      chart->setPlotAreaPadding( 16, Wt::Side::Bottom );
+      chart->setPlotAreaPadding( 0, Wt::Side::Right );
+      chart->setPlotAreaPadding( 0, Wt::Side::Top );
       
-      WFont labelFont( WFont::Default );
+      WFont labelFont;
       labelFont.setSize(8);
-      chart->axis(Chart::XAxis).setLabelFont( labelFont );
+      chart->axis(Chart::Axis::X).setLabelFont( labelFont );
 
       if( width < 125 ) //125 px arbitrarily chosen as widest to not show y-axis numbers
       {
-        chart->setPlotAreaPadding( 6, Wt::Left );
+        chart->setPlotAreaPadding( 6, Wt::Side::Left );
         labelFont.setSize(1);
-        chart->axis(Chart::YAxis).setLabelFont( labelFont );
-        chart->axis(Chart::YAxis).setTextPen( WPen( WColor(0,0,0,0) ) );
+        chart->axis(Chart::Axis::Y).setLabelFont( labelFont );
+        chart->axis(Chart::Axis::Y).setTextPen( WPen( WColor(0,0,0,0) ) );
       }else
       {
-        chart->axis(Chart::YAxis).setLabelFont( labelFont );
+        chart->axis(Chart::Axis::Y).setLabelFont( labelFont );
       }
     }//if( compact )
     
@@ -2037,7 +2331,7 @@ void fit_peak_from_double_click( InterSpec *interspec, const double x, const dou
                                 std::string ref_line_name,
                                 const SpecUtils::SpectrumType spec_type )
 {
-  PeakModel *pmodel = interspec ? interspec->peakModel() : nullptr;
+  const std::shared_ptr<PeakModel> pmodel = interspec ? interspec->peakModel() : nullptr;
   assert( pmodel );
   if( !pmodel )
     return;
@@ -2046,34 +2340,53 @@ void fit_peak_from_double_click( InterSpec *interspec, const double x, const dou
   if( !data )
     return;
 
-  const bool isHPGe = PeakFitUtils::is_likely_high_res( interspec );
-
   // Get the appropriate SpecMeas and sample numbers for the spectrum type
   shared_ptr<SpecMeas> meas = interspec->measurment( spec_type );
   const std::set<int> sample_nums = interspec->displayedSamples( spec_type );
 
-  vector< PeakModel::PeakShrdPtr > origPeaks;
+  shared_ptr<const PeakFitDetPrefs> fitPrefs = meas ? meas->peakFitDetPrefs() : nullptr;
+
+  // If we're fitting a background/secondary spectrum that lacks its own prefs,
+  //  fall back to the foreground's PeakFitDetPrefs.
+  if( !fitPrefs && (spec_type != SpecUtils::SpectrumType::Foreground) )
+  {
+    const shared_ptr<SpecMeas> foreground
+      = interspec->measurment( SpecUtils::SpectrumType::Foreground );
+    fitPrefs = foreground ? foreground->peakFitDetPrefs() : nullptr;
+  }
+
+  assert( fitPrefs );
+  // searchForPeakFromUser (and the routines it calls) consult fitPrefs->m_det_type via
+  // PeakFitUtils::effective_det_type, which falls back to a synchronous candidate-peak FWHM
+  // classification when m_det_type is Unknown — this is primarily useful right after a spectrum is
+  // loaded, and the more expensive check hasnt completed yet.
+
+  vector<shared_ptr<const PeakDef>> origPeaks, nearbyOrigPeaks;
 
   // Get peaks from the appropriate SpecMeas for the given spectrum type
-  shared_ptr<const std::deque<std::shared_ptr<const PeakDef>>> orig_peaks = meas ?   meas->peaks( sample_nums ) : nullptr;
+  const shared_ptr<const deque<shared_ptr<const PeakDef>>> orig_peaks = meas ? meas->peaks(sample_nums) : nullptr;
   if( orig_peaks )
   {
     for( const std::shared_ptr<const PeakDef> &p : *orig_peaks )
     {
       origPeaks.push_back( p );
 
+      if( ((x >= p->lowerX()) && (x <= p->upperX())) || (fabs(x - p->mean()) < 3.0*p->fwhm()) )
+        nearbyOrigPeaks.push_back( p );
+
       //Avoid fitting a peak in the same area a data defined peak is.
       if( !p->gausPeak() && (x >= p->lowerX()) && (x <= p->upperX()) )
         return;
     }
-  }//
-  
+  }//if( orig_peaks )
+
+  shared_ptr<const deque<shared_ptr<const PeakDef>>> auto_peaks = meas ? meas->automatedSearchPeaks(sample_nums) : nullptr;
+
+  // Get an estimated peak FWHM
+
   pair< PeakShrdVec, PeakShrdVec > foundPeaks;
-  foundPeaks = searchForPeakFromUser( x, pixPerKeV, data, origPeaks, det, isHPGe );
-  
-  //cerr << "Found " << foundPeaks.first.size() << " peaks to add, and "
-  //     << foundPeaks.second.size() << " peaks to remove" << endl;
-  
+  foundPeaks = searchForPeakFromUser( x, pixPerKeV, data, origPeaks, det, auto_peaks, fitPrefs );
+
   if( foundPeaks.first.empty()
       || foundPeaks.second.size() >= foundPeaks.first.size() )
   {
@@ -2197,6 +2510,631 @@ void fit_peak_from_double_click( InterSpec *interspec, const double x, const dou
 }//void fit_peak_from_double_click(...)
 
   
+std::shared_future<std::shared_ptr<const std::deque<std::shared_ptr<const PeakDef>>>>
+get_or_launch_automated_search_peaks(
+    const std::shared_ptr<SpecMeas> &meas,
+    const std::set<int> &sample_nums,
+    const std::shared_ptr<const SpecUtils::Measurement> &spectrum,
+    const std::shared_ptr<const DetectorPeakResponse> &drf,
+    std::shared_ptr<const PeakFitDetPrefs> fitPrefs,
+    std::shared_ptr<const std::deque<std::shared_ptr<const PeakDef>>> origpeaks )
+{
+  typedef SpecMeas::PeakDeque PeakDeque;
+  typedef std::shared_ptr<const PeakDeque> PeakDequePtr;
+
+  // An invalid request just resolves to a ready null future.
+  if( !meas || !spectrum )
+  {
+    std::promise<PeakDequePtr> p;
+    p.set_value( nullptr );
+    return p.get_future().share();
+  }
+
+  // Fall back to the prefs the spectrum (or its DRF) carries, so callers that dont track them
+  //  separately get the same fit behavior as the rest of the app.
+  if( !fitPrefs )
+    fitPrefs = meas->peakFitDetPrefs();
+  if( !fitPrefs && drf )
+    fitPrefs = drf->peakFitDetPrefs();
+
+  // The search needs a definite resolution type to set its FWHM limits; an undetermined one makes
+  //  it find almost nothing.  The prefs may legitimately not have been classified yet (no DRF, or
+  //  an unrecognized detector - the hint-peak search refines the guess later, see
+  //  `InterSpec::setHintPeaks`), so estimate it from the data here rather than searching blind.
+  if( !fitPrefs || (fitPrefs->m_det_type == PeakFitUtils::CoarseResolutionType::Unknown) )
+  {
+    const std::shared_ptr<PeakFitDetPrefs> prefs = fitPrefs
+                                  ? std::make_shared<PeakFitDetPrefs>( *fitPrefs )
+                                  : std::make_shared<PeakFitDetPrefs>();
+    prefs->m_det_type = PeakFitUtils::coarse_det_type( spectrum, nullptr );
+    fitPrefs = prefs;
+  }//if( no usable detector resolution type )
+
+  std::shared_ptr<SpecMeas::AutoSearchPeaksPromise> promise;
+  const SpecMeas::AutoSearchPeaksFuture fut = meas->reserveAutomatedSearchPeaks( sample_nums, promise );
+
+  if( !promise )
+    return fut;  // cache hit, or coalesced onto an already in-flight search
+
+  // We are the one that must run the search.  Snapshot the canonical origpeaks (a COPY of the
+  // user peaks) if the caller didnt supply one - this MUST happen on the calling (GUI) thread, per
+  // the caution on SpecMeas::peaks(...).  Guard with sampleNumsWithPeaks() so we dont create a
+  // spurious empty user-peaks entry (the non-const peaks() inserts one) for sample sets with none.
+  if( !origpeaks && meas->sampleNumsWithPeaks().count( sample_nums ) )
+  {
+    const std::shared_ptr<const PeakDeque> live = meas->peaks( sample_nums );
+    if( live )
+      origpeaks = std::make_shared<const PeakDeque>( *live );
+  }
+
+  const std::weak_ptr<SpecMeas> weak_meas = meas;
+  const std::shared_ptr<const std::atomic<bool>> cancel_flag = meas->peak_search_cancel_flag();
+
+  // Run the search on a DEDICATED thread (not the Wt ioService pool) so that any caller may block on
+  // the future's .get() - even one already on an ioService worker - without deadlock.
+  try
+  {
+    std::thread worker( [weak_meas, sample_nums, spectrum, drf, fitPrefs, origpeaks, cancel_flag, promise]()
+    {
+      PeakDequePtr result;  // stays null on cancel/failure, so waiters simply see null
+
+      try
+      {
+        const std::vector<std::shared_ptr<const PeakDef>> found
+            = ExperimentalAutomatedPeakSearch::search_for_peaks( spectrum, drf, origpeaks,
+                                                      false /*singleThreaded*/, fitPrefs, cancel_flag );
+
+        const bool canceled = (cancel_flag && cancel_flag->load( std::memory_order_acquire ));
+        if( !canceled )
+        {
+          const std::shared_ptr<PeakDeque> found_deque
+                          = std::make_shared<PeakDeque>( std::begin(found), std::end(found) );
+
+          // Write the cache BEFORE erasing the in-flight entry so that a concurrent reserve()
+          // (serialized on m_autoSearchMutex) can never miss both and launch a duplicate search.
+          if( const std::shared_ptr<SpecMeas> m = weak_meas.lock() )
+          {
+            m->setAutomatedSearchPeaks( sample_nums, found_deque );
+            m->clearInFlightAutomatedSearch( sample_nums );
+          }
+
+          result = found_deque;
+        }else if( const std::shared_ptr<SpecMeas> m = weak_meas.lock() )
+        {
+          m->clearInFlightAutomatedSearch( sample_nums );  // canceled: leave cache empty, allow retry
+        }
+      }catch( std::exception &e )
+      {
+        cerr << "get_or_launch_automated_search_peaks: search threw: " << e.what() << endl;
+        if( const std::shared_ptr<SpecMeas> m = weak_meas.lock() )
+          m->clearInFlightAutomatedSearch( sample_nums );
+      }catch( ... )
+      {
+        cerr << "get_or_launch_automated_search_peaks: search threw a non-std exception" << endl;
+        if( const std::shared_ptr<SpecMeas> m = weak_meas.lock() )
+          m->clearInFlightAutomatedSearch( sample_nums );
+      }
+
+      // Always fulfill the promise so no waiter can ever hang.
+      promise->set_value( result );
+    } );
+
+    worker.detach();
+  }catch( ... )
+  {
+    // Couldnt spawn the worker thread (e.g. resource exhaustion): clear the in-flight entry we just
+    // registered and resolve the future to null, so no waiter hangs and later calls can retry.
+    meas->clearInFlightAutomatedSearch( sample_nums );
+    promise->set_value( nullptr );
+  }
+
+  return fut;
+}//get_or_launch_automated_search_peaks(...)
+
+
+bool ensure_background_peaks_recovered(
+    const std::shared_ptr<SpecMeas> &foreground_meas,
+    const std::set<int> &foreground_samples,
+    const std::shared_ptr<const SpecUtils::Measurement> &foreground_spectrum,
+    const std::shared_ptr<SpecMeas> &background_meas,
+    const std::set<int> &background_samples,
+    const std::shared_ptr<const SpecUtils::Measurement> &background_spectrum,
+    std::shared_ptr<const PeakFitDetPrefs> fitPrefs )
+{
+  typedef std::deque<std::shared_ptr<const PeakDef>> PeakDeque;
+
+  if( !foreground_meas || !background_meas || !foreground_spectrum || !background_spectrum
+     || foreground_samples.empty() || background_samples.empty() )
+    return false;
+
+  // Run-once guard (keyed by BOTH the foreground and background sample numbers we recover for, so a
+  //  change to either re-enables recovery).
+  if( background_meas->hasRecoveredBackgroundForForeground( foreground_samples, background_samples ) )
+    return false;
+
+  // Make sure both foreground and background automated-search peaks exist (coalesced/cached).
+  const std::shared_ptr<const DetectorPeakResponse> fg_drf = foreground_meas->detector();
+  const std::shared_ptr<const DetectorPeakResponse> bg_drf = background_meas->detector();
+
+  // The foreground prefs (the ones the user configures) apply to the background as well - it is the
+  //  same detector - so use them for both searches, and only fall back inside the accessor.
+  const std::shared_future<std::shared_ptr<const PeakDeque>> fg_future
+      = get_or_launch_automated_search_peaks( foreground_meas, foreground_samples,
+                                              foreground_spectrum, fg_drf, fitPrefs );
+  const std::shared_future<std::shared_ptr<const PeakDeque>> bg_future
+      = get_or_launch_automated_search_peaks( background_meas, background_samples,
+                                              background_spectrum, bg_drf, fitPrefs );
+
+  const std::shared_ptr<const PeakDeque> fg_peaks_deque = fg_future.get();
+  const std::shared_ptr<const PeakDeque> bg_peaks_deque = bg_future.get();
+
+  // A null result means the search was canceled or failed.  If EITHER the foreground or background
+  //  peaks are unavailable we cannot reliably recover: dont persist a partial background set and dont
+  //  mark the guard, so a later call can retry.  (A non-null but empty deque is a valid "search found
+  //  nothing" result and recovery may still run against it.)
+  if( !fg_peaks_deque || !bg_peaks_deque )
+    return false;
+
+  const std::vector<std::shared_ptr<const PeakDef>> fg_peaks( fg_peaks_deque->begin(),
+                                                              fg_peaks_deque->end() );
+
+  const std::shared_ptr<const std::atomic<bool>> cancel_flag
+                                                = background_meas->peak_search_cancel_flag();
+
+  const std::shared_ptr<const PeakDeque> augmented
+      = ExperimentalAutomatedPeakSearch::recover_background_peaks_under_foreground(
+            fg_peaks, background_spectrum, bg_peaks_deque, bg_drf, fitPrefs, cancel_flag );
+
+  // If recovery was canceled part-way (e.g. teardown), dont mark the guard - allow a later retry.
+  if( cancel_flag && cancel_flag->load( std::memory_order_acquire ) )
+    return false;
+
+  // Mark the guard so we dont keep re-running the (expensive) recovery for this pairing.
+  background_meas->markBackgroundRecoveredForForeground( foreground_samples, background_samples );
+
+  if( augmented && (augmented != bg_peaks_deque) )
+  {
+    const std::shared_ptr<SpecMeas::PeakDeque> augmented_copy
+        = std::make_shared<SpecMeas::PeakDeque>( augmented->begin(), augmented->end() );
+    background_meas->setAutomatedSearchPeaks( background_samples, augmented_copy );
+    return true;
+  }
+
+  return false;
+}//ensure_background_peaks_recovered(...)
+
+
+std::vector<std::shared_ptr<const PeakDef>> missing_background_peak_candidates(
+    const std::vector<std::shared_ptr<const PeakDef>> &fore_peaks,
+    const std::deque<std::shared_ptr<const PeakDef>> &back_user_peaks,
+    const std::deque<std::shared_ptr<const PeakDef>> &back_auto_peaks )
+{
+  vector<shared_ptr<const PeakDef>> answer;
+
+  for( const shared_ptr<const PeakDef> &fg_peak : fore_peaks )
+  {
+    if( !fg_peak )
+      continue;
+
+    // The same sigma GammaInteractionCalc::overlapping_background uses to decide what to subtract
+    const double fg_mean = fg_peak->mean();
+    const double fg_sigma = fg_peak->gausPeak() ? fg_peak->sigma() : 0.25*fg_peak->roiWidth();
+    const double fg_fwhm = 2.35482*fg_sigma;
+
+    // Already covered if a background user peak would be subtracted from this peak; only Gaussian
+    //  background peaks are subtracted (see GammaInteractionCalc::scale_background_peaks).
+    bool covered = false;
+    for( const shared_ptr<const PeakDef> &bp : back_user_peaks )
+    {
+      if( bp && bp->gausPeak()
+         && (fabs(bp->mean() - fg_mean) < (GammaInteractionCalc::sm_background_peak_nsigma_near*fg_sigma)) )
+      {
+        covered = true;
+        break;
+      }
+    }//for( const shared_ptr<const PeakDef> &bp : back_user_peaks )
+
+    if( covered )
+      continue;
+
+    // The closest auto-search peak within a FWHM - auto-search means wander a little, and it is
+    //  re-fit before being added anyway.
+    shared_ptr<const PeakDef> closest_auto;
+    double closest_dist = fg_fwhm;
+    for( const shared_ptr<const PeakDef> &ap : back_auto_peaks )
+    {
+      if( !ap || !ap->gausPeak() )  //Only Gaussian peaks can be fit and subtracted (and have a FWHM)
+        continue;
+      const double dist = fabs( ap->mean() - fg_mean );
+      if( dist < closest_dist )
+      {
+        closest_dist = dist;
+        closest_auto = ap;
+      }
+    }//for( const shared_ptr<const PeakDef> &ap : back_auto_peaks )
+
+    if( !closest_auto || (std::find( begin(answer), end(answer), closest_auto ) != end(answer)) )
+      continue;
+
+    // Dont offer a peak the user has already fit (even if not quite under this foreground peak, or not
+    //  Gaussian) - the fit-and-add step skips those, so offering it would only lead to "nothing new
+    //  found", over and over.
+    bool already_fit = false;
+    for( const shared_ptr<const PeakDef> &bp : back_user_peaks )
+    {
+      if( bp && (fabs( bp->mean() - closest_auto->mean() ) <= closest_auto->fwhm()) )
+      {
+        already_fit = true;
+        break;
+      }
+    }//for( const shared_ptr<const PeakDef> &bp : back_user_peaks )
+
+    if( !already_fit )
+      answer.push_back( closest_auto );
+  }//for( const shared_ptr<const PeakDef> &fg_peak : fore_peaks )
+
+  std::sort( begin(answer), end(answer), &PeakDef::lessThanByMeanShrdPtr );
+
+  return answer;
+}//missing_background_peak_candidates(...)
+
+
+namespace
+{
+  /** Adds `new_peaks` to the displayed background's peaks, through InterSpec::setPeaks so it can be
+   undone, and reports the outcome.
+   */
+  void add_peaks_to_background( const vector<shared_ptr<const PeakDef>> &new_peaks,
+                                const std::function<void(MissingBackPeaksOutcome)> &on_done )
+  {
+    MissingBackPeaksOutcome outcome = MissingBackPeaksOutcome::Added;
+    try
+    {
+      InterSpec * const viewer = InterSpec::instance();
+      const shared_ptr<const SpecMeas> back_meas = viewer ? viewer->measurment( SpecUtils::SpectrumType::Background ) : nullptr;
+      if( !back_meas )
+        throw runtime_error( "No background spectrum loaded." );
+
+      const set<int> &back_samples = viewer->displayedSamples( SpecUtils::SpectrumType::Background );
+      if( back_samples.empty() )
+        throw runtime_error( "No background samples displayed." );
+
+      const shared_ptr<const deque<shared_ptr<const PeakDef>>> existing = back_meas->peaks( back_samples );
+
+      auto combined = make_shared<deque<shared_ptr<const PeakDef>>>();
+      if( existing )
+        *combined = *existing;
+
+      for( const shared_ptr<const PeakDef> &p : new_peaks )
+      {
+        if( p )
+        {
+          auto pos = lower_bound( combined->begin(), combined->end(), p, &PeakDef::lessThanByMeanShrdPtr );
+          combined->insert( pos, p );
+        }
+      }//for( each new peak )
+
+      viewer->setPeaks( SpecUtils::SpectrumType::Background, combined );
+    }catch( std::exception &e )
+    {
+      outcome = MissingBackPeaksOutcome::Error;
+      passMessage( WString::tr( "psgu-err-adding-back-peaks" ).arg( e.what() ),
+                  WarningWidget::WarningMsgHigh );
+    }//try / catch
+
+    if( on_done )
+      on_done( outcome );
+  }//add_peaks_to_background(...)
+
+
+  /** Re-fits `candidates` to the displayed background, and shows the result for the user to accept
+   (adding them to the background) or reject.
+   */
+  void fit_and_preview_background_peaks( const vector<shared_ptr<const PeakDef>> &candidates,
+                                         const Wt::WObject *tracker,
+                                         const std::function<void(MissingBackPeaksOutcome)> &on_done )
+  {
+    InterSpec * const viewer = InterSpec::instance();
+    const shared_ptr<SpecMeas> back_meas = viewer ? viewer->measurment( SpecUtils::SpectrumType::Background ) : nullptr;
+    const shared_ptr<const SpecUtils::Measurement> back_hist
+              = viewer ? viewer->displayedHistogram( SpecUtils::SpectrumType::Background ) : nullptr;
+
+    if( !back_meas || !back_hist || viewer->displayedSamples( SpecUtils::SpectrumType::Background ).empty() )
+    {
+      passMessage( WString::tr( "psgu-warn-no-back-spec" ), WarningWidget::WarningMsgHigh );
+      if( on_done )
+        on_done( MissingBackPeaksOutcome::NoBackground );
+      return;
+    }//if( no background )
+
+    const set<int> &back_samples = viewer->displayedSamples( SpecUtils::SpectrumType::Background );
+    const shared_ptr<const deque<shared_ptr<const PeakDef>>> existing_back_peaks = back_meas->peaks( back_samples );
+
+    shared_ptr<const PeakFitDetPrefs> fitPrefs;
+    const shared_ptr<SpecMeas> fore_meas = viewer->measurment( SpecUtils::SpectrumType::Foreground );
+    if( fore_meas )
+      fitPrefs = fore_meas->peakFitDetPrefs();
+    if( !fitPrefs )
+      fitPrefs = back_meas->peakFitDetPrefs();
+    if( !fitPrefs && back_meas->detector() )
+      fitPrefs = back_meas->detector()->peakFitDetPrefs();
+    const PeakFitUtils::CoarseResolutionType det_type
+      = PeakFitUtils::effective_det_type( fitPrefs, back_hist, back_meas );  //classifies if prefs say Unknown
+
+    // Shows `msg_key` as a simple acknowledgement, then reports that nothing was added.
+    const auto nothing_added = [tracker, on_done]( const char *msg_key ){
+      SimpleDialog *dialog = SimpleDialog::make( "", WString::tr( msg_key ) );
+      dialog->addButton( WString::tr( "Okay" ), WidgetUtils::ButtonRole::Affirm );
+      dialog->finished().connect( tracker, [on_done](){
+        if( on_done )
+          on_done( MissingBackPeaksOutcome::NoneAdded );
+      } );
+    };//nothing_added lambda
+
+    // Collect candidate peaks that dont already have a matching user peak, and
+    //  determine the overall energy range to fit
+    vector<PeakDef> candidates_to_fit;
+    double min_energy = numeric_limits<double>::max();
+    double max_energy = -numeric_limits<double>::max();
+
+    for( const shared_ptr<const PeakDef> &candidate : candidates )
+    {
+      if( !candidate || !candidate->gausPeak() )  //fwhm() and sigma() need a Gaussian peak
+        continue;
+
+      // Check if a user peak already exists near this energy
+      bool already_exists = false;
+      if( existing_back_peaks )
+      {
+        for( const shared_ptr<const PeakDef> &ep : *existing_back_peaks )
+        {
+          if( ep && (fabs( ep->mean() - candidate->mean() ) <= candidate->fwhm()) )
+          {
+            already_exists = true;
+            break;
+          }
+        }
+      }//if( existing_back_peaks )
+
+      if( already_exists )
+        continue;
+
+      candidates_to_fit.push_back( *candidate );
+
+      const double cand_sigma = candidate->sigma();
+      const double lower_x = (candidate->continuum() && (candidate->continuum()->lowerEnergy() > 10))
+                              ? candidate->continuum()->lowerEnergy()
+                              : (candidate->mean() - 4.0 * cand_sigma);
+      const double upper_x = (candidate->continuum() && (candidate->continuum()->upperEnergy() > 10))
+                              ? candidate->continuum()->upperEnergy()
+                              : (candidate->mean() + 4.0 * cand_sigma);
+
+      min_energy = std::min( min_energy, lower_x );
+      max_energy = std::max( max_energy, upper_x );
+    }//for( each candidate )
+
+    if( candidates_to_fit.empty() )
+    {
+      nothing_added( "psgu-no-new-back-peaks" );
+      return;
+    }//if( candidates_to_fit.empty() )
+
+    // Fit all candidate peaks in a single call
+    vector<PeakDef> all_fit_peaks;
+    try
+    {
+      const double ncausalitysigma = 0.0;
+      const double stat_threshold = 2.0;
+      const double hypothesis_threshold = -1.0;
+      const WFlags<PeakFitLM::PeakFitLMOptions> fit_options( PeakFitLM::PeakFitLMOptions::SmallRefinementOnly );
+
+      all_fit_peaks = fitPeaksInRange( min_energy, max_energy,
+        ncausalitysigma, stat_threshold, hypothesis_threshold,
+        candidates_to_fit, back_hist, fit_options, det_type );
+
+      if( all_fit_peaks.empty() )
+        all_fit_peaks = candidates_to_fit;
+    }catch( std::exception & )
+    {
+      // If fitting fails entirely, show a message
+    }
+
+    if( all_fit_peaks.empty() )
+    {
+      nothing_added( "psgu-no-new-back-peaks" );
+      return;
+    }//if( all_fit_peaks.empty() )
+
+    // Compute display range from the fit results
+    min_energy = numeric_limits<double>::max();
+    max_energy = -numeric_limits<double>::max();
+    for( const PeakDef &fp : all_fit_peaks )
+    {
+      min_energy = std::min( min_energy, fp.mean() - 4.0 * fp.sigma() );
+      max_energy = std::max( max_energy, fp.mean() + 4.0 * fp.sigma() );
+    }//for( each fit peak )
+
+    SimpleDialog *dialog = SimpleDialog::make( WString::tr( "psgu-back-peak-preview-title" ),
+                                               WString::tr( "psgu-back-peak-preview-msg" ) );
+
+    // Override the default SimpleDialog size constraints so the chart can be large enough
+    wApp->useStyleSheet( "InterSpec_resources/PeakSearchGuiUtils.css" );
+    dialog->addStyleClass( "BackPeakPreviewDialog" );
+    dialog->setMaxWidth( WLength(85, WLength::Unit::ViewportWidth) );
+
+    // Size the chart based on the app window size
+    const int app_w = viewer->renderedWidth();
+    const int app_h = viewer->renderedHeight();
+    const int chart_w = std::max( 350, std::min( static_cast<int>( 0.7 * app_w ), 800 ) );
+    const int chart_h = std::max( 200, std::min( static_cast<int>( 0.45 * app_h ), 450 ) );
+
+    D3SpectrumDisplayDiv *spectrum = dialog->contents()->addNew<D3SpectrumDisplayDiv>();
+    spectrum->clicked().preventPropagation();
+    spectrum->setThumbnailMode();
+    spectrum->resize( chart_w, chart_h );
+    spectrum->setData( back_hist, false );
+
+    // The dialog's spectrum chart co-owns the model (setPeakModel() takes a shared_ptr), so this local
+    //  shared_ptr can go out of scope and the chart keeps the model alive for the life of the dialog.
+    const std::shared_ptr<PeakModel> pmodel = PeakModel::create();
+    pmodel->setNoSpecMeasBacking();
+    pmodel->setForeground( back_hist );
+    spectrum->setPeakModel( pmodel );
+    pmodel->addPeaks( all_fit_peaks );
+
+    const double dx = max_energy - min_energy;
+    spectrum->setXAxisRange( min_energy - 0.5 * dx, max_energy + 0.5 * dx );
+
+    // Workaround: also set the x-axis range again after a short delay.  The dialog may be gone by
+    //  then, so hold the chart by an observing_ptr - which must only be touched on the session thread,
+    //  so a WTimer (whose callback, and its destruction, happen there) rather than WServer::schedule
+    //  (whose function object is destroyed on an io thread).
+    const double set_range_low = min_energy - 0.5 * dx;
+    const double set_range_high = max_energy + 0.5 * dx;
+    const Wt::Core::observing_ptr<D3SpectrumDisplayDiv> spectrum_ptr( spectrum );
+    WTimer::singleShot( std::chrono::milliseconds(100), [spectrum_ptr, set_range_low, set_range_high](){
+      if( spectrum_ptr )
+        spectrum_ptr->setXAxisRange( set_range_low, set_range_high );
+    } );
+
+    // Add summary text below the spectrum
+    const size_t num_fit = all_fit_peaks.size();
+    const size_t num_candidates = candidates_to_fit.size();
+
+    WString summary_msg;
+    if( num_fit == num_candidates )
+      summary_msg = WString::tr( "psgu-back-peaks-all-fit" ).arg( static_cast<int>( num_fit ) );
+    else
+      summary_msg = WString::tr( "psgu-back-peaks-some-fit" )
+                      .arg( static_cast<int>( num_fit ) ).arg( static_cast<int>( num_candidates ) );
+
+    WText *summary_txt = dialog->contents()->addNew<WText>( summary_msg );
+    summary_txt->setInline( false );
+    summary_txt->setMargin( 10, Wt::Side::Top );
+    summary_txt->setMargin( 5, Wt::Side::Bottom );
+
+    WText *manual_hint = dialog->contents()->addNew<WText>( WString::tr( "psgu-back-peaks-manual-hint" ) );
+    manual_hint->setInline( false );
+    manual_hint->addStyleClass( "BackPeakManualHint" );
+    manual_hint->setMargin( 5, Wt::Side::Bottom );
+
+    // Build the vector of peaks to add as shared_ptrs
+    vector<shared_ptr<const PeakDef>> peaks_to_add;
+    for( const PeakDef &p : all_fit_peaks )
+      peaks_to_add.push_back( make_shared<PeakDef>( p ) );
+
+    WPushButton *accept_btn = dialog->addButton( WString::tr( "Accept" ), WidgetUtils::ButtonRole::Affirm );
+    WPushButton *cancel_btn = dialog->addButton( WString::tr( "Reject" ), WidgetUtils::ButtonRole::Dismiss );
+
+    accept_btn->clicked().connect( tracker, [peaks_to_add, on_done](){
+      add_peaks_to_background( peaks_to_add, on_done );
+    } );
+
+    cancel_btn->clicked().connect( tracker, [on_done](){
+      if( on_done )
+        on_done( MissingBackPeaksOutcome::NoneAdded );
+    } );
+  }//fit_and_preview_background_peaks(...)
+}//namespace
+
+
+bool prompt_to_add_missing_background_peaks( InterSpec *viewer,
+    const std::vector<std::shared_ptr<const PeakDef>> &fore_peaks,
+    const Wt::WObject *tracker,
+    std::function<void(MissingBackPeaksOutcome)> on_done )
+{
+  assert( tracker );
+  if( !viewer || !tracker || fore_peaks.empty() )
+    return false;
+
+  const shared_ptr<SpecMeas> back_meas = viewer->measurment( SpecUtils::SpectrumType::Background );
+  if( !back_meas )
+    return false;
+
+  const shared_ptr<const SpecUtils::Measurement> back_hist
+    = viewer->displayedHistogram( SpecUtils::SpectrumType::Background );
+  if( !back_hist )
+    return false;
+
+  const set<int> &back_samples = viewer->displayedSamples( SpecUtils::SpectrumType::Background );
+  if( back_samples.empty() )
+    return false;
+
+  const shared_ptr<const SpecMeas> const_back_meas = back_meas;
+  const shared_ptr<const deque<shared_ptr<const PeakDef>>> back_peaks = const_back_meas->peaks( back_samples );
+
+  // Get or generate auto-search peaks for the background via the shared, de-duplicated accessor -
+  // launches at most one search per (SpecMeas, sample numbers) and coalesces with any concurrent
+  // search instead of running its own.  We are on the GUI thread here, so the accessor may snapshot
+  // the background user-peaks itself for the search seed.
+  // The foreground peak-fit prefs are the ones the user configures, and the background is from the
+  // same detector, so prefer them; the accessor falls back to the backgrounds own/DRF prefs.
+  shared_ptr<const PeakFitDetPrefs> fitPrefs;
+  const shared_ptr<SpecMeas> fore_meas = viewer->measurment( SpecUtils::SpectrumType::Foreground );
+  if( fore_meas )
+    fitPrefs = fore_meas->peakFitDetPrefs();
+
+  const shared_ptr<const deque<shared_ptr<const PeakDef>>> auto_peaks
+    = get_or_launch_automated_search_peaks( back_meas, back_samples, back_hist,
+                                            back_meas->detector(), fitPrefs ).get();
+
+  if( !auto_peaks || auto_peaks->empty() )
+    return false;
+
+  const vector<shared_ptr<const PeakDef>> missing_auto_peaks
+      = missing_background_peak_candidates( fore_peaks,
+                                            back_peaks ? *back_peaks : deque<shared_ptr<const PeakDef>>{},
+                                            *auto_peaks );
+  if( missing_auto_peaks.empty() )
+    return false;
+
+  viewer->useMessageResourceBundle( "PeakSearchGuiUtils" );
+
+  // Build comma-separated energy list string
+  stringstream energy_ss;
+  for( size_t i = 0; i < missing_auto_peaks.size(); ++i )
+  {
+    if( i > 0 )
+    {
+      if( missing_auto_peaks.size() > 2 )
+        energy_ss << ",";
+      energy_ss << " ";
+      if( i == (missing_auto_peaks.size() - 1) )
+        energy_ss << "and ";
+    }
+    energy_ss << std::fixed << std::setprecision( 1 ) << missing_auto_peaks[i]->mean() << " keV";
+  }//for( each missing energy )
+
+  SimpleDialog *dialog = SimpleDialog::make( WString::tr( "psgu-missing-back-peaks-title" ),
+                                           WString::tr( "psgu-missing-back-peaks-msg" ).arg( energy_ss.str() ) );
+
+  // An option on the action, so it goes in its own block behind a hairline rather than floating
+  //  alongside the prose.
+  WCheckBox *add_all_cb = dialog->contents()->addNew<WCheckBox>( WString::tr( "psgu-btn-add-all-detectable" ) );
+  add_all_cb->addStyleClass( "CbNoLineBreak DialogOptions" );
+  add_all_cb->setInline( false );
+
+  WPushButton *no_btn = dialog->addButton( WString::tr( "psgu-btn-no-dont-add" ), WidgetUtils::ButtonRole::Dismiss );
+  WPushButton *add_btn = dialog->addButton( WString::tr( "psgu-btn-add-peaks" ), WidgetUtils::ButtonRole::Affirm );
+  add_btn->setFocus();
+
+  const vector<shared_ptr<const PeakDef>> all_auto( auto_peaks->begin(), auto_peaks->end() );
+
+  no_btn->clicked().connect( tracker, [on_done](){
+    if( on_done )
+      on_done( MissingBackPeaksOutcome::Declined );
+  } );
+
+  // `add_all_cb` is in the dialog, which outlives the button click that reads it.
+  add_btn->clicked().connect( tracker, [add_all_cb, all_auto, missing_auto_peaks, tracker, on_done](){
+    fit_and_preview_background_peaks( add_all_cb->isChecked() ? all_auto : missing_auto_peaks,
+                                      tracker, on_done );
+  } );
+
+  return true;
+}//prompt_to_add_missing_background_peaks(...)
+
+
 void automated_search_for_peaks( InterSpec *viewer,
                                 const bool keep_old_peaks )
 {
@@ -2241,52 +3179,80 @@ void automated_search_for_peaks( InterSpec *viewer,
   //  the app.
   const WString title = WString::tr("psgu-search-wait-title");
   const WString content = WString::tr("psgu-search-wait-content");
-  SimpleDialog *msg = new SimpleDialog( title, content );
+  SimpleDialog *msg = SimpleDialog::make( title, content );
   msg->rejectWhenEscapePressed();
-  msg->addButton( WString::tr("Close") );
-  
+  msg->addButton( WString::tr("Close"), WidgetUtils::ButtonRole::Dismiss );
+
+  // Captured into only the completion lambda (session thread).  The worker
+  // never references the dialog, so it is fine for the user to dismiss the
+  // wait dialog mid-search.
+  // Only the widget id crosses the thread boundary: WServer::post() copy-constructs the
+  //  completion on the worker thread, and copying an observing_ptr there would race the session
+  //  thread on Wt::Core::observable's unsynchronized observer list.
+  const WidgetUtils::WidgetHandle msg_obs( msg );
+
   //Make it so users cant keep clicking the search button
   viewer->automatedPeakSearchStarted();
-  
+
   const auto originalPeaks = peakModel->peakVec();
   auto startingPeaks = peakModel->peaks();
-  
+
   if( !keep_old_peaks )
     startingPeaks.reset();
-  
-  //using WApplication::bind to call msg->hide() will protect against the user
-  //  closing the msg window (which will have deleted it)
-  boost::function<void(void)> guiupdater
-                          = wApp->bind( boost::bind( &SimpleDialog::accept, msg ) );
-  
-  //The results of the peak search will be placed into the vector pointed to
-  // by searchresults, which is why both 'callback' and below and
-  // search_for_peaks_worker(...) get a shared pointer to this vector.
+
   auto searchresults = std::make_shared< vector<std::shared_ptr<const PeakDef> > >();
-  
-  //Again, use WApplication::bind to create the call that will set the peaks
-  //  when the searching is done.
-  boost::function<void(void)> callback
-                          = wApp->bind( boost::bind( &set_peaks_from_search,
-                                        viewer, displayed, searchresults, dataPtr, originalPeaks, guiupdater ) );
-  
+
   auto foreground = viewer->measurment(SpecUtils::SpectrumType::Foreground);
   shared_ptr<const DetectorPeakResponse> drf = foreground ? foreground->detector() : nullptr;
 
-  const bool isHPGe = PeakFitUtils::is_likely_high_res( viewer );
-  
-  Wt::WServer *server = Wt::WServer::instance();
-  if( !server )
-    return;
-  
+  shared_ptr<const PeakFitDetPrefs> fitPrefs = foreground ? foreground->peakFitDetPrefs() : nullptr;
+
   std::weak_ptr<const SpecUtils::Measurement> weakdata = dataPtr;
-  const string seshid = wApp->sessionId();
-  
-  server->ioService().boost::asio::io_service::post( std::bind( [=](){
-    search_for_peaks_worker( weakdata, drf, startingPeaks, displayed, setColor,
-                            searchresults, callback, seshid, false, isHPGe );
-    
-  } ) );
+
+  // Grab the SpecMeas's persistent cancel token so this search aborts cleanly
+  //  when the SpecMeas is destroyed or `InterSpec::~InterSpec` flips the flag.
+  std::shared_ptr<const std::atomic<bool>> cancel_flag
+    = foreground ? foreground->peak_search_cancel_flag() : nullptr;
+
+  AppUtils::run_on_ioservice(
+    // Worker: pure background work; passes empty callback/sessionID so
+    // search_for_peaks_worker fills `*searchresults` directly and does not
+    // post anything back itself.
+    [weakdata, drf, startingPeaks, displayed, setColor, searchresults, fitPrefs, cancel_flag]()
+    {
+      search_for_peaks_worker( weakdata, drf, startingPeaks, displayed, setColor,
+                              searchresults, std::function<void(void)>{}, std::string{},
+                              false, fitPrefs, cancel_flag );
+
+      // Apply FWHM method to search results if needed
+      assert( fitPrefs );
+      if( fitPrefs && searchresults
+         && (fitPrefs->m_fwhm_method != PeakFitDetPrefs::FwhmMethod::Normal)
+         && drf && drf->hasResolutionInfo() )
+      {
+        for( shared_ptr<const PeakDef> &peak : *searchresults )
+        {
+          shared_ptr<PeakDef> mutablePeak = make_shared<PeakDef>( *peak );
+          const float energy = static_cast<float>( mutablePeak->mean() );
+          const double drf_sigma = drf->peakResolutionSigma( energy );
+          mutablePeak->setSigma( drf_sigma );
+
+          if( fitPrefs->m_fwhm_method == PeakFitDetPrefs::FwhmMethod::DetFwhm )
+            mutablePeak->setFitFor( PeakDef::CoefficientType::Sigma, false );
+
+          peak = mutablePeak;
+        }//for( each peak )
+      }//if( need to apply FWHM method )
+    },
+    // Completion (session thread, UpdateLock already held by Wt::WServer::post):
+    // dismiss the wait dialog if it still exists, then dispatch results.
+    [viewer, displayed, searchresults, dataPtr, originalPeaks, msg_obs]()
+    {
+      SimpleDialog * const msg_dlg = msg_obs.resolve_as<SimpleDialog>();
+      if( msg_dlg )
+        msg_dlg->accept();
+      set_peaks_from_search( viewer, displayed, searchresults, dataPtr, originalPeaks );
+    } );
 }//void automated_search_for_peaks( InterSpec *interspec, const bool keep_old_peaks )
 
 
@@ -2370,6 +3336,7 @@ std::unique_ptr<std::pair<PeakModel::PeakShrdPtr,std::string>>
     const SandiaDecay::Nuclide *nuclide = NULL;
     const SandiaDecay::Element *element = NULL;
     const ReactionGamma::Reaction *reaction = NULL;
+    float sumEnergies[2] = { 0.0f, 0.0f };   //when the closest line is a sum line
 
     const double mean = peak.mean();
     const double sigma = peak.gausPeak() ? peak.sigma() : peak.roiWidth();
@@ -2419,15 +3386,40 @@ std::unique_ptr<std::pair<PeakModel::PeakShrdPtr,std::string>>
             break;
 
           case ReferenceLineInfo::RefLine::RefGammaType::Normal:
-          case ReferenceLineInfo::RefLine::RefGammaType::SumGammaPeak:
-          case ReferenceLineInfo::RefLine::RefGammaType::CoincidenceSumPeak:
             gammaType = PeakDef::SourceGammaType::NormalGamma;
             break;
+
+          // A peak at a sum line of two photons is marked as their sum peak (a sum of three can not
+          //  be), unless a peak already is.
+          case ReferenceLineInfo::RefLine::RefGammaType::SumGammaPeak:
+          case ReferenceLineInfo::RefLine::RefGammaType::CoincidenceSumPeak:
+          {
+            if( !(line.m_sum_energies[0] > 0.0f) || !(line.m_sum_energies[1] > 0.0f) )
+              continue;
+
+            bool already_assigned = false;
+            for( const PeakModel::PeakShrdPtr &pp : *previouspeaks )
+            {
+              const std::array<float,2> pe = pp ? pp->sumPeakEnergies() : std::array<float,2>{0.0f,0.0f};
+              already_assigned = already_assigned || ((fabs(pe[0] - line.m_sum_energies[0]) < 0.01f)
+                                                      && (fabs(pe[1] - line.m_sum_energies[1]) < 0.01f));
+            }
+            if( already_assigned )
+              continue;
+
+            gammaType = PeakDef::SourceGammaType::SumPeak;
+            break;
+          }//case a sum line
         }//switch( line.m_source_type )
 
 
         double expectedPhotoPeakEnergy = energy;
         double intensity = line.m_normalized_intensity;
+
+        // A "Random Sums" line's height is only relative to the other random sums (its real size
+        //  depends on the count rate), so it should not out-rank a real line nearby.
+        if( line.m_source_type == ReferenceLineInfo::RefLine::RefGammaType::SumGammaPeak )
+          intensity *= xray_suppression_factor;
 
         switch( line.m_particle_type )
         {
@@ -2524,13 +3516,25 @@ std::unique_ptr<std::pair<PeakModel::PeakShrdPtr,std::string>>
             nearestEnergy = energy;
             thisIntensity = intensity;
             thisGammaType = gammaType;
+            sumEnergies[0] = line.m_sum_energies[0];
+            sumEnergies[1] = line.m_sum_energies[1];
           }//if( !currentlyused )
         }//if( we should possible associate this peak with this line )
       }//for( const double energy : nuc.energies )
     }//if( nuc.nuclide )
 
 
-    if( nuclide || reaction || element )
+    if( thisGammaType == PeakDef::SumPeak )
+    {
+      // The sum of two photons; a random sum line of two different sources has no source
+      char sum_label[128];
+      snprintf( sum_label, sizeof(sum_label), "%s %.4f+%.4f keV",
+                (nuclide ? nuclide->symbol.c_str() : "Sum"), sumEnergies[0], sumEnergies[1] );
+      PeakModel::setNuclideXrayReaction( peak, sum_label, -1.0 );
+
+      if( colorPeaksBasedOnReferenceLines )
+        peak.setLineColor( color );
+    }else if( nuclide || reaction || element )
     {
       assert( mindist >= 0.0 );
 
@@ -2545,6 +3549,7 @@ std::unique_ptr<std::pair<PeakModel::PeakShrdPtr,std::string>>
         case PeakDef::SingleEscapeGamma: prefix  = "S.E. "; break;
         case PeakDef::DoubleEscapeGamma: prefix  = "D.E. "; break;
         case PeakDef::XrayGamma:         postfix = " xray"; break;
+        case PeakDef::SumPeak:           break;
       }//switch( thisGammaType )
 
 
@@ -2733,9 +3738,9 @@ void assign_peak_nuclides_from_reference_lines( InterSpec *viewer,
     }
   }//for( size_t i = 0; i < peaks.size(); ++i )
   
-  peakModel->setPeaks( result_peaks );
-
-  new PeakSelectorWindow( viewer, PeakSelectorWindowReason::NuclideId, orig_peaks,
+  // The PeakModel is intentionally not modified here; PeakSelectorWindow commits the
+  //  user-accepted peaks (or no-op on cancel) in its doFinish().
+  AuxWindow::make<PeakSelectorWindow>( viewer, PeakSelectorWindowReason::NuclideId, orig_peaks,
                           foreground, result_peaks, displayed );
   
   wApp->triggerUpdate();
@@ -2743,7 +3748,7 @@ void assign_peak_nuclides_from_reference_lines( InterSpec *viewer,
   
   
 void assign_nuclide_from_reference_lines( PeakDef &peak,
-                                       PeakModel *peakModel,
+                                       const std::shared_ptr<PeakModel> &peakModel,
                                        const std::shared_ptr<const SpecUtils::Measurement> &data,
                                        const ReferencePhotopeakDisplay *refLineDisp,
                                        const bool setColor,
@@ -2798,20 +3803,27 @@ void search_for_peaks_worker( std::weak_ptr<const SpecUtils::Measurement> weak_d
                                const vector<ReferenceLineInfo> displayed,
                                const bool setColor,
                                std::shared_ptr<std::vector<std::shared_ptr<const PeakDef> > > resultpeaks,
-                               boost::function<void(void)> callback,
+                               std::function<void(void)> callback,
                                const std::string sessionID,
                                const bool singleThread,
-                               const bool isHPGe )
+                               std::shared_ptr<const PeakFitDetPrefs> fitPrefs,
+                               std::shared_ptr<const std::atomic<bool>> cancel_flag )
 {
   Wt::WServer *server = Wt::WServer::instance();
   if( !server )  //shouldnt ever happen,
     return;
-  
+
   std::shared_ptr<const SpecUtils::Measurement> data = weak_data.lock();
-  
+
+  // When `sessionID` is empty the caller (e.g. AppUtils::run_on_ioservice) owns
+  // result delivery and posting completion back to the session; we just fill
+  // `*resultpeaks` and return.
+  const bool post_back = !sessionID.empty() && static_cast<bool>(callback);
+
   if( !data || !resultpeaks )
   {
-    server->post( sessionID, callback );
+    if( post_back )
+      server->post( sessionID, callback );
     return;
   }
 
@@ -2819,27 +3831,43 @@ void search_for_peaks_worker( std::weak_ptr<const SpecUtils::Measurement> weak_d
 
   try
   {
-    *results = ExperimentalAutomatedPeakSearch::search_for_peaks( data, drf, existingPeaks, singleThread, isHPGe );
+    *results = ExperimentalAutomatedPeakSearch::search_for_peaks( data, drf, existingPeaks, singleThread, fitPrefs, cancel_flag );
+    // The search's peaks become the user's: fit them like any other (the user's existing peaks are kept).
+    {
+      std::set<const PeakDef *> keep;
+      if( existingPeaks )
+      {
+        for( const shared_ptr<const PeakDef> &p : *existingPeaks )
+          keep.insert( p.get() );
+      }
+      *results = ExperimentalAutomatedPeakSearch::refit_sparse_rois( *results, data,
+                                     PeakFitUtils::effective_det_type( fitPrefs, data, nullptr ), keep );
+    }
     *results = assign_srcs_from_ref_lines( data, *results, displayed, setColor, false, true );
   }catch( std::exception &e )
   {
     string msg = "InterSpec::search_for_peaks_worker(): caught exception: '";
     msg += e.what();
     msg += "'";
-    
+
 #if( PERFORM_DEVELOPER_CHECKS )
     log_developer_error( __func__, msg.c_str() );
 #else
     cerr << msg << endl;
 #endif
   }//try / catch
-  
-  
-  server->post( sessionID, [callback,results,resultpeaks](){
-    if( resultpeaks )
-      *resultpeaks = *results;
-    callback();
-  } );
+
+  if( post_back )
+  {
+    server->post( sessionID, [callback,results,resultpeaks](){
+      if( resultpeaks )
+        *resultpeaks = *results;
+      callback();
+    } );
+  }else
+  {
+    *resultpeaks = *results;
+  }
 }//void search_for_peaks_worker(...)
 
   
@@ -2947,20 +3975,30 @@ void refit_peaks_from_right_click( InterSpec * const interspec, const double rig
     PeakSearchGuiUtils::refit_peaks_with_drf_fwhm( interspec, rightClickEnergy );
     return;
   }
-  
+
+  refit_peaks_from_right_click( interspec->peakModel(),
+                                interspec->displayedHistogram( SpecUtils::SpectrumType::Foreground ),
+                                interspec->measurment( SpecUtils::SpectrumType::Foreground ),
+                                rightClickEnergy, type );
+}//void refit_peaks_from_right_click( InterSpec *, ... )
+
+
+void refit_peaks_from_right_click( const std::shared_ptr<PeakModel> &model,
+                                   const std::shared_ptr<const SpecUtils::Measurement> &data,
+                                   const std::shared_ptr<const SpecMeas> &prefsMeas,
+                                   const double rightClickEnergy,
+                                   const RefitPeakType type )
+{
+  assert( type != RefitPeakType::WithDrfFwhm );
+
   try
   {
-    PeakModel * const model = interspec->peakModel();
-    const shared_ptr<const SpecUtils::Measurement> data = interspec->displayedHistogram(SpecUtils::SpectrumType::Foreground);
-    const shared_ptr<const SpecMeas> foreground = interspec->measurment( SpecUtils::SpectrumType::Foreground);
-    
-    
-    if( !model || !data || !foreground ) //shouldnt ever happen
+    if( !model || !data || !prefsMeas ) //shouldnt ever happen
     {
       passMessage( "No data loaded to refit", WarningWidget::WarningMsgInfo );
       return;
     }
-    
+
     //shared_ptr<const PeakDef> peak = interspec->nearestPeak( rightClickEnergy );
     shared_ptr<const PeakDef> peak = model->nearestPeak( rightClickEnergy );
     if( !peak )
@@ -2982,7 +4020,7 @@ void refit_peaks_from_right_click( InterSpec * const interspec, const double rig
 
     if( inputPeak.size() > 1 )
     {
-      const shared_ptr<const DetectorPeakResponse> &detector = foreground->detector();
+      const shared_ptr<const DetectorPeakResponse> &detector = prefsMeas->detector();
       
       vector<shared_ptr<const PeakDef>> result;
       WFlags<PeakFitLM::PeakFitLMOptions> fit_options;
@@ -2990,7 +4028,14 @@ void refit_peaks_from_right_click( InterSpec * const interspec, const double rig
       if( type == RefitPeakType::RoiAgressive )
         fit_options |= PeakFitLM::PeakFitLMOptions::AllPeakFwhmIndependent;
 
-      result = refitPeaksThatShareROI( data, detector, peaksInRoi, fit_options );
+      shared_ptr<const PeakFitDetPrefs> fitPrefs = prefsMeas->peakFitDetPrefs();
+      if( !fitPrefs && detector )
+        fitPrefs = detector->peakFitDetPrefs();
+      assert( fitPrefs );
+      const PeakFitUtils::CoarseResolutionType det_type
+        = PeakFitUtils::effective_det_type( fitPrefs, data, prefsMeas );
+
+      result = refitPeaksThatShareROI( data, detector, peaksInRoi, det_type, fit_options );
       
 
       if( result.size() == inputPeak.size() )
@@ -3017,9 +4062,18 @@ void refit_peaks_from_right_click( InterSpec * const interspec, const double rig
     const double hypothesis_threshold = 0.0;
     
     const bool isRefit = true;
-    const bool isHPGe = PeakFitUtils::is_likely_high_res(interspec); //Only used if peak range is defined, so shouldnt be needed
-    
-    
+    shared_ptr<const PeakFitDetPrefs> refitPrefs = prefsMeas->peakFitDetPrefs();
+    if( !refitPrefs )
+    {
+      const shared_ptr<const DetectorPeakResponse> &det = prefsMeas->detector();
+      if( det )
+        refitPrefs = det->peakFitDetPrefs();
+    }
+
+    assert( refitPrefs );
+    const PeakFitUtils::CoarseResolutionType refitDetType
+      = PeakFitUtils::effective_det_type( refitPrefs, data, prefsMeas );
+
     WFlags<PeakFitLM::PeakFitLMOptions> fit_options;
     
     switch( type )
@@ -3044,9 +4098,9 @@ void refit_peaks_from_right_click( InterSpec * const interspec, const double rig
     
     if( type == RefitPeakType::RoiAgressive )
       fit_options |= PeakFitLM::PeakFitLMOptions::AllPeakFwhmIndependent;
-    
+
     outputPeak = fitPeaksInRange( lowE, upE, ncausalitysigma, stat_threshold,
-                                 hypothesis_threshold, inputPeak, data, fit_options, isHPGe );
+                                 hypothesis_threshold, inputPeak, data, fit_options, refitDetType );
     if( outputPeak.size() != inputPeak.size() )
     {
       WStringStream msg;
@@ -3083,7 +4137,7 @@ void refit_peaks_with_drf_fwhm( InterSpec * const interspec, const double rightC
   {
     interspec->useMessageResourceBundle( "PeakSearchGuiUtils" );
     
-    PeakModel * const model = interspec->peakModel();
+    const std::shared_ptr<PeakModel> model = interspec->peakModel();
     const shared_ptr<const SpecUtils::Measurement> data = interspec->displayedHistogram(SpecUtils::SpectrumType::Foreground);
     const shared_ptr<const SpecMeas> foreground = interspec->measurment( SpecUtils::SpectrumType::Foreground);
     
@@ -3100,17 +4154,17 @@ void refit_peaks_with_drf_fwhm( InterSpec * const interspec, const double rightC
       const WString title = WString::tr("psgu-fwhm-info-needed-title");
       const WString content = WString::tr( !!drf ? "psgu-fwhm-info-needed-has-det-eff" : "psgu-fwhm-info-needed-no-det-eff" );
       
-      SimpleDialog *msg = new SimpleDialog( title, content );
+      SimpleDialog *msg = SimpleDialog::make( title, content );
       // Setting object name of the SimpleDialog causes a javascript error - so we'll set
       //  the SimpleDialog contents name, and then get the dialog from that.
       //  This is all for undo/redo support, so we dont have to store a pointer to the dialog
       //  somewhere.
       msg->contents()->setObjectName( "AskToFitFwhmDialog" );
       msg->rejectWhenEscapePressed();
-      WPushButton *yes_btn = msg->addButton( WString::tr("Yes") );
-      WPushButton *no_btn = msg->addButton( WString::tr("No") );
+      WPushButton *yes_btn = msg->addButton( WString::tr("Yes"), WidgetUtils::ButtonRole::Affirm );
+      WPushButton *no_btn = msg->addButton( WString::tr("No"), WidgetUtils::ButtonRole::Dismiss );
       
-      no_btn->clicked().connect( std::bind([interspec,rightClickEnergy](){
+      no_btn->clicked().connect( no_btn, [interspec,rightClickEnergy](){
         auto undo = [interspec,rightClickEnergy](){
           refit_peaks_with_drf_fwhm( interspec, rightClickEnergy );
         };
@@ -3120,27 +4174,27 @@ void refit_peaks_with_drf_fwhm( InterSpec * const interspec, const double rightC
           WWidget *pp = p ? p->parent() : nullptr;
           WWidget *ppp = pp ? pp->parent() : nullptr;
           SimpleDialog *d = dynamic_cast<SimpleDialog *>( ppp );
-            
+
           if( d )
-            d->done(Wt::WDialog::DialogCode::Accepted);
-          wApp->doJavaScript( "$('.Wt-dialogcover').hide();" );
+            d->done(Wt::DialogCode::Accepted);
+          wApp->doJavaScript( "document.querySelectorAll('.Wt-dialogcover').forEach(function(e){e.style.display='none';});" );
         };
-        
+
         UndoRedoManager *undoManager = interspec->undoRedoManager();
         if( undoManager && undoManager->canAddUndoRedoNow() )
           undoManager->addUndoRedoStep( undo, redo, "Cancel refit peak with DRF FWHM." );
-      } ) );
+      } );
       
       
-      yes_btn->clicked().connect( std::bind( [interspec,rightClickEnergy](){
+      yes_btn->clicked().connect( yes_btn, [interspec,rightClickEnergy](){
         MakeFwhmForDrfWindow *window = interspec->fwhmFromForegroundWindow(true);
         if( window )
         {
           window->tool()->updatedDrf().connect(
-            boost::bind( &refit_peaks_with_drf_fwhm, interspec, rightClickEnergy
-          ) );
+            [interspec, rightClickEnergy](){ refit_peaks_with_drf_fwhm( interspec, rightClickEnergy ); }
+          );
         }//if( window )
-        
+
         auto undo = [interspec,rightClickEnergy](){
           interspec->deleteFwhmFromForegroundWindow();
           refit_peaks_with_drf_fwhm( interspec, rightClickEnergy );
@@ -3152,22 +4206,22 @@ void refit_peaks_with_drf_fwhm( InterSpec * const interspec, const double rightC
           WWidget *ppp = pp ? pp->parent() : nullptr;
           SimpleDialog *d = dynamic_cast<SimpleDialog *>( ppp );
           if( d )
-            d->done(Wt::WDialog::DialogCode::Accepted);
-          wApp->doJavaScript( "$('.Wt-dialogcover').hide();" );
-          
+            d->done(Wt::DialogCode::Accepted);
+          wApp->doJavaScript( "document.querySelectorAll('.Wt-dialogcover').forEach(function(e){e.style.display='none';});" );
+
           MakeFwhmForDrfWindow *window = interspec->fwhmFromForegroundWindow(true);
           if( window )
           {
             window->tool()->updatedDrf().connect(
-              boost::bind( &refit_peaks_with_drf_fwhm, interspec, rightClickEnergy
-            ) );
+              [interspec, rightClickEnergy](){ refit_peaks_with_drf_fwhm( interspec, rightClickEnergy ); }
+            );
           }//if( window )
         };
-        
+
         UndoRedoManager *undoManager = interspec->undoRedoManager();
         if( undoManager && undoManager->canAddUndoRedoNow() )
           undoManager->addUndoRedoStep( undo, redo, "Start fit FWHM function." );
-      } ) );
+      } );
       
       return;
     }//if( !drf || !drf->hasResolutionInfo() )
@@ -3207,8 +4261,15 @@ void refit_peaks_with_drf_fwhm( InterSpec * const interspec, const double rightC
       const shared_ptr<const DetectorPeakResponse> &detector = foreground->detector();
       WFlags<PeakFitLM::PeakFitLMOptions> fit_options;
       //fit_options |= PeakFitLM::PeakFitLMOptions::MediumRefinementOnly;
-      
-      vector<shared_ptr<const PeakDef>> result = refitPeaksThatShareROI( data, detector, peaksInRoi, fit_options );
+
+      shared_ptr<const PeakFitDetPrefs> drfFitPrefs = foreground->peakFitDetPrefs();
+      if( !drfFitPrefs && detector )
+        drfFitPrefs = detector->peakFitDetPrefs();
+      assert( drfFitPrefs );
+      const PeakFitUtils::CoarseResolutionType drfDetType
+        = PeakFitUtils::effective_det_type( drfFitPrefs, data, foreground );
+
+      vector<shared_ptr<const PeakDef>> result = refitPeaksThatShareROI( data, detector, peaksInRoi, drfDetType, fit_options );
 
       if( result.size() == inputPeak.size() )
       {
@@ -3233,9 +4294,13 @@ void refit_peaks_with_drf_fwhm( InterSpec * const interspec, const double rightC
     const double hypothesis_threshold = -1000.0;
     
     Wt::WFlags<PeakFitLM::PeakFitLMOptions> fit_options;
-    const bool isHPGe = PeakFitUtils::is_likely_high_res(interspec); //Only used if peak range is defined, so shouldnt be needed
+    shared_ptr<const PeakFitDetPrefs> drfFallbackPrefs = foreground->peakFitDetPrefs();
+    if( !drfFallbackPrefs && drf )
+      drfFallbackPrefs = drf->peakFitDetPrefs();
+    const PeakFitUtils::CoarseResolutionType drfFallbackDetType
+      = PeakFitUtils::effective_det_type( drfFallbackPrefs, data, foreground );
     outputPeak = fitPeaksInRange( lowE, upE, ncausalitysigma, stat_threshold,
-                                 hypothesis_threshold, inputPeak, data, fit_options, isHPGe );
+                                 hypothesis_threshold, inputPeak, data, fit_options, drfFallbackDetType );
     if( outputPeak.size() != inputPeak.size() )
     {
       const WString msg = WString::tr("psgu-fwhm-fit-fail")
@@ -3462,7 +4527,7 @@ float estimate_FWHM_of_foreground( const float energy )
   if( !viewer )
     return 0.0f;
   
-  PeakModel *peakmodel = viewer->peakModel();
+  const std::shared_ptr<PeakModel> peakmodel = viewer->peakModel();
   assert( peakmodel );
   if( !peakmodel )
     return 0.0f;
@@ -3483,12 +4548,15 @@ float estimate_FWHM_of_foreground( const float energy )
   }
     
   std::shared_ptr<SpecMeas> specmeas = viewer->measurment(SpecUtils::SpectrumType::Foreground);
-    
+
   std::shared_ptr<DetectorPeakResponse> drf = specmeas ? specmeas->detector() : nullptr;
   if( drf && drf->hasResolutionInfo() )
     return drf->peakResolutionFWHM(energy);
-    
-    
+
+  // Below here we use `specmeas` directly, so bail if there's no foreground.
+  if( !specmeas )
+    return PeakFitUtils::hpge_fwhm_fcn( energy );
+
   // Check auto-fit peaks
   const set<int> &dispSamples = viewer->displayedSamples(SpecUtils::SpectrumType::Foreground);
   auto hintPeaks = specmeas->automatedSearchPeaks( dispSamples );
@@ -3558,7 +4626,7 @@ void refit_peak_with_photopeak_mean( InterSpec * const interspec,
   {
     interspec->useMessageResourceBundle( "PeakSearchGuiUtils" );
     
-    PeakModel * const model = interspec->peakModel();
+    const std::shared_ptr<PeakModel> model = interspec->peakModel();
     const shared_ptr<const SpecUtils::Measurement> data = interspec->displayedHistogram(SpecUtils::SpectrumType::Foreground);
     const shared_ptr<const SpecMeas> foreground = interspec->measurment( SpecUtils::SpectrumType::Foreground);
     
@@ -3608,7 +4676,15 @@ void refit_peak_with_photopeak_mean( InterSpec * const interspec,
       const shared_ptr<const DetectorPeakResponse> &detector = foreground->detector();
       WFlags<PeakFitLM::PeakFitLMOptions> fit_options;
       fit_options |= PeakFitLM::PeakFitLMOptions::SmallRefinementOnly; //not sure if this matters - or maybe its better to not have this option
-      vector<shared_ptr<const PeakDef>> result = refitPeaksThatShareROI( data, detector, peaksInRoi, fit_options );
+
+      shared_ptr<const PeakFitDetPrefs> ppFitPrefs = foreground->peakFitDetPrefs();
+      if( !ppFitPrefs && detector )
+        ppFitPrefs = detector->peakFitDetPrefs();
+      assert( ppFitPrefs );
+      const PeakFitUtils::CoarseResolutionType ppDetType
+        = PeakFitUtils::effective_det_type( ppFitPrefs, data, foreground );
+
+      vector<shared_ptr<const PeakDef>> result = refitPeaksThatShareROI( data, detector, peaksInRoi, ppDetType, fit_options );
 
       if( result.size() == inputPeak.size() )
       {
@@ -3633,9 +4709,17 @@ void refit_peak_with_photopeak_mean( InterSpec * const interspec,
     const double hypothesis_threshold = 0;
   
     Wt::WFlags<PeakFitLM::PeakFitLMOptions> fit_options;
-    const bool isHPGe = PeakFitUtils::is_likely_high_res(interspec); //Only used if peak range is defined, so shouldnt be needed
+    shared_ptr<const PeakFitDetPrefs> ppFallbackPrefs = foreground->peakFitDetPrefs();
+    if( !ppFallbackPrefs )
+    {
+      const shared_ptr<const DetectorPeakResponse> &det = foreground->detector();
+      if( det )
+        ppFallbackPrefs = det->peakFitDetPrefs();
+    }
+    const PeakFitUtils::CoarseResolutionType ppDetType
+      = PeakFitUtils::effective_det_type( ppFallbackPrefs, data, foreground );
     vector<PeakDef> outputPeak = fitPeaksInRange( lowE, upE, ncausalitysigma, stat_threshold,
-                               hypothesis_threshold, inputPeak, data, fit_options, isHPGe );
+                               hypothesis_threshold, inputPeak, data, fit_options, ppDetType );
     if( outputPeak.size() != inputPeak.size() )
     {
       WString msg = WString::tr("psgu-failed-refit-after-fixing-mean")
@@ -3671,22 +4755,40 @@ void change_continuum_type_from_right_click( InterSpec * const interspec,
                                             const double rightClickEnergy,
                                             const int continuum_type )
 {
+  assert( interspec );
+  if( !interspec )
+    return;
+
+  change_continuum_type_from_right_click( interspec->peakModel(),
+                                          interspec->displayedHistogram( SpecUtils::SpectrumType::Foreground ),
+                                          interspec->measurment( SpecUtils::SpectrumType::Foreground ),
+                                          rightClickEnergy, continuum_type );
+}//void change_continuum_type_from_right_click( InterSpec *, ... )
+
+
+void change_continuum_type_from_right_click( const std::shared_ptr<PeakModel> &model,
+                                             const std::shared_ptr<const SpecUtils::Measurement> &data,
+                                             const std::shared_ptr<const SpecMeas> &prefsMeas,
+                                             const double rightClickEnergy,
+                                             const int continuum_type )
+{
   try
   {
-    assert( interspec );
-    if( interspec )
+    if( InterSpec * const interspec = InterSpec::instance() )
       interspec->useMessageResourceBundle( "PeakSearchGuiUtils" );
-    
+
     const PeakContinuum::OffsetType type = static_cast<PeakContinuum::OffsetType>( continuum_type );
     
     // Make sure a valid continuum type is passed in, although this check should never fail anyway
     bool valid_offset = false;
     switch( type )
     {
-      case PeakContinuum::NoOffset:   case PeakContinuum::Constant:
-      case PeakContinuum::Linear:     case PeakContinuum::Quadratic:
-      case PeakContinuum::Cubic:      case PeakContinuum::FlatStep:
-      case PeakContinuum::LinearStep: case PeakContinuum::BiLinearStep:
+      case PeakContinuum::NoOffset:      case PeakContinuum::Constant:
+      case PeakContinuum::Linear:        case PeakContinuum::Quadratic:
+      case PeakContinuum::Cubic:         case PeakContinuum::FlatStep:
+      case PeakContinuum::LinearStep:    case PeakContinuum::BiLinearStep:
+      case PeakContinuum::FlatStepCDF:   case PeakContinuum::LinearStepCDF:
+      case PeakContinuum::BiLinearStepCDF:
       case PeakContinuum::External:
         valid_offset = true;
         break;
@@ -3700,12 +4802,8 @@ void change_continuum_type_from_right_click( InterSpec * const interspec,
                    " - invalid continuum type - not proceeding", WarningWidget::WarningMsgHigh );
       return;
     }//if( !valid_offset )
-    
-    PeakModel * const model = interspec->peakModel();
-    const shared_ptr<const SpecUtils::Measurement> data = interspec->displayedHistogram(SpecUtils::SpectrumType::Foreground);
-    const shared_ptr<const SpecMeas> foreground = interspec->measurment( SpecUtils::SpectrumType::Foreground);
-    
-    if( !model || !data || !foreground ) //shouldnt ever happen
+
+    if( !model || !data || !prefsMeas ) //shouldnt ever happen
     {
       passMessage( "No data loaded to refit", WarningWidget::WarningMsgInfo );
       return;
@@ -3744,13 +4842,15 @@ void change_continuum_type_from_right_click( InterSpec * const interspec,
     
     switch( type )
     {
-      case PeakContinuum::NoOffset:   case PeakContinuum::Constant:
-      case PeakContinuum::Linear:     case PeakContinuum::Quadratic:
-      case PeakContinuum::Cubic:      case PeakContinuum::FlatStep:
-      case PeakContinuum::LinearStep: case PeakContinuum::BiLinearStep:
+      case PeakContinuum::NoOffset:      case PeakContinuum::Constant:
+      case PeakContinuum::Linear:        case PeakContinuum::Quadratic:
+      case PeakContinuum::Cubic:         case PeakContinuum::FlatStep:
+      case PeakContinuum::LinearStep:    case PeakContinuum::BiLinearStep:
+      case PeakContinuum::FlatStepCDF:   case PeakContinuum::LinearStepCDF:
+      case PeakContinuum::BiLinearStepCDF:
         newContinuum->setType( type );
       break;
-      
+
       case PeakContinuum::External:
       {
         newContinuum->setType( type );
@@ -3778,16 +4878,24 @@ void change_continuum_type_from_right_click( InterSpec * const interspec,
     
     if( newCandidatePeaks.size() > 1 )
     {
-      const shared_ptr<const DetectorPeakResponse> &detector = foreground->detector();
+      const shared_ptr<const DetectorPeakResponse> &detector = prefsMeas->detector();
+
+      shared_ptr<const PeakFitDetPrefs> contFitPrefs = prefsMeas->peakFitDetPrefs();
+      if( !contFitPrefs && detector )
+        contFitPrefs = detector->peakFitDetPrefs();
+      assert( contFitPrefs );
+      const PeakFitUtils::CoarseResolutionType contDetType
+        = PeakFitUtils::effective_det_type( contFitPrefs, data, prefsMeas );
+
       const vector<shared_ptr<const PeakDef>> result
-                                = refitPeaksThatShareROI( data, detector, newCandidatePeaks, WFlags<PeakFitLM::PeakFitLMOptions>(0) );
-      
+                                = refitPeaksThatShareROI( data, detector, newCandidatePeaks, contDetType, Wt::WFlags<PeakFitLM::PeakFitLMOptions>{} );
+
       if( result.size() == newCandidatePeaks.size() )
       {
         vector<PeakDef> newPeaks;
         for( const auto &p : result )
           newPeaks.push_back( *p );
-        
+
         model->updatePeaks( oldPeaksInRoi, newPeaks );
       }else
       {
@@ -3819,9 +4927,13 @@ void change_continuum_type_from_right_click( InterSpec * const interspec,
       Wt::WFlags<PeakFitLM::PeakFitLMOptions> fit_options;
       //fit_options |= PeakFitLM::PeakFitLMOptions::SmallRefinementOnly; Not sure what makes sense here, so we'll just go with default options
       
-      const bool isHPGe = PeakFitUtils::is_likely_high_res(interspec); //Only used if peak range is defined, so shouldnt be needed
+      shared_ptr<const PeakFitDetPrefs> contFitPrefs = prefsMeas->peakFitDetPrefs();
+      if( !contFitPrefs && prefsMeas->detector() )
+        contFitPrefs = prefsMeas->detector()->peakFitDetPrefs();
+      const PeakFitUtils::CoarseResolutionType contDetType2
+        = PeakFitUtils::effective_det_type( contFitPrefs, data, prefsMeas );
       outputPeak = fitPeaksInRange( lowE, upE, ncausalitysigma, stat_threshold,
-                                   hypothesis_threshold, inputPeak, data, fit_options, isHPGe );
+                                   hypothesis_threshold, inputPeak, data, fit_options, contDetType2 );
 
       if( outputPeak.empty() )
       {
@@ -3856,12 +4968,28 @@ void change_skew_type_from_right_click( InterSpec * const interspec,
                                          const double rightClickEnergy,
                                          const int skew_type )
 {
+  assert( interspec );
+  if( !interspec )
+    return;
+
+  change_skew_type_from_right_click( interspec->peakModel(),
+                                     interspec->displayedHistogram( SpecUtils::SpectrumType::Foreground ),
+                                     interspec->measurment( SpecUtils::SpectrumType::Foreground ),
+                                     rightClickEnergy, skew_type );
+}//void change_skew_type_from_right_click( InterSpec *, ... )
+
+
+void change_skew_type_from_right_click( const std::shared_ptr<PeakModel> &model,
+                                        const std::shared_ptr<const SpecUtils::Measurement> &data,
+                                        const std::shared_ptr<const SpecMeas> &prefsMeas,
+                                        const double rightClickEnergy,
+                                        const int skew_type )
+{
   try
   {
-    assert( interspec );
-    if( interspec )
+    if( InterSpec * const interspec = InterSpec::instance() )
       interspec->useMessageResourceBundle( "PeakSearchGuiUtils" );
-    
+
     const PeakDef::SkewType type = static_cast<PeakDef::SkewType>( skew_type );
     
     // Make sure a valid continuum type is passed in, although this check should never fail anyway
@@ -3873,9 +5001,10 @@ void change_skew_type_from_right_click( InterSpec * const interspec,
       case PeakDef::ExpGaussExp:  case PeakDef::DoubleSidedCrystalBall:
       case PeakDef::VoigtPlusBortel: case PeakDef::GaussPlusBortel:
       case PeakDef::DoubleBortel:
+      case PeakDef::GadrasGeneric:   case PeakDef::GadrasCZT:
         valid_offset = true;
         break;
-      
+
       case PeakDef::NumSkewType:
         valid_offset = false;
         break;
@@ -3889,12 +5018,8 @@ void change_skew_type_from_right_click( InterSpec * const interspec,
                    " - invalid skew type - not proceeding", WarningWidget::WarningMsgHigh );
       return;
     }//if( !valid_offset )
-    
-    PeakModel * const model = interspec->peakModel();
-    const shared_ptr<const SpecUtils::Measurement> data = interspec->displayedHistogram(SpecUtils::SpectrumType::Foreground);
-    const shared_ptr<const SpecMeas> foreground = interspec->measurment( SpecUtils::SpectrumType::Foreground);
-    
-    if( !model || !data || !foreground ) //shouldnt ever happen
+
+    if( !model || !data || !prefsMeas ) //shouldnt ever happen
     {
       passMessage( "No data loaded to refit", WarningWidget::WarningMsgInfo );
       return;
@@ -3959,7 +5084,12 @@ void change_skew_type_from_right_click( InterSpec * const interspec,
     }//if( all_peaks )
     
     
-    // Grab the suggested skew starting parameters, but use values from `near_skew_peak`, if valid
+    // Grab the suggested skew starting parameters (from the peak-fit prefs, if for this skew type),
+    //  but use values from `near_skew_peak`, if valid
+    const shared_ptr<const PeakFitDetPrefs> meas_prefs = prefsMeas->peakFitDetPrefs();
+    const shared_ptr<const DetectorPeakResponse> drf = prefsMeas->detector();
+    const shared_ptr<const PeakFitDetPrefs> drf_prefs = drf ? drf->peakFitDetPrefs() : nullptr;
+
     const size_t num_skew_pars = PeakDef::num_skew_parameters( type );
     vector<double> skew_pars( num_skew_pars, 0.0 );
     vector<bool> fit_for_skew_pars( num_skew_pars, true );
@@ -3972,8 +5102,8 @@ void change_skew_type_from_right_click( InterSpec * const interspec,
       if( !use )
         throw std::logic_error("inconsistent skew par def");
       
-      double val = starting;
-      bool fit_for = true;
+      double val = skew_starting_value( type, ct, meas_prefs.get(), drf_prefs.get() );
+      bool fit_for = PeakDef::skew_parameter_fit_by_default( type, ct );
       if( near_skew_peak )
       {
         const double peak_val = near_skew_peak->coefficient( ct );
@@ -4013,16 +5143,24 @@ void change_skew_type_from_right_click( InterSpec * const interspec,
     
     if( newCandidatePeaks.size() > 1 )
     {
-      const shared_ptr<const DetectorPeakResponse> &detector = foreground->detector();
+      const shared_ptr<const DetectorPeakResponse> &detector = prefsMeas->detector();
+
+      shared_ptr<const PeakFitDetPrefs> skewFitPrefs = prefsMeas->peakFitDetPrefs();
+      if( !skewFitPrefs && detector )
+        skewFitPrefs = detector->peakFitDetPrefs();
+      assert( skewFitPrefs );
+      const PeakFitUtils::CoarseResolutionType skewDetType
+        = PeakFitUtils::effective_det_type( skewFitPrefs, data, prefsMeas );
+
       const vector<shared_ptr<const PeakDef>> result
-                                = refitPeaksThatShareROI( data, detector, newCandidatePeaks, WFlags<PeakFitLM::PeakFitLMOptions>(0) );
-      
+                                = refitPeaksThatShareROI( data, detector, newCandidatePeaks, skewDetType, Wt::WFlags<PeakFitLM::PeakFitLMOptions>{} );
+
       if( result.size() == newCandidatePeaks.size() )
       {
         vector<PeakDef> newPeaks;
         for( const auto &p : result )
           newPeaks.push_back( *p );
-        
+
         model->updatePeaks( peaks_in_roi, newPeaks );
       }else
       {
@@ -4051,9 +5189,13 @@ void change_skew_type_from_right_click( InterSpec * const interspec,
       
       // We'll let the means and widths change significantly
       Wt::WFlags<PeakFitLM::PeakFitLMOptions> fit_options;
-      const bool isHPGe = PeakFitUtils::is_likely_high_res(interspec); //Only used if peak range is defined, so shouldnt be needed
+      shared_ptr<const PeakFitDetPrefs> skewFitPrefs = prefsMeas->peakFitDetPrefs();
+      if( !skewFitPrefs && prefsMeas->detector() )
+        skewFitPrefs = prefsMeas->detector()->peakFitDetPrefs();
+      const PeakFitUtils::CoarseResolutionType skewDetType2
+        = PeakFitUtils::effective_det_type( skewFitPrefs, data, prefsMeas );
       outputPeak = fitPeaksInRange( lowE, upE, ncausalitysigma, stat_threshold,
-                                   hypothesis_threshold, inputPeak, data, fit_options, isHPGe );
+                                   hypothesis_threshold, inputPeak, data, fit_options, skewDetType2 );
 
       if( outputPeak.empty() )
       {
@@ -4084,17 +5226,23 @@ void change_skew_type_from_right_click( InterSpec * const interspec,
 }//change_skew_type_from_right_click(...)
   
 
-void fit_template_peaks( InterSpec *interspec, std::shared_ptr<const SpecUtils::Measurement> data,
+void fit_template_peaks( std::shared_ptr<const SpecUtils::Measurement> data,
                          std::vector<PeakDef> input_peaks,
                          std::vector<PeakDef> orig_peaks,
-                         const PeakTemplateFitSrc fitsrc, const string sessionid )
+                         const PeakTemplateFitSrc fitsrc,
+                         shared_ptr<const PeakFitDetPrefs> fitPrefs,
+                         const string sessionid )
 {
   if( !data )
   {
     cerr << "fit_template_peaks: data is invalid!" << endl; //prob shouldnt ever happen
     return;
   }
-  
+
+  assert( fitPrefs );
+  const PeakFitUtils::CoarseResolutionType templateDetType
+    = PeakFitUtils::effective_det_type( fitPrefs, data, nullptr );
+
   unique_copy_continuum( input_peaks );
   
   vector<PeakDef> candidate_peaks, data_def_peaks;
@@ -4129,43 +5277,34 @@ void fit_template_peaks( InterSpec *interspec, std::shared_ptr<const SpecUtils::
     
     const PeakContinuum::OffsetType type = peak.continuum()->type();
     peak.continuum()->calc_linear_continuum_eqn( data, centroid, peak.lowerX(), peak.upperX(), 2, 2 );
-    peak.continuum()->setType( type );
     
     const double lowerx = std::max( peak.lowerX(), peak.mean() - 3*peak.sigma() );
     const double upperx = std::min( peak.upperX(), peak.mean() + 3*peak.sigma() );
     const double dataarea = data->gamma_integral( lowerx, upperx );
-    const double contarea = peak.continuum()->offset_integral( lowerx, upperx, data );
+
+    assert( peak.continuum()->type() == PeakContinuum::Linear );
+    const double contarea = peak.continuum()->offset_integral( lowerx, upperx, data, nullptr, 0 );
+
+    peak.continuum()->setType( type );
+
     const double peakarea = (dataarea > contarea) ? (dataarea - contarea) : 10.0;
     peak.setPeakArea( peakarea );
     
     candidate_peaks.push_back( peak );
   }//for( auto &peak : input_peaks )
   
-  bool isHPGe = false;
-  
-  {// Begin block to see if HPGe
-    const vector<PeakDef> &peaks_for_test = orig_peaks.empty() ? input_peaks : orig_peaks;
-    vector<shared_ptr<const PeakDef>> peaks;
-    for( const PeakDef &p : peaks_for_test )
-      peaks.push_back( make_shared<const PeakDef>( p ) );
-    
-    const PeakFitUtils::CoarseResolutionType type = PeakFitUtils::coarse_resolution_from_peaks( peaks );
-    isHPGe = (type == PeakFitUtils::CoarseResolutionType::High);
-  }// End block to see if HPGe
-  
-  
   Wt::WFlags<PeakFitLM::PeakFitLMOptions> fit_options;
   //fit_options |= PeakFitLM::PeakFitLMOptions::MediumRefinementOnly; Not sure what makes sense here, so we'll just go with default options
-  
+
   const double x0 = data->gamma_energy_min();
   const double x1 = data->gamma_energy_max();
   const double ncausalitysigma = 0.0;
   const double stat_threshold  = 0.0;
   const double hypothesis_threshold = 0.0;
-  
+
   vector<PeakDef> fitpeaks = fitPeaksInRange( x0, x1, ncausalitysigma,
                                              stat_threshold, hypothesis_threshold,
-                                             candidate_peaks, data, fit_options, isHPGe );
+                                             candidate_peaks, data, fit_options, templateDetType );
   
   //Add back in data_def_peaks and orig_peaks.
   fitpeaks.insert( end(fitpeaks), begin(data_def_peaks), end(data_def_peaks) );
@@ -4181,25 +5320,32 @@ void fit_template_peaks( InterSpec *interspec, std::shared_ptr<const SpecUtils::
     return;
   
   WServer::instance()->post( sessionid, [=](){
-    
-    //Check if a new spectrum has been loaded while the peaks were being fit.
-    //  If so, dont try to propogate the fit peaks.
-    if( !wApp || (interspec->displayedHistogram(SpecUtils::SpectrumType::Foreground) != data) )
+    // We are now on the session's main Wt thread; resolve the live InterSpec instance
+    // here rather than carrying a pointer across threads.  Returns null if the session
+    // is no longer alive or the InterSpec widget tree has been torn down (e.g., by a
+    // Clear Session that races with this background fit).
+    InterSpec *interspec = InterSpec::instance();
+    if( !interspec )
       return;
-    
+
+    // Check if a new spectrum has been loaded while the peaks were being fit.
+    //  If so, dont try to propogate the fit peaks.
+    if( interspec->displayedHistogram(SpecUtils::SpectrumType::Foreground) != data )
+      return;
+
     vector<ReferenceLineInfo> reflines;
-    
+
     PeakSelectorWindowReason reason;
     switch( fitsrc )
     {
       case PeakTemplateFitSrc::CsvFile:
         reason = PeakSelectorWindowReason::PeaksFromCsvFile;
-        new PeakSelectorWindow( interspec, reason, orig_peaks, data, fitpeaks, reflines );
+        AuxWindow::make<PeakSelectorWindow>( interspec, reason, orig_peaks, data, fitpeaks, reflines );
         break;
-        
+
       case PeakTemplateFitSrc::PreviousSpectrum:
         reason = PeakSelectorWindowReason::PeaksFromPreviousSpectrum;
-        new PeakSelectorWindow( interspec, reason, input_peaks, data, fitpeaks, reflines );
+        AuxWindow::make<PeakSelectorWindow>( interspec, reason, input_peaks, data, fitpeaks, reflines );
         break;
     }//switch( fitsrc )
 
@@ -4211,18 +5357,24 @@ void fit_template_peaks( InterSpec *interspec, std::shared_ptr<const SpecUtils::
 void prepare_and_add_gadras_peaks( std::shared_ptr<const SpecUtils::Measurement> data,
                                   std::vector<PeakDef> gadras_peaks,
                                   std::vector<PeakDef> orig_peaks,
+                                  shared_ptr<const PeakFitDetPrefs> fitPrefs,
+                                  shared_ptr<const DetectorPeakResponse> drf,
                                   const std::string sessionid )
 {
   //cout << "prepare_and_add_gadras_peaks:" << endl;
   //for( const auto &p : gadras_peaks )
   //  cout << "\t" << p.mean() << ": " << p.amplitude() / data->live_time() << " cps" << endl;
-  
+
   if( !data )
   {
     cerr << "prepare_and_add_gadras_peaks: data is invalid!" << endl; //prob shouldnt ever happen
     return;
   }
-  
+
+  assert( fitPrefs );
+  const PeakFitUtils::CoarseResolutionType gadrasDetType
+    = PeakFitUtils::effective_det_type( fitPrefs, data, nullptr );
+
   unique_copy_continuum( gadras_peaks );
   
   vector<PeakDef> candidate_peaks, data_def_peaks;
@@ -4300,28 +5452,31 @@ void prepare_and_add_gadras_peaks( std::shared_ptr<const SpecUtils::Measurement>
     }//if( we should combine these peaks ) / else
   }//for( size_t i = 1; i < candidate_peaks.size(); ++i )
   
-  bool isHPGe = false;
-  
-  {// Begin block to see if HPGe
-    const vector<PeakDef> &peaks_for_test = orig_peaks.empty() ? gadras_peaks : orig_peaks;
-    vector<shared_ptr<const PeakDef>> peaks;
-    for( const PeakDef &p : peaks_for_test )
-      peaks.push_back( make_shared<const PeakDef>( p ) );
-    
-    const PeakFitUtils::CoarseResolutionType type = PeakFitUtils::coarse_resolution_from_peaks( peaks );
-    isHPGe = (type == PeakFitUtils::CoarseResolutionType::High);
-  }// End block to see if HPGe
-  
+  // Apply skew type and other preferences from PeakFitDetPrefs to candidate peaks
+  if( fitPrefs )
+  {
+    vector<shared_ptr<PeakDef>> candidate_peak_ptrs;
+    candidate_peak_ptrs.reserve( candidate_peaks.size() );
+    for( PeakDef &p : candidate_peaks )
+      candidate_peak_ptrs.push_back( make_shared<PeakDef>( p ) );
+
+    Wt::WFlags<PeakFitLM::PeakFitLMOptions> prefs_options;
+    apply_fit_prefs_to_peaks( candidate_peak_ptrs, data, drf, *fitPrefs, prefs_options );
+
+    for( size_t i = 0; i < candidate_peaks.size(); ++i )
+      candidate_peaks[i] = *candidate_peak_ptrs[i];
+  }
+
   const double x0 = data->gamma_energy_min();
   const double x1 = data->gamma_energy_max();
   const double ncausalitysigma = 3.0;
   const double stat_threshold  = 0.0;
   const double hypothesis_threshold = 0.0;
   Wt::WFlags<PeakFitLM::PeakFitLMOptions> fit_options;
-  
+
   vector<PeakDef> fitpeaks = fitPeaksInRange( x0, x1, ncausalitysigma,
                                              stat_threshold, hypothesis_threshold,
-                                             candidate_peaks, data, fit_options, isHPGe );
+                                             candidate_peaks, data, fit_options, gadrasDetType );
   
   //Add back in data_def_peaks and orig_peaks.
   fitpeaks.insert( end(fitpeaks), begin(data_def_peaks), end(data_def_peaks) );
@@ -4359,7 +5514,7 @@ void prepare_and_add_gadras_peaks( std::shared_ptr<const SpecUtils::Measurement>
     vector<ReferenceLineInfo> reflines;
     
     const PeakSelectorWindowReason reason = PeakSelectorWindowReason::PeaksFromCsvFile; //PeaksFromPreviousSpectrum
-    new PeakSelectorWindow( interspec, reason, orig_peaks, data, fitpeaks, reflines );
+    AuxWindow::make<PeakSelectorWindow>( interspec, reason, orig_peaks, data, fitpeaks, reflines );
     
     wApp->triggerUpdate();
   } );
@@ -4462,48 +5617,109 @@ void add_peak_from_right_click( InterSpec * const interspec,
   if( !inserted )
     throw runtime_error( "Logic error 2 in add_peak_from_right_click()" );
 
-  const bool isHPGe = PeakFitUtils::is_likely_high_res( interspec );
-  
-  const MultiPeakInitialGuessMethod methods[] = { FromInputPeaks, UniformInitialGuess, FromDataInitialGuess };
-  
+  shared_ptr<SpecMeas> meas_for_prefs = interspec->measurment( SpecUtils::SpectrumType::Foreground );
+  shared_ptr<const PeakFitDetPrefs> fitPrefsForAdd = meas_for_prefs ? meas_for_prefs->peakFitDetPrefs() : nullptr;
+
+  vector<MultiPeakInitialGuessMethod> methods{ FromInputPeaks, UniformInitialGuess, FromDataInitialGuess };
+  const shared_ptr<const DetectorPeakResponse> drfForAdd = meas_for_prefs ? meas_for_prefs->detector() : nullptr;
+
+  // The ROI is fit with its own continuum type and, unless the user fixed the continuum (External, or a
+  //  fixed parameter), with the type the shared ROI policy picks for it with the new peak (see
+  //  PeakRoiPolicy); of the fits that improve on the ROI without the new peak, the best chi2/dof is kept.
+  //  A fixed continuum is only fit from the input peaks, as only they carry it.  With the legacy ROI rules
+  //  (see PeakFitDetPrefs::m_legacy_roi_rules) only the ROI's own type is fit, and the lowest chi2 kept.
+  const bool legacy_rules = PeakFitDetPrefs::legacy_roi_rules( fitPrefsForAdd );
+  vector<std::optional<PeakContinuum::OffsetType>> continuum_types{ std::nullopt };
+  if( !legacy_rules )
+  {
+    const PeakContinuum::OffsetType current_type = origContinumm->type();
+    continuum_types = { current_type };
+
+    bool continuum_fixed = (current_type == PeakContinuum::OffsetType::External);
+    for( const bool fit_for : origContinumm->fitForParameter() )
+      continuum_fixed |= !fit_for;
+
+    if( continuum_fixed )
+    {
+      methods = { FromInputPeaks };
+    }else
+    {
+      PeakRoiPolicy policy( dataH, fitPrefsForAdd, drfForAdd, peak->mean(), peak->fwhm() );
+      vector<shared_ptr<const PeakDef>> obstacles;
+      for( const PeakModel::PeakShrdPtr &p : allOrigPeaks )
+      {
+        if( p && (p->continuum() != origContinumm) )
+          obstacles.push_back( p );
+      }
+      policy.set_obstacles( obstacles );
+
+      const vector<shared_ptr<const PeakDef>> trial_peaks( begin(answer), end(answer) );
+      const PeakContinuum::OffsetType policy_type = policy.choose_continuum( x0, x1, PeakRoiPolicy::lines_for( trial_peaks ) );
+      if( policy_type != current_type )
+        continuum_types.push_back( policy_type );
+    }//if( !continuum_fixed )
+  }//if( !legacy_rules )
+
   bool found_better_fit = false;
   double fitChi2 = startingChi2;
+  double best_chi2_dof = std::numeric_limits<double>::infinity();
   const vector<shared_ptr<PeakDef>> orig_answer = answer;
-  for( const MultiPeakInitialGuessMethod method : methods )
-  { 
-    try
-    {  
-      vector<shared_ptr<PeakDef>> this_answer = orig_answer;
-      
-      double this_fitChi2;
-      findPeaksInUserRange( x0, x1, int(answer.size()), method, dataH,
-                           interspec->measurment(SpecUtils::SpectrumType::Foreground)->detector(), isHPGe, this_answer, this_fitChi2 );
-      
-      if( this_answer.empty() )
-      {
-        cerr << "Failed to fit " << answer.size() << " peaks in range [" << x0 << ", " << x1 << "] for method "
-        << static_cast<int>(method) << " -- will skip." << endl;
-        continue; //We failed to fit the peaks
-      }
-      
-      vector<std::shared_ptr<const PeakDef> > this_answer_const;
-      for( const std::shared_ptr<PeakDef> &p : this_answer )
-        this_answer_const.push_back( p );
-
-      this_fitChi2 = chi2_for_region( this_answer_const, dataH,
-                                          static_cast<int>(lower_channel), static_cast<int>(upper_channel) );
-
-      if( !IsNan(this_fitChi2) && !IsInf(this_fitChi2) && (this_fitChi2 <= fitChi2) )
-      {
-        fitChi2 = this_fitChi2;
-        answer = this_answer;
-        found_better_fit = true;
-      }
-    }catch( std::exception & )
+  for( const std::optional<PeakContinuum::OffsetType> &continuum_type : continuum_types )
+  {
+    for( const MultiPeakInitialGuessMethod method : methods )
     {
-      //Do nothing
-    }
-  }//for( const MultiPeakInitialGuessMethod method : methods )
+      try
+      {
+        vector<shared_ptr<PeakDef>> this_answer = orig_answer;
+
+        double this_fitChi2;
+        findPeaksInUserRange( x0, x1, int(answer.size()), method, dataH,
+                             drfForAdd, fitPrefsForAdd, this_answer, this_fitChi2, continuum_type );
+        
+        if( this_answer.empty() )
+        {
+          cerr << "Failed to fit " << answer.size() << " peaks in range [" << x0 << ", " << x1 << "] for method "
+          << static_cast<int>(method) << " -- will skip." << endl;
+          continue; //We failed to fit the peaks
+        }
+        
+        vector<std::shared_ptr<const PeakDef> > this_answer_const;
+        for( const std::shared_ptr<PeakDef> &p : this_answer )
+          this_answer_const.push_back( p );
+
+        this_fitChi2 = chi2_for_region( this_answer_const, dataH,
+                                            static_cast<int>(lower_channel), static_cast<int>(upper_channel) );
+
+        if( IsNan(this_fitChi2) || IsInf(this_fitChi2) )
+          continue;
+
+        if( legacy_rules )
+        {
+          if( this_fitChi2 <= fitChi2 )
+          {
+            fitChi2 = this_fitChi2;
+            answer = this_answer;
+            found_better_fit = true;
+          }
+        }else if( this_fitChi2 <= startingChi2 )
+        {
+          const PeakContinuum::OffsetType fit_type = this_answer.front()->continuum()->type();
+          const double num_pars = PeakContinuum::num_parameters( fit_type ) + 3.0*this_answer.size();
+          const double this_chi2_dof = this_fitChi2 / std::max( 1.0, static_cast<double>(nbin) - num_pars );
+          if( this_chi2_dof < best_chi2_dof )
+          {
+            best_chi2_dof = this_chi2_dof;
+            fitChi2 = this_fitChi2;
+            answer = this_answer;
+            found_better_fit = true;
+          }
+        }//if( legacy_rules ) / else
+      }catch( std::exception & )
+      {
+        //Do nothing
+      }
+    }//for( const MultiPeakInitialGuessMethod method : methods )
+  }//for( const std::optional<PeakContinuum::OffsetType> &continuum_type : continuum_types )
 
   const double dof = (nbin + 3*origRoiPeaks.size() + peak->continuum()->type());
   const double chi2Dof = fitChi2 / dof;
@@ -4524,6 +5740,18 @@ void add_peak_from_right_click( InterSpec * const interspec,
   {
     passMessage( WString::tr("err-add-peak-no-improve"), WarningWidget::WarningMsgInfo );
     return;
+  }
+
+  // The candidates were chi2 trial fits; the one kept is fit like any other peak.
+  {
+    const vector<shared_ptr<const PeakDef>> chosen( begin(answer), end(answer) );
+    const vector<shared_ptr<const PeakDef>> refit = ExperimentalAutomatedPeakSearch::refit_sparse_rois(
+                                     chosen, dataH, PeakFitUtils::effective_det_type( fitPrefsForAdd, dataH, nullptr ), {} );
+    if( refit.size() == answer.size() )
+    {
+      for( size_t i = 0; i < refit.size(); ++i )
+        answer[i] = make_shared<PeakDef>( *refit[i] );
+    }
   }
   
   std::map<std::shared_ptr<PeakDef>,PeakModel::PeakShrdPtr> new_to_orig_peaks;

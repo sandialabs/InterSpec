@@ -36,13 +36,12 @@ const electron = require('electron')
 const interspec = require('./InterSpecAddOn.node');
 
 const {dialog} = electron;
-const {Menu, MenuItem} = electron;
+const {Menu} = electron;
 //const {systemPreferences} = electron;
 
-const http = require('http');
+const child_process = require('child_process');
 const path = require('path')
 var fs = require("fs")
-const url = require('url')
 
 // Module to control application life.
 const app = electron.app
@@ -110,6 +109,7 @@ if( !gotTheLock )
       }else
       {
         // I dont think we will get here; so lets show an error, for development purposes, incase it happens, so I'll see it.
+        const argvstr = commandLine.join(', ');
         dialog.showErrorBox('second instance with no previous window', `infiles.length: ${infiles.length}, workingDirectory: ${workingDirectory}, commandLine: ${argvstr}`)
         initial_file_to_open = infiles;
       }//if( window ) / else
@@ -127,20 +127,19 @@ if( !gotTheLock )
 
   
   app.on('open-url', (event, url) => {
-    //dialog.showErrorBox('Welcome Back', `You arrived from: ${url}`)
-    // TODO: this function totally untested 
-    console.log( `'open-url' totally untested: url: ${url}` );
+    event.preventDefault();
+    console.log( `'open-url': url: ${url}` );
 
-    if( path_string.toLowerCase().startsWith("interspec://") 
-        || path_string.toLowerCase().startsWith("raddata://g0/") )
-    {
-      let window = (openWindows.length ? openWindows[openWindows.length-1] : null);
+    const lower = url.toLowerCase();
+    if( !lower.startsWith("interspec://") && !lower.startsWith("raddata://g0/") )
+      return;
 
-      if( window )
-        interspec.openAppUrl( window.appSessionToken, JSON.stringify( [url] ) );
-      else
-        appendInitialFileToLoad(url);
-    }
+    let window = (openWindows.length ? openWindows[openWindows.length-1] : null);
+
+    if( window && window.pageHasLoaded && window.appHasLoadConfirmed )
+      interspec.openAppUrl( window.appSessionToken, url );
+    else
+      appendInitialFileToLoad(url);
   })
 }//if (!gotTheLock) /
 
@@ -220,66 +219,50 @@ function checkWindowPosition(state) {
   //Adapted from https://github.com/Sethorax/electron-window-state-manager/blob/master/src/lib/windowState.js (20171121)
   //  Not the best.  Should find which screen we're currently (mostly) on and shrink
   //  window to fit that display.
-  
-  var primaryDisplay = electron.screen.getPrimaryDisplay();
-  
-  if( (typeof state.width !== 'undefined') && state.width!==null && state.width > primaryDisplay.bounds.width )
+
+  const primaryDisplay = electron.screen.getPrimaryDisplay();
+
+  if( (typeof state.width !== 'undefined') && state.width !== null && state.width > primaryDisplay.bounds.width )
     state.width = primaryDisplay.bounds.width - 10;
-    
-  if( (typeof state.height !== 'undefined') && state.height!==null && state.height > primaryDisplay.bounds.height )
+
+  if( (typeof state.height !== 'undefined') && state.height !== null && state.height > primaryDisplay.bounds.height )
     state.height = primaryDisplay.bounds.height - 20;
-    
+
   //Check if window is in bounds of primary display
   if( (typeof state.x !== 'undefined')
       && (typeof state.y !== 'undefined')
-      && (typeof state.x !== 'undefined')
       && (typeof state.width !== 'undefined')
       && (typeof state.height !== 'undefined')
       && state.x >= 0 && state.y >= 0
       && state.x < primaryDisplay.bounds.width
       && state.y < primaryDisplay.bounds.height)
-    return
-  
-  //Find all external displays
-  var externalDisplays = electron.screen.getAllDisplays().find((display) => {
+    return;
+
+  //Check if window is in bounds of any non-primary display
+  const externalDisplays = electron.screen.getAllDisplays().filter((display) => {
     return display.bounds.x !== 0 || display.bounds.y !== 0;
   });
-    
-  //Check if there are external displays present
-  if( externalDisplays ) {
-    //Create an array if it is a single display
-    if (typeof externalDisplays.length === 'undefined') {
-      let singleExternal = externalDisplays;
-      externalDisplays = [];
-      externalDisplays.push(singleExternal);
-    }
-      
-    //Iterate over each display
-    for (let i = 0; i < externalDisplays.length; i++) {
-      let display = externalDisplays[i];
-      
-    //Check if window is in bounds of this external display
+
+  for( const display of externalDisplays ){
     if( state.x >= display.bounds.x && state.y >= display.bounds.y
         && state.x < (display.bounds.x + display.bounds.width)
-        && state.y < (display.bounds.y + display.bounds.height)){
-          return
-        }
-    }
-  }//if( externalDisplays )
-  
+        && state.y < (display.bounds.y + display.bounds.height) )
+      return;
+  }
+
   //If we made it here, bounds are not valid
-  let primaryDisplayBounds = electron.screen.getPrimaryDisplay().bounds;
-  state.width = 0.85*primaryDisplayBounds.width;
-  state.height = 0.85*primaryDisplayBounds.height;
-  state.x = 0.025*state.width;
-  state.y = 0.025*state.height;
-};
+  const primaryDisplayBounds = primaryDisplay.bounds;
+  state.width = 0.85 * primaryDisplayBounds.width;
+  state.height = 0.85 * primaryDisplayBounds.height;
+  state.x = 0.025 * state.width;
+  state.y = 0.025 * state.height;
+}
 
 //Load single file or an array of files
 function load_file(window, filename){
   if( !filename )
     return;
-      
+
   if( !window.appHasLoadConfirmed || !window.pageHasLoaded ){
 
     appendInitialFileToLoad( filename );
@@ -288,17 +271,40 @@ function load_file(window, filename){
     return;
   }
 
-  var msg = "openfile=" + JSON.stringify(filename);
-  console.log( "" + (typeof filename)+ "To IPC Sending: " +  msg );
+  // The native side expects a JSON array of file paths; normalize a single
+  // string to a one-element array so JSON.stringify produces the right shape.
+  const files_array = Array.isArray(filename) ? filename : [filename];
+  const files_json = JSON.stringify(files_array);
+  console.log( "To IPC Sending: openfile=" + files_json );
 
-  interspec.openFile( window.appSessionToken, JSON.stringify(filename) );
+  interspec.openFile( window.appSessionToken, files_json );
 }
 
 
-// On one computer I was getting a "GPU process launch failed: error_code=18" error when starting
-//  electron - the following line seems to fix this.
-//  Didnt investigate heavily; could be that I was running from a network drive.
-app.commandLine.appendSwitch('--no-sandbox');
+/** True when started with `--test-load`; see the handling further down.  Read here because it
+ * also has to suppress the sandbox-fallback relaunch, so CI sees a real failure rather than a
+ * silently-retried one.
+ */
+const is_test_load = process.argv.some( arg => (arg === '--test-load') );
+
+/** Set once we have decided to go down, so late-arriving work knows not to start anything that
+ * needs a window - or, worse, a modal dialog - on the way out.  `app.exit()` does not emit
+ * 'before-quit' or 'will-quit', so this cannot be inferred from those.
+ */
+let app_is_quitting = false;
+
+/** True when `--no-sandbox` is already on the real command line.
+ *
+ * Note we deliberately do *not* call `app.commandLine.appendSwitch('no-sandbox')` anywhere.
+ * On Linux that has no effect: Chromium initializes the sandbox and forks the zygote during
+ * its own startup, before this script is evaluated, so the switch only counts if it is on the
+ * actual argv.  (It used to be appended unconditionally here as a workaround for a
+ * "GPU process launch failed: error_code=18" error on one machine.  On Linux that accomplished
+ * nothing - users had to pass `--no-sandbox` by hand anyway - while on Windows and macOS,
+ * where the switch *is* honored from JS, it disabled a sandbox that works fine.  The narrower
+ * `DisableGpuSandbox` setting below covers that original GPU problem.)
+ */
+const sandbox_disabled_on_cl = process.argv.some( arg => arg.startsWith('--no-sandbox') );
 
 
 //File opening untested on OSX and Windows
@@ -334,12 +340,6 @@ if( process.platform == 'darwin' ) {
   }
 }
 
-app.on('open-url', function (event,url) {
-   event.preventDefault()
-   //...
-})
-
-
 /**
  * @returns Returns object with options from; default options overriden first
  * by what is specified in data/desktop_app_settings.json, then 
@@ -352,6 +352,7 @@ function get_interspec_options(){
     restoreSession: true,
     requireToken: true,
     openDevTools: false,
+    disableGpuSandbox: false,
     maxUndoSteps: 250
   };
 
@@ -377,7 +378,7 @@ function get_interspec_options(){
       if( config.hasOwnProperty('RestorePreviousSession') ){
         if( typeof config.RestorePreviousSession !== "boolean" )
           throw new Error("RestorePreviousSession must be boolean");
-        settings.restoreSession = !config.RestorePreviousSession;
+        settings.restoreSession = config.RestorePreviousSession;
       }
 
       if( config.hasOwnProperty('AllowTokenFreeSessions') ){
@@ -392,6 +393,16 @@ function get_interspec_options(){
         settings.openDevTools = config.OpenDevTools;
       }
 
+      // Escape hatch for the "GPU process launch failed: error_code=18" failure that has been
+      //  seen on the odd machine (possibly when running from a network drive).  This is much
+      //  narrower than --no-sandbox: the renderer sandbox stays on, only the GPU process's does
+      //  not.  Unlike --no-sandbox, this switch *is* honored when set from here.
+      if( config.hasOwnProperty('DisableGpuSandbox') ){
+        if( typeof config.DisableGpuSandbox !== "boolean" )
+          throw new Error("DisableGpuSandbox must be boolean");
+        settings.disableGpuSandbox = config.DisableGpuSandbox;
+      }
+
       if( config.hasOwnProperty('MaxUndoSteps') ){
         if( !Number.isInteger(config.MaxUndoSteps) )
           throw new Error("MaxUndoSteps must be an integer");
@@ -400,7 +411,7 @@ function get_interspec_options(){
     }catch( error ){
       console.error( 'Error:', error );
 
-      dialog.showErrorBox( "Error", "Error in " + path.basename(filepath) + ":", error.message );
+      dialog.showErrorBox( "Error", "Error in " + path.basename(filepath) + ":\n" + error.message );
     }
   };//const getOptionsFromFile
 
@@ -417,9 +428,400 @@ function get_interspec_options(){
 };//function get_interspec_options()
 
 const userdata = app.getPath('userData');
-var guiOtionsPath = path.join(userdata, "init.json");
+var guiOptionsPath = path.join(userdata, "init.json");
 let allowRestorePath = path.join(userdata, "do_restore");
 const app_options = get_interspec_options();
+
+if( app_options.disableGpuSandbox )
+  app.commandLine.appendSwitch('disable-gpu-sandbox');
+
+
+/* Chromium's sandbox does not work everywhere, and when it fails it does so by killing the
+   renderer, which leaves the user looking at a blank white window with nothing in the GUI to
+   explain it.  Known cases:
+     - Running from an extracted archive on Linux: `chrome-sandbox` needs to be owned by root
+       with mode 4755, which zip/tar cannot convey.  (The .deb/.rpm set this in their postinst,
+       and the tarball's launcher script probes for it.)
+     - Ubuntu 23.10+ sets kernel.apparmor_restrict_unprivileged_userns=1, which blocks the
+       namespace sandbox for binaries with no AppArmor profile.
+     - Even with an AppArmor profile granting `userns`, Electron 41 on Ubuntu 24.04+ still
+       fails, with the renderer dying on /dev/shm access - see
+       https://github.com/sandialabs/InterSpec/issues/51.  That one looks like an upstream
+       Chromium regression (Electron 13 was fine), so we cannot package around it.
+
+   Rather than give up the sandbox everywhere for the sake of the systems where it is broken, we
+   try it, and if the *first* window's renderer dies before that window ever loaded a session, we
+   relaunch once with `--no-sandbox` on the real command line - which is the only place that
+   switch has any effect on Linux.
+
+   Scope, because it is narrower than it looks: this only covers failures where the browser process
+   is already up and a *renderer* dies - the /dev/shm case above being the example.  It cannot
+   cover a sandbox that is misconfigured at startup: given a non-setuid chrome-sandbox and no
+   usable user namespace, Chromium aborts with
+     FATAL:sandbox/linux/suid/client/setuid_sandbox_host.cc: The SUID sandbox helper binary was
+     found, but is not configured correctly
+   before any JavaScript is evaluated, so nothing here ever runs.  That case is the packaging's
+   responsibility: the .deb/.rpm post-install sets up chrome-sandbox and installs the AppArmor
+   profile, and the tarball ships linux/interspec-launcher.sh, which probes before exec'ing.
+
+   The three qualifying conditions below all exist to keep this from firing on an ordinary crash,
+   because `app.relaunch()` + `app.exit()` takes the whole application down without running
+   `before-quit` or the window close handlers, and so discards unsaved work:
+
+     - First window only.  A later window (from "New app window") starts out with
+       appHasLoadConfirmed false as well, so keying on that alone would let a second window's
+       renderer crash kill a first window that has an hour of unsaved fitting in it.  If the
+       first window has not loaded yet, there is by definition nothing open to lose.
+     - Shortly after the window was created.  A broken sandbox kills the renderer immediately;
+       a death minutes later is a real crash.
+     - Only reasons a broken sandbox actually produces.  Notably NOT 'oom' or 'killed':
+       InterSpec can legitimately exhaust memory on a large search-mode file, and that must not
+       be misdiagnosed as a sandbox problem.
+
+   And it takes two consecutive failed launches before we stop trying, so a single one-off
+   renderer crash cannot silently disable the sandbox forever.  A successful sandboxed session
+   clears the record, so the state self-heals once the underlying problem goes away.
+ */
+const sandboxFallback = require('./sandbox_fallback.js');
+
+const sandboxStatePath = path.join(userdata, "sandbox_failures.json");
+
+/** Have we already relaunched this run?  Guards against a relaunch loop. */
+let hasRelaunchedWithoutSandbox = false;
+
+/** True when the fallback should be suppressed, so a renderer crash stays a hard failure that CI
+ * notices rather than being silently retried.  `--test-load-allow-sandbox-fallback` opts back in,
+ * so CI can also test the fallback itself (see the "sandbox fallback" step in
+ * .github/workflows/build_app.yml).
+ */
+const suppress_sandbox_fallback = is_test_load
+      && !process.argv.some( arg => (arg === '--test-load-allow-sandbox-fallback') );
+
+/** Relaunch with `--no-sandbox` once, recording the failure.  Returns true if relaunching. */
+function relaunchWithoutSandbox( reason ){
+  if( suppress_sandbox_fallback || sandbox_disabled_on_cl || hasRelaunchedWithoutSandbox )
+    return false;
+
+  hasRelaunchedWithoutSandbox = true;
+
+  const failures = sandboxFallback.readSandboxFailures(sandboxStatePath) + 1;
+  sandboxFallback.writeSandboxFailures( sandboxStatePath, failures, reason );
+
+  console.error( "First window's renderer failed before its session loaded (" + reason + ")."
+                 + " Relaunching with --no-sandbox.  Consecutive sandboxed-launch failures: "
+                 + failures + " of " + sandboxFallback.SANDBOX_FAILURES_BEFORE_GIVING_UP
+                 + " (recorded in " + sandboxStatePath + ")" );
+
+  app.relaunch( { args: process.argv.slice(1).concat(['--no-sandbox']) } );
+  app.exit(0);
+
+  return true;
+}//function relaunchWithoutSandbox
+
+/** If previous runs established the sandbox does not work here, go straight to a relaunch rather
+ * than making the user watch another blank window.  Returns true if relaunching.
+ */
+function relaunchIfSandboxKnownBroken(){
+  if( sandbox_disabled_on_cl || suppress_sandbox_fallback
+      || !sandboxFallback.sandboxKnownBroken(sandboxStatePath) )
+    return false;
+
+  console.log( "Sandboxed launch has failed "
+               + sandboxFallback.readSandboxFailures(sandboxStatePath) + " times (see "
+               + sandboxStatePath + ") - relaunching with --no-sandbox" );
+  hasRelaunchedWithoutSandbox = true;
+  app.relaunch( { args: process.argv.slice(1).concat(['--no-sandbox']) } );
+  app.exit(0);
+
+  return true;
+}//function relaunchIfSandboxKnownBroken
+
+
+/* Native menu support - the node-side half of target/electron/NativeMenu.h.
+
+   Each window owns its own menu: its Wt session pushes the menu structure over the C++ -> node
+   message channel, we keep the Electron template here as the source of truth, and install it
+   whenever that window has focus (on macOS the menu bar is global to the app, so it has to be
+   swapped rather than owned per-window).
+
+   enabled/visible/checked/label/toolTip can be set on a live MenuItem, so those take effect right
+   away.  Anything structural - and the accelerator, which Electron makes read-only - needs
+   Menu.buildFromTemplate() again (electron/electron#527).  Those are coalesced with setImmediate,
+   so the ~150 inserts a session start produces collapse into a single rebuild.
+ */
+const usingNativeMenus = ((typeof interspec.usingElectronMenus === 'function')
+                          && interspec.usingElectronMenus());
+
+/* The equivalent of the MainMenu.xib skeleton the macOS app build grafts onto: the parts of the
+   menu bar the OS supplies, that InterSpec's Wt menus know nothing about.  The Wt menus are then
+   appended in the order the session declares them (File, Edit, View, Tools, Help).
+ */
+function freshMenuChrome( window ){
+  // Held aside rather than put in the template: menuBarTemplate() slots it in ahead of the Help
+  //  menu, which is where macOS wants it.
+  window.menuWindowNode = { role: 'windowMenu' };
+  window.menuHelpNode = null;
+
+  window.menuTemplate = [];
+  window.menuNodes = new Map();
+  window.menu = null;
+  window.menuRebuildScheduled = false;
+}//freshMenuChrome
+
+
+/* The menu bar as Electron should see it: everything the session declared, with the Window menu
+   put in front of the Help menu. */
+function menuBarTemplate( window ){
+  let bar = window.menuTemplate.slice();
+  const at = (window.menuHelpNode ? bar.indexOf(window.menuHelpNode) : -1);
+  bar.splice( (at >= 0) ? at : bar.length, 0, window.menuWindowNode );
+  return bar;
+}//menuBarTemplate
+
+
+/* Inserts into a menu node, keeping any trailing role block (see roleTail) at the bottom.
+   A negative or out-of-range index appends. */
+function insertIntoMenuNode( menu, node, index ){
+  const end = menu.submenu.length - (menu.roleTail || 0);
+  const at = ((typeof index !== 'number') || (index < 0) || (index > end)) ? end : index;
+  menu.submenu.splice( at, 0, node );
+}
+
+function removeMenuNode( nodes, target ){
+  for( let i = 0; i < nodes.length; ++i ){
+    if( nodes[i] === target ){
+      nodes.splice( i, 1 );
+      return true;
+    }
+    if( nodes[i].submenu && removeMenuNode(nodes[i].submenu, target) )
+      return true;
+  }
+  return false;
+}
+
+/* Our nodes carry bookkeeping Electron does not understand (roleTail, wtId), so copy across only
+   what Menu.buildFromTemplate() takes, and attach the click that routes back to the Wt session. */
+function toMenuTemplate( window, node ){
+  let out = {};
+  for( const key of ['id','label','type','role','enabled','visible','checked','toolTip','accelerator'] ){
+    if( node[key] !== undefined )
+      out[key] = node[key];
+  }
+
+  if( node.submenu )
+    out.submenu = node.submenu.map( function(n){ return toMenuTemplate(window, n); } );
+
+  if( node.wtId && !node.submenu ){
+    const wtId = node.wtId;
+    out.click = (node.type === 'checkbox')
+      ? function( item ){
+          interspec.sendMessageToRenderer( window.appSessionToken, 'MenuItemClicked',
+                                           wtId + '|' + (item.checked ? '1' : '0') );
+        }
+      : function(){
+          interspec.sendMessageToRenderer( window.appSessionToken, 'MenuItemClicked', wtId );
+        };
+  }//if( an item that came from Wt )
+
+  return out;
+}//toMenuTemplate
+
+
+function applyMenu( window ){
+  if( !usingNativeMenus || !window || window.isDestroyed() )
+    return;
+
+  if( process.platform === 'darwin' )
+    Menu.setApplicationMenu( window.menu ? window.menu : null );
+  else
+    window.setMenu( window.menu ? window.menu : null );
+}//applyMenu
+
+
+function scheduleMenuRebuild( window ){
+  if( window.menuRebuildScheduled || window.isDestroyed() )
+    return;
+
+  window.menuRebuildScheduled = true;
+  setImmediate( function(){
+    window.menuRebuildScheduled = false;
+    if( window.isDestroyed() || !window.menuTemplate )
+      return;
+
+    try {
+      window.menu = Menu.buildFromTemplate(
+        menuBarTemplate(window).map( function(n){ return toMenuTemplate(window, n); } ) );
+    } catch( e ) {
+      console.error( "Failed to build native menu:", e );
+      return;
+    }
+
+    // During start-up the window may not have taken focus yet, so also install for the
+    //  most-recently-used window.
+    const mostRecent = (openWindows.length ? openWindows[openWindows.length-1] : null);
+    if( window.isFocused() || (mostRecent === window) )
+      applyMenu( window );
+  } );
+}//scheduleMenuRebuild
+
+
+/* Handles the "Menu*" messages sent by target/electron/NativeMenu.cpp. */
+function handleMenuMessage( window, msg_name, msg_data ){
+  if( !usingNativeMenus )
+    return;
+
+  if( !window.menuNodes )
+    freshMenuChrome( window );
+
+  let d;
+  try {
+    d = JSON.parse( msg_data );
+  } catch( e ) {
+    console.error( "Bad payload for", msg_name, ":", e );
+    return;
+  }
+
+  switch( msg_name ){
+    case 'MenuAddMenu': {
+      const node = { id: d.id, label: d.label, submenu: [], roleTail: 0 };
+      window.menuTemplate.push( node );
+      window.menuNodes.set( d.id, node );
+      scheduleMenuRebuild( window );
+      break;
+    }
+
+    case 'MenuSetMenuRole': {
+      const node = window.menuNodes.get( d.id );
+      if( !node )
+        break;
+      if( d.role === 'app' ){
+        // InterSpec's File menu doubles as the macOS application menu (its "About InterSpec" item
+        //  is already at the top); append the block the OS supplies.
+        node.submenu.push( { type: 'separator' },
+                           { role: 'services', submenu: [] },
+                           { type: 'separator' },
+                           { role: 'hide' }, { role: 'hideOthers' }, { role: 'unhide' },
+                           { type: 'separator' },
+                           { role: 'quit' } );
+        node.roleTail = 8;
+      }else if( d.role === 'edit' ){
+        // Without these, Cmd/Ctrl X/C/V stop working in text fields once Electron's default menu
+        //  is gone.  roleTail keeps them at the bottom as InterSpec appends its own items - the
+        //  same idea as addOsxMenu() re-using the Edit menu from the nib.
+        node.submenu.push( { type: 'separator' },
+                           { role: 'cut' }, { role: 'copy' },
+                           { role: 'paste' }, { role: 'selectAll' } );
+        node.roleTail = 5;
+      }else if( d.role === 'help' ){
+        // Only remembered so menuBarTemplate() can put the Window menu in front of it.  There is
+        //  no need to set Electron's 'help' role: macOS picks the menu titled "Help" up on its own
+        //  (that is where its search field comes from).
+        window.menuHelpNode = node;
+      }
+      scheduleMenuRebuild( window );
+      break;
+    }
+
+    case 'MenuAddSubMenu': {
+      // The parent item was already inserted as an ordinary item; turn it into a container.  It
+      //  keeps its id, so hiding/disabling the sub-menu still addresses it.
+      const node = window.menuNodes.get( d.item );
+      if( !node )
+        break;
+      // The type must change too: it was inserted as 'normal', and Electron honours an explicit
+      //  type over the presence of a submenu - leaving it 'normal' renders a flat, dead item.
+      node.type = 'submenu';
+      node.submenu = [];
+      node.roleTail = 0;
+      delete node.wtId;   //a sub-menu does not get a click of its own
+      window.menuNodes.set( d.id, node );   //items added to the sub-menu address the menu
+      scheduleMenuRebuild( window );
+      break;
+    }
+
+    case 'MenuInsertItem': {
+      const menu = window.menuNodes.get( d.menu );
+      if( !menu )
+        break;
+      let node = { id: d.id, wtId: d.id, type: 'normal', label: d.label,
+                   enabled: d.enabled, visible: d.visible };
+      if( d.accelerator )
+        node.accelerator = d.accelerator;
+      insertIntoMenuNode( menu, node, d.index );
+      window.menuNodes.set( d.id, node );
+      scheduleMenuRebuild( window );
+      break;
+    }
+
+    case 'MenuInsertSeparator': {
+      const menu = window.menuNodes.get( d.menu );
+      if( !menu )
+        break;
+      const node = { type: 'separator' };
+      insertIntoMenuNode( menu, node, d.index );
+      window.menuNodes.set( d.id, node );
+      scheduleMenuRebuild( window );
+      break;
+    }
+
+    case 'MenuSetCheckable': {
+      const node = window.menuNodes.get( d.id );
+      if( !node )
+        break;
+      node.type = 'checkbox';   //not live-mutable, so this one always costs a rebuild
+      node.label = d.label;
+      node.checked = d.checked;
+      node.enabled = d.enabled;
+      scheduleMenuRebuild( window );
+      break;
+    }
+
+    case 'MenuRemoveItem': {
+      const node = window.menuNodes.get( d.id );
+      if( !node )
+        break;
+      // A sub-menu is registered under both its own id and its parent item's, and its children
+      //  under theirs, so drop every key pointing into the removed subtree - otherwise later
+      //  messages would silently mutate a detached node, and the map would grow without bound.
+      let doomed = new Set();
+      (function collect(n){
+        doomed.add( n );
+        if( n.submenu ) n.submenu.forEach( collect );
+      })( node );
+      for( const [key, value] of window.menuNodes ){
+        if( doomed.has(value) )
+          window.menuNodes.delete( key );
+      }
+      removeMenuNode( window.menuTemplate, node );
+      scheduleMenuRebuild( window );
+      break;
+    }
+
+    case 'MenuSetItemState': {
+      const node = window.menuNodes.get( d.id );
+      if( !node )
+        break;
+      let needsRebuild = false;
+      const live = (window.menu && node.id) ? window.menu.getMenuItemById(node.id) : null;
+      for( const key of ['enabled','visible','checked','label','toolTip','accelerator'] ){
+        if( d[key] === undefined )
+          continue;
+        node[key] = d[key];
+        if( live && (key !== 'accelerator') )
+          live[key] = d[key];
+        else
+          needsRebuild = true;
+      }
+      if( needsRebuild )
+        scheduleMenuRebuild( window );
+      break;
+    }
+
+    default:
+      console.log( "handleMenuMessage: unrecognized msg_name:", msg_name );
+      break;
+  }//switch( msg_name )
+}//handleMenuMessage
 
 
 let setAsMostRecentWindow = function(window){
@@ -445,7 +847,7 @@ function createWindow() {
   let guiConfig = {};
   try 
   {
-    guiConfig = JSON.parse(fs.readFileSync(guiOtionsPath, 'utf8'));
+    guiConfig = JSON.parse(fs.readFileSync(guiOptionsPath, 'utf8'));
   }catch(e) 
   {
   }
@@ -469,30 +871,39 @@ function createWindow() {
   if( !windowPrefs.minHeight )  
     windowPrefs.minHeight = 200;
 
-  //To get nodeIntegration to work, there is som JS hacks in
-  //  InterSpecApp::setupDomEnvironment()
-  windowPrefs.frame = (process.platform == 'darwin');
-  windowPrefs.webPreferences = { nodeIntegration: false, contextIsolation: true, nativeWindowOpen: true, spellcheck: false };
+  //On macOS we get the native frame; elsewhere the window is frameless and InterSpec draws its
+  //  own titlebar and menubar in HTML (see InterSpec's `isAppTitlebar` branch) - unless this build
+  //  mirrors the menus into Electron's native Menu, which needs a real frame to hang them off of.
+  windowPrefs.frame = ((process.platform == 'darwin') || usingNativeMenus);
+  windowPrefs.webPreferences = { nodeIntegration: false, contextIsolation: true, spellcheck: false };
 
   // Create the new window
   let newWindow = new BrowserWindow( windowPrefs );
   
-  // Set debug windowNumber - not actually currently used
+  // Sequential window number, starting at 1.  Used for logging, and by isSandboxFailure() to
+  //  tell the first window of the launch (which may still be starting the sandbox) from later
+  //  ones (whose renderer dying is an ordinary crash).
   newWindow.windowNumber = windowNumber++;
+
+  // When this window was created, so isSandboxFailure() can distinguish "died while starting"
+  //  from "crashed later on".
+  newWindow.createdAt = Date.now();
 
   // Set an indicator if the page has loaded, as messaged to us through Electron signals
   newWindow.pageHasLoaded = false;
 
   // Set an indicator if the InterSpec app has loaded, as messaged to us through out C++ code
   newWindow.appHasLoadConfirmed = false;
+
+  // The Wt session fills in the rest of the menu bar once it loads.
+  if( usingNativeMenus )
+    freshMenuChrome( newWindow );
   
-  // Add new window to the end (i.e., the most recently used) openWindows array
-  openWindows.push( newWindow );
-
-  console.log( 'Adding window ' + newWindow.windowNumber + ' to active windows.' );
-
+  // Only restore the previous session for the very first window of the app launch.
+  //  A --test-load run never restores, so it tests loading rather than whatever state happened
+  //  to be left behind.
   let allowRestore = false;
-  if( !openWindows.length )
+  if( (openWindows.length === 0) && !is_test_load )
   {
     try
     {
@@ -501,18 +912,23 @@ function createWindow() {
         allowRestore = true;
         fs.unlinkSync( allowRestorePath );
       }
-    }catch(e) 
+    }catch(e)
     {
       console.error( 'Exception checking on/deleting allow reload path ("' + allowRestorePath + '"): ' + e );
     }
   }//if( no other windows are open )
+
+  // Add new window to the end (i.e., the most recently used) openWindows array
+  openWindows.push( newWindow );
+
+  console.log( 'Adding window ' + newWindow.windowNumber + ' to active windows.' );
   
   
-  let hasSetInialUrl = false;
+  let hasSetInitialUrl = false;
   
   let setInitialUrl = function(){
     
-    hasSetInialUrl = true;
+    hasSetInitialUrl = true;
     
     if( interspec_url ) {
       const session_token_buf = crypto.randomBytes(16);
@@ -575,6 +991,8 @@ function createWindow() {
   
   let ses = newWindow.webContents.session;
   ses.setProxy( proxy_options ).then( function(){
+    if( hasSetInitialUrl )
+      return;
     console.log('Bypassing proxy for local');
     setInitialUrl();
   } );
@@ -582,7 +1000,7 @@ function createWindow() {
   
   //JIC setProxy(...) doesnt call the callback or something... probably not actually needed.
   setTimeout( function() {
-    if( !hasSetInialUrl ){
+    if( !hasSetInitialUrl ){
       console.log('ses.setProxy Took longer than 500ms.');
       setInitialUrl();
     }
@@ -595,10 +1013,10 @@ function createWindow() {
 
   // A nice way to have the renderes console.log show up on the command line
   //  when running for development.
-  //newWindow.webContents.on('console-message', (event, level, message, line, sourceId) => {
-  //  //https://www.electronjs.org/docs/api/web-contents#event-console-message  
-  //  //console.log( sourceId+ " ("+line+"): " + message );
-  //  console.log( "From renderer: " + message );
+  //newWindow.webContents.on('console-message', (details) => {
+  //  //https://www.electronjs.org/docs/api/web-contents#event-console-message
+  //  //console.log( details.sourceId + " (" + details.lineNumber + "): " + details.message );
+  //  console.log( "From renderer: " + details.message );
   //});
 
   // Emitted when the window is closed.
@@ -606,7 +1024,7 @@ function createWindow() {
     //Could tell InterSpec to save user place...
     
     console.log( "Writing config: " + JSON.stringify(guiConfig) );
-    fs.writeFileSync(guiOtionsPath, JSON.stringify(guiConfig));
+    fs.writeFileSync(guiOptionsPath, JSON.stringify(guiConfig));
 
     // Dereference the window object
     console.log( 'Removing window ' + newWindow.windowNumber + ' from active windows.' );
@@ -615,44 +1033,57 @@ function createWindow() {
       openWindows.splice(index, 1);
     else
       console.error( "on(closed): Trying to remove window not in openWindows" );
+
+    if( usingNativeMenus )
+      applyMenu( openWindows.length ? openWindows[openWindows.length-1] : null );
   });
 
   
+  //These window events can fire before setInitialUrl() has minted the session token (and after a
+  //  reload has invalidated it), and the token is the only thing the C++ side can route on - so
+  //  skip the message rather than send one addressed to nobody.
+  const sendToRenderer = function( msg_name ){
+    if( newWindow.appSessionToken )
+      interspec.sendMessageToRenderer( newWindow.appSessionToken, msg_name );
+  };
+
   newWindow.on( 'blur', function(){ 
     //Emitted when the window loses focus.
     //Could save the work here.
-    interspec.sendMessageToRenderer( newWindow.appSessionToken, "OnBlur"); 
+    sendToRenderer( "OnBlur" );
   } );
 
   newWindow.on( 'focus', function(){ 
     //Emitted when the window gains focus.
     setAsMostRecentWindow(newWindow);
-    interspec.sendMessageToRenderer( newWindow.appSessionToken, "OnFocus"); 
+    //On macOS the menu bar belongs to the app, not the window, so swap in this session's menus.
+    applyMenu( newWindow );
+    sendToRenderer( "OnFocus" );
   } );
 
   newWindow.on( 'unmaximize', function(){ 
     //Emitted when the window exits from a maximized state.
     setAsMostRecentWindow(newWindow);
-    interspec.sendMessageToRenderer( newWindow.appSessionToken, "OnUnMaximize"); 
+    sendToRenderer( "OnUnMaximize" );
   } );
   
   newWindow.on( 'maximize', function(){ 
     //Emitted when window is maximized.
     setAsMostRecentWindow(newWindow);
-    interspec.sendMessageToRenderer( newWindow.appSessionToken, "OnMaximize"); 
+    sendToRenderer( "OnMaximize" );
   } );
   
   newWindow.on( 'leave-full-screen', function(){ 
     setAsMostRecentWindow(newWindow);
-    interspec.sendMessageToRenderer( newWindow.appSessionToken, "OnLeaveFullScreen"); 
+    sendToRenderer( "OnLeaveFullScreen" );
   } );
   
   newWindow.on( 'enter-full-screen', function(){ 
     setAsMostRecentWindow(newWindow);
-    interspec.sendMessageToRenderer( newWindow.appSessionToken, "OnEnterFullScreen"); 
+    sendToRenderer( "OnEnterFullScreen" );
   } );
 
-  newWindow.webContents.on('will-navigate', function(event, url){
+  newWindow.webContents.on('will-navigate', function(details){
     //Emitted when a user or the page wants to start navigation. It can happen
     //  when the window.location object is changed or a user clicks a link in
     //  the page.
@@ -660,11 +1091,14 @@ function createWindow() {
     //  with APIs like webContents.loadURL and webContents.back.
     //It is also not emitted for in-page navigations, such as clicking anchor
     //  links or updating the window.location.hash.
+    //Note: this listener used to take (event, url); those positional arguments are
+    //  deprecated in favour of the single `details` object.
     
+    const url = details.url;
     console.log('webContents: will-navigate');
-    if( !url.startsWith(interspec_url) ) {
+    if( !interspec_url || !url.startsWith(interspec_url) ) {
       console.log( "Will prevent Opening URL=" + url + ", newWindow.webContents.getURL()=" + newWindow.webContents.getURL() );
-      event.preventDefault();
+      details.preventDefault();
       electron.shell.openExternal(url)
     } else {
       //We seem to only get here if the JS application dies and the message saying
@@ -685,7 +1119,7 @@ function createWindow() {
     //console.log( 'frameName=' + frameName );
     //console.log( 'additionalFeatures=' + additionalFeatures );
 
-    if( url.startsWith(interspec_url) ) {
+    if( interspec_url && url.startsWith(interspec_url) ) {
       //Lets prevent a weird popup window that the user has to close...
       //  I think this is because InterSpec targets a new window for downloads.
       newWindow.webContents.downloadURL(url);
@@ -804,12 +1238,14 @@ function createWindow() {
     console.log( "Unhandled did-fail-load event!" );
   })
  
-  newWindow.webContents.on('did-get-redirect-request', function(event,oldURL,newURL,isMainFrame,httpResponseCode,requestMethod,referrer,headers){
-    console.log( 'did-get-redirect-request from ' + oldURL + ' to ' + newURL );
-  });
+  newWindow.webContents.on('render-process-gone', function(event, details){
+    console.log('renderer process gone: reason=' + details.reason + ', exitCode=' + details.exitCode);
 
-  newWindow.webContents.on('crashed', function(event,killed){
-    console.log('renderer process ' + (killed ? 'killed' : 'crashed') );
+    // Only retry without the sandbox when this really looks like a sandbox failure - see
+    //  isSandboxFailure() and the comment block above it.  Anything else is a genuine crash and
+    //  must not take the application down with it.
+    if( sandboxFallback.isSandboxFailure( newWindow, details ) )
+      relaunchWithoutSandbox( 'reason=' + details.reason + ', exitCode=' + details.exitCode );
   });
   
   
@@ -885,7 +1321,16 @@ function messageToNodeJs( token, msg_name, msg_data ){
 
   if( !window ){
     console.error( 'messageToNodeJs token: ' + token + "' did not coorespond to any open windows.");
-    dialog.showErrorBox('Error', 'Recieved message from a window that couldnt be found - app state is suspect.\nThere are currently ' + openWindows.length + ' open windows.');
+    
+    /* Messages are posted from the C++ side through the Wt io_service, so one queued just before
+       shutdown is delivered *during* it, after the window has been dropped from `openWindows` -
+       a benign race, not a corrupt state.  Never raise a modal here while quitting:
+       `dialog.showErrorBox` blocks the main thread until dismissed, and with the window gone (or
+       no display at all, as under Xvfb in CI) nobody ever dismisses it.  That wedges the process
+       inside `app.exit()`, where even the `--test-load` hard-exit timer cannot run.
+     */
+    if( !app_is_quitting )
+      dialog.showErrorBox('Error', 'Recieved message from a window that couldnt be found - app state is suspect.\nThere are currently ' + openWindows.length + ' open windows.');
     
     return;
   }
@@ -900,19 +1345,37 @@ function messageToNodeJs( token, msg_name, msg_data ){
     
     interspec.removeSessionToken( token );
     interspec.addPrimarySessionToken( window.appSessionToken );
+    if( usingNativeMenus ){
+      freshMenuChrome( window );
+      scheduleMenuRebuild( window );
+    }
     window.loadURL( interspec_url + "?apptoken=" + window.appSessionToken + "&restore=no");
   }else if( msg_name == 'SessionFinishedLoading' ){
     window.appHasLoadConfirmed = true;
 
     console.log( "Received SessionFinishedLoading for Token='" + token + "'" );
-    
+
+    // A session loaded while sandboxed, so whatever made a previous launch fail is gone - forget
+    //  it, rather than letting one bad day disable the sandbox permanently.
+    if( !sandbox_disabled_on_cl
+        && sandboxFallback.clearSandboxFailures(sandboxStatePath) ){
+      console.log( "Sandboxed session loaded - cleared " + sandboxStatePath );
+    }
+
+    if( is_test_load ){
+      // This is the whole point of --test-load: the session came up, so we are done.
+      console.log( "--test-load: session loaded successfully" );
+      finishTestLoad( 0 );
+      return;
+    }
+
     try{
       fs.writeFileSync(allowRestorePath, ""+Date.now() );
       console.log( 'Wrote reload file: ' + allowRestorePath );
     }catch(e){
       console.log( "Error writing allow reload file " );
     }
-    
+
     if( initial_file_to_open )
     {
       load_file(window,initial_file_to_open);
@@ -956,8 +1419,31 @@ function messageToNodeJs( token, msg_name, msg_data ){
       window.maximize();
       interspec.sendMessageToRenderer( token, "OnMaximize");
     }
+  }else if( msg_name == "ToggleFullScreen" ){
+    window.setFullScreen( !window.isFullScreen() );
   }else if( msg_name == 'ToggleDevTools' ){
-    window.toggleDevTools();
+    window.webContents.toggleDevTools();
+  }else if( (msg_name == 'ResetPageZoom') || (msg_name == 'IncreasePageZoom')
+            || (msg_name == 'DecreasePageZoom') ){
+    //Real page zoom can only be set from the main process: `webFrame` is not reachable from the
+    //  renderer under contextIsolation.  Zoom level is logarithmic - each step is a factor of 1.2
+    //  - and Chromium applies its own limits on top (measured: it stops at a 5.0x factor), with
+    //  getZoomLevel() reporting the clamped value, so repeated steps cannot drift.  The explicit
+    //  bounds below are belt-and-braces.
+    //Note: Chromium's zoom is per-origin, and every InterSpec window is served from the same
+    //  127.0.0.1:<port>, so this necessarily applies to all open windows, and new ones inherit it.
+    const ZOOM_MIN = -8, ZOOM_MAX = 9;
+    const raw = (msg_name == 'ResetPageZoom')
+                    ? 0
+                    : window.webContents.getZoomLevel() + ((msg_name == 'IncreasePageZoom') ? 1 : -1);
+    const level = Math.max( ZOOM_MIN, Math.min( ZOOM_MAX, raw ) );
+    window.webContents.setZoomLevel( level );
+    //InterSpec sizes a lot of its layout from JS, so nudge it to re-measure.
+    window.webContents.executeJavaScript(
+      "setTimeout(function(){window.dispatchEvent(new Event('resize'));},100);" )
+      .catch( function(e){ console.error( "Failed to dispatch resize after zoom:", e ); } );
+  }else if( msg_name.startsWith('Menu') ){
+    handleMenuMessage( window, msg_name, msg_data );
   }else{
     console.log( "messageToNodeJs: unrecognized msg_name:", msg_name, ", token:", token, ", msg_data:", msg_data );
   }
@@ -985,7 +1471,102 @@ function browseForDirectory( token, title, msg ){
   return (dirs.length<1) ? '' : dirs[0];
 };//function browseForDirectory
 
-// Check if we only want to run 
+/* `--test-load` starts the app, waits for the session to report itself loaded, then exits - so
+   CI can tell whether a packaged build actually runs.  The Windows wxWidgets target has had this
+   for a while (see InterSpecWxApp.cpp); this is the Electron equivalent, and the exit codes are
+   the same values, just positive, since POSIX exit codes are unsigned:
+     0  - session loaded
+     11 - timed out waiting for the session
+     12 - the InterSpec server would not start
+ */
+const TEST_LOAD_TIMEOUT_MS = 120000;
+let test_load_timer = null;
+let test_load_finished = false;
+
+function finishTestLoad( code ){
+  // `SessionFinishedLoading` can arrive more than once for a session, so make this idempotent.
+  if( test_load_finished )
+    return;
+  test_load_finished = true;
+  app_is_quitting = true;
+
+  if( test_load_timer ){
+    clearTimeout( test_load_timer );
+    test_load_timer = null;
+  }
+  console.log( "--test-load: exiting with code " + code );
+
+  /* Record the outcome to a file as well as the exit code.  Needed because the sandbox fallback
+     relaunches: app.relaunch() only starts the replacement once this process has exited, so the
+     shell sees *this* process's exit code and the relaunched instance is detached, its own exit
+     code lost.  CI therefore deletes this file, launches, and then polls for it - which is how
+     the fallback path gets tested at all.  See the "sandbox fallback" step in
+     .github/workflows/build_app.yml.
+   */
+  try{
+    fs.writeFileSync( path.join(userdata, "test_load_result.json"), JSON.stringify({
+      code: code,
+      sandboxed: !sandbox_disabled_on_cl,
+      argv: process.argv.slice(1),
+      finished: new Date().toISOString()
+    }, null, 1) );
+  }catch(e){
+    console.error( "--test-load: could not write result file: " + e );
+  }
+
+  // Arm the hard-exit backstops *first*.  Both killServer() and app.exit() can block - killServer
+  //  waits on the Wt session, and app.exit() has been seen not to terminate when a child process
+  //  is wedged (a zombie renderer, hit once while testing under CPU emulation; the process then
+  //  sat idle indefinitely).  Registering these after those calls would mean they never get armed
+  //  in exactly the cases they exist for.  A test run that hangs is worse than one that fails.
+  setTimeout( function(){
+    console.error( "--test-load: did not terminate cleanly; forcing exit" );
+    process.exit( code );
+  }, 10000 ).unref();
+
+  /* The timer above only fires if the main thread comes back to the event loop, and the ways
+     app.exit() gets stuck are exactly the ways it does not (blocked in native teardown, or in a
+     modal nobody can dismiss).  So back it with a watchdog in a separate process, which the
+     state of this one cannot affect.  Only ever armed under `--test-load`, i.e. in CI; it exits
+     on its own if we terminate normally first, and `kill -0` keeps it from signalling a pid that
+     has already gone away.
+   */
+  if( process.platform !== 'win32' ){
+    try{
+      const watchdog = child_process.spawn( '/bin/sh',
+        ['-c', 'sleep 30; kill -0 ' + process.pid + ' 2>/dev/null && kill -9 ' + process.pid],
+        { detached: true, stdio: 'ignore' } );
+      // Without a handler an 'error' event (no /bin/sh, fork refused) is thrown, not reported.
+      watchdog.on( 'error', function(e){
+        console.error( "--test-load: could not start exit watchdog: " + e );
+      } );
+      watchdog.unref();
+    }catch(e){
+      console.error( "--test-load: could not start exit watchdog: " + e );
+    }
+  }
+
+  // Deferred, because we are usually called from inside `messageToNodeJs`, which the C++ addon
+  //  invokes - exiting there would tear the process down with native frames still on the stack.
+  setImmediate( function(){
+    try{
+      interspec.killServer();
+    }catch(e){
+      // Nothing useful to do; we are exiting anyway.
+    }
+    app.exit( code );
+  } );
+}//function finishTestLoad
+
+if( is_test_load ){
+  console.log( "--test-load: will wait up to " + (TEST_LOAD_TIMEOUT_MS/1000) + "s for the session to load" );
+  test_load_timer = setTimeout( function(){
+    console.error( "--test-load: timed out waiting for the session to load" );
+    finishTestLoad( 11 );
+  }, TEST_LOAD_TIMEOUT_MS );
+}
+
+// Check if we only want to run
 for( let path_string of process.argv ) {
   if( path_string.startsWith("--batch") || path_string.startsWith("/batch") ) {
     console.log( "Will run batch");
@@ -996,10 +1577,12 @@ for( let path_string of process.argv ) {
       has_userdata = (has_userdata || str.startsWith('--userdatadir'));
     }
 
+    // These are passed straight through to the C++ option parser, not through a shell, so
+    //  quoting the values would make the quotes part of the path.
     if( !has_docroot )
-      process.argv.push( "--docroot=\'" + path.dirname(require.main.filename) + "'");
+      process.argv.push( "--docroot=" + path.dirname(require.main.filename) );
     if( !has_userdata )
-      process.argv.push( "--userdatadir=\'" + userdata + "'")
+      process.argv.push( "--userdatadir=" + userdata );
 
     const rcode = interspec.runBatchAnalysis( process.argv );
 
@@ -1014,7 +1597,18 @@ for( let path_string of process.argv ) {
 // This method will be called when Electron has finished
 // initialization and is ready to create browser windows.
 // Some APIs can only be used after this event occurs.
-app.on('ready', function(){  
+app.on('ready', function(){
+  // Do this before anything else, so we do not start the server just to throw it away.
+  if( relaunchIfSandboxKnownBroken() )
+    return;
+
+  // On Windows, the default Electron application menu activates when the user presses Alt,
+  // stealing focus from the web content.  The Alt key is used as a modifier for spectrum
+  // interactions (e.g., Alt + double-click to fit a peak in the background spectrum),
+  // so we remove the default menu on non-macOS platforms.
+  if( (process.platform !== 'darwin') && !usingNativeMenus )
+    Menu.setApplicationMenu( null );
+
   const process_name = require.main.filename;
   //actually process.cwd()==path.dirname(require.main.filename) when running using node from command line
 
@@ -1032,14 +1626,20 @@ app.on('ready', function(){
   interspec.setMessageToNodeJsCallback( messageToNodeJs );
   interspec.setBrowseForDirectoryCallback( browseForDirectory );
   
-  const xml_config_path = path.join(basedir, "data/config/wt_config_electron.xml");
+  const xml_config_path = path.join(basedir, "data/config/wt_config_desktop.xml");
   let portnum = app_options.httpPort;
   
   try 
   {
     portnum = interspec.startServingInterSpec( process_name, userdata, basedir, xml_config_path, portnum );
-  }catch( e ) 
+  }catch( e )
   {
+    if( is_test_load ){
+      console.error( "--test-load: could not start the InterSpec server: " + e.message );
+      finishTestLoad( 12 );
+      return;
+    }
+
     let window = createWindow();
     var html = [
       "<body>",
@@ -1066,6 +1666,7 @@ app.on('window-all-closed', function () {
     //app.quit()
   //}
   openWindows = [];
+  app_is_quitting = true;
   
   interspec.killServer();
 
@@ -1074,6 +1675,7 @@ app.on('window-all-closed', function () {
 
 app.on('before-quit', function() {
   //Emitted before the application starts closing its windows.
+  app_is_quitting = true;
   console.log( "Sending Wt code command to exit" );
   interspec.killServer();
 });

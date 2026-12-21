@@ -27,8 +27,8 @@
 
 #include <string>
 
-#include <Wt/WColor>
-#include <Wt/WContainerWidget>
+#include <Wt/WColor.h>
+#include <Wt/WContainerWidget.h>
 
 #include "InterSpec/RelActCalcAuto.h"
 
@@ -49,7 +49,7 @@ class RelActAutoGuiNuclideConstraint;
 class RelActAutoGuiNuclide : public Wt::WContainerWidget
 {
 public:
-  RelActAutoGuiNuclide( RelActAutoGui *gui, Wt::WContainerWidget *parent = nullptr );
+  RelActAutoGuiNuclide( RelActAutoGui *gui );
 
   /** Function called when the user changes the nuclide via the gui; not meant to be called if loading a serialized state. */
   void handleIsotopeChange();
@@ -67,6 +67,14 @@ public:
     Does not emit the `updated()` or `age_changed()` signals.
    */
   void setAgeRange( Wt::WString min_age, Wt::WString max_age );
+
+  /** Enables/disables the force-profile checkbox per the current configuration's eligibility
+   (an options-level property - e.g. a mass-fraction window on a SIBLING nuclide removes it - so
+   `RelActAutoGui` evaluates it against the assembled options and pushes it here), swapping the
+   tooltip for `reason` while disabled.  A checked-but-ineligible box keeps its checked state:
+   the intent survives the user later removing the constraint, and a solve run meanwhile honors
+   the request with a structured Failed carrying the same reason. */
+  void setProfileEligibility( const bool allowed, const Wt::WString &reason );
   
   
   void setNuclideEditFocus();
@@ -144,6 +152,7 @@ protected:
   Wt::WContainerWidget *m_age_container;
   Wt::WLineEdit *m_age_edit;  
   Wt::WCheckBox *m_fit_age;
+  Wt::WCheckBox *m_force_profile_mass_fraction;
   ColorSelect *m_color_select;
 
   Wt::WContainerWidget *m_lower_container;

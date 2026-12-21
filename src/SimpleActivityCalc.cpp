@@ -28,22 +28,22 @@
 #include <limits>
 #include <algorithm>
 
-#include <Wt/WMenu>
-#include <Wt/WText>
-#include <Wt/WLabel>
-#include <Wt/WServer>
-#include <Wt/WCheckBox>
-#include <Wt/WComboBox>
-#include <Wt/WLineEdit>
-#include <Wt/WIOService>
-#include <Wt/WPushButton>
-#include <Wt/WContainerWidget>
-#include <Wt/WRegExpValidator>
-#include <Wt/WSuggestionPopup>
+#include <Wt/Utils.h>
+#include <Wt/WMenu.h>
+#include <Wt/WText.h>
+#include <Wt/WLabel.h>
+#include <Wt/WServer.h>
+#include <Wt/WCheckBox.h>
+#include <Wt/WComboBox.h>
+#include <Wt/WLineEdit.h>
+#include <Wt/WIOService.h>
+#include <Wt/WPushButton.h>
+#include <Wt/WContainerWidget.h>
+#include <Wt/WRegExpValidator.h>
+#include <Wt/WSuggestionPopup.h>
 
 #include "rapidxml/rapidxml.hpp"
 
-#include "Minuit2/MnUserParameters.h"
 
 #include "SandiaDecay/SandiaDecay.h"
 
@@ -53,11 +53,13 @@
 
 #include "InterSpec/PeakDef.h"
 #include "InterSpec/PeakFit.h"
+#include "InterSpec/PeakFit_imp.hpp"
 #include "InterSpec/AppUtils.h"
 #include "InterSpec/DoseCalc.h"
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/AuxWindow.h"
 #include "InterSpec/DrfSelect.h"
+#include "InterSpec/DrfModifyCalc.h"
 
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/PeakModel.h"
@@ -66,9 +68,10 @@
 #include "InterSpec/XmlUtils.hpp"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/PeakFitUtils.h"
+#include "InterSpec/PeakFitDetPrefs.h"
 #include "InterSpec/SimpleDialog.h"
 #include "InterSpec/PhysicalUnits.h"
-#include "InterSpec/GadrasSpecFunc.h"
+#include "InterSpec/GadrasShieldScatter.h"
 #include "InterSpec/ShieldingSelect.h"
 #include "InterSpec/SpecMeasManager.h"
 #include "InterSpec/UndoRedoManager.h"
@@ -82,7 +85,7 @@
 
 
 #if( USE_QR_CODES )
-#include <Wt/Utils>
+#include <Wt/Utils.h>
 #include "InterSpec/QrCode.h"
 #endif
 
@@ -103,12 +106,12 @@ namespace
   
   std::mutex sm_scatter_mutex;
   bool sm_tried_init_scatter = false;
-  shared_ptr<const GadrasScatterTable> sm_scatter;
+  shared_ptr<const GadrasShieldScatter> sm_scatter;
 #if( USE_GADRAS_SCATTER_CLEANUP_SCHEDULING )
   std::unique_ptr<boost::asio::deadline_timer> sm_cleanup_timer;
 #endif
 
-  shared_ptr<const GadrasScatterTable> get_scatter_table()
+  shared_ptr<const GadrasShieldScatter> get_scatter_table()
   {
     std::lock_guard<std::mutex> lock( sm_scatter_mutex );
     if( sm_tried_init_scatter )
@@ -130,14 +133,14 @@ namespace
     
     try
     {
-      const string data = SpecUtils::append_path( InterSpec::staticDataDirectory(), "GadrasContinuum.lib" );
-      sm_scatter = make_shared<GadrasScatterTable>( data );
+      const string data = SpecUtils::append_path( InterSpec::staticDataDirectory(), "sandia.shieldscatter.db" );
+      sm_scatter = make_shared<GadrasShieldScatter>( data );
     }catch( std::exception &e )
     {
       cerr << "SimpleActivityCalc: Failed to init GADRAS scatter object: " << e.what() << endl;
     }
     return sm_scatter;
-  }//shared_ptr<const GadrasScatterTable> get_scatter_table()
+  }//shared_ptr<const GadrasShieldScatter> get_scatter_table()
   
   
   void free_scatter_table_worker()
@@ -220,7 +223,15 @@ bool SimpleActivityCalcState::operator==( const SimpleActivityCalcState &rhs ) c
       return true;
 #else
       // For non-test builds, we'll do a simpler comparison since equalEnough throws exceptions
-      return (shielding->m_geometry == rhs.shielding->m_geometry)
+      const std::shared_ptr<const Material> &lhs_mat = shielding->m_material;
+      const std::shared_ptr<const Material> &rhs_mat = rhs.shielding->m_material;
+      const bool same_material = ((!lhs_mat) == (!rhs_mat))
+        && (!lhs_mat || ((lhs_mat->name == rhs_mat->name)
+                         && (std::abs(lhs_mat->density - rhs_mat->density)
+                             <= 1.0E-6f*std::max(std::abs(lhs_mat->density), std::abs(rhs_mat->density)))));
+
+      return same_material
+             && (shielding->m_geometry == rhs.shielding->m_geometry)
              && (shielding->m_isGenericMaterial == rhs.shielding->m_isGenericMaterial)
              && (shielding->m_forFitting == rhs.shielding->m_forFitting)
              && (std::abs(shielding->m_dimensions[0] - rhs.shielding->m_dimensions[0]) < 1e-9)
@@ -298,6 +309,17 @@ std::string SimpleActivityCalcState::encodeToUrl() const
       SpecUtils::ireplace_all(mat_name, "&", "%26");
       answer += "&MAT=" + mat_name;
       answer += "&THICK=" + PhysicalUnits::printToBestLengthUnits(shielding->m_dimensions[0],3);
+
+      // A user-modified density is only written when it differs from the materials default
+      const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
+      const shared_ptr<const Material> base = MaterialDB::materialFromNameOrFormula( shielding->m_material->name, db );
+      const float density = shielding->m_material->density;
+      const float base_density = base ? base->density : density;
+      if( fabs(density - base_density) > 1.0E-6f*std::max(fabs(density), fabs(base_density)) )
+      {
+        const double density_g_cm3 = density * PhysicalUnits::cm3 / PhysicalUnits::g;
+        answer += "&MATDENS=" + SpecUtils::printCompact( density_g_cm3, 7 );
+      }
     }
   }
   
@@ -305,7 +327,7 @@ std::string SimpleActivityCalcState::encodeToUrl() const
 }//std::string SimpleActivityCalcState::encodeToUrl() const
 
 
-void SimpleActivityCalcState::decodeFromUrl( const std::string &uri, MaterialDB *materialDB )
+void SimpleActivityCalcState::decodeFromUrl( const std::string &uri )
 {
   *this = SimpleActivityCalcState();
   
@@ -413,18 +435,27 @@ void SimpleActivityCalcState::decodeFromUrl( const std::string &uri, MaterialDB 
         SpecUtils::ireplace_all(mat_name, "%23", "#");
         SpecUtils::ireplace_all(mat_name, "%26", "&");
         
-        // Look up material in MaterialDB
-        if( materialDB )
+        // Look up material in MaterialDB, or parse it as a chemical formula
+        const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
+        std::shared_ptr<const Material> material = MaterialDB::materialFromNameOrFormula( mat_name, db );
+        if( !material )
+          throw std::runtime_error( "Material '" + mat_name + "' not found in MaterialDB" );
+        
+        // A user-modified density is only present when it differs from the materials default
+        const auto dens_iter = values.find( "MATDENS" );
+        if( dens_iter != end(values) )
         {
-          const Material *material = materialDB->material( mat_name );
-          if( material )
-            shielding->m_material = std::shared_ptr<const Material>( new Material(*material) );
-          else
-            throw std::runtime_error( "Material '" + mat_name + "' not found in MaterialDB" );
-        }else
-        {
-          throw std::runtime_error( "MaterialDB required for material-based shielding decoding" );
-        }
+          double density_g_cm3 = 0.0;
+          if( !SpecUtils::parse_double( dens_iter->second.c_str(), dens_iter->second.size(), density_g_cm3 )
+             || (density_g_cm3 <= 0.0) )
+            throw std::runtime_error( "Invalid material density '" + dens_iter->second + "'" );
+          
+          auto modified = std::make_shared<Material>( *material );
+          modified->density = static_cast<float>( density_g_cm3 * PhysicalUnits::g / PhysicalUnits::cm3 );
+          material = modified;
+        }//if( a density was specified )
+        
+        shielding->m_material = material;
         
         // Set thickness
         const double thick = PhysicalUnits::stringToDistance( thick_iter->second );
@@ -485,7 +516,7 @@ void SimpleActivityCalcState::serialize( rapidxml::xml_node<char> * const parent
 }//void serialize( rapidxml::xml_node<char> * const parent_node ) const
 
 
-void SimpleActivityCalcState::deSerialize( const ::rapidxml::xml_node<char> *src_node, MaterialDB *materialDB )
+void SimpleActivityCalcState::deSerialize( const ::rapidxml::xml_node<char> *src_node )
 {
   using namespace rapidxml;
   
@@ -537,7 +568,7 @@ void SimpleActivityCalcState::deSerialize( const ::rapidxml::xml_node<char> *src
     if( shielding_node )
     {
       shielding = ShieldingSourceFitCalc::ShieldingInfo();
-      shielding->deSerialize( shielding_node, materialDB );
+      shielding->deSerialize( shielding_node );
     }else
     {
       // If no shielding node found, leave as empty optional
@@ -619,9 +650,7 @@ void SimpleActivityCalcState::equalEnough( const SimpleActivityCalcState &lhs, c
 }//void SimpleActivityCalcState::equalEnough( const SimpleActivityCalcState &lhs, const SimpleActivityCalcState &rhs )
 #endif
 
-SimpleActivityCalcWindow::SimpleActivityCalcWindow( MaterialDB *materialDB,
-                                                  Wt::WSuggestionPopup *materialSuggestion,
-                                                  InterSpec* viewer )
+SimpleActivityCalcWindow::SimpleActivityCalcWindow( InterSpec* viewer )
 : AuxWindow( WString::tr("simple-activity-calc-title"),
             (AuxWindowProperties::TabletNotFullScreen
              | AuxWindowProperties::SetCloseable
@@ -630,17 +659,18 @@ SimpleActivityCalcWindow::SimpleActivityCalcWindow( MaterialDB *materialDB,
 {
   setModal( false );
 
-  m_tool = new SimpleActivityCalc( materialDB, materialSuggestion, viewer, contents() );
-  
+  m_tool = contents()->addNew<SimpleActivityCalc>( viewer );
+
   AuxWindow::addHelpInFooter( footer(), "simple-activity-calc" );
-  
+
 #if( USE_QR_CODES )
-  WPushButton *qr_btn = new WPushButton();
+  auto qr_btn_owner = std::make_unique<WPushButton>();
+  WPushButton *qr_btn = qr_btn_owner.get();
   qr_btn->setText( WString::tr("QR Code") );
   qr_btn->setIcon( "InterSpec_resources/images/qr-code.svg" );
   qr_btn->setStyleClass( "LinkBtn DownloadBtn DialogFooterQrBtn" );
   qr_btn->clicked().preventPropagation();
-  qr_btn->clicked().connect( std::bind( [this](){
+  qr_btn->clicked().connect( this, [this](){
     try
     {
       const string url = "interspec://simple-activity/?" + Wt::Utils::urlEncode(m_tool->encodeStateToUrl());
@@ -650,17 +680,17 @@ SimpleActivityCalcWindow::SimpleActivityCalcWindow( MaterialDB *materialDB,
     {
       passMessage( WString::tr("app-qr-err").arg(e.what()), WarningWidget::WarningMsgHigh );
     }
-  }) );
+  } );
   if( !viewer->isPhone() )
-    footer()->addWidget( qr_btn );
+    footer()->addWidget( std::move(qr_btn_owner) );
 #endif //USE_QR_CODES
-  
+
   WPushButton *closeButton = addCloseButtonToFooter( WString::tr("Close") );
   closeButton->clicked().connect( this, &AuxWindow::hide );
-  
+
 #if( USE_QR_CODES )
   if( viewer->isPhone() )
-    footer()->addWidget( qr_btn );
+    footer()->addWidget( std::move(qr_btn_owner) );
 #endif
   
   centerWindow();
@@ -683,16 +713,11 @@ SimpleActivityCalc *SimpleActivityCalcWindow::tool()
   return m_tool;
 }
 
-SimpleActivityCalc::SimpleActivityCalc( MaterialDB *materialDB,
-                                      Wt::WSuggestionPopup *materialSuggestion,
-                                      InterSpec *specViewer,
-                                      Wt::WContainerWidget *parent )
-: WContainerWidget( parent ),
-  m_renderFlags( 0x0 ),
+SimpleActivityCalc::SimpleActivityCalc( InterSpec *specViewer )
+: WContainerWidget(),
+  m_renderFlags(),
   m_haveRendered( false ),
   m_viewer( specViewer ),
-  m_materialSuggest( materialSuggestion ),
-  m_materialDB( materialDB ),
   m_peakSelect( nullptr ),
   m_nuclideInfo( nullptr ),
   m_ageEdit( nullptr ),
@@ -711,11 +736,11 @@ SimpleActivityCalc::SimpleActivityCalc( MaterialDB *materialDB,
   m_currentPeak( nullptr ),
   m_previous_state{}
 {
-  if( !m_materialDB )
+  if( !MaterialDB::instance() )
     throw logic_error( "SimpleActivityCalc requires a valid MaterialDB." );
  
   // Start loading the scatter table if it isnt already loaded
-  WServer::instance()->ioService().boost::asio::io_service::post( [](){
+  boost::asio::post( WServer::instance()->ioService(), [](){
     get_scatter_table();  //Takes about 2 or 3 milliseconds on M1 macbook pro; this beats time until `render()` function is called
   } );
   
@@ -741,84 +766,88 @@ void SimpleActivityCalc::init()
   setLayoutSizeAware( true );
   
   // Peak selection row
-  WContainerWidget *peakRow = new WContainerWidget( this );
+  WContainerWidget *peakRow = addNew<WContainerWidget>();
   peakRow->addStyleClass( "row" );
-  WLabel *peakLabel = new WLabel( WString::tr("sac-peak-label"), peakRow );
+  WLabel *peakLabel = peakRow->addNew<WLabel>( WString::tr("sac-peak-label") );
   peakLabel->addStyleClass( "label" );
-  m_peakSelect = new WComboBox( peakRow );
+  m_peakSelect = peakRow->addNew<WComboBox>();
   peakLabel->setBuddy( m_peakSelect );
   m_peakSelect->addStyleClass( "input" );
   m_peakSelect->changed().connect( this, &SimpleActivityCalc::handlePeakChanged );
-  
+
   // Nuclide info display (shows nuclide, energy, branching ratio, etc.)
-  m_nuclideInfo = new WText( this );
+  m_nuclideInfo = addNew<WText>();
   m_nuclideInfo->addStyleClass( "row nuclide-info" );
-  
+  m_nuclideInfo->addStyleClass( "SelectableTxt" );
+
   // Age row (hidden if not appropriate for the nuclide)
-  m_ageRow = new WContainerWidget( this );
+  m_ageRow = addNew<WContainerWidget>();
   m_ageRow->addStyleClass( "row" );
-  WLabel *ageLabel = new WLabel( WString::tr("sac-age-label"), m_ageRow );
+  WLabel *ageLabel = m_ageRow->addNew<WLabel>( WString::tr("sac-age-label") );
   ageLabel->addStyleClass( "label" );
-  m_ageEdit = new WLineEdit( m_ageRow );
+  m_ageEdit = m_ageRow->addNew<WLineEdit>();
   ageLabel->setBuddy( m_ageEdit );
   m_ageEdit->addStyleClass( "input" );
   m_ageEdit->changed().connect( this, &SimpleActivityCalc::handleAgeChanged );
   m_ageRow->hide(); // Initially hidden
-  
+
   // Detector row
-  WContainerWidget *detectorRow = new WContainerWidget( this );
+  WContainerWidget *detectorRow = addNew<WContainerWidget>();
   detectorRow->addStyleClass( "row" );
-  m_detectorDisplay = new DetectorDisplay( m_viewer, m_viewer->fileManager()->model(), detectorRow );
+  m_detectorDisplay = detectorRow->addNew<DetectorDisplay>( m_viewer );
   m_detectorDisplay->addStyleClass( "input" );
-  
+
   // Shielding row
-  WContainerWidget *shieldingRow = new WContainerWidget( this );
+  WContainerWidget *shieldingRow = addNew<WContainerWidget>();
   shieldingRow->addStyleClass( "row" );
-  WLabel *shieldingLabel = new WLabel( WString::tr("sac-shielding-label"), shieldingRow );
+  WLabel *shieldingLabel = shieldingRow->addNew<WLabel>( WString::tr("sac-shielding-label") );
   shieldingLabel->addStyleClass( "label" );
-  m_shieldingSelect = new ShieldingSelect( m_materialDB, m_materialSuggest, shieldingRow );
+  m_shieldingSelect = shieldingRow->addNew<ShieldingSelect>();
   //m_shieldingSelect->addStyleClass( "input" );
   m_shieldingSelect->materialChanged().connect( this, &SimpleActivityCalc::handleShieldingChanged );
   m_shieldingSelect->materialModified().connect( this, &SimpleActivityCalc::handleShieldingChanged );
-  
+
   // Geometry row (hidden if fixed geometry detector)
-  m_geometryRow = new WContainerWidget( this );
+  m_geometryRow = addNew<WContainerWidget>();
   m_geometryRow->addStyleClass( "row" );
-  WLabel *geometryLabel = new WLabel( WString::tr("sac-geometry-label"), m_geometryRow );
+  WLabel *geometryLabel = m_geometryRow->addNew<WLabel>( WString::tr("sac-geometry-label") );
   geometryLabel->addStyleClass( "label" );
-  m_geometrySelect = new WComboBox( m_geometryRow );
+  m_geometrySelect = m_geometryRow->addNew<WComboBox>();
   geometryLabel->setBuddy( m_geometrySelect );
   m_geometrySelect->addStyleClass( "input" );
   m_geometrySelect->addItem( WString::tr("sac-geometry-point") );
   m_geometrySelect->changed().connect( this, &SimpleActivityCalc::handleGeometryChanged );
   m_geometryRow->hide(); // Initially hidden, shown if not fixed geometry
-  
+
   // Distance row (hidden if fixed geometry)
-  m_distanceRow = new WContainerWidget( this );
+  m_distanceRow = addNew<WContainerWidget>();
   m_distanceRow->addStyleClass( "row" );
-  WLabel *distanceLabel = new WLabel( WString::tr("sac-distance-label"), m_distanceRow );
+  WLabel *distanceLabel = m_distanceRow->addNew<WLabel>( WString::tr("sac-distance-label") );
   distanceLabel->addStyleClass( "label" );
-  m_distanceEdit = new WLineEdit( m_distanceRow );
+  m_distanceEdit = m_distanceRow->addNew<WLineEdit>();
   distanceLabel->setBuddy( m_distanceEdit );
   m_distanceEdit->addStyleClass( "input" );
   m_distanceEdit->setText( "1 m" );
-  m_distanceEdit->setValidator( new WRegExpValidator( PhysicalUnits::sm_distanceRegex ) );
+  m_distanceEdit->setValidator( std::make_shared<WRegExpValidator>( PhysicalUnits::sm_distanceRegex ) );
   m_distanceEdit->changed().connect( this, &SimpleActivityCalc::handleDistanceChanged );
+  HelpSystem::attachToolTipOn( m_distanceEdit, WString::tr("app-tt-distance-from-face"),
+                    UserPreferences::preferenceValue<bool>( "ShowTooltips", m_viewer ) );
 
   // Background subtract row (hidden if no background spectrum loaded)
-  m_backgroundSubtractRow = new WContainerWidget( this );
+  m_backgroundSubtractRow = addNew<WContainerWidget>();
   m_backgroundSubtractRow->addStyleClass( "row backsubrow" );
-  m_backgroundSubtractCheck = new WCheckBox( WString::tr("sac-background-subtract-label"), m_backgroundSubtractRow );
+  m_backgroundSubtractCheck = m_backgroundSubtractRow->addNew<WCheckBox>( WString::tr("sac-background-subtract-label") );
   m_backgroundSubtractCheck->addStyleClass( "CbNoLineBreak input backsub" );
   m_backgroundSubtractCheck->changed().connect( this, &SimpleActivityCalc::handleBackgroundSubtractChanged );
   m_backgroundSubtractRow->hide(); // Initially hidden
 
   // Result display
-  m_resultText = new WText( this );
+  m_resultText = addNew<WText>();
   m_resultText->addStyleClass( "row result" );
-  
+  m_resultText->addStyleClass( "SelectableTxt" );
+
   // Error display
-  m_errorText = new WText( this );
+  m_errorText = addNew<WText>();
   m_errorText->addStyleClass( "row error" );
   m_errorText->hide();
   
@@ -837,7 +866,7 @@ void SimpleActivityCalc::init()
     m_viewer->displayedSpectrumChanged().connect( this, &SimpleActivityCalc::handleSpectrumChanged );
     
     // Connect to PeakModel signals to detect peak changes
-    PeakModel *peakModel = m_viewer->peakModel();
+    const std::shared_ptr<PeakModel> peakModel = m_viewer->peakModel();
     if( peakModel )
     {
       peakModel->dataChanged().connect( this, &SimpleActivityCalc::handlePeaksChanged );
@@ -901,13 +930,13 @@ void SimpleActivityCalc::render( WFlags<RenderFlag> flags )
 {
   WContainerWidget::render( flags );
   
-  if( m_haveRendered && m_renderFlags.testFlag(AddUndoRedoStep) )
+  if( m_haveRendered && m_renderFlags.test(AddUndoRedoStep) )
     handleAddUndoPoint();
-  
-  if( m_renderFlags.testFlag(UpdateResult) )
+
+  if( m_renderFlags.test(UpdateResult) )
     updateResult();
-  
-  m_renderFlags = 0;
+
+  m_renderFlags = WFlags<RenderActions>();
   
   if( !m_haveRendered )
   {
@@ -939,7 +968,7 @@ void SimpleActivityCalc::handleAppUrl( const std::string &query_str )
   try
   {
     SimpleActivityCalcState state;
-    state.decodeFromUrl( query_str, m_materialDB );
+    state.decodeFromUrl( query_str );
     setState( state );
   }catch( const std::exception &e )
   {
@@ -1201,7 +1230,7 @@ void SimpleActivityCalc::updateNuclideInfo()
   
   map<double,double> energy_gammas_map;
   GammaInteractionCalc::ShieldingSourceChi2Fcn::cluster_peak_activities( energy_gammas_map, energy_widths,
-                mixture, activity, age, cluster_num_sigma, gamma_energy, decay_correct, real_time, nullptr, nullptr );
+                mixture, activity, age, cluster_num_sigma, gamma_energy, decay_correct, real_time, nullptr );
   
   
   assert( energy_gammas_map.size() == 1 );
@@ -1528,25 +1557,31 @@ void SimpleActivityCalc::handleBackgroundSubtractChanged()
         const size_t nchannel = (1 + end_channel) - start_channel;
         const float * const energies = cal->channel_energies()->data() + start_channel;
         const float * const data = background->gamma_channel_contents()->data() + start_channel;
-        const bool step_continuum = PeakContinuum::is_step_continuum( back_cont->type() );
-        const int num_polynomial_terms = static_cast<int>( PeakContinuum::num_parameters( back_cont->type() ) );
+        const PeakContinuum::OffsetType cont_type = back_cont->type();
         const double ref_energy = back_cont->referenceEnergy();
         const PeakDef::SkewType skew_type = m_currentPeak->skewType();
         const size_t num_skew = PeakDef::num_skew_parameters( skew_type );
         const double * const skew_pars = m_currentPeak->coefficients() + PeakDef::CoefficientType::SkewPar0;
-        
+
         const vector<PeakDef> dummy_fixed_amp_peaks;
         vector<double> amplitudes, continuum_coeffs, amplitudes_uncerts, continuum_coeffs_uncerts;
-        
-        fit_amp_and_offset( energies, data, nchannel, num_polynomial_terms, step_continuum, ref_energy,
+
+        PeakFit::fit_amp_and_offset_imp( energies, data, static_cast<const float *>( nullptr ),
+                           nchannel, cont_type,
+                           nullptr, ref_energy,
                            means, sigmas, dummy_fixed_amp_peaks, skew_type, skew_pars,
-                            amplitudes, continuum_coeffs, amplitudes_uncerts, continuum_coeffs_uncerts );
-        
-        for( size_t i = 0; i < continuum_coeffs.size(); ++i )
+                           amplitudes, continuum_coeffs, amplitudes_uncerts, continuum_coeffs_uncerts,
+                           static_cast<double *>( nullptr ) );
+
+        // fit_amp_and_offset_imp returns only the polynomial terms; setParameters expects the
+        //  peak-CDF step coefficients appended (zero here, since none were fit).
+        for( size_t k = 0; k < PeakContinuum::num_cdf_step_pars( cont_type ); ++k )
         {
-          back_cont->setPolynomialCoef( i, continuum_coeffs[i] );
-          back_cont->setPolynomialUncert( i, continuum_coeffs_uncerts[i] );
+          continuum_coeffs.push_back( 0.0 );
+          continuum_coeffs_uncerts.push_back( 0.0 );
         }
+
+        back_cont->setParameters( ref_energy, continuum_coeffs, continuum_coeffs_uncerts );
         
         vector<PeakDef> updated_back_roi_peaks;
         for( size_t i = 0; i < background_roi_peaks.size(); ++i )
@@ -1561,8 +1596,8 @@ void SimpleActivityCalc::handleBackgroundSubtractChanged()
         
         if( updated_back_roi_peaks.empty() )
         {
-          SimpleDialog *dialog = new SimpleDialog( "", WString::tr("sac-error-no-background-peak") );
-          dialog->addButton( WString::tr( "Okay" ) );
+          SimpleDialog *dialog = SimpleDialog::make( "", WString::tr("sac-error-no-background-peak") );
+          dialog->addButton( WString::tr( "Okay" ), WidgetUtils::ButtonRole::Affirm );
           m_backgroundSubtractCheck->setChecked( false );
           return;
         }
@@ -1573,11 +1608,16 @@ void SimpleActivityCalc::handleBackgroundSubtractChanged()
         const double stat_threshold = -1.0;
         const double hypothesis_threshold = -1.0;
         const Wt::WFlags<PeakFitLM::PeakFitLMOptions> fit_options( PeakFitLM::PeakFitLMOptions::SmallRefinementOnly );
-        const bool isHPGe = PeakFitUtils::is_likely_high_res( m_viewer ); //Or we could use the current peaks FWHM to estimate this...
-        
+        std::shared_ptr<const PeakFitDetPrefs> sacFitPrefs = m_viewer->measurment( SpecUtils::SpectrumType::Foreground )
+          ? m_viewer->measurment( SpecUtils::SpectrumType::Foreground )->peakFitDetPrefs() : nullptr;
+        assert( sacFitPrefs );
+        const PeakFitUtils::CoarseResolutionType sacDetType
+          = PeakFitUtils::effective_det_type( sacFitPrefs, background,
+                                              m_viewer->measurment( SpecUtils::SpectrumType::Background ) );
+
         const vector<PeakDef> fit_peaks = fitPeaksInRange( lower_x, upper_x,
                                              ncausalitysigma, stat_threshold, hypothesis_threshold, updated_back_roi_peaks,
-                                             background, fit_options, isHPGe );
+                                             background, fit_options, sacDetType );
         
         double min_dist = 9999.9;
         std::shared_ptr<const PeakDef> background_peak;
@@ -1594,42 +1634,48 @@ void SimpleActivityCalc::handleBackgroundSubtractChanged()
         
         if( !background_peak )
         {
-          SimpleDialog *dialog = new SimpleDialog( "", WString::tr("sac-error-no-background-peak") );
-          dialog->addButton( WString::tr( "Okay" ) );
+          SimpleDialog *dialog = SimpleDialog::make( "", WString::tr("sac-error-no-background-peak") );
+          dialog->addButton( WString::tr( "Okay" ), WidgetUtils::ButtonRole::Affirm );
           m_backgroundSubtractCheck->setChecked( false );
           return;
         }
 
-        SimpleDialog *dialog = new SimpleDialog( WString::tr("sac-use-fit-background-peak"), "" );
+        SimpleDialog *dialog = SimpleDialog::make( WString::tr("sac-use-fit-background-peak"), "" );
         
-        D3SpectrumDisplayDiv *spectrum = new D3SpectrumDisplayDiv( dialog->contents() );
+        D3SpectrumDisplayDiv *spectrum = dialog->contents()->addNew<D3SpectrumDisplayDiv>();
         spectrum->clicked().preventPropagation();
         spectrum->setThumbnailMode();
         spectrum->resize( 250, 200 );
         spectrum->setData( background, false );
-        PeakModel *pmodel = new PeakModel( spectrum );
+        const std::shared_ptr<PeakModel> pmodel = PeakModel::create();
         pmodel->setNoSpecMeasBacking();
         pmodel->setForeground( background );
         spectrum->setPeakModel( pmodel );
         pmodel->addPeaks( fit_peaks );
         const double dx = upper_x - lower_x;
-        
+
         // Setting the x-axis range now doesnt seem to work, so we'll "post" it - which seems to work
-        spectrum->setXAxisRange( lower_x - 0.5*dx, upper_x + 0.5*dx ); //
-        auto set_range = wApp->bind( boost::bind( &D3SpectrumDisplayDiv::setXAxisRange, spectrum, lower_x - 0.5*dx, upper_x + 0.5*dx ) );
-        WServer::instance()->schedule( 100, wApp->sessionId(), [set_range](){
-          set_range();
-          wApp->triggerUpdate();
+        spectrum->setXAxisRange( lower_x - 0.5*dx, upper_x + 0.5*dx );
+        // Wt4: this dialog (and its `spectrum`) may be dismissed before this 100ms callback fires;
+        //  re-resolve via findById() instead of capturing the raw pointer -> avoids use-after-free.
+        const string spectrumid = spectrum->id();
+        WServer::instance()->schedule( std::chrono::milliseconds(100), wApp->sessionId(), [spectrumid, lower_x, upper_x, dx](){
+          D3SpectrumDisplayDiv *spectrum = dynamic_cast<D3SpectrumDisplayDiv *>( wApp->domRoot() ? wApp->domRoot()->findById(spectrumid) : nullptr );
+          if( spectrum )
+          {
+            spectrum->setXAxisRange( lower_x - 0.5*dx, upper_x + 0.5*dx );
+            wApp->triggerUpdate();
+          }
         } );
         
-        WPushButton *okay_btn = dialog->addButton( WString::tr("Yes") );
-        WPushButton *no_btn = dialog->addButton( WString::tr("No") );
-        okay_btn->clicked().connect( boost::bind(&SimpleActivityCalc::setFitBackgroundPeak, this, background_peak) );
+        WPushButton *okay_btn = dialog->addButton( WString::tr("Yes"), WidgetUtils::ButtonRole::Affirm );
+        WPushButton *no_btn = dialog->addButton( WString::tr("No"), WidgetUtils::ButtonRole::Dismiss );
+        okay_btn->clicked().connect( this, [this, background_peak](){ setFitBackgroundPeak( background_peak ); } );
         no_btn->clicked().connect( m_backgroundSubtractCheck, &WCheckBox::setUnChecked );
       }catch( std::exception &e )
       {
-        SimpleDialog *dialog = new SimpleDialog( "", WString::tr("sac-error-fitting-background-peak").arg(e.what()) );
-        dialog->addButton( WString::tr( "Okay" ) );
+        SimpleDialog *dialog = SimpleDialog::make( "", WString::tr("sac-error-fitting-background-peak").arg(e.what()) );
+        dialog->addButton( WString::tr( "Okay" ), WidgetUtils::ButtonRole::Affirm );
         m_backgroundSubtractCheck->setChecked( false );
         return;
       }
@@ -1730,7 +1776,7 @@ void SimpleActivityCalc::updateResult()
     return;
   }
   
-  if( m_distanceEdit && !m_distanceEdit->validate() )
+  if( m_distanceEdit && (m_distanceEdit->validate() != Wt::ValidationState::Valid) )
   {
     m_errorText->setText( WString::tr("sac-error-invalid-distance") );
     m_errorText->show();
@@ -1739,7 +1785,7 @@ void SimpleActivityCalc::updateResult()
   
   try
   {
-    shared_ptr<const GadrasScatterTable> scatter = get_scatter_table();
+    shared_ptr<const GadrasShieldScatter> scatter = get_scatter_table();
     
     const SimpleActivityCalcInput input = createCalcInput();
     const SimpleActivityCalcResult result = performCalculation( input, scatter.get() );
@@ -1842,6 +1888,34 @@ void SimpleActivityCalc::updateResult()
         const string dosestr = PhysicalUnits::printToBestEquivalentDoseRateUnits( *result.source_dose, 2, useBq );
         resultStr += "<span class=\"DoseTxt\">estimated dose: " + dosestr + "</span>";
       }//if( result.source_dose.has_value() )
+
+      // Say whether the uncertainty includes the detector efficiency's, and what kind.
+      {
+        const auto pct = []( const double frac ) -> string {
+          return SpecUtils::printCompact( 100.0*frac, 2 );
+        };
+
+        WString note;
+        switch( result.drfUncertUsed )
+        {
+          case ShieldingSourceFitCalc::DrfUncertUsed::None:
+            note = WString::tr("sac-drf-uncert-none");
+            break;
+          case ShieldingSourceFitCalc::DrfUncertUsed::Stated:
+            note = WString::tr("sac-drf-uncert-stated").arg( pct(result.drfEffFracUncert) );
+            break;
+          case ShieldingSourceFitCalc::DrfUncertUsed::GeometryModelOnly:
+            note = WString::tr("sac-drf-uncert-model-only").arg( pct(result.drfEffFracUncert) );
+            break;
+          case ShieldingSourceFitCalc::DrfUncertUsed::IncludesAssumed:  //not requested here
+            note = WString::tr("sac-drf-uncert-assumed").arg( pct(result.drfEffFracUncert) );
+            break;
+        }//switch( result.drfUncertUsed )
+        resultStr += "<span class=\"DrfUncertNote\">" + note.toUTF8() + "</span>";
+      }
+
+      for( const string &warning : result.warnings )
+        resultStr += "<span class=\"FitWarning\">" + Wt::Utils::htmlEncode( warning ) + "</span>";
       
       m_resultText->setText( WString::fromUTF8(resultStr) );
     }else
@@ -1896,7 +1970,10 @@ SimpleActivityCalcInput SimpleActivityCalc::createCalcInput() const
   
   if( !input.foreground )
     throw std::runtime_error( "Could not get foreground spectrum" );
-  
+
+  if( input.background )
+    input.background_sf = m_viewer->displayScaleFactor(SpecUtils::SpectrumType::Background);
+
   // Set up background peak if background subtract is checked
   if( m_backgroundSubtractCheck->isChecked() )
   {
@@ -2065,7 +2142,7 @@ SimpleActivityCalcInput SimpleActivityCalc::createCalcInput() const
 
 
 SimpleActivityCalcResult SimpleActivityCalc::performCalculation( const SimpleActivityCalcInput& input,
-                                                                const GadrasScatterTable * const scatter )
+                                                                const GadrasShieldScatter * const scatter )
 {
   SimpleActivityCalcResult result;
   
@@ -2099,6 +2176,14 @@ SimpleActivityCalcResult SimpleActivityCalc::performCalculation( const SimpleAct
     fit_options.photopeak_cluster_sigma = 1.25;
     fit_options.background_peak_subtract = !!input.background_peak;
     fit_options.same_age_isotopes = false;
+
+    // Propagate the efficiency uncertainty (the stated part, and any geometry-model part - see
+    //  ShieldingSourceFitOptions::drf_uncert_include_assumed) - but only ask when the DRF reports one,
+    //  else the fit warns it was requested and unavailable.
+    const DrfModifyCalc::UncertSummary drf_uncert = DrfModifyCalc::uncertSummary( *input.detector );
+    fit_options.drf_uncert_method = (drf_uncert.valid && (drf_uncert.total > 0.0))
+                                    ? ShieldingSourceFitCalc::DrfUncertaintyMethod::ErrorPropagation
+                                    : ShieldingSourceFitCalc::DrfUncertaintyMethod::None;
     
     // Set up source definition
     ShieldingSourceFitCalc::SourceFitDef source;
@@ -2142,51 +2227,41 @@ SimpleActivityCalcResult SimpleActivityCalc::performCalculation( const SimpleAct
         if( !db )
           throw runtime_error( "Failed to get SandiaDecayDataBase!?!" );
         
-        // We will manually make a "Air" definition so we dont need to carry a MaterialDB through to here (mostly for
-        //  testing).
+        // Use MaterialDB::materialFromChemicalFormula to create the air material
         try
         {
-          MaterialDB matdb;
-          const Material * const mat = matdb.parseChemicalFormula( "N0.7553O0.2318Ar0.0129 d=0.00129", db );
+          const std::shared_ptr<const Material> mat
+            = MaterialDB::materialFromChemicalFormula( "N0.7553O0.2318Ar0.0129 d=0.00129", db );
           if( !mat )
             throw runtime_error( "Failed to make air." );
-          
+
 #ifndef NDEBUG
-          const string materialfile = SpecUtils::append_path( InterSpec::staticDataDirectory(), "MaterialDataBase.txt" );
-          matdb.parseGadrasMaterialFile( materialfile, db, false );
-          const Material * const air = matdb.material( "Air" );
+          const std::shared_ptr<const MaterialDB> matdb = MaterialDB::instance();
+          const std::shared_ptr<const Material> air = matdb ? matdb->material( "Air" ) : nullptr;
           assert( air );
-          assert( fabs(air->density - mat->density) < 0.001*std::max(air->density,mat->density) );
-          assert( mat->elements.size() == air->elements.size() );
-          
-          for( const auto &a : mat->elements )
+          if( air )
           {
-            bool found = false;
-            for( const auto &b : air->elements )
+            assert( fabs(air->density - mat->density) < 0.001*std::max(air->density,mat->density) );
+            assert( mat->elements.size() == air->elements.size() );
+
+            for( const auto &a : mat->elements )
             {
-              if( b.first == a.first )
+              bool found = false;
+              for( const auto &b : air->elements )
               {
-                assert( fabs(a.second - b.second) < 0.001*std::max(a.second, b.second) );
-                found = true;
-                break;
+                if( b.first == a.first )
+                {
+                  assert( fabs(a.second - b.second) < 0.001*std::max(a.second, b.second) );
+                  found = true;
+                  break;
+                }
               }
-            }
-            assert( found );
-          }//for( const auto &a : mat->elements )
+              assert( found );
+            }//for( const auto &a : mat->elements )
+          }//if( air )
 #endif //#ifndef NDEBUG
-          
-          trace_shield.m_material = make_shared<Material>( *mat );
-          
-          //We cant directly make an air object because the Material constructor is private.
-          //auto air = make_shared<Material>();
-          //air->name = "Air";
-          //air->description = "Air";
-          //air->density = 0.00129*PhysicalUnits::g/PhysicalUnits::cm3;
-          //air->source = Material::MaterialDefintionsSrc::kGadras;
-          //air->elements.emplace_back( db->element(7), 0.7553f );
-          //air->elements.emplace_back( db->element(8), 0.2318f );
-          //air->elements.emplace_back( db->element(18), 0.0129f );
-          //trace_shield.m_material = air;
+
+          trace_shield.m_material = mat;
         }catch( std::exception & )
         {
           throw logic_error( "Failed to define air." );
@@ -2315,11 +2390,13 @@ SimpleActivityCalcResult SimpleActivityCalc::performCalculation( const SimpleAct
     chi_input.background = input.background;
     chi_input.foreground_peaks = foreground_peaks;
     chi_input.background_peaks = background_peaks;
-    pair<shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn>, ROOT::Minuit2::MnUserParameters> fcn_pars =
+    chi_input.background_sf = input.background_sf;
+
+    pair<shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn>, ShieldingSourceFitCalc::FitParameters> fcn_pars =
       GammaInteractionCalc::ShieldingSourceChi2Fcn::create( chi_input );
     
-    auto inputPrams = std::make_shared<ROOT::Minuit2::MnUserParameters>();
-    *inputPrams = fcn_pars.second;
+    const shared_ptr<ShieldingSourceFitCalc::FitParameters> inputPrams
+                    = make_shared<ShieldingSourceFitCalc::FitParameters>( fcn_pars.second );
     
     auto progress = std::make_shared<ShieldingSourceFitCalc::ModelFitProgress>();
     auto fit_results = std::make_shared<ShieldingSourceFitCalc::ModelFitResults>();
@@ -2354,6 +2431,14 @@ SimpleActivityCalcResult SimpleActivityCalc::performCalculation( const SimpleAct
     result.successful = true;
     result.activity = fitResult.activity;
     result.activityUncertainty = fitResult.activityUncertainty.value_or(-1.0);
+
+    result.warnings = fit_results->warnings;
+    result.drfUncertUsed = fit_results->drf_uncert_used;
+    if( result.drfUncertUsed != ShieldingSourceFitCalc::DrfUncertUsed::None )
+    {
+      const vector<double> eff_uncerts = fcn_pars.first->peakEffFracUncerts();
+      result.drfEffFracUncert = (eff_uncerts.size() == 1) ? eff_uncerts[0] : 0.0;
+    }
     
     if( input.geometryType == SimpleActivityGeometryType::Plane )
     {
@@ -2379,7 +2464,8 @@ SimpleActivityCalcResult SimpleActivityCalc::performCalculation( const SimpleAct
     {
       try
       {
-        float shielding_an = 14.0f, shielding_ad = 0.0f;
+        DoseCalc::ShieldMaterial dose_shield = DoseCalc::ShieldMaterial::generic( 14.0f );
+        float shielding_ad = 0.0f;
         
         assert( (input.shielding.size() == 0) || (input.shielding.size() == 1) );
         if( input.shielding.size() )
@@ -2387,11 +2473,12 @@ SimpleActivityCalcResult SimpleActivityCalc::performCalculation( const SimpleAct
           const ShieldingSourceFitCalc::ShieldingInfo &shield = input.shielding.front();
           if( shield.m_isGenericMaterial )
           {
-            shielding_an = static_cast<float>( shield.m_dimensions[0] );
+            dose_shield = DoseCalc::ShieldMaterial::generic( static_cast<float>( shield.m_dimensions[0] ) );
             shielding_ad = static_cast<float>( shield.m_dimensions[1] );
           }else if( shield.m_material )
           {
-            shielding_an = shield.m_material->massWeightedAtomicNumber();
+            // The material itself, so its attenuation is computed from its elements
+            dose_shield = DoseCalc::ShieldMaterial::from_material( *shield.m_material );
             shielding_ad = static_cast<float>( shield.m_material->density * shield.m_dimensions[0] );
             //air_radius = std::max( 0.0f, static_cast<float>(input.distance - shield.m_dimensions[0]) );
           }
@@ -2409,7 +2496,7 @@ SimpleActivityCalcResult SimpleActivityCalc::performCalculation( const SimpleAct
           intensity.push_back( energy_rate.numPerSecond );
         }
         
-        result.source_dose = DoseCalc::gamma_dose_with_shielding( energies, intensity, shielding_ad, shielding_an,
+        result.source_dose = DoseCalc::gamma_dose_with_shielding( energies, intensity, dose_shield, shielding_ad,
                                                                       distance, *scatter );
       }catch( std::exception &e )
       {

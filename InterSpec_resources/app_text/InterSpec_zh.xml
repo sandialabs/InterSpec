@@ -16,6 +16,7 @@
   <message id="Apply">应用</message>
   <message id="Accept">接受</message>
   <message id="Okay">确定</message>
+  <message id="Reject">拒绝</message>
   <message id="Foreground">前景</message>
   <message id="Background">本底</message>
   <message id="Secondary">次要</message>
@@ -82,6 +83,7 @@
   <message id="x-ray">X射线</message>
   <message id="Live Time">活时间</message>
   <message id="Real Time">实时间</message>
+  <message id="Speed">速度</message>
   <message id="Geometry">几何</message>
   <message id="Load">加载</message>
   <message id="Mass">质量</message>
@@ -156,7 +158,7 @@
   <message id="window-title-select-det-eff-fcn">探测器响应函数选择</message>
   <message id="window-title-add-fwhm">向探测器响应函数添加FWHM</message>
   <message id="window-title-create-drf">创建探测器响应函数</message>
-  <message id="window-title-file-parameters">文件参数</message>
+  <message id="window-title-file-meta-info">文件元信息</message>
   <message id="window-title-energy-range-sum">能量范围求和</message>
   <message id="window-title-external-rid">外部RID</message>
   <message id="window-title-license-credit">免责声明、许可、致谢和联系方式</message>
@@ -262,6 +264,14 @@
   <message id="app-mi-view-compact-x">紧凑X轴</message>
   <message id="app-mi-view-normal-x">正常X轴</message>
   <message id="app-mi-view-show-leg">显示谱图例</message>
+  <message id="app-mi-view-leg-titles">图例：显示谱标题</message>
+  <message id="app-mi-view-leg-types">图例：显示前景/本底</message>
+  <message id="app-mi-view-leg-compact">紧凑图例</message>
+  <message id="app-mi-view-leg-full">详细图例</message>
+  <message id="legend-tt-title">标题：{1}</message>
+  <message id="legend-tt-file">文件：{1}</message>
+  <message id="legend-tt-samples">样本：{1}</message>
+  <message id="legend-tt-dets">探测器：{1}</message>
   <message id="app-mi-view-show-slider">显示能量滑块</message>
   <message id="app-mi-view-hide-slider">隐藏能量滑块</message>
   <message id="app-mi-view-show-scaler">显示Y轴缩放器</message>
@@ -277,6 +287,8 @@
   <message id="app-mi-tt-view-rid">显示谱文件中包含的探测器ID分析结果。</message>
   <message id="app-mi-view-img">显示图像</message>
   <message id="app-mi-tt-view-img">显示谱文件中包含的图像。</message>
+  <message id="app-mi-view-file-meta">文件元信息</message>
+  <message id="app-mi-tt-view-file-meta">查看谱文件的元信息（仪器、测量时间、位置、备注、读取警告和仪器核素识别结果），并可选择进行编辑。</message>
   <message id="app-mi-view-feature-markers">特征标记...</message>
   <message id="app-mi-view-hide-feature-markers">隐藏特征标记</message>
   <message id="app-mi-view-enable-dynamic-ref-lines">显示动态参考线</message>
@@ -297,8 +309,8 @@
   <message id="app-mi-view-lbl-nuc-en">显示核素能量</message>
 
   <!-- The Detectors sub-menu under View -->
-  <message id="app-mi-det-no-name">探测器{1}（{2}）</message>
-  <message id="app-mi-det-with-name">探测器{1}</message>
+  <message id="app-mi-det-no-name">探测器{1}</message>
+  <message id="app-mi-det-with-name">探测器{1}（{2}）</message>
 
   
   <!-- Items in the "Tools" menu -->
@@ -335,8 +347,6 @@
   <message id="app-mi-tt-tools-select-drf">允许用户更改探测器响应函数。</message>
   <message id="app-mi-tools-make-drf">制作探测器响应</message>
   <message id="app-mi-tt-tools-make-drf">从表征数据创建探测器响应函数。</message>
-  <message id="app-mi-tools-file-par">文件参数</message>
-  <message id="app-mi-tt-tools-file-par">允许用户查看/编辑文件参数。如果应用程序无法呈现活度计算，请使用此工具提供原始文件未提供的参数；<code>InterSpec</code>需要所有参数进行活度计算。</message>
   <message id="app-mi-tools-en-sum">能量范围求和</message>
   <message id="app-mi-tt-tools-en-sum">对感兴趣区域（ROI）中的伽马数求和。也可以通过在按住<kbd><b>ALT</b></kbd>和<kbd><b>SHIFT</b></kbd>键的同时在ROI上左键拖动来访问。</message>
   <message id="app-mi-tools-query">文件查询工具</message>
@@ -358,6 +368,7 @@
   <message id="app-mi-help-pref-show-tt">显示工具提示</message>
   <message id="app-mi-help-pref-prop-peak">询问传播峰</message>
   <message id="app-mi-help-pref-preserve-ene-cal">询问保留能量校准。</message>
+  <message id="app-mi-help-pref-auto-accept-fit-sources">自动接受拟合结果</message>
   <message id="app-mi-help-pref-disp-bq">以贝克勒尔显示</message>
   <message id="app-mi-help-pref-def-drfs">使用默认DRF</message>
   <message id="app-mi-help-pref-desktop">桌面界面</message>
@@ -387,6 +398,7 @@
     校准与旧文件不同时，询问是否应将旧文件的能量校准
     应用于新文件。
   </message>
+  <message id="app-mi-tt-help-pref-auto-accept-fit-sources">从参考光峰线拟合峰时，自动添加拟合的峰而不显示确认对话框。</message>
   <message id="app-mi-tt-help-pref-disp-bq">以贝克勒尔而不是居里显示活度。</message>
   <message id="app-mi-tt-help-def-drfs">加载谱时，如果您先前没有
     将探测器响应函数与
@@ -481,6 +493,9 @@
   <message id="pct-flat-step">平坦阶跃</message>
   <message id="pct-linear-step">线性阶跃</message>
   <message id="pct-bilinear-step">双线性阶跃</message>
+  <message id="pct-flat-step-cdf">Flat Step (CDF)</message>
+  <message id="pct-linear-step-cdf">Linear Step (CDF)</message>
+  <message id="pct-bilinear-step-cdf">双线性阶梯 (CDF)</message>
   <message id="pct-global">全局连续谱</message>
 
   <!-- populateNuclideSelects() in PeakSearchGuiUtils.cpp -->
@@ -576,8 +591,6 @@
 
   <!-- The detector display.  Defined here so we dont have to load a whole new XML file for just these few entries. -->
   <message id="app-tt-det-disp">当前选定的探测器。点击选择不同的探测器或修改此探测器。</message>
-  <message id="app-det-select-txt">点击选择</message>
-  <message id="app-det-select-txt-mobile">轻触选择</message>
   <message id="app-default-manual-det-name">用户定义的探测器</message>
 
 
@@ -594,6 +607,8 @@
   <message id="lang-de">Deutsch</message>
   <message id="lang-ja">日本語</message>
   <message id="lang-zh">中文</message>
+  <message id="lang-hi">हिन्दी</message>
+  <message id="lang-bn">বাংলা</message>
   <message id="lang-pt">Português</message>
   <message id="lang-ru">Русский</message>
   <message id="lang-it">Italiano</message>
@@ -602,6 +617,7 @@
   <message id="lang-tr">Türkçe</message>
   <message id="lang-ar">العربية</message>
   <message id="lang-hu">Magyar</message>
+  <message id="lang-id">Bahasa Indonesia</message>
 
 
   <!-- An incomplete list of possible countries - mapping the two letter code we receive as part of
@@ -618,6 +634,9 @@
   <message id="country-JP">日本</message>
   <message id="country-CN">中国</message>
   <message id="country-TW">台灣</message>
+  <message id="country-IN">भारत</message>
+  <message id="country-BD">বাংলাদেশ</message>
+  <message id="country-ID">Indonesia</message>
   <message id="country-BR">Brasil</message>
   <message id="country-PT">Portugal</message>
   <message id="country-RU">Россия</message>
