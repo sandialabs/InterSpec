@@ -5256,6 +5256,13 @@ static pair< PeakShrdVec, PeakShrdVec > search_for_peak_from_user_imp( const dou
     {
       return rejected( "could not form a ROI for the peak between the neighbouring ROIs" );
     }
+
+    // A scintillator candidate's width is mostly the second derivative's smoothing, and the ROI is sized
+    //  for the detector's: a candidate whose +-2 sigma does not fit in its ROI starts at the policy's width
+    //  instead, or the fit runs off the ROI (its mean pinned to an edge, its width several FWHM).  A
+    //  candidate that fits keeps its width - an unresolved x-ray multiplet is genuinely wider than one line.
+    if( !isHPGe && ((4.0*sigma0) > (roiUpper - roiLower)) && (policy->fwhm( mean0 ) > 0.0) )
+      sigma0 = std::min( sigma0, policy->fwhm( mean0 ) / PhysicalUnits::fwhm_nsigma );
   }//if( legacy_rules ) / else
 
   // Protect against a degenerate ROI from the heuristics above (e.g., a candidate near the
