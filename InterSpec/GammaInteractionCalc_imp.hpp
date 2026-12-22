@@ -4744,54 +4744,7 @@ std::vector<std::unique_ptr<DistributedSrcCalcT<T>>> ShieldingSourceChi2Fcn::bui
     if( pos != std::end(cascade_nuc_active) )
       return pos->second;
 
-    // Upper-bound geometry: closest possible element, no attenuation, on the flat disk the partner
-    //  legs use.  The closest element is the assembly's outer surface nearest the detector face,
-    //  which for anything but an on-axis sphere is not the distance less one dimension.
-    double outer[3] = { 0.0, 0.0, 0.0 };
-    for( const ShieldingSourceFitCalc::ShieldingInfo &sh : m_initial_shieldings )
-    {
-      if( sh.m_isGenericMaterial || !sh.m_material )
-        continue;
-      for( int i = 0; i < 3; ++i )
-        outer[i] += std::max( 0.0, sh.m_dimensions[i] );
-    }
-    // Beside or behind the detector: how near the source comes to the detector's outside.
-    const double clearance = (m_extendedScene && m_volEffResponse)
-                ? detector_enclosure_clearance( m_volEffResponse->descriptor, m_geometry, outer, m_distance,
-                                                m_sourceOffsets[0], m_sourceOffsets[1] )
-                : detector_face_clearance( m_geometry, outer, m_distance, m_sourceOffsets[0], m_sourceOffsets[1] );
-    const double closest = std::max( 0.1*PhysicalUnits::cm, clearance );
-    const double det_diam = m_detector->detectorDiameter();
-    const double omega = DetectorPeakResponse::fractionalSolidAngle( det_diam,
-                                    closest + m_detector->detectorSetback() );
-
-    const std::vector<double> &energies = cascade_block->partner_energies;
-    const std::vector<double> &feps = cascade_block->partner_fep_int;
-    const std::vector<double> &tots = cascade_block->partner_tot_int;
-    const auto find_idx = [&energies]( const double energy ) -> int {
-      return CascadeSummingCalc::nearestEnergyIndex( energies, energy );
-    };
-    const std::function<double(double)> fep_f = [&]( double energy ) -> double {
-      const int j = find_idx(energy);
-      return (j >= 0) ? omega * feps[j] : 0.0;
-    };
-    const std::function<double(double)> tot_f = [&]( double energy ) -> double {
-      const int j = find_idx(energy);
-      return (j >= 0) ? omega * tots[j] : 0.0;
-    };
-
-    bool active = false;
-    try
-    {
-      const std::vector<ceelo::AnalyticPeakResult> est
-                = m_cascadeCalc->evaluate<double>( src, src_age, fep_f, tot_f );
-      for( const ceelo::AnalyticPeakResult &r : est )
-        active = (active || (r.found && (std::fabs(1.0 - r.c_net) >= 1.0E-4)));
-    }catch( std::exception & )
-    {
-      active = true;  //be safe: apply the correction if the estimate failed
-    }
-
+    const bool active = cascadeActiveForNuclide( src, src_age );
     cascade_nuc_active[src] = active;
     return active;
   };//cascade_active_for_nuclide

@@ -30,6 +30,8 @@
 #include <cmath>
 #include <ctime>
 #include <mutex>
+#include <chrono>
+#include <future>
 #include <limits>
 #include <memory>
 #include <string>
@@ -37,6 +39,7 @@
 #include <sstream>
 #include <cassert>
 #include <utility>
+#include <numeric>
 #include <algorithm>
 #include <stdexcept>
 #include <functional>
@@ -396,11 +399,13 @@ struct SceneModel
       // The piece's region: that of the innermost solid its middle is in, from the spans.
       const double tm = 0.5*(a + b);
       int m = -1;
+      size_t region = 0;
       for( size_t k = 0; k < ns; ++k )
       {
         if( (tm >= in0[k]) && (tm <= in1[k]) )
         {
           m = region_mat[k];
+          region = k;
           break;
         }
       }
@@ -413,7 +418,34 @@ struct SceneModel
         out.back().len = b - out.back().a;
       }else
       {
-        out.push_back( Segment{ a, b, m, generic ? mats[m]->generic_t : (b - a) } );
+        double len = (b - a);
+        if( generic )
+        {
+          // A generic layer has no extent: a whole crossing sees its full AD whatever its angle, as the
+          //  fit's own transmission does.  A piece that starts (or stops) inside the layer - the leg from
+          //  a scatter point in it - is the thin shell's own geometric path instead (the layer is a
+          //  shell of density kGenericDensity): counting the whole AD there attenuated every scattered
+          //  photon by the full layer once more.  The crossing is the line's span through this region:
+          //  out to the inner solid's surface when the line meets it, else the region's whole chord.
+          const double g = mats[m]->generic_t;
+          double c0 = in0[region], c1 = in1[region];
+          if( (region > 0) && (in1[region-1] > in0[region-1]) )
+          {
+            if( tm < in0[region-1] )
+              c1 = in0[region-1];
+            else if( tm > in1[region-1] )
+              c0 = in1[region-1];
+          }else if( (region > 0) && (a < 1.0E-12) && shapes[region-1].inside( x - 1.0E-9*u ) )
+          {
+            // The ray starts ON the inner solid's surface, leaving it (a source layer's surface node
+            //  under a generic layer): #Shape::intersect calls that solid a miss (it lies behind), but
+            //  the piece is the whole crossing.
+            c0 = 0.0;
+          }
+          const bool partial = ((a > (c0 + 1.0E-12)) || (b < (c1 - 1.0E-12)));
+          len = partial ? (b - a) : g;
+        }//if( generic )
+        out.push_back( Segment{ a, b, m, len } );
       }
     }
   }//segments(...)
@@ -1702,6 +1734,18 @@ void build_model( const Scene &scene, const Detector &det, const vector<double> 
       case GeometryType::NumGeometryType:
         throw runtime_error( "CascadeScatterModel: invalid geometry" );
     }
+    // Generic layers innermost (no material layer inside them) are a ball, whatever the geometry: a
+    //  ray from the centre then crosses the same AD in every direction, as it does through a generic
+    //  layer further out (it still nests, the next solid being at least that big).
+    bool generic_core = true;
+    for( size_t j = 0; j <= i; ++j )
+      generic_core = (generic_core && !scene.layers[j].material);
+    if( generic_core && (s.kind != Shape::Sphere) )
+    {
+      s.kind = Shape::Sphere;
+      s.d[0] = outer[0];
+      s.d[1] = s.d[2] = 0.0;
+    }
     int mat = -1;
     if( mm && (mm->rho > 1.0E-9) )
     {
@@ -1871,6 +1915,15 @@ bool Correction::layerRatios( const size_t layer, const double position[3], vect
   out.assign( m_partner_energies.size(), 1.0 );
   return false;
 }//layerRatios(...)
+
+
+const Correction::Field *Correction::layerField( const size_t layer ) const
+{
+  for( const pair<size_t,Field> &lf : m_fields )
+    if( lf.first == layer )
+      return &lf.second;
+  return nullptr;
+}
 
 
 vector<std::array<double,3>> Correction::layerNodePositions( const size_t layer ) const
@@ -2259,6 +2312,47 @@ double field_volume_element( const Correction::Field &f, const double u[3] )
 }//field_volume_element(...)
 
 
+/** Whether the scene's centre point sits in a solid sphere with a single layer of mass, on the detector
+ axis in front of it (Options::production_for_single_sphere).  Layers under 1% of the stack's areal
+ density (a little air) do not count, but the massive layer must be the first with any extent: a
+ hollow shell keeps the model (its RMS ties production's, and production's worst row is worse). */
+static bool single_sphere_centre( const Scene &scene )
+{
+  // Without its scatter table production's total is the uncollided T alone: the model's R stands.
+  if( !scene.production_scatter_table
+     || (scene.geometry != GammaInteractionCalc::GeometryType::Spherical) || scene.production_fan_transmission
+     || (scene.source_offset[0] != 0.0) || (scene.source_offset[1] != 0.0) )
+    return false;
+
+  vector<double> ads;
+  for( const Layer &l : scene.layers )
+  {
+    const double ad = l.material ? (static_cast<double>( l.material->density ) * l.thickness[0])
+                                 : l.generic_ad;
+    ads.push_back( std::max( 0.0, ad ) );
+  }
+  const double total = std::accumulate( begin(ads), end(ads), 0.0 );
+  if( !(total > 0.0) )
+    return false;
+
+  size_t num_massive = 0;
+  bool extent_inside = false;   //a layer with extent before the massive one: a cavity
+  for( size_t i = 0; i < ads.size(); ++i )
+  {
+    if( ads[i] >= 0.01*total )
+    {
+      if( extent_inside )
+        return false;
+      ++num_massive;
+    }else if( !num_massive && scene.layers[i].material && (scene.layers[i].thickness[0] > 0.0) )
+    {
+      extent_inside = true;
+    }
+  }
+  return (num_massive == 1);
+}//single_sphere_centre(...)
+
+
 shared_ptr<const Correction> compute( const Scene &scene, const Detector &detector,
                                       const vector<double> &partner_energies,
                                       const string &data_directory, const Options &options )
@@ -2270,6 +2364,15 @@ shared_ptr<const Correction> compute( const Scene &scene, const Detector &detect
   answer->m_partner_energies = partner_energies;
   if( scene.centre_point )
     answer->m_centre_ratio.assign( partner_energies.size(), 1.0 );
+
+  // A centre point that keeps production's total, and no source layer: nothing to compute.
+  const bool centre_node = scene.centre_point
+                           && !(options.production_for_single_sphere && single_sphere_centre( scene ));
+  if( !centre_node && scene.source_layers.empty() )
+  {
+    answer->m_cpu_seconds = cpu_now() - cpu_start;
+    return answer;
+  }
 
   // Build the material list first, for the grid's K edges.
   vector<shared_ptr<const MatModel>> mats;
@@ -2315,7 +2418,7 @@ shared_ptr<const Correction> compute( const Scene &scene, const Detector &detect
     return (frac > 0.0) ? (1.0/frac) : d2;
   };
 
-  if( scene.centre_point )
+  if( centre_node )
     nodes.push_back( NodeRef{ V3( 0.0, 0.0, 0.0 ), -1, 0, scene.production_fan_transmission,
                               scene.point_ray_depth/PhysicalUnits::cm } );
 
@@ -2902,8 +3005,25 @@ shared_ptr<const Correction> computeCached( const Scene &scene, const Detector &
                                             const vector<double> &partner_energies,
                                             const string &data_directory, const Options &options )
 {
+  // An entry is in the cache from when its compute starts, so a second caller for the same scene (the
+  //  Activity/Shielding tool's chart and a fit, on different threads) waits for that compute, rather
+  //  than doing it again.  Except where SpecUtilsAsync::ThreadPool runs its jobs on Wt's io threads -
+  //  the threads those callers are on: callers waiting there could leave the compute none to run its
+  //  jobs on, so a caller then computes for itself, and only a finished answer is shared.
+#if( defined(ThreadPool_USING_WT) )
+  const bool wait_for_compute_in_flight = false;
+#else
+  const bool wait_for_compute_in_flight = true;
+#endif
+  struct Entry
+  {
+    string key;
+    std::shared_future<shared_ptr<const Correction>> answer;
+    size_t id;  //which compute made it
+  };
   static std::mutex s_mutex;
-  static list<pair<string,shared_ptr<const Correction>>> s_lru;
+  static list<Entry> s_lru;
+  static size_t s_next_id = 0;
   const size_t max_entries = 16;
 
   ostringstream key;
@@ -2938,28 +3058,65 @@ shared_ptr<const Correction> computeCached( const Scene &scene, const Detector &
   for( const double e : partner_energies )
     key << e << ",";
   key << "|" << options.polar_nodes << "," << options.azimuth_nodes << "," << options.cone_rays << "," << options.depth_points << ","
-      << options.depth_step_mfp << "," << options.use_symmetry << "," << options.fit_samples << "|" << data_directory;
+      << options.depth_step_mfp << "," << options.use_symmetry << "," << options.fit_samples << ","
+      << options.production_for_single_sphere << "|" << data_directory;
   const string k = key.str();
 
+  std::promise<shared_ptr<const Correction>> promise;
+  std::shared_future<shared_ptr<const Correction>> cached;
+  size_t id = 0;
   {
     std::lock_guard<std::mutex> lock( s_mutex );
     for( auto it = s_lru.begin(); it != s_lru.end(); ++it )
     {
-      if( it->first == k )
+      if( it->key == k )
       {
         s_lru.splice( s_lru.begin(), s_lru, it );
-        return s_lru.front().second;
+        cached = s_lru.front().answer;
+        break;
       }
+    }
+
+    if( !cached.valid() )
+    {
+      id = s_next_id++;
+      s_lru.push_front( Entry{ k, promise.get_future().share(), id } );
+      if( s_lru.size() > max_entries )
+        s_lru.pop_back();
     }
   }
 
-  const shared_ptr<const Correction> answer = compute( scene, detector, partner_energies, data_directory, options );
+  // Computed already, or being computed by another caller; a compute that failed fails for its
+  //  waiters too.
+  if( cached.valid() )
+  {
+    if( wait_for_compute_in_flight
+        || (cached.wait_for( std::chrono::seconds(0) ) == std::future_status::ready) )
+      return cached.get();
+    return compute( scene, detector, partner_energies, data_directory, options );
+  }
 
-  std::lock_guard<std::mutex> lock( s_mutex );
-  s_lru.emplace_front( k, answer );
-  if( s_lru.size() > max_entries )
-    s_lru.pop_back();
-  return answer;
+  try
+  {
+    const shared_ptr<const Correction> answer = compute( scene, detector, partner_energies, data_directory, options );
+    promise.set_value( answer );
+    return answer;
+  }catch( ... )
+  {
+    promise.set_exception( std::current_exception() );
+
+    // Not cached: a later call computes again.
+    std::lock_guard<std::mutex> lock( s_mutex );
+    for( auto it = s_lru.begin(); it != s_lru.end(); ++it )
+    {
+      if( it->id == id )
+      {
+        s_lru.erase( it );
+        break;
+      }
+    }
+    throw;
+  }//try / catch
 }//computeCached(...)
 
 

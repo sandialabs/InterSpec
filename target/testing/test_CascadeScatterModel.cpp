@@ -493,11 +493,31 @@ BOOST_AUTO_TEST_CASE( PointPartnerTotalsVsMonteCarlo )
     const double production = t.t_central + t.a_production;
     const double model = production * corr->centreRatios().front();
 
-    // The held ratio IS the model over production's own total, at the point it was computed for.
-    BOOST_CHECK_CLOSE_FRACTION( model, t.t_fan + t.a_model, 1.0E-9 );
+    // The held ratio IS the model over production's own total, at the point it was computed for -
+    //  except in a solid single-material sphere, which keeps production's total
+    //  (Options::production_for_single_sphere).
+    if( (r.mode == "point") || ((r.mode == "shell") && (r.cas == "rin0.0")) )
+      BOOST_CHECK_CLOSE_FRACTION( model, production, 1.0E-12 );
+    else
+      BOOST_CHECK_CLOSE_FRACTION( model, t.t_fan + t.a_model, 1.0E-9 );
 
     groups[r.mode].model.push_back( model/r.ratio - 1.0 );
     groups[r.mode].production.push_back( production/r.ratio - 1.0 );
+
+    // The model's own answer where production_for_single_sphere sets it aside, so its accuracy in
+    //  a single sphere stays gated (it gives R for a sphere inside a stack, for a hollow sphere, and
+    //  a slightly different single sphere is only one material layer away).
+    if( (r.mode == "point") || (r.mode == "shell") )
+    {
+      CSM::Options model_itself;
+      model_itself.production_for_single_sphere = false;
+      const shared_ptr<const CSM::Correction> own = CSM::compute( scene, det, { r.energy }, g_data_dir, model_itself );
+      BOOST_REQUIRE( own && own->hasCentre() );
+      const double own_model = production * own->centreRatios().front();
+      BOOST_CHECK_CLOSE_FRACTION( own_model, t.t_fan + t.a_model, 1.0E-9 );
+      groups[r.mode + " (model)"].model.push_back( own_model/r.ratio - 1.0 );
+      groups[r.mode + " (model)"].production.push_back( production/r.ratio - 1.0 );
+    }//if( a point or shell row )
   }//for( MC rows )
 
   // 2026-12-16, with the near-field gain and the stack mix, model vs production
@@ -511,9 +531,14 @@ BOOST_AUTO_TEST_CASE( PointPartnerTotalsVsMonteCarlo )
   //  Before 2026-12-16 the intrinsic total was the MC's 10 cm bare total over the solid angle there,
   //  which counted rim clipping again on top of the model's cylinder and weighted the (lower-energy)
   //  scatter ~25% up against the uncollided: every group read 1.5-2.5 points higher.
+  //  2026-12-19: a point in a solid single-material sphere now keeps production's partner total
+  //  (Options::production_for_single_sphere), so the point group scores production's 5.0% (-3.3%),
+  //  and the shell group's solid spheres (rin0.0) do too: shell 4.95% (max 9.8%), was 5.24 (11.9%).
   //                         RMS gate  max gate  model must beat production
   check_group( "point",  groups["point"],  0.068, 0.18,  false );
   check_group( "shell",  groups["shell"],  0.058, 0.13,  false );
+  check_group( "point (model)", groups["point (model)"], 0.068, 0.18, false );
+  check_group( "shell (model)", groups["shell (model)"], 0.058, 0.13, false );
   check_group( "geom",   groups["geom"],   0.071, 0.112, true );
   check_group( "layers", groups["layers"], 0.043, 0.095, true );
 }//BOOST_AUTO_TEST_CASE( PointPartnerTotalsVsMonteCarlo )
@@ -572,6 +597,54 @@ BOOST_AUTO_TEST_CASE( VolumePartnerTotalsVsMonteCarlo )
 }//BOOST_AUTO_TEST_CASE( VolumePartnerTotalsVsMonteCarlo )
 
 
+/** A generic (AN, AD) layer is a thin shell of the element at CascadeScatterModel's generic density:
+ its R must be that of the same element compressed to that density.  (Before 2026-12-19 every piece of
+ a ray inside a generic layer saw its whole AD, so a photon scattered in it was attenuated by the full
+ layer again on its way out: R read 5-15% low at 8 g/cm2 and up to 70% low at 60 g/cm2.)  Checked
+ behind a thin Pb layer, so the scene is a stack and the model, not production, gives R. */
+BOOST_AUTO_TEST_CASE( GenericLayerMatchesCompressedElement )
+{
+  set_data_dir();
+  const CSM::Detector &det = detector();
+  struct Case { const char *element; int z; double ad, energy; };
+  for( const Case &c : { Case{ "Fe", 26, 8.0, 662.0 }, Case{ "Fe", 26, 25.0, 344.0 },
+                         Case{ "Pb", 82, 25.0, 1332.0 }, Case{ "Al", 13, 25.0, 662.0 } } )
+  {
+    CSM::Scene generic, dense;
+    for( CSM::Scene *s : { &generic, &dense } )
+    {
+      s->geometry = GeometryType::Spherical;
+      s->layers.push_back( layer( mat( "Pb" ), 0.05 ) );
+    }
+    CSM::Layer g;
+    g.generic_an = c.z;
+    g.generic_ad = c.ad * PhysicalUnits::g / PhysicalUnits::cm2;
+    generic.layers.push_back( g );
+
+    auto compressed = make_shared<Material>( *mat( c.element ) );
+    compressed->density = 1000.0 * PhysicalUnits::g / PhysicalUnits::cm3;   //kGenericDensity
+    dense.layers.push_back( layer( compressed, c.ad/1000.0 ) );
+
+    for( CSM::Scene *s : { &generic, &dense } )
+    {
+      s->centre_point = true;
+      finish_scene( *s, 10.0 );
+    }
+    // finish_scene's AD-weighted hydrogen fraction skips generic layers; neither has hydrogen.
+    //  The model's own R in both: past ~56 g/cm2 the Pb core falls under 1% of the AD and the scene
+    //  would count as a single sphere, which keeps production's total (R = 1 for both).
+    CSM::Options model_itself;
+    model_itself.production_for_single_sphere = false;
+    const shared_ptr<const CSM::Correction> rg = CSM::compute( generic, det, { c.energy }, g_data_dir, model_itself );
+    const shared_ptr<const CSM::Correction> rd = CSM::compute( dense, det, { c.energy }, g_data_dir, model_itself );
+    BOOST_REQUIRE( rg && rd && rg->hasCentre() && rd->hasCentre() );
+    BOOST_TEST_MESSAGE( c.element << " " << c.ad << " g/cm2 at " << c.energy << " keV: R generic "
+                        << rg->centreRatios().front() << ", compressed element " << rd->centreRatios().front() );
+    BOOST_CHECK_CLOSE_FRACTION( rg->centreRatios().front(), rd->centreRatios().front(), 0.02 );
+  }
+}//BOOST_AUTO_TEST_CASE( GenericLayerMatchesCompressedElement )
+
+
 /** The symmetry reductions are exact: the direction grid and the cone rays are symmetric sets, so a
  point on a symmetry evaluating only the distinct part must reproduce the full evaluation to
  round-off - and cost less. */
@@ -620,6 +693,7 @@ BOOST_AUTO_TEST_CASE( SymmetryReductionsAreExact )
     with.use_symmetry = true;
     without.use_symmetry = false;
     with.multithread = without.multithread = false;
+    with.production_for_single_sphere = without.production_for_single_sphere = false;  //the model itself
 
     double t0 = cpu_seconds();
     const shared_ptr<const CSM::Correction> a = CSM::compute( c.scene, det, partners, g_data_dir, with );
@@ -1050,8 +1124,15 @@ BOOST_AUTO_TEST_CASE( NoMaterialAndLowEnergies )
   fe.geometry = GeometryType::Spherical;
   fe.layers.push_back( layer( mat( "Fe" ), 0.5 ) );
   finish_scene( fe, 10.0 );
-  const shared_ptr<const CSM::Correction> d = CSM::compute( fe, det, { 12.0, 662.0 }, g_data_dir );
+  CSM::Options model_itself;
+  model_itself.production_for_single_sphere = false;
+  const shared_ptr<const CSM::Correction> d = CSM::compute( fe, det, { 12.0, 662.0 }, g_data_dir, model_itself );
   BOOST_REQUIRE( d && (d->centreRatios().size() == 2) );
   BOOST_CHECK_EQUAL( d->centreRatios()[0], 1.0 );
   BOOST_CHECK_NE( d->centreRatios()[1], 1.0 );
+
+  // A solid single-material sphere keeps production's total (Options::production_for_single_sphere).
+  const shared_ptr<const CSM::Correction> e = CSM::compute( fe, det, { 12.0, 662.0 }, g_data_dir );
+  BOOST_REQUIRE( e && (e->centreRatios().size() == 2) );
+  BOOST_CHECK_EQUAL( e->centreRatios()[1], 1.0 );
 }//BOOST_AUTO_TEST_CASE( NoMaterialAndLowEnergies )

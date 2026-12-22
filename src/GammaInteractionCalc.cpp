@@ -2179,6 +2179,13 @@ shared_ptr<const CascadeScatterModel::Correction> ShieldingSourceChi2Fcn::cascad
 }
 
 
+std::string ShieldingSourceChi2Fcn::cascadeScatterError() const
+{
+  std::lock_guard<std::mutex> lock( m_cascadeScatterMutex );
+  return m_cascadeScatterError;
+}
+
+
 double ShieldingSourceChi2Fcn::refreshCascadeScatterCorrection( const std::vector<double> &params )
 {
   const shared_ptr<const CascadeScatterModel::Correction> previous = cascadeScatterCorrection();
@@ -2211,9 +2218,73 @@ void ShieldingSourceChi2Fcn::adoptCascadeScatterCorrection(
 }//adoptCascadeScatterCorrection(...)
 
 
+bool ShieldingSourceChi2Fcn::cascadeActiveForNuclide( const SandiaDecay::Nuclide *src,
+                                                      const double src_age ) const
+{
+  if( !src || !m_cascadeCalc || !m_detector )
+    return false;
+
+  // Upper-bound geometry: closest possible element, no attenuation, on the flat disk the partner
+  //  legs use.  The closest element is the assembly's outer surface nearest the detector face,
+  //  which for anything but an on-axis sphere is not the distance less one dimension.
+  double outer[3] = { 0.0, 0.0, 0.0 };
+  for( const ShieldingSourceFitCalc::ShieldingInfo &sh : m_initial_shieldings )
+  {
+    if( sh.m_isGenericMaterial || !sh.m_material )
+      continue;
+    for( int i = 0; i < 3; ++i )
+      outer[i] += std::max( 0.0, sh.m_dimensions[i] );
+  }
+  // Beside or behind the detector: how near the source comes to the detector's outside.
+  const double clearance = (m_extendedScene && m_volEffResponse)
+              ? detector_enclosure_clearance( m_volEffResponse->descriptor, m_geometry, outer, m_distance,
+                                              m_sourceOffsets[0], m_sourceOffsets[1] )
+              : detector_face_clearance( m_geometry, outer, m_distance, m_sourceOffsets[0], m_sourceOffsets[1] );
+  const double closest = std::max( 0.1*PhysicalUnits::cm, clearance );
+  const double det_diam = m_detector->detectorDiameter();
+  const double omega = DetectorPeakResponse::fractionalSolidAngle( det_diam,
+                                  closest + m_detector->detectorSetback() );
+
+  const std::vector<double> &energies = m_cascadeCalc->allPartnerEnergies();
+  const std::vector<double> &feps = m_cascadeCalc->partnerFepIntrinsic();
+  const std::vector<double> &tots = m_cascadeCalc->partnerTotIntrinsic();
+  const auto find_idx = [&energies]( const double energy ) -> int {
+    return CascadeSummingCalc::nearestEnergyIndex( energies, energy );
+  };
+  const std::function<double(double)> fep_f = [&]( double energy ) -> double {
+    const int j = find_idx(energy);
+    return ((j >= 0) && (static_cast<size_t>(j) < feps.size())) ? omega * feps[j] : 0.0;
+  };
+  const std::function<double(double)> tot_f = [&]( double energy ) -> double {
+    const int j = find_idx(energy);
+    return ((j >= 0) && (static_cast<size_t>(j) < tots.size())) ? omega * tots[j] : 0.0;
+  };
+
+  bool active = false;
+  try
+  {
+    const std::vector<ceelo::AnalyticPeakResult> est
+              = m_cascadeCalc->evaluate<double>( src, src_age, fep_f, tot_f );
+    for( const ceelo::AnalyticPeakResult &r : est )
+      active = (active || (r.found && (std::fabs(1.0 - r.c_net) >= 1.0E-4)));
+  }catch( std::exception & )
+  {
+    active = true;  //be safe: apply the correction if the estimate failed
+  }
+
+  return active;
+}//cascadeActiveForNuclide(...)
+
+
 shared_ptr<const CascadeScatterModel::Correction>
              ShieldingSourceChi2Fcn::computeCascadeScatterCorrection( const vector<double> &params ) const
 {
+  {
+    // Only a failure of this compute is reported; one before it (e.g., at `create()`) is not.
+    std::lock_guard<std::mutex> lock( m_cascadeScatterMutex );
+    m_cascadeScatterError.clear();
+  }
+
   if( !sm_cascade_single_scatter || !m_cascadeCalc || !m_options.correct_for_cascade_summing
      || !m_detector || !m_detector->isValid() || m_detector->isFixedGeometry() )
     return nullptr;
@@ -2265,14 +2336,23 @@ shared_ptr<const CascadeScatterModel::Correction>
       any_mass = (any_mass || ((shield.m_material->density > 0.0) && (layer.thickness[0] > 0.0)));
     }//if( generic ) / else
 
-    // A layer is a source layer when it holds self-attenuating or trace sources, as
-    //  #build_volumetric_calculators makes calculators for.
-    bool is_source = !shield.m_traceSources.empty();
-    for( const auto &el_nucs : shield.m_nuclideFractions_ )
+    // A layer is a source layer when it holds a self-attenuating or trace source that
+    //  #build_volumetric_calculators corrects for cascade summing (#cascadeActiveForNuclide, the
+    //  same sources it makes calculators for): no calculator reads the field of any other.
+    bool is_source = false;
+    if( shield.m_material && !isGenericMaterial( i ) )
     {
-      for( const std::tuple<const SandiaDecay::Nuclide *,double,bool> &nuc : el_nucs.second )
-        is_source = (is_source || (std::get<0>(nuc) != nullptr));
-    }
+      vector<const SandiaDecay::Nuclide *> srcs;
+      for( const ShieldingSourceFitCalc::TraceSourceInfo &p : shield.m_traceSources )
+        srcs.push_back( p.m_nuclide );
+      for( const auto &el_nucs : shield.m_nuclideFractions_ )
+      {
+        for( const std::tuple<const SandiaDecay::Nuclide *,double,bool> &nuc : el_nucs.second )
+          srcs.push_back( std::get<0>(nuc) );
+      }
+      for( size_t j = 0; !is_source && (j < srcs.size()); ++j )
+        is_source = (srcs[j] && cascadeActiveForNuclide( srcs[j], age_imp<double>( srcs[j], params ) ));
+    }//if( a material layer )
     if( is_source )
       scene.source_layers.push_back( i );
 
@@ -2282,9 +2362,15 @@ shared_ptr<const CascadeScatterModel::Correction>
   if( !any_mass )
     return nullptr;
 
+  // The centre point, for a point source that can sum (the point path reads R only when there is
+  //  one: Correction::hasCentre).
   scene.centre_point = false;
-  for( size_t i = 0; i < numNuclides(); ++i )
-    scene.centre_point = (scene.centre_point || !isVolumetricSource( nuclide( static_cast<int>(i) ) ));
+  for( size_t i = 0; !scene.centre_point && (i < numNuclides()); ++i )
+  {
+    const SandiaDecay::Nuclide * const nuc = nuclide( static_cast<int>(i) );
+    scene.centre_point = (nuc && !isVolumetricSource( nuc )
+                          && cascadeActiveForNuclide( nuc, age_imp<double>( nuc, params ) ));
+  }
   if( !scene.centre_point && scene.source_layers.empty() )
     return nullptr;
 
@@ -2325,11 +2411,19 @@ shared_ptr<const CascadeScatterModel::Correction>
 
   try
   {
-    return CascadeScatterModel::computeCached( scene, det, partners, InterSpec::staticDataDirectory() );
+    shared_ptr<const CascadeScatterModel::Correction> answer
+                    = CascadeScatterModel::computeCached( scene, det, partners, InterSpec::staticDataDirectory() );
+    std::lock_guard<std::mutex> lock( m_cascadeScatterMutex );
+    m_cascadeScatterError.clear();
+    return answer;
   }catch( std::exception &e )
   {
-    // Production's own partner totals stand.
+    // Production's own partner totals stand; the fit's warnings say so (#cascadeScatterError).
     cerr << "ShieldingSourceChi2Fcn: single-scatter cascade correction not computed: " << e.what() << endl;
+    std::lock_guard<std::mutex> lock( m_cascadeScatterMutex );
+    m_cascadeScatterError = e.what();
+    if( m_cascadeScatterError.empty() )
+      m_cascadeScatterError = "unknown error";
     return nullptr;
   }
 }//computeCascadeScatterCorrection(...)

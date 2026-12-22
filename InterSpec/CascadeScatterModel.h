@@ -177,6 +177,15 @@ namespace CascadeScatterModel
 
     bool use_symmetry = true;
     bool multithread = true;
+
+    /** A point at the centre of a SOLID sphere with one layer of mass (a material or a generic AN/AD
+     layer; layers under 1% of the AD do not count), on the detector axis in front of it, keeps
+     production's own partner total (R = 1), when production has its scatter table: that is the
+     geometry the GADRAS table is made for, and against the MC it reads better there (point group
+     5.0 vs 6.2% RMS; the shell group's solid spheres too) - the model's multiple scatter is
+     normalised to exact GADRAS, which reads low in thick shields.  Hollow shells, layered spheres,
+     other shapes and volumetric sources keep the model.  The MC rows are all 10 cm from the shield. */
+    bool production_for_single_sphere = true;
   };//struct Options
 
 
@@ -260,6 +269,9 @@ namespace CascadeScatterModel
       std::vector<std::vector<double>> element_ratios;  //[node][partner]: the element path's fit; empty: ratios
       std::vector<std::vector<double>> column_ratios;   //[column point][partner]
     };
+
+    /** The source layer's #Field - the frame of the geometry the correction was computed at - or null. */
+    const Field *layerField( const size_t layer ) const;
 
   private:
     friend std::shared_ptr<const Correction> compute( const Scene &, const Detector &,

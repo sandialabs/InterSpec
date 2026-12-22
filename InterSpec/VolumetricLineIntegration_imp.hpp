@@ -1343,8 +1343,22 @@ std::vector<CascadeFieldT<T>> build_cascade_fields( const std::vector<Distribute
           return std::sqrt( d2 ) > tol;
         };
 
-        bool frames_agree = (scatter_ratios != nullptr) && (csm_nodes.size() == num_nodes);
-        for( int i0 = 0; frames_agree && (i0 < n[0]); ++i0 )
+        // The correction is held over a fit (refreshed at its answer: ShieldingSourceFitCalc::fit_model),
+        //  so while a dimension is fitted the frame moves away from the geometry it was computed at,
+        //  and the nodes are read by index, by their normalised coordinates.  The positions can only
+        //  be compared at that geometry - every create(), and every refresh; elsewhere the grid.
+        //  The geometry is the shells' dims alone (both frames copy them): the column, the nodes and
+        //  the rest are what is checked.
+        const CascadeScatterModel::Correction::Field *held = calc.m_cascadeScatter->layerField( calc.m_materialIndex );
+        bool same_geometry = (held != nullptr)
+            && (std::fabs( held->inner_radius*PhysicalUnits::cm - scalar_of(frame.inner_radius) ) <= tol);
+        for( int i = 0; same_geometry && (i < 3); ++i )
+          same_geometry = (std::fabs( held->outer[i]*PhysicalUnits::cm - scalar_of(frame.outer[i]) ) <= tol);
+
+        bool frames_agree = (scatter_ratios != nullptr) && (csm_nodes.size() == num_nodes) && (held != nullptr)
+                            && (held->geometry == static_cast<int>( frame.geometry ))
+                            && (held->on_axis == frame.on_axis) && (held->periodic1 == periodic1);
+        for( int i0 = 0; frames_agree && same_geometry && (i0 < n[0]); ++i0 )
           for( int i1 = 0; frames_agree && (i1 < n[1]); ++i1 )
             for( int i2 = 0; frames_agree && (i2 < n[2]); ++i2 )
             {
@@ -1359,7 +1373,9 @@ std::vector<CascadeFieldT<T>> build_cascade_fields( const std::vector<Distribute
 
         // The column: same start, same length (its points are then D_k = L (k/(n-1))^2 on both).
         const std::vector<std::array<double,3>> csm_col = calc.m_cascadeScatter->layerColumnPositions( calc.m_materialIndex );
-        if( frames_agree && (n_col > 1) )
+        //  (A fitted dimension floored to a sliver drops the column - #floor_source_extent - so
+        //  away from that geometry the column can come and go; it is only read when present.)
+        if( frames_agree && same_geometry && (n_col > 1) )
         {
           frames_agree = (csm_col.size() == static_cast<size_t>( n_col ))
                          && !far_apart( csm_col.front(), frame.column_p0 );
@@ -1370,14 +1386,27 @@ std::vector<CascadeFieldT<T>> build_cascade_fields( const std::vector<Distribute
               len2 += (csm_col.back()[i] - csm_col.front()[i]) * (csm_col.back()[i] - csm_col.front()[i]);
             frames_agree = (std::fabs( std::sqrt( len2 ) - scalar_of(frame.column_length) ) <= tol);
           }
-        }else if( frames_agree )
+        }else if( frames_agree && same_geometry )
         {
           frames_agree = csm_col.empty();
         }
 
         if( !frames_agree )
+        {
           std::cerr << "build_cascade_fields: CascadeScatterModel's field frame does not match the"
-                       " line path's (layer " << calc.m_materialIndex << ")" << std::endl;
+                       " line path's (layer " << calc.m_materialIndex << "): same geometry " << same_geometry
+                    << ", ratios " << (scatter_ratios != nullptr) << ", nodes " << csm_nodes.size() << " vs " << num_nodes
+                    << ", column " << csm_col.size() << " vs " << n_col;
+          if( held )
+            std::cerr << ", geometry " << held->geometry << " vs " << static_cast<int>( frame.geometry )
+                      << ", on_axis " << held->on_axis << " vs " << frame.on_axis
+                      << ", periodic " << held->periodic1 << " vs " << periodic1
+                      << ", outer (cm) " << held->outer[0] << "," << held->outer[1] << "," << held->outer[2] << " vs "
+                      << scalar_of(frame.outer[0])/PhysicalUnits::cm << "," << scalar_of(frame.outer[1])/PhysicalUnits::cm
+                      << "," << scalar_of(frame.outer[2])/PhysicalUnits::cm
+                      << ", column (cm) " << held->col_length << " vs " << scalar_of(frame.column_length)/PhysicalUnits::cm;
+          std::cerr << std::endl;
+        }
         assert( frames_agree );
       }//if( the model has a field for this layer )
     }//if( calc.m_cascadeScatter )

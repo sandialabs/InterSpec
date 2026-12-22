@@ -114,6 +114,7 @@
 #include "cascade/AnalyticCascade.h"
 #include "InterSpec/CeeLoUtils.h"
 #include "InterSpec/CascadeSummingCalc.h"
+#include "InterSpec/CascadeScatterModel.h"
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/DetectorEfficiency.h"
 #include "InterSpec/DecayDataBaseServer.h"
@@ -3086,6 +3087,163 @@ BOOST_AUTO_TEST_CASE( UncorrectedPeaksAreReported )
   }
   BOOST_REQUIRE_MESSAGE( num_missing > 0, "U238 95.86 keV now has a cascade line - pick another example" );
 }//BOOST_AUTO_TEST_CASE( UncorrectedPeaksAreReported )
+
+
+namespace
+{
+/** The fit input of the truth scene `id` (#build_scene_input, cascade option on). */
+GammaInteractionCalc::ShieldingSourceChi2Fcn::ShieldSourceInput truth_scene_input( const string &id )
+{
+  for( const TruthScene &sc : truth_scenes() )
+  {
+    if( id == sc.id )
+      return build_scene_input( sc, true );
+  }
+  BOOST_FAIL( "No truth scene " << id );
+  return GammaInteractionCalc::ShieldingSourceChi2Fcn::ShieldSourceInput();
+}//truth_scene_input(...)
+
+
+/** Runs the Act/Shield fit of `fcn_pars`, requiring a Final fit. */
+shared_ptr<ShieldingSourceFitCalc::ModelFitResults> run_fit(
+           const pair<shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn>, ShieldingSourceFitCalc::FitParameters> &fcn_pars )
+{
+  auto progress = make_shared<ShieldingSourceFitCalc::ModelFitProgress>();
+  auto results = make_shared<ShieldingSourceFitCalc::ModelFitResults>();
+  bool finished_called = false;
+  ShieldingSourceFitCalc::fit_model( "", fcn_pars.first,
+                                     make_shared<ShieldingSourceFitCalc::FitParameters>( fcn_pars.second ),
+                                     progress, [](){}, results, [&finished_called](){ finished_called = true; } );
+  BOOST_REQUIRE( finished_called );
+  BOOST_REQUIRE( results->successful == ShieldingSourceFitCalc::ModelFitResults::FitStatus::Final );
+  return results;
+}//run_fit(...)
+
+
+/** The fit warning #ScatterModelFailureIsReported looks for, or empty. */
+string scatter_failure_warning( const ShieldingSourceFitCalc::ModelFitResults &results )
+{
+  for( const string &warning : results.warnings )
+  {
+    BOOST_TEST_MESSAGE( "  warning: " << warning );
+    if( warning.find( "shielding-scatter correction to cascade summing could not be computed" ) != string::npos )
+      return warning;
+  }
+  return "";
+}//scatter_failure_warning(...)
+}//namespace
+
+
+/** The single-scatter correction is computed only for what a cascade-corrected calculator reads
+ (ShieldingSourceChi2Fcn::cascadeActiveForNuclide): a source that does not sum - Cs-137 - gets
+ neither a field nor the centre point.  Before 2026-12-20 every trace or self-attenuating source got a
+ field that nothing read (0.1-0.4 s of CPU for water or soil, 3-7 s for uranium, in every create()),
+ and any point source the centre point. */
+BOOST_AUTO_TEST_CASE( ScatterSceneHoldsOnlySummingSources )
+{
+  set_data_dir();
+  using Fcn = GammaInteractionCalc::ShieldingSourceChi2Fcn;
+  BOOST_REQUIRE( Fcn::sm_cascade_single_scatter );
+  const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
+  const SandiaDecay::Nuclide * const cs137 = db->nuclide( "Cs137" );
+  BOOST_REQUIRE( cs137 );
+  BOOST_REQUIRE_NO_THROW( MaterialDB::initialize() );
+  const std::shared_ptr<const MaterialDB> matdb = MaterialDB::instance();
+
+  // Point sources behind 1 cm of iron: Co-60 sums, Cs-137 does not.
+  const shared_ptr<const CascadeScatterModel::Correction> co60_point
+                     = Fcn::create( truth_scene_input( "co60_fe10mm_10" ) ).first->cascadeScatterCorrection();
+  BOOST_REQUIRE( co60_point );
+  BOOST_CHECK( co60_point->hasCentre() );
+  BOOST_CHECK( !Fcn::create( truth_scene_input( "cs137_fe10mm_10" ) ).first->cascadeScatterCorrection() );
+
+  // A Co-60 trace in a soil cylinder, in an iron can holding a Cs-137 trace: only the soil has a field.
+  Fcn::ShieldSourceInput input = truth_scene_input( "co60_trace_5" );
+  BOOST_REQUIRE_EQUAL( input.config.shieldings.size(), 1 );
+
+  ShieldingSourceFitCalc::ShieldingInfo can;
+  can.m_geometry = input.config.geometry;
+  can.m_isGenericMaterial = false;
+  can.m_forFitting = false;
+  can.m_material = material_or_fail( *matdb, "Fe" );
+  can.m_dimensions[0] = can.m_dimensions[1] = 0.3 * PhysicalUnits::cm;
+  can.m_dimensions[2] = 0.0;
+  can.m_fitDimensions[0] = can.m_fitDimensions[1] = can.m_fitDimensions[2] = false;
+  ShieldingSourceFitCalc::TraceSourceInfo trace;
+  trace.m_type = GammaInteractionCalc::TraceActivityType::TotalActivity;
+  trace.m_fitActivity = false;
+  trace.m_nuclide = cs137;
+  trace.m_activity = 1.0 * PhysicalUnits::microCi;
+  trace.m_relaxationDistance = 0.0f;
+  can.m_traceSources.push_back( trace );
+  input.config.shieldings.push_back( can );
+
+  ShieldingSourceFitCalc::SourceFitDef src;
+  src.nuclide = cs137;
+  src.activity = trace.m_activity;
+  src.fitActivity = false;
+  src.age = 5.0 * PhysicalUnits::year;
+  src.fitAge = false;
+  src.ageDefiningNuc = nullptr;
+  src.sourceType = ShieldingSourceFitCalc::ModelSourceType::Trace;
+  input.config.sources.push_back( src );
+
+  const SandiaDecay::Transition *transition = nullptr;
+  int particle_index = -1;
+  BOOST_REQUIRE( find_gamma_transition( cs137, 661.657, transition, particle_index ) );
+  auto peak = make_shared<PeakDef>();
+  peak->setMean( 661.657 );
+  peak->setSigma( 1.0 );
+  peak->setPeakArea( 1.0E4 );
+  peak->setPeakAreaUncert( 100.0 );
+  peak->setNuclearTransition( cs137, transition, particle_index, PeakDef::SourceGammaType::NormalGamma );
+  peak->useForShieldingSourceFit( true );
+  input.foreground_peaks.push_back( peak );
+
+  const pair<shared_ptr<Fcn>, ShieldingSourceFitCalc::FitParameters> fcn_pars = Fcn::create( input );
+  const shared_ptr<const CascadeScatterModel::Correction> corr = fcn_pars.first->cascadeScatterCorrection();
+  BOOST_REQUIRE( corr );
+  BOOST_CHECK_MESSAGE( corr->hasLayer( 0 ), "no field for the soil's Co-60 trace" );
+  BOOST_CHECK_MESSAGE( !corr->hasLayer( 1 ), "a field for the iron's Cs-137 trace, which does not sum" );
+  BOOST_CHECK( !corr->hasCentre() );
+  BOOST_CHECK( fcn_pars.first->cascadeScatterError().empty() );
+}//BOOST_AUTO_TEST_CASE( ScatterSceneHoldsOnlySummingSources )
+
+
+/** A failure of the single-scatter model is one of the fit's warnings, not only a line on stderr:
+ the summing then silently uses production's scatter table alone.  More layers than the model takes
+ (CascadeScatterModel.cpp's kMaxLayers, 24) make it throw. */
+BOOST_AUTO_TEST_CASE( ScatterModelFailureIsReported )
+{
+  set_data_dir();
+  using Fcn = GammaInteractionCalc::ShieldingSourceChi2Fcn;
+  BOOST_REQUIRE( Fcn::sm_cascade_single_scatter );
+
+  // As it is: computed, and no warning.
+  {
+    const pair<shared_ptr<Fcn>, ShieldingSourceFitCalc::FitParameters> fcn_pars
+                                                  = Fcn::create( truth_scene_input( "co60_fe10mm_10" ) );
+    BOOST_REQUIRE( fcn_pars.first->cascadeScatterCorrection() );
+    BOOST_CHECK( fcn_pars.first->cascadeScatterError().empty() );
+    BOOST_CHECK( scatter_failure_warning( *run_fit( fcn_pars ) ).empty() );
+  }
+
+  // The same 1 cm of iron as 30 layers.
+  Fcn::ShieldSourceInput input = truth_scene_input( "co60_fe10mm_10" );
+  BOOST_REQUIRE_EQUAL( input.config.shieldings.size(), 1 );
+  const size_t num_layers = 30;
+  ShieldingSourceFitCalc::ShieldingInfo layer = input.config.shieldings.front();
+  layer.m_dimensions[0] /= num_layers;
+  input.config.shieldings.assign( num_layers, layer );
+
+  const pair<shared_ptr<Fcn>, ShieldingSourceFitCalc::FitParameters> fcn_pars = Fcn::create( input );
+  BOOST_CHECK( !fcn_pars.first->cascadeScatterCorrection() );
+  const string error = fcn_pars.first->cascadeScatterError();
+  BOOST_CHECK_MESSAGE( error.find( "too many layers" ) != string::npos, "error '" << error << "'" );
+
+  const string warning = scatter_failure_warning( *run_fit( fcn_pars ) );
+  BOOST_CHECK_MESSAGE( warning.find( "too many layers" ) != string::npos, "warning '" << warning << "'" );
+}//BOOST_AUTO_TEST_CASE( ScatterModelFailureIsReported )
 
 
 /** Cascade summing from decay data whose level scheme does not balance is flagged once the summing is

@@ -3228,6 +3228,21 @@ static void check_for_fit_warnings( ShieldingSourceFitCalc::ModelFitResults &res
     }
   }//if( cascade summing correction )
 
+  // The single-scatter correction of the cascade partner totals (CascadeScatterModel) failed, so the
+  //  summing correction used the scatter table alone - a few percent off on the partner totals in
+  //  stacks, boxes and cylinders, which is otherwise silent.
+  {
+    string why = chi2Fcn.cascadeScatterError();
+    if( !why.empty() )
+    {
+      for( char &c : why )   //keep the message free of markup characters (see above)
+        c = ((c == '<') || (c == '>') || (c == '&')) ? ' ' : c;
+      results.warnings.push_back( "The shielding-scatter correction to cascade summing could not be"
+        " computed (" + why + "), so cascade summing used the tabulated shielding-scatter estimate,"
+        " which can be a few percent off for layered or non-spherical shielding." );
+    }
+  }
+
   // Cascade summing from decay data that could not be used as is.  A decay whose levels emit more than
   //  they are fed by more than the usual few percent (an intensity or conversion coefficient is off) has
   //  its level scheme kept, rescaled to balance, up to ceelo::cascade_adapter::CascadeOptions::max_branch_feed.

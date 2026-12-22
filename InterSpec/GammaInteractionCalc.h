@@ -2085,9 +2085,23 @@ protected:
   std::shared_ptr<const CascadeScatterModel::Correction> m_cascadeScatter;
   mutable std::mutex m_cascadeScatterMutex;
 
-  /** The single-scatter model's correction for this problem at `params`; null when not in use. */
+  /** Why the latest #computeCascadeScatterCorrection could not compute the correction (the model
+   threw), else empty.  Guarded by #m_cascadeScatterMutex. */
+  mutable std::string m_cascadeScatterError;
+
+  /** The single-scatter model's correction for this problem at `params`; null when not in use.  Its
+   scene holds only what a cascade-corrected calculator reads (#cascadeActiveForNuclide): the source
+   layers of such nuclides, and the centre point for a point source of one.  A failure of the model
+   is noted in #m_cascadeScatterError, and gives null (production's partner totals stand). */
   std::shared_ptr<const CascadeScatterModel::Correction>
                         computeCascadeScatterCorrection( const std::vector<double> &params ) const;
+
+  /** Whether `src`, at `src_age`, can sum at all in this problem: the cascade engine's estimate at
+   the closest the source comes to the detector, unattenuated (an upper bound), moves some peak by
+   1E-4 or more.  True when the estimate fails (apply the correction, to be safe).  Requires
+   #m_cascadeCalc and #m_detector; false without them.  The volumetric calculators are corrected
+   for cascade summing only for such nuclides (#build_volumetric_calculators). */
+  bool cascadeActiveForNuclide( const SandiaDecay::Nuclide *src, const double src_age ) const;
 
   /** The windows ({energy, tolerance} keV, as ceelo::PeakWindow) of the sum peaks whose two lines
    are a decay cascade of a fit nuclide, for their
@@ -2270,6 +2284,10 @@ public:
    fit's by #refreshCascadeScatterCorrection.  Null when not in use (no cascade-summing correction, a
    fixed-geometry DRF, no material, or #sm_cascade_single_scatter off). */
   std::shared_ptr<const CascadeScatterModel::Correction> cascadeScatterCorrection() const;
+
+  /** Why the latest computation of the single-scatter correction failed (in #create, or a refresh),
+   so the partner totals are production's own; empty when it did not fail.  For the fit's warnings. */
+  std::string cascadeScatterError() const;
 
   /** Recomputes the held correction at `params` and adopts it, for the evaluations that follow.
    Returns the largest relative change of any of its ratios: 0 when the correction is not in use,
