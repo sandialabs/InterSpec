@@ -3556,6 +3556,14 @@ Output notes:
           "type": "boolean",
           "description": "Optional, when starting: correct the response to the measured points of the current fit (default true). false leaves it as the geometry alone gives it."
         },
+        "energy_min_keV": {
+          "type": "number",
+          "description": "Optional, when starting: the lowest energy simulated, 10 to 10000 keV. Default the lower of 20 keV and 0.9 times the lowest point's energy."
+        },
+        "energy_max_keV": {
+          "type": "number",
+          "description": "Optional, when starting: the highest energy simulated, 10 to 10000 keV. Default the highest of 3000 keV, 1.25 times the highest point's energy, and 1.1 times the spectra's highest energy. Above 3000 keV only the on-axis energies are simulated, at 1 percent; positions off axis and close in take their shape from 3000 keV."
+        },
         "wait_seconds": {
           "type": "number",
           "description": "Optional: how long this call waits for the run, 0 to 240 seconds; keep it under the time your client gives a tool call. Default 45."

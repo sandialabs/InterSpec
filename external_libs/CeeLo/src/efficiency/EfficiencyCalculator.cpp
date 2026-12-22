@@ -419,6 +419,11 @@ void EfficiencyCalculator::add_collimator(const Material* material, double side_
     geometry_.add_collimator(material, side_thickness, z_start, z_end);
 }
 
+void EfficiencyCalculator::add_aperture_plate(const Material* material, double hole_radius,
+                                              double outer_radius, double z_start, double z_end) {
+    geometry_.add_aperture_plate(material, hole_radius, outer_radius, z_start, z_end);
+}
+
 void EfficiencyCalculator::set_point_source(const Eigen::Vector3d& position) {
     source_type_ = SourceType::Point;
     source_position_ = position;
@@ -5750,11 +5755,11 @@ void EfficiencyCalculator::export_geant4_macro(const std::string& filename,
         write_geant4_macro_cylindrical(
             source_geometry_.cyl_center(), source_geometry_.cyl_radius(),
             source_geometry_.cyl_half_length(),
-            energy_keV, num_events, filename);
+            energy_keV, num_events, filename, source_geometry_.cyl_rotation());
     } else if (source_type_ == SourceType::Rectangular) {
         write_geant4_macro_rectangular(
             source_geometry_.rect_center(), source_geometry_.rect_half_dims(),
-            energy_keV, num_events, filename);
+            energy_keV, num_events, filename, source_geometry_.rect_rotation());
     } else if (source_type_ == SourceType::Spherical) {
         write_geant4_macro_spherical(
             source_geometry_.sphere_center(), source_geometry_.sphere_radius(),

@@ -44,7 +44,7 @@ RELATIVE ACTIVITIES AND MASS FRACTIONS
 {% for nuclide in curve_data.nuclides -%}
 {{ nuclide.name }}:
    Relative Activity: {{ nuclide.rel_activity | scientific(6) }} ± {{ nuclide.rel_activity_uncertainty | scientific(6) }}
-   {% if nuclide.age_was_fit -%}Age: {{ "%.2f" | format(nuclide.age / (365.25 * 24 * 3600)) }} ± {{ "%.2f" | format(nuclide.age_uncertainty / (365.25 * 24 * 3600)) }} years{% endif %}
+   {% if nuclide.age_is_lower_limit -%}Age: {{ nuclide.age_str }} ({{ nuclide.age_note }}){% else if nuclide.age_was_fit -%}Age: {{ "%.2f" | format(nuclide.age / (365.25 * 24 * 3600)) }} ± {{ "%.2f" | format(nuclide.age_uncertainty / (365.25 * 24 * 3600)) }} years{% endif %}
    {% if nuclide.total_mass_fraction -%}Total Mass Fraction: {{ "%.3f" | format(nuclide.total_mass_fraction * 100) }}%{% endif %}
    {% if nuclide.enrichment -%}Enrichment: {{ "%.3f" | format(nuclide.enrichment * 100) }}%{% endif %}
    {% if nuclide.enrichment_minus_2sigma and nuclide.enrichment_plus_2sigma -%}   2σ Enrichment Range: {{ "%.3f" | format(nuclide.enrichment_minus_2sigma * 100) }}%–{{ "%.3f" | format(nuclide.enrichment_plus_2sigma * 100) }}%{% endif %}

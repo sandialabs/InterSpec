@@ -140,7 +140,7 @@ namespace ExportSpecFileCAM
     float half_life_uncert_seconds = -1.0f;
 
     /** Whether the user can usefully vary this nuclide's age (i.e.,
-     `!PeakDef::ageFitNotAllowed(nuclide)`); if false, the GUI shouldn't offer an age input for
+     `!PeakDef::ageSetNotAllowed(nuclide)`); if false, the GUI shouldn't offer an age input for
      this source - but `age_seconds` may still be non-zero (see `age_seconds`).
      */
     bool is_ageable = false;
@@ -196,9 +196,9 @@ namespace ExportSpecFileCAM
           left out, since Genie could never match a peak to them.  Pass `{0,0}` to disable.  Only
           used when `mode == AllLinesAboveThreshold`.
    @param nuclide_ages Optional per-nuclide age overrides (in seconds) to use when computing
-          line yields, honored only for nuclides where `!PeakDef::ageFitNotAllowed(nuclide)`; a
-          nuclide not present in this map (or where `ageFitNotAllowed(nuclide)`) uses
-          `PeakDef::defaultDecayTime(nuclide)`.  Re-call this function (with an updated age here)
+          line yields, honored only for nuclides where `!PeakDef::ageSetNotAllowed(nuclide)`; a
+          nuclide not present in this map uses `PeakDef::defaultDecayTime(nuclide)`, and one where
+          `ageSetNotAllowed(nuclide)` uses `AgeSensitivity::fixed_age(nuclide)`.  Re-call this function (with an updated age here)
           to recompute a source's line yields after the user changes its age in the GUI.
    @param warnings If non-null, human-readable warnings are appended here (e.g., for peaks
           that could not be represented in the library).

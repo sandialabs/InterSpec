@@ -452,7 +452,10 @@ PhotopeakDelegate::EditWidget::EditWidget( const Wt::WModelIndex& index,
           const double energy = floor(100.0*peak->reaction()->gammas[i].energy + 0.5)/100.0;
           const double intensity = peak->reaction()->gammas[i].abundance;
           snprintf( value, sizeof(value), "%.2f keV", energy );
-          snprintf( text, sizeof(text), "%.2f keV I=%.1e", energy, intensity );
+          if( peak->reaction()->gammas[i].yield_known() )
+            snprintf( text, sizeof(text), "%.2f keV I=%.1e", energy, intensity );
+          else
+            snprintf( text, sizeof(text), "%.2f keV I=?", energy );  //the data has no yield
           m_suggestions->addSuggestion( text, value );
         }//for( size_t i = 0; i < peak->xrayElement()->xrays.size(); ++i )        
       }//if( nuclide ) / else if( xray ) / else if( reaction )

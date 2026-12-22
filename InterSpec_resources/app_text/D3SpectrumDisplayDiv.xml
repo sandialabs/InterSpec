@@ -58,4 +58,5 @@
   <message id="d3sdd-legendShowTypes">Show foreground/background</message>
   <message id="d3sdd-legendCompact">Compact legend</message>
   <message id="d3sdd-legendExpand">Show legend details</message>
+  <message id="d3sdd-refLineAmpUnknown">rel. amp. not known</message>
 </messages>

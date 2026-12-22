@@ -2273,6 +2273,29 @@ nlohmann::json executeModifyIsotopicsNuclides(
     result["age_synced"] = synced;
   }
 
+  // An age can only be fit if some nuclide sharing it has a spectrum that changes with age (the same
+  //  rule the Activity/Shielding tool applies); the solver would otherwise turn the fit off itself.
+  for( const RelActCalcAuto::NucInputInfo &nuc_info : curve.nuclides )
+  {
+    const SandiaDecay::Nuclide * const nuc = RelActCalcAuto::nuclide( nuc_info.source );
+    if( !nuc || !nuc_info.fit_age || !PeakDef::ageFitNotAllowed( nuc ) )
+      continue;
+
+    bool group_ageable = false;
+    for( const RelActCalcAuto::NucInputInfo &other : curve.nuclides )
+    {
+      const SandiaDecay::Nuclide * const other_nuc = RelActCalcAuto::nuclide( other.source );
+      group_ageable = (group_ageable || (other_nuc && curve.nucs_of_el_same_age
+                                         && (other_nuc->atomicNumber == nuc->atomicNumber)
+                                         && !PeakDef::ageFitNotAllowed( other_nuc )));
+    }
+
+    if( !group_ageable )
+      throw runtime_error( "Age can not be fit for '" + nuc->symbol + "' - its spectrum does not change"
+                           " meaningfully with age" + string(curve.nucs_of_el_same_age ? ", nor does that of"
+                           " any other nuclide of the element sharing its age." : ".") );
+  }//for( const RelActCalcAuto::NucInputInfo &nuc_info : curve.nuclides )
+
   // Validate constraints after modification
   curve.check_nuclide_constraints();
 

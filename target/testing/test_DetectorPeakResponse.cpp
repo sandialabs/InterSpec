@@ -60,6 +60,7 @@
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/CeeLoUtils.h"
 #include "InterSpec/MaterialDB.h"
+#include "InterSpec/BatchActivity.h"
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/AngleOutxImport.h"
 #include "InterSpec/DetectorEfficiency.h"
@@ -2602,6 +2603,63 @@ BOOST_AUTO_TEST_CASE( test_detector_setback_common_drfs )
   cout << "Found " << drfs_with_setback << " DRFs with setback out of " << drfs.size() << " total" << endl;
   cout << "Detector setback common_drfs.tsv test passed" << endl;
 }//test_detector_setback_common_drfs
+
+
+// A CSV/TSV file holding a single DRF can be selected by the DRF's name or its description (the
+//  name used to have to equal both, so naming the DRF always failed).
+BOOST_AUTO_TEST_CASE( test_init_drf_from_name_single_csv_drf )
+{
+  BOOST_REQUIRE_MESSAGE( !g_data_dir.empty(), "Data directory not set (use --datadir=...)" );
+  const string drfs_file = SpecUtils::append_path( g_data_dir, "common_drfs.tsv" );
+  BOOST_REQUIRE( SpecUtils::is_file( drfs_file ) );
+
+  // The comment and header lines, plus one DRF.
+  const string wanted_prefix = "ORTEC Detective_LANL_025cm\t";
+  string single_drf;
+  {
+    ifstream input( drfs_file.c_str(), ios::binary );
+    BOOST_REQUIRE( input.is_open() );
+    string line;
+    while( SpecUtils::safe_get_line( input, line ) )
+    {
+      if( line.empty() || (line[0] == '#') || (line.find_first_not_of( "\t\r" ) == string::npos)
+          || SpecUtils::starts_with( line, wanted_prefix.c_str() ) )
+        single_drf += line + "\n";
+    }
+  }
+
+  const string tmp_file = SpecUtils::temp_file_name( "InterSpec_single_drf", SpecUtils::temp_dir() ) + ".tsv";
+  {
+    ofstream output( tmp_file.c_str(), ios::binary );
+    output << single_drf;
+  }
+
+  vector<shared_ptr<DetectorPeakResponse>> drfs;
+  {
+    ifstream input( tmp_file.c_str(), ios::binary );
+    vector<string> credits;
+    DetectorPeakResponse::parseMultipleRelEffDrfCsv( input, credits, drfs );
+  }
+  BOOST_REQUIRE_EQUAL( drfs.size(), 1 );
+  BOOST_REQUIRE( drfs[0] );
+  const string name = drfs[0]->name(), description = drfs[0]->description();
+  BOOST_REQUIRE_MESSAGE( name != description, "the test needs a DRF whose name and description differ" );
+
+  shared_ptr<DetectorPeakResponse> by_name;
+  BOOST_CHECK_NO_THROW( by_name = BatchActivity::init_drf_from_name( tmp_file, name ) );
+  BOOST_CHECK( by_name && (by_name->name() == name) );
+
+  if( !description.empty() )
+  {
+    shared_ptr<DetectorPeakResponse> by_description;
+    BOOST_CHECK_NO_THROW( by_description = BatchActivity::init_drf_from_name( tmp_file, description ) );
+    BOOST_CHECK( by_description && (by_description->name() == name) );
+  }
+
+  BOOST_CHECK_THROW( BatchActivity::init_drf_from_name( tmp_file, "not the DRF's name" ), std::exception );
+
+  SpecUtils::remove_file( tmp_file );
+}//test_init_drf_from_name_single_csv_drf
 
 
 BOOST_AUTO_TEST_CASE( test_detector_setback_gadras )

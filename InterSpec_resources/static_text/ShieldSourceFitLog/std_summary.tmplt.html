@@ -372,9 +372,9 @@
 ## for src in file.Sources
       <tr>
       <td> {{ src.Nuclide }} </td>
-      <td> {{ src.Age }} </td>
+      <td> {% if src.AgeIsLowerLimit %}<span title="{{ src.AgeNote }}">{{ src.AgeDisplay }}</span>{% else %}{{ src.Age }}{% endif %} </td>
       {% if file.AnySourceAgeFit %}
-        <td> {% if src.AgeIsFit %} {{ src.AgeUncert }} {% endif %}  </td>
+        <td> {% if src.AgeIsFit and not src.AgeIsLowerLimit %} {{ src.AgeUncert }} {% endif %}  </td>
         <td> {{ src.AgeIsFit }} </td>
       {% endif %}
       <td> {{ src.Activity }} </td>

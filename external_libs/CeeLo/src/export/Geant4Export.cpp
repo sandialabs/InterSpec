@@ -31,6 +31,8 @@
 #include <Eigen/Core>
 #include <Eigen/Geometry>
 
+#include <algorithm>
+#include <cmath>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
@@ -207,6 +209,25 @@ std::string fmt(double v, int prec = 6) {
     return oss.str();
 }
 
+// Orientation of a cylinder or box source (detector -> source-local, so a local
+//  point maps to the world as c + R^T * local).  Spheres are rotation-invariant
+//  and points have none, so both report identity.
+Eigen::Matrix3d source_rotation(const SourceGeometry& sg) {
+    if (sg.shape() == SourceGeometry::Shape::Cylindrical) return sg.cyl_rotation();
+    if (sg.shape() == SourceGeometry::Shape::Rectangular) return sg.rect_rotation();
+    return Eigen::Matrix3d::Identity();
+}
+
+// The GPS sampling frame for a rotated volume source: rot1/rot2 are the
+//  source-local x and y axes in world coordinates (rows of R).  Nothing is
+//  written for an unrotated source, so those macros are unchanged.
+void write_gps_rotation(std::ostream& out, const Eigen::Matrix3d& rotation) {
+    if (rotation.isIdentity(1e-12)) return;
+    const Eigen::Vector3d x = rotation.row(0).transpose(), y = rotation.row(1).transpose();
+    out << "/gps/pos/rot1 " << fmt(x.x(), 9) << " " << fmt(x.y(), 9) << " " << fmt(x.z(), 9) << "\n"
+        << "/gps/pos/rot2 " << fmt(y.x(), 9) << " " << fmt(y.y(), 9) << " " << fmt(y.z(), 9) << "\n";
+}
+
 // ---------------------------------------------------------------------------
 // GDML generation
 // ---------------------------------------------------------------------------
@@ -362,6 +383,9 @@ void write_gdml(const Geometry& geom, const std::string& filename,
     for (const auto& att : geom.attenuators()) {
         all_mats.push_back(att.material);
     }
+    for (const AperturePlateConfig& plate : geom.aperture_plates()) {
+        all_mats.push_back(plate.material);
+    }
 
     // Source geometry materials.
     bool has_source_geom = source_geom && source_geom->has_source_effects()
@@ -420,6 +444,43 @@ void write_gdml(const Geometry& geom, const std::string& filename,
             double src_z_max = src_center.z() + src_extent;
             if (src_z_min < z_min_geom) z_min_geom = src_z_min;
             if (src_z_max > z_max_geom) z_max_geom = src_z_max;
+        }
+    }
+
+    // Aperture plates are placed straight in the world, so an extended source must not
+    //  reach into one (GEANT4 would see overlapping volumes).  A coaxial cylinder uses
+    //  its exact extent; a rotated one, and other shapes, their bounding sphere (a
+    //  tilted cylinder reaches up to hypot(radius, half-length) in any direction).  A
+    //  source wholly inside a plate's hole is fine.
+    if (has_source_geom && !geom.aperture_plates().empty()) {
+        using SShape = SourceGeometry::Shape;
+        double z_lo = z_min_geom, z_hi = z_max_geom, reach_r = outer_r;
+        if (source_geom->shape() == SShape::Cylindrical) {
+            double rr = source_geom->cyl_radius(), hz = source_geom->cyl_half_length();
+            for (const auto& layer : source_geom->shields()) {
+                rr += layer.tx;
+                hz += layer.tz;
+            }
+            if (!source_geom->cyl_rotation().isIdentity(1e-12))
+                hz = rr = std::hypot(hz, rr);
+            const Eigen::Vector3d& c = source_geom->cyl_center();
+            z_lo = c.z() - hz;
+            z_hi = c.z() + hz;
+            reach_r = std::hypot(c.x(), c.y()) + rr;
+        } else if (source_geom->shape() != SShape::Marinelli) {
+            Eigen::Vector3d c = Eigen::Vector3d::Zero();
+            if (source_geom->shape() == SShape::Point) c = source_geom->point_position();
+            else if (source_geom->shape() == SShape::Rectangular) c = source_geom->rect_center();
+            else if (source_geom->shape() == SShape::Sphere) c = source_geom->sphere_center();
+            const double ext = source_geom->outermost_extent_radius();
+            z_lo = c.z() - ext;
+            z_hi = c.z() + ext;
+            reach_r = std::hypot(c.x(), c.y()) + ext;
+        }
+        for (const AperturePlateConfig& plate : geom.aperture_plates()) {
+            const bool z_overlap = (z_lo < plate.z_end) && (z_hi > plate.z_start);
+            if (z_overlap && reach_r > plate.hole_radius)
+                throw std::runtime_error("write_gdml: the source volume overlaps an aperture plate");
         }
     }
 
@@ -585,8 +646,16 @@ void write_gdml(const Geometry& geom, const std::string& filename,
         }
     }
 
-    out << "    <rotation name=\"identity\" x=\"0\" y=\"0\" z=\"0\" unit=\"deg\"/>\n"
-        << "  </define>\n\n";
+    out << "    <rotation name=\"identity\" x=\"0\" y=\"0\" z=\"0\" unit=\"deg\"/>\n";
+    // A rotated cylinder/box source.  The GDML reader builds Rz*Ry*Rx from these
+    //  angles and places the daughter with its INVERSE, so R = Rz*Ry*Rx gives the
+    //  daughter the active rotation R^T that maps source-local to world.
+    if (has_source_geom && !source_rotation(*source_geom).isIdentity(1e-12)) {
+        const Eigen::Vector3d zyx = source_rotation(*source_geom).eulerAngles(2, 1, 0);
+        out << "    <rotation name=\"SrcRotation\" x=\"" << fmt(zyx[2], 12) << "\" y=\""
+            << fmt(zyx[1], 12) << "\" z=\"" << fmt(zyx[0], 12) << "\" unit=\"rad\"/>\n";
+    }
+    out << "  </define>\n\n";
 
     // -----------------------------------------------------------------------
     // <materials>
@@ -863,6 +932,16 @@ void write_gdml(const Geometry& geom, const std::string& filename,
         }
     }
 
+    // Aperture plates: a tube (rmin = hole, 0 for a solid disk), free-standing in the world.
+    for (size_t i = 0; i < geom.aperture_plates().size(); ++i) {
+        const AperturePlateConfig& plate = geom.aperture_plates()[i];
+        out << "    <tube name=\"PlateSolid" << i << "\""
+            << " rmin=\"" << fmt(plate.hole_radius) << "\""
+            << " rmax=\"" << fmt(plate.outer_radius) << "\""
+            << " z=\"" << fmt(plate.z_end - plate.z_start) << "\""
+            << " startphi=\"0\" deltaphi=\"6.28318530717958623\" aunit=\"rad\" lunit=\"cm\"/>\n";
+    }
+
     // Source region solids.  One nested chain per concentric shape: every
     //  volume is a FULL solid at its own outer boundary and the next one in is
     //  its daughter, which displaces its material exactly.  No hollow shells,
@@ -1076,6 +1155,15 @@ void write_gdml(const Geometry& geom, const std::string& filename,
             << "    </volume>\n\n";
     }
 
+    // Aperture plate logical volumes.
+    for (size_t i = 0; i < geom.aperture_plates().size(); ++i) {
+        const Material* m = geom.aperture_plates()[i].material;
+        out << "    <volume name=\"PlateLV" << i << "\">\n"
+            << "      <materialref ref=\"" << (m ? sanitize_name(m->name()) : std::string("Air")) << "\"/>\n"
+            << "      <solidref ref=\"PlateSolid" << i << "\"/>\n"
+            << "    </volume>\n\n";
+    }
+
     // Source geometry logical volumes.  For a concentric source these form one
     //  NESTED chain: each volume carries the next one in as a daughter, placed
     //  at the origin of its mother (every member shares the source centre).
@@ -1157,6 +1245,16 @@ void write_gdml(const Geometry& geom, const std::string& filename,
             << "      </physvol>\n";
     }
 
+    // Aperture plate physical volumes (world z = crystal-frame z).
+    for (size_t i = 0; i < geom.aperture_plates().size(); ++i) {
+        const AperturePlateConfig& plate = geom.aperture_plates()[i];
+        out << "\n      <physvol name=\"PlatePV" << i << "\">\n"
+            << "        <volumeref ref=\"PlateLV" << i << "\"/>\n"
+            << "        <position x=\"0\" y=\"0\" z=\"" << fmt(0.5 * (plate.z_start + plate.z_end))
+            << "\" unit=\"cm\"/>\n"
+            << "      </physvol>\n";
+    }
+
     // Source geometry physical volumes.
     if (has_source_geom) {
         using SShape = SourceGeometry::Shape;
@@ -1235,8 +1333,12 @@ void write_gdml(const Geometry& geom, const std::string& filename,
                     << "        <position x=\"" << fmt(src_center.x()) << "\""
                     << " y=\"" << fmt(src_center.y()) << "\""
                     << " z=\"" << fmt(src_center.z()) << "\""
-                    << " unit=\"cm\"/>\n"
-                    << "      </physvol>\n";
+                    << " unit=\"cm\"/>\n";
+                // Rotating the outermost member rotates the whole chain: the
+                //  shields and cores are defined in the source-local frame.
+                if (!source_rotation(*source_geom).isIdentity(1e-12))
+                    out << "        <rotationref ref=\"SrcRotation\"/>\n";
+                out << "      </physvol>\n";
             }
         }
     }
@@ -1338,7 +1440,8 @@ void write_geant4_macro_cylindrical(const Eigen::Vector3d& center,
                                      double radius, double half_length,
                                      double energy_keV,
                                      uint64_t num_events,
-                                     const std::string& filename)
+                                     const std::string& filename,
+                                     const Eigen::Matrix3d& rotation)
 {
     std::ofstream out(filename);
     if (!out) {
@@ -1360,8 +1463,9 @@ void write_geant4_macro_cylindrical(const Eigen::Vector3d& center,
         << "/gps/pos/centre " << fmt(center.x(), 6) << " "
                               << fmt(center.y(), 6) << " "
                               << fmt(center.z(), 6) << " cm\n"
-        << "/gps/pos/confine SrcMaterialPV\n"
-        << "/gps/ang/type iso\n"
+        << "/gps/pos/confine SrcMaterialPV\n";
+    write_gps_rotation(out, rotation);
+    out << "/gps/ang/type iso\n"
         << "/gps/ene/type Mono\n"
         << "/gps/ene/mono " << fmt(energy_keV * 1e-3, 6) << " MeV\n\n"
         << "/run/beamOn " << num_events << "\n";
@@ -1373,7 +1477,8 @@ void write_geant4_macro_rectangular(const Eigen::Vector3d& center,
                                      const Eigen::Vector3d& half_dims,
                                      double energy_keV,
                                      uint64_t num_events,
-                                     const std::string& filename)
+                                     const std::string& filename,
+                                     const Eigen::Matrix3d& rotation)
 {
     std::ofstream out(filename);
     if (!out) {
@@ -1398,8 +1503,9 @@ void write_geant4_macro_rectangular(const Eigen::Vector3d& center,
         << "/gps/pos/centre " << fmt(center.x(), 6) << " "
                               << fmt(center.y(), 6) << " "
                               << fmt(center.z(), 6) << " cm\n"
-        << "/gps/pos/confine SrcMaterialPV\n"
-        << "/gps/ang/type iso\n"
+        << "/gps/pos/confine SrcMaterialPV\n";
+    write_gps_rotation(out, rotation);
+    out << "/gps/ang/type iso\n"
         << "/gps/ene/type Mono\n"
         << "/gps/ene/mono " << fmt(energy_keV * 1e-3, 6) << " MeV\n\n"
         << "/run/beamOn " << num_events << "\n";

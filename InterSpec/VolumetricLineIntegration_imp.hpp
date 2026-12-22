@@ -621,6 +621,10 @@ struct CascadeFieldT
   std::vector<double> C_in;
   bool found = false;
 
+  /** For the calculation log only: the total over full-energy efficiency at each node
+   (CascadeEval::tot_to_peak). */
+  std::vector<double> C_tp;
+
   bool empty() const { return C.empty(); }
 
   size_t index( const int i0, const int i1, const int i2 ) const
@@ -638,6 +642,12 @@ struct CascadeFieldT
   T eval_in( const T u[3] ) const
   {
     return interpolate( C_in, u );
+  }
+
+  /** Trilinear #C_tp, as #eval. */
+  T eval_tp( const T u[3] ) const
+  {
+    return interpolate( C_tp, u );
   }
 
   template<typename V>
@@ -994,12 +1004,14 @@ std::vector<CascadeFieldT<T>> build_cascade_fields( const std::vector<Distribute
       f.n[ax] = n[ax];
     f.C.resize( num_nodes );
     f.C_in.resize( num_nodes );
+    f.C_tp.resize( num_nodes );
     for( size_t idx = 0; idx < num_nodes; ++idx )
     {
       record_shell_path_imp( calc, walks[idx] );
       f.C[idx] = calc.cascade_correction_factor( det_factors[idx], 1.0,
                                                  response_legs ? &legs[idx] : nullptr );
       f.C_in[idx] = calc.m_cascade_last.in;
+      f.C_tp[idx] = calc.m_cascade_last.tot_to_peak;
       f.found = (f.found || calc.m_cascade_last.found);
     }
   };
@@ -3329,7 +3341,7 @@ void line_source_integration_imp( const std::vector<DistributedSrcCalcT<T>*> &gr
 
         T line_sum( 0.0 );
         // Cascade log (double only): the same sum without the correction, and with its summing-in part.
-        [[maybe_unused]] double line_sum_uncorr = 0.0, line_sum_in = 0.0;
+        [[maybe_unused]] double line_sum_uncorr = 0.0, line_sum_in = 0.0, line_sum_tp = 0.0;
         for( int pc = 0; pc < num_pieces; ++pc )
         {
           const Piece &piece = pieces[pc];
@@ -3419,7 +3431,7 @@ void line_source_integration_imp( const std::vector<DistributedSrcCalcT<T>*> &gr
 
           // Average of the smooth remainder (prefactor P, radial-profile residual) over y in [y1,1].
           T mean( 0.0 );
-          [[maybe_unused]] double mean_uncorr = 0.0, mean_in = 0.0;
+          [[maybe_unused]] double mean_uncorr = 0.0, mean_in = 0.0, mean_tp = 0.0;
           for( int n = 0; n < n_gl; ++n )
           {
             const T y = y1 + (T(1.0) - y1)*T(gl_x[n]);
@@ -3508,6 +3520,7 @@ void line_source_integration_imp( const std::vector<DistributedSrcCalcT<T>*> &gr
                 {
                   mean_uncorr += gl_w[n] * val;
                   mean_in += gl_w[n] * val * cascade_fields[c].eval_in( u );
+                  mean_tp += gl_w[n] * val * cascade_fields[c].eval_tp( u );
                 }
               }
               val *= cascade_fields[c].eval( u );
@@ -3522,6 +3535,7 @@ void line_source_integration_imp( const std::vector<DistributedSrcCalcT<T>*> &gr
             {
               line_sum_uncorr += pref * mean_uncorr;
               line_sum_in += pref * mean_in;
+              line_sum_tp += pref * mean_tp;
             }
           }
 
@@ -3573,6 +3587,7 @@ void line_source_integration_imp( const std::vector<DistributedSrcCalcT<T>*> &gr
             cl.c[0] += w_line * k_T * line_sum;
             cl.c[1] += w_line * k_T * line_sum_uncorr;
             cl.c[2] += w_line * k_T * line_sum_in;
+            cl.c[3] += w_line * k_T * line_sum_tp;
           }
         }
       }//for( calculators )

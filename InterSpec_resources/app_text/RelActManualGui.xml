@@ -14,6 +14,7 @@
   <message id="mrend-spec-act">Spec. Act.</message>
   <message id="mrend-X(a,n)">Alphas on {1} creating neutrons</message>
   <message id="mrend-X(n,a)">Neutrons on {1} creating alphas</message>
+  <message id="mrend-X(n,p)">Neutrons on {1} creating protons</message>
   <message id="mrend-X(a,p)">Alphas on {1} creating protons</message>
   <message id="mrend-X(n,g)">Slow neutrons on {1} being captured</message>
   <message id="mrend-X(n,n)">Fast neutrons inelastically scattering off {1}</message>

@@ -1357,12 +1357,18 @@ public:
   static double defaultDecayTime( const SandiaDecay::Nuclide *nuc,
                                   std::string *strAnswer = NULL );
   
-  /** Lets not both changing/fitting ages for nuclides like
-  * Cs137 that dont effectively change spectrum over the course of a few days.
-  * Right now it catches simple cases where we shouldnt try to fit for age,
-  * but it definetly misses a number of nuclides probably
+  /** Returns true if the nuclide's age should not be fit, because the relative intensities of its
+   photon lines don't change meaningfully over plausible ages (ex., Cs137, Co60, Pu239).
+   Equivalent to `!AgeSensitivity::age_changes_spectrum(nuc)`.  Such a nuclide may still have its age
+   set by the user; see `ageSetNotAllowed`.  Cached per nuclide, so cheap to call from GUI code.
   */
   static bool ageFitNotAllowed( const SandiaDecay::Nuclide *nuc );
+
+  /** Returns true if no line of the nuclide's decay chain changes in intensity with age (ex., Cs137,
+   Co60), so no age input should be offered; use `AgeSensitivity::fixed_age(nuc)` for the age.
+   Equivalent to `!AgeSensitivity::age_can_be_set(nuc)`; implies `ageFitNotAllowed(nuc)`.
+  */
+  static bool ageSetNotAllowed( const SandiaDecay::Nuclide *nuc );
   
   
   //XXX - Right now findNearestPhotopeak(...) decays the nuclide you pass in

@@ -381,6 +381,20 @@ namespace model_sigma {
     /// amplitude above the ramp tracks the measured decline out to ~4.5a, where the residual is
     /// ~0.8% and the term is nearly off.
     constexpr double transfer_near_gate_a = 5.0;
+
+    /// Grounding k(E) beyond the measured points (ResponseFlag::GroundingExtrapolated) is held at
+    /// its end knot; these grow its model sigma per unit ln E past the lowest / highest point.
+    ///
+    /// MEASURED (2026-12, InterSpec test_CeeLoEnergyGrid MeasuredPoints): 11 detectors' measured
+    /// points, re-grounded on the points at or above 100 keV (predicting the 36 below), or on the
+    /// lower three quarters of their ln-E span (predicting the 66 above), against the full fit's
+    /// own sigma: a least-squares fit of the excess variance gives 0.19 below and 0.37 above.  The
+    /// above is pulled up by two CZT detectors (51-77% RMS); HPGe and NaI sit at 0.03-0.1.  The
+    /// high side is set under its fit so as not to widen HPGe and NaI further for the CZT's sake:
+    /// with 0.30, the predicted points' pull RMS was <= 1.07 on 10 of the 11, and 1.8 on the M400
+    /// CZT, whose own grounded fit is 15% RMS before any extrapolation.
+    constexpr double grounding_extrapolation_low = 0.20;
+    constexpr double grounding_extrapolation_high = 0.30;
 }  // namespace model_sigma
 
 // ---------------------------------------------------------------------------
@@ -417,10 +431,11 @@ struct MuTable {
     MacroscopicXS eval(double energy_keV) const;
 
     /// Sample `mat` on a log grid of ~n_per_decade points/decade over
-    /// [e_min, e_max] keV plus K/L-edge flank pairs for its elements.
+    /// [e_min, e_max] keV plus K/L-edge flank pairs, at edge * (1 -/+ edge_flank_rel),
+    /// for its elements.
     static MuTable sample(const Material& mat, int material_index,
                           double e_min_keV = 10.0, double e_max_keV = 10000.0,
-                          int n_per_decade = 45);
+                          int n_per_decade = 45, double edge_flank_rel = 4e-4);
 };
 
 // ---------------------------------------------------------------------------
@@ -507,6 +522,10 @@ struct NearFieldModel {
     /// (energies_keV x break_cos_thetas), row-major [e][c]:
     std::vector<double> break_cos_thetas;
     std::vector<double> break_d_cm;
+    /// Crystal K-edges: energy interpolation stays on the query's side of each (holding the
+    /// nearest shape energy when its side has none).  Empty (any file written before it existed):
+    /// interpolation across them, as before.
+    std::vector<double> edges_keV;
 
     bool empty() const { return energies_keV.empty(); }
     size_t index(size_t e, size_t c, size_t d) const {
@@ -528,6 +547,9 @@ struct NearFieldModel {
     double breakpoint_d_cm(double energy_keV, double cos_theta) const;
 
 private:
+    /// The energy bracket of a query: among the shape energies on its side of every edge.
+    void bracket_energy(double energy_keV, size_t& e0, size_t& e1, double& w) const;
+
     std::vector<Pchip> d_curves_;   ///< [e][c] flattened e-major, over (ln d, ln N)
 };
 
@@ -1080,6 +1102,11 @@ private:
     /// fep_prefactor (hence eps_fep) and frac_covariance are its only callers - which is what
     /// makes the covariance diagonal equal the per-query sigma by construction.
     void fep_budget(double energy_keV, EvalCommon& ec, double& ln_N, double& ln_k) const;
+    /// Grounding k(E) at a query: returns its ln (0 without grounding) and puts its fit variance
+    /// (data) and its transfer and extrapolation envelopes (model) on `ec`'s budget, raising
+    /// GroundingExtrapolated past the measured points.  Every place k multiplies a value -
+    /// fep_budget, and the total's EtaTotTable tier - goes through it, so their sigmas agree.
+    double grounding_ln_k(double energy_keV, EvalCommon& ec) const;
     /// ln N_tot from tot_eff.near_field below its breakpoint (0 without one) - behind the face
     /// plane, from tot_eff.back_near_field - adding its node sigma to `ec`'s budget: the total's
     /// counterpart of fep_budget's near-field term.

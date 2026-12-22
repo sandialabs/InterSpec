@@ -128,6 +128,14 @@ add_test( NAME TesRefLines
 )
 
 
+add_executable( test_ReactionGamma test_ReactionGamma.cpp )
+target_link_libraries( test_ReactionGamma PRIVATE InterSpecLib )
+add_test( NAME TReactionGamma
+  COMMAND $<TARGET_FILE:test_ReactionGamma> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
+
 add_executable( test_CascadeRefLineSumming test_CascadeRefLineSumming.cpp )
 target_link_libraries( test_CascadeRefLineSumming PRIVATE InterSpecLib )
 add_test( NAME TCascadeRefLineSumming
@@ -189,6 +197,14 @@ add_executable( test_DecayBatchCalc test_DecayBatchCalc.cpp )
 target_link_libraries( test_DecayBatchCalc PRIVATE InterSpecLib )
 add_test( NAME TDecayBatchCalc
   COMMAND $<TARGET_FILE:test_DecayBatchCalc> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
+
+add_executable( test_NuclideAgeSensitivity test_NuclideAgeSensitivity.cpp )
+target_link_libraries( test_NuclideAgeSensitivity PRIVATE InterSpecLib )
+add_test( NAME TNuclideAgeSensitivity
+  COMMAND $<TARGET_FILE:test_NuclideAgeSensitivity> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
   WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
 )
 
@@ -999,6 +1015,21 @@ add_test( NAME TShieldSourceRandomSum
   WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
 )
 
+add_executable( test_BatchCascadeFactors test_BatchCascadeFactors.cpp )
+target_link_libraries( test_BatchCascadeFactors PRIVATE InterSpecLib )
+add_test( NAME TBatchCascadeFactors
+  COMMAND $<TARGET_FILE:test_BatchCascadeFactors> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
+# --batch-cascade-factors against measured certified sources on a GEM35-70 HPGe (test_data/gem35_70_summing).
+add_executable( test_CascadeSummingMeasured test_CascadeSummingMeasured.cpp )
+target_link_libraries( test_CascadeSummingMeasured PRIVATE InterSpecLib )
+add_test( NAME TCascadeSummingMeasured
+  COMMAND $<TARGET_FILE:test_CascadeSummingMeasured> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
 add_executable( test_PeakDefSumPeak test_PeakDefSumPeak.cpp )
 target_link_libraries( test_PeakDefSumPeak PRIVATE InterSpecLib )
 add_test( NAME TPeakDefSumPeak
@@ -1348,6 +1379,15 @@ add_executable( test_BackIncidence test_BackIncidence.cpp )
 target_link_libraries( test_BackIncidence PRIVATE InterSpecLib )
 add_test( NAME TBackIncidence
   COMMAND $<TARGET_FILE:test_BackIncidence> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
+# The energy axis of generated CeeLo responses against direct Monte Carlo between (and beyond) the
+#  stored nodes.  Opt-in study (--grid-out=<dir>); without it every case is a no-op.
+add_executable( test_CeeLoEnergyGrid test_CeeLoEnergyGrid.cpp )
+target_link_libraries( test_CeeLoEnergyGrid PRIVATE InterSpecLib )
+add_test( NAME TCeeLoEnergyGrid
+  COMMAND $<TARGET_FILE:test_CeeLoEnergyGrid> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
   WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
 )
 

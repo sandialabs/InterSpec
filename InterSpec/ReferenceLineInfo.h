@@ -469,6 +469,19 @@ struct ReferenceLineInfo
      Both zero otherwise, including for a sum of three photons.
      */
     float m_sum_energies[2] = { 0.0f, 0.0f };
+
+    /** True if the amplitude of this line is not known; i.e., a reaction gamma the data gives no
+     yield for (`ReactionGamma::Reaction::YieldType::Unknown`).
+
+     Such a line has a #m_decay_intensity of zero, and its #m_normalized_intensity is
+     #sm_unknown_intensity_height - a nominal height so the line can be shown; the charts draw it at
+     that fixed fraction of the reference line height, whatever the other lines in view are, and in
+     their own style, so it does not look like a measured amplitude.
+     */
+    bool m_intensity_unknown = false;
+
+    /** The #m_normalized_intensity given to lines with #m_intensity_unknown true. */
+    static constexpr double sm_unknown_intensity_height = 1.0 / 3.0;
   };//struct RefLine
 
   /** Enum to provide status of the validity of the #RefLineInput in generating reference lines */

@@ -7,6 +7,7 @@
   <message id="mrend-spec-act">Act. spéc.</message>
   <message id="mrend-X(a,n)">Alphas sur {1} créant des neutrons</message>
   <message id="mrend-X(n,a)">Neutrons sur {1} créant des alphas</message>
+  <message id="mrend-X(n,p)">Neutrons sur {1} créant des protons</message>
   <message id="mrend-X(a,p)">Alphas sur {1} créant des protons</message>
   <message id="mrend-X(n,g)">Neutrons lents sur {1} étant capturés</message>
   <message id="mrend-X(n,n)">Neutrons rapides diffusant inélastiquement sur {1}</message>

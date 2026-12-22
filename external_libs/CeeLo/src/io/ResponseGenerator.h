@@ -80,6 +80,9 @@ struct NodeStat {
     uint8_t stop = 0;          ///< numeric ceelo::StopReason value
     double fep_rel_prec = 0.0; ///< achieved sigma/eps (0 when eps == 0)
     double tot_rel_prec = 0.0; ///< achieved total-efficiency sigma/eps (0 when eps == 0)
+    double eps_fep = 0.0;      ///< the node's MC full-energy-peak efficiency, as measured (before
+                               ///< any smoothing or node selection) - for auditing the stored grid
+    double eps_tot = 0.0;      ///< the node's MC total efficiency, as measured
 };
 
 /// Aggregated per-generation MC cost statistics (see GenerationOptions::stats_out).
@@ -175,6 +178,12 @@ struct GenerationOptions {
     /// precision_profile. Consulted ONLY for generation nodes (stages 1-5);
     /// probe/certificate banks always run at their own uniform precision.
     std::function<double(uint32_t stage, double E_keV)> node_precision;
+    /// Nodes above this energy (keV; 0 = none, the default) run at no tighter than
+    /// `coarse_precision` - for a host extending the range past the energies it characterizes
+    /// carefully, where a coarse value is all that is asked.  A backbone energy right at it is
+    /// always kept as an eta node, as the scan's ends are.
+    double coarse_above_keV = 0.0;
+    double coarse_precision = 0.01;
     uint64_t max_events_per_node = 20000000;
     /// Per-node CPU-time cap, summed across worker threads. A CPU (not wall)
     /// cap keeps the node budget invariant to machine load and to concurrent
@@ -222,6 +231,50 @@ struct GenerationOptions {
     /// accuracy decides how many are actually used, and the caps can be generous.
     double node_interp_tol = 0.003; ///< target ln-eta interpolation accuracy
     double node_noise_k = 1.0;      ///< don't resolve below this * local MC sigma
+
+    /// Explicit energy grids, for a host placing energies by density rather than by count (a wide
+    /// range keeps its fidelity where it matters, and spends little where it does not).  Empty
+    /// (default): the log-spaced n_energy_scan / n_shape_energies grids over [e_min_keV,
+    /// e_max_keV], exactly as before.  Set: these energies (those inside [e_min_keV, e_max_keV];
+    /// include both ends) replace them.  The backbone still gets its crystal-K-edge flanks, and
+    /// shape-energy targets are still snapped to selected backbone nodes.
+    std::vector<double> backbone_energies_keV;
+    std::vector<double> shape_energy_targets_keV;
+
+    /// Backbone energies below the first one whose on-axis, far-field direct transmission into the
+    /// active crystal (ray traced, no MC) reaches this run no MC: they are treated as zero-FEP
+    /// energies are - dropped, with eta held from the lowest measured energy (frac_sigma
+    /// kHeldFracSigma) - since the attenuation is in the kernel K, and behind a thick window or
+    /// dead layer these nodes would otherwise run to the per-node cap for a few counts.  plan_nodes()
+    /// leaves them out.  0 (default) runs every energy.
+    double skip_transmission_below = 0.0;
+
+    /// Guards on the angular-shape interpolation between shape energies (default off: the plain
+    /// ln-E blend, as before):
+    ///  - blend only within a crystal-K-edge segment (the nearest shape energy on the same side
+    ///    of every edge is held beyond them), and record the edges on the near-field tables so
+    ///    their energy interpolation does the same;
+    ///  - where the kernel misses the physics (the shape at either bracketing shape energy is
+    ///    more than a factor e from on-axis - grazing paths through thick walls at low energy,
+    ///    where the MC's counts arrive by scattering and K is nearly 0), blend against the
+    ///    kernel's own angular contrast ln K(theta) - ln K(0) instead of ln E, which is exact
+    ///    both where the MC follows K and where it no longer depends on it; the two blends'
+    ///    difference goes into that node's sigma.  Every measured backbone energy between such
+    ///    shape energies is kept as an energy node (no extra MC), since interpolating eta in ln E
+    ///    between sparse nodes there would follow K's orders-of-magnitude swing;
+    ///  - above the highest shape energy, grow the held shape's sigma with ln(E / that energy),
+    ///    at the rate the shape changes between the two highest shape energies.
+    /// Where none applies (|shape| <= 1 everywhere, no edge between shape energies, no backbone
+    /// node above them) the tables are bit-identical to the plain blend's.
+    bool guarded_shape_blend = false;
+
+    /// Relative half-width of the absorption-edge flank pairs in the stored mu tables (see
+    /// MuTable::sample): an energy inside a pair interpolates across the edge.
+    double mu_edge_flank_rel = 4e-4;
+
+    /// Knots of the total-efficiency b(E) curve, log-spaced over [e_min_keV, e_max_keV].  A host
+    /// widening the range scales this to keep their spacing.
+    int n_tot_b_knots = 8;
 
     double far_distance_a = 10.0;   ///< far-field scan distance, units of a
     double cos_theta_min = 0.02;    ///< grazing cutoff of the theta grid

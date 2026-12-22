@@ -14,6 +14,7 @@
   <message id="mrend-spec-act">विशिष्ट सक्रियता</message>
   <message id="mrend-X(a,n)">{1} पर अल्फा न्यूट्रॉन बना रहे हैं</message>
   <message id="mrend-X(n,a)">{1} पर न्यूट्रॉन अल्फा बना रहे हैं</message>
+  <message id="mrend-X(n,p)">{1} पर न्यूट्रॉन प्रोटॉन बना रहे हैं</message>
   <message id="mrend-X(a,p)">{1} पर अल्फा प्रोटॉन बना रहे हैं</message>
   <message id="mrend-X(n,g)">{1} पर धीमे न्यूट्रॉन कैप्चर हो रहे हैं</message>
   <message id="mrend-X(n,n)">{1} से तेज़ न्यूट्रॉन अप्रत्यास्थ प्रकीर्णन</message>

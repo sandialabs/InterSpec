@@ -94,6 +94,11 @@ CONFIGS = {
     # 122 keV gates (measured -0.40% / -0.15% FEP); 60/88 are SKIPped above.
     27: ('hpge_gem35_bullet_fe05cm_2cm_multi.csv', 1.0, 1.0),
     28: ('hpge_gem35_bullet_fe05cm_10cm_multi.csv', 1.0, 1.0),
+    # Aperture plate (pinhole): 2 cm Pb, 0.73 cm-radius hole, point source 10 cm,
+    # 0.75 keV window on both sides (2026-12-18, G4 11.5.0).  Measured FEP <= 0.72%
+    # (+0.72% z 2.1 @1001); total +1.28% (z 4.7) @186 -- Pb K x-rays from the plate,
+    # the same total-only sensitivity as cfg 7 @100 -- and <= 0.44% @662/1001.
+    29: ('hpge_planar_pb2cm_pinhole_10cm_multi.csv', 1.0, 1.5),
 }
 
 

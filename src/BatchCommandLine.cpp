@@ -38,6 +38,7 @@
 #include "InterSpec/InterSpecUser.h"
 #include "InterSpec/UserPreferences.h"
 #include "InterSpec/BatchCommandLine.h"
+#include "InterSpec/BatchCascadeFactors.h"
 #include "InterSpec/DetectorPeakResponse.h"
 #if( USE_REL_ACT_TOOL )
 #include "InterSpec/RelActCalc.h"
@@ -127,6 +128,7 @@ int run_batch_command( int argc, char **argv )
   cl_desc.add_options()
   ("batch-peak-fit", "Batch-fit peaks.")
   ("batch-act-fit", "Batch shielding/source fit.")
+  ("batch-cascade-factors", "Efficiencies and cascade-summing corrections for a detector, geometry and nuclides.")
 #if( USE_REL_ACT_TOOL )
   ("batch-iso-from-nucs", "Batch isotopics-by-nuclides (RelActCalcAuto) analysis.")
 #endif
@@ -154,6 +156,7 @@ int run_batch_command( int argc, char **argv )
   
   const bool batch_peak_fit = cl_vm.count("batch-peak-fit");
   const bool batch_act_fit = cl_vm.count("batch-act-fit");
+  const bool batch_cascade_factors = cl_vm.count("batch-cascade-factors");
 #if( USE_REL_ACT_TOOL )
   const bool batch_iso_from_nucs = cl_vm.count("batch-iso-from-nucs");
 #else
@@ -162,14 +165,30 @@ int run_batch_command( int argc, char **argv )
 
   const int num_subcommands = (batch_peak_fit ? 1 : 0)
                               + (batch_act_fit ? 1 : 0)
+                              + (batch_cascade_factors ? 1 : 0)
                               + (batch_iso_from_nucs ? 1 : 0);
+
+  // Has its own options and output, and stdout is its output - so nothing else is printed there
+  //  (not even "Done with batch processing.").  See BatchCascadeFactors.h.
+  if( batch_cascade_factors )
+  {
+    if( num_subcommands > 1 )
+    {
+      cerr << "You may specify only one of 'batch-peak-fit', 'batch-act-fit', 'batch-cascade-factors',"
+              " and 'batch-iso-from-nucs'." << endl;
+      return EXIT_FAILURE;
+    }
+
+    return BatchCascadeFactors::run( vector<string>( argv + 1, argv + argc ), cout, cerr );
+  }//if( batch_cascade_factors )
 
   if( batch_peak_fit || batch_act_fit )
   {
     try
     {
       if( num_subcommands > 1 )
-        throw std::runtime_error( "You may specify only one of 'batch-peak-fit', 'batch-act-fit', and 'batch-iso-from-nucs'." );
+        throw std::runtime_error( "You may specify only one of 'batch-peak-fit', 'batch-act-fit',"
+                                  " 'batch-cascade-factors', and 'batch-iso-from-nucs'." );
       
       bool output_stdout, fit_all_peaks, refit_energy_cal, write_n42_with_results;
       bool use_exemplar_energy_cal, use_exemplar_energy_cal_for_background;
@@ -646,7 +665,8 @@ int run_batch_command( int argc, char **argv )
     try
     {
       if( num_subcommands > 1 )
-        throw std::runtime_error( "You may specify only one of 'batch-peak-fit', 'batch-act-fit', and 'batch-iso-from-nucs'." );
+        throw std::runtime_error( "You may specify only one of 'batch-peak-fit', 'batch-act-fit',"
+                                  " 'batch-cascade-factors', and 'batch-iso-from-nucs'." );
 
       string ini_file_path, exemplar_path, exemplar_samples;
       string out_dir, background_sub_file, background_samples;
@@ -954,7 +974,8 @@ int run_batch_command( int argc, char **argv )
   else
   {
     successful = false;
-    cerr << "Please specify one of 'batch-peak-fit', 'batch-act-fit', or 'batch-iso-from-nucs'" << endl;
+    cerr << "Please specify one of 'batch-peak-fit', 'batch-act-fit', 'batch-cascade-factors',"
+            " or 'batch-iso-from-nucs'" << endl;
   }//if( batch_peak_fit || batch_act_fit )
   
 

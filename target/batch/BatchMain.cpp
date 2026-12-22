@@ -52,7 +52,7 @@ static_assert( USE_BATCH_CLI_TOOLS, "You must have USE_BATCH_CLI_TOOLS enabled t
 int interspec_batch_main( int argc, char *argv[] )
 {
   std::string user_data_dir, docroot;
-  bool batch_peak_fit = false, batch_act_fit = false;
+  bool batch_peak_fit = false, batch_act_fit = false, batch_cascade_factors = false;
 #if( USE_REL_ACT_TOOL )
   bool batch_iso_from_nucs = false;
 #endif
@@ -78,6 +78,11 @@ int interspec_batch_main( int argc, char *argv[] )
   ("batch-act-fit", po::value<bool>(&batch_act_fit)->implicit_value(true)->default_value(false),
    "Batch shielding/source fit.\n"
    "\tUse '--batch-act-fit --help' to see available options."
+   )
+  ("batch-cascade-factors", po::value<bool>(&batch_cascade_factors)->implicit_value(true)->default_value(false),
+   "Detection efficiencies and cascade-summing corrections, per peak window, for a detector"
+   " response, source geometry, and nuclides (as the Activity/Shielding fit computes them).\n"
+   "\tUse '--batch-cascade-factors --help' to see available options."
    )
 #if( USE_REL_ACT_TOOL )
   ("batch-iso-from-nucs", po::value<bool>(&batch_iso_from_nucs)->implicit_value(true)->default_value(false),
@@ -106,9 +111,9 @@ int interspec_batch_main( int argc, char *argv[] )
   }//try catch
 
 #if( USE_REL_ACT_TOOL )
-  const bool is_batch = (batch_peak_fit || batch_act_fit || batch_iso_from_nucs);
+  const bool is_batch = (batch_peak_fit || batch_act_fit || batch_cascade_factors || batch_iso_from_nucs);
 #else
-  const bool is_batch = (batch_peak_fit || batch_act_fit);
+  const bool is_batch = (batch_peak_fit || batch_act_fit || batch_cascade_factors);
 #endif
   
   if( cl_vm.count("help") )
@@ -128,11 +133,11 @@ int interspec_batch_main( int argc, char *argv[] )
   if( !is_batch )
   {
 #if( USE_REL_ACT_TOOL )
-    std::cerr << "You must specify to use 'batch-peak-fit', 'batch-act-fit',"
+    std::cerr << "You must specify to use 'batch-peak-fit', 'batch-act-fit', 'batch-cascade-factors',"
                  " or 'batch-iso-from-nucs'.\n"
               << "With additional available options of:\n";
 #else
-    std::cerr << "You must specify to use either 'batch-peak-fit', or 'batch-act-fit'.\n"
+    std::cerr << "You must specify to use 'batch-peak-fit', 'batch-act-fit', or 'batch-cascade-factors'.\n"
               << "With additional available options of:\n";
 #endif
     std::cout << cl_desc << std::endl;
@@ -266,10 +271,11 @@ int interspec_batch_main( int argc, char *argv[] )
 
   
 #if( PERFORM_DEVELOPER_CHECKS )
-  std::cout << "Developer tests are being performed" << std::endl;
+  // --batch-cascade-factors writes its output to stdout, so needs it free of this notice.
+  (batch_cascade_factors ? std::cerr : std::cout) << "Developer tests are being performed" << std::endl;
 #endif
 
-  
+
   return BatchCommandLine::run_batch_command( argc, argv );
 }//int interspec_batch_main( int argc, char *argv[] )
 

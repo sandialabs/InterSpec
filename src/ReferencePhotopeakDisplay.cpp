@@ -504,7 +504,11 @@ namespace
       
       for( const ReferenceLineInfo::RefLine &line : refinfo.m_ref_lines )
       {
-        snprintf( buffer, sizeof(buffer), "%.3f,%1.6g", line.m_energy, line.m_decay_intensity );
+        // A line whose yield is not known has empty yield and intensity fields
+        if( line.m_intensity_unknown )
+          snprintf( buffer, sizeof(buffer), "%.3f,", line.m_energy );
+        else
+          snprintf( buffer, sizeof(buffer), "%.3f,%1.6g", line.m_energy, line.m_decay_intensity );
         out << buffer;
         
         if( line.m_parent_nuclide
@@ -591,11 +595,11 @@ namespace
         if( att_fcn || det )
         {
           snprintf( buffer, sizeof(buffer), "%1.7g", line.m_decay_intensity*shield_eff*drf_eff );
-          out << "," << buffer;
+          out << "," << (line.m_intensity_unknown ? "" : buffer);
         }
         
         snprintf( buffer, sizeof(buffer), "%1.7g", line.m_normalized_intensity );
-        out << "," << buffer;
+        out << "," << (line.m_intensity_unknown ? "" : buffer);
         
         out << eol_char;
       }//for( const ReferenceLineInfo::RefLine &line : refinfo.m_ref_lines )
@@ -687,6 +691,8 @@ Wt::cpp17::any DecayParticleModel::data( const WModelIndex &index, Wt::ItemDataR
     case kBranchingRatio:
       if( dataRow.decayMode == RowData::RandomSumMode )
         return WString();  //a random sum has no per-decay intensity; its size depends on the count rate
+      if( dataRow.branchRatioUnknown )
+        return WString::tr("rpd-yield-unknown");  //a reaction gamma the data has no yield for
       snprintf( buffer, sizeof(buffer), "%.4g", dataRow.branchRatio );
       return WString( buffer );
 
@@ -2767,6 +2773,7 @@ std::vector<DecayParticleModel::RowData> ReferencePhotopeakDisplay::createTableR
 
     row.energy = r.m_energy;
     row.branchRatio = r.m_decay_intensity;
+    row.branchRatioUnknown = r.m_intensity_unknown;
     row.responsibleNuc = nullptr;
 
     row.decayMode = SandiaDecay::DecayMode::UndefinedDecay; //JIC

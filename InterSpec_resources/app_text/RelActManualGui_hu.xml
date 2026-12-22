@@ -14,6 +14,7 @@
   <message id="mrend-spec-act">Fajl. akt.</message>
   <message id="mrend-X(a,n)">Alfa részecskék a(z) {1} elemen neutronokat keltve</message>
   <message id="mrend-X(n,a)">Neutronok a(z) {1} elemen alfa részecskéket keltve</message>
+  <message id="mrend-X(n,p)">Neutronok a(z) {1} elemen protonokat keltve</message>
   <message id="mrend-X(a,p)">Alfa részecskék a(z) {1} elemen protonokat keltve</message>
   <message id="mrend-X(n,g)">Lassú neutronok befogása a(z) {1} elemen</message>
   <message id="mrend-X(n,n)">Gyors neutronok rugalmatlan szóródása a(z) {1} elemen</message>

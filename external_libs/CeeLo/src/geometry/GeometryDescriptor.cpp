@@ -127,6 +127,9 @@ const char* to_string(GeometryProblem p) {
             return "the bore ends where the filleted crystal is narrower than the bore";
         case GeometryProblem::BoreInsideDeadLayer:
             return "the bore radius is not less than the active (post dead layer) radius";
+        case GeometryProblem::AperturePlateInvalid:
+            return "an aperture plate is malformed, on a non-cylindrical crystal, or not "
+                   "wholly in front of the detector housing";
     }
     assert(0 && "unhandled GeometryProblem");
     return "invalid geometry";
@@ -231,6 +234,32 @@ std::vector<GeometryProblem> GeometryDescriptor::problems() const {
         }
     }
 
+    // --- aperture plates: free-standing, so they must not intersect the shells ---
+    if (!aperture_plates.empty()) {
+        // Front-most surface of everything else: the layers stacked as RayTrace does, and
+        // the collimator tube.  (The front dead layer is inside the crystal, so the crystal
+        // face, z = 0, is the starting point.)
+        double z_front = 0.0;
+        for (const LayerSpec& l : layers)
+            z_front = std::min(z_front - l.front_thickness_cm, l.z_start_cm);
+        if (collimator) z_front = std::min(z_front, collimator->z_start_cm);
+        bool ok = cyl;
+        for (const AperturePlateSpec& p : aperture_plates) {
+            const double vals[] = {p.hole_radius_cm, p.outer_radius_cm, p.z_start_cm, p.z_end_cm};
+            for (double v : vals) ok = ok && std::isfinite(v);
+            ok = ok && (p.hole_radius_cm >= 0.0) && (p.hole_radius_cm < p.outer_radius_cm)
+                    && (p.z_start_cm < p.z_end_cm) && (p.z_end_cm <= z_front + 1.0e-12)
+                    && (p.material_index >= 0)
+                    && (p.material_index < static_cast<int>(materials.size()));
+        }
+        // Plates must not overlap each other either.
+        for (size_t i = 0; ok && i < aperture_plates.size(); ++i)
+            for (size_t j = i + 1; j < aperture_plates.size(); ++j)
+                ok = ok && (aperture_plates[i].z_end_cm <= aperture_plates[j].z_start_cm
+                            || aperture_plates[j].z_end_cm <= aperture_plates[i].z_start_cm);
+        if (!ok) out.push_back(GeometryProblem::AperturePlateInvalid);
+    }
+
     return out;
 }
 
@@ -307,6 +336,12 @@ GeometryDescriptor::Envelope GeometryDescriptor::outer_envelope() const {
         hy += collimator->side_thickness_cm;
         z_min = std::min(z_min, collimator->z_start_cm);
         z_max = std::max(z_max, collimator->z_end_cm);
+    }
+    // The envelope is the convex hull a source must stay outside of, so an aperture
+    // plate's hole is inside it: a source cannot sit in the hole.
+    for (const AperturePlateSpec& p : aperture_plates) {
+        r = std::max(r, p.outer_radius_cm);
+        z_min = std::min(z_min, p.z_start_cm);
     }
     e.radius_cm = r;
     e.half_x_cm = hx;
@@ -426,6 +461,7 @@ std::vector<double> GeometryDescriptor::crystal_k_edges(double e_min_keV,
 //   dead_layer <front> <side> <back>         optional
 //   layer <material> <front> <side> <z_start> <z_end>    zero or more, innermost first
 //   collimator <material> <side> <z_start> <z_end>       optional
+//   aperture_plate <material> <hole radius> <outer radius> <z_start> <z_end>   zero or more
 //   symmetry axial|quadrant
 //   reference_point crystal_face|endcap_front
 //   material <index> <density g/cm3> <n> <Z> <mass fraction> ... <name>
@@ -474,6 +510,10 @@ std::string GeometryDescriptor::to_text() const {
         out << "collimator " << collimator->material_index << ' '
             << number(collimator->side_thickness_cm) << ' '
             << number(collimator->z_start_cm) << ' ' << number(collimator->z_end_cm) << '\n';
+    for (const AperturePlateSpec& p : aperture_plates)
+        out << "aperture_plate " << p.material_index << ' ' << number(p.hole_radius_cm) << ' '
+            << number(p.outer_radius_cm) << ' ' << number(p.z_start_cm) << ' '
+            << number(p.z_end_cm) << '\n';
     out << "symmetry "
         << (symmetry == ResponseSymmetry::Quadrant ? "quadrant" : "axial") << '\n';
     out << "reference_point "
@@ -553,6 +593,10 @@ GeometryDescriptor GeometryDescriptor::from_text(const std::string& text) {
             CollimatorSpec c;
             need(c.material_index, c.side_thickness_cm, c.z_start_cm, c.z_end_cm);
             gd.collimator = c;
+        } else if (key == "aperture_plate") {
+            AperturePlateSpec p;
+            need(p.material_index, p.hole_radius_cm, p.outer_radius_cm, p.z_start_cm, p.z_end_cm);
+            gd.aperture_plates.push_back(p);
         } else if (key == "symmetry") {
             std::string s;
             need(s);
