@@ -295,7 +295,8 @@ MacroscopicXS MuTable::eval(double e_keV) const {
 }
 
 MuTable MuTable::sample(const Material& mat, int material_index,
-                        double e_min_keV, double e_max_keV, int n_per_decade) {
+                        double e_min_keV, double e_max_keV, int n_per_decade,
+                        double edge_flank_rel) {
     MuTable t;
     t.material_index = material_index;
 
@@ -316,8 +317,8 @@ MuTable MuTable::sample(const Material& mat, int material_index,
             edges.push_back(l->l3_edge_keV);
         for (const double e : edges) {
             if (e > e_min_keV * 1.001 && e < e_max_keV * 0.999) {
-                grid.push_back(e * (1.0 - 4e-4));
-                grid.push_back(e * (1.0 + 4e-4));
+                grid.push_back(e * (1.0 - edge_flank_rel));
+                grid.push_back(e * (1.0 + edge_flank_rel));
             }
         }
     }
@@ -636,6 +637,8 @@ double EtaTable::node_frac_sigma(double energy_keV_q, double cos_theta,
 
 void NearFieldModel::finalize() {
     d_curves_.clear();
+    std::sort(edges_keV.begin(), edges_keV.end());
+    edges_keV.erase(std::unique(edges_keV.begin(), edges_keV.end()), edges_keV.end());
     if (empty()) return;
     const size_t ne = energies_keV.size();
     const size_t nc = cos_thetas.size();
@@ -662,6 +665,35 @@ void NearFieldModel::finalize() {
     }
 }
 
+void NearFieldModel::bracket_energy(double energy_keV_q, size_t& e0, size_t& e1,
+                                    double& w) const {
+    const double lnE = std::log(std::max(energy_keV_q, kLnClampEps));
+    // The shape energies on the query's side of every edge: [lo, hi).
+    size_t lo = 0, hi = energies_keV.size();
+    if (!edges_keV.empty()) {
+        const size_t s = segment_of(energy_keV_q, edges_keV);
+        while ((lo < hi) && (segment_of(energies_keV[lo], edges_keV) < s)) ++lo;
+        size_t h = lo;
+        while ((h < hi) && (segment_of(energies_keV[h], edges_keV) == s)) ++h;
+        if (h == lo) {   // none on its side: hold the nearest
+            size_t best = 0;
+            for (size_t i = 1; i < energies_keV.size(); ++i)
+                if (std::fabs(std::log(energies_keV[i]) - lnE)
+                    < std::fabs(std::log(energies_keV[best]) - lnE))
+                    best = i;
+            e0 = e1 = best;
+            w = 0.0;
+            return;
+        }
+        hi = h;
+    }
+    std::vector<double> lnEs(hi - lo);
+    for (size_t i = lo; i < hi; ++i) lnEs[i - lo] = std::log(energies_keV[i]);
+    bracket(lnEs, lnE, e0, e1, w);
+    e0 += lo;
+    e1 += lo;
+}
+
 double NearFieldModel::ln_boost(double energy_keV_q, double cos_theta,
                                 double d_cm) const {
     if (empty()) return 0.0;
@@ -671,11 +703,9 @@ double NearFieldModel::ln_boost(double energy_keV_q, double cos_theta,
     const double ln_d = std::log(std::max(d_cm, 1e-6));
     const double ct = clamp(cos_theta, cos_thetas.front(), cos_thetas.back());
 
-    std::vector<double> lnEs(energies_keV.size());
-    for (size_t i = 0; i < lnEs.size(); ++i) lnEs[i] = std::log(energies_keV[i]);
     size_t e0, e1;
     double w;
-    bracket(lnEs, std::log(std::max(energy_keV_q, kLnClampEps)), e0, e1, w);
+    bracket_energy(energy_keV_q, e0, e1, w);
 
     // At one E-node: eval each cos_theta node's ln(d) curve, then PCHIP in
     // cos_theta (which clamps ct outside the grid).
@@ -695,14 +725,12 @@ double NearFieldModel::node_frac_sigma(double energy_keV_q, double cos_theta,
     if (empty()) return 0.0;
 
     // Trilinear on sigma^2 in (lnE, cos_theta, ln d).
-    std::vector<double> lnEs(energies_keV.size());
-    for (size_t i = 0; i < lnEs.size(); ++i) lnEs[i] = std::log(energies_keV[i]);
     std::vector<double> lnDs(dists_cm.size());
     for (size_t i = 0; i < lnDs.size(); ++i) lnDs[i] = std::log(dists_cm[i]);
 
     size_t e0, e1, c0, c1, d0, d1;
     double we, wc, wd;
-    bracket(lnEs, std::log(std::max(energy_keV_q, kLnClampEps)), e0, e1, we);
+    bracket_energy(energy_keV_q, e0, e1, we);
 
     // In front of the face plane a covered table brackets only its front nodes, as a table without
     //  coverage does (clamping below the grazing node).
@@ -743,11 +771,9 @@ double NearFieldModel::breakpoint_d_cm(double energy_keV_q,
     const size_t nc = break_cos_thetas.size();
     if (break_d_cm.size() != energies_keV.size() * nc) return 0.0;
 
-    std::vector<double> lnEs(energies_keV.size());
-    for (size_t i = 0; i < lnEs.size(); ++i) lnEs[i] = std::log(energies_keV[i]);
     size_t e0, e1, c0, c1;
     double we, wc;
-    bracket(lnEs, std::log(std::max(energy_keV_q, kLnClampEps)), e0, e1, we);
+    bracket_energy(energy_keV_q, e0, e1, we);
     bracket(break_cos_thetas, cos_theta, c0, c1, wc);
 
     auto at = [&](size_t e, size_t c) { return break_d_cm[e * nc + c]; };
@@ -1103,6 +1129,7 @@ struct DetectorResponse::SigmaBudget {
     enum Term : size_t { Floor, BehindPlane, Shadow, NearUnmodeled, Buildup,
                          ModelFar, ModelOff, ModelNear, GroundFar, GroundOff, GroundNear,
                          BehindExtrapolation, BackStructureApprox,
+                         GroundExtrapLow, GroundExtrapHigh,
                          NumTerms };
     std::array<double, NumTerms> model{};
 
@@ -1287,6 +1314,36 @@ double DetectorResponse::kernel_transmitted(double energy_keV,
     return total;
 }
 
+double DetectorResponse::grounding_ln_k(double energy_keV, EvalCommon& ec) const {
+    if (grounding.empty()) return 0.0;
+
+    // Grounding k(E): its fit covariance (data) and its transfer envelope (model).
+    SigmaBudget& b = ec.budget;
+    bool k_clamped = false;
+    const double ln_k = grounding.eval_ln_k(energy_keV, k_clamped);
+    if (k_clamped) {
+        raise_flag(ec.flag, ResponseFlag::GroundingExtrapolated);
+        // Past the measured points k(E) is held at its end knot - how far off that may be
+        //  grows with the distance, separately below and above the points.
+        const double lnE = std::log(std::max(energy_keV, kLnClampEps));
+        const double lo = grounding.knot_ln_energies.front();
+        const double hi = grounding.knot_ln_energies.back();
+        if (lnE < lo)
+            b.model[SigmaBudget::GroundExtrapLow] =
+                model_sigma::grounding_extrapolation_low * (lo - lnE);
+        else if (lnE > hi)
+            b.model[SigmaBudget::GroundExtrapHigh] =
+                model_sigma::grounding_extrapolation_high * (lnE - hi);
+    }
+    b.var_ln_k = grounding.var_ln_k(energy_keV);
+    const SigmaTransferModel::Components c = grounding.transfer.components(
+        ec.a_cm > 0.0 ? ec.d_near_cm / ec.a_cm : 1e6, ec.cos_theta, energy_keV);
+    b.model[SigmaBudget::GroundFar] = c.far_onaxis;
+    b.model[SigmaBudget::GroundOff] = c.offaxis;
+    b.model[SigmaBudget::GroundNear] = c.near_field;
+    return ln_k;
+}
+
 void DetectorResponse::fep_budget(double energy_keV, EvalCommon& ec,
                                   double& ln_N, double& ln_k) const {
     SigmaBudget& b = ec.budget;
@@ -1339,19 +1396,7 @@ void DetectorResponse::fep_budget(double energy_keV, EvalCommon& ec,
         }
     }
 
-    // Grounding k(E): its fit covariance (data) and its transfer envelope (model).
-    ln_k = 0.0;
-    if (!grounding.empty()) {
-        bool k_clamped = false;
-        ln_k = grounding.eval_ln_k(energy_keV, k_clamped);
-        if (k_clamped) raise_flag(ec.flag, ResponseFlag::GroundingExtrapolated);
-        b.var_ln_k = grounding.var_ln_k(energy_keV);
-        const SigmaTransferModel::Components c = grounding.transfer.components(
-            ec.a_cm > 0.0 ? ec.d_near_cm / ec.a_cm : 1e6, ec.cos_theta, energy_keV);
-        b.model[SigmaBudget::GroundFar] = c.far_onaxis;
-        b.model[SigmaBudget::GroundOff] = c.offaxis;
-        b.model[SigmaBudget::GroundNear] = c.near_field;
-    }
+    ln_k = grounding_ln_k(energy_keV, ec);
 
     const double node_sig =
         eta_fep.node_frac_sigma(energy_keV, ec.cos_theta, ec.phi_deg);
@@ -1434,12 +1479,8 @@ EffResult DetectorResponse::total_prefactor(
             const double ln_eta = tot_eff.eta_tot.eval_ln(
                 energy_keV, eta_cos_theta(tot_eff.eta_tot, ec.cos_theta), ec.phi_deg, clamped);
             if (clamped) raise_flag(ec.flag, ResponseFlag::OutOfRangeClamped);
-            double ln_k = 0.0;
-            if (!grounding.empty()) {
-                bool k_clamped = false;
-                ln_k = grounding.eval_ln_k(energy_keV, k_clamped);
-                if (k_clamped) raise_flag(ec.flag, ResponseFlag::GroundingExtrapolated);
-            }
+            // k and its sigma, as the FEP has them
+            const double ln_k = grounding_ln_k(energy_keV, ec);
             value = std::exp(ln_eta + ln_k);
             node_sig = tot_eff.eta_tot.node_frac_sigma(energy_keV, ec.cos_theta,
                                                        ec.phi_deg);
@@ -1508,12 +1549,8 @@ EffResult DetectorResponse::eps_total_impl(
             const double ln_eta = tot_eff.eta_tot.eval_ln(
                 energy_keV, eta_cos_theta(tot_eff.eta_tot, ec.cos_theta), ec.phi_deg, clamped);
             if (clamped) raise_flag(ec.flag, ResponseFlag::OutOfRangeClamped);
-            double ln_k = 0.0;
-            if (!grounding.empty()) {
-                bool k_clamped = false;
-                ln_k = grounding.eval_ln_k(energy_keV, k_clamped);
-                if (k_clamped) raise_flag(ec.flag, ResponseFlag::GroundingExtrapolated);
-            }
+            // k and its sigma, as the FEP has them
+            const double ln_k = grounding_ln_k(energy_keV, ec);
             value = std::exp(ln_eta + ln_k) *
                     kernel_K(energy_keV, q, MuChoice::Total, t_src);
             node_sig = tot_eff.eta_tot.node_frac_sigma(energy_keV, ec.cos_theta,
@@ -1684,6 +1721,8 @@ void near_field_to_xml(XmlDoc& doc, XmlNode* parent, const NearFieldModel& m,
     append_value_node(doc, nf, "FracSigma", join_doubles(m.frac_sigma));
     append_value_node(doc, nf, "BreakCosThetas", join_doubles(m.break_cos_thetas));
     append_value_node(doc, nf, "BreakDistCm", join_doubles(m.break_d_cm));
+    if (!m.edges_keV.empty())
+        append_value_node(doc, nf, "Edges", join_doubles(m.edges_keV));
 }
 
 void near_field_from_xml(const XmlNode* nf, NearFieldModel& m) {
@@ -1699,6 +1738,7 @@ void near_field_from_xml(const XmlNode* nf, NearFieldModel& m) {
         throw std::runtime_error("CeeLoResponse: NearField FracSigma size");
     m.break_cos_thetas = parse_doubles(child_value(nf, "BreakCosThetas"));
     m.break_d_cm = parse_doubles(child_value(nf, "BreakDistCm"));
+    m.edges_keV = parse_doubles(child_value(nf, "Edges"));   // absent before it existed
 }
 
 void eta_from_xml(const XmlNode* n, EtaTable& t) {
@@ -1900,6 +1940,10 @@ void hash_near_field(ContentHasher& h, const NearFieldModel& m) {
     h.numbers(m.frac_sigma);
     h.numbers(m.break_cos_thetas);
     h.numbers(m.break_d_cm);
+    if (!m.edges_keV.empty()) {
+        h.tag("Edges");
+        h.numbers(m.edges_keV);
+    }
 }
 
 void hash_detector(ContentHasher& h, const GeometryDescriptor& descriptor) {

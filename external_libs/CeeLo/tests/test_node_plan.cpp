@@ -214,6 +214,81 @@ BOOST_AUTO_TEST_CASE(node_progress_reports_every_node) {
     }
 }
 
+// Explicit energy grids (GenerationOptions::backbone_energies_keV / shape_energy_targets_keV): the
+// default grid given explicitly plans the same nodes, with the crystal's K-edge flanks still added.
+BOOST_AUTO_TEST_CASE(explicit_grids_reproduce_the_default) {
+    const GeometryDescriptor gd = small_nai();
+    GenerationOptions o;
+    o.e_min_keV = 20.0;   // so the NaI K-edge, 33.17 keV, is inside
+    const ResponseGenerator::NodePlan def = ResponseGenerator::plan_nodes(gd, o);
+
+    GenerationOptions x = o;
+    for (int i = 0; i < o.n_energy_scan; ++i)
+        x.backbone_energies_keV.push_back(
+            o.e_min_keV * std::exp(std::log(o.e_max_keV / o.e_min_keV) * i / (o.n_energy_scan - 1)));
+    x.backbone_energies_keV.push_back(1.5 * o.e_max_keV);   // out of range: ignored
+    x.shape_energy_targets_keV = def.shape_energies_keV;
+    const ResponseGenerator::NodePlan xp = ResponseGenerator::plan_nodes(gd, x);
+
+    BOOST_REQUIRE_EQUAL(xp.backbone_energies_keV.size(), def.backbone_energies_keV.size());
+    for (size_t i = 0; i < xp.backbone_energies_keV.size(); ++i)
+        BOOST_CHECK_CLOSE(xp.backbone_energies_keV[i], def.backbone_energies_keV[i], 1e-9);
+    BOOST_CHECK(xp.shape_energies_keV == def.shape_energies_keV);
+    BOOST_CHECK_EQUAL(xp.total(), def.total());
+
+    const auto near_edge = [](double e) { return std::fabs(e / 33.17 - 1.0) < 2e-3; };
+    BOOST_CHECK_EQUAL(std::count_if(xp.backbone_energies_keV.begin(), xp.backbone_energies_keV.end(),
+                                    near_edge), 2);
+
+    GenerationOptions bad = o;
+    bad.backbone_energies_keV = {5.0, 6.0};   // none in range
+    BOOST_CHECK_THROW(ResponseGenerator::plan_nodes(gd, bad), std::runtime_error);
+    bad = o;
+    bad.shape_energy_targets_keV = {5000.0};
+    BOOST_CHECK_THROW(ResponseGenerator::plan_nodes(gd, bad), std::runtime_error);
+}
+
+// GenerationOptions::skip_transmission_below: behind 1 cm of aluminium (2e-4 of 20 keV photons get
+// through, 5% of 30 keV ones), the lowest energies run no Monte Carlo - in the plan as in the run -
+// and the response holds there instead, with the held-end sigma.
+BOOST_AUTO_TEST_CASE(low_transmission_energies_run_no_mc) {
+    GeometryDescriptor gd = small_nai();
+    gd.layers[0].front_thickness_cm = 1.0;
+    GenerationOptions opts = tiny_options();
+    opts.e_min_keV = 20.0;
+    opts.e_max_keV = 200.0;
+    opts.n_energy_scan = 8;
+    opts.n_energy_nodes = 8;
+
+    const ResponseGenerator::NodePlan all = ResponseGenerator::plan_nodes(gd, opts);
+    BOOST_CHECK_CLOSE(all.backbone_energies_keV.front(), 20.0, 1e-9);
+
+    opts.skip_transmission_below = 1e-3;
+    const ResponseGenerator::NodePlan plan = ResponseGenerator::plan_nodes(gd, opts);
+    BOOST_REQUIRE(!plan.backbone_energies_keV.empty());
+    BOOST_CHECK(plan.backbone_energies_keV.front() > 20.0);
+    BOOST_CHECK(plan.backbone_energies_keV.front() < 30.0);
+    BOOST_CHECK(plan.n_backbone() < all.n_backbone());
+
+    int stage1 = 0;
+    double lowest = 1e300;
+    opts.node_progress = [&](const NodeProgress& p) {
+        if (p.stage == 1u) {
+            ++stage1;
+            lowest = std::min(lowest, p.energy_keV);
+        }
+    };
+    const std::shared_ptr<DetectorResponse> resp = ResponseGenerator::generate(gd, opts);
+    BOOST_REQUIRE(resp);
+    BOOST_CHECK_EQUAL(stage1, plan.n_backbone());
+    BOOST_CHECK_CLOSE(lowest, plan.backbone_energies_keV.front(), 1e-9);
+
+    // Still answered at 20 keV, from the held end of the table.
+    const EffResult r = resp->eps_fep(20.0, /*theta_rad=*/0.0, /*phi_rad=*/0.0, /*d_cm=*/25.0);
+    BOOST_CHECK(std::isfinite(r.value) && (r.value >= 0.0));
+    BOOST_CHECK(r.sigma >= 0.5 * r.value);
+}
+
 // Degenerate grid options. No current caller supplies any of these -- InterSpec and
 // make_golden_response both leave every field below at its default -- which is exactly
 // why they are worth pinning: nothing else in the tree would notice a regression. Each
