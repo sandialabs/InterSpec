@@ -538,7 +538,7 @@ BOOST_AUTO_TEST_CASE( NuclideAndAgeForms )
   }
 
   // A nuclide whose age can not change its spectrum takes only its default age.
-  BOOST_REQUIRE( PeakDef::ageFitNotAllowed( nuc( "Co60" ) ) );
+  BOOST_REQUIRE( PeakDef::ageSetNotAllowed( nuc( "Co60" ) ) );
   BOOST_CHECK_NO_THROW( parse( with_geom( { "--nuclide", "Co60:0s" } ) ) );
   check_parse_error( with_geom( { "--nuclide", "Co60:1y" } ), "age" );
 

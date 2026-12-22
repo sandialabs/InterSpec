@@ -67,6 +67,7 @@
 #include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/GammaInteractionCalc.h"
 #include "InterSpec/DetectorPeakResponse.h"
+#include "InterSpec/NuclideAgeSensitivity.h"
 #include "InterSpec/ShieldingSourceFitCalc.h"
 #include "InterSpec/ShieldingSourceDisplay.h"
 
@@ -442,16 +443,18 @@ namespace
       NuclideInput input;
       input.nuclide = e.nuc;
 
-      const double default_age = PeakDef::defaultDecayTime( e.nuc );
+      // A nuclide whose age can't change its spectrum always uses one fixed age, as the
+      //  Activity/Shielding tool does (see ShieldingSourceFitCalc::sanitize_age_fits).
+      const bool age_settable = !PeakDef::ageSetNotAllowed( e.nuc );
+      const double default_age = age_settable ? PeakDef::defaultDecayTime( e.nuc )
+                                              : AgeSensitivity::fixed_age( e.nuc );
       if( !e.age )
       {
         input.age = default_age;
         input.age_source = "default";
       }else
       {
-        // The Activity/Shielding tool does not age these (PeakDef::ageFitNotAllowed): their
-        //  default age is the only one it uses.
-        if( PeakDef::ageFitNotAllowed( e.nuc ) && !same_age( *e.age, default_age ) )
+        if( !age_settable && !same_age( *e.age, default_age ) )
           throw runtime_error( "InterSpec does not age " + e.nuc->symbol + " (its default age, "
                                + print_age( default_age ) + ", is always used), so the age '"
                                + e.age_text + "' can not be used; leave it off." );
