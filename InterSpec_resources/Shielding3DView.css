@@ -51,3 +51,15 @@
 .ShieldingDiagramLinesMsg {
   font-size: 12px;
 }
+
+/* While the lines are computed on the server (ShieldingDiagramDialog::requestLines), say so - after a
+   short delay, so quick answers do not flash the message. */
+.ShieldingDiagramLinesMsg.S3dLinesCalc {
+  font-style: italic;
+  opacity: 0;
+  animation: s3dLinesCalcShow 0.2s ease-in 0.3s forwards;
+}
+@keyframes s3dLinesCalcShow {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}

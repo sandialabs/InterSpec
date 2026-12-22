@@ -1530,6 +1530,48 @@ a.SsdFooterIcon
   flex: 0 0 auto;
 }
 
+/* While the chart's model evaluation runs on the server (ShieldingSourceDisplay::updateChi2ChartActual),
+   hide the values of the model it replaces, and say it is calculating - after a short delay, so
+   quick evaluations do not flash. */
+.ShieldingSourceDisplay .ShieldingSourceFitPlot.SsdChartCalc
+{
+  position: relative;
+}
+.ShieldingSourceDisplay .ShieldingSourceFitPlot.SsdChartCalc > svg
+{
+  animation: ssdChartCalcFade 0.2s ease-in 0.3s both;
+}
+.ShieldingSourceDisplay .ShieldingSourceFitPlot.SsdChartCalc::before
+{
+  content: attr(data-calc-txt);
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 1;
+  white-space: nowrap;
+  padding: 1px 8px;
+  border-radius: 10px;
+  border: 1px solid var(--interspec-border-color);
+  background: var(--interspec-panel-background);
+  color: var(--interspec-secondary-text-color);
+  font-size: 11px;
+  font-style: italic;
+  pointer-events: none;
+  opacity: 0;
+  animation: ssdChartCalcShow 0.2s ease-in 0.3s forwards;
+}
+@keyframes ssdChartCalcFade
+{
+  from { opacity: 1; }
+  to { opacity: 0.06; }  /* a ghost of the frame; the values are not readable */
+}
+@keyframes ssdChartCalcShow
+{
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
 /* While a fit runs, the best values so far are written into the fields (see
    ShieldingSourceDisplay::showProvisionalFitValues); show them as in-progress, not as an answer. */
 .ShieldingSourceDisplay.SsdProvisional .NucField,

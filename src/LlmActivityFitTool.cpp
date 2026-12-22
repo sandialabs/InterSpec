@@ -1083,8 +1083,8 @@ nlohmann::json executeGetShieldingSourceConfig(
   if( !display )
     throw runtime_error( "Unable to crate Shield/Source fit GUI to alter its configuration" );
   
-  // Extract configuration from GUI by serializing it
-  ShieldingSourceDisplay::ShieldingSourceDisplayState state = display->serialize();
+  // Extract configuration from GUI by serializing it (only the model: not the per-peak chi values)
+  ShieldingSourceDisplay::ShieldingSourceDisplayState state = display->serialize( false );
 
   if( !state.config )
   {
@@ -1204,8 +1204,8 @@ nlohmann::json executeModifyShieldingSourceConfig(
       throw runtime_error( "Failed to open Activity/Shielding Fit tool" );
   }
 
-  // Get current state
-  ShieldingSourceDisplay::ShieldingSourceDisplayState state = display->serialize();
+  // Get current state (only the model: not the per-peak chi values)
+  ShieldingSourceDisplay::ShieldingSourceDisplayState state = display->serialize( false );
 
   // Make a copy of the config to modify
   if( !state.config )

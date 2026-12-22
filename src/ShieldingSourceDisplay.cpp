@@ -24,8 +24,11 @@
 #include "InterSpec_config.h"
 
 #include <regex>
+#include <chrono>
+#include <future>
 #include <memory>
 #include <vector>
+#include <functional>
 #include <cstdlib>
 #include <limits>
 #include <sstream>
@@ -653,7 +656,221 @@ namespace
       return det.monteCarloGeometry();
     return det.geometry();
   }//fit_geometry(...)
+
+
+  /** The state's per-peak chi values for `chis`, as #ShieldingSourceDisplay::serialize records them;
+   none for no peaks. */
+  std::optional<ShieldingSourceDisplay::ShieldingSourceDisplayState::Chi2Elements>
+                      chi2_elements( const vector<GammaInteractionCalc::PeakResultPlotInfo> &chis,
+                                     const unsigned int num_params_fit )
+  {
+    typedef ShieldingSourceDisplay::ShieldingSourceDisplayState State;
+    if( chis.empty() )
+      return std::nullopt;
+
+    State::Chi2Elements chi_state;
+    double chi2 = 0.0;
+    chi_state.evalPoints.reserve( chis.size() );
+    for( const GammaInteractionCalc::PeakResultPlotInfo &p : chis )
+    {
+      State::Chi2EvalPoint point;
+      point.energy = p.energy;
+      point.chi = p.numSigmaOff;
+      point.scale = p.observedOverExpected;
+      point.colorCss = p.peakColor.isDefault() ? "" : p.peakColor.cssText();
+      point.scaleUncert = p.observedOverExpectedUncert;
+      if( !IsInf(point.chi) && !IsNan(point.chi) )
+        chi2 += point.chi * point.chi;
+      chi_state.evalPoints.push_back( point );
+    }
+    chi_state.chi2 = chi2;
+    chi_state.numParametersFit = num_params_fit;
+    return chi_state;
+  }//chi2_elements(...)
 }//namespace
+
+
+/** Runs work on the server's thread pool, one item at a time, for one widget.  While an item runs, at
+ most one more waits: a newer one replaces it.  Nothing is cancelled - an item replaced while it runs,
+ or whose result is no longer wanted, still runs to its end - so the work a session can have going at
+ once stays bounded however fast the user changes things.
+
+ Each item runs on a worker thread, where it must not touch the widget, and returns what to do on the
+ session thread after.  That is only run while the queue exists - and the queue is a member of the
+ widget that owns it - so it may use the widget.  Without a server, or in a test environment, an item
+ runs where it is submitted.
+
+ Session thread only, apart from the work itself.
+ */
+class ShieldingSourceDisplay::SerialWorkQueue
+  : public std::enable_shared_from_this<ShieldingSourceDisplay::SerialWorkQueue>
+{
+public:
+  /** Runs on a worker thread; returns what to then do on the session thread (may be empty). */
+  typedef std::function<std::function<void()>()> Work;
+
+  /** Starts `work` if nothing is running, else has it wait, replacing any work already waiting. */
+  void submit( Work work )
+  {
+    assert( work );
+    if( m_running )
+      m_pending = std::move( work );
+    else
+      start( std::move( work ) );
+  }//submit(...)
+
+  /** Drops the work waiting, if any; work already running still finishes. */
+  void dropPending()
+  {
+    m_pending = nullptr;
+  }
+
+  /** Waits, up to `max_wait`, for the work running, if any, to return. */
+  void waitForRunning( const std::chrono::seconds max_wait ) const
+  {
+    if( !m_running || !m_running_future.valid() )
+      return;
+
+    try
+    {
+      if( m_running_future.wait_for( max_wait ) != std::future_status::ready )
+        cerr << "ShieldingSourceDisplay::SerialWorkQueue: timed out waiting for work on a worker thread;"
+                " proceeding anyway." << endl;
+    }catch( std::exception &e )
+    {
+      cerr << "ShieldingSourceDisplay::SerialWorkQueue: error waiting for work: " << e.what() << endl;
+    }
+  }//waitForRunning(...)
+
+private:
+  void start( Work work )
+  {
+    Wt::WServer * const server = Wt::WServer::instance();
+    Wt::WApplication * const app = Wt::WApplication::instance();
+    // A Wt::Test::WTestEnvironment (tests, the stdio MCP server) has a server, but holds the session
+    //  lock throughout, so nothing posted to the session would ever run.
+    if( !server || !app || app->environment().isTest() )
+    {
+      const std::function<void()> on_session = run( work );
+      if( on_session )
+        on_session();
+      return;
+    }//if( no server to run it on )
+
+    m_running = true;
+    const std::weak_ptr<SerialWorkQueue> self = shared_from_this();
+    const string sessionid = app->sessionId();
+    const auto task = std::make_shared<std::packaged_task<void()>>( [self, sessionid, work](){
+      // `run` lets nothing escape, so the queue always hears that the work is done.
+      const std::function<void()> on_session = run( work );
+      Wt::WServer * const server = Wt::WServer::instance();
+      if( server )
+        server->post( sessionid, [self, on_session](){
+          const std::shared_ptr<SerialWorkQueue> queue = self.lock();
+          if( queue )
+            queue->finished( on_session );
+          if( Wt::WApplication::instance() )
+            wApp->triggerUpdate();
+        } );
+    } );
+    m_running_future = task->get_future().share();
+    boost::asio::post( server->ioService(), [task](){ (*task)(); } );
+  }//start(...)
+
+  static std::function<void()> run( const Work &work )
+  {
+    try
+    {
+      return work();
+    }catch( std::exception &e )
+    {
+      cerr << "ShieldingSourceDisplay::SerialWorkQueue: work threw: " << e.what() << endl;
+    }catch( ... )
+    {
+      cerr << "ShieldingSourceDisplay::SerialWorkQueue: work threw an unknown exception" << endl;
+    }
+    return nullptr;
+  }//run(...)
+
+  /** Session thread: the work started last has returned. */
+  void finished( const std::function<void()> &on_session )
+  {
+    m_running = false;
+    if( m_pending )
+    {
+      Work next = std::move( m_pending );
+      m_pending = nullptr;
+      start( std::move( next ) );
+    }
+
+    if( on_session )
+      on_session();
+  }//finished(...)
+
+  bool m_running = false;
+  Work m_pending;
+  std::shared_future<void> m_running_future;
+};//class ShieldingSourceDisplay::SerialWorkQueue
+
+
+struct ShieldingSourceDisplay::ChartEval
+{
+  /** The value of #m_chartEvalGeneration it was asked for at. */
+  std::size_t generation = 0;
+
+  /** Why the model could not be evaluated; empty if it was. */
+  std::string error;
+
+  /** The chi2 function and parameter values evaluated; null for fit results. */
+  std::shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn> fcn;
+  std::vector<double> params;
+
+  /** What the chart shows. */
+  std::shared_ptr<const ShieldingSourceFitCalc::ModelFitResults> results;
+
+  /** For #serialize. */
+  std::optional<ShieldingSourceDisplayState::Chi2Elements> chi2;
+};//struct ShieldingSourceDisplay::ChartEval
+
+
+struct ShieldingSourceDisplay::FitLaunch
+{
+  /** Cancels the fit: now if its chi2 function exists, else as soon as it does - the fit then stops at
+   its first evaluation, as one cancelled while running does. */
+  void cancel()
+  {
+    std::lock_guard<std::mutex> lock( m_mutex );
+    m_cancelled = true;
+    if( m_fcn )
+      m_fcn->cancelFit();
+  }
+
+  /** Any thread: the fit's chi2 function, once built. */
+  void setFcn( const std::shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn> &fcn )
+  {
+    std::lock_guard<std::mutex> lock( m_mutex );
+    m_fcn = fcn;
+    if( m_cancelled && m_fcn )
+      m_fcn->cancelFit();
+  }
+
+  std::shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn> fcn() const
+  {
+    std::lock_guard<std::mutex> lock( m_mutex );
+    return m_fcn;
+  }
+
+  bool cancelled() const
+  {
+    std::lock_guard<std::mutex> lock( m_mutex );
+    return m_cancelled;
+  }
+
+private:
+  mutable std::mutex m_mutex;
+  bool m_cancelled = false;
+  std::shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn> m_fcn;
+};//struct ShieldingSourceDisplay::FitLaunch
 
 
 WT_DECLARE_WT_MEMBER
@@ -826,7 +1043,8 @@ namespace
         
         try
         {
-          ShieldingSourceDisplay::ShieldingSourceDisplayState state = m_display->serialize();
+          // Without the chi values: #deSerialize does not use them, and they cost a model evaluation.
+          ShieldingSourceDisplay::ShieldingSourceDisplayState state = m_display->serialize( false );
           m_pre_state = make_shared<ShieldingSourceDisplay::ShieldingSourceDisplayState>( std::move(state) );
         }catch( std::exception &e )
         {
@@ -875,7 +1093,7 @@ namespace
       shared_ptr<const ShieldingSourceDisplay::ShieldingSourceDisplayState> post_state;
       try
       {
-        ShieldingSourceDisplay::ShieldingSourceDisplayState state = m_display->serialize();
+        ShieldingSourceDisplay::ShieldingSourceDisplayState state = m_display->serialize( false );
         post_state = make_shared<ShieldingSourceDisplay::ShieldingSourceDisplayState>( std::move(state) );
       }catch( std::exception &e )
       {
@@ -3216,7 +3434,15 @@ ShieldingSourceDisplay::ShieldingSourceDisplay( std::shared_ptr<PeakModel> peakM
     m_provisional{},
     m_modelChangedDuringFit( false ),
     m_provisionalStopped( false ),
-    m_provisionalInteractionJS{}
+    m_provisionalInteractionJS{},
+    m_currentFitFcn(),
+    m_currentFitLaunch(),
+    m_fitQueue( std::make_shared<SerialWorkQueue>() ),
+    m_chartQueue( std::make_shared<SerialWorkQueue>() ),
+    m_diagramQueue( std::make_shared<SerialWorkQueue>() ),
+    m_diagramLinesGeneration( 0 ),
+    m_chartEvalGeneration( 0 ),
+    m_chartEval()
 {
   wApp->useStyleSheet( "InterSpec_resources/ShieldingSourceDisplay.css" );
   
@@ -4166,8 +4392,10 @@ void ShieldingSourceDisplay::render( Wt::WFlags<Wt::RenderFlag> flags )
   
   if( m_chi2ChartNeedsUpdating )
   {
-    updateChi2ChartActual( nullptr );
+    // Cleared first: an evaluation that finishes while the flag is set is of a model since edited
+    //  (see chartEvalFinished), and without a server it finishes inside this call.
     m_chi2ChartNeedsUpdating = false;
+    updateChi2ChartActual( nullptr );
   }
 
   if( m_randomSumDisplayNeedsUpdate )
@@ -4282,46 +4510,31 @@ ShieldingSourceDisplay::~ShieldingSourceDisplay() noexcept(true)
   if( m_nuclideDisplay )
     m_nuclideDisplay->setBackDecayProvider( nullptr );
 
-  std::shared_future<void> fit_future;
   {//begin make sure calculation is cancelled
     std::lock_guard<std::mutex> lock( m_currentFitFcnMutex );
-    if( m_currentFitFcn )
-    {
-      try
-      {
-        m_currentFitFcn->cancelFit();
-      }catch( ... )
-      {
-        cerr << "Caught exception call m_currentFitFcn->cancelFit(), which probably shouldnt happen" << endl;
-      }
-    }
-    fit_future = m_currentFitFuture;
-  }//end make sure calculation is cancelled
-
-  // If a background fit is still in flight, wait for the worker on
-  //  `WServer::ioService()` to fully return.  `cancelFit()` causes
-  //  `DoEval` to throw `CancelException` at the next chi2 evaluation, so in
-  //  the normal case this returns in well under a second.  We cap the wait so
-  //  that if anything goes pear-shaped (e.g., the worker is somehow blocked
-  //  on a thread we'd need to release ourselves) the destructor still returns
-  //  in bounded time instead of hanging.  10s is generous compared to the
-  //  expected sub-second turnaround.
-  if( fit_future.valid() )
-  {
     try
     {
-      const std::future_status status = fit_future.wait_for( std::chrono::seconds(10) );
-      if( status != std::future_status::ready )
-      {
-        cerr << "~ShieldingSourceDisplay: timed out waiting for in-flight"
-             << " ShieldingSourceFitCalc::fit_model worker to exit; proceeding"
-             << " with destruction anyway." << endl;
-      }
+      if( m_currentFitLaunch )
+        m_currentFitLaunch->cancel();
+      if( m_currentFitFcn )
+        m_currentFitFcn->cancelFit();
     }catch( ... )
     {
-      cerr << "Exception waiting on m_currentFitFuture in ~ShieldingSourceDisplay" << endl;
+      cerr << "Caught exception call m_currentFitFcn->cancelFit(), which probably shouldnt happen" << endl;
     }
-  }
+  }//end make sure calculation is cancelled
+
+  // Work that has not started never will.  The chart's evaluation, and the diagram's lines, dont
+  //  touch this widget, and are not waited for: they cant be interrupted, and would hold up the
+  //  session for seconds.  A running fit is waited for, so the worker on `WServer::ioService()` has
+  //  fully returned (see m_fitQueue): it stops at its next chi2 evaluation (`cancelFit()` makes
+  //  `DoEval` throw `CancelException`), once its chi2 function is built.  The wait is capped so that if
+  //  anything goes pear-shaped (e.g., the worker is somehow blocked on a thread we'd need to release
+  //  ourselves) the destructor still returns in bounded time instead of hanging.
+  m_chartQueue->dropPending();
+  m_diagramQueue->dropPending();
+  m_fitQueue->dropPending();
+  m_fitQueue->waitForRunning( std::chrono::seconds(10) );
 
 
   // m_dbMenu is owned (via WObject::addChild) by m_dbButton in the window footer, so it is
@@ -4344,6 +4557,13 @@ ShieldingSourceDisplay::~ShieldingSourceDisplay() noexcept(true)
 
 pair<shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn>, ShieldingSourceFitCalc::FitParameters>
                                                       ShieldingSourceDisplay::shieldingFitnessFcn()
+{
+  return shieldingFitnessFcnBuilder()();
+}//shieldingFitnessFcn()
+
+
+std::function<pair<shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn>, ShieldingSourceFitCalc::FitParameters>()>
+                                                      ShieldingSourceDisplay::shieldingFitnessFcnBuilder()
 {
   //make sure fitting for at least one nuclide:
   std::vector<ShieldingSourceFitCalc::ShieldingInfo> initial_shieldings;
@@ -4509,8 +4729,12 @@ pair<shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn>, ShieldingSourceFi
   chi_input.supplemental_options.use_curie
       = !UserPreferences::preferenceValue<bool>( "DisplayBecquerel", m_specViewer );
 
-  return GammaInteractionCalc::ShieldingSourceChi2Fcn::create( chi_input );
-}//pair<ShieldingSourceChi2Fcn,ShieldingSourceFitCalc::FitParameters> shieldingFitnessFcn()
+  typedef GammaInteractionCalc::ShieldingSourceChi2Fcn::ShieldSourceInput Input;
+  const std::shared_ptr<const Input> input = std::make_shared<const Input>( std::move(chi_input) );
+  return [input](){
+    return GammaInteractionCalc::ShieldingSourceChi2Fcn::create( *input );
+  };
+}//shieldingFitnessFcnBuilder()
 
   
 #if( INCLUDE_ANALYSIS_TEST_SUITE )
@@ -8020,115 +8244,213 @@ void ShieldingSourceDisplay::updateChi2ChartActual( std::shared_ptr<const Shield
       m_logDiv->hide();
     }//if( m_logDiv )
 
-    // Create a temporary results object if we don't have final results
-    ShieldingSourceFitCalc::ModelFitResults temp_results;
-    const ShieldingSourceFitCalc::ModelFitResults *results_to_use = results.get();
-
-    if( !results || !results->peak_comparisons || !results->peak_calc_details
-       || (results->successful != ShieldingSourceFitCalc::ModelFitResults::FitStatus::Final) )
-    {
-      // With no peaks selected for the fit, shieldingFitnessFcn()/ShieldingSourceChi2Fcn::create()
-      //  throws "no peaks selected", which the catch below swallows - leaving the chart showing
-      //  stale chi/pull points.  Detect that here (same test create() applies) and clear the chart
-      //  and interpretive text instead.
-      bool any_peak_selected = false;
-      const std::shared_ptr<const std::deque<PeakModel::PeakShrdPtr>> current_peaks = m_peakModel->peaks();
-      if( current_peaks )
-      {
-        for( const PeakModel::PeakShrdPtr &p : *current_peaks )
-        {
-          if( p && p->useForShieldingSourceFit() )
-          {
-            any_peak_selected = true;
-            break;
-          }
-        }//for( const PeakModel::PeakShrdPtr &p : *current_peaks )
-      }//if( current_peaks )
-
-      if( !any_peak_selected )
-      {
-        ShieldingSourceFitCalc::ModelFitResults empty_results;  // non-const: POD members default-init (see temp_results above)
-        m_chi2Plot->setData( empty_results );
-        updateTrendMessage( nullptr, false );
-        m_showLog->setHidden( !m_lastFitResults );
-        return;
-      }//if( !any_peak_selected )
-
-      auto fcnAndPars = shieldingFitnessFcn();
-
-      std::shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn> &chi2Fcn = fcnAndPars.first;
-      ShieldingSourceFitCalc::FitParameters &inputPrams = fcnAndPars.second;
-
-      const vector<double> params = inputPrams.values();
-      const vector<double> errors = inputPrams.stepSizes();
-      GammaInteractionCalc::ShieldingSourceChi2Fcn::NucMixtureCache mixcache;
-
-      vector<GammaInteractionCalc::PeakDetail> peak_details;
-      const vector<GammaInteractionCalc::PeakResultPlotInfo> chis
-              = chi2Fcn->energy_chi_contributions( params, errors, mixcache, &peak_details );
-
-      // Build temporary results object for the chart
-      temp_results.numDOF = inputPrams.numVariable();
-      temp_results.peak_comparisons.reset( new vector<GammaInteractionCalc::PeakResultPlotInfo>( chis ) );
-      temp_results.peak_calc_details.reset( new vector<GammaInteractionCalc::PeakDetail>( peak_details ) );
-
-#if( SHIELD_SOURCE_FIT_SHOW_UNUSED_SRC_PEAKS )
-      try
-      {
-        ShieldingSourceFitCalc::compute_unused_peak_comparisons( *chi2Fcn, params, errors, temp_results );
-      }catch( std::exception &e )
-      {
-        cerr << "updateChi2ChartActual: failed to evaluate peaks not used in the fit: " << e.what() << endl;
-      }
-#endif
-
-      // Diagnose the pull trend from the live (interactive) fit configuration, so the trend
-      //  curve and message update as the user edits.  Uses the current fit-checkbox states.
-      try
-      {
-        const ShieldSourcePullTrend::FitConfigSummary trend_config =
-          ShieldSourcePullTrend::summarize_fit_config( chi2Fcn->initialShieldings(),
-                                                       chi2Fcn->initialSourceDefinitions() );
-        // Sum peaks are not lines of the sources, so leave them out, as fill_fit_results does
-        vector<GammaInteractionCalc::PeakResultPlotInfo> trend_comparisons;
-        vector<GammaInteractionCalc::PeakDetail> trend_details;
-        for( const GammaInteractionCalc::PeakResultPlotInfo &pc : *temp_results.peak_comparisons )
-        {
-          if( !pc.isSumPeak )
-            trend_comparisons.push_back( pc );
-        }
-        for( const GammaInteractionCalc::PeakDetail &pd : *temp_results.peak_calc_details )
-        {
-          if( !pd.isSumPeak )
-            trend_details.push_back( pd );
-        }
-        temp_results.pull_trend = make_shared<const ShieldSourcePullTrend::TrendResult>(
-          ShieldSourcePullTrend::fit_pull_trend( trend_comparisons, trend_details,
-                                                 chi2Fcn->initialShieldings(), trend_config ) );
-      }catch( std::exception & )
-      {
-        temp_results.pull_trend = nullptr;
-      }
-
-      results_to_use = &temp_results;
-    }//if( we need to compute the peak comparisons ourselves )
-
     m_showLog->setHidden( !m_lastFitResults );
 
-    // Pass the results directly to the new chart
-    m_chi2Plot->setData( *results_to_use );
+    if( results && results->peak_comparisons && results->peak_calc_details
+       && (results->successful == ShieldingSourceFitCalc::ModelFitResults::FitStatus::Final) )
+    {
+      // The fit's own results: an evaluation asked for before them must not replace them.
+      supersedeChartEval();
 
-    // Update the passive pull-trend interpretation text.  Only show the interpretive text when the
-    //  displayed model is a completed fit (results_to_use == the passed-in Final results); on the
-    //  live-edit path it is stale, so the text is hidden while the curve keeps updating.
-    const bool from_completed_fit = (results_to_use == results.get());
-    updateTrendMessage( results_to_use->pull_trend, from_completed_fit );
+      // `Chi2Elements::numParametersFit` is the number of free fit parameters, but `ModelFitResults`
+      //  only keeps the DOF; see ShieldingSourceDisplayState::fromFitResults.
+      const size_t npeaks = results->foreground_peaks.size();
+      const unsigned int num_params = static_cast<unsigned int>( (npeaks > results->numDOF)
+                                                                 ? (npeaks - results->numDOF) : npeaks );
+      auto eval = std::make_shared<ChartEval>();
+      eval->generation = m_chartEvalGeneration;
+      eval->results = results;
+      eval->chi2 = chi2_elements( *results->peak_comparisons, num_params );
+      m_chartEval = eval;
 
+      m_chi2Plot->setData( *results );
+      updateTrendMessage( results->pull_trend, true );
+      return;
+    }//if( final fit results )
+
+    // With no peaks selected for the fit, shieldingFitnessFcn()/ShieldingSourceChi2Fcn::create()
+    //  throws "no peaks selected", which would leave the chart showing stale chi/pull points.
+    //  Detect that here (same test create() applies) and clear the chart and interpretive text instead.
+    bool any_peak_selected = false;
+    const std::shared_ptr<const std::deque<PeakModel::PeakShrdPtr>> current_peaks = m_peakModel->peaks();
+    if( current_peaks )
+    {
+      for( const PeakModel::PeakShrdPtr &p : *current_peaks )
+      {
+        if( p && p->useForShieldingSourceFit() )
+        {
+          any_peak_selected = true;
+          break;
+        }
+      }//for( const PeakModel::PeakShrdPtr &p : *current_peaks )
+    }//if( current_peaks )
+
+    // What to show when the model as entered can't be evaluated: nothing, not the last model's values.
+    const auto show_nothing = [this](){
+      supersedeChartEval();
+      ShieldingSourceFitCalc::ModelFitResults empty_results;  // non-const: POD members default-init
+      m_chi2Plot->setData( empty_results );
+      updateTrendMessage( nullptr, false );
+    };
+
+    if( !any_peak_selected )
+    {
+      show_nothing();
+      return;
+    }//if( !any_peak_selected )
+
+    std::function<pair<shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn>,ShieldingSourceFitCalc::FitParameters>()> builder;
+    try
+    {
+      builder = shieldingFitnessFcnBuilder();
+    }catch( std::exception &e )
+    {
+      cerr << "ShieldingSourceDisplay::updateChi2ChartActual(): model not evaluated: " << e.what() << endl;
+      show_nothing();
+      return;
+    }//try / catch
+
+    // Building the chi2 function can take seconds (the cascade-summing scatter correction of a dense
+    //  source), so the model is evaluated on a worker thread.  Until that lands the chart is marked as
+    //  calculating, which after a short delay (so quick evaluations dont flash) hides the values of the
+    //  model it shows, as that is no longer the one entered.
+    m_chartEval.reset();
+    const std::size_t generation = ++m_chartEvalGeneration;
+    m_chi2Plot->setAttributeValue( "data-calc-txt", WString::tr("ssd-calculating") );
+    m_chi2Plot->addStyleClass( "SsdChartCalc" );
+
+    // The work runs on a worker thread, and must not touch this widget; it only hands `this` to what
+    //  then runs on the session thread (see SerialWorkQueue).
+    m_chartQueue->submit( [this, builder, generation]() -> std::function<void()> {
+      const std::shared_ptr<ChartEval> eval = std::make_shared<ChartEval>();
+      eval->generation = generation;
+      try
+      {
+        const pair<shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn>,ShieldingSourceFitCalc::FitParameters>
+                                                                                fcn_pars = builder();
+        const shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn> &chi2Fcn = fcn_pars.first;
+        const ShieldingSourceFitCalc::FitParameters &inputPrams = fcn_pars.second;
+
+        const vector<double> params = inputPrams.values();
+        const vector<double> errors = inputPrams.stepSizes();
+        GammaInteractionCalc::ShieldingSourceChi2Fcn::NucMixtureCache mixcache;
+
+        vector<GammaInteractionCalc::PeakDetail> peak_details;
+        const vector<GammaInteractionCalc::PeakResultPlotInfo> chis
+                = chi2Fcn->energy_chi_contributions( params, errors, mixcache, &peak_details );
+
+        // Build temporary results object for the chart
+        const auto temp_results = std::make_shared<ShieldingSourceFitCalc::ModelFitResults>();
+        temp_results->numDOF = inputPrams.numVariable();
+        temp_results->peak_comparisons.reset( new vector<GammaInteractionCalc::PeakResultPlotInfo>( chis ) );
+        temp_results->peak_calc_details.reset( new vector<GammaInteractionCalc::PeakDetail>( peak_details ) );
+
+#if( SHIELD_SOURCE_FIT_SHOW_UNUSED_SRC_PEAKS )
+        try
+        {
+          ShieldingSourceFitCalc::compute_unused_peak_comparisons( *chi2Fcn, params, errors, *temp_results );
+        }catch( std::exception &e )
+        {
+          cerr << "updateChi2ChartActual: failed to evaluate peaks not used in the fit: " << e.what() << endl;
+        }
+#endif
+
+        // Diagnose the pull trend from the live (interactive) fit configuration, so the trend
+        //  curve and message update as the user edits.  Uses the current fit-checkbox states.
+        try
+        {
+          const ShieldSourcePullTrend::FitConfigSummary trend_config =
+            ShieldSourcePullTrend::summarize_fit_config( chi2Fcn->initialShieldings(),
+                                                         chi2Fcn->initialSourceDefinitions() );
+          // Sum peaks are not lines of the sources, so leave them out, as fill_fit_results does
+          vector<GammaInteractionCalc::PeakResultPlotInfo> trend_comparisons;
+          vector<GammaInteractionCalc::PeakDetail> trend_details;
+          for( const GammaInteractionCalc::PeakResultPlotInfo &pc : *temp_results->peak_comparisons )
+          {
+            if( !pc.isSumPeak )
+              trend_comparisons.push_back( pc );
+          }
+          for( const GammaInteractionCalc::PeakDetail &pd : *temp_results->peak_calc_details )
+          {
+            if( !pd.isSumPeak )
+              trend_details.push_back( pd );
+          }
+          temp_results->pull_trend = make_shared<const ShieldSourcePullTrend::TrendResult>(
+            ShieldSourcePullTrend::fit_pull_trend( trend_comparisons, trend_details,
+                                                   chi2Fcn->initialShieldings(), trend_config ) );
+        }catch( std::exception & )
+        {
+          temp_results->pull_trend = nullptr;
+        }
+
+        eval->fcn = chi2Fcn;
+        eval->params = params;
+        eval->results = temp_results;
+        eval->chi2 = chi2_elements( chis, inputPrams.numVariable() );
+      }catch( std::exception &e )
+      {
+        eval->error = e.what();
+        if( eval->error.empty() )
+          eval->error = "unknown error";
+      }catch( ... )
+      {
+        eval->error = "unknown error";
+      }//try / catch
+
+      return [this, eval](){ chartEvalFinished( eval ); };
+    } );
   }catch( std::exception &e )
   {
     cerr << "ShieldingSourceDisplay::updateChi2ChartActual()\n\tCaught:" << e.what() << endl;
   }
 }//void ShieldingSourceDisplay::updateChi2ChartActual()
+
+
+void ShieldingSourceDisplay::chartEvalFinished( const std::shared_ptr<const ChartEval> &eval )
+{
+  // A newer evaluation was asked for since this one, or other values went on the chart, or the model
+  //  has been edited since (the next render asks for its evaluation; the chart stays "calculating").
+  if( !eval || (eval->generation != m_chartEvalGeneration) || m_chi2ChartNeedsUpdating )
+    return;
+
+  m_chi2Plot->removeStyleClass( "SsdChartCalc" );
+
+  if( !eval->error.empty() )
+  {
+    // The model as entered can't be evaluated (e.g., no detector): show nothing, not the last model's
+    //  values.
+    cerr << "ShieldingSourceDisplay: model not evaluated for the chart: " << eval->error << endl;
+    ShieldingSourceFitCalc::ModelFitResults empty_results;  // non-const: POD members default-init
+    m_chi2Plot->setData( empty_results );
+    updateTrendMessage( nullptr, false );
+    return;
+  }//if( the model could not be evaluated )
+
+  m_chartEval = eval;
+  m_chi2Plot->setData( *eval->results );
+
+  // Only show the interpretive text for a completed fit; on this live-edit path it is stale, so the
+  //  text is hidden while the curve keeps updating.
+  updateTrendMessage( eval->results->pull_trend, false );
+}//void chartEvalFinished(...)
+
+
+void ShieldingSourceDisplay::supersedeChartEval()
+{
+  ++m_chartEvalGeneration;
+  m_chartEval.reset();
+  if( m_chartQueue )
+    m_chartQueue->dropPending();
+  if( m_chi2Plot )
+    m_chi2Plot->removeStyleClass( "SsdChartCalc" );
+}//void supersedeChartEval()
+
+
+std::shared_ptr<const ShieldingSourceDisplay::ChartEval> ShieldingSourceDisplay::currentChartEval() const
+{
+  // An edit marks the chart as needing an update, and asking for the update resets m_chartEval.
+  return m_chi2ChartNeedsUpdating ? nullptr : m_chartEval;
+}//currentChartEval()
 
 
 void ShieldingSourceDisplay::showCalcLog()
@@ -8499,7 +8821,7 @@ bool ShieldingSourceDisplay::loadModelFromFile( const std::string &path, const s
   {
     try
     {
-      ShieldingSourceDisplay::ShieldingSourceDisplayState state = serialize();
+      ShieldingSourceDisplay::ShieldingSourceDisplayState state = serialize( false );
       pre_state = make_shared<ShieldingSourceDisplay::ShieldingSourceDisplayState>( std::move(state) );
       change.m_pre_state = pre_state;
     }catch( std::exception &e )
@@ -8937,7 +9259,7 @@ bool ShieldingSourceDisplay::loadModelFromDb( Dbo::ptr<ShieldingSourceModel> shi
   rapidxml::xml_document<char> original_doc;
   try
   {
-    serialize( &original_doc );
+    serialize( &original_doc, false );  //only to restore the model, if loading fails
     rapidxml::xml_document<char> new_doc;
     const int flags = rapidxml::parse_normalize_whitespace
                       | rapidxml::parse_trim_whitespace;
@@ -9869,15 +10191,16 @@ void ShieldingSourceDisplay::deSerialize( const ShieldingSourceDisplayState &sta
 }//void deSerialize( const ShieldingSourceDisplayState &state )
 
 
-::rapidxml::xml_node<char> *ShieldingSourceDisplay::serialize( rapidxml::xml_node<char> *parent_node )
+::rapidxml::xml_node<char> *ShieldingSourceDisplay::serialize( rapidxml::xml_node<char> *parent_node,
+                                                               const bool include_chi2 )
 {
-  ShieldingSourceDisplayState state = serialize();
+  ShieldingSourceDisplayState state = serialize( include_chi2 );
   state.serialize( parent_node );
   return parent_node;
 }//::rapidxml::xml_node<char> * serialize()
 
 
-ShieldingSourceDisplay::ShieldingSourceDisplayState ShieldingSourceDisplay::serialize()
+ShieldingSourceDisplay::ShieldingSourceDisplayState ShieldingSourceDisplay::serialize( const bool include_chi2 )
 {
   // In-progress fit values must never be saved, or recorded as an undo state; a running fit shows
   //  them again at its next update.
@@ -9933,61 +10256,11 @@ ShieldingSourceDisplay::ShieldingSourceDisplayState ShieldingSourceDisplay::seri
   }//for( int peakn = 0; peakn < m_peakModel->rowCount(); ++peakn )
   
   
-  vector<PeakDef> peaks;
-  shared_ptr<const deque<shared_ptr<const PeakDef>>> foreground_peaks = m_peakModel->peaks();
-  if( foreground_peaks && !foreground_peaks->empty() )
-  {
-    for( const shared_ptr<const PeakDef> &peak : *foreground_peaks )
-    {
-      if( peak && peak->useForShieldingSourceFit() )
-        peaks.push_back( *peak );
-    }//for(...)
-  }
-  
-  if( !peaks.empty() )
-  {
-    try
-    {
-      auto fcnAndPars = shieldingFitnessFcn();
-      
-      std::shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn> &chi2Fcn = fcnAndPars.first;
-      ShieldingSourceFitCalc::FitParameters &inputPrams = fcnAndPars.second;
-      
-      const unsigned int ndof = inputPrams.numVariable();
-      const vector<double> params = inputPrams.values();
-      const vector<double> errors = inputPrams.stepSizes();
-      GammaInteractionCalc::ShieldingSourceChi2Fcn::NucMixtureCache mixcache;
-      const vector<GammaInteractionCalc::PeakResultPlotInfo> chis
-      = chi2Fcn->energy_chi_contributions( params, errors, mixcache );
-      
-      if( chis.size() )
-      {
-        ShieldingSourceDisplayState::Chi2Elements chi_state;
-        double chi2 = 0.0;
-        chi_state.evalPoints.reserve( chis.size() );
-        for( const GammaInteractionCalc::PeakResultPlotInfo &p : chis )
-        {
-          ShieldingSourceDisplayState::Chi2EvalPoint point;
-          point.energy = p.energy;
-          point.chi = p.numSigmaOff;
-          point.scale = p.observedOverExpected;
-          point.colorCss = p.peakColor.isDefault() ? "" : p.peakColor.cssText();
-          point.scaleUncert = p.observedOverExpectedUncert;
-          if( !IsInf(point.chi) && !IsNan(point.chi) )
-            chi2 += point.chi * point.chi;
-          chi_state.evalPoints.push_back( point );
-        }
-        chi_state.chi2 = chi2;
-        chi_state.numParametersFit = ndof;
-        state.chi2Elements = chi_state;
-      }//if( chis.size() )
-    }catch( std::exception &e )
-    {
-#if( PERFORM_DEVELOPER_CHECKS )
-      log_developer_error( __func__, ("Failed to get chi2 info during serialization - caught exception: " + string(e.what())).c_str() );
-#endif
-    }
-  }//if( peaks.empty() ) / else
+  // The chart's per-peak values, if it shows the model as it is now.  Not otherwise: building the chi2
+  //  function can take seconds, and they are only informational (deSerialize does not use them).
+  const shared_ptr<const ChartEval> chart_eval = include_chi2 ? currentChartEval() : nullptr;
+  if( chart_eval && chart_eval->chi2 )
+    state.chi2Elements = *chart_eval->chi2;
 
   return state;
 }//ShieldingSourceDisplayState serialize() const
@@ -11140,9 +11413,20 @@ void ShieldingSourceDisplay::setWidgetStateForFitBeingDone()
 
 void ShieldingSourceDisplay::cancelModelFit()
 {
-  std::lock_guard<std::mutex> lock( m_currentFitFcnMutex );
-  if( m_currentFitFcn )
-    m_currentFitFcn->cancelFit();
+  bool building = false;
+  {
+    std::lock_guard<std::mutex> lock( m_currentFitFcnMutex );
+    if( m_currentFitLaunch )
+      m_currentFitLaunch->cancel();
+    if( m_currentFitFcn )
+      m_currentFitFcn->cancelFit();
+    building = (m_currentFitLaunch && !m_currentFitLaunch->fcn());
+  }
+
+  // A fit still waiting, or building its chi2 function (which cant be interrupted), has nothing to
+  //  report: end it now, rather than when its function is built.
+  if( building )
+    cancelModelFitWithNoUpdate();
 }//void cancelModelFit()
 
 
@@ -11150,17 +11434,24 @@ void ShieldingSourceDisplay::cancelModelFitWithNoUpdate()
 {
   {// begin lock on m_currentFitFcnMutex
     std::lock_guard<std::mutex> lock( m_currentFitFcnMutex );
-    if( m_currentFitFcn )
+    // A fit in the background is in flight from when it is launched (its chi2 function is built on
+    //  the fit's thread); a blocking fit, from when its chi2 function exists.
+    if( m_currentFitLaunch || m_currentFitFcn )
     {
-      m_currentFitFcn->cancelFit();
+      if( m_currentFitLaunch )
+        m_currentFitLaunch->cancel();
+      if( m_currentFitFcn )
+        m_currentFitFcn->cancelFit();
+      m_currentFitLaunch = nullptr;
       m_currentFitFcn = nullptr;
+      m_fitQueue->dropPending();
 
       // Bump the epoch so the cancelled fit's queued gui_updater is dropped silently by its guard,
       //  rather than reaching updateGuiWithModelFitResults() (which would warn about a null fcn).
       ++m_autoFitEpoch;
 
       setWidgetStateForFitBeingDone();
-    }//if( m_currentFitFcn )
+    }//if( a fit is in flight )
   }// end lock on m_currentFitFcnMutex
 
   restorePreFitValues();
@@ -11383,6 +11674,7 @@ void ShieldingSourceDisplay::showProvisionalFitValues( const std::shared_ptr<con
   }//for( loop over shieldings )
 
   // Show the provisional chart directly, rather than recomputing one from the GUI.
+  supersedeChartEval();
   m_chi2Plot->setData( *prov );
   m_chi2ChartNeedsUpdating = false;
 }//void showProvisionalFitValues(...)
@@ -12236,9 +12528,13 @@ std::shared_ptr<ShieldingSourceFitCalc::ModelFitResults> ShieldingSourceDisplay:
   //  so there is never an in-flight fit here; this matters for live-mode cancel-and-relaunch.
   {
     std::lock_guard<std::mutex> lock( m_currentFitFcnMutex );
+    if( m_currentFitLaunch )
+      m_currentFitLaunch->cancel();
+    m_currentFitLaunch.reset();
     if( m_currentFitFcn )
       m_currentFitFcn->cancelFit();
   }
+  m_fitQueue->dropPending();   //a fit still waiting to start is superseded too
   const std::size_t launch_epoch = ++m_autoFitEpoch;
 
   // Put back any in-progress values of a fit being replaced, so they never become fit inputs (a fit's
@@ -12303,28 +12599,24 @@ std::shared_ptr<ShieldingSourceFitCalc::ModelFitResults> ShieldingSourceDisplay:
       return nullptr;
   }//if( background subtract is checked )
 
+  // The model is read from the GUI here.  For a fit in the background its chi2 function is built on
+  //  the fit's thread, as that can take seconds (the cascade-summing scatter correction of a dense
+  //  source); a blocking fit builds it here.
+  Wt::WServer * const server = Wt::WServer::instance();
+  const bool build_on_fit_thread = (fitInBackground && server);
+  std::function<pair<shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn>,ShieldingSourceFitCalc::FitParameters>()> fcn_builder;
   shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn> chi2Fcn;
-  vector<string> errormsgs;
-  vector<ShieldingSelect *> shieldings;
-  
-  //make sure fitting for at least one nuclide:
-  
   auto inputPrams = make_shared<ShieldingSourceFitCalc::FitParameters>();
-  std::vector<ShieldingSourceFitCalc::ShieldingInfo> initial_shieldings;
   
   try
   {
-    for( WWidget *widget : m_shieldingSelects->children() )
+    fcn_builder = shieldingFitnessFcnBuilder();
+    if( !build_on_fit_thread )
     {
-      ShieldingSelect *select = dynamic_cast<ShieldingSelect *>( widget );
-      if( select )
-        initial_shieldings.push_back( select->toShieldingInfo() );
-    }//for( WWidget *widget : m_shieldingSelects->children() )
-    
-    auto fcnAndPars = shieldingFitnessFcn();
-    
-    chi2Fcn = fcnAndPars.first;
-    *inputPrams = fcnAndPars.second;
+      auto fcnAndPars = fcn_builder();
+      chi2Fcn = fcnAndPars.first;
+      *inputPrams = fcnAndPars.second;
+    }
   }catch( std::exception &e )
   {
     
@@ -12336,9 +12628,12 @@ std::shared_ptr<ShieldingSourceFitCalc::ModelFitResults> ShieldingSourceDisplay:
 
   //Need to disable "All Peaks", Detector, Distance, and "Material", and "Generic"
 
+  const shared_ptr<FitLaunch> launch = make_shared<FitLaunch>();
+  launch->setFcn( chi2Fcn );
   {
     std::lock_guard<std::mutex> lock( m_currentFitFcnMutex );
-    m_currentFitFcn = chi2Fcn;
+    m_currentFitFcn = chi2Fcn;  //null until its results arrive, for a fit in the background
+    m_currentFitLaunch = launch;
   }
 
   auto results = make_shared<ShieldingSourceFitCalc::ModelFitResults>();
@@ -12359,7 +12654,7 @@ std::shared_ptr<ShieldingSourceFitCalc::ModelFitResults> ShieldingSourceDisplay:
       self->updateGuiWithModelFitProgress( progress );
   };
 
-  std::function<void()> gui_updater = [thisid, results, launch_epoch, autoTriggered](){
+  std::function<void()> gui_updater = [thisid, results, launch_epoch, autoTriggered, launch](){
     ShieldingSourceDisplay *self = dynamic_cast<ShieldingSourceDisplay *>( wApp->domRoot() ? wApp->domRoot()->findById(thisid) : nullptr );
     if( !self )
       return;
@@ -12368,7 +12663,17 @@ std::shared_ptr<ShieldingSourceFitCalc::ModelFitResults> ShieldingSourceDisplay:
     //  touched on the session thread, so this read needs no lock.
     if( self->m_autoFitEpoch != launch_epoch )
       return;
+
+    {
+      // For a fit in the background, the chi2 function was built on the fit's thread.
+      std::lock_guard<std::mutex> lock( self->m_currentFitFcnMutex );
+      self->m_currentFitFcn = launch->fcn();
+    }
+
     self->updateGuiWithModelFitResults( results );
+
+    if( self->m_currentFitLaunch == launch )
+      self->m_currentFitLaunch.reset();
 
     // The results of a fit the user asked for need saving - even if the model was saved (e.g., for
     //  an export) while the fit was running.
@@ -12377,27 +12682,63 @@ std::shared_ptr<ShieldingSourceFitCalc::ModelFitResults> ShieldingSourceDisplay:
   };
   
   const string sessionid = wApp->sessionId();
-  if( fitInBackground )
+  if( build_on_fit_thread )
   {
-    Wt::WServer *server = Wt::WServer::instance();
-    // Wrap the fit in a packaged_task so the destructor can wait on its
-    //  future and guarantee the worker has fully returned before this widget
-    //  is freed.  Heap-allocated via shared_ptr because the lambda dispatched
-    //  to the io_service may outlive any local stack.
-    auto task = std::make_shared<std::packaged_task<void()>>(
-      [sessionid, chi2Fcn, inputPrams, progress, progress_updater, results, gui_updater]()
+    // One fit at a time: a fit replaced by a newer one is cancelled (above), and stops at its first
+    //  chi2 evaluation, once its chi2 function is built - which is not interruptible.  A newer fit
+    //  waits for it, rather than running alongside; a fit that is still waiting is replaced.
+    //  The work does not touch this widget; it only hands `this` to what then runs on the session
+    //  thread (see SerialWorkQueue).
+    m_fitQueue->submit( [this, sessionid, fcn_builder, inputPrams, progress, progress_updater, results,
+                         gui_updater, launch, launch_epoch]() -> std::function<void()> {
+      // Ends the fit in the GUI, with message `msg_id` given `why`, if it is still the current one.
+      const auto fit_ended = [this, launch, launch_epoch]( const char *msg_id, const string &why ) -> std::function<void()> {
+        const string id = msg_id;
+        return [this, launch, launch_epoch, id, why](){
+          if( m_autoFitEpoch != launch_epoch )
+            return;
+          if( m_currentFitLaunch == launch )
+            m_currentFitLaunch.reset();
+          setWidgetStateForFitBeingDone();
+          setFitMessage( WString::tr(id).arg(why), FitMsgType::Error );
+        };
+      };
+
+      // Cancelled while it waited: whatever cancelled it has already put the GUI right.
+      if( launch->cancelled() )
+        return nullptr;
+
+      shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn> fcn;
+      try
       {
-        ShieldingSourceFitCalc::fit_model( sessionid, chi2Fcn, inputPrams,
-                                           progress, progress_updater,
+        auto fcnAndPars = fcn_builder();
+        fcn = fcnAndPars.first;
+        *inputPrams = fcnAndPars.second;
+      }catch( std::exception &e )
+      {
+        return fit_ended( "ssd-err-couldnt-make-chi2-fcn", e.what() );
+      }catch( ... )
+      {
+        return fit_ended( "ssd-err-couldnt-make-chi2-fcn", "unknown error" );
+      }//try / catch
+
+      // A fit cancelled while its chi2 function was built stops at its first evaluation, and reports
+      //  as one cancelled while running does.
+      launch->setFcn( fcn );
+      try
+      {
+        ShieldingSourceFitCalc::fit_model( sessionid, fcn, inputPrams, progress, progress_updater,
                                            results, gui_updater );
-      } );
+      }catch( std::exception &e )
+      {
+        return fit_ended( "ssd-err-fit-not-performed", e.what() );
+      }catch( ... )
+      {
+        return fit_ended( "ssd-err-fit-not-performed", "unknown error" );
+      }//try / catch
 
-    {
-      std::lock_guard<std::mutex> lock( m_currentFitFcnMutex );
-      m_currentFitFuture = task->get_future().share();
-    }
-
-    boost::asio::post( server->ioService(), [task](){ (*task)(); } );
+      return nullptr;
+    } );
   }else
   {
     ShieldingSourceFitCalc::fit_model( sessionid, chi2Fcn, inputPrams, progress, progress_updater, results, gui_updater );
@@ -12501,26 +12842,72 @@ void ShieldingSourceDisplay::handleDiagramLinesRequested( const double energy )
   if( !m_diagramDialog )
     return;
 
-  // The lines follow the model as the GUI currently has it, so they come from a fit function built
-  //  for it now - the same construction a fit starts from.
+  // Only the newest request's answer is shown: one still computing, or queued, is superseded.
+  const size_t generation = ++m_diagramLinesGeneration;
+
+  // The lines follow the model as the GUI currently has it, so they come from a fit function for it:
+  //  the chart's, if that is of the model as it is now, else one built for it now - the same
+  //  construction a fit starts from - on a worker thread, as that can take seconds.
   const size_t max_lines = 300;
-  try
+  typedef GammaInteractionCalc::ShieldingSourceChi2Fcn Fcn;
+  const shared_ptr<const ChartEval> chart_eval = currentChartEval();
+  const shared_ptr<Fcn> chart_fcn = chart_eval ? chart_eval->fcn : nullptr;
+  const vector<double> chart_params = chart_eval ? chart_eval->params : vector<double>();
+  std::function<pair<shared_ptr<Fcn>,ShieldingSourceFitCalc::FitParameters>()> builder;
+  if( !chart_fcn )
   {
-    const pair<shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn>, ShieldingSourceFitCalc::FitParameters>
-                                                                      fcn_pars = shieldingFitnessFcn();
-    const GammaInteractionCalc::VolumetricLineSample sample
-                  = fcn_pars.first->sampleVolumetricLines( fcn_pars.second.values(), energy, max_lines );
-    m_diagramDialog->setVolumetricLines( sample );
-  }catch( std::exception &e )
-  {
-    m_diagramDialog->setVolumetricLinesError( WString::tr("ssd-diag-lines-err").arg( e.what() ) );
-  }
+    try
+    {
+      builder = shieldingFitnessFcnBuilder();
+    }catch( std::exception &e )
+    {
+      m_diagramDialog->setVolumetricLinesError( WString::tr("ssd-diag-lines-err").arg( e.what() ) );
+      return;
+    }
+  }//if( !chart_fcn )
+
+  // The work does not touch this widget; it only hands `this` to what then runs on the session
+  //  thread (see SerialWorkQueue).
+  m_diagramQueue->submit( [this, chart_fcn, chart_params, builder, energy, max_lines, generation]() -> std::function<void()> {
+    try
+    {
+      shared_ptr<Fcn> fcn = chart_fcn;
+      vector<double> params = chart_params;
+      if( !fcn )
+      {
+        const pair<shared_ptr<Fcn>,ShieldingSourceFitCalc::FitParameters> fcn_pars = builder();
+        fcn = fcn_pars.first;
+        params = fcn_pars.second.values();
+      }
+      const GammaInteractionCalc::VolumetricLineSample sample
+                                            = fcn->sampleVolumetricLines( params, energy, max_lines );
+      return [this, sample, generation](){
+        if( m_diagramDialog && (generation == m_diagramLinesGeneration) )
+          m_diagramDialog->setVolumetricLines( sample );
+      };
+    }catch( std::exception &e )
+    {
+      const string msg = e.what();
+      return [this, msg, generation](){
+        if( m_diagramDialog && (generation == m_diagramLinesGeneration) )
+          m_diagramDialog->setVolumetricLinesError( WString::tr("ssd-diag-lines-err").arg( msg ) );
+      };
+    }catch( ... )
+    {
+      return [this, generation](){
+        if( m_diagramDialog && (generation == m_diagramLinesGeneration) )
+          m_diagramDialog->setVolumetricLinesError( WString::tr("ssd-diag-lines-err").arg( "unknown error" ) );
+      };
+    }//try / catch
+  } );
 }//handleDiagramLinesRequested(...)
 
 
 void ShieldingSourceDisplay::handleShieldSourceDiagramClosed()
 {
   m_diagramDialog = nullptr;
+  ++m_diagramLinesGeneration;      //lines still computing are for the dialog just closed
+  m_diagramQueue->dropPending();
   
   UndoRedoManager *undoRedo = UndoRedoManager::instance();
   if( !undoRedo || !undoRedo->canAddUndoRedoNow() )

@@ -28,6 +28,7 @@
 #include <map>
 #include <mutex>
 #include <future>
+#include <functional>
 #include <utility>
 #include <string>
 #include <vector>
@@ -672,10 +673,18 @@ public:
   
   //serialize(): creates (and returns) a node "ShieldingSourceFit" under
   //  'parent' which contains the XML for this object.
-  ::rapidxml::xml_node<char> *serialize( ::rapidxml::xml_node<char> *parent );
+  ::rapidxml::xml_node<char> *serialize( ::rapidxml::xml_node<char> *parent, const bool include_chi2 = true );
   
-  //serialize(): returns the ShieldingSourceDisplayState object directly
-  ShieldingSourceDisplayState serialize();
+  /** Returns the ShieldingSourceDisplayState object directly.
+
+   \param include_chi2 Whether to fill in `ShieldingSourceDisplayState::chi2Elements`, from the chart.
+          They are filled in only when the chart shows the model as it is now - not while its
+          evaluation is running, for example - as computing them here would build the chi2 function
+          on the calling thread (seconds, for some models with cascade summing).  They are
+          informational only (#deSerialize does not use them), so undo/redo states, and other callers
+          that only want the model, leave them out.
+   */
+  ShieldingSourceDisplayState serialize( const bool include_chi2 = true );
   
   /** Options for deserializing from state. */
   enum DeserializeOptions
@@ -918,6 +927,15 @@ public:
 
   std::pair<std::shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn>,
             ShieldingSourceFitCalc::FitParameters> shieldingFitnessFcn();
+
+  /** Reads the model as the GUI has it (so call on the session thread), and returns a function that
+   builds the chi2 function for it - #shieldingFitnessFcn is the two together.  Building can take
+   seconds (the cascade-summing scatter correction for a dense source), so the returned function is
+   for a worker thread; it does not touch this widget.  Throws as #shieldingFitnessFcn does for what
+   it can tell from the GUI (e.g., no peaks, an unparsable distance).
+   */
+  std::function<std::pair<std::shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn>,
+                          ShieldingSourceFitCalc::FitParameters>()> shieldingFitnessFcnBuilder();
   
 
   //toggle checkbox/chart
@@ -948,12 +966,33 @@ protected:
   void setWidgetStateForFitBeingDone();
   
   /** If results are passed in, and they are final, will use those to set the peak chart information and such, 
-   or else will call `shieldingFitnessFcn()`.
+   or else evaluates the model as entered - on a worker thread (#m_chartQueue), with the chart marked as
+   calculating until it lands, so it never shows values for a model that is no longer entered.
    
    Does not take a lock on `results->m_mutex`, so if there is a chance anywhere else is using the results,
    take a lock on it before calling this function
    */
   void updateChi2ChartActual( std::shared_ptr<const ShieldingSourceFitCalc::ModelFitResults> results );
+
+  /** Runs work on the server's thread pool one item at a time; see its definition. */
+  class SerialWorkQueue;
+
+  /** An evaluation of the model for the chart (#updateChi2ChartActual). */
+  struct ChartEval;
+
+  /** A fit launched by #doModelFit: shared with the fit's worker thread, which builds the fit's chi2
+   function, so it can be cancelled before that function exists. */
+  struct FitLaunch;
+
+  /** Shows a finished chart evaluation, unless the chart has since been asked for something newer. */
+  void chartEvalFinished( const std::shared_ptr<const ChartEval> &eval );
+
+  /** Something other than an evaluation of the model as entered is going on the chart (fit results,
+   in-progress fit values, nothing): an evaluation now running, or waiting, must not replace it. */
+  void supersedeChartEval();
+
+  /** The chart's evaluation, if it is of the model as it is now; else null. */
+  std::shared_ptr<const ChartEval> currentChartEval() const;
 
   /** Updates the passive `m_trendTxt` from a pull-trend result; hides it when there is no
    conclusion (or when `from_completed_fit` is false, i.e. the model is stale / mid-edit and the
@@ -1269,17 +1308,39 @@ protected:
   std::unique_ptr<Wt::JSignal<>> m_provisionalInteractionJS;
 
   std::mutex m_currentFitFcnMutex;  //protects the shared_ptr only, not the object it points to
+  /** The chi2 function of the fit being shown or applied.  For a fit in the background it is set when
+   its results arrive, as it is built on the fit's thread; #m_currentFitLaunch is the fit in flight. */
   std::shared_ptr<GammaInteractionCalc::ShieldingSourceChi2Fcn> m_currentFitFcn;
 
-  /** Set when a fit is launched in a background thread so the destructor (and other
-   teardown paths) can wait for the worker on `WServer::ioService()` to fully
-   return before this widget's memory is freed.  Without this, `cancelFit()`
-   only signals the chi2 function to throw at its next `DoEval` - the worker
-   thread itself may still be unwinding the fit call stack and posting
-   completion callbacks when `~ShieldingSourceDisplay` returns, which can
-   keep `WServer::stop()` from draining on shutdown.
+  /** The fit in flight (waiting, building its chi2 function, or fitting); null if none.  Session thread. */
+  std::shared_ptr<FitLaunch> m_currentFitLaunch;
+
+  /** Background fits, including building their chi2 functions: one runs at a time, and a newer fit
+   replaces one still waiting.  The destructor waits for the one running, so the worker on
+   `WServer::ioService()` has returned before this widget's memory is freed: `cancelFit()` only
+   signals the chi2 function to throw at its next `DoEval`, and without the wait the worker may still
+   be unwinding the fit and posting completion callbacks, which can keep `WServer::stop()` from
+   draining on shutdown.
    */
-  std::shared_future<void> m_currentFitFuture;
+  std::shared_ptr<SerialWorkQueue> m_fitQueue;
+
+  /** The chart's evaluations of the model as entered (#updateChi2ChartActual), one at a time. */
+  std::shared_ptr<SerialWorkQueue> m_chartQueue;
+
+  /** Lines for the shielding diagram (#handleDiagramLinesRequested), one at a time. */
+  std::shared_ptr<SerialWorkQueue> m_diagramQueue;
+
+  /** Bumped by every request for diagram lines, and when the diagram closes: lines are shown only
+   if nothing newer was asked for since. */
+  std::size_t m_diagramLinesGeneration;
+
+  /** Bumped by every chart evaluation asked for, and by #supersedeChartEval: an evaluation is shown
+   only if nothing newer was asked of the chart since. */
+  std::size_t m_chartEvalGeneration;
+
+  /** The evaluation the chart shows (also from fit results); reset when one is asked for, as the
+   model it was of is then no longer the one entered. */
+  std::shared_ptr<const ChartEval> m_chartEval;
   
   //A class to draw the chi2 distribution of the fit to activity/shielding.
   static const int sm_xmlSerializationMajorVersion;

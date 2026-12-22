@@ -779,7 +779,10 @@ void ShieldingDiagramDialog::requestLines()
   const int index = m_lineEnergy->currentIndex();
   const double energy = ((index >= 0) && (static_cast<size_t>(index) < m_lineEnergies.size()))
                           ? m_lineEnergies[static_cast<size_t>(index)] : -1.0;
-  m_linesMsg->setText( "" );
+  // The owner computes the lines off the session thread; its answer replaces this message (which
+  //  the CSS shows only after a moment, so a quick answer does not flash it).
+  m_linesMsg->setText( WString::tr("ssd-calculating") );
+  m_linesMsg->addStyleClass( "S3dLinesCalc" );
   m_linesRequested.emit( energy );
 }//requestLines()
 
@@ -795,6 +798,7 @@ void ShieldingDiagramDialog::handleShowLinesToggled()
   m_linesJson.clear();
   m_lineEnergy->hide();
   m_linesMsg->setText( "" );
+  m_linesMsg->removeStyleClass( "S3dLinesCalc" );
   if( m_3DView )
     m_3DView->setVolumetricLines( "null" );
 }//handleShowLinesToggled()
@@ -809,6 +813,10 @@ void ShieldingDiagramDialog::handleLineEnergyChanged()
 
 void ShieldingDiagramDialog::setVolumetricLinesError( const Wt::WString &message )
 {
+  m_linesMsg->removeStyleClass( "S3dLinesCalc" );
+  if( !m_showLines->isChecked() )
+    return;   //the user turned the lines off while they were computed
+
   m_showLines->setChecked( false );
   m_linesJson.clear();
   m_lineEnergies.clear();
@@ -823,6 +831,10 @@ void ShieldingDiagramDialog::setVolumetricLinesError( const Wt::WString &message
 void ShieldingDiagramDialog::setVolumetricLines( const GammaInteractionCalc::VolumetricLineSample &sample )
 {
   using GammaInteractionCalc::VolumetricLineSample;
+
+  m_linesMsg->removeStyleClass( "S3dLinesCalc" );
+  if( !m_showLines->isChecked() )
+    return;   //the user turned the lines off while they were computed
 
   if( sample.energies.empty() )
   {
