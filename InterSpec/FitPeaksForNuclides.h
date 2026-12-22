@@ -2347,6 +2347,12 @@ struct PeakFitForNuclideConfig
    changes across whole corpora quickly; the returned peak lists are empty. */
   bool stop_after_plan = false;
 
+  /** Scintillators (any type but High): fit with `JointPeakPlanner` - one model of the whole spectrum decides
+   which of the sources' lines are present and their widths, `PeakRoiPolicy` draws their ROIs and `PeakFitLM`
+   fits each - instead of the RelActManual/RelActAuto path.  False keeps the older path reachable, for one
+   release, as `PeakRoiPolicy`'s legacy rules are.  Ignored for HPGe. */
+  bool use_joint_planner = true;
+
   /** Names of every scalar/enum/string field that can be read or set by name (development
    harnesses, parameter sweeps, config files).  The `phys_model_*` shielding vectors are excluded. */
   static std::vector<std::string> field_names();

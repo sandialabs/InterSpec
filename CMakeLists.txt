@@ -478,6 +478,8 @@ set(sources
     src/PeakFitDetPrefs.cpp
     src/PeakRoiPolicy.cpp
     src/PeakSkewDetect.cpp
+    src/WarpedSplineFit.cpp
+    src/JointPeakPlanner.cpp
     src/PeakFitDetPrefsGui.cpp
     src/FitSkewParamsTool.cpp
     src/SkewParamsGrid.cpp
@@ -661,6 +663,8 @@ set(headers
     InterSpec/PeakFitDetPrefs.h
     InterSpec/PeakRoiPolicy.h
     InterSpec/PeakSkewDetect.h
+    InterSpec/WarpedSplineFit.h
+    InterSpec/JointPeakPlanner.h
     InterSpec/PeakFitDetPrefsGui.h
     InterSpec/SkewParamsGrid.h
     InterSpec/PeakFitSpecImp.h

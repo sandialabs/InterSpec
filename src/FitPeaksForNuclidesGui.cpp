@@ -1365,8 +1365,11 @@ void FitPeaksAdvancedWidget::updateFromResult( std::shared_ptr<FitPeaksForNuclid
     m_warnings_div->removeStyleClass( "fpn-warnings-computing" );
     m_warnings_div->removeStyleClass( "fpn-warnings-error" );
     const RelActCalcAuto::RelActAutoSolution &sol = result->solution;
+    // The scintillator path (JointPeakPlanner) has no RelActAuto solution: no chi2, relative activities or curve
+    const bool have_solution = (sol.m_status != RelActCalcAuto::RelActAutoSolution::Status::NotInitiated);
     WString summary;
-    summary = WString::tr("fpn-summary-chi2").arg( WString::fromUTF8( std::to_string( sol.m_chi2 ) + " / " + std::to_string( sol.m_dof ) ) );
+    if( have_solution )
+      summary = WString::tr("fpn-summary-chi2").arg( WString::fromUTF8( std::to_string( sol.m_chi2 ) + " / " + std::to_string( sol.m_dof ) ) );
     if( sol.m_rel_activities.size() > 1 )
     {
       double max_act = 0;
@@ -1479,7 +1482,10 @@ void FitPeaksAdvancedWidget::updateFromResult( std::shared_ptr<FitPeaksForNuclid
     m_rel_eff_chart->setData( info_sets );
 
     // Update text results
-    m_txt_results->updateResults( sol );
+    if( have_solution )
+      m_txt_results->updateResults( sol );
+    else
+      m_txt_results->setNoResults();
   }
   m_resultUpdated.emit();
 }

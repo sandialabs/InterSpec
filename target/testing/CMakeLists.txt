@@ -488,6 +488,13 @@ add_test( NAME TRelActCalcAuto_MassFracConstraint
   WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
 )
 
+add_executable( test_JointPeakPlanner test_JointPeakPlanner.cpp )
+target_link_libraries( test_JointPeakPlanner PRIVATE InterSpecLib )
+add_test( NAME TJointPeakPlanner
+  COMMAND $<TARGET_FILE:test_JointPeakPlanner> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
 add_executable( test_RelActCalcAuto_FwhmForm test_RelActCalcAuto_FwhmForm.cpp )
 target_link_libraries( test_RelActCalcAuto_FwhmForm PRIVATE InterSpecLib )
 add_test( NAME TRelActCalcAuto_FwhmForm

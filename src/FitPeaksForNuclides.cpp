@@ -78,6 +78,7 @@
 #include "InterSpec/ReactionGamma.h"
 
 #include "InterSpec/FitPeaksForNuclides.h"
+#include "InterSpec/JointPeakPlanner.h"
 #include "InterSpec/SumPeakUtils.h"
 
 #include "SpecUtils/SpecFile.h"
@@ -22836,6 +22837,7 @@ namespace
       FPN_DOUBLE_FIELD( auto_rel_eff_sol_max_fwhm );
       FPN_DOUBLE_FIELD( auto_rel_eff_sol_min_fwhm_roi );
       FPN_BOOL_FIELD( stop_after_plan );
+      FPN_BOOL_FIELD( use_joint_planner );
       FPN_BOOL_FIELD( auto_roi_partition_overwide );
       FPN_BOOL_FIELD( auto_roi_final_fitted_partition );
       FPN_DOUBLE_FIELD( auto_roi_partition_min_gap_fwhm );
@@ -23678,6 +23680,326 @@ PeakFitResult fit_peaks_for_nuclides(
 }
   
   
+
+/** `peaks` moved from calibration `from` to `to`, in the order given: `EnergyCal::translatePeaksForCalibrationChange`
+ returns them in continuum-address order, which differs from process to process.  Each ROI is moved as one. */
+static std::vector<std::shared_ptr<const PeakDef>> translate_peaks_in_order(
+                                         const std::vector<std::shared_ptr<const PeakDef>> &peaks,
+                                         const std::shared_ptr<const SpecUtils::EnergyCalibration> &from,
+                                         const std::shared_ptr<const SpecUtils::EnergyCalibration> &to )
+{
+  std::vector<std::shared_ptr<const PeakDef>> answer( peaks.size() );
+  std::vector<bool> done( peaks.size(), false );
+  for( size_t i = 0; i < peaks.size(); ++i )
+  {
+    if( done[i] )
+      continue;
+    std::deque<std::shared_ptr<const PeakDef>> roi;
+    std::vector<size_t> index;
+    for( size_t j = i; j < peaks.size(); ++j )
+    {
+      if( !done[j] && (peaks[j]->continuum() == peaks[i]->continuum()) )
+      {
+        roi.push_back( peaks[j] );
+        index.push_back( j );
+        done[j] = true;
+      }
+    }
+    const std::deque<std::shared_ptr<const PeakDef>> moved = EnergyCal::translatePeaksForCalibrationChange( roi, from, to );
+    if( moved.size() != index.size() )
+      throw std::logic_error( "translate_peaks_in_order: peak count changed" );
+    for( size_t k = 0; k < index.size(); ++k )
+      answer[index[k]] = moved[k];
+  }
+  return answer;
+}//translate_peaks_in_order(...)
+
+
+/** The scintillator path (PeakFitForNuclideConfig::use_joint_planner): JointPeakPlanner plans and sizes the
+ peaks on the whole spectrum, JointPeakPlanner::refit_in_policy_rois fits them in PeakRoiPolicy ROIs.
+
+ Existing peaks: a user ROI whose peaks are all of the fit's sources is replaced (default mode) when a delivered
+ ROI overlaps it; every other user ROI is kept as it is - the new ROIs stay clear of its extent, and no new peak is
+ delivered within a FWHM of one of its peaks.  DoNotUseExistingRois keeps every user ROI that way.  With
+ ExistingPeaksAsFreePeak, a kept ROI of Gaussian peaks that a new peak falls in or beside joins that peak's refit,
+ and its refit replaces it when delivered.  An existing peak removed with no delivered peak in its place gets a
+ warning.  Delivered: each ROI with at least one peak of a requested source (or NORM, with FitNormBkgrndPeaks),
+ with all its peaks; ROIs of only background or unexplained peaks are not.  Search peaks go to the planner as the
+ search reports them (not `detection_evidence_peaks`): its z thresholds were set on those. */
+PeakFitResult fit_peaks_for_nuclides_joint(
+  const std::vector<std::shared_ptr<const PeakDef>> &auto_search_peaks,
+  const std::shared_ptr<const SpecUtils::Measurement> &foreground,
+  const std::vector<RelActCalcAuto::NucInputInfo> &sources,
+  const std::vector<std::shared_ptr<const PeakDef>> &user_peaks,
+  const std::shared_ptr<const SpecUtils::Measurement> &long_background,
+  const std::shared_ptr<const DetectorPeakResponse> &drf,
+  const Wt::WFlags<FitSrcPeaksOptions> options,
+  const PeakFitForNuclideConfig &config,
+  const std::shared_ptr<const PeakFitDetPrefs> &peak_fit_prefs,
+  const PeakFitUtils::CoarseResolutionType det_type,
+  const std::shared_ptr<std::atomic_bool> cancel_calc )
+{
+  PeakFitResult result;
+  const bool fit_norm = options.test( FitSrcPeaksOptions::FitNormBkgrndPeaks );
+  const bool use_norm = fit_norm || options.test( FitSrcPeaksOptions::FitNormBkgrndPeaksDontUse );
+  const bool keep_user_rois = options.test( FitSrcPeaksOptions::DoNotUseExistingRois );
+  const bool free_existing = options.test( FitSrcPeaksOptions::ExistingPeaksAsFreePeak ) && !keep_user_rois;
+  const bool vary_cal = !options.test( FitSrcPeaksOptions::DoNotVaryEnergyCal );
+  const bool prepass_cal = vary_cal && !options.test( FitSrcPeaksOptions::DoNotRefineEnergyCal );
+
+  const auto cancelled = [&cancel_calc]() -> bool { return cancel_calc && cancel_calc->load(); };
+
+  // The planner's sources: the requested ones, then NORM (fit on the gross spectrum, as the older path does)
+  std::vector<RelActCalcAuto::SrcVariant> planner_sources;
+  std::vector<std::string> source_colors;  // each planner source's peak colour, as the older path gives them
+  for( const RelActCalcAuto::NucInputInfo &src : sources )
+  {
+    planner_sources.push_back( src.source );
+    source_colors.push_back( src.peak_color_css );
+  }
+  const size_t num_requested = planner_sources.size();
+  if( use_norm )
+  {
+    for( const RelActCalcAuto::NucInputInfo &src : get_norm_sources( sources, config.norm_css_color ) )
+    {
+      if( std::find( begin(planner_sources), end(planner_sources), src.source ) == end(planner_sources) )
+      {
+        planner_sources.push_back( src.source );
+        source_colors.push_back( src.peak_color_css );
+      }
+    }
+  }
+  const size_t num_delivered_sources = fit_norm ? planner_sources.size() : num_requested;
+  const std::shared_ptr<const SpecUtils::Measurement> background = use_norm ? nullptr : long_background;
+
+  const auto source_index = [&planner_sources]( const PeakDef &p ) -> size_t {
+    for( size_t i = 0; i < planner_sources.size(); ++i )
+    {
+      const RelActCalcAuto::SrcVariant &src = planner_sources[i];
+      if( (p.parentNuclide() && (RelActCalcAuto::nuclide( src ) == p.parentNuclide()))
+          || (p.xrayElement() && (RelActCalcAuto::element( src ) == p.xrayElement()))
+          || (p.reaction() && (RelActCalcAuto::reaction( src ) == p.reaction())) )
+        return i;
+    }
+    return planner_sources.size();
+  };
+
+  // User ROIs, in the order their first peak is given: replaceable (all of its peaks of a requested source;
+  //  default mode only) or kept
+  std::vector<std::vector<std::shared_ptr<const PeakDef>>> user_rois;
+  for( const std::shared_ptr<const PeakDef> &p : user_peaks )
+  {
+    if( !p )
+      continue;
+    const auto same_roi = [&p]( const std::vector<std::shared_ptr<const PeakDef>> &roi ){
+      return roi.front()->continuum() == p->continuum();
+    };
+    const auto pos = std::find_if( begin(user_rois), end(user_rois), same_roi );
+    if( pos == end(user_rois) )
+      user_rois.push_back( { p } );
+    else
+      pos->push_back( p );
+  }
+  std::vector<std::shared_ptr<const PeakDef>> kept_user_peaks;
+  std::vector<std::vector<std::shared_ptr<const PeakDef>>> replaceable_rois;
+  for( const std::vector<std::shared_ptr<const PeakDef>> &roi : user_rois )
+  {
+    bool replaceable = !keep_user_rois;
+    for( const std::shared_ptr<const PeakDef> &p : roi )
+      replaceable = replaceable && (source_index( *p ) < num_requested);
+    if( replaceable )
+      replaceable_rois.push_back( roi );
+    else
+      kept_user_peaks.insert( end(kept_user_peaks), begin(roi), end(roi) );
+  }
+
+  try
+  {
+    if( cancelled() )
+      throw std::runtime_error( "cancelled" );
+
+    // A calibration several percent off: the fit runs on the corrected one; peaks are returned on the original
+    std::shared_ptr<const SpecUtils::Measurement> fit_fg = foreground, fit_bkg = background;
+    std::vector<std::shared_ptr<const PeakDef>> fit_search_peaks = auto_search_peaks, fit_kept = kept_user_peaks;
+    if( prepass_cal )
+    {
+      const JointPeakPlanner::CalibrationCorrection cal
+                  = JointPeakPlanner::calibration_prepass( foreground, planner_sources, auto_search_peaks, det_type, drf );
+      result.roi_plan_trace.insert( end(result.roi_plan_trace), begin(cal.trace), end(cal.trace) );
+      if( cal.applied )
+      {
+        fit_fg = JointPeakPlanner::recalibrated( foreground, cal.offset, cal.gain );
+        // A background on the foreground's calibration shares its error, and gets the same correction; one on a
+        //  calibration of its own (another detector or day) is taken as calibrated - the planner rebins it by energy
+        const std::shared_ptr<const SpecUtils::EnergyCalibration> fg_cal = foreground->energy_calibration();
+        const std::shared_ptr<const SpecUtils::EnergyCalibration> bg_cal = background ? background->energy_calibration() : nullptr;
+        if( bg_cal && fg_cal && ((bg_cal == fg_cal) || (*bg_cal == *fg_cal)) )
+          fit_bkg = JointPeakPlanner::recalibrated( background, cal.offset, cal.gain );
+        fit_search_peaks = translate_peaks_in_order( auto_search_peaks, foreground->energy_calibration(),
+                                                     fit_fg->energy_calibration() );
+        // In the order of `kept_user_peaks`, which `joined` below indexes both by
+        fit_kept = translate_peaks_in_order( kept_user_peaks, foreground->energy_calibration(),
+                                             fit_fg->energy_calibration() );
+        char buffer[256];
+        snprintf( buffer, sizeof(buffer), "The energy calibration appears off by %+.1f keV and %+.1f %% gain (from %zu"
+                  " peaks); peaks were fit on a corrected calibration and are returned on the spectrum's.",
+                  cal.offset, 100.0 * cal.gain, cal.num_anchors );
+        if( (std::fabs( cal.gain ) > 0.03) || (std::fabs( cal.offset ) > 5.0) )
+          result.warnings.push_back( buffer );
+        else
+          result.roi_plan_trace.push_back( buffer );
+      }
+    }//if( prepass_cal )
+
+    JointPeakPlanner::Options planner_options;
+    planner_options.fit_centroid_shifts = vary_cal;
+    planner_options.cancel_flag = cancel_calc;
+    JointPeakPlanner::Result planned = JointPeakPlanner::fit( fit_fg, fit_bkg, planner_sources, fit_search_peaks,
+                                                              det_type, drf, planner_options );
+    result.roi_plan_trace.insert( end(result.roi_plan_trace), begin(planned.trace), end(planned.trace) );
+    if( !planned.ok )
+      throw std::runtime_error( "the spectrum model failed: " + planned.error );
+    if( cancelled() )
+      throw std::runtime_error( "cancelled" );
+
+    // ExistingPeaksAsFreePeak: a user ROI a new peak falls in or beside (within its FWHM) joins that peak's refit,
+    //  its peaks refit with it (widths held, as the planned ones) and replacing the originals when delivered
+    assert( fit_kept.size() == kept_user_peaks.size() );
+    std::vector<bool> joined( fit_kept.size(), false );
+    if( free_existing )
+    {
+      std::map<const PeakContinuum *,std::vector<size_t>> kept_rois;
+      for( size_t i = 0; i < fit_kept.size(); ++i )
+        kept_rois[fit_kept[i]->continuum().get()].push_back( i );
+      for( const auto &roi : kept_rois )
+      {
+        const PeakContinuum * const cont = roi.first;
+        const bool touched = cont && std::any_of( begin(planned.peaks), end(planned.peaks), [cont]( const PeakDef &p ){
+          return (p.mean() >= (cont->lowerEnergy() - p.fwhm())) && (p.mean() <= (cont->upperEnergy() + p.fwhm()));
+        } );
+        // A data-defined peak can not be refit as a Gaussian: its ROI stays as it is
+        const bool all_gaussian = std::all_of( begin(roi.second), end(roi.second), [&fit_kept]( const size_t i ){
+          return fit_kept[i]->gausPeak();
+        } );
+        for( const size_t i : roi.second )
+          joined[i] = touched && all_gaussian;
+      }
+    }
+
+    // No new peak where the user already has one; the kept user ROIs bound the new ones
+    std::vector<PeakDef> to_refit;
+    std::vector<std::shared_ptr<const PeakDef>> obstacles;
+    std::vector<std::pair<double,double>> kept_ranges;
+    for( size_t i = 0; i < fit_kept.size(); ++i )
+    {
+      if( joined[i] )
+      {
+        to_refit.push_back( *fit_kept[i] );
+        continue;
+      }
+      obstacles.push_back( fit_kept[i] );
+      const std::shared_ptr<const PeakContinuum> cont = fit_kept[i]->continuum();
+      if( cont && cont->energyRangeDefined() )
+        kept_ranges.emplace_back( cont->lowerEnergy(), cont->upperEnergy() );
+    }
+    for( const PeakDef &p : planned.peaks )
+    {
+      const bool on_user_peak = std::any_of( begin(fit_kept), end(fit_kept), [&p]( const std::shared_ptr<const PeakDef> &u ){
+        return u && (std::fabs( u->mean() - p.mean() ) < p.fwhm());
+      } );
+      if( !on_user_peak )
+        to_refit.push_back( p );
+    }
+    std::vector<std::shared_ptr<const PeakDef>> context = fit_search_peaks;
+    context.insert( end(context), begin(obstacles), end(obstacles) );
+    std::vector<std::shared_ptr<const PeakDef>> fit = JointPeakPlanner::refit_in_policy_rois( to_refit, fit_fg, context,
+                                                        peak_fit_prefs, det_type, planned.turn_on_energy, cancel_calc, result.roi_plan_trace,
+                                                        kept_ranges );
+    if( fit_fg != foreground )
+      fit = translate_peaks_in_order( fit, fit_fg->energy_calibration(), foreground->energy_calibration() );
+
+    // Delivery: whole ROIs with a peak of a delivered source
+    std::map<const PeakContinuum *,std::vector<std::shared_ptr<const PeakDef>>> rois;
+    for( const std::shared_ptr<const PeakDef> &p : fit )
+      rois[p->continuum().get()].push_back( p );
+    for( const auto &roi : rois )
+    {
+      const bool deliver = std::any_of( begin(roi.second), end(roi.second), [&]( const std::shared_ptr<const PeakDef> &p ){
+        return (source_index( *p ) < num_delivered_sources)
+               && (p->userLabel() != "background") && (p->userLabel() != "unidentified");
+      } );
+      if( !deliver )
+        continue;
+      for( const std::shared_ptr<const PeakDef> &p : roi.second )
+      {
+        result.observable_peaks.push_back( *p );
+        const size_t index = source_index( *p );
+        if( (index < source_colors.size()) && !source_colors[index].empty() )
+          result.observable_peaks.back().setLineColor( Wt::WColor( Wt::WString::fromUTF8( source_colors[index] ) ) );
+      }
+    }
+    std::sort( begin(result.observable_peaks), end(result.observable_peaks), &PeakDef::lessThanByMean );
+    result.fit_peaks = result.observable_peaks;
+    result.uncombined_fit_peaks = result.observable_peaks;
+
+    // The user ROIs a delivered ROI overlaps are replaced (so no two ROIs overlap) ...
+    std::vector<double> removed_without_replacement;
+    const auto remove_original = [&]( const std::shared_ptr<const PeakDef> &u ){
+      result.original_peaks_to_remove.push_back( u );
+      const bool replaced = std::any_of( begin(result.observable_peaks), end(result.observable_peaks), [&u]( const PeakDef &p ){
+        return std::fabs( p.mean() - u->mean() ) < std::max( u->fwhm(), p.fwhm() );
+      } );
+      if( !replaced )
+        removed_without_replacement.push_back( u->mean() );
+    };
+    for( const std::vector<std::shared_ptr<const PeakDef>> &roi : replaceable_rois )
+    {
+      const double lower = roi.front()->lowerX(), upper = roi.front()->upperX();
+      const bool overlapped = std::any_of( begin(result.observable_peaks), end(result.observable_peaks), [=]( const PeakDef &p ){
+        return p.continuum() && (p.continuum()->lowerEnergy() < upper) && (p.continuum()->upperEnergy() > lower);
+      } );
+      if( overlapped )
+      {
+        for( const std::shared_ptr<const PeakDef> &u : roi )
+          remove_original( u );
+      }
+    }//for( const std::vector<std::shared_ptr<const PeakDef>> &roi : replaceable_rois )
+    // ... as are the joined ones (ExistingPeaksAsFreePeak) whose refit ROI is delivered
+    for( size_t i = 0; i < kept_user_peaks.size(); ++i )
+    {
+      const std::shared_ptr<const PeakDef> &u = kept_user_peaks[i];
+      const bool delivered = joined[i] && std::any_of( begin(result.observable_peaks), end(result.observable_peaks), [&u]( const PeakDef &p ){
+        return p.continuum() && (u->mean() >= p.continuum()->lowerEnergy()) && (u->mean() <= p.continuum()->upperEnergy());
+      } );
+      if( delivered )
+        remove_original( u );
+    }
+    if( !removed_without_replacement.empty() )
+    {
+      std::sort( begin(removed_without_replacement), end(removed_without_replacement) );
+      std::string energies;
+      for( const double e : removed_without_replacement )
+        energies += (energies.empty() ? "" : ", ") + SpecUtils::printCompact( e, 5 );
+      result.warnings.push_back( "Existing peaks at " + energies + " keV were in ROIs the fit replaced, and the fit"
+                                 " delivered no peak there." );
+    }
+
+    result.status = RelActCalcAuto::RelActAutoSolution::Status::Success;
+  }catch( const std::exception &e )
+  {
+    result.observable_peaks.clear();
+    result.fit_peaks.clear();
+    result.uncombined_fit_peaks.clear();
+    result.original_peaks_to_remove.clear();
+    result.status = cancelled() ? RelActCalcAuto::RelActAutoSolution::Status::UserCanceled
+                                : RelActCalcAuto::RelActAutoSolution::Status::FailToSolveProblem;
+    result.error_message = e.what();
+  }
+
+  return result;
+}//fit_peaks_for_nuclides_joint(...)
+
+
 PeakFitResult fit_peaks_for_nuclides(
   const std::vector<std::shared_ptr<const PeakDef>> &input_auto_search_peaks,
   const std::shared_ptr<const SpecUtils::Measurement> &foreground,
@@ -23738,6 +24060,15 @@ PeakFitResult fit_peaks_for_nuclides(
       result.error_message = "Null source in sources vector";
       return result;
     }
+  }
+
+  if( config.use_joint_planner && !config.stop_after_plan && (det_type != PeakFitUtils::CoarseResolutionType::High) )
+  {
+    result = fit_peaks_for_nuclides_joint( input_auto_search_peaks, foreground, sources, user_peaks, long_background,
+                                           drf_input, options, config, peak_fit_prefs, det_type, cancel_calc );
+    for( const std::string &failure : take_dev_check_failures() )
+      result.warnings.push_back( "DevCheck: " + failure );
+    return result;
   }
 
   // Use input DRF or create a copy we can modify
