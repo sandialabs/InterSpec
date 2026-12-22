@@ -393,7 +393,8 @@ namespace
                                          std::min( AgeSensitivity::min_age_of_interest(), 0.1*hl ) );
     table->plausible_max_age = std::max( std::min( 10.0*hl, 100.0*PhysicalUnits::year ), default_age );
     table->plausible_max_age = std::max( table->plausible_max_age, 10.0*table->plausible_min_age );
-    table->fixed_age = std::min( std::max( default_age, table->plausible_min_age ), table->plausible_max_age );
+    // Without photon-emitting descendants the age changes nothing, so keep the usual default (often 0)
+    table->fixed_age = default_age;
 
     if( nuc->isStable() || nuc->decaysToStableChildren() )
       return table;
@@ -533,6 +534,8 @@ namespace
     // (two emitters each changing just under 2% can change a line ratio by more than 2%)
     table->age_can_be_set |= table->age_changes_spectrum;
 
+    // The spectrum at the fixed age then represents any plausible age
+    table->fixed_age = std::min( std::max( default_age, table->plausible_min_age ), table->plausible_max_age );
     if( table->age_changes_spectrum )
       table->saturation_age = compute_saturation_age( *table, nullptr );
 

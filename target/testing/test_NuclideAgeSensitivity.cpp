@@ -567,6 +567,10 @@ BOOST_AUTO_TEST_CASE( settable_vs_fittable )
   }
 
   BOOST_CHECK( !age_can_be_set( nullptr ) );
+
+  // Decaying straight to stable children, the age changes nothing; keep the usual default
+  for( const char *name : { "Co60", "Na22", "Mn54", "Ba133" } )
+    BOOST_CHECK_EQUAL( fixed_age( nuclide(name) ), PeakDef::defaultDecayTime( nuclide(name) ) );
   BOOST_CHECK( age_can_be_set( nuclide("Am241") ) );
   BOOST_CHECK( age_can_be_set( nuclide("U238") ) );
 
