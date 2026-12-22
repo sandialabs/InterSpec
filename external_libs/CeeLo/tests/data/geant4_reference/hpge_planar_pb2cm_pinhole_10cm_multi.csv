@@ -1,0 +1,7 @@
+# ceelo_g4val reference, config 29: BE3825-size planar HPGe (R 3.46, L 2.58 cm, no dead layer) behind a free-standing 2 cm Pb aperture plate (hole radius 0.73 cm, outer 5 cm, z -2.5..-0.5 cm), point source on-axis 10 cm (2026-12-18)
+# FEP window: 0.75 keV half-width on both sides; the paired our_29_multi.csv was run with --fep-window 0.75
+# GEANT4 11.5.0, cone-biased GPS (cone covers the plate), 16M events/energy, ceelo_g4val --cone-bias --em-option4 --fep-window 0.75
+energy_keV,fep_efficiency,fep_uncertainty,total_efficiency,total_uncertainty,num_events
+186,0.00116457,2.57564e-06,0.00140481,2.82512e-06,16000000
+662,0.000707976,2.01324e-06,0.00316053,4.19636e-06,16000000
+1001,0.000757684,2.08215e-06,0.0052441,5.34187e-06,16000000

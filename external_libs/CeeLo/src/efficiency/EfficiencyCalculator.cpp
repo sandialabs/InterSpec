@@ -5745,11 +5745,11 @@ void EfficiencyCalculator::export_geant4_macro(const std::string& filename,
         write_geant4_macro_cylindrical(
             source_geometry_.cyl_center(), source_geometry_.cyl_radius(),
             source_geometry_.cyl_half_length(),
-            energy_keV, num_events, filename);
+            energy_keV, num_events, filename, source_geometry_.cyl_rotation());
     } else if (source_type_ == SourceType::Rectangular) {
         write_geant4_macro_rectangular(
             source_geometry_.rect_center(), source_geometry_.rect_half_dims(),
-            energy_keV, num_events, filename);
+            energy_keV, num_events, filename, source_geometry_.rect_rotation());
     } else if (source_type_ == SourceType::Spherical) {
         write_geant4_macro_spherical(
             source_geometry_.sphere_center(), source_geometry_.sphere_radius(),
