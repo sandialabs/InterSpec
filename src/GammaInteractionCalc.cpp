@@ -2479,9 +2479,9 @@ shared_ptr<const CascadeScatterModel::Correction>
   det.intrinsic_total = [drf]( const double energy ) -> double {
     try
     {
-      const double far = 1.0E6 * PhysicalUnits::cm;
-      return drf->totalEfficiencyEval( static_cast<float>(energy), 0.0, 0.0, far ).value
-             / DetectorPeakResponse::fractionalSolidAngle( drf->detectorDiameter(), far + drf->detectorSetback() );
+      const double far_dist = 1.0E6 * PhysicalUnits::cm;
+      return drf->totalEfficiencyEval( static_cast<float>(energy), 0.0, 0.0, far_dist ).value
+             / DetectorPeakResponse::fractionalSolidAngle( drf->detectorDiameter(), far_dist + drf->detectorSetback() );
     }catch( std::exception & )
     {
       return 0.0;
