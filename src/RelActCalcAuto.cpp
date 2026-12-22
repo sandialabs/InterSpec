@@ -1500,6 +1500,39 @@ std::vector<double> fit_noise_curved_power( const std::vector<double> &energies,
     throw std::runtime_error( "fit_noise_curved_power(): fewer than four usable points" );
   std::sort( begin(points), end(points) );
 
+  // The widths are usually samples of a sqrt-polynomial, which, extrapolated, can collapse towards
+  //  zero (1E-13 keV) or roll over; a log-space fit through those samples follows them and misses
+  //  the real curve badly (0.9 keV at 661 keV for a 47 keV detector).  So keep only the longest run
+  //  of points whose log-log slope between neighbours this form can follow (it rises with a slope
+  //  of at most 1.5; mild dips are kept).  A well-behaved curve keeps every point.
+  {
+    const double min_log_slope = -0.5, max_log_slope = 1.5;
+    size_t best_begin = 0, best_end = 0, run_begin = 0;
+    for( size_t i = 1; i <= points.size(); ++i )
+    {
+      bool continues = (i < points.size());
+      if( continues )
+      {
+        const double dlog_e = std::log( points[i].first / points[i-1].first );
+        const double slope = std::log( points[i].second / points[i-1].second ) / std::max( dlog_e, 1.0E-12 );
+        continues = (slope >= min_log_slope) && (slope <= max_log_slope);
+      }
+
+      if( !continues )
+      {
+        if( (i - run_begin) > (best_end - best_begin) )
+        {
+          best_begin = run_begin;
+          best_end = i;
+        }
+        run_begin = i;
+      }
+    }//for( size_t i = 1; i <= points.size(); ++i )
+
+    if( ((best_end - best_begin) >= 4) && ((best_end - best_begin) < points.size()) )
+      points = vector<pair<double,double>>( begin(points) + best_begin, begin(points) + best_end );
+  }
+
   // The width near 661 keV (or the median width) scales the starting points.
   double ref_fwhm = points[points.size()/2].second;
   for( size_t i = 1; i < points.size(); ++i )
