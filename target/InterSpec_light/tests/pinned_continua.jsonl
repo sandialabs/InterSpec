@@ -1,0 +1,15 @@
+# requires: peakFileIo
+# Peaks on continua whose coefficients are all pinned (InterSpec's Peak Editor can do this, and saves it
+#  in N42 files), stored about a reference energy outside the ROI.  The fit moves the reference energy
+#  into the ROI, so must translate the coefficients with it; it once did not, which put the continuum
+#  at the wrong height, and so gave wrong peak areas (with no error).
+{"method":"loadFile","params":{"path":"@REPO@/target/InterSpec_light/tests/data/pinned_continua.n42","name":"pinned.n42","type":"FOREGROUND"},"expectPeakCount":4}
+# Linear, about the ROI's lower edge (as fits leave it), which is then dragged up past it
+{"method":"roiDrag","params":{"newLower":117.0,"newUpper":134.0,"origLower":110.0,"px":100,"isFinal":true}}
+{"method":"refitRoi","params":{"energy":122.0}}
+# Linear about 0 keV, Quadratic about 330 keV (ROI starts at 340), and Cubic about 430 keV (starts at 440)
+{"method":"refitRoi","params":{"energy":242.0}}
+{"method":"refitRoi","params":{"energy":352.0}}
+{"method":"refitRoi","params":{"energy":452.0}}
+# The values the spectrum was made with
+{"method":"getState","params":{},"expectPeakValues":[{"mean":122.0,"fwhm":1.6,"area":20000},{"mean":242.0,"fwhm":1.8,"area":20000},{"mean":352.0,"fwhm":2.0,"area":20000},{"mean":452.0,"fwhm":2.2,"area":20000}]}

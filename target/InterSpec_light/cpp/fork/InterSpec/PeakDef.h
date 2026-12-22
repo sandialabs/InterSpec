@@ -372,9 +372,9 @@ struct PeakContinuum
   
   //translate_offset_polynomial: if you want the exact same polynomial
   //  line, but would like it with reference to a different energy,
-  //  use this function.
-  //  TODO: Does NOT support Quadratic, Cubic, or External continuum types 
-  //  TODO: Currently untested
+  //  use this function.  Supports every polynomial and step type (a step's
+  //  coefficients are translated as the polynomial they multiply); throws
+  //  for External.  `new_coefs` may be the same array as `old_coefs`.
   static void translate_offset_polynomial( double *new_coefs,
                                            const double *old_coefs,
                                            OffsetType type,
