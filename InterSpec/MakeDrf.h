@@ -465,7 +465,7 @@ protected:
   static std::string mcGeometryKey( const MakeDrfCalc::GeometryChoice &geom );
 
   /** What a background run for `geom` is of: its #mcGeometryKey and the energy range it has to cover
-   (that of the measured points, see CeeLoUtils::coverEnergiesInMonteCarlo), which `eMin`/`eMax`
+   (CeeLoUtils::monteCarloEnergyRange of the measured points and the spectra), which `eMin`/`eMax`
    (keV) are set to; empty if there is no full geometry. */
   std::string backgroundMcRunKey( const MakeDrfCalc::GeometryChoice &geom, double &eMin, double &eMax ) const;
 

@@ -55,6 +55,7 @@
 #include <Wt/WApplication.h>
 #include <Wt/WProgressBar.h>
 #include <Wt/WContainerWidget.h>
+#include <Wt/WDoubleValidator.h>
 #include <Wt/WRegExpValidator.h>
 
 // CeeLo (external_libs/CeeLo/src)
@@ -62,6 +63,7 @@
 #include "io/ResponseGenerator.h"
 #include "efficiency/EfficiencyCalculator.h"
 
+#include "SpecUtils/SpecFile.h"
 #include "SpecUtils/StringAlgo.h"
 
 #include "InterSpec/SpecMeas.h"
@@ -121,12 +123,28 @@ namespace
    the flat scalar) - built once, since the graded map is a std::function. */
   std::function<double(uint32_t,double)> node_precision_map( const ceelo::GenerationOptions &opts )
   {
+    std::function<double(uint32_t,double)> map;
     if( opts.node_precision )
-      return opts.node_precision;
-    if( opts.precision_profile == ceelo::PrecisionProfile::RelaxMild )
-      return ceelo::relax_mild_precision_map( opts.node_fep_precision );
-    const double base = opts.node_fep_precision;
-    return [base]( uint32_t, double ) -> double { return base; };
+    {
+      map = opts.node_precision;
+    }else if( opts.precision_profile == ceelo::PrecisionProfile::RelaxMild )
+    {
+      map = ceelo::relax_mild_precision_map( opts.node_fep_precision );
+    }else
+    {
+      const double base = opts.node_fep_precision;
+      map = [base]( uint32_t, double ) -> double { return base; };
+    }
+
+    if( !(opts.coarse_above_keV > 0.0) )
+      return map;
+
+    // Above it, no tighter than the coarse precision - as CeeLo's resolve_node_precision does.
+    const double coarse_above = opts.coarse_above_keV, coarse = opts.coarse_precision;
+    return [map, coarse_above, coarse]( uint32_t stage, double energy ) -> double {
+      const double p = map( stage, energy );
+      return (energy > coarse_above) ? std::max( p, coarse ) : p;
+    };
   }//node_precision_map(...)
 
 
@@ -324,6 +342,10 @@ MakeMcResponseForDrf::MakeMcResponseForDrf( InterSpec *viewer,
     m_customPrecision( nullptr ),
     m_anchorAngles( nullptr ),
     m_backCoverage( nullptr ),
+    m_energyMin( nullptr ),
+    m_energyMax( nullptr ),
+    m_energyRangeRow( nullptr ),
+    m_spectrumMaxProvider(),
     m_backInfo( nullptr ),
     m_groundCb( nullptr ),
     m_groundInfo( nullptr ),
@@ -541,6 +563,24 @@ MakeMcResponseForDrf::MakeMcResponseForDrf( InterSpec *viewer,
   m_customPrecision->setPlaceholderText( "0.3%" );
   m_customPrecision->changed().connect( this, &MakeMcResponseForDrf::handleOptionChanged );
   m_customPrecision->hide();
+
+  // The energies the Monte Carlo covers; a blank field is the automatic value it shows greyed.
+  {
+    WTableCell *cell = add_row( WString::tr("mmr-energy-range") );
+    m_energyRangeRow = optsTable->rowAt( opt_row - 1 );
+    cell->addStyleClass( "McEnergyRange" );
+    m_energyMin = cell->addNew<WLineEdit>();
+    cell->addNew<WText>( WString::tr("mmr-energy-range-to") );
+    m_energyMax = cell->addNew<WLineEdit>();
+    cell->addNew<WText>( WString::tr("mmr-energy-range-unit") );
+    for( WLineEdit * const edit : { m_energyMin, m_energyMax } )
+    {
+      edit->setTextSize( 6 );
+      edit->setValidator( std::make_shared<WDoubleValidator>( 10.0, 10000.0 ) );
+      edit->changed().connect( this, &MakeMcResponseForDrf::handleOptionChanged );
+      HelpSystem::attachToolTipOn( edit, WString::tr("mmr-tt-energy-range"), true );
+    }
+  }
 
   m_anchorAngles = add_row( WString::tr("mmr-anchor-angles") )->addNew<WComboBox>();
   m_anchorAnglesRow = optsTable->rowAt( opt_row - 1 );
@@ -826,6 +866,8 @@ bool MakeMcResponseForDrf::State::operator==( const State &rhs ) const
          && (customPrecision == rhs.customPrecision)
          && (refDistance == rhs.refDistance)
          && (chartDistance == rhs.chartDistance)
+         && (energyMin == rhs.energyMin)
+         && (energyMax == rhs.energyMax)
          && (result == rhs.result)
          && (status == rhs.status)
          && (geometry == rhs.geometry)
@@ -848,6 +890,8 @@ MakeMcResponseForDrf::State MakeMcResponseForDrf::currentState() const
   state.customPrecision = m_customPrecision->text().toUTF8();
   state.refDistance = m_refDistance->text().toUTF8();
   state.chartDistance = m_chartDistance->text().toUTF8();
+  state.energyMin = m_energyMin->text().toUTF8();
+  state.energyMax = m_energyMax->text().toUTF8();
   state.result = m_result;
   state.status = m_status->text().toUTF8();
   state.geometry = m_geometry->currentState();
@@ -888,6 +932,8 @@ void MakeMcResponseForDrf::setState( const State &state )
   m_customPrecision->setText( WString::fromUTF8(state.customPrecision) );
   m_refDistance->setText( WString::fromUTF8(state.refDistance) );
   m_chartDistance->setText( WString::fromUTF8(state.chartDistance) );
+  m_energyMin->setText( WString::fromUTF8(state.energyMin) );
+  m_energyMax->setText( WString::fromUTF8(state.energyMax) );
 
   m_geometry->setState( state.geometry );
 
@@ -943,6 +989,7 @@ void MakeMcResponseForDrf::updateMethodRows()
   // The profile matters for an imported grid's total too: only General / Contact measure it close in.
   m_profileRow->setHidden( (method != Method::FullMc) && !grid );
   m_precRow->setHidden( no_mc );
+  m_energyRangeRow->setHidden( no_mc || grid );  //an imported grid's total covers the grid's range
   m_anchorAnglesRow->setHidden( method != Method::QuickMc );
   // The transfer methods have no back scan; an imported grid's total efficiency does.
   m_backCoverageRow->setHidden( (method != Method::FullMc) && !grid );
@@ -1215,6 +1262,88 @@ void MakeMcResponseForDrf::setPrecision( const Precision precision )
 }//setPrecision(...)
 
 
+void MakeMcResponseForDrf::setSpectrumMaxEnergyProvider( std::function<double()> provider )
+{
+  m_spectrumMaxProvider = std::move( provider );
+  updateEstimate();  //and the automatic range it shows
+}//setSpectrumMaxEnergyProvider(...)
+
+
+std::pair<double,double> MakeMcResponseForDrf::automaticEnergyRange() const
+{
+  // The measured points the response is corrected to (or the curve's range, when the detector has
+  //  no points), as drf_generate_mc_response does
+  vector<double> energies;
+  if( m_seedDrf )
+  {
+    const shared_ptr<const MeasuredDrfPoints> points = m_seedDrf->measuredPoints();
+    if( points && !points->empty() )
+    {
+      for( const MeasuredEffPoint &p : points->points() )
+        energies.push_back( p.energy );
+    }else if( m_seedDrf->upperEnergy() > m_seedDrf->lowerEnergy() )
+    {
+      energies = { m_seedDrf->lowerEnergy(), m_seedDrf->upperEnergy() };
+    }
+  }//if( m_seedDrf )
+
+  double spectrum_max = 0.0;
+  if( m_spectrumMaxProvider )
+  {
+    spectrum_max = m_spectrumMaxProvider();
+  }else if( m_interspec )
+  {
+    const shared_ptr<const SpecUtils::Measurement> fore
+                        = m_interspec->displayedHistogram( SpecUtils::SpectrumType::Foreground );
+    if( fore && (fore->num_gamma_channels() > 1) )
+      spectrum_max = fore->gamma_energy_max();
+  }
+
+  return CeeLoUtils::monteCarloEnergyRange( energies, spectrum_max );
+}//automaticEnergyRange()
+
+
+std::pair<double,double> MakeMcResponseForDrf::selectedEnergyRange() const
+{
+  const pair<double,double> automatic = automaticEnergyRange();
+
+  // A valid entry replaces its end of the automatic range; a range that would then be empty is not
+  //  what anyone meant, so it is the automatic one.
+  const auto entered = []( const WLineEdit * const edit, const double automatic_value ) -> double {
+    const string text = edit ? SpecUtils::trim_copy( edit->text().toUTF8() ) : string();
+    double value = 0.0;
+    if( text.empty() || !SpecUtils::parse_double( text.c_str(), text.size(), value )
+        || !(value >= 10.0) || !(value <= 10000.0) )   //the fields' validator range
+      return automatic_value;
+    return value;
+  };
+
+  const double e_min = entered( m_energyMin, automatic.first );
+  const double e_max = entered( m_energyMax, automatic.second );
+  if( !(e_max > 1.01*e_min) )
+    return automatic;
+  return { e_min, e_max };
+}//selectedEnergyRange()
+
+
+void MakeMcResponseForDrf::updateEnergyRangePlaceholders()
+{
+  if( !m_energyMin || !m_energyMax )
+    return;
+
+  // Whole keV (printCompact would give "3E3"), with a decimal below 100 keV
+  const auto keV_text = []( const double energy ) -> WString {
+    char buf[32];
+    snprintf( buf, sizeof(buf), (energy >= 100.0) ? "%.0f" : "%.1f", energy );
+    return WString::fromUTF8( buf );
+  };
+
+  const pair<double,double> automatic = automaticEnergyRange();
+  m_energyMin->setPlaceholderText( keV_text( automatic.first ) );
+  m_energyMax->setPlaceholderText( keV_text( automatic.second ) );
+}//updateEnergyRangePlaceholders()
+
+
 void MakeMcResponseForDrf::setEditingEnabled( const bool enabled )
 {
   // Individually, rather than disabling a parent: the run row must stay live so the user can still
@@ -1234,6 +1363,10 @@ void MakeMcResponseForDrf::setEditingEnabled( const bool enabled )
     m_precision->setEnabled( enabled );
   if( m_customPrecision )
     m_customPrecision->setEnabled( enabled );
+  if( m_energyMin )
+    m_energyMin->setEnabled( enabled );
+  if( m_energyMax )
+    m_energyMax->setEnabled( enabled );
   if( m_anchorAngles )
     m_anchorAngles->setEnabled( enabled );
   
@@ -1761,6 +1894,9 @@ void MakeMcResponseForDrf::updateEstimate()
 {
   const Method method = selectedMethod();
 
+  // Whatever changed the estimate (the seed's points, say) may have changed the automatic range too
+  updateEnergyRangePlaceholders();
+
   // A side & back scan of a geometry with nothing described behind the crystal characterizes a
   //  bare crystal back - say so, as the real detector's back housing would shield those sources.
   bool bare_back = false;
@@ -1791,7 +1927,7 @@ void MakeMcResponseForDrf::updateEstimate()
   try
   {
     const ceelo::GeometryDescriptor gd = m_geometry->toDescriptor();
-    const ceelo::GenerationOptions opts = generationOptions();
+    const ceelo::GenerationOptions opts = generationOptions( &gd );
     const ceelo::ResponseGenerator::NodePlan plan = ceelo::ResponseGenerator::plan_nodes( gd, opts );
 
     // The measured throughput applies only to the geometry it was measured on; until the probe for
@@ -1976,7 +2112,7 @@ bool MakeMcResponseForDrf::startGeneration()
     return true;
   }//if( method == Method::CurveTransfer )
 
-  ceelo::GenerationOptions opts = generationOptions();
+  ceelo::GenerationOptions opts = generationOptions( &gd );
   opts.detector_name = m_seedDrf ? m_seedDrf->name() : string("user geometry");
   opts.base_seed = 1;  //deterministic; re-running the same setup reproduces
 
@@ -2158,7 +2294,7 @@ bool MakeMcResponseForDrf::startNearFieldTotal( std::shared_ptr<const ceelo::Det
 
   // `m_result` stays: the run only adds to it, and a cancel or failure leaves it as it was.
 
-  ceelo::GenerationOptions opts = generationOptions();   //the precision setting
+  ceelo::GenerationOptions opts = generationOptions( nullptr );   //the precision setting
   opts.base_seed = 1;  //deterministic, as a generation
 
   if( m_cancelFlag )
@@ -2340,7 +2476,7 @@ void MakeMcResponseForDrf::setDisabled( bool disabled )
 }//setDisabled(...)
 
 
-ceelo::GenerationOptions MakeMcResponseForDrf::generationOptions() const
+ceelo::GenerationOptions MakeMcResponseForDrf::generationOptions( const ceelo::GeometryDescriptor *grid_geometry ) const
 {
   ceelo::GenerationOptions opts;
   opts.node_fep_precision = selectedPrecision();
@@ -2378,22 +2514,7 @@ ceelo::GenerationOptions MakeMcResponseForDrf::generationOptions() const
     opts.n_anchor_angles = (m_anchorAngles->currentIndex() == 0) ? 1 : 3;
   }
 
-  // Over the energies of the measured points the response is corrected to (or of the curve, when the
-  //  detector has no points), as drf_generate_mc_response does - not just CeeLo's default range
-  if( m_seedDrf )
-  {
-    vector<double> energies;
-    const shared_ptr<const MeasuredDrfPoints> points = m_seedDrf->measuredPoints();
-    if( points && !points->empty() )
-    {
-      for( const MeasuredEffPoint &p : points->points() )
-        energies.push_back( p.energy );
-    }else if( m_seedDrf->upperEnergy() > m_seedDrf->lowerEnergy() )
-    {
-      energies = { m_seedDrf->lowerEnergy(), m_seedDrf->upperEnergy() };
-    }
-    CeeLoUtils::coverEnergiesInMonteCarlo( opts, energies );
-  }//if( m_seedDrf )
+  pair<double,double> range = selectedEnergyRange();
 
   if( (selectedMethod() == Method::ImportedGrid) && m_gridResponse )
   {
@@ -2411,11 +2532,14 @@ ceelo::GenerationOptions MakeMcResponseForDrf::generationOptions() const
     opts.back_near_field = false;
     const ceelo::ResponseProvenance &prov = m_gridResponse->provenance;
     if( (prov.valid_e_min_keV > 0.0) && (prov.valid_e_max_keV > prov.valid_e_min_keV) )
-    {
-      opts.e_min_keV = prov.valid_e_min_keV;
-      opts.e_max_keV = prov.valid_e_max_keV;
-    }
+      range = { prov.valid_e_min_keV, prov.valid_e_max_keV };
   }//if( a total efficiency for an imported grid )
+
+  // Set after the precision: the grid coarsens the nodes above 3 MeV from it.
+  opts.e_min_keV = range.first;
+  opts.e_max_keV = range.second;
+  if( grid_geometry )
+    CeeLoUtils::setMonteCarloEnergyGrid( opts, *grid_geometry, range.first, range.second );
 
   opts.num_threads = CeeLoUtils::monteCarloThreadCount();
 

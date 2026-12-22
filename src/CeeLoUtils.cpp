@@ -38,6 +38,7 @@
 #include <sstream>
 #include <algorithm>
 #include <stdexcept>
+#include <functional>
 
 #include <Eigen/Core>
 
@@ -884,16 +885,110 @@ unsigned monteCarloThreadCount()
 }//monteCarloThreadCount()
 
 
-void coverEnergiesInMonteCarlo( ceelo::GenerationOptions &opts, const std::vector<double> &energies_keV )
+std::pair<double,double> monteCarloEnergyRange( const std::vector<double> &point_energies_keV,
+                                                const double spectrum_max_keV )
 {
-  for( const double energy : energies_keV )
+  const double floor_keV = 10.0, ceiling_keV = 10000.0;  //ceelo::MuTable::sample's default span
+
+  double low = 20.0, high = 3000.0;
+  for( const double energy : point_energies_keV )
   {
     if( !(energy > 0.0) || !std::isfinite(energy) )
       continue;
-    opts.e_min_keV = std::min( opts.e_min_keV, std::max( 0.9*energy, 20.0 ) );
-    opts.e_max_keV = std::max( opts.e_max_keV, 1.05*energy );
+    low = std::min( low, 0.9*energy );
+    high = std::max( high, 1.25*energy );
   }
-}//coverEnergiesInMonteCarlo(...)
+
+  if( (spectrum_max_keV > 0.0) && std::isfinite(spectrum_max_keV) )
+    high = std::max( high, 1.1*spectrum_max_keV );
+
+  return { std::max( low, floor_keV ), std::min( high, ceiling_keV ) };
+}//monteCarloEnergyRange(...)
+
+
+void setMonteCarloEnergyGrid( ceelo::GenerationOptions &opts, const ceelo::GeometryDescriptor &gd,
+                              const double e_min_keV, const double e_max_keV )
+{
+  if( !(e_min_keV > 0.0) || !(e_max_keV > e_min_keV) || !std::isfinite(e_max_keV) )
+    throw runtime_error( "setMonteCarloEnergyGrid: invalid energy range." );
+
+  // The generator's default grids: 40 backbone and 9 shape energies, log-spaced over 35-3000 keV.
+  const double default_span = std::log( 3000.0 / 35.0 );
+  const double backbone_step = default_span / 39.0;   //ln-E spacing: 8.76 per e-fold
+  const double shape_step = default_span / 8.0;       //1.744x apart
+  const double coarse_step = 1.0 / 3.0;               //3 per e-fold
+
+  const double fine_hi = std::max( e_min_keV, std::min( e_max_keV, sm_monteCarloCoarseAboveKeV ) );
+
+  // From `lo` to `hi` (both exactly), evenly in ln-E, no more than `step` apart.
+  const auto log_grid = []( const double lo, const double hi, const double step, vector<double> &out ){
+    const double span = std::log( hi / lo );
+    const int n = std::max( 1, static_cast<int>( std::ceil( span / step - 1.0E-9 ) ) );
+    for( int i = 0; i <= n; ++i )
+      out.push_back( (i == 0) ? lo : ((i == n) ? hi : (lo * std::exp( span * i / n ))) );
+  };
+
+  // Sorted, with energies within a part in a million merged.
+  const auto sorted_unique = []( vector<double> &v ){
+    std::sort( begin(v), end(v) );
+    v.erase( std::unique( begin(v), end(v), []( double a, double b ){ return (b - a) < 1.0E-6*a; } ),
+             end(v) );
+  };
+
+  const vector<double> edges = gd.crystal_k_edges( e_min_keV, e_max_keV );
+
+  vector<double> backbone;
+  if( fine_hi > e_min_keV )
+    log_grid( e_min_keV, fine_hi, backbone_step, backbone );
+  if( e_max_keV > fine_hi )
+    log_grid( fine_hi, e_max_keV, coarse_step, backbone );
+
+  // Just above a K-edge eta can change fast: a CZT with a 0.2 mm (CZT) dead layer loses 6x at the
+  //  Cd edge, which raises the share of photons scattered in through its bare sides, so eta falls
+  //  from 1.5 to 1.08 within 5% of the edge - 14% off at +1% with no points there, 4.6% with them
+  //  at 1, 2.5 and 5%.  These on-axis points take seconds each.
+  for( const double edge : edges )
+  {
+    for( const double f : { 1.003, 1.006, 1.01, 1.017, 1.025, 1.035, 1.05 } )
+    {
+      if( (edge * f) < e_max_keV )
+        backbone.push_back( edge * f );
+    }
+  }
+  sorted_unique( backbone );
+
+  vector<double> shapes;
+  if( fine_hi > e_min_keV )
+    log_grid( e_min_keV, fine_hi, shape_step, shapes );
+  else
+    shapes.push_back( e_min_keV );
+  for( const double edge : edges )
+  {
+    if( (edge * 1.003) < fine_hi )
+      shapes.push_back( edge * 1.003 );  //the generator snaps it to the edge's upper flank
+  }
+  sorted_unique( shapes );
+
+  opts.e_min_keV = e_min_keV;
+  opts.e_max_keV = e_max_keV;
+  opts.backbone_energies_keV = backbone;
+  opts.shape_energy_targets_keV = shapes;
+  opts.n_energy_scan = static_cast<int>( backbone.size() );
+  opts.n_shape_energies = static_cast<int>( shapes.size() );
+  // A cap only: the interpolation tolerance decides how many are kept (the edge flanks count too).
+  opts.n_energy_nodes = static_cast<int>( backbone.size() + 2 * edges.size() );
+
+  // 8 knots over the default span, the coarse part counting half.
+  const double knot_span = std::log( fine_hi / e_min_keV ) + 0.5 * std::log( e_max_keV / fine_hi );
+  opts.n_tot_b_knots = std::max( 2, static_cast<int>( std::lround( 1.0 + 7.0 * knot_span / default_span ) ) );
+
+  opts.coarse_above_keV = (e_max_keV > sm_monteCarloCoarseAboveKeV) ? sm_monteCarloCoarseAboveKeV : 0.0;
+  opts.coarse_precision = 0.01;
+
+  opts.skip_transmission_below = 1.0E-3;
+  opts.guarded_shape_blend = true;
+  opts.mu_edge_flank_rel = 1.0E-5;
+}//setMonteCarloEnergyGrid(...)
 
 
 Eigen::Vector3d farFieldSourcePosition( const ceelo::GeometryDescriptor &gd )
@@ -2176,13 +2271,62 @@ ceelo::GeometryDescriptor buildGadrasGeometry( const GadrasDetectorDat &dat,
 
 namespace
 {
-/** The energy grid both #setLegacyEfficiencyFromResponse and #flatDiskSnapshotAt sample on:
- log-spaced over the response's validated range, plus a pair either side of each crystal
- K-edge.  The stored response is segmented at the edges, and a curve interpolated through
- points that straddle one would smooth away a real discontinuity.
+/** The K and L absorption edges of every element of the response's materials, strictly inside
+ (e_lo, e_hi), sorted.  The stored response is segmented at the crystal's, and the kernel's
+ attenuation steps at every material's (e.g., the 80.7 keV Au K-edge of a contact layer).
  */
-vector<double> responseSampleEnergies( const ceelo::DetectorResponse &response,
-                                       const size_t num_points )
+vector<double> responseAbsorptionEdges( const ceelo::DetectorResponse &response,
+                                        const double e_lo, const double e_hi )
+{
+  const ceelo::CrossSectionData &db = ceelo::CrossSectionData::instance();
+
+  vector<double> edges;
+  const auto add = [&]( const double edge ){
+    if( (edge > e_lo) && (edge < e_hi) )
+      edges.push_back( edge );
+  };
+
+  for( const ceelo::MaterialSpec &material : response.descriptor.materials )
+  {
+    for( const ceelo::MaterialComponent &c : material.composition )
+    {
+      if( !(c.mass_fraction > 0.0) )
+        continue;
+      if( const ceelo::FluorescenceData * const k = db.fluorescence( c.Z ) )
+        add( k->k_edge_keV );
+      if( const ceelo::LFluorescenceData * const l = db.l_fluorescence( c.Z ) )
+      {
+        for( const ceelo::LSubshellFluor &sub : l->sub )
+          add( sub.edge_keV );
+      }
+    }//for( const ceelo::MaterialComponent &c : material.composition )
+  }//for( loop over materials )
+
+  std::sort( begin(edges), end(edges) );
+  edges.erase( std::unique( begin(edges), end(edges),
+                            []( double a, double b ){ return (b - a) < 1.0E-3*a; } ), end(edges) );
+  return edges;
+}//responseAbsorptionEdges(...)
+
+
+/** The points both #setLegacyEfficiencyFromResponse and #flatDiskSnapshotAt store, sampled from
+ `eff_at` (the response's full-energy efficiency, and its uncertainty, quoted as the curve is) over
+ the response's validated range, so that DetectorPeakResponse::akimaInterpolate reproduces the
+ response to 0.2%:
+ - a log grid, `num_points` per 35 - 3000 keV;
+ - a point 1e-4 either side of each absorption edge - the curve is not refined between them, so it
+   steps there as the response does, instead of smoothing the discontinuity away;
+ - then, pass by pass, the geometric midpoint of every interval where the curve through the points
+   so far misses the response by more than that at its midpoint or quarter points.  Akima on linear
+   efficiency needs these where the efficiency rises near-exponentially behind a window, at the kink
+   where a response's tables end, and next to edges.
+ Energies the response gives no positive efficiency at are left out.  Only the log grid and the
+ edge points carry an uncertainty (fewer of the grid's if need be), so the node covariance they
+ make stays within DetectorEfficiencyUncert::sm_maxCovarianceNodes.
+ */
+vector<DetectorPeakResponse::EnergyEffPoint> sampleResponseCurve(
+                              const ceelo::DetectorResponse &response, const size_t num_points,
+                              const std::function<pair<double,double>(double)> &eff_at )
 {
   double e_lo = response.provenance.valid_e_min_keV;
   double e_hi = response.provenance.valid_e_max_keV;
@@ -2192,24 +2336,163 @@ vector<double> responseSampleEnergies( const ceelo::DetectorResponse &response,
     e_hi = 3000.0;
   }
 
-  vector<double> energies;
-  energies.reserve( num_points + 8 );
-  const size_t n = std::max<size_t>( 8, num_points );
-  for( size_t i = 0; i < n; ++i )
+  const double rel_tol = 0.002;
+  const double edge_flank_rel = 1.0E-4;
+  const double min_ln_width = 1.0E-4;   //well above DetectorPeakResponse::nearlySameEnergy's 1e-5
+  const size_t max_points = 600;
+  const int max_passes = 12;
+
+  struct Sample
   {
-    const double f = static_cast<double>(i) / (n - 1);
-    energies.push_back( std::exp( std::log(e_lo) + f*(std::log(e_hi) - std::log(e_lo)) ) );
+    double energy, eff, sigma;
+    int edge_side;          //-1 / +1: the point just below / above an absorption edge; else 0
+    bool carries_sigma;
+  };
+
+  vector<Sample> samples;
+  const auto add = [&]( const double energy, const int edge_side, const bool carries_sigma ){
+    const pair<double,double> r = eff_at( energy );
+    if( (r.first > 0.0) && std::isfinite(r.first) )
+      samples.push_back( { energy, r.first, (std::isfinite(r.second) ? r.second : 0.0),
+                           edge_side, carries_sigma } );
+  };
+
+  const vector<double> edges = responseAbsorptionEdges( response, e_lo*(1.0 + 2.0*edge_flank_rel),
+                                                        e_hi*(1.0 - 2.0*edge_flank_rel) );
+
+  const double ln_span = std::log( e_hi / e_lo );
+  const double per_ln = (std::max<size_t>( num_points, 8 ) - 1) / std::log( 3000.0 / 35.0 );
+  const size_t n_seed = std::max<size_t>( 8, 1 + static_cast<size_t>( std::ceil( ln_span*per_ln - 1.0E-9 ) ) );
+  for( size_t i = 0; i < n_seed; ++i )
+  {
+    const double energy = ((i + 1) == n_seed) ? e_hi : (e_lo * std::exp( ln_span * i / (n_seed - 1) ));
+    // A grid point right at an edge would split its flank pair.
+    const bool at_edge = std::any_of( begin(edges), end(edges), [energy,edge_flank_rel]( double edge ){
+      return std::fabs( std::log( energy / edge ) ) < 2.0*edge_flank_rel;
+    } );
+    if( !at_edge )
+      add( energy, 0, true );
+  }//for( size_t i = 0; i < n_seed; ++i )
+
+  for( const double edge : edges )
+  {
+    add( edge * (1.0 - edge_flank_rel), -1, true );
+    add( edge * (1.0 + edge_flank_rel), +1, true );
   }
 
-  for( const double edge : response.descriptor.crystal_k_edges( e_lo, e_hi ) )
-  {
-    energies.push_back( 0.995*edge );
-    energies.push_back( 1.005*edge );
-  }
-  std::sort( begin(energies), end(energies) );
+  const auto by_energy = []( const Sample &a, const Sample &b ){ return a.energy < b.energy; };
+  std::sort( begin(samples), end(samples), by_energy );
+  if( samples.size() < 2 )
+    return {};
 
-  return energies;
-}//responseSampleEnergies(...)
+  double max_eff = 0.0;
+  for( const Sample &s : samples )
+    max_eff = std::max( max_eff, s.eff );
+  const double abs_floor = 1.0E-7 * max_eff;   //far below anything a peak could be measured at
+
+  // The response at each midpoint tried, as an interval left alone in one pass is re-tested in the
+  //  next (inserting a neighbour changes Akima's slopes around it).
+  std::map<double,pair<double,double>> live_cache;
+
+  for( int pass = 0; (pass < max_passes) && (samples.size() < max_points); ++pass )
+  {
+    vector<DetectorPeakResponse::EnergyEfficiencyPair> curve( samples.size() );
+    for( size_t i = 0; i < samples.size(); ++i )
+    {
+      curve[i].energy = static_cast<float>( samples[i].energy );
+      curve[i].efficiency = static_cast<float>( samples[i].eff );
+    }
+
+    vector<pair<double,Sample>> misses;   //{|curve - response| / tolerance, midpoint}
+    for( size_t i = 0; (i + 1) < samples.size(); ++i )
+    {
+      const Sample &a = samples[i], &b = samples[i+1];
+      if( ((a.edge_side < 0) && (b.edge_side > 0)) || (std::log( b.energy / a.energy ) < min_ln_width) )
+        continue;
+
+      // Tested at the quarter points too: where Akima's slope estimates at both ends are off alike
+      //  (an exponential rise, a kink), the midpoint error largely cancels while theirs does not.
+      const double mid = std::sqrt( a.energy * b.energy );
+      double miss = 0.0;
+      for( const double e : { std::sqrt( a.energy * mid ), mid, std::sqrt( mid * b.energy ) } )
+      {
+        map<double,pair<double,double>>::const_iterator pos = live_cache.find( e );
+        if( pos == end(live_cache) )
+          pos = live_cache.emplace( e, eff_at( e ) ).first;
+        const double live = pos->second.first;
+        if( (live > 0.0) && std::isfinite(live) )
+        {
+          const double interp = DetectorPeakResponse::akimaInterpolate( static_cast<float>( e ), curve );
+          miss = std::max( miss, std::fabs( interp - live ) / (rel_tol*live + abs_floor) );
+        }
+      }//for( the quarter points and midpoint )
+
+      // The midpoint goes in
+      const pair<double,double> &live = live_cache.at( mid );
+      if( (miss > 1.0) && (live.first > 0.0) && std::isfinite(live.first) )
+        misses.push_back( { miss, Sample{ mid, live.first, (std::isfinite(live.second) ? live.second : 0.0),
+                                          0, false } } );
+    }//for( loop over intervals )
+
+    if( misses.empty() )
+      break;
+
+    // The worst misses first, should the point cap be reached.
+    std::sort( begin(misses), end(misses), []( const pair<double,Sample> &a, const pair<double,Sample> &b ){
+      return a.first > b.first;
+    } );
+    if( (samples.size() + misses.size()) > max_points )
+      misses.resize( max_points - samples.size() );
+    for( const pair<double,Sample> &m : misses )
+      samples.push_back( m.second );
+    std::sort( begin(samples), end(samples), by_energy );
+  }//for( refinement passes )
+
+  // Thin the log grid's uncertainties (every other one, keeping its ends) until they fit; should
+  //  that not be enough, no point carries one.
+  for( bool thinned = true; thinned; )
+  {
+    size_t n_sigma = 0;
+    for( const Sample &s : samples )
+      n_sigma += (s.carries_sigma && (s.sigma > 0.0));
+    if( n_sigma <= DetectorEfficiencyUncert::sm_maxCovarianceNodes )
+      break;
+
+    thinned = false;
+    bool drop = false;
+    for( size_t i = 1; (i + 1) < samples.size(); ++i )
+    {
+      Sample &s = samples[i];
+      if( s.carries_sigma && (s.edge_side == 0) )
+      {
+        if( drop )
+          s.carries_sigma = false;
+        thinned |= drop;
+        drop = !drop;
+      }
+    }//for( loop over interior samples )
+
+    if( !thinned )
+    {
+      for( Sample &s : samples )
+        s.carries_sigma = false;
+    }
+  }//for( until the uncertainties fit the covariance )
+
+  vector<DetectorPeakResponse::EnergyEffPoint> points;
+  points.reserve( samples.size() );
+  for( const Sample &s : samples )
+  {
+    DetectorPeakResponse::EnergyEffPoint p;
+    p.energy = static_cast<float>( s.energy );
+    p.efficiency = static_cast<float>( s.eff );
+    if( s.carries_sigma && (s.sigma > 0.0) )
+      p.efficiencyUncert = static_cast<float>( s.sigma );
+    points.push_back( p );
+  }
+
+  return points;
+}//sampleResponseCurve(...)
 }//namespace
 
 
@@ -2329,28 +2612,15 @@ std::shared_ptr<const DetectorPeakResponse> flatDiskSnapshotAt(
                                                     distance / PhysicalUnits::cm );
     const ceelo::ApertureQuadrature quad = response->make_quadrature( src_pos );
 
-    const vector<double> energies = responseSampleEnergies( *response, num_points );
-
     // The stored curve is the one element's; the snapshot keeps the scale as its multiple (it is
     //  moved there when the response is detached below).
     const double scale = response->efficiency_scale;
 
-    vector<DetectorPeakResponse::EnergyEffPoint> points;
-    points.reserve( energies.size() );
-    for( const double energy : energies )
-    {
-      const ceelo::EffResult res = response->eps_fep_at( energy, src_pos, quad );
-      const double eff = res.value / (omega * scale);
-      if( (eff <= 0.0) || IsInf(eff) || IsNan(eff) )
-        continue;
-
-      DetectorPeakResponse::EnergyEffPoint p;
-      p.energy = static_cast<float>( energy );
-      p.efficiency = static_cast<float>( eff );
-      if( res.sigma > 0.0 )
-        p.efficiencyUncert = static_cast<float>( res.sigma / (omega * scale) );
-      points.push_back( p );
-    }//for( const double energy : energies )
+    const vector<DetectorPeakResponse::EnergyEffPoint> points = sampleResponseCurve( *response, num_points,
+      [&]( const double energy ) -> pair<double,double> {
+        const ceelo::EffResult res = response->eps_fep_at( energy, src_pos, quad );
+        return { res.value / (omega * scale), res.sigma / (omega * scale) };
+    } );
 
     if( points.size() < 2 )
       return drf;
@@ -2395,8 +2665,6 @@ void setLegacyEfficiencyFromResponse( DetectorPeakResponse &drf,
   if( a_cm <= 0.0 )
     throw runtime_error( "setLegacyEfficiencyFromResponse: response has no extent." );
 
-  const vector<double> energies = responseSampleEnergies( *response, num_points );
-
   // Exactly what DetectorPeakResponse::intrinsicEfficiencyEval does for a
   //  CeeLo-backed DRF: on axis, in the response's own far field, over the same
   //  disk solid angle.  Any divergence here would put the stored curve and the
@@ -2416,22 +2684,11 @@ void setLegacyEfficiencyFromResponse( DetectorPeakResponse &drf,
   // Stored curves are the one element's (DetectorPeakResponse::efficiencyMultiple).
   const double scale = response->efficiency_scale;
 
-  vector<DetectorPeakResponse::EnergyEffPoint> points;
-  points.reserve( energies.size() );
-  for( const double energy : energies )
-  {
-    const ceelo::EffResult res = response->eps_fep_at( energy, src_pos, quad );
-    const double eff = res.value / (omega * scale);
-    if( (eff <= 0.0) || IsInf(eff) || IsNan(eff) )
-      continue;
-
-    DetectorPeakResponse::EnergyEffPoint p;
-    p.energy = static_cast<float>( energy );
-    p.efficiency = static_cast<float>( eff );
-    if( res.sigma > 0.0 )
-      p.efficiencyUncert = static_cast<float>( res.sigma / (omega * scale) );
-    points.push_back( p );
-  }//for( const double energy : energies )
+  const vector<DetectorPeakResponse::EnergyEffPoint> points = sampleResponseCurve( *response, num_points,
+    [&]( const double energy ) -> pair<double,double> {
+      const ceelo::EffResult res = response->eps_fep_at( energy, src_pos, quad );
+      return { res.value / (omega * scale), res.sigma / (omega * scale) };
+  } );
 
   if( points.size() < 2 )
     throw runtime_error( "setLegacyEfficiencyFromResponse: the response gave fewer"

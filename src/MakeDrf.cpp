@@ -1880,6 +1880,30 @@ namespace
     
     std::shared_ptr<const SpecMeas> measurement(){ return m_meas; }
   };//class DrfSpecFile
+
+
+  /** The highest gamma energy (keV) of the spectra of the DrfSpecFile widgets in `files`, or 0. */
+  double highestSpectrumEnergy( WContainerWidget * const files )
+  {
+    double answer = 0.0;
+    if( !files )
+      return answer;
+
+    for( WWidget * const w : files->children() )
+    {
+      DrfSpecFile * const file = dynamic_cast<DrfSpecFile *>( w );
+      const shared_ptr<const SpecMeas> meas = file ? file->measurement() : nullptr;
+      if( !meas )
+        continue;
+      for( const shared_ptr<const SpecUtils::Measurement> &m : meas->measurements() )
+      {
+        if( m && (m->num_gamma_channels() > 1) )
+          answer = std::max( answer, static_cast<double>( m->gamma_energy_max() ) );
+      }
+    }//for( WWidget * const w : files->children() )
+
+    return answer;
+  }//highestSpectrumEnergy(...)
 }//namespace to implement DrfSpecFile and DrfSpecFileSample
 
 
@@ -2116,6 +2140,7 @@ MakeDrf::MakeDrf( InterSpec *viewer )
   m_mcTool->geometryInput()->setDiagramBelow( true );  //the sidebar has no room beside the form
   m_mcTool->setAutoBuildTransfer( false );  //assembleDrf builds it from the fit
   m_mcTool->setAnchorHidden( true );  //assembleDrf anchors the transfer itself
+  m_mcTool->setSpectrumMaxEnergyProvider( [this]() -> double { return highestSpectrumEnergy( m_files ); } );
   m_mcTool->geometryChanged().connect( this, &MakeDrf::handleSourcesUpdates );
   m_mcTool->responseGenerated().connect( this, &MakeDrf::setGeneratedMcResponse );
   // The tool drops its result whenever the geometry, method or an option changes; a response held
@@ -2907,13 +2932,12 @@ std::string MakeDrf::mcGeometryKey( const MakeDrfCalc::GeometryChoice &geom )
 
 std::string MakeDrf::backgroundMcRunKey( const MakeDrfCalc::GeometryChoice &geom, double &eMin, double &eMax ) const
 {
-  ceelo::GenerationOptions range;
   vector<double> energies;
   for( const MeasuredEffPoint &p : m_measuredPoints.points() )
     energies.push_back( p.energy );
-  CeeLoUtils::coverEnergiesInMonteCarlo( range, energies );
-  eMin = range.e_min_keV;
-  eMax = range.e_max_keV;
+  const pair<double,double> range = CeeLoUtils::monteCarloEnergyRange( energies, highestSpectrumEnergy( m_files ) );
+  eMin = range.first;
+  eMax = range.second;
 
   const string key = mcGeometryKey( geom );
   if( key.empty() )
@@ -3000,8 +3024,7 @@ void MakeDrf::startBackgroundMc()
   opts.efficiency_scale = geom.efficiencyMultiple;
   opts.detector_name = "Make Detector Response geometry";
   opts.base_seed = 1;
-  opts.e_min_keV = e_min;  //over the energies of the points (backgroundMcRunKey)
-  opts.e_max_keV = e_max;
+  CeeLoUtils::setMonteCarloEnergyGrid( opts, *geom.geometry, e_min, e_max );  //see backgroundMcRunKey
 
   if( m_bgMcCancel )
     m_bgMcCancel->store( true );
@@ -3207,7 +3230,7 @@ void MakeDrf::updateMcCurve( const MakeDrfCalc::GeometryChoice &geom )
       fit.eff.coefs = m_effEqnCoefs.empty() ? vector<float>{ -2.0f } : m_effEqnCoefs;
       fit.effInMeV = isEffEqnInMeV();
       const double e_lo = (bare->provenance.valid_e_min_keV > 0.0) ? bare->provenance.valid_e_min_keV : 35.0;
-      const double e_hi = std::min( 3000.0, (bare->provenance.valid_e_max_keV > e_lo) ? bare->provenance.valid_e_max_keV : 3000.0 );
+      const double e_hi = (bare->provenance.valid_e_max_keV > e_lo) ? bare->provenance.valid_e_max_keV : 3000.0;
       fit.lowerEnergy = static_cast<float>( e_lo );
       fit.upperEnergy = static_cast<float>( e_hi );
       fit.geometryType = DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic;

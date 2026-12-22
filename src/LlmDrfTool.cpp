@@ -3992,16 +3992,54 @@ static void mc_start( WorkspaceHolder &holder, const json &params )
 
     job.groundingPoints = CeeLoUtils::groundingPoints( fit->measured.points() );
 
-    // The response is made over the energies of the points (see CeeLoUtils::coverEnergiesInMonteCarlo)
-    vector<double> point_energies;
-    for( const ceelo::GroundingPoint &p : job.groundingPoints )
-      point_energies.push_back( p.energy_keV );
-    CeeLoUtils::coverEnergiesInMonteCarlo( opts, point_energies );
-
     if( job.groundingPoints.empty() )
       throw runtime_error( string("There are no measured points to correct the response to.") + no_points );
 
   }//if( correct the response to the measured points )
+
+  // The energies simulated: those given, else from the points it is corrected to and the spectra (as
+  //  Make Detector Response does)
+  {
+    vector<double> point_energies;
+    for( const ceelo::GroundingPoint &p : job.groundingPoints )
+      point_energies.push_back( p.energy_keV );
+    double spectrum_max = 0.0;
+    for( const Workspace::Entry &entry : ws.entries() )
+    {
+      if( entry.spectrum && (entry.spectrum->num_gamma_channels() > 1) )
+        spectrum_max = std::max( spectrum_max, static_cast<double>( entry.spectrum->gamma_energy_max() ) );
+    }
+    const pair<double,double> automatic = CeeLoUtils::monteCarloEnergyRange( point_energies, spectrum_max );
+
+    const std::optional<double> e_min = number_param( params, "energy_min_keV" );
+    const std::optional<double> e_max = number_param( params, "energy_max_keV" );
+    for( const std::optional<double> &e : { e_min, e_max } )
+    {
+      if( e && !((*e >= 10.0) && (*e <= 10000.0)) )
+        throw runtime_error( "energy_min_keV and energy_max_keV must be from 10 to 10000 keV." );
+    }
+    const pair<double,double> range{ e_min.value_or( automatic.first ), e_max.value_or( automatic.second ) };
+    if( !(range.second > 1.01*range.first) )
+    {
+      // Say which end was given, since one left out takes the automatic value
+      char msg[256];
+      if( e_min && e_max )
+        snprintf( msg, sizeof(msg), "energy_max_keV (%.1f) must be more than 1%% above"
+                  " energy_min_keV (%.1f).", *e_max, *e_min );
+      else if( e_min )
+        snprintf( msg, sizeof(msg), "energy_min_keV (%.1f) must be more than 1%% below the automatic"
+                  " maximum energy (%.1f keV), or also give energy_max_keV.", *e_min, automatic.second );
+      else
+        snprintf( msg, sizeof(msg), "energy_max_keV (%.1f) must be more than 1%% above the automatic"
+                  " minimum energy (%.1f keV), or also give energy_min_keV.", *e_max, automatic.first );
+      throw runtime_error( msg );
+    }
+
+    CeeLoUtils::setMonteCarloEnergyGrid( opts, job.geometry, range.first, range.second );
+    char range_text[64];
+    snprintf( range_text, sizeof(range_text), "; %.1f to %.0f keV", range.first, range.second );
+    made_with += range_text;
+  }
 
   // Throws if the options can not be planned
   const ceelo::ResponseGenerator::NodePlan plan = ceelo::ResponseGenerator::plan_nodes( job.geometry, opts );
@@ -4138,7 +4176,8 @@ static void executeGenerateMcResponse( const nlohmann::json &params, InterSpec *
   try
   {
     check_fields( params, { "method", "precision", "coverage", "back_coverage", "off_axis_angles",
-                            "correct_to_measured", "wait_seconds", "cancel" }, "drf_generate_mc_response" );
+                            "correct_to_measured", "energy_min_keV", "energy_max_keV", "wait_seconds", "cancel" },
+                  "drf_generate_mc_response" );
 
     existing_workspace( interspec );  //throws if there is none
     WorkspaceHolder * const holder = workspace_holder( interspec, false );
@@ -4150,7 +4189,8 @@ static void executeGenerateMcResponse( const nlohmann::json &params, InterSpec *
 
     const bool cancel = bool_param( params, "cancel" ).value_or( false );
     const bool starting = has( params, "method" );
-    for( const char * const key : { "precision", "coverage", "back_coverage", "off_axis_angles", "correct_to_measured" } )
+    for( const char * const key : { "precision", "coverage", "back_coverage", "off_axis_angles", "correct_to_measured",
+                                    "energy_min_keV", "energy_max_keV" } )
     {
       if( has( params, key ) && !starting )
         throw runtime_error( "'" + string(key) + "' is an option of starting a run: give 'method' (quick or full) too." );

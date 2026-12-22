@@ -117,6 +117,18 @@
     <p>This is the <i>statistical</i> precision only; the response&apos;s overall
     accuracy also depends on how finely the energy/angle/distance grids are placed,
     so tightening precision helps but has diminishing returns.</p></message>
+  <message id="mmr-energy-range">Energy range:</message>
+  <message id="mmr-energy-range-to"> to </message>
+  <message id="mmr-energy-range-unit"> keV</message>
+  <message id="mmr-tt-energy-range"><p>The gamma energies the Monte Carlo covers.  Outside them the
+    response is extrapolated from the nearest simulated energy, with a larger uncertainty.</p>
+    <p>Left blank, each end is automatic (the value shown greyed): down to the lower of 20 keV and
+    0.9&#215; the lowest measured point, and up to the highest of 3000 keV, 1.25&#215; the highest
+    point, and 1.1&#215; the spectrum&apos;s highest energy.</p>
+    <p>Above 3000 keV only the on-axis energies are simulated, at 1% per node - enough for the
+    coarse estimates made at those energies, at a small part of the cost; off-axis and close-in
+    efficiencies there take their angle and distance dependence from 3000 keV.  A narrower range is
+    faster; energies where hardly any photons reach the crystal are not simulated at all.</p></message>
   <message id="mmr-grounding">Measured eff.:</message>
   <message id="mmr-grounding-cb">Correct to this detector&apos;s measured efficiency</message>
   <message id="mmr-tt-grounding"><p>A Monte-Carlo response says what a detector of this

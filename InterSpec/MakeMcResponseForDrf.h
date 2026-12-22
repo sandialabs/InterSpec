@@ -32,6 +32,7 @@
 #include <functional>
 #include <string>
 #include <vector>
+#include <utility>
 
 #include <Wt/WContainerWidget.h>
 
@@ -211,6 +212,18 @@ public:
   
   /** Selects one of the preset MC precision levels (as if the user picked it in the combo). */
   void setPrecision( const Precision precision );
+
+  /** Installs a callback giving the highest energy (keV) of the spectra the response is for - one
+   term of the automatic Monte-Carlo energy range (CeeLoUtils::monteCarloEnergyRange); consulted
+   whenever the range is needed.  Without one (or with an empty function), the foreground's.
+   */
+  void setSpectrumMaxEnergyProvider( std::function<double()> provider );
+
+  /** The energy range (keV) a Monte-Carlo generation runs over: the user's entries, where valid,
+   else CeeLoUtils::monteCarloEnergyRange of the seed's measured points (or its curve's range) and
+   the spectra's highest energy.  An imported grid's total is always made over the grid's range.
+   */
+  std::pair<double,double> selectedEnergyRange() const;
   
   /** For #Method::QuickMc: whether the run also simulates a few off-axis angles (the default), or
    stays on the on-axis energy backbone alone.  The off-axis anchors are what give the transfer a
@@ -339,7 +352,7 @@ public:
   {
     int method = 0, profile = 0, precision = 0, anchorAngles = 0, chartMode = 0, backCoverage = 1;
     bool groundToMeasured = true;
-    std::string customPrecision, refDistance, chartDistance;
+    std::string customPrecision, refDistance, chartDistance, energyMin, energyMax;
     std::shared_ptr<const ceelo::DetectorResponse> result;
     std::string status;
     DetectorGeometryInput::State geometry;
@@ -387,9 +400,17 @@ public:
 protected:
   virtual void render( Wt::WFlags<Wt::RenderFlag> flags ) override;
 
-  /** The options a generation would run with right now (method, profile, precision) - shared by
-   the estimate, the node plan and the run itself, so they cannot disagree. */
-  ceelo::GenerationOptions generationOptions() const;
+  /** The options a generation would run with right now (method, profile, precision, energy range) -
+   shared by the estimate, the node plan and the run itself, so they cannot disagree.  With
+   @p grid_geometry, also the energy grid a generation of it runs on (CeeLoUtils::setMonteCarloEnergyGrid,
+   over #selectedEnergyRange); without, only the range's ends are set. */
+  ceelo::GenerationOptions generationOptions( const ceelo::GeometryDescriptor *grid_geometry ) const;
+
+  /** #selectedEnergyRange before the user's entries: what the energy-range fields show greyed. */
+  std::pair<double,double> automaticEnergyRange() const;
+
+  /** Shows the automatic range in the (blank) energy-range fields. */
+  void updateEnergyRangePlaceholders();
 
   /** Drops a held response when a build option that is invisible to an owner's staleness test
    changes; see the comment on the definition. */
@@ -550,6 +571,13 @@ protected:
   Wt::WLineEdit *m_customPrecision;
   Wt::WComboBox *m_anchorAngles;    //On-axis only | 3 cos-theta anchors
   Wt::WComboBox *m_backCoverage;    //Side & back incidence: None | Coarse | Fine (Full MC only)
+
+  /** The Monte-Carlo energy range, keV; blank is the automatic value (#automaticEnergyRange). */
+  Wt::WLineEdit *m_energyMin, *m_energyMax;
+  Wt::WTableRow *m_energyRangeRow;
+
+  /** See #setSpectrumMaxEnergyProvider. */
+  std::function<double()> m_spectrumMaxProvider;
 
   /** Says the side & back response will see a bare crystal back, when the geometry describes
    nothing behind the crystal. */

@@ -1366,6 +1366,15 @@ add_test( NAME TBackIncidence
   WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
 )
 
+# The energy axis of generated CeeLo responses against direct Monte Carlo between (and beyond) the
+#  stored nodes.  Opt-in study (--grid-out=<dir>); without it every case is a no-op.
+add_executable( test_CeeLoEnergyGrid test_CeeLoEnergyGrid.cpp )
+target_link_libraries( test_CeeLoEnergyGrid PRIVATE InterSpecLib )
+add_test( NAME TCeeLoEnergyGrid
+  COMMAND $<TARGET_FILE:test_CeeLoEnergyGrid> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
 
 # For some reason in Xcode, the RUN_TESTS target doesnt cause the executables to be built if there
 # is code changes - it will just run the already compiled tests.  To get around this we will define
