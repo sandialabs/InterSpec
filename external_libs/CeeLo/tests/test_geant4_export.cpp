@@ -49,6 +49,7 @@
 #include "cross_sections/CrossSectionData.h"
 
 #include <Eigen/Core>
+#include <Eigen/Geometry>
 #include <cmath>
 #include <cstdio>
 #include <fstream>
@@ -817,3 +818,137 @@ BOOST_AUTO_TEST_CASE(every_material_element_is_exported) {
 }
 
 BOOST_AUTO_TEST_SUITE_END()
+
+BOOST_AUTO_TEST_CASE(aperture_plate_exports_as_a_holed_tube) {
+    // A plate is a free-standing tube (rmin = hole) placed in the world, at the
+    // crystal-frame z it occupies, in its own material.
+    Material ge = make_HPGe(), pb = make_Lead();
+    const double hole = 0.73, outer = 5.0, z0 = -2.5, z1 = -0.5;
+
+    EfficiencyCalculator calc;
+    calc.set_fep_window_keV(kTestFepWindowKeV);
+    calc.set_detector(&ge, CylinderDims{R, L});
+    calc.add_aperture_plate(&pb, hole, outer, z0, z1);
+    calc.set_point_source(Eigen::Vector3d(0, 0, -20.0));
+
+    const std::string path = tmp_gdml("aperture");
+    calc.export_geant4_gdml(path, /*vacuum_world=*/true);
+    const std::string txt = slurp(path);
+
+    const size_t at = txt.find("<tube name=\"PlateSolid0\"");
+    BOOST_REQUIRE(at != std::string::npos);
+    const std::string line = txt.substr(at, txt.find('\n', at) - at);
+    BOOST_CHECK_CLOSE(attr_of(line, "rmin"), hole, 1e-6);
+    BOOST_CHECK_CLOSE(attr_of(line, "rmax"), outer, 1e-6);
+    BOOST_CHECK_CLOSE(attr_of(line, "z"), z1 - z0, 1e-6);
+
+    const size_t lv = txt.find("<volume name=\"PlateLV0\"");
+    BOOST_REQUIRE(lv != std::string::npos);
+    BOOST_CHECK(txt.find("<materialref ref=\"Pb\"/>", lv) < txt.find("</volume>", lv));
+    BOOST_CHECK(txt.find("<material name=\"Pb\"") != std::string::npos);
+
+    const size_t pv = txt.find("<physvol name=\"PlatePV0\"");
+    BOOST_REQUIRE(pv != std::string::npos);
+    const size_t pos = txt.find("<position", pv);
+    const std::string pline = txt.substr(pos, txt.find('\n', pos) - pos);
+    BOOST_CHECK_CLOSE(attr_of(pline, "z"), 0.5 * (z0 + z1), 1e-6);
+    std::remove(path.c_str());
+}
+
+BOOST_AUTO_TEST_CASE(aperture_plate_refuses_an_overlapping_source) {
+    // GEANT4 cannot have the source volume inside a plate; one that only sits in
+    // the hole, or clears the plate axially, is fine.
+    Material ge = make_HPGe(), pb = make_Lead(), al = make_Aluminum();
+    const double hole = 0.73, z0 = -2.5, z1 = -0.5;
+
+    const auto export_with = [&](const Eigen::Vector3d& c, double radius, double half_len,
+                                 const Eigen::Matrix3d& rot) {
+        EfficiencyCalculator calc;
+        calc.set_fep_window_keV(kTestFepWindowKeV);
+        calc.set_detector(&ge, CylinderDims{R, L});
+        calc.add_aperture_plate(&pb, hole, 5.0, z0, z1);
+        calc.set_cylindrical_source(c, radius, half_len, rot);
+        calc.set_source_material(&al);
+        const std::string path = tmp_gdml("aperture_src");
+        try {
+            calc.export_geant4_gdml(path, /*vacuum_world=*/true);
+        } catch (...) {
+            std::remove(path.c_str());   // the refusal comes after the file is opened
+            throw;
+        }
+        std::remove(path.c_str());
+    };
+    const Eigen::Matrix3d I = Eigen::Matrix3d::Identity();
+    Eigen::Matrix3d side_on;
+    side_on << 0, 0, 1, 0, 1, 0, -1, 0, 0;
+
+    BOOST_CHECK_NO_THROW(export_with(Eigen::Vector3d(0, 0, -4.0), 3.0, 1.0, I));   // clears the plate
+    BOOST_CHECK_THROW(export_with(Eigen::Vector3d(0, 0, -3.0), 3.0, 1.0, I), std::runtime_error);
+    BOOST_CHECK_NO_THROW(export_with(Eigen::Vector3d(0, 0, -1.5), 0.5, 0.5, I));   // inside the hole
+    // A thin rod in the plate's plane: coaxial it fits the hole, side-on its 3 cm
+    // half-length runs across the axis into the plate.
+    BOOST_CHECK_NO_THROW(export_with(Eigen::Vector3d(0, 0, -1.5), 0.5, 0.9, I));
+    BOOST_CHECK_THROW(export_with(Eigen::Vector3d(0, 0, -1.5), 0.5, 3.0, side_on), std::runtime_error);
+    // Tilted 45 deg with radius == half-length, the rim reaches sqrt(2) cm: into a
+    // plate 1.05 cm from the centre, which max(radius, half-length) would miss.
+    const Eigen::Matrix3d tilted =
+        Eigen::AngleAxisd(M_PI / 4.0, Eigen::Vector3d::UnitY()).toRotationMatrix();
+    BOOST_CHECK_THROW(export_with(Eigen::Vector3d(0, 0, -3.55), 1.0, 1.0, tilted), std::runtime_error);
+}
+
+BOOST_AUTO_TEST_CASE(rotated_source_exports_its_orientation) {
+    // A rotated cylinder used to export end-on.  The GDML reader places a
+    // daughter with the INVERSE of Rz*Ry*Rx(angles), so the angles must make
+    // Rz*Ry*Rx == R (detector -> source-local); GPS rot1/rot2 are R's rows.
+    // Checked end-to-end against GEANT4 with an off-axis rod tilted +-45 deg
+    // (the two tilts differ by 33% and each matched to <= 1.1%).
+    Material nai = make_NaI(), al = make_Aluminum();
+    const double tilt = 0.6;
+    const Eigen::Matrix3d R =
+        (Eigen::AngleAxisd(0.3, Eigen::Vector3d::UnitZ()) * Eigen::AngleAxisd(-tilt, Eigen::Vector3d::UnitY()))
+            .toRotationMatrix();
+
+    EfficiencyCalculator calc;
+    calc.set_fep_window_keV(kTestFepWindowKeV);
+    calc.set_detector(&nai, CylinderDims{3.81, 7.62});
+    calc.set_cylindrical_source(Eigen::Vector3d(6.0, 0.0, -6.0), 0.5, 6.0, R);
+    calc.set_source_material(&al);
+
+    const std::string gdml = tmp_gdml("rotated"), mac = gdml + ".mac";
+    calc.export_geant4_gdml(gdml, /*vacuum_world=*/true);
+    calc.export_geant4_macro(mac, 662.0, 1000);
+    const std::string txt = slurp(gdml), mtxt = slurp(mac);
+
+    const size_t at = txt.find("<rotation name=\"SrcRotation\"");
+    BOOST_REQUIRE(at != std::string::npos);
+    const std::string line = txt.substr(at, txt.find('\n', at) - at);
+    const Eigen::Matrix3d rebuilt =
+        (Eigen::AngleAxisd(attr_of(line, "z"), Eigen::Vector3d::UnitZ())
+         * Eigen::AngleAxisd(attr_of(line, "y"), Eigen::Vector3d::UnitY())
+         * Eigen::AngleAxisd(attr_of(line, "x"), Eigen::Vector3d::UnitX())).toRotationMatrix();
+    BOOST_CHECK_SMALL((rebuilt - R).norm(), 1e-9);
+    BOOST_CHECK(txt.find("<rotationref ref=\"SrcRotation\"/>") != std::string::npos);
+
+    for (const char* key : {"/gps/pos/rot1 ", "/gps/pos/rot2 "}) {
+        const size_t p = mtxt.find(key);
+        BOOST_REQUIRE(p != std::string::npos);
+        std::istringstream in(mtxt.substr(p + std::string(key).size()));
+        Eigen::Vector3d v;
+        in >> v.x() >> v.y() >> v.z();
+        const int row = (std::string(key).find("rot1") != std::string::npos) ? 0 : 1;
+        BOOST_CHECK_SMALL((v - R.row(row).transpose()).norm(), 1e-8);
+    }
+
+    // An unrotated source writes neither, so existing exports are unchanged.
+    EfficiencyCalculator plain;
+    plain.set_fep_window_keV(kTestFepWindowKeV);
+    plain.set_detector(&nai, CylinderDims{3.81, 7.62});
+    plain.set_cylindrical_source(Eigen::Vector3d(0.0, 0.0, -6.0), 0.5, 2.0);
+    plain.set_source_material(&al);
+    plain.export_geant4_gdml(gdml, true);
+    plain.export_geant4_macro(mac, 662.0, 1000);
+    BOOST_CHECK(slurp(gdml).find("SrcRotation") == std::string::npos);
+    BOOST_CHECK(slurp(mac).find("/gps/pos/rot1") == std::string::npos);
+    std::remove(gdml.c_str());
+    std::remove(mac.c_str());
+}

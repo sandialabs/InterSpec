@@ -562,12 +562,14 @@ public:
     // Accessors for GDML export.
     const Eigen::Vector3d& point_position() const { return point_position_; }
     const Eigen::Vector3d& cyl_center() const { return cyl_center_; }
+    const Eigen::Matrix3d& cyl_rotation() const { return cyl_rotation_; }
     double cyl_radius() const { return cyl_radius_; }
     double cyl_inner_radius() const { return cyl_inner_r_; }
     double cyl_inner_half_length() const { return cyl_inner_half_length_; }
     double cyl_half_length() const { return cyl_half_length_; }
     const Eigen::Vector3d& rect_center() const { return rect_center_; }
     const Eigen::Vector3d& rect_half_dims() const { return rect_half_dims_; }
+    const Eigen::Matrix3d& rect_rotation() const { return rect_rotation_; }
     const Eigen::Vector3d& rect_inner_half_dims() const { return rect_inner_half_dims_; }
     const Eigen::Vector3d& sphere_center() const { return sphere_center_; }
     double sphere_inner_radius() const { return sphere_inner_r_; }

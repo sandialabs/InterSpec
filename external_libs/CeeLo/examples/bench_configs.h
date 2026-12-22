@@ -94,6 +94,9 @@ inline std::vector<double> default_energies_for_cfg(int cfg) {
         case 27:
         case 28:
             return {60, 88, 122};
+        // Pinhole: 186 keV the hole dominates, 1001 keV the plate is ~20% transmitting.
+        case 29:
+            return {186, 662, 1001};
         default:
             return {};
     }
@@ -430,6 +433,21 @@ inline bool make_config(int cfg, ceelo::EfficiencyCalculator& calc,
             calc.add_source_shield(fe, 0.5);
             setup.description = std::string("GEM35-70 HPGe coax bulletized, point source + 0.5 cm Fe shell, ")
                                 + ((cfg == 27) ? "2 cm" : "10 cm");
+            return true;
+        }
+
+        // Config 29: aperture plate (pinhole).  A 2 cm Pb plate with a 0.73 cm-radius
+        // hole (the ORNL enrichment-meter collimator) 0.5 cm in front of a bare
+        // BE3825-size planar HPGe, point source on axis at 10 cm.  Checks the plate's
+        // geometry and its penetration/scatter, which grow from negligible at 186 keV
+        // to most of the off-hole flux at 1001 keV.  No dead layer, as for 25/26.
+        case 29: {
+            const Material* ge = add_mat(make_HPGe());
+            const Material* pb = add_mat(make_Lead());
+            calc.set_detector(ge, CylinderDims{3.46, 2.58});
+            calc.add_aperture_plate(pb, 0.73, 5.0, -2.5, -0.5);
+            calc.set_point_source(Eigen::Vector3d(0.0, 0.0, -10.0));
+            setup.description = "BE3825-size planar HPGe behind 2 cm Pb plate, 0.73 cm-radius hole, point source 10cm";
             return true;
         }
 

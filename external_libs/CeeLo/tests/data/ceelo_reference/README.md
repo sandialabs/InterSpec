@@ -42,6 +42,7 @@ FEP/total discrepancies and z-scores against the GEANT4 references.
 | `our_26_multi.csv` | 26 — GEM35-70 HPGe coax, bulletized edge + round-tipped bore, 5 cm | `hpge_gem35_coax_bullet_5cm_multi.csv` |
 | `our_27_multi.csv` | 27 — GEM35-70 HPGe, bulletized, 2 cm + 0.5 cm Fe shell (0.75 keV window) | `hpge_gem35_bullet_fe05cm_2cm_multi.csv` |
 | `our_28_multi.csv` | 28 — GEM35-70 HPGe, bulletized, 10 cm + 0.5 cm Fe shell (0.75 keV window) | `hpge_gem35_bullet_fe05cm_10cm_multi.csv` |
+| `our_29_multi.csv` | 29 — BE3825-size planar HPGe behind a 2 cm Pb aperture plate (0.73 cm-radius hole), 10 cm (0.75 keV window) | `hpge_planar_pb2cm_pinhole_10cm_multi.csv` |
 | `our_cascade_multi.csv` | cascade summing (6 nuclides, "alcyl" geom) | `cascade_summing_multi.csv` |
 
 Configs 25 and 26 are a matched pair — the same crystal with a sharp and a bulletized
@@ -60,14 +61,14 @@ done
 for c in 20 21; do                                           # no default energy grid
     ./benchmark_mc_configs --config $c --precision 0.003 --energies 662,2614
 done
-for c in 27 28; do                                           # scored at their G4 refs' window
+for c in 27 28 29; do                                        # scored at their G4 refs' window
     ./benchmark_mc_configs --config $c --precision 0.003 --fep-window 0.75
 done
 ./cascade_observables --out our_cascade_multi.csv            # 8M FullRealization / 4M Conditional
 python3 ../../profiling/compare_validation.py
 ```
 
-- Configs 27 and 28 **must** get `--fep-window 0.75`: their GEANT4 references were scored
+- Configs 27, 28 and 29 **must** get `--fep-window 0.75`: their GEANT4 references were scored
   at a 0.75 keV half-window, every other config at the pinned 1.5 keV. Getting it wrong is
   silent: on config 27 the 1.5 keV window reads +2.6 / +3.5 ± 0.4% more FEP at 60 keV and
   +1.5 / +2.2 ± 0.4% at 88 keV, and 60/88 keV are documented skips, so the gate would not

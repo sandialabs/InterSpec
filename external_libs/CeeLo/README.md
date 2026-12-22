@@ -215,6 +215,7 @@ the largest |deviation| over the gated energies (30 keV – 3 MeV unless noted).
 | 25 | GEM35-70 HPGe coax, sharp edge | bare | point, 5 cm on-axis (45–1332 keV) | ≤ 0.9 % | ≤ 0.4 % |
 | 26 | GEM35-70 HPGe coax, bulletized | bare | point, 5 cm on-axis (45–1332 keV) | ≤ 1.1 % | ≤ 0.4 % |
 | 27/28 | GEM35-70 HPGe coax, bulletized | bare | point, 2 / 10 cm, 0.5 cm Fe shell | +0.1 to +0.4 % @ 122; −8 to −9 % @ 60 | ≤ 0.2 % @ 122 |
+| 29 | planar HPGe (BE3825 size) | 2 cm Pb aperture plate, 0.73 cm-radius hole | point, 10 cm on-axis (186–1001 keV) | ≤ 0.7 % | ≤ 0.5 % (662/1001); +1.3 % @ 186 |
 
 What lies beyond ~1 %:
 
