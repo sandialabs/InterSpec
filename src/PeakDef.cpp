@@ -3557,6 +3557,21 @@ void PeakDef::fromXml( const rapidxml::xml_node<char> *peak_node,
       //Could have called ReactionGamma::gammas( const string &name,...) as well
       //  rather than doing the manual search above
     
+      // Data for an isotopically-enriched target used to be folded into its element's reaction
+      //  (ex "W(n,n)"), and is now named by the isotope ("W182(n,n)"); accept the old name.
+      for( size_t i = 0; !m_reaction && (i < candidates.size()); ++i )
+      {
+        const ReactionGamma::Reaction * const cand = candidates[i];
+        if( !cand->isotopic || !cand->targetElement )
+          continue;
+        
+        ReactionGamma::Reaction as_element;
+        as_element.type = cand->type;
+        as_element.targetElement = cand->targetElement;
+        if( as_element.name() == reaction )
+          m_reaction = cand;
+      }//for( loop over candidates )
+      
       if( !m_reaction )
         throw std::runtime_error( "Couldnt find reaction '" + reaction + "'" );
     }//if( rctn_node )

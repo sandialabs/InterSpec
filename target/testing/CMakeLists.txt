@@ -128,6 +128,14 @@ add_test( NAME TesRefLines
 )
 
 
+add_executable( test_ReactionGamma test_ReactionGamma.cpp )
+target_link_libraries( test_ReactionGamma PRIVATE InterSpecLib )
+add_test( NAME TReactionGamma
+  COMMAND $<TARGET_FILE:test_ReactionGamma> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
+
 add_executable( test_CascadeRefLineSumming test_CascadeRefLineSumming.cpp )
 target_link_libraries( test_CascadeRefLineSumming PRIVATE InterSpecLib )
 add_test( NAME TCascadeRefLineSumming

@@ -14,6 +14,7 @@
   <message id="mrend-spec-act">比活度</message>
   <message id="mrend-X(a,n)">{1}上的阿尔法产生中子</message>
   <message id="mrend-X(n,a)">{1}上的中子产生阿尔法</message>
+  <message id="mrend-X(n,p)">{1}上的中子产生质子</message>
   <message id="mrend-X(a,p)">{1}上的阿尔法产生质子</message>
   <message id="mrend-X(n,g)">{1}上的慢中子被捕获</message>
   <message id="mrend-X(n,n)">{1}上的快中子非弹性散射</message>

@@ -31,6 +31,7 @@
 #include <mutex>
 #include <tuple>
 #include <cmath>
+#include <cctype>
 #include <limits>
 #include <vector>
 #include <string>
@@ -2046,6 +2047,79 @@ void add_random_sum_lines( const SandiaDecay::Nuclide * const nuc, const double 
   }//for( loop over kept sums )
 }//add_random_sum_lines(...)
 
+
+/** The description shown for a reaction's reference line: what the reaction is on, then anything
+ notable about its yield (not known, calculated, estimated), if it is Doppler broadened, delayed, or
+ an x-ray, and then the remark from the data file.  Ex. "Neutron inelastic scatter on Fe57.
+ Calculated yield. From the ENSDF level scheme".
+ */
+std::string reaction_line_description( const ReactionGamma::ReactionPhotopeak &line )
+{
+  string answer;
+  const ReactionGamma::Reaction * const rctn = line.reaction;
+  if( !rctn )
+    return line.remark;
+  
+  // The isotope the line is from: the lines own attribution, else the reactions target nuclide
+  const SandiaDecay::Nuclide * const target = (line.line && line.line->isotope) ? line.line->isotope
+                                                                                 : rctn->targetNuclide;
+  if( target )
+  {
+    switch( rctn->type )
+    {
+      case AlphaNeutron:            answer = "Alphas on ";                    break;
+      case NeutronAlpha:            answer = "Neutrons on ";                  break;
+      case AlphaProton:             answer = "Alphas on ";                    break;
+      case NeutronCapture:          answer = "Neutron capture by ";           break;
+      case NeutronInelasticScatter: answer = "Neutron inelastic scatter on "; break;
+      case AlphaInelasticScatter:   answer = "Alpha inelastic scatter on ";   break;
+      case AnnihilationReaction:    break;
+      case NeutronProton:           answer = "Neutrons on ";                  break;
+      case NumReactionType:         break;
+    }//switch( rctn->type )
+    
+    if( !answer.empty() )
+      answer += target->symbol;
+  }//if( target )
+  
+  const auto append = [&answer]( string txt ){
+    SpecUtils::trim( txt );
+    if( txt.empty() )
+      return;
+    if( !answer.empty() )
+      answer += ". ";
+    answer += txt;
+  };//append lambda
+  
+  if( line.line )
+  {
+    ReactionGamma::Reaction::EnergyYield for_note = *line.line;
+    
+    // Remarks from the data often already say the line is Doppler broadened ("DB" as a word, or
+    //  spelled out)
+    bool remark_says_db = SpecUtils::icontains( line.remark, "Doppler" );
+    for( size_t pos = line.remark.find( "DB" ); !remark_says_db && (pos != string::npos);
+         pos = line.remark.find( "DB", pos + 1 ) )
+    {
+      const bool starts = ((pos == 0) || !std::isalnum( static_cast<unsigned char>(line.remark[pos-1]) ));
+      const bool ends = (((pos + 2) >= line.remark.size())
+                         || !std::isalnum( static_cast<unsigned char>(line.remark[pos+2]) ));
+      remark_says_db = (starts && ends);
+    }
+    if( remark_says_db )
+      for_note.doppler_broadened = false;
+    
+    string note = ReactionGamma::line_note( for_note );
+    if( !note.empty() )
+      note[0] = static_cast<char>( std::toupper( static_cast<unsigned char>(note[0]) ) );
+    append( note );
+  }//if( line.line )
+  
+  append( line.remark );
+  
+  return answer;
+}//reaction_line_description(...)
+
 }//namespace
 
 
@@ -2731,6 +2805,7 @@ void ReferenceLineInfo::toJson( string &json ) const
     
     const double energy = round_energy( line.m_energy );
     bool is_major_line = false;
+    bool combined_unknown = false;  //lines at this energy were combined, and none has a known amplitude
     
     // There are situations where two lines have either the exact same energies, or super-close
     //  energies, and the spectrum chart is not particularly smart about this, so we effectively
@@ -2757,7 +2832,7 @@ void ReferenceLineInfo::toJson( string &json ) const
     {
       double intensity = 0.0;
       double uncorrected = 0.0;   //for the cascade summing-out "lost" shading
-      size_t num_combined = 0;
+      size_t num_combined = 0, num_unknown = 0;
       map<const SandiaDecay::Nuclide *,double> nuc_to_frac;
       // TODO: be a little more efficient than allocating strings in these sets...
       set<string> particles, decays;
@@ -2777,8 +2852,16 @@ void ReferenceLineInfo::toJson( string &json ) const
           continue;
         }
         
-        intensity += inner_line.m_normalized_intensity;
-        uncorrected += inner_line.m_uncorrected_intensity;  //no-summing height (may be < or > corrected)
+        // The nominal height of a line of unknown amplitude is not an amplitude to add; it only
+        //  matters if every line at this energy is such a line (handled after this loop).
+        if( inner_line.m_intensity_unknown )
+        {
+          num_unknown += 1;
+        }else
+        {
+          intensity += inner_line.m_normalized_intensity;
+          uncorrected += inner_line.m_uncorrected_intensity;  //no-summing height (may be < or > corrected)
+        }
         particles.insert( inner_line.particlestr() );
         if( !inner_line.m_decaystr.empty() )
         {
@@ -2790,10 +2873,11 @@ void ReferenceLineInfo::toJson( string &json ) const
             return el.first < val;
           });
           
+          const double decay_amp = inner_line.m_intensity_unknown ? 0.0 : inner_line.m_normalized_intensity;
           if( (pos != end(decay_fractions)) && (inner_line.m_decaystr == pos->first) )
-            pos->second += inner_line.m_normalized_intensity;
+            pos->second += decay_amp;
           else
-            decay_fractions.insert( pos, {inner_line.m_decaystr, inner_line.m_normalized_intensity} );
+            decay_fractions.insert( pos, {inner_line.m_decaystr, decay_amp} );
           
           assert( decays.size() == decay_fractions.size() );
         }
@@ -2802,12 +2886,17 @@ void ReferenceLineInfo::toJson( string &json ) const
         if( pos == end(nuc_to_frac) )
           pos = nuc_to_frac.insert( {inner_line.m_parent_nuclide, 0.0} ).first;
         assert( pos != end(nuc_to_frac) );
-        pos->second += inner_line.m_normalized_intensity;
+        pos->second += inner_line.m_intensity_unknown ? 0.0 : inner_line.m_normalized_intensity;
         
         num_combined += 1;
       }//for( loop over inner_index to find all energies to cluster together )
       
       assert( num_combined != 0 ); //could tighten this up to (num_combined > 1)
+      
+      // If none of the lines here has a known amplitude, show the one nominal-height line
+      combined_unknown = ((num_unknown > 0) && (intensity <= 0.0));
+      if( combined_unknown )
+        intensity = uncorrected = RefLine::sm_unknown_intensity_height;
       
       if( IsNan(intensity) || IsInf(intensity) )
         snprintf( intensity_buffer, sizeof(intensity_buffer), "0" );
@@ -2850,8 +2939,9 @@ void ReferenceLineInfo::toJson( string &json ) const
           string answer;
           for( const auto &i : fracs )
           {
-            answer += (answer.empty() ? "" : ", ") + i.first
-                      + " (" + SpecUtils::printCompact( 100.0*i.second/sum, 4 ) + "%)";
+            answer += (answer.empty() ? "" : ", ") + i.first;
+            if( (sum > 0.0) && (i.second > 0.0) )  //zero if the lines are of unknown amplitude
+              answer += " (" + SpecUtils::printCompact( 100.0*i.second/sum, 4 ) + "%)";
           }
           return answer;
         };//combine_particle_strs lambda
@@ -2956,6 +3046,10 @@ void ReferenceLineInfo::toJson( string &json ) const
     if( is_major_line )
       jsons << ",\"major\":1";
     
+    // "unk": the amplitude is not known; "h" is then a fixed fraction of the reference line height
+    if( next_gamma_close ? combined_unknown : line.m_intensity_unknown )
+      jsons << ",\"unk\":1";
+    
     jsons << "}";
     
     printed = true;
@@ -3025,8 +3119,9 @@ void ReferenceLineInfo::markMajorLines()
                                     (line.m_source_type == RefLine::RefGammaType::CoincidenceSumPeak) ||
                                     (line.m_source_type == RefLine::RefGammaType::SumGammaPeak);
       
-      // Include line if it's not an escape/sum peak, or if gammas/xrays are not being shown
-      if( !is_escape_or_sum || (!gammas_shown && !xrays_shown) )
+      // Include line if it's not an escape/sum peak, or if gammas/xrays are not being shown.
+      //  A line of unknown amplitude can not be ranked, so is never marked as major.
+      if( (!is_escape_or_sum || (!gammas_shown && !xrays_shown)) && !line.m_intensity_unknown )
       {
         gamma_xray_lines.push_back( &line );
       }
@@ -4392,9 +4487,12 @@ std::shared_ptr<ReferenceLineInfo> ReferenceLineInfo::generateRefLineInfo( RefLi
       line.m_reaction = eip.reaction;
       line.m_energy = eip.energy;
       line.m_decay_intensity = eip.abundance;
+      line.m_intensity_unknown = !eip.yield_known();
+      // (an x-ray of a reaction stays a reaction photon - peaks are assigned to reactions as gammas;
+      //  its description says it is an x-ray)
       line.m_particle_type = ReferenceLineInfo::RefLine::Particle::Gamma;
       line.m_source_type = ReferenceLineInfo::RefLine::RefGammaType::Normal;
-      line.m_decaystr = eip.remark;
+      line.m_decaystr = reaction_line_description( eip );
       
       lines.push_back( line );
     }//for( const SandiaDecay::EnergyIntensityPair &eip : element->xrays )
@@ -4849,7 +4947,11 @@ std::shared_ptr<ReferenceLineInfo> ReferenceLineInfo::generateRefLineInfo( RefLi
         const double corrected = uncorrected * cnet + sum_in;
         line.m_uncorrected_intensity = uncorrected;   //raw; scaled below
         line.m_normalized_intensity = corrected;       //raw; scaled below
-        max_photon_br = std::max( max_photon_br, std::max( uncorrected, corrected ) );
+        
+        // A line of unknown amplitude has no say in the scale of the others; it gets its nominal
+        //  height below.
+        if( !line.m_intensity_unknown )
+          max_photon_br = std::max( max_photon_br, std::max( uncorrected, corrected ) );
         break;
       }
     }//switch( line.m_particle_type )
@@ -4883,6 +4985,12 @@ std::shared_ptr<ReferenceLineInfo> ReferenceLineInfo::generateRefLineInfo( RefLi
         line.m_particle_sf_applied = photon_sf;
         line.m_normalized_intensity *= photon_sf;
         line.m_uncorrected_intensity *= photon_sf;
+        
+        if( line.m_intensity_unknown )
+        {
+          line.m_normalized_intensity = ReferenceLineInfo::RefLine::sm_unknown_intensity_height;
+          line.m_uncorrected_intensity = line.m_normalized_intensity;
+        }
         break;
     }//switch( line.m_particle_type )
     
@@ -4899,30 +5007,7 @@ std::shared_ptr<ReferenceLineInfo> ReferenceLineInfo::generateRefLineInfo( RefLi
     // Now lets fill out line.m_decaystr
     if( line.m_reaction )
     {
-      // TODO: we can probably come up with a better way to describe reactions
-      if( line.m_reaction->targetNuclide && line.m_reaction->targetElement )
-      {
-        const string orig_deacystr = line.m_decaystr;
-        switch( line.m_reaction->type )
-        {
-          case AlphaNeutron:   line.m_decaystr = "Alphas on "; break;
-          case NeutronAlpha:   line.m_decaystr = "Neutrons on "; break;
-          case AlphaProton:    line.m_decaystr = "Alphas on "; break;
-          case NeutronCapture: line.m_decaystr = "Neutron capture by "; break;
-          case NeutronInelasticScatter: line.m_decaystr = "Neutron inelastic scatter on "; break;
-          case AlphaInelasticScatter:   line.m_decaystr = "Alpha inelastic scatter on "; break;
-          case AnnihilationReaction:    line.m_decaystr = ""; break;
-          case NumReactionType:         line.m_decaystr = ""; break;
-        }//switch( line.m_reaction->type )
-        
-        line.m_decaystr += line.m_reaction->targetNuclide->symbol;
-        
-        if( !orig_deacystr.empty() )
-          line.m_decaystr += ". " + orig_deacystr;
-        
-        //if( line.m_reaction->productNuclide )
-        //  line.m_decaystr += " to give " + line.m_reaction->productNuclide->symbol;
-      }//
+      // The description of a reaction line was made with the line (see reaction_line_description)
     }else if( line.m_decaystr.empty() )
     {
       if( line.m_transition )
@@ -4957,10 +5042,11 @@ std::shared_ptr<ReferenceLineInfo> ReferenceLineInfo::generateRefLineInfo( RefLi
       }
     }//if( line.m_decaystr.empty() )
     
+    // A line of unknown amplitude is kept whatever the cut-off is: it may well be a strong line.
     const double &amp = line.m_normalized_intensity;
     if( !IsNan( amp ) && !IsInf( amp )
        && (amp >= std::numeric_limits<float>::min()) // numeric_limits<float>::min()==1.17549e-38
-       && (amp > input.m_lower_br_cutt_off)
+       && ((amp > input.m_lower_br_cutt_off) || line.m_intensity_unknown)
        )
     {
       answer.m_ref_lines.push_back( line );

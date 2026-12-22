@@ -14,6 +14,7 @@
   <message id="mrend-spec-act">Уд. акт.</message>
   <message id="mrend-X(a,n)">Альфы на {1} создающие нейтроны</message>
   <message id="mrend-X(n,a)">Нейтроны на {1} создающие альфы</message>
+  <message id="mrend-X(n,p)">Нейтроны на {1} создающие протоны</message>
   <message id="mrend-X(a,p)">Альфы на {1} создающие протоны</message>
   <message id="mrend-X(n,g)">Медленные нейтроны на {1} захватываемые</message>
   <message id="mrend-X(n,n)">Быстрые нейтроны неупруго рассеивающиеся на {1}</message>

@@ -102,11 +102,13 @@ namespace
           
         case IsotopeSearchByEnergyModel::BranchRatio:
         {
+          // (not the displayed text: that is "?" for a reaction line the data has no yield for,
+          //  whose m_branchRatio is zero)
           double lhsval = 0.0, rhsval = 0.0;
           for( size_t i = 0; i < lhs.size(); ++i )
-            lhsval += std::stod(lhs[i].m_displayData[m_column].narrow());
+            lhsval += lhs[i].m_branchRatio;
           for( size_t i = 0; i < rhs.size(); ++i )
-            rhsval += std::stod(rhs[i].m_displayData[m_column].narrow());
+            rhsval += rhs[i].m_branchRatio;
           return lhsval < rhsval;
         }
           
@@ -1135,7 +1137,11 @@ void IsotopeSearchByEnergyModel::reactionsWithAllEnergies(
       //      snprintf( buffer, sizeof(buffer), "%.2f", match.m_distance );
       //      match.m_displayData[Distance] = buffer;
       
-      snprintf( buffer, sizeof(buffer), "%.2g", match.m_branchRatio );
+      // "?" if the data has no yield for the line
+      if( nearesteA.yield_known() )
+        snprintf( buffer, sizeof(buffer), "%.2g", match.m_branchRatio );
+      else
+        snprintf( buffer, sizeof(buffer), "?" );
       match.m_displayData[BranchRatio] = buffer;
       
       //      if( rctn->targetNuclide )

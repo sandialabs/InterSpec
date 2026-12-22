@@ -135,11 +135,11 @@ In addition to displaying gammas for any non-stable nuclide, you can also displa
     <b>Nuclear reactions</b> - type the reaction in the form
     &quot;<b>Target(in,out)</b>&quot;, e.g. &quot;<b>H(n,g)</b>&quot;,
     &quot;<b>Fe(n,g)</b>&quot;, &quot;<b>Be9(a,n)</b>&quot;,
-    &quot;<b>B10(n,a)</b>&quot;, &quot;<b>N14(a,p)</b>&quot;,
+    &quot;<b>B10(n,a)</b>&quot;, &quot;<b>Ca40(n,p)</b>&quot;, &quot;<b>N14(a,p)</b>&quot;,
     &quot;<b>Fe(n,n)</b>&quot;, &quot;<b>Fe(a,a)</b>&quot;.  Particle codes
     are <code>n</code> = neutron, <code>a</code> = alpha, <code>p</code> = proton,
     <code>g</code> = gamma.  Supported reaction types are <em>(a,n)</em>, <em>(n,a)</em>,
-    <em>(a,p)</em>, <em>(n,g)</em> (neutron capture), <em>(n,n)</em> (neutron inelastic
+    <em>(n,p)</em>, <em>(a,p)</em>, <em>(n,g)</em> (neutron capture), <em>(n,n)</em> (neutron inelastic
     scatter), and <em>(a,a)</em> (alpha inelastic scatter).
   </li>
   <li>

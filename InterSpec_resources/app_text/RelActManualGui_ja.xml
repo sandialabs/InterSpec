@@ -14,6 +14,7 @@
   <message id="mrend-spec-act">比放射能</message>
   <message id="mrend-X(a,n)">{1}上のアルファによる中性子生成</message>
   <message id="mrend-X(n,a)">{1}上の中性子によるアルファ生成</message>
+  <message id="mrend-X(n,p)">{1}上の中性子による陽子生成</message>
   <message id="mrend-X(a,p)">{1}上のアルファによる陽子生成</message>
   <message id="mrend-X(n,g)">{1}上の低速中性子の捕獲</message>
   <message id="mrend-X(n,n)">{1}からの高速中性子非弾性散乱</message>

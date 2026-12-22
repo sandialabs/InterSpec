@@ -39,6 +39,8 @@ enum ReactionType
   NeutronInelasticScatter, //inelastic scatters; X(a,n).          nucleus + neutron -> nucleus + neutron + gammas
   AlphaInelasticScatter,   //inelastic scatters; X(a,a).          nucleus + alpha -> nucleus + alpha + gammas
   AnnihilationReaction,
+  NeutronProton,   //gammas produced by fast-neutron n,p reactions; X(n,p).  ex. Ca40 + neutron -> K40 + proton + gammas
+                   //  (after AnnihilationReaction, so the values of the earlier types did not change)
   NumReactionType
 };//enum ReactionType
 
@@ -118,29 +120,137 @@ public:
   };//struct EnergyAbundance
 
 
+  /** An entry of the data file's bibliography (its `<sources>` element); targets and lines
+   refer to these by `id`.
+   */
+  struct DataSource
+  {
+    std::string id;
+    std::string citation;
+    std::string url;      //may be empty
+  };//struct DataSource
+
+
   struct Reaction
   {
     // TODO: make constructor private so only ReactionGamma can create it
     Reaction();
 
-    // TODO: pre-populate the name when reacting the Reaction object.
+    /** Name of the reaction, like "Fe(n,g)", "Al(a,p)", or "Annihilation"; this is what peaks
+     store, and what #ReactionGamma::gammas accepts.
+
+     The target is named by its element, unless #isotopic is true, when it is named by the
+     nuclide (ex. "W182(n,n)").
+     */
     std::string name() const;
 
     ReactionType type;
     
     std::string remark;
     
+    /** What the yields assume: the neutron spectrum or alpha energy, thick or thin target, the
+     detection angle, etc.  Empty if the data file does not say.
+     */
+    std::string conditions;
+    
+    /** The sources the yields are from, unless a line names its own.  Pointers are owned by the
+     #ReactionGamma object.
+     */
+    std::vector<const DataSource *> sources;
+    
+    /** If true, the yields are for the isotopically pure (or highly enriched) #targetNuclide,
+     normalized on their own.
+     
+     If false, yields are for the natural-abundance element - also when #targetNuclide is set,
+     which then only says which isotope the lines are attributed to - so all such targets of an
+     element, for a reaction type, share one yield scale, and are what the element's reaction
+     (ex. "Fe(n,n)") is made of.
+     */
+    bool isotopic;
+    
+    /** The cross section, in barns, that a yield of 100 (an #EnergyYield::abundance of 1.0) stands
+     for, so `abundance * yield_100_cross_section` is the partial gamma-ray production cross
+     section of a line, which can be compared between targets.
+     
+     Zero if the data file does not give it; the slow-neutron capture data of the elements does
+     (barns per atom of the natural element, for thermal neutrons).
+     */
+    float yield_100_cross_section;
+    
+    /** How the yield of a line is known. */
+    enum class YieldType : unsigned char
+    {
+      /** A measured value, or an evaluation of measurements. */
+      Measured,
+      
+      /** Computed; ex. level populations from an evaluated or model cross section, put through
+       the ENSDF level scheme, and scaled to the measured lines of the target.
+       */
+      Calculated,
+      
+      /** A coarse estimate by whoever compiled the data. */
+      Estimated,
+      
+      /** The data gives no yield; the line is known to be emitted, but not how strongly. */
+      Unknown
+    };//enum class YieldType
+    
+    
     struct EnergyYield
     {
-      float energy;
-      float abundance;
+      float energy = 0.0f;
+      
+      /** Yield, relative to the other lines of the target (the data file value, divided by 100).
+       
+       Zero if the yield is not known - check #yield_known before taking a zero to mean the line
+       is not emitted.
+       */
+      float abundance = 0.0f;
+      
+      /** Uncertainty of #abundance (same units), as the source gives it; negative if not given.
+       
+       Usually one sigma, but see the reactions `conditions`: the inelastic-scatter values of the
+       Baghdad Atlas combine a 95% statistical part with efficiency and self-absorption parts.
+       */
+      float abundance_uncert = -1.0f;
+      
+      YieldType yield_type = YieldType::Measured;
+      
+      /** The line is Doppler broadened (emitted by a recoiling nucleus), so wider than the
+       detector resolution.
+       */
+      bool doppler_broadened = false;
+      
+      /** The line is not prompt: it is from an isomer, or from the decay of the activation
+       product, so its strength relative to the prompt lines depends on the irradiation and
+       counting times.
+       */
+      bool delayed = false;
+      
+      /** The line is an x-ray, following internal conversion. */
+      bool xray = false;
+      
+      /** The isotope of the target element this line is from; nullptr if not given, or if
+       the same as the reactions `targetNuclide`.
+       */
+      const SandiaDecay::Nuclide *isotope = nullptr;
+      
+      /** Sources for this line; if empty, the reactions `sources` apply. */
+      std::vector<const DataSource *> sources;
+      
       std::string remark; //will be empty if not given
+      
+      bool yield_known() const { return (yield_type != YieldType::Unknown); }
     };//struct EnergyYield
     
-    std::vector<EnergyYield> gammas;  //sorted by energy
+    /** The lines, in the order of the data file (which keeps them sorted by energy). */
+    std::vector<EnergyYield> gammas;
     const SandiaDecay::Nuclide *targetNuclide;  //may be null if rates given for natural abundance
     const SandiaDecay::Element *targetElement;  //may be null if rate is given for individual nuclide
     const SandiaDecay::Nuclide *productNuclide; //may be null if targetNuclide is null
+    
+    /** The sources that apply to `line` - its own if it has any, else the reactions. */
+    const std::vector<const DataSource *> &line_sources( const EnergyYield &line ) const;
 
     //less_than(...): sorts by atomic number, then by mass number (if available)
     //  or else
@@ -150,13 +260,28 @@ public:
 
   struct ReactionPhotopeak
   {
-    float energy;    //in units of PhysicalUnits (e.g. keV)
-    float abundance; //fractional abundance (e.g. from 0.0 to 1.0)
-    const Reaction *reaction;  //only valid as long as the ReactionGamma object
+    float energy = 0.0f;    //in units of PhysicalUnits (e.g. keV)
+    
+    /** Relative yield; zero if the yield is not known (see #yield_known). */
+    float abundance = 0.0f;
+    const Reaction *reaction = nullptr;  //only valid as long as the ReactionGamma object
                                //  used to create this is; not owned by this
                                //  ReactionPhotopeak
     std::string remark;
+    
+    /** The full information for this line; owned by `reaction`, and nullptr only if `reaction` is. */
+    const Reaction::EnergyYield *line = nullptr;
+    
+    /** False if the data has no yield for this line, in which case #abundance is zero. */
+    bool yield_known() const { return (!line || line->yield_known()); }
   };//struct ReactionPhotopeak
+
+  /** A text note for the user describing the yield of a line, if it is anything other than a plain
+   measured value: "yield not known", "calculated yield", "estimated yield", then "Doppler broadened",
+   "delayed", "x-ray", joined by ", ".  Empty for an ordinary line.  English only (it is data-like
+   text, used where remarks from the data file are also shown).
+   */
+  static std::string line_note( const Reaction::EnergyYield &line );
 
   //ReactionGamma(...): will throw exception on mis-formed XML or invalid
   //  xml file name or database pointer
@@ -165,20 +290,22 @@ public:
   ~ReactionGamma();
 
   //gammas(...): fills 'answer' out w/ reactions described by names similar to
-  //  Fe(n,g), Al(a,p), Al(n,g), Ge(n,n'), O(a,n), Annihilation (also Ann, Ann.)
+  //  Fe(n,g), Al(a,p), Al(n,g), Ge(n,n'), O(a,n), W182(n,n), Annihilation (also Ann, Ann.)
   //Returns a comma separated list of the reaction names.
-  //Note that if you specify only the element, and not specific isotope, then
-  //  you probably would want intensities normalized according to natural
-  //  material fractions - however the code does not explicitly due this and
-  //  instead relies on the fact data has at most one isotope per element, so
-  //  things _currently_ work out okay.
+  //If you specify only the element, you get the lines of every target of that element whose
+  //  yields are for the natural-abundance element (i.e., not `Reaction::isotopic`); these share one
+  //  yield scale, so are just appended.
+  //If you specify a nuclide, you get its isotopically-pure target(s) if the data has any, and
+  //  otherwise the natural-element lines attributed to that nuclide.
   //An exception will be thrown if the input is ill-formed (eg invalid element
-  //  or isotope, non enclosing parenthesis, or invalid reaction types).
-  //(a,n) is alphaneutron   : Be9, C13, O17, O18, F19,
-  //(n,a) is neutronalpha   : B10
-  //(a,p) is alphaproton    : N14, Al27
-  //(n,g) is neutroncapture : Al27, Be9, Bi, Ca, C, Cl, Cr, Cu, Fe, Ge, H, Mg, N, Ni, O, Pb, Si, Ta,
-  //(n,n') is neutroninelasticscatter : Al27, Fe
+  //  or isotope, non enclosing parenthesis, or invalid reaction types), or the data has no such
+  //  reaction.
+  //(a,n) is alphaneutron
+  //(n,a) is neutronalpha
+  //(n,p) is neutronproton
+  //(a,p) is alphaproton
+  //(n,g) is neutroncapture
+  //(n,n') is neutroninelasticscatter
   //(a,a') is alphainelasticscatter
   std::string gammas( const std::string &name,
                       std::vector<ReactionPhotopeak> &answer ) const;
@@ -232,15 +359,27 @@ public:
 
 
 
+  /** The bibliography of the data file. */
+  const std::vector<std::unique_ptr<const DataSource>> &data_sources() const;
+
+  /** The data source with the given id, or nullptr. */
+  const DataSource *data_source( const std::string &id ) const;
+
 protected:
   void init( const std::string &sandia_reaction_xml );
   void populate_reaction( const rapidxml::xml_node<char> *node,
                           ReactionType type,
                           std::vector<const Reaction *>  &results );
+  
+  /** Turns a comma or space separated list of data source ids into the sources; throws if an id
+   is not in the bibliography.
+   */
+  std::vector<const DataSource *> parse_source_ids( const std::string &ids ) const;
 
 protected:
   const SandiaDecay::SandiaDecayDataBase *m_decayDatabase;
   std::vector<const Reaction *> m_reactions[NumReactionType];
+  std::vector<std::unique_ptr<const DataSource>> m_data_sources;
 };//class ReactionGamma
 
 #endif   //ReactionGamma
