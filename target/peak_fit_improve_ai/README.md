@@ -18,10 +18,10 @@ The harness, scripts and review material used, in AI-assisted sessions, to measu
   `cd target/testing/build_ninja && ninja fit_peaks_corpus_eval test_fitPeaksCorpusScore`.
   The executables land at the top of that build tree.  See `fit_peaks_corpus_eval --help`.
 - **Python** for the image scripts needs numpy and matplotlib, which the system `python3` lacks:
-  `python3 -m venv ~/fit_peaks_work/venv && ~/fit_peaks_work/venv/bin/pip install numpy matplotlib`,
-  then `export FPR_PY=~/fit_peaks_work/venv/bin/python`.
+  `python3 -m venv scratch/fit_peaks_work/venv && scratch/fit_peaks_work/venv/bin/pip install numpy matplotlib`,
+  then `export FPR_PY=$PWD/scratch/fit_peaks_work/venv/bin/python` (from the repository root).
 - **Settings.** All shell scripts source `tools/env.sh`; override its variables from the environment:
-  `FPR_WORK` (work area, default `~/fit_peaks_work`: `bins/`, `runs/`, `ov/`, `triage/`, `galleries/`),
+  `FPR_WORK` (work area, default `scratch/fit_peaks_work` in the repository, which git ignores: `bins/`, `runs/`, `ov/`, `triage/`, `galleries/`),
   `FPR_INJ` (GADRAS-inject corpus root), `FPR_SITE` / `FPR_DWELL` (inject background site and dwell,
   default Livermore / 300), `FPR_MANUAL` (R500 NaI hand fits), `FPR_DATA`, `FPR_PY`, `FPR_THREADS`.
 

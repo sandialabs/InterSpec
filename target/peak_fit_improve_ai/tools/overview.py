@@ -10,6 +10,11 @@ continuum is dashed, fitted total solid.  Truth photopeaks (z >= 3) are faint da
 strong truth lines the fit missed get an orange triangle.  --ref also draws the reference ROIs
 (the hand fit, for a manual-fit corpus) as green bars under the red fitted bars.  --cmp draws a
 second run's ROIs/total in blue, for before/after review.
+
+For inject runs the noise-free spectrum (PCF record 3) is a thin green line and the true continuum
+(record 3 less the truth lines) a dashed green line: the fit's dashed continuum should follow the
+dashed green one, and its total the thin green one.  --no-expected hides them.  --components draws a
+global fit's own continuum (purple dashed) and total model (thin purple).
 """
 import os
 import sys
@@ -118,7 +123,33 @@ def draw_ref_model( ax, d, x, lo, hi ):
     ax.step( cx, np.append( total, total[-1] ), where = "post", color = "#2ca02c", lw = 0.9, alpha = 0.8, zorder = 3 )
 
 
-def panel( ax, d, lo, hi, log_y, show_ref, cmp ):
+def draw_expected( ax, d, xs, i0, i1 ):
+  """The noise-free spectrum and the true continuum, when the run carries them."""
+  for key, style in (("expected", dict( ls = "-", lw = 0.7, alpha = 0.9 )), ("true_cont", dict( ls = "--", lw = 0.9, alpha = 0.95 ))):
+    if key in d:
+      v = np.asarray( d[key], dtype = float )[i0:i1]
+      ax.step( xs, np.append( v, v[-1] ), where = "post", color = "#1a9641", zorder = 2, **style )
+
+
+def draw_components( ax, d, x, lo, hi ):
+  """A global fit's own continuum (purple dashed) and total model (purple, thin), over its range."""
+  comp = d.get( "components" )
+  if not comp:
+    return
+  first = comp["first"]
+  for key, style in (("continuum", dict( ls = "--", lw = 0.9 )), ("total", dict( ls = "-", lw = 0.6, alpha = 0.7 ))):
+    if key not in comp:
+      continue
+    v = np.asarray( comp[key], dtype = float )
+    cx = np.asarray( x[first:first + len( v ) + 1], dtype = float )
+    m = (cx[:-1] < hi) & (cx[1:] > lo)
+    if not np.any( m ):
+      continue
+    i0, i1 = int( np.argmax( m ) ), len( m ) - int( np.argmax( m[::-1] ) )
+    ax.step( cx[i0:i1 + 1], np.append( v[i0:i1], v[i1 - 1] ), where = "post", color = "#7b3294", zorder = 2, **style )
+
+
+def panel( ax, d, lo, hi, log_y, show_ref, cmp, show_expected = True, show_components = False ):
   x = np.asarray( d["x"] )
   y = np.asarray( d["y"], dtype = float )
   i0 = max( 0, int( np.searchsorted( x, lo ) ) - 1 )
@@ -131,6 +162,10 @@ def panel( ax, d, lo, hi, log_y, show_ref, cmp ):
   if "bg_y" in d:
     bg = np.asarray( d["bg_y"], dtype = float )[i0:i1] * d.get( "bg_scale", 1.0 )
     ax.step( xs, np.append( bg, bg[-1] ), where = "post", color = "#6baed6", lw = 0.6, alpha = 0.8, zorder = 1 )
+  if show_expected:
+    draw_expected( ax, d, xs, i0, i1 )
+  if show_components:
+    draw_components( ax, d, x, lo, hi )
   ymax = float( ys.max() ) if len( ys ) else 1.0
   top = ymax * (8.0 if log_y else 1.32)
   bands = (ymax * 2.2, ymax * 3.6) if log_y else (ymax * 1.10, ymax * 1.20)
@@ -163,7 +198,7 @@ def panel( ax, d, lo, hi, log_y, show_ref, cmp ):
   ax.grid( axis = "x", alpha = 0.25, lw = 0.4 )
 
 
-def render( run_dir, pid, out_dir, show_ref, cmp_dir ):
+def render( run_dir, pid, out_dir, show_ref, cmp_dir, show_expected = True, show_components = False ):
   d = load( run_dir, pid )
   cmp = load( cmp_dir, pid ) if cmp_dir else None
   segs = segments( d, cmp )
@@ -171,9 +206,9 @@ def render( run_dir, pid, out_dir, show_ref, cmp_dir ):
   full = (15.0, max( s[1] for s in segs ))
   n = 1 + len( segs )
   fig, axes = plt.subplots( n, 1, figsize = (17, 3.3 * n) )
-  panel( axes[0], d, full[0], full[1], True, show_ref, cmp )
+  panel( axes[0], d, full[0], full[1], True, show_ref, cmp, show_expected, show_components )
   for k, (lo, hi) in enumerate( segs ):
-    panel( axes[k + 1], d, lo, hi, False, show_ref, cmp )
+    panel( axes[k + 1], d, lo, hi, False, show_ref, cmp, show_expected, show_components )
   nroi = len( d.get( "fit", [] ) )
   npk = sum( len( r["peaks"] ) for r in d.get( "fit", [] ) )
   title = "%s  (%s)  %s  raw %.1f   %d ROIs, %d peaks" % (pid, d.get( "sources", "" ), d.get( "status", "" ),
@@ -182,6 +217,8 @@ def render( run_dir, pid, out_dir, show_ref, cmp_dir ):
     title += "    RED = %s, BLUE = %s" % (os.path.basename( run_dir.rstrip( "/" ) ), os.path.basename( cmp_dir.rstrip( "/" ) ))
   if show_ref:
     title += "    green = reference (hand fit)"
+  elif show_expected and ("expected" in d):
+    title += "    green: noise-free spectrum, dashed = true continuum"
   fig.suptitle( title, fontsize = 10 )
   fig.tight_layout( rect = (0, 0, 1, 0.975) )
   os.makedirs( out_dir, exist_ok = True )
@@ -198,11 +235,13 @@ def main():
   ap.add_argument( "--out", default = None )
   ap.add_argument( "--ref", action = "store_true" )
   ap.add_argument( "--cmp", default = None )
+  ap.add_argument( "--no-expected", action = "store_true" )
+  ap.add_argument( "--components", action = "store_true", help = "draw a global fit's own continuum and total (purple)" )
   a = ap.parse_args()
   out = a.out or os.path.join( a.run_dir, "overview" )
   for pid in a.ids:
     try:
-      render( a.run_dir, pid, out, a.ref, a.cmp )
+      render( a.run_dir, pid, out, a.ref, a.cmp, not a.no_expected, a.components )
     except FileNotFoundError as e:
       print( "missing", pid, e )
 

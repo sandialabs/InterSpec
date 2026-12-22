@@ -93,6 +93,9 @@ void write_per_pair_tsv( const std::string &path, const std::vector<ProblemResul
 /** The truth-area grading: one row per merged inject-truth photopeak (fitted and reference pooled
  areas and pulls); empty unless problems carried an inject truth. */
 void write_per_truth_area_tsv( const std::string &path, const std::vector<ProblemResult> &results );
+/** One row per fitted ROI judged against the noise-free spectrum (RoiFidelityRecord); empty unless
+ problems carried PCF record 3. */
+void write_per_roi_fidelity_tsv( const std::string &path, const std::vector<ProblemResult> &results );
 
 /** Per-problem plot data for plot_fit_peaks_rois.py: the spectrum, the (live-time scaled)
  background, and for the fitted and reference sets every ROI with its per-channel continuum and

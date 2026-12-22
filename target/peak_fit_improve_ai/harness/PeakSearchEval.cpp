@@ -24,9 +24,11 @@
 #include "InterSpec_config.h"
 
 #include <map>
+#include <set>
 #include <cmath>
 #include <deque>
 #include <chrono>
+#include <cstdio>
 #include <memory>
 #include <string>
 #include <vector>
@@ -166,7 +168,41 @@ struct ProblemOutcome
   vector<TruthRow> truth;
   vector<shared_ptr<const PeakDef>> fg_peaks;
   size_t num_recovered = 0;
+  /** Bit-exact digest of every peak set the problem produced (for `--repeat` / history checks). */
+  string fingerprint;
 };
+
+
+/** Every number of `peaks` that a search decides, as hex floats. */
+string peaks_fingerprint( const vector<shared_ptr<const PeakDef>> &peaks )
+{
+  string answer;
+  char buffer[64];
+  const auto add = [&]( const double v ){
+    snprintf( buffer, sizeof(buffer), "%a,", v );
+    answer += buffer;
+  };
+  for( const shared_ptr<const PeakDef> &p : peaks )
+  {
+    if( !p )
+      continue;
+    add( p->mean() );
+    add( p->sigma() );
+    add( p->amplitude() );
+    add( p->amplitudeUncert() );
+    add( p->sigmaUncert() );
+    add( p->chi2dof() );
+    if( p->continuum() )
+    {
+      add( p->continuum()->lowerEnergy() );
+      add( p->continuum()->upperEnergy() );
+      for( const double c : p->continuum()->parameters() )
+        add( c );
+    }
+    answer += ';';
+  }
+  return answer;
+}//peaks_fingerprint(...)
 
 
 /** A spectrum that shows the real features of a measurement better than the measurement itself: the
@@ -440,11 +476,13 @@ ProblemOutcome run_problem( const CorpusProblem &problem, const SearchEvalSettin
     const vector<shared_ptr<const PeakDef>> fg_decision_peaks
               = ExperimentalAutomatedPeakSearch::search_for_peaks( problem.foreground, nullptr, nullptr, true, prefs );
     outcome.fg_peaks = fg_decision_peaks;
+    outcome.fingerprint += "fg:" + peaks_fingerprint( fg_decision_peaks );
     // Scored as reported to a user (the GUI's search and BatchPeak refit the search's sparse ROIs).
     if( !settings.decision_peaks )
     {
       outcome.fg_peaks = ExperimentalAutomatedPeakSearch::refit_sparse_rois( outcome.fg_peaks, problem.foreground,
                                                                               settings.det_type, {} );
+      outcome.fingerprint += "|reported:" + peaks_fingerprint( outcome.fg_peaks );
     }
     outcome.det_class = PeakFitDetPrefs::to_str( PeakFitUtils::coarse_resolution_from_peaks( outcome.fg_peaks, problem.foreground ) );
 
@@ -488,6 +526,7 @@ ProblemOutcome run_problem( const CorpusProblem &problem, const SearchEvalSettin
                                                     problem.background, bg_deque, nullptr, prefs );
       const vector<shared_ptr<const PeakDef>> recovered_peaks = recovered
           ? vector<shared_ptr<const PeakDef>>( begin(*recovered), end(*recovered) ) : bg_peaks;
+      outcome.fingerprint += "|bg:" + peaks_fingerprint( bg_peaks ) + "|recovered:" + peaks_fingerprint( recovered_peaks );
 
       // Only the peaks recovery added (or replaced) get the "recovered" label.
       vector<PeakRow> recovered_rows;
@@ -609,6 +648,14 @@ void write_outputs( const string &dir, const vector<CorpusProblem> &problems, co
             << p.amplitude_uncert << '\t' << p.marg_z << '\t' << p.det_z << '\t' << p.chi2dof << '\t' << p.verdict
             << '\t' << p.truth_energy << '\t' << p.truth_z << '\t' << p.reference_z << '\n';
     }
+  }
+
+  {
+    // Bit-exact digests, to compare runs (e.g., another problem order) problem by problem.
+    ofstream out = open( "fingerprints.tsv" );
+    out << "problem\tfingerprint_hash\n";
+    for( const ProblemOutcome &o : outcomes )
+      out << o.id << '\t' << std::hex << std::hash<string>()( o.fingerprint ) << std::dec << '\n';
   }
 
   {
@@ -738,6 +785,31 @@ int run_search_eval( const vector<CorpusProblem> &problems,
   if( settings.sweep_name.empty() )
   {
     const pair<vector<ProblemOutcome>,SearchAggregate> result = run_all();
+
+    // Repeats run after the first pass, so any problem whose peaks change depends on process history.
+    if( settings.repeat > 1 )
+    {
+      set<string> nondeterministic;
+      for( int rep = 1; rep < settings.repeat; ++rep )
+      {
+        const pair<vector<ProblemOutcome>,SearchAggregate> again = run_all();
+        for( size_t i = 0; i < problems.size(); ++i )
+        {
+          if( again.first[i].fingerprint != result.first[i].fingerprint )
+            nondeterministic.insert( result.first[i].id );
+        }
+      }
+      cout << "nondeterministic=" << nondeterministic.size() << " of " << problems.size();
+      for( const string &id : nondeterministic )
+        cout << " " << id;
+      cout << endl;
+      if( !SpecUtils::is_directory( settings.out ) && SpecUtils::create_directory( settings.out ) != 1 )
+        throw runtime_error( "Could not create '" + settings.out + "'" );
+      ofstream nondet( SpecUtils::append_path( settings.out, "nondeterministic.tsv" ) );
+      for( const string &id : nondeterministic )
+        nondet << id << "\n";
+    }//if( settings.repeat > 1 )
+
     write_outputs( settings.out, problems, result.first, settings, meta, result.second );
     cout << result.second.summary_line() << endl;
     cout << "Outputs written to " << settings.out << endl;

@@ -25,6 +25,13 @@ Each PNG is one spectrum.  Title: spectrum id, (source nuclides), status, number
   invisible in the data (buried), and missing an invisible line is fine.
 - Energies below ~30-40 keV are usually the detector turn-on (the spectrum rising from zero); there
   is normally nothing to fit there.
+- Thin solid GREEN line = the noise-free spectrum the data were drawn from; dashed GREEN line = the
+  true continuum (that spectrum less the true photopeaks).  They are the best evidence of what is
+  really there: a fitted continuum should follow the dashed green line, a fitted total the solid one.
+  A bump in the solid green line that the dashed one does not share is a real peak, whether or not a
+  truth marker sits on it; a fitted peak where the two green lines coincide is a phantom.  Near a line
+  the true continuum can step down sharply (scatter piling up just below it) - a stepped fitted
+  continuum that follows it is right.
 
 ## Physics you need (reviewers without it mis-called real peaks)
 

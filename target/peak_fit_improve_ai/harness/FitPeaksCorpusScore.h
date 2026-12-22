@@ -137,6 +137,16 @@ std::vector<std::shared_ptr<const PeakDef>> filter_peaks_by_source(
 /** One expected photopeak of the GADRAS-inject truth (a row of an "Expected ... Photopeaks"
  section of `<Source>_truth.csv`): the expectation value of the peak the detector would show for
  the gamma lines GADRAS merged into it. */
+/** One emitted line of a truth photopeak (the six-field rows under each cluster row). */
+struct TruthLine
+{
+  double energy = 0.0;          // keV
+  double area = 0.0;            // expected counts
+  double fwhm = 0.0;            // keV, as GADRAS generated it (escape lines carry a floor, ~5.25 keV on NaI)
+  std::string label;            // "Peak", "EscapeXRay", "S.E.", "D.E.", or "+"-joined combinations
+};
+
+
 struct TruthPhotopeak
 {
   double energy = 0.0;          // EffectiveEnergy (keV)
@@ -150,6 +160,7 @@ struct TruthPhotopeak
   size_t num_lines = 0;         // NumGammaLines
   size_t num_rows = 1;          // rows merged into this entry (see merge_unresolved_photopeaks)
   bool signal = true;           // "Expected Signal Photopeaks" (else "Expected Background Photopeaks")
+  std::vector<TruthLine> lines; // the cluster's emitted lines (their areas sum to `area`); not merged
 
   /** The continuum expected within +/-1 FWHM of the energy (ContinuumArea scaled to that window). */
   double continuum_within_fwhm() const;
@@ -168,6 +179,10 @@ struct InjectTruth
   std::vector<TruthPhotopeak> background;
   std::vector<TruthPhotopeak> merged_signal;      // rows closer than a mean FWHM merged
   std::vector<TruthPhotopeak> merged_background;
+  /** The "Expected Photopeaks" section: every line in the noise-free spectrum (PCF record 3),
+   source and background together.  It carries a little more than signal + background, so it is
+   the list to subtract from record 3 when estimating the true continuum. */
+  std::vector<TruthPhotopeak> combined;
 };//struct InjectTruth
 
 /** Parses a `<Source>_truth.csv` (both photopeak sections).  Throws on unreadable files or a
@@ -229,7 +244,8 @@ struct ScoreWeights
    computed from the source term, not from the recorded spectrum, so it lists peaks a given detector
    never sees - the Fulcrum 40h has no useful response below ~70 keV, yet its truth files claim
    tens of thousands of counts at 20-40 keV.  Charging the fitter for not finding a peak that is
-   absent from the data measures the truth file, not the fitter.  <= 0 disables the test. */
+   absent from the data measures the truth file, not the fitter.  A line below the detector's turn-on
+   (no counts on one side of it, several per channel on the other) is absent too.  <= 0 disables the test. */
   double miss_requires_data_z = 3.0;
   /** Grade a missed truth peak by what the SPECTRUM shows, not only by the area the truth file
    claims, taking the smaller of the two.  See `miss_requires_data_z` for why the claims cannot be
@@ -291,6 +307,31 @@ struct TruthAreaRecord
   double fit_pull = 0.0, ref_pull = 0.0;   // (pooled area - truth area) / sigma; NaN when not graded
   bool fit_graded = false, ref_graded = false;
   bool xray_affected = false;   // x-rays contribute here: not graded on area (yields are unreliable)
+};
+
+
+/** How well one fitted ROI describes the noise-free spectrum (PCF record 3), so a fit is judged
+ against what the detector would show rather than against one Poisson draw.  Sums run over the
+ ROI's channels; `true_cont` is record 3 less every truth line (see true_continuum()). */
+struct RoiFidelityRecord
+{
+  size_t roi = 0;               // index into the fitted PeakSet's rois
+  double lower = 0.0, upper = 0.0;
+  size_t num_peaks = 0;
+  size_t num_channels = 0;
+  double data = 0.0;            // measured counts
+  double expected = 0.0;        // record-3 counts
+  double model = 0.0;           // fitted continuum + this ROI's peaks
+  double cont = 0.0;            // fitted continuum
+  double true_cont = 0.0;       // record 3 less the truth lines
+  double peaks = 0.0;           // fitted peak counts inside the ROI
+  double true_peaks = 0.0;      // truth-line counts inside the ROI
+  /** sum (model - expected)^2 / max(expected,1) / num_channels: ~(fitted params / channels) for a
+   model as good as the data allow; well above 1 when the shape is wrong. */
+  double shape_chi2_expected = 0.0;
+  double shape_chi2_data = 0.0; // the same against the measured counts (~1 for a good fit)
+  double cont_z = 0.0;          // (cont - true_cont) / sqrt(expected): continuum bias in noise units
+  double total_z = 0.0;         // (model - expected) / sqrt(expected)
 };
 
 
@@ -369,6 +410,10 @@ struct CorpusProblem
   std::string path;
   std::shared_ptr<const SpecUtils::Measurement> foreground;
   std::shared_ptr<const SpecUtils::Measurement> background;   // may be null
+  /** Inject problems only: the PCF's noise-free source + background (record 3, the foreground's live
+   time) and its long Poisson background (record 2).  Diagnostics for scoring; never given to a fit. */
+  std::shared_ptr<const SpecUtils::Measurement> expected;
+  std::shared_ptr<const SpecUtils::Measurement> long_background;
   int foreground_sample = -1;
   std::vector<std::shared_ptr<const PeakDef>> truth_peaks;    // deep copies with private continua
   std::vector<std::string> requested_source_names;
@@ -439,6 +484,12 @@ struct ProblemResult
   ProblemScore score;
   std::shared_ptr<const SpecUtils::Measurement> foreground;
   std::shared_ptr<const SpecUtils::Measurement> background;
+  std::shared_ptr<const SpecUtils::Measurement> expected;     // CorpusProblem::expected (may be null)
+  std::vector<RoiFidelityRecord> roi_fidelity;                // empty without `expected`
+  /** Per-channel model components of a fitter that has them (the global spike), over channels
+   [components_first, components_first + n); written to plot_data. */
+  size_t components_first = 0;
+  std::map<std::string,std::vector<double>> components;
   std::vector<std::shared_ptr<const PeakDef>> fitted_peaks;   // the set that was scored
   std::vector<std::shared_ptr<const PeakDef>> truth_peaks;
   PeakSet autosearch;       // the automated-search peaks the fit was given (diagnostics only)
@@ -452,6 +503,25 @@ struct ProblemResult
 
 /** A fingerprint of the fitted peaks (energies, areas, ROI bounds) for determinism checks. */
 std::string fitted_fingerprint( const PeakSet &fitted );
+
+/** Per-channel counts every truth line of `truth.combined` puts into `expected`'s channels: each line
+ a Gaussian of its own FWHM, integrated over the channel.  GADRAS peaks are not exactly Gaussian, so
+ near strong lines this is approximate. */
+std::vector<double> truth_line_counts( const InjectTruth &truth, const SpecUtils::Measurement &expected );
+
+/** Record 3 less truth_line_counts(): the continuum the detector would show, as near as the truth
+ allows (sum peaks, shield fluorescence and 511 keV are not in the truth and stay in it). */
+std::vector<double> true_continuum( const InjectTruth &truth, const SpecUtils::Measurement &expected );
+
+/** The net excess of `expected` within +-1 FWHM of `energy` over a linear continuum from sidebands
+ 1.5-3 FWHM out, in units of the measured spectrum's Poisson noise there.  A fitted peak on no truth
+ line where this is >= 2 sits on a real feature the truth does not list. */
+double expected_excess_z( const SpecUtils::Measurement &expected, const SpecUtils::Measurement &data,
+                          const double energy, const double fwhm );
+
+/** Fills `result.roi_fidelity` from its fitted ROIs; does nothing without `result.expected` and an
+ inject truth. */
+void compute_roi_fidelity( ProblemResult &result );
 
 }//namespace FitPeaksCorpus
 

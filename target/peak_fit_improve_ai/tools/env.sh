@@ -15,7 +15,7 @@
 
 FPR_TOOLS=${0:A:h}
 FPR_REPO=${FPR_TOOLS:h:h:h}
-: ${FPR_WORK:=$HOME/fit_peaks_work}
+: ${FPR_WORK:=$FPR_REPO/scratch/fit_peaks_work}
 # The corpora default to a checkout of InterSpec_peak_fit_improve beside this repository.
 : ${FPR_INJ:=${FPR_REPO:h}/InterSpec_peak_fit_improve/peak_fit_accuracy_inject_compact}
 : ${FPR_SITE:=Livermore}
