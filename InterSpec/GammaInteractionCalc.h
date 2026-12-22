@@ -35,7 +35,9 @@
 #include <atomic>
 #include <vector>
 #include <cstdint>
+#include <optional>
 #include <utility>
+#include <functional>
 
 #include <boost/asio/deadline_timer.hpp>
 
@@ -55,6 +57,7 @@ struct Material;
 class DetectorPeakResponse;
 namespace CeeLoUtils{ struct McUseNeeds; }
 namespace CascadeScatterModel{ class Correction; }
+namespace AgeSensitivity{ struct AgeConstraint; }
 
 namespace rapidxml
 {
@@ -681,6 +684,15 @@ struct PeakDetail
   double cascadeSummingOut = 1.0;
   double cascadeSummingIn = 0.0;
 
+  /** The ratio of the total (any-deposit) to the full-energy efficiency at this peak's energy, on
+   the cascade engine's own efficiency legs (shields, shield-scatter, air and detector included):
+   the point-source functors' ratio, and for a volumetric source its contribution-weighted mean over
+   the source - so the any-deposit efficiency is the full-energy one times this.  0 when unknown
+   (cascade summing not computed for any source of the peak, or a volumetric source whose summing is
+   negligible enough to skip; see ShieldingSourceChi2Fcn::build_volumetric_calculators).
+   */
+  double cascadeTotalToPeak = 0.0;
+
   /** Random-summing (pile-up) correction (`ShieldingSourceFitOptions::random_sum`).
    #randomSumLossMult is the fraction of this peak's events not lost to summing with another pulse,
    exp(-2 tau n) (n the true pulse rate), which multiplies the expected counts of its lines;
@@ -864,9 +876,14 @@ struct SourceDetails
   double nuclideMass = 0.0;
   double age = 0.0;
   double ageUncertainty = 0.0;
+  /** If the nuclide's age can be set at all (`!PeakDef::ageSetNotAllowed`). */
+  bool ageIsSettable = false;
+  /** If the nuclide's age can be fit (`!PeakDef::ageFitNotAllowed`); implies `ageIsSettable`. */
   bool ageIsFittable = false;
   bool ageIsFit = false;
   const SandiaDecay::Nuclide *ageDefiningNuc = nullptr;
+  /** Set if the fitted age is only a lower limit; see `ShieldingSourceFitCalc::SourceFitDef::ageLowerLimit`. */
+  std::optional<double> ageLowerLimit;
   
   bool isTraceSource;
   TraceActivityType traceActivityType = TraceActivityType::NumTraceActivityType;
@@ -1092,7 +1109,9 @@ public:
      spectrum (e.g., exemplar peaks a batch analysis could not fit).  Their fitted amplitude is
      meaningless, but including them lets the supplemental info computation predict the counts the
      fitted model implies for them (e.g., to convert a counts-based detection limit to activity).
-     They must never have `useForShieldingSourceFit()` set.
+     They are never taken as the constituents of a random-sum peak.
+     They must not be used in a fit (`ShieldingSourceFitCalc::fit_model(...)` checks this); a model
+     that is only evaluated may flag them with `useForShieldingSourceFit()`, to predict their counts.
      */
     std::vector<std::shared_ptr<const PeakDef>> synthetic_peaks;
 
@@ -1111,6 +1130,31 @@ public:
      the post-fit pass adds are already covered either way.
      */
     std::shared_ptr<const CascadeSummingCalc> reuse_cascade_calc;
+
+    /** Switches of the cascade-summing model (runtime-only, not serialized).  The defaults are the
+     model the Activity/Shielding tool always uses; the `--batch-cascade-factors` batch mode exposes
+     them.  Ignored unless `config.options.correct_for_cascade_summing` is set.
+     */
+    struct CascadeModelOptions
+    {
+      /** Add the shield-scatter continuum to the summing partners' total efficiency
+       (#ShieldScatterAugment); only matters when there are shields. */
+      bool shield_scatter = true;
+
+      /** Apply the gamma-gamma angular correlation over the detector's finite solid angle. */
+      bool angular_correlation = true;
+    };//struct CascadeModelOptions
+
+    CascadeModelOptions cascade_model;
+
+    /** Extra windows, {energy, half-width} in keV, to compute the pure cascade sums into, beside
+     those of the sum peaks in `foreground_peaks` (runtime-only, not serialized).  They are not peaks:
+     nothing is fit to them, and their rates are read with
+     ShieldingSourceChi2Fcn::cascadeSumWindowRates.  Ignored unless
+     `config.options.correct_for_cascade_summing` is set; not allowed with a fixed-geometry detector
+     response.
+     */
+    std::vector<std::pair<double,double>> cascade_sum_windows;
   };//struct ShieldSourceInput
 
   static std::pair<std::shared_ptr<ShieldingSourceChi2Fcn>, ShieldingSourceFitCalc::FitParameters> create(
@@ -1377,6 +1421,21 @@ public:
   std::vector<T> expected_peak_counts_imp( const std::vector<T> &params,
                                            NucMixtureCache &mixturecache ) const;
 
+  /** Which calculators #build_volumetric_calculators makes. */
+  enum class VolumetricCalcSet : int
+  {
+    /** One per (source nuclide, clustered line energy): the line counts. */
+    Lines,
+
+    /** Those, and one per (volumetric nuclide, sum-peak window without a line of it): the pure
+     cascade sums into the sum-peak windows (#m_sumPeakWindows), see
+     DistributedSrcCalcT::m_cascadePureSumTol. */
+    LinesAndPureSums,
+
+    /** Only the pure cascade-sum calculators. */
+    PureSums
+  };//enum class VolumetricCalcSet
+
   /** Builds the volumetric-source (self-attenuating and trace) calculators for the
    given parameters - one per (source nuclide, clustered gamma energy) - with their
    `m_srcVolumetricActivity` set, ready to integrate.  The per-shell composition
@@ -1396,7 +1455,16 @@ public:
                           const std::vector<T> &params,
                           NucMixtureCache &mixturecache,
                           const std::vector<std::pair<double,double>> &energie_widths,
-                          std::vector<PeakDetail> *log_info = nullptr ) const;
+                          std::vector<PeakDetail> *log_info = nullptr,
+                          const VolumetricCalcSet which = VolumetricCalcSet::Lines ) const;
+
+  /** The detected rate (per second of live time) a volumetric calculator integrated: its integral
+   times its activity density, times the intrinsic efficiency for the flat-disk model (which
+   integrates the solid angle only).  Shared by every place that reads a calculator's result.
+   Defined in GammaInteractionCalc_imp.hpp.
+   */
+  template<typename T>
+  T volumetricCalculatorRate( const DistributedSrcCalcT<T> &calculator ) const;
 
   /** The user-set lateral offsets of the source assembly from the detector axis -
    see #ShieldSourceConfig::source_offsets.
@@ -1792,6 +1860,23 @@ public:
    about those used that may not be modelled well (e.g., a cascade part that is not computed). */
   const std::vector<std::string> &randomSumNotes() const;
 
+  /** Notes on age fits that were changed to be consistent with the peaks used; see
+   `ShieldingSourceFitCalc::sanitize_age_fits(...)`. */
+  const std::vector<std::string> &ageFitNotes() const;
+
+  /** How well the peaks used determine the age, for each age-defining nuclide whose age is fit. */
+  struct AgeFitInfo
+  {
+    std::shared_ptr<const AgeSensitivity::AgeConstraint> constraint;
+    /** The upper bound of the age parameter. */
+    double max_age = 0.0;
+    /** If `max_age` was set from where these peaks stop distinguishing ages. */
+    bool max_age_from_data = false;
+  };//struct AgeFitInfo
+
+  /** Returns nullptr if the age of `definer` is not fit. */
+  const AgeFitInfo *ageFitInfo( const SandiaDecay::Nuclide *definer ) const;
+
   /** The number of sum peaks in #peaks. */
   size_t numSumPeaks() const;
 
@@ -1869,6 +1954,16 @@ public:
   //observedPeakEnergyWidths(): get energy sorted pairs of peak means and widths
   static std::vector< std::pair<double,double> > observedPeakEnergyWidths(
                                                               const std::vector<PeakDef> &peaks );
+
+  /** The window a line of `energy` (keV) is clustered into: the nearest of `energie_widths`
+   ({energy, sigma}, sorted by energy - #observedPeakEnergyWidths) within `cluster_sigma` of its
+   sigma, measured in each candidate's own sigma; an exact energy match always wins.  With
+   `cluster_sigma <= 0` only an exact match is taken.  Returns `energie_widths.end()` when there is
+   none.  The rule #cluster_peak_activities and #cluster_peak_activities_imp use.
+   */
+  static std::vector<std::pair<double,double>>::const_iterator nearestClusterWindow( const double energy,
+                                        const std::vector<std::pair<double,double>> &energie_widths,
+                                        const double cluster_sigma );
 
   /** The full-energy-peak HALF-window (keV) the survival-removal coefficient credits at, for a
    line of `energy` (keV): the fitted peak's FWHM/2 when a fitted peak sits on the line, else the
@@ -2090,8 +2185,8 @@ protected:
   mutable std::string m_cascadeScatterError;
 
   /** The single-scatter model's correction for this problem at `params`; null when not in use.  Its
-   scene holds only what a cascade-corrected calculator reads (#cascadeActiveForNuclide): the source
-   layers of such nuclides, and the centre point for a point source of one.  A failure of the model
+   scene holds only what the cascade summing reads (#cascadeActiveForNuclide, #hasPureCascadeSums): the
+   source layers of such nuclides, and the centre point for a point source of one.  A failure of the model
    is noted in #m_cascadeScatterError, and gives null (production's partner totals stand). */
   std::shared_ptr<const CascadeScatterModel::Correction>
                         computeCascadeScatterCorrection( const std::vector<double> &params ) const;
@@ -2103,10 +2198,15 @@ protected:
    for cascade summing only for such nuclides (#build_volumetric_calculators). */
   bool cascadeActiveForNuclide( const SandiaDecay::Nuclide *src, const double src_age ) const;
 
-  /** The windows ({energy, tolerance} keV, as ceelo::PeakWindow) of the sum peaks whose two lines
-   are a decay cascade of a fit nuclide, for their
-   cascade-sum counts (CascadeSummingCalc::evaluateWindows with `report_pure_sums`); empty unless
-   correcting for random summing with such a sum peak.  #m_cascadeCalc is non-null when not empty.
+  /** Whether `src`, at `src_age`, has a pure cascade sum into one of #m_sumPeakWindows (a window
+   holding none of its lines).  Its lines need not be able to sum for that. */
+  bool hasPureCascadeSums( const SandiaDecay::Nuclide *src, const double src_age ) const;
+
+  /** The windows ({energy, tolerance} keV, as ceelo::PeakWindow) the pure cascade sums are computed
+   into (CascadeSummingCalc::evaluateWindows with `report_pure_sums`): those of the sum peaks whose
+   two lines are a decay cascade of a fit nuclide (when correcting for random summing), and the
+   caller's `ShieldSourceInput::cascade_sum_windows`.  Sorted by energy, one per energy.
+   #m_cascadeCalc is non-null when not empty.
    */
   std::vector<std::pair<double,double>> m_sumPeakWindows;  //{energy, tolerance}, keV
 
@@ -2118,6 +2218,9 @@ protected:
   std::vector<double> m_randomSumK;
   std::vector<std::string> m_randomSumNotes;
   std::vector<bool> m_inputPeakUsed;
+
+  std::vector<std::string> m_ageFitNotes;
+  std::map<const SandiaDecay::Nuclide *,AgeFitInfo> m_ageFitInfo;
 
   /** One nuclide's point-source cascade correction, reduced to scalars.  See #m_cascadeCorrCache. */
   struct CascadeCorrEntry
@@ -2407,6 +2510,68 @@ public:
                                  const PointSrcAttenContext<T> &atten_ctx,
                                  std::map<double,double> *corrected_lines,
                                  std::map<double,T> *pure_sums = nullptr ) const;
+
+  /** The absolute full-energy and total efficiency functors (shields, shield-scatter, air and
+   detector - as #applyCascadeToClusterMap describes) and direction moments the cascade engine is
+   given for the point sources, at `atten_ctx` (which must outlive them).  The efficiencies are
+   memoised per energy (#sm_use_cascade_eff_memo).  Defined in GammaInteractionCalc_imp.hpp.
+   */
+  template <typename T>
+  struct PointCascadeFunctors
+  {
+    std::function<T(double)> fep, tot;
+    std::function<bool(double,bool,ceelo::DirectionMoments &)> moments;
+  };
+
+  template <typename T>
+  PointCascadeFunctors<T> pointCascadeFunctors( const PointSrcAttenContext<T> &atten_ctx ) const;
+
+  /** The cascade engine's result for one window of #pointSourceCascadeResults. */
+  struct PointCascadeWindowResult
+  {
+    double energy_keV = 0.0;
+    bool found = false;               //a line of the nuclide is in the window
+    double c_out = 1.0, c_in = 0.0, c_net = 1.0;
+    double eff_no_summing = 0.0;      //absolute full-energy efficiency at the window energy
+    double summing_factor_unc = 0.0;
+    bool summing_model_complete = true;
+
+    /** When `report_pure_sums` and not #found: the detected coincidence sums per decay of the
+     nuclide at the fit age (#pureSumPerParent applied), and their rate-weighted mean energy. */
+    double pure_sum_rate = 0.0;
+    double pure_sum_energy_keV = 0.0;
+
+    /** The total over the full-energy efficiency functor, at the window energy. */
+    double total_to_peak = 0.0;
+  };//struct PointCascadeWindowResult
+
+  /** The cascade engine's results for `nuclide` in the given windows ({energy, half-width}, keV),
+   with the point-source efficiencies at the assembly centre (#pointCascadeFunctors) - exactly what
+   the fit applies to a point source.  For a volumetric source it is the assembly centre's value,
+   which for `summing_factor_unc` and `summing_model_complete` (properties of the cascade data) is
+   what is wanted.  Throws if not correcting for cascade summing, or without a valid detector.
+   */
+  std::vector<PointCascadeWindowResult> pointSourceCascadeResults( const std::vector<double> &params,
+                                        const SandiaDecay::Nuclide *nuclide,
+                                        const std::vector<std::pair<double,double>> &windows,
+                                        const bool report_pure_sums ) const;
+
+  /** A pure cascade-sum rate into one of #m_sumPeakWindows (sum peaks, and
+   `ShieldSourceInput::cascade_sum_windows`). */
+  struct CascadeSumWindowRate
+  {
+    const SandiaDecay::Nuclide *nuclide = nullptr;
+    double window_energy = 0.0;   //keV, as given
+    double rate = 0.0;            //detected sums per second of live time, at the activities of `params`
+  };
+
+  /** The detected rates of each source's pure cascade sums into each window holding no line of
+   it - the cascade part of a sum peak's expected counts (before live time and random-summing
+   loss), point and volumetric sources alike, computed as #expected_peak_counts_imp does.  Decay
+   during the measurement is included when that option is set.  Empty when there are no such
+   windows.
+   */
+  std::vector<CascadeSumWindowRate> cascadeSumWindowRates( const std::vector<double> &params ) const;
 
 protected:
   

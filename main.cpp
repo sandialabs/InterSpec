@@ -59,21 +59,34 @@ int main( int argc, char **argv )
   AppUtils::getUtf8Args( argc, argv );
 #endif
   
-  std::cout << std::showbase << std::hex << "Running with Wt version "
+  // A batch mode whose output is written to stdout needs it free of this banner.
+  bool stdout_is_output = false;
+#if( USE_BATCH_CLI_TOOLS )
+  for( int i = 1; i < argc; ++i )
+  {
+    const std::string arg = argv[i];
+    stdout_is_output = (stdout_is_output || (arg == "--batch-cascade-factors")
+                        || (arg.rfind( "--batch-cascade-factors=", 0 ) == 0));
+  }
+#endif
+  std::ostream &banner = stdout_is_output ? std::cerr : std::cout;
+
+  banner << std::showbase << std::hex << "Running with Wt version "
   << WT_VERSION << std::dec << ", from executable compiled on "
   << __DATE__ << std::endl;
   
 #if( PERFORM_DEVELOPER_CHECKS )
-  std::cout << "Developer tests are being performed" << std::endl;
+  banner << "Developer tests are being performed" << std::endl;
 #endif
   
-  std::cout << std::endl;
+  banner << std::endl;
   
   int server_port_num;
   std::string docroot, wt_config, user_data_dir;
   
 #if( USE_BATCH_CLI_TOOLS )
   bool batch_peak_fit = false, batch_act_fit = false, batch_iso_from_nucs = false;
+  bool batch_cascade_factors = false;
 #endif
   
 #if( BUILD_FOR_WEB_DEPLOYMENT )
@@ -131,6 +144,11 @@ int main( int argc, char **argv )
      "Batch shielding/source fit.\n"
      "\tUse '--batch-act-fit --help' to see available options."
   )
+  ("batch-cascade-factors", po::value<bool>(&batch_cascade_factors)->implicit_value(true)->default_value(false),
+     "Detection efficiencies and cascade-summing corrections, per peak window, for a detector"
+     " response, source geometry, and nuclides (as the Activity/Shielding fit computes them).\n"
+     "\tUse '--batch-cascade-factors --help' to see available options."
+  )
   ("batch-iso-from-nucs", po::value<bool>(&batch_iso_from_nucs)->implicit_value(true)->default_value(false),
      "Batch isotopics-by-nuclides (RelActCalcAuto) analysis.\n"
      "\tUse '--batch-iso-from-nucs --help' to see available options."
@@ -160,7 +178,7 @@ int main( int argc, char **argv )
   
   
 #if( USE_BATCH_CLI_TOOLS )
-  const bool is_batch = (batch_peak_fit || batch_act_fit || batch_iso_from_nucs);
+  const bool is_batch = (batch_peak_fit || batch_act_fit || batch_iso_from_nucs || batch_cascade_factors);
 #else
   const bool is_batch = false;
 #endif

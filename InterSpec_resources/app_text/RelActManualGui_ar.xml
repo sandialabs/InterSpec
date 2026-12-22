@@ -14,6 +14,7 @@
   <message id="mrend-spec-act">النشاط المحدد</message>
   <message id="mrend-X(a,n)">الألفا على {1} تخلق النيوترونات</message>
   <message id="mrend-X(n,a)">النيوترونات على {1} تخلق الألفا</message>
+  <message id="mrend-X(n,p)">النيوترونات على {1} تخلق البروتونات</message>
   <message id="mrend-X(a,p)">الألفا على {1} تخلق البروتونات</message>
   <message id="mrend-X(n,g)">النيوترونات البطيئة على {1} يتم أسرها</message>
   <message id="mrend-X(n,n)">النيوترونات السريعة تتشتت بشكل غير مرن من {1}</message>

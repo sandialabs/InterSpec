@@ -689,6 +689,84 @@ BOOST_AUTO_TEST_CASE(residual_transition_full_conditional_analytic_agree) {
     BOOST_CHECK_LT(std::abs(z_fa), 4.0);
 }
 
+// A branch whose level scheme is rejected, in its pairwise model: its 600 -> 400 cascade sums into another
+// branch's 1000 keV line, and both its gammas are summed out by each other, by the 511 pair of its positron
+// decays and by the K x-rays of its captures - never by both of those, which are alternatives.  The analytic
+// engine against FullRealization (the forest realization, which samples the same pair joint here), and
+// for the summing-out of the rejected branch's own lines against Conditional (whose sum channels skip a
+// rejected branch).  Every link is consistent and no pair is unlinked, so the estimators' different
+// treatments of unlinked pairs (TODO.md) do not enter.
+BOOST_AUTO_TEST_CASE(rejected_branch_full_conditional_analytic_agree) {
+    DecayCascade line;  // an accepted branch: one 1000 keV gamma
+    line.branch_weight = 1.0;
+    line.members = {{1000.0, CascadeParticleType::Gamma, 1.0}};
+    line.level_scheme.levels.resize(2);
+    line.level_scheme.levels[1].feeding = 1.0;
+    line.level_scheme.levels[1].out.push_back({0, 0, 1000.0, 1.0, 1.0, 0, 0, 0, 0});
+    line.level_scheme.valid = true;
+
+    DecayCascade rejected;  // level scheme left invalid
+    rejected.branch_weight = 1.0;
+    rejected.daughter_Z = 26;
+    rejected.members = {{600.0, CascadeParticleType::Gamma, 0.7}, {400.0, CascadeParticleType::Gamma, 1.0},
+                        {510.998950, CascadeParticleType::Annih511, 0.6}};
+    rejected.members[0].coincident.push_back({1, 1.0});  // 600 always feeds the 400 keV level
+    rejected.members[2].positron_endpoint_keV = 800.0;
+    rejected.members[2].coincident.push_back({0, 0.7});  // as the SandiaDecay adapter links a positron's 511
+    rejected.members[2].coincident.push_back({1, 1.0});
+    rejected.weak_outcome_law.outcomes = {{WeakOutcomeKind::Positron, -1, 0.6, 0.6, 0.0, 0.0, 800.0},
+                                          {WeakOutcomeKind::ElectronCapture, -1, 0.4, 0.4, 0.85, 0.0, 0.0}};
+
+    static Material nai = make_NaI();
+    EfficiencyCalculator calc;
+    calc.set_fep_window_keV(kTestFepWindowKeV);
+    calc.set_detector(&nai, CylinderDims{3.81, 7.62});
+    calc.set_point_source(Eigen::Vector3d(0.0, 0.0, -2.0));
+
+    const std::vector<PeakWindow> peaks = {{1000.0, 1.5}, {600.0, 1.5}, {400.0, 1.5}};
+    CascadeConfig cfg;
+    cfg.cascades = {line, rejected};
+    cfg.peaks = peaks;
+    cfg.num_events = 400000;
+    cfg.num_threads = 1;
+    cfg.method = CascadeMethod::FullRealization;
+    const auto fr = calc.compute_cascade(cfg);
+    cfg.method = CascadeMethod::Conditional;
+    const auto cond = calc.compute_cascade(cfg);
+
+    std::map<double, EfficiencyResult> cache;
+    for (const double e : {1000.0, 600.0, 400.0, 510.998950})
+        cache[e] = calc.compute(e, 250000, 1);
+    for (const detail::XrayLine& ln : detail::k_lines(26))
+        cache[ln.energy] = calc.compute(ln.energy, 250000, 1);
+    const CachedEfficiencyProvider provider(cache);
+    const auto an = compute_cascade_analytic({line, rejected}, peaks, provider);
+
+    for (std::size_t i = 0; i < peaks.size(); ++i) {
+        BOOST_TEST_CONTEXT(peaks[i].energy_keV << " keV") {
+            BOOST_REQUIRE(fr.peaks[i].found && an[i].found);
+            BOOST_CHECK(!an[i].summing_model_complete);
+            const double sig = std::hypot(fr.peaks[i].summing_factor_unc, an[i].summing_factor_unc);
+            const double z = (sig > 0.0) ? (an[i].summing_factor - fr.peaks[i].summing_factor) / sig : 0.0;
+            BOOST_TEST_MESSAGE("rejected synthetic " << peaks[i].energy_keV << " keV: Full="
+                << fr.peaks[i].summing_factor << " +/- " << fr.peaks[i].summing_factor_unc
+                << " Analytic=" << an[i].summing_factor << " (c_out " << an[i].c_out << ", c_in " << an[i].c_in
+                << ") z=" << z);
+            BOOST_CHECK_LT(std::abs(z), 4.0);
+            if (i == 0) {
+                BOOST_CHECK_GT(an[i].c_in, 0.0);  // the rejected branch's 600 + 400
+            } else {
+                BOOST_REQUIRE(cond.peaks[i].found);
+                const double sc = std::hypot(cond.peaks[i].summing_factor_unc, an[i].summing_factor_unc);
+                const double zc = (sc > 0.0) ? (an[i].summing_factor - cond.peaks[i].summing_factor) / sc : 0.0;
+                BOOST_TEST_MESSAGE("  Conditional=" << cond.peaks[i].summing_factor << " +/- "
+                                   << cond.peaks[i].summing_factor_unc << " z=" << zc);
+                BOOST_CHECK_LT(std::abs(zc), 4.0);
+            }
+        }
+    }
+}
+
 BOOST_AUTO_TEST_CASE(invalid_branch_completeness_flags_all_estimators) {
     auto single = [](double energy, bool valid, double weight) {
         DecayCascade dc;

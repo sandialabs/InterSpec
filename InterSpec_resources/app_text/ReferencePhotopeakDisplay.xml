@@ -86,6 +86,7 @@
 
   <message id="rpd-tbl-hdr-energy">Energy (keV)</message>
   <message id="rpd-tbl-hdr-br">B.R.</message> <!-- branching ratio -->
+  <message id="rpd-yield-unknown">unknown</message> <!-- a reaction gamma the data has no yield for -->
   <message id="rpd-tbl-hdr-parent">Parent</message>
   <message id="rpd-tbl-hdr-mode">Mode</message>
   <message id="rpd-tbl-hdr-particle">Particle</message>

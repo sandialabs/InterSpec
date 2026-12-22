@@ -2792,32 +2792,38 @@ PeakModel::SetGammaSource PeakModel::setReaction( PeakDef &peak,
     return SetGammaSource::FailedSourceChange;
   }
   
-  // TODO: just taking first reaction, however there may be multiple
-  const ReactionGamma::Reaction *rctn = possible_rctns[0].reaction;
+  // The query gives the lines of every target it names - several targets of an element can share
+  //  a name, ex "Fe(n,p)" for Fe54 and Fe56, and "Cd113(n,g)" gives only the Cd113 lines of
+  //  "Cd(n,g)" - so the line is chosen from all of them, and the peak gets the target that has it.
+  double max_abundance = 0.0;
+  for( const ReactionGamma::ReactionPhotopeak &line : possible_rctns )
+    max_abundance = std::max( max_abundance, static_cast<double>(line.abundance) );
   
-  assert( rctn );
-  if( !rctn )
-    return SetGammaSource::FailedSourceChange;
-  
+  const ReactionGamma::Reaction *rctn = nullptr;
   double best_delta_e = std::numeric_limits<double>::max(), nearestE = 0.0;
-  for( const ReactionGamma::Reaction::EnergyYield &eip : rctn->gammas )
+  for( const ReactionGamma::ReactionPhotopeak &line : possible_rctns )
   {
-    if( eip.abundance <= 0.0 )
+    // A line the data has no yield for is still a candidate; weight it as the reference line
+    //  display draws it - a third of the strongest line.
+    const double abundance = line.yield_known() ? static_cast<double>(line.abundance)
+                                                : ((max_abundance > 0.0) ? (max_abundance / 3.0) : 1.0);
+    if( !line.reaction || (abundance <= 0.0) )
       continue;
     
-    const double delta_e = fabs( eip.energy - ref_energy );
-    double scaleDeltaE = (0.1*windowHalfWidth + delta_e) / eip.abundance;
+    const double delta_e = fabs( line.energy - ref_energy );
+    double scaleDeltaE = (0.1*windowHalfWidth + delta_e) / abundance;
     if( windowHalfWidth <= 0.0 )
       scaleDeltaE = delta_e;
     
     if( scaleDeltaE <= best_delta_e )
     {
-      nearestE = eip.energy;
+      rctn = line.reaction;
+      nearestE = line.energy;
       best_delta_e = scaleDeltaE;
     }
-  }//for( const ReactionGamma::EnergyAbundance &eip : rctn->gammas )
+  }//for( const ReactionGamma::ReactionPhotopeak &line : possible_rctns )
   
-  if( nearestE == 0.0 )
+  if( !rctn || (nearestE == 0.0) )
     return SetGammaSource::FailedSourceChange;
   
   const bool same_rctn = ((rctn == peak.reaction())
@@ -3020,7 +3026,18 @@ PeakModel::SetGammaSource PeakModel::setNuclideXrayReaction( PeakDef &peak,
   }//if( input string didnt contain energy )
   
   
-   string nuclabel = label;
+  // A reaction named by an isotope, like "W182(n,n)" or "Pu239(n,g)", would otherwise be taken
+  //  for the nuclide "W182" just below.
+  const size_t paren_pos = label.find_first_of( ')' );
+  if( (paren_pos != string::npos) && (label.find( '(' ) < paren_pos) )
+  {
+    const string rctstr = SpecUtils::trim_copy( label.substr( 0, paren_pos+1 ) );
+    const SetGammaSource rctn_result = PeakModel::setReaction( peak, rctstr, srcType, ref_energy, nsigma_window );
+    if( rctn_result != SetGammaSource::FailedSourceChange )
+      return rctn_result;
+  }//if( label looks like a reaction )
+  
+  string nuclabel = label;
 
   {//begin manipulation of nuclabel
     // We are assuming the first set of numbers is atomic number, but
@@ -3085,7 +3102,6 @@ PeakModel::SetGammaSource PeakModel::setNuclideXrayReaction( PeakDef &peak,
     return PeakModel::setReaction( peak, "annihilation", srcType, ref_energy, nsigma_window );
 
   //lets check for a reaction
-  const size_t paren_pos = label.find_first_of( ')' );
   if( paren_pos != string::npos )
   {
     const string rctstr = SpecUtils::trim_copy( label.substr( 0, paren_pos+1 ) );

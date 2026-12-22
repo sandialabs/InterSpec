@@ -1105,13 +1105,16 @@ public:
 
   /** Provenance flag returned with every #EffEval query.
 
-   Mirrors ceelo::ResponseFlag; for legacy (curve-only) DRFs only Ok,
-   OutOfRangeClamped and NeedsMc (off-axis or missing-total-efficiency
-   queries) can occur.
+   Mirrors ceelo::ResponseFlag (same order, which is also severity order); for legacy
+   (curve-only) DRFs only Ok, OutOfRangeClamped and NeedsMc (off-axis or
+   missing-total-efficiency queries) can occur.
    */
   enum class EffFlag : int
   {
     Ok = 0,               //inside validated ranges
+    GroundingExtrapolated,//inside the modeled (e.g., MC) energy range, but past the energies the
+                          //  measured points correct the model over; that correction is held at
+                          //  its value at the nearest measured energy
     OutOfRangeClamped,    //energy or angle outside the validated range; value clamped
     NearFieldUnmodeled,   //closer than the validated distance, no near-field model
     Shadowed,             //collimated detector, scatter/leak dominated; sigma inflated

@@ -720,6 +720,12 @@ void LlmMcpResource::start_deferred( Wt::Http::Response &response, const std::sh
     return;
   }
 
+  // Have the client not reuse this connection: after a continuation, wthttp (as of Wt 4.15) leaves its
+  //  disconnect-detection state set on the connection, and drops it, without a reply, if a later
+  //  request's body arrives in a separate TCP packet from its headers (the client then sees "Server
+  //  disconnected without sending a response").
+  response.addHeader( "Connection", "close" );
+
   if( call->streaming )
   {
     response.setMimeType( "text/event-stream" );

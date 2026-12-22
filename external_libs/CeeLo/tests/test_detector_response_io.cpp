@@ -331,6 +331,42 @@ BOOST_AUTO_TEST_CASE(flag_out_of_range_clamped) {
     BOOST_CHECK(ok.flag == ResponseFlag::Ok);
 }
 
+// Past the measured points but inside the modeled range, the response is the modeled shape with
+// k(E) held at its edge knot - flagged GroundingExtrapolated, not OutOfRangeClamped.  Past the
+// modeled range, the (more severe) clamp flag still wins.
+BOOST_AUTO_TEST_CASE(flag_grounding_extrapolated) {
+    auto plain = make_synthetic_nai();
+    auto grounded = make_synthetic_nai();
+    // Different ratios per point, so holding k at its top knot differs from extrapolating it.
+    std::vector<GroundingPoint> pts;
+    for (const std::pair<double, double> e_ratio : {std::make_pair(60.0, 1.0),
+                                                   std::make_pair(400.0, 1.1),
+                                                   std::make_pair(1000.0, 1.25)}) {
+        const double e = e_ratio.first;
+        GroundingPoint p;
+        p.energy_keV = e;
+        p.distance_cm = 25.0;
+        p.cos_theta = 1.0;
+        p.measured_eff = e_ratio.second * plain->eps_fep(e, 0.0, 0.0, 25.0).value;
+        p.frac_stat_sigma = 0.01;
+        p.source_key = "src";
+        pts.push_back(p);
+    }
+    ResponseGenerator::ground_to_points(*grounded, pts, /*curve_derived=*/false);
+    BOOST_REQUIRE(!grounded->grounding.empty());
+
+    BOOST_CHECK(grounded->eps_fep(662.0, 0.0, 0.0, 25.0).flag == ResponseFlag::Ok);
+
+    const EffResult past = grounded->eps_fep(2000.0, 0.0, 0.0, 25.0);
+    BOOST_CHECK(past.flag == ResponseFlag::GroundingExtrapolated);
+    // The modeled shape, times k at the top knot.
+    bool clamped = false;
+    const double k_top = std::exp(grounded->grounding.eval_ln_k(1000.0, clamped));
+    BOOST_CHECK_CLOSE(past.value, k_top * plain->eps_fep(2000.0, 0.0, 0.0, 25.0).value, 1e-6);
+
+    BOOST_CHECK(grounded->eps_fep(8000.0, 0.0, 0.0, 25.0).flag == ResponseFlag::OutOfRangeClamped);
+}
+
 BOOST_AUTO_TEST_CASE(flag_near_field_unmodeled_for_farfield_profile) {
     auto r = make_synthetic_nai();
     // Far-field profile: no near model, validity floor at 2a.
@@ -379,9 +415,9 @@ BOOST_AUTO_TEST_CASE(grounding_k_and_covariance) {
     BOOST_CHECK_CLOSE(r->grounding.cov_ln_k(60.0, 400.0),
                       r->grounding.cov_ln_k(400.0, 60.0), 1e-9);
 
-    // Outside the calibrated range: clamped + flagged.
+    // Outside the calibrated range (but inside the modeled one): k held + flagged.
     const EffResult outside = r->eps_fep(2900.0, 0.0, 0.0, 50.0);
-    BOOST_CHECK(outside.flag == ResponseFlag::OutOfRangeClamped);
+    BOOST_CHECK(outside.flag == ResponseFlag::GroundingExtrapolated);
 
     // Multi-energy covariance: PSD-ish sanity + near-energy correlation.
     const std::vector<double> Es{121.8, 344.3, 661.7, 1408.0};
@@ -741,6 +777,61 @@ BOOST_AUTO_TEST_CASE(grounding_does_not_duplicate_the_transfer_envelope) {
     }
 }
 
+// The EtaTotTable total is k(E) times its table, like the FEP: grounding must add the same sigma
+// to both - its fit variance, its transfer envelope and, past the points, its extrapolation growth.
+BOOST_AUTO_TEST_CASE(total_carries_the_grounding_sigma) {
+    const auto with_eta_tot = [](std::shared_ptr<DetectorResponse> r) {
+        r->tot_eff.tier = TotEffTier::EtaTotTable;
+        r->tot_eff.eta_tot = r->eta_fep;
+        r->finalize();
+        return r;
+    };
+    const std::shared_ptr<DetectorResponse> plain = with_eta_tot(make_synthetic_nai());
+    const std::shared_ptr<DetectorResponse> grounded = with_eta_tot(make_synthetic_nai());
+
+    std::vector<GroundingPoint> pts;
+    for (const std::pair<double, double> e_ratio : {std::make_pair(60.0, 1.0),
+                                                   std::make_pair(400.0, 1.1),
+                                                   std::make_pair(1000.0, 1.25)}) {
+        GroundingPoint p;
+        p.energy_keV = e_ratio.first;
+        p.distance_cm = 25.0;
+        p.cos_theta = 1.0;
+        p.measured_eff = e_ratio.second * plain->eps_fep(e_ratio.first, 0.0, 0.0, 25.0).value;
+        p.frac_stat_sigma = 0.01;
+        p.source_key = "src";
+        pts.push_back(p);
+    }
+    ResponseGenerator::ground_to_points(*grounded, pts, /*curve_derived=*/false);
+    BOOST_REQUIRE(!grounded->grounding.empty());
+    BOOST_REQUIRE(grounded->tot_eff.tier == TotEffTier::EtaTotTable);
+
+    const auto frac2 = [](const EffResult& r) { return (r.sigma / r.value) * (r.sigma / r.value); };
+    for (const double e : {662.0, 2000.0}) {   // between the points, and past the highest
+        for (const double theta_deg : {0.0, 60.0}) {
+            const double theta = theta_deg * kPi / 180.0;
+            const EffResult fep0 = plain->eps_fep(e, theta, 0.0, 25.0);
+            const EffResult fep1 = grounded->eps_fep(e, theta, 0.0, 25.0);
+            const EffResult tot0 = plain->eps_total(e, theta, 0.0, 25.0);
+            const EffResult tot1 = grounded->eps_total(e, theta, 0.0, 25.0);
+            BOOST_REQUIRE((fep0.value > 0.0) && (tot0.value > 0.0));
+            BOOST_CHECK(tot1.flag == fep1.flag);
+            const double d_fep = frac2(fep1) - frac2(fep0);
+            const double d_tot = frac2(tot1) - frac2(tot0);
+            BOOST_CHECK_GT(d_fep, 0.0);
+            BOOST_CHECK_MESSAGE(std::fabs(d_tot - d_fep) < 1e-9 * d_fep,
+                                e << " keV, " << theta_deg << " deg: grounding adds " << d_tot
+                                  << " to the total's frac2 but " << d_fep << " to the FEP's");
+        }
+    }
+
+    // Past the points: flagged, and growing with the distance from the highest one.
+    const EffResult past = grounded->eps_total(2000.0, 0.0, 0.0, 25.0);
+    BOOST_CHECK(past.flag == ResponseFlag::GroundingExtrapolated);
+    const double growth = model_sigma::grounding_extrapolation_high * std::log(2000.0 / 1000.0);
+    BOOST_CHECK_GT(past.sigma / past.value, growth);
+}
+
 // The distance form goes through query_position, so an EndcapFront descriptor's offset moves the
 // near-field gate exactly as it does for eps_fep - and NOT as a raw crystal-frame distance would.
 BOOST_AUTO_TEST_CASE(frac_covariance_distance_form_applies_reference_point) {
@@ -800,6 +891,56 @@ BOOST_AUTO_TEST_CASE(xml_round_trip_bit_stable) {
         BOOST_CHECK_CLOSE(a.sigma, b.sigma, 1e-12);
         BOOST_CHECK(a.flag == b.flag);
     }
+}
+
+// A near-field table with a crystal K-edge between two of its shape energies: the energy blend stays
+// on the query's side of the edge (holding that side's shape energy), the edges round-trip through
+// XML, and a table without edges is written as before any were recorded.
+BOOST_AUTO_TEST_CASE(near_field_edges_segment_and_round_trip) {
+    auto r = make_synthetic_nai(0.5, /*with_grounding=*/false);
+    NearFieldModel& nf = r->near_field;
+    nf.energies_keV = {30.0, 34.0, 60.0};
+    nf.cos_thetas = {0.02, 1.0};
+    nf.dists_cm = {2.0, 12.0};
+    const double ln_n_at[3] = {0.30, 0.10, 0.05};   // flat in angle and distance, per energy
+    nf.ln_n.assign(3 * 2 * 2, 0.0);
+    for (size_t e = 0; e < 3; ++e)
+        for (size_t c = 0; c < 2; ++c)
+            for (size_t d = 0; d < 2; ++d) nf.ln_n[nf.index(e, c, d)] = ln_n_at[e];
+    nf.frac_sigma.assign(nf.ln_n.size(), 0.005);
+    nf.break_cos_thetas = {0.02, 1.0};
+    nf.break_d_cm = {8.0, 6.0, 8.0, 6.0, 8.0, 6.0};
+    nf.finalize();
+
+    // No edges (every file written before they were recorded): 32 keV blends 30 and 34 keV.
+    const double blended = nf.ln_boost(32.0, 0.5, 5.0);
+    BOOST_CHECK(blended < 0.29 && blended > 0.11);
+    r->finalize();
+    const std::string xml_no_edges = r->to_xml_string();
+    const std::string::size_type nf_start = xml_no_edges.find("<NearField>");
+    const std::string::size_type nf_end = xml_no_edges.find("</NearField>");
+    BOOST_REQUIRE(nf_start != std::string::npos && nf_end != std::string::npos);
+    BOOST_CHECK(xml_no_edges.substr(nf_start, nf_end - nf_start).find("Edges") == std::string::npos);
+    const uint64_t hash_no_edges = r->content_hash();
+
+    // The NaI K-edge at 33.17 keV: below it only 30 keV, so that is held; above, 34 and 60 blend.
+    nf.edges_keV = {33.17};
+    nf.finalize();
+    BOOST_CHECK_CLOSE(nf.ln_boost(32.0, 0.5, 5.0), 0.30, 1e-9);
+    BOOST_CHECK_CLOSE(nf.ln_boost(25.0, 0.5, 5.0), 0.30, 1e-9);
+    BOOST_CHECK_CLOSE(nf.ln_boost(33.5, 0.5, 5.0), 0.10, 1e-9);   // above the edge, below 34 keV
+    const double above = nf.ln_boost(45.0, 0.5, 5.0);
+    BOOST_CHECK(above < 0.10 && above > 0.05);
+
+    r->finalize();
+    BOOST_CHECK(r->content_hash() != hash_no_edges);
+    const std::string xml = r->to_xml_string();
+    std::shared_ptr<DetectorResponse> r2 = DetectorResponse::from_xml_string(xml);
+    BOOST_REQUIRE_EQUAL(r2->near_field.edges_keV.size(), 1u);
+    BOOST_CHECK_EQUAL(r2->near_field.edges_keV[0], 33.17);
+    BOOST_CHECK_EQUAL(r2->to_xml_string(), xml);
+    BOOST_CHECK_EQUAL(r2->content_hash(), r->content_hash());
+    BOOST_CHECK_CLOSE(r2->near_field.ln_boost(32.0, 0.5, 5.0), 0.30, 1e-9);
 }
 
 // --- GeometryDescriptor::problems() -----------------------------------------
@@ -1077,8 +1218,33 @@ BOOST_AUTO_TEST_CASE(failed_refinalize_leaves_response_usable) {
     BOOST_CHECK_CLOSE(before.value, after.value, 1e-9);
 }
 
+// An aperture plate (a pinhole collimator in front of the detector) round-trips through the
+// geometry XML and moves the content hash; without one the bytes are as before the feature.
+BOOST_AUTO_TEST_CASE(aperture_plate_xml_round_trip) {
+    GeometryDescriptor gd;
+    gd.set_dimensions(CylinderDims{3.46, 2.58});
+    gd.materials.push_back(MaterialSpec::from(make_HPGe()));
+    gd.materials.push_back(MaterialSpec::from(make_Aluminum()));
+    gd.materials.push_back(MaterialSpec::from(make_Lead()));
+    gd.crystal_material_index = 0;
+    gd.layers.push_back({1, 0.15, 0.15, 0.0, 2.58});
+    const std::string without = gd.to_xml_string();
+    BOOST_CHECK(without.find("AperturePlate") == std::string::npos);
+
+    gd.aperture_plates.push_back({2, 0.73345, 5.0, -2.2, -0.15});
+    gd.aperture_plates.push_back({1, 0.0, 5.0, -2.3, -2.2});
+    const GeometryDescriptor back = GeometryDescriptor::from_xml_string(gd.to_xml_string());
+    BOOST_REQUIRE_EQUAL(back.aperture_plates.size(), 2u);
+    BOOST_CHECK_EQUAL(back.aperture_plates[0].material_index, 2);
+    BOOST_CHECK_CLOSE(back.aperture_plates[0].hole_radius_cm, 0.73345, 1e-12);
+    BOOST_CHECK_CLOSE(back.aperture_plates[0].outer_radius_cm, 5.0, 1e-12);
+    BOOST_CHECK_CLOSE(back.aperture_plates[1].z_start_cm, -2.3, 1e-12);
+    BOOST_CHECK_EQUAL(back.to_xml_string(), gd.to_xml_string());
+    BOOST_CHECK(back.problems().empty());
+}
+
 BOOST_AUTO_TEST_CASE(every_problem_has_a_description) {
-    for (int i = 0; i <= static_cast<int>(GeometryProblem::BoreInsideDeadLayer); ++i) {
+    for (int i = 0; i <= static_cast<int>(GeometryProblem::AperturePlateInvalid); ++i) {
         const char* d = to_string(static_cast<GeometryProblem>(i));
         BOOST_REQUIRE(d != nullptr);
         BOOST_CHECK_GT(std::string(d).size(), 0u);

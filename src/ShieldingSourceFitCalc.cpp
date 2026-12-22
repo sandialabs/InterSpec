@@ -24,6 +24,7 @@
 #include "InterSpec_config.h"
 
 #include <set>
+#include <limits>
 #include <memory>
 #include <random>
 #include <optional>
@@ -60,6 +61,7 @@
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/DecayBatchCalc.h"
 #include "InterSpec/MassAttenuationTool.h"
+#include "InterSpec/NuclideAgeSensitivity.h"
 #include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/DetectorPeakResponse.h"
 #include "InterSpec/DetectorPeakResponse.h"
@@ -217,6 +219,9 @@ void SourceFitDef::equalEnough( const SourceFitDef &lhs, const SourceFitDef &rhs
   
   if( !close_enough( lhs.ageUncertainty, rhs.ageUncertainty ) )
     throw runtime_error( "SourceFitDef LHS ageUncertainty != RHS ageUncertainty" );
+
+  if( !close_enough( lhs.ageLowerLimit, rhs.ageLowerLimit ) )
+    throw runtime_error( "SourceFitDef LHS ageLowerLimit != RHS ageLowerLimit" );
   
 #if( INCLUDE_ANALYSIS_TEST_SUITE || PERFORM_DEVELOPER_CHECKS || BUILD_AS_UNIT_TEST_SUITE )
   if( !close_enough(lhs.truthActivity, rhs.truthActivity) )
@@ -371,6 +376,14 @@ void SourceFitDef::deSerialize( const ::rapidxml::xml_node<char> *src_node )
     if( age_uncert_node->value() && (stringstream(age_uncert_node->value()) >> uncert) && (uncert > 0.0) )
       row.ageUncertainty = uncert;
   }
+
+  row.ageLowerLimit.reset();
+  if( const rapidxml::xml_node<> *lower_node = age_node->first_node( "LowerLimit", 10 ) )
+  {
+    double lower = 0.0;
+    if( lower_node->value() && (stringstream(lower_node->value()) >> lower) && (lower > 0.0) )
+      row.ageLowerLimit = lower;
+  }
 }//void SourceFitDef::deSerialize( const ::rapidxml::xml_node<char> *parent_node )
   
   
@@ -516,6 +529,15 @@ void SourceFitDef::deSerialize( const ::rapidxml::xml_node<char> *src_node )
     const char *uncert_str = doc->allocate_string( std::to_string(uncert).c_str() );
     rapidxml::xml_node<char> *uncert_node = doc->allocate_node( rapidxml::node_element, "Uncertainty", uncert_str );
     age_node->append_node( uncert_node );
+  }
+
+  if( ageLowerLimit && (*ageLowerLimit > 0.0) )
+  {
+    rapidxml::xml_node<char> *age_node = nuclide_node->first_node("Age");
+    if( !age_node )
+      throw runtime_error( "SourceFitDef::serialize: missing Age node" );
+    const char *lower_str = doc->allocate_string( std::to_string(*ageLowerLimit).c_str() );
+    age_node->append_node( doc->allocate_node( rapidxml::node_element, "LowerLimit", lower_str ) );
   }
 
   return nuclide_node;
@@ -2938,6 +2960,77 @@ static void check_for_fit_warnings( ShieldingSourceFitCalc::ModelFitResults &res
     }
   }//for( size_t i = 0; i < nmaterials; ++i )
 
+  // Ages: changes made to the requested age fits, fitted ages that are only lower limits or are
+  //  poorly determined, and age-dependent lines of nuclides whose age can't be fit.
+  {
+    const vector<string> &age_notes = chi2Fcn.ageFitNotes();
+    results.warnings.insert( end(results.warnings), begin(age_notes), end(age_notes) );
+
+    for( const ShieldingSourceFitCalc::SourceFitDef &src : results.fit_src_info )
+    {
+      if( !src.nuclide || !src.fitAge || (ShieldingSourceFitCalc::age_definer(src) != src.nuclide) )
+        continue;
+
+      const string &name = src.nuclide->symbol;
+      const string fit_age_str = PhysicalUnits::printToBestTimeUnits( src.age, 2 );
+      if( src.ageLowerLimit )
+      {
+        const string limit = AgeSensitivity::lower_limit_age_str( *src.ageLowerLimit, false );
+        results.warnings.push_back( "The peaks used can't determine the " + name + " age past about "
+                      + limit + "; the fitted " + fit_age_str + " only shows it is at least " + limit + " old." );
+        continue;
+      }
+
+      const GammaInteractionCalc::ShieldingSourceChi2Fcn::AgeFitInfo * const info = chi2Fcn.ageFitInfo( src.nuclide );
+      const bool large_uncert = (src.ageUncertainty && (*src.ageUncertainty > src.age));
+      const bool at_bound = ((src.age <= 0.0) || (info && (src.age >= 0.99*info->max_age)));
+      if( !large_uncert && !at_bound )
+        continue;
+
+      // The covariance decides the age is poorly determined; the peak-only estimate gives the reason.
+      string reason = "it is correlated with the other fit parameters";
+      if( info && info->constraint )
+      {
+        if( info->constraint->best_sigma_ln_age > 1.0 )
+          reason = "the peaks whose intensity depends on age are not statistically significant enough";
+        else if( info->constraint->sigma_ln_age_at( std::max( src.age, 1.0 ) ) > 1.0 )
+          reason = "the ratios of the peaks used have mostly stopped changing by the fitted age";
+      }
+      results.warnings.push_back( "The fitted " + name + " age (" + fit_age_str + ") is not well determined"
+                                  + string(at_bound ? ", and is at the limit of the allowed range" : "")
+                                  + ": " + reason + "." );
+    }//for( const SourceFitDef &src : results.fit_src_info )
+
+    // A peak whose expected counts depend on an age that can't be fit
+    for( const ShieldingSourceFitCalc::SourceFitDef &src : results.fit_src_info )
+    {
+      // (a nuclide sharing the fitted age of another isn't at a fixed age)
+      const SandiaDecay::Nuclide * const definer = ShieldingSourceFitCalc::age_definer( src );
+      const auto definer_pos = std::find_if( begin(results.fit_src_info), end(results.fit_src_info),
+                        [definer]( const ShieldingSourceFitCalc::SourceFitDef &other ){ return other.nuclide == definer; } );
+      const bool age_is_fit = ((definer_pos != end(results.fit_src_info)) && definer_pos->fitAge);
+      if( !src.nuclide || !PeakDef::ageFitNotAllowed( src.nuclide ) || age_is_fit )
+        continue;
+
+      string energies;
+      for( const PeakDef &peak : chi2Fcn.peaks() )
+      {
+        const SandiaDecay::Transition * const trans = peak.nuclearTransition();
+        if( !peak.useForShieldingSourceFit() || (peak.parentNuclide() != src.nuclide)
+           || !trans || !trans->parent || (trans->parent == src.nuclide)
+           || !AgeSensitivity::line_depends_on_age( src.nuclide, trans->parent ) )
+          continue;
+        energies += (energies.empty() ? "" : ", ") + SpecUtils::printCompact( peak.gammaParticleEnergy(), 5 ) + " keV";
+      }
+
+      if( !energies.empty() )
+        results.warnings.push_back( "The " + src.nuclide->symbol + " peak(s) at " + energies
+                    + " are from a daughter whose intensity depends on age, but the " + src.nuclide->symbol
+                    + " age can't be fit from its spectrum; their expected counts assume the entered age of "
+                    + PhysicalUnits::printToBestTimeUnits( src.age, 2 ) + ", so it should be the known age." );
+    }//for( const SourceFitDef &src : results.fit_src_info )
+  }
+
   // Cascade summing with a fixed-geometry DRF computed for a volumetric scene: the DRF only has the
   //  volume-AVERAGED FEP and total efficiencies, so the correction is c_net(<eps_fep>,<eps_tot>)
   //  instead of the per-position average the non-fixed path computes, which under-corrects summing
@@ -3037,6 +3130,13 @@ static void check_for_fit_warnings( ShieldingSourceFitCalc::ModelFitResults &res
       switch( flag_list.first )
       {
         case EffFlag::Ok:
+          break;
+
+        case EffFlag::GroundingExtrapolated:
+          results.warnings.push_back( "The peaks at " + flag_list.second + " keV are outside the"
+            " energy range of the detector response's measured efficiency points; their"
+            " efficiencies follow the response's modeled shape, with its correction to the"
+            " measurements held at its value at the nearest measured energy." );
           break;
 
         case EffFlag::OutOfRangeClamped:
@@ -3247,7 +3347,8 @@ static void check_for_fit_warnings( ShieldingSourceFitCalc::ModelFitResults &res
   //  they are fed by more than the usual few percent (an intensity or conversion coefficient is off) has
   //  its level scheme kept, rescaled to balance, up to ceelo::cascade_adapter::CascadeOptions::max_branch_feed.
   //  Past that, or when the decay data can not be assembled into a consistent level scheme at all, CeeLo
-  //  uses only the pairwise coincidences tabulated with the decay data, which miss crossover summing-in.
+  //  uses only the pairwise coincidences tabulated with the decay data, which do not say which gammas exclude
+  //  each other.
   //  Either is less certain than usual - worth saying, per line, once a nuclide's summing reaches 1% on
   //  some peak.
   if( chi2Fcn.cascadeCalc() && chi2Fcn.options().correct_for_cascade_summing && results.peak_calc_details )
@@ -3338,8 +3439,9 @@ static void check_for_fit_warnings( ShieldingSourceFitCalc::ModelFitResults &res
       if( !pairwise.empty() )
         results.warnings.push_back( "Cascade summing for " + nuc->symbol + " (" + peak_list( pairwise )
           + ") could not use a decay level scheme, since its decay data could not be assembled into a"
-          " consistent one, so it uses only the pairwise gamma coincidences listed with the decay data; this"
-          " misses crossover summing-in and can misjudge summing-out close to the detector." );
+          " consistent one, so it uses only the pairwise gamma coincidences listed with the decay data; these"
+          " do not say which gammas exclude each other, so its summing-out, summing-in and sum peaks are less"
+          " certain than usual, especially close to the detector." );
     }//for( each nuclide )
   }//if( cascade summing correction )
 
@@ -3460,12 +3562,24 @@ static void fill_fit_values( const std::shared_ptr<GammaInteractionCalc::Shieldi
           assert( ageUncert > 0.0 );
           row.ageUncertainty = ageUncert;
         }
-      }else
+      }else if( age_definer( initialdef ) == nuc )
       {
         assert( (max(row.age, initialdef.age) < 1.0E-6)
                || (fabs(row.age - initialdef.age) < 1.0E-5*max(row.age,initialdef.age)) );
       }
-        
+
+      // A fitted age the peaks can't distinguish from older ages (or that ran into the bound set
+      //  from where they stop distinguishing ages) is only a lower limit.
+      row.ageLowerLimit.reset();
+      const GammaInteractionCalc::ShieldingSourceChi2Fcn::AgeFitInfo * const age_info
+                                                        = chi2Fcn->ageFitInfo( age_definer(initialdef) );
+      if( age_info && age_info->constraint )
+      {
+        const AgeSensitivity::AgeConstraint &constraint = *age_info->constraint;
+        const bool at_data_bound = (age_info->max_age_from_data && (age >= 0.99*age_info->max_age));
+        if( at_data_bound || constraint.is_lower_limit( age ) )
+          row.ageLowerLimit = constraint.effective_max_age ? std::min( age, *constraint.effective_max_age ) : age;
+      }//if( age is fit )
     }//for( int ison = 0; ison < niso; ++ison )
   }// End set fit source info
     
@@ -4093,7 +4207,8 @@ namespace
         aug_input.foreground_peaks.push_back( flagged );
 
         // A synthetic (not fitted) peak stays synthetic, so it is not taken as a constituent of the
-        //  random sums - which would change the used peaks' sum-in counts from the fit's.
+        //  random sums - which would change the used peaks' sum-in counts from the fit's.  (This
+        //  model is only evaluated, never fit, so a synthetic peak may be flagged.)
         if( std::find( begin(aug_input.synthetic_peaks), end(aug_input.synthetic_peaks), peak )
             != end(aug_input.synthetic_peaks) )
           aug_input.synthetic_peaks.push_back( flagged );
@@ -5746,6 +5861,20 @@ void fit_model( const std::string wtsession,
 
   assert( results );
 
+#if( PERFORM_DEVELOPER_CHECKS )
+  // Synthetic peaks stand in for peaks that werent actually observed, so they must not be fit to.
+  {
+    const ShieldingSourceChi2Fcn::ShieldSourceInput &input = chi2Fcn->createInput();
+    const vector<bool> &used = chi2Fcn->inputPeakUsed();
+    for( size_t i = 0; i < input.foreground_peaks.size(); ++i )
+    {
+      const bool synthetic = (std::find( begin(input.synthetic_peaks), end(input.synthetic_peaks),
+                                         input.foreground_peaks[i] ) != end(input.synthetic_peaks));
+      assert( !synthetic || (i >= used.size()) || !used[i] );
+    }
+  }
+#endif
+
   results->successful = ShieldingSourceFitCalc::ModelFitResults::FitStatus::InvalidOther;
   results->distance = chi2Fcn->distance();
   results->geometry = chi2Fcn->geometry();
@@ -6470,6 +6599,172 @@ void fit_model( const std::string wtsession,
   }//if( finished_fcn )
 }//void fit_model(...)
 
+
+
+
+const SandiaDecay::Nuclide *age_definer( const SourceFitDef &src )
+{
+  return src.ageDefiningNuc ? src.ageDefiningNuc : src.nuclide;
+}
+
+
+AgeSensitivity::AgeConstraint shared_age_constraint( const SandiaDecay::Nuclide *definer,
+                                                     const std::vector<SourceFitDef> &sources,
+                                                     const std::vector<const PeakDef *> &peaks,
+                                                     const double cluster_sigma,
+                                                     const double max_age )
+{
+  vector<AgeSensitivity::GroupMember> members;
+  double gate_lo = std::numeric_limits<double>::infinity();
+
+  for( const SourceFitDef &src : sources )
+  {
+    if( !src.nuclide || !definer || (age_definer(src) != definer) )
+      continue;
+
+    AgeSensitivity::GroupMember member;
+    member.nuclide = src.nuclide;
+    // Only a point source of fixed activity has its activity known independent of the peaks
+    member.activity_profiled = (src.fitActivity || (src.sourceType != ModelSourceType::Point));
+
+    for( const PeakDef *peak : peaks )
+    {
+      if( !peak || !peak->useForShieldingSourceFit() || (peak->parentNuclide() != src.nuclide) )
+        continue;
+
+      AgeSensitivity::PeakInput input;
+      try
+      {
+        input.energy = peak->gammaParticleEnergy();
+      }catch( std::exception & )
+      {
+        input.energy = peak->mean();
+      }
+
+      // Same windows `ShieldingSourceChi2Fcn::observedPeakEnergyWidths(...)` uses
+      const double sigma = peak->gausPeak() ? peak->sigma() : 0.25*peak->roiWidth();
+      input.half_width = (cluster_sigma > 0.0) ? cluster_sigma*sigma : 0.0;
+
+      const double area = peak->peakArea(), area_uncert = peak->peakAreaUncert();
+      input.weight = (area_uncert > 0.0) ? (area*area)/(area_uncert*area_uncert) : std::max( area, 0.0 );
+
+      const SandiaDecay::Transition * const trans = peak->nuclearTransition();
+      input.emitter = (trans && trans->parent) ? trans->parent : src.nuclide;
+      member.peaks.push_back( input );
+    }//for( const PeakDef *peak : peaks )
+
+    gate_lo = std::min( gate_lo, AgeSensitivity::gate_low_age( src.nuclide, src.age ) );
+    members.push_back( std::move(member) );
+  }//for( const SourceFitDef &src : sources )
+
+  const double gate_hi = (max_age > 0.0) ? max_age : std::numeric_limits<double>::infinity();
+
+  return AgeSensitivity::age_constraint( members, gate_lo, gate_hi );
+}//shared_age_constraint(...)
+
+
+std::vector<std::string> sanitize_age_fits( std::vector<SourceFitDef> &sources,
+                                            const std::vector<const PeakDef *> &peaks,
+                                            const double cluster_sigma )
+{
+  vector<string> notes;
+
+  // Nuclides whose spectrum doesn't change with age all use one fixed age, whatever was entered.  If one
+  //  defines the age of others (ex., from an older saved state), those keep the age, and fit flag, it had.
+  for( SourceFitDef &src : sources )
+  {
+    if( !src.nuclide || !PeakDef::ageSetNotAllowed( src.nuclide ) )
+      continue;
+
+    const SandiaDecay::Nuclide * const old_definer = src.nuclide;
+    SourceFitDef *new_definer = nullptr;
+    for( SourceFitDef &other : sources )
+    {
+      if( (&other == &src) || (other.ageDefiningNuc != old_definer) )
+        continue;
+      if( !new_definer )
+      {
+        new_definer = &other;
+        other.ageDefiningNuc = nullptr;
+        other.age = src.age;
+        other.fitAge = src.fitAge;
+      }else
+      {
+        other.ageDefiningNuc = new_definer->nuclide;
+      }
+    }//for( SourceFitDef &other : sources )
+
+    src.age = AgeSensitivity::fixed_age( old_definer );
+    src.fitAge = false;
+    src.ageDefiningNuc = nullptr;
+  }//for( SourceFitDef &src : sources )
+
+  for( SourceFitDef &definer_src : sources )
+  {
+    if( !definer_src.nuclide || !definer_src.fitAge || (age_definer(definer_src) != definer_src.nuclide) )
+      continue;
+
+    const SandiaDecay::Nuclide * const old_definer = definer_src.nuclide;
+
+    // If the defining nuclide's age can't be set, hand the group's age to a member whose age can
+    if( PeakDef::ageFitNotAllowed( old_definer ) )
+    {
+      SourceFitDef *new_definer = nullptr;
+      for( SourceFitDef &src : sources )
+      {
+        if( !new_definer && src.nuclide && (src.ageDefiningNuc == old_definer)
+           && !PeakDef::ageFitNotAllowed( src.nuclide ) )
+          new_definer = &src;
+      }
+
+      if( new_definer )
+      {
+        const SandiaDecay::Nuclide * const new_nuc = new_definer->nuclide;
+        for( SourceFitDef &src : sources )
+        {
+          if( src.ageDefiningNuc == old_definer )
+            src.ageDefiningNuc = new_nuc;
+        }
+        new_definer->ageDefiningNuc = nullptr;
+        new_definer->fitAge = true;
+        new_definer->age = definer_src.age;
+        definer_src.ageDefiningNuc = new_nuc;
+        definer_src.fitAge = false;
+
+        notes.push_back( "The shared age of " + old_definer->symbol + " and " + new_nuc->symbol
+                         + " is fit using " + new_nuc->symbol + ", as the " + old_definer->symbol
+                         + " spectrum does not change with age." );
+      }//if( new_definer )
+    }//if( PeakDef::ageFitNotAllowed( old_definer ) )
+  }//for( SourceFitDef &definer_src : sources )
+
+  for( SourceFitDef &src : sources )
+  {
+    if( !src.nuclide || !src.fitAge || (age_definer(src) != src.nuclide) )
+      continue;
+
+    const AgeSensitivity::AgeConstraint constraint
+                      = shared_age_constraint( src.nuclide, sources, peaks, cluster_sigma, -1.0 );
+
+    if( constraint.no_sensitivity || constraint.structurally_degenerate )
+    {
+      src.fitAge = false;
+      if( constraint.no_sensitivity )
+        notes.push_back( "The age of " + src.nuclide->symbol + " was not fit: its spectrum does not"
+                         " change with age." );
+      else
+        notes.push_back( "The age of " + src.nuclide->symbol + " was not fit: the peaks used all"
+                         " change with age in the same way, so age can not be told apart from activity;"
+                         " a peak from a nuclide not in equilibrium with the others is needed." );
+    }else if( !constraint.constrainable )
+    {
+      notes.push_back( "The " + src.nuclide->symbol + " peaks whose intensity depends on age are not"
+                       " statistically significant enough to determine the age well." );
+    }
+  }//for( SourceFitDef &src : sources )
+
+  return notes;
+}//sanitize_age_fits(...)
 
 
 }//namespace ShieldingSourceFitCalc

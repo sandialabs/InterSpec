@@ -1676,6 +1676,11 @@ struct NuclideRelAct
   double age = -1.0;
   double age_uncertainty = -1.0;
   bool age_was_fit = false;
+
+  /** Set if the fitted age is only a lower limit: the peaks used can't distinguish it from older ages,
+   past about this age.  `age` stays the numeric fitted value; display like "60+ y" (see
+   `AgeSensitivity::lower_limit_age_str`). */
+  std::optional<double> age_lower_limit;
   
   double rel_activity = -1.0;
   double rel_activity_uncertainty = -1.0;

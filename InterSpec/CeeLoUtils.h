@@ -379,14 +379,39 @@ namespace CeeLoUtils
    */
   unsigned monteCarloThreadCount();
 
-  /** Widens a Monte Carlo run's energy range (`opts.e_min_keV`, `e_max_keV`) to cover the energies of
-   the calibration points it is for: CeeLo's default range starts at 35 keV, and an energy outside the
-   range is answered with the end node's residual (the ray-traced attenuation stays exact).  Down to
-   0.9 of the lowest energy, but not below 20 keV (little of what is emitted lower gets through an
-   endcap and dead layer to be simulated), and up to 1.05 of the highest.  Never narrows the range;
-   non-positive energies are ignored.
+  /** The energy range (keV, {low, high}) a detector Monte Carlo is generated over, so the response
+   is modeled - not clamped - wherever it is likely to be asked:
+   - low:  min(20 keV, 0.9 x the lowest calibration energy), but not below 10 keV;
+   - high: max(3 MeV, 1.25 x the highest calibration energy, 1.1 x `spectrum_max_keV`), but not
+           above 10 MeV.
+   The bounds are those of the attenuation tables a response stores (ceelo::MuTable::sample).
+   Non-positive and non-finite energies are ignored; a `spectrum_max_keV` <= 0 means no spectrum.
    */
-  void coverEnergiesInMonteCarlo( ceelo::GenerationOptions &opts, const std::vector<double> &energies_keV );
+  std::pair<double,double> monteCarloEnergyRange( const std::vector<double> &point_energies_keV,
+                                                  const double spectrum_max_keV );
+
+  /** Above this energy (keV) a Monte Carlo is coarse: only the on-axis energy backbone runs, at
+   about 3 energies per e-fold and 1% per node, and the angular and near-field shapes are held
+   from the highest shape energy at or below it (no precision measurement is expected up there).
+   */
+  constexpr double sm_monteCarloCoarseAboveKeV = 3000.0;
+
+  /** Sets `opts` to generate over [e_min_keV, e_max_keV], keeping - whatever the range - the
+   energy density the generator's default 35-3000 keV grids have (rather than spreading their
+   fixed counts thinner):
+   - the energy backbone at 8.76 energies per e-fold, up to #sm_monteCarloCoarseAboveKeV, and
+     3 per e-fold (at 1% precision) above it; plus seven points from 0.3 to 5% above each crystal
+     K-edge, where eta can change fast (e.g., behind a dead layer of the crystal's own material);
+   - angular / near-field shape energies 1.744x apart up to #sm_monteCarloCoarseAboveKeV, plus one
+     just above each crystal K-edge;
+   - the total-efficiency curve's knots at their default spacing;
+   - no Monte Carlo where under 1e-3 of the photons reach the crystal (the response holds there),
+     the shape interpolation guarded at K-edges and where the kernel misses the physics, and
+     tight edge flanks on the stored attenuation tables.
+   Call it after the precision settings.  Throws on an invalid range.
+   */
+  void setMonteCarloEnergyGrid( ceelo::GenerationOptions &opts, const ceelo::GeometryDescriptor &gd,
+                                const double e_min_keV, const double e_max_keV );
 
   /** The detector face (endcap front) in the crystal-face frame, (0, 0, -endcap_front_offset_cm):
    the point InterSpec's distances are measured to, and the point a source-side ray aims at.
@@ -649,10 +674,13 @@ namespace CeeLoUtils
 
    Sampling reproduces `intrinsicEfficiencyEval`'s CeeLo branch exactly - on
    axis, at the response's own far field, divided by the same disk solid angle -
-   so the curve and the CeeLo dispatch cannot disagree.  Points are log-spaced
-   over the response's validated energy range, plus a pair either side of each
-   crystal K-edge so the interpolated curve never bridges one.  The per-point MC
-   sigma is carried into `EnergyEffPoint::efficiencyUncert`.
+   so the curve and the CeeLo dispatch cannot disagree.  Points span the response's validated
+   energy range: a log grid of @p num_points per 35 - 3000 keV, a pair 1e-4 either side of every
+   material's K and L absorption edges so the interpolated curve never bridges one, and, where
+   the curve through those misses the response by more than 0.2%, midpoints until it does not
+   (at most 600 points).  The grid's and the edge points' MC sigma is carried into
+   `EnergyEffPoint::efficiencyUncert` (the grid's thinned, should they exceed
+   DetectorEfficiencyUncert::sm_maxCovarianceNodes).
 
    The detector diameter and setback (the active crystal face's - #activeFaceRadius,
    #activeFaceSetback), geometry type and
@@ -798,8 +826,8 @@ namespace CeeLoUtils
     - TODO: its curve carries the response's total sigma, so `statesOwnEfficiencyUncert()` is
       true on it even when the original DRF states none - classify on the original.
 
-   Interpolation between the sampled points makes it an approximation to the response of
-   order a percent - the same grid, K-edge flanking and per-point Monte-Carlo sigma that
+   Interpolation between the sampled points makes it an approximation to the response, to
+   0.2% - the same adaptive sampling, edge flanking and per-point Monte-Carlo sigma that
    #setLegacyEfficiencyFromResponse uses.  Throws nothing: any failure to sample returns
    @p drf unchanged, since every caller's fallback is simply the slower exact path.
    */

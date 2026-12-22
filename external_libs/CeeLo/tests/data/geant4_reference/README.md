@@ -25,7 +25,8 @@ so those are covered by the same pin as configs 1-12 and 25/26 —
 
 Scored at **0.75 keV** on both sides instead, and stamped as such in their own
 headers: `hpge_gem35_bullet_fe05cm_2cm_multi.csv` and
-`hpge_gem35_bullet_fe05cm_10cm_multi.csv` (configs 27/28).
+`hpge_gem35_bullet_fe05cm_10cm_multi.csv` (configs 27/28), and
+`hpge_planar_pb2cm_pinhole_10cm_multi.csv` (config 29, GEANT4 11.5.0).
 
 The harness now takes `--fep-window <keV>`; its default follows
 `ceelo::kDefaultFepWindowKeV` (0.75), so **regenerating any 1.5 keV reference
@@ -98,6 +99,7 @@ CSV headers.
 | `nai_3x3_ss304box_cellulose_15cm_multi.csv` | 3"×3" NaI, bare | SS304 box + cellulose, 15 cm | 12 |
 | `hpge_gem35_coax_sharp_5cm_multi.csv` | GEM35-70 HPGe coax, sharp front edge | point, on-axis 5 cm | 25 |
 | `hpge_gem35_coax_bullet_5cm_multi.csv` | GEM35-70 HPGe coax, bulletized edge + round-tipped bore | point, on-axis 5 cm | 26 |
+| `hpge_planar_pb2cm_pinhole_10cm_multi.csv` | BE3825-size planar HPGe, 2 cm Pb aperture plate (0.73 cm-radius hole) | point, on-axis 10 cm | 29 |
 | `cascade_summing_multi.csv` | 3"×3" NaI | Al cylinder, full-decay ion source | cascade-summing gate |
 
 Configs 25 and 26 are a **matched pair**: the same crystal with a sharp and a

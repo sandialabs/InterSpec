@@ -5238,8 +5238,8 @@ BOOST_AUTO_TEST_CASE( envelope_transfer_from_mc )
       // NearFieldUnmodeled is kept on purpose: it means "no near-field table, sigma
       //  inflated", not "refused", and that flagged region is exactly where
       //  near_unmodeled and transfer_near_contact apply - i.e. the thing being
-      //  measured.  NeedsMc and OutOfRangeClamped are still dropped: those are the
-      //  response declining to promise anything.
+      //  measured.  NeedsMc, OutOfRangeClamped and GroundingExtrapolated are still dropped:
+      //  those are the response declining to promise anything.
       if( (t.value <= 0.0)
           || ((t.flag != ceelo::ResponseFlag::Ok)
               && (t.flag != ceelo::ResponseFlag::NearFieldUnmodeled)) )

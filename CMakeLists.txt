@@ -349,7 +349,11 @@ else( InterSpec_FETCH_DEPENDENCIES )
   #  Releases are built and tested against 4.15; 4.12.2 is the oldest that compiles (see the
   #  `WT_VERSION` guards, and the static_assert in InterSpecApp.cpp; 4.12.0/4.12.1 can't connect a
   #  lambda of more than three arguments to a signal, WT-9864).
+  # wt-config.cmake sets Boost_USE_STATIC_LIBS OFF (for its own Boost lookup); keep ours, so the
+  #  later SpecUtils find_package(Boost) still accepts the prefix's static libraries.
+  set( _interspec_boost_static ${Boost_USE_STATIC_LIBS} )
   find_package( wt CONFIG REQUIRED )
+  set( Boost_USE_STATIC_LIBS ${_interspec_boost_static} )
   if( wt_VERSION VERSION_LESS 4.12.2 )
     message( FATAL_ERROR "InterSpec requires Wt 4.12.2 or newer (found ${wt_VERSION}); 4.15 is recommended." )
   elseif( wt_VERSION VERSION_LESS 4.15 )
@@ -585,9 +589,11 @@ set(sources
     src/RefLineDynamic.cpp
     src/AnalystChecks.cpp
     src/SumPeakUtils.cpp
+    src/NuclideAgeSensitivity.cpp
     src/BatchPeak.cpp
     src/BatchActivity.cpp
     src/BatchInfoLog.cpp
+    src/BatchCascadeFactors.cpp
     src/BatchSampleSelect.cpp
     src/js_inline/SpectrumChart.js
     src/js_inline/InterSpec.js
@@ -765,9 +771,11 @@ set(headers
     InterSpec/RefLineDynamic.h
     InterSpec/AnalystChecks.h
     InterSpec/SumPeakUtils.h
+    InterSpec/NuclideAgeSensitivity.h
     InterSpec/BatchPeak.h
     InterSpec/BatchActivity.h
     InterSpec/BatchInfoLog.h
+    InterSpec/BatchCascadeFactors.h
     InterSpec/BatchSampleSelect.h
 )
 

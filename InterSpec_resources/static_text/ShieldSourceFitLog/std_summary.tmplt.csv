@@ -27,7 +27,7 @@ Warnings:
 %}, {{ src.Activity_pCi }}, {% if src.ActivityIsFit %}{{ src.ActivityUncert_pCi }}{% endif 
 %}, {{ src.Activity_bq }}, {% if src.ActivityIsFit %}{{ src.ActivityUncert_bq }}{% endif 
 %}, {{ src.Activity_MBq }}, {% if src.ActivityIsFit %}{{ src.ActivityUncert_MBq }}{% endif 
-%}, {{ src.Age }}, {% if src.AgeIsFit %}{{ src.AgeUncert }}{% endif %}
+%}, {% if src.AgeIsLowerLimit %}{{ src.AgeDisplay }}{% else %}{{ src.Age }}{% endif %}, {% if src.AgeIsFit and not src.AgeIsLowerLimit %}{{ src.AgeUncert }}{% endif %}
 ## endfor
 ## endif
 ## endfor

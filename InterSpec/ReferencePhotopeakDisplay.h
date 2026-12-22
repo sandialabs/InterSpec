@@ -110,6 +110,10 @@ public:
     static const int RandomSumMode;
 
     float energy, branchRatio;
+    
+    /** True for a reaction gamma the data gives no yield for; `branchRatio` is then zero. */
+    bool branchRatioUnknown = false;
+    
     int decayMode;
     SandiaDecay::ProductType particle;
     const SandiaDecay::Nuclide *responsibleNuc;

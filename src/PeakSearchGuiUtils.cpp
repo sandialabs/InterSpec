@@ -1423,14 +1423,21 @@ public:
     
     char buffer[256] = { '\0' };
     
+    // If the data has no yield for the line(s) at this energy, no intensity is given
+    bool yield_known = false;
     double intensity = 0.0;
     for( const auto &g : rctn->gammas )
-      if( fabs(g.energy - energy) < 0.1 )
+    {
+      if( (fabs(g.energy - energy) < 0.1) && g.yield_known() )
+      {
+        yield_known = true;
         intensity += g.abundance;
+      }
+    }
     
     snprintf( buffer, sizeof(buffer), "%s %.1f keV%s", rctn->name().c_str(), energy, gamtype );
     
-    return buffer + intensityTxt( intensity );
+    return buffer + (yield_known ? intensityTxt( intensity ) : std::string());
   }//std::string reactionDesc(...)
   
   

@@ -213,6 +213,20 @@ struct AttenuatorConfig {
                              ///< Used for collimators that extend past the crystal.
 };
 
+/// A flat plate with a coaxial circular hole, standing in front of the detector
+/// (a pinhole / aperture collimator, as used for enrichment-meter measurements).
+/// Unlike AttenuatorConfig it is not stacked onto the shells: it is a
+/// free-standing annulus  hole_radius <= rho <= outer_radius,  z_start <= z <= z_end,
+/// that must lie wholly in front of every shell (GeometryDescriptor::problems()
+/// checks this).  Cylindrical crystals only.
+struct AperturePlateConfig {
+    const Material* material;  ///< Plate material
+    double hole_radius;        ///< Radius of the open hole (cm); 0 = a solid disk
+    double outer_radius;       ///< Outer radius of the plate (cm)
+    double z_start;            ///< Front face (cm, crystal frame; negative)
+    double z_end;              ///< Back face (cm); <= the front of the shells
+};
+
 /// Margin (cm) by which a particle's reach must fall short of
 /// Geometry::safety_distance() before a caller that knows the region the
 /// particle is in skips the ray trace that would re-derive it.  Ten times the
@@ -285,6 +299,11 @@ public:
     void add_collimator(const Material* material, double side_thickness,
                         double z_start, double z_end);
 
+    /// Add a free-standing plate with a coaxial hole in front of the detector;
+    /// see AperturePlateConfig.  Cylindrical crystals only.
+    void add_aperture_plate(const Material* material, double hole_radius,
+                            double outer_radius, double z_start, double z_end);
+
     /// Trace a ray through the complete geometry (attenuators + dead layer + crystal).
     /// Returns a list of path segments from the ray origin, ordered by distance.
     /// Each segment identifies the material and whether it's scoring (active crystal).
@@ -328,7 +347,8 @@ public:
                                  const Eigen::Vector3d& direction) const;
 
     /// Bounding radius of the outermost shell, for cone sampling.
-    /// Cylinder: outer radius including all attenuators. Box: half-diagonal.
+    /// Cylinder: outer radius including all attenuators (and any aperture plate
+    /// wider than them). Box: half-diagonal.
     ///
     /// NOTE this deliberately adds the side dead layer even though the dead
     /// layer is internal (see set_dead_layer). That makes the value a slight
@@ -339,7 +359,7 @@ public:
 
     /// Get the full axial extent [z_min, z_max] of the outermost shell, as a
     /// bound: it encloses the shells exactly as trace_ray() stacks them (each
-    /// front on the previous shell's), and the front dead layer.
+    /// front on the previous shell's), the front dead layer, and any aperture plates.
     std::pair<double, double> outer_z_extent() const;
 
     // Accessors
@@ -355,6 +375,7 @@ public:
     const std::optional<BoreHoleConfig>& bore_hole() const { return bore_hole_; }
     const std::optional<DeadLayerConfig>& dead_layer() const { return dead_layer_; }
     const std::vector<AttenuatorConfig>& attenuators() const { return attenuators_; }
+    const std::vector<AperturePlateConfig>& aperture_plates() const { return aperture_plates_; }
 
     // Detector dimensions, as CRYSTAL DIMENSION CONVENTION defines them.
     double detector_radius() const; ///< Only for cylindrical
@@ -380,6 +401,7 @@ private:
     std::optional<BoreHoleConfig> bore_hole_;
     std::optional<DeadLayerConfig> dead_layer_;
     std::vector<AttenuatorConfig> attenuators_;
+    std::vector<AperturePlateConfig> aperture_plates_;
 
     // Internal helpers for building the path segments
     void trace_cylinder_geometry(const Eigen::Vector3d& origin,

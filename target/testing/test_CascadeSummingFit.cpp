@@ -1974,6 +1974,113 @@ BOOST_AUTO_TEST_CASE( LineCascadeFieldVsDirectDense )
 }//BOOST_AUTO_TEST_CASE( LineCascadeFieldVsDirectDense )
 
 
+/** The other two quantities the line path reads off the cascade field, against evaluating them at
+ every chord node, in the same dense sources: the pure cascade sums into a window with no line in it
+ (DistributedSrcCalcT::m_cascadePureSumTol), and the total over full-energy efficiency of the
+ calculation log (PeakDetail::cascadeTotalToPeak).  Both follow the source's own attenuation with
+ depth, as the summing deficit does.
+
+ The ratio is compared in iron only.  It is weighted by the peak counts, which leave the source along
+ each ray, but its full-energy efficiency is the straight line's to the detector; at the side of a
+ uranium source that is some 2 cm more uranium, so the ratio itself - evaluated directly too - runs
+ away (1E5 at 276 keV), and there is nothing to agree with. */
+BOOST_AUTO_TEST_CASE( LinePureSumsAndTotalVsDirectDense )
+{
+  using namespace GammaInteractionCalc;
+  set_data_dir();
+
+  struct Hold
+  {
+    const bool legs = sm_cascade_response_legs_front;
+    const bool scatter = ShieldingSourceChi2Fcn::sm_cascade_single_scatter;
+    const bool direct = sm_cascade_direct_eval;
+    Hold()
+    {
+      sm_cascade_response_legs_front = false;
+      ShieldingSourceChi2Fcn::sm_cascade_single_scatter = false;
+    }
+    ~Hold()
+    {
+      sm_cascade_response_legs_front = legs;
+      ShieldingSourceChi2Fcn::sm_cascade_single_scatter = scatter;
+      sm_cascade_direct_eval = direct;
+    }
+  } hold;
+
+  struct Result { double pure_sum_rate = 0.0; map<double,double> total_to_peak; };
+  const auto evaluate = [&]( const ShieldingSourceChi2Fcn::ShieldSourceInput &input, const bool direct ) -> Result
+  {
+    pair<shared_ptr<ShieldingSourceChi2Fcn>, ShieldingSourceFitCalc::FitParameters> fcn_pars
+                                                     = ShieldingSourceChi2Fcn::create( input );
+    const vector<double> params = fcn_pars.second.values();
+    const vector<double> errors( params.size(), 0.0 );
+    ShieldingSourceChi2Fcn::NucMixtureCache cache;
+    const ScopedVolumetricIntegratorOverride force( VolumetricIntegrator::Line );
+    sm_cascade_direct_eval = direct;
+    Result answer;
+    const vector<ShieldingSourceChi2Fcn::CascadeSumWindowRate> rates = fcn_pars.first->cascadeSumWindowRates( params );
+    vector<PeakDetail> details;
+    fcn_pars.first->energy_chi_contributions( params, errors, cache, &details );
+    sm_cascade_direct_eval = false;
+    for( const ShieldingSourceChi2Fcn::CascadeSumWindowRate &rate : rates )
+      answer.pure_sum_rate += rate.rate;
+    for( const PeakDetail &detail : details )
+      answer.total_to_peak[detail.decayParticleEnergy] = detail.cascadeTotalToPeak;
+    return answer;
+  };
+
+  // The windows: 81.0 + 356.0 keV, and 31.0 (Cs K x-ray) + 356.0 keV, of Ba133; and one at an energy
+  //  a fraction of a mm of lead stops (114.5 keV).
+  struct Case { const char *id; const char *mat; double sum_energy; bool check_total; };
+  const Case cases[] = { { "ba133_cyl_5", "Fe", 437.0, true }, { "ba133_cyl_5", "U", 437.0, false },
+                         { "ba133_cyl_5", "Fe", 387.0, true }, { "ba133_disk_1", "U", 437.0, false },
+                         { "ba133_cyl_5", "Pb", 114.53, false } };
+  double worst_sum = 0.0, worst_total = 0.0;
+  for( const Case &cs : cases )
+  {
+    const vector<TruthScene> scenes = truth_scenes();
+    const TruthScene *base = nullptr;
+    for( const TruthScene &s : scenes )
+      if( string( s.id ) == cs.id )
+        base = &s;
+    BOOST_REQUIRE_MESSAGE( base, "no truth scene " << cs.id );
+    TruthScene sc = *base;
+    sc.src_mat = cs.mat;
+
+    ShieldingSourceChi2Fcn::ShieldSourceInput input = build_scene_input( sc, true );
+    input.cascade_sum_windows.push_back( { cs.sum_energy, 1.5 } );
+    const Result field = evaluate( input, false );
+    const Result direct = evaluate( input, true );
+
+    BOOST_REQUIRE_GT( direct.pure_sum_rate, 0.0 );
+    BOOST_REQUIRE_GT( field.pure_sum_rate, 0.0 );
+    const double rel_sum = 100.0*(field.pure_sum_rate/direct.pure_sum_rate - 1.0);
+    worst_sum = std::max( worst_sum, std::fabs( rel_sum ) );
+    BOOST_TEST_MESSAGE( "    " << cs.id << " in " << cs.mat << ": sums at " << cs.sum_energy << " keV: field "
+                        << field.pure_sum_rate << ", direct " << direct.pure_sum_rate << "  (" << rel_sum << "%)" );
+
+    BOOST_REQUIRE( !direct.total_to_peak.empty() );
+    BOOST_REQUIRE_EQUAL( direct.total_to_peak.size(), field.total_to_peak.size() );
+    for( const pair<const double,double> &line : direct.total_to_peak )
+    {
+      if( !cs.check_total )
+        break;
+      const double got = field.total_to_peak.at( line.first );
+      BOOST_REQUIRE_MESSAGE( line.second >= 1.0, cs.id << " in " << cs.mat << " @ " << line.first
+                             << " keV: total over full-energy efficiency " << line.second << " is under 1" );
+      const double rel = 100.0*(got/line.second - 1.0);
+      worst_total = std::max( worst_total, std::fabs( rel ) );
+      BOOST_TEST_MESSAGE( "    " << cs.id << " in " << cs.mat << " @ " << line.first << " keV: total/peak field "
+                          << got << ", direct " << line.second << "  (" << rel << "%)" );
+    }
+  }//for( cases )
+
+  BOOST_TEST_MESSAGE( "  worst |field/direct - 1|: pure sums " << worst_sum << "%, total/peak " << worst_total << "%" );
+  BOOST_CHECK_MESSAGE( worst_sum < 5.0, "pure cascade sums are off the direct evaluation by " << worst_sum << "%" );
+  BOOST_CHECK_MESSAGE( worst_total < 5.0, "total/peak is off the direct evaluation by " << worst_total << "%" );
+}//BOOST_AUTO_TEST_CASE( LinePureSumsAndTotalVsDirectDense )
+
+
 /** Fits `input` with the cascade memos on and off, and requires the same values AND uncertainties,
  to `rel_tol`. */
 void check_cascade_memo_invariance( const GammaInteractionCalc::ShieldingSourceChi2Fcn::ShieldSourceInput &input,

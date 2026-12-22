@@ -101,6 +101,7 @@
 #include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/BersteinPolynomial.hpp"
 #include "InterSpec/DetectorPeakResponse.h"
+#include "InterSpec/NuclideAgeSensitivity.h"
 
 
 #include "Eigen/Dense"
@@ -151,6 +152,87 @@ namespace
 // ============================================================================
 
 using namespace RelActCalcAutoImp;
+
+
+/** The ROIs as energy ranges, for `AgeSensitivity` functions. */
+std::vector<std::pair<double,double>> roi_energy_ranges( const std::vector<RelActCalcAuto::RoiRange> &rois )
+{
+  std::vector<std::pair<double,double>> ranges;
+  for( const RelActCalcAuto::RoiRange &roi : rois )
+    ranges.emplace_back( roi.lower_energy, roi.upper_energy );
+  return ranges;
+}//roi_energy_ranges(...)
+
+
+/** The nuclides of `curve` that share the age of `controlling_nuc` (itself, or its element when
+ `nucs_of_el_same_age`). */
+std::vector<const SandiaDecay::Nuclide *> shared_age_nuclides( const RelActCalcAuto::RelEffCurveInput &curve,
+                                                              const SandiaDecay::Nuclide * const controlling_nuc )
+{
+  std::vector<const SandiaDecay::Nuclide *> answer{ controlling_nuc };
+  if( !curve.nucs_of_el_same_age )
+    return answer;
+
+  for( const RelActCalcAuto::NucInputInfo &other : curve.nuclides )
+  {
+    const SandiaDecay::Nuclide * const other_nuc = RelActCalcAuto::nuclide( other.source );
+    if( other_nuc && (other_nuc != controlling_nuc) && (other_nuc->atomicNumber == controlling_nuc->atomicNumber) )
+      answer.push_back( other_nuc );
+  }
+  return answer;
+}//shared_age_nuclides(...)
+
+
+/** The upper bound of a fitted age, when the user hasn't set one.
+
+ Starts from a half-life based bound (the longest half-life of the nuclides sharing the age, so U-237
+ doesn't limit uranium), clamped to the range where humans may have done the separation; then, if the
+ lines inside the ROIs stop changing past some age, limits it to a bit past that age (keeping the
+ starting age inside the bound), since past there the fit can't tell ages apart.
+ */
+double default_fit_age_upper_bound( const RelActCalcAuto::RelEffCurveInput &curve,
+                                    const SandiaDecay::Nuclide * const controlling_nuc,
+                                    const double starting_age,
+                                    const std::vector<RelActCalcAuto::RoiRange> &rois,
+                                    bool * const limited_by_lines = nullptr )
+{
+  if( limited_by_lines )
+    *limited_by_lines = false;
+
+  const std::vector<const SandiaDecay::Nuclide *> nucs = shared_age_nuclides( curve, controlling_nuc );
+
+  double half_life = 0.0;
+  for( const SandiaDecay::Nuclide * const nuc : nucs )
+    half_life = std::max( half_life, nuc->halfLife );
+
+  double max_age = std::max( 5.0*starting_age, 15.0*half_life );
+  max_age = std::min( max_age, 120*PhysicalUnits::year );
+
+  // When all age-dependent members saturate inside the ROIs, the latest of them limits the bound
+  const std::vector<std::pair<double,double>> ranges = roi_energy_ranges( rois );
+  double saturation = 0.0;
+  for( const SandiaDecay::Nuclide * const nuc : nucs )
+  {
+    if( !AgeSensitivity::lines_depend_on_age( nuc, ranges ) )
+      continue;
+    const std::optional<double> sat = AgeSensitivity::saturation_age( nuc, &ranges );
+    if( !sat )
+      return max_age;
+    saturation = std::max( saturation, *sat );
+  }//for( const SandiaDecay::Nuclide * const nuc : nucs )
+
+  // Same factor as the Activity/Shielding fit uses; gives the optimizer room in the flat region
+  const double ns_saturation_bound_factor = 2.0;
+  const double lines_max_age = std::max( ns_saturation_bound_factor*saturation, 1.1*starting_age );
+  if( (saturation > 0.0) && (lines_max_age < max_age) )
+  {
+    max_age = lines_max_age;
+    if( limited_by_lines )
+      *limited_by_lines = true;
+  }
+
+  return max_age;
+}//default_fit_age_upper_bound(...)
 
 
 /** A stable, pointer-free identity for a source.  Database object addresses are process-local and
@@ -8255,30 +8337,7 @@ struct RelActAutoCostFcn
           
           if( fit_age )
           {
-            // TODO: maybe figure out a better method of setting upper age bound
-            
-            // If we are tying the ages of all nuclides in an element together, we dont want to
-            //  accidentally limit the max age based on the shortest nuclides half-life (think U-237 for
-            //  uranium).
-            double half_life = nuc_nuclide->halfLife;
-            if( rel_eff_curve.nucs_of_el_same_age )
-            {
-              for( size_t i = 0; i < rel_eff_curve.nuclides.size(); ++i )
-              {
-                const RelActCalcAuto::NucInputInfo &other_nuc = rel_eff_curve.nuclides[i];
-                const SandiaDecay::Nuclide * const other_nuc_nuclide = RelActCalcAuto::nuclide(other_nuc.source);
-
-                if( other_nuc_nuclide && (other_nuc_nuclide->atomicNumber == nuc_nuclide->atomicNumber) )
-                  half_life = std::max(half_life, other_nuc_nuclide->halfLife);
-              }
-            }//if( options.nucs_of_el_same_age )
-            
-            double max_age = std::max( 5.0*nuc.age, 15.0*half_life );
-            
-            // We'll clamp the upper age, to the range where humans may have done the seperation
-            // TODO: is there any problem with a nuclide >100 years, that isnt effectively infinite?
-            max_age = std::min( max_age, 120*PhysicalUnits::year );
-
+            double max_age = default_fit_age_upper_bound( rel_eff_curve, nuc_nuclide, nuc.age, options.rois );
             if( nuc.fit_age_max.has_value() )
               max_age = nuc.fit_age_max.value();
             
@@ -10939,7 +10998,9 @@ struct RelActAutoCostFcn
         }
       }//if( success )
 
-      // Same bound-active test the post-fit uses for `m_param_at_bound`.  A constrained
+      // The bound-active test the post-fit uses for `m_param_at_bound`, except that activity slots
+      // keep the looser 1e-3 tolerance here: a nuclide far below its initial estimate is worth a
+      // wider search, even though it is not reported as at its bound.  A constrained
       // element-total carrier is at a bound by construction; it is not evidence of a bad basin.
       bool relevant_bound_pathology = false;
       for( size_t i = 0; success && !relevant_bound_pathology && (i < parameters.size()); ++i )
@@ -12537,7 +12598,13 @@ struct RelActAutoCostFcn
         const double val = parameters[i];
         const std::optional<double> &lo = lower_bounds[i];
         const std::optional<double> &hi = upper_bounds[i];
-        constexpr double tol_frac = 1.0e-3;
+        // A nuclide's activity slot is (activity / initial estimate) + offset, with the offset as its
+        //  lower bound, so a relative tolerance on it would call a nuclide at under 1/1000 of its
+        //  (possibly poor) initial estimate "fit to zero", though it is well above zero (e.g., U-235
+        //  in depleted uranium).  Ceres clamps onto a bound exactly, so only a much tighter tolerance
+        //  is used for these; small activities above zero are judged by `absent_source_par` instead.
+        const bool is_activity_slot = SpecUtils::starts_with( solution.m_parameter_names[i], "Act" );
+        const double tol_frac = is_activity_slot ? 1.0e-9 : 1.0e-3;
         bool at_bound = false;
         if( lo.has_value() && hi.has_value() && (*hi > *lo) )
         {
@@ -13545,7 +13612,8 @@ struct RelActAutoCostFcn
               solution.m_warnings.push_back( "Cascade summing correction: some lines of " + RelActCalcAuto::to_name( source )
                     + " come from a decay with no usable level scheme (its decay data could not be assembled into"
                     " a consistent one), so they use only the pairwise gamma coincidences listed with the decay"
-                    " data; this misses crossover summing-in and can misjudge summing-out close to the detector." );
+                    " data; these do not say which gammas exclude each other, so their summing-out, summing-in and"
+                    " sum peaks are less certain than usual, especially close to the detector." );
 
             for( size_t peak_index = 0; peak_index < sum_source.sum_peaks.size(); ++peak_index )
             {
@@ -14088,21 +14156,10 @@ struct RelActAutoCostFcn
     const RelActCalcAuto::NucInputInfo &control
         = input_src_info( controlling_nuc, rel_eff_index );
 
-    double bound_half_life = controlling_nuc->halfLife;
-    if( m_options.rel_eff_curves.at(rel_eff_index).nucs_of_el_same_age )
-    {
-      for( const NucInputGamma &other : m_nuclides.at(rel_eff_index) )
-      {
-        const SandiaDecay::Nuclide * const other_nuc = RelActCalcAuto::nuclide(other.source);
-        if( other_nuc && (other_nuc->atomicNumber == controlling_nuc->atomicNumber) )
-          bound_half_life = (std::max)(bound_half_life, other_nuc->halfLife);
-      }
-    }
-
     FittedAgeDerivativeDomain answer;
     answer.lower_bound = control.fit_age_min.value_or(0.0);
-    answer.upper_bound = (std::max)(5.0*control.age, 15.0*bound_half_life);
-    answer.upper_bound = (std::min)(answer.upper_bound, 120.0*PhysicalUnits::year);
+    answer.upper_bound = default_fit_age_upper_bound( m_options.rel_eff_curves.at(rel_eff_index),
+                                                      controlling_nuc, control.age, m_options.rois );
     if( control.fit_age_max )
       answer.upper_bound = *control.fit_age_max;
 
@@ -30000,7 +30057,20 @@ void RelActAutoSolution::compute_bound_limit_messages()
     //  of a nuclide judged not present is flagged only along with its activity.
     //  A summing or pile-up scale at its lower limit is an ordinary answer (far away; no pile-up), and what
     //  those corrections came to is reported with them.
-    if( SpecUtils::istarts_with(short_name, "MTot") || SpecUtils::istarts_with(short_name, "MFSum")
+    // An age that is only a lower limit, at its upper bound, is described as such elsewhere.
+    bool age_is_lower_limit = false;
+    if( SpecUtils::istarts_with(short_name, "Age") && (side > 0) )
+    {
+      const size_t open_pos = short_name.find( '(' ), close_pos = short_name.rfind( ')' );
+      const string nuc_name = ((open_pos != string::npos) && (close_pos != string::npos) && (close_pos > open_pos))
+                                ? short_name.substr( open_pos + 1, close_pos - open_pos - 1 ) : string();
+      for( const vector<NuclideRelAct> &curve_acts : m_rel_activities )
+        for( const NuclideRelAct &act : curve_acts )
+          age_is_lower_limit = (age_is_lower_limit || (act.age_lower_limit && (act.name() == nuc_name)));
+    }//if( an age at its upper limit )
+
+    if( age_is_lower_limit
+       || SpecUtils::istarts_with(short_name, "MTot") || SpecUtils::istarts_with(short_name, "MFSum")
        || (SpecUtils::istarts_with(short_name, "Age") && (side == 0))
        || ((side < 0) && m_cost_functor->lower_limit_is_ordinary( par )) )
       continue;
@@ -35721,6 +35791,210 @@ namespace
 }//namespace
 
 
+namespace
+{
+  /** The nuclide whose age slot controls the age of `nuc` in `curve`: the first nuclide of its element
+   when `nucs_of_el_same_age`, else itself. */
+  const SandiaDecay::Nuclide *age_controlling_nuclide( const RelEffCurveInput &curve,
+                                                       const SandiaDecay::Nuclide * const nuc )
+  {
+    if( !curve.nucs_of_el_same_age )
+      return nuc;
+    for( const NucInputInfo &other : curve.nuclides )
+    {
+      const SandiaDecay::Nuclide * const other_nuc = RelActCalcAuto::nuclide( other.source );
+      if( other_nuc && (other_nuc->atomicNumber == nuc->atomicNumber) )
+        return other_nuc;
+    }
+    return nuc;
+  }//age_controlling_nuclide(...)
+
+
+  /** Turns off fitting the age of groups (a nuclide, or its element when ages are shared) whose lines
+   inside the ROIs can't determine age: none of the nuclides' spectrum changes with age, or the
+   lines in the ROIs all change with age the same way (so age is degenerate with activity).
+   All-or-nothing per group, as `Options` requires an element to share its age settings.
+   Returns a warning for each group changed.
+   */
+  std::vector<std::string> disable_undeterminable_age_fits( Options &options )
+  {
+    std::vector<std::string> warnings;
+    const std::vector<std::pair<double,double>> ranges = roi_energy_ranges( options.rois );
+
+    for( RelEffCurveInput &curve : options.rel_eff_curves )
+    {
+      for( const NucInputInfo &nuc : curve.nuclides )
+      {
+        const SandiaDecay::Nuclide * const nuclide = RelActCalcAuto::nuclide( nuc.source );
+        if( !nuclide || !nuc.fit_age || (age_controlling_nuclide( curve, nuclide ) != nuclide) )
+          continue;
+
+        const std::vector<const SandiaDecay::Nuclide *> group = shared_age_nuclides( curve, nuclide );
+        bool any_ageable = false, any_informative = false;
+        for( const SandiaDecay::Nuclide * const member : group )
+        {
+          any_ageable = (any_ageable || AgeSensitivity::age_changes_spectrum( member ));
+          any_informative = (any_informative || AgeSensitivity::lines_depend_on_age( member, ranges ));
+        }
+
+        if( any_informative )
+          continue;
+
+        for( NucInputInfo &member : curve.nuclides )
+        {
+          const SandiaDecay::Nuclide * const member_nuc = RelActCalcAuto::nuclide( member.source );
+          if( member_nuc && (std::find( begin(group), end(group), member_nuc ) != end(group)) )
+          {
+            member.fit_age = false;
+            member.fit_age_min.reset();
+            member.fit_age_max.reset();
+          }
+        }//for( NucInputInfo &member : curve.nuclides )
+
+        const string name = curve.nucs_of_el_same_age ? (nuclide->symbol + " (and isotopes sharing its age)")
+                                                      : nuclide->symbol;
+        if( any_ageable )
+          warnings.push_back( "The age of " + name + " was not fit: its lines in the energy ranges used all"
+                              " change with age in the same way, so age can not be told apart from activity;"
+                              " include lines from a nuclide in the decay chain that is not in equilibrium with the others." );
+        else
+          warnings.push_back( "The age of " + name + " was not fit, as its spectrum does not change"
+                              " meaningfully with age." );
+      }//for( const NucInputInfo &nuc : curve.nuclides )
+    }//for( RelEffCurveInput &curve : options.rel_eff_curves )
+
+    return warnings;
+  }//disable_undeterminable_age_fits(...)
+
+
+  /** After a fit, for each fitted age: marks it as a lower limit (`NuclideRelAct::age_lower_limit`) if the
+   fit peaks can't tell it apart from older ages, or it ran into the bound set from where the lines stop
+   changing; otherwise warns if it is poorly determined.  Peak weights are from the data, not the fit
+   covariance (which the age uncertainty itself inflates).
+   */
+  void add_age_fit_results( RelActAutoSolution &sol )
+  {
+    const double window_nsigma = 1.5, window_fraction = 0.8664;  //fraction of a Gaussian within +-1.5 sigma
+
+    for( size_t curve_index = 0; (curve_index < sol.m_rel_activities.size())
+                                 && (curve_index < sol.m_options.rel_eff_curves.size()); ++curve_index )
+    {
+      const RelEffCurveInput &curve = sol.m_options.rel_eff_curves[curve_index];
+      const std::vector<PeakDef> &peaks = (curve_index < sol.m_fit_peaks_in_spectrums_cal_for_each_curve.size())
+                                            ? sol.m_fit_peaks_in_spectrums_cal_for_each_curve[curve_index]
+                                            : sol.m_fit_peaks_in_spectrums_cal;
+      std::vector<NuclideRelAct> &rel_acts = sol.m_rel_activities[curve_index];
+
+      for( const NucInputInfo &nuc : curve.nuclides )
+      {
+        const SandiaDecay::Nuclide * const nuclide = RelActCalcAuto::nuclide( nuc.source );
+        if( !nuclide || !nuc.fit_age || (age_controlling_nuclide( curve, nuclide ) != nuclide) )
+          continue;
+
+        const auto act_pos = std::find_if( begin(rel_acts), end(rel_acts), [&nuc]( const NuclideRelAct &act ){
+          return act.source == nuc.source;
+        } );
+        if( (act_pos == end(rel_acts)) || !act_pos->age_was_fit )
+          continue;
+        const double fitted_age = act_pos->age;
+
+        const std::vector<const SandiaDecay::Nuclide *> group = shared_age_nuclides( curve, nuclide );
+        std::vector<AgeSensitivity::GroupMember> members;
+        double gate_lo = std::numeric_limits<double>::infinity();
+        for( const SandiaDecay::Nuclide * const member_nuc : group )
+        {
+          AgeSensitivity::GroupMember member;
+          member.nuclide = member_nuc;
+          for( const PeakDef &peak : peaks )
+          {
+            if( peak.parentNuclide() != member_nuc )
+              continue;
+
+            AgeSensitivity::PeakInput input;
+            try
+            {
+              input.energy = peak.gammaParticleEnergy();
+            }catch( std::exception & )
+            {
+              input.energy = peak.mean();
+            }
+            input.half_width = 0.0;  //each fit peak is for a single line
+
+            double gross = peak.peakArea();
+            if( sol.m_spectrum && peak.gausPeak() )
+              gross += sol.m_spectrum->gamma_integral( peak.mean() - window_nsigma*peak.sigma(),
+                                                       peak.mean() + window_nsigma*peak.sigma() );
+            const double signal = window_fraction * std::max( peak.peakArea(), 0.0 );
+            input.weight = (signal * signal) / std::max( gross, 1.0 );
+
+            const SandiaDecay::Transition * const trans = peak.nuclearTransition();
+            input.emitter = (trans && trans->parent) ? trans->parent : member_nuc;
+            member.peaks.push_back( input );
+          }//for( const PeakDef &peak : peaks )
+
+          gate_lo = std::min( gate_lo, AgeSensitivity::gate_low_age( member_nuc, nuc.age ) );
+          members.push_back( std::move(member) );
+        }//for( const SandiaDecay::Nuclide * const member_nuc : group )
+
+        bool limited_by_lines = false;
+        const double max_age = nuc.fit_age_max ? *nuc.fit_age_max
+                               : default_fit_age_upper_bound( curve, nuclide, nuc.age, sol.m_options.rois, &limited_by_lines );
+        const AgeSensitivity::AgeConstraint constraint = AgeSensitivity::age_constraint( members, gate_lo, max_age );
+
+        const bool at_upper = (fitted_age >= 0.99*max_age);
+        const string name = (group.size() > 1) ? (nuclide->symbol + " (and isotopes sharing its age)") : nuclide->symbol;
+        const string fit_age_str = PhysicalUnits::printToBestTimeUnits( fitted_age, 2 );
+
+        if( (at_upper && limited_by_lines) || constraint.is_lower_limit( fitted_age ) )
+        {
+          const double lower_limit = constraint.effective_max_age ? std::min( fitted_age, *constraint.effective_max_age )
+                                                                  : fitted_age;
+          for( NuclideRelAct &act : rel_acts )
+          {
+            const SandiaDecay::Nuclide * const act_nuc = RelActCalcAuto::nuclide( act.source );
+            if( act_nuc && (std::find( begin(group), end(group), act_nuc ) != end(group)) )
+              act.age_lower_limit = lower_limit;
+          }
+
+          const string limit = AgeSensitivity::lower_limit_age_str( lower_limit, false );
+          sol.m_warnings.push_back( "The peaks used can't determine the " + name + " age past about " + limit
+                                    + "; the fitted " + fit_age_str + " only shows it is at least " + limit + " old." );
+          continue;
+        }//if( a lower limit )
+
+        const bool large_uncert = (act_pos->age_uncertainty > fitted_age);
+        if( !large_uncert && !at_upper )
+          continue;
+
+        // The covariance (which includes the relative efficiency curve absorbing line ratios) decides
+        //  the age is poorly determined; the peaks alone give the reason.
+        string reason = "the relative efficiency curve can absorb the changes in line ratios";
+        if( constraint.best_sigma_ln_age > 1.0 )
+          reason = "the peaks whose intensity depends on age are not statistically significant enough";
+        else if( constraint.sigma_ln_age_at( std::max( fitted_age, 1.0 ) ) > 1.0 )
+          reason = "the line ratios have mostly stopped changing by the fitted age";
+
+        string lines;
+        for( size_t i = 0; (i < constraint.informative_peaks.size()) && (i < 4); ++i )
+        {
+          const pair<size_t,size_t> &mp = constraint.informative_peaks[i];
+          const AgeSensitivity::PeakInput &input = members[mp.first].peaks[mp.second];
+          char buffer[64];
+          snprintf( buffer, sizeof(buffer), "%s%.1f keV (%.1f sigma)", (lines.empty() ? "" : ", "),
+                    input.energy, std::sqrt( std::max( input.weight, 0.0 ) ) );
+          lines += buffer;
+        }
+
+        sol.m_warnings.push_back( "The fitted " + name + " age (" + fit_age_str + ") is not well determined"
+                                  + string(at_upper ? ", and is at the limit of the allowed range" : "")
+                                  + ": " + reason
+                                  + (lines.empty() ? string(".") : ("; the most age-sensitive lines used are " + lines + ".")) );
+      }//for( const NucInputInfo &nuc : curve.nuclides )
+    }//for( loop over curves )
+  }//add_age_fit_results(...)
+}//namespace
+
+
 /** Solves the problem for the options as given: `solve(...)`, but for `Options::option_rules`.
 
  @param option_rule_probe If non-null, and one of the options' rules holds for the initial estimate of the
@@ -35751,7 +36025,17 @@ static RelActAutoSolution solve_given_options( const Options &input_options,
 
   // Plain-language messages about parameters that ended at a limit, built once on the solution that is
   //  returned (not on the intermediate solves the rescues and comparisons make along the way).
-  const auto add_bound_limit_messages = []( RelActAutoSolution &sol ){
+  vector<string> age_fit_warnings;
+  const auto add_bound_limit_messages = [&age_fit_warnings]( RelActAutoSolution &sol ){
+    sol.m_warnings.insert( end(sol.m_warnings), begin(age_fit_warnings), end(age_fit_warnings) );
+    try
+    {
+      add_age_fit_results( sol );
+    }catch( std::exception &e )
+    {
+      sol.m_warnings.push_back( "Failed to check how well the fit ages are determined ('" + string(e.what()) + "')." );
+    }
+
     try
     {
       sol.compute_bound_limit_messages();
@@ -35769,6 +36053,9 @@ static RelActAutoSolution solve_given_options( const Options &input_options,
   if( !peak_fit_prefs )
     peak_fit_prefs = drf_prefs;
   options.apply_peak_fit_prefs( peak_fit_prefs.get(), drf_prefs.get() );
+
+  // Don't fit ages that the lines inside the ROIs can't determine
+  age_fit_warnings = disable_undeterminable_age_fits( options );
 
   // Build the profile row up front when this solve could possibly profile, so the winning frame can
   // host its conditional optimizations in place; see `solve_may_profile`.

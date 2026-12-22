@@ -56,6 +56,7 @@
 #include "InterSpec/NativeFloatSpinBox.h"
 #include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/RelActAutoGuiNuclide.h"
+#include "InterSpec/NuclideAgeSensitivity.h"
 #include "InterSpec/IsotopeNameFilterModel.h"
 #include "InterSpec/PhysicalUnitsLocalized.h"
 #include "InterSpec/ReferencePhotopeakDisplay.h"
@@ -1081,6 +1082,7 @@ void RelActAutoGuiNuclide::handleIsotopeChange()
     }//if( IsInf(nuc->halfLife) )
 
     bool fit_age = false;
+    const bool age_is_settable = !PeakDef::ageSetNotAllowed( nuc );
     const bool age_is_fittable = !PeakDef::ageFitNotAllowed( nuc );
 
     if( nuc->decaysToStableChildren() )
@@ -1117,8 +1119,12 @@ void RelActAutoGuiNuclide::handleIsotopeChange()
       }//try / catch get ages users want
     }//if( nuc->decaysToStableChildren() ) / else
 
-    m_fit_age->setChecked( fit_age && age_is_fittable );
-    m_age_container->setHidden( !age_is_fittable );
+    // The age may be settable (ex. Pu239, from U235 ingrowth) without being fittable.  `fit_age` is only
+    //  suggested from another isotope of the element sharing this age, and all isotopes sharing an age
+    //  must have the same fit_age, so a non-fittable nuclide keeps it (with its checkbox hidden).
+    m_fit_age->setChecked( fit_age );
+    m_fit_age->setHidden( !age_is_fittable );
+    m_age_container->setHidden( !age_is_settable );
     m_age_range_container->setHidden( !age_is_fittable || !fit_age );
   }//if( nuc )
   
@@ -1146,9 +1152,18 @@ void RelActAutoGuiNuclide::handleIsotopeChange()
   
 void RelActAutoGuiNuclide::setFitAge( const bool do_fit )
 {
+  // A nuclide whose age can't be fit still follows the other isotopes of its element, when they share
+  //  an age (all must have the same fit_age), but doesn't show the fit range.
   m_fit_age->setChecked( do_fit );
-  m_age_range_container->setHidden( !do_fit );
+  m_age_range_container->setHidden( !do_fit || m_fit_age->isHidden() );
 }//setFitAge(...)
+
+
+void RelActAutoGuiNuclide::setAgeDeterminable( const bool determinable )
+{
+  m_fit_age->toggleStyleClass( "ErrorTxt", !determinable );
+  m_fit_age->setToolTip( determinable ? WString() : WString::tr("raagn-age-not-determinable") );
+}//void setAgeDeterminable( const bool determinable )
 
 
 bool RelActAutoGuiNuclide::fitAge() const
@@ -1470,6 +1485,9 @@ double RelActAutoGuiNuclide::age() const
   if( !nuc )
     return 0.0;
   
+  if( PeakDef::ageSetNotAllowed( nuc ) )
+    return AgeSensitivity::fixed_age( nuc );
+
   if( m_age_container->isHidden() || m_age_edit->text().empty() )
     return PeakDef::defaultDecayTime( nuc );
   
@@ -1591,16 +1609,21 @@ void RelActAutoGuiNuclide::fromNucInputInfo( const RelActCalcAuto::NucInputInfo 
   {
     m_force_profile_mass_fraction->show();
     m_force_profile_mass_fraction->setChecked( info.force_profile_mass_fraction );
+    const bool age_is_settable = !PeakDef::ageSetNotAllowed(nuc);
     const bool age_is_fittable = !PeakDef::ageFitNotAllowed(nuc);
-    m_age_container->setHidden( !age_is_fittable );
-    m_fit_age->setChecked( age_is_fittable && info.fit_age );
+    m_age_container->setHidden( !age_is_settable );
+    m_fit_age->setHidden( !age_is_fittable );
+    m_fit_age->setChecked( info.fit_age );  //may "ride along" with its element; see handleIsotopeChange()
     m_age_range_container->setHidden( !age_is_fittable || !m_fit_age->isChecked() );
     
-    if( !age_is_fittable || (info.age < 0.0) )
+    if( !age_is_settable )
+    {
+      const string agestr = PhysicalUnitsLocalized::printToBestTimeUnits( AgeSensitivity::fixed_age(nuc), 2 );
+      m_age_edit->setText( WString::fromUTF8(agestr) );
+    }else if( info.age < 0.0 )
     {
       string agestr = "0s";
-      if( nuc )
-        PeakDef::defaultDecayTime( nuc, &agestr );
+      PeakDef::defaultDecayTime( nuc, &agestr );
       m_age_edit->setText( WString::fromUTF8(agestr) );
     }else
     {

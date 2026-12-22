@@ -879,7 +879,7 @@ std::string DoseCalcWidget::encodeStateToUrl() const
   if( nuc )
     answer += "&NUC=" + nuc->symbol;
   
-  if( nuc && !PeakDef::ageFitNotAllowed(nuc) )
+  if( nuc && !PeakDef::ageSetNotAllowed(nuc) )
     answer += "&AGE=" + m_gammaSource->nuclideAgeStr().toUTF8();
   
   addTxtField( "ACT", m_activityEnter );

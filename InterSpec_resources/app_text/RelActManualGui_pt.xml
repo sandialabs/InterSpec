@@ -14,6 +14,7 @@
   <message id="mrend-spec-act">Ativ. Espec.</message>
   <message id="mrend-X(a,n)">Alfas em {1} criando nêutrons</message>
   <message id="mrend-X(n,a)">Nêutrons em {1} criando alfas</message>
+  <message id="mrend-X(n,p)">Nêutrons em {1} criando prótons</message>
   <message id="mrend-X(a,p)">Alfas em {1} criando prótons</message>
   <message id="mrend-X(n,g)">Nêutrons lentos em {1} sendo capturados</message>
   <message id="mrend-X(n,n)">Nêutrons rápidos espalhando inelasticamente em {1}</message>

@@ -165,7 +165,8 @@ protected:
                          const int particle_index,
                          const PeakDef::SourceGammaType sourceGammaType );
   void setNuclideFields( const SandiaDecay::Element *el, const float mean );
-  void setNuclideFields( const ReactionGamma::Reaction *rctn, const float mean );
+  /** Lists the lines of every target the reaction name (ex "Fe(n,p)", "Cd113(n,g)") gives. */
+  void setNuclideFields( const std::string &reaction_name, const float mean );
   
   /** Returns if there is more than one color associated with the
       nuclide/element/reaction of the current peak.  Also sets the label

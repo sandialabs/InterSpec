@@ -758,6 +758,17 @@ struct CascadeFieldT
    calculator's line in its cascades at any node. */
   bool found = false;
 
+  /** The calculator integrates pure cascade sums (DistributedSrcCalcT::m_cascadePureSumTol): C is
+   then the summing-in part alone.  That is what a pure sum is - one more solid angle and
+   attenuation than the efficiency it is relative to - so it takes the same depth shape; and it is
+   far smaller than 1, which 1 - S_out + c_in would lose it in. */
+  bool pure_sum = false;
+
+  /** For the calculation log only (double), the total over full-energy efficiency
+   (CascadeEval::tot_to_peak): its ln on the depth column (empty: flat), and at each node the ratio
+   to the column's there (0: unknown).  See #eval_tp. */
+  std::vector<double> ln_tp_col, g_tp;
+
   bool empty() const { return s_out.empty(); }
 
   size_t index( const int i0, const int i1, const int i2 ) const
@@ -777,11 +788,49 @@ struct CascadeFieldT
     size_t k;
     T t;
     bracket( D, k, t );
-    const T so = part( g_out, s_out, idx, w, shape( ln_f_out, k, t ) / q );
     const T ci = has_in ? part( g_in, c_in, idx, w, shape( ln_f_in, k, t ) / q ) : T(0.0);
     if( in )
       *in = ci;
+    if( pure_sum )
+      return ci;
+    const T so = part( g_out, s_out, idx, w, shape( ln_f_out, k, t ) / q );
     return T(1.0) - so + ci;
+  }
+
+  /** The total over full-energy efficiency at `p`, for the calculation log: as #eval's parts, but a
+   ratio of two efficiencies, so with no solid angle to take out.  It grows with depth as the
+   full-energy efficiency's attenuation (in ln, as it can be past exp's range), so in a dense source
+   it needs the depth shape as much as they do.  Nodes where it is unknown do not count. */
+  double eval_tp( const T u[3], const T p[3] ) const
+  {
+    size_t idx[8];
+    T w[8];
+    cell( u, idx, w );
+    T D, q;
+    depth.at( p, D, q );
+    double sum = 0.0, weight = 0.0;
+    for( int c = 0; c < 8; ++c )
+    {
+      const double g = g_tp[idx[c]], wc = scalar_of( w[c] );
+      if( !(g > 0.0) || !(wc > 0.0) )
+        continue;
+      sum += wc * g;
+      weight += wc;
+    }
+    return (weight > 0.0) ? (std::exp( ln_tp( D ) ) * sum / weight) : 0.0;
+  }
+
+  /** #ln_tp_col at depth D: linear between column points, flat beyond its ends. */
+  double ln_tp( const T &D ) const
+  {
+    if( ln_tp_col.size() < 2 )
+      return 0.0;
+    size_t k;
+    T t;
+    bracket( D, k, t );
+    if( k + 1 >= ln_tp_col.size() )
+      return ln_tp_col.back();
+    return ln_tp_col[k] + scalar_of(t)*(ln_tp_col[k+1] - ln_tp_col[k]);
   }
 
   /** F(D) of a part: log-linear on the column, flat beyond its ends; 1 with no column. */
@@ -1317,6 +1366,8 @@ std::vector<CascadeFieldT<T>> build_cascade_fields( const std::vector<Distribute
     f.c_in.resize( num_nodes );
     f.g_out.resize( num_nodes );
     f.g_in.resize( num_nodes );
+    f.g_tp.resize( num_nodes, 0.0 );
+    f.pure_sum = (calc.m_cascadePureSumTol > 0.0);
 
     // The held single-scatter correction is tabulated on exactly these nodes and column points
     //  (same grid, normalised coordinates and order - CascadeScatterModel::Correction's
@@ -1418,6 +1469,7 @@ std::vector<CascadeFieldT<T>> build_cascade_fields( const std::vector<Distribute
                      ? calc.m_cascadeScatter->layerColumnRatios( calc.m_materialIndex, n_col ) : nullptr;
       ShellPathT<T> walk = col_walk;
       vector<T> so( n_col ), ci( n_col );
+      vector<double> ln_tp;
       for( int k = 0; k < n_col; ++k )
       {
         walk.own_len[m] = col_D[k];
@@ -1427,10 +1479,21 @@ std::vector<CascadeFieldT<T>> build_cascade_fields( const std::vector<Distribute
         const T net = calc.cascade_correction_factor( col_det_factor, 1.0, response_legs ? &col_legs : nullptr, &in );
         so[k] = T(1.0) - (net - in);
         ci[k] = in;
+
+        // The log's ratio; where the full-energy efficiency has underflowed, its last slope goes on.
+        const double tp = calc.m_cascade_last.tot_to_peak;
+        const size_t nk = ln_tp.size();
+        if( (tp > 0.0) && std::isfinite( tp ) && (nk == static_cast<size_t>( k )) )
+          ln_tp.push_back( std::log( tp ) );
+        else if( (nk >= 2) && (nk == static_cast<size_t>( k )) )
+          ln_tp.push_back( ln_tp[k-1] + (ln_tp[k-1] - ln_tp[k-2])
+                                        * scalar_of(col_D[k] - col_D[k-1]) / scalar_of(col_D[k-1] - col_D[k-2]) );
       }
       f.col_D = col_D;
       f.ln_f_out = cascade_depth_shape_imp( so );
       f.ln_f_in = cascade_depth_shape_imp( ci );
+      if( ln_tp.size() == static_cast<size_t>( n_col ) )
+        f.ln_tp_col = ln_tp;
     }
 
     for( size_t idx = 0; idx < num_nodes; ++idx )
@@ -1445,6 +1508,9 @@ std::vector<CascadeFieldT<T>> build_cascade_fields( const std::vector<Distribute
       f.g_out[idx] = f.s_out[idx] * node_q[idx] / f.shape( f.ln_f_out, node_D[idx] );
       f.g_in[idx] = f.c_in[idx] * node_q[idx] / f.shape( f.ln_f_in, node_D[idx] );
       f.has_in = (f.has_in || (scalar_of(f.c_in[idx]) != 0.0));
+      const double tp = calc.m_cascade_last.tot_to_peak;
+      if( (tp > 0.0) && std::isfinite( tp ) )
+        f.g_tp[idx] = std::exp( std::log( tp ) - f.ln_tp( node_D[idx] ) );
       f.found = (f.found || calc.m_cascade_last.found);
     }
     calc.m_cascade_scatter_ratio = nullptr;
@@ -3782,7 +3848,7 @@ void line_source_integration_imp( const std::vector<DistributedSrcCalcT<T>*> &gr
 
         T line_sum( 0.0 );
         // Cascade log (double only): the same sum without the correction, and with its summing-in part.
-        [[maybe_unused]] double line_sum_uncorr = 0.0, line_sum_in = 0.0;
+        [[maybe_unused]] double line_sum_uncorr = 0.0, line_sum_in = 0.0, line_sum_tp = 0.0;
         for( int pc = 0; pc < num_pieces; ++pc )
         {
           const Piece &piece = pieces[pc];
@@ -3872,7 +3938,7 @@ void line_source_integration_imp( const std::vector<DistributedSrcCalcT<T>*> &gr
 
           // Average of the smooth remainder (prefactor P, radial-profile residual) over y in [y1,1].
           T mean( 0.0 );
-          [[maybe_unused]] double mean_uncorr = 0.0, mean_in = 0.0;
+          [[maybe_unused]] double mean_uncorr = 0.0, mean_in = 0.0, mean_tp = 0.0;
           for( int n = 0; n < n_gl; ++n )
           {
             const T y = y1 + (T(1.0) - y1)*T(gl_x[n]);
@@ -3957,6 +4023,7 @@ void line_source_integration_imp( const std::vector<DistributedSrcCalcT<T>*> &gr
               cascade_frame.coords( p, u );
               T c_in( 0.0 );
               T c_net( 1.0 );
+              [[maybe_unused]] double c_tp = 0.0;   //for the cascade log
               if constexpr( std::is_same_v<T,double> )
               {
                 if( sm_cascade_direct_eval )
@@ -3971,9 +4038,12 @@ void line_source_integration_imp( const std::vector<DistributedSrcCalcT<T>*> &gr
                   record_shell_path_imp( cc, walk );
                   cc.m_cascade_scatter_ratio = nullptr;
                   c_net = cc.cascade_correction_factor( detector_response_factor( cc.m_detector, p ), 1.0, nullptr, &c_in );
+                  c_tp = cc.m_cascade_last.tot_to_peak;
                 }else
                 {
                   c_net = cascade_fields[c].eval( u, p, &c_in );
+                  if( acc_cascade )
+                    c_tp = cascade_fields[c].eval_tp( u, p );
                 }
               }else
               {
@@ -3987,6 +4057,7 @@ void line_source_integration_imp( const std::vector<DistributedSrcCalcT<T>*> &gr
                 {
                   mean_uncorr += gl_w[n] * val;
                   mean_in += gl_w[n] * val * c_in;
+                  mean_tp += gl_w[n] * val * c_tp;
                 }
               }
               val *= c_net;
@@ -4001,6 +4072,7 @@ void line_source_integration_imp( const std::vector<DistributedSrcCalcT<T>*> &gr
             {
               line_sum_uncorr += pref * mean_uncorr;
               line_sum_in += pref * mean_in;
+              line_sum_tp += pref * mean_tp;
             }
           }
 
@@ -4052,6 +4124,7 @@ void line_source_integration_imp( const std::vector<DistributedSrcCalcT<T>*> &gr
             cl.c[0] += w_line * k_T * line_sum;
             cl.c[1] += w_line * k_T * line_sum_uncorr;
             cl.c[2] += w_line * k_T * line_sum_in;
+            cl.c[3] += w_line * k_T * line_sum_tp;
           }
         }
       }//for( calculators )

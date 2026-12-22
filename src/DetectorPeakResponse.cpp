@@ -1779,11 +1779,12 @@ const char *DetectorPeakResponse::effFlagName( const EffFlag flag )
 {
   switch( flag )
   {
-    case EffFlag::Ok:                 return "ok";
-    case EffFlag::OutOfRangeClamped:  return "out-of-range clamped";
-    case EffFlag::NearFieldUnmodeled: return "near-field unmodeled";
-    case EffFlag::Shadowed:           return "collimator shadowed";
-    case EffFlag::NeedsMc:            return "needs bespoke MC";
+    case EffFlag::Ok:                    return "ok";
+    case EffFlag::GroundingExtrapolated: return "grounding extrapolated";
+    case EffFlag::OutOfRangeClamped:     return "out-of-range clamped";
+    case EffFlag::NearFieldUnmodeled:    return "near-field unmodeled";
+    case EffFlag::Shadowed:              return "collimator shadowed";
+    case EffFlag::NeedsMc:               return "needs bespoke MC";
   }//switch( flag )
 
   assert( 0 );
@@ -1798,10 +1799,13 @@ const char *DetectorPeakResponse::effFlagDescription( const EffFlag flag )
     case EffFlag::Ok:
       return "ok";
 
+    // Inside the energy range the response models, but past the energies the measured points
+    //  constrain k(E) over: the modeled shape, with k held at its nearest knot.
+    case EffFlag::GroundingExtrapolated: return "past measured energies";
+
     // The query fell outside the energy (or angle) range the response actually models - past its
-    //  validated energy range, past the tabulated eta nodes, or past the energies the measured
-    //  points constrain k(E) over.  The value is the nearest modeled one held constant, not a
-    //  computed one.
+    //  validated energy range, or past the tabulated eta nodes.  The value is the nearest modeled
+    //  one held constant, not a computed one.
     case EffFlag::OutOfRangeClamped:  return "extrapolated";
 
     case EffFlag::NearFieldUnmodeled: return "no near-field model";
@@ -1818,11 +1822,12 @@ DetectorPeakResponse::EffFlag DetectorPeakResponse::effFlagFromCeelo( const ceel
 {
   switch( flag )
   {
-    case ceelo::ResponseFlag::Ok:                 return DetectorPeakResponse::EffFlag::Ok;
-    case ceelo::ResponseFlag::OutOfRangeClamped:  return DetectorPeakResponse::EffFlag::OutOfRangeClamped;
-    case ceelo::ResponseFlag::NearFieldUnmodeled: return DetectorPeakResponse::EffFlag::NearFieldUnmodeled;
-    case ceelo::ResponseFlag::Shadowed:           return DetectorPeakResponse::EffFlag::Shadowed;
-    case ceelo::ResponseFlag::NeedsMc:            return DetectorPeakResponse::EffFlag::NeedsMc;
+    case ceelo::ResponseFlag::Ok:                    return DetectorPeakResponse::EffFlag::Ok;
+    case ceelo::ResponseFlag::GroundingExtrapolated: return DetectorPeakResponse::EffFlag::GroundingExtrapolated;
+    case ceelo::ResponseFlag::OutOfRangeClamped:     return DetectorPeakResponse::EffFlag::OutOfRangeClamped;
+    case ceelo::ResponseFlag::NearFieldUnmodeled:    return DetectorPeakResponse::EffFlag::NearFieldUnmodeled;
+    case ceelo::ResponseFlag::Shadowed:              return DetectorPeakResponse::EffFlag::Shadowed;
+    case ceelo::ResponseFlag::NeedsMc:               return DetectorPeakResponse::EffFlag::NeedsMc;
   }//switch( flag )
 
   assert( 0 );
@@ -3004,9 +3009,17 @@ std::shared_ptr<DetectorPeakResponse> DetectorPeakResponse::parseSingleCsvLineRe
   
   vector<string> fields;
   fields.reserve( 20 );
-  
-  split_escaped_csv( fields, line );
-  
+
+  // Callers scan every TSV/CSV under the data directories, so a line that isnt a DRF (e.g., one
+  //  with a backslash, which boost's tokenizer throws on) must not abort their whole search.
+  try
+  {
+    split_escaped_csv( fields, line );
+  }catch( std::exception & )
+  {
+    return det;  // not logged: most such lines are from files that hold no DRFs at all
+  }
+
   // If the line is a "URL" encoded DRF, try parsing it.  Right now I'm being a little frugal
   //  about only letting there be 4 fields, and there are probably some more smaller issues to
   //  be taken care of.

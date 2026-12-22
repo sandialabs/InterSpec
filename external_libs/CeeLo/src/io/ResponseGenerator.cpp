@@ -35,9 +35,11 @@
 #include <Eigen/Dense>
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <cstdio>
+#include <functional>
 #include <limits>
 #include <map>
 #include <set>
@@ -194,8 +196,11 @@ BackNearLattice back_near_lattice(const GeometryDescriptor& gd, const Generation
 // Null map => exactly the historical scalar path (bit-identical goldens).
 double resolve_node_precision(const GenerationOptions& opts, uint32_t stage,
                               double E_keV) {
-    return opts.node_precision ? opts.node_precision(stage, E_keV)
-                               : opts.node_fep_precision;
+    const double p = opts.node_precision ? opts.node_precision(stage, E_keV)
+                                         : opts.node_fep_precision;
+    if ((opts.coarse_above_keV > 0.0) && (E_keV > opts.coarse_above_keV))
+        return std::max(p, opts.coarse_precision);
+    return p;
 }
 
 /// Stamp the measured per-quantity floors onto a freshly generated response.
@@ -304,6 +309,8 @@ struct Runner {
         ns.tot_rel_prec = (r.total_efficiency > 0.0)
             ? r.total_uncertainty / r.total_efficiency
             : 0.0;
+        ns.eps_fep = r.full_energy_peak_efficiency;
+        ns.eps_tot = r.total_efficiency;
         last = ns;  // what tick() reports
         if (opts.stats_out)
             opts.stats_out->add(ns);
@@ -351,6 +358,8 @@ ProbePoint run_probe_point(Runner& run, const GenerationOptions& opts, double E,
             ? r.fep_uncertainty / r.full_energy_peak_efficiency : 0.0;
         ns.tot_rel_prec = (r.total_efficiency > 0.0)
             ? r.total_uncertainty / r.total_efficiency : 0.0;
+        ns.eps_fep = r.full_energy_peak_efficiency;
+        ns.eps_tot = r.total_efficiency;
         opts.stats_out->add(ns);
     }
     return row;
@@ -518,21 +527,46 @@ double smoothed_node_value(size_t node_idx, const std::vector<size_t>& nodes,
     return (s_wxx * s_wy - s_wx * s_wxy) / det;  // intercept at dx = 0
 }
 
-// ln-E linear interpolation between shape-scan energies.
+// ln-E linear interpolation between shape-scan energies - only among those on the query's side of
+// every edge in `edges` (none: across them all), holding the nearest shape energy when its side has
+// none.
 struct ShapeInterp {
     std::vector<double> ln_es;
-    void set(const std::vector<double>& energies) {
+    std::vector<double> edges;
+    std::vector<size_t> seg;   // each shape energy's segment
+    void set(const std::vector<double>& energies, const std::vector<double>& seg_edges = {}) {
         ln_es.resize(energies.size());
-        for (size_t i = 0; i < energies.size(); ++i)
+        seg.resize(energies.size());
+        edges = seg_edges;
+        for (size_t i = 0; i < energies.size(); ++i) {
             ln_es[i] = std::log(energies[i]);
+            seg[i] = segment_of(energies[i], edges);
+        }
     }
     // returns (i0, i1, weight)
     void bracket(double energy_keV, size_t& i0, size_t& i1, double& w) const {
         const double x = std::log(energy_keV);
-        if (ln_es.size() < 2 || x <= ln_es.front()) { i0 = i1 = 0; w = 0; return; }
-        if (x >= ln_es.back()) { i0 = i1 = ln_es.size() - 1; w = 0; return; }
+        size_t lo = 0, hi = ln_es.size();
+        if (!edges.empty()) {
+            const size_t s_q = segment_of(energy_keV, edges);
+            while ((lo < hi) && (seg[lo] < s_q)) ++lo;
+            size_t h = lo;
+            while ((h < hi) && (seg[h] == s_q)) ++h;
+            if (h == lo) {
+                size_t best = 0;
+                for (size_t i = 1; i < ln_es.size(); ++i)
+                    if (std::fabs(ln_es[i] - x) < std::fabs(ln_es[best] - x)) best = i;
+                i0 = i1 = best;
+                w = 0;
+                return;
+            }
+            hi = h;
+        }
+        if (hi - lo < 2 || x <= ln_es[lo]) { i0 = i1 = lo; w = 0; return; }
+        if (x >= ln_es[hi - 1]) { i0 = i1 = hi - 1; w = 0; return; }
         i1 = static_cast<size_t>(
-            std::upper_bound(ln_es.begin(), ln_es.end(), x) - ln_es.begin());
+            std::upper_bound(ln_es.begin() + static_cast<std::ptrdiff_t>(lo),
+                             ln_es.begin() + static_cast<std::ptrdiff_t>(hi), x) - ln_es.begin());
         i0 = i1 - 1;
         w = (x - ln_es[i0]) / (ln_es[i1] - ln_es[i0]);
     }
@@ -571,6 +605,45 @@ void hold_eta_table_ends(EtaTable& t, double e_lo, double e_hi,
     }
 }
 
+// How many of the ascending backbone energies, from the lowest up, see an on-axis far-field direct
+// transmission into the crystal below GenerationOptions::skip_transmission_below (ray traced through
+// `resp`'s mu tables - no MC).  At least one energy is always left.
+size_t n_low_transmission(const DetectorResponse& resp, const GenerationOptions& opts,
+                          const std::vector<double>& energies) {
+    if (!(opts.skip_transmission_below > 0.0) || energies.empty()) return 0;
+    const double a = resp.descriptor.transverse_half_extent();
+    const double d_far = std::max(opts.far_distance_a * a, 10.0);
+    const ApertureQuadrature q = resp.make_quadrature(Eigen::Vector3d(0.0, 0.0, -d_far));
+    if (!(q.omega_frac_active > 0.0)) return 0;
+    size_t n = 0;
+    while ((n + 1 < energies.size())
+           && (resp.kernel_transmitted(energies[n], q) / q.omega_frac_active
+               < opts.skip_transmission_below))
+        ++n;
+    return n;
+}
+
+// The stage-2/3 shape-energy targets: the explicit ones inside the range, else log-spaced by count.
+std::vector<double> shape_energy_targets(const GenerationOptions& o) {
+    std::vector<double> t;
+    for (const double e : o.shape_energy_targets_keV)
+        if ((e >= o.e_min_keV) && (e <= o.e_max_keV)) t.push_back(e);
+    if (!o.shape_energy_targets_keV.empty()) {
+        if (t.empty())
+            throw std::runtime_error("ResponseGenerator: no shape_energy_targets_keV in range");
+        std::sort(t.begin(), t.end());
+        // Merged as the backbone's are, so plan_nodes counts each once, as generate() runs it
+        t.erase(std::unique(t.begin(), t.end(), [](double x, double y) { return y - x < x * 1e-6; }),
+                t.end());
+        return t;
+    }
+    const int n_shape = std::max(0, o.n_shape_energies);
+    for (int i = 0; i < n_shape; ++i)
+        t.push_back(o.e_min_keV * std::pow(o.e_max_keV / o.e_min_keV,
+                                           double(i) / std::max(1, n_shape - 1)));
+    return t;
+}
+
 // One eps_tot sample at a FEP node: (E, eps_tot, frac_sigma, K_noRayleigh, K).
 struct TotPoint { double E, tot, tot_sig, k_nors, k_tot; };
 
@@ -595,9 +668,9 @@ TotDecision decide_tot_tier(DetectorResponse& resp,
         if (p.tot > 0.0 && p.tot_sig < 0.05)
             err_kernel.push_back(std::fabs(p.k_nors / p.tot - 1.0));
 
-    // b(E): 8 log-spaced hat knots fit to ln(tot / K_nors) (linear LSQ).
+    // b(E): log-spaced hat knots (8 by default) fit to ln(tot / K_nors) (linear LSQ).
     std::vector<double> b_knots;
-    const int nb = 8;
+    const int nb = std::max(2, opts.n_tot_b_knots);
     for (int i = 0; i < nb; ++i)
         b_knots.push_back(std::log(opts.e_min_keV) +
                           (std::log(opts.e_max_keV) - std::log(opts.e_min_keV)) *
@@ -1191,18 +1264,25 @@ int ResponseGenerator::estimated_node_count(const GeometryDescriptor& gd,
 std::vector<double> ResponseGenerator::backbone_scan_energies(
     const GeometryDescriptor& gd, const GenerationOptions& opts) {
     require_valid_energy_range(opts);
-    // At least one scan point: a non-positive count leaves the backbone with only the K-edge
-    // flanks (none at all, for a crystal with no edge in range), and the greedy node selection
-    // downstream then underflows `n - 1` on an empty vector.
-    if (opts.n_energy_scan < 1)
-        throw std::runtime_error("ResponseGenerator: n_energy_scan must be >= 1");
-    // The max(1, ...) matters: n_energy_scan == 1 would divide by zero and put a NaN in the grid
-    // (and hence into std::sort). A single scan point is just the low end of the range.
     std::vector<double> scan_E;
-    for (int i = 0; i < opts.n_energy_scan; ++i)
-        scan_E.push_back(opts.e_min_keV *
-                         std::pow(opts.e_max_keV / opts.e_min_keV,
-                                  double(i) / std::max(1, opts.n_energy_scan - 1)));
+    if (!opts.backbone_energies_keV.empty()) {
+        for (const double e : opts.backbone_energies_keV)
+            if ((e >= opts.e_min_keV) && (e <= opts.e_max_keV)) scan_E.push_back(e);
+        if (scan_E.empty())
+            throw std::runtime_error("ResponseGenerator: no backbone_energies_keV in range");
+    } else {
+        // At least one scan point: a non-positive count leaves the backbone with only the K-edge
+        // flanks (none at all, for a crystal with no edge in range), and the greedy node selection
+        // downstream then underflows `n - 1` on an empty vector.
+        if (opts.n_energy_scan < 1)
+            throw std::runtime_error("ResponseGenerator: n_energy_scan must be >= 1");
+        // The max(1, ...) matters: n_energy_scan == 1 would divide by zero and put a NaN in the
+        // grid (and hence into std::sort). A single scan point is just the low end of the range.
+        for (int i = 0; i < opts.n_energy_scan; ++i)
+            scan_E.push_back(opts.e_min_keV *
+                             std::pow(opts.e_max_keV / opts.e_min_keV,
+                                      double(i) / std::max(1, opts.n_energy_scan - 1)));
+    }
     for (const double e : crystal_edges(gd, opts.e_min_keV, opts.e_max_keV)) {
         scan_E.push_back(e * (1.0 - 1e-3));
         scan_E.push_back(e * (1.0 + 1e-3));
@@ -1218,17 +1298,26 @@ ResponseGenerator::NodePlan ResponseGenerator::plan_nodes(
     const GeometryDescriptor& gd, const GenerationOptions& o) {
     NodePlan plan;
     plan.backbone_energies_keV = backbone_scan_energies(gd, o);
+    if (o.skip_transmission_below > 0.0) {
+        // The same transmission test generate() makes, on the same mu tables.
+        DetectorResponse r;
+        r.descriptor = gd;
+        for (size_t i = 0; i < gd.materials.size(); ++i)
+            r.mu_tables.push_back(MuTable::sample(gd.materials[i].to_material(), static_cast<int>(i),
+                                                  10.0, 10000.0, 45, o.mu_edge_flank_rel));
+        r.finalize();
+        const size_t n_skip = n_low_transmission(r, o, plan.backbone_energies_keV);
+        plan.backbone_energies_keV.erase(plan.backbone_energies_keV.begin(),
+                                         plan.backbone_energies_keV.begin()
+                                             + static_cast<std::ptrdiff_t>(n_skip));
+    }
 
     const bool box = gd.shape == DetectorShape::Box;
     plan.n_phi = box ? std::max(1, o.n_phi_nodes) : 1;
 
     // The stage-2/3 target energies; generate() snaps each to the nearest
     // greedy backbone node (in log energy) and merges duplicates.
-    const int n_shape = std::max(0, o.n_shape_energies);
-    for (int i = 0; i < n_shape; ++i)
-        plan.shape_energies_keV.push_back(
-            o.e_min_keV * std::pow(o.e_max_keV / o.e_min_keV,
-                                   double(i) / std::max(1, n_shape - 1)));
+    plan.shape_energies_keV = shape_energy_targets(o);
 
     // EFFTRAN transfer mode: only the on-axis backbone (+ a few forced angle
     // anchors when n_anchor_angles > 1); never a near-field tensor.
@@ -1320,7 +1409,7 @@ std::shared_ptr<DetectorResponse> ResponseGenerator::generate(
         throw std::runtime_error("ResponseGenerator: n_cos_theta_scan must be >= 2");
     // Stages 2/3 hang the angular and near-field scans off the shape energies; with none of them
     // shape_E comes out empty and the tensor assembly below indexes it anyway.
-    if (opts.n_shape_energies < 1)
+    if (opts.shape_energy_targets_keV.empty() && (opts.n_shape_energies < 1))
         throw std::runtime_error("ResponseGenerator: n_shape_energies must be >= 1");
     // cos_theta_min is the grazing END of a scan that always reaches 1.0, so at 1.0 or above the
     // scan stops ascending and the cos-theta table has duplicate nodes. Pchip does catch this,
@@ -1341,7 +1430,8 @@ std::shared_ptr<DetectorResponse> ResponseGenerator::generate(
     resp->descriptor = gd;
     for (size_t i = 0; i < gd.materials.size(); ++i)
         resp->mu_tables.push_back(
-            MuTable::sample(*run.mat(static_cast<int>(i)), static_cast<int>(i)));
+            MuTable::sample(*run.mat(static_cast<int>(i)), static_cast<int>(i),
+                            10.0, 10000.0, 45, opts.mu_edge_flank_rel));
     resp->provenance.method = opts.transfer_mode ? ProductionMethod::QuickMcTransfer
                                                  : ProductionMethod::FullMc;
     resp->provenance.profile = opts.profile;
@@ -1386,7 +1476,10 @@ std::shared_ptr<DetectorResponse> ResponseGenerator::generate(
     std::vector<double> bb_ln_eta(scan_E.size()), bb_sig(scan_E.size());
     std::vector<double> bb_tot(scan_E.size()), bb_tot_sig(scan_E.size());
     std::vector<bool> bb_measured(scan_E.size(), false);
-    for (size_t i = 0; i < scan_E.size(); ++i) {
+    // The lowest energies, where hardly anything reaches the crystal, run no MC (see
+    //  GenerationOptions::skip_transmission_below): unmeasured, they are held as zero-FEP ones are.
+    const size_t n_skip = n_low_transmission(*resp, opts, scan_E);
+    for (size_t i = n_skip; i < scan_E.size(); ++i) {
         const EfficiencyResult r =
             run.run_node(scan_E[i], far_pos, /*stage=*/1, static_cast<uint32_t>(i));
         const double K = resp->kernel_K(scan_E[i], q_far, MuChoice::Total);
@@ -1405,7 +1498,7 @@ std::shared_ptr<DetectorResponse> ResponseGenerator::generate(
     // path (whose angular loop appends more below). Over the whole scan, before
     // zero-FEP energies are dropped: a total can register where no FEP does.
     std::vector<TotPoint> tot_points;
-    for (size_t i = 0; i < scan_E.size(); ++i) {
+    for (size_t i = n_skip; i < scan_E.size(); ++i) {
         const double K_nors =
             resp->kernel_K(scan_E[i], q_far, MuChoice::NoRayleigh);
         const double K_tot = resp->kernel_K(scan_E[i], q_far, MuChoice::Total);
@@ -1437,9 +1530,21 @@ std::shared_ptr<DetectorResponse> ResponseGenerator::generate(
             v->resize(n);
     }
 
-    const std::vector<size_t> e_nodes = greedy_energy_nodes(
+    std::vector<size_t> e_nodes = greedy_energy_nodes(
         scan_E, bb_ln_eta, bb_sig, edges, static_cast<size_t>(opts.n_energy_nodes),
         opts.node_interp_tol, opts.node_noise_k);
+    // Where the coarse part of the grid starts (GenerationOptions::coarse_above_keV) is a node, as
+    //  the scan's ends are: the shape energy aimed there then lands on it, rather than in the coarse
+    //  part, whose shapes are held.
+    if (opts.coarse_above_keV > 0.0) {
+        for (size_t i = 0; i < scan_E.size(); ++i) {
+            if (std::fabs(scan_E[i] / opts.coarse_above_keV - 1.0) < 1e-9) {
+                const std::vector<size_t>::iterator pos =
+                    std::lower_bound(e_nodes.begin(), e_nodes.end(), i);
+                if ((pos == e_nodes.end()) || (*pos != i)) e_nodes.insert(pos, i);
+            }
+        }
+    }
 
     // ---- EFFTRAN transfer, angle-flat variant ------------------------------
     // MC only the on-axis backbone; two identical sentinel cos-theta nodes make
@@ -1487,10 +1592,7 @@ std::shared_ptr<DetectorResponse> ResponseGenerator::generate(
         if (shape_cands.empty()) shape_cands = e_nodes;
 
         std::set<double> uniq;
-        for (int i = 0; i < opts.n_shape_energies; ++i) {
-            const double target = opts.e_min_keV *
-                std::pow(opts.e_max_keV / opts.e_min_keV,
-                         double(i) / std::max(1, opts.n_shape_energies - 1));
+        for (const double target : shape_energy_targets(opts)) {
             double best = scan_E[shape_cands[0]];
             for (const size_t n : shape_cands)
                 if (std::fabs(std::log(scan_E[n] / target)) <
@@ -1594,6 +1696,35 @@ std::shared_ptr<DetectorResponse> ResponseGenerator::generate(
         hold_unmeasured(ang_ln_tot[ie], ang_tot_sig[ie], tot_ok);
     }
 
+    // GenerationOptions::guarded_shape_blend: between shape energies where a shape is more than a
+    //  factor e from on-axis, the tables' ln-E interpolation between energy nodes would be eta's -
+    //  which there swings with the kernel by orders of magnitude while the efficiency does not
+    //  (a planar HPGe at cos-theta 0.1 and 20-30 keV: K 1e-25 to 1e-10, FEP 2e-7 to 2e-6).  So
+    //  every measured backbone energy in such an interval becomes a node, for the guarded blend
+    //  below to set; the backbone was run at all of them, so this costs no Monte Carlo.
+    if (opts.guarded_shape_blend && (nE_s > 1)) {
+        ShapeInterp si;
+        si.set(shape_E, edges);
+        const size_t axis = (scan_ct.size() - 1) * np;
+        std::vector<double> max_shape(nE_s, 0.0);
+        for (size_t ie = 0; ie < nE_s; ++ie) {
+            for (size_t k = 0; k < ang_ln_eta[ie].size(); ++k) {
+                max_shape[ie] = std::max({max_shape[ie],
+                                          std::fabs(ang_ln_eta[ie][k] - ang_ln_eta[ie][axis]),
+                                          std::fabs(ang_ln_tot[ie][k] - ang_ln_tot[ie][axis])});
+            }
+        }
+        for (size_t n = 0; n < scan_E.size(); ++n) {
+            size_t i0, i1;
+            double w;
+            si.bracket(scan_E[n], i0, i1, w);
+            if ((i0 == i1) || (std::max(max_shape[i0], max_shape[i1]) <= 1.0)) continue;
+            const std::vector<size_t>::iterator pos =
+                std::lower_bound(e_nodes.begin(), e_nodes.end(), n);
+            if ((pos == e_nodes.end()) || (*pos != n)) e_nodes.insert(pos, n);
+        }
+    }
+
     // Greedy shared cos-theta nodes (phi = 0 curves).
     std::vector<std::vector<double>> ct_curves, ct_sig_curves;
     for (size_t ie = 0; ie < nE_s; ++ie) {
@@ -1624,7 +1755,60 @@ std::shared_ptr<DetectorResponse> ResponseGenerator::generate(
 
     // ---- assemble the eta_fep tensor ---------------------------------------
     ShapeInterp shape_interp;
-    shape_interp.set(shape_E);
+    shape_interp.set(shape_E, opts.guarded_shape_blend ? edges : std::vector<double>{});
+
+    // GenerationOptions::guarded_shape_blend: the shape at backbone energy E from the bracketing
+    //  shape energies i0, i1 (weight w), `shape_of(j)` giving shape energy j's shape for a source at
+    //  `src`.  Returns the blended shape, adding the blend's own uncertainty to `var`:
+    //   - where either shape is more than a factor e from on-axis, the kernel misses the physics
+    //     (counts arrive by scattering along paths K sees as nearly closed) and the shape moves -
+    //     fully by a factor e^2 - to the blend in the kernel's angular contrast, ln K(src) -
+    //     ln K(on axis): ln-E linear is exact only where eta follows K, and this one also where
+    //     the efficiency no longer depends on K; the two blends' difference is its sigma;
+    //   - beyond the shape energies on its side of every edge the shape is held, its sigma grown
+    //     with the ln-E distance at the rate the shape changes toward it from its neighbour.
+    std::map<std::array<double, 3>, ApertureQuadrature> guard_quadratures;
+    const auto kernel_contrast = [&](double E, const Eigen::Vector3d& src) -> double {
+        const std::array<double, 3> key{src.x(), src.y(), src.z()};
+        auto it = guard_quadratures.find(key);
+        if (it == guard_quadratures.end())
+            it = guard_quadratures.emplace(key, resp->make_quadrature(src)).first;
+        const double k = resp->kernel_K(E, it->second, MuChoice::Total);
+        const double k_axis = resp->kernel_K(E, q_far, MuChoice::Total);
+        return std::log(std::max(k, 1e-300)) - std::log(std::max(k_axis, 1e-300));
+    };
+    const auto blend_shape = [&](double E, size_t i0, size_t i1, double w,
+                                 const std::function<double(size_t)>& shape_of,
+                                 const Eigen::Vector3d& src, double& var) -> double {
+        const double s0 = shape_of(i0), s1 = shape_of(i1);
+        const double plain = (1.0 - w) * s0 + w * s1;
+        if (i0 == i1) {
+            const double x = std::log(E), x0 = shape_interp.ln_es[i0];
+            const size_t j = (x > x0) ? ((i0 > 0) ? (i0 - 1) : i0)
+                                      : ((i0 + 1 < shape_E.size()) ? (i0 + 1) : i0);
+            if ((j != i0) && (shape_interp.seg[j] == shape_interp.seg[i0]) && (x != x0)) {
+                const double rate =
+                    std::fabs(s0 - shape_of(j)) / std::fabs(x0 - shape_interp.ln_es[j]);
+                const double h = rate * std::fabs(x - x0);
+                var += h * h;
+            }
+            return plain;
+        }
+        const double beta =
+            std::min(1.0, std::max(0.0, std::max(std::fabs(s0), std::fabs(s1)) - 1.0));
+        if (!(beta > 0.0)) return plain;
+        const double u = kernel_contrast(E, src);
+        const double u0 = kernel_contrast(shape_E[i0], src), u1 = kernel_contrast(shape_E[i1], src);
+        const double lam = (std::fabs(u1 - u0) > 1e-3)
+                               ? std::min(1.0, std::max(0.0, (u - u0) / (u1 - u0)))
+                               : w;
+        const double d = beta * (((1.0 - lam) * s0 + lam * s1) - plain);
+        var += d * d;
+        return plain + d;
+    };
+    const auto front_src = [&](size_t ic_scan, size_t p) -> Eigen::Vector3d {
+        return source_position(d_far, scan_ct[ic_scan], box ? phi_nodes[p] * kPi / 180.0 : 0.0);
+    };
 
     EtaTable& t = resp->eta_fep;
     for (const size_t n : e_nodes) t.energies_keV.push_back(scan_E[n]);
@@ -1652,14 +1836,19 @@ std::shared_ptr<DetectorResponse> ResponseGenerator::generate(
         for (size_t c = 0; c < tnc; ++c) {
             const size_t ic_scan = ct_nodes[c];
             for (size_t p = 0; p < tnp; ++p) {
-                const double sh = (1.0 - w) * shape_at(i0, ic_scan, p) +
-                                  w * shape_at(i1, ic_scan, p);
+                double sh = (1.0 - w) * shape_at(i0, ic_scan, p) +
+                            w * shape_at(i1, ic_scan, p);
+                double guard_var = 0.0;
+                if (opts.guarded_shape_blend)
+                    sh = blend_shape(E, i0, i1, w,
+                                     [&](size_t j) { return shape_at(j, ic_scan, p); },
+                                     front_src(ic_scan, p), guard_var);
                 const double sh_s =
                     std::max(ang_sig[i0][ic_scan * np + p],
                              ang_sig[i1][ic_scan * np + p]);
                 t.ln_eta[t.index(e, c, p)] = bb + sh;
                 t.frac_sigma[t.index(e, c, p)] =
-                    std::sqrt(bb_s * bb_s + sh_s * sh_s);
+                    std::sqrt(bb_s * bb_s + sh_s * sh_s + guard_var);
             }
         }
     }
@@ -1690,6 +1879,8 @@ std::shared_ptr<DetectorResponse> ResponseGenerator::generate(
 
         NearFieldModel& nf = resp->near_field;
         nf.energies_keV = shape_E;
+        if (opts.guarded_shape_blend)
+            nf.edges_keV = edges;
         nf.cos_thetas = near_cts;
         for (const double dr : d_over_a) nf.dists_cm.push_back(dr * a);
         nf.dists_cm.push_back(d_anchor_over_a * a);
@@ -1800,8 +1991,13 @@ std::shared_ptr<DetectorResponse> ResponseGenerator::generate(
                 for (size_t c = 0; c < tnc; ++c) {
                     const size_t ic_scan = ct_nodes[c];
                     for (size_t p = 0; p < tnp; ++p) {
-                        const double sh = (1.0 - w) * tot_shape_at(i0, ic_scan, p) +
-                                          w * tot_shape_at(i1, ic_scan, p);
+                        double sh = (1.0 - w) * tot_shape_at(i0, ic_scan, p) +
+                                    w * tot_shape_at(i1, ic_scan, p);
+                        double guard_var = 0.0;
+                        if (opts.guarded_shape_blend)
+                            sh = blend_shape(tt.energies_keV[e], i0, i1, w,
+                                             [&](size_t j) { return tot_shape_at(j, ic_scan, p); },
+                                             front_src(ic_scan, p), guard_var);
                         const double sh_s =
                             std::max(ang_tot_sig[i0][ic_scan * np + p],
                                      ang_tot_sig[i1][ic_scan * np + p]);
@@ -1809,7 +2005,7 @@ std::shared_ptr<DetectorResponse> ResponseGenerator::generate(
                             bb_ln_tot[e_nodes[e]] + sh;
                         tt.frac_sigma[tt.index(e, c, p)] = std::sqrt(
                             bb_tot_sig[e_nodes[e]] * bb_tot_sig[e_nodes[e]] +
-                            sh_s * sh_s);
+                            sh_s * sh_s + guard_var);
                     }
                 }
             }
@@ -1877,6 +2073,15 @@ std::shared_ptr<DetectorResponse> ResponseGenerator::generate(
         // A long detector can reach d_far behind its face: keep each node at least `a` clear of the
         //  detector's outside (no ordinary detector comes near this).
         const GeometryDescriptor::Envelope back_env = gd.outer_envelope();
+        std::vector<Eigen::Vector3d> back_src(nb * np, Eigen::Vector3d::Zero());
+        for (size_t ib = 0; ib < nb; ++ib) {
+            for (size_t ip = 0; ip < np; ++ip) {
+                const double phi_rad = box ? phi_nodes[ip] * kPi / 180.0 : 0.0;
+                const Eigen::Vector3d u = source_position(1.0, back_ct[ib], phi_rad);
+                const double d_node = std::max(d_far, back_env.exit_distance_cm(u) + a);
+                back_src[ib * np + ip] = source_position(d_node, back_ct[ib], phi_rad);
+            }
+        }
         uint32_t back_id = 0;
         for (size_t ie = 0; ie < nE_s; ++ie) {
             b_ln_eta[ie].resize(nb * np);
@@ -1887,10 +2092,7 @@ std::shared_ptr<DetectorResponse> ResponseGenerator::generate(
             b_tot_ok[ie].assign(nb * np, false);
             for (size_t ib = 0; ib < nb; ++ib) {
                 for (size_t ip = 0; ip < np; ++ip) {
-                    const double phi_rad = box ? phi_nodes[ip] * kPi / 180.0 : 0.0;
-                    const Eigen::Vector3d u = source_position(1.0, back_ct[ib], phi_rad);
-                    const double d_node = std::max(d_far, back_env.exit_distance_cm(u) + a);
-                    const Eigen::Vector3d src = source_position(d_node, back_ct[ib], phi_rad);
+                    const Eigen::Vector3d& src = back_src[ib * np + ip];
                     const EfficiencyResult r =
                         run.run_node(shape_E[ie], src, kBackStage, back_id++);
                     const ApertureQuadrature q = resp->make_quadrature(src);
@@ -1969,11 +2171,20 @@ std::shared_ptr<DetectorResponse> ResponseGenerator::generate(
                     for (size_t p = 0; p < tnp_; ++p) {
                         const double ref0 = front_ln[i0][(scan_ct.size() - 1) * np + 0];
                         const double ref1 = front_ln[i1][(scan_ct.size() - 1) * np + 0];
-                        const double sh = (1.0 - w) * (b_ln[i0][ib * np + p] - ref0)
-                                          + w * (b_ln[i1][ib * np + p] - ref1);
+                        double sh = (1.0 - w) * (b_ln[i0][ib * np + p] - ref0)
+                                    + w * (b_ln[i1][ib * np + p] - ref1);
+                        double guard_var = 0.0;
+                        if (opts.guarded_shape_blend)
+                            sh = blend_shape(tab.energies_keV[e], i0, i1, w,
+                                             [&](size_t j) {
+                                                 return b_ln[j][ib * np + p]
+                                                        - front_ln[j][(scan_ct.size() - 1) * np + 0];
+                                             },
+                                             back_src[ib * np + p], guard_var);
                         const double sh_s = std::max(b_s[i0][ib * np + p], b_s[i1][ib * np + p]);
                         out.ln_eta[out.index(e, ib, p)] = onaxis + sh;
-                        out.frac_sigma[out.index(e, ib, p)] = std::sqrt(onaxis_s * onaxis_s + sh_s * sh_s);
+                        out.frac_sigma[out.index(e, ib, p)] =
+                            std::sqrt(onaxis_s * onaxis_s + sh_s * sh_s + guard_var);
                     }
             }
             tab = std::move(out);
@@ -2000,6 +2211,8 @@ std::shared_ptr<DetectorResponse> ResponseGenerator::generate(
 
         NearFieldModel bn;
         bn.energies_keV = shape_E;
+        if (opts.guarded_shape_blend)
+            bn.edges_keV = edges;
         for (auto it = back_near.thetas_deg.rbegin(); it != back_near.thetas_deg.rend(); ++it)
             bn.cos_thetas.push_back(std::cos(*it * kPi / 180.0));   // ascending, as the eta tables
         for (const double c : back_near.clearances_cm)

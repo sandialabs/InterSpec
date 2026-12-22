@@ -33,6 +33,7 @@
 #include <boost/test/unit_test.hpp>
 
 #include "cascade/AnalyticCascade.h"
+#include "cascade/CascadeSummingProgram.h"
 #include "cascade/CascadeTypes.h"
 #include "cascade/LevelDag.h"
 #include "efficiency/EfficiencyCalculator.h"
@@ -41,6 +42,7 @@
 #include <cmath>
 #include <limits>
 #include <map>
+#include <memory>
 #include <random>
 #include <vector>
 
@@ -195,7 +197,8 @@ BOOST_AUTO_TEST_CASE(invalid_branch_completeness_is_peak_specific) {
         cascades, {{100.0, 0.1}, {120.0, 0.1}, {200.0, 0.1}}, eff);
     BOOST_REQUIRE_EQUAL(result.size(), 3u);
     BOOST_REQUIRE(result[0].found && result[1].found && result[2].found);
-    BOOST_CHECK(!result[0].summing_model_complete);  // omitted invalid 40+60 pair
+    BOOST_CHECK(!result[0].summing_model_complete);  // the invalid 40+60 pair, from its links
+    BOOST_CHECK_CLOSE(result[0].c_in, 0.5 * std::min(0.40 * 0.75, 0.30 * 1.00) * 0.1 * 0.1 / 0.1, 1e-9);
     BOOST_CHECK(result[1].summing_model_complete);   // rejected branch cannot feed 120
     BOOST_CHECK(!result[2].summing_model_complete);  // primary itself is rejected
 }
@@ -1441,4 +1444,442 @@ BOOST_AUTO_TEST_CASE(t20_negligible_line_is_not_found) {
     const auto rp = compute_cascade_analytic({cascade, rare}, {{100.0, 0.5}}, eff, opts);
     BOOST_CHECK(!rp[0].found);
     BOOST_CHECK_CLOSE(rp[0].pure_sum_rate, 0.1 * 0.1, 1e-9);
+}
+
+// A branch whose level scheme is rejected sums in from its pairwise links (detail::fallback_pair_joint): a
+// crossover gets the cascade that bypasses it, a pure sum its linked pair, and gammas neither links -
+// alternative de-excitations - nothing.  A pair's partner accompanies it with the smaller of its
+// probabilities given either photon.  Here 150 -> (600 -> 400 | 1000 crossover), with 300 keV from elsewhere.
+BOOST_AUTO_TEST_CASE(t21_rejected_branch_sums_in_from_links) {
+    DecayCascade dc;  // level scheme left invalid
+    dc.branch_weight = 1.0;
+    dc.members = {{600.0, CascadeParticleType::Gamma, 0.5}, {400.0, CascadeParticleType::Gamma, 0.8},
+                  {1000.0, CascadeParticleType::Gamma, 0.2}, {300.0, CascadeParticleType::Gamma, 0.1},
+                  {150.0, CascadeParticleType::Gamma, 0.4}};
+    dc.members[0].coincident.push_back({1, 1.0});        // 600 is always followed by 400
+    dc.members[4].coincident.push_back({0, 5.0 / 7.0});  // 150 feeds the level 600 and 1000 leave
+    dc.members[4].coincident.push_back({2, 2.0 / 7.0});
+    dc.members[4].coincident.push_back({1, 5.0 / 7.0});
+
+    MockProvider eff;
+    eff.set(150.0, 0.15, 0.4);
+    eff.set(300.0, 0.11, 0.3);
+    eff.set(400.0, 0.12, 0.25);
+    eff.set(600.0, 0.10, 0.2);
+    eff.set(1000.0, 0.08, 0.15);
+
+    AnalyticCascadeOptions opts;
+    opts.report_pure_sums = true;
+    const auto r = compute_cascade_analytic({dc}, {{1000.0, 0.5}, {1150.0, 0.5}, {900.0, 0.5}, {700.0, 0.5}},
+                                            eff, opts);
+    BOOST_REQUIRE_EQUAL(r.size(), 4u);
+    BOOST_REQUIRE(r[0].found);
+    BOOST_CHECK(!r[0].summing_model_complete);
+    // The crossover's summing-out: only 150 keV accompanies it, P = (2/7)(0.4)/0.2 = 4/7.
+    BOOST_CHECK_CLOSE(r[0].c_out, 1.0 - (4.0 / 7.0) * 0.4, 1e-9);
+    // Its summing-in: 600 + 400, joint 0.5; 150 keV accompanies the pair with min(4/7, 5/14).
+    const double surv = 1.0 - (5.0 / 14.0) * 0.4;
+    BOOST_CHECK_CLOSE(r[0].c_in, 0.5 * 0.10 * 0.12 * surv / (0.2 * 0.08), 1e-9);
+    BOOST_CHECK_CLOSE(r[0].c_net, r[0].c_out + r[0].c_in, 1e-12);
+    // A pure sum, 150 + 1000 (joint 0.4 x 2/7): 600 and 400 never come with the crossover.
+    BOOST_REQUIRE(!r[1].found);
+    BOOST_CHECK_CLOSE(r[1].pure_sum_rate, 0.4 * (2.0 / 7.0) * 0.15 * 0.08, 1e-9);
+    BOOST_CHECK_CLOSE(r[1].pure_sum_energy_keV, 1150.0, 1e-9);
+    // 600 + 300 and 400 + 300: neither linked.
+    BOOST_CHECK_EQUAL(r[2].pure_sum_rate, 0.0);
+    BOOST_CHECK_EQUAL(r[3].pure_sum_rate, 0.0);
+
+    // The candidate sum energies are the linked pairs only.
+    const AnalyticCascadeModel model(std::vector<DecayCascade>{dc});
+    const std::vector<double> sums = coincidence_sum_energies(model, 500.0, 1200.0);
+    const std::vector<double> expected = {550.0, 750.0, 1000.0, 1150.0};
+    BOOST_REQUIRE_EQUAL(sums.size(), expected.size());
+    for (std::size_t i = 0; i < sums.size(); ++i) BOOST_CHECK_CLOSE(sums[i], expected[i], 1e-9);
+}
+
+// A rejected beta+ branch: its decay is a positron (whose 511 pair sums out its gamma), a capture (whose
+// x-rays do), or neither - never two of them.  The 511 primary is the positron, and its partner points
+// away; the 1274.5 + 511 sum is summed in, and a capture x-ray never sums with a 511.
+BOOST_AUTO_TEST_CASE(t22_rejected_positron_branch_sums_out_511) {
+    const int Z = 26;
+    const std::vector<detail::XrayLine> kl = detail::k_lines(Z);
+    BOOST_REQUIRE(!kl.empty());
+    double W = 0.0;
+    for (const detail::XrayLine& line : kl) W += line.weight;
+    MockProvider eff;
+    eff.set(1274.5, 0.05, 0.25);
+    eff.set(detail::kAnnih511, 0.08, 0.2);
+    for (const detail::XrayLine& line : kl) eff.set(line.energy, 0.1, 0.4);
+    for (int s = 0; s < 3; ++s)
+        for (const detail::XrayLine& line : detail::l_lines(Z, s)) eff.set(line.energy, 0.0, 0.0);
+
+    DecayCascade dc;  // level scheme left invalid
+    dc.branch_weight = 1.0;
+    dc.daughter_Z = Z;
+    dc.members = {{1274.5, CascadeParticleType::Gamma, 1.0},
+                  {detail::kAnnih511, CascadeParticleType::Annih511, 0.9}};
+    dc.members[1].coincident.push_back({0, 1.0});  // as the SandiaDecay adapter links a positron's 511
+    dc.weak_outcome_law.outcomes = {{WeakOutcomeKind::Positron, -1, 0.9, 0.9, 0.0, 0.0, 546.0},
+                                    {WeakOutcomeKind::ElectronCapture, -1, 0.1, 0.1, 0.8, 0.0, 0.0}};
+
+    const double e_sum = 1274.5 + detail::kAnnih511;
+    const double e_kx = kl[0].energy;
+    double W_win = 0.0;  // the K lines in the gamma + K x-ray window
+    for (const detail::XrayLine& line : kl)
+        if (std::abs(1274.5 + line.energy - (1274.5 + e_kx)) <= 0.05) W_win += line.weight;
+    bool kx_near_511_sum = false;  // (a 511 + K x-ray sum would also land there)
+    for (const detail::XrayLine& line : kl)
+        kx_near_511_sum = kx_near_511_sum || (std::abs(detail::kAnnih511 + line.energy - (1274.5 + e_kx)) <= 0.05);
+    BOOST_REQUIRE(!kx_near_511_sum);
+
+    AnalyticCascadeOptions opts;
+    opts.report_pure_sums = true;
+    const auto r = compute_cascade_analytic(
+        {dc}, {{1274.5, 0.5}, {detail::kAnnih511, 0.5}, {e_sum, 0.5}, {detail::kAnnih511 + e_kx, 0.05},
+               {1274.5 + e_kx, 0.05}}, eff, opts);
+    BOOST_REQUIRE_EQUAL(r.size(), 5u);
+    BOOST_REQUIRE(r[0].found && r[1].found);
+    BOOST_CHECK(r[0].unmatched_energies.empty());
+    BOOST_CHECK_CLOSE(r[0].c_out, 1.0 - 0.1 * 0.8 * W * 0.4 - 0.9 * 2.0 * 0.2, 1e-9);
+    BOOST_CHECK_SMALL(r[0].c_in, 1e-15);
+    BOOST_CHECK_CLOSE(r[1].c_out, 1.0 - 1.0 * 0.25, 1e-9);
+    BOOST_REQUIRE(!r[2].found);
+    BOOST_CHECK_CLOSE(r[2].pure_sum_rate, 2.0 * 0.9 * 0.05 * 0.08, 1e-9);  // either photon of the pair
+    BOOST_CHECK_EQUAL(r[3].pure_sum_rate, 0.0);
+    BOOST_CHECK_CLOSE(r[4].pure_sum_rate, 0.1 * 0.8 * W_win * 0.05 * 0.1, 1e-9);
+}
+
+// A rejected branch's gamma is summed out by the conversion x-rays of the gammas it is linked with: that
+// transition goes with the primary as often as its gamma does, and converts at its usual rate per gamma,
+// P(K | primary) = P(g | primary) alpha_K.  Never by its own conversion, nor by that of a gamma neither links
+// (an alternative de-excitation).
+BOOST_AUTO_TEST_CASE(t23_rejected_gamma_sums_out_conversion_xrays) {
+    const int Z = 26;
+    const std::vector<detail::XrayLine> kl = detail::k_lines(Z);
+    BOOST_REQUIRE(!kl.empty());
+    double W = 0.0;
+    for (const detail::XrayLine& line : kl) W += line.weight;
+    MockProvider eff;
+    eff.set(300.0, 0.05, 0.3);
+    eff.set(150.0, 0.06, 0.2);
+    eff.set(200.0, 0.07, 0.25);
+    for (const detail::XrayLine& line : kl) eff.set(line.energy, 0.1, 0.4);
+
+    DecayCascade dc;  // level scheme left invalid
+    dc.branch_weight = 1.0;
+    dc.daughter_Z = Z;
+    dc.members = {{300.0, CascadeParticleType::Gamma, 0.6}, {150.0, CascadeParticleType::Gamma, 0.4},
+                  {200.0, CascadeParticleType::Gamma, 0.3}};
+    dc.members[0].coincident.push_back({1, 0.5});
+    const double p_K[3] = {0.2, 0.5, 0.4};  // each given its gamma is not emitted
+    for (int m = 0; m < 3; ++m) {
+        VacancyGroup ic;
+        ic.kind = VacancyGroupKind::InternalConversion;
+        ic.gamma_member = m;
+        ic.transition_energy_keV = dc.members[static_cast<std::size_t>(m)].energy_keV;
+        ic.p_K = p_K[m];
+        ic.p_none = 1.0 - p_K[m];
+        dc.vacancy_groups.push_back(ic);
+    }
+    // P(K vacancy) per decay: 300 keV 0.4 x 0.2 = 0.08, 150 keV 0.6 x 0.5 = 0.3; alpha_K = 0.08 / 0.6 and 0.3 / 0.4.
+
+    const auto r = compute_cascade_analytic({dc}, {{300.0, 0.5}, {150.0, 0.5}, {200.0, 0.5}}, eff);
+    BOOST_REQUIRE(r[0].found && r[1].found && r[2].found);
+    // 300 keV: the 150 keV transition goes with it as often as its gamma does (0.5), and K-converts at
+    //  alpha_K = 0.75 per gamma: P(K | 300) = 0.5 x 0.75 = 0.375.
+    BOOST_CHECK_CLOSE(r[0].c_out, (1.0 - 0.5 * 0.2) * (1.0 - 0.375 * W * 0.4), 1e-9);
+    // 150 keV: P(300 | 150) = 0.5 x 0.6 / 0.4 = 0.75, so P(300's K | 150) = 0.75 x 0.08 / 0.6 = 0.1.
+    BOOST_CHECK_CLOSE(r[1].c_out, (1.0 - 0.75 * 0.3) * (1.0 - 0.1 * W * 0.4), 1e-9);
+    // 200 keV is linked to neither.
+    BOOST_CHECK_CLOSE(r[2].c_out, 1.0, 1e-12);
+}
+
+// Links that overstate a weak, highly converted gamma's coincidence cannot have its transition occur more
+//  than once with a decay: P(its gamma | c) + P(its vacancy | c) is capped at 1.
+BOOST_AUTO_TEST_CASE(t24_rejected_conversion_capped_by_inconsistent_links) {
+    const int Z = 26;
+    const std::vector<detail::XrayLine> kl = detail::k_lines(Z);
+    BOOST_REQUIRE(!kl.empty());
+    double W = 0.0;
+    for (const detail::XrayLine& line : kl) W += line.weight;
+    MockProvider eff;
+    eff.set(300.0, 0.05, 0.3);
+    eff.set(100.0, 0.06, 0.3);
+    for (const detail::XrayLine& line : kl) eff.set(line.energy, 0.1, 0.4);
+
+    DecayCascade dc;  // level scheme left invalid
+    dc.branch_weight = 1.0;
+    dc.daughter_Z = Z;
+    dc.members = {{300.0, CascadeParticleType::Gamma, 0.6}, {100.0, CascadeParticleType::Gamma, 0.05}};
+    dc.members[0].coincident.push_back({1, 0.9});  // above I(100) / I(300): inconsistent
+    VacancyGroup ic;
+    ic.kind = VacancyGroupKind::InternalConversion;
+    ic.gamma_member = 1;
+    ic.transition_energy_keV = 100.0;
+    ic.p_K = 0.9;  // P(K vacancy) = 0.95 x 0.9 = 0.855 per decay
+    ic.p_none = 0.1;
+    dc.vacancy_groups.push_back(ic);
+
+    const auto r = compute_cascade_analytic({dc}, {{300.0, 0.5}}, eff);
+    BOOST_REQUIRE(r[0].found);
+    // 0.9 / 0.05 x 0.855 = 15.4 vacancies per 300 keV gamma; capped, P(vac | 300) = 0.855 / (0.05 + 0.855).
+    BOOST_CHECK_CLOSE(r[0].c_out, (1.0 - 0.9 * 0.3) * (1.0 - 0.855 / 0.905 * W * 0.4), 1e-9);
+}
+
+// The conversion x-rays a rejected branch's links give a gamma are the level scheme's: here the 600 keV
+//  gamma always feeds the converting 100 keV level, which is also fed directly, so P(K | 600) = 0.6, not
+//  the 0.15-per-decay marginal - and each 600 keV + K x-ray sum peak is the level scheme's.
+BOOST_AUTO_TEST_CASE(t25_rejected_conversion_given_gamma_matches_level_scheme) {
+    const int Z = 56;
+    struct Flat final : EfficiencyProvider {
+        double fep(double e) const override { return 0.6 * total(e); }
+        double total(double e) const override { return (e < 60.0) ? 0.30 : 0.25; }
+    } eff;
+    AnalyticCascadeOptions opts;
+    opts.report_pure_sums = true;
+    opts.apply_angular_correlation = false;
+
+    // 700 -(600)-> 100 -(100: 0.3 gamma, 0.6 K, 0.1 L1)-> 0, and 400 -(400)-> 0.
+    DecayCascade v;
+    v.branch_weight = 1.0;
+    v.daughter_Z = Z;
+    v.members = {{600.0, CascadeParticleType::Gamma, 0.3}, {100.0, CascadeParticleType::Gamma, 0.15},
+                 {400.0, CascadeParticleType::Gamma, 0.5}};
+    LevelScheme& ls = v.level_scheme;
+    ls.daughter_Z = Z;
+    ls.levels.resize(4);
+    ls.levels[3].feeding = 0.3;
+    ls.levels[3].out.push_back({1, 0, 600.0, 1.0, 1.0, 0, 0, 0, 0});
+    ls.levels[2].feeding = 0.5;
+    ls.levels[2].out.push_back({0, 2, 400.0, 1.0, 1.0, 0, 0, 0, 0});
+    ls.levels[1].feeding = 0.2;
+    ls.levels[1].out.push_back({0, 1, 100.0, 1.0, 0.3, 0.6, 0.1, 0, 0});
+    ls.valid = true;
+
+    // The same data as a rejected branch carries them: the link, and the conversion given no gamma.
+    DecayCascade r = v;
+    r.level_scheme = LevelScheme();
+    r.members[0].coincident.push_back({1, 0.3});
+    VacancyGroup ic;
+    ic.kind = VacancyGroupKind::InternalConversion;
+    ic.gamma_member = 1;
+    ic.transition_energy_keV = 100.0;
+    ic.p_K = 0.5 * 0.6 / 0.85;
+    ic.p_L1 = 0.5 * 0.1 / 0.85;
+    ic.p_none = 1.0 - ic.p_K - ic.p_L1;
+    r.vacancy_groups.push_back(ic);
+
+    std::vector<PeakWindow> w = {{700.0, 0.5}};
+    for (const detail::XrayLine& ln : detail::k_lines(Z))
+        if (ln.weight > 0.05) w.push_back({600.0 + ln.energy, 0.05});
+    BOOST_REQUIRE_GT(w.size(), 2u);
+    const auto exact = compute_cascade_analytic({v}, w, eff, opts);
+    const auto pairwise = compute_cascade_analytic({r}, w, eff, opts);
+    for (std::size_t i = 0; i < w.size(); ++i) {
+        BOOST_TEST_CONTEXT(w[i].energy_keV) {
+            BOOST_REQUIRE_GT(exact[i].pure_sum_rate, 0.0);
+            BOOST_CHECK_CLOSE(pairwise[i].pure_sum_rate, exact[i].pure_sum_rate, 1e-9);
+            BOOST_CHECK(!pairwise[i].summing_model_complete);
+        }
+    }
+}
+
+// A rejected branch's pairs of two vacancy lines are summed a shell pair at a time (PreparedBranch::fallback_vv),
+//  its others a pair at a time: together, every pair of its occurrences, as fallback_pair_joint joins them - in
+//  the engine's pure-sum rates and in coincidence_sum_pairs.  No total efficiency, so no survival factor.
+BOOST_AUTO_TEST_CASE(t26_rejected_branch_pairs_by_shell_equal_pairs_one_at_a_time) {
+    const int Z = 91;  // K and L1-L3 lines
+    struct Sloped final : EfficiencyProvider {
+        double fep(double e) const override { return 0.05 + 0.3 * std::exp(-e / 150.0); }
+        double total(double) const override { return 0.0; }
+    } eff;
+
+    DecayCascade dc;  // level scheme left invalid
+    dc.branch_weight = 0.7;
+    dc.daughter_Z = Z;
+    dc.members = {{300.0, CascadeParticleType::Gamma, 0.6}, {150.0, CascadeParticleType::Gamma, 0.4},
+                  {200.0, CascadeParticleType::Gamma, 0.3}, {detail::kAnnih511, CascadeParticleType::Annih511, 0.2}};
+    dc.members[0].coincident.push_back({1, 0.5});
+    dc.members[2].coincident.push_back({1, 0.25});  // 300 and 200: exclusive
+    dc.weak_outcome_law.outcomes = {{WeakOutcomeKind::Positron, -1, 0.2, 0.2, 0.0, 0.0, 546.0},
+                                    {WeakOutcomeKind::ElectronCapture, -1, 0.8, 0.8, 0.7, 0.25, 0.0}};
+    const double p_K[3] = {0.2, 0.5, 0.0}, p_L1[3] = {0.05, 0.1, 0.2}, p_L3[3] = {0.1, 0.2, 0.3};
+    for (int m = 0; m < 3; ++m) {
+        VacancyGroup ic;
+        ic.kind = VacancyGroupKind::InternalConversion;
+        ic.gamma_member = m;
+        ic.transition_energy_keV = dc.members[static_cast<std::size_t>(m)].energy_keV;
+        ic.p_K = p_K[m];
+        ic.p_L1 = p_L1[m];
+        ic.p_L3 = p_L3[m];
+        ic.p_none = 1.0 - p_K[m] - p_L1[m] - p_L3[m];
+        dc.vacancy_groups.push_back(ic);
+    }
+
+    const AnalyticCascadeModel model({dc});
+    const detail::PreparedBranch& pb = model.branches()[0];
+    BOOST_REQUIRE(!pb.dag.valid);
+    BOOST_REQUIRE_EQUAL(pb.fallback_vac.size(), 4u);  // the capture and three conversions
+    BOOST_REQUIRE(!pb.fallback_vv_pairs.empty());
+
+    // Windows with no line in them: L + L, K + L, K + K, a gamma + K, a gamma + L, gamma pairs, 511 + gamma.
+    const std::vector<PeakWindow> windows = {{30.0, 4.0}, {120.0, 3.0}, {192.0, 4.0}, {246.0, 4.0},
+                                             {165.0, 4.0}, {450.0, 1.0}, {500.0, 1.0}, {661.0, 1.0}};
+    AnalyticCascadeOptions opts;
+    opts.report_pure_sums = true;
+    opts.apply_angular_correlation = false;
+    const auto r = compute_cascade_analytic(model, windows, eff, opts);
+    for (std::size_t w = 0; w < windows.size(); ++w) {
+        const double lo = windows[w].energy_keV - windows[w].tolerance_keV;
+        const double hi = windows[w].energy_keV + windows[w].tolerance_keV;
+        double rate = 0.0, joint = 0.0;
+        for (std::size_t i = 0; i < pb.occ.size(); ++i)
+            for (std::size_t k = i + 1; k < pb.occ.size(); ++k) {
+                const detail::Occ& x = pb.occ[i];
+                const detail::Occ& y = pb.occ[k];
+                const double sum = x.energy + y.energy;
+                if (sum < lo || sum > hi) continue;
+                const double J = dc.branch_weight * detail::fallback_pair_joint(pb, x, y);
+                rate += J * eff.fep(x.energy) * eff.fep(y.energy);
+                joint += J;
+            }
+        double table = 0.0;
+        for (const CoincidenceSumPair& p : coincidence_sum_pairs(model, lo, hi)) {
+            BOOST_CHECK_LE(p.energy_a, p.energy_b);
+            table += p.joint;
+        }
+        BOOST_TEST_CONTEXT(windows[w].energy_keV) {
+            BOOST_REQUIRE(!r[w].found);
+            if (windows[w].energy_keV == 500.0) {
+                BOOST_CHECK_EQUAL(rate, 0.0);  // 300 + 200: exclusive
+            } else {
+                BOOST_REQUIRE_GT(rate, 0.0);
+            }
+            BOOST_CHECK_CLOSE(r[w].pure_sum_rate, rate, 1e-9);
+            BOOST_CHECK_CLOSE(table, joint, 1e-9);
+        }
+    }
+}
+
+// A rejected branch's vacancy x-ray is summed out as its gammas are (fallback_member_given and
+//  fallback_vacancy_given): a conversion's linked transitions convert with it at the link's rate, an unlinked
+//  one's never, and the capture and the positron are alternatives; a capture's line has every gamma and
+//  conversion at its marginal, and neither alternative.  Engine and program alike.
+BOOST_AUTO_TEST_CASE(t27_rejected_vacancy_xray_sums_out_as_its_gammas) {
+    const int Z = 26;
+    const std::vector<detail::XrayLine> kl = detail::k_lines(Z);
+    BOOST_REQUIRE(!kl.empty());
+    double W = 0.0;
+    for (const detail::XrayLine& line : kl) W += line.weight;
+    MockProvider eff;
+    eff.set(300.0, 0.05, 0.3);
+    eff.set(150.0, 0.06, 0.2);
+    eff.set(200.0, 0.07, 0.25);
+    eff.set(detail::kAnnih511, 0.08, 0.2);
+    for (const detail::XrayLine& line : kl) eff.set(line.energy, 0.1, 0.4);
+    for (int s = 0; s < 3; ++s)
+        for (const detail::XrayLine& line : detail::l_lines(Z, s)) eff.set(line.energy, 0.0, 0.0);
+
+    DecayCascade dc;  // level scheme left invalid
+    dc.branch_weight = 1.0;
+    dc.daughter_Z = Z;
+    dc.members = {{300.0, CascadeParticleType::Gamma, 0.6}, {150.0, CascadeParticleType::Gamma, 0.4},
+                  {200.0, CascadeParticleType::Gamma, 0.3}, {detail::kAnnih511, CascadeParticleType::Annih511, 0.3}};
+    dc.members[0].coincident.push_back({1, 0.5});
+    dc.weak_outcome_law.outcomes = {{WeakOutcomeKind::Positron, -1, 0.3, 0.3, 0.0, 0.0, 546.0},
+                                    {WeakOutcomeKind::ElectronCapture, -1, 0.7, 0.7, 0.8, 0.0, 0.0}};
+    const double p_K[3] = {0.2, 0.5, 0.4};  // each given its gamma is not emitted
+    for (int m = 0; m < 3; ++m) {
+        VacancyGroup ic;
+        ic.kind = VacancyGroupKind::InternalConversion;
+        ic.gamma_member = m;
+        ic.transition_energy_keV = dc.members[static_cast<std::size_t>(m)].energy_keV;
+        ic.p_K = p_K[m];
+        ic.p_none = 1.0 - p_K[m];
+        dc.vacancy_groups.push_back(ic);
+    }
+    // P(K vacancy) per decay: capture 0.7 x 0.8 = 0.56; conversions 0.08, 0.3 and 0.28 (as t23).
+
+    const double wk = W * 0.4;                 // a K vacancy's deposit
+    const double w = 1.0 - 0.56 * wk - 0.3 * 2.0 * 0.2;  // capture or positron, given neither is the line's
+    const double c_cap = (1.0 - 0.6 * 0.3) * (1.0 - 0.4 * 0.2) * (1.0 - 0.3 * 0.25)
+                       * (1.0 - 0.08 * wk) * (1.0 - 0.3 * wk) * (1.0 - 0.28 * wk);
+    // 300 keV's conversion: 150 keV with it at the link (0.5), and its conversion at 0.5 / 0.4 x 0.3 = 0.375.
+    const double c_300 = (1.0 - 0.5 * 0.2) * (1.0 - 0.375 * wk) * w;
+    // 150 keV's: 300 keV at 0.5 x 0.6 / 0.4 = 0.75, and its conversion at 0.75 / 0.6 x 0.08 = 0.1.
+    const double c_150 = (1.0 - 0.75 * 0.3) * (1.0 - 0.1 * wk) * w;
+    const double c_200 = w;  // linked to neither
+    const double expected = (0.56 * c_cap + 0.08 * c_300 + 0.3 * c_150 + 0.28 * c_200) / 1.22;
+
+    const double e_kx = kl[0].energy;
+    const auto check = [&](const DecayCascade& branch, const double want) {  // engine and program
+        const auto model = std::make_shared<const AnalyticCascadeModel>(std::vector<DecayCascade>{branch});
+        BOOST_REQUIRE(!model->branches()[0].dag.valid);
+        const auto r = compute_cascade_analytic(*model, {{e_kx, 1e-6}}, eff);
+        BOOST_REQUIRE(r[0].found);
+        BOOST_CHECK_CLOSE(r[0].c_out, want, 1e-9);
+        const SummingOutProgram program(model, {{e_kx, 1e-6}});
+        SummingOutProgram::Workspace<double> ws;
+        std::vector<double> tot(program.energies().size()), out(1);
+        for (std::size_t k = 0; k < tot.size(); ++k) tot[k] = eff.total(program.energies()[k]);
+        program.evaluate(tot.data(), out.data(), ws);
+        BOOST_CHECK_CLOSE(out[0], want, 1e-9);
+    };
+    check(dc, expected);
+
+    // Without a weak law there is no capture, and each line sums out with the 511 member's pair (0.3 per
+    //  decay), as a gamma does.  A memberless E0's vacancy (K 0.1 per decay) goes with every source at its
+    //  marginal, and its own line has every member and vacancy at theirs.
+    DecayCascade no_law = dc;
+    no_law.weak_outcome_law.outcomes.clear();
+    VacancyGroup e0;
+    e0.kind = VacancyGroupKind::ElectricMonopole;
+    e0.transition_energy_keV = 250.0;
+    e0.p_K = 0.1;
+    e0.p_none = 0.9;
+    no_law.vacancy_groups.push_back(e0);
+    const double w511 = 1.0 - 0.3 * 2.0 * 0.2;
+    const double e0k = 1.0 - 0.1 * wk;
+    const double c_e0 = (1.0 - 0.6 * 0.3) * (1.0 - 0.4 * 0.2) * (1.0 - 0.3 * 0.25)
+                      * (1.0 - 0.08 * wk) * (1.0 - 0.3 * wk) * (1.0 - 0.28 * wk) * w511;
+    const double c_300_no_law = (1.0 - 0.5 * 0.2) * (1.0 - 0.375 * wk) * e0k * w511;
+    const double c_150_no_law = (1.0 - 0.75 * 0.3) * (1.0 - 0.1 * wk) * e0k * w511;
+    check(no_law, (0.08 * c_300_no_law + 0.3 * c_150_no_law + 0.28 * e0k * w511 + 0.1 * c_e0) / 0.76);
+}
+
+// Inconsistent links can bound a converting transition's partner, but by the two transitions alone
+//  (PreparedBranch::fallback_trans_prob): the factor on a vacancy given a gamma is the factor given that
+//  gamma's own vacancy, so a gamma and its x-rays sum out alike.
+BOOST_AUTO_TEST_CASE(t28_rejected_gamma_and_its_vacancy_condition_alike) {
+    DecayCascade dc;  // level scheme left invalid
+    dc.branch_weight = 1.0;
+    dc.daughter_Z = 26;
+    dc.members = {{48.0, CascadeParticleType::Gamma, 0.01}, {300.0, CascadeParticleType::Gamma, 0.5}};
+    dc.members[0].coincident.push_back({1, 0.9});  // P(T_300 | 48 keV gamma) 0.9 x 0.6 / 0.5 > 1: inconsistent
+    const double p_K[2] = {0.8, 0.2};  // given the gamma is not emitted: 0.792 and 0.1 per decay
+    for (int m = 0; m < 2; ++m) {
+        VacancyGroup ic;
+        ic.gamma_member = m;
+        ic.transition_energy_keV = dc.members[static_cast<std::size_t>(m)].energy_keV;
+        ic.p_K = p_K[m];
+        ic.p_none = 1.0 - p_K[m];
+        dc.vacancy_groups.push_back(ic);
+    }
+    const AnalyticCascadeModel model({dc});
+    const detail::PreparedBranch& pb = model.branches()[0];
+    BOOST_REQUIRE(!pb.dag.valid);
+    BOOST_REQUIRE_EQUAL(pb.fallback_vac.size(), 2u);
+    BOOST_REQUIRE_EQUAL(pb.fallback_vac[0].gamma_member, 0);
+    BOOST_REQUIRE_EQUAL(pb.fallback_vac[1].gamma_member, 1);
+    BOOST_CHECK_CLOSE(pb.fallback_trans_prob[0], 0.01 + 0.792, 1e-9);
+    BOOST_CHECK_CLOSE(pb.fallback_trans_prob[1], 0.5 + 0.1, 1e-9);
+
+    // Given the 48 keV transition, the link would have the 300 keV one at 0.9 / 0.5 = 1.8 times its marginal:
+    //  more than once per decay (above 1 / 0.6), and more often than P(T_300) / P(T_48) allows (1 / 0.802).
+    const double k = detail::fallback_vacancy_given(pb, {0, -1}, 1);
+    BOOST_CHECK_CLOSE(k, 1.0 / 0.802, 1e-9);
+    BOOST_CHECK_EQUAL(detail::fallback_vacancy_given(pb, {-1, 0}, 1), k);
+    // The other way: 0.9 x 0.01 / 0.5 / 0.01 = 1.8 per 48 keV gamma, capped as above.
+    BOOST_CHECK_CLOSE(detail::fallback_vacancy_given(pb, {1, -1}, 0), 1.0 / 0.802, 1e-9);
+    BOOST_CHECK_EQUAL(detail::fallback_vacancy_given(pb, {-1, 1}, 0), detail::fallback_vacancy_given(pb, {1, -1}, 0));
 }

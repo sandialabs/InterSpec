@@ -454,6 +454,83 @@ BOOST_AUTO_TEST_CASE( RecoversTauAndActivity )
 }//RecoversTauAndActivity
 
 
+// A synthetic peak (one standing in for a peak that was not observed, as a batch analysis adds for
+//  an exemplar peak it could not fit) is not fit to, but the supplemental pass predicts its counts
+//  from the fitted model, as for an ordinary peak the fit did not use.  (That pass flags it in a
+//  model it only evaluates; with asserts on, this used to trip `create()`'s check that synthetic
+//  peaks are never flagged.)
+BOOST_AUTO_TEST_CASE( SyntheticPeakIsPredictedNotFit )
+{
+  set_data_dir();
+  const Scene sc;
+
+  RandomSumSpec spec;
+  spec.enabled = true;
+  spec.fit_time = false;
+  spec.resolving_time = sc.tau;
+
+  // Cs-137's weak 283.5 keV gamma, not used in the fit (as a synthetic peak, its area is meaningless).
+  auto unused_peak = make_shared<PeakDef>( 283.5, 0.6, 1.0 );
+  unused_peak->setPeakAreaUncert( 1.0 );
+  {
+    const auto g = find_gamma( nuc("Cs137"), 283.5 );
+    unused_peak->setNuclearTransition( nuc("Cs137"), g.first, g.second, PeakDef::NormalGamma );
+  }
+  unused_peak->useForShieldingSourceFit( false );
+
+  // The fit without the peak, with it as an ordinary unused peak, and with (a copy of) it synthetic.
+  const FitOut base = fit( make_input( sc, spec, true ) );
+
+  ShieldingSourceChi2Fcn::ShieldSourceInput plain_input = make_input( sc, spec, true );
+  plain_input.foreground_peaks.push_back( unused_peak );
+  const FitOut plain = fit( plain_input );
+
+  const shared_ptr<const PeakDef> synthetic = make_shared<PeakDef>( *unused_peak );
+  ShieldingSourceChi2Fcn::ShieldSourceInput input = make_input( sc, spec, true );
+  input.foreground_peaks.push_back( synthetic );
+  input.synthetic_peaks.push_back( synthetic );
+  const FitOut with = fit( input );
+
+  for( const FitOut *f : { &base, &plain, &with } )
+    BOOST_REQUIRE( f->results->successful == ShieldingSourceFitCalc::ModelFitResults::FitStatus::Final );
+
+  // Not fit to: the fit is the same as without it.
+  BOOST_CHECK_EQUAL( with.fcn->peaks().size(), base.fcn->peaks().size() );
+  BOOST_CHECK_CLOSE( activity_of( *with.results, "Cs137" ), activity_of( *base.results, "Cs137" ), 1.0E-6 );
+  BOOST_CHECK_CLOSE( activity_of( *with.results, "K40" ), activity_of( *base.results, "K40" ), 1.0E-6 );
+
+  typedef ShieldingSourceFitCalc::SupplementalPeakInfo SuppInfo;
+  const auto info_at = []( const FitOut &f, const double energy ) -> const SuppInfo * {
+    for( const SuppInfo &info : f.results->supplemental_peak_info )
+    {
+      if( info.peak && !info.peak->isSumPeak() && (fabs( info.peak->mean() - energy ) < 0.01) )
+        return &info;
+    }
+    return nullptr;
+  };
+
+  const SuppInfo * const synth_info = info_at( with, 283.5 );
+  const SuppInfo * const plain_info = info_at( plain, 283.5 );
+  const SuppInfo * const info_662 = info_at( with, 661.657 );
+  BOOST_REQUIRE( synth_info && plain_info && info_662 );
+  BOOST_CHECK( synth_info->peak == synthetic );
+  BOOST_CHECK( synth_info->synthetic && !plain_info->synthetic );
+  BOOST_CHECK( !synth_info->used_for_fit );
+  BOOST_REQUIRE_MESSAGE( synth_info->model_evaluated, "not evaluated: " << synth_info->not_evaluated_reason );
+  BOOST_REQUIRE( plain_info->model_evaluated && info_662->model_evaluated && (info_662->expected_counts > 0.0) );
+
+  // Predicted as the ordinary unused peak is, and relative to the 662 keV peak by yield and
+  //  efficiency alone (the random-sum loss is the same for every peak).
+  BOOST_CHECK_CLOSE( synth_info->expected_counts, plain_info->expected_counts, 1.0E-9 );
+
+  const double y283 = yield_near( "Cs137", 283.5 ), y662 = yield_near( "Cs137", 661.657 );
+  const double eff283 = input.detector->efficiency( 283.5f, input.config.distance );
+  const double eff662 = input.detector->efficiency( 661.657f, input.config.distance );
+  BOOST_CHECK_CLOSE( synth_info->expected_counts / info_662->expected_counts,
+                     (y283*eff283) / (y662*eff662), 1.0E-4 );
+}//SyntheticPeakIsPredictedNotFit
+
+
 // At 150 kcps (tau*n ~ 0.1, a fifth of every peak lost) the exact pile-up terms still recover tau
 //  and the activities from exact synthetic data.
 BOOST_AUTO_TEST_CASE( RecoversTauAtHighRate )

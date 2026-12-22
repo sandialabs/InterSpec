@@ -628,11 +628,12 @@ inline void sample_cascade_fallback_forest(
 }
 
 /// Conservative diagnostic for a gamma/x-ray/annihilation photon pair in an
-/// invalid branch which could feed `peak_keV`.  This intentionally does not
-/// invent a joint probability from the legacy pairwise coincidence metadata:
-/// the database contains directionally inconsistent and marginal-infeasible
+/// invalid branch which could feed `peak_keV`.  The analytic engine sums such
+/// pairs in from the pairwise coincidence links (detail::fallback_pair_joint),
+/// but the database contains directionally inconsistent and marginal-infeasible
 /// links, so no single exact joint law can satisfy all of them.  The caller uses
-/// this predicate to surface an incomplete/approximate result instead.
+/// this predicate to surface an incomplete/approximate result.  Members only: the
+/// engine also flags each window a vacancy x-ray line's pair sums into.
 inline bool cascade_invalid_branch_can_feed_peak(
     const DecayCascade& dc, double peak_keV, double tolerance_keV,
     int excluded_member = -1, double material_probability = 1e-9) {

@@ -117,7 +117,8 @@ void write_geant4_macro_cylindrical(const Eigen::Vector3d& center,
                                      double radius, double half_length,
                                      double energy_keV,
                                      uint64_t num_events,
-                                     const std::string& filename);
+                                     const std::string& filename,
+                                     const Eigen::Matrix3d& rotation = Eigen::Matrix3d::Identity());
 
 /// Write a GEANT4 GPS macro for a rectangular (box) volume source.
 /// Uses GPS /gps/pos/type Volume with /gps/pos/shape Para.
@@ -125,7 +126,8 @@ void write_geant4_macro_rectangular(const Eigen::Vector3d& center,
                                      const Eigen::Vector3d& half_dims,
                                      double energy_keV,
                                      uint64_t num_events,
-                                     const std::string& filename);
+                                     const std::string& filename,
+                                     const Eigen::Matrix3d& rotation = Eigen::Matrix3d::Identity());
 
 /// Write a GEANT4 GPS macro for a spherical volume source. Uses GPS
 /// /gps/pos/type Volume with /gps/pos/shape Sphere, generating in the outer

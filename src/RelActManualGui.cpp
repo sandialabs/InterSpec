@@ -296,7 +296,7 @@ public:
    m_reaction( reaction ),
    m_element( element ),
    m_current_age( (nuc && (age < 0.0)) ? PeakDef::defaultDecayTime(nuc) : age ),
-   m_age_is_settable( nuc ? !PeakDef::ageFitNotAllowed(nuc) : false ),
+   m_age_is_settable( nuc ? !PeakDef::ageSetNotAllowed(nuc) : false ),
    m_nucContentTable( nullptr ),
    m_age_edit_tmp( nullptr ),
    m_age_row( nullptr ),
@@ -420,6 +420,7 @@ public:
         case NeutronInelasticScatter: infostr = WString::tr("mrend-X(n,n)").arg(target); break;
         case AlphaInelasticScatter:   infostr = WString::tr("mrend-X(a,a)").arg(target); break;
         case AnnihilationReaction:    infostr = WString::tr("mrend-annih");              break;
+        case NeutronProton:           infostr = WString::tr("mrend-X(n,p)").arg(target); break;
         case NumReactionType:         infostr = WString::tr("mrend-unknown-rxctn");      break;
       }//switch( m_reaction->type )
       

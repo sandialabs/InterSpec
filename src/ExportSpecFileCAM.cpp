@@ -62,6 +62,7 @@
 #include "InterSpec/RowStretchTreeView.h"
 #include "InterSpec/NativeFloatSpinBox.h"
 #include "InterSpec/DetectorPeakResponse.h"
+#include "InterSpec/NuclideAgeSensitivity.h"
 
 using namespace std;
 using namespace Wt;
@@ -493,14 +494,14 @@ vector<GenieLibrarySource> build_genie_library(
     source.half_life_seconds = static_cast<float>( nuc->halfLife / PhysicalUnits::second );
     source.half_life_uncert_seconds = -1.0f; //not tracked by SandiaDecay; let Genie estimate it
     source.included = true;
-    source.is_ageable = !PeakDef::ageFitNotAllowed( nuc );
+    source.is_ageable = !PeakDef::ageSetNotAllowed( nuc );
 
     // Even when the user cant usefully vary this nuclide's age (e.g. Cs137, whose spectrum
     // doesnt meaningfully change once its short-lived Ba137m daughter reaches equilibrium),
     // we still need a physically-reasonable default age - not 0 - so that daughter-product
     // line yields (like Cs137's 661.7 keV line) are computed at equilibrium, not at t=0 when
     // the daughter population (and its gamma yield) is still zero.
-    double age = PeakDef::defaultDecayTime( nuc );
+    double age = source.is_ageable ? PeakDef::defaultDecayTime( nuc ) : AgeSensitivity::fixed_age( nuc );
     if( source.is_ageable )
     {
       const auto age_iter = nuclide_ages.find( nuc );

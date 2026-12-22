@@ -58,7 +58,7 @@ Detector efficiency uncertainty used: {{ DetectorEff.UncertUsedDescription }}
 
 Sources:
 ## for src in Sources
-  For {{ src.Nuclide }} at age {{ src.Age }}{% if src.AgeIsFit %}{{ " +- " }}{{ src.AgeUncert }}{% endif %}, with activity {{ src.Activity }}{% if src.ActivityIsFit %}{{ " +- " }}{{ src.ActivityUncert }}{% endif %}{% if src.IsTraceSource and (src.TraceDisplayActivity != src.Activity) %}{{ " (" }}{{ src.TraceDisplayActivity }}{% if src.ActivityIsFit %}{{ " +- " }}{{ src.TraceDisplayActivityUncert }}{% endif %}){% endif %}:
+  For {{ src.Nuclide }} at age {% if src.AgeIsLowerLimit %}{{ src.AgeDisplay }}{% else %}{{ src.Age }}{% if src.AgeIsFit %}{{ " +- " }}{{ src.AgeUncert }}{% endif %}{% endif %}, with activity {{ src.Activity }}{% if src.ActivityIsFit %}{{ " +- " }}{{ src.ActivityUncert }}{% endif %}{% if src.IsTraceSource and (src.TraceDisplayActivity != src.Activity) %}{{ " (" }}{{ src.TraceDisplayActivity }}{% if src.ActivityIsFit %}{{ " +- " }}{{ src.TraceDisplayActivityUncert }}{% endif %}){% endif %}:
 ## for peak in src.PeaksThisNucContributesTo
 ## for gamma in peak.ThisNucsGammasForPeak
     Peak attributed to {{ peak.DecayParticleEnergy }} keV received {{ gamma.PredictedCountsStr }} counts from {{ gamma.Energy }} keV line{% if existsIn(gamma,"DecayCorrectionStr") %}{{ " (decay correction " }}{{ gamma.DecayCorrectionStr }}){% endif %}, which has I={{ gamma.BranchingRatioStr }}
@@ -112,7 +112,7 @@ Chi2 = {{ printCompact(FitChi2,4) }} for {{ NumDof }} degrees of freedom{% if ex
 ## endif
 ## if exists("Sources")
 ## for src in Sources
-{{ src.Nuclide }} fit activity {{ src.Activity }}{% if src.ActivityIsFit %}{{ " with uncertainty " }}{{ src.ActivityUncert }} ({{ src.ActivityUncertPercent }}%){% endif %}, at {% if src.AgeIsFit %}fit age {{ src.Age }} +- {{ src.AgeUncert }}{% else %}assumed age {{ src.Age }}{% endif %}.
+{{ src.Nuclide }} fit activity {{ src.Activity }}{% if src.ActivityIsFit %}{{ " with uncertainty " }}{{ src.ActivityUncert }} ({{ src.ActivityUncertPercent }}%){% endif %}, at {% if src.AgeIsLowerLimit %}fit age {{ src.AgeDisplay }}{% else if src.AgeIsFit %}fit age {{ src.Age }} +- {{ src.AgeUncert }}{% else %}assumed age {{ src.Age }}{% endif %}{% if src.AgeIsLowerLimit %} ({{ src.AgeNote }}){% endif %}.
 ## if existsIn(src,"ActivityUncertBreakdown")
     Activity uncertainty breakdown (the parts add in quadrature):
 ## if src.ActivityUncertBreakdown.HasStatFixedOthers

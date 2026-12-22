@@ -79,6 +79,20 @@ struct CollimatorSpec {
     double z_end_cm = 0.0;
 };
 
+/// Free-standing plate with a coaxial hole in front of the detector
+/// (maps to Geometry::add_aperture_plate).  A pinhole/aperture collimator,
+/// e.g. a Pb plate whose hole is narrower than the crystal.  It must lie wholly
+/// in front of the layers and any collimator tube; it does not move the endcap
+/// reference plane (endcap_front_offset_cm()), so distances stay measured from
+/// the endcap, but it is part of outer_envelope(), so sources must sit in front of it.
+struct AperturePlateSpec {
+    int material_index = -1;
+    double hole_radius_cm = 0.0;   ///< 0 = solid disk
+    double outer_radius_cm = 0.0;
+    double z_start_cm = 0.0;       ///< front face (negative: in front of the crystal)
+    double z_end_cm = 0.0;         ///< back face
+};
+
 enum class ResponseSymmetry : uint8_t {
     Axial,     ///< cylinders: no phi axis
     Quadrant   ///< boxes: phi axis over one quadrant (reflect by symmetry)
@@ -128,7 +142,9 @@ enum class GeometryProblem : uint8_t {
     BoreTooDeep,           ///< bore depth >= crystal length
     BoreTipTooBlunt,       ///< rounded_tip && radius > depth
     BoreOutsideFillet,     ///< bore_fits() fails against the fillet
-    BoreInsideDeadLayer    ///< bore radius >= (crystal radius - side dead layer)
+    BoreInsideDeadLayer,   ///< bore radius >= (crystal radius - side dead layer)
+    AperturePlateInvalid   ///< aperture plate on a box, non-finite, hole >= outer,
+                           ///< z_start >= z_end, or not wholly in front of the shells
 };
 
 /// Short English description of `p`; for developer-facing messages (InterSpec
@@ -156,6 +172,7 @@ struct GeometryDescriptor {
     std::optional<DeadLayerConfig> dead_layer;   ///< cm, crystal material
     std::vector<LayerSpec> layers;               ///< innermost -> outermost
     std::optional<CollimatorSpec> collimator;
+    std::vector<AperturePlateSpec> aperture_plates;  ///< in front of everything else
     ResponseSymmetry symmetry = ResponseSymmetry::Axial;
     ReferencePoint reference_point = ReferencePoint::CrystalFace;
     std::vector<MaterialSpec> materials;
@@ -304,6 +321,9 @@ void apply_detector_side(Sink& sink, const GeometryDescriptor& gd, MatFn mat) {
         sink.add_collimator(mat(gd.collimator->material_index),
                             gd.collimator->side_thickness_cm, gd.collimator->z_start_cm,
                             gd.collimator->z_end_cm);
+    for (const AperturePlateSpec& p : gd.aperture_plates)
+        sink.add_aperture_plate(mat(p.material_index), p.hole_radius_cm, p.outer_radius_cm,
+                                p.z_start_cm, p.z_end_cm);
 }
 
 }  // namespace ceelo

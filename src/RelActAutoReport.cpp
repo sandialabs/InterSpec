@@ -58,6 +58,7 @@
 #include "InterSpec/RelActAutoReport.h"
 #include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/DetectorPeakResponse.h"
+#include "InterSpec/NuclideAgeSensitivity.h"
 #include "InterSpec/RelActCalc_imp.hpp"
 
 using namespace std;
@@ -869,6 +870,16 @@ nlohmann::json solution_to_json( const RelActCalcAuto::RelActAutoSolution &sol )
       nuc_info["age"] = act.age;
       nuc_info["age_uncertainty"] = act.age_uncertainty;
       nuc_info["age_was_fit"] = act.age_was_fit;
+      nuc_info["age_is_lower_limit"] = act.age_lower_limit.has_value();
+      if( act.age_lower_limit )
+      {
+        const string limit = AgeSensitivity::lower_limit_age_str( *act.age_lower_limit, false );
+        nuc_info["age_lower_limit"] = AgeSensitivity::lower_limit_age_rounded( *act.age_lower_limit );
+        nuc_info["age_lower_limit_str"] = limit;
+        nuc_info["age_note"] = "The peaks used can't determine the age past about " + limit
+                               + "; the fitted value of " + PhysicalUnits::printToBestTimeUnits( act.age, 3 )
+                               + " only shows it is at least " + limit + " old.";
+      }
       // Keep the additive uncertainty schema safe even for element/reaction rows and for a
       // nuclide whose mass-fraction accessor reports an error.  First-party templates may render
       // heterogeneous source rows without probing a missing JSON member.
@@ -1038,7 +1049,9 @@ nlohmann::json solution_to_json( const RelActCalcAuto::RelActAutoSolution &sol )
         const double age_units = act.age / time_units.second;
         const double age_uncert_units = act.age_uncertainty / time_units.second;
         ostringstream age_oss;
-        if( act.age_was_fit )
+        if( act.age_lower_limit )
+          age_oss << AgeSensitivity::lower_limit_age_str( *act.age_lower_limit );
+        else if( act.age_was_fit )
           age_oss << PhysicalUnits::printValueWithUncertainty( age_units, age_uncert_units, 5 ) << " " << time_units.first;
         else if( act.age == 0.0 )
           age_oss << "0";

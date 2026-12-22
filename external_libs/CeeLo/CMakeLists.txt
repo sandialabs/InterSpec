@@ -187,6 +187,10 @@ if(CEELO_BUILD_RESPONSE)
     # EFFTRAN-style efficiency-transfer demo / validation harness.
     add_executable(efftran_transfer_demo tools/efftran_transfer_demo.cpp)
     target_link_libraries(efftran_transfer_demo PRIVATE CeeLo)
+
+    # Full-scene MC through a stack of plates in front of a descriptor's detector.
+    add_executable(stack_scene_eff tools/stack_scene_eff.cpp)
+    target_link_libraries(stack_scene_eff PRIVATE CeeLo)
 endif()
 
 # Dev-only research/studies (gitignored; absent from the vendored archive, so this block

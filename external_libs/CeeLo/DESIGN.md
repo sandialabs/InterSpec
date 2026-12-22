@@ -1910,6 +1910,7 @@ inputs and must not be committed.
 | 26 | GEM35-70 HPGe coax, **bulletized** + round-tipped bore | bare | point, 5cm on-axis | ≤ 0.7% | ≤ 0.3%† |
 | 27 | GEM35-70 HPGe coax, bulletized | bare | point, 2cm + 0.5cm Fe shell | +0.1% @122; −8.2% @60‡ | +0.2% @122‡ |
 | 28 | GEM35-70 HPGe coax, bulletized | bare | point, 10cm + 0.5cm Fe shell | +0.4% @122; −8.7% @60‡ | −0.04% @122‡ |
+| 29 | planar HPGe, BE3825 size | 2cm Pb aperture plate, 0.73cm-radius hole | point, 10cm on-axis | ≤ 0.7% (186/662/1001) | ≤ 0.4% (662/1001); +1.3% @186◊ |
 
 CeeLo at `--precision 0.003` (`benchmark_mc_configs --config N`, all 126 config/energy
 points; this branch's engine, regenerated Sep 2026; cfg 27/28 with `--fep-window 0.75`,
@@ -1966,6 +1967,15 @@ at both distances as a cross-section effect must be; 60/88 keV are `SKIP`ped and
 gates at 1%. The u/s decomposition on both sides agrees on the *scattered share* of the
 peak (60 keV: 30.0% vs 30.6% at 2 cm), so the forward-Rayleigh / small-angle-Compton
 placement behind thick iron matches GEANT4 to ~2% of that stream.
+
+◊ **Config 29 is the aperture-plate (pinhole) check**: a free-standing 2 cm Pb plate with a
+0.73 cm-radius hole (the ORNL enrichment-meter collimator) 0.5 cm in front of a bare planar
+crystal, 0.75 keV window on both sides, G4 11.5.0 at 16M cone-biased events (the cone covers
+the plate).  FEP is −0.02 / +0.46 / +0.72% (z 0.1 / 1.3 / 2.1) at 186 / 662 / 1001 keV, where
+plate penetration and scatter go from negligible to significant (G4 scattered share of the
+FEP: 0.5 / 6.6 / 4.2%).  The
+186 keV total reads +1.3% (z 4.7): above the Pb K edge the plate's K x-rays feed the total but
+not the peak - the same total-only sensitivity as config 7 at 100 keV.
 
 \* **Config 8 (water Marinelli)**: the reference is a 32M-event run on the current
 geometry, gating all six energies (FEP tolerance 2.5%, total 1.0%). The residual at
