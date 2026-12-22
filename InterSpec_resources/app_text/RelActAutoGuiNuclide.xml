@@ -23,6 +23,7 @@
   
   <!-- Checkboxes -->
   <message id="raagn-fit-age">Fit Age</message>
+  <message id="raagn-age-not-determinable">With the current energy ranges, the lines whose relative intensities change with age are missing (or all change the same way), so the age can't be determined and will not be fit.</message>
   <message id="raagn-force-profile">Profile</message>
   
   <!-- Buttons -->

@@ -186,6 +186,7 @@
                             <th class="numeric">Enrichment</th>
                             <th class="numeric">Enrich 2σ Range</th>
                             <th class="numeric">Det. Counts</th>
+                            <th class="numeric">Age</th>
                         </tr>
                     </thead>
                     <tbody>
@@ -203,6 +204,7 @@
                                     {% endif %}
                                 </td>
                                 <td class="numeric">{% if nuclide.detector_counts %}{{ nuclide.detector_counts | scientific(6) }}{% else %}—{% endif %}</td>
+                                <td class="numeric">{% if existsIn(nuclide, "age_str") %}{% if nuclide.age_is_lower_limit %}<span title="{{ nuclide.age_note }}">{{ nuclide.age_str }}</span>{% else %}{{ nuclide.age_str }}{% endif %}{% else %}—{% endif %}</td>
                             </tr>
                         {% endfor %}
                     </tbody>

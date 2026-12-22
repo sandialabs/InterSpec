@@ -35,6 +35,7 @@
 #include <atomic>
 #include <vector>
 #include <cstdint>
+#include <optional>
 #include <utility>
 #include <functional>
 
@@ -55,6 +56,7 @@ class PeakDef;
 struct Material;
 class DetectorPeakResponse;
 namespace CeeLoUtils{ struct McUseNeeds; }
+namespace AgeSensitivity{ struct AgeConstraint; }
 
 namespace rapidxml
 {
@@ -873,9 +875,14 @@ struct SourceDetails
   double nuclideMass = 0.0;
   double age = 0.0;
   double ageUncertainty = 0.0;
+  /** If the nuclide's age can be set at all (`!PeakDef::ageSetNotAllowed`). */
+  bool ageIsSettable = false;
+  /** If the nuclide's age can be fit (`!PeakDef::ageFitNotAllowed`); implies `ageIsSettable`. */
   bool ageIsFittable = false;
   bool ageIsFit = false;
   const SandiaDecay::Nuclide *ageDefiningNuc = nullptr;
+  /** Set if the fitted age is only a lower limit; see `ShieldingSourceFitCalc::SourceFitDef::ageLowerLimit`. */
+  std::optional<double> ageLowerLimit;
   
   bool isTraceSource;
   TraceActivityType traceActivityType = TraceActivityType::NumTraceActivityType;
@@ -1852,6 +1859,23 @@ public:
    about those used that may not be modelled well (e.g., a cascade part that is not computed). */
   const std::vector<std::string> &randomSumNotes() const;
 
+  /** Notes on age fits that were changed to be consistent with the peaks used; see
+   `ShieldingSourceFitCalc::sanitize_age_fits(...)`. */
+  const std::vector<std::string> &ageFitNotes() const;
+
+  /** How well the peaks used determine the age, for each age-defining nuclide whose age is fit. */
+  struct AgeFitInfo
+  {
+    std::shared_ptr<const AgeSensitivity::AgeConstraint> constraint;
+    /** The upper bound of the age parameter. */
+    double max_age = 0.0;
+    /** If `max_age` was set from where these peaks stop distinguishing ages. */
+    bool max_age_from_data = false;
+  };//struct AgeFitInfo
+
+  /** Returns nullptr if the age of `definer` is not fit. */
+  const AgeFitInfo *ageFitInfo( const SandiaDecay::Nuclide *definer ) const;
+
   /** The number of sum peaks in #peaks. */
   size_t numSumPeaks() const;
 
@@ -2165,6 +2189,9 @@ protected:
   std::vector<double> m_randomSumK;
   std::vector<std::string> m_randomSumNotes;
   std::vector<bool> m_inputPeakUsed;
+
+  std::vector<std::string> m_ageFitNotes;
+  std::map<const SandiaDecay::Nuclide *,AgeFitInfo> m_ageFitInfo;
 
   /** One nuclide's point-source cascade correction, reduced to scalars.  See #m_cascadeCorrCache. */
   struct CascadeCorrEntry

@@ -3,7 +3,7 @@
 This is a good option when you have a well-defined peak structure in this region, and the lower-energy regions may have interferences (e.g., non-plutonium isotopes), significant lower-energy continuum, significant shielding, or you do not know your detector efficiency.
 This configuration does not use detectors efficiency, or require any knowledge of shielding. Its LnY order-2 empirical efficiency is exp(a + b E + c/E); it is not a polynomial in ln(E).
 Requires HPGe data, with well-defined peak structure in the 610 to 775 keV energy range.
-This narrow high-energy window may not independently identify plutonium age and age-dependent isotopics. The fit keeps age free and automatically reports bounded profile-likelihood intervals when the local covariance is weak; a non-identifiable result is scientifically meaningful. If age is known, fix or constrain it for a conditional result. If age must be inferred, prefer the 120-420 keV or 120-780 keV preset, whose lower-energy Pu/Am lines provide substantially more age information.</Description>
+The age is not fit: in this energy range only the Am-241 lines (grown in from Pu-241) change with age, so the age can not be told apart from the Pu-241 activity.  The age is instead fixed at the entered value (12.28 years by default); set it to the known age of the item, as the Pu-241 result is proportional to the amount of Am-241 expected to have grown in by then.  If the age is not known, use the 120-420 keV or 120-780 keV preset, whose lower-energy Pu and Am lines determine it.</Description>
 	<Options version="2">
     <FitEnergyCal remark="For backwards compat">true</FitEnergyCal>
     <EnergyCalFitType remark="Possible values: NoFit, LinearFit, NonLinearFit">NonLinearFit</EnergyCalFitType>
@@ -19,25 +19,25 @@ This narrow high-energy window may not independently identify plutonium age and 
 					<NucInputInfo version="0">
 						<Nuclide>Pu239</Nuclide>
 						<Age>12.2800000000 y</Age>
-						<FitAge>true</FitAge>
+						<FitAge>false</FitAge>
 						<PeakColorCss>#FF4500</PeakColorCss>
 					</NucInputInfo>
 					<NucInputInfo version="0">
 						<Nuclide>Pu240</Nuclide>
 						<Age>12.2800000000 y</Age>
-						<FitAge>true</FitAge>
+						<FitAge>false</FitAge>
 						<PeakColorCss>#228B22</PeakColorCss>
 					</NucInputInfo>
 					<NucInputInfo version="0">
 						<Nuclide>Pu241</Nuclide>
 						<Age>12.2800000000 y</Age>
-						<FitAge>true</FitAge>
+						<FitAge>false</FitAge>
 						<PeakColorCss>#CCCC00</PeakColorCss>
 					</NucInputInfo>
 					<NucInputInfo version="0">
 						<Nuclide>Pu238</Nuclide>
 						<Age>12.2800000000 y</Age>
-						<FitAge>true</FitAge>
+						<FitAge>false</FitAge>
 						<PeakColorCss>#0000FF</PeakColorCss>
 					</NucInputInfo>
 				</NucInputInfoList>

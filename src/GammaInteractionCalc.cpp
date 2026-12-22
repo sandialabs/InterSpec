@@ -71,6 +71,7 @@
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/MassAttenuationTool.h"
 #include "InterSpec/DecayDataBaseServer.h"
+#include "InterSpec/NuclideAgeSensitivity.h"
 #include "InterSpec/DetectorPeakResponse.h"
 #include "InterSpec/GammaInteractionCalc.h"
 #include "InterSpec/DetectorPeakResponse.h"
@@ -106,6 +107,10 @@ namespace GammaInteractionCalc
 
 namespace
 {
+  /** When the peaks used stop distinguishing ages past some age, the fit's upper age bound is set to
+   this multiple of that age, giving the optimizer room to settle in the flat region. */
+  const double ns_effective_max_age_bound_factor = 2.0;
+
   template<typename Dest, typename Src>
   void copySourceFitBase( Dest &dst, const Src &src )
   {
@@ -1511,6 +1516,15 @@ std::pair<std::shared_ptr<ShieldingSourceChi2Fcn>, ShieldingSourceFitCalc::FitPa
 
   answer->m_inputPeakUsed = input_peak_used;
   answer->m_randomSum = random_sum;
+
+  // Make the requested age fits consistent with the peaks used (before anything below uses them)
+  {
+    vector<const PeakDef *> peak_ptrs;
+    for( const PeakDef &peak : answer->m_peaks )
+      peak_ptrs.push_back( &peak );
+    answer->m_ageFitNotes = ShieldingSourceFitCalc::sanitize_age_fits( src_definitions, peak_ptrs,
+                                                                     options.photopeak_cluster_sigma );
+  }
   if( random_sum )
   {
     answer->m_randomSumNotes = random_sum_notes;
@@ -2470,26 +2484,6 @@ size_t ShieldingSourceChi2Fcn::setInitialSourceDefinitions(
   
   size_t num_fit_params = 0;
   
-  auto countProgenyPeaks = [this]( const SandiaDecay::Nuclide *nuclide ) -> size_t
-  {
-    if( !nuclide )
-      return 0;
-    
-    std::set<const SandiaDecay::Nuclide *> progeny;
-    for( const PeakDef &peak : m_peaks )
-    {
-      if( !peak.useForShieldingSourceFit() )
-        continue;
-      if( peak.parentNuclide() != nuclide )
-        continue;
-      const SandiaDecay::Transition * const trans = peak.nuclearTransition();
-      if( trans && trans->parent )
-        progeny.insert( trans->parent );
-      else
-        progeny.insert( nuclide );
-    }
-    return progeny.size();
-  };
   
   for( size_t i = 0; i < src_definitions.size(); ++i )
   {
@@ -2531,30 +2525,11 @@ size_t ShieldingSourceChi2Fcn::setInitialSourceDefinitions(
     const SandiaDecay::Nuclide *ageDefiningNuc = srcdef->ageDefiningNuc;
     const bool hasOwnAge = (!ageDefiningNuc || (ageDefiningNuc == nuclide));
     
-    if( fitAge && hasOwnAge )
-    {
-      const size_t numProgeny = countProgenyPeaks( nuclide );
-      const bool canFitAge = (numProgeny > 1);
-      const bool ageAllowed = !PeakDef::ageFitNotAllowed( nuclide );
-      
-      if( !canFitAge )
-      {
-        std::ostringstream msg;
-        msg << "Attempting to fit age for nuclide " << nuclide->symbol
-            << " but only " << numProgeny
-            << " progeny peak(s) are selected for the fit. At least two are required.";
-        throw std::runtime_error( msg.str() );
-      }
-      
-      if( ageAllowed != canFitAge )
-      {
-        std::ostringstream msg;
-        msg << "Inconsistent age-fit state for nuclide " << nuclide->symbol
-            << ": ageFitNotAllowed returns " << (ageAllowed ? "false" : "true")
-            << " despite " << numProgeny << " progeny peak(s) being selected.";
-        throw std::runtime_error( msg.str() );
-      }
-    }
+    // `ShieldingSourceFitCalc::sanitize_age_fits(...)` (called by `create(...)`) should have already
+    //  turned off age fits that can't work.
+    if( fitAge && hasOwnAge && PeakDef::ageFitNotAllowed( nuclide ) )
+      throw std::logic_error( "Attempting to fit age for nuclide " + nuclide->symbol
+                              + ", whose spectrum does not change with age." );
     
     num_fit_params += fitAct + (fitAge && hasOwnAge);
     
@@ -2673,23 +2648,12 @@ size_t ShieldingSourceChi2Fcn::setInitialSourceDefinitions(
         return std::max( 7*maxhl, 4*sumhlfs );
       };//maxNuclideDecayHL
       
-      double maxAge = -1.0;
-      if( ageDefiningNuc == nuclide )
+      // Use the largest maximum age of the nuclides sharing this age (this nuclide defines it for them)
+      double maxAge = maxNuclideDecayHL( nuclide );
+      for( const ShieldingSourceFitCalc::SourceFitDef &other : src_definitions )
       {
-        //We are
-        
-        for( size_t trialInd = 0; trialInd < this->numNuclides(); ++trialInd )
-        {
-          const SandiaDecay::Nuclide *trialNuc = this->nuclide( int(trialInd) );
-          if( trialNuc->atomicNumber == nuclide->atomicNumber )
-          {
-            const double thisMaxAge = maxNuclideDecayHL( nuclide );
-            maxAge = std::max( maxAge, thisMaxAge );
-          }
-        }//for( loop over all nuclides being fit for )
-      }else
-      {
-        maxAge = maxNuclideDecayHL( nuclide );
+        if( other.nuclide && (other.ageDefiningNuc == nuclide) )
+          maxAge = std::max( maxAge, maxNuclideDecayHL( other.nuclide ) );
       }
       assert( maxAge > 0.0 );
       
@@ -2714,6 +2678,31 @@ size_t ShieldingSourceChi2Fcn::setInitialSourceDefinitions(
       age = std::min( age, 4.543e+9 * PhysicalUnits::year );
       maxAge = std::min( maxAge, 4.543e+9 * PhysicalUnits::year );
       
+      // Past where the peaks used stop distinguishing ages, the chi2 is flat in age; limit the
+      //  search to a bit past that, but always keep the starting age inside the bound.
+      {
+        vector<const PeakDef *> peak_ptrs;
+        for( const PeakDef &peak : m_peaks )
+          peak_ptrs.push_back( &peak );
+
+        AgeFitInfo info;
+        info.constraint = make_shared<const AgeSensitivity::AgeConstraint>(
+                              ShieldingSourceFitCalc::shared_age_constraint( nuclide, src_definitions,
+                                                peak_ptrs, m_options.photopeak_cluster_sigma, maxAge ) );
+        if( info.constraint->effective_max_age )
+        {
+          const double data_max_age = std::max( ns_effective_max_age_bound_factor * (*info.constraint->effective_max_age),
+                                                1.1*age );
+          if( data_max_age < maxAge )
+          {
+            maxAge = data_max_age;
+            info.max_age_from_data = true;
+          }
+        }//if( effective_max_age )
+        info.max_age = maxAge;
+        m_ageFitInfo[nuclide] = info;
+      }
+
       ageStep = std::min( ageStep, 0.1*maxAge );
       if( age > 0 )
         ageStep = std::min( 0.1*age, ageStep );
@@ -4551,6 +4540,19 @@ const std::vector<double> &ShieldingSourceChi2Fcn::randomSumK() const
 const std::vector<std::string> &ShieldingSourceChi2Fcn::randomSumNotes() const
 {
   return m_randomSumNotes;
+}
+
+
+const std::vector<std::string> &ShieldingSourceChi2Fcn::ageFitNotes() const
+{
+  return m_ageFitNotes;
+}
+
+
+const ShieldingSourceChi2Fcn::AgeFitInfo *ShieldingSourceChi2Fcn::ageFitInfo( const SandiaDecay::Nuclide *definer ) const
+{
+  const auto pos = m_ageFitInfo.find( definer );
+  return (pos == end(m_ageFitInfo)) ? nullptr : &(pos->second);
 }
 
 
@@ -7293,9 +7295,11 @@ void ShieldingSourceChi2Fcn::log_source_info( const std::vector<double> &params,
       src.nuclideMass = (src.activity / nuc->activityPerGram()) * PhysicalUnits::gram;
       src.age = chi2Fcn->age( nuc, params );
       src.ageUncertainty = chi2Fcn->age( nuc, errors );;
+      src.ageIsSettable = !PeakDef::ageSetNotAllowed( nuc );
       src.ageIsFittable = !PeakDef::ageFitNotAllowed( nuc );
       src.ageIsFit = fit_info.fitAge;
       src.ageDefiningNuc = fit_info.ageDefiningNuc;
+      src.ageLowerLimit = fit_info.ageLowerLimit;
       src.isTraceSource = chi2Fcn->isTraceSource(nuc);
       if( src.isTraceSource )
       {

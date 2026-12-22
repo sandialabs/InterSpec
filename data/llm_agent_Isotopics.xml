@@ -74,7 +74,7 @@ The workflow is guided by a state machine with 7 states. Use `set_workflow_state
 **For Plutonium isotopics:**
   * **HPGe Pu (120-420 keV).xml** - Low-energy region, good when low-energy peaks are clean
   * **HPGe Pu (120-780 keV).xml** - Wide energy range, most comprehensive, RECOMMENDED DEFAULT
-  * **HPGe Pu (610-775 keV).xml** - High-energy only; age-dependent fractions may be non-identifiable, so prefer a lower-energy preset when age is unknown
+  * **HPGe Pu (610-775 keV).xml** - High-energy only; the age can not be determined from this range, so it is fixed (set it to the item's age, as the Pu-241 result depends on it); prefer a lower-energy preset when age is unknown
 
 **For Uranium isotopics:**
   * **HPGe U (120-1001 keV).xml** - RECOMMENDED for U-235/U-238 enrichment analysis; its ROIs are sized from the detector's peak width, so it suits any HPGe resolution

@@ -73,6 +73,7 @@
 #include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/DetectorPeakResponse.h"
 #include "InterSpec/IsotopeSelectionAids.h"
+#include "InterSpec/NuclideAgeSensitivity.h"
 #include "InterSpec/PhysicalUnitsLocalized.h"
 //#include "InterSpec/IsotopeNameFilterModel.h"
 
@@ -488,7 +489,7 @@ void MakeDrfSrcDef::setNuclide( const SandiaDecay::Nuclide *nuc )
   
   updateSourceLibNuclides();
   
-  const bool notMuchEvolution = (!nuc || PeakDef::ageFitNotAllowed(nuc));
+  const bool notMuchEvolution = (!nuc || PeakDef::ageSetNotAllowed(nuc));
   
   m_table->rowAt(sm_age_at_assay_row)->setHidden( notMuchEvolution );
   
@@ -754,7 +755,7 @@ void MakeDrfSrcDef::useAgeInfoUserToggled()
   m_table->rowAt(sm_assay_date_row)->setHidden( !useAge );
   m_table->rowAt(sm_spec_date_row)->setHidden( !useAge );
 
-  const bool notMuchEvolution = (!m_nuclide || PeakDef::ageFitNotAllowed(m_nuclide));
+  const bool notMuchEvolution = (!m_nuclide || PeakDef::ageSetNotAllowed(m_nuclide));
   m_table->rowAt(sm_age_at_assay_row)->setHidden( !useAge || notMuchEvolution );
 
   m_table->rowAt(sm_decayed_info_row)->setHidden( !useAge );
@@ -812,7 +813,7 @@ void MakeDrfSrcDef::updateAgedText()
     const string actstr = PhysicalUnits::printToBestActivityUnits(activity, 1, useCurie );
     
     string txt = actstr;
-    if( !PeakDef::ageFitNotAllowed(m_nuclide) )
+    if( !PeakDef::ageSetNotAllowed(m_nuclide) )
       txt += ", " + agestr;
 
     m_sourceInfoAtMeasurement->setText( WString::fromUTF8(txt) );
@@ -1143,7 +1144,10 @@ double MakeDrfSrcDef::ageAtSpectrumTime() const
   if( !m_nuclide )
     return 0.0;
 
-  if( !m_useAgeInfo->isChecked() || PeakDef::ageFitNotAllowed(m_nuclide) )
+  if( PeakDef::ageSetNotAllowed(m_nuclide) )
+    return AgeSensitivity::fixed_age( m_nuclide );
+
+  if( !m_useAgeInfo->isChecked() )
     return PeakDef::defaultDecayTime( m_nuclide, nullptr );
   
   string ageAtAssaystr = m_sourceAgeAtAssay->text().toUTF8();
@@ -1394,7 +1398,7 @@ MakeDrfCalc::SourceSpec MakeDrfSrcDef::toSourceSpec() const
     spec.referenceHasTimeOfDay = false;
 
     // As #ageAtSpectrumTime reads the age at assay: blank is zero
-    if( !PeakDef::ageFitNotAllowed( m_nuclide ) )
+    if( !PeakDef::ageSetNotAllowed( m_nuclide ) )
     {
       string age = m_sourceAgeAtAssay->text().toUTF8();
       SpecUtils::trim( age );
@@ -1508,7 +1512,7 @@ void MakeDrfSrcDef::setFromSourceSpec( const MakeDrfCalc::SourceSpec &spec )
     m_activityUncertainty->setDecimals( 3 );
   m_activityUncertainty->setValue( percent_uncert );
 
-  const bool ages = (m_nuclide && !PeakDef::ageFitNotAllowed( m_nuclide ));
+  const bool ages = (m_nuclide && !PeakDef::ageSetNotAllowed( m_nuclide ));
   if( m_nuclide && spec.referenceTime )
   {
     const string when = SpecUtils::to_extended_iso_string( *spec.referenceTime ).substr( 0, 10 );
@@ -1591,7 +1595,7 @@ std::string MakeDrfSrcDef::toGadrasLikeSourceString() const
     }//if( shield->isGenericMaterial() ) / else
   }//if( user is using shielding )
   
-  const bool mayEvolve = (m_nuclide && !PeakDef::ageFitNotAllowed(m_nuclide));
+  const bool mayEvolve = (m_nuclide && !PeakDef::ageSetNotAllowed(m_nuclide));
   const double age = ageAtSpectrumTime();
   if( mayEvolve && age >= 0.0 )
     src.ageText = PhysicalUnits::printToBestTimeUnits( age );  //English units: GADRAS, and the file's readers, read them

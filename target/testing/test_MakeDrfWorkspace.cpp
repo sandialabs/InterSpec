@@ -70,6 +70,7 @@
 #include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/DetectorPeakResponse.h"
 #include "InterSpec/DetectorGeometryState.h"
+#include "InterSpec/NuclideAgeSensitivity.h"
 
 using namespace std;
 using Workspace = MakeDrfWorkspace;
@@ -472,17 +473,17 @@ BOOST_AUTO_TEST_CASE( source_at_measurement )
 
   // Age.  A nuclide whose spectrum does not change with age takes the usual age, whatever is said
   const SandiaDecay::Nuclide * const eu152 = nuclide( "Eu152" );
-  BOOST_REQUIRE( PeakDef::ageFitNotAllowed( eu152 ) );
+  BOOST_REQUIRE( PeakDef::ageSetNotAllowed( eu152 ) );
   Workspace::SourceSpec eu = spec;
   eu.nuclide = eu152;
   eu.ageAtReference = 1.0 * PhysicalUnits::year;
   at = Workspace::sourceAtMeasurement( eu, start, &error );
-  BOOST_CHECK_CLOSE( at.source.age, PeakDef::defaultDecayTime( eu152, nullptr ), 1.0E-9 );
+  BOOST_CHECK_CLOSE( at.source.age, AgeSensitivity::fixed_age( eu152 ), 1.0E-9 );
   BOOST_CHECK( !at.ageAssumed );
 
   // One whose progeny grow in: the age given, plus the time since
   const SandiaDecay::Nuclide * const th228 = nuclide( "Th228" );
-  BOOST_REQUIRE( !PeakDef::ageFitNotAllowed( th228 ) );
+  BOOST_REQUIRE( !PeakDef::ageSetNotAllowed( th228 ) );
   Workspace::SourceSpec th = spec;
   th.nuclide = th228;
   th.ageAtReference = 30.0 * PhysicalUnits::day;

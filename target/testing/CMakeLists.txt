@@ -201,6 +201,14 @@ add_test( NAME TDecayBatchCalc
 )
 
 
+add_executable( test_NuclideAgeSensitivity test_NuclideAgeSensitivity.cpp )
+target_link_libraries( test_NuclideAgeSensitivity PRIVATE InterSpecLib )
+add_test( NAME TNuclideAgeSensitivity
+  COMMAND $<TARGET_FILE:test_NuclideAgeSensitivity> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
+
 add_executable( test_DecayActivityCalc test_DecayActivityCalc.cpp )
 target_link_libraries( test_DecayActivityCalc PRIVATE InterSpecLib )
 add_test( NAME TDecayActivityCalc

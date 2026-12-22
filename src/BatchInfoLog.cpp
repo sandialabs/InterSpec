@@ -59,6 +59,7 @@
 #include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/DetectorPeakResponse.h"
 #include "InterSpec/GammaInteractionCalc.h"
+#include "InterSpec/NuclideAgeSensitivity.h"
 #include "InterSpec/ShowRiidInstrumentsAna.h"
 #include "InterSpec/ShieldSourcePullTrend.h"
 #include "InterSpec/ShieldingSourceFitPlot.h"
@@ -849,6 +850,7 @@ void add_basic_src_details( const GammaInteractionCalc::SourceDetails &src,
   src_json["AgeSeconds"] = src.age / PhysicalUnits::second;
   src_json["AgeDays"] = src.age / PhysicalUnits::day;
   src_json["AgeYears"] = src.age / PhysicalUnits::year;
+  src_json["AgeIsSettable"] = src.ageIsSettable;
   src_json["AgeIsFittable"] = src.ageIsFittable;
   src_json["AgeIsFit"] = src.ageIsFit;
   
@@ -865,6 +867,29 @@ void add_basic_src_details( const GammaInteractionCalc::SourceDetails &src,
   
   if( src.ageDefiningNuc )
     src_json["AgeDefiningNuclide"] = src.ageDefiningNuc->symbol;
+
+  // An age the peaks used can only give a lower limit for is displayed like "60+ y"
+  src_json["AgeIsLowerLimit"] = src.ageLowerLimit.has_value();
+  if( src.ageLowerLimit )
+  {
+    const double limit = AgeSensitivity::lower_limit_age_rounded( *src.ageLowerLimit );
+    const string limit_str = AgeSensitivity::lower_limit_age_str( *src.ageLowerLimit, false );
+    src_json["AgeLowerLimit"] = limit_str;
+    src_json["AgeLowerLimitSeconds"] = limit / PhysicalUnits::second;
+    src_json["AgeLowerLimitDays"] = limit / PhysicalUnits::day;
+    src_json["AgeLowerLimitYears"] = limit / PhysicalUnits::year;
+    src_json["AgeDisplay"] = AgeSensitivity::lower_limit_age_str( *src.ageLowerLimit );
+    src_json["AgeNote"] = "The peaks used can't determine the age past about " + limit_str
+                          + "; the fitted value of " + PhysicalUnits::printToBestTimeUnits(src.age, 3)
+                          + " only shows it is at least " + limit_str + " old.";
+  }else if( src.ageIsFit && (src.ageUncertainty > 0.0) )
+  {
+    src_json["AgeDisplay"] = PhysicalUnits::printToBestTimeUnits(src.age, 4) + " \xC2\xB1 "
+                             + PhysicalUnits::printToBestTimeUnits(src.ageUncertainty, 2);
+  }else
+  {
+    src_json["AgeDisplay"] = PhysicalUnits::printToBestTimeUnits(src.age, 4);
+  }
   
   src_json["IsTraceSource"] = src.isTraceSource;
   
@@ -1511,7 +1536,7 @@ void add_basic_src_details( const GammaInteractionCalc::SourceDetails &src,
     }
 
     int num_sources = 0;
-    bool hasAnyTraceSrc = false, hasAnyVolumetricSrc = false, hasFitAnyAge = false;
+    bool hasAnyTraceSrc = false, hasAnyVolumetricSrc = false, hasFitAnyAge = false, anyAgeLowerLimit = false;
     bool hasAnyUncertBreakdown = false;
     if( results.source_calc_details )
     {
@@ -1524,6 +1549,7 @@ void add_basic_src_details( const GammaInteractionCalc::SourceDetails &src,
         hasAnyTraceSrc |= src.isTraceSource;
         hasAnyVolumetricSrc |= src.isSelfAttenSource;
         hasFitAnyAge |= src.ageIsFit;
+        anyAgeLowerLimit |= src.ageLowerLimit.has_value();
         
         add_basic_src_details( src, drf, useBq, results.shield_calc_details.get(), src_json );
         hasAnyUncertBreakdown |= src_json.contains( "ActivityUncertBreakdown" );
@@ -1573,6 +1599,7 @@ void add_basic_src_details( const GammaInteractionCalc::SourceDetails &src,
     data["HasSelfAttenSource"] = hasAnyVolumetricSrc;
     data["HasVolumetricSource"] = (hasAnyTraceSrc || hasAnyVolumetricSrc);
     data["AnySourceAgeFit"] = hasFitAnyAge;
+    data["AnySourceAgeIsLowerLimit"] = anyAgeLowerLimit;
     data["HasActivityUncertBreakdown"] = hasAnyUncertBreakdown;
 
     // The activities at the back-decay reference time; only present when that option was used.

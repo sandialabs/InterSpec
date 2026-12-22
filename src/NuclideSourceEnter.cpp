@@ -46,6 +46,7 @@
 #include "InterSpec/NuclideSourceEnter.h"
 #include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/IsotopeSelectionAids.h"
+#include "InterSpec/NuclideAgeSensitivity.h"
 #include "InterSpec/IsotopeNameFilterModel.h"
 #include "InterSpec/PhysicalUnitsLocalized.h"
 
@@ -177,7 +178,7 @@ void NuclideSourceEnterController::handleNuclideUserInput()
   if( nuc )
   {
     const bool prompt = (nuc->canObtainPromptEquilibrium() && showPromptOnly);
-    const bool notMuchEvolution = PeakDef::ageFitNotAllowed(nuc);
+    const bool notMuchEvolution = PeakDef::ageSetNotAllowed(nuc);
     
     if( (prompt || notMuchEvolution) && m_nuclideAgeEdit->isEnabled() )
     {
@@ -193,7 +194,7 @@ void NuclideSourceEnterController::handleNuclideUserInput()
       if( agestr.size() )
         m_nuclideAgeEdit->setText( agestr );
     
-      if( PeakDef::ageFitNotAllowed(nuc) )
+      if( PeakDef::ageSetNotAllowed(nuc) )
       {
         m_nuclideAgeEdit->setText( "" );
         m_nuclideAgeEdit->disable();
@@ -312,24 +313,11 @@ double NuclideSourceEnterController::nuclideAge() const
   
   string agestr = m_nuclideAgeEdit->text().toUTF8();
   
-  //m_nuclideAgeEdit should only be disabled if the isotope returns true for
-  //  PeakDef::ageFitNotAllowed(nuc).
+  // The age edit is disabled for nuclides whose age can't be set (PeakDef::ageSetNotAllowed); they use
+  //  the same fixed age as everywhere else, which represents any plausible age.
   if( m_nuclideAgeEdit->isDisabled() )
   {
-    double ageval = 5.0*m_currentNuc->halfLife;
-    if( m_currentNuc->canObtainPromptEquilibrium() )
-      ageval = log(10000.0)/log(2.0) * m_currentNuc->promptEquilibriumHalfLife();
-    agestr = PhysicalUnitsLocalized::printToBestTimeUnits( ageval );
-    
-//      cerr << "Niave Agestr=" << agestr << endl;
-//      ageval = PeakDef::defaultDecayTime( m_currentNuc, &agestr );
-//      cerr << "defaultDecayTime Agestr=" << agestr << endl;
-    
-//      double gregsage = 0.0;
-//      EquilibriumType actual_type = getEquilibrium( m_currentNuc, gregsage, SecularEquilibrium );
-//      cerr << "gregsage=" << PhysicalUnits::printToBestTimeUnits(gregsage) << endl;
-    
-//      cerr << "Agestr=" << agestr << endl;
+    agestr = PhysicalUnitsLocalized::printToBestTimeUnits( AgeSensitivity::fixed_age( m_currentNuc ) );
   }//if( m_nuclideAgeEdit->isDisabled() )
   
   const double hl = (m_currentNuc ? m_currentNuc->halfLife : -1.0);
