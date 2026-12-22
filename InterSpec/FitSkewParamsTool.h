@@ -29,7 +29,6 @@
 #include <atomic>
 #include <memory>
 #include <vector>
-#include <optional>
 
 #include <Wt/WSignal.h>
 #include <Wt/WString.h>
@@ -134,13 +133,16 @@ protected:
   void doFit();
 
   /** Called on the GUI thread when the background fit completes. */
-  void handleFitResults( const std::shared_ptr<PeakFitLM::MultiSpectrumFitResults> &results,
+  void handleFitResults( const std::shared_ptr<PeakFitLM::SharedSkewFitResults> &results,
                          const std::shared_ptr<std::atomic_bool> &cancelFlag );
 
   /** When user edits a skew spin box, apply values to peaks and update the spectrum display. */
   void userEditedSkewValue();
 
-  /** Sets skew type and parameter values on copies of the given peaks and returns them. */
+  /** Sets the skew type, and parameter values, currently in the GUI on a peak. */
+  void applySkewToPeak( PeakDef &peak ) const;
+
+  /** Copies of the given peaks, with the skew currently in the GUI. */
   std::vector<std::shared_ptr<const PeakDef>> applySkewToPeaks(
     const std::vector<std::shared_ptr<const PeakDef>> &peaks ) const;
 
@@ -256,7 +258,6 @@ protected:
   Wt::WText *m_descText;
 
   // Fit state
-  std::optional<PeakFitLM::FitPeaksResults::SkewRelation> m_fitSkewRelation;
 
   /** Indices into #m_spectra of the spectra the current (or last) fit is of. */
   std::vector<size_t> m_fitSpectrumIndices;

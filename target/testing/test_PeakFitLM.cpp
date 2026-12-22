@@ -1286,6 +1286,315 @@ BOOST_AUTO_TEST_CASE( test_fit_spectra_skew_starting_on_its_limit )
 }//test_fit_spectra_skew_starting_on_its_limit
 
 
+namespace
+{
+  /** The skew values, of a shape with ExGauss tails, that `make_exgauss_spectrum(...)` gives a peak: the
+   tails are as many sigma long at all energies (so are linear in energy, as sigma is).
+   */
+  vector<double> exgauss_skew( const PeakDef::SkewType type, const double mean )
+  {
+    const double sigma = (1.0 + 0.0012*mean) / 2.35482;
+    switch( type )
+    {
+      case PeakDef::Bortel:          return { 1.0*sigma };
+      case PeakDef::GaussPlusBortel: return { 0.6, 1.2*sigma };
+      case PeakDef::DoubleBortel:    return { 0.3*sigma, 1.2*sigma, 0.3 };
+      default: break;
+    }
+    BOOST_REQUIRE( false );
+    return {};
+  }//exgauss_skew(...)
+
+
+  /** Noise-free, like `make_skewed_spectrum(...)`, but with the skew of `exgauss_skew(...)`. */
+  shared_ptr<SpecUtils::Measurement> make_exgauss_spectrum( const vector<double> &means, const PeakDef::SkewType type )
+  {
+    const shared_ptr<SpecUtils::Measurement> data = make_skewed_spectrum( {}, PeakDef::NoSkew, 0.0, 0.0 );
+    vector<double> counts( begin(*data->gamma_counts()), end(*data->gamma_counts()) );
+    for( const double mean : means )
+    {
+      PeakDef peak( mean, (1.0 + 0.0012*mean) / 2.35482, 5.0E4 );
+      peak.setSkewType( type );
+      const vector<double> skew = exgauss_skew( type, mean );
+      for( size_t i = 0; i < skew.size(); ++i )
+        peak.set_coefficient( skew[i], PeakDef::CoefficientType( PeakDef::SkewPar0 + i ) );
+      peak.gauss_integral( data->channel_energies()->data(), counts.data(), counts.size() );
+    }
+    data->set_gamma_counts( make_shared<vector<float>>( begin(counts), end(counts) ), 600.0f, 600.0f );
+    return data;
+  }//make_exgauss_spectrum(...)
+
+
+  /** The peaks of `make_exgauss_spectrum(...)`, fit as Gaussians; those closer than 10 keV share a ROI. */
+  vector<shared_ptr<const PeakDef>> gaussian_fits( const vector<double> &means,
+                                                   const shared_ptr<SpecUtils::Measurement> &data )
+  {
+    vector<shared_ptr<const PeakDef>> answer;
+    for( size_t i = 0; i < means.size(); )
+    {
+      size_t last = i;
+      while( ((last + 1) < means.size()) && ((means[last + 1] - means[last]) < 10.0) )
+        ++last;
+
+      auto cont = make_shared<PeakContinuum>();
+      cont->setType( PeakContinuum::OffsetType::Linear );
+      cont->setRange( means[i] - 6.0*(1.0 + 0.0012*means[i]), means[last] + 3.0*(1.0 + 0.0012*means[last]) );
+
+      vector<shared_ptr<const PeakDef>> roi;
+      for( ; i <= last; ++i )
+      {
+        auto peak = make_shared<PeakDef>( means[i], (1.0 + 0.0012*means[i]) / 2.35482, 5.0E4 );
+        peak->setContinuum( cont );
+        peak->setUserLabel( std::to_string( means[i] ) );
+        roi.push_back( peak );
+      }
+
+      const vector<shared_ptr<const PeakDef>> fit
+               = PeakFitLM::fit_peaks_in_roi_LM( roi, data, PeakFitUtils::CoarseResolutionType::High );
+      BOOST_REQUIRE_EQUAL( fit.size(), roi.size() );
+      answer.insert( end(answer), begin(fit), end(fit) );
+    }//for( loop over ROIs )
+
+    return answer;
+  }//gaussian_fits(...)
+}//namespace
+
+
+// One shared skew fit to peaks that were fit as Gaussians gets all the way to an ExGauss tail, though the
+//  peaks' means have about a sigma to go, and are only refined: what is refined is where the peaks are
+//  seen to be.
+BOOST_AUTO_TEST_CASE( test_shared_skew_exgauss_from_gaussian_fits )
+{
+  const vector<double> means{ 122.06, 344.28, 778.9, 1112.0, 1115.6, 1408.0, 2614.5 };
+  const PeakFitUtils::CoarseResolutionType hpge = PeakFitUtils::CoarseResolutionType::High;
+
+  for( const PeakDef::SkewType type : { PeakDef::Bortel, PeakDef::GaussPlusBortel, PeakDef::DoubleBortel } )
+  {
+    BOOST_TEST_CONTEXT( PeakDef::to_string( type ) )
+    {
+      const shared_ptr<SpecUtils::Measurement> data = make_exgauss_spectrum( means, type );
+      const vector<shared_ptr<const PeakDef>> start = gaussian_fits( means, data );
+
+      const PeakFitLM::SharedSkewFitResults result
+                  = PeakFitLM::fit_shared_skew_LM( { { data, start } }, hpge, type, means.front(), means.back() );
+      BOOST_REQUIRE_MESSAGE( result.fit.status == PeakFitLM::FitPeaksResults::FitPeaksResultsStatus::Success,
+                             result.fit.error_message );
+      BOOST_CHECK( result.converged );
+
+      const size_t num_skew = PeakDef::num_skew_parameters( type );
+      const vector<double> lower_skew = exgauss_skew( type, means.front() );
+      const vector<double> upper_skew = exgauss_skew( type, means.back() );
+      BOOST_REQUIRE_EQUAL( result.skew_values.size(), num_skew );
+      for( size_t i = 0; i < num_skew; ++i )
+      {
+        BOOST_REQUIRE( result.skew_values[i].has_value() );
+        BOOST_CHECK_CLOSE( result.skew_values[i]->first, lower_skew[i], 3.0 );
+        BOOST_CHECK_CLOSE( result.skew_values[i]->second, upper_skew[i], 3.0 );
+      }
+
+      BOOST_REQUIRE_EQUAL( result.fit.spectra.size(), 1 );
+      const vector<shared_ptr<const PeakDef>> &peaks = result.fit.spectra[0].fit_peaks;
+      BOOST_REQUIRE_EQUAL( peaks.size(), means.size() );
+      for( size_t i = 0; i < means.size(); ++i )
+      {
+        const double sigma = (1.0 + 0.0012*means[i]) / 2.35482;
+        BOOST_CHECK_SMALL( peaks[i]->mean() - means[i], 0.02*sigma );
+        BOOST_CHECK_CLOSE( peaks[i]->sigma(), sigma, 1.5 );
+        BOOST_CHECK_CLOSE( peaks[i]->amplitude(), 5.0E4, 1.0 );
+        BOOST_CHECK_EQUAL( peaks[i]->userLabel(), std::to_string( means[i] ) );
+      }
+
+      // The uncertainties are those of the fit that has the means as its parameters
+      const PeakFitLM::MultiSpectrumFitResults by_mean
+          = PeakFitLM::fit_peaks_in_spectra_LM( { { data, peaks } }, 0.0, 0.0, hpge, type );
+      BOOST_REQUIRE( by_mean.status == PeakFitLM::FitPeaksResults::FitPeaksResultsStatus::Success );
+      BOOST_REQUIRE_EQUAL( by_mean.spectra[0].fit_peaks.size(), means.size() );
+      for( size_t i = 0; i < means.size(); ++i )
+      {
+        const PeakDef &expected = *by_mean.spectra[0].fit_peaks[i];
+        BOOST_CHECK_GT( expected.meanUncert(), 0.0 );
+        BOOST_CHECK_CLOSE( peaks[i]->meanUncert(), expected.meanUncert(), 2.0 );
+        BOOST_CHECK_CLOSE( peaks[i]->sigmaUncert(), expected.sigmaUncert(), 2.0 );
+        BOOST_CHECK_CLOSE( peaks[i]->amplitudeUncert(), expected.amplitudeUncert(), 2.0 );
+      }
+    }//BOOST_TEST_CONTEXT
+  }//for( loop over the types with ExGauss tails )
+}//test_shared_skew_exgauss_from_gaussian_fits
+
+
+// The means of two peaks of a ROI move by more than half the distance between them, as the peaks are given a
+//  long tail; each still ends up with its own label (and source, etc), not the other's.
+BOOST_AUTO_TEST_CASE( test_shared_skew_close_peaks_keep_identity )
+{
+  const vector<double> means{ 344.28, 1112.0, 1114.4, 2614.5 };
+  const PeakDef::SkewType type = PeakDef::Bortel;
+  const double tail_at_0 = 3.0/2.35482, tail_slope = 3.0*0.0012/2.35482;  //three sigma
+  const shared_ptr<SpecUtils::Measurement> data = make_skewed_spectrum( means, type, tail_at_0, tail_slope );
+
+  // Gaussians where the peaks are seen to be
+  vector<shared_ptr<const PeakDef>> start;
+  shared_ptr<PeakContinuum> cont;
+  for( size_t i = 0; i < means.size(); ++i )
+  {
+    const double sigma = (1.0 + 0.0012*means[i]) / 2.35482, tail = tail_at_0 + tail_slope*means[i];
+    if( !i || ((means[i] - means[i-1]) > 10.0) )
+    {
+      cont = make_shared<PeakContinuum>();
+      cont->setType( PeakContinuum::OffsetType::Linear );
+      cont->setRange( means[i] - 20.0*sigma, means[i] + 10.0*sigma );
+    }
+    auto peak = make_shared<PeakDef>( means[i] - PeakDists::half_max_mean_offset( type, &tail, sigma ),
+                                      1.5*sigma, 5.0E4 );
+    peak->setContinuum( cont );
+    peak->setUserLabel( std::to_string( means[i] ) );
+    start.push_back( peak );
+  }//for( loop over peaks )
+
+  // (the fit starts from a 0.5 keV tail, so the means are already that much of the way)
+  BOOST_REQUIRE_GT( means[1] - start[1]->mean() - 0.5, 0.5*(means[2] - means[1]) );
+
+  const PeakFitLM::SharedSkewFitResults result = PeakFitLM::fit_shared_skew_LM( { { data, start } },
+                              PeakFitUtils::CoarseResolutionType::High, type, means.front(), means.back() );
+  BOOST_REQUIRE_EQUAL( result.fit.spectra.size(), 1 );
+  const vector<shared_ptr<const PeakDef>> &peaks = result.fit.spectra[0].fit_peaks;
+  BOOST_REQUIRE_EQUAL( peaks.size(), means.size() );
+  for( size_t i = 0; i < means.size(); ++i )
+  {
+    BOOST_CHECK_SMALL( peaks[i]->mean() - means[i], 0.02 );
+    BOOST_CHECK_CLOSE( peaks[i]->amplitude(), 5.0E4, 1.0 );
+    BOOST_CHECK_EQUAL( peaks[i]->userLabel(), std::to_string( means[i] ) );
+  }
+}//test_shared_skew_close_peaks_keep_identity
+
+
+// DoubleBortel's shape does not change with the second tail's extra length, nor with its share of the area,
+//  where both are zero (so neither do the - correct - derivatives); a joint fit must not end up there.
+//  Starting with the tails longer than they are, it used to.
+BOOST_AUTO_TEST_CASE( test_shared_skew_second_tail_does_not_vanish )
+{
+  const vector<double> means{ 122.06, 344.28, 778.9, 1112.0, 1408.0, 2614.5 };
+  const PeakDef::SkewType type = PeakDef::DoubleBortel;
+  const shared_ptr<SpecUtils::Measurement> data = make_exgauss_spectrum( means, type );
+  const vector<shared_ptr<const PeakDef>> gaussian = gaussian_fits( means, data );
+
+  for( const vector<double> &skew : vector<vector<double>>{ {1.0, 2.0, 0.8}, {0.3, 0.3, 0.3}, {0.5, 0.0, 0.0} } )
+  {
+    BOOST_TEST_CONTEXT( "Starting skew " << skew[0] << ", " << skew[1] << ", " << skew[2] )
+    {
+      vector<shared_ptr<const PeakDef>> start;
+      for( const shared_ptr<const PeakDef> &orig : gaussian )
+      {
+        auto peak = make_shared<PeakDef>( *orig );
+        peak->setSkewType( type );
+        for( size_t i = 0; i < skew.size(); ++i )
+        {
+          peak->set_coefficient( skew[i], PeakDef::CoefficientType( PeakDef::SkewPar0 + i ) );
+          peak->setFitFor( PeakDef::CoefficientType( PeakDef::SkewPar0 + i ), true );
+        }
+        PeakFitLM::keep_half_max_location( *peak, *orig );
+        start.push_back( peak );
+      }//for( loop over peaks )
+
+      const PeakFitLM::SharedSkewFitResults result = PeakFitLM::fit_shared_skew_LM( { { data, start } },
+                                  PeakFitUtils::CoarseResolutionType::High, type, means.front(), means.back() );
+      BOOST_REQUIRE_EQUAL( result.skew_values.size(), skew.size() );
+      const vector<double> lower_skew = exgauss_skew( type, means.front() );
+      const vector<double> upper_skew = exgauss_skew( type, means.back() );
+      for( size_t i = 0; i < skew.size(); ++i )
+      {
+        BOOST_REQUIRE( result.skew_values[i].has_value() );
+        BOOST_CHECK_CLOSE( result.skew_values[i]->first, lower_skew[i], 3.0 );
+        BOOST_CHECK_CLOSE( result.skew_values[i]->second, upper_skew[i], 3.0 );
+      }
+    }//BOOST_TEST_CONTEXT
+  }//for( loop over starting skews )
+}//test_shared_skew_second_tail_does_not_vanish
+
+
+// The skew of a single ROI is only refined by a fit, so it takes more than one to get to a long tail.
+BOOST_AUTO_TEST_CASE( test_shared_skew_single_roi )
+{
+  const vector<double> means{ 2614.5 };
+  const double tail = 2.0*(1.0 + 0.0012*means[0])/2.35482;  //two sigma, 3.5 keV
+  const shared_ptr<SpecUtils::Measurement> data = make_skewed_spectrum( means, PeakDef::Bortel, tail, 0.0 );
+
+  const PeakFitLM::SharedSkewFitResults result
+      = PeakFitLM::fit_shared_skew_LM( { { data, gaussian_fits( means, data ) } },
+                                       PeakFitUtils::CoarseResolutionType::High, PeakDef::Bortel, 0.0, 3000.0 );
+  BOOST_CHECK( result.converged );
+  BOOST_REQUIRE_EQUAL( result.skew_values.size(), 1 );
+  BOOST_REQUIRE( result.skew_values[0].has_value() );
+  BOOST_CHECK_CLOSE( result.skew_values[0]->first, tail, 3.0 );
+  BOOST_REQUIRE_EQUAL( result.fit.spectra.size(), 1 );
+  BOOST_REQUIRE_EQUAL( result.fit.spectra[0].fit_peaks.size(), 1 );
+  BOOST_CHECK_CLOSE( result.fit.spectra[0].fit_peaks[0]->amplitude(), 5.0E4, 1.0 );
+}//test_shared_skew_single_roi
+
+
+// Peaks that come with a much longer tail than they should have are too narrow, by more than one refinement
+//  can make up for.  The same goes for removing the tail: the plain Gaussians, that a skew is compared to,
+//  should not depend on having fit a tail first.
+BOOST_AUTO_TEST_CASE( test_shared_skew_from_too_long_tail )
+{
+  const vector<double> means{ 122.06, 344.28, 778.9, 1112.0, 1408.0, 2614.5 };
+  const PeakFitUtils::CoarseResolutionType hpge = PeakFitUtils::CoarseResolutionType::High;
+  const auto tail_of = []( const double num_sigma, const double mean ) -> double {
+    return num_sigma*(1.0 + 0.0012*mean)/2.35482;
+  };
+
+  // A tail of 0.3 sigma, but the peaks were fit with one of 1.5 sigma
+  const shared_ptr<SpecUtils::Measurement> short_tail
+                          = make_skewed_spectrum( means, PeakDef::Bortel, tail_of( 0.3, 0.0 ), 0.3*0.0012/2.35482 );
+  vector<shared_ptr<const PeakDef>> start;
+  for( const shared_ptr<const PeakDef> &orig : gaussian_fits( means, short_tail ) )
+  {
+    auto peak = make_shared<PeakDef>( *orig );
+    peak->setSkewType( PeakDef::Bortel );
+    peak->set_coefficient( tail_of( 1.5, orig->mean() ), PeakDef::SkewPar0 );
+    peak->setFitFor( PeakDef::SkewPar0, false );
+    const vector<shared_ptr<const PeakDef>> fit = PeakFitLM::fit_peaks_in_roi_LM( { peak }, short_tail, hpge );
+    BOOST_REQUIRE_EQUAL( fit.size(), 1 );
+    BOOST_REQUIRE_LT( 1.2*fit[0]->sigma(), orig->sigma() );
+    peak = make_shared<PeakDef>( *fit[0] );
+    peak->setFitFor( PeakDef::SkewPar0, true );
+    start.push_back( peak );
+  }//for( loop over peaks )
+
+  const PeakFitLM::SharedSkewFitResults result = PeakFitLM::fit_shared_skew_LM( { { short_tail, start } }, hpge,
+                                                              PeakDef::Bortel, means.front(), means.back() );
+  BOOST_CHECK( result.converged );
+  BOOST_REQUIRE_EQUAL( result.skew_values.size(), 1 );
+  BOOST_REQUIRE( result.skew_values[0].has_value() );
+  BOOST_CHECK_CLOSE( result.skew_values[0]->first, tail_of( 0.3, means.front() ), 5.0 );
+  BOOST_CHECK_CLOSE( result.skew_values[0]->second, tail_of( 0.3, means.back() ), 5.0 );
+
+  // Plain Gaussians, from the peaks of an ExGauss fit
+  const shared_ptr<SpecUtils::Measurement> long_tail
+                          = make_skewed_spectrum( means, PeakDef::Bortel, tail_of( 1.5, 0.0 ), 1.5*0.0012/2.35482 );
+  const auto fit_from = [&]( const PeakDef::SkewType type, const vector<shared_ptr<const PeakDef>> &peaks ) {
+    const PeakFitLM::SharedSkewFitResults answer
+          = PeakFitLM::fit_shared_skew_LM( { { long_tail, peaks } }, hpge, type, means.front(), means.back() );
+    BOOST_CHECK( answer.converged );
+    BOOST_REQUIRE_EQUAL( answer.fit.spectra.size(), 1 );
+    BOOST_REQUIRE_EQUAL( answer.fit.spectra[0].fit_peaks.size(), means.size() );
+    return answer.fit.spectra[0].fit_peaks;
+  };//fit_from lambda
+
+  const vector<shared_ptr<const PeakDef>> gaussian = gaussian_fits( means, long_tail );
+  vector<shared_ptr<const PeakDef>> without_tail;
+  for( const shared_ptr<const PeakDef> &with_tail : fit_from( PeakDef::Bortel, gaussian ) )
+  {
+    auto peak = make_shared<PeakDef>( *with_tail );
+    peak->setSkewType( PeakDef::NoSkew );
+    PeakFitLM::keep_half_max_location( *peak, *with_tail );
+    without_tail.push_back( peak );
+  }
+
+  const double expected = chi2_for_region( fit_from( PeakDef::NoSkew, gaussian ), long_tail, 0, 0 );
+  BOOST_CHECK_CLOSE( chi2_for_region( fit_from( PeakDef::NoSkew, without_tail ), long_tail, 0, 0 ), expected, 1.0 );
+}//test_shared_skew_from_too_long_tail
+
+
 // The VoigtPlusBortel exception: in a joint fit with a Bortel skew, an x-ray peak given as VoigtPlusBortel
 //  is fit - not just reported - as VoigtPlusBortel, its Lorentzian width and R held, its tail the shared
 //  (energy dependent) one.  (Until 2026-11 it was fit as a Bortel peak, then relabelled: its area here

@@ -2405,6 +2405,7 @@ SkewFit fitSharedSkew( const std::vector<SkewFitSpectrum> &spectra,
 
         for( size_t p = 0; p < num_params; ++p )
           peak->setFitFor( PeakDef::CoefficientType( PeakDef::SkewPar0 + p ), answer.parametersFit[p] );
+        PeakFitLM::keep_half_max_location( *peak, *orig );
         spectrum.peaks.push_back( peak );
         all_fit_peaks.push_back( peak );
       }//for( loop over the peaks to fit the skew to )
@@ -2418,9 +2419,8 @@ SkewFit fitSharedSkew( const std::vector<SkewFitSpectrum> &spectra,
     if( !first_spectrum || all_fit_peaks.empty() || (first_spectrum->num_gamma_channels() < 2) )
       throw std::runtime_error( "There are no peaks to fit the peak shape to." );
 
-    // A fit could never leave both GADRAS tail amplitudes at zero.  (Only GADRAS, as when these fits kept
-    //  the skew near its start.  The shared skew now has its whole range, but whether another type's
-    //  stationary start - Double Bortel's single tail - should also be moved has not been measured.)
+    // A fit could never leave both GADRAS tail amplitudes at zero.  (Only GADRAS: for Double Bortel's single
+    //  tail, the other such start, the shared fit itself sees to it.)
     if( (skewType == PeakDef::SkewType::GadrasGeneric) || (skewType == PeakDef::SkewType::GadrasCZT) )
     {
       for( const std::shared_ptr<PeakDef> &peak : all_fit_peaks )
@@ -2449,98 +2449,26 @@ SkewFit fitSharedSkew( const std::vector<SkewFitSpectrum> &spectra,
         answer.energyRangesDiffer = true;
     }//for( loop over spectra )
 
-    // The fit is a refinement of the peaks: their positions, widths and areas may move only a little
-    //  from what they were fit to be (the shared skew may go anywhere in its range, except
-    //  the GADRAS powers and tail extents, which move part of it each round).  It is made again
-    //  from where it got to, until the skew values no longer move - so the peaks can follow a skew
-    //  that changed their shape a lot.
-    //
-    //  (With no skew there is nothing to fit: the peaks are just refit as plain Gaussians, below.)
-    const size_t max_rounds = num_params ? 8 : 0;
-    std::vector<std::optional<std::pair<double,double>>> values( num_params );
-    for( size_t round = 0; round < max_rounds; ++round )
+    // (With no skew there is nothing to fit: the peaks are just refit as plain Gaussians, below.)
+    std::vector<std::optional<std::pair<double,double>>> values;
+    if( num_params )
     {
-      const PeakFitLM::MultiSpectrumFitResults results = PeakFitLM::fit_peaks_in_spectra_LM( to_fit,
-                           0.0, 0.0,  //the statistical, and hypothesis, thresholds: every peak is kept
-                           res_type, skewType, PeakFitLM::SmallRefinementOnly, {}, cancel );
+      const PeakFitLM::SharedSkewFitResults results
+             = PeakFitLM::fit_shared_skew_LM( to_fit, res_type, skewType, lower_energy, upper_energy, cancel );
 
       if( cancel && cancel->load() )
         throw std::runtime_error( "The peak shape fit was cancelled." );
 
-      if( (results.status != PeakFitLM::FitPeaksResults::FitPeaksResultsStatus::Success)
-          || (results.spectra.size() != to_fit.size()) )
+      if( (results.fit.status != PeakFitLM::FitPeaksResults::FitPeaksResultsStatus::Success)
+          || (results.fit.spectra.size() != to_fit.size()) )
       {
-        // What an earlier round found stands
-        if( round > 0 )
-        {
-          answer.converged = false;
-          break;
-        }
-
         throw std::runtime_error( "The peak shape could not be fit"
-                                  + (results.error_message.empty() ? std::string(".") : (": " + results.error_message)) );
-      }//if( the fit failed )
+                          + (results.fit.error_message.empty() ? std::string(".") : (": " + results.fit.error_message)) );
+      }
 
-      std::shared_ptr<const PeakDef> skew_peak;
-      for( const PeakFitLM::FitPeaksResults &spectrum : results.spectra )
-      {
-        for( const std::shared_ptr<const PeakDef> &peak : spectrum.fit_peaks )
-        {
-          if( !skew_peak && peak && (peak->skewType() == skewType) )
-            skew_peak = peak;
-        }
-      }//for( loop over the spectra fit )
-
-      bool moved = false;
-      for( size_t p = 0; p < num_params; ++p )
-      {
-        const PeakDef::CoefficientType coef = PeakDef::CoefficientType( PeakDef::SkewPar0 + p );
-
-        std::optional<std::pair<double,double>> lower_upper;
-        if( results.skew_relation.has_value() && (results.skew_relation->skew_type == skewType) )
-        {
-          const std::optional<double> lower = results.skew_relation->value_at( p, lower_energy );
-          const std::optional<double> upper = results.skew_relation->value_at( p, upper_energy );
-          if( lower.has_value() && upper.has_value() )
-            lower_upper = std::make_pair( lower.value(), upper.value() );
-        }
-
-        // (a single ROI has no relation: all its peaks have the same values)
-        if( !lower_upper.has_value() && skew_peak )
-          lower_upper = std::make_pair( skew_peak->coefficient( coef ), skew_peak->coefficient( coef ) );
-
-        // Taking the fit to the ends of the spectrum can extrapolate, if the peaks span less
-        double range_lower = 0.0, range_upper = 0.0, start_val = 0.0, step_size = 0.0;
-        if( lower_upper.has_value()
-            && PeakDef::skew_parameter_range( skewType, coef, range_lower, range_upper, start_val, step_size ) )
-        {
-          lower_upper->first = std::clamp( lower_upper->first, range_lower, range_upper );
-          lower_upper->second = std::clamp( lower_upper->second, range_lower, range_upper );
-        }
-
-        if( lower_upper.has_value() != values[p].has_value() )
-        {
-          moved = true;
-        }else if( lower_upper.has_value() )
-        {
-          const double tolerance = 0.005 * std::max( 1.0, std::max( fabs( values[p]->first ), fabs( values[p]->second ) ) );
-          moved = moved || (fabs( lower_upper->first - values[p]->first ) > tolerance)
-                        || (fabs( lower_upper->second - values[p]->second ) > tolerance);
-        }
-
-        values[p] = lower_upper;
-      }//for( loop over the skew parameters )
-
-      if( !moved )
-        break;
-
-      if( (round + 1) == max_rounds )
-        answer.converged = false;
-
-      // The next round starts from what this one found (a peak the fit dropped is no longer fit to)
-      for( size_t i = 0; i < to_fit.size(); ++i )
-        to_fit[i].peaks = results.spectra[i].fit_peaks;
-    }//for( rounds of the fit )
+      values = results.skew_values;
+      answer.converged = results.converged;
+    }//if( num_params )
 
     const std::shared_ptr<PeakFitDetPrefs> prefs = startPrefs ? std::make_shared<PeakFitDetPrefs>( *startPrefs )
                                                               : std::make_shared<PeakFitDetPrefs>();
@@ -2577,114 +2505,16 @@ SkewFit fitSharedSkew( const std::vector<SkewFitSpectrum> &spectra,
         continue;
       }
 
-      // The refit is a small refinement (the mean within 0.15 sigma, the width 15%), so it can not
-      //  get far from where it starts.  Each peak starts as it was, with the new skew - and, where
-      //  that changes where the peak falls to half its maximum, also with the half-maximum points it
-      //  had (see keep_peak_half_max_points): the location of a shape with a tail convolved into its
-      //  core (ExGauss) is not where its maximum is, and from the mean and width of a Gaussian fit it
-      //  would stay pinned at its bounds.  Neither start suits every shape (a Gaussian fit follows the
-      //  body of a GADRAS CZT peak at low energy, not its half maximum), so a ROI with a peak that
-      //  moved is refit from both, and the refit that describes the data better is kept.
-      std::vector<std::shared_ptr<const PeakDef>> fit_peaks_after;
-      std::vector<std::shared_ptr<const PeakDef>> with_skew, moved_start;
-      std::vector<bool> moved( input.peaks.size(), false );
-      for( size_t i = 0; i < input.peaks.size(); ++i )
-      {
-        const std::shared_ptr<const PeakDef> &orig = input.peaks[i];
-        const std::shared_ptr<PeakDef> peak = std::make_shared<PeakDef>( *orig );
-        apply_prefs_skew_to_peak( *peak, *prefs, input.spectrum, nullptr );
-        with_skew.push_back( peak );
-
-        const std::shared_ptr<PeakDef> moved_peak = std::make_shared<PeakDef>( *peak );
-        moved[i] = keep_peak_half_max_points( *moved_peak, *orig );
-        if( moved[i] )  //(energy-dependent skew values, at its new energy)
-          apply_prefs_skew_to_peak( *moved_peak, *prefs, input.spectrum, nullptr );
-        moved_start.push_back( moved_peak );
-      }//for( loop over the spectrum's peaks )
-
       const PeakFitUtils::CoarseResolutionType det_type
                                        = PeakFitUtils::effective_det_type( prefs, input.spectrum, nullptr );
-      std::vector<std::shared_ptr<const PeakDef>> refit
-                                       = refitPeaksWithFixedSkew( input.spectrum, nullptr, with_skew, det_type );
-      assert( refit.size() == with_skew.size() );
-      refit.resize( with_skew.size() );
+      NewSkewRefit new_skew = refitPeaksWithNewSkew( input.spectrum, nullptr, input.peaks,
+              [&prefs,&input]( PeakDef &peak ){ apply_prefs_skew_to_peak( peak, *prefs, input.spectrum, nullptr ); },
+              det_type );
 
-      // The ROIs with a peak that moved: each is refit from the moved start too, and keeps whichever
-      //  start, and refit, describes the data better (the start is what a ROI that is not refit ends
-      //  as, and where a direct fit of it starts, below).
-      {
-        std::map<std::shared_ptr<const PeakContinuum>,std::vector<size_t>> moved_rois;
-        for( size_t i = 0; i < with_skew.size(); ++i )
-        {
-          const std::shared_ptr<const PeakContinuum> &cont = with_skew[i]->continuum();
-          if( cont && cont->energyRangeDefined() )
-            moved_rois[cont].push_back( i );
-        }
-
-        for( auto iter = begin(moved_rois); iter != end(moved_rois); )
-        {
-          const bool any_moved = std::any_of( begin(iter->second), end(iter->second),
-                                              [&moved]( const size_t i ){ return moved[i]; } );
-          iter = any_moved ? std::next( iter ) : moved_rois.erase( iter );
-        }
-
-        if( !moved_rois.empty() )
-        {
-          std::vector<size_t> indices;
-          std::vector<std::shared_ptr<const PeakDef>> to_refit;
-          for( const auto &roi : moved_rois )
-          {
-            for( const size_t i : roi.second )
-            {
-              indices.push_back( i );
-              to_refit.push_back( moved_start[i] );
-            }
-          }
-
-          const std::vector<std::shared_ptr<const PeakDef>> moved_refit
-                                       = refitPeaksWithFixedSkew( input.spectrum, nullptr, to_refit, det_type );
-          assert( moved_refit.size() == to_refit.size() );
-          std::vector<std::shared_ptr<const PeakDef>> refit_from_moved( with_skew.size() );
-          for( size_t k = 0; (k < indices.size()) && (k < moved_refit.size()); ++k )
-            refit_from_moved[indices[k]] = moved_refit[k];
-
-          // The chi2 of the peaks `peaks` at `roi_indices`, over the ROI; empty if any is not there
-          const auto roi_chi2 = [&input]( const std::vector<std::shared_ptr<const PeakDef>> &peaks,
-                                          const std::vector<size_t> &roi_indices,
-                                          const PeakContinuum &cont ) -> std::optional<double> {
-            std::vector<PeakDef> roi_peaks;
-            for( const size_t i : roi_indices )
-            {
-              if( !peaks[i] )
-                return std::nullopt;
-              roi_peaks.push_back( *peaks[i] );
-            }
-            const double chi2 = evaluate_chi2dof_for_range( roi_peaks, input.spectrum, cont.lowerEnergy(), cont.upperEnergy() );
-            return std::isfinite( chi2 ) ? std::optional<double>( chi2 ) : std::nullopt;
-          };//roi_chi2 lambda
-
-          for( const auto &roi : moved_rois )
-          {
-            const std::vector<size_t> &roi_indices = roi.second;
-
-            const std::optional<double> start_chi2 = roi_chi2( with_skew, roi_indices, *roi.first );
-            const std::optional<double> moved_start_chi2 = roi_chi2( moved_start, roi_indices, *roi.first );
-            if( moved_start_chi2.has_value() && (!start_chi2.has_value() || (*moved_start_chi2 < *start_chi2)) )
-            {
-              for( const size_t i : roi_indices )
-                with_skew[i] = moved_start[i];
-            }
-
-            const std::optional<double> refit_chi2 = roi_chi2( refit, roi_indices, *roi.first );
-            const std::optional<double> moved_refit_chi2 = roi_chi2( refit_from_moved, roi_indices, *roi.first );
-            if( moved_refit_chi2.has_value() && (!refit_chi2.has_value() || (*moved_refit_chi2 < *refit_chi2)) )
-            {
-              for( const size_t i : roi_indices )
-                refit[i] = refit_from_moved[i];
-            }
-          }//for( loop over the ROIs with a peak that moved )
-        }//if( !moved_rois.empty() )
-      }
+      // The peaks with the new skew, and those refit (nullptr where the ROI could not be)
+      const std::vector<std::shared_ptr<const PeakDef>> &with_skew = new_skew.start;
+      std::vector<std::shared_ptr<const PeakDef>> &refit = new_skew.refit;
+      std::vector<std::shared_ptr<const PeakDef>> fit_peaks_after;
 
       // Fits the peaks `roi_peaks` of a ROI (those at `indices` of `refit`, by mean) directly, and
       //  keeps the fit in `refit` if it describes the data better than the peaks `before` did, no

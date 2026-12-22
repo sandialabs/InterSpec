@@ -2030,7 +2030,19 @@ vector<shared_ptr<const PeakDef>> refitPeaksThatShareROI( const std::shared_ptr<
 }//PeakShrdVec refitPeaksThatShareROI(...)
 
 
-vector<shared_ptr<const PeakDef>> refitPeaksWithFixedSkew( const shared_ptr<const Measurement> &data,
+/** How much worse than the peaks it started from, as a fraction of their fit statistic, a refit of peaks
+ given a new skew may be, and still be used: those peaks have the areas of their old shape, so a refit that
+ is about as good is the better one to have.
+ */
+static const double sm_new_skew_refit_max_worse = 0.1;
+
+
+/** Refits each ROI of `peaks`, as a small refinement, with the skew held at its current values.  Returns,
+ for each input peak (in the same order), its refit peak - or nullptr where its ROI could not be refit.
+
+ For peaks whose skew has just been changed, use `refitPeaksWithNewSkew(...)`.
+ */
+static vector<shared_ptr<const PeakDef>> refitPeaksWithFixedSkew( const shared_ptr<const Measurement> &data,
                                                            const DetctorPtr &detector,
                                                            const vector<shared_ptr<const PeakDef>> &peaks,
                                                            const PeakFitUtils::CoarseResolutionType det_type )
@@ -2063,7 +2075,8 @@ vector<shared_ptr<const PeakDef>> refitPeaksWithFixedSkew( const shared_ptr<cons
       roi_peaks.push_back( fixed_skew[index] );
 
     vector<shared_ptr<const PeakDef>> refit
-      = refitPeaksThatShareROI( data, detector, roi_peaks, det_type, PeakFitLM::SmallRefinementOnly );
+      = PeakFitLM::refitPeaksThatShareROI_LM( data, detector, roi_peaks, det_type,
+                                              PeakFitLM::SmallRefinementOnly, sm_new_skew_refit_max_worse );
     if( refit.size() != roi_peaks.size() )
       continue;
 
@@ -2261,6 +2274,116 @@ bool keep_peak_half_max_points( PeakDef &peak, const PeakDef &before )
     return false;
   }
 }//keep_peak_half_max_points(...)
+
+
+NewSkewRefit refitPeaksWithNewSkew( const shared_ptr<const Measurement> &data,
+                                    const DetctorPtr &detector,
+                                    const vector<shared_ptr<const PeakDef>> &peaks,
+                                    const std::function<void(PeakDef &)> &set_skew,
+                                    const PeakFitUtils::CoarseResolutionType det_type )
+{
+  // Each peak starts as it was, with the new skew - and, where that changes where the peak falls to half
+  //  its maximum, also with the half-maximum points it had: the location of a shape with a tail
+  //  convolved into its core (ExGauss) is not where its maximum is, and from the mean and width of a
+  //  Gaussian fit it would stay pinned at its bounds.  Neither start suits every shape (a Gaussian fit
+  //  follows the body of a GADRAS CZT peak at low energy, not its half maximum), so a ROI with a peak
+  //  that moved is refit from both, and the refit that describes the data better is kept.
+  NewSkewRefit answer;
+  vector<shared_ptr<const PeakDef>> moved_start;
+  vector<bool> moved( peaks.size(), false );
+  for( size_t i = 0; i < peaks.size(); ++i )
+  {
+    const shared_ptr<PeakDef> peak = make_shared<PeakDef>( *peaks[i] );
+    set_skew( *peak );
+    answer.start.push_back( peak );
+
+    const shared_ptr<PeakDef> moved_peak = make_shared<PeakDef>( *peak );
+    moved[i] = keep_peak_half_max_points( *moved_peak, *peaks[i] );
+    if( moved[i] )  //(energy-dependent skew values, at its new energy)
+      set_skew( *moved_peak );
+    moved_start.push_back( moved_peak );
+  }//for( loop over peaks )
+
+  answer.refit = refitPeaksWithFixedSkew( data, detector, answer.start, det_type );
+  assert( answer.refit.size() == peaks.size() );
+  if( !data )
+    return answer;
+
+  // The ROIs with a peak that moved: each is refit from the moved start too
+  map<shared_ptr<const PeakContinuum>,vector<size_t>> moved_rois;
+  for( size_t i = 0; i < peaks.size(); ++i )
+  {
+    const shared_ptr<const PeakContinuum> cont = answer.start[i]->continuum();
+    if( cont && cont->energyRangeDefined() )
+      moved_rois[cont].push_back( i );
+  }
+
+  for( auto iter = begin(moved_rois); iter != end(moved_rois); )
+  {
+    const bool any_moved = std::any_of( begin(iter->second), end(iter->second),
+                                        [&moved]( const size_t i ){ return moved[i]; } );
+    iter = any_moved ? std::next( iter ) : moved_rois.erase( iter );
+  }
+
+  vector<size_t> indices;
+  vector<shared_ptr<const PeakDef>> to_refit;
+  for( const auto &roi : moved_rois )
+  {
+    for( const size_t i : roi.second )
+    {
+      indices.push_back( i );
+      to_refit.push_back( moved_start[i] );
+    }
+  }
+
+  const vector<shared_ptr<const PeakDef>> moved_refit = refitPeaksWithFixedSkew( data, detector, to_refit, det_type );
+  assert( moved_refit.size() == to_refit.size() );
+  vector<shared_ptr<const PeakDef>> refit_from_moved( peaks.size() );
+  for( size_t k = 0; k < indices.size(); ++k )
+    refit_from_moved[indices[k]] = moved_refit[k];
+
+  for( const pair<const shared_ptr<const PeakContinuum>,vector<size_t>> &roi : moved_rois )
+  {
+    const vector<size_t> &roi_indices = roi.second;
+    const auto peaks_of_roi = [&roi_indices]( const vector<shared_ptr<const PeakDef>> &from ){
+      vector<shared_ptr<const PeakDef>> roi_peaks;
+      for( const size_t i : roi_indices )
+        roi_peaks.push_back( from[i] );
+      return roi_peaks;
+    };//peaks_of_roi lambda
+
+    const bool by_likelihood = PeakFitLM::is_sparse_roi( peaks_of_roi( answer.start ), data );
+
+    // The statistic the refit minimizes; infinite for a ROI that is not there (a refit that failed)
+    const auto statistic = [&]( const vector<shared_ptr<const PeakDef>> &from ) -> double {
+      const vector<shared_ptr<const PeakDef>> roi_peaks = peaks_of_roi( from );
+      if( std::find( begin(roi_peaks), end(roi_peaks), nullptr ) != end(roi_peaks) )
+        return std::numeric_limits<double>::infinity();
+      const double stat = PeakFitLM::roi_fit_statistic( roi_peaks, data, by_likelihood );
+      return std::isfinite( stat ) ? stat : std::numeric_limits<double>::infinity();
+    };//statistic lambda
+
+    const auto keep_better = [&]( vector<shared_ptr<const PeakDef>> &current,
+                                  const vector<shared_ptr<const PeakDef>> &other ){
+      if( !(statistic( other ) < statistic( current )) )
+        return;
+      for( const size_t i : roi_indices )
+        current[i] = other[i];
+    };//keep_better lambda
+
+    keep_better( answer.start, moved_start );
+    keep_better( answer.refit, refit_from_moved );
+
+    // A refit much worse than its start (e.g., of peaks whose widths are too different for it) gives
+    //  nothing back.  The refit from the other start may then be one pinned at its bounds, so the start
+    //  is used if that is much worse too.  (With no refit at all, a peak is too weak: it is left at that.)
+    const double refit_stat = statistic( answer.refit );
+    if( std::isfinite( refit_stat ) && (refit_stat > (1.0 + sm_new_skew_refit_max_worse)*statistic( answer.start )) )
+      keep_better( answer.refit, answer.start );
+  }//for( loop over the ROIs with a peak that moved )
+
+  return answer;
+}//refitPeaksWithNewSkew(...)
 
 
 double evaluate_chi2dof_for_range( const std::vector<PeakDef> &peaks,

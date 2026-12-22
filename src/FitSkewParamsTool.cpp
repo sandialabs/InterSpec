@@ -28,6 +28,7 @@
 #include <cmath>
 #include <memory>
 #include <cassert>
+#include <optional>
 #include <algorithm>
 #include <functional>
 
@@ -565,75 +566,64 @@ void FitSkewParamsTool::updateSkewParamRows()
 }//void updateSkewParamRows()
 
 
-vector<shared_ptr<const PeakDef>> FitSkewParamsTool::applySkewToPeaks(
-  const vector<shared_ptr<const PeakDef>> &peaks ) const
+void FitSkewParamsTool::applySkewToPeak( PeakDef &peak ) const
 {
   const int skewIdx = m_skewTypeCombo->currentIndex();
   if( skewIdx < 0 || skewIdx >= static_cast<int>( PeakDef::NumSkewType ) )
-    return peaks;
+    return;
 
+  // (for NoSkew, this strips any skew the peak - e.g., from the DRF tool - already has)
   const PeakDef::SkewType skewType = static_cast<PeakDef::SkewType>( skewIdx);
-  const size_t nparams = PeakDef::num_skew_parameters( skewType);
-
-  // For NoSkew, strip any skew the input peaks (e.g., from the DRF tool) already have
-  if( nparams == 0 )
-  {
-    vector<shared_ptr<const PeakDef>> result = peaks;
-    for( shared_ptr<const PeakDef> &peak : result )
-    {
-      if( peak->skewType() != PeakDef::NoSkew )
-      {
-        shared_ptr<PeakDef> newPeak = make_shared<PeakDef>( *peak );
-        newPeak->setSkewType( PeakDef::NoSkew );
-        peak = newPeak;
-      }
-    }
-    return result;
-  }//if( nparams == 0 )
+  if( peak.skewType() != skewType )
+    peak.setSkewType( skewType );
 
   // Energy-dependent values are linear between the anchor energies (the foreground's lowest and
-  //  highest energies, as PeakFitDetPrefs uses), evaluated at each ROI's center (as PeakFitLM does).
+  //  highest energies, as PeakFitDetPrefs uses), evaluated at the ROI's center (as PeakFitLM does).
   const double energySpan = m_anchorUpperEnergy - m_anchorLowerEnergy;
+  const size_t nparams = PeakDef::num_skew_parameters( skewType);
+  for( size_t p = 0; p < nparams; ++p )
+  {
+    const PeakDef::CoefficientType coefType
+      = static_cast<PeakDef::CoefficientType>(
+          static_cast<int>( PeakDef::CoefficientType::SkewPar0 ) + static_cast<int>( p ));
 
+    const bool energyDep = PeakDef::is_energy_dependent( skewType, coefType);
+
+    const double lowerVal = m_paramsGrid->lowerValue( p ).value_or( 0.0 );
+    const optional<double> upperVal = m_paramsGrid->upperValue( p );
+    double value = lowerVal;
+    if( energyDep && upperVal.has_value() && (energySpan > 1.0) )
+    {
+      const shared_ptr<const PeakContinuum> cont = peak.continuum();
+      const double energy = cont->energyRangeDefined()
+                            ? 0.5*(cont->lowerEnergy() + cont->upperEnergy())
+                            : peak.mean();
+      const double frac = (energy - m_anchorLowerEnergy) / energySpan;
+      value = lowerVal + frac * (upperVal.value() - lowerVal);
+
+      // A ROI outside the anchors (e.g., of a DRF spectrum with a wider energy range) extrapolates
+      double range_lower = 0.0, range_upper = 0.0, start_val = 0.0, step_size = 0.0;
+      if( PeakDef::skew_parameter_range( skewType, coefType, range_lower, range_upper, start_val, step_size ) )
+        value = std::clamp( value, range_lower, range_upper );
+    }
+
+    peak.set_coefficient( value, coefType);
+  }//for( each param )
+}//void applySkewToPeak(...)
+
+
+vector<shared_ptr<const PeakDef>> FitSkewParamsTool::applySkewToPeaks(
+  const vector<shared_ptr<const PeakDef>> &peaks ) const
+{
   vector<shared_ptr<const PeakDef>> result;
   result.reserve( peaks.size());
 
   for( const shared_ptr<const PeakDef> &peak : peaks )
   {
-    shared_ptr<PeakDef> newPeak = make_shared<PeakDef>( *peak);
-    newPeak->setSkewType( skewType);
-
-    for( size_t p = 0; p < nparams; ++p )
-    {
-      const PeakDef::CoefficientType coefType
-        = static_cast<PeakDef::CoefficientType>(
-            static_cast<int>( PeakDef::CoefficientType::SkewPar0 ) + static_cast<int>( p ));
-
-      const bool energyDep = PeakDef::is_energy_dependent( skewType, coefType);
-
-      const double lowerVal = m_paramsGrid->lowerValue( p ).value_or( 0.0 );
-      const optional<double> upperVal = m_paramsGrid->upperValue( p );
-      double value = lowerVal;
-      if( energyDep && upperVal.has_value() && (energySpan > 1.0) )
-      {
-        const shared_ptr<const PeakContinuum> cont = newPeak->continuum();
-        const double energy = cont->energyRangeDefined()
-                              ? 0.5*(cont->lowerEnergy() + cont->upperEnergy())
-                              : newPeak->mean();
-        const double frac = (energy - m_anchorLowerEnergy) / energySpan;
-        value = lowerVal + frac * (upperVal.value() - lowerVal);
-
-        // A ROI outside the anchors (e.g., of a DRF spectrum with a wider energy range) extrapolates
-        double range_lower = 0.0, range_upper = 0.0, start_val = 0.0, step_size = 0.0;
-        if( PeakDef::skew_parameter_range( skewType, coefType, range_lower, range_upper, start_val, step_size ) )
-          value = std::clamp( value, range_lower, range_upper );
-      }
-
-      newPeak->set_coefficient( value, coefType);
-    }//for( each param )
-
+    const shared_ptr<PeakDef> newPeak = make_shared<PeakDef>( *peak);
+    applySkewToPeak( *newPeak );
     result.push_back( newPeak);
-  }//for( each peak )
+  }
 
   return result;
 }//vector<shared_ptr<const PeakDef>> applySkewToPeaks(...)
@@ -685,11 +675,13 @@ void FitSkewParamsTool::doFit()
     spectrum.data = state.spectrum;
     spectrum.peaks = applySkewToPeaks( state.peaks );
 
-    for( const shared_ptr<const PeakDef> &constPeak : spectrum.peaks )
+    assert( spectrum.peaks.size() == state.peaks.size() );
+    for( size_t i = 0; i < spectrum.peaks.size(); ++i )
     {
-      shared_ptr<PeakDef> peak = const_pointer_cast<PeakDef>( constPeak);
+      shared_ptr<PeakDef> peak = const_pointer_cast<PeakDef>( spectrum.peaks[i] );
       for( size_t p = 0; p < nparams; ++p )
         peak->setFitFor( PeakDef::CoefficientType( PeakDef::SkewPar0 + p ), m_paramsGrid->isFit( p ));
+      PeakFitLM::keep_half_max_location( *peak, *state.peaks[i] );
       allPeaks.push_back( peak );
     }
 
@@ -698,9 +690,8 @@ void FitSkewParamsTool::doFit()
 
   // The refinement fit below keeps the starting skew as given, but a fit could never leave both GADRAS
   //  tail amplitudes at zero (e.g., the shipped generic GADRAS detectors) - so start from the defaults
-  //  instead.  Only for GADRAS, as when a refinement kept the skew near its start.  (A joint fit's
-  //  shared skew now has its whole range, but whether another type's stationary start - Double
-  //  Bortel's single tail - should also be moved has not been measured.)
+  //  instead.  (Only GADRAS: for Double Bortel's single tail, the other such start, the shared fit
+  //  itself sees to it.)
   if( (skewType == PeakDef::SkewType::GadrasGeneric) || (skewType == PeakDef::SkewType::GadrasCZT) )
   {
     for( const shared_ptr<PeakDef> &peak : allPeaks )
@@ -735,8 +726,8 @@ void FitSkewParamsTool::doFit()
 
   // Pre-allocate results; WServer::post() safely no-ops if session is gone by the time
   //  the background thread finishes.
-  shared_ptr<PeakFitLM::MultiSpectrumFitResults> results
-    = make_shared<PeakFitLM::MultiSpectrumFitResults>();
+  shared_ptr<PeakFitLM::SharedSkewFitResults> results = make_shared<PeakFitLM::SharedSkewFitResults>();
+  const double lowerEnergy = m_anchorLowerEnergy, upperEnergy = m_anchorUpperEnergy;
 
   // Wt4: capture this widget's id (not a raw `this`) so the GUI post-back can re-resolve it via
   //  findById() - this tool can be closed mid-fit, and WServer::post only guards the session.
@@ -747,17 +738,8 @@ void FitSkewParamsTool::doFit()
     if( cancelFlag->load() )
       return;
 
-    // fit_peaks_in_spectra_LM catches all exceptions, and reports them in the results
-    *results = PeakFitLM::fit_peaks_in_spectra_LM(
-        spectra,
-        0.0,  // stat_threshold - keep all peaks
-        0.0,  // hypothesis_threshold - keep all peaks
-        resType,
-        skewType,
-        PeakFitLM::SmallRefinementOnly,
-        {},
-        cancelFlag
-     );
+    // fit_shared_skew_LM throws no exceptions; it reports a failure in the results
+    *results = PeakFitLM::fit_shared_skew_LM( spectra, resType, skewType, lowerEnergy, upperEnergy, cancelFlag );
 
     // Post results back to GUI thread; re-resolve the tool via findById() (it may have been closed
     //  mid-fit - WServer::post only guards the session, not this widget) -> avoids use-after-free.
@@ -770,7 +752,7 @@ void FitSkewParamsTool::doFit()
 }//void doFit()
 
 
-void FitSkewParamsTool::handleFitResults( const shared_ptr<PeakFitLM::MultiSpectrumFitResults> &results,
+void FitSkewParamsTool::handleFitResults( const shared_ptr<PeakFitLM::SharedSkewFitResults> &results,
                                            const shared_ptr<atomic_bool> &cancelFlag )
 {
   // If this calculation was cancelled, ignore results
@@ -783,10 +765,10 @@ void FitSkewParamsTool::handleFitResults( const shared_ptr<PeakFitLM::MultiSpect
   m_resultUpdated.emit(); // Re-enables "Accept", whether or not the fit succeeded
 
   if( !results
-     || (results->status != PeakFitLM::FitPeaksResults::FitPeaksResultsStatus::Success)
-     || (results->spectra.size() != m_fitSpectrumIndices.size()) )
+     || (results->fit.status != PeakFitLM::FitPeaksResults::FitPeaksResultsStatus::Success)
+     || (results->fit.spectra.size() != m_fitSpectrumIndices.size()) )
   {
-    const string errMsg = results ? results->error_message : "Unknown error";
+    const string errMsg = results ? results->fit.error_message : "Unknown error";
     m_statusText->setText( WString::tr( "fsw-fit-failed" ).arg( errMsg ));
     wApp->triggerUpdate();
     return;
@@ -795,55 +777,19 @@ void FitSkewParamsTool::handleFitResults( const shared_ptr<PeakFitLM::MultiSpect
   for( size_t i = 0; i < m_fitSpectrumIndices.size(); ++i )
   {
     assert( m_fitSpectrumIndices[i] < m_spectra.size() );
-    m_spectra.at( m_fitSpectrumIndices[i] ).peaks = results->spectra[i].fit_peaks;
-  }
-  m_fitSkewRelation = results->skew_relation;
-
-  // Update the spin boxes from the fit.  The skew relation gives energy-dependent values linear in
-  //  energy; the spin boxes (and PeakFitDetPrefs) hold the values at the anchor energies.  A single ROI
-  //  has no relation, so then all its peaks have the same values.
-  const PeakDef::SkewType skewType = static_cast<PeakDef::SkewType>( m_skewTypeCombo->currentIndex());
-  const size_t nparams = PeakDef::num_skew_parameters( skewType);
-
-  shared_ptr<const PeakDef> skewPeak;
-  for( size_t i = 0; !skewPeak && (i < results->spectra.size()); ++i )
-  {
-    for( const shared_ptr<const PeakDef> &peak : results->spectra[i].fit_peaks )
-    {
-      if( !skewPeak && (peak->skewType() == skewType) )
-        skewPeak = peak;
-    }
+    m_spectra.at( m_fitSpectrumIndices[i] ).peaks = results->fit.spectra[i].fit_peaks;
   }
 
-  for( size_t p = 0; p < nparams; ++p )
+  // Update the spin boxes, which (like PeakFitDetPrefs) hold the values at the anchor energies - unless
+  //  the skew type was changed while fitting.
+  if( results->skew_type == static_cast<PeakDef::SkewType>( m_skewTypeCombo->currentIndex() ) )
   {
-    const PeakDef::CoefficientType coefType = PeakDef::CoefficientType( PeakDef::SkewPar0 + p );
-
-    optional<pair<double,double>> lowerUpper;
-    if( m_fitSkewRelation.has_value() && (m_fitSkewRelation->skew_type == skewType) )
+    for( size_t p = 0; p < results->skew_values.size(); ++p )
     {
-      const optional<double> lower = m_fitSkewRelation->value_at( p, m_anchorLowerEnergy );
-      const optional<double> upper = m_fitSkewRelation->value_at( p, m_anchorUpperEnergy );
-      if( lower.has_value() && upper.has_value() )
-        lowerUpper = make_pair( lower.value(), upper.value() );
-    }else if( skewPeak )
-    {
-      lowerUpper = make_pair( skewPeak->coefficient( coefType ), skewPeak->coefficient( coefType ) );
+      if( results->skew_values[p].has_value() )
+        m_paramsGrid->setValue( p, results->skew_values[p]->first, results->skew_values[p]->second );
     }
-
-    if( !lowerUpper.has_value() )
-      continue;
-
-    // Re-expressing the fit at the foreground's energies can extrapolate, if the spectra fit span less
-    double range_lower = 0.0, range_upper = 0.0, start_val = 0.0, step_size = 0.0;
-    if( PeakDef::skew_parameter_range( skewType, coefType, range_lower, range_upper, start_val, step_size ) )
-    {
-      lowerUpper->first = std::clamp( lowerUpper->first, range_lower, range_upper );
-      lowerUpper->second = std::clamp( lowerUpper->second, range_lower, range_upper );
-    }
-
-    m_paramsGrid->setValue( p, lowerUpper->first, lowerUpper->second );
-  }//for( each param )
+  }//if( the skew type is still the one fit )
 
   // Update spectrum display with fit peaks
   peaksChanged();
@@ -851,7 +797,7 @@ void FitSkewParamsTool::handleFitResults( const shared_ptr<PeakFitLM::MultiSpect
   // Compute average chi2/dof across unique ROIs, of all the spectra fit
   double chi2dofSum = 0.0;
   int nRois = 0, nPeaks = 0;
-  for( const PeakFitLM::FitPeaksResults &spectrumResult : results->spectra )
+  for( const PeakFitLM::FitPeaksResults &spectrumResult : results->fit.spectra )
   {
     set<shared_ptr<const PeakContinuum>> seenContinua;
     for( const shared_ptr<const PeakDef> &pk : spectrumResult.fit_peaks )
@@ -865,7 +811,7 @@ void FitSkewParamsTool::handleFitResults( const shared_ptr<PeakFitLM::MultiSpect
     }
   }//for( loop over spectra fit )
 
-  const int nSpectraFit = static_cast<int>( results->spectra.size() );
+  const int nSpectraFit = static_cast<int>( results->fit.spectra.size() );
   WString statusMsg = (nSpectraFit > 1)
                        ? WString::tr( "fsw-fit-success-multi" ).arg( nPeaks ).arg( nSpectraFit )
                        : WString::tr( "fsw-fit-success" ).arg( nPeaks );
@@ -930,6 +876,8 @@ void FitSkewParamsTool::acceptResults()
     skewPrefs = drf->peakFitDetPrefs();
   assert( skewPrefs );
 
+  const std::function<void(PeakDef &)> applySkew = [this]( PeakDef &peak ){ applySkewToPeak( peak ); };
+
   if( isDrfMode() )
   {
     // The peaks of all the DRF tool spectra - background ones too, so background subtraction uses
@@ -938,15 +886,14 @@ void FitSkewParamsTool::acceptResults()
     {
       const PeakFitUtils::CoarseResolutionType detType
         = PeakFitUtils::effective_det_type( skewPrefs, input.spectrum, meas );
-      const vector<shared_ptr<const PeakDef>> withSkew = applySkewToPeaks( input.allPeaks );
-      const vector<shared_ptr<const PeakDef>> refit
-        = refitPeaksWithFixedSkew( input.spectrum, drf, withSkew, detType );
-      assert( refit.size() == input.allPeaks.size() );
+      const NewSkewRefit refit
+        = refitPeaksWithNewSkew( input.spectrum, drf, input.allPeaks, applySkew, detType );
+      assert( refit.refit.size() == input.allPeaks.size() );
 
-      for( size_t i = 0; (i < refit.size()) && (i < input.allPeaks.size()); ++i )
+      for( size_t i = 0; i < input.allPeaks.size(); ++i )
       {
-        if( refit[i] )
-          m_drfPeakReplacements[input.allPeaks[i]] = refit[i];
+        if( refit.refit[i] )
+          m_drfPeakReplacements[input.allPeaks[i]] = refit.refit[i];
       }
     }//for( const FitSkewSpectrumInput &input : m_drfInputs )
 
@@ -967,16 +914,15 @@ void FitSkewParamsTool::acceptResults()
     const PeakFitUtils::CoarseResolutionType skewDetType
       = PeakFitUtils::effective_det_type( skewPrefs, data, meas );
 
-    // Apply fitted skew parameters to copies of the existing analysis peaks, and refit each ROI; a
-    //  ROI that could not be refit keeps the new skew, as is.
+    // Give the existing analysis peaks the fitted skew, and refit each ROI; a ROI that could not be
+    //  refit keeps the new skew, as is.
     const vector<shared_ptr<const PeakDef>> existing( currentPeaks->begin(), currentPeaks->end());
-    const vector<shared_ptr<const PeakDef>> withSkew = applySkewToPeaks( existing);
-    const vector<shared_ptr<const PeakDef>> refit = refitPeaksWithFixedSkew( data, drf, withSkew, skewDetType );
-    assert( refit.size() == withSkew.size() );
+    const NewSkewRefit refit = refitPeaksWithNewSkew( data, drf, existing, applySkew, skewDetType );
+    assert( refit.refit.size() == existing.size() );
 
     vector<shared_ptr<const PeakDef>> allRefit;
-    for( size_t i = 0; i < withSkew.size(); ++i )
-      allRefit.push_back( ((i < refit.size()) && refit[i]) ? refit[i] : withSkew[i] );
+    for( size_t i = 0; i < existing.size(); ++i )
+      allRefit.push_back( refit.refit[i] ? refit.refit[i] : refit.start[i] );
 
     std::sort( allRefit.begin(), allRefit.end(), &PeakDef::lessThanByMeanShrdPtr);
     peakModel->setPeaks( allRefit);

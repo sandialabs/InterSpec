@@ -220,6 +220,21 @@ enum PeakFitLMOptions
    */
   AllowNegativeAmplitudes = 0x100,
 
+  /** For refinements that give peaks a new ExGauss tail (`PeakDists::has_exgauss_tail(...)`): the
+   limits of the refinement-only options apply to where a peak is seen to be, rather than to its mean.
+
+   Such a tail puts a peak's mean above its maximum by most of the tail's length, so as the tail
+   changes in the fit, the mean has to go along for the peak to stay on the data - further than a
+   refinement lets a mean move.  With this option the fit's parameter is instead the middle of the
+   peak's half-maximum points, that the mean follows from by `PeakDists::half_max_mean_offset(...)`.
+   The tail also widens the peak, so the fit may lower sigma to a third of its starting value.
+
+   A caller that gives the input peaks a new skew to start from should move their means to go with it, by
+   `keep_half_max_location(...)`; that is done here for those given the starting skew by the fit.  No
+   effect for other skew types.
+   */
+  RefineHalfMaxLocation = 0x800,
+
 };//enum PeakFitLMOptions
 
 
@@ -388,6 +403,9 @@ std::vector<std::shared_ptr<const PeakDef>> fit_peaks_in_roi_LM(
  * @param inpeaks The peaks to refit - the widths and means of these peaks will serve as initial guesses; they
  *        also dictate which quantities are fit for each peak, the skew and continuum types used, etc.
  * @param fit_options The options to use for the fit.
+ * @param max_worse_fraction How much worse than `inpeaks`, as a fraction of their fit statistic, the refit
+ *        may be and still be returned.  A refit can end a little worse than where it started if the start
+ *        is outside of what it allows (e.g., it relates the widths of the peaks in a ROI).
  * @return The refitted peaks, if fitting was sucessful.
  *
  * On failure, returns an empty vector.
@@ -397,7 +415,8 @@ std::vector<std::shared_ptr<const PeakDef>> refitPeaksThatShareROI_LM(
                                    const std::shared_ptr<const DetectorPeakResponse> &detector,
                                    const std::vector<std::shared_ptr<const PeakDef>> &inpeaks,
                                    const PeakFitUtils::CoarseResolutionType det_type,
-                                   const Wt::WFlags<PeakFitLMOptions> fit_options = {} );
+                                   const Wt::WFlags<PeakFitLMOptions> fit_options = {},
+                                   const double max_worse_fraction = 0.0 );
 
 
   
@@ -541,6 +560,60 @@ MultiSpectrumFitResults fit_peaks_in_spectra_LM( const std::vector<SpectrumPeaks
                                const Wt::WFlags<PeakFitLMOptions> fit_options = {},
                                const std::function<bool(const PeakDef &,const PeakDef &)>
                                  &may_remove_close_pair = {},
+                               const std::shared_ptr<const std::atomic<bool>> &cancel_flag = nullptr ) noexcept;
+
+
+/** Results of `fit_shared_skew_LM(...)`. */
+struct SharedSkewFitResults
+{
+  /** The last fit that succeeded - or, if none did, the failure. */
+  MultiSpectrumFitResults fit;
+
+  /** The skew type fit. */
+  PeakDef::SkewType skew_type = PeakDef::SkewType::NoSkew;
+
+  /** Each skew parameter's value at the lower, and upper, energy asked for (the same, if it does not depend
+   on energy), kept within its range; empty if the fit did not give it.
+   */
+  std::vector<std::optional<std::pair<double,double>>> skew_values;
+
+  /** False if the skew values, or widths, were still moving after the last fit, or a repeat of the fit failed. */
+  bool converged = true;
+};//struct SharedSkewFitResults
+
+
+/** Moves the mean of `peak`, which is as `before` except for its skew, so it stays where it was seen to be
+ (see `PeakDists::half_max_mean_offset(...)`) - for the starting peaks of `fit_shared_skew_LM(...)`.
+
+ Does nothing if the mean is not fit for, or neither skew has an ExGauss tail.  (To match the
+ half-maximum points of any two shapes exactly, there is `keep_peak_half_max_points(...)`; the fit needs
+ to start from the same approximate relation it uses.)
+ */
+void keep_half_max_location( PeakDef &peak, const PeakDef &before );
+
+
+/** Fits one shared skew to the peaks of several spectra, as a refinement of those peaks:
+ `fit_peaks_in_spectra_LM(...)` with `SmallRefinementOnly`, and no test of the peaks' significance (though
+ peaks that end up within about a sigma of each other may be merged).
+
+ That fit moves each peak's mean and width only a little, so could not follow a skew that changes the
+ peak's shape a lot, and would leave the skew short of its value.  So it is made again from where it got
+ to, until the skew values no longer move, nor widths are still growing (at most 8 times).  For the
+ ExGauss-tailed types (`PeakDists::has_exgauss_tail(...)`) it is with `RefineHalfMaxLocation`, and once
+ is usually enough.
+
+ Peaks not of `skew_type` start from its default values.  Peaks that were given other values to start from
+ should have been through `keep_half_max_location(...)` since.
+
+ @param lower_energy, upper_energy The energies to give the skew values at (`SharedSkewFitResults::skew_values`).
+
+ If `cancel_flag` becomes true, the fit is abandoned; check it before using the results.
+ */
+SharedSkewFitResults fit_shared_skew_LM( const std::vector<SpectrumPeaks> &spectra,
+                               const std::optional<PeakFitUtils::CoarseResolutionType> resolution_type,
+                               const PeakDef::SkewType skew_type,
+                               const double lower_energy,
+                               const double upper_energy,
                                const std::shared_ptr<const std::atomic<bool>> &cancel_flag = nullptr ) noexcept;
 
 

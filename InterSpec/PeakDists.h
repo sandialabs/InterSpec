@@ -903,6 +903,39 @@ double peak_cdf( const double x, const double mean, const double sigma,
                                                            const double eta, const double p );
 
 
+  /** Whether a skew type is a Gaussian mixed with, or replaced by, exponential tails that are convolved
+   with it (Bortel, GaussPlusBortel, DoubleBortel) - the types #half_max_mean_offset is for.
+
+   VoigtPlusBortel has such a tail too, but its Lorentzian core has not been looked at.
+   */
+  bool has_exgauss_tail( const PeakDef::SkewType skew_type );
+
+
+  /** How far a peak's mean is above where the peak is seen to be - the middle of its two half-maximum
+   points - in keV.
+
+   An exponential tail convolved with a Gaussian moves the peak's maximum to below its mean, by an
+   amount that (in sigma) depends only on `u = tau/sigma`.  This is an approximation of it, that a fit
+   can differentiate (what is fit is still the exact shape), good to 0.03 sigma to `u = 2`, and to
+   0.15 sigma to `u = 30`:
+     offset = sigma*(u - 0.5*u^3/(1 + u + 0.78*u^2))
+
+   For a mixture it is the average of its parts' offsets, weighted by about how high each part is: its
+   area, over how many times wider than the Gaussian it is, `1 + 0.5*u^2/sqrt(1 + 0.47*u + 2.9*u^2)`.
+   (A long tail is low, so hardly moves the half-maximum points.)  This is less exact: to ~0.15 sigma
+   for tails to 2 sigma, and ~0.5 sigma for half the area in a tail of 5 sigma.
+
+   @param skew The skew values, as `PeakDef` has them for `skew_type`.
+
+   Returns zero for types that are not #has_exgauss_tail.
+   */
+  template<typename T>
+  T half_max_mean_offset( const PeakDef::SkewType skew_type, const T * const skew, const T &sigma );
+
+  extern template double half_max_mean_offset<double>( const PeakDef::SkewType, const double * const,
+                                                       const double & );
+
+
   // ========== GADRAS Peak Shape Distribution Functions ==========
   //
   // The continuous (analytic) limit of the GADRASw discrete-line peak shape: a Gaussian core mixed

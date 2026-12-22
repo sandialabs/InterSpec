@@ -2528,6 +2528,59 @@ void double_bortel_integral( const T peak_mean, const T sigma,
 }//double_bortel_integral(...)
 
 
+template<typename T>
+T half_max_mean_offset( const PeakDef::SkewType skew_type, const T * const skew, const T &sigma )
+{
+  using std::sqrt;
+
+  // The parts of the shape: the tail (zero for a Gaussian), and share of the area, of each
+  T tau[2] = { T(0.0), T(0.0) }, area[2] = { T(1.0), T(0.0) };
+  switch( skew_type )
+  {
+    case PeakDef::SkewType::Bortel:
+      tau[0] = skew[0];
+      break;
+
+    case PeakDef::SkewType::GaussPlusBortel:  //R, tau
+      tau[1] = skew[1];
+      area[0] = T(1.0) - skew[0];
+      area[1] = skew[0];
+      break;
+
+    case PeakDef::SkewType::DoubleBortel:     //tau1, tau2 - tau1, eta
+      tau[0] = skew[0];
+      tau[1] = skew[0] + skew[1];
+      area[0] = T(1.0) - skew[2];
+      area[1] = skew[2];
+      break;
+
+    case PeakDef::SkewType::NoSkew:
+    case PeakDef::SkewType::CrystalBall:
+    case PeakDef::SkewType::DoubleSidedCrystalBall:
+    case PeakDef::SkewType::GaussExp:
+    case PeakDef::SkewType::ExpGaussExp:
+    case PeakDef::SkewType::VoigtPlusBortel:
+    case PeakDef::SkewType::GadrasGeneric:
+    case PeakDef::SkewType::GadrasCZT:
+    case PeakDef::SkewType::NumSkewType:
+      return T(0.0);
+  }//switch( skew_type )
+
+  T height_sum = T(0.0), offset_sum = T(0.0);
+  for( size_t i = 0; i < 2; ++i )
+  {
+    const T u = tau[i] / sigma;
+    const T width = 1.0 + 0.5*u*u/sqrt( 1.0 + 0.47*u + 2.9*u*u );
+    const T offset = u - 0.5*u*u*u/(1.0 + u + 0.78*u*u);
+    const T height = area[i] / width;
+    height_sum += height;
+    offset_sum += height * offset;
+  }
+
+  return sigma * offset_sum / height_sum;
+}//half_max_mean_offset(...)
+
+
 template<typename ContType, typename PeakType, typename T>
 void offset_integral( const ContType &cont,
                       const float *energies,

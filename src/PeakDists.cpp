@@ -2031,4 +2031,32 @@ std::pair<double,double> coverage_limits( const double p,
                                                 const double, const double, const double,
                                                 const float * const, double *, const size_t );
 
+  template double half_max_mean_offset<double>( const PeakDef::SkewType, const double * const,
+                                                const double & );
+
+
+bool has_exgauss_tail( const PeakDef::SkewType skew_type )
+{
+  switch( skew_type )
+  {
+    case PeakDef::SkewType::Bortel:
+    case PeakDef::SkewType::GaussPlusBortel:
+    case PeakDef::SkewType::DoubleBortel:
+      return true;
+
+    case PeakDef::SkewType::NoSkew:
+    case PeakDef::SkewType::CrystalBall:
+    case PeakDef::SkewType::DoubleSidedCrystalBall:
+    case PeakDef::SkewType::GaussExp:
+    case PeakDef::SkewType::ExpGaussExp:
+    case PeakDef::SkewType::VoigtPlusBortel:
+    case PeakDef::SkewType::GadrasGeneric:
+    case PeakDef::SkewType::GadrasCZT:
+    case PeakDef::SkewType::NumSkewType:
+      break;
+  }//switch( skew_type )
+
+  return false;
+}//bool has_exgauss_tail( const PeakDef::SkewType skew_type )
+
 }//namespace PeakDists

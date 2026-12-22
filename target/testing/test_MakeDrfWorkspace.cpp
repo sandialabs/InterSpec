@@ -2060,7 +2060,132 @@ BOOST_AUTO_TEST_CASE( peak_shape_location_not_at_maximum )
     BOOST_CHECK_CLOSE( peak->sigma(), lines[i][1], 1.0 );
     BOOST_CHECK_CLOSE( peak->amplitude(), lines[i][2], 0.5 );
   }
+
+  // The two steps of the "Fit Skew Parameters" tool, from the same Gaussian fits.  Its "Fit" button: the
+  //  shared skew, with the peaks going along with their tails
+  const double lower_energy = spectrum->gamma_channel_lower( 0 );
+  const double upper_energy = spectrum->gamma_channel_upper( spectrum->num_gamma_channels() - 1 );
+  PeakFitLM::SpectrumPeaks to_fit;
+  to_fit.data = spectrum;
+  to_fit.peaks = input.peaks;
+  const PeakFitLM::SharedSkewFitResults shared = PeakFitLM::fit_shared_skew_LM( { to_fit },
+                 PeakFitUtils::CoarseResolutionType::High, PeakDef::Bortel, lower_energy, upper_energy );
+  BOOST_REQUIRE_MESSAGE( shared.fit.status == PeakFitLM::FitPeaksResults::FitPeaksResultsStatus::Success,
+                         shared.fit.error_message );
+  BOOST_CHECK( shared.converged );
+  BOOST_CHECK( shared.skew_type == PeakDef::Bortel );
+  BOOST_REQUIRE( (shared.skew_values.size() == 1) && shared.skew_values[0].has_value() );
+  const pair<double,double> tau_fit = *shared.skew_values[0];
+  const auto tau_at = [&]( const double energy ) -> double {
+    return tau_fit.first + (tau_fit.second - tau_fit.first)*(energy - lower_energy)/(upper_energy - lower_energy);
+  };
+  BOOST_CHECK_CLOSE( tau_at( lines.front()[0] ), tau, 2.0 );
+  BOOST_CHECK_CLOSE( tau_at( lines.back()[0] ), tau, 2.0 );
+
+  // Its "Accept" button: the peaks, as they were, refit with that skew
+  const NewSkewRefit refit = refitPeaksWithNewSkew( spectrum, nullptr, input.peaks, [&]( PeakDef &peak ){
+    peak.setSkewType( PeakDef::Bortel );
+    peak.set_coefficient( tau_at( peak.mean() ), PeakDef::SkewPar0 );
+  }, PeakFitUtils::CoarseResolutionType::High );
+  BOOST_REQUIRE( (refit.refit.size() == lines.size()) && (refit.start.size() == lines.size()) );
+  for( size_t i = 0; i < lines.size(); ++i )
+  {
+    BOOST_REQUIRE( refit.refit[i] && refit.start[i] );
+    BOOST_CHECK_SMALL( refit.refit[i]->mean() - lines[i][0], 0.02*lines[i][1] );
+    BOOST_CHECK_CLOSE( refit.refit[i]->sigma(), lines[i][1], 1.0 );
+    BOOST_CHECK_CLOSE( refit.refit[i]->amplitude(), lines[i][2], 0.5 );
+  }
+
+  // And back again: taking the skew off those peaks gives the Gaussian fits they came from
+  const NewSkewRefit gauss_refit = refitPeaksWithNewSkew( spectrum, nullptr, refit.refit,
+                                       []( PeakDef &peak ){ peak.setSkewType( PeakDef::NoSkew ); },
+                                       PeakFitUtils::CoarseResolutionType::High );
+  BOOST_REQUIRE( gauss_refit.refit.size() == lines.size() );
+  for( size_t i = 0; i < lines.size(); ++i )
+  {
+    BOOST_REQUIRE( gauss_refit.refit[i] );
+    BOOST_CHECK( gauss_refit.refit[i]->skewType() == PeakDef::NoSkew );
+    BOOST_CHECK_SMALL( gauss_refit.refit[i]->mean() - input.peaks[i]->mean(), 0.02*lines[i][1] );
+    BOOST_CHECK_CLOSE( gauss_refit.refit[i]->sigma(), input.peaks[i]->sigma(), 1.0 );
+    BOOST_CHECK_CLOSE( gauss_refit.refit[i]->amplitude(), input.peaks[i]->amplitude(), 0.5 );
+  }
 }//BOOST_AUTO_TEST_CASE( peak_shape_location_not_at_maximum )
+
+
+BOOST_AUTO_TEST_CASE( new_skew_refit_keeps_a_better_start )
+{
+  // Two peaks of one ROI, with very different widths.  Moved to keep their half-maximum points, they
+  //  already describe the data; the refit from there ties the widths together, so does much worse, and is
+  //  not used.  The refit from where the peaks were - pinned at its bounds - must not be used instead.
+  const double tau = 0.6;
+  const vector<vector<double>> lines{ {300.0, 0.50, 3.0E5}, {306.0, 0.85, 3.0E5} };
+
+  const shared_ptr<SpecUtils::Measurement> spectrum = make_spectrum( static_cast<float>(sm_live_time), 60.0 );
+  const shared_ptr<const vector<float>> energies = spectrum->channel_energies();
+  BOOST_REQUIRE( energies && (energies->size() > spectrum->num_gamma_channels()) );
+  vector<double> added( spectrum->num_gamma_channels(), 0.0 );
+  const auto set_skew = [tau]( PeakDef &peak ){
+    peak.setSkewType( PeakDef::Bortel );
+    peak.set_coefficient( tau, PeakDef::SkewPar0 );
+    peak.setFitFor( PeakDef::SkewPar0, false );
+  };
+
+  shared_ptr<PeakContinuum> continuum;
+  vector<shared_ptr<const PeakDef>> start;
+  for( const vector<double> &line : lines )
+  {
+    PeakDef shape( line[0], line[1], line[2] );
+    set_skew( shape );
+    shape.gauss_integral( &((*energies)[0]), &(added[0]), added.size() );
+
+    const shared_ptr<PeakDef> peak = make_shared<PeakDef>(
+                  *make_roi_peak( nullptr, line[0], line[1], line[2], 293.0, 311.0, spectrum ) );
+    if( continuum )
+      peak->setContinuum( continuum );
+    else
+      continuum = peak->continuum();
+    start.push_back( peak );
+  }//for( const vector<double> &line : lines )
+
+  const shared_ptr<vector<float>> counts = make_shared<vector<float>>( *spectrum->gamma_counts() );
+  for( size_t i = 0; i < added.size(); ++i )
+    (*counts)[i] += static_cast<float>( added[i] );
+  spectrum->set_gamma_counts( counts, static_cast<float>(sm_live_time), static_cast<float>(sm_live_time) );
+
+  const PeakFitUtils::CoarseResolutionType hpge = PeakFitUtils::CoarseResolutionType::High;
+  const vector<shared_ptr<const PeakDef>> gaussian
+              = PeakFitLM::fit_peaks_in_roi_LM( start, spectrum, hpge, PeakFitLM::AllPeakFwhmIndependent );
+  BOOST_REQUIRE_EQUAL( gaussian.size(), lines.size() );
+
+  vector<shared_ptr<const PeakDef>> unmoved, moved;
+  for( const shared_ptr<const PeakDef> &peak : gaussian )
+  {
+    const shared_ptr<PeakDef> skewed = make_shared<PeakDef>( *peak );
+    set_skew( *skewed );
+    unmoved.push_back( skewed );
+    const shared_ptr<PeakDef> moved_peak = make_shared<PeakDef>( *skewed );
+    BOOST_REQUIRE( keep_peak_half_max_points( *moved_peak, *peak ) );
+    moved.push_back( moved_peak );
+  }
+
+  // The case this is about: one refit fails, and the other is worse than where the failed one started
+  const double moved_stat = PeakFitLM::roi_fit_statistic( moved, spectrum, false );
+  BOOST_REQUIRE( refitPeaksThatShareROI( spectrum, nullptr, moved, hpge, PeakFitLM::SmallRefinementOnly ).empty() );
+  const vector<shared_ptr<const PeakDef>> pinned
+              = refitPeaksThatShareROI( spectrum, nullptr, unmoved, hpge, PeakFitLM::SmallRefinementOnly );
+  BOOST_REQUIRE_EQUAL( pinned.size(), lines.size() );
+  BOOST_REQUIRE_GT( PeakFitLM::roi_fit_statistic( pinned, spectrum, false ), 1.5*moved_stat );
+
+  const NewSkewRefit refit = refitPeaksWithNewSkew( spectrum, nullptr, gaussian, set_skew, hpge );
+  BOOST_REQUIRE_EQUAL( refit.refit.size(), lines.size() );
+  for( size_t i = 0; i < lines.size(); ++i )
+  {
+    BOOST_REQUIRE( refit.refit[i] );
+    BOOST_CHECK_SMALL( refit.refit[i]->mean() - lines[i][0], 0.2*lines[i][1] );
+    BOOST_CHECK_CLOSE( refit.refit[i]->amplitude(), lines[i][2], 5.0 );  //(the areas of the Gaussian fits)
+  }
+  BOOST_CHECK_LE( PeakFitLM::roi_fit_statistic( refit.refit, spectrum, false ), 1.1*moved_stat );
+}//BOOST_AUTO_TEST_CASE( new_skew_refit_keeps_a_better_start )
 
 
 BOOST_AUTO_TEST_CASE( peak_shape_czt_from_gaussian_fits )

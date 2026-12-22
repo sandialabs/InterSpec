@@ -1758,6 +1758,76 @@ namespace
 }//namespace
 
 
+BOOST_AUTO_TEST_CASE( HalfMaxMeanOffset )
+{
+  // `half_max_mean_offset(...)` against the middle of the half-maximum points of the actual shape
+  const double mean = 1000.0, sigma = 1.3;
+
+  const auto actual_offset = [mean, sigma]( const PeakDef::SkewType type, const vector<double> &skew ) -> double {
+    PeakDef peak( mean, sigma, 1.0 );
+    peak.setSkewType( type );
+    for( size_t i = 0; i < skew.size(); ++i )
+      peak.set_coefficient( skew[i], PeakDef::CoefficientType( PeakDef::SkewPar0 + i ) );
+    const auto height = [&peak]( const double x ){ return peak.gauss_integral( x - 5.0E-4, x + 5.0E-4 ); };
+
+    double lower = mean - 8.0*sigma, upper = mean + 2.0*sigma;  //the maximum
+    while( (upper - lower) > 1.0E-5 )
+    {
+      const double a = lower + (upper - lower)/3.0, b = upper - (upper - lower)/3.0;
+      (height( a ) < height( b ) ? lower : upper) = (height( a ) < height( b ) ? a : b);
+    }
+
+    const double maximum = lower, half = 0.5*height( maximum );
+    const auto crossing = [&]( double inside, double outside ) -> double {
+      while( fabs( outside - inside ) > 1.0E-6 )
+      {
+        const double mid = 0.5*(inside + outside);
+        (height( mid ) > half ? inside : outside) = mid;
+      }
+      return inside;
+    };//crossing
+
+    return mean - 0.5*(crossing( maximum, mean - 60.0*sigma ) + crossing( maximum, mean + 10.0*sigma ));
+  };//actual_offset
+
+  const auto check = [&]( const PeakDef::SkewType type, const vector<double> &skew, const double tolerance ){
+    BOOST_REQUIRE( has_exgauss_tail( type ) );
+    const double offset = half_max_mean_offset( type, skew.data(), sigma );
+    BOOST_TEST_INFO( PeakDef::to_string( type ) << " {" << skew[0] << ", " << (skew.size() > 1 ? skew[1] : 0.0)
+                     << ", " << (skew.size() > 2 ? skew[2] : 0.0) << "}: " << offset );
+    BOOST_CHECK_SMALL( offset - actual_offset( type, skew ), tolerance*sigma );
+  };//check
+
+  for( const double u : { 0.0, 0.1, 0.3, 0.6, 1.0, 1.5, 2.0 } )
+    check( PeakDef::Bortel, { u*sigma }, 0.03 );
+  for( const double u : { 3.0, 5.0, 10.0 } )
+    check( PeakDef::Bortel, { u*sigma }, 0.15 );
+
+  for( const double fraction : { 0.0, 0.05, 0.3, 0.6, 1.0 } )
+  {
+    for( const double u : { 0.4, 1.0, 2.0 } )  //the length of the (longer) tail
+    {
+      check( PeakDef::GaussPlusBortel, { fraction, u*sigma }, 0.15 );
+      check( PeakDef::DoubleBortel, { 0.3*sigma, (u - 0.3)*sigma, fraction }, 0.15 );
+    }
+  }
+
+  // One tail, had as each type
+  const double single[1] = { 0.7 }, plus[2] = { 1.0, 0.7 }, doubled[3] = { 0.7, 2.0, 0.0 };
+  const double expected = half_max_mean_offset( PeakDef::Bortel, single, sigma );
+  BOOST_CHECK_CLOSE( half_max_mean_offset( PeakDef::GaussPlusBortel, plus, sigma ), expected, 1.0E-9 );
+  BOOST_CHECK_CLOSE( half_max_mean_offset( PeakDef::DoubleBortel, doubled, sigma ), expected, 1.0E-9 );
+
+  const double other[6] = { 1.0, 2.0, 1.5, 3.0, 1.0, 1.0 };
+  for( const PeakDef::SkewType type : { PeakDef::NoSkew, PeakDef::GaussExp, PeakDef::CrystalBall,
+                                        PeakDef::VoigtPlusBortel, PeakDef::GadrasGeneric } )
+  {
+    BOOST_CHECK( !has_exgauss_tail( type ) );
+    BOOST_CHECK_EQUAL( half_max_mean_offset( type, other, sigma ), 0.0 );
+  }
+}//BOOST_AUTO_TEST_CASE( HalfMaxMeanOffset )
+
+
 BOOST_AUTO_TEST_CASE( BortelTailNoDrop )
 {
   // Previous to 20260615 the Bortel tail term exp(exp_arg)*erfc(erfc_arg) used to be DROPPED when

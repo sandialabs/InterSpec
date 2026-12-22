@@ -1200,6 +1200,90 @@ struct PeakFitDiffCostFunction
   }//skew_values(...)
 
 
+  /** Whether a peak's "mean" parameter is where the peak is seen to be, see `RefineHalfMaxLocation`. */
+  bool par_is_half_max_location( const PeakDef &src_peak ) const
+  {
+    // (the VoigtPlusBortel exception's peaks do not have the fit's skew type)
+    return m_options.test( PeakFitLM::PeakFitLMOptions::RefineHalfMaxLocation )
+           && PeakDists::has_exgauss_tail( m_skew_type )
+           && (src_peak.skewType() == m_skew_type)
+           && src_peak.fitFor( PeakDef::Mean );
+  }//par_is_half_max_location(...)
+
+
+  /** Where a peak is seen to be - see `PeakDists::half_max_mean_offset(...)`. */
+  static double half_max_location( const PeakDef &peak )
+  {
+    const double * const skew = peak.coefficients() + PeakDef::CoefficientType::SkewPar0;
+    return peak.mean() - PeakDists::half_max_mean_offset( peak.skewType(), skew, peak.sigma() );
+  }//half_max_location(...)
+
+
+  /** The uncertainty of a peak's mean when its parameter is its half-maximum location: that of the
+   location, sigma, and the skew, propagated through `mean = location + half_max_mean_offset(...)`.
+
+   @param location_gradient The location's parameter, by index in the whole parameter vector, and the
+          derivative of the location with respect to it.
+   @param sigma_gradient The same for each parameter that sigma depends on.
+   */
+  double half_max_mean_uncert( const pair<size_t,double> &location_gradient,
+                               const vector<pair<size_t,double>> &sigma_gradient,
+                               const double sigma,
+                               const double * const skew_params,
+                               const size_t skew_params_offset,
+                               const double skew_frac,
+                               const double * const uncertainties,
+                               const double * const covariance,
+                               const size_t num_total_pars ) const
+  {
+    // The derivatives of the offset with respect to sigma, and the skew values
+    typedef ceres::Jet<double,4> Jet;
+    const size_t num_skew = PeakDef::num_skew_parameters( m_skew_type );
+    assert( num_skew <= 3 );
+    const vector<double> skew_vals = skew_values( skew_params, skew_frac );
+    Jet skew[3];
+    for( size_t i = 0; i < num_skew; ++i )
+      skew[i] = Jet( skew_vals[i], static_cast<int>(1 + i) );
+    const Jet offset = PeakDists::half_max_mean_offset( m_skew_type, skew, Jet( sigma, 0 ) );
+
+    // ...and so of the mean with respect to the fit parameters
+    vector<pair<size_t,double>> gradient{ location_gradient };
+    for( const pair<size_t,double> &par : sigma_gradient )
+      gradient.emplace_back( par.first, offset.v[0]*par.second );
+
+    size_t upper_offset = num_skew;
+    for( size_t i = 0; i < num_skew; ++i )
+    {
+      const auto ct = PeakDef::CoefficientType( static_cast<int>(PeakDef::SkewPar0) + static_cast<int>(i) );
+      const double deriv = offset.v[1 + i];
+      if( m_fit_skew_energy_dependence && PeakDef::is_energy_dependent( m_skew_type, ct ) )
+      {
+        gradient.emplace_back( skew_params_offset + i, (1.0 - skew_frac)*deriv );
+        gradient.emplace_back( skew_params_offset + upper_offset, skew_frac*deriv );
+        upper_offset += 1;
+      }else
+      {
+        gradient.emplace_back( skew_params_offset + i, deriv );
+      }
+    }//for( loop over skew parameters )
+
+    double variance = 0.0;
+    for( const pair<size_t,double> &lhs : gradient )
+    {
+      if( !covariance )
+      {
+        variance += pow( lhs.second*uncertainties[lhs.first], 2.0 );
+        continue;
+      }
+
+      for( const pair<size_t,double> &rhs : gradient )
+        variance += lhs.second * rhs.second * covariance[lhs.first*num_total_pars + rhs.first];
+    }//for( loop over the parameters the mean depends on )
+
+    return (variance > 0.0) ? sqrt( variance ) : 0.0;
+  }//half_max_mean_uncert(...)
+
+
   /** Apply the shared skew parameters to all peaks in the given vector.
    For single-ROI (or no energy dependence), all peaks get the same skew values.
    For multi-ROI with energy-dependent params, the skew is interpolated between
@@ -1493,6 +1577,23 @@ struct PeakFitDiffCostFunction
     vector<PeakType> peaks, fixed_amp_peaks;
     peaks.reserve( num_roi_peaks );
 
+    // In IndependentSkewValues mode the skew params are at the tail of this ROI's own block;
+    // otherwise they are the shared (or energy-dependent) block, which starts the whole parameter
+    // vector.  `skew_params_offset` is where they are in the whole vector.
+    const T *roi_skew_ptr;
+    size_t skew_params_offset = 0;
+    if( m_options.test( PeakFitLM::PeakFitLMOptions::IndependentSkewValues ) )
+    {
+      const size_t local_offset = num_fit_cont + num_sigmas_fit + num_roi_peaks + num_amps_fit;
+      roi_skew_ptr = roi_params + local_offset;
+      skew_params_offset = param_offset + local_offset;
+    }else
+    {
+      roi_skew_ptr = shared_skew;
+    }
+    const double skew_frac = roi_skew_frac( roi );
+    const vector<T> roi_skew = skew_values( roi_skew_ptr, skew_frac );  //as the peaks will get
+
     // The VoigtPlusBortel exception (see `fit_peaks_in_spectra_LM(...)`): with a Bortel or
     //  GaussPlusBortel skew, a starting peak of VoigtPlusBortel type is fit (and reported) as
     //  VoigtPlusBortel - its Lorentzian width (and, with a Bortel skew, its R) held at its starting
@@ -1526,8 +1627,10 @@ struct PeakFitDiffCostFunction
 
       const bool fit_amp = src_peak->fitFor( PeakDef::GaussAmplitude );
 
+      // (the mean, or where the peak is seen to be; the widths between the first and last peak's are
+      //  by this too)
       const T frac = roi_params[mean_par_index] - T(0.5);
-      const T mean = T(roi.lower_energy) + frac * T(range);
+      const T location = T(roi.lower_energy) + frac * T(range);
 
       // With the LLS in play the amplitude is a placeholder it will solve for; without it, the
       //  amplitude is a Ceres parameter of its own (scaled so the variable is O(1)).
@@ -1547,6 +1650,8 @@ struct PeakFitDiffCostFunction
       }
 
       T sigma, sigma_uncert;
+      vector<pair<size_t,double>> sigma_gradient; //only filled for `half_max_mean_uncert(...)`
+      const bool half_max_par = par_is_half_max_location( *src_peak );
 
       if( !src_peak->fitFor( PeakDef::Sigma ) || (num_sigmas_fit == 0) )
       {
@@ -1564,6 +1669,9 @@ struct PeakFitDiffCostFunction
                        ? (uncertainties[param_offset + sigma_index] * T(roi.max_initial_sigma))
                        : T(0.0);
 
+        if( half_max_par && uncertainties )
+          sigma_gradient.emplace_back( param_offset + sigma_index, roi.max_initial_sigma );
+
         if( isnan(sigma) || isinf(sigma) )
           throw runtime_error( "Inf or NaN sigma (AllPeakFwhmIndependent)" );
       }
@@ -1576,13 +1684,15 @@ struct PeakFitDiffCostFunction
         sigma_uncert = uncertainties
                        ? (uncertainties[param_offset + sigma_index] * T(roi.max_initial_sigma))
                        : T(0.0);
+        if( half_max_par && uncertainties )
+          sigma_gradient.emplace_back( param_offset + sigma_index, roi.max_initial_sigma );
 
         if( (i > 0) && (num_sigmas_fit > 1) )
         {
           T frac_dist;
           const T mean_dists = max_mean - min_mean;
           if( mean_dists > T(1.0E-6) )
-            frac_dist = (mean - min_mean) / mean_dists;
+            frac_dist = (location - min_mean) / mean_dists;
           else
             frac_dist = T(0.5);
 
@@ -1602,6 +1712,9 @@ struct PeakFitDiffCostFunction
             if( covariance && (g1 < num_total_pars) )
               variance += T(2.0) * d_p0 * d_p1 * T(covariance[g0*num_total_pars + g1]);
             sigma_uncert = (variance > T(0.0)) ? sqrt( variance ) : T(0.0);
+
+            if( half_max_par )
+              sigma_gradient = { {g0, PeakFit::scalar_value(d_p0)}, {g1, PeakFit::scalar_value(d_p1)} };
           }
         }//if( (i > 0) && (num_sigmas_fit > 1) )
 
@@ -1634,6 +1747,10 @@ struct PeakFitDiffCostFunction
       if( fit_amp )
         fit_amp_num += 1;
 
+      T mean = location;
+      if( half_max_par )
+        mean += PeakDists::half_max_mean_offset( m_skew_type, roi_skew.data(), sigma );
+
       PeakType peak;
       peak.setMean( mean );
       peak.setSigma( sigma );
@@ -1647,6 +1764,13 @@ struct PeakFitDiffCostFunction
         T mean_uncert = uncertainties[param_offset + mean_par_index] * T(range);
         if( !src_peak->fitFor( PeakDef::Mean ) )
           mean_uncert = T( src_peak->meanUncert() );
+        if constexpr ( std::is_same_v<T, double> )
+        {
+          if( half_max_par )
+            mean_uncert = half_max_mean_uncert( {param_offset + mean_par_index, range}, sigma_gradient,
+                                                sigma, roi_skew_ptr, skew_params_offset, skew_frac,
+                                                uncertainties, covariance, num_total_pars );
+        }
         if( mean_uncert > 0.0 )
           peak.setMeanUncert( mean_uncert );
         if( sigma_uncert > 0.0 )
@@ -1693,26 +1817,10 @@ struct PeakFitDiffCostFunction
       peak_sources = std::move( sorted_sources );
     }//if( no VoigtPlusBortel exception ) / else
 
-    // In IndependentSkewValues mode the skew params are at the tail of this ROI's own block;
-    // otherwise they are the shared (or energy-dependent) block, which starts the whole parameter
-    // vector.  `skew_params_offset` is where they are in the whole vector.
-    const T *roi_skew_ptr;
-    size_t skew_params_offset = 0;
-    if( m_options.test( PeakFitLM::PeakFitLMOptions::IndependentSkewValues ) )
-    {
-      const size_t local_offset = num_fit_cont + num_sigmas_fit + num_roi_peaks + num_amps_fit;
-      roi_skew_ptr = roi_params + local_offset;
-      skew_params_offset = param_offset + local_offset;
-    }else
-    {
-      roi_skew_ptr = shared_skew;
-    }
-
     // The skew must be on the peaks before any model is computed from them: the non-LLS branch
     //  below, and the fixed-amplitude peaks in the LLS, evaluate `gauss_integral(...)` directly
     //  (without it a skewed peak is evaluated with unset skew parameters - NaN).  Applied again,
     //  with uncertainties, once the peaks are complete.
-    const double skew_frac = roi_skew_frac( roi );
     apply_skew_to_peaks<PeakType, T>( peaks, roi_skew_ptr, skew_frac );
     apply_skew_to_peaks<PeakType, T>( fixed_amp_peaks, roi_skew_ptr, skew_frac );
 
@@ -1722,7 +1830,6 @@ struct PeakFitDiffCostFunction
     vector<std::pair<PeakDef::SkewType,vector<T>>> per_peak_skews;
     if( any_voigt )
     {
-      const vector<T> roi_skew = skew_values( roi_skew_ptr, skew_frac );  //as the peaks just got
       const auto voigt_pars = [&]( const PeakDef &source ) -> vector<T> {
         const bool bortel = (m_skew_type == PeakDef::SkewType::Bortel);
         // VoigtPlusBortel: SkewPar0 = gamma_lor, SkewPar1 = R, SkewPar2 = tau;
@@ -1769,9 +1876,6 @@ struct PeakFitDiffCostFunction
 
     vector<T> peak_counts( nchannel, T(0.0) );
 
-    // The skew parameter vector to pass to fit_amp_and_offset_imp - the same values the peaks got.
-    const vector<T> skew_pars = skew_values( roi_skew_ptr, skew_frac );
-
     // For a ROI being refit by IRLS, each channel's variance (see `m_irls_variances`); null for the
     //  chi2 fit, including the first pass of the IRLS fit.
     const bool irls_roi = (roi_idx < m_irls_variances.size()) && !m_irls_variances[roi_idx].empty();
@@ -1804,7 +1908,7 @@ struct PeakFitDiffCostFunction
         PeakFitLMObjective::fit_amp_and_offset_weighted<PeakType,T>( energies, channel_counts,
                                     irls_variances, external_counts.data(), nchannel,
                                     roi.offset_type, nullptr, T(roi.ref_energy),
-                                    means, sigmas, fixed_amp_peaks, m_skew_type, skew_pars.data(),
+                                    means, sigmas, fixed_amp_peaks, m_skew_type, roi_skew.data(),
                                     amplitudes, cont_coeffs, amp_uncerts, cont_uncerts, &peak_counts[0],
                                     nonneg_amps, peak_skews );
 
@@ -1841,7 +1945,7 @@ struct PeakFitDiffCostFunction
           assert( !PeakContinuum::num_cdf_step_pars( roi.offset_type ) );
           PeakFit::fit_amp_and_offset_imp( energies, &data_copy[0], &data_variances[0], nchannel,
                                            roi.offset_type, nullptr, T(roi.ref_energy),
-                                           means, sigmas, fixed_amp_peaks, m_skew_type, skew_pars.data(),
+                                           means, sigmas, fixed_amp_peaks, m_skew_type, roi_skew.data(),
                                            amplitudes, cont_coeffs, amp_uncerts, cont_uncerts,
                                            &peak_counts[0], peak_skews, nonneg_amps );
         }
@@ -1925,7 +2029,7 @@ struct PeakFitDiffCostFunction
                                       irls_variances, nullptr, nchannel,
                                       roi.offset_type, step_coeffs.empty() ? nullptr : step_coeffs.data(),
                                       T(roi.ref_energy), means, sigmas, fixed_amp_peaks, m_skew_type,
-                                      skew_pars.data(), amplitudes, cont_coeffs, amp_uncerts, cont_uncerts,
+                                      roi_skew.data(), amplitudes, cont_coeffs, amp_uncerts, cont_uncerts,
                                       &peak_counts[0], nonneg_amps, peak_skews );
       }else
       {
@@ -1933,7 +2037,7 @@ struct PeakFitDiffCostFunction
                                          roi.offset_type,
                                          step_coeffs.empty() ? nullptr : step_coeffs.data(),
                                          T(roi.ref_energy),
-                                         means, sigmas, fixed_amp_peaks, m_skew_type, skew_pars.data(),
+                                         means, sigmas, fixed_amp_peaks, m_skew_type, roi_skew.data(),
                                          amplitudes, cont_coeffs, amp_uncerts, cont_uncerts,
                                          &peak_counts[0], peak_skews, nonneg_amps );
       }
@@ -2179,8 +2283,19 @@ struct PeakFitDiffCostFunction
       if( already )
         continue;
 
+      // (by where they are seen to be, when that is what was refined: a new tail can move the means by
+      //  more than the peaks are apart)
+      const PeakType &new_peak = peaks[new_idx];
+      const auto distance = [&]( const PeakDef &orig ) -> double {
+        const double new_mean = PeakFit::scalar_value( new_peak.mean() );
+        if( !par_is_half_max_location( orig ) )
+          return std::abs( new_mean - orig.mean() );
+
+        const T offset = PeakDists::half_max_mean_offset( m_skew_type, roi_skew.data(), T( new_peak.sigma() ) );
+        return std::abs( new_mean - PeakFit::scalar_value( offset ) - half_max_location( orig ) );
+      };//distance
+
       int closest = -1;
-      const T new_mean = peaks[new_idx].mean();
       for( size_t orig_idx = 0; orig_idx < roi.peaks.size(); ++orig_idx )
       {
         if( old_to_new.count( orig_idx ) )
@@ -2191,14 +2306,7 @@ struct PeakFitDiffCostFunction
         }
         else
         {
-          const double prev_m = roi.peaks[static_cast<size_t>(closest)]->mean();
-          const double orig_m = roi.peaks[orig_idx]->mean();
-          double nm;
-          if constexpr ( std::is_same_v<T, double> )
-            nm = new_mean;
-          else
-            nm = new_mean.a;
-          if( std::abs(nm - orig_m) < std::abs(nm - prev_m) )
+          if( distance( *roi.peaks[orig_idx] ) < distance( *roi.peaks[static_cast<size_t>(closest)] ) )
             closest = static_cast<int>( orig_idx );
         }
       }
@@ -2823,6 +2931,18 @@ struct PeakFitDiffCostFunction
       }//for( loop over the skew parameters )
     }//if( a refinement, of an energy-dependent skew )
 
+    // DoubleBortel, where the second tail is as long as the first (SkewPar1 is zero) and has none of the
+    //  area (SkewPar2 is zero): the shape does not change with either, so a fit that got there could not
+    //  leave.  With the lengths kept from being the same, it can; and no shape is lost by it, as one
+    //  tail is still had with none of the area in the second.
+    if( (m_skew_type == PeakDef::SkewType::DoubleBortel) && fit_parameter[1] && fit_parameter[2]
+        && ((m_rois.size() > 1) || m_options.test( PeakFitLM::PeakFitLMOptions::RefineHalfMaxLocation )) )
+    {
+      lower_values[1] = sm_min_second_tail_extra;
+      starting_value[1] = std::max( starting_value[1], sm_min_second_tail_extra );
+      upper_anchor_start[1] = std::max( upper_anchor_start[1], sm_min_second_tail_extra );
+    }
+
     // Set up the base (lower-anchor) skew parameters at params[0..num_skew_pars-1]
     for( size_t skew_index = 0; skew_index < num_skew_pars; ++skew_index )
     {
@@ -2884,6 +3004,17 @@ struct PeakFitDiffCostFunction
       }
     }//if( m_fit_skew_energy_dependence )
   }//setup_skew_parameters(...)
+
+
+  /** The least a DoubleBortel's second tail is longer than the first, in keV, when a fit shares the skew
+   between ROIs: too short to see, but enough that the fit can tell the tails apart.  (On JRC HPGe
+   spectra anything from 0.01 to 0.6 keV did.)
+   */
+  static constexpr double sm_min_second_tail_extra = 0.1;
+
+
+  /** How many times its starting width `SmallFwhmRefinementOnly` lets a peak get to. */
+  static constexpr double sm_small_refine_max_widening = 1.15;
 
 
   /** Bound on the dimensionless peak-CDF step coefficients.
@@ -3082,7 +3213,8 @@ struct PeakFitDiffCostFunction
     for( size_t i = 0; i < roi.peaks.size(); ++i )
     {
       const std::shared_ptr<const PeakDef> &peak = roi.peaks[i];
-      const double mean  = peak->mean();
+      // (the mean, or where the peak is seen to be if that is what the parameter is)
+      const double mean  = par_is_half_max_location( *peak ) ? half_max_location( *peak ) : peak->mean();
       const double sigma = peak->sigma();
       const size_t mean_par_index = param_offset + num_fit_cont + num_sigmas_fit + i;
 
@@ -3177,6 +3309,11 @@ struct PeakFitDiffCostFunction
     }//if( num_amps_fit )
 
     // Sigma parameters
+    //  (an ExGauss tail widens a peak, so one with a new tail may need a much smaller sigma)
+    const bool half_max_pars = std::any_of( begin(roi.peaks), end(roi.peaks),
+      [this]( const std::shared_ptr<const PeakDef> &p ){ return par_is_half_max_location( *p ); } );
+    const double small_refine_lower = half_max_pars ? (1.0/3.0) : 0.85;
+
     if( num_sigmas_fit == 0 )
     {
       // No sigma parameters to set up
@@ -3204,8 +3341,8 @@ struct PeakFitDiffCostFunction
         }
         if( m_options.test( PeakFitLM::PeakFitLMOptions::SmallFwhmRefinementOnly ) )
         {
-          lower_bounds[sigma_par_idx] = 0.85 * sigma / roi.max_initial_sigma;
-          upper_bounds[sigma_par_idx] = 1.15 * sigma / roi.max_initial_sigma;
+          lower_bounds[sigma_par_idx] = small_refine_lower * sigma / roi.max_initial_sigma;
+          upper_bounds[sigma_par_idx] = sm_small_refine_max_widening * sigma / roi.max_initial_sigma;
         }
 
         assert( pars[sigma_par_idx] >= *lower_bounds[sigma_par_idx] );
@@ -3242,8 +3379,8 @@ struct PeakFitDiffCostFunction
       }
       if( m_options.test( PeakFitLM::PeakFitLMOptions::SmallFwhmRefinementOnly ) )
       {
-        lower_bounds[fit_sigma_idx] = (0.85*refine_min_sigma) / roi.max_initial_sigma;
-        upper_bounds[fit_sigma_idx] = (1.15*refine_max_sigma) / roi.max_initial_sigma;
+        lower_bounds[fit_sigma_idx] = (small_refine_lower*refine_min_sigma) / roi.max_initial_sigma;
+        upper_bounds[fit_sigma_idx] = (sm_small_refine_max_widening*refine_max_sigma) / roi.max_initial_sigma;
         if( width_bounds_from_input )
           pars[fit_sigma_idx] = std::min( pars[fit_sigma_idx], *upper_bounds[fit_sigma_idx] );
         assert( pars[fit_sigma_idx] >= *lower_bounds[fit_sigma_idx] );
@@ -4309,7 +4446,8 @@ std::vector<std::shared_ptr<const PeakDef>> refitPeaksThatShareROI_LM(
                                    const std::shared_ptr<const DetectorPeakResponse> &detector,
                                    const std::vector<std::shared_ptr<const PeakDef>> &inpeaks,
                                    const PeakFitUtils::CoarseResolutionType det_type,
-                                   const Wt::WFlags<PeakFitLM::PeakFitLMOptions> fit_options )
+                                   const Wt::WFlags<PeakFitLM::PeakFitLMOptions> fit_options,
+                                   const double max_worse_fraction )
 {
   vector<shared_ptr<const PeakDef>> answer;
 
@@ -4340,7 +4478,8 @@ std::vector<std::shared_ptr<const PeakDef>> refitPeaksThatShareROI_LM(
     //  chi2 than the chi2 fit it may be refining.
     const double pre_stat = roi_fit_statistic( inpeaks, data, lower_channel, upper_channel, by_likelihood ) / nbin;
     const double post_stat = roi_fit_statistic( answer, data, lower_channel, upper_channel, by_likelihood ) / nbin;
-    const double tolerance = by_likelihood ? (sm_refit_deviance_tolerance / nbin) : 0.0;
+    const double tolerance = (by_likelihood ? (sm_refit_deviance_tolerance / nbin) : 0.0)
+                             + max_worse_fraction*pre_stat;
 
 
     if( (pre_stat + tolerance) < post_stat )
@@ -6384,9 +6523,12 @@ static bool shared_skew_held_at_limit( const PeakFitDiffCostFunction &functor, c
     if( !PeakDef::skew_parameter_range( skew_type, coefs[index], lower, upper, start, step ) )
       continue;
 
+    if( (skew_type == PeakDef::SkewType::DoubleBortel) && (coefs[index] == PeakDef::SkewPar1) )
+      lower = std::max( lower, PeakFitDiffCostFunction::sm_min_second_tail_extra );
+
     const double value = result.parameters[index];
-    if( (fabs(value - lower) <= 1.0E-9*std::max( 1.0, fabs(lower) ))
-       || (fabs(value - upper) <= 1.0E-9*std::max( 1.0, fabs(upper) )) )
+    if( (value <= (lower + 1.0E-9*std::max( 1.0, fabs(lower) )))
+       || (value >= (upper - 1.0E-9*std::max( 1.0, fabs(upper) ))) )
       return true;
   }//for( loop over the held parameters )
 
@@ -6693,6 +6835,9 @@ MultiSpectrumFitResults fit_peaks_in_spectra_LM( const vector<SpectrumPeaks> &sp
             newpeak->set_coefficient( start, ct );
             newpeak->setFitFor( ct, PeakDef::skew_parameter_fit_by_default( target_skew, ct ) );
           }
+
+          if( fit_options.test( PeakFitLMOptions::RefineHalfMaxLocation ) )
+            keep_half_max_location( *newpeak, *p );
         }
         // else if peak already had the target skew type, preserve its fitFor settings
 
@@ -6927,6 +7072,169 @@ MultiSpectrumFitResults fit_peaks_in_spectra_LM( const vector<SpectrumPeaks> &sp
 
   return results;
 }//fit_peaks_in_spectra_LM(...)
+
+
+void keep_half_max_location( PeakDef &peak, const PeakDef &before )
+{
+  if( !peak.gausPeak() || !before.gausPeak() || !peak.fitFor( PeakDef::Mean ) )
+    return;
+
+  const double moved = PeakFitDiffCostFunction::half_max_location( before )
+                       - PeakFitDiffCostFunction::half_max_location( peak );
+  peak.setMean( peak.mean() + moved );
+}//void keep_half_max_location( PeakDef &peak, const PeakDef &before )
+
+
+/** Whether a small refinement that started from `starts` stopped `peak` at the most it lets a width grow. */
+static bool width_at_refinement_limit( const PeakDef &peak, const vector<shared_ptr<const PeakDef>> &starts )
+{
+  const double location = PeakFitDiffCostFunction::half_max_location( peak );
+
+  shared_ptr<const PeakDef> nearest;
+  double nearest_distance = 0.0;
+  for( const shared_ptr<const PeakDef> &start : starts )
+  {
+    if( !start->gausPeak() )
+      continue;
+
+    const double distance = fabs( PeakFitDiffCostFunction::half_max_location( *start ) - location );
+    if( !nearest || (distance < nearest_distance) )
+    {
+      nearest = start;
+      nearest_distance = distance;
+    }
+  }//for( loop over the peaks it may have started from )
+
+  return nearest && (peak.sigma() > 0.99*PeakFitDiffCostFunction::sm_small_refine_max_widening*nearest->sigma());
+}//width_at_refinement_limit(...)
+
+
+SharedSkewFitResults fit_shared_skew_LM( const vector<SpectrumPeaks> &spectra,
+                                         const std::optional<PeakFitUtils::CoarseResolutionType> resolution_type,
+                                         const PeakDef::SkewType skew_type,
+                                         const double lower_energy,
+                                         const double upper_energy,
+                                         const std::shared_ptr<const std::atomic<bool>> &cancel_flag ) noexcept
+{
+  SharedSkewFitResults answer;
+  answer.skew_type = skew_type;
+
+  const size_t num_params = PeakDef::num_skew_parameters( skew_type );
+  answer.skew_values.resize( num_params );
+
+  vector<SpectrumPeaks> to_fit = spectra;
+
+  // The fit is made again, from where it got to, until the skew no longer moves and the widths are no
+  //  longer stopped by how far a refinement lets them grow (e.g., of peaks that came with a longer tail
+  //  than they now get, so are too narrow).
+  //
+  // For ExGauss tails, whose peaks go along with the tail, one fit does.  Except of a single ROI, as its
+  //  skew is only refined too; or when most of a peak is in a tail longer than about 4.5 sigma, which puts
+  //  its mean over 1.5 sigma from where it is seen to be: the Gaussian fit it started from is then too far
+  //  off.
+  //
+  // A few insignificant peaks can have any width, so it is what more than a quarter of the peaks do.
+  const bool half_max = PeakDists::has_exgauss_tail( skew_type );
+  const double max_one_fit_offset = 1.5;  //sigma
+  const auto are_few = []( const size_t num, const size_t num_total ) -> bool { return (4*num) <= num_total; };
+
+  Wt::WFlags<PeakFitLMOptions> options = SmallRefinementOnly;
+  if( half_max )
+    options |= RefineHalfMaxLocation;
+
+  const size_t max_rounds = 8;
+  for( size_t round = 0; round < max_rounds; ++round )
+  {
+    MultiSpectrumFitResults results = fit_peaks_in_spectra_LM( to_fit, 0.0, 0.0, resolution_type, skew_type,
+                                                               options, {}, cancel_flag );
+
+    if( (results.status != FitPeaksResults::FitPeaksResultsStatus::Success)
+        || (results.spectra.size() != spectra.size()) )
+    {
+      // What an earlier round found stands
+      if( !round )
+        answer.fit = std::move( results );
+      answer.converged = false;
+      break;
+    }//if( the fit failed )
+
+    answer.fit = std::move( results );
+
+    // (a single ROI has no skew relation: all its peaks have the same values)
+    shared_ptr<const PeakDef> skew_peak;
+    size_t num_peaks = 0, num_far_off = 0, num_width_limited = 0;
+    for( size_t i = 0; i < answer.fit.spectra.size(); ++i )
+    {
+      for( const shared_ptr<const PeakDef> &peak : answer.fit.spectra[i].fit_peaks )
+      {
+        if( !peak || !peak->gausPeak() || (peak->skewType() != skew_type) )
+          continue;
+
+        if( !skew_peak )
+          skew_peak = peak;
+        const double offset = peak->mean() - PeakFitDiffCostFunction::half_max_location( *peak );
+        num_peaks += 1;
+        num_far_off += (offset > max_one_fit_offset*peak->sigma());
+        num_width_limited += width_at_refinement_limit( *peak, to_fit[i].peaks );
+      }
+    }//for( loop over the spectra fit )
+
+    bool moved = false;
+    for( size_t p = 0; p < num_params; ++p )
+    {
+      const PeakDef::CoefficientType coef = PeakDef::CoefficientType( PeakDef::SkewPar0 + p );
+
+      std::optional<pair<double,double>> lower_upper;
+      const std::optional<FitPeaksResults::SkewRelation> &relation = answer.fit.skew_relation;
+      if( relation.has_value() && (relation->skew_type == skew_type) )
+      {
+        const std::optional<double> lower = relation->value_at( p, lower_energy );
+        const std::optional<double> upper = relation->value_at( p, upper_energy );
+        if( lower.has_value() && upper.has_value() )
+          lower_upper = make_pair( lower.value(), upper.value() );
+      }
+
+      if( !lower_upper.has_value() && skew_peak )
+        lower_upper = make_pair( skew_peak->coefficient( coef ), skew_peak->coefficient( coef ) );
+
+      // Taking the fit to the energies asked for can extrapolate, if the peaks span less
+      double range_lower = 0.0, range_upper = 0.0, start_val = 0.0, step_size = 0.0;
+      if( lower_upper.has_value()
+          && PeakDef::skew_parameter_range( skew_type, coef, range_lower, range_upper, start_val, step_size ) )
+      {
+        lower_upper->first = std::clamp( lower_upper->first, range_lower, range_upper );
+        lower_upper->second = std::clamp( lower_upper->second, range_lower, range_upper );
+      }
+
+      std::optional<pair<double,double>> &value = answer.skew_values[p];
+      if( lower_upper.has_value() != value.has_value() )
+      {
+        moved = true;
+      }else if( lower_upper.has_value() )
+      {
+        const double tolerance = 0.005 * std::max( 1.0, std::max( fabs( value->first ), fabs( value->second ) ) );
+        moved = moved || (fabs( lower_upper->first - value->first ) > tolerance)
+                      || (fabs( lower_upper->second - value->second ) > tolerance);
+      }
+
+      value = lower_upper;
+    }//for( loop over the skew parameters )
+
+    const bool one_fit_does = half_max && !round && answer.fit.skew_relation.has_value()
+                              && are_few( num_far_off, num_peaks );
+    if( (!moved || one_fit_does) && are_few( num_width_limited, num_peaks ) )
+      break;
+
+    if( (round + 1) == max_rounds )
+      answer.converged = false;
+
+    // The next round starts from what this one found (a peak the fit dropped is no longer fit to)
+    for( size_t i = 0; i < to_fit.size(); ++i )
+      to_fit[i].peaks = answer.fit.spectra[i].fit_peaks;
+  }//for( rounds of the fit )
+
+  return answer;
+}//fit_shared_skew_LM(...)
 
 
 FitPeaksResults fit_peaks_in_spectrum_LM( const vector<shared_ptr<const PeakDef>> input_peaks,
