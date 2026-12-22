@@ -965,7 +965,7 @@ double performEfficiencyFit( const std::vector<DetEffDataPoint> data,
   uncerts.clear();
   
   auto maxel = std::max_element( begin(data), end(data), [](const DetEffDataPoint &lhs,const DetEffDataPoint &rhs) -> bool {
-    return lhs.energy > rhs.energy;
+    return lhs.energy < rhs.energy;
   } );
   
   DetectorEffFitness fitness( data, fcnOrder );
