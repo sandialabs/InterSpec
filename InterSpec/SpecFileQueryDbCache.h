@@ -29,6 +29,7 @@
 #include <set>
 #include <mutex>
 #include <ctime>
+#include <atomic>
 #include <memory>
 #include <string>
 #include <vector>
@@ -185,9 +186,13 @@ struct SpecFileInfoToQuery
    @param gadras_drf_paths Directories (separated by semicolons or newlines) to look for GADRAS DRFs
           in, if a DRF is needed and one cant be found otherwise; see
           #DrfSelect::gadrasDrfSearchPaths.
+   @param cancel If non-null, and set to true while the (potentially long) FARM analyses are
+          running, they are abandoned (external programs are killed); the resulting info should
+          then not be saved, as it will be incomplete.
    */
   void fill_info_from_file( const std::string filepath, const Farm::FarmOptions &farm_options,
-                            const std::string &gadras_drf_paths );
+                            const std::string &gadras_drf_paths,
+                            const std::shared_ptr<std::atomic<bool>> &cancel = nullptr );
   void fill_event_xml_filter_values( const std::string &filepath,
                                 const std::vector<EventXmlFilterInfo> &xmlfilters );
   
@@ -392,14 +397,29 @@ public:
   /** Function meant to be called from an axuilary thread to start parsing
    spectrum files and storing their #SpecFileInfoToQuery before the user clicks
    "Search".
+
+   If a previous call is still running, but has been told to stop, this waits for it to return
+   first.
    */
   void cache_results( const std::vector<std::string> &&files );
   
-  /** Stops #cache_results if executing in another thread.
+  /** Stops #cache_results if executing in another thread, waiting for it to return.
    Subsequent calls to #cache_results will immediately return until
    #allow_start_caching is called.
+
+   Also cancels any FARM analysis in progress (see #request_stop_caching), so this normally returns
+   quickly; but since it waits, it should not be called from the GUI thread - use
+   #request_stop_caching there instead.
    */
   void stop_caching();
+
+  /** Tells #cache_results to stop, and cancels any FARM analysis in progress (killing GADRAS or
+   FRAM), but does not wait for it to stop - so is safe to call from the GUI thread.  The caching
+   thread holds a reference to this object, so it stays valid until the thread returns.
+
+   Subsequent calls to #cache_results will immediately return until #allow_start_caching is called.
+   */
+  void request_stop_caching();
   
   /** Called after #stop_caching to re-enable caching. */
   void allow_start_caching();
@@ -430,7 +450,11 @@ public:
       and information filled out from that; if DB caching is enabled the info
       will also be stored to the databsae.
    */
-  std::unique_ptr<SpecFileInfoToQuery> spec_file_info( const std::string &filepath );
+  /** @param cancel If non-null and set while the file is being analyzed, the (incomplete) results
+          are returned without being saved to the cache.
+   */
+  std::unique_ptr<SpecFileInfoToQuery> spec_file_info( const std::string &filepath,
+                                     const std::shared_ptr<std::atomic<bool>> &cancel = nullptr );
 
 protected:
   bool open_db( const std::string &path, const bool create_tables );
@@ -441,8 +465,10 @@ protected:
    */
   bool init_existing_persisted_db();
 
-  /** Constructs the persisted DB filename.  Appends "_FARM" when FARM analysis
-      is enabled so that changing FARM options naturally invalidates the cache.
+  /** Constructs the persisted DB filename.  When FARM analysis is enabled, the name includes
+      "FARM_" and a hash of the analysis options (see Farm::FarmOptions::analysis_options_key()),
+      so that changing FARM options uses a different cache, instead of reusing results computed
+      with the old options.
    */
   std::string construct_persisted_db_filename() const;
 
@@ -459,6 +485,13 @@ protected:
   std::mutex m_cv_mutex;
   bool m_stop_caching;
   bool m_doing_caching;
+
+  /** The cancel flag of the #cache_results run in progress (nullptr if none); set by
+   #request_stop_caching (and #stop_caching) to stop that run, including any FARM analysis it is in
+   the middle of.  Each run gets its own flag, so re-allowing caching doesnt un-cancel a run that
+   hasnt noticed it was stopped yet.  Protected by #m_cv_mutex.
+   */
+  std::shared_ptr<std::atomic<bool>> m_current_run_cancel;
   
   std::string m_fs_path;
   std::string m_db_location;

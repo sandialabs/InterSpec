@@ -4,6 +4,7 @@
 #include "InterSpec_config.h"
 #include "FramResults.h"
 
+#include <atomic>
 #include <string>
 #include <memory>
 #include <vector>
@@ -42,13 +43,19 @@ std::vector<std::shared_ptr<const PeakDef>> perform_peak_search(
  @param spec_file SpecFile containing foreground (and optionally background)
  @param detector_type The detector type for DRF selection
  @param synthesize_background If true, synthesize background if not present
+ @param cancel If non-null, and set to true while GADRAS is running, GADRAS is killed.
+        GADRAS is also killed if it runs longer than #k_external_analysis_timeout_seconds.
  @returns JSON string of ExternalRidResults, or empty on failure
  */
 std::string run_gadras_full_spectrum_id_analysis(
     const std::string &exe_path,
     std::shared_ptr<SpecUtils::SpecFile> spec_file,
     const SpecUtils::DetectorType detector_type,
-    const bool synthesize_background );
+    const bool synthesize_background,
+    const std::shared_ptr<std::atomic<bool>> &cancel = nullptr );
+
+/** How long GADRAS or FRAM may run on a single spectrum before it is killed. */
+static const int k_external_analysis_timeout_seconds = 300;
 
 
 /** Check if peaks indicate uranium isotopics should be performed.
@@ -80,6 +87,7 @@ bool should_do_plutonium_isotopics( const std::string &peaks_json );
  @param drf Detector response function (can be nullptr for auto-detection)
  @param fit_prefs Peak fit preferences, including the coarse detector resolution type; may be
         nullptr, in which case the type is guessed from the spectrum.
+ @param cancel If non-null, and set to true during the fit, the fit is abandoned early.
  @returns EnrichmentResults struct (check warnings for errors)
  */
 EnrichmentResults run_relact_isotopics(
@@ -88,7 +96,8 @@ EnrichmentResults run_relact_isotopics(
     const std::vector<std::shared_ptr<const PeakDef>> &peaks,
     const std::string &options_xml_path,
     const std::shared_ptr<const DetectorPeakResponse> &drf,
-    const std::shared_ptr<const PeakFitDetPrefs> &fit_prefs );
+    const std::shared_ptr<const PeakFitDetPrefs> &fit_prefs,
+    const std::shared_ptr<std::atomic<bool>> &cancel = nullptr );
 
 
 /** Run FRAM executable for isotopics analysis.
@@ -100,6 +109,8 @@ EnrichmentResults run_relact_isotopics(
  @param fram_output_path Directory where FRAM writes output
  @param input_n42_path Path to N42 file to analyze
  @param is_uranium true for uranium, false for plutonium
+ @param cancel If non-null, and set to true while FRAM is running, FRAM is killed.  FRAM is also
+        killed if it runs longer than #k_external_analysis_timeout_seconds.
  @returns EnrichmentResults struct (check warnings for errors)
  */
 FRAMResults run_fram_isotopics(
@@ -110,7 +121,8 @@ FRAMResults run_fram_isotopics(
     std::shared_ptr<const SpecUtils::SpecFile> foreground,
     std::shared_ptr<const SpecUtils::SpecFile> background,
     const bool is_uranium,
-    const bool is_plutonium );
+    const bool is_plutonium ,
+    const std::shared_ptr<std::atomic<bool>> &cancel = nullptr);
 
 
 /** Maps SpecUtils::DetectorType to GADRAS DRF name.

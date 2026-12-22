@@ -25,10 +25,17 @@
 
 #include <cmath>
 #include <deque>
+#include <atomic>
+#include <algorithm>
+#include <chrono>
+#include <future>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 #include <fstream>
 #include <sstream>
+#include <iterator>
 #include <stdexcept>
 
 #include <boost/version.hpp>
@@ -73,6 +80,205 @@
 
 
 using namespace std;
+
+
+namespace
+{
+  /** Serializes writing N42 files from the FARM analyses (fertilized N42s and GADRAS inputs).
+
+   Each `SpecFile::write_2012_N42` call creates its own thread pool, which on macOS is a GCD queue;
+   when the search analyzes many files at once, each from a thread-pool worker, that is many nested
+   queues being created and joined at once - which macOS handles poorly (see the note in
+   PeakFit_imp.hpp), and which, under Xcode's queue debugging, locked up.  Writing is quick, so doing
+   these one at a time costs little.
+   */
+  std::mutex &n42_write_mutex()
+  {
+    static std::mutex s_mutex;
+    return s_mutex;
+  }
+
+
+  /** Result of running an external analysis program (GADRAS, FRAM). */
+  struct ExternalRunResult
+  {
+    bool finished = false;  ///< false if it was canceled, timed out, or could not be started.
+    int exit_code = -1;
+    std::string std_out, std_err;
+    std::string error;      ///< Why it didn't finish, if it didn't.
+  };//struct ExternalRunResult
+
+
+  /** Reads everything from a pipe on its own (detached) thread, so a program that fills the pipe
+   buffer (~64 kB) can never block, and so we can give up on the output if something keeps the pipe
+   open.  The stream is shared with the thread, so it stays valid even if we stop waiting.
+   */
+  struct PipeReader
+  {
+    std::shared_ptr<boost::process::ipstream> m_stream = std::make_shared<boost::process::ipstream>();
+    std::future<std::string> m_contents;
+
+    void start()
+    {
+      auto promise = std::make_shared<std::promise<std::string>>();
+      m_contents = promise->get_future();
+      std::thread( [strm = m_stream, promise](){
+        try
+        {
+          promise->set_value( std::string( std::istreambuf_iterator<char>(*strm),
+                                           std::istreambuf_iterator<char>() ) );
+        }catch( ... )
+        {
+          try{ promise->set_exception( std::current_exception() ); }catch( ... ){ }
+        }
+      } ).detach();
+    }//void start()
+
+    bool wait_until( const std::chrono::steady_clock::time_point &when )
+    {
+      return m_contents.wait_until( when ) == std::future_status::ready;
+    }
+  };//struct PipeReader
+
+
+  /** Runs `exe` with `args` and waits for it to finish, killing it (and anything it started) if it
+   runs longer than `timeout`, or as soon as `cancel` is set.
+
+   stdout and stderr are read on their own threads while the program runs; reading them only after
+   the program exits would let it block forever once it fills a pipe buffer - which then blocked the
+   caching thread, and with it the GUI.
+   */
+  ExternalRunResult run_external_program( const std::string &exe,
+                                          const std::vector<std::string> &args,
+                                          const std::chrono::seconds timeout,
+                                          const std::atomic<bool> *cancel )
+  {
+    namespace bp = boost::process;
+    using std::chrono::steady_clock;
+
+    ExternalRunResult answer;
+
+    try
+    {
+      const boost::filesystem::path exe_parent = boost::filesystem::path(exe).parent_path();
+      PipeReader out_reader, err_reader;
+
+      // The program goes in its own group, so if we kill it we also kill anything it started (e.g.,
+      //  a shell script running wine), which would otherwise keep running, and keep our pipes open.
+      bp::group process_group;
+
+#ifdef _WIN32
+      bp::child c( exe, bp::args(args), bp::start_dir(exe_parent),
+                   bp::std_out > *out_reader.m_stream, bp::std_err > *err_reader.m_stream,
+                   process_group, bp::windows::create_no_window );
+#else
+      bp::child c( exe, bp::args(args), bp::start_dir(exe_parent),
+                   bp::std_out > *out_reader.m_stream, bp::std_err > *err_reader.m_stream,
+                   process_group );
+#endif
+
+      out_reader.start();
+      err_reader.start();
+
+      // Poll, instead of `child::wait_for(...)`, which Boost.Process deprecates as unreliable.
+      const steady_clock::time_point deadline = steady_clock::now() + timeout;
+      bool exited = false;
+      while( !exited )
+      {
+        std::error_code running_ec;
+        exited = !c.running( running_ec );
+        if( running_ec )
+        {
+          answer.error = "error checking if running: " + running_ec.message();
+          break;
+        }
+        if( exited )
+          break;
+
+        if( cancel && cancel->load() )
+        {
+          answer.error = "canceled";
+          break;
+        }
+
+        if( steady_clock::now() > deadline )
+        {
+          answer.error = "did not finish within " + std::to_string( timeout.count() ) + " seconds";
+          break;
+        }
+
+        std::this_thread::sleep_for( std::chrono::milliseconds(100) );
+      }//while( !exited )
+
+      // Kills the program and anything it started (SIGKILL on POSIX), which closes the pipes.  If
+      //  they have all already exited, there is nothing to kill ("No such process"), which is fine.
+      auto kill_group = [&](){
+        std::error_code ec;
+        process_group.terminate( ec );
+        if( ec && (ec != std::errc::no_such_process) )
+          std::cerr << "Failed to terminate '" << exe << "': " << ec.message() << std::endl;
+      };
+
+      std::error_code wait_ec;
+      if( exited )
+      {
+        c.wait( wait_ec );  //Reaps the process; returns right away, as it has exited
+        answer.finished = true;
+        answer.exit_code = c.exit_code();
+      }else
+      {
+        kill_group();
+        c.wait( wait_ec );  //Reap the killed process
+      }
+
+      // The output ends once everything holding the pipes open has exited.  Normally that is right
+      //  away; if the program left something running in the background that holds them open, wait
+      //  (up to the time left), then kill it - and if even that doesnt close them, give up on the
+      //  output rather than wait forever.
+      auto readers_done = [&]( const steady_clock::time_point &when ) -> bool {
+        return out_reader.wait_until( when ) && err_reader.wait_until( when );
+      };
+
+      const steady_clock::time_point output_deadline = exited
+                ? std::max( deadline, steady_clock::now() + std::chrono::seconds(5) )
+                : (steady_clock::now() + std::chrono::seconds(5));
+
+      bool have_output = false;
+      while( !have_output )
+      {
+        have_output = readers_done( std::min( output_deadline,
+                                              steady_clock::now() + std::chrono::milliseconds(250) ) );
+        if( have_output || (steady_clock::now() >= output_deadline) || (cancel && cancel->load()) )
+          break;
+      }
+
+      if( !have_output )
+      {
+        kill_group();
+        have_output = readers_done( steady_clock::now() + std::chrono::seconds(5) );
+      }
+
+      if( have_output )
+      {
+        answer.std_out = out_reader.m_contents.get();
+        answer.std_err = err_reader.m_contents.get();
+      }else if( answer.finished )
+      {
+        answer.finished = false;
+        answer.error = "exited, but something it started kept its output open";
+      }
+
+      if( exited )
+        process_group.detach();  //Dont kill the group again when `process_group` is destroyed
+    }catch( std::exception &e )
+    {
+      answer.finished = false;
+      answer.error = e.what();
+    }
+
+    return answer;
+  }//run_external_program(...)
+}//namespace
 
 namespace Farm
 {
@@ -201,7 +407,8 @@ std::string run_gadras_full_spectrum_id_analysis(
     const std::string &exe_path,
     std::shared_ptr<SpecUtils::SpecFile> spec_file,
     const SpecUtils::DetectorType detector_type,
-    const bool synthesize_background )
+    const bool synthesize_background,
+    const std::shared_ptr<std::atomic<bool>> &cancel )
 {
   if( exe_path.empty() || !spec_file || (detector_type == SpecUtils::DetectorType::Unknown) )
     return "";
@@ -234,36 +441,29 @@ std::string run_gadras_full_spectrum_id_analysis(
       std::ofstream tmpfile( tmpfilename.c_str(), std::ios::out | std::ios::binary );
       if( !tmpfile.is_open() )
         throw std::runtime_error( "Failed to create temp file for GADRAS" );
+      std::lock_guard<std::mutex> write_lock( n42_write_mutex() );
       spec_file->write_2012_N42( tmpfile );
     }
 
     arguments.push_back( tmpfilename );
 
-    // Execute GADRAS using boost::process
-    // Pattern from RemoteRid.cpp:106-190 run_external_command()
-    namespace bp = boost::process;
-
-    const boost::filesystem::path exe_parent = boost::filesystem::path(exe_path).parent_path();
-    bp::ipstream proc_stdout, proc_stderr;
-
-#ifdef _WIN32
-    bp::child c( exe_path, bp::args(arguments), bp::start_dir(exe_parent),
-                 bp::std_out > proc_stdout, bp::std_err > proc_stderr,
-                 bp::windows::create_no_window );
-#else
-    bp::child c( exe_path, bp::args(arguments), bp::start_dir(exe_parent),
-                 bp::std_out > proc_stdout, bp::std_err > proc_stderr );
-#endif
-
-    c.wait();
-
-    std::string output( std::istreambuf_iterator<char>(proc_stdout), {} );
-    std::string error( std::istreambuf_iterator<char>(proc_stderr), {} );
-
-    const int result = c.exit_code();
+    const ExternalRunResult run = run_external_program( exe_path, arguments,
+                                     std::chrono::seconds(k_external_analysis_timeout_seconds),
+                                     cancel.get() );
 
     // Clean up temp file
     SpecUtils::remove_file( tmpfilename );
+
+    if( !run.finished )
+    {
+      nlohmann::json err_json;
+      err_json["error"] = "GADRAS " + run.error;
+      return err_json.dump();
+    }
+
+    std::string output = run.std_out;
+    const std::string &error = run.std_err;
+    const int result = run.exit_code;
 
     if( (result != EXIT_SUCCESS) && (!error.empty() || output.empty()) )
     {
@@ -370,7 +570,8 @@ EnrichmentResults run_relact_isotopics(
     const std::vector<std::shared_ptr<const PeakDef>> &peaks,
     const std::string &options_xml_path,
     const std::shared_ptr<const DetectorPeakResponse> &drf,
-    const std::shared_ptr<const PeakFitDetPrefs> &fit_prefs )
+    const std::shared_ptr<const PeakFitDetPrefs> &fit_prefs,
+    const std::shared_ptr<std::atomic<bool>> &cancel )
 {
   EnrichmentResults result;
   result.analysis_program = "RelActCalcAuto";
@@ -418,7 +619,7 @@ EnrichmentResults run_relact_isotopics(
     const PeakFitUtils::CoarseResolutionType det_type = prefs->m_det_type;
 
     const RelActCalcAuto::RelActAutoSolution solution = RelActCalcAuto::solve(
-        options, foreground, background, drf, peaks, det_type, nullptr, prefs );
+        options, foreground, background, drf, peaks, det_type, cancel, prefs );
 
     if( solution.m_status != RelActCalcAuto::RelActAutoSolution::Status::Success )
     {
@@ -481,7 +682,8 @@ FRAMResults run_fram_isotopics(
     std::shared_ptr<const SpecUtils::SpecFile> foreground,
     std::shared_ptr<const SpecUtils::SpecFile> background,
     const bool is_uranium,
-    const bool is_plutonium )
+    const bool is_plutonium,
+    const std::shared_ptr<std::atomic<bool>> &cancel )
 {
   //Each time FRAM runs it writes results to AnalysisResults.json
   //With multithreading, we get race collsions where multiple threads
@@ -529,6 +731,21 @@ FRAMResults run_fram_isotopics(
   const std::string fram_fore_tmp = SpecUtils::temp_file_name( "farm_fram_foreground_", SpecUtils::temp_dir() )
                                     + string(".") + SpecUtils::suggestedNameEnding( output_format );
 
+  std::string fram_back_tmp;
+
+  // Remove the temporary input files however we leave this function (including on exceptions).
+  struct TempFileRemover
+  {
+    const std::string &m_fore, &m_back;
+    ~TempFileRemover()
+    {
+      if( !m_fore.empty() && SpecUtils::is_file( m_fore ) )
+        SpecUtils::remove_file( m_fore );
+      if( !m_back.empty() && SpecUtils::is_file( m_back ) )
+        SpecUtils::remove_file( m_back );
+    }
+  } temp_file_remover{ fram_fore_tmp, fram_back_tmp };
+
   try
   {
     foreground->write_to_file( fram_fore_tmp, output_format );
@@ -540,7 +757,6 @@ FRAMResults run_fram_isotopics(
   }
 
 
-  std::string fram_back_tmp;
   if( background )
   {
     fram_back_tmp = SpecUtils::temp_file_name( "farm_fram_foreground_", SpecUtils::temp_dir() )
@@ -640,48 +856,52 @@ FRAMResults run_fram_isotopics(
   //  arguments.push_back( "--background='" + fram_back_tmp + "'" );
   // //...
 
-  namespace bp = boost::process;
-
-  const boost::filesystem::path exe_parent = boost::filesystem::path(fram_exe_path).parent_path();
-  bp::ipstream proc_stdout, proc_stderr;
-
-#ifdef _WIN32
-  bp::child c( fram_exe_path, 
-               bp::args(arguments), bp::start_dir(exe_parent),
-               bp::std_out > proc_stdout, bp::std_err > proc_stderr,
-               bp::windows::create_no_window );
-#else
-  bp::child c( fram_exe_path, bp::args(arguments), bp::start_dir(exe_parent),
-                bp::std_out > proc_stdout, bp::std_err > proc_stderr );
-#endif
-
-  c.wait();
-
-  std::string output( std::istreambuf_iterator<char>(proc_stdout), {} );
-  std::string error( std::istreambuf_iterator<char>(proc_stderr), {} );
-
-  const int result_code = c.exit_code();
-
-  if( (result_code != EXIT_SUCCESS) && (!error.empty() || output.empty()) )
+  // FRAM writes its results to AnalysisResults.json in the output directory, overwriting the
+  //  previous file; remove any old one first so that if this run fails to write a new one, we
+  //  dont attribute the previous spectrum's results to this one.
+  const std::filesystem::path framJsonPath = std::filesystem::path(fram_output_path) / "AnalysisResults.json";
   {
-    nlohmann::json err_json;
-    err_json["error"] = error.empty() ? "FRAM returned non-zero exit code" : error;
-    err_json["exit_code"] = result_code;
-    return result;//blank
+    std::error_code ec;
+    if( std::filesystem::exists( framJsonPath, ec ) && !std::filesystem::remove( framJsonPath, ec ) )
+    {
+      std::cerr << "FRAM computation error: could not remove previous '" << framJsonPath.string()
+                << "': " << ec.message() << std::endl;
+      return result;
+    }
   }
 
-  //find and convert the AnalysisResults.json into a FRAMResults object
-  std::filesystem::path framJsonPath = std::filesystem::path(fram_output_path) / "AnalysisResults.json";
-  result = parse_FRAM_json(framJsonPath);
-  result.m_FRAMHeader.m_analysis_program = "FRAM";
+  try
+  {
+    const ExternalRunResult run = run_external_program( fram_exe_path, arguments,
+                                     std::chrono::seconds(k_external_analysis_timeout_seconds),
+                                     cancel.get() );
+    if( !run.finished )
+    {
+      std::cerr << "FRAM computation error: FRAM " << run.error << std::endl;
+      return result;//blank
+    }
 
-  // Clean up temp file
-  assert( SpecUtils::is_file( fram_fore_tmp ) );
-  if( !fram_fore_tmp.empty() )
-  SpecUtils::remove_file( fram_fore_tmp );
-  assert( SpecUtils::is_file( fram_back_tmp ) );
-  if( !fram_back_tmp.empty() )
-    SpecUtils::remove_file( fram_back_tmp );
+    const std::string &output = run.std_out;
+    const std::string &error = run.std_err;
+    const int result_code = run.exit_code;
+
+    if( (result_code != EXIT_SUCCESS) && (!error.empty() || output.empty()) )
+    {
+      std::cerr << "FRAM computation error: exit code " << result_code
+                << (error.empty() ? std::string() : (": " + error)) << std::endl;
+      return result;//blank
+    }
+
+    //find and convert the AnalysisResults.json into a FRAMResults object
+    result = parse_FRAM_json(framJsonPath);
+    result.m_FRAMHeader.m_analysis_program = "FRAM";
+  }catch( std::exception &e )
+  {
+    // Failing to launch FRAM, or a missing/invalid AnalysisResults.json, should only lose the
+    //  FRAM results for this file, not the other analysis results (the callers dont catch).
+    std::cerr << "FRAM computation error: " << e.what() << std::endl;
+    return FRAMResults{};
+  }
 
   return result;
 }//run_fram_isotopics(...)
@@ -881,10 +1101,39 @@ void write_fertilized_n42(
   output_meas.set_uuid( "" ); // Make sure UUID will get updated.
   
   
-  // Write output file
-  std::ofstream out( output_path, std::ios::binary );
-  if( out.is_open() )
-    output_meas.write_2012_N42( out );
+  // Write the file one at a time (see n42_write_mutex()) - this also keeps the search and the
+  //  background caching, which can analyze the same file at once, from writing the same output file
+  //  at once.  We write to a temporary name, then rename it, so a reader (or an interrupted write)
+  //  never sees a partially written file.
+  std::lock_guard<std::mutex> write_lock( n42_write_mutex() );
+
+  const std::string tmp_path = output_path + ".partial";
+  bool wrote = false;
+  {
+#ifdef _WIN32
+    std::ofstream out( SpecUtils::convert_from_utf8_to_utf16(tmp_path).c_str(), std::ios::binary );
+#else
+    std::ofstream out( tmp_path.c_str(), std::ios::binary );
+#endif
+    if( out.is_open() )
+      wrote = output_meas.write_2012_N42( out ) && out.good();
+  }
+
+  if( !wrote )
+  {
+    std::cerr << "Failed to write '" << tmp_path << "'" << std::endl;
+    SpecUtils::remove_file( tmp_path );
+    return;
+  }
+
+  // SpecUtils::rename_file wont overwrite an existing file, so remove any previous output first.
+  if( SpecUtils::is_file( output_path ) )
+    SpecUtils::remove_file( output_path );
+  if( !SpecUtils::rename_file( tmp_path, output_path ) )
+  {
+    std::cerr << "Failed to rename '" << tmp_path << "' to '" << output_path << "'" << std::endl;
+    SpecUtils::remove_file( tmp_path );
+  }
 }//write_fertilized_n42(...)
 
 

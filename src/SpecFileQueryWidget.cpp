@@ -134,6 +134,7 @@ namespace
     if( SpecUtils::file_size(path) > (*maxsize) )
       return false;
     
+    // FARM outputs (and any partially written ones, "*.farm.fertilized.n42.partial")
     if( SpecUtils::icontains(path, ".farm.fertilized") )
       return false;
     
@@ -1840,10 +1841,13 @@ SpecFileQueryWidget::~SpecFileQueryWidget()
   if( m_stopUpdate )
     m_stopUpdate->store( true );
 
+  // Dont wait for caching threads to stop (they may be in the middle of a long FARM analysis) - that
+  //  would freeze this session.  They hold their own reference to their cache, so the cache is
+  //  destroyed once they have stopped.
   for( auto &c : m_path_caches )
   {
     if( c.second )  //should always be true
-      c.second->stop_caching();
+      c.second->request_stop_caching();
   }
 
   // Nothing to do for m_optionsMenu: makePopupMenu() ends in `button->addChild(std::move(menu))`,
@@ -2055,13 +2059,26 @@ void SpecFileQueryWidget::init()
     {
       // FARM options changed - stop and discard all caches so they are recreated
       // with the new options (basePathChanged loads options from UserPreferences)
+      const auto current_iter = m_path_caches.find( baseDirectory() );
+      const bool was_persisted = (current_iter != end(m_path_caches))
+                                 && current_iter->second
+                                 && current_iter->second->is_persistand();
+
       for( auto &kv : m_path_caches )
       {
         if( kv.second )
-          kv.second->stop_caching();
+          kv.second->request_stop_caching();  //Dont wait for it, so we dont freeze the GUI
       }
       m_path_caches.clear();
       basePathChanged();
+
+      // The persisted cache file name depends on the FARM options, so the new cache may not
+      //  have found a persisted file; keep persisting if the user had it on.
+      if( was_persisted && m_persistCacheResults->isEnabled() && !m_persistCacheResults->isChecked() )
+      {
+        m_persistCacheResults->setChecked( true );
+        doPersistCacheChanged();
+      }
     } );
     window->finished().connect( [window](){ AuxWindow::deleteAuxWindow( window ); } );
     window->show();
@@ -2526,8 +2543,8 @@ void SpecFileQueryWidget::doCacheChanged()
       return;//probably shouldnt ever happen, but whatever.
     
     m_path_caches.erase(map_iter);
-    if( !docache )
-      database->stop_caching();
+    if( !docache && database )
+      database->request_stop_caching();  //Dont wait for it, so we dont freeze the GUI
   }//if( map_iter != end(m_path_caches) )
   
   basePathChanged();
@@ -2680,10 +2697,12 @@ void SpecFileQueryWidget::basePathChanged()
   m_baseLocation->removeStyleClass( "SpecFileQueryErrorTxt" );
 #endif
   
+  // Dont wait for caching to stop, as it may be in the middle of a long FARM analysis; the cache
+  //  for this path is re-allowed to cache below, and its next caching run waits for the old one.
   for( auto &i : m_path_caches )
   {
     if( i.second )
-      i.second->stop_caching();
+      i.second->request_stop_caching();
   }
   
   const bool cache_in_db = m_cacheParseResults->isChecked();
@@ -3153,13 +3172,21 @@ void testfile( const string &filename, vector<string> &result,
                const SpecFileQuery::SpecLogicTest &query,
                HaveSeenUuid &uniquecheck,
                std::shared_ptr< SpecFileQueryDbCache > database,
-               const string &base_search_dir )
+               const string &base_search_dir,
+               const std::shared_ptr< std::atomic<bool> > &stopUpdate )
 {
   try
   {
     result.clear();
+
+    if( stopUpdate && stopUpdate->load() )
+      return;
     
-    std::unique_ptr<SpecFileInfoToQuery> db_test_info = database->spec_file_info( filename );
+    std::unique_ptr<SpecFileInfoToQuery> db_test_info = database->spec_file_info( filename, stopUpdate );
+
+    // Search was canceled while analyzing this file - its info is incomplete, so dont report it.
+    if( stopUpdate && stopUpdate->load() )
+      return;
     
     if( !db_test_info || !db_test_info->is_spectrum_file /*&& !db_test_info.is_event_xml_file*/ )
       return;
@@ -3386,9 +3413,9 @@ void SpecFileQueryWidget::doSearch( const std::string basedir,
           }
         }
         
-        pool.post( [filename,&query,&uniqueCheck,&database,&basedir,&result,&result_mutex](){
+        pool.post( [filename,&query,&uniqueCheck,&database,&basedir,&result,&result_mutex,&stopUpdate](){
           vector<string> testres;
-          testfile( filename, testres, query, uniqueCheck, database, basedir );
+          testfile( filename, testres, query, uniqueCheck, database, basedir, stopUpdate );
           if( !testres.empty() )
           {
             std::unique_lock<std::mutex> lock( result_mutex );
@@ -3422,8 +3449,8 @@ void SpecFileQueryWidget::doSearch( const std::string basedir,
       vector< vector<string> > testres( nfilethisone );
       
       for( int j = 0; j < nfilethisone; ++j )
-        pool.post( [&file = files[i+j], &res = testres[j], &query, &uniqueCheck, database, &basedir](){
-          testfile( file, res, query, uniqueCheck, database, basedir );
+        pool.post( [&file = files[i+j], &res = testres[j], &query, &uniqueCheck, database, &basedir, &stopUpdate](){
+          testfile( file, res, query, uniqueCheck, database, basedir, stopUpdate );
         } );
       pool.join();
       

@@ -1041,8 +1041,13 @@ void SpecFileInfoToQuery::reset()
 
 void SpecFileInfoToQuery::fill_info_from_file( const std::string filepath, 
                                                const Farm::FarmOptions &farm_options, 
-                                               const std::string &gadras_drf_paths )
+                                               const std::string &gadras_drf_paths,
+                                               const std::shared_ptr<std::atomic<bool>> &cancel )
 {
+  // The FARM analyses below can take a while (and GADRAS/FRAM are external programs), so we check
+  //  this between them, and pass it to the ones that can be stopped part way through.
+  const auto canceled = [&cancel]() -> bool { return cancel && cancel->load(); };
+
   reset();
   
   file_path = filepath;
@@ -1780,7 +1785,7 @@ void SpecFileInfoToQuery::fill_info_from_file( const std::string filepath,
 
   // ============= FARM: GADRAS Full Spectrum Isotope ID =============
   if( farm_options.enable_farm_analysis && farm_options.enable_gadras_rid
-      && !farm_options.gadras_exe_path.empty() && farm_foreground )
+      && !farm_options.gadras_exe_path.empty() && farm_foreground && !canceled() )
   {
     // Build a minimal SpecFile with just foreground (and optionally background) for GADRAS
     std::shared_ptr<SpecUtils::SpecFile> gadras_spec = std::make_shared<SpecUtils::SpecFile>( meas );
@@ -1793,7 +1798,7 @@ void SpecFileInfoToQuery::fill_info_from_file( const std::string filepath,
         farm_options.gadras_exe_path,
         gadras_spec,
         detector_type,
-        farm_options.synthesize_background_if_missing );
+        farm_options.synthesize_background_if_missing, cancel );
   }
 
   // TODO: implement fitting FWHM as a function of energy, and putting in those coefficients, as well as for a few select energies (if the fit peaks span them - maybe 59, 122, 185, 356, 661, 1001, 1460, 2614)
@@ -1806,20 +1811,22 @@ void SpecFileInfoToQuery::fill_info_from_file( const std::string filepath,
 
   
   if( farm_options.enable_farm_analysis && farm_options.enable_relact_isotopics
-     && highres && farm_foreground && (do_u_enrich || do_pu_enrich) )
+     && highres && farm_foreground && (do_u_enrich || do_pu_enrich) && !canceled() )
   {
     // Uranium isotopics: requires 185.7 keV + (205.3 or 143.8 keV) peaks
     if( do_u_enrich && !do_pu_enrich )
     {
       const std::string u_opts_path = SpecUtils::append_path( InterSpec::staticDataDirectory(), "rel_act/HPGe U (120-1001 keV).xml" );
       const Farm::EnrichmentResults u_result = Farm::run_relact_isotopics(
-          farm_foreground, farm_background, foreground_peaks, u_opts_path, farm_drf, farm_fit_prefs );
+          farm_foreground, farm_background, foreground_peaks, u_opts_path, farm_drf, farm_fit_prefs,
+          cancel );
       isotopics_json.push_back( u_result.toJson() );
     }else if( do_pu_enrich && !do_u_enrich )
     {
       const std::string pu_opts_path = SpecUtils::append_path( InterSpec::staticDataDirectory(), "rel_act/HPGe Pu (120-780 keV).xml" );
       const Farm::EnrichmentResults pu_result = Farm::run_relact_isotopics(
-          farm_foreground, farm_background, foreground_peaks, pu_opts_path, farm_drf, farm_fit_prefs );
+          farm_foreground, farm_background, foreground_peaks, pu_opts_path, farm_drf, farm_fit_prefs,
+          cancel );
       isotopics_json.push_back( pu_result.toJson() );
     }else
     {
@@ -1832,6 +1839,7 @@ void SpecFileInfoToQuery::fill_info_from_file( const std::string filepath,
   if( farm_options.enable_farm_analysis && 
       farm_options.enable_fram_isotopics && 
       !farm_options.fram_exe_path.empty() && 
+      !canceled() &&
       farm_foreground && 
       highres && 
       (do_u_enrich || do_pu_enrich) )
@@ -1855,7 +1863,8 @@ void SpecFileInfoToQuery::fill_info_from_file( const std::string filepath,
                                                 fram_spec, 
                                                 fram_back, 
                                                 do_u_enrich, 
-                                                do_pu_enrich );
+                                                do_pu_enrich,
+                                                cancel );
     json j = fram_result; //ADL automaticlly does conversion
     isotopics_json.push_back( j );
     //isotopics_result_json = j.dump();
@@ -1867,7 +1876,9 @@ void SpecFileInfoToQuery::fill_info_from_file( const std::string filepath,
   }
 
   // ============= FARM: Write Fertilized N42 =============
-  if( farm_options.enable_farm_analysis && farm_options.write_fertilized_n42 && farm_foreground )
+  //  (not if canceled, as the results would be incomplete)
+  if( farm_options.enable_farm_analysis && farm_options.write_fertilized_n42 && farm_foreground
+      && !canceled() )
   {
     SpecUtils::SpecFile output_spec = meas;
 
@@ -1962,6 +1973,7 @@ SpecFileQueryDbCache::SpecFileQueryDbCache( const bool use_db_caching,
                                             const Farm::FarmOptions &farm_opts )
   : m_use_db_caching( use_db_caching ),
     m_using_persist_caching( false ),
+    m_current_run_cancel( nullptr ),
     m_fs_path( path ),
     m_xmlfilters( xmlfilters ),
     m_farm_options( farm_opts ),
@@ -1989,6 +2001,8 @@ SpecFileQueryDbCache::~SpecFileQueryDbCache()
   {
     std::unique_lock<std::mutex> lock( m_cv_mutex );
     m_stop_caching = true;
+    if( m_current_run_cancel )
+      m_current_run_cancel->store( true );
     
     if( m_doing_caching )
       m_cv.wait( lock, [this]() -> bool { return !m_doing_caching;} );
@@ -2015,12 +2029,19 @@ std::string SpecFileQueryDbCache::construct_persisted_db_filename() const
 
   string fname = "InterSpec_file_query_cache_";
 
+  // FARM results depend on which analyses are enabled (and the executables used), so we key the
+  //  file on those options; otherwise changing them would reuse results computed the old way.
   if( m_farm_options.enable_farm_analysis )
-    fname += "FARM_";
+  {
+    const size_t opts_hash = boost_hash::hash_value( m_farm_options.analysis_options_key() );
+    fname += "FARM_" + std::to_string( opts_hash ) + "_";
+  }
 
   fname += std::to_string( path_hash );
 
-  fname += "_v3.sqlite3";
+  // "_v4": this schema has the FARM columns; the upstream (non-FARM) code uses "_v3" with the
+  //  same path hash, so a different version keeps the two builds from opening each others files.
+  fname += "_v4.sqlite3";
 
   return SpecUtils::append_path( canonical_path, fname );
 }//std::string construct_persisted_db_filename()
@@ -2269,6 +2290,8 @@ void SpecFileQueryDbCache::cache_results( const std::vector<std::string> &&files
   if( !m_use_db_caching )
     return;
   
+  std::shared_ptr<std::atomic<bool>> cancel;
+
   {//begin scope lock on m_cv_mutex
     std::unique_lock<std::mutex> lock( m_cv_mutex );
     if( m_stop_caching )
@@ -2276,10 +2299,20 @@ void SpecFileQueryDbCache::cache_results( const std::vector<std::string> &&files
     
     if( m_doing_caching )
     {
-      //Shouldnt ever happen
-      cerr << "SpecFileQueryDbCache::cache_results can not be called multiple times" << endl;
-      return;
-    }
+      if( !m_current_run_cancel || !m_current_run_cancel->load() )
+      {
+        //Shouldnt ever happen
+        cerr << "SpecFileQueryDbCache::cache_results can not be called multiple times" << endl;
+        return;
+      }
+
+      // A previous run was told to stop (e.g., the GUI changed folder, or options, and started
+      //  caching again without waiting for it); wait for it to finish, which should be quick as its
+      //  analysis was canceled.  We're on a worker thread, so waiting is fine.
+      m_cv.wait( lock, [this]() -> bool { return !m_doing_caching; } );
+      if( m_stop_caching )
+        return;
+    }//if( m_doing_caching )
     
     {
       std::lock_guard<std::mutex> lock( m_db_mutex ); //always locked inside of m_cv_mutex
@@ -2288,20 +2321,16 @@ void SpecFileQueryDbCache::cache_results( const std::vector<std::string> &&files
     
     if( !m_doing_caching )
       return;
+
+    cancel = std::make_shared<std::atomic<bool>>( false );
+    m_current_run_cancel = cancel;
   }//end scope lock on m_cv_mutex
   
   
   for( const string filename : files )
   {
-    {//begin lock on m_cv_mutex
-      std::unique_lock<std::mutex> lock( m_cv_mutex );
-      if( m_stop_caching )
-      {
-        m_doing_caching = false;
-        m_cv.notify_all();
-        return;
-      }
-    }//end lock on m_cv_mutex
+    if( cancel->load() )
+      break;
     
     try
     {
@@ -2334,7 +2363,12 @@ void SpecFileQueryDbCache::cache_results( const std::vector<std::string> &&files
       auto dbinfoOwner = std::make_unique<SpecFileInfoToQuery>();
       SpecFileInfoToQuery * const dbinforaw = dbinfoOwner.get();
       Wt::Dbo::ptr<SpecFileInfoToQuery> dbinfo( std::move(dbinfoOwner) );
-      dbinforaw->fill_info_from_file( filename, m_farm_options, m_gadras_drf_paths );
+      dbinforaw->fill_info_from_file( filename, m_farm_options, m_gadras_drf_paths, cancel );
+
+      // If we were told to stop while analyzing this file, the results are incomplete; dont save.
+      if( cancel->load() )
+        break;
+
       dbinforaw->fill_event_xml_filter_values(filename,m_xmlfilters);
       
       {//begin lock on m_db_mutex
@@ -2382,6 +2416,8 @@ void SpecFileQueryDbCache::cache_results( const std::vector<std::string> &&files
   {//begin lock on m_cv_mutex
     std::lock_guard<std::mutex> lock( m_cv_mutex );
     m_doing_caching = false;
+    if( m_current_run_cancel == cancel )
+      m_current_run_cancel.reset();
     m_cv.notify_all();
   }//end lock on m_cv_mutex
 }//void cache_results()
@@ -2393,11 +2429,25 @@ void SpecFileQueryDbCache::stop_caching()
   {
     std::unique_lock<std::mutex> lock( m_cv_mutex );
     m_stop_caching = true;
+    if( m_current_run_cancel )
+      m_current_run_cancel->store( true );
   
     if( m_doing_caching )
       m_cv.wait( lock, [this]() -> bool { return !m_doing_caching;} );
   }//if( m_use_db_caching )
 }//void stop_caching();
+
+
+void SpecFileQueryDbCache::request_stop_caching()
+{
+  if( m_use_db_caching )
+  {
+    std::lock_guard<std::mutex> lock( m_cv_mutex );
+    m_stop_caching = true;
+    if( m_current_run_cancel )
+      m_current_run_cancel->store( true );
+  }//if( m_use_db_caching )
+}//void request_stop_caching()
 
 
 void SpecFileQueryDbCache::allow_start_caching()
@@ -2569,6 +2619,8 @@ void SpecFileQueryDbCache::resetCache()
   {
     std::unique_lock<std::mutex> lock( m_cv_mutex );
     m_stop_caching = true;
+    if( m_current_run_cancel )
+      m_current_run_cancel->store( true );
     if( m_doing_caching )
       m_cv.wait( lock, [this]() -> bool { return !m_doing_caching; } );
   }
@@ -2621,14 +2673,15 @@ const std::vector<EventXmlFilterInfo> &SpecFileQueryDbCache::xml_filters() const
 }
 
 
-std::unique_ptr<SpecFileInfoToQuery> SpecFileQueryDbCache::spec_file_info( const std::string &filepath )
+std::unique_ptr<SpecFileInfoToQuery> SpecFileQueryDbCache::spec_file_info( const std::string &filepath,
+                                     const std::shared_ptr<std::atomic<bool>> &cancel )
 {
   //ToDo: A copy or two of the results could probably be eliminated in this function.
   std::unique_ptr<SpecFileInfoToQuery> info( new SpecFileInfoToQuery() );
   
   if( !m_use_db_caching )
   {
-    info->fill_info_from_file( filepath, m_farm_options, m_gadras_drf_paths );
+    info->fill_info_from_file( filepath, m_farm_options, m_gadras_drf_paths, cancel );
     info->fill_event_xml_filter_values(filepath,m_xmlfilters);
     return info;
   }
@@ -2644,7 +2697,7 @@ std::unique_ptr<SpecFileInfoToQuery> SpecFileQueryDbCache::spec_file_info( const
       if( !m_db_session )
       {
         //Shouldnt ever get here!
-        info->fill_info_from_file( filepath, m_farm_options, m_gadras_drf_paths );
+        info->fill_info_from_file( filepath, m_farm_options, m_gadras_drf_paths, cancel );
         info->fill_event_xml_filter_values(filepath,m_xmlfilters);
         return info;
       }
@@ -2668,8 +2721,12 @@ std::unique_ptr<SpecFileInfoToQuery> SpecFileQueryDbCache::spec_file_info( const
     }//end check in DB
     
     //Wasnt in the database
-    info->fill_info_from_file( filepath, m_farm_options, m_gadras_drf_paths );
+    info->fill_info_from_file( filepath, m_farm_options, m_gadras_drf_paths, cancel );
     info->fill_event_xml_filter_values( filepath, m_xmlfilters );
+
+    // Canceled part way through the analysis: the results are incomplete, so dont cache them.
+    if( cancel && cancel->load() )
+      return info;
     
     auto dbinfoOwner2 = std::make_unique<SpecFileInfoToQuery>();
     SpecFileInfoToQuery * const dbinforaw2 = dbinfoOwner2.get();
@@ -2687,12 +2744,16 @@ std::unique_ptr<SpecFileInfoToQuery> SpecFileQueryDbCache::spec_file_info( const
   {
     cerr << "Caught Dbo::Exception in spec_file_info: '" << e.what() <<"', backend code: '"
          << e.code() << "'" << endl;
-    info->fill_info_from_file( filepath, m_farm_options, m_gadras_drf_paths );
+    if( cancel && cancel->load() )
+      return info;
+    info->fill_info_from_file( filepath, m_farm_options, m_gadras_drf_paths, cancel );
     info->fill_event_xml_filter_values( filepath, m_xmlfilters );
   }catch( std::exception &e )
   {
     cerr << "Caught std::Exception in spec_file_info: " << e.what() << endl;
-    info->fill_info_from_file( filepath, m_farm_options, m_gadras_drf_paths );
+    if( cancel && cancel->load() )
+      return info;
+    info->fill_info_from_file( filepath, m_farm_options, m_gadras_drf_paths, cancel );
     info->fill_event_xml_filter_values( filepath, m_xmlfilters );
   }
   

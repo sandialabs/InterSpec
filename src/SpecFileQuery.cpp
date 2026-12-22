@@ -885,33 +885,16 @@ namespace SpecFileQuery
       }
 
       case FileDataField::FarmPeakEnergyMin:
-      {
-        // Check if any peak has energy >= m_numeric
-        if( meas.farm_peaks_json.empty() )
-          return false;
-
-        try
-        {
-          const nlohmann::json peaks = nlohmann::json::parse( meas.farm_peaks_json );
-          if( !peaks.is_array() )
-            return false;
-
-          for( const auto &peak : peaks )
-          {
-            const double mean = peak.value( "mean", 0.0 );
-            if( mean >= m_numeric )
-              return true;
-          }
-        }
-        catch( ... ) {}
-        return false;
-      }
-
       case FileDataField::FarmPeakEnergyMax:
       {
-        // Check if any peak has energy <= m_numeric
+        // Compare the smallest (or largest) fit peak mean - the same value the results column
+        //  shows - against the users value.  Files without peaks never match.
         if( meas.farm_peaks_json.empty() )
           return false;
+
+        const bool want_min = (m_searchField == FileDataField::FarmPeakEnergyMin);
+        double extreme_mean = 0.0;
+        bool have_peak = false;
 
         try
         {
@@ -922,11 +905,26 @@ namespace SpecFileQuery
           for( const auto &peak : peaks )
           {
             const double mean = peak.value( "mean", 0.0 );
-            if( mean <= m_numeric )
-              return true;
+            if( !have_peak || (want_min ? (mean < extreme_mean) : (mean > extreme_mean)) )
+              extreme_mean = mean;
+            have_peak = true;
           }
         }
-        catch( ... ) {}
+        catch( ... )
+        {
+          return false;
+        }
+
+        if( !have_peak )
+          return false;
+
+        switch( m_compareType )
+        {
+          case ValueIsExact:       return (std::fabs(extreme_mean - m_numeric) < 0.001);
+          case ValueIsNotEqual:    return (std::fabs(extreme_mean - m_numeric) >= 0.001);
+          case ValueIsLessThan:    return (extreme_mean < m_numeric);
+          case ValueIsGreaterThan: return (extreme_mean > m_numeric);
+        }
         return false;
       }
 

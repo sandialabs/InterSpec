@@ -27,8 +27,8 @@ struct FarmOptions
   bool enable_fram_isotopics = false;
   std::string fram_exe_path;
   std::string fram_output_path;  // Directory FRAM writes output to
-  bool fram_v6;
-  bool fram_v7;
+  bool fram_v6 = false;
+  bool fram_v7 = true;  //Matches the default selection in FarmOptionsWindow
 
   // Output options
   bool write_fertilized_n42 = false;
@@ -43,10 +43,19 @@ struct FarmOptions
         && enable_fram_isotopics == rhs.enable_fram_isotopics
         && fram_exe_path == rhs.fram_exe_path
         && fram_output_path == rhs.fram_output_path
+        && fram_v6 == rhs.fram_v6
+        && fram_v7 == rhs.fram_v7
         && write_fertilized_n42 == rhs.write_fertilized_n42;
   }
 
   bool operator!=( const FarmOptions &rhs ) const { return !(*this == rhs); }
+
+  /** Returns a short string that changes whenever an option that affects analysis results
+   changes (i.e., everything except whether fertilized N42 files get written); used to name
+   the persisted query cache so that results computed with different options are not reused.
+   Returns an empty string if FARM analysis is not enabled.
+   */
+  std::string analysis_options_key() const;
 
   // Serialization
   std::string toJson() const;
