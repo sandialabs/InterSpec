@@ -94,7 +94,8 @@ namespace AgeSensitivity
     /** The nuclide-only answer; see `age_changes_spectrum(...)`. */
     bool age_changes_spectrum = false;
 
-    /** Age to use when age can not be set; inside the plausible range. */
+    /** Age to use when age can not be set: inside the plausible range, except for nuclides without
+     photon-emitting descendants, which keep `PeakDef::defaultDecayTime` (often 0). */
     double fixed_age = 0.0;
 
     /** See `saturation_age(...)`; computed without energy restrictions. */
