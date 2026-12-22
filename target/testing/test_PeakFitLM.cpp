@@ -1595,6 +1595,51 @@ BOOST_AUTO_TEST_CASE( test_shared_skew_from_too_long_tail )
 }//test_shared_skew_from_too_long_tail
 
 
+// A skew value that is held, but differs between the peaks, is fit with as each peak has it - not with one
+//  peak's value for all of them.
+BOOST_AUTO_TEST_CASE( test_fit_spectra_held_energy_dependent_skew )
+{
+  const vector<double> means{ 122.06, 344.28, 778.9, 1112.0, 1408.0, 2614.5 };
+  const PeakDef::SkewType type = PeakDef::GaussPlusBortel;
+  const shared_ptr<SpecUtils::Measurement> data = make_exgauss_spectrum( means, type );
+
+  vector<shared_ptr<const PeakDef>> start;
+  for( const shared_ptr<const PeakDef> &peak : skewed_start_peaks( means, type, 0.3 ) )
+  {
+    // (the skew of a ROI is the one at its center)
+    const double energy = 0.5*(peak->continuum()->lowerEnergy() + peak->continuum()->upperEnergy());
+    auto held = make_shared<PeakDef>( *peak );
+    held->set_coefficient( exgauss_skew( type, energy )[1], PeakDef::SkewPar1 );
+    held->setFitFor( PeakDef::SkewPar1, false );
+    start.push_back( held );
+  }
+
+  for( const bool refine : { false, true } )
+  {
+    BOOST_TEST_CONTEXT( (refine ? "Small refinement" : "Full fit") )
+    {
+      Wt::WFlags<PeakFitLM::PeakFitLMOptions> options;
+      if( refine )
+        options = PeakFitLM::SmallRefinementOnly;
+
+      const PeakFitLM::MultiSpectrumFitResults result = PeakFitLM::fit_peaks_in_spectra_LM( { { data, start } },
+                                        0.0, 0.0, PeakFitUtils::CoarseResolutionType::High, type, options );
+      BOOST_REQUIRE_MESSAGE( result.status == PeakFitLM::FitPeaksResults::FitPeaksResultsStatus::Success,
+                             result.error_message );
+      BOOST_REQUIRE_EQUAL( result.spectra.size(), 1 );
+      const vector<shared_ptr<const PeakDef>> &peaks = result.spectra[0].fit_peaks;
+      BOOST_REQUIRE_EQUAL( peaks.size(), means.size() );
+      for( size_t i = 0; i < means.size(); ++i )
+      {
+        BOOST_CHECK_CLOSE( peaks[i]->coefficient( PeakDef::SkewPar1 ), start[i]->coefficient( PeakDef::SkewPar1 ), 1.0E-6 );
+        BOOST_CHECK_CLOSE( peaks[i]->coefficient( PeakDef::SkewPar0 ), exgauss_skew( type, means[i] )[0], 2.0 );
+        BOOST_CHECK_CLOSE( peaks[i]->amplitude(), 5.0E4, 1.0 );
+      }
+    }//BOOST_TEST_CONTEXT
+  }//for( const bool refine : { false, true } )
+}//test_fit_spectra_held_energy_dependent_skew
+
+
 // The VoigtPlusBortel exception: in a joint fit with a Bortel skew, an x-ray peak given as VoigtPlusBortel
 //  is fit - not just reported - as VoigtPlusBortel, its Lorentzian width and R held, its tail the shared
 //  (energy dependent) one.  (Until 2026-11 it was fit as a Bortel peak, then relabelled: its area here

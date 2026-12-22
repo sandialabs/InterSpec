@@ -2814,7 +2814,7 @@ struct PeakFitDiffCostFunction
     //  line fit, through the values the peaks came with, against where each is between the anchors
     const double anchor_span = m_skew_anchor_upper_energy - m_skew_anchor_lower_energy;
     size_t num_matching_peaks = 0;
-    double sum_frac = 0.0, sum_frac2 = 0.0;
+    double sum_frac = 0.0, sum_frac2 = 0.0, min_frac = 1.0, max_frac = 0.0;
     vector<double> sum_val( num_skew_pars, 0.0 ), sum_frac_val( num_skew_pars, 0.0 );
 
     // Use values from the matching peaks (matching global skew type); the last one wins
@@ -2831,6 +2831,8 @@ struct PeakFitDiffCostFunction
       num_matching_peaks += 1;
       sum_frac += frac;
       sum_frac2 += frac*frac;
+      min_frac = std::min( min_frac, frac );
+      max_frac = std::max( max_frac, frac );
 
       for( size_t i = 0; i < num_skew_pars; ++i )
       {
@@ -2913,23 +2915,34 @@ struct PeakFitDiffCostFunction
     //  (the last peak's) at both anchors.  (When the skew was windowed, the other end of a steep
     //  dependence could be outside of that one value's window.)  Peaks that all have one value (those
     //  not fit before) start as they always did.
+    // Values that are held keep the energy dependence they came with, whatever the kind of fit; they have
+    //  no bounds, so may be out of range at the anchors (the ends of the spectra), if not at any peak.
     vector<double> upper_anchor_start = starting_value;
-    if( restrict_skew_range && m_fit_skew_energy_dependence && (num_matching_peaks > 1) )
+    if( m_fit_skew_energy_dependence && (num_matching_peaks > 1) )
     {
       const double num = static_cast<double>( num_matching_peaks );
       const double denom = num*sum_frac2 - sum_frac*sum_frac;
       for( size_t i = 0; (denom > 1.0E-6*num*num) && (i < num_skew_pars); ++i )
       {
         const auto ct = PeakDef::CoefficientType( static_cast<int>(PeakDef::SkewPar0) + static_cast<int>(i) );
-        if( !fit_parameter[i] || !PeakDef::is_energy_dependent( m_skew_type, ct ) )
+        if( (fit_parameter[i] && !restrict_skew_range) || !PeakDef::is_energy_dependent( m_skew_type, ct ) )
           continue;
 
         const double slope = (num*sum_frac_val[i] - sum_frac*sum_val[i]) / denom;
         const double at_lower = (sum_val[i] - slope*sum_frac) / num;
-        starting_value[i] = (std::min)( (std::max)( at_lower, lower_values[i] ), upper_values[i] );
-        upper_anchor_start[i] = (std::min)( (std::max)( at_lower + slope, lower_values[i] ), upper_values[i] );
+        starting_value[i] = at_lower;
+        upper_anchor_start[i] = at_lower + slope;
+
+        const auto in_range = [&]( const double val ) -> bool {
+          return (val >= lower_values[i]) && (val <= upper_values[i]);
+        };
+        if( fit_parameter[i] || !in_range( at_lower + slope*min_frac ) || !in_range( at_lower + slope*max_frac ) )
+        {
+          starting_value[i] = std::clamp( starting_value[i], lower_values[i], upper_values[i] );
+          upper_anchor_start[i] = std::clamp( upper_anchor_start[i], lower_values[i], upper_values[i] );
+        }
       }//for( loop over the skew parameters )
-    }//if( a refinement, of an energy-dependent skew )
+    }//if( the skew depends on energy )
 
     // DoubleBortel, where the second tail is as long as the first (SkewPar1 is zero) and has none of the
     //  area (SkewPar2 is zero): the shape does not change with either, so a fit that got there could not
