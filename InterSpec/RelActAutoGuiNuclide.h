@@ -55,6 +55,10 @@ public:
   void handleIsotopeChange();
   
   void setFitAge( const bool do_fit );
+
+  /** Indicates (red "Fit Age" text and a tooltip) that, with the current energy ranges, the age can't be
+   determined - so the solver won't fit it, even if checked. */
+  void setAgeDeterminable( const bool determinable );
   bool fitAge() const;
   
   void setAge( const std::string &age );

@@ -205,6 +205,8 @@
   <message id="raag-error-deserializing">Error de-serializing tool state: {1}</message>
   <message id="raag-error-loading-preset">Error loading preset: {1}</message>
   <message id="raag-error-applying-energy-cal">Error applying energy calibration: {1}</message>
+  <message id="raag-age-lower-limit">Age {1}</message>
+  <message id="raag-age-lower-limit-tt">the peaks used can't determine the age past about {1}; the fitted value of {2} only shows it is at least {1} old</message>
   <message id="raag-error-loading-xml-config">Error loading <em>Isotopics by nuclides</em> XML config file: {1}</message>
   
 </messages>

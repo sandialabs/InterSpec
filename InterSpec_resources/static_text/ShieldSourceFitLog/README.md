@@ -317,6 +317,7 @@ it does not exist in the payload.
   "HasSelfAttenSource": false,
   "HasVolumetricSource": false,
   "AnySourceAgeFit": false,
+  "AnySourceAgeIsLowerLimit": false,
   "AnyShieldingFit": true,
   "HasActivityUncertBreakdown": true,
   "HasPerShieldAttenuations": true,
@@ -380,6 +381,7 @@ it does not exist in the payload.
 | `HasSelfAttenSource`           | bool    | At least one source is self-attenuating (§5.6). |
 | `HasVolumetricSource`          | bool    | `HasTraceSource OR HasSelfAttenSource`. |
 | `AnySourceAgeFit`              | bool    | At least one source's age was fitted. |
+| `AnySourceAgeIsLowerLimit`     | bool    | At least one source's fitted age is only a lower limit (see `Sources[].AgeIsLowerLimit`). |
 | `AnyShieldingFit`              | bool    | At least one shielding dimension or property was fitted. |
 | `HasActivityUncertBreakdown`   | bool    | At least one `Sources[]` entry has an `ActivityUncertBreakdown` (§5.6.1). |
 | `HasPerShieldAttenuations`     | bool    | At least one used peak has a non-empty `ShieldAttenuations` (§5.7) - these are only computed for point sources, so this is false when every source is volumetric. |
@@ -637,9 +639,12 @@ structure is built by `BatchInfoLog::add_basic_src_details()` plus a per-source
   "NuclideMass": "143 ng",
   "Age": "30.0 y",
   "AgeSeconds": 9.467e8, "AgeDays": 1.096e4, "AgeYears": 30.0,
+  "AgeIsSettable": false,
   "AgeIsFittable": false,
   "AgeIsFit": false,
   "AgeDefiningNuclide": "Cs-137",
+  "AgeIsLowerLimit": false,
+  "AgeDisplay": "30.0 y",
   "IsTraceSource": false,
   "IsSelfAttenSource": false,
   "PeaksThisNucContributesTo": [ ... ]      // §5.7
@@ -675,12 +680,20 @@ structure is built by `BatchInfoLog::add_basic_src_details()` plus a per-source
 | `AgeSeconds`               | number  | s      | |
 | `AgeDays`                  | number  | d      | |
 | `AgeYears`                 | number  | y      | |
-| `AgeIsFittable`            | bool    |        | True if the nuclide's age is meaningfully variable (has decay progeny whose branching-ratios change with age). |
+| `AgeIsSettable`            | bool    |        | True if the nuclide's age can be set: some line of its decay chain changes in intensity (per unit parent activity) by at least 2% between one day and plausible maximum ages, however weak the line.  If false (ex. Cs137, Co60) a fixed age is used. |
+| `AgeIsFittable`            | bool    |        | True if the nuclide's age can be fit: the relative intensities of its photon lines (25 keV and up, each at least 1E-3 of the strongest line within a factor of two in energy) change by at least 2% over plausible ages.  Whether a given fit can determine the age also depends on the peaks used. |
 | `AgeIsFit`                 | bool    |        | True if age was a free parameter. |
-| `AgeUncert`                | string  |        | Only present if `AgeIsFit`. |
+| `AgeUncert`                | string  |        | Only present if `AgeIsFit`.  When `AgeIsLowerLimit` is true this is the fit's (unreliable) uncertainty; show `AgeDisplay` instead. |
 | `AgeUncertSeconds`         | number  | s      | Only present if `AgeIsFit`. |
 | `AgeUncertDays`            | number  | d      | Only present if `AgeIsFit`. |
 | `AgeUncertYears`           | number  | y      | Only present if `AgeIsFit`. |
+| `AgeIsLowerLimit`          | bool    |        | True if the peaks used can't distinguish the fitted age from older ages, so the fit only gives a lower limit on the age (`Age` is still the numeric fitted value). |
+| `AgeLowerLimit`            | string  |        | The lower limit, rounded down, e.g. `"60 y"`. Only present if `AgeIsLowerLimit`. |
+| `AgeLowerLimitSeconds`     | number  | s      | Only present if `AgeIsLowerLimit`. |
+| `AgeLowerLimitDays`        | number  | d      | Only present if `AgeIsLowerLimit`. |
+| `AgeLowerLimitYears`       | number  | y      | Only present if `AgeIsLowerLimit`. |
+| `AgeDisplay`               | string  |        | The age as it should be shown: `"60+ y"` if `AgeIsLowerLimit`, else `"30.0 y ± 2.1 y"` if fit, else just the age. |
+| `AgeNote`                  | string  |        | A sentence explaining the lower limit, e.g. "The peaks used can't determine the age past about 60 y; ...". Only present if `AgeIsLowerLimit`. |
 | `AgeDefiningNuclide`       | string  |        | Symbol of the age-defining nuclide for this element (when `ElementNuclidesSameAge` couples ages). Only present if non-null. |
 | `IsTraceSource`            | bool    |        | True if this is a trace source (see below). |
 | `TraceActivityType`        | string  |        | `"TotalActivity"`, `"ActivityPerCm3"`, `"ActivityPerGram"`, or `"ExponentialDistribution"`. Only present if `IsTraceSource`. |
@@ -2130,7 +2143,7 @@ for bracket-indexing with a variable index (§8.1):
 ## for src in Sources
   - {{ src.Nuclide }}: {{ printCompact(src.Activity_uCi, 5) }} µCi
     {% if src.ActivityIsFit %}± {{ printCompact(src.ActivityUncert_uCi, 3) }} µCi ({{ src.ActivityUncertPercent }}%){% endif %}
-    {% if src.AgeIsFittable %}, age {{ printCompact(src.AgeDays, 4) }} d{% if src.AgeIsFit %} ± {{ printCompact(src.AgeUncertDays, 3) }} d{% endif %}{% endif %}
+    {% if src.AgeIsSettable %}, age {{ printCompact(src.AgeDays, 4) }} d{% if src.AgeIsFit %} ± {{ printCompact(src.AgeUncertDays, 3) }} d{% endif %}{% endif %}
 ## endfor
 ```
 

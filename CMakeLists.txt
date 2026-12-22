@@ -586,6 +586,7 @@ set(sources
     src/RefLineDynamic.cpp
     src/AnalystChecks.cpp
     src/SumPeakUtils.cpp
+    src/NuclideAgeSensitivity.cpp
     src/BatchPeak.cpp
     src/BatchActivity.cpp
     src/BatchInfoLog.cpp
@@ -763,6 +764,7 @@ set(headers
     InterSpec/RefLineDynamic.h
     InterSpec/AnalystChecks.h
     InterSpec/SumPeakUtils.h
+    InterSpec/NuclideAgeSensitivity.h
     InterSpec/BatchPeak.h
     InterSpec/BatchActivity.h
     InterSpec/BatchInfoLog.h

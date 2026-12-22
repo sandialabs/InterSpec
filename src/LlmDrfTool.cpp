@@ -911,7 +911,7 @@ namespace
       at["decay_counted_in"] = src.atMeasurement.wholeDays ? "whole days (no time of day was given)"
                                                            : "elapsed time";
     }
-    if( cs.nuclide && !PeakDef::ageFitNotAllowed( cs.nuclide ) )
+    if( cs.nuclide && !PeakDef::ageSetNotAllowed( cs.nuclide ) )
     {
       at["age"] = PhysicalUnits::printToBestTimeUnits( cs.age, 3 );
       if( src.atMeasurement.ageAssumed )

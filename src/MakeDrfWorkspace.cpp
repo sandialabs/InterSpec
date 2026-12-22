@@ -63,6 +63,7 @@
 #include "InterSpec/DetectorEfficiency.h"
 #include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/DetectorPeakResponse.h"
+#include "InterSpec/NuclideAgeSensitivity.h"
 
 using namespace std;
 
@@ -241,9 +242,9 @@ MakeDrfWorkspace::SourceAtMeasurement MakeDrfWorkspace::sourceAtMeasurement( con
   if( spec.nuclide )
   {
     const double elapsed_time = elapsed * PhysicalUnits::second;
-    if( PeakDef::ageFitNotAllowed( spec.nuclide ) )
+    if( PeakDef::ageSetNotAllowed( spec.nuclide ) )
     {
-      cs.age = PeakDef::defaultDecayTime( spec.nuclide, nullptr );
+      cs.age = AgeSensitivity::fixed_age( spec.nuclide );
     }else if( spec.ageAtReference >= 0.0 )
     {
       cs.age = spec.ageAtReference + elapsed_time;
@@ -1696,7 +1697,7 @@ MakeDrfCalc::CalFileInput MakeDrfWorkspace::calFileInput( std::shared_ptr<Detect
           remark.shieldAtomicNumber = at_meas.shieldAtomicNumber;
           remark.shieldArealDensity = at_meas.shieldArealDensity;
         }
-        if( at_meas.nuclide && !PeakDef::ageFitNotAllowed( at_meas.nuclide ) && (at_meas.age >= 0.0) )
+        if( at_meas.nuclide && !PeakDef::ageSetNotAllowed( at_meas.nuclide ) && (at_meas.age >= 0.0) )
           remark.ageText = PhysicalUnits::printToBestTimeUnits( at_meas.age, 4 );
         remark.distance = at_meas.distance;
         remark.distanceUncert = at_meas.distanceUncert;

@@ -660,6 +660,28 @@ BOOST_AUTO_TEST_CASE( test_executeModifyIsotopicsNuclides_Update )
 
   BOOST_REQUIRE_NO_THROW( registry.executeTool( "modify_isotopics_nuclides", add_params, fixture.m_interspec ) );
 
+  // Pu239's spectrum doesn't change with age, and no other Pu isotope shares its age, so its age can't be fit
+  {
+    json bad_params;
+    bad_params["action"] = "update";
+    bad_params["nuclides"] = json::array();
+    json bad_nuc;
+    bad_nuc["name"] = "Pu239";
+    bad_nuc["fit_age"] = true;
+    bad_params["nuclides"].push_back( bad_nuc );
+    BOOST_CHECK_THROW( registry.executeTool( "modify_isotopics_nuclides", bad_params, fixture.m_interspec ), std::exception );
+  }
+
+  // Pu241 (growing in Am241) can have its age fit, which then also applies to Pu239
+  json pu241_params;
+  pu241_params["action"] = "add";
+  pu241_params["nuclides"] = json::array();
+  json pu241;
+  pu241["name"] = "Pu241";
+  pu241["age"] = "10 years";
+  pu241_params["nuclides"].push_back( pu241 );
+  BOOST_REQUIRE_NO_THROW( registry.executeTool( "modify_isotopics_nuclides", pu241_params, fixture.m_interspec ) );
+
   // Update the nuclide's age
   json update_params;
   update_params["action"] = "update";
@@ -682,7 +704,7 @@ BOOST_AUTO_TEST_CASE( test_executeModifyIsotopicsNuclides_Update )
   json config;
   BOOST_REQUIRE_NO_THROW( config = registry.executeTool( "get_isotopics_config", json::object(), fixture.m_interspec ) );
 
-  BOOST_REQUIRE( config["nuclides"].size() == 1 );
+  BOOST_REQUIRE( config["nuclides"].size() == 2 );
   BOOST_CHECK( config["nuclides"][0]["fit_age"].get<bool>() == true );
 
   cout << "Updated nuclide age and fit settings successfully" << endl;
@@ -2107,7 +2129,9 @@ const map<string,vector<pair<string,double>>> sm_expected_mass_fractions = {
   { "CZT-std U (130-1010 keV)", { {"U235", 0.038051688803968788}, {"U238", 0.9619483111960313} } },
   { "HPGe Pu (120-420 keV)", { {"Pu238", 9.293840998526055e-05}, {"Pu239", 0.923192306971821}, {"Pu240", 0.06353425238470363}, {"Pu241", 0.0004909319216582095} } },
   { "HPGe Pu (120-780 keV)", { {"Pu239", 0.9224852766592837}, {"Pu240", 0.06422638546895362}, {"Pu241", 0.0004903886706477549}, {"Pu238", 7.552428048979734e-05} } },
-  { "HPGe Pu (610-775 keV)", { {"Pu239", 0.92260244967133309}, {"Pu240", 0.061435132320896806}, {"Pu241", 0.0031719900850912435}, {"Pu238", 9.613327189927968e-05} } },
+  // Recorded 2026-12-17, after the solver stopped fitting age from these ROIs (only Am241 lines change with
+  //  age there, which is degenerate with the Pu241 activity), so the preset's 12.28 y age is used.
+  { "HPGe Pu (610-775 keV)", { {"Pu239", 0.92250875276722755}, {"Pu240", 0.061428950456613479}, {"Pu241", 0.0032665811408117383}, {"Pu238", 9.6123597572858209e-05} } },
   { "HPGe U (120-1001 keV)", { {"U235", 0.20572533225331366}, {"U238", 0.79412004344053055}, {"U234", 0.00015462430554752087}, {"U232", 6.08272737010782e-13} } },
   { "HPGe U (63-205 keV)", { {"U235", 0.044590382732383596}, {"U238", 0.95504163320694813}, {"U234", 0.0003688347720086629} } },
 };

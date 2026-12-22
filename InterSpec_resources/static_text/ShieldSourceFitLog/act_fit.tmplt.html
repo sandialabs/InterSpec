@@ -424,9 +424,9 @@ Sources:
 ## for src in Sources
   <tr>
   <td> {{ src.Nuclide }} </td>
-  <td> {{ src.Age }} </td>
+  <td> {% if src.AgeIsLowerLimit %}<span title="{{ src.AgeNote }}">{{ src.AgeDisplay }}</span>{% else %}{{ src.Age }}{% endif %} </td>
   {% if AnySourceAgeFit %}
-    <td> {% if src.AgeIsFit %} {{ src.AgeUncert }} {% endif %}  </td>
+    <td> {% if src.AgeIsFit and not src.AgeIsLowerLimit %} {{ src.AgeUncert }} {% endif %}  </td>
     <td> {{ src.AgeIsFit }} </td>
   {% endif %}
   <td> {{ src.Activity }} </td>
@@ -1019,7 +1019,7 @@ Fit summary:
 <ul style="margin-top: 4px;">
 {% if exists("Sources") %}
 ## for src in Sources
-  <li>{{ src.Nuclide }}: {{ src.Activity }}{% if src.ActivityIsFit %}&#32;&plusmn; {{ src.ActivityUncert }} ({{ src.ActivityUncertPercent }}%){% endif %}, at {% if src.AgeIsFit %}fit age {{ src.Age }} &plusmn; {{ src.AgeUncert }}{% else %}assumed age {{ src.Age }}{% endif %}</li>
+  <li>{{ src.Nuclide }}: {{ src.Activity }}{% if src.ActivityIsFit %}&#32;&plusmn; {{ src.ActivityUncert }} ({{ src.ActivityUncertPercent }}%){% endif %}, at {% if src.AgeIsLowerLimit %}fit age {{ src.AgeDisplay }} ({{ src.AgeNote }}){% else if src.AgeIsFit %}fit age {{ src.Age }} &plusmn; {{ src.AgeUncert }}{% else %}assumed age {{ src.Age }}{% endif %}</li>
 ## endfor
 {% endif %}
   <li>Geometry: {% if FixedGeometryDetector %}fixed geometry, {{ ActShieldFitSetup.FixedGeometryType }}{% else %}{{ ActShieldFitSetup.Geometry }}, with the source center {{ ActShieldFitSetup.Distance }} from the detector{% endif %}</li>

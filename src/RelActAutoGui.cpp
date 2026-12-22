@@ -106,6 +106,7 @@
 #include "InterSpec/D3SpectrumDisplayDiv.h"
 #include "InterSpec/DetectorPeakResponse.h"
 #include "InterSpec/RelActAutoGuiNuclide.h"
+#include "InterSpec/NuclideAgeSensitivity.h"
 #include "InterSpec/RelActAutoGuiFreePeak.h"
 #include "InterSpec/IsotopeNameFilterModel.h"
 #include "InterSpec/PhysicalUnitsLocalized.h"
@@ -1706,6 +1707,10 @@ void RelActAutoGui::render( Wt::WFlags<Wt::RenderFlag> flags )
     updateDuringRenderForXRaysInRois();
   }
 
+  // Cheap (cached), so update whenever anything that may change the calculation changes
+  if( m_render_flags.test(RenderActions::UpdateCalculations) )
+    updateDuringRenderForAgeDeterminable();
+
   if( m_render_flags.test(RenderActions::ChartToDefaultRange) )
   {
     updateSpectrumToDefaultEnergyRange();
@@ -1779,6 +1784,38 @@ void RelActAutoGui::handleDisplayedSpectrumChange( SpecUtils::SpectrumType type 
   m_render_flags |= RenderActions::UpdateSpectra;
   scheduleRender();
 }//void handleDisplayedSpectrumChange( SpecUtils::SpectrumType )
+
+
+void RelActAutoGui::updateDuringRenderForAgeDeterminable()
+{
+  vector<pair<double,double>> ranges;
+  for( const RelActCalcAuto::RoiRange &roi : getRoiRanges() )
+    ranges.emplace_back( roi.lower_energy, roi.upper_energy );
+
+  const bool same_age = (m_same_z_age_enabled && m_same_z_age->isChecked());
+
+  for( int rel_eff_index = 0; rel_eff_index < m_rel_eff_nuclides_menu->count(); ++rel_eff_index )
+  {
+    const vector<RelActAutoGuiNuclide *> nuc_displays = getNuclideDisplays( rel_eff_index );
+    for( RelActAutoGuiNuclide *src_widget : nuc_displays )
+    {
+      const SandiaDecay::Nuclide * const nuc = src_widget ? RelActCalcAuto::nuclide( src_widget->source() ) : nullptr;
+      if( !nuc )
+        continue;
+
+      // With shared ages, any isotope of the element can determine the age
+      bool determinable = ranges.empty() || AgeSensitivity::lines_depend_on_age( nuc, ranges );
+      for( size_t i = 0; !determinable && same_age && (i < nuc_displays.size()); ++i )
+      {
+        const SandiaDecay::Nuclide * const other = RelActCalcAuto::nuclide( nuc_displays[i]->source() );
+        determinable = (other && (other->atomicNumber == nuc->atomicNumber)
+                        && AgeSensitivity::lines_depend_on_age( other, ranges ));
+      }
+
+      src_widget->setAgeDeterminable( determinable );
+    }//for( RelActAutoGuiNuclide *src_widget : nuc_displays )
+  }//for( loop over rel eff curves )
+}//void updateDuringRenderForAgeDeterminable()
 
 
 void RelActAutoGui::checkIfInUserConfigOrCreateOne( const bool force_create )
@@ -7514,8 +7551,17 @@ void RelActAutoGui::updateFromCalc( std::shared_ptr<RelActCalcAuto::RelActAutoSo
 
       if( fit_nuc.age_was_fit )
       {
+        // The age input keeps the numeric fit value, so the next fit starts from it
         const string agestr = PhysicalUnitsLocalized::printToBestTimeUnits( fit_nuc.age, 3 );
         src_widget->setAge( agestr );
+
+        if( fit_nuc.age_lower_limit )
+        {
+          const string limit = AgeSensitivity::lower_limit_age_str( *fit_nuc.age_lower_limit, false );
+          summary_text += ", " + WString::tr("raag-age-lower-limit")
+                                   .arg( AgeSensitivity::lower_limit_age_str( *fit_nuc.age_lower_limit ) ).toUTF8();
+          tooltip_text += "; " + WString::tr("raag-age-lower-limit-tt").arg( limit ).arg( agestr ).toUTF8();
+        }
       }
       
       if( const SandiaDecay::Nuclide * const nuc_nuclide = RelActCalcAuto::nuclide(src) )

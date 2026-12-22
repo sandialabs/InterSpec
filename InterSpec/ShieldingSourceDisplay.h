@@ -231,8 +231,23 @@ public:
   //  passed in nuclide.  If the passed in nuclide does not have another nuclide
   //  that controls its age, it returns the same nuclide that was passed in.
   const SandiaDecay::Nuclide *ageDefiningNuclide( const SandiaDecay::Nuclide *dependantNuc ) const;
-  size_t numProgenyPeaks( const SandiaDecay::Nuclide *nuclide ) const;
-  bool ageIsFittable( const ShieldingSourceFitCalc::SourceFitDef &iso ) const;
+  bool ageIsSettable( const ShieldingSourceFitCalc::SourceFitDef &iso ) const;
+
+  /** How well the peaks currently used for the fit determine the age that the nuclide at `row` defines
+   (it, and the nuclides sharing its age).  Cheap enough to call while rendering. */
+  AgeSensitivity::AgeConstraint ageConstraint( int row ) const;
+
+  /** True if `row` defines its own age, the age can be set, and the peaks used can constrain it;
+   i.e., if the option to fit age should be shown. */
+  bool ageFitPossible( int row ) const;
+
+  /** The lower limit of the fitted age of the nuclide at `row` (of its age-defining nuclide), if the
+   last fit could only determine a lower limit. */
+  std::optional<double> ageLowerLimit( int row ) const;
+
+  /** Sets the photopeak clustering width (in peak sigmas) used to attribute lines to peaks when
+   judging if the age can be fit; see `ShieldingSourceFitCalc::ShieldingSourceFitOptions::photopeak_cluster_sigma`. */
+  void setPhotopeakClusterSigma( const double sigma );
   
   
   /** Sets the source type for a nuclide.
@@ -316,6 +331,10 @@ public:
   DetectorPeakResponse::EffGeometryType detType() const;
   
 protected:
+  /** Emits `dataChanged()` for the age columns of all rows; call when the peaks used change, as that
+   can change whether the age can be fit. */
+  void emitAgeColumnsChanged();
+
   Wt::SortOrder m_sortOrder;
   Columns m_sortColumn;
   bool m_displayCuries;
@@ -323,6 +342,7 @@ protected:
   std::vector<ShieldingSourceFitCalc::SourceFitDef> m_nuclides;
   bool m_sameAgeForIsotopes;
   DetectorPeakResponse::EffGeometryType m_det_type;
+  double m_photopeak_cluster_sigma;
   
   //m_previousResults: when a isotope gets removed from this model, we'll cache
   //  its current value, since it will often times get added again and be

@@ -27,6 +27,7 @@
 #include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/GammaInteractionCalc.h"
 #include "InterSpec/DetectorPeakResponse.h"
+#include "InterSpec/NuclideAgeSensitivity.h"
 #include "InterSpec/CascadeSummingCalc.h"
 #include "InterSpec/ShieldSourcePullTrend.h"
 #include "InterSpec/ShieldingSourceFitCalc.h"
@@ -513,11 +514,9 @@ namespace {
   }//find_peak_by_energy(...)
 
 
-  /** Check if age fitting is allowed for a nuclide (equivalent to !PeakDef::ageFitNotAllowed()).
-   * Age fitting is not allowed if:
-   * - Nuclide is null or decays to stable children
-   * - Nuclide reaches equilibrium too quickly (e.g., Cs-137)
-   * - No gamma-emitting progeny exist
+  /** Check if age fitting is allowed for a nuclide (equivalent to !PeakDef::ageFitNotAllowed()): its
+   * photon spectrum must change meaningfully over plausible ages (see AgeSensitivity::age_changes_spectrum).
+   * Whether the peaks used can determine the age is a separate, data-dependent, question.
    */
   bool is_age_fit_allowed( const SandiaDecay::Nuclide *nuc )
   {
@@ -529,38 +528,6 @@ namespace {
   }//is_age_fit_allowed(...)
 
 
-  /** Count unique progeny nuclides with peaks assigned.
-   * Only counts peaks with useForShieldingSourceFit() == true.
-   */
-  size_t count_progeny_peaks(
-    const SandiaDecay::Nuclide *parent_nuc,
-    const std::deque<std::shared_ptr<const PeakDef>> &peaks
-  )
-  {
-    if( !parent_nuc )
-      return 0;
-
-    std::set<const SandiaDecay::Nuclide*> progeny_nuclides;
-
-    for( const auto &peak : peaks )
-    {
-      if( !peak || !peak->useForShieldingSourceFit() )
-        continue;
-
-      if( peak->parentNuclide() != parent_nuc )
-        continue;
-
-      const SandiaDecay::Transition *trans = peak->nuclearTransition();
-      if( trans && trans->parent )
-      {
-        // This is a progeny peak
-        if( trans->parent != parent_nuc )
-          progeny_nuclides.insert( trans->parent );
-      }
-    }
-
-    return progeny_nuclides.size();
-  }//count_progeny_peaks(...)
 
 }//namespace
 
@@ -1002,12 +969,50 @@ nlohmann::json format_shielding_source_state_to_json(
     {
       src_json["age_potentially_fittable"] = is_age_fit_allowed( src.nuclide );
 
-      // Add progeny peak count if peaks are provided
+      // Whether the peaks currently used can determine the age, and if not why; the same test the
+      //  Activity/Shielding tool uses to decide if fitting age is offered.
       if( peaks )
       {
-        const size_t num_progeny = count_progeny_peaks( src.nuclide, *peaks );
-        src_json["num_progeny_peaks"] = num_progeny;
-      }
+        string status, note;
+        if( !is_age_fit_allowed( src.nuclide ) )
+        {
+          status = "not_ageable";
+          note = "The spectrum of this nuclide does not change meaningfully with age.";
+        }else if( ShieldingSourceFitCalc::age_definer( src ) != src.nuclide )
+        {
+          status = "age_defined_by_other_nuclide";
+          note = "The age is shared with, and fit using, " + src.ageDefiningNuc->symbol + ".";
+        }else
+        {
+          vector<const PeakDef *> peak_ptrs;
+          for( const shared_ptr<const PeakDef> &peak : *peaks )
+            peak_ptrs.push_back( peak.get() );
+          const AgeSensitivity::AgeConstraint constraint = ShieldingSourceFitCalc::shared_age_constraint(
+                      src.nuclide, config.sources, peak_ptrs, config.options.photopeak_cluster_sigma, -1.0 );
+          if( constraint.no_sensitivity )
+          {
+            status = "no_peaks";
+            note = "No peaks are used for this nuclide.";
+          }else if( constraint.structurally_degenerate )
+          {
+            status = "peaks_degenerate";
+            note = "The peaks used all change with age the same way (e.g., daughters in equilibrium with"
+                   " each other), so age can not be told apart from activity; use a peak from a nuclide"
+                   " in the decay chain that is not in equilibrium with the others.";
+          }else if( !constraint.constrainable )
+          {
+            status = "peaks_not_significant";
+            note = "The peaks whose intensity depends on age are not statistically significant enough.";
+          }else
+          {
+            status = "fittable";
+          }
+        }//if( not ageable ) / else
+
+        src_json["age_fit_status"] = status;
+        if( !note.empty() )
+          src_json["age_fit_status_note"] = note;
+      }//if( peaks )
     }
 
     result["sources"].push_back( src_json );
@@ -2289,6 +2294,7 @@ void add_age_to_json(
   age_json["seconds"] = src.age / PhysicalUnits::second;
   age_json["str"] = PhysicalUnits::printToBestTimeUnits( src.age, 4 );
   age_json["was_fit"] = src.ageIsFit;
+  age_json["is_settable"] = src.ageIsSettable;
   age_json["is_fittable"] = src.ageIsFittable;
 
   if( src.ageIsFit )
@@ -2296,6 +2302,17 @@ void add_age_to_json(
     age_json["uncertainty_seconds"] = src.ageUncertainty / PhysicalUnits::second;
     age_json["uncertainty_str"] = PhysicalUnits::printToBestTimeUnits( src.ageUncertainty, 4 );
   }//if( src.ageIsFit )
+
+  // The peaks used may only be able to say the age is at least some value
+  age_json["is_lower_limit"] = src.ageLowerLimit.has_value();
+  if( src.ageLowerLimit )
+  {
+    const string limit = AgeSensitivity::lower_limit_age_str( *src.ageLowerLimit, false );
+    age_json["lower_limit_seconds"] = AgeSensitivity::lower_limit_age_rounded( *src.ageLowerLimit ) / PhysicalUnits::second;
+    age_json["lower_limit_str"] = AgeSensitivity::lower_limit_age_str( *src.ageLowerLimit );
+    age_json["note"] = "The peaks used can't determine the age past about " + limit
+                       + "; the fitted value only shows it is at least " + limit + " old.";
+  }//if( src.ageLowerLimit )
 
   if( src.ageDefiningNuc )
     age_json["defining_nuclide"] = src.ageDefiningNuc->symbol;

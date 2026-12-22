@@ -81,6 +81,7 @@
 #include "InterSpec/D3SpectrumDisplayDiv.h"
 #include "InterSpec/DetectorPeakResponse.h"
 #include "InterSpec/GammaInteractionCalc.h"
+#include "InterSpec/NuclideAgeSensitivity.h"
 #include "InterSpec/ShieldingSourceFitCalc.h"
 
 
@@ -1191,11 +1192,17 @@ void SimpleActivityCalc::updateNuclideInfo()
   
   const SandiaDecay::Transition *trans = peak ? peak->nuclearTransition() : nullptr;
   
-  // Show/hide age row based on whether age fitting is appropriate
-  if( PeakDef::ageFitNotAllowed( nuc ) || (trans && (trans->parent == nuc)) )
+  // Show the age row only if the age can be set, and the selected line's intensity (per parent
+  //  activity) depends on it - e.g., not for a line from the parent itself, or a daughter in equilibrium.
+  //  Annihilation peaks have no transition (the positron may come from any chain member), so for them
+  //  only the nuclide decides.
+  const bool nuc_ageable = !PeakDef::ageSetNotAllowed( nuc );
+  const bool line_ages = nuc_ageable
+                         && (!trans || !trans->parent || AgeSensitivity::line_depends_on_age( nuc, trans->parent ));
+  if( !line_ages )
   {
-    const double defaultAge = PeakDef::defaultDecayTime( nuc );
-    m_ageEdit->setText( PhysicalUnits::printToBestTimeUnits(defaultAge) );
+    const double fixedAge = nuc_ageable ? PeakDef::defaultDecayTime( nuc ) : AgeSensitivity::fixed_age( nuc );
+    m_ageEdit->setText( PhysicalUnits::printToBestTimeUnits(fixedAge) );
     m_ageRow->hide();
   }else
   {
@@ -2122,11 +2129,13 @@ SimpleActivityCalcInput SimpleActivityCalc::createCalcInput() const
   }//if( !input.detector->isFixedGeometry() ) / else
   
   
-  const bool is_parent_gamma = trans && trans->parent && (trans->parent == nuc);
-  
-  // Set up age if specified
-  input.age = PeakDef::defaultDecayTime( nuc );
-  if( !is_parent_gamma && !PeakDef::ageFitNotAllowed(nuc) )
+  // Use the entered age only if the age can be set, and the selected line depends on it (see updateNuclideInfo)
+  const bool nuc_ageable = !PeakDef::ageSetNotAllowed( nuc );
+  const bool line_ages = nuc_ageable
+                         && (!trans || !trans->parent || AgeSensitivity::line_depends_on_age( nuc, trans->parent ));
+
+  input.age = nuc_ageable ? PeakDef::defaultDecayTime( nuc ) : AgeSensitivity::fixed_age( nuc );
+  if( line_ages )
   {
     try
     {

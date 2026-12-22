@@ -115,6 +115,10 @@ public:
   void updateDuringRenderForShowHideBackground();
   void updateDuringRenderForXRaysInRois();
 
+  /** Marks the nuclides whose age can't be determined from the lines in the current energy ranges
+   (the same test the solver uses to turn off fitting their age). */
+  void updateDuringRenderForAgeDeterminable();
+
   /** Returns true if any nuclide or element emits x-rays within any ROI energy range. */
   bool hasXraysInRois() const;
 

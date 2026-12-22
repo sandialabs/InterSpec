@@ -559,7 +559,7 @@ void DecayBatchCalcNuclide::handleActivityChange()
 void DecayBatchCalcNuclide::updateAgeEnabledState()
 {
   const SandiaDecay::Nuclide * const nuc = nuclide();
-  const bool ageable = (nuc && !PeakDef::ageFitNotAllowed(nuc));
+  const bool ageable = (nuc && !PeakDef::ageSetNotAllowed(nuc));
   // Keep the age label + input present (so rows stay aligned); just disable them when not applicable.
   m_ageContainer->setDisabled( !ageable );
   m_ageEdit->setEnabled( ageable );

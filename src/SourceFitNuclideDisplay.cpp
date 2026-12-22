@@ -54,6 +54,7 @@
 #include "InterSpec/DecayWindow.h"
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/DetectorPeakResponse.h"
+#include "InterSpec/NuclideAgeSensitivity.h"
 #include "InterSpec/PhysicalUnitsLocalized.h"
 #include "InterSpec/ShieldingSourceDisplay.h"   //for SourceFitModel
 #include "InterSpec/ShieldingSourceFitCalc.h"   //for ModelSourceType
@@ -352,7 +353,7 @@ public:
       m_actRefLabel->setToolTip( bdtxt.tooltip );
     }//if( bdtxt.show )
 
-    const bool ageable = !PeakDef::ageFitNotAllowed( m_nuc );
+    const bool ageable = !PeakDef::ageSetNotAllowed( m_nuc );
 
     // Age row
     if( ageable )
@@ -360,6 +361,7 @@ public:
       m_ageRow->show();
       const WModelIndex ageIdx = m_model->index( m_nuc, SourceFitModel::kAge );
       m_ageEdit->setText( Wt::asString( m_model->data(ageIdx) ) );
+      m_ageEdit->setToolTip( Wt::asString( m_model->data(ageIdx, ItemDataRole::ToolTip) ) );
       const bool ageEditable = m_model->flags(ageIdx).test( ItemFlag::Editable );
       m_ageEdit->setReadOnly( !ageEditable );
       m_ageEdit->toggleStyleClass( "NucFieldRo", !ageEditable );
@@ -370,6 +372,7 @@ public:
       {
         m_fitAgeCB->show();
         m_fitAgeCB->setChecked( cpp17::any_cast<bool>(fitAgeAny) );
+        m_fitAgeCB->setToolTip( Wt::asString( m_model->data(fitAgeIdx, ItemDataRole::ToolTip) ) );
       }else
       {
         m_fitAgeCB->hide();
@@ -568,8 +571,11 @@ protected:
   {
     if( m_disp->m_refreshing )
       return;
-    const bool ok = m_model->setData( m_model->index(m_nuc, SourceFitModel::kAge),
-                                      cpp17::any( m_ageEdit->text() ) );
+    // Unchanged text (which may be a lower limit, like "60+ y", that wont parse) changes nothing
+    const WModelIndex ageIdx = m_model->index( m_nuc, SourceFitModel::kAge );
+    if( m_ageEdit->text() == Wt::asString( m_model->data(ageIdx) ) )
+      return;
+    const bool ok = m_model->setData( ageIdx, cpp17::any( m_ageEdit->text() ) );
     if( !ok )
       refresh();
   }
@@ -908,10 +914,13 @@ SourceFitNuclideDisplay::activitySummaries() const
       s.backDecayActivity = bdtxt.ok ? bdtxt.value
                                      : WString::tr("sfn-act-tref-undetermined").toUTF8();
 
-    if( !PeakDef::ageFitNotAllowed( nuc ) )
+    if( !PeakDef::ageSetNotAllowed( nuc ) )
     {
       const double age = m_model->age( i );
-      if( age > 0.0 )
+      const std::optional<double> lower_limit = m_model->ageLowerLimit( i );
+      if( lower_limit )
+        s.age = AgeSensitivity::lower_limit_age_str( *lower_limit );
+      else if( age > 0.0 )
         s.age = PhysicalUnitsLocalized::printToBestTimeUnits( age, 2, PhysicalUnits::second );
     }//if( ageable )
 

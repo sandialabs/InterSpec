@@ -81,6 +81,11 @@ namespace ShieldSourcePullTrend
   struct TrendResult;
 }//namespace ShieldSourcePullTrend
 
+namespace AgeSensitivity
+{
+  struct AgeConstraint;
+}//namespace AgeSensitivity
+
 
 /** This namespace is structs that represent the data users input in the `ShieldingSelect` class, and the inputs of
  ShieldingSourceDisplay.h/.cpp
@@ -201,6 +206,11 @@ private:
     
     /** 1-sigma age uncertainty (only set when representing fit results). */
     std::optional<double> ageUncertainty;
+
+    /** Set (only for fit results) when the fitted age is only a lower limit: the peaks used can't
+     distinguish the fitted age from any older age, past about this age.  `age` stays the numeric
+     fitted value; display this as, e.g., "60+ y" (see `AgeSensitivity::lower_limit_age_str`). */
+    std::optional<double> ageLowerLimit;
     
 #if( INCLUDE_ANALYSIS_TEST_SUITE || PERFORM_DEVELOPER_CHECKS || BUILD_AS_UNIT_TEST_SUITE )
       boost::optional<double> truthActivity, truthActivityTolerance;
@@ -1160,6 +1170,37 @@ private:
                   const GammaInteractionCalc::ShieldingSourceChi2Fcn &chi2Fcn,
                   const ModelFitResults &results,
                   std::vector<std::string> &warnings );
+
+  /** The nuclide that defines the (possibly shared) age of `src`: `src.ageDefiningNuc` if set, else `src.nuclide`. */
+  const SandiaDecay::Nuclide *age_definer( const SourceFitDef &src );
+
+  /** How well the age shared by the sources whose age `definer` defines can be determined from the
+   peaks (those with `useForShieldingSourceFit()`) of those sources.
+
+   Peak weights are their squared significance (area / area uncertainty)^2; chain lines are attributed
+   to peaks as the fit does (within `cluster_sigma` peak sigmas, or by exact energy if <= 0).
+   Ages are considered from the plausible minimum age (or lower, for a young starting age), up to
+   `max_age` (no limit, if <= 0).
+   */
+  AgeSensitivity::AgeConstraint shared_age_constraint( const SandiaDecay::Nuclide *definer,
+                                                       const std::vector<SourceFitDef> &sources,
+                                                       const std::vector<const PeakDef *> &peaks,
+                                                       const double cluster_sigma,
+                                                       const double max_age );
+
+  /** Makes the ages and age fits requested in `sources` consistent with what can be set and fit:
+   - a nuclide whose age can't be set (`PeakDef::ageSetNotAllowed`) gets `AgeSensitivity::fixed_age`,
+     and no longer defines the age of other nuclides;
+   - a shared-age group whose defining nuclide's age can't be fit (`PeakDef::ageFitNotAllowed`), but
+     that has a member whose age can, gets that member as its age-defining nuclide;
+   - age fitting is turned off for a group with no nuclide whose age can be set, or whose peaks all
+     have the same age dependence (so age is degenerate with activity).
+   Returns an English note for each change, and a caution for each age fit the statistics of the
+   peaks are unlikely to support.
+   */
+  std::vector<std::string> sanitize_age_fits( std::vector<SourceFitDef> &sources,
+                                              const std::vector<const PeakDef *> &peaks,
+                                              const double cluster_sigma );
 
   /** The maximum time (in milliseconds) a model fit can take before the fit is
       aborted.  This generally will only ever be applicable to fits with

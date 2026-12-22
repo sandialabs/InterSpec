@@ -60,6 +60,7 @@
 #include "InterSpec/WarningWidget.h"
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/DecayDataBaseServer.h"
+#include "InterSpec/NuclideAgeSensitivity.h"
 #include "InterSpec/PhysicalUnitsLocalized.h"
 
 #include "InterSpec/PeakDists_imp.hpp"
@@ -130,27 +131,7 @@ namespace
       result->append_attribute( clone );
     }
   }//void clone_node_deep(...)
-  
-  
-  bool gives_off_gammas( const SandiaDecay::Nuclide *nuc )
-  {
-    if( !nuc )
-      return false;
-      
-    for( const SandiaDecay::Transition *t : nuc->decaysToChildren )
-    {
-      for( const SandiaDecay::RadParticle &p : t->products )
-      {
-        if( p.type == SandiaDecay::GammaParticle )
-          return true;
-      }
-        
-      if( gives_off_gammas( t->child ) )
-        return true;
-    }//for( size_t decN = 0; decN < decaysToChildren.size(); ++decN )
-      
-    return false;
-  }//bool gives_off_gammas( const SandiaDecay::Nuclide *nuc )
+
 }//namespace
 
 
@@ -4355,55 +4336,16 @@ bool PeakDef::causilyConnected( const PeakDef &lower_peak,
 
 bool PeakDef::ageFitNotAllowed( const SandiaDecay::Nuclide *nuc )
 {
-  if( !nuc || nuc->decaysToStableChildren() )
-    return true;
-  
-  //now check for cases like Cs137 where the isotope reaches prompt and
-  //  secular equilibrium very quickly (half life for these less than a day)
-  //  and these time spans are less than the parents half life
-  const double hl = nuc->halfLife;
-  const double prompt = nuc->promptEquilibriumHalfLife();
-  const double secular = nuc->secularEquilibriumHalfLife();
-  
-  //simpleFast: will catch cases like Cs137 where the element decays to
-  //  very short lived descendants
-  const bool simpleFast = ( (prompt > DBL_MIN)    //can obtain prompt equilibrium
-                           && (prompt < 0.01*hl) //prompt half life less than 1% parents half life
-                           && (secular < hl)     //can obtain secular equilibrium
-                           && (prompt < 86400.0*SandiaDecay::second) //half lives for both of these is less than a day (an arbitrary time period)
-                           && (secular < 86400.0*SandiaDecay::second) );
-  
-  if( simpleFast )
-    return true;
-  
-  
-  //catch cases like W187 who none of its descendants give off gammas
-  for( const SandiaDecay::Transition *t : nuc->decaysToChildren )
-    if( gives_off_gammas( t->child ) )
-      return false;
-  
-  //if( prompt && (decsendnats of promp nuclide dont give off gammas) )
-  //  return true;
-  //return false;
-  
-  return true;
-  /*
-   //Check for cases like W187, whose none of its prodigeny give off gammas
-   const vector<const SandiaDecay::Transition *> &decays = nuc->decaysToChildren;
-   
-   
-   for( size_t decN = 0; decN < decays.size(); ++decN )
-   {
-   const SandiaDecay::Transition *trans = decays[decN];
-   if( trans->child )
-   {
-   }
-   }//for( size_t decN = 0; decN < decays.size(); ++decN )
-   
-   
-   return false;
-   */
+  // Decided by whether the relative intensities of the nuclide's photon lines change meaningfully over
+  //  plausible ages; see AgeSensitivity::age_changes_spectrum for the criteria.  Cached, so cheap.
+  return !AgeSensitivity::age_changes_spectrum( nuc );
 }//bool ageFitNotAllowed( const SandiaDecay::Nuclide *nuc )
+
+
+bool PeakDef::ageSetNotAllowed( const SandiaDecay::Nuclide *nuc )
+{
+  return !AgeSensitivity::age_can_be_set( nuc );
+}//bool ageSetNotAllowed( const SandiaDecay::Nuclide *nuc )
 
 
 double PeakDef::defaultDecayTime( const SandiaDecay::Nuclide *nuclide, string *stranswer )

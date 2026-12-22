@@ -128,6 +128,7 @@
 #include "InterSpec/IsotopeSelectionAids.h"
 #include "InterSpec/D3SpectrumDisplayDiv.h"
 #include "InterSpec/GammaInteractionCalc.h"
+#include "InterSpec/NuclideAgeSensitivity.h"
 #include "InterSpec/PhysicalUnitsLocalized.h"
 #include "InterSpec/ShieldSourcePullTrend.h"
 #include "InterSpec/ShieldingSourceDiagram.h"
@@ -947,7 +948,8 @@ SourceFitModel::SourceFitModel( std::shared_ptr<PeakModel> peakModel,
     m_sortColumn( kIsotope ),
     m_peakModel( peakModel ),
     m_sameAgeForIsotopes( sameAgeIsotopes ),
-    m_det_type( DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic )
+    m_det_type( DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic ),
+    m_photopeak_cluster_sigma( 1.25 )
 {
   auto interspec = InterSpec::instance();
   if( !interspec )
@@ -1242,9 +1244,13 @@ bool SourceFitModel::fitAge( int nuc ) const
   if( nuc<0 || nuc>=static_cast<int>(m_nuclides.size()) )
     throw std::runtime_error( "SourceFitModel: called with invalid index" );
   
-  const auto &nucibj = m_nuclides[nuc];
-  
-  return ((numProgenyPeaks( nucibj.nuclide ) > 1 || nucibj.ageDefiningNuc) && nucibj.fitAge);
+  const ShieldingSourceFitCalc::SourceFitDef &iso = m_nuclides[nuc];
+  if( !iso.fitAge )
+    return false;
+
+  // A nuclide whose age is defined by another nuclide just follows the flag it was given
+  const bool own_age = (ShieldingSourceFitCalc::age_definer( iso ) == iso.nuclide);
+  return !own_age || ageFitPossible( nuc );
 }//bool fitAge( int nuc ) const
 
 #if( INCLUDE_ANALYSIS_TEST_SUITE )
@@ -1290,37 +1296,73 @@ const SandiaDecay::Nuclide *SourceFitModel::ageDefiningNuclide(
   return m_nuclides[nuc].nuclide;
 }//bool ageDefiningNuclide( int nuc ) const
 
-size_t SourceFitModel::numProgenyPeaks( const SandiaDecay::Nuclide *nuclide ) const
+AgeSensitivity::AgeConstraint SourceFitModel::ageConstraint( int row ) const
 {
-  if( !nuclide || !m_peakModel )
-    return 0;
-  
-  std::shared_ptr<const std::deque<PeakModel::PeakShrdPtr>> peaks = m_peakModel->peaks();
-  if( !peaks )
-    return 0;
-  
-  std::set<const SandiaDecay::Nuclide *> progeny;
-  for( const auto &peak : *peaks )
-  {
-    if( !peak || !peak->useForShieldingSourceFit() )
-      continue;
-    
-    if( peak->parentNuclide() != nuclide )
-      continue;
-    
-    const SandiaDecay::Transition * const trans = peak->nuclearTransition();
-    if( trans && trans->parent )
-      progeny.insert( trans->parent );
-    else
-      progeny.insert( nuclide );
-  }
-  
-  return progeny.size();
-}
+  if( (row < 0) || (row >= static_cast<int>(m_nuclides.size())) )
+    throw std::runtime_error( "SourceFitModel: called with invalid index" );
 
-bool SourceFitModel::ageIsFittable( const ShieldingSourceFitCalc::SourceFitDef &iso ) const
+  vector<const PeakDef *> peaks;
+  const std::shared_ptr<const std::deque<PeakModel::PeakShrdPtr>> all_peaks
+                                              = m_peakModel ? m_peakModel->peaks() : nullptr;
+  if( all_peaks )
+  {
+    for( const PeakModel::PeakShrdPtr &peak : *all_peaks )
+      peaks.push_back( peak.get() );
+  }
+
+  const SandiaDecay::Nuclide * const definer = ShieldingSourceFitCalc::age_definer( m_nuclides[row] );
+  return ShieldingSourceFitCalc::shared_age_constraint( definer, m_nuclides, peaks,
+                                                        m_photopeak_cluster_sigma, -1.0 );
+}//AgeSensitivity::AgeConstraint ageConstraint( int row ) const
+
+
+bool SourceFitModel::ageFitPossible( int row ) const
 {
-  return iso.nuclide ? !PeakDef::ageFitNotAllowed( iso.nuclide ) : false;
+  if( (row < 0) || (row >= static_cast<int>(m_nuclides.size())) )
+    throw std::runtime_error( "SourceFitModel: called with invalid index" );
+
+  const ShieldingSourceFitCalc::SourceFitDef &iso = m_nuclides[row];
+  if( !ageIsSettable(iso) || (ShieldingSourceFitCalc::age_definer(iso) != iso.nuclide) )
+    return false;
+
+  // Peaks too weak to determine the age well still allow fitting it (with a caution in the tooltip, and
+  //  after the fit); only peaks that can't determine it at all don't.
+  const AgeSensitivity::AgeConstraint constraint = ageConstraint( row );
+  return !constraint.no_sensitivity && !constraint.structurally_degenerate;
+}//bool ageFitPossible( int row ) const
+
+
+std::optional<double> SourceFitModel::ageLowerLimit( int row ) const
+{
+  if( (row < 0) || (row >= static_cast<int>(m_nuclides.size())) )
+    throw std::runtime_error( "SourceFitModel: called with invalid index" );
+
+  const int def_row = nuclideIndex( ShieldingSourceFitCalc::age_definer( m_nuclides[row] ) );
+  return (def_row >= 0) ? m_nuclides[def_row].ageLowerLimit : m_nuclides[row].ageLowerLimit;
+}//std::optional<double> ageLowerLimit( int row ) const
+
+
+void SourceFitModel::setPhotopeakClusterSigma( const double sigma )
+{
+  if( sigma == m_photopeak_cluster_sigma )
+    return;
+
+  m_photopeak_cluster_sigma = sigma;
+  emitAgeColumnsChanged();
+}//void setPhotopeakClusterSigma( const double sigma )
+
+
+void SourceFitModel::emitAgeColumnsChanged()
+{
+  static_assert( (kFitAge < kAge) && (kAge - kFitAge) <= 2, "Age columns expected to be adjacent" );
+  if( !m_nuclides.empty() )
+    dataChanged().emit( index(0, kFitAge), index(static_cast<int>(m_nuclides.size()) - 1, kAge) );
+}//void emitAgeColumnsChanged()
+
+
+bool SourceFitModel::ageIsSettable( const ShieldingSourceFitCalc::SourceFitDef &iso ) const
+{
+  return iso.nuclide ? !PeakDef::ageSetNotAllowed( iso.nuclide ) : false;
 }
 
 
@@ -1361,7 +1403,7 @@ void SourceFitModel::setSharedAgeNuclide( const SandiaDecay::Nuclide *dependantN
   if( row < 0 )
     return;
   
-  if( PeakDef::ageFitNotAllowed( dependantNuc ) )
+  if( PeakDef::ageSetNotAllowed( dependantNuc ) )
     definingNuc = nullptr;
   
   if( definingNuc )
@@ -1452,7 +1494,7 @@ void SourceFitModel::setUseSameAgeForIsotopes( bool useSame )
     for( size_t i = 0; i < nucs.size(); ++i )
     {
       const SandiaDecay::Nuclide *nuc = nucs[i];
-      if( PeakDef::ageFitNotAllowed( nuc ) )
+      if( PeakDef::ageSetNotAllowed( nuc ) )
       {
         setSharedAgeNuclide( nuc, nullptr ); // jic, I guess, but not really needed, probably
         continue;
@@ -1473,7 +1515,7 @@ void SourceFitModel::setUseSameAgeForIsotopes( bool useSame )
     for( size_t i = 0; i < nucs.size(); ++i )
     {
       const SandiaDecay::Nuclide *nuc = nucs[i];
-      if( PeakDef::ageFitNotAllowed( nuc ) )
+      if( PeakDef::ageSetNotAllowed( nuc ) )
         continue;
         
       if( numSharingAge < 2 )
@@ -1481,7 +1523,7 @@ void SourceFitModel::setUseSameAgeForIsotopes( bool useSame )
         setSharedAgeNuclide( nuc, nullptr );
       }else if( i == minIndex )
       {
-        WModelIndex ind = index( nuc, SourceFitModel::kAge );
+        WModelIndex ind = index( nuc, SourceFitModel::kFitAge );
         setData( ind, fitAgeWanted );
         ind = index( nuc, SourceFitModel::kAgeUncertainty );
         setData( ind, Wt::cpp17::any() );
@@ -1538,13 +1580,13 @@ void SourceFitModel::insertPeak( const PeakShrdPtr peak )
   if( m_previousResults.size() > 100 )
     m_previousResults.clear();
   
-  if( m_sameAgeForIsotopes && ageIsFittable(newIso) )
+  if( m_sameAgeForIsotopes && ageIsSettable(newIso) )
   {
     vector<size_t> thisElementIndexs;
     for( size_t i = 0; i < m_nuclides.size(); ++i )
     {
       const ShieldingSourceFitCalc::SourceFitDef &iso = m_nuclides[i];
-      if( ageIsFittable(iso) && (iso.nuclide->atomicNumber == newIso.nuclide->atomicNumber) )
+      if( ageIsSettable(iso) && (iso.nuclide->atomicNumber == newIso.nuclide->atomicNumber) )
       {
         thisElementIndexs.push_back( i );
         if( !iso.ageDefiningNuc )
@@ -1563,7 +1605,7 @@ void SourceFitModel::insertPeak( const PeakShrdPtr peak )
 //      else
 //        newIso.ageDefiningNuc = previso.nuclide;
     }//if( !newIso.ageDefiningNuc && !thisElementIndexs.empty() )
-  }//if( m_sameAgeForIsotopes && ageIsFittable(newIso) )
+  }//if( m_sameAgeForIsotopes && ageIsSettable(newIso) )
   
   
   
@@ -1602,6 +1644,9 @@ void SourceFitModel::peakModelRowsInsertedCallback( Wt::WModelIndex /*parent*/,
     if( peak && peak->parentNuclide() )
       insertPeak( peak );
    }//for( int row = firstRow; row <= lastRow; ++row )
+
+  // A peak added for a nuclide already in the model can change whether its age can be fit
+  emitAgeColumnsChanged();
 }//void peakModelRowsInsertedCallback(...)
 
 
@@ -1718,6 +1763,9 @@ void SourceFitModel::peakModelRowsRemovedCallback( Wt::WModelIndex /*index*/,
 //    m_nuclides.erase( m_nuclides.begin() + iindex );
 //    endRemoveRows();
 //  }//for( const int iindex : removeRows )
+
+  // Removing a peak can change whether the age of the remaining nuclides can be fit
+  emitAgeColumnsChanged();
 }//void peakModelRowsRemovedCallback( Wt::WModelIndex index, int firstRow, int lastRow )
 
 
@@ -1758,7 +1806,10 @@ void SourceFitModel::peakModelDataChangedCallback( Wt::WModelIndex topLeft,
         
         const bool beingUsed = (!!peak && peak->useForShieldingSourceFit());
         if( beingUsed )
+        {
           dataChanged().emit( WModelIndex(), WModelIndex() );
+          emitAgeColumnsChanged();  //peak significance can change whether age can be fit
+        }
       }catch(...)
       {
         cerr << "Unexpected exception" << endl;
@@ -1811,7 +1862,7 @@ void SourceFitModel::peakModelDataChangedCallback( Wt::WModelIndex topLeft,
       
       for( ShieldingSourceFitCalc::SourceFitDef &ifs : m_nuclides )
       {
-        if( ageIsFittable(ifs) && (ifs.nuclide->atomicNumber == nuc->atomicNumber) )
+        if( ageIsSettable(ifs) && (ifs.nuclide->atomicNumber == nuc->atomicNumber) )
         {
           if( ifs.age < minage )
           {
@@ -1826,7 +1877,7 @@ void SourceFitModel::peakModelDataChangedCallback( Wt::WModelIndex topLeft,
       {
         for( ShieldingSourceFitCalc::SourceFitDef &ifs : m_nuclides )
         {
-          if( ageIsFittable(ifs) && (ifs.nuclide->atomicNumber == nuc->atomicNumber) )
+          if( ageIsSettable(ifs) && (ifs.nuclide->atomicNumber == nuc->atomicNumber) )
             setSharedAgeNuclide( ifs.nuclide, defining );
         }//for( ShieldingSourceFitCalc::SourceFitDef &ifs : m_nuclides )
       }//if( removedADefining )
@@ -1834,7 +1885,7 @@ void SourceFitModel::peakModelDataChangedCallback( Wt::WModelIndex topLeft,
     
     for( const SandiaDecay::Nuclide *nuc : addednucs )
     {
-      if( PeakDef::ageFitNotAllowed( nuc ) )
+      if( PeakDef::ageSetNotAllowed( nuc ) )
         continue;
       
       const SandiaDecay::Nuclide *defining = NULL;
@@ -1842,7 +1893,7 @@ void SourceFitModel::peakModelDataChangedCallback( Wt::WModelIndex topLeft,
       
       for( ShieldingSourceFitCalc::SourceFitDef &ifs : m_nuclides )
       {
-        if( ageIsFittable(ifs)
+        if( ageIsSettable(ifs)
            && (ifs.age < minage)
            && (ifs.nuclide->atomicNumber == nuc->atomicNumber) )
         {
@@ -1856,7 +1907,7 @@ void SourceFitModel::peakModelDataChangedCallback( Wt::WModelIndex topLeft,
       
       for( ShieldingSourceFitCalc::SourceFitDef &ifs : m_nuclides )
       {
-        if( ageIsFittable(ifs) && (ifs.nuclide->atomicNumber == nuc->atomicNumber) )
+        if( ageIsSettable(ifs) && (ifs.nuclide->atomicNumber == nuc->atomicNumber) )
           setSharedAgeNuclide( ifs.nuclide, defining );
       }
     }//for( const SandiaDecay::Nuclide *nuc : addednucs )
@@ -1872,7 +1923,10 @@ void SourceFitModel::peakModelDataChangedCallback( Wt::WModelIndex topLeft,
         dataChanged().emit( index(0,0), index(rowCount()-1,columnCount()-1) );
       
     }catch(...){}
-  }//if( npreisotopes == m_nuclides.size() )
+  }else
+  {
+    emitAgeColumnsChanged();
+  }//if( npreisotopes == m_nuclides.size() ) / else
   
 }//void peakModelDataChangedCallback(...);
 
@@ -2014,7 +2068,7 @@ Wt::WFlags<Wt::ItemFlag> SourceFitModel::flags( const Wt::WModelIndex &index ) c
       break;
       
     case kAge:
-      if( !ageIsFittable(iso) && !iso.ageDefiningNuc )
+      if( !ageIsSettable(iso) && !iso.ageDefiningNuc )
         return WFlags<ItemFlag>();
       
       if( iso.ageDefiningNuc )
@@ -2022,7 +2076,7 @@ Wt::WFlags<Wt::ItemFlag> SourceFitModel::flags( const Wt::WModelIndex &index ) c
         for( const ShieldingSourceFitCalc::SourceFitDef &isodef : m_nuclides )
         {
           if( isodef.nuclide == iso.ageDefiningNuc )
-            return ageIsFittable(isodef) ? WFlags<ItemFlag>(Wt::ItemFlag::Editable) : WFlags<ItemFlag>();
+            return ageIsSettable(isodef) ? WFlags<ItemFlag>(Wt::ItemFlag::Editable) : WFlags<ItemFlag>();
         }
         return WFlags<ItemFlag>();
       }//if( iso.ageDefiningNuc )
@@ -2177,10 +2231,54 @@ Wt::cpp17::any SourceFitModel::data( const Wt::WModelIndex &index, Wt::ItemDataR
                       .arg( PhysicalUnitsLocalized::printToBestTimeUnits( isof.nuclide->halfLife, 2, PhysicalUnits::second ) );
       // TODO: should put in dominant photopeaks or other information here
       return Wt::cpp17::any( msg );
-    }else if( column == kAge )
+    }else if( (column == kAge) || (column == kFitAge) )
     {
-      if( !ageIsFittable(isof) )
+      if( !ageIsSettable(isof) )
         return Wt::cpp17::any( WString::tr("sfm-tt-aging-not-allowed") );
+
+      const SandiaDecay::Nuclide * const definer = ShieldingSourceFitCalc::age_definer( isof );
+      const int def_row = nuclideIndex( definer );
+      if( def_row < 0 )
+        return Wt::cpp17::any();
+      const ShieldingSourceFitCalc::SourceFitDef &def_iso = m_nuclides[def_row];
+
+      if( def_iso.ageLowerLimit )
+      {
+        const string limit = AgeSensitivity::lower_limit_age_str( *def_iso.ageLowerLimit, false );
+        return Wt::cpp17::any( WString::tr("sfm-tt-age-lower-limit")
+                                .arg( limit )
+                                .arg( PhysicalUnitsLocalized::printToBestTimeUnits( def_iso.age, 2 ) ) );
+      }//if( def_iso.ageLowerLimit )
+
+      if( def_row != row )
+        return Wt::cpp17::any( WString::tr("sfm-tt-age-shared").arg( definer->symbol ) );
+
+      // Why the option to fit age isn't shown, and when the spectrum stops changing with age
+      const AgeSensitivity::AgeConstraint constraint = ageConstraint( row );
+      bool group_fittable = false;
+      for( const ShieldingSourceFitCalc::SourceFitDef &iso : m_nuclides )
+        group_fittable |= ((ShieldingSourceFitCalc::age_definer( iso ) == definer)
+                           && !PeakDef::ageFitNotAllowed( iso.nuclide ));
+      WString msg;
+      if( !group_fittable )
+        msg = WString::tr("sfm-tt-age-not-fittable");
+      else if( constraint.no_sensitivity )
+        msg = WString::tr("sfm-tt-age-no-peaks");
+      else if( constraint.structurally_degenerate )
+        msg = WString::tr("sfm-tt-age-degenerate");
+      else if( !constraint.constrainable )
+        msg = WString::tr("sfm-tt-age-weak");
+
+      const std::optional<double> saturation = AgeSensitivity::saturation_age( isof.nuclide );
+      if( saturation )
+      {
+        const WString sat_msg = WString::tr("sfm-tt-age-saturation")
+                    .arg( PhysicalUnitsLocalized::printToBestTimeUnits( *saturation, 2 ) );
+        msg = msg.empty() ? sat_msg : WString("{1} {2}").arg( msg ).arg( sat_msg );
+      }
+
+      if( !msg.empty() )
+        return Wt::cpp17::any( msg );
     }//if / else to determine column
 
     return Wt::cpp17::any();
@@ -2249,6 +2347,7 @@ Wt::cpp17::any SourceFitModel::data( const Wt::WModelIndex &index, Wt::ItemDataR
 //        return Wt::cpp17::any();
       double age = 0.0, uncert = 0.0;
       const SandiaDecay::Nuclide *nuc = nullptr;
+      std::optional<double> lower_limit;
       if( isof.ageDefiningNuc && (isof.ageDefiningNuc != isof.nuclide) )
       {
         const int ind = nuclideIndex( isof.ageDefiningNuc );
@@ -2256,13 +2355,15 @@ Wt::cpp17::any SourceFitModel::data( const Wt::WModelIndex &index, Wt::ItemDataR
         {
           nuc = isof.ageDefiningNuc;
           age = m_nuclides[ind].age;
-          if( ageIsFittable(m_nuclides[ind]) && m_nuclides[ind].fitAge )
+          lower_limit = m_nuclides[ind].ageLowerLimit;
+          if( ageIsSettable(m_nuclides[ind]) && fitAge(ind) )
             uncert = m_nuclides[ind].ageUncertainty.value_or(-1.0);
         }else
         {
           nuc = isof.nuclide;
           age = isof.age;
-          if( ageIsFittable(isof) && isof.fitAge )
+          lower_limit = isof.ageLowerLimit;
+          if( ageIsSettable(isof) && fitAge(row) )
             uncert = isof.ageUncertainty.value_or(-1.0);
           cerr << "SourceFitModel::data: ran into error when retrieving"
                << " age for a nuclide with a defining age isotope that isnt in"
@@ -2272,12 +2373,17 @@ Wt::cpp17::any SourceFitModel::data( const Wt::WModelIndex &index, Wt::ItemDataR
       {
         nuc = isof.nuclide;
         age = isof.age;
-        if( ageIsFittable(isof) && isof.fitAge )
+        lower_limit = isof.ageLowerLimit;
+        if( ageIsSettable(isof) && fitAge(row) )
           uncert = isof.ageUncertainty.value_or(-1.0);
       }//if( isof.ageDefiningNuc && (isof.ageDefiningNuc!=isof.nuclide) )
       
-      if( !ageIsFittable(isof) )
+      if( !ageIsSettable(isof) )
         return Wt::cpp17::any( WString::tr("NA") );
+
+      // A fitted age that is only a lower limit is shown like "60+ y"; editing still gets the number
+      if( lower_limit && (role == Wt::ItemDataRole::Display) )
+        return Wt::cpp17::any( WString::fromUTF8( AgeSensitivity::lower_limit_age_str( *lower_limit ) ) );
       
       string ans = PhysicalUnitsLocalized::printToBestTimeUnits( age, (extra_precision ? 8 : 2) );
       if( uncert > 0.0 )
@@ -2290,17 +2396,8 @@ Wt::cpp17::any SourceFitModel::data( const Wt::WModelIndex &index, Wt::ItemDataR
     {
 //      if( isof.shieldingIsSource )
 //        return Wt::cpp17::any();
-      if( isof.ageDefiningNuc && (isof.ageDefiningNuc != isof.nuclide) )
-        return Wt::cpp17::any();
-      
-      // Make sure there is more than two peaks being fitted for this nuclide to enable fitting age
-      //  (I guess you could fix activity, and shielding, and select a progeny peak, and fit for
-      //   age based on that peak growing in, but this probably isnt realistically ever done, but if
-      //   you did want to do it, you could round-about calculate it)
-      if( (numProgenyPeaks(isof.nuclide) <= 1) && !isof.ageDefiningNuc )
-        return Wt::cpp17::any();
-      
-      if( !ageIsFittable(isof) )
+      // Only offer fitting the age if the peaks used can constrain it
+      if( !ageFitPossible( row ) )
         return Wt::cpp17::any();
       
       return Wt::cpp17::any( isof.fitAge );
@@ -2331,7 +2428,7 @@ Wt::cpp17::any SourceFitModel::data( const Wt::WModelIndex &index, Wt::ItemDataR
 
     case kAgeUncertainty:
     {
-      if( (!ageIsFittable(isof)) || !isof.ageUncertainty || (isof.ageUncertainty.value() <= 0.0) )
+      if( (!ageIsSettable(isof)) || !isof.ageUncertainty || (isof.ageUncertainty.value() <= 0.0) )
         return Wt::cpp17::any();
       const string ans = PhysicalUnitsLocalized::printToBestTimeUnits( isof.ageUncertainty.value(), (extra_precision ? 8 : 2) );
       return Wt::cpp17::any( WString(ans) );
@@ -2519,13 +2616,14 @@ bool SourceFitModel::setData( const Wt::WModelIndex &index, const Wt::cpp17::any
 
       case kAge:
       {
-        if( !ageIsFittable(iso) )
+        if( !ageIsSettable(iso) )
         {
           break;
         }else
         {
           const double hl = (iso.nuclide ? iso.nuclide->halfLife : -1.0);
           iso.age = PhysicalUnitsLocalized::stringToTimeDurationPossibleHalfLife( utf_str, hl );
+          iso.ageLowerLimit.reset();
 
           if( iso.ageUncertainty && (iso.ageUncertainty.value() > 0.0) )
           {
@@ -2564,7 +2662,7 @@ bool SourceFitModel::setData( const Wt::WModelIndex &index, const Wt::cpp17::any
       }//case kAge:
 
       case kFitAge:
-        if( !ageIsFittable(iso) )
+        if( !ageIsSettable(iso) )
         {
           if( iso.fitAge )
             iso.fitAge = false;
@@ -2575,7 +2673,9 @@ bool SourceFitModel::setData( const Wt::WModelIndex &index, const Wt::cpp17::any
           if(  boolean_val == iso.fitAge )  //dont change this if we dont have to
             return false;
           iso.fitAge = boolean_val;
-        }//if( !ageIsFittable ) / else
+          if( !iso.fitAge )
+            iso.ageLowerLimit.reset();
+        }//if( !ageIsSettable ) / else
       break;
 
       case kIsotopeMass:
@@ -2598,7 +2698,7 @@ bool SourceFitModel::setData( const Wt::WModelIndex &index, const Wt::cpp17::any
       case kAgeUncertainty:
       {
         iso.ageUncertainty.reset();
-        if( ageIsFittable(iso) && value.has_value() )
+        if( ageIsSettable(iso) && value.has_value() )
         {
           const double hl = (iso.nuclide ? iso.nuclide->halfLife : -1.0);
           const double parsed = PhysicalUnitsLocalized::stringToTimeDurationPossibleHalfLife( utf_str, hl );
@@ -5678,6 +5778,7 @@ void ShieldingSourceDisplay::clusterWidthChanged()
     m_clusterWidth->setValue( new_width );
 
   m_photopeak_cluster_sigma = new_width;
+  m_sourceModel->setPhotopeakClusterSigma( new_width );
 
   
   UndoRedoManager *undoRedo = UndoRedoManager::instance();
@@ -5689,6 +5790,7 @@ void ShieldingSourceDisplay::clusterWidthChanged()
       {
         display->m_photopeak_cluster_sigma = undo ? prev_width : new_width;
         display->m_clusterWidth->setValue( display->m_photopeak_cluster_sigma );
+        display->m_sourceModel->setPhotopeakClusterSigma( display->m_photopeak_cluster_sigma );
         display->updateChi2Chart();
       }
     };
@@ -9665,6 +9767,7 @@ void ShieldingSourceDisplay::deSerialize( const ShieldingSourceDisplayState &sta
   if( m_clusterWidth->label() )
     m_clusterWidth->label()->setDisabled( !m_multiIsoPerPeak->isChecked() );
   m_photopeak_cluster_sigma = options.photopeak_cluster_sigma;
+  m_sourceModel->setPhotopeakClusterSigma( m_photopeak_cluster_sigma );
   m_attenForAir->setChecked( options.attenuate_for_air );
   m_backgroundPeakSub->setChecked( options.background_peak_subtract );
   m_sameIsotopesAge->setChecked( options.same_age_isotopes );
@@ -11735,7 +11838,7 @@ void ShieldingSourceDisplay::updateGuiWithModelFitResults( std::shared_ptr<Shiel
   {
     string warn;
     for( const string &s : shown_msgs )
-      warn += (warn.empty() ? string() : string("<br />")) + s;
+      warn += (warn.empty() ? string() : string("<br />")) + Wt::Utils::htmlEncode(s);  //(ex. "Geom & MC")
     warn += "<br />" + WString::tr("ssd-using-fit-anyway").toUTF8();
     setFitMessage( WString::fromUTF8(warn), FitMsgType::Warning );
   }else
