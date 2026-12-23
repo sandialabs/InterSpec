@@ -1,14 +1,14 @@
 # requires: peakFileIo
 # A ROI on the "Global Cont." (type 11, External), whose continuum is a spectrum instead of coefficients.
 #  Writing one to N42 used to throw, so the file could not be exported at all.
-{"method":"loadFile","params":{"path":"@REPO@/target/InterSpec_light/tests/data/pinned_continua.n42","name":"pinned.n42","type":"FOREGROUND"},"expectPeakCount":4}
-{"method":"setContinuumType","params":{"energy":122.0,"type":11},"expectPeakCount":4}
-{"method":"setContinuumType","params":{"energy":352.0,"type":11},"save":"global","expectPeakCount":4}
+{"method":"loadFile","params":{"path":"@REPO@/target/InterSpec_light/tests/data/pinned_continua.n42","name":"pinned.n42","type":"FOREGROUND"},"expectPeakCount":7}
+{"method":"setContinuumType","params":{"energy":122.0,"type":11},"expectPeakCount":7}
+{"method":"setContinuumType","params":{"energy":352.0,"type":11},"save":"global","expectPeakCount":7}
 {"method":"exportFile","params":{"format":"N42-2012","path":"ec_global.n42"}}
 {"method":"loadFile","params":{"path":"ec_global.n42","name":"ec_global.n42","type":"FOREGROUND"},"expectPeaks":"global","match":"exact"}
 # The continuum spectrum was read back too: refitting on it gives the same peaks
 {"method":"refitRoi","params":{"energy":122.0}}
-{"method":"refitRoi","params":{"energy":352.0},"expectPeakValues":[{"mean":121.99,"fwhm":1.7587,"area":21648.7},{"mean":242.3,"fwhm":1.98,"area":16000},{"mean":351.998,"fwhm":2.0266,"area":20219.7},{"mean":452.3,"fwhm":2.42,"area":16000}]}
+{"method":"refitRoi","params":{"energy":352.0},"expectPeakValues":[{"mean":121.99,"fwhm":1.7587,"area":21648.7},{"mean":242.3,"fwhm":1.98,"area":16000},{"mean":351.998,"fwhm":2.0266,"area":20219.7},{"mean":452.3,"fwhm":2.42,"area":16000},{"mean":552.3,"fwhm":2.64,"area":16000},{"mean":652.3,"fwhm":2.86,"area":16000},{"mean":752.3,"fwhm":3.08,"area":16000}]}
 # With deviation pairs, which the continuum's spectrum must keep (here 1 to 29 keV); without them, the refit after
 #  loading gives a 4% larger area
 {"method":"loadFile","params":{"path":"@REPO@/target/testing/test_data/PeakFitLM/Ba133_Unshielded.n42","name":"nai.n42","type":"FOREGROUND"}}
