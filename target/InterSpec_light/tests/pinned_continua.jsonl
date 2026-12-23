@@ -1,9 +1,9 @@
 # requires: peakFileIo
-# Peaks on continua whose coefficients are all pinned (InterSpec's Peak Editor can do this, and saves it
-#  in N42 files), stored about a reference energy outside the ROI.  The fit moves the reference energy
-#  into the ROI, so must translate the coefficients with it; it once did not, which put the continuum
-#  at the wrong height, and so gave wrong peak areas (with no error).
-{"method":"loadFile","params":{"path":"@REPO@/target/InterSpec_light/tests/data/pinned_continua.n42","name":"pinned.n42","type":"FOREGROUND"},"expectPeakCount":4}
+# Peaks on continua with pinned coefficients (InterSpec's Peak Editor can pin them, and saves that in N42
+#  files), most of them stored about a reference energy outside the ROI.  What is pinned must stay the same
+#  continuum when the reference energy moves, the continuum type is changed, or the energy calibration is;
+#  when it did not, peak areas were wrong with no error.  All peaks have 20000 counts.
+{"method":"loadFile","params":{"path":"@REPO@/target/InterSpec_light/tests/data/pinned_continua.n42","name":"pinned.n42","type":"FOREGROUND"},"expectPeakCount":7}
 # Linear, about the ROI's lower edge (as fits leave it), which is then dragged up past it
 {"method":"roiDrag","params":{"newLower":117.0,"newUpper":134.0,"origLower":110.0,"px":100,"isFinal":true}}
 {"method":"refitRoi","params":{"energy":122.0}}
@@ -11,5 +11,14 @@
 {"method":"refitRoi","params":{"energy":242.0}}
 {"method":"refitRoi","params":{"energy":352.0}}
 {"method":"refitRoi","params":{"energy":452.0}}
-# The values the spectrum was made with
-{"method":"getState","params":{},"expectPeakValues":[{"mean":122.0,"fwhm":1.6,"area":20000},{"mean":242.0,"fwhm":1.8,"area":20000},{"mean":352.0,"fwhm":2.0,"area":20000},{"mean":452.0,"fwhm":2.2,"area":20000}]}
+# Linear about 0 keV, with only the constant pinned; the slope it is stored with is not the true one
+{"method":"refitRoi","params":{"energy":552.0}}
+# Linear about 0 keV, changed to a FlatStepCDF (which has no slope), as the spectrum was made with
+{"method":"setContinuumType","params":{"energy":652.0,"type":8}}
+# Linear, pinned below the spectrum's continuum, so the peak's area is too large
+{"method":"refitRoi","params":{"energy":752.0}}
+{"method":"getState","params":{},"expectPeakValues":[{"mean":122.0,"fwhm":1.6,"area":20000},{"mean":242.0,"fwhm":1.8,"area":20000},{"mean":352.0,"fwhm":2.0,"area":20000},{"mean":452.0,"fwhm":2.2,"area":20000},{"mean":552.0,"fwhm":2.4,"area":20000},{"mean":652.0,"fwhm":2.6,"area":20000},{"mean":752.0,"fwhm":2.8588,"area":20370}]}
+# ... and still is after a change in energy calibration: the continuum is still pinned
+{"method":"setEnergyCal","params":{"type":"Polynomial","coefs":[1.0,0.501]}}
+{"method":"refitRoi","params":{"energy":754.0}}
+{"method":"getState","params":{},"expectPeakValues":[{"mean":123.244,"fwhm":1.6032,"area":20000},{"mean":243.484,"fwhm":1.8036,"area":20000},{"mean":353.704,"fwhm":2.004,"area":20000},{"mean":453.904,"fwhm":2.2044,"area":20000},{"mean":554.104,"fwhm":2.4048,"area":20000},{"mean":654.304,"fwhm":2.6052,"area":20000},{"mean":754.504,"fwhm":2.8645,"area":20370}]}

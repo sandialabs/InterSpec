@@ -2262,7 +2262,7 @@ offset_integral(const ContType& cont,
 
           case PeakContinuum::OffsetType::BiLinearStep:
           {
-            assert( pars.size() == 4 );
+            assert( pars.size() >= 4 );  // (the fits' continuum always has room for five)
             const T left_poly = pars[0]*(x1_rel - x0_rel) + 0.5*pars[1]*(x1_rel*x1_rel - x0_rel*x0_rel);
             const T right_poly = pars[2]*(x1_rel - x0_rel) + 0.5*pars[3]*(x1_rel*x1_rel - x0_rel*x0_rel);
             // Intentional ReLU clamp (continuum counts >= 0); same gradient-kink note as above.

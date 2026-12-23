@@ -184,6 +184,31 @@ struct RoiInfo
 };//struct RoiInfo
 
 
+/** Whether the continuum can be put about another reference energy without changing what is pinned.
+
+ `PeakContinuum::translate_offset_polynomial(...)` adds, to each coefficient, a multiple of the higher-order
+ ones of the same polynomial (or step).  If one of those is being fit, a pinned lower-order coefficient would
+ end up held to a value that depends on what the fit happened to start from.
+ */
+bool pins_allow_moving_reference( const PeakContinuum &cont )
+{
+  const size_t num_leading = PeakContinuum::num_leading_polynomial_pars( cont.type() );
+  const vector<bool> fit_for = cont.fitForParameter();
+
+  for( size_t i = 0; i < fit_for.size(); ++i )
+  {
+    const size_t end = (i < num_leading) ? (std::min)( num_leading, fit_for.size() ) : fit_for.size();
+    for( size_t j = i + 1; !fit_for[i] && (j < end); ++j )
+    {
+      if( fit_for[j] )
+        return false;
+    }
+  }//for( loop over coefficients )
+
+  return true;
+}//bool pins_allow_moving_reference( const PeakContinuum & )
+
+
 /** Natural scale of the k-th peak-CDF step coefficient, in keV^-(1+k).
 
  `cdf_step_scale` is the scale of the constant term, which is in keV^-1.  Coefficient k multiplies
@@ -404,8 +429,9 @@ struct PeakFitDiffCostFunction
       roi.offset_type = cont->type();
 
       const double prev_ref = cont->referenceEnergy();
-      roi.ref_energy = ((prev_ref >= roi.lower_energy) && (prev_ref <= roi.upper_energy))
-                       ? prev_ref : roi.lower_energy;
+      const bool ref_in_roi = ((prev_ref >= roi.lower_energy) && (prev_ref <= roi.upper_energy));
+      const bool keep_ref = ref_in_roi || (std::isfinite(prev_ref) && !pins_allow_moving_reference( *cont ));
+      roi.ref_energy = keep_ref ? prev_ref : roi.lower_energy;
 
       // Use LLS for continuum if all continuum params are being fit (or NoOffset/External)
       if( (roi.offset_type == PeakContinuum::OffsetType::NoOffset)
@@ -1934,7 +1960,14 @@ struct PeakFitDiffCostFunction
         if( !par_fit_for[num_poly + k] )
           continue;   // a pinned parameter is constant; bounding it would only risk infeasibility
 
-        const double limit = sm_cdf_step_bound * cdf_step_par_scale( roi, k );
+        double limit = sm_cdf_step_bound * cdf_step_par_scale( roi, k );
+        // The first is the step at the reference energy; if that had to stay outside of the ROI, leave room
+        //  for what the step's slope adds on the way there.
+        if( (k == 0) && (PeakContinuum::num_cdf_step_pars( roi.offset_type ) > 1) && (range > 0.0) )
+        {
+          const double outside = (std::max)( roi.lower_energy - roi.ref_energy, roi.ref_energy - roi.upper_energy );
+          limit *= 1.0 + (std::max)( 0.0, outside ) / range;
+        }
         pars[index] = std::max( -limit, std::min( limit, pars[index] ) );
         lower_bounds[index] = -limit;
         upper_bounds[index] = limit;

@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <RadInstrumentData xmlns="http://physics.nist.gov/N42/2011/N42" xmlns:DHS="https://github.com/sandialabs/InterSpec">
 	<RadInstrumentDataCreatorName>InterSpec Lite test data</RadInstrumentDataCreatorName>
-	<Remark>Made-up spectrum, without statistical noise: 20000 count peaks at 122, 242, 352, and 452 keV (FWHM 1.6, 1.8, 2.0, and 2.2 keV) on the continua given with them, whose coefficients are all pinned.  The peaks are stored off of these values, to be fit.</Remark>
+	<Remark>Made-up spectrum, without statistical noise: 20000 count peaks at 122, 242, 352, 452, 552, 652, and 752 keV (FWHM 1.6, 1.8, 2.0, 2.2, 2.4, 2.6, and 2.8 keV), stored off of these values, to be fit.  The first four are on the continua given with them, all pinned.  The continuum of the others is, about the ROI's lower edge: 500 - 8*dE, with only the constant pinned; a FlatStepCDF of 500 and -0.01, given as a pinned Linear that is right at the lower edge; and 300 - 5*dE, but pinned at 250 - 5*dE.</Remark>
 	<RadInstrumentInformation id="InstInfo1">
 		<RadInstrumentManufacturerName>unknown</RadInstrumentManufacturerName>
 		<RadInstrumentModelName>unknown</RadInstrumentModelName>
@@ -81,6 +81,42 @@
 108.694551 108.532932 108.528084 108.546744 108.576629 108.616081 108.664128 108.719831 108.782253 108.850456 108.923503 109.000456 109.080378 109.162331 109.245378 109.328581
 109.411003 109.491706 100 100 100 100 100 100 100 100 100 100 100 100 100 100
 100 100 100 100 100 100 100 100 100 100 100 100 100 100 100 100
+100 100 100 100 100 100 100 100 100 100 100 100 100 100 100 100
+100 100 100 100 100 100 100 100 100 100 100 100 100 100 100 100
+100 100 100 100 100 100 100 100 100 100 100 100 100 100 100 100
+100 100 100 100 100 100 100 100 100 100 100 100 100 100 100 100
+100 100 100 100 100 100 100 100 100 100 100 100 100 100 100 100
+100 100 100 100 100 100 100 100 100 100 100 100 100 100 100 100
+100 100 100 100 100 100 100 100 100 100 100 100 100 100 100 100
+100 100 100 100 100 100 100 251 249 247 245 243 241 239 237 235
+233 231 229.000002 227.000038 225.00064 223.008621 221.091575 219.767503 222.076594 241.504783 322.245182 566.522516 1122.6327 2061.21425 3177.11781 3965.81777
+3963.81777 3171.11781 2051.21425 1108.6327 548.522516 300.245182 215.504783 192.076594 185.767503 183.091575 181.008621 179.00064 177.000038 175.000002 173 171
+169 167 165 163 161 159 157 155 153 151 100 100 100 100 100 100
+100 100 100 100 100 100 100 100 100 100 100 100 100 100 100 100
+100 100 100 100 100 100 100 100 100 100 100 100 100 100 100 100
+100 100 100 100 100 100 100 100 100 100 100 100 100 100 100 100
+100 100 100 100 100 100 100 100 100 100 100 100 100 100 100 100
+100 100 100 100 100 100 100 100 100 100 100 100 100 100 100 100
+100 100 100 100 100 100 100 100 100 100 100 100 100 100 100 100
+100 100 100 100 100 100 100 100 100 100 100 100 100 100 100 100
+100 100 100 100 100 100 100 100 100 100 100 100 100 100 100 100
+100 100 100 100 100 100 100 100 100 100 100 100 100 100 100 250
+250 250 250 250 250 250 250 250 250 250.000002 250.000037 250.00051 250.005747 250.052925 250.39816 252.447018
+262.286801 300.407424 418.977096 712.861161 1285.99349 2144.56974 3080.22719 3702.16607 3684.69891 3031.01476 2071.53893 1198.2119 617.543046 320.484317 200.81294 162.377605
+152.463884 150.400752 150.053254 150.005781 150.000513 150.000037 150.000002 150 150 150 150 150 150 150 150 150
+150 150 100 100 100 100 100 100 100 100 100 100 100 100 100 100
+100 100 100 100 100 100 100 100 100 100 100 100 100 100 100 100
+100 100 100 100 100 100 100 100 100 100 100 100 100 100 100 100
+100 100 100 100 100 100 100 100 100 100 100 100 100 100 100 100
+100 100 100 100 100 100 100 100 100 100 100 100 100 100 100 100
+100 100 100 100 100 100 100 100 100 100 100 100 100 100 100 100
+100 100 100 100 100 100 100 100 100 100 100 100 100 100 100 100
+100 100 100 100 100 100 100 100 100 100 100 100 100 100 100 100
+100 100 100 100 100 100 100 100 100 100 100 100 100 100 100 100
+100 100 100 100 100 100 100 150.625 149.375 148.125 146.875 145.625 144.375 143.125 141.875 140.625
+139.375003 138.125036 136.87542 135.629052 134.407852 133.348678 133.153939 136.766378 154.143398 212.026539 365.603041 696.2063 1269.9633 2055.3153 2859.61191 3379.44885
+3378.19885 2855.86191 2049.0653 1261.2133 684.9563 351.853041 195.776539 135.393398 115.516378 109.403939 107.098678 105.657852 104.379052 103.12542 101.875036 100.625003
+99.3750002 98.125 96.875 95.625 94.375 93.125 91.875 90.625 89.375 88.125 100 100 100 100 100 100
 100 100 100 100 100 100 100 100 100 100 100 100 100 100 100 100
 100 100 100 100 100 100 100 100 100 100 100 100 100 100 100 100
 100 100 100 100 100 100 100 100 100 100 100 100 100 100 100 100
@@ -171,9 +207,66 @@
 				<Amplitude fit="true">1.60000000e+04 1.50000000e+02</Amplitude>
 				<Chi2 fit="false">1.00000000e+00 -1.00000000e+00</Chi2>
 			</Peak>
+			<PeakContinuum version="0" id="5">
+				<Type>Linear</Type>
+				<LowerEnergy>5.40000000e+02</LowerEnergy>
+				<UpperEnergy>5.64000000e+02</UpperEnergy>
+				<ReferenceEnergy>0.00000000e+00</ReferenceEnergy>
+				<Coefficients>
+					<Values>4.82000000e+03 -7.00000000e+00</Values>
+					<Uncertainties>0.00000000e+00 0.00000000e+00</Uncertainties>
+					<Fittable>0 1</Fittable>
+				</Coefficients>
+			</PeakContinuum>
+			<Peak version="0.2" continuumID="5" forCalibration="true" useForEnergyCalibration="true" source="false" useForManualRelEff="true" id="5">
+				<Type>GaussianDefined</Type>
+				<Skew>NoSkew</Skew>
+				<Centroid fit="true">5.52300000e+02 1.00000000e-02</Centroid>
+				<Width fit="true">1.12110478e+00 1.00000000e-02</Width>
+				<Amplitude fit="true">1.60000000e+04 1.50000000e+02</Amplitude>
+				<Chi2 fit="false">1.00000000e+00 -1.00000000e+00</Chi2>
+			</Peak>
+			<PeakContinuum version="0" id="6">
+				<Type>Linear</Type>
+				<LowerEnergy>6.40000000e+02</LowerEnergy>
+				<UpperEnergy>6.64000000e+02</UpperEnergy>
+				<ReferenceEnergy>0.00000000e+00</ReferenceEnergy>
+				<Coefficients>
+					<Values>3.70000000e+03 -5.00000000e+00</Values>
+					<Uncertainties>0.00000000e+00 0.00000000e+00</Uncertainties>
+					<Fittable>0 0</Fittable>
+				</Coefficients>
+			</PeakContinuum>
+			<Peak version="0.2" continuumID="6" forCalibration="true" useForEnergyCalibration="true" source="false" useForManualRelEff="true" id="6">
+				<Type>GaussianDefined</Type>
+				<Skew>NoSkew</Skew>
+				<Centroid fit="true">6.52300000e+02 1.00000000e-02</Centroid>
+				<Width fit="true">1.21453017e+00 1.00000000e-02</Width>
+				<Amplitude fit="true">1.60000000e+04 1.50000000e+02</Amplitude>
+				<Chi2 fit="false">1.00000000e+00 -1.00000000e+00</Chi2>
+			</Peak>
+			<PeakContinuum version="0" id="7">
+				<Type>Linear</Type>
+				<LowerEnergy>7.40000000e+02</LowerEnergy>
+				<UpperEnergy>7.64000000e+02</UpperEnergy>
+				<ReferenceEnergy>7.40000000e+02</ReferenceEnergy>
+				<Coefficients>
+					<Values>2.50000000e+02 -5.00000000e+00</Values>
+					<Uncertainties>0.00000000e+00 0.00000000e+00</Uncertainties>
+					<Fittable>0 0</Fittable>
+				</Coefficients>
+			</PeakContinuum>
+			<Peak version="0.2" continuumID="7" forCalibration="true" useForEnergyCalibration="true" source="false" useForManualRelEff="true" id="7">
+				<Type>GaussianDefined</Type>
+				<Skew>NoSkew</Skew>
+				<Centroid fit="true">7.52300000e+02 1.00000000e-02</Centroid>
+				<Width fit="true">1.30795557e+00 1.00000000e-02</Width>
+				<Amplitude fit="true">1.60000000e+04 1.50000000e+02</Amplitude>
+				<Chi2 fit="false">1.00000000e+00 -1.00000000e+00</Chi2>
+			</Peak>
 			<PeakSet source="UserPeaks">
 				<SampleNumbers>1</SampleNumbers>
-				<PeakIds>1 2 3 4</PeakIds>
+				<PeakIds>1 2 3 4 5 6 7</PeakIds>
 			</PeakSet>
 		</Peaks>
 	</DHS:InterSpec>

@@ -246,6 +246,7 @@ EnergyCalCeresFitResult fit_energy_cal_ceres( const std::vector<RecalPeakInfo> &
  This translation keeps peak features (mean, ROI start and end, FWHM, continuum) at the same channel
  numbers, but their energies will correspondingly change.  This is useful for energy calibration
  changes.  Note that this function accounts for peaks that share a continuum.
+ Which peak and continuum parameters are fit for is kept.
  
  Will throw exception on error (an invalid calibration, less than 5 channels, etc), and on success
  will return a deque of peaks in the same (energy) order as the input, and with same number of

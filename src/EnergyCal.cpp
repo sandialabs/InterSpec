@@ -1078,8 +1078,20 @@ EnergyCal::translatePeaksForCalibrationChange( const std::deque<std::shared_ptr<
     if( oldcont->isPolynomial() )
     {
       const double oldref = oldcont->referenceEnergy();
-      const float oldrefbin = old_cal->channel_for_energy( oldref );
-      const float newref = new_cal->energy_for_channel( oldrefbin );
+      double newref = 0.0;
+      if( oldcont->energyRangeDefined()
+         && ((oldref < oldcont->lowerEnergy()) || (oldref > oldcont->upperEnergy())) )
+      {
+        // The change in calibration at the reference energy may not be the one at the ROI, and the
+        //  calibration may not even reach it, so move it with the ROI.
+        newref = newcont->lowerEnergy() + strech*(oldref - oldcont->lowerEnergy());
+      }else
+      {
+        const float oldrefbin = old_cal->channel_for_energy( oldref );
+        newref = static_cast<float>( new_cal->energy_for_channel( oldrefbin ) );
+        if( oldcont->energyRangeDefined() )  //dont let rounding put it outside of the ROI
+          newref = std::min( std::max( newref, newcont->lowerEnergy() ), newcont->upperEnergy() );
+      }
         
       if( !oldcont->energyRangeDefined() )
         strech = static_cast<float>( newref / oldref );
@@ -1097,13 +1109,21 @@ EnergyCal::translatePeaksForCalibrationChange( const std::deque<std::shared_ptr<
       vector<double> vars = oldcont->parameters();
       vector<double> uncerts = oldcont->uncertainties();
 
+      // Each coefficient gives counts per keV, multiplied by a power of energy: its index, in the
+      //  polynomial or step it is part of.
+      const size_t num_leading = PeakContinuum::num_leading_polynomial_pars( oldcont->type() );
       for( size_t i = 0; i < vars.size(); ++i )
       {
-        vars[i] = vars[i] / std::pow( strech, static_cast<float>(i+1.0f) );
-        uncerts[i] = uncerts[i] / std::pow( strech, static_cast<float>(i+1.0f) );
+        const size_t energy_power = (i < num_leading) ? i : (i - num_leading);
+        vars[i] = vars[i] / std::pow( strech, static_cast<float>(energy_power + 1.0f) );
+        uncerts[i] = uncerts[i] / std::pow( strech, static_cast<float>(energy_power + 1.0f) );
       }//for( size_t i = 0; i < contvars.size(); ++i )
         
       newcont->setParameters( newref, vars, uncerts );
+
+      const vector<bool> fit_for = oldcont->fitForParameter();
+      for( size_t i = 0; i < fit_for.size(); ++i )
+        newcont->setPolynomialCoefFitFor( i, fit_for[i] );
     }else if( oldcont->externalContinuum() )
     {
       if( !data_continuum )
