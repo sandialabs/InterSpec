@@ -437,9 +437,8 @@ struct PeakContinuum
    */
   static constexpr int sm_xmlSerializationVersion = 3;
 
-  //toXml: XXX = does not support serializing of m_externalContinuum is pretty 
-  //  bad currently!  Currently serializes a new continuum for each peak, even
-  //  if they should be shared across peaks
+  //toXml: note that an external continuum's spectrum is written with each ROI that
+  //  uses it, even if the ROIs share it (they will not once read back in)
   void toXml( rapidxml::xml_node<char> *parent, const int contId ) const;
 
   /** Deserializes the continuum.

@@ -39,6 +39,7 @@
 #include <boost/test/included/unit_test.hpp>
 
 #include "rapidxml/rapidxml.hpp"
+#include "rapidxml/rapidxml_print.hpp"
 
 #include "SpecUtils/SpecFile.h"
 #include "SpecUtils/Filesystem.h"
@@ -49,6 +50,7 @@
 #include "InterSpec/PeakDef.h"
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/InterSpec.h"
+#include "InterSpec/InterSpecUser.h"
 #include "InterSpec/DecayDataBaseServer.h"
 
 #if( USE_LLM_INTERFACE )
@@ -1004,3 +1006,179 @@ BOOST_AUTO_TEST_CASE( RekeySampleKeyedInfoForSum )
   BOOST_CHECK_EQUAL( tool_doc_tag( meas->toolState( type, {3} ) ), "summed" );
   BOOST_CHECK( meas->displayedSampleNumbers() == set<int>( {3} ) );
 }//BOOST_AUTO_TEST_CASE( RekeySampleKeyedInfoForSum )
+
+
+namespace
+{
+const size_t sm_num_external_channels = 1024;
+
+shared_ptr<SpecUtils::EnergyCalibration> make_external_cal( const vector<pair<float,float>> &dev_pairs )
+{
+  auto cal = make_shared<SpecUtils::EnergyCalibration>();
+  cal->set_polynomial( sm_num_external_channels, {-3.1234567f, 2.9345678f, 1.2345678E-5f}, dev_pairs );
+  return cal;
+}//make_external_cal(...)
+
+
+/** A falling spectrum to use as the "Global Cont." (i.e., `External`) continuum of ROIs, with the things
+ SpecUtils writes before, and in, its 2006 N42 <Spectrum> element.
+ */
+shared_ptr<SpecUtils::Measurement> make_external_continuum( const shared_ptr<const SpecUtils::EnergyCalibration> &cal )
+{
+  const size_t nchannel = sm_num_external_channels;
+  auto counts = make_shared<vector<float>>( nchannel, 0.0f );
+  for( size_t i = 10; i < nchannel; ++i )  //the leading zeros check the zero-compression
+    (*counts)[i] = static_cast<float>( 5000.0 * std::exp( -0.004 * i ) );
+
+  auto m = make_shared<SpecUtils::Measurement>();
+  m->set_gamma_counts( counts, 295.25f, 300.5f );
+  m->set_neutron_counts( {12.0f}, 300.5f );
+  m->set_energy_calibration( cal );
+  m->set_title( "Continuum <of> \"A & B\"" );
+  return m;
+}//make_external_continuum()
+
+
+/** Two ROIs that share an external continuum (the second with two peaks), and one with a linear continuum. */
+deque<shared_ptr<const PeakDef>> make_external_continuum_peaks( const shared_ptr<const SpecUtils::Measurement> &external )
+{
+  deque<shared_ptr<const PeakDef>> peaks = make_peaks( 300.0, 500.0 );
+
+  const auto add_roi = [&peaks,&external]( const double lower, const double upper, const vector<double> &means ){
+    auto cont = make_shared<PeakContinuum>();
+    cont->setType( PeakContinuum::OffsetType::External );
+    cont->setExternalContinuum( external );
+    cont->setRange( lower, upper );
+    for( const double mean : means )
+    {
+      auto peak = make_shared<PeakDef>( mean, 8.0, 1000.0*(1 + peaks.size()) );
+      peak->setContinuum( cont );
+      peaks.push_back( peak );
+    }
+  };//add_roi lambda
+
+  add_roi( 620.0, 700.0, {661.7} );
+  add_roi( 1120.0, 1390.0, {1173.2, 1332.5} );
+
+  return peaks;
+}//make_external_continuum_peaks(...)
+
+
+void check_same_continuum_area( const PeakContinuum &orig, const PeakContinuum &reloaded )
+{
+  const double lower = orig.lowerEnergy(), upper = orig.upperEnergy();
+  const double area = orig.offset_integral( lower, upper, nullptr, nullptr, 0 );
+  BOOST_CHECK_GT( area, 100.0 );
+  BOOST_CHECK_CLOSE( area, reloaded.offset_integral( lower, upper, nullptr, nullptr, 0 ), 0.001 );
+}//check_same_continuum_area(...)
+}//namespace
+
+
+/* `PeakContinuum::toXml` used to throw for a continuum with an external spectrum, as it expected a
+ <Measurement> element around the <Spectrum> that `Measurement::write_2006_N42_xml` doesnt write.
+ */
+BOOST_AUTO_TEST_CASE( ExternalContinuumXml )
+{
+  set_data_dir();
+
+  // The 2006 N42 calibration SpecUtils writes doesnt have deviation pairs, or the energies of a calibration
+  //  that is by channel energies; losing them puts the continuum at the wrong energies.
+  const shared_ptr<SpecUtils::EnergyCalibration> dev_pair_cal
+                                     = make_external_cal( {{0.0f,0.0f}, {661.0f,-15.0f}, {1460.0f,-30.0f}, {2614.0f,0.0f}} );
+  auto channel_energy_cal = make_shared<SpecUtils::EnergyCalibration>();
+  channel_energy_cal->set_lower_channel_energy( sm_num_external_channels, *dev_pair_cal->channel_energies() );
+
+  const vector<pair<string,shared_ptr<const SpecUtils::EnergyCalibration>>> cals{
+    { "polynomial", make_external_cal( {} ) },
+    { "deviation pairs", dev_pair_cal },
+    { "channel energies", channel_energy_cal }
+  };
+
+  for( const pair<string,shared_ptr<const SpecUtils::EnergyCalibration>> &name_cal : cals )
+  {
+    BOOST_TEST_CONTEXT( "Calibration: " << name_cal.first )
+    {
+      const deque<shared_ptr<const PeakDef>> peaks = make_external_continuum_peaks( make_external_continuum( name_cal.second ) );
+      const shared_ptr<const PeakDef> orig = peaks[1];
+      BOOST_REQUIRE( orig->continuum()->type() == PeakContinuum::OffsetType::External );
+
+      rapidxml::xml_document<char> doc;
+      rapidxml::xml_node<char> * const peaks_node = doc.allocate_node( rapidxml::node_element, "Peaks" );
+      doc.append_node( peaks_node );
+      map<shared_ptr<PeakContinuum>,int> written_continua;
+      BOOST_REQUIRE_NO_THROW( orig->toXml( peaks_node, peaks_node, written_continua ) );
+      BOOST_CHECK_EQUAL( written_continua.size(), 1 );
+
+      string xml;
+      rapidxml::print( std::back_inserter(xml), doc, 0 );
+
+      // Read from the text, to not depend on anything of the document it was written to
+      rapidxml::xml_document<char> read_doc;
+      BOOST_REQUIRE_NO_THROW( read_doc.parse<rapidxml::parse_trim_whitespace>( &(xml[0]) ) );
+      const rapidxml::xml_node<char> * const read_peaks = read_doc.first_node( "Peaks" );
+      BOOST_REQUIRE( read_peaks && read_peaks->first_node( "PeakContinuum" ) && read_peaks->first_node( "Peak" ) );
+
+      int cont_id = -1;
+      auto continuum = make_shared<PeakContinuum>();
+      BOOST_REQUIRE_NO_THROW( continuum->fromXml( read_peaks->first_node( "PeakContinuum" ), cont_id ) );
+      PeakDef reloaded;
+      BOOST_REQUIRE_NO_THROW( reloaded.fromXml( read_peaks->first_node( "Peak" ), {{cont_id, continuum}} ) );
+
+      BOOST_CHECK( reloaded.continuum()->type() == PeakContinuum::OffsetType::External );
+      BOOST_REQUIRE( reloaded.continuum()->externalContinuum() );
+      BOOST_CHECK_EQUAL( reloaded.continuum()->externalContinuum()->title(), "Continuum <of> \"A & B\"" );
+      BOOST_CHECK_CLOSE( reloaded.continuum()->externalContinuum()->live_time(), 295.25, 0.001 );
+      check_same_continuum_area( *orig->continuum(), *reloaded.continuum() );
+
+      const shared_ptr<const SpecUtils::EnergyCalibration> read_cal
+                                       = reloaded.continuum()->externalContinuum()->energy_calibration();
+      BOOST_REQUIRE( read_cal && read_cal->channel_energies() );
+      const vector<float> &orig_energies = *name_cal.second->channel_energies(), &energies = *read_cal->channel_energies();
+      BOOST_REQUIRE_EQUAL( energies.size(), orig_energies.size() );
+      double max_diff = 0.0;
+      for( size_t i = 0; i < energies.size(); ++i )
+        max_diff = std::max( max_diff, static_cast<double>( fabs(energies[i] - orig_energies[i]) ) );
+      BOOST_CHECK_SMALL( max_diff, 0.01 );
+    }//BOOST_TEST_CONTEXT
+  }//for( loop over calibrations )
+}//BOOST_AUTO_TEST_CASE( ExternalContinuumXml )
+
+
+/* A single ROI with an external continuum used to keep the whole file, with all of its peaks, from being
+ written to N42-2012; including to the database, which is how app states and auto-saves are stored.
+ */
+BOOST_AUTO_TEST_CASE( ExternalContinuumRoundTrip )
+{
+  set_data_dir();
+
+  const set<int> samples{ 6 };
+  const shared_ptr<SpecMeas> meas = create_file( search_mode_layout( range_inclusive( 1, 11 ) ) );
+  const deque<shared_ptr<const PeakDef>> orig_peaks = make_external_continuum_peaks( make_external_continuum( make_external_cal( {} ) ) );
+  meas->setPeaks( orig_peaks, samples );
+
+  const auto check_reloaded = [&]( const SpecMeas &reloaded, const string &label ){
+    check_same_samples( *meas, reloaded, label );
+    check_same_state( *meas, reloaded, label );
+    const shared_ptr<const SpecMeas::PeakDeque> peaks = reloaded.peaks( samples );
+    BOOST_REQUIRE_MESSAGE( peaks && (peaks->size() == orig_peaks.size()), label << ": peaks were lost" );
+    for( size_t i = 0; i < peaks->size(); ++i )
+    {
+      const PeakContinuum &orig = *orig_peaks[i]->continuum(), &cont = *(*peaks)[i]->continuum();
+      BOOST_CHECK_EQUAL( static_cast<int>(cont.type()), static_cast<int>(orig.type()) );
+      if( orig.type() == PeakContinuum::OffsetType::External )
+        check_same_continuum_area( orig, cont );
+    }
+    BOOST_CHECK( (*peaks)[2]->continuum() == (*peaks)[3]->continuum() );
+  };//check_reloaded lambda
+
+  string xml;
+  BOOST_REQUIRE_NO_THROW( xml = write_n42( *meas ) );
+  const shared_ptr<SpecMeas> reloaded = load_n42( xml );
+  check_reloaded( *reloaded, "N42" );
+
+  UserFileInDbData db_data;
+  BOOST_REQUIRE_NO_THROW( db_data.setFileData( meas, UserFileInDbData::sm_defaultSerializationFormat ) );
+  shared_ptr<SpecMeas> from_db;
+  BOOST_REQUIRE_NO_THROW( from_db = db_data.decodeSpectrum() );
+  check_reloaded( *from_db, "Database" );
+}//BOOST_AUTO_TEST_CASE( ExternalContinuumRoundTrip )
