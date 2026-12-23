@@ -195,6 +195,13 @@ struct PeakContinuum
    */
   static size_t num_cdf_step_pars( const OffsetType type );
 
+  /** Returns the number of parameters before those of the step (all of them, if there is no step).
+
+   Parameter `i` of these multiplies `(energy - reference)^i`; those of the step then start over: the
+   first is constant, and the second of the bi-linear steps multiplies `(energy - reference)`.
+   */
+  static size_t num_leading_polynomial_pars( const OffsetType type );
+
   /** Returns true if continuum type is FlatStep, LinearStep, BiLinearStep, FlatStepCDF, LinearStepCDF, or BiLinearStepCDF. */
   static bool is_step_continuum( const OffsetType type );
 
@@ -215,7 +222,10 @@ struct PeakContinuum
   
   //setType: makes sure things are in a consistent state.  E.g. proper number
   //  of polynomial coefficients, or that the external continuum is kept around
-  //  when not needed.
+  //  when not needed.  Coefficients that mean the same in the new type are kept,
+  //  as is whether they are fit for; the others are dropped, or start at zero.
+  //  If the reference energy is outside of the ROI, the coefficients are first
+  //  translated to be about the ROI's lower edge.
   void setType( OffsetType type );
   OffsetType type() const { return m_type; }
   

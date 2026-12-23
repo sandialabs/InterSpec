@@ -270,6 +270,59 @@ BOOST_AUTO_TEST_CASE( setType_preserves_only_same_meaning_parameters )
 }
 
 
+// A type change with the reference energy outside of the ROI: the coefficients are first put about the ROI's
+//  lower edge.  Without that, a pinned Linear continuum about 0 keV became a Constant one at the height the
+//  line has at 0 keV - here 4850 instead of 1000 - and stayed there.
+BOOST_AUTO_TEST_CASE( setType_with_reference_outside_roi )
+{
+  const double lower = 110.0, upper = 134.0;
+
+  for( const PeakContinuum::OffsetType from : all_offset_types() )
+  {
+    const vector<Meaning> from_meanings = meanings_for( from );
+    if( from_meanings.empty() )
+      continue;
+
+    for( const PeakContinuum::OffsetType to : all_offset_types() )
+    {
+      for( const double ref : { 0.0, 109.0, 200.0 } )
+      {
+        // The coefficients about the lower edge, and the same continuum about `ref`; every other one pinned
+        vector<double> at_edge( from_meanings.size() ), at_ref( from_meanings.size() );
+        for( size_t i = 0; i < from_meanings.size(); ++i )
+          at_edge[i] = 1000.0 / pow( -30.0, static_cast<double>(i) );
+        PeakContinuum::translate_offset_polynomial( at_ref.data(), at_edge.data(), from, ref, lower );
+
+        PeakContinuum moved, expected;
+        for( PeakContinuum *cont : { &moved, &expected } )
+        {
+          cont->setType( from );
+          cont->setRange( lower, upper );
+          cont->setParameters( (cont == &moved) ? ref : lower, (cont == &moved) ? at_ref : at_edge, {} );
+          for( size_t i = 0; i < from_meanings.size(); i += 2 )
+            BOOST_REQUIRE( cont->setPolynomialCoefFitFor( i, false ) );
+          cont->setType( to );
+        }
+
+        BOOST_TEST_CONTEXT( "From " << PeakContinuum::offset_type_str(from) << " to "
+                            << PeakContinuum::offset_type_str(to) << ", reference " << ref )
+        {
+          // Setting the same type changes nothing
+          BOOST_CHECK_EQUAL( moved.referenceEnergy(), (to == from) ? ref : expected.referenceEnergy() );
+          BOOST_CHECK( moved.fitForParameter() == expected.fitForParameter() );
+          BOOST_REQUIRE_EQUAL( moved.parameters().size(), expected.parameters().size() );
+          for( size_t i = 0; i < expected.parameters().size(); ++i )
+          {
+            const double want = (to == from) ? at_ref[i] : expected.parameters()[i];
+            BOOST_CHECK_SMALL( moved.parameters()[i] - want, 1.0E-7 );
+          }
+        }//BOOST_TEST_CONTEXT
+      }//for( const double ref : { 0.0, 109.0, 200.0 } )
+    }//for( to )
+  }//for( from )
+}
+
+
 // The specific pairs the user hit.  A CDF step coefficient is ~1/(ROI peak area) times the
 //  non-CDF one, so a step magnitude of order the continuum density must never survive the switch.
 BOOST_AUTO_TEST_CASE( setType_zeroes_step_across_cdf_boundary )

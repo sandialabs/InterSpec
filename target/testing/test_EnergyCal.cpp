@@ -29,10 +29,11 @@
 #define BOOST_TEST_MODULE test_EnergyCal_suite
 #include <boost/test/included/unit_test.hpp>
 
+#include "SpecUtils/SpecFile.h"
 #include "SpecUtils/EnergyCalibration.h"
 
+#include "InterSpec/PeakDef.h"
 #include "InterSpec/EnergyCal.h"
-#include "SpecUtils/EnergyCalibration.h"
 
 namespace 
 {
@@ -1687,3 +1688,161 @@ BOOST_AUTO_TEST_CASE( test_fit_energy_cal_ceres_dev_pair_no_governing_peak )
   BOOST_CHECK_EQUAL( result.dev_pairs[1].second, 0.0f );  //held fixed at its starting value
   BOOST_CHECK_SMALL( fabs( static_cast<double>(result.coefs[1]) - true_coefs[1] ), 1.0e-4 );  //coefs still good
 }
+
+
+namespace
+{
+/** Translates a peak at 122 keV, on a continuum of the given type, from a 0.5 keV/channel calibration to `new_cal`.
+ `coefs` are about the ROI's lower edge (110 keV), but are given to the peak about `reference`. */
+std::shared_ptr<const PeakDef> translated_peak( const PeakContinuum::OffsetType type, const std::vector<double> &coefs,
+                                                const double reference, const std::vector<bool> &fit_for,
+                                                const std::shared_ptr<const SpecUtils::EnergyCalibration> &old_cal,
+                                                const std::shared_ptr<const SpecUtils::EnergyCalibration> &new_cal,
+                                                std::shared_ptr<const PeakDef> *original = nullptr )
+{
+  std::vector<double> ref_coefs( coefs.size(), 0.0 );
+  PeakContinuum::translate_offset_polynomial( ref_coefs.data(), coefs.data(), type, reference, 110.0 );
+
+  auto cont = std::make_shared<PeakContinuum>();
+  cont->setType( type );
+  cont->setRange( 110.0, 134.0 );
+  cont->setParameters( reference, ref_coefs, {} );
+  for( size_t i = 0; i < fit_for.size(); ++i )
+    BOOST_REQUIRE( cont->setPolynomialCoefFitFor( i, fit_for[i] ) );
+
+  auto peak = std::make_shared<PeakDef>( 122.0, 0.7, 2.0E4 );
+  peak->setContinuum( cont );
+  if( original )
+    *original = peak;
+
+  const std::deque<std::shared_ptr<const PeakDef>> answer
+                      = EnergyCal::translatePeaksForCalibrationChange( { peak }, old_cal, new_cal );
+  BOOST_REQUIRE_EQUAL( answer.size(), 1 );
+  return answer.front();
+}//translated_peak(...)
+
+
+/** Continuum counts in each of the ROI's channels. */
+std::vector<double> continuum_counts( const std::shared_ptr<const PeakDef> &peak,
+                                      const std::shared_ptr<const SpecUtils::EnergyCalibration> &cal )
+{
+  // Some counts, as FlatStep, LinearStep, and BiLinearStep follow the data
+  auto counts = std::make_shared<std::vector<float>>( cal->num_channels(), 100.0f );
+  for( size_t i = 240; i < 248; ++i )
+    (*counts)[i] = 5000.0f;
+  auto data = std::make_shared<SpecUtils::Measurement>();
+  data->set_gamma_counts( counts, 600.0f, 600.0f );
+  data->set_energy_calibration( cal );
+
+  const size_t first_channel = 222, num_channels = 44;  // 111 to 133 keV, originally
+  std::vector<double> answer( num_channels, 0.0 );
+  peak->continuum()->offset_integral( cal->channel_energies()->data() + first_channel, answer.data(), num_channels,
+                                      data, std::vector<std::shared_ptr<const PeakDef>>{ peak } );
+  return answer;
+}//continuum_counts(...)
+
+
+const std::vector<std::pair<PeakContinuum::OffsetType,std::vector<double>>> &continua_to_translate()
+{
+  using OT = PeakContinuum::OffsetType;
+  static const std::vector<std::pair<OT,std::vector<double>>> s_continua{
+    { OT::Constant,        { 1000.0 } },
+    { OT::Linear,          { 1000.0, -35.0 } },
+    { OT::Quadratic,       { 1000.0, -35.0, 0.2 } },
+    { OT::Cubic,           { 1000.0, -35.0, 0.2, 0.01 } },
+    { OT::FlatStep,        { 1000.0, -300.0 } },
+    { OT::LinearStep,      { 1000.0, -20.0, -300.0 } },
+    { OT::BiLinearStep,    { 1000.0, -35.0, 900.0, -30.0 } },
+    { OT::FlatStepCDF,     { 1000.0, -0.02 } },
+    { OT::LinearStepCDF,   { 1000.0, -20.0, -0.015 } },
+    { OT::BiLinearStepCDF, { 1000.0, -20.0, -0.015, 2.0E-4 } }
+  };
+  return s_continua;
+}//continua_to_translate()
+}//namespace
+
+
+// An energy calibration change must keep the number of continuum counts in each channel - the step of a stepped
+//  continuum was scaled as though it were the next term of the polynomial - and which coefficients are fit for,
+//  which were all set to being fit.
+BOOST_AUTO_TEST_CASE( test_translate_peaks_continuum_and_fit_for )
+{
+  auto old_cal = std::make_shared<SpecUtils::EnergyCalibration>();
+  old_cal->set_polynomial( 1024, { 0.0f, 0.5f }, {} );
+  auto new_cal = std::make_shared<SpecUtils::EnergyCalibration>();
+  new_cal->set_polynomial( 1024, { 3.0f, 0.51f }, {} );
+
+  for( const auto &type_coefs : continua_to_translate() )
+  {
+    const size_t num_coefs = type_coefs.second.size();
+    BOOST_TEST_CONTEXT( "Continuum " << PeakContinuum::offset_type_str( type_coefs.first ) )
+    {
+      for( size_t pinned = 0; pinned <= num_coefs; ++pinned )  // (the last is none pinned)
+      {
+        std::vector<bool> fit_for( num_coefs, true );
+        if( pinned < num_coefs )
+          fit_for[pinned] = false;
+
+        std::shared_ptr<const PeakDef> original;
+        const std::shared_ptr<const PeakDef> peak = translated_peak( type_coefs.first, type_coefs.second, 110.0,
+                                                                     fit_for, old_cal, new_cal, &original );
+        BOOST_CHECK( peak->continuum()->fitForParameter() == fit_for );
+
+        const std::vector<double> before = continuum_counts( original, old_cal );
+        const std::vector<double> after = continuum_counts( peak, new_cal );
+        for( size_t i = 0; i < before.size(); i += 7 )
+          BOOST_CHECK_CLOSE( after[i], before[i], 0.01 );
+      }//for( loop over which coefficient is pinned )
+    }//BOOST_TEST_CONTEXT
+  }//for( loop over continuum types )
+}//test_translate_peaks_continuum_and_fit_for
+
+
+// A reference energy outside of the ROI is only what the coefficients are about: it must not matter that the
+//  calibration changed by a different amount there, or does not reach it (which threw an exception).
+BOOST_AUTO_TEST_CASE( test_translate_peaks_reference_outside_roi )
+{
+  auto linear_cal = std::make_shared<SpecUtils::EnergyCalibration>();
+  linear_cal->set_polynomial( 1024, { 0.0f, 0.5f }, {} );
+  auto quadratic_cal = std::make_shared<SpecUtils::EnergyCalibration>();
+  quadratic_cal->set_polynomial( 1024, { -4.0f, 0.51f, 1.0E-5f }, {} );
+
+  // Lower channel energies, that start at 50 keV
+  std::vector<float> old_edges( 1025 ), new_edges( 1025 );
+  for( size_t i = 0; i < old_edges.size(); ++i )
+  {
+    old_edges[i] = (i < 101) ? (50.0f + 0.001f*i) : 0.5f*i;
+    new_edges[i] = (i < 101) ? (48.0f + 0.001f*i) : 0.505f*i;
+  }
+  auto old_edges_cal = std::make_shared<SpecUtils::EnergyCalibration>();
+  old_edges_cal->set_lower_channel_energy( 1024, old_edges );
+  auto new_edges_cal = std::make_shared<SpecUtils::EnergyCalibration>();
+  new_edges_cal->set_lower_channel_energy( 1024, new_edges );
+
+  using CalPtr = std::shared_ptr<const SpecUtils::EnergyCalibration>;
+  for( const std::pair<CalPtr,CalPtr> &cals : std::vector<std::pair<CalPtr,CalPtr>>{
+                                    { linear_cal, quadratic_cal }, { old_edges_cal, new_edges_cal } } )
+  {
+    for( const auto &type_coefs : continua_to_translate() )
+    {
+      const std::vector<bool> fit_for( type_coefs.second.size(), false );
+      BOOST_TEST_CONTEXT( "Continuum " << PeakContinuum::offset_type_str( type_coefs.first ) << ", "
+                          << ((cals.first == linear_cal) ? "polynomial" : "lower channel energies") )
+      {
+        const std::shared_ptr<const PeakDef> expected = translated_peak( type_coefs.first, type_coefs.second, 110.0,
+                                                                         fit_for, cals.first, cals.second );
+        const std::vector<double> expected_counts = continuum_counts( expected, cals.second );
+        for( const double reference : { 0.0, 90.0, 600.0 } )
+        {
+          std::shared_ptr<const PeakDef> peak;
+          BOOST_REQUIRE_NO_THROW( peak = translated_peak( type_coefs.first, type_coefs.second, reference, fit_for,
+                                                          cals.first, cals.second ) );
+          BOOST_CHECK( peak->continuum()->fitForParameter() == fit_for );
+          const std::vector<double> counts = continuum_counts( peak, cals.second );
+          for( size_t i = 0; i < counts.size(); i += 7 )
+            BOOST_CHECK_CLOSE( counts[i], expected_counts[i], 0.02 );
+        }//for( loop over reference energies )
+      }//BOOST_TEST_CONTEXT
+    }//for( loop over continuum types )
+  }//for( loop over calibrations )
+}//test_translate_peaks_reference_outside_roi

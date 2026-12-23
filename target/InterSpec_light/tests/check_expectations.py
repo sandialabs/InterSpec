@@ -9,7 +9,7 @@ the app ignores):
                             since the file was written; all other source labels must be the same
   "expectPeakCount": N      the peak list has N peaks
   "expectPeakValues": [{"mean": keV, "fwhm": keV, "area": counts}, ...]  the peak list's values, in
-                            order; the mean to 0.01 keV, and the others to 0.1%
+                            order; the mean to 0.01 keV, and the others to 0.01%
   "expectSources": [...]    the peak list's source labels, in order ("" for no source)
   "expectColors": [...]     the peak list's colors, in order ("" for the default)
   "expectCandidates": [...] a peakInfoAt response suggests these sources, in order
@@ -82,7 +82,7 @@ def compare_values(expected, actual, where):
     return [f'{where}: {len(actual)} peaks, expected {len(expected)}']
   errors = []
   for n, (a, b) in enumerate(zip(expected, actual)):
-    for key, atol, rtol in [('mean', 0.01, 0), ('fwhm', 0, 1e-3), ('area', 0, 1e-3)]:
+    for key, atol, rtol in [('mean', 0.01, 0), ('fwhm', 0, 1e-4), ('area', 0, 1e-4)]:
       if not abs(a[key] - b[key]) <= max(atol, rtol * abs(a[key])):
         errors.append(f'{where}: peak {n} {key} {b[key]:.6g}, expected {a[key]:.6g}')
   return errors

@@ -5979,6 +5979,30 @@ size_t PeakContinuum::num_linear_fit_pars( const PeakContinuum::OffsetType type 
 }//size_t num_linear_fit_pars( const OffsetType type );
 
 
+size_t PeakContinuum::num_leading_polynomial_pars( const PeakContinuum::OffsetType type )
+{
+  switch( type )
+  {
+    case NoOffset:        case External:
+      return 0;
+
+    case Constant:        case Linear:
+    case Quadratic:       case Cubic:
+      return num_parameters( type );
+
+    case FlatStep:        case FlatStepCDF:
+      return 1;
+
+    case LinearStep:      case LinearStepCDF:
+    case BiLinearStep:    case BiLinearStepCDF:
+      return 2;
+  }//switch( type )
+
+  assert( 0 );
+  throw runtime_error( "Somehow invalid continuum type in num_leading_polynomial_pars." );
+}//size_t num_leading_polynomial_pars( const OffsetType type )
+
+
 size_t PeakContinuum::num_cdf_step_pars( const PeakContinuum::OffsetType type )
 {
   switch( type )
@@ -6365,6 +6389,17 @@ void PeakContinuum::setType( PeakContinuum::OffsetType type )
 
   // Only trust as many old slots as the old type actually declared *and* we actually hold.
   const size_t num_old = std::min( old_meanings.size(), m_values.size() );
+
+  // If the reference energy is outside of the ROI, what is dropped below may be most of the continuum's
+  //  height in the ROI - and what is kept may be pinned.  E.g., a Linear continuum about 0 keV would become
+  //  a Constant one at the height its line has at 0 keV.  So first put the reference where fits do.
+  if( (type != oldType) && (type != External) && num_old && (num_old == old_meanings.size())
+     && energyRangeDefined()
+     && ((m_referenceEnergy < m_lowerEnergy) || (m_referenceEnergy > m_upperEnergy)) )
+  {
+    translate_offset_polynomial( m_values.data(), m_values.data(), oldType, m_lowerEnergy, m_referenceEnergy );
+    m_referenceEnergy = m_lowerEnergy;
+  }//if( reference energy is outside of the ROI )
 
   std::vector<double> new_values( new_meanings.size(), 0.0 );
   std::vector<double> new_uncerts( new_meanings.size(), 0.0 );
