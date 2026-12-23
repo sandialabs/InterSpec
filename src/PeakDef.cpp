@@ -2412,26 +2412,36 @@ void PeakContinuum::toXml( rapidxml::xml_node<char> *parent, const int contId ) 
   
   if( !!m_externalContinuum )
   {
+    // The calibration `write_2006_N42_xml` writes does not have deviation pairs, so if there are any, write
+    //  the spectrum as calibrated by its channel energies, which include their effect.
+    std::shared_ptr<const SpecUtils::Measurement> spectrum = m_externalContinuum;
+    const std::shared_ptr<const SpecUtils::EnergyCalibration> cal = spectrum->energy_calibration();
+    if( cal && cal->channel_energies() && !cal->deviation_pairs().empty() )
+    {
+      auto energies_cal = std::make_shared<SpecUtils::EnergyCalibration>();
+      energies_cal->set_lower_channel_energy( cal->num_channels(), *cal->channel_energies() );
+      auto energies_spectrum = std::make_shared<SpecUtils::Measurement>( *spectrum );
+      energies_spectrum->set_energy_calibration( energies_cal );
+      spectrum = energies_spectrum;
+    }//if( the calibration has deviation pairs )
+
     stringstream contXml;
-    m_externalContinuum->write_2006_N42_xml( contXml );
+    spectrum->write_2006_N42_xml( contXml );
     //We actually need to parse the XML here, and then insert it into the hierarchy
     
     const string datastr = contXml.str();
     std::unique_ptr<char []> data( new char [datastr.size()+1] );
     memcpy( data.get(), datastr.c_str(), datastr.size()+1 );
     
+    // (not normalizing whitespace, as newlines separate the spectrum's title from its remarks)
     xml_document<char> contdoc;
-    const int flags = rapidxml::parse_normalize_whitespace
-                     | rapidxml::parse_trim_whitespace;
-    contdoc.parse<flags>( data.get() );
+    contdoc.parse<rapidxml::parse_trim_whitespace>( data.get() );
     
     node = doc->allocate_node( node_element, "ExternalContinuum", val );
     cont_node->append_node( node );
     
-    xml_node<char> *spec_node = contdoc.first_node( "Measurement", 11 );
-    if( !spec_node )
-      throw runtime_error( "Didnt get expected Measurement node" );
-    spec_node = spec_node->first_node( "Spectrum", 8 );
+    // `write_2006_N42_xml` writes what goes in a <Measurement> element, but not the element itself
+    const xml_node<char> * const spec_node = contdoc.first_node( "Spectrum", 8 );
     if( !spec_node )
       throw runtime_error( "Didnt get expected Spectrum node" );
     
