@@ -16,7 +16,7 @@
 {"method":"setPeakProperty","params":{"energy":356.0,"source":"Ba133"},"expectSources":["Ba133 302.85 keV","Ba133 356.02 keV","Cs137 661.66 keV","","",""],"expectColors":["#006600","#006600","","","",""]}
 {"method":"setPeakProperty","params":{"energy":2103.5,"source":"Th232 S.E."}}
 {"method":"setPeakProperty","params":{"energy":2614.5,"source":"th232 2614.5"},"expectSources":["Ba133 302.85 keV","Ba133 356.02 keV","Cs137 661.66 keV","","S.E. Th232 2614.53 keV","Th232 2614.53 keV"]}
-{"method":"setPeakProperty","params":{"energy":1460.8,"source":"Pb 75"},"expectSources":["Ba133 302.85 keV","Ba133 356.02 keV","Cs137 661.66 keV","Pb 75.00 keV x-ray","S.E. Th232 2614.53 keV","Th232 2614.53 keV"]}
+{"method":"setPeakProperty","params":{"energy":1460.8,"source":"Pb 75"},"expectSources":["Ba133 302.85 keV","Ba133 356.02 keV","Cs137 661.66 keV","Pb 74.97 keV x-ray","S.E. Th232 2614.53 keV","Th232 2614.53 keV"]}
 {"method":"setPeakProperty","params":{"energy":1460.8,"source":"Cs137 5000"},"expectMessage":"Cs137 has no line within","expectSources":["Ba133 302.85 keV","Ba133 356.02 keV","Cs137 661.66 keV","Cs137 661.66 keV","S.E. Th232 2614.53 keV","Th232 2614.53 keV"]}
 {"method":"setPeakProperty","params":{"energy":1460.8,"source":"none"},"expectSources":["Ba133 302.85 keV","Ba133 356.02 keV","Cs137 661.66 keV","","S.E. Th232 2614.53 keV","Th232 2614.53 keV"]}
 {"method":"setPeakProperty","params":{"energy":1460.8,"source":"Xx123"},"expectError":"is not a source in the reference-line library"}

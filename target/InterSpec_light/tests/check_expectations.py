@@ -5,6 +5,8 @@ the app ignores):
   "expectPeaks": "<label>"  the peak list must match the saved one; "match" is "exact" (N42: all
                             fields, to float precision) or "csv" (SPE: the peak CSV's precision, and
                             without the fields a CSV does not hold)
+  "movedSources": {"<saved label>": "<label now>"}  with "expectPeaks": lines the decay data has moved
+                            since the file was written; all other source labels must be the same
   "expectPeakCount": N      the peak list has N peaks
   "expectSources": [...]    the peak list's source labels, in order ("" for no source)
   "expectColors": [...]     the peak list's colors, in order ("" for the default)
@@ -63,7 +65,8 @@ def main():
       elif same != want:
         errors.append(f'{where}: {req[key]} channel energies are {"not " if want else ""}the same')
     if 'expectPeaks' in req:
-      errors += compare(saved[req['expectPeaks']], peaks or [], req.get('match', 'exact'), where)
+      errors += compare(saved[req['expectPeaks']], peaks or [], req.get('match', 'exact'), where,
+                        req.get('movedSources', {}))
 
   for e in errors:
     print('  ' + e)
@@ -97,7 +100,7 @@ def same_energies(resp, type_a, type_b):
   return (len(a) == len(b)) and all(abs(x - y) <= 1e-4 * max(1.0, abs(x)) for x, y in zip(a, b))
 
 
-def compare(expected, actual, match, where):
+def compare(expected, actual, match, where, moved):
   if len(expected) != len(actual):
     return [f'{where}: {len(actual)} peaks, expected {len(expected)}']
   csv = (match == 'csv')
@@ -113,8 +116,9 @@ def compare(expected, actual, match, where):
       if abs(a[key] - b[key]) > max(atol, rtol * max(abs(a[key]), abs(b[key]))):
         errors.append(f'{where}: peak {n} ({a["mean"]:.2f} keV) {key} {b[key]} != {a[key]}')
     for key in same:
-      if a[key] != b[key]:
-        errors.append(f'{where}: peak {n} ({a["mean"]:.2f} keV) {key} {b[key]!r} != {a[key]!r}')
+      want = moved.get(a[key], a[key]) if key == 'source' else a[key]
+      if want != b[key]:
+        errors.append(f'{where}: peak {n} ({a["mean"]:.2f} keV) {key} {b[key]!r} != {want!r}')
   return errors
 
 
