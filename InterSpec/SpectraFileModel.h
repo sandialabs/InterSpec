@@ -118,7 +118,7 @@ public:
 
 
 //SpectraFileHeader should be renamed SpecFileHeader
-class SpectraFileHeader
+class SpectraFileHeader : public std::enable_shared_from_this<SpectraFileHeader>
 {
   //Holds information about a spectra file, as well as keeps a copy of the
   //  SpecMeas in a temporary file if SpecMeasManager::sm_maxTempCacheSize has
@@ -160,20 +160,23 @@ public:
   void refreshDisplayInfo( const std::shared_ptr<const SpecMeas> &measurment );
 
   //saveToFileSystem(...): If there is currently a file pointed to by
-  //  m_fileSystemLocation, than it will be deleted.
+  //  m_fileSystemLocation, than it will be deleted, once the new one is written.
   //  If 'measurment' and measurementIfInMemory() are non-null, they must
   //  be equal (passing in a pointer can help keep object in
   //  m_weakMeasurmentPtr)
-  //  If errors are encountered, setKeepCachedInMemmorry(true) is called, but
-  //  no exceptions thrown
-  //  The saving is actually done in a thread owned by WServer.
-  //XXX - Should consider adding an on error callback!
+  //  If errors are encountered, the previous file is kept, and the SpecMeas is
+  //  kept in memory (see errorSavingCallback(...)), so no work is lost; no
+  //  exceptions are thrown.
+  //  The saving is actually done in a thread owned by WServer, and
+  //  m_fileSystemLocation is not updated until it is done.
   void saveToFileSystem( std::shared_ptr<SpecMeas> measurment )  const;
 
   //saveToFileSystemImmediately(...): saves (in calling thread) the passed in
   //  SpecMeas object; if a copy of the SpecMeas object in memmory can be
   //  obtained vai measurementIfInMemory(), then the passed in SpecMeas
-  //  object _must_ be the same, or will throw an exception.
+  //  object _must_ be the same, or it will not be saved.
+  //  If the file cant be written, the previous one is kept, and the user is
+  //  told their recent changes may be lost; no exceptions are thrown.
   //Note that this function is needed (as apposed to saveToFileSystem(...))
   //  because it appears by the time the SpecMeas destructor is called, the
   //  std::shared_ptr's have all already lost their references to the
@@ -185,10 +188,10 @@ public:
   //   making the copy is fairly cheap - I *think*)
   void saveToFileSystemImmediately( SpecMeas *meas ) const;
 
-  //errorSavingCallback(...): gets called when there is an error saving
-  //  to native file.  Attempts to instead cache the measurment by
-  //  setting m_cachedMeasurement equal to meas (so make sure you pass in
-  //  correct meas)
+  //errorSavingCallback(...): gets called, from a WServer thread, when there is
+  //  an error saving to native file.  Keeps the measurment in memory instead, by
+  //  setting m_cachedMeasurement equal to meas - unless this object has been
+  //  given a different SpecMeas since the save was started.
   void errorSavingCallback( std::string fileLocation,
                             std::shared_ptr<SpecMeas> meas ) const;
 
