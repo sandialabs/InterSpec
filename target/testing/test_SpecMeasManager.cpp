@@ -29,11 +29,23 @@
 
 #include "InterSpec_config.h"
 
+#if !defined(_WIN32)
+  #include <signal.h>
+  #include <sys/resource.h>
+#endif
+
 #include <set>
 #include <deque>
+#include <mutex>
+#include <atomic>
+#include <chrono>
+#include <future>
 #include <string>
 #include <memory>
+#include <thread>
 #include <vector>
+#include <algorithm>
+#include <stdexcept>
 
 #define BOOST_TEST_MODULE TestSpecMeasManager
 #include <boost/test/included/unit_test.hpp>
@@ -679,6 +691,286 @@ BOOST_FIXTURE_TEST_CASE( TempFileForRenamedFile, SessionFixture )
   BOOST_CHECK( reread.load_file( location, SpecUtils::ParserType::N42_2012 ) );
   BOOST_CHECK_EQUAL( reread.num_measurements(), meas->num_measurements() );
 }//TempFileForRenamedFile
+
+
+namespace
+{
+/** A file that can be made to throw while being written, standing in for any problem creating the N42. */
+class ThrowingSpecMeas : public SpecMeas
+{
+public:
+  std::atomic<bool> m_throw{ false };
+  /** If valid, writing sets `m_started`, and then waits on this. */
+  std::shared_future<void> m_gate;
+  mutable std::promise<void> m_started;
+
+  virtual std::shared_ptr< ::rapidxml::xml_document<char> > create_2012_N42_xml() const override
+  {
+    if( m_gate.valid() )
+    {
+      m_started.set_value();
+      m_gate.wait();
+    }
+
+    if( m_throw )
+      throw runtime_error( "Test exception while writing N42" );
+
+    return SpecMeas::create_2012_N42_xml();
+  }
+
+  static shared_ptr<ThrowingSpecMeas> make( const string &filename )
+  {
+    auto meas = make_shared<ThrowingSpecMeas>();
+    meas->uniqueCopyContents( *SessionFixture::make_three_record_file( filename ) );
+    return meas;
+  }
+};//class ThrowingSpecMeas
+
+
+/** Waits, for up to 20 seconds, for something done on another thread. */
+template<class Predicate>
+bool wait_for( Predicate pred )
+{
+  for( int i = 0; (i < 20000) && !pred(); ++i )
+    std::this_thread::sleep_for( std::chrono::milliseconds( 1 ) );
+  return pred();
+}
+
+
+/** A file name no other test, or previous run of this one, will have made a temporary file for. */
+string unique_name( const string &base )
+{
+  return SpecUtils::filename( SpecUtils::temp_file_name( base, InterSpecApp::tempDirectory() ) );
+}
+
+
+/** The temporary files currently on disk for the file `name`; `SpectraFileHeader` starts their names with it. */
+set<string> temp_files( const string &name )
+{
+  const auto matches = []( const string &path, void *stem ) -> bool {
+    return SpecUtils::starts_with( SpecUtils::filename(path), static_cast<const string *>(stem)->c_str() );
+  };
+  
+  set<string> answer;
+  string stem = name;
+  for( const string &path : SpecUtils::ls_files_in_directory( InterSpecApp::tempDirectory(), matches, &stem ) )
+    answer.insert( SpecUtils::filename( path ) );
+  return answer;
+}
+
+
+string temp_location( const shared_ptr<const SpectraFileHeader> &header )
+{
+  std::lock_guard<std::recursive_mutex> lock( header->m_mutex );
+  return header->m_fileSystemLocation;
+}
+}//namespace
+
+
+// An exception while writing a file on the WServer's threads must be treated like any other failed write,
+//  as nothing there would catch it.  And as `SpectraFileHeader` locks its own mutex, and then the
+//  SpecMeas's, the error callback must not be called with the SpecMeas locked.
+BOOST_FIXTURE_TEST_CASE( ThrowWhileSavingInClientThread, SessionFixture )
+{
+  const shared_ptr<ThrowingSpecMeas> meas = ThrowingSpecMeas::make( "client_thread_throw.n42" );
+  meas->m_throw = true;
+
+  const string filename = SpecUtils::temp_file_name( "client_thread_throw", InterSpecApp::tempDirectory() );
+
+  std::promise<bool> called_unlocked;
+  std::future<bool> result = called_unlocked.get_future();
+  SpecMeas::save2012N42FileInClientThread( meas, filename, [&called_unlocked, meas](){
+    const bool unlocked = std::async( std::launch::async, [meas]() -> bool {
+      std::unique_lock<std::recursive_mutex> lock( meas->mutex(), std::try_to_lock );
+      return lock.owns_lock();
+    } ).get();
+    called_unlocked.set_value( unlocked );
+  } );
+
+  BOOST_REQUIRE( result.wait_for( std::chrono::seconds(20) ) == std::future_status::ready );
+  BOOST_CHECK_MESSAGE( result.get(), "Error callback was called with the SpecMeas locked" );
+
+  SpecUtils::remove_file( filename );
+}//ThrowWhileSavingInClientThread
+
+
+// When a temporary file cant be written, the previous one must be kept, no partial file left behind, and
+//  the SpecMeas - the only up to date copy of the users work - kept in memory.
+BOOST_FIXTURE_TEST_CASE( FailedTempFileSaveKeepsWork, SessionFixture )
+{
+  const string name = unique_name( "failed_temp_save" );
+  shared_ptr<ThrowingSpecMeas> meas = ThrowingSpecMeas::make( name );
+  const auto header = make_shared<SpectraFileHeader>( false, m_interspec );
+  header->setFile( name, meas );
+
+  header->saveToFileSystem( meas );
+  BOOST_REQUIRE( wait_for( [&](){ return SpecUtils::is_file( temp_location(header) ); } ) );
+  const string first = temp_location( header );
+  BOOST_REQUIRE( wait_for( [&](){ return meas.use_count() == 1; } ) );  //the write is completely done
+  BOOST_CHECK( !header->m_cachedMeasurement );
+
+  meas->set_remarks( { "An edit" } );
+  meas->m_throw = true;
+  header->saveToFileSystem( meas );
+  BOOST_REQUIRE( wait_for( [&](){
+    std::lock_guard<std::recursive_mutex> lock( header->m_mutex );
+    return header->m_cachedMeasurement == meas;
+  } ) );
+  BOOST_REQUIRE( wait_for( [&](){ return meas.use_count() == 2; } ) );
+
+  BOOST_CHECK_EQUAL( temp_location( header ), first );
+  BOOST_CHECK( (temp_files( name ) == set<string>{ SpecUtils::filename(first) }) );
+
+  // The user goes back to the file, with nothing else having kept it in memory
+  const SpecMeas * const raw = meas.get();
+  meas.reset();
+  shared_ptr<SpecMeas> reopened = header->parseFile();
+  BOOST_CHECK( reopened.get() == raw );
+  BOOST_REQUIRE_EQUAL( reopened->remarks().size(), 1 );
+  BOOST_CHECK_EQUAL( reopened->remarks()[0], "An edit" );
+
+  // Once writing works again, the previous file is replaced
+  dynamic_cast<ThrowingSpecMeas &>( *reopened ).m_throw = false;
+  header->saveToFileSystem( reopened );
+  BOOST_REQUIRE( wait_for( [&](){ return temp_location( header ) != first; } ) );
+  BOOST_REQUIRE( wait_for( [&](){ return reopened.use_count() == 2; } ) );
+  BOOST_CHECK( (temp_files( name ) == set<string>{ SpecUtils::filename( temp_location( header ) ) }) );
+
+  SpecMeas reread;
+  BOOST_REQUIRE( reread.load_file( temp_location( header ), SpecUtils::ParserType::N42_2012 ) );
+  const vector<string> &remarks = reread.remarks();  //Will also have some about the file being created by InterSpec
+  BOOST_CHECK( std::count( begin(remarks), end(remarks), "An edit" ) == 1 );
+}//FailedTempFileSaveKeepsWork
+
+
+// The header may be removed, or given a different SpecMeas, while the previous one is still being written;
+//  the result of that write - good or bad - must then be ignored, and its file removed.
+BOOST_FIXTURE_TEST_CASE( HeaderChangesDuringTempFileSave, SessionFixture )
+{
+  for( const bool do_throw : { true, false } )
+  {
+    for( const bool remove_header : { true, false } )
+    {
+      BOOST_TEST_CONTEXT( "do_throw=" << do_throw << ", remove_header=" << remove_header )
+      {
+        const string name = unique_name( "header_changes" );
+        shared_ptr<ThrowingSpecMeas> meas = ThrowingSpecMeas::make( name );
+        auto header = make_shared<SpectraFileHeader>( false, m_interspec );
+        header->setFile( name, meas );
+
+        std::promise<void> gate;
+        meas->m_gate = gate.get_future().share();
+        meas->m_throw = do_throw;
+        std::future<void> started = meas->m_started.get_future();
+
+        header->saveToFileSystem( meas );
+        const bool did_start = (started.wait_for( std::chrono::seconds(20) ) == std::future_status::ready);
+
+        const shared_ptr<SpecMeas> other = make_three_record_file( "header_changes_other.n42" );
+        if( remove_header )
+          header.reset();
+        else
+          header->setMeasurmentInfo( other );
+
+        gate.set_value();
+        BOOST_REQUIRE( did_start );
+        BOOST_REQUIRE( wait_for( [&](){ return meas.use_count() == 1; } ) );
+
+        BOOST_CHECK( temp_files( name ).empty() );
+        if( header )
+        {
+          BOOST_CHECK( header->measurementIfInMemory() == other );
+          BOOST_CHECK( header->parseFile() == other );
+          BOOST_CHECK_EQUAL( temp_location( header ), "" );
+        }
+      }
+    }//for( remove_header )
+  }//for( do_throw )
+}//HeaderChangesDuringTempFileSave
+
+
+// When a SpecMeas is being destructed it cant be kept in memory, so if writing it fails, any changes since
+//  the previous temporary file are lost: that file must be kept, and the user told.
+BOOST_FIXTURE_TEST_CASE( FailedImmediateTempFileSaveTellsUser, SessionFixture )
+{
+  const string name = unique_name( "failed_immediate_save" );
+  const shared_ptr<ThrowingSpecMeas> meas = ThrowingSpecMeas::make( name );
+  const auto header = make_shared<SpectraFileHeader>( false, m_interspec );
+  header->setFile( name, meas );
+
+  header->saveToFileSystemImmediately( meas.get() );
+  const string first = temp_location( header );
+  BOOST_REQUIRE( SpecUtils::is_file( first ) );
+
+  std::mutex messages_mutex;
+  vector<string> messages;
+  Wt::Signals::connection conn = m_interspec->messageLogged().connect( [&]( Wt::WString msg, int ){
+    std::lock_guard<std::mutex> lock( messages_mutex );
+    messages.push_back( msg.toUTF8() );
+  } );
+
+  meas->m_throw = true;
+  BOOST_CHECK_NO_THROW( header->saveToFileSystemImmediately( meas.get() ) );
+  BOOST_CHECK_EQUAL( temp_location( header ), first );
+  BOOST_CHECK( (temp_files( name ) == set<string>{ SpecUtils::filename(first) }) );
+
+  // Let the session run whats been posted to it
+  const auto have_message = [&]() -> bool {
+    std::lock_guard<std::mutex> lock( messages_mutex );
+    for( const string &msg : messages )
+    {
+      if( msg.find( name ) != string::npos )
+        return true;
+    }
+    return false;
+  };
+  m_lock.reset();
+  m_env->endRequest();
+  const bool told_user = wait_for( have_message );
+  m_env->startRequest();
+  m_lock.reset( new Wt::WApplication::UpdateLock(m_app) );
+  conn.disconnect();
+
+  BOOST_CHECK_MESSAGE( told_user, "User was not told changes may be lost" );
+}//FailedImmediateTempFileSaveTellsUser
+
+
+#if !defined(_WIN32)
+// `write_2012_N42(...)` only says if the document could be created, so running out of disk space must also
+//  be checked for, or else the previous temporary file would be replaced by a truncated one.
+BOOST_FIXTURE_TEST_CASE( FullDiskIsAFailedSave, SessionFixture )
+{
+  const string name = unique_name( "full_disk" );
+  const shared_ptr<SpecMeas> meas = make_three_record_file( name );
+  const auto header = make_shared<SpectraFileHeader>( false, m_interspec );
+  header->setFile( name, meas );
+  header->saveToFileSystemImmediately( meas.get() );
+  const string first = temp_location( header );
+  BOOST_REQUIRE( SpecUtils::is_file( first ) );
+  BOOST_REQUIRE( SpecUtils::file_size( first ) > 8192 );
+
+  // Limiting the size of files gives the same failed `write(...)` as a full disk does
+  struct rlimit orig_limit;
+  BOOST_REQUIRE_EQUAL( getrlimit( RLIMIT_FSIZE, &orig_limit ), 0 );
+  const auto orig_handler = signal( SIGXFSZ, SIG_IGN );
+  struct rlimit limit = orig_limit;
+  limit.rlim_cur = 8192;
+  const int limited = setrlimit( RLIMIT_FSIZE, &limit );
+
+  const string direct = SpecUtils::temp_file_name( name, InterSpecApp::tempDirectory() );
+  const bool saved = meas->save2012N42File( direct );
+  header->saveToFileSystemImmediately( meas.get() );
+
+  setrlimit( RLIMIT_FSIZE, &orig_limit );
+  signal( SIGXFSZ, orig_handler );
+  SpecUtils::remove_file( direct );
+
+  BOOST_REQUIRE_EQUAL( limited, 0 );
+  BOOST_CHECK( !saved );
+  BOOST_CHECK_EQUAL( temp_location( header ), first );
+  BOOST_CHECK( (temp_files( name ) == set<string>{ SpecUtils::filename(first) }) );
+}//FullDiskIsAFailedSave
+#endif //#if !defined(_WIN32)
 
 
 // Which columns are shown is stored as a comma-separated list of stable keys.

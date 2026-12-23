@@ -144,10 +144,17 @@ public:
   
   virtual void load_N42_from_doc( rapidxml::xml_document<char> &doc );
   
+  /** Writes an N42-2012 file, returning if successful; an exception may be thrown if creating its contents fails. */
   virtual bool save2012N42File( const std::string &filename );
-  virtual void save2012N42File( const std::string &filename,
-                              std::function<void()> error_callback ); //usefull when saving in a detached client thread - be carful of race conditions (eg make error_callback will remain valid)
-
+  
+  /** Same as above, but an exception is treated as any other failed write, so this can be used from threads where
+   nothing would catch it.
+   
+   If the write fails, `error_callback` (may be null) is called in the current thread, without this object being
+   locked.  A partially written file may be left behind.
+   */
+  virtual bool save2012N42File( const std::string &filename,
+                              std::function<void()> error_callback );
   
   //write_2006_N42(...): writes a 2006 N42 simple spectrometer file (similar to
   //  Cambio, see SpectrumInfo::write_2006_N42(...)), but with the addition of
@@ -356,9 +363,16 @@ public:
   void cancel_in_progress_peak_search();
 
   
+  /** Calls `info->save2012N42File( filename, error_callback )` from one of the WServer's threads, and then
+   `success_callback` if the write succeeded.
+   
+   Either callback may be null.  They are called from the WServer's thread, so must make sure what they use
+   is still alive.
+   */
   static void save2012N42FileInClientThread( std::shared_ptr<SpecMeas> info,
                                             const std::string filename,
-                                            std::function<void()> error_callback );
+                                            std::function<void()> error_callback,
+                                            std::function<void()> success_callback = nullptr );
 
   //setDetector(): set not only the detector of *this, but also of all of its
   //  observers, so they all point to the same object in memory

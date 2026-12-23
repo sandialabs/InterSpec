@@ -719,16 +719,19 @@ void SpecMeas::cancel_in_progress_peak_search()
 
 void SpecMeas::save2012N42FileInClientThread( std::shared_ptr<SpecMeas> info,
                                          const std::string filename,
-                                         std::function<void()> error_callback )
+                                         std::function<void()> error_callback,
+                                         std::function<void()> success_callback )
 {
-  if( !info && error_callback )
+  if( !info )
   {
-    error_callback();
+    if( error_callback )
+      error_callback();
     return;
-  }//if( !info && error_callback )
+  }//if( !info )
   
-  std::function<void()> worker = [info, filename, error_callback](){
-    info->save2012N42File( filename, error_callback );
+  std::function<void()> worker = [info, filename, error_callback, success_callback](){
+    if( info->save2012N42File( filename, error_callback ) && success_callback )
+      success_callback();
   };
 
   WServer *server = WServer::instance();  //can this ever be NULL?
@@ -757,18 +760,34 @@ bool SpecMeas::save2012N42File( const std::string &filename )
   ofstream ofs( filename.c_str(), ios::binary|ios::out );
 #endif
 
-  return ofs.is_open() && write_2012_N42( ofs );
+  // `write_2012_N42` only says if the contents could be created, not if they all made it to disk (e.g., disk full)
+  return ofs.is_open() && write_2012_N42( ofs ) && ofs.flush();
 }//bool save2012N42File( const std::string &filename );
 
 
-void SpecMeas::save2012N42File( const std::string &filename,
+bool SpecMeas::save2012N42File( const std::string &filename,
                               std::function<void()> error_callback )
 {
-  std::lock_guard<std::recursive_mutex> scoped_lock( mutex_ );
-  const bool status = save2012N42File( filename );
+  bool status = false;
+  
+  try
+  {
+    status = save2012N42File( filename );
+  }catch( const std::exception &e )
+  {
+    cerr << "SpecMeas::save2012N42File(...)\n\tCaught: " << e.what() << endl;
+  }catch( ... )
+  {
+    cerr << "SpecMeas::save2012N42File(...)\n\tCaught unknown exception" << endl;
+  }
+  
+  // `mutex_` must not be locked here; `SpectraFileHeader` locks its own mutex, and then ours, so its callback
+  //  locking them in the opposite order could deadlock.
   if( !status && error_callback )
     error_callback();
-}//void save2012N42File(...)
+  
+  return status;
+}//bool save2012N42File(...)
 
 
 const char *SpecMeas::toString( const XmlPeakSource source )

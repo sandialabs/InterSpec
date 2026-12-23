@@ -103,7 +103,7 @@ namespace
     return (fabs(t-floor(t)) < 0.01);
   }
   
-  void giveMessageToApp( const string msg,
+  void giveMessageToApp( const WString msg,
                         const WarningWidget::WarningMsgLevel level )
   {
     passMessage( msg, level);
@@ -113,7 +113,7 @@ namespace
   
   //postMessageToApp(...): thread safe message to call passMessage(...), incase
   //  the call arises after wApp no longer exists.
-  void postMessageToApp( const string &msg,
+  void postMessageToApp( const WString &msg,
                         const WarningWidget::WarningMsgLevel level,
                         const string &appId )
   {
@@ -1138,23 +1138,14 @@ void SpectraFileHeader::errorSavingCallback( std::string fileLocation,
                                              std::shared_ptr<SpecMeas> meas ) const
 {
   RecursiveLock lock( m_mutex);
-  m_fileSystemLocation = "";
   cerr << "SpectraFileHeader::errorSavingCallback(...)\n\tThere was an error saving file to location: "
-       << fileLocation << " - will attempt to cache it instead, but this is "
-       << "no garuntee" << endl;
+       << fileLocation << " - will keep it in memory instead" << endl;
 
-  //XXX - can we add a notification to the user here?
-
-  //Lets cache this SpecMeas object ince we couldnt save it
-  //  XXX - should check to see if meas is consistent with m_cachedMeasurement
-  //        and m_weakMeasurmentPtr
-  if( !meas )
-    meas = m_weakMeasurmentPtr.lock();
-
-  if( meas != m_cachedMeasurement )
-    m_cachedMeasurement = meas;
-  if( meas != m_weakMeasurmentPtr.lock() )
-    m_weakMeasurmentPtr = meas;
+  // Nothing is lost by keeping the SpecMeas in memory, so there is no need to tell the user.
+  //  `m_fileSystemLocation` still points to the previously written file, if there was one.
+  const std::shared_ptr<SpecMeas> current = m_weakMeasurmentPtr.lock();
+  if( !meas || (meas == current) )
+    m_cachedMeasurement = current;
 }//void SpectraFileHeader::errorSavingCallback()
 
 
@@ -1181,21 +1172,16 @@ void SpectraFileHeader::saveToFileSystemImmediately( SpecMeas *meas ) const
 
     const string tempfile = SpecUtils::temp_file_name( temp_file_stem( m_displayName ),
                                                        InterSpecApp::tempDirectory() );
+    if( !meas->save2012N42File( tempfile, nullptr ) )
     {
-#ifdef _WIN32
-      const std::wstring wfilename = SpecUtils::convert_from_utf8_to_utf16( tempfile );
-      ofstream output( wfilename.c_str(), ios::binary | ios::out);
-#else
-      ofstream output( tempfile.c_str(), ios::binary | ios::out);
-#endif
-      if( !output.is_open() )
-        throw runtime_error( "Couldnt open file for writing: " + tempfile );
-      if( !meas->write_2012_N42( output ) )
-      {
-        output.close();
-        SpecUtils::remove_file( tempfile );
-        throw runtime_error( "Failed to write 2012 N42 do to: " + tempfile );
-      }
+      SpecUtils::remove_file( tempfile );  //It may be partially written
+      
+      // `meas` is likely being destructed, so we cant keep it in memory, like `errorSavingCallback(...)` does.
+      postMessageToApp( WString::tr("sfm-err-temp-save")
+                          .arg( WString::fromUTF8( Wt::Utils::htmlEncode(m_displayName) ) ),
+                        WarningWidget::WarningMsgHigh, m_appId );
+      
+      throw runtime_error( "Failed to write 2012 N42 to: " + tempfile );
     }
     
     // Only replace the previous copy once the new one is written, so a failure doesnt lose the file.
@@ -1210,8 +1196,6 @@ void SpectraFileHeader::saveToFileSystemImmediately( SpecMeas *meas ) const
   }catch( std::exception &e )
   {
     cerr << "SpectraFileHeader::saveToFileSystemImmediately(...)\n\tCaught: " << e.what() << endl;
-
-    //XXX - should notify user of the error here?
   }//try / catch
 }//void saveToFileSystemImmediately( SpecMeas *meas ) const
 
@@ -1252,23 +1236,11 @@ void SpectraFileHeader::saveToFileSystem( std::shared_ptr<SpecMeas> measurment )
     //     << info->filename() << "' m_modifiedSinceDecode="
     //     << m_modifiedSinceDecode << endl;
 
-    try
-    {
-      RecursiveLock lock( m_mutex);
-      if( !m_fileSystemLocation.empty() )
-        SpecUtils::remove_file( m_fileSystemLocation);
-      m_fileSystemLocation = "";
-    }catch(...)
-    {
-    }
-
     const string tempfile = SpecUtils::temp_file_name( temp_file_stem( m_displayName ),
                                                        InterSpecApp::tempDirectory() );
 
     {
       RecursiveLock lock( m_mutex);
-      m_fileSystemLocation = tempfile;
-      
       m_userStateDbId = info->dbStateId();
       m_userStateDbIdSetDirectly = false;
     }
@@ -1276,8 +1248,34 @@ void SpectraFileHeader::saveToFileSystem( std::shared_ptr<SpecMeas> measurment )
     success = true;
     
 //    success = info->save_native_file( tempfile.generic_string());
-    std::function<void()> error_callback = [this, tempfile, info](){ errorSavingCallback( tempfile, info); };
-    SpecMeas::save2012N42FileInClientThread( info, tempfile, error_callback);
+    
+    // The callbacks are called from another thread, where by then `this` may have been deleted.
+    const std::weak_ptr<const SpectraFileHeader> weak_this = weak_from_this();
+    
+    const std::function<void()> error_callback = [weak_this, tempfile, info](){
+      SpecUtils::remove_file( tempfile );  //It may be partially written
+      if( const std::shared_ptr<const SpectraFileHeader> self = weak_this.lock() )
+        self->errorSavingCallback( tempfile, info );
+    };
+    
+    // Only replace the previous copy once the new one is written, so a failure doesnt lose the file.
+    const std::function<void()> success_callback = [weak_this, tempfile, info](){
+      if( const std::shared_ptr<const SpectraFileHeader> self = weak_this.lock() )
+      {
+        RecursiveLock lock( self->m_mutex );
+        if( self->measurementIfInMemory() == info )
+        {
+          if( !self->m_fileSystemLocation.empty() )
+            SpecUtils::remove_file( self->m_fileSystemLocation );
+          self->m_fileSystemLocation = tempfile;
+          return;
+        }
+      }//if( this object still exists )
+      
+      SpecUtils::remove_file( tempfile );  //No longer wanted
+    };
+    
+    SpecMeas::save2012N42FileInClientThread( info, tempfile, error_callback, success_callback );
     
     
 //#if( USE_DB_TO_STORE_SPECTRA )

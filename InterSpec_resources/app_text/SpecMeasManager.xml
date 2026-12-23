@@ -392,6 +392,7 @@
   <message id="sfm-col-instrument">Instrument</message>
   <message id="sfm-col-serial-num">Serial #</message>
   <message id="sfm-col-location">Location</message>
+  <message id="sfm-err-temp-save">Could not write the temporary copy of {1}, so your recent changes to this file (peaks, energy calibration, etc.) may be lost. Please check there is free disk space.</message>
   <message id="smm-tt-columns-menu">Choose which columns the table shows.</message>
   <message id="smm-undo-rename-file">Rename spectrum file</message>
   <message id="smm-undo-set-title">Set spectrum title</message>
