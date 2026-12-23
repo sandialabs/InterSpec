@@ -2008,7 +2008,7 @@ void PeakModel::setContinuumPolynomialFitFor( const Wt::WModelIndex index,
   {
     if( p && (p->continuum() == old_cont) )
     {
-      auto new_peak = std::make_shared<PeakDef>( *old_peak );
+      auto new_peak = std::make_shared<PeakDef>( *p );
       new_peak->setContinuum( new_cont );
       const auto pos = std::find( std::begin(*m_peaks), std::end(*m_peaks), p );
       

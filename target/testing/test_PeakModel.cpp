@@ -493,3 +493,71 @@ BOOST_AUTO_TEST_CASE( peakCsvReadsSourcesAsWritten )
   check_peak( peaks[3], "Pb",     PeakDef::NormalGamma,       "none",         74.97 ); //rounded 75.00 snaps to Pb Ka1
   check_peak( peaks[4], "Annihilation", PeakDef::NormalGamma, "none",         511.0 );
 }//BOOST_AUTO_TEST_CASE( peakCsvReadsSourcesAsWritten )
+
+
+// Changing whether a continuum coefficient is fit for applies to the whole ROI, and must change nothing
+//  else: the other peaks of the ROI used to all be replaced by copies of the peak being edited.
+BOOST_AUTO_TEST_CASE( continuumFitForKeepsOtherPeaksOfRoi )
+{
+  const shared_ptr<PeakModel> model = PeakModel::create();
+  model->setNoSpecMeasBacking();
+  model->setForeground( make_flat_spectrum() );
+
+  const auto make_continuum = []( const double lower, const double upper ) -> shared_ptr<PeakContinuum> {
+    const shared_ptr<PeakContinuum> cont = make_shared<PeakContinuum>();
+    cont->setType( PeakContinuum::Linear );
+    cont->setRange( lower, upper );
+    cont->setParameters( lower, vector<double>{ 10.0, 0.0 }, vector<double>{} );
+    return cont;
+  };//make_continuum lambda
+
+  const auto make_peak = []( const double mean, const double sigma, const double area,
+                             const shared_ptr<PeakContinuum> &cont ) -> shared_ptr<const PeakDef> {
+    const shared_ptr<PeakDef> peak = make_shared<PeakDef>( mean, sigma, area );
+    peak->setContinuum( cont );
+    return peak;
+  };//make_peak lambda
+
+  // The first two peaks share a ROI
+  const shared_ptr<PeakContinuum> shared_cont = make_continuum( 1150.0, 1200.0 );
+  model->setPeaks( vector<shared_ptr<const PeakDef>>{ make_peak( 1165.0, 1.0, 5000.0, shared_cont ),
+                                                      make_peak( 1180.0, 1.5, 4400.0, shared_cont ),
+                                                      make_peak( 1332.5, 2.0, 3000.0, make_continuum( 1310.0, 1355.0 ) ) } );
+  const double means[] = { 1165.0, 1180.0, 1332.5 };
+  const double sigmas[] = { 1.0, 1.5, 2.0 };
+  const double areas[] = { 5000.0, 4400.0, 3000.0 };
+
+  const auto check_peaks = [&]( const bool roi_fits_coef_0, const string &when ){
+    const shared_ptr<const deque<shared_ptr<const PeakDef>>> peaks = model->peaks();
+    BOOST_REQUIRE( peaks );
+    BOOST_REQUIRE_EQUAL( peaks->size(), size_t(3) );
+    BOOST_REQUIRE_EQUAL( model->rowCount(), 3 );
+
+    for( size_t i = 0; i < 3; ++i )
+    {
+      const shared_ptr<const PeakDef> &peak = (*peaks)[i];
+      BOOST_CHECK_MESSAGE( (peak->mean() == means[i]) && (peak->sigma() == sigmas[i]) && (peak->amplitude() == areas[i]),
+                          when << ": peak " << i << " is now mean=" << peak->mean() << ", sigma=" << peak->sigma()
+                          << ", area=" << peak->amplitude() << " - expected " << means[i] << ", " << sigmas[i]
+                          << ", " << areas[i] );
+      // The rows displayed must be of these same peaks
+      BOOST_CHECK_MESSAGE( model->indexOfPeak( peak ).row() == static_cast<int>(i), when << ": wrong row for peak " << i );
+
+      const vector<bool> fit_for = peak->continuum()->fitForParameter();
+      BOOST_REQUIRE_EQUAL( fit_for.size(), size_t(2) );
+      BOOST_CHECK_MESSAGE( fit_for[0] == ((i < 2) ? roi_fits_coef_0 : true), when << ": wrong coefficient 0 for peak " << i );
+      BOOST_CHECK_MESSAGE( fit_for[1], when << ": coefficient 1 changed for peak " << i );
+    }//for( size_t i = 0; i < 3; ++i )
+
+    BOOST_CHECK_MESSAGE( (*peaks)[0]->continuum() == (*peaks)[1]->continuum(), when << ": the ROI was split" );
+    BOOST_CHECK_MESSAGE( (*peaks)[0]->continuum() != (*peaks)[2]->continuum(), when << ": the ROIs were joined" );
+  };//check_peaks lambda
+
+  check_peaks( true, "before" );
+
+  model->setContinuumPolynomialFitFor( model->index( 0, 0 ), 0, false );
+  check_peaks( false, "after pinning from the first peak" );
+
+  model->setContinuumPolynomialFitFor( model->index( 1, 0 ), 0, true );
+  check_peaks( true, "after un-pinning from the second peak" );
+}//BOOST_AUTO_TEST_CASE( continuumFitForKeepsOtherPeaksOfRoi )
