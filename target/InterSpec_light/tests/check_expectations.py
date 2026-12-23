@@ -8,6 +8,8 @@ the app ignores):
   "movedSources": {"<saved label>": "<label now>"}  with "expectPeaks": lines the decay data has moved
                             since the file was written; all other source labels must be the same
   "expectPeakCount": N      the peak list has N peaks
+  "expectPeakValues": [{"mean": keV, "fwhm": keV, "area": counts}, ...]  the peak list's values, in
+                            order; the mean to 0.01 keV, and the others to 0.1%
   "expectSources": [...]    the peak list's source labels, in order ("" for no source)
   "expectColors": [...]     the peak list's colors, in order ("" for the default)
   "expectCandidates": [...] a peakInfoAt response suggests these sources, in order
@@ -43,6 +45,8 @@ def main():
       errors.append(f'{where}: no error containing {req["expectError"]!r} (got {resp.get("error")!r})')
     if 'expectPeakCount' in req and len(peaks or []) != req['expectPeakCount']:
       errors.append(f'{where}: {len(peaks or [])} peaks, expected {req["expectPeakCount"]}')
+    if 'expectPeakValues' in req:
+      errors += compare_values(req['expectPeakValues'], peaks or [], where)
     if 'expectSources' in req and [p['source'] for p in peaks or []] != req['expectSources']:
       errors.append(f'{where}: sources {[p["source"] for p in peaks or []]}, expected {req["expectSources"]}')
     if 'expectColors' in req and [p['color'] for p in peaks or []] != req['expectColors']:
@@ -71,6 +75,17 @@ def main():
   for e in errors:
     print('  ' + e)
   sys.exit(1 if errors else 0)
+
+
+def compare_values(expected, actual, where):
+  if len(expected) != len(actual):
+    return [f'{where}: {len(actual)} peaks, expected {len(expected)}']
+  errors = []
+  for n, (a, b) in enumerate(zip(expected, actual)):
+    for key, atol, rtol in [('mean', 0.01, 0), ('fwhm', 0, 1e-3), ('area', 0, 1e-3)]:
+      if not abs(a[key] - b[key]) <= max(atol, rtol * abs(a[key])):
+        errors.append(f'{where}: peak {n} {key} {b[key]:.6g}, expected {a[key]:.6g}')
+  return errors
 
 
 def compare_cal(expected, actual, where):

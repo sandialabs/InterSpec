@@ -1905,9 +1905,17 @@ struct PeakFitDiffCostFunction
     {
       const shared_ptr<const PeakContinuum> initial_continuum = roi.peaks.front()->continuum();
       assert( initial_continuum );
-      const vector<double> &cont_pars    = initial_continuum->parameters();
-      const vector<bool>    par_fit_for  = initial_continuum->fitForParameter();
+      vector<double> cont_pars = initial_continuum->parameters();
+      const vector<bool> par_fit_for = initial_continuum->fitForParameter();
       assert( cont_pars.size() == num_fit_cont );
+
+      // make_rois moves the reference energy to the ROI's lower edge when the stored one lies outside
+      //  the ROI, and the fit evaluates these parameters about `roi.ref_energy` - so express the stored
+      //  continuum in that frame first, or a pinned coefficient describes a different continuum.
+      const double d_ref = roi.ref_energy - initial_continuum->referenceEnergy();
+      if( num_fit_cont && std::isfinite(d_ref) && (d_ref != 0.0) )
+        PeakContinuum::translate_offset_polynomial( cont_pars.data(), cont_pars.data(), roi.offset_type,
+                                                    roi.ref_energy, initial_continuum->referenceEnergy() );
 
       for( size_t i = 0; i < num_fit_cont; ++i )
       {
