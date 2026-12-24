@@ -150,10 +150,10 @@ BOOST_AUTO_TEST_CASE( RendersModelVariableAndConditionals )
 }
 
 
-// The shipped NuclideId VALIDATE_CANDIDATE guidance carries a vision-only instruction to visually
-// verify sub-50 keV peaks (they are easily faked by the detector turn-on edge, or by Ge/NaI x-ray
-// escape peaks).  Render the real file so an unbalanced {% if %} or a stray raw '<' is caught here.
-BOOST_AUTO_TEST_CASE( NuclideIdLowEnergyGuidanceIsVisionGated )
+// The shipped NuclideId guidance suggests `get_spectrum_image` only to models that can view images.
+// Render every state of the real file, for each model tier, so an unbalanced {% if %} or a stray
+// raw '<' is caught here.
+BOOST_AUTO_TEST_CASE( NuclideIdImageGuidanceIsVisionGated )
 {
   const string datadir = data_dir();
   const string agent_file = SpecUtils::append_path( datadir, "llm_agent_NuclideId.xml" );
@@ -164,31 +164,48 @@ BOOST_AUTO_TEST_CASE( NuclideIdLowEnergyGuidanceIsVisionGated )
   BOOST_REQUIRE_NO_THROW( agents = LlmConfig::loadAgentsFromFile( agent_file ) );
   BOOST_REQUIRE( !agents.empty() );
   BOOST_REQUIRE( agents[0].state_machine );
-  BOOST_REQUIRE( agents[0].state_machine->hasState( "VALIDATE_CANDIDATE" ) );
+  BOOST_REQUIRE( !agents[0].state_machine->allStates().empty() );
 
-  const string guidance
-      = agents[0].state_machine->getStateDefinition( "VALIDATE_CANDIDATE" ).prompt_guidance;
-  BOOST_REQUIRE( guidance.find( "{% if model.supports_images %}" ) != string::npos );
+  size_t num_gated_states = 0;
+  for( const Tier tier : { Tier::Small, Tier::Medium, Tier::Frontier } )
+  {
+    const json imgCtx = LlmPromptTemplate::buildContext(
+        make_config( true, tier ), Surface::Agent, AgentType::NuclideId );
+    const json noImgCtx = LlmPromptTemplate::buildContext(
+        make_config( false, tier ), Surface::Agent, AgentType::NuclideId );
 
-  const json imgCtx = LlmPromptTemplate::buildContext(
-      make_config( true, Tier::Medium ), Surface::Agent, AgentType::NuclideId );
-  const json noImgCtx = LlmPromptTemplate::buildContext(
-      make_config( false, Tier::Medium ), Surface::Agent, AgentType::NuclideId );
+    string allWithImages = LlmPromptTemplate::render( agents[0].systemPrompt, imgCtx );
+    string allWithoutImages = LlmPromptTemplate::render( agents[0].systemPrompt, noImgCtx );
+    BOOST_CHECK( allWithoutImages.find( "get_spectrum_image" ) == string::npos );
 
-  const string withImages = LlmPromptTemplate::render( guidance, imgCtx );
-  const string withoutImages = LlmPromptTemplate::render( guidance, noImgCtx );
+    for( const pair<const string, AgentStateMachine::StateDefinition> &name_state
+           : agents[0].state_machine->allStates() )
+    {
+      const string &guidance = name_state.second.prompt_guidance;
+      const bool gated = (guidance.find( "{% if model.supports_images %}" ) != string::npos);
+      num_gated_states += (gated && (tier == Tier::Medium));
 
-  BOOST_CHECK( withImages.find( "Peaks below ~50 keV" ) != string::npos );
-  BOOST_CHECK( withImages.find( "get_spectrum_image" ) != string::npos );
-  BOOST_CHECK( withoutImages.find( "Peaks below ~50 keV" ) == string::npos );
-  BOOST_CHECK( withoutImages.find( "get_spectrum_image" ) == string::npos );
+      const string withImages = LlmPromptTemplate::render( guidance, imgCtx );
+      const string withoutImages = LlmPromptTemplate::render( guidance, noImgCtx );
 
-  // Neither rendering may leave template markers behind, and the guidance that is not gated
-  // (e.g. the Ultimate Parent rule) must survive in both.
-  BOOST_CHECK( withImages.find( "{%" ) == string::npos );
-  BOOST_CHECK( withoutImages.find( "{%" ) == string::npos );
-  BOOST_CHECK( withImages.find( "Ultimate Parent Rule" ) != string::npos );
-  BOOST_CHECK( withoutImages.find( "Ultimate Parent Rule" ) != string::npos );
+      // Neither rendering may leave template markers behind.
+      BOOST_CHECK_MESSAGE( withImages.find( "{%" ) == string::npos, "state " << name_state.first );
+      BOOST_CHECK_MESSAGE( withoutImages.find( "{%" ) == string::npos, "state " << name_state.first );
+      BOOST_CHECK_MESSAGE( withoutImages.find( "get_spectrum_image" ) == string::npos,
+                           "state " << name_state.first << " suggests images to a model without vision" );
+      if( gated )
+        BOOST_CHECK( withImages.find( "get_spectrum_image" ) != string::npos );
+
+      allWithImages += withImages;
+      allWithoutImages += withoutImages;
+    }
+
+    // Guidance that is not gated must survive in both renderings.
+    BOOST_CHECK( allWithImages.find( "One source explaining many peaks" ) != string::npos );
+    BOOST_CHECK( allWithoutImages.find( "One source explaining many peaks" ) != string::npos );
+  }//for( loop over tiers )
+
+  BOOST_CHECK( num_gated_states > 0 );
 }
 
 

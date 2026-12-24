@@ -10578,7 +10578,7 @@ nlohmann::json ToolRegistry::executeSetWorkflowState(
   }
 
   // Firm enforcement: reject a disallowed transition and keep the model in its current state so it
-  // must follow the workflow (e.g. it cannot skip CHECK_NON_PEAK_SIGNATURES / RECONSIDER_SOURCES to
+  // must follow the workflow (e.g. NuclideId cannot skip NON_PEAK_CHECKS / REVIEW to
   // reach FINALIZE_RESULTS).  But if it keeps insisting on the same invalid target a few times, let it
   // through so it can never get permanently stuck.
   constexpr int sm_max_reject_attempts = 3;
