@@ -278,6 +278,14 @@ std::shared_ptr<LlmInteraction> LlmConversationHistory::addUserMessageToMainConv
 }
 
 
+void LlmConversationHistory::addTopLevelConversation( std::shared_ptr<LlmInteraction> convo )
+{
+  assert( convo );
+  if( convo )
+    m_conversations.push_back( std::move( convo ) );
+}//addTopLevelConversation(...)
+
+
 std::shared_ptr<LlmInteraction> LlmConversationHistory::addUserMessageToMainConversation( const string &message,
                                                                                            vector<LlmToolCall::ImageContent> images )
 {
@@ -1830,7 +1838,8 @@ bool LlmConversationHistory::shouldSummarize( const size_t contextLengthLimit ) 
   for( auto it = m_conversations.rbegin(); it != m_conversations.rend(); ++it )
   {
     const shared_ptr<LlmInteraction> &conv = *it;
-    if( conv && conv->lastCallPromptTokens.has_value() )
+    // (A directly-invoked agent's conversation is not in the MainAgent's context; see LlmInterface::invokeAgentDirectly.)
+    if( conv && (conv->agent_type == AgentType::MainAgent) && conv->lastCallPromptTokens.has_value() )
     {
       const size_t promptTokens = conv->lastCallPromptTokens.value();
       const size_t threshold = static_cast<size_t>( contextLengthLimit * 0.85 );

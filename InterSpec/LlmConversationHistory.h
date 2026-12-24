@@ -726,6 +726,11 @@ public:
   std::shared_ptr<LlmInteraction> addUserMessageToMainConversation( const std::string &message,
                                                                      std::vector<LlmToolCall::ImageContent> images );
 
+  /** Adds an already-created conversation (e.g., of an agent invoked directly, rather than by the
+   MainAgent - see `LlmInterface::invokeAgentDirectly`) to the end of the top-level conversations.
+   */
+  void addTopLevelConversation( std::shared_ptr<LlmInteraction> convo );
+
   /** Add an assistant response with thinking content as a follow-up to the last message */
   std::shared_ptr<LlmInteractionFinalResponse> addAssistantMessageWithThinking(const std::string &message,
                                        const std::string &thinkingContent,

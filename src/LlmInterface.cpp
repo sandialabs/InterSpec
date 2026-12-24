@@ -467,6 +467,15 @@ namespace
                              to_int( parsed.totalTokens ), to_int( parsed.cachedTokens ),
                              to_int( parsed.cacheCreationTokens ), parsed.cost );
   }//add_parsed_usage(...)
+
+  /** The first message a sub-agent gets: the invoking agent's context and task, plus what to report. */
+  std::string sub_agent_request_message( const std::string &context, const std::string &task )
+  {
+    return "Context:\n" + context + "\n\nTask:\n" + task
+           + "\n\nWhen you are done, provide a summary of your reasoning, as well as how sure you are,"
+             " or alternate possibilities to investigate.";
+  }//sub_agent_request_message(...)
+
 }//namespace
 
 
@@ -4126,7 +4135,7 @@ LlmInterface::executeToolCallsAndSendResults( const nlohmann::json &toolCalls,
         }
 
         // Invoke sub-agent (returns request ID)
-        const string combinedMessage = "Context:\n" + context + "\n\nTask:\n" + task + "\n\nWhen you are done, provide a summary of your reasoning, as well as how sure you are, or alternate possibilities to investigate.";
+        const string combinedMessage = sub_agent_request_message( context, task );
         shared_ptr<LlmInteraction> sub_agent_convo = LlmInteraction::createAgent( convo->type, combinedMessage, agent_type, m_config.get() );
         // finishTime will be set when the conversation completes
         
@@ -5465,6 +5474,40 @@ int LlmInterface::invokeSubAgent( std::shared_ptr<LlmInteraction> sub_agent_conv
 }//invokeSubAgent(...)
 
 
+std::shared_ptr<LlmInteraction> LlmInterface::invokeAgentDirectly( const AgentType agentType,
+                                                                    const std::string &context,
+                                                                    const std::string &task )
+{
+  if( !isConfigured() )
+    throw std::logic_error( "LLM interface is not properly configured" );
+
+  if( (agentType == AgentType::MainAgent) || (agentType == AgentType::McpServer) )
+    throw std::runtime_error( "Cannot directly invoke MainAgent or McpServer agent types." );
+
+  const std::optional<std::string> prereq_error = subAgentPrerequisiteError( agentType );
+  if( prereq_error )
+    throw std::runtime_error( *prereq_error );
+
+  // As sendUserMessage() does: a new request ends any stopped or interrupted turn.
+  abandonStoppedRounds();
+  abandonInterruptedConversations();
+
+  const string agentName = agentTypeToString( agentType );
+  shared_ptr<LlmInteraction> convo = LlmInteraction::createAgent( LlmInteraction::Type::User,
+                                     sub_agent_request_message( context, task ), agentType, m_config.get() );
+  const auto ticks = chrono::duration_cast<chrono::milliseconds>( chrono::system_clock::now().time_since_epoch() ).count();
+  convo->conversationId = "agent_" + agentName + "_" + std::to_string( ticks );
+  m_history->addTopLevelConversation( convo );
+
+  if( m_debug_stream )
+    (*m_debug_stream) << "Directly invoking agent " << agentName << " (conversation " << convo->conversationId << ")" << endl;
+
+  invokeSubAgent( convo );
+
+  return convo;
+}//invokeAgentDirectly(...)
+
+
 std::optional<std::string> LlmInterface::subAgentPrerequisiteError( const AgentType agentType ) const
 {
   assert( m_interspec ); // Constructor throws if null
@@ -5520,6 +5563,11 @@ nlohmann::json LlmInterface::buildMessagesArray( const std::shared_ptr<LlmIntera
   {
     for( const std::shared_ptr<LlmInteraction> &c : m_history->getConversations() )
     {
+      // Agents invoked directly (see invokeAgentDirectly) ran without the MainAgent, and with tools it
+      //  does not have, so they are not part of its conversation.
+      if( c && (c != convo) && (c->agent_type != AgentType::MainAgent) )
+        continue;
+
       convos.push_back( c );
       if( c == convo )
         break;

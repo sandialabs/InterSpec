@@ -3410,9 +3410,10 @@ void ToolRegistry::registerDefaultTools( const LlmConfig &config )
     SharedTool agentTool;
     agentTool.name = "invoke_agent";
     agentTool.description =
-      "Directly invoke a specialized InterSpec agent with a prompt.  The agent runs with its own"
-      " system prompt and tool set, and intermediate results are streamed as progress events."
-      "  Returns the agent's final response text and a list of tools it called.";
+      "Directly invoke a specialized InterSpec agent (not the main assistant) with a task.  The agent runs"
+      " with its own system prompt, workflow and tool set, on the spectra loaded in the session, and"
+      " intermediate results are streamed as progress events.  Returns the agent's own final response"
+      " text, the tools it called, and its token usage.";
     agentTool.mcpDescription = agentTool.description;
 
     json schema = json::parse(R"({
@@ -3425,6 +3426,10 @@ void ToolRegistry::registerDefaultTools( const LlmConfig &config )
           "prompt": {
             "type": "string",
             "description": "The task or question to give the agent."
+          },
+          "context": {
+            "type": "string",
+            "description": "Optional background for the task (e.g., what is known about the measurement); give facts, not guesses at the answer."
           }
         },
         "required": ["agent_type", "prompt"]
@@ -3479,8 +3484,12 @@ void ToolRegistry::registerDefaultTools( const LlmConfig &config )
         return;
       }
 
+      std::string context;
+      if( params.contains("context") && params["context"].is_string() )
+        context = params["context"].get<std::string>();
+
       const std::string turn_id = params.value( "_mcp_turn_id", std::string() );
-      gui->invokeAgentForMcp( agentType, prompt, std::move( callback ), std::move( progressFn ), turn_id );
+      gui->invokeAgentForMcp( agentType, prompt, context, std::move( callback ), std::move( progressFn ), turn_id );
     };
 
     registerTool( agentTool );

@@ -194,6 +194,20 @@ public:
    */
   int invokeSubAgent( std::shared_ptr<LlmInteraction> sub_agent_convo );
 
+  /** Starts a conversation with a sub-agent (e.g., NuclideId) directly, rather than through the
+   MainAgent: as a top-level conversation in the history, given the same "Context/Task" request the
+   MainAgent's `invoke_<agent>` tool would give it.  The turn ends (`conversationFinished()`) when the
+   agent gives its final response, which is then the last response of the returned conversation.
+
+   MainAgent requests leave these conversations out of the history they send, since the MainAgent did
+   not take part in them, and does not have their tools.
+
+   @throws std::exception if the interface is not configured, `agentType` is MainAgent or McpServer,
+           or the agent's prerequisites are not met (see `subAgentPrerequisiteError`).
+   */
+  std::shared_ptr<LlmInteraction> invokeAgentDirectly( AgentType agentType, const std::string &context,
+                                                       const std::string &task );
+
   /** Checks if the agent can be invoked in the current application state (e.g., an agent with
    `LlmConfig::AgentConfig::requiresForeground` needs a foreground spectrum loaded).
    @return A user-facing reason the agent can not be invoked right now, or nullopt if it can be.

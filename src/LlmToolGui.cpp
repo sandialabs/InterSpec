@@ -2272,18 +2272,37 @@ void LlmToolGui::drainMcpPromptQueue()
   m_activeMcpId = next.id;
   m_activeMcpCancelled = false;
 
-  // Staged right before sending, since sending takes every staged image along.
-  for( const LlmToolCall::ImageContent &img : next.images )
-    stageImage( img.base64Data, img.mimeType, img.caption.empty() ? string("image") : img.caption,
-                img.widthPx, img.heightPx, img.caption );
+  string agentError;
+  if( next.agent != AgentType::MainAgent )
+  {
+    sendAgentInvocation( next.agent, next.context, next.prompt, agentError );
+  }else
+  {
+    // Staged right before sending, since sending takes every staged image along.
+    for( const LlmToolCall::ImageContent &img : next.images )
+      stageImage( img.base64Data, img.mimeType, img.caption.empty() ? string("image") : img.caption,
+                  img.widthPx, img.heightPx, img.caption );
 
-  submitMessageAsUser( next.prompt );
+    submitMessageAsUser( next.prompt );
+  }
 
   // If the turn did not actually start (e.g. input unavailable / validation refused it),
   //  fail fast so the waiting MCP call doesn't hang, and move on to the next queued prompt.
   if( !m_isRequestPending )
   {
-    resolveActiveMcpPrompt( false );
+    if( !agentError.empty() && m_activeMcpCallback )
+    {
+      // Report why the agent could not start, rather than the generic error.
+      disconnectMcpProgress();
+      McpPromptCallback cb = std::move( m_activeMcpCallback );
+      m_activeMcpCallback = McpPromptCallback();
+      m_activeMcpId.clear();
+      cb( agentError );
+      drainMcpPromptQueue();
+    }else
+    {
+      resolveActiveMcpPrompt( false );
+    }
   }else if( m_activeProgressCallback && m_llmInterface )
   {
     // Connect to the conversation's responseAdded signal for streaming progress
@@ -2344,6 +2363,24 @@ nlohmann::json LlmToolGui::buildMcpPromptResult() const
   if( !convo )
     return result;
 
+  // Which agent answered (MainAgent, or one invoked directly with `invoke_agent`), and the turn's
+  //  token usage (sub-agents' usage is folded into their parent's), so callers can track cost.
+  result["agent"] = agentTypeToString( convo->agent_type );
+  nlohmann::json usage = nlohmann::json::object();
+  const auto add_usage = [&usage]( const char *key, const std::optional<size_t> &value ){
+    if( value.has_value() )
+      usage[key] = value.value();
+  };
+  add_usage( "prompt_tokens", convo->promptTokens );
+  add_usage( "completion_tokens", convo->completionTokens );
+  add_usage( "cached_tokens", convo->cachedTokens );
+  add_usage( "cache_creation_tokens", convo->cacheCreationTokens );
+  if( convo->cost.has_value() )
+    usage["cost"] = convo->cost.value();
+  result["usage"] = std::move( usage );
+  if( convo->state_machine )
+    result["final_state"] = convo->state_machine->getCurrentState();
+
   // Final assistant text: the last FinalLlmResponse in the most recent conversation.
   for( int i = static_cast<int>( convo->responses.size() ) - 1; i >= 0; --i )
   {
@@ -2399,47 +2436,6 @@ nlohmann::json LlmToolGui::buildMcpPromptResult() const
 
   if( !questions.empty() )
     result["questions_asked"] = std::move( questions );
-
-  return result;
-}
-
-
-nlohmann::json LlmToolGui::buildMcpAgentResult( const shared_ptr<LlmInteraction> &convo ) const
-{
-  nlohmann::json result;
-  result["response"] = "";
-  result["tool_calls"] = nlohmann::json::array();
-
-  if( !convo )
-    return result;
-
-  for( int i = static_cast<int>( convo->responses.size() ) - 1; i >= 0; --i )
-  {
-    const shared_ptr<LlmInteractionTurn> &turn = convo->responses[i];
-    if( turn && (turn->type() == LlmInteractionTurn::Type::FinalLlmResponse) )
-    {
-      const LlmInteractionFinalResponse *finalResp
-                       = dynamic_cast<const LlmInteractionFinalResponse *>( turn.get() );
-      if( finalResp )
-      {
-        result["response"] = finalResp->content();
-        break;
-      }
-    }
-  }
-
-  for( const shared_ptr<LlmInteractionTurn> &turn : convo->responses )
-  {
-    if( !turn || (turn->type() != LlmInteractionTurn::Type::ToolCall) )
-      continue;
-
-    const LlmToolRequest *req = dynamic_cast<const LlmToolRequest *>( turn.get() );
-    if( !req )
-      continue;
-
-    for( const LlmToolCall &call : req->toolCalls() )
-      result["tool_calls"].push_back( call.toolName );
-  }
 
   return result;
 }
@@ -2560,7 +2556,7 @@ void LlmToolGui::disconnectMcpProgress()
 }
 
 
-void LlmToolGui::invokeAgentForMcp( AgentType agentType, const string &prompt,
+void LlmToolGui::invokeAgentForMcp( AgentType agentType, const string &prompt, const string &context,
                                     McpPromptCallback callback, McpProgressCallback progressCallback,
                                     const string &id )
 {
@@ -2585,8 +2581,7 @@ void LlmToolGui::invokeAgentForMcp( AgentType agentType, const string &prompt,
     return;
   }
 
-  // Checked here too (not just when the main agent calls the invoke_* tool), so we dont spend a main
-  //  agent LLM round-trip only to have the invocation refused.
+  // Checked up front, so the caller hears right away (rather than when the queue reaches it).
   const std::optional<std::string> prereq_error = m_llmInterface->subAgentPrerequisiteError( agentType );
   if( prereq_error )
   {
@@ -2600,14 +2595,49 @@ void LlmToolGui::invokeAgentForMcp( AgentType agentType, const string &prompt,
     return;
   }
 
-  // Build a prompt that instructs the assistant to invoke the specific agent tool.
-  // This goes through the normal UI conversation flow, so the user sees the agent in the chat.
-  const string agentName = agentTypeToString( agentType );
-  const string wrappedPrompt = "Please use the invoke_" + agentName
-    + " tool to handle the following request:\n\n" + prompt;
-
-  queuePromptForMcp( wrappedPrompt, std::move( callback ), std::move( progressCallback ), {}, id );
+  PendingMcpPrompt pending{ prompt, std::move( callback ), std::move( progressCallback ), {}, id };
+  pending.agent = agentType;
+  pending.context = context;
+  m_mcpPromptQueue.push_back( std::move( pending ) );
+  drainMcpPromptQueue();
 }
+
+
+bool LlmToolGui::sendAgentInvocation( const AgentType agent, const string &context, const string &task,
+                                      string &error )
+{
+  if( !m_llmInterface || m_isRequestPending )
+  {
+    error = !m_llmInterface ? "The LLM assistant is not configured for this session."
+                            : "An assistant turn is already in progress.";
+    return false;
+  }
+
+  try
+  {
+    setInputEnabled( false );
+    m_isRequestPending = true;
+
+    // No one can answer an error panel for an MCP-invoked agent (see sendMessage).
+    m_llmInterface->setUnattended( true );
+
+    const shared_ptr<LlmInteraction> convo = m_llmInterface->invokeAgentDirectly( agent, context, task );
+    if( convo )
+    {
+      m_conversationContainer->addNew<LlmInteractionDisplay>( convo, m_llmInterface, 0 );
+      updateWelcomeMessage();
+    }
+  }catch( const std::exception &e )
+  {
+    cerr << "Error invoking agent " << agentTypeToString( agent ) << ": " << e.what() << endl;
+    setInputEnabled( true );
+    m_isRequestPending = false;
+    error = e.what();
+    return false;
+  }
+
+  return true;
+}//sendAgentInvocation(...)
 
 
 void LlmToolGui::disconnectSpectrumChangedForBenchmark()
