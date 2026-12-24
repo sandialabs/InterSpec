@@ -5805,6 +5805,7 @@ void LlmInterface::setupJavaScriptBridge() {
       // Internal function to make a request (supports retry)
       function makeRequest(endpoint, requestJsonString, headersJsonString, requestId, instanceId, isRetry, rateLimitRetryCount) {
         var MAX_RATE_LIMIT_RETRIES = 6;
+        var MAX_TRANSIENT_ERROR_RETRIES = 3;
         var DEFAULT_RATE_LIMIT_WAIT_MS = 5000;
         var MAX_RATE_LIMIT_WAIT_MS = 120000;
         var currentRateLimitRetry = rateLimitRetryCount || 0;
@@ -5931,6 +5932,19 @@ void LlmInterface::setupJavaScriptBridge() {
                 isRateLimited = true;
               }
             } catch (e) { /* not JSON, not a rate limit error */ }
+          }
+
+          // A transient server failure (gateway or upstream timeout, overloaded service) is retried
+          //  the same way, but fewer times, so a persistent error is still reported promptly.
+          if (!isRateLimited && currentRateLimitRetry < MAX_TRANSIENT_ERROR_RETRIES) {
+            var isTransient = [408, 500, 502, 503, 504, 529].indexOf(httpStatus) >= 0;
+            if (!isTransient) {
+              try {
+                var transientObj = rateLimitBodyObj || JSON.parse(responseText);
+                isTransient = !!(transientObj && transientObj.error && transientObj.error.type === 'overloaded_error');
+              } catch (e) { /* not JSON */ }
+            }
+            isRateLimited = isTransient;
           }
 
           if (isRateLimited && currentRateLimitRetry < MAX_RATE_LIMIT_RETRIES) {
@@ -6140,9 +6154,10 @@ namespace
 {
 // These mirror the constants in the browser bridge above, so that a provider behaves the same
 //  whichever transport carried the request.  Kept deliberately in step with the JS values at
-//  LlmInterface.cpp ~4531: MAX_RATE_LIMIT_RETRIES / DEFAULT_RATE_LIMIT_WAIT_MS /
-//  MAX_RATE_LIMIT_WAIT_MS, and the single 100 ms network retry.
+//  LlmInterface.cpp ~5807: MAX_RATE_LIMIT_RETRIES / MAX_TRANSIENT_ERROR_RETRIES /
+//  DEFAULT_RATE_LIMIT_WAIT_MS / MAX_RATE_LIMIT_WAIT_MS, and the single 100 ms network retry.
 const int sm_max_rate_limit_retries = 6;
+const int sm_max_transient_error_retries = 3;
 const int sm_default_rate_limit_wait_ms = 5000;
 const int sm_max_rate_limit_wait_ms = 120000;
 const int sm_network_retry_delay_ms = 100;
@@ -6180,6 +6195,29 @@ bool is_rate_limited( int status, const std::string &body )
 
   return false;
 }//is_rate_limited(...)
+
+
+/** Whether a response is a server-side failure that is usually transient (a gateway or upstream
+ timeout, or an overloaded service), so worth a few retries, mirroring the browser path: HTTP 408,
+ 500, 502, 503, 504 or 529, or a body carrying error.type == "overloaded_error". */
+bool is_transient_server_error( const int status, const std::string &body )
+{
+  if( (status == 408) || (status == 500) || (status == 502) || (status == 503)
+      || (status == 504) || (status == 529) )
+    return true;
+
+  try
+  {
+    const nlohmann::json parsed = nlohmann::json::parse( body );
+    if( parsed.contains("error") && parsed["error"].is_object() )
+      return (parsed["error"].value("type", std::string()) == "overloaded_error");
+  }catch( const std::exception & )
+  {
+    // Not JSON (or an unexpected shape), so not a structured overload error.
+  }
+
+  return false;
+}//is_transient_server_error(...)
 
 
 /** How long to wait before a rate-limit retry.
@@ -6421,14 +6459,20 @@ void LlmInterface::startNativeRequest( const std::string &endpoint,
            << endl;
     }
 
-    if( !transportFailed && is_rate_limited( result.status, *body )
-       && (rateLimitRetry < sm_max_rate_limit_retries) )
+    // A rate limit, or a transient server failure (retried fewer times, so a persistent error is
+    //  still reported promptly).
+    const bool rateLimited = !transportFailed && is_rate_limited( result.status, *body );
+    const bool transientError = !transportFailed && !rateLimited
+                                && is_transient_server_error( result.status, *body );
+    if( (rateLimited && (rateLimitRetry < sm_max_rate_limit_retries))
+        || (transientError && (rateLimitRetry < sm_max_transient_error_retries)) )
     {
       const std::string retryAfter = find_header( *respHeaders, "Retry-After" );
       const int waitMs = rate_limit_wait_ms( retryAfter, *body );
 
-      cerr << "LLM rate limited (id " << requestId << "); retry "
-           << (rateLimitRetry + 1) << "/" << sm_max_rate_limit_retries
+      cerr << "LLM " << (rateLimited ? "rate limited" : ("server error HTTP " + std::to_string(result.status)))
+           << " (id " << requestId << "); retry " << (rateLimitRetry + 1) << "/"
+           << (rateLimited ? sm_max_rate_limit_retries : sm_max_transient_error_retries)
            << " in " << (waitMs / 1000.0) << "s" << endl;
 
       scheduleNativeRetry( endpoint, headers, requestStr, requestId, attempt,
