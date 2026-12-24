@@ -300,6 +300,38 @@ size_t LlmConfig::LlmApi::selectModel( const std::string &name )
 }//size_t LlmConfig::LlmApi::selectModel( const std::string &name )
 
 
+std::optional<LlmConfig::LlmApi::ModelTier> LlmConfig::LlmApi::parseModelTier( std::string str )
+{
+  SpecUtils::trim( str );
+  SpecUtils::to_lower_ascii( str );
+
+  if( str.empty() || (str == "auto") )
+    return ModelTier::Auto;
+  if( str == "small" )
+    return ModelTier::Small;
+  if( str == "medium" )
+    return ModelTier::Medium;
+  if( str == "frontier" )
+    return ModelTier::Frontier;
+
+  return std::nullopt;
+}//parseModelTier(...)
+
+
+const char *LlmConfig::LlmApi::modelTierToString( const ModelTier tier )
+{
+  switch( tier )
+  {
+    case ModelTier::Auto:     return "auto";
+    case ModelTier::Small:    return "small";
+    case ModelTier::Medium:   return "medium";
+    case ModelTier::Frontier: return "frontier";
+  }
+  assert( 0 );
+  return "auto";
+}//modelTierToString(...)
+
+
 std::optional<std::variant<bool,LlmConfig::LlmApi::ReasoningEffort>> LlmConfig::LlmApi::parseReasoning( std::string str )
 {
   SpecUtils::trim( str );
@@ -590,28 +622,35 @@ std::pair<LlmConfig::LlmApi, LlmConfig::McpServer> LlmConfig::loadApiAndMcpConfi
         return false;
       };//parseReasoningAttr lambda
 
-      // Helper lambda to parse an optional "instructionVerbosity" attribute from a Model node
-      auto parseVerbosityAttr = []( const rapidxml::xml_node<char> *node ) -> LlmApi::InstructionVerbosity
+      // Helper lambda to parse the optional "modelTier" attribute of a Model node.  The older
+      //  "instructionVerbosity" attribute (never used by any template) is mapped onto a tier, so files
+      //  written by earlier versions keep their intent; it is not written back out.
+      auto parseModelTierAttr = []( const rapidxml::xml_node<char> *node ) -> LlmApi::ModelTier
       {
-        const rapidxml::xml_attribute<char> * const verbAttr = XML_FIRST_ATTRIB( node, "instructionVerbosity" );
-        if( !verbAttr )
-          return LlmApi::InstructionVerbosity::Normal;
+        const rapidxml::xml_attribute<char> * const tierAttr = XML_FIRST_ATTRIB( node, "modelTier" );
+        if( tierAttr )
+        {
+          const string tier_str = SpecUtils::xml_value_str( tierAttr );
+          const std::optional<LlmApi::ModelTier> tier = LlmApi::parseModelTier( tier_str );
+          if( tier.has_value() )
+            return tier.value();
 
+          cerr << "Warning: Invalid modelTier value '" << tier_str << "', using auto. "
+               << "Valid values are: auto, small, medium, frontier" << endl;
+          return LlmApi::ModelTier::Auto;
+        }//if( tierAttr )
+
+        const rapidxml::xml_attribute<char> * const verbAttr = XML_FIRST_ATTRIB( node, "instructionVerbosity" );
         string verb_str = SpecUtils::xml_value_str( verbAttr );
         SpecUtils::trim( verb_str );
         SpecUtils::to_lower_ascii( verb_str );
-
         if( verb_str == "terse" )
-          return LlmApi::InstructionVerbosity::Terse;
-        if( (verb_str == "normal") || verb_str.empty() )
-          return LlmApi::InstructionVerbosity::Normal;
+          return LlmApi::ModelTier::Frontier;
         if( verb_str == "verbose" )
-          return LlmApi::InstructionVerbosity::Verbose;
+          return LlmApi::ModelTier::Small;
 
-        cerr << "Warning: Invalid instructionVerbosity value '" << verb_str << "', ignoring. "
-             << "Valid values are: terse, normal, verbose" << endl;
-        return LlmApi::InstructionVerbosity::Normal;
-      };//parseVerbosityAttr lambda
+        return LlmApi::ModelTier::Auto;
+      };//parseModelTierAttr lambda
 
       // Helper lambda to parse an optional ModelTemperature node
       auto parseTemperatureNode = []( const rapidxml::xml_node<char> *node ) -> std::optional<double>
@@ -737,8 +776,8 @@ std::pair<LlmConfig::LlmApi, LlmConfig::McpServer> LlmConfig::loadApiAndMcpConfi
               modelInfo.requireToolInStateMachine = (rt_str == "true" || rt_str == "1");
             }
 
-            // Parse instructionVerbosity attribute (optional, defaults to Normal)
-            modelInfo.instructionVerbosity = parseVerbosityAttr( modelNode );
+            // Parse modelTier attribute (optional, defaults to Auto)
+            modelInfo.modelTier = parseModelTierAttr( modelNode );
 
             // Parse optional child elements
             const rapidxml::xml_node<char> * const maxTokNode = XML_FIRST_NODE( modelNode, "MaxTokens" );
@@ -1066,7 +1105,8 @@ std::string LlmConfig::toXmlString( const LlmConfig &config )
     "                                     `output_config.effort`; for Haiku 4.5 and older models, the effort\n"
     "                                     level sets the thinking budget.\n"
     "         requireToolInStateMachine - \"true\" forces tool_choice=\"required\" in non-final state-machine states.\n"
-    "         instructionVerbosity      - \"terse\"/\"normal\"/\"verbose\"; how explicit the rendered instructions are (default normal).\n"
+    "         modelTier                 - \"auto\" (default), \"small\", \"medium\", or \"frontier\": the capability tier the\n"
+    "                                     agent instructions are tailored to; auto uses llm_model_presets.xml.\n"
     "         judge                     - \"true\" for the model that grades LLM benchmark answers (only the\n"
     "                                     active provider's is used); without one, the active model grades\n"
     "                                     its own answers.\n"
@@ -1145,13 +1185,9 @@ std::string LlmConfig::toXmlString( const LlmConfig &config )
           modelNode->append_attribute( doc.allocate_attribute( "reasoning", effort_str ) );
       }
 
-      // Write instructionVerbosity attribute (only when non-default, so files round-trip clean)
-      if( m.instructionVerbosity != LlmApi::InstructionVerbosity::Normal )
-      {
-        const char * const verb_str = (m.instructionVerbosity == LlmApi::InstructionVerbosity::Terse)
-                                        ? "terse" : "verbose";
-        modelNode->append_attribute( doc.allocate_attribute( "instructionVerbosity", verb_str ) );
-      }
+      // Write modelTier attribute (only when not auto, so files round-trip clean)
+      if( m.modelTier != LlmApi::ModelTier::Auto )
+        modelNode->append_attribute( doc.allocate_attribute( "modelTier", LlmApi::modelTierToString( m.modelTier ) ) );
 
       // Attach to the tree before appending child element nodes (see note above).
       provNode->append_node( modelNode );

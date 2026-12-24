@@ -75,7 +75,7 @@ using namespace Wt;
 
 using ApiFormat = LlmConfig::LlmApi::ApiFormat;
 using ReasoningEffort = LlmConfig::LlmApi::ReasoningEffort;
-using InstructionVerbosity = LlmConfig::LlmApi::InstructionVerbosity;
+using ModelTier = LlmConfig::LlmApi::ModelTier;
 using ApiProvider = LlmConfig::LlmApi::ApiProvider;
 using ModelInfo = LlmConfig::LlmApi::ModelInfo;
 
@@ -158,28 +158,43 @@ namespace
     return false;
   }//index_to_reasoning
 
-  /** InstructionVerbosity -> combo index: 0=terse, 1=normal, 2=verbose. */
-  int verbosity_to_index( const InstructionVerbosity v )
+  /** ModelTier -> combo index: 0=auto, 1=small, 2=medium, 3=frontier. */
+  int tier_to_index( const ModelTier t )
   {
-    switch( v )
+    switch( t )
     {
-      case InstructionVerbosity::Terse:   return 0;
-      case InstructionVerbosity::Normal:  return 1;
-      case InstructionVerbosity::Verbose: return 2;
+      case ModelTier::Auto:     return 0;
+      case ModelTier::Small:    return 1;
+      case ModelTier::Medium:   return 2;
+      case ModelTier::Frontier: return 3;
     }
-    return 1;
-  }//verbosity_to_index
+    return 0;
+  }//tier_to_index
 
-  InstructionVerbosity index_to_verbosity( int idx )
+  ModelTier index_to_tier( int idx )
   {
     switch( idx )
     {
-      case 0: return InstructionVerbosity::Terse;
-      case 1: return InstructionVerbosity::Normal;
-      case 2: return InstructionVerbosity::Verbose;
+      case 0: return ModelTier::Auto;
+      case 1: return ModelTier::Small;
+      case 2: return ModelTier::Medium;
+      case 3: return ModelTier::Frontier;
     }
-    return InstructionVerbosity::Normal;
-  }//index_to_verbosity
+    return ModelTier::Auto;
+  }//index_to_tier
+
+  /** The (translated) display name of a tier other than Auto. */
+  WString tier_label( const ModelTier t )
+  {
+    switch( t )
+    {
+      case ModelTier::Auto:     break;
+      case ModelTier::Small:    return WString::tr("lcw-tier-small");
+      case ModelTier::Medium:   return WString::tr("lcw-tier-medium");
+      case ModelTier::Frontier: return WString::tr("lcw-tier-frontier");
+    }
+    return WString::tr("lcw-tier-medium");
+  }//tier_label
 }//namespace
 
 
@@ -1181,7 +1196,7 @@ void LlmConfigWindow::buildModelEditor( WContainerWidget *parent, const size_t p
       refreshPreview();
     } );
 
-  // Row 3: supports images / force tool / reasoning / verbosity
+  // Row 3: supports images / force tool / reasoning / model tier
   WContainerWidget *row3 = card->addNew<WContainerWidget>();
   row3->addStyleClass( "LcwModelRow3" );
 
@@ -1230,20 +1245,26 @@ void LlmConfigWindow::buildModelEditor( WContainerWidget *parent, const size_t p
     }
   } ) );
 
-  WContainerWidget *verbWrap = row3->addNew<WContainerWidget>();
-  verbWrap->addStyleClass( "LcwReasonWrap" );
-  verbWrap->addNew<WText>( WString::tr("lcw-verbosity") );
-  WComboBox *verbosity = verbWrap->addNew<WComboBox>();
-  verbosity->addStyleClass( "LcwSelect" );
-  verbosity->addItem( WString::tr("lcw-verbosity-terse") );
-  verbosity->addItem( WString::tr("lcw-verbosity-normal") );
-  verbosity->addItem( WString::tr("lcw-verbosity-verbose") );
-  verbosity->setCurrentIndex( verbosity_to_index( m.instructionVerbosity ) );
-  HelpSystem::attachToolTipOn( verbosity, WString::tr("lcw-verbosity-tip"), showToolTips );
-  verbosity->activated().connect( std::bind( [this,pi,mi,verbosity](){
+  WContainerWidget *tierWrap = row3->addNew<WContainerWidget>();
+  tierWrap->addStyleClass( "LcwReasonWrap" );
+  tierWrap->addNew<WText>( WString::tr("lcw-tier") );
+  WComboBox *tierCombo = tierWrap->addNew<WComboBox>();
+  tierCombo->addStyleClass( "LcwSelect" );
+  {// Begin show what "Auto" resolves to for this model
+    ModelInfo autoModel = m;
+    autoModel.modelTier = ModelTier::Auto;
+    const ModelTier autoTier = m_presets->tierFor( autoModel, prov.apiEndpoint );
+    tierCombo->addItem( WString::tr("lcw-tier-auto").arg( tier_label( autoTier ) ) );
+  }// End show what "Auto" resolves to for this model
+  tierCombo->addItem( tier_label( ModelTier::Small ) );
+  tierCombo->addItem( tier_label( ModelTier::Medium ) );
+  tierCombo->addItem( tier_label( ModelTier::Frontier ) );
+  tierCombo->setCurrentIndex( tier_to_index( m.modelTier ) );
+  HelpSystem::attachToolTipOn( tierCombo, WString::tr("lcw-tier-tip"), showToolTips );
+  tierCombo->activated().connect( std::bind( [this,pi,mi,tierCombo](){
     if( pi < m_working.llmApi.providers.size() && mi < m_working.llmApi.providers[pi].models.size() )
     {
-      m_working.llmApi.providers[pi].models[mi].instructionVerbosity = index_to_verbosity( verbosity->currentIndex() );
+      m_working.llmApi.providers[pi].models[mi].modelTier = index_to_tier( tierCombo->currentIndex() );
       refreshPreview();
     }
   } ) );

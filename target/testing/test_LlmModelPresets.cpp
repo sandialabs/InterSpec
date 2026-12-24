@@ -26,6 +26,7 @@
 #include <set>
 #include <limits>
 #include <string>
+#include <fstream>
 #include <vector>
 #include <variant>
 #include <filesystem>
@@ -260,13 +261,14 @@ BOOST_AUTO_TEST_CASE( ApplyAndCombine )
   LlmConfig::LlmApi::ModelInfo model;
   model.name = "some-model";
   model.temperature = 0.3;
-  model.instructionVerbosity = LlmConfig::LlmApi::InstructionVerbosity::Verbose;
+  model.modelTier = LlmConfig::LlmApi::ModelTier::Frontier;
 
   LlmModelPresets::ModelDefaults table;
   table.supportsImages = true;
   table.reasoning = ReasoningEffort::high;
   table.maxTokens = 32000;
   table.contextLengthLimit = 200000;
+  table.modelTier = LlmConfig::LlmApi::ModelTier::Small;
 
   BOOST_CHECK( table.applyTo( model ) );
   BOOST_CHECK( model.supportsImages );
@@ -277,7 +279,7 @@ BOOST_AUTO_TEST_CASE( ApplyAndCombine )
   BOOST_CHECK_EQUAL( model.name, "some-model" );
   BOOST_REQUIRE( model.temperature.has_value() );
   BOOST_CHECK_CLOSE( model.temperature.value(), 0.3, 1.0E-9 );
-  BOOST_CHECK( model.instructionVerbosity == LlmConfig::LlmApi::InstructionVerbosity::Verbose );
+  BOOST_CHECK( model.modelTier == LlmConfig::LlmApi::ModelTier::Frontier );  // the tier is never applied
   BOOST_CHECK( !table.applyTo( model ) );  // nothing changes the second time
 
   // The listing is authoritative for capabilities, but the smaller token counts win.
@@ -309,6 +311,123 @@ BOOST_AUTO_TEST_CASE( ApplyAndCombine )
   BOOST_CHECK_EQUAL( smallOnly.maxTokens.value(), 8192 );
   BOOST_CHECK( LlmModelPresets::ModelDefaults::combine( nullptr, nullptr ).empty() );
 }//ApplyAndCombine
+
+
+BOOST_AUTO_TEST_CASE( ShippedModelTiers )
+{
+  typedef LlmConfig::LlmApi::ModelTier Tier;
+  const LlmModelPresets &presets = shipped_presets();
+
+  const auto tier_of = [&presets]( const string &name, const string &endpoint = string() ) -> Tier {
+    LlmConfig::LlmApi::ModelInfo model;
+    model.name = name;
+    return presets.tierFor( model, endpoint );
+  };
+
+  // The models this tier scheme was designed around.
+  BOOST_CHECK( tier_of( "gpt-6.1-terra" ) == Tier::Medium );
+  BOOST_CHECK( tier_of( "claude-sonnet-5-5" ) == Tier::Medium );
+  BOOST_CHECK( tier_of( "gov-aws-anthropic-claude-sonnet-5-5" ) == Tier::Medium );
+  BOOST_CHECK( tier_of( "gemini-4-hydrogen" ) == Tier::Medium );
+  BOOST_CHECK( tier_of( "shirty-gemma-4-31B-it" ) == Tier::Small );
+  BOOST_CHECK( tier_of( "aws-bedrock-gemma-4-31b-gov" ) == Tier::Small );
+  BOOST_CHECK( tier_of( "shirty-devstral-2-123B" ) == Tier::Small );
+  BOOST_CHECK( tier_of( "devstral-2512" ) == Tier::Small );
+  BOOST_CHECK( tier_of( "openai/gpt-oss-120b" ) == Tier::Small );
+  BOOST_CHECK( tier_of( "gov-aws-nvidia-nemotron-super-3-120b" ) == Tier::Small );
+
+  BOOST_CHECK( tier_of( "claude-opus-5-5" ) == Tier::Frontier );
+  BOOST_CHECK( tier_of( "claude-haiku-5-5" ) == Tier::Small );
+  BOOST_CHECK( tier_of( "gpt-6.1-sol" ) == Tier::Frontier );
+  BOOST_CHECK( tier_of( "gpt-5-mini" ) == Tier::Medium );
+  BOOST_CHECK( tier_of( "gpt-5-nano" ) == Tier::Small );
+  BOOST_CHECK( tier_of( "models/gemini-3.5-flash-lite" ) == Tier::Small );
+  BOOST_CHECK( tier_of( "gemini-3.8-flash" ) == Tier::Medium );
+  BOOST_CHECK( tier_of( "google-gemini-2.5-pro" ) == Tier::Frontier );
+
+  // Unknown models are medium; an endpoint-specific entry does not drop the general entry's tier.
+  BOOST_CHECK( tier_of( "totally-unknown-model" ) == Tier::Medium );
+  BOOST_CHECK( tier_of( "" ) == Tier::Medium );
+  BOOST_CHECK( tier_of( "gpt-oss-120b", "https://api.asksage.ai/server/openai/v1/chat/completions" ) == Tier::Small );
+
+  // A tier set on the model itself always wins.
+  LlmConfig::LlmApi::ModelInfo explicitModel;
+  explicitModel.name = "claude-opus-5-5";
+  explicitModel.modelTier = Tier::Small;
+  BOOST_CHECK( presets.tierFor( explicitModel, "" ) == Tier::Small );
+
+  // Every general entry gives a tier, so a model's tier never depends on which entry is first.
+  for( const LlmModelPresets::ModelDefaultsEntry &entry : presets.modelDefaults )
+  {
+    if( entry.endpoint.empty() )
+      BOOST_CHECK_MESSAGE( entry.defaults.modelTier.has_value(), "No modelTier for '" << entry.match << "'" );
+  }
+}//ShippedModelTiers
+
+
+// `modelTier` round-trips through llm_config.xml (written only when not auto), and the older
+//  `instructionVerbosity` attribute is read as a tier.
+BOOST_AUTO_TEST_CASE( ModelTierConfigRoundTrip )
+{
+  typedef LlmConfig::LlmApi::ModelTier Tier;
+
+  LlmConfig cfg;
+  cfg.llmApi.enabled = true;
+  LlmConfig::LlmApi::ApiProvider prov;
+  prov.apiEndpoint = "https://api.anthropic.com/v1/messages";
+  for( const Tier tier : { Tier::Auto, Tier::Small, Tier::Medium, Tier::Frontier } )
+  {
+    LlmConfig::LlmApi::ModelInfo model;
+    model.name = string("model-") + LlmConfig::LlmApi::modelTierToString( tier );
+    model.maxTokens = 1000;
+    model.modelTier = tier;
+    prov.models.push_back( model );
+  }
+  cfg.llmApi.providers.push_back( prov );
+
+  const string xml = LlmConfig::toXmlString( cfg );
+  BOOST_CHECK( xml.find( "modelTier=\"auto\"" ) == string::npos );
+  BOOST_CHECK( xml.find( "modelTier=\"frontier\"" ) != string::npos );
+  BOOST_CHECK( xml.find( "instructionVerbosity=" ) == string::npos );
+
+  const std::filesystem::path dir = std::filesystem::temp_directory_path() / "test_LlmModelTier";
+  std::error_code ec;
+  std::filesystem::create_directories( dir, ec );
+  const string path = (dir / "llm_config.xml").string();
+  BOOST_REQUIRE( LlmConfig::saveToFile( cfg, path ) );
+
+  const LlmConfig::LlmApi api = LlmConfig::loadApiAndMcpConfigs( path ).first;
+  BOOST_REQUIRE_EQUAL( api.providers.size(), 1 );
+  BOOST_REQUIRE_EQUAL( api.providers[0].models.size(), 4 );
+  for( size_t i = 0; i < 4; ++i )
+    BOOST_CHECK( api.providers[0].models[i].modelTier == cfg.llmApi.providers[0].models[i].modelTier );
+
+  // A file from before `modelTier`: terse -> frontier, verbose -> small, normal -> auto.
+  {
+    std::ofstream legacy( path.c_str(), std::ios::out | std::ios::trunc );
+    legacy << "<?xml version=\"1.0\"?>\n<LlmConfig version=\"0\"><LlmApi version=\"1\"><Enabled>true</Enabled>"
+              "<ApiProvider><ApiEndpoint>https://api.anthropic.com/v1/messages</ApiEndpoint><BearerToken>sk-test</BearerToken>"
+              "<Model instructionVerbosity=\"terse\"><Name>a</Name><MaxTokens>1000</MaxTokens></Model>"
+              "<Model instructionVerbosity=\"verbose\"><Name>b</Name><MaxTokens>1000</MaxTokens></Model>"
+              "<Model instructionVerbosity=\"normal\"><Name>c</Name><MaxTokens>1000</MaxTokens></Model>"
+              "<Model modelTier=\"Medium\"><Name>d</Name><MaxTokens>1000</MaxTokens></Model>"
+              "<Model modelTier=\"gigantic\"><Name>e</Name><MaxTokens>1000</MaxTokens></Model>"
+              "</ApiProvider></LlmApi>"
+              "<McpServer version=\"1\"><Enabled>false</Enabled><BearerToken>INVALID-BEARER-TOKEN</BearerToken></McpServer>"
+              "</LlmConfig>\n";
+  }
+  const LlmConfig::LlmApi legacyApi = LlmConfig::loadApiAndMcpConfigs( path ).first;
+  BOOST_REQUIRE_EQUAL( legacyApi.providers.size(), 1 );
+  const vector<LlmConfig::LlmApi::ModelInfo> &models = legacyApi.providers[0].models;
+  BOOST_REQUIRE_EQUAL( models.size(), 5 );
+  BOOST_CHECK( models[0].modelTier == Tier::Frontier );
+  BOOST_CHECK( models[1].modelTier == Tier::Small );
+  BOOST_CHECK( models[2].modelTier == Tier::Auto );
+  BOOST_CHECK( models[3].modelTier == Tier::Medium );
+  BOOST_CHECK( models[4].modelTier == Tier::Auto );  // invalid values fall back to auto
+
+  std::filesystem::remove_all( dir, ec );
+}//ModelTierConfigRoundTrip
 
 
 BOOST_AUTO_TEST_CASE( ModelsListingCapabilities )

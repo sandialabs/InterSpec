@@ -31,24 +31,13 @@
 #include "external_libs/SpecUtils/3rdparty/inja/inja.hpp"
 
 #include "InterSpec/LlmConfig.h"
+#include "InterSpec/LlmModelPresets.h"
 #include "InterSpec/LlmPromptTemplate.h"
 
 using namespace std;
 
 namespace
 {
-  const char *verbosityToString( const LlmConfig::LlmApi::InstructionVerbosity v )
-  {
-    switch( v )
-    {
-      case LlmConfig::LlmApi::InstructionVerbosity::Terse:   return "terse";
-      case LlmConfig::LlmApi::InstructionVerbosity::Normal:  return "normal";
-      case LlmConfig::LlmApi::InstructionVerbosity::Verbose: return "verbose";
-    }
-    return "normal";
-  }//verbosityToString(...)
-
-
   const char *apiFormatToJsonString( const LlmConfig::LlmApi::ApiFormat fmt )
   {
     switch( fmt )
@@ -107,6 +96,11 @@ nlohmann::json buildContext( const LlmConfig &config, const Surface surface, con
   model["reasoning_effort"] = isMcp ? string("off") : reasoning_effort;
   model["api_format"] = apiFormatToJsonString( have_provider ? api.apiFormat()
                                                              : LlmConfig::LlmApi::ApiFormat::OpenAiChat );
+  // The tier is known for our own models; MCP clients' models are not, so they get the middle tier.
+  const LlmConfig::LlmApi::ModelTier tier = isMcp
+      ? LlmConfig::LlmApi::ModelTier::Medium
+      : LlmModelPresets::loadCached()->tierFor( active_model, have_provider ? api.activeProvider().apiEndpoint : string() );
+  model["tier"] = LlmConfig::LlmApi::modelTierToString( tier );
   model["max_tokens"] = active_model.maxTokens;
   model["context_length_limit"] = active_model.contextLengthLimit;
   if( active_model.temperature.has_value() )
@@ -116,7 +110,6 @@ nlohmann::json buildContext( const LlmConfig &config, const Surface surface, con
 
   nlohmann::json ctx;
   ctx["model"] = std::move( model );
-  ctx["verbosity"] = isMcp ? string("normal") : string( verbosityToString( active_model.instructionVerbosity ) );
   ctx["surface"] = isMcp ? "mcp" : "agent";
   if( !isMcp )
     ctx["agent"] = { { "name", agentTypeToString( agent ) } };

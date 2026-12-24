@@ -43,14 +43,14 @@
 using namespace std;
 using json = nlohmann::json;
 
-using Verbosity = LlmConfig::LlmApi::InstructionVerbosity;
+using Tier = LlmConfig::LlmApi::ModelTier;
 using Surface = LlmPromptTemplate::Surface;
 
 namespace
 {
   // Build a minimal, valid in-memory LlmConfig with a single active provider + model.
   LlmConfig make_config( const bool supportsImages,
-                         const Verbosity verbosity,
+                         const Tier tier,
                          const string &endpoint = "https://api.anthropic.com/v1/messages" )
   {
     LlmConfig cfg;
@@ -62,7 +62,7 @@ namespace
     m.reasoning = LlmConfig::LlmApi::ReasoningEffort::high;
     m.maxTokens = 1234;
     m.contextLengthLimit = 5678;
-    m.instructionVerbosity = verbosity;
+    m.modelTier = tier;
 
     LlmConfig::LlmApi::ApiProvider prov;
     prov.apiEndpoint = endpoint;
@@ -113,7 +113,7 @@ namespace
 BOOST_AUTO_TEST_CASE( FastPathLeavesMarkerFreeTextUnchanged )
 {
   const json ctx = LlmPromptTemplate::buildContext(
-      make_config( true, Verbosity::Normal ), Surface::Agent, AgentType::MainAgent );
+      make_config( true, Tier::Medium ), Surface::Agent, AgentType::MainAgent );
 
   const vector<string> unchanged = {
     "",
@@ -131,9 +131,9 @@ BOOST_AUTO_TEST_CASE( FastPathLeavesMarkerFreeTextUnchanged )
 BOOST_AUTO_TEST_CASE( RendersModelVariableAndConditionals )
 {
   const json imgCtx = LlmPromptTemplate::buildContext(
-      make_config( true, Verbosity::Normal ), Surface::Agent, AgentType::MainAgent );
+      make_config( true, Tier::Medium ), Surface::Agent, AgentType::MainAgent );
   const json noImgCtx = LlmPromptTemplate::buildContext(
-      make_config( false, Verbosity::Normal ), Surface::Agent, AgentType::MainAgent );
+      make_config( false, Tier::Medium ), Surface::Agent, AgentType::MainAgent );
 
   BOOST_CHECK_EQUAL( LlmPromptTemplate::render( "{{ model.supports_images }}", imgCtx ), "true" );
   BOOST_CHECK_EQUAL( LlmPromptTemplate::render( "{{ model.supports_images }}", noImgCtx ), "false" );
@@ -171,9 +171,9 @@ BOOST_AUTO_TEST_CASE( NuclideIdLowEnergyGuidanceIsVisionGated )
   BOOST_REQUIRE( guidance.find( "{% if model.supports_images %}" ) != string::npos );
 
   const json imgCtx = LlmPromptTemplate::buildContext(
-      make_config( true, Verbosity::Normal ), Surface::Agent, AgentType::NuclideId );
+      make_config( true, Tier::Medium ), Surface::Agent, AgentType::NuclideId );
   const json noImgCtx = LlmPromptTemplate::buildContext(
-      make_config( false, Verbosity::Normal ), Surface::Agent, AgentType::NuclideId );
+      make_config( false, Tier::Medium ), Surface::Agent, AgentType::NuclideId );
 
   const string withImages = LlmPromptTemplate::render( guidance, imgCtx );
   const string withoutImages = LlmPromptTemplate::render( guidance, noImgCtx );
@@ -192,16 +192,26 @@ BOOST_AUTO_TEST_CASE( NuclideIdLowEnergyGuidanceIsVisionGated )
 }
 
 
-BOOST_AUTO_TEST_CASE( VerbosityGating )
+BOOST_AUTO_TEST_CASE( ModelTierGating )
 {
-  const json verbose = LlmPromptTemplate::buildContext(
-      make_config( true, Verbosity::Verbose ), Surface::Agent, AgentType::NuclideId );
-  const json terse = LlmPromptTemplate::buildContext(
-      make_config( true, Verbosity::Terse ), Surface::Agent, AgentType::NuclideId );
+  const json small = LlmPromptTemplate::buildContext(
+      make_config( true, Tier::Small ), Surface::Agent, AgentType::NuclideId );
+  const json medium = LlmPromptTemplate::buildContext(
+      make_config( true, Tier::Medium ), Surface::Agent, AgentType::NuclideId );
+  const json frontier = LlmPromptTemplate::buildContext(
+      make_config( true, Tier::Frontier ), Surface::Agent, AgentType::NuclideId );
 
-  const string tmplt = "{% if verbosity == \"verbose\" %}LONG{% else %}SHORT{% endif %}";
-  BOOST_CHECK_EQUAL( LlmPromptTemplate::render( tmplt, verbose ), "LONG" );
-  BOOST_CHECK_EQUAL( LlmPromptTemplate::render( tmplt, terse ), "SHORT" );
+  const string tmplt = "{% if model.tier == \"small\" %}LONG{% else %}SHORT{% endif %}";
+  BOOST_CHECK_EQUAL( LlmPromptTemplate::render( tmplt, small ), "LONG" );
+  BOOST_CHECK_EQUAL( LlmPromptTemplate::render( tmplt, medium ), "SHORT" );
+  BOOST_CHECK_EQUAL( LlmPromptTemplate::render( tmplt, frontier ), "SHORT" );
+  BOOST_CHECK_EQUAL( frontier["model"]["tier"].get<string>(), "frontier" );
+
+  // "auto" is never exposed to templates: an unknown model resolves to the middle tier.
+  LlmConfig autoCfg = make_config( true, Tier::Auto );
+  autoCfg.llmApi.providers[0].models[0].name = "totally-unknown-model";
+  const json autoCtx = LlmPromptTemplate::buildContext( autoCfg, Surface::Agent, AgentType::NuclideId );
+  BOOST_CHECK_EQUAL( autoCtx["model"]["tier"].get<string>(), "medium" );
 }
 
 
@@ -209,7 +219,7 @@ BOOST_AUTO_TEST_CASE( VerbosityGating )
 BOOST_AUTO_TEST_CASE( MalformedTemplateReturnsRawAndDoesNotThrow )
 {
   const json ctx = LlmPromptTemplate::buildContext(
-      make_config( true, Verbosity::Normal ), Surface::Agent, AgentType::MainAgent );
+      make_config( true, Tier::Medium ), Surface::Agent, AgentType::MainAgent );
 
   const string bad = "{{ unclosed";
   string out;
@@ -220,7 +230,7 @@ BOOST_AUTO_TEST_CASE( MalformedTemplateReturnsRawAndDoesNotThrow )
 
 BOOST_AUTO_TEST_CASE( BuildContextFieldValues )
 {
-  const LlmConfig cfg = make_config( true, Verbosity::Verbose );
+  const LlmConfig cfg = make_config( true, Tier::Small );
   const json ctx = LlmPromptTemplate::buildContext( cfg, Surface::Agent, AgentType::NuclideId );
 
   BOOST_CHECK_EQUAL( ctx["model"]["name"].get<string>(), "test-model" );
@@ -230,7 +240,8 @@ BOOST_AUTO_TEST_CASE( BuildContextFieldValues )
   BOOST_CHECK_EQUAL( ctx["model"]["api_format"].get<string>(), "anthropic" );
   BOOST_CHECK_EQUAL( ctx["model"]["max_tokens"].get<int>(), 1234 );
   BOOST_CHECK_EQUAL( ctx["model"]["context_length_limit"].get<int>(), 5678 );
-  BOOST_CHECK_EQUAL( ctx["verbosity"].get<string>(), "verbose" );
+  BOOST_CHECK_EQUAL( ctx["model"]["tier"].get<string>(), "small" );
+  BOOST_CHECK( !ctx.contains( "verbosity" ) );
   BOOST_CHECK_EQUAL( ctx["surface"].get<string>(), "agent" );
   BOOST_CHECK_EQUAL( ctx["agent"]["name"].get<string>(), "NuclideId" );
 }
@@ -240,12 +251,12 @@ BOOST_AUTO_TEST_CASE( BuildContextFieldValues )
 // capabilities and surface=="mcp", so authors branch on `surface` rather than local model caps.
 BOOST_AUTO_TEST_CASE( McpSurfaceIsModelAgnostic )
 {
-  const LlmConfig cfg = make_config( false, Verbosity::Terse );
+  const LlmConfig cfg = make_config( false, Tier::Frontier );
   const json ctx = LlmPromptTemplate::buildContext( cfg, Surface::Mcp, AgentType::MainAgent );
 
   BOOST_CHECK_EQUAL( ctx["surface"].get<string>(), "mcp" );
   BOOST_CHECK_EQUAL( ctx["model"]["supports_images"].get<bool>(), true );   // neutral default
-  BOOST_CHECK_EQUAL( ctx["verbosity"].get<string>(), "normal" );            // neutral default
+  BOOST_CHECK_EQUAL( ctx["model"]["tier"].get<string>(), "medium" );       // neutral default
   BOOST_CHECK( !ctx.contains( "agent" ) );                                  // agent omitted for MCP
 
   const string tmplt = "{% if surface == \"mcp\" %}MCP{% else %}AGENT{% endif %}";
@@ -269,7 +280,7 @@ BOOST_AUTO_TEST_CASE( BuildContextWithoutProvider )
   BOOST_CHECK_EQUAL( agentCtx["model"]["supports_images"].get<bool>(), false );
   BOOST_CHECK_EQUAL( agentCtx["model"]["name"].get<string>(), "" );
   BOOST_CHECK_EQUAL( agentCtx["model"]["api_format"].get<string>(), "openai_chat" );
-  BOOST_CHECK_EQUAL( agentCtx["verbosity"].get<string>(), "normal" );
+  BOOST_CHECK_EQUAL( agentCtx["model"]["tier"].get<string>(), "medium" );
   BOOST_CHECK_EQUAL( agentCtx["mcp_enabled"].get<bool>(), true );
 
   // A provider without any model also falls back.
@@ -284,9 +295,9 @@ BOOST_AUTO_TEST_CASE( BuildContextWithoutProvider )
 BOOST_AUTO_TEST_CASE( MarkdownHeadersAreNotLineStatements )
 {
   const json imgCtx = LlmPromptTemplate::buildContext(
-      make_config( true, Verbosity::Normal ), Surface::Agent, AgentType::MainAgent );
+      make_config( true, Tier::Medium ), Surface::Agent, AgentType::MainAgent );
   const json noImgCtx = LlmPromptTemplate::buildContext(
-      make_config( false, Verbosity::Normal ), Surface::Agent, AgentType::MainAgent );
+      make_config( false, Tier::Medium ), Surface::Agent, AgentType::MainAgent );
 
   const string tmplt =
       "## Role and Goal\n\nYou are an expert.\n### Steps\n1. Do X{% if model.supports_images %} (and view the image){% endif %}.\n";
@@ -310,7 +321,7 @@ BOOST_AUTO_TEST_CASE( ShippedToolDescriptionsRenderForEachServer )
   BOOST_REQUIRE_NO_THROW( tools = LlmConfig::loadToolConfigsFromFile( tools_file ) );
   BOOST_REQUIRE( !tools.empty() );
 
-  const LlmConfig cfg = make_config( true, Verbosity::Normal );
+  const LlmConfig cfg = make_config( true, Tier::Medium );
   const json agentCtx = LlmPromptTemplate::buildContext( cfg, Surface::Agent, AgentType::MainAgent );
   BOOST_CHECK_EQUAL( agentCtx["mcp_server"].get<string>(), "" );
 
@@ -375,7 +386,7 @@ BOOST_AUTO_TEST_CASE( MainAgentKnowledgeBaseIsToolGated )
   const string &prompt = agents[0].systemPrompt;
   BOOST_REQUIRE( prompt.find( "\"invoke_KnowledgeBase\" in tools" ) != string::npos );
 
-  json ctx = LlmPromptTemplate::buildContext( make_config( true, Verbosity::Normal ), Surface::Agent, AgentType::MainAgent );
+  json ctx = LlmPromptTemplate::buildContext( make_config( true, Tier::Medium ), Surface::Agent, AgentType::MainAgent );
   BOOST_REQUIRE( ctx.contains( "tools" ) && ctx["tools"].is_array() && ctx["tools"].empty() );
 
   const string without_kb = LlmPromptTemplate::render( prompt, ctx );
