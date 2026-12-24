@@ -439,6 +439,7 @@ namespace
         if( call.sub_agent_conversation )
           cancel_interrupted_tree( call.sub_agent_conversation, content, notify );
 
+        call.cancelAsync();  // an async tool may still be running, for a resume that will not come
         call.status = LlmToolCall::CallStatus::Error;
         call.content = content;
         if( notify && !call.sub_agent_conversation )
@@ -707,7 +708,10 @@ void LlmInterface::markOutstandingCallsCancelled( const DeferredToolResult &roun
       call.status = LlmToolCall::CallStatus::Error;
       call.content = content;
       if( async )
+      {
+        call.cancelAsync();
         results->asyncToolCompleted().emit( call.invocationId );
+      }
     }//for( loop over tool calls )
   }//for( loop over turns )
 }//markOutstandingCallsCancelled(...)
@@ -1298,7 +1302,7 @@ void LlmInterface::onWatchdogTimeout()
   {
     for( const std::pair<const std::string,DeferredToolResult::PendingAsyncCall> &pa : dr.second.pendingAsyncCalls )
     {
-      if( pa.second.deadline > now )
+      if( (pa.second.deadline > now) || (pa.second.answered && pa.second.answered->load()) )
       {
         armWatchdog();
         return;
@@ -1607,7 +1611,9 @@ void LlmInterface::onDeferredSweep()
   {
     for( const std::pair<const std::string,DeferredToolResult::PendingAsyncCall> &pa : dr.second.pendingAsyncCalls )
     {
-      if( pa.second.deadline <= now )
+      // A call that has answered is resolved by its own callback, just after.
+      const bool answered = pa.second.answered && pa.second.answered->load();
+      if( (pa.second.deadline <= now) && !answered )
         overdue.emplace_back( dr.first, pa.first );
     }
   }//for( each outstanding round )
@@ -1641,10 +1647,16 @@ void LlmInterface::onDeferredSweep()
       LlmToolCall * const pendingResult = findPendingToolResult( convo, call.second, &owningToolResults );
       if( pendingResult )
       {
+        // Stop the tool: set on this thread, so a tool that checks it here before changing the session
+        //  makes no change after the model is told the call failed.
+        pendingResult->cancelAsync();
+        const LlmTools::SharedTool * const tool = m_tool_registry ? m_tool_registry->getTool( toolName ) : nullptr;
+        const bool stopped = pendingResult->asyncCancel && tool && tool->stopsWhenCancelled;
+
         // Shared with the MCP resource so a stuck tool reads the same however it was called; see
         // LlmTools::async_timeout_error_message() for why the wording steers rather than just states.
         nlohmann::json errJson;
-        errJson["error"] = LlmTools::async_timeout_error_message( toolName, call_pos->second.timeoutMs );
+        errJson["error"] = LlmTools::async_timeout_error_message( toolName, call_pos->second.timeoutMs, stopped );
         errJson["success"] = false;
         pendingResult->status = LlmToolCall::CallStatus::Error;
         pendingResult->content = errJson.dump();
@@ -4235,6 +4247,8 @@ LlmInterface::executeToolCallsAndSendResults( const nlohmann::json &toolCalls,
             toolResult.status = LlmToolCall::CallStatus::Pending;
             toolResult.content = R"({"status": "pending"})";
             toolResult.asyncRunning = true;
+            toolResult.asyncCancel = std::make_shared<std::atomic_bool>( false );
+            const LlmTools::SharedTool::CancelFlag cancelFlag = toolResult.asyncCancel;
             toolCallResults.push_back( std::move(toolResult) );
 
             // Remember this call by id so the round can be resolved exactly-once, and give it a deadline
@@ -4248,6 +4262,8 @@ LlmInterface::executeToolCallsAndSendResults( const nlohmann::json &toolCalls,
             pendingCall.timeoutMs = LlmTools::effective_async_timeout_ms( *tool );
             pendingCall.deadline = std::chrono::steady_clock::now()
                                    + std::chrono::milliseconds( pendingCall.timeoutMs );
+            pendingCall.answered = std::make_shared<std::atomic_bool>( false );
+            const std::shared_ptr<std::atomic_bool> answered = pendingCall.answered;
             asyncCalls[callId] = pendingCall;
 
             const string capturedCallId = callId;
@@ -4455,8 +4471,9 @@ LlmInterface::executeToolCallsAndSendResults( const nlohmann::json &toolCalls,
             // fit_* early-error paths) - the previous code hung the conversation forever in those cases.
             const std::string sessionId = wApp ? wApp->sessionId() : std::string();
             tool->asyncExecutor( arguments, m_interspec, convo, m_history.get(),
-              [rawCallback, sessionId]( std::variant<nlohmann::json, std::string> result_or_error )
+              [rawCallback, sessionId, answered]( std::variant<nlohmann::json, std::string> result_or_error )
               {
+                answered->store( true );
                 Wt::WServer * const server = Wt::WServer::instance();
                 if( !server )
                   return;
@@ -4470,7 +4487,7 @@ LlmInterface::executeToolCallsAndSendResults( const nlohmann::json &toolCalls,
                     if( wApp )
                       wApp->triggerUpdate();
                   } );
-              } );//asyncExecutor dispatch (always-post wrapper)
+              }, cancelFlag );//asyncExecutor dispatch (always-post wrapper)
             }catch( const std::exception &e )
             {
               // The asyncExecutor threw synchronously (e.g., during argument parsing)

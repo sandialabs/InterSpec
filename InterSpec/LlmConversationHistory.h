@@ -26,6 +26,7 @@
 #include "InterSpec_config.h"
 
 #include <deque>
+#include <atomic>
 #include <memory>
 #include <vector>
 #include <string>
@@ -142,6 +143,19 @@ struct LlmToolCall
    conversation interrupted and then resumed within the session waits for its result.  Runtime-only.
    */
   bool asyncRunning = false;
+
+  /** The async tool's cancel flag (see LlmTools::SharedTool::CancelFlag), set when the call is given up on
+   without its result - its deadline passed, or the turn was cancelled - so the tool stops, and leaves the
+   session unchanged.  Runtime-only; null when no async tool was started for this call in this session.
+   */
+  std::shared_ptr<std::atomic_bool> asyncCancel;
+
+  /** Sets `asyncCancel`, if there is one. */
+  void cancelAsync() const
+  {
+    if( asyncCancel )
+      asyncCancel->store( true );
+  }
 
   LlmToolCall( const std::string &name, const std::string &id, const nlohmann::json &params )
     : status(CallStatus::Pending), toolName(name), invocationId(id), toolParameters(params)

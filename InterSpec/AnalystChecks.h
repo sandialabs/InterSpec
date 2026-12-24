@@ -26,6 +26,7 @@
 #include "InterSpec_config.h"
 
 #include <deque>
+#include <atomic>
 #include <string>
 #include <vector>
 #include <memory>
@@ -120,6 +121,10 @@ namespace AnalystChecks
      instead of searching for the best peak near `energy`.
      */
     std::optional<ExplicitRoi> explicitRoi;
+
+    /** If set (e.g., by an LLM tool call that was given up on), `fit_user_peak_async` does not put its
+     result in the session, and reports an error instead.  Not read from JSON. */
+    std::shared_ptr<std::atomic_bool> cancel;
   };
 
   /** What the data show near an energy where the (single-energy) automated-threshold peak search
@@ -251,6 +256,10 @@ namespace AnalystChecks
     SpecUtils::SpectrumType specType = SpecUtils::SpectrumType::Foreground;
     bool doNotAddPeaksToUserSession = false;
     Wt::WFlags<FitPeaksForNuclides::FitSrcPeaksOptions> fitSrcPeaksOptions;
+
+    /** If set (e.g., by an LLM tool call that was given up on), the fit stops, and its result is not put
+     in the session - an error is reported instead.  Not read from JSON. */
+    std::shared_ptr<std::atomic_bool> cancel;
   };
   
   struct FitPeaksForNuclideStatus

@@ -26,6 +26,7 @@
 #include "InterSpec_config.h"
 
 #include <map>
+#include <atomic>
 #include <chrono>
 #include <string>
 #include <memory>
@@ -614,6 +615,10 @@ private:
       std::string toolName;
       int timeoutMs = 0;                               // the deadline that was applied, for messages
       std::chrono::steady_clock::time_point deadline;  // when onDeferredSweep() force-fails this call
+
+      /** Set (from any thread) when the tool calls back; its result is applied on a later event-loop tick,
+       and onDeferredSweep() leaves the call to it.  Null for a call resumed by resumeToolRound(). */
+      std::shared_ptr<std::atomic_bool> answered;
     };
     std::map<std::string,PendingAsyncCall> pendingAsyncCalls;  // key is the tool-call invocation id
 

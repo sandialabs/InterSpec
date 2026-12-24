@@ -2250,6 +2250,7 @@ namespace AnalystChecks
 
       const string sessionid = wApp->sessionId();
       const weak_ptr<const SpecUtils::Measurement> weak_data = setup->data;
+      const shared_ptr<atomic_bool> cancel = options.cancel;
 
       // The background thread fits to its own copy of the spectrum
       auto bg_setup = make_shared<ExplicitRoiSetup>( *setup );
@@ -2277,6 +2278,13 @@ namespace AnalystChecks
           if( !bg_error->empty() )
           {
             callback( *bg_error );
+            return;
+          }
+
+          // Whoever set the flag did so on this thread, so no change is made after they gave up on the fit.
+          if( cancel && cancel->load() )
+          {
+            callback( string("The peak fit was cancelled; no peaks were changed.") );
             return;
           }
 
@@ -2349,6 +2357,7 @@ namespace AnalystChecks
       const string source = options.source.has_value() ? options.source.value() : ""s;
       const bool doNotAddToAnalysisPeaks = options.doNotAddToAnalysisPeaks;
       const SpecUtils::SpectrumType specType = options.specType;
+      const shared_ptr<atomic_bool> cancel = options.cancel;
 
       // Capture meas_peaks by value (shared_ptr copy) for Stage C
       const shared_ptr<deque<shared_ptr<const PeakDef>>> captured_meas_peaks = meas_peaks;
@@ -2422,6 +2431,13 @@ namespace AnalystChecks
           if( !bg_error->empty() )
           {
             callback( *bg_error );
+            return;
+          }
+
+          // Whoever set the flag did so on this thread, so no change is made after they gave up on the fit.
+          if( cancel && cancel->load() )
+          {
+            callback( string("The peak fit was cancelled; no peaks were changed.") );
             return;
           }
 
@@ -3077,8 +3093,12 @@ namespace AnalystChecks
       // TODO: we will need to update `config` from default in the future
 
       const FitPeaksForNuclides::PeakFitResult fit_results = FitPeaksForNuclides::fit_peaks_for_nuclides(
-        auto_search_peaks, target_spectrum, sources, user_peaks, background, drf, fit_options, fit_config, peak_fit_prefs
+        auto_search_peaks, target_spectrum, sources, user_peaks, background, drf, fit_options, fit_config, peak_fit_prefs,
+        options.cancel
       );
+
+      if( options.cancel && options.cancel->load() )
+        throw runtime_error( "The peak fit was cancelled; no peaks were changed." );
 
       switch( fit_results.status )
       {
@@ -3310,6 +3330,7 @@ namespace AnalystChecks
       weak_ptr<const SpecUtils::Measurement> weak_target = target_spectrum;
       const string sessionid = wApp->sessionId();
       const bool doNotAddPeaksToUserSession = options.doNotAddPeaksToUserSession;
+      const shared_ptr<atomic_bool> cancel = options.cancel;
 
       // Stage B (background thread): run the expensive peak fitting
       shared_ptr<FitPeaksForNuclides::PeakFitResult> fit_result
@@ -3321,9 +3342,10 @@ namespace AnalystChecks
 
         try
         {
-          *fit_result = FitPeaksForNuclides::fit_peaks_for_nuclides(
-            auto_search_peaks, target_copy, sources, user_peaks, bg_copy, drf, fit_options, fit_config, peak_fit_prefs
-          );
+          if( !cancel || !cancel->load() )
+            *fit_result = FitPeaksForNuclides::fit_peaks_for_nuclides(
+              auto_search_peaks, target_copy, sources, user_peaks, bg_copy, drf, fit_options, fit_config, peak_fit_prefs,
+              cancel );
         }catch( const exception &e )
         {
           fit_result->status = RelActCalcAuto::RelActAutoSolution::Status::FailedToSetupProblem;
@@ -3340,6 +3362,13 @@ namespace AnalystChecks
           if( !wApp || !viewer )
           {
             // Session is gone; silently discard results
+            return;
+          }
+
+          // Whoever set the flag did so on this thread, so no change is made after they gave up on the fit.
+          if( cancel && cancel->load() )
+          {
+            callback( string("The peak fit was cancelled; no peaks were changed.") );
             return;
           }
 

@@ -2283,10 +2283,15 @@ int effective_async_timeout_ms( const SharedTool &tool )
 }//effective_async_timeout_ms(...)
 
 
-std::string async_timeout_error_message( const std::string &toolName, const int timeoutMs )
+std::string async_timeout_error_message( const std::string &toolName, const int timeoutMs, const bool stopped )
 {
-  return "Tool call failed: '" + toolName + "' did not return a result within "
-         + std::to_string( timeoutMs / 1000 ) + " seconds, so it was abandoned."
+  const string start = "Tool call failed: '" + toolName + "' did not return a result within "
+                       + std::to_string( timeoutMs / 1000 ) + " seconds, so it was ";
+  if( stopped )
+    return start + "stopped; it made no changes.  It does not finish in time for this input - prefer"
+           " another approach over retrying it as is.";
+
+  return start + "abandoned."
          " It was not cancelled and may still complete in the background, so if it"
          " modifies state, re-check with a read tool before relying on this result."
          " This tool is not responding - prefer another approach over retrying it.";
@@ -2535,11 +2540,13 @@ SharedTool ToolRegistry::createToolWithExecutor( const std::string &toolName )
 #endif //CONSOLIDATED_PEAK_READOUT_TOOLS
     else if( toolName == "add_analysis_peak" )
     {
+      tool.stopsWhenCancelled = true;
       tool.asyncExecutor = [](const json& params, InterSpec* interspec,
           shared_ptr<LlmInteraction>, LlmConversationHistory*,
-          SharedTool::AsyncCallback callback) {
+          SharedTool::AsyncCallback callback, SharedTool::CancelFlag cancel) {
         AnalystChecks::FitPeakOptions options;
         from_json( params, options );
+        options.cancel = cancel;
         const SpecUtils::SpectrumType specType = options.specType;
 
         AnalystChecks::fit_user_peak_async( options, interspec,
@@ -2727,11 +2734,13 @@ SharedTool ToolRegistry::createToolWithExecutor( const std::string &toolName )
       };
     }else if( toolName == "add_analysis_peaks_for_source" )
     {
+      tool.stopsWhenCancelled = true;
       tool.asyncExecutor = [](const json& params, InterSpec* interspec,
           shared_ptr<LlmInteraction>, LlmConversationHistory*,
-          SharedTool::AsyncCallback callback) {
+          SharedTool::AsyncCallback callback, SharedTool::CancelFlag cancel) {
         AnalystChecks::FitPeaksForNuclideOptions options;
         from_json( params, options );
+        options.cancel = cancel;
         const SpecUtils::SpectrumType specType = options.specType;
 
         AnalystChecks::fit_peaks_for_nuclides_async( options, interspec,
@@ -3033,7 +3042,7 @@ SharedTool ToolRegistry::createToolWithExecutor( const std::string &toolName )
     {
       tool.asyncExecutor = [](const json& params, InterSpec* interspec,
           shared_ptr<LlmInteraction>, LlmConversationHistory*,
-          SharedTool::AsyncCallback callback) {
+          SharedTool::AsyncCallback callback, SharedTool::CancelFlag) {
         // The stdio server has no browser for the iframe sandbox (whose timeout is enforced in the
         //  browser, so a call there would never return); it runs the code with its own engine.
         const JavaScriptRunner runner = java_script_runner();
@@ -3070,7 +3079,7 @@ SharedTool ToolRegistry::createToolWithExecutor( const std::string &toolName )
       tool.requiresBrowser = !BUILD_AS_MCP_STDIO_SERVER;  // the stdio server draws charts itself
       tool.asyncExecutor = [](const json& params, InterSpec* interspec,
           shared_ptr<LlmInteraction> convo, LlmConversationHistory* history,
-          SharedTool::AsyncCallback callback) {
+          SharedTool::AsyncCallback callback, SharedTool::CancelFlag) {
 #if( BUILD_AS_MCP_STDIO_SERVER || BUILD_AS_MCP_HTTP_SERVER )
         // Optionally also write the image to a file the client names (see save_chart_image_callback).
         try
@@ -3106,7 +3115,7 @@ SharedTool ToolRegistry::createToolWithExecutor( const std::string &toolName )
       tool.requiresBrowser = !BUILD_AS_MCP_STDIO_SERVER;  // the stdio server draws charts itself
       tool.asyncExecutor = [](const json& params, InterSpec* interspec,
           shared_ptr<LlmInteraction> convo, LlmConversationHistory* history,
-          SharedTool::AsyncCallback callback) {
+          SharedTool::AsyncCallback callback, SharedTool::CancelFlag) {
 #if( BUILD_AS_MCP_STDIO_SERVER || BUILD_AS_MCP_HTTP_SERVER )
         // Optionally also write the image to a file the client names (see save_chart_image_callback).
         try
@@ -3352,7 +3361,7 @@ void ToolRegistry::registerDefaultTools( const LlmConfig &config )
 
     submitTool.asyncStreamingExecutor = [max_image_bytes]( const json &params, InterSpec *interspec,
         shared_ptr<LlmInteraction>, LlmConversationHistory*,
-        SharedTool::AsyncCallback callback, SharedTool::AsyncProgressFn progressFn )
+        SharedTool::AsyncCallback callback, SharedTool::AsyncProgressFn progressFn, SharedTool::CancelFlag )
     {
       if( !interspec )
       {
@@ -3446,7 +3455,7 @@ void ToolRegistry::registerDefaultTools( const LlmConfig &config )
 
     agentTool.asyncStreamingExecutor = []( const json &params, InterSpec *interspec,
         shared_ptr<LlmInteraction>, LlmConversationHistory*,
-        SharedTool::AsyncCallback callback, SharedTool::AsyncProgressFn progressFn )
+        SharedTool::AsyncCallback callback, SharedTool::AsyncProgressFn progressFn, SharedTool::CancelFlag )
     {
       if( !interspec )
       {
@@ -3822,7 +3831,7 @@ nlohmann::json ToolRegistry::executeTool(const std::string& toolName,
         else
           captured = std::get<nlohmann::json>( result_or_error );
         got_result = true;
-      } );
+      }, std::make_shared<std::atomic_bool>( false ) );
 
     if( !got_result )
       throw std::runtime_error( "Async tool '" + toolName + "' did not complete synchronously in the unit-test build." );
