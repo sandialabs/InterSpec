@@ -137,9 +137,10 @@ InterSpec_API void setJavaScriptRunner( JavaScriptRunner runner );
 
 /** Deadline applied to an async tool call whose `SharedTool::asyncTimeoutMs` is 0.
 
- Generous enough for a slow peak fit, but well under LlmInterface::sm_watchdog_timeout_ms so a stuck
- async tool is reported as a tool error - and the conversation continues - long before the watchdog
- would fail the whole turn.
+ Generous enough for a slow peak fit, but well under LlmInterface::sm_watchdog_timeout_ms.  A stuck
+ async tool is reported as a tool error at its deadline - and the conversation continues - whatever
+ the deadline: LlmInterface's watchdog does not fail the turn while an async call is inside its
+ deadline.
  */
 constexpr int sm_default_async_timeout_ms = 300000;  // 5 minutes
 

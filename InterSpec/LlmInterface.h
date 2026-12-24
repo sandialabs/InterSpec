@@ -501,7 +501,9 @@ private:
    forces the in-flight conversation(s) to fail and emits responseError so the GUI/benchmark cannot
    hang.  Every terminal emit goes through emitConversationFinished()/emitResponseError(), which
    disarm it.  Must exceed the JS-side fetch timeout (300 s) so normal stalls report through the
-   existing error path first.
+   existing error path first.  While an async tool call is still inside its own deadline the watchdog
+   re-arms rather than fails the turn: m_deferredSweepTimer reports that call as a tool error at its
+   deadline, which may be longer than this window.
    */
   std::unique_ptr<SessionTimer> m_watchdogTimer;
   static constexpr int sm_watchdog_timeout_ms = 600000; // 10 minutes
@@ -643,9 +645,10 @@ private:
   // LlmTools::effective_async_timeout_ms(), i.e. the tool's own LlmTools::SharedTool::asyncTimeoutMs
   // falling back to LlmTools::sm_default_async_timeout_ms, so that every consumer of asyncExecutor
   // (this class' deferred-round sweep, LlmMcpResource) applies the same deadline to a given tool.
-  // That default is well under sm_watchdog_timeout_ms - static_assert'ed where it is applied - so a
-  // stuck async tool is reported as a tool error, and the conversation continues, long before the
-  // watchdog would fail the whole turn.
+  // That default is well under sm_watchdog_timeout_ms - static_assert'ed where it is applied - and a
+  // tool may set a longer deadline of its own (add_analysis_peaks_for_source allows 15 minutes): the
+  // watchdog does not fire while an async call is inside its deadline (see onWatchdogTimeout()), so a
+  // stuck async tool is reported as a tool error at its deadline, and the conversation continues.
 
   /** How often m_deferredSweepTimer checks for overdue async calls. */
   static constexpr int sm_deferred_sweep_interval_ms = 5000;

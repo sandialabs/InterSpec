@@ -1284,6 +1284,28 @@ void LlmInterface::onWatchdogTimeout()
   if( !hasActiveRequests() )
     return;
 
+  // An async tool call is not a hang until its own deadline, which can be longer than this window
+  //  (add_analysis_peaks_for_source allows 15 minutes): at the deadline onDeferredSweep() reports the
+  //  call to the model as a tool error, and the turn goes on.  So first report any call already past
+  //  its deadline (the sweep only runs every few seconds) - resolving one re-arms this watchdog - and
+  //  while a call is still inside its deadline, wait for it rather than fail the whole turn.
+  onDeferredSweep();
+  if( !hasActiveRequests() || (m_watchdogTimer && m_watchdogTimer->isActive()) )
+    return;
+
+  const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+  for( const std::pair<const int, DeferredToolResult> &dr : m_deferredToolResults )
+  {
+    for( const std::pair<const std::string,DeferredToolResult::PendingAsyncCall> &pa : dr.second.pendingAsyncCalls )
+    {
+      if( pa.second.deadline > now )
+      {
+        armWatchdog();
+        return;
+      }
+    }//for( each outstanding async call of the round )
+  }//for( each outstanding round )
+
   cerr << "LLM watchdog fired after " << (sm_watchdog_timeout_ms/1000)
        << "s with no terminal signal; forcing conversation failure." << endl;
   if( m_debug_stream )
