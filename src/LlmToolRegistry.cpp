@@ -74,6 +74,7 @@
 #include "InterSpec/AnalystChecks.h"
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/DataBaseUtils.h"
+#include "InterSpec/InterSpecUser.h"
 #include "InterSpec/MoreNuclideInfo.h"
 #include "InterSpec/UndoRedoManager.h"
 #include "InterSpec/UserPreferences.h"
@@ -5066,6 +5067,71 @@ namespace
 
     return answer;
   }//displayed_state_json(...)
+
+
+  /** After a foreground is loaded: puts InterSpec's default DRF in place now, if the file brought
+   none (rather than when InterSpec's background lookup of it finishes, which can be after the next
+   tool call), and says which DRF the foreground uses, and where it came from.
+
+   @param file_drf The DRF the file had before it was displayed.
+   @param prev_drf The previous foreground's DRF, which InterSpec keeps for a file without one, if it
+          has the same number of channels.
+   */
+  json foreground_drf_json( InterSpec *interspec, const shared_ptr<SpecMeas> &meas,
+                            const shared_ptr<DetectorPeakResponse> &file_drf,
+                            const shared_ptr<DetectorPeakResponse> &prev_drf )
+  {
+    shared_ptr<DetectorPeakResponse> drf = meas->detector();
+    string source, note;
+    if( drf && drf->isValid() && (drf == file_drf) )
+    {
+      source = "spectrum file";
+    }else if( drf && drf->isValid() && (drf == prev_drf) )
+    {
+      source = "previous foreground";
+      note = "Kept from the previously loaded foreground (it has the same number of channels); check it"
+             " is for this detector.";
+    }else if( !drf || !drf->isValid() )
+    {
+      drf = nullptr;
+      if( UserPreferences::preferenceValue<bool>( "LoadDefaultDrf", interspec ) )
+      {
+        SpecUtils::DetectorType type = meas->detector_type();
+        if( type == SpecUtils::DetectorType::Unknown )
+          type = SpecMeas::guessDetectorTypeFromFileName( meas->filename() );
+
+        const pair<shared_ptr<DetectorPeakResponse>,bool> found
+          = InterSpec::findDefaultDetectorResponse( type, meas->instrument_id(), meas->manufacturer(),
+                                                    meas->instrument_model(), true, interspec->sql(),
+                                                    interspec->user().id(), DrfSelect::gadrasDrfSearchPaths( interspec ) );
+        if( found.first && found.first->isValid() )
+        {
+          drf = found.first;
+          source = found.second ? "user's preferred DRF for this detector" : "InterSpec default for this detector type";
+          interspec->detectorChanged().emit( drf );
+        }
+      }//if( load default DRFs )
+    }else
+    {
+      source = "other";
+    }
+
+    json answer;
+    answer["loaded"] = static_cast<bool>( drf );
+    if( !drf )
+    {
+      answer["note"] = "No detector efficiency function is loaded; see `available_detector_efficiency_functions`"
+                       " and `load_detector_efficiency_function`.";
+      return answer;
+    }
+
+    answer["name"] = drf->name();
+    answer["source"] = source;
+    answer["hasFwhm"] = drf->hasResolutionInfo();
+    if( !note.empty() )
+      answer["note"] = note;
+    return answer;
+  }//foreground_drf_json(...)
 }//namespace
 
 
@@ -5347,6 +5413,10 @@ nlohmann::json ToolRegistry::executeLoadSpectrumFile( const nlohmann::json &para
            : (llm_tool ? llm_tool->getConversationHistory()
               : (prev_fore.meas ? prev_fore.meas->llmConversationHistory( stored_history_key( prev_fore ) ) : nullptr));
 
+  // To say where the foreground's DRF came from, once it is displayed (see foreground_drf_json).
+  const shared_ptr<DetectorPeakResponse> file_drf = meas->detector();
+  const shared_ptr<DetectorPeakResponse> prev_fore_drf = prev_fore.meas ? prev_fore.meas->detector() : nullptr;
+
   if( requestedSamples.empty() )
   {
     // As the GUI does, but without dialogs: derived data, energy calibration variants and virtual
@@ -5447,6 +5517,8 @@ nlohmann::json ToolRegistry::executeLoadSpectrumFile( const nlohmann::json &para
   result["fileName"] = meas->filename();
   if( reused_from )
     result["reusedLoadedFile"] = reused_from;
+  if( is_foreground )
+    result["detectorEfficiencyFunction"] = foreground_drf_json( interspec, meas, file_drf, prev_fore_drf );
 
   // The file as a whole.
   const vector<pair<string,set<int>>> all_by_type = samples_by_source_type( *meas, allSamples );
