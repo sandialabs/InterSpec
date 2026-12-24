@@ -3347,11 +3347,12 @@ struct RelActAutoSolution
   /** The number of evaluation calls it took to reach a solution, and compute final covariance. */
   int m_num_function_eval_total;
   
-  /** This is the total time spent solving the problem. */
-  int m_num_microseconds_eval;
+  /** This is the total time spent solving the problem; 64 bits, as a slow fit can take longer than an int of
+   microseconds holds (36 minutes). */
+  std::int64_t m_num_microseconds_eval;
   
   /** This is the total time spent in the `eval(...)` function. */
-  int m_num_microseconds_in_eval;
+  std::int64_t m_num_microseconds_in_eval;
 };//struct RelActAutoSolution
 
 
