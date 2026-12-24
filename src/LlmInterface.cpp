@@ -6406,8 +6406,11 @@ void LlmInterface::startNativeRequest( const std::string &endpoint,
 
   // The browser path caps a request at 300 s; keep that, and add an idle timeout so a connection
   //  silently reaped by a proxy is noticed rather than waited out.  Both stay under the 600 s
-  //  conversation watchdog, so a transport failure is reported as one.
-  req.idleTimeout = std::chrono::seconds( 120 );
+  //  conversation watchdog, so a transport failure is reported as one.  Requests are not streamed,
+  //  so no byte arrives until the whole completion is ready: the idle timeout is in effect a cap on
+  //  the completion time, and must allow a long reasoning response (16k tokens at ~70 tokens/s is
+  //  ~230 s; a 120 s idle timeout aborted these).
+  req.idleTimeout = std::chrono::seconds( 280 );
   req.totalTimeout = std::chrono::seconds( 300 );
 
   const LlmConfig::LlmApi &api = m_config->llmApi;
