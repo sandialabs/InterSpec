@@ -1060,6 +1060,13 @@ add_test( NAME TBackgroundPeakRecovery
   WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
 )
 
+add_executable( test_PeakSearchNearStrongLine test_PeakSearchNearStrongLine.cpp )
+target_link_libraries( test_PeakSearchNearStrongLine PRIVATE InterSpecLib )
+add_test( NAME TPeakSearchNearStrongLine
+  COMMAND $<TARGET_FILE:test_PeakSearchNearStrongLine> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
 if( USE_LLM_INTERFACE )
   add_executable( test_LlmToolRegistry test_LlmToolRegistry.cpp )
   target_link_libraries( test_LlmToolRegistry PRIVATE InterSpecLib ${Wt_TEST_LIBRARY} )
