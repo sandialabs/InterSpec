@@ -3420,9 +3420,13 @@ void LlmInterface::handleApiResponse( const std::string &response,
       }
     }
 
-    // Sometimes a model might need a little prompting to continue....
+    // Sometimes a model might need a little prompting to continue: it gave reasoning but no answer or
+    //  tool call, or its reply was cut off at the output-token limit before it got to either (its
+    //  reasoning may not be returned, so the reply can be entirely empty).
     SpecUtils::trim( content );
-    if( (number_tool_calls == 0) && content.empty() && !thinkingContent.empty() )
+    const bool emptyAtOutputLimit = parsed.hitOutputLimit();
+    if( (number_tool_calls == 0) && content.empty()
+       && (!thinkingContent.empty() || !reasoningContent.empty() || emptyAtOutputLimit) )
     {
       // Bound this: a model that keeps returning thinking but no content/tool-calls would otherwise
       // be re-prompted forever.  (The previous `lastWasAutoReply` guard was dead code - the empty
@@ -3439,11 +3443,15 @@ void LlmInterface::handleApiResponse( const std::string &response,
       }else
       {
         // Add an auto-reply message to prompt the LLM to continue
-        const string autoReplyContent =
-        "Please continue the analysis - and retry any failed tool calls (please re-try liberally) and make any additional tool calls that would be helpful."
+        const string autoReplyContent = emptyAtOutputLimit
+        ? string( "Your previous reply reached the output-token limit before it gave any text or tool call."
+                  " Keep your reasoning brief: make the next tool call now or, if the work is done, give your answer." )
+        : string( "Please continue the analysis - and retry any failed tool calls (please re-try liberally) and make any additional tool calls that would be helpful."
         "Then applying careful reasoning at each step, and continuing to to working on the problem until you have"
-        " arrived at an answer, so you can provide a summary.";
-        cout << "LLM provided reasoning but no content/tool calls. Sending auto-reply prompt." << endl;
+        " arrived at an answer, so you can provide a summary." );
+        cout << (emptyAtOutputLimit ? "LLM reply reached the output-token limit with no content/tool calls."
+                                    : "LLM provided reasoning but no content/tool calls.")
+             << " Sending auto-reply prompt." << endl;
 
         conversation->consecutiveNonFinalAutoReplies++;
         conversation->totalNonFinalAutoReplies++;

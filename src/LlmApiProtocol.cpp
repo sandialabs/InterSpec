@@ -509,6 +509,9 @@ public:
        && !responseJson["choices"].empty() )
     {
       const json &choice = responseJson["choices"][0];
+      if( choice.contains("finish_reason") && choice["finish_reason"].is_string() )
+        out.stopReason = choice["finish_reason"].get<string>();
+
       if( choice.contains("message") && choice["message"].is_object() )
       {
         const json &message = choice["message"];
@@ -1384,6 +1387,14 @@ public:
     }
 
     out.stopReason = responseJson.value("status","");
+    // An incomplete reply says why (e.g., "max_output_tokens" or "content_filter").
+    if( (out.stopReason == "incomplete") && responseJson.contains("incomplete_details")
+       && responseJson["incomplete_details"].is_object()
+       && responseJson["incomplete_details"].contains("reason")
+       && responseJson["incomplete_details"]["reason"].is_string() )
+    {
+      out.stopReason = responseJson["incomplete_details"]["reason"].get<string>();
+    }
 
     if( responseJson.contains("output") && responseJson["output"].is_array() )
     {

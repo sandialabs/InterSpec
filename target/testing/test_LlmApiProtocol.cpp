@@ -635,3 +635,65 @@ BOOST_AUTO_TEST_CASE( ParseResponseCost )
     BOOST_CHECK_CLOSE( parsed.cost.value(), 0.5, 1.0E-9 );
   }
 }//ParseResponseCost
+
+
+// Each wire format reports when a reply was cut off at the output-token limit, which the interface uses
+//  to prompt the model to continue rather than ending the turn with an empty reply.
+BOOST_AUTO_TEST_CASE( ParseResponseStopReason )
+{
+  const unique_ptr<const LlmApiProtocol> chat = LlmApiProtocol::create( ApiFormat::OpenAiChat );
+  const unique_ptr<const LlmApiProtocol> anthropic = LlmApiProtocol::create( ApiFormat::Anthropic );
+  const unique_ptr<const LlmApiProtocol> responses = LlmApiProtocol::create( ApiFormat::OpenAiResponses );
+
+  // OpenAI chat: an empty reply cut off at the limit (e.g., all the tokens went to hidden reasoning)
+  {
+    const ParsedLlmResponse parsed = chat->parseResponse( json::parse(
+      R"({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":null},"finish_reason":"length"}],
+          "usage":{"prompt_tokens":100,"completion_tokens":16000}})" ) );
+    BOOST_CHECK_EQUAL( parsed.stopReason, "length" );
+    BOOST_CHECK( parsed.hitOutputLimit() );
+    BOOST_CHECK( parsed.content.empty() );
+    BOOST_CHECK( parsed.toolCalls.empty() );
+  }
+
+  // OpenAI chat: normal ends, and a null finish_reason (some providers) is not an error
+  {
+    const ParsedLlmResponse stop = chat->parseResponse( json::parse(
+      R"({"choices":[{"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]})" ) );
+    BOOST_CHECK_EQUAL( stop.stopReason, "stop" );
+    BOOST_CHECK( !stop.hitOutputLimit() );
+
+    const ParsedLlmResponse nullReason = chat->parseResponse( json::parse(
+      R"({"choices":[{"message":{"role":"assistant","content":"hi"},"finish_reason":null}]})" ) );
+    BOOST_CHECK( nullReason.stopReason.empty() );
+    BOOST_CHECK( !nullReason.hitOutputLimit() );
+  }
+
+  // Anthropic
+  {
+    const ParsedLlmResponse cut = anthropic->parseResponse( json::parse(
+      R"({"content":[],"stop_reason":"max_tokens","usage":{"input_tokens":10,"output_tokens":4096}})" ) );
+    BOOST_CHECK( cut.hitOutputLimit() );
+
+    const ParsedLlmResponse done = anthropic->parseResponse( json::parse(
+      R"({"content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":5}})" ) );
+    BOOST_CHECK( !done.hitOutputLimit() );
+  }
+
+  // OpenAI Responses: an incomplete reply gives its reason; only the token limit counts
+  {
+    const ParsedLlmResponse cut = responses->parseResponse( json::parse(
+      R"({"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[],
+          "usage":{"input_tokens":10,"output_tokens":32000}})" ) );
+    BOOST_CHECK_EQUAL( cut.stopReason, "max_output_tokens" );
+    BOOST_CHECK( cut.hitOutputLimit() );
+
+    const ParsedLlmResponse filtered = responses->parseResponse( json::parse(
+      R"({"status":"incomplete","incomplete_details":{"reason":"content_filter"},"output":[]})" ) );
+    BOOST_CHECK( !filtered.hitOutputLimit() );
+
+    const ParsedLlmResponse done = responses->parseResponse( json::parse(
+      R"({"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"hi"}]}]})" ) );
+    BOOST_CHECK( !done.hitOutputLimit() );
+  }
+}//ParseResponseStopReason
