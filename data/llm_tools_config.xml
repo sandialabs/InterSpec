@@ -2780,6 +2780,7 @@ Returns information about:
     }</ParametersSchema>
     <AvailableFor>
       <Agent>EnergyCalibration</Agent>
+      <Agent>NuclideId</Agent>
       <Agent>McpServer</Agent>
     </AvailableFor>
   </Tool>
