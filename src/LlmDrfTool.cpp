@@ -2196,6 +2196,7 @@ static void executeAddForeground( const nlohmann::json &params, InterSpec *inter
   AnalystChecks::FitPeaksForNuclideOptions options;
   options.sources = to_fit;
   options.specType = SpecUtils::SpectrumType::Foreground;
+  options.allowStandInDrf = false;  // these peaks make the DRF: no other detector's efficiency in them
 
   // The fit is done off the session thread; what comes back to it re-finds the session's things,
   //  as they may have gone while it was away.

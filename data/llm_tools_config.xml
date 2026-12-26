@@ -587,7 +587,7 @@ If the source you want to fit peaks for will likely have overlapping ROIs with p
   <!-- Spectrum Information Tools -->
 
   <Tool name="get_spectrum_info">
-    <Description>Get information about the currently loaded spectrum: the sample numbers summed for it (displayedSamples; a list, or a range string like "1-196" for more than 20), live/real/dead time, start time, channels and energy range, the energy calibration in use (type and coefficients; a warning if the file gave none), neutron counts and their excess over background, instrument model/serial, GPS, and any dose or exposure rate the instrument recorded. If fileInfo is true, also returns details about the entire spectrum file (all sample numbers, detector names, per-sample details for files with fewer than about 12 samples, and whether the file is search-mode/passthrough data via the searchMode boolean field).</Description>
+    <Description>Get information about the currently loaded spectrum: the sample numbers summed for it (displayedSamples; a list, or a range string like "1-196" for more than 20), live/real/dead time, start time, channels and energy range, the energy calibration in use (type and coefficients; a warning if the file gave none), neutron counts and their excess over background, instrument model/serial, GPS, and any dose or exposure rate the instrument recorded. With no detector efficiency function loaded, standInDrf names the generic one the qualitative tools use in its place (for line-intensity weighting only; activity, shielding, MDA and isotopics still need a loaded DRF). If fileInfo is true, also returns details about the entire spectrum file (all sample numbers, detector names, per-sample details for files with fewer than about 12 samples, and whether the file is search-mode/passthrough data via the searchMode boolean field).</Description>
     <ParametersSchema>{
       "type": "object",
       "properties": {
@@ -1356,7 +1356,7 @@ Further investigation of top returned candidates is required to make sure they m
   </Tool>
 
   <Tool name="detector_efficiency_function_info">
-    <Description>Returns information (name, description, if has FWHM info, or if is fixed geometry, etc) about either the currently loaded detector efficiency function, or if a name is specified, that detectors efficiency function.  At each sampled energy, 'intrinsicEfficiencyFracUncert' is the relative 1-sigma efficiency uncertainty calculations use; 'statesOwnEfficiencyUncert' false means the detector states none of its own, and any 'assumedFracUncertNotUsed' is an assumed value that calculations leave out.</Description>
+    <Description>Returns information (name, description, if has FWHM info, or if is fixed geometry, etc) about either the currently loaded detector efficiency function, or if a name is specified, that detectors efficiency function; an error if none is loaded (naming any stand-in DRF the qualitative tools use instead).  At each sampled energy, 'intrinsicEfficiencyFracUncert' is the relative 1-sigma efficiency uncertainty calculations use; 'statesOwnEfficiencyUncert' false means the detector states none of its own, and any 'assumedFracUncertNotUsed' is an assumed value that calculations leave out.</Description>
     <ParametersSchema>{
       "type": "object",
       "properties": {

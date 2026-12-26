@@ -64,7 +64,6 @@
 #include "InterSpec/ShowRiidInstrumentsAna.h"
 #include "InterSpec/DrfSelect.h"
 #include "InterSpec/DrfLibrary.h"
-#include "InterSpec/UserLibrary.h"
 #include "InterSpec/DrfModifyCalc.h"
 #include "InterSpec/GadrasShieldScatter.h"
 #include "InterSpec/MaterialDB.h"
@@ -1813,7 +1812,39 @@ namespace {
 
     if( !p.warnings.empty() )
       j["warnings"] = p.warnings;
+
+    // No DRF is loaded: the source's line intensities were weighted with this one's efficiency
+    if( !p.standInDrfName.empty() )
+      j["standInDrf"] = p.standInDrfName;
   }
+
+
+  /** The `standInDrf` tool-result field for a spectrum with no valid DRF: the stand-in the qualitative
+   tools use in its place (see AnalystChecks::drf_for_checks); null when the spectrum has a DRF, or no
+   stand-in fits.  GUI thread; may wait for the automated peak search. */
+  json stand_in_drf_json( InterSpec *interspec, const SpecUtils::SpectrumType type )
+  {
+    const AnalystChecks::ChecksDrf checks = AnalystChecks::drf_for_checks( interspec, type );
+    if( !checks.isStandIn )
+      return nullptr;
+
+    const char *det_class = "undetermined";
+    switch( checks.detectorClass.type )
+    {
+      case PeakFitUtils::CoarseResolutionType::High: det_class = "HPGe";  break;
+      case PeakFitUtils::CoarseResolutionType::Low:  det_class = "NaI";   break;
+      case PeakFitUtils::CoarseResolutionType::LaBr: det_class = "LaBr3"; break;
+      case PeakFitUtils::CoarseResolutionType::CZT:  det_class = "CZT";   break;
+      default: break;
+    }//switch( checks.detectorClass.type )
+
+    json answer;
+    answer["name"] = checks.standInName;
+    answer["detectorClass"] = det_class;
+    answer["basis"] = PeakFitUtils::to_str( checks.detectorClass.basis );
+    answer["usedFor"] = AnalystChecks::stand_in_drf_used_for();
+    return answer;
+  }//stand_in_drf_json(...)
   
   /** Returns a `nlohmann::json::array` containing the source catagories (Medical, Industrial, NORM, etc) that a source (Nuclide, Element, or Reaction),
    belongs to.
@@ -4557,6 +4588,9 @@ json ToolRegistry::executeGetSpectrumInfo( const json &params, InterSpec *inters
     result["detectorModel"] = meas->instrument_model();
   if( !meas->instrument_id().empty() )
     result["detectorSerialNumber"] = meas->instrument_id();
+  const json stand_in_drf = stand_in_drf_json( interspec, specType );
+  if( !stand_in_drf.is_null() )
+    result["standInDrf"] = stand_in_drf;
   if( spectrum->has_gps_info() )
   {
     result["gpsLatitude"] = spectrum->latitude();
@@ -5131,6 +5165,9 @@ namespace
     {
       answer["note"] = "No detector efficiency function is loaded; see `available_detector_efficiency_functions`"
                        " and `load_detector_efficiency_function`.";
+      const json stand_in = stand_in_drf_json( interspec, SpecUtils::SpectrumType::Foreground );
+      if( !stand_in.is_null() )
+        answer["standInDrf"] = stand_in;
       return answer;
     }
 
@@ -7431,7 +7468,8 @@ nlohmann::json ToolRegistry::executeCurrieMdaCalc(const nlohmann::json& params, 
   if( has_nuclide || has_distance )
   {
     if( !meas || !meas->detector() || !meas->detector()->isValid() )
-      throw runtime_error( "A valid detector efficiency function is required when nuclide or distance is specified." );
+      throw runtime_error( "A valid detector efficiency function is required when nuclide or distance is specified (a"
+                           " stand-in DRF is not used for an MDA)." );
   }
   
   // The FWHM of this spectrum's peaks (a DRF's resolution is used only if it agrees with them)
@@ -7621,7 +7659,8 @@ nlohmann::json ToolRegistry::executeCurrieMdaCalc(const nlohmann::json& params, 
       drf.reset();
 
     if( !drf )
-      throw runtime_error( "Distance specified but no detector efficiency function is currently loaded." );
+      throw runtime_error( "Distance specified but no detector efficiency function is currently loaded (a stand-in DRF"
+                           " is not used for an MDA)." );
 
     if( drf->isFixedGeometry() )
       throw runtime_error( "Distance cannot be specified when detector efficiency function is for fixed geometry." );
@@ -8853,7 +8892,8 @@ nlohmann::json ToolRegistry::executePhotopeakDetectionCalc(nlohmann::json params
   if( has_distance )
   {
     if( !detector || !detector->isValid() )
-      throw runtime_error( "Distance specified but no detector efficiency function is currently loaded" );
+      throw runtime_error( "Distance specified but no detector efficiency function is currently loaded (a stand-in DRF"
+                           " is not used with a distance)" );
 
     if( detector->isFixedGeometry() )
       throw runtime_error( "Distance cannot be specified when detector efficiency function is for fixed geometry" );
@@ -9061,36 +9101,7 @@ namespace
       }
     }//if( interspec )
 
-    DrfLibrary::ScanRequest request;
-    request.locations = locations;
-    const DrfLibrary::Snapshot snapshot = DrfLibrary::scan( request );
-
-    map<string,vector<const DrfLibrary::Entry *>> by_name;
-    for( const DrfLibrary::Entry &e : snapshot.entries )
-    {
-      if( !e.hidden && e.summary && !e.summary->name.empty() )
-        by_name[e.summary->name].push_back( &e );
-    }
-
-    const vector<UserLibrary::Item> items = UserLibrary::items( "drf" );
-    vector<pair<string,DrfLibrary::Entry>> answer;
-    for( const pair<const string,vector<const DrfLibrary::Entry *>> &named : by_name )
-    {
-      const DrfLibrary::Entry *pick = named.second.front();
-      const optional<UserLibrary::Item> chosen = UserLibrary::resolve( "drf", named.first, items );
-      if( chosen )
-      {
-        const string chosen_path = SpecUtils::lexically_normalize_path( chosen->found.path );
-        for( const DrfLibrary::Entry *e : named.second )
-        {
-          if( SpecUtils::lexically_normalize_path( e->path ) == chosen_path )
-            pick = e;
-        }
-      }//if( chosen )
-      answer.emplace_back( named.first, *pick );
-    }//for( loop over names )
-
-    return answer;
+    return DrfLibrary::entriesByName( locations );
   }//library_detectors_by_name(...)
 
 
@@ -9952,7 +9963,13 @@ nlohmann::json ToolRegistry::executeGetDetectorInfo(const nlohmann::json& params
 
     if( !drf )
     {
-      throw std::runtime_error( "No detector efficiency function currently loaded." );
+      // Still an error (agents rely on it), but saying what the qualitative tools use instead
+      string msg = "No detector efficiency function currently loaded.";
+      const AnalystChecks::ChecksDrf checks = AnalystChecks::drf_for_checks( interspec, SpecUtils::SpectrumType::Foreground );
+      if( checks.isStandIn )
+        msg += "  The qualitative tools use the stand-in DRF '" + checks.standInName + "' in its place, for "
+               + AnalystChecks::stand_in_drf_used_for() + ".";
+      throw std::runtime_error( msg );
     }
   }
 
@@ -10333,6 +10350,13 @@ nlohmann::json ToolRegistry::executeSearchSourcesByEnergy(nlohmann::json params,
   workingspace->windows = windows;
   workingspace->fitPrefs = foreground ? foreground->peakFitDetPrefs() : nullptr;
 
+  // The DRF weights each candidate's expected line intensities in its profile score; without a valid
+  //  one, a stand-in for the detector class does (efficiency only; see AnalystChecks::drf_for_checks).
+  //  This may run the automated peak search, which the search below otherwise would.
+  const AnalystChecks::ChecksDrf checks_drf = foreground
+                ? AnalystChecks::drf_for_checks( interspec, SpecUtils::SpectrumType::Foreground )
+                : AnalystChecks::ChecksDrf{};
+
   if( foreground )
   {
     const std::set<int> samplenums = interspec->displayedSamples( SpecUtils::SpectrumType::Foreground );
@@ -10349,7 +10373,7 @@ nlohmann::json ToolRegistry::executeSearchSourcesByEnergy(nlohmann::json params,
       workingspace->automated_search_peaks.insert( end(workingspace->automated_search_peaks),
                                                    begin(*autopeaks), end(*autopeaks) );
 
-    workingspace->detector_response_function = foreground->detector();
+    workingspace->detector_response_function = checks_drf.drf;
     workingspace->displayed_measurement = foreground_spec;
   }//if( foreground )
 
@@ -10492,6 +10516,8 @@ nlohmann::json ToolRegistry::executeSearchSourcesByEnergy(nlohmann::json params,
   search_params["sort_by"] = sort_by;
 
   result["search_parameters"] = search_params;
+  if( checks_drf.isStandIn )
+    result["standInDrf"] = checks_drf.standInName;
 
   return result;
 }//nlohmann::json executeSearchSourcesByEnergy(...)

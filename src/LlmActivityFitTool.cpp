@@ -3202,7 +3202,8 @@ nlohmann::json executeActivityFitOneOff(
   // Get detector response function
   std::shared_ptr<const DetectorPeakResponse> detector = meas->detector();
   if( !detector || !detector->isValid() )
-    throw runtime_error( "No valid detector efficiency function loaded. Please load one before fitting." );
+    throw runtime_error( "No valid detector efficiency function loaded. Please load one before fitting: an activity or"
+                         " shielding fit needs the detector's own DRF (a stand-in DRF is not used for it)." );
 
   // Get peaks
   std::shared_ptr<const std::deque<std::shared_ptr<const PeakDef>>> all_peaks = meas->peaks( sample_nums );

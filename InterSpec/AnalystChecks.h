@@ -43,7 +43,9 @@
 
 // Forward declarations
 class PeakDef;
+class SpecMeas;
 class InterSpec;
+class DetectorPeakResponse;
 
 namespace SandiaDecay
 {
@@ -53,6 +55,56 @@ namespace SandiaDecay
 
 namespace AnalystChecks
 {
+  /** The DRF to weight expected line intensities with (relative yields, expected count ratios) in
+   the assistant's qualitative checks - see #drf_for_checks. */
+  struct ChecksDrf
+  {
+    /** The spectrum's own DRF if it is valid, else a stand-in, else null.  A stand-in is an
+     efficiency-only copy (no resolution or peak-fit preferences): it is another detector, so peak
+     widths still come from the measured peaks. */
+    std::shared_ptr<const DetectorPeakResponse> drf;
+
+    /** If `drf` is a stand-in (the spectrum has no valid DRF). */
+    bool isStandIn = false;
+
+    /** For a stand-in: its name (e.g. "LaBr 10%"), and where it came from (InterSpec's default DRF
+     for the file's detector type, or the detector class's generic DRF). */
+    std::string standInName, standInSource;
+
+    /** For a stand-in: the detector class it was chosen for, and from what. */
+    PeakFitUtils::DetectorClassGuess detectorClass;
+  };//struct ChecksDrf
+
+
+  /** The DRF for efficiency-weighted qualitative checks: `meas`'s own when valid; else a stand-in -
+   InterSpec's default DRF for the file's detector type (when the type's class agrees with the
+   detector class guessed from `spectrum`, `peaks` and the file metadata; see
+   `PeakFitUtils::guess_detector_class`), else the class's generic DRF ("HPGe 40%", "NaI 2x2",
+   "LaBr 10%", "CZT 1.5cm-2cm-2cm"); none if the class is ambiguous.
+
+   The app itself never gets the stand-in (`SpecMeas::detector()` is not changed), and it must not be
+   used for anything quantitative - activity, shielding, MDA, isotopics - nor for resolution or
+   peak-fit preferences.  Stand-ins are loaded from InterSpec's shipped detectors (by name through
+   the DRF library, as the assistant's `load_detector_efficiency_function` resolves names), once per
+   process; touches no session state, so may be called from any thread.
+
+   @param meas     The spectrum file.
+   @param spectrum The displayed (summed) spectrum `peaks` were fit to.
+   @param peaks    The spectrum's automated-search peaks, for classifying the detector by peak widths.
+   */
+  InterSpec_API ChecksDrf drf_for_checks( const std::shared_ptr<const SpecMeas> &meas,
+                                          const std::shared_ptr<const SpecUtils::Measurement> &spectrum,
+                                          const std::vector<std::shared_ptr<const PeakDef>> &peaks );
+
+  /** #drf_for_checks for the spectrum displayed as `type`, classified from its automated-search
+   peaks (running the search, and waiting for it, if it has not run).  A background or secondary
+   spectrum without a valid DRF of its own uses the foreground's, if valid.  GUI thread only.
+   */
+  InterSpec_API ChecksDrf drf_for_checks( InterSpec *interspec, const SpecUtils::SpectrumType type );
+
+  /** What a stand-in DRF is used for (and not), for tool results and error messages. */
+  InterSpec_API const char *stand_in_drf_used_for();
+
   /** Options for peak detection analysis. */
   struct DetectedPeaksOptions {
     SpecUtils::SpectrumType specType = SpecUtils::SpectrumType::Foreground;
@@ -260,6 +312,10 @@ namespace AnalystChecks
     /** If set (e.g., by an LLM tool call that was given up on), the fit stops, and its result is not put
      in the session - an error is reported instead.  Not read from JSON. */
     std::shared_ptr<std::atomic_bool> cancel;
+
+    /** If the spectrum has no valid DRF, weight the sources' line intensities with a stand-in (see
+     #drf_for_checks); false fits without one (e.g., peaks for making a DRF).  Not read from JSON. */
+    bool allowStandInDrf = true;
   };
   
   struct FitPeaksForNuclideStatus
@@ -269,6 +325,9 @@ namespace AnalystChecks
     bool peaksWereRemovedFromSession = false;
     bool noObservablePeaksFit = false;
     std::vector<std::string> warnings;
+
+    /** The stand-in DRF's name, if the fit used one (see #drf_for_checks); else empty. */
+    std::string standInDrfName;
   };
   
   InterSpec_API FitPeaksForNuclideStatus fit_peaks_for_nuclides( const FitPeaksForNuclideOptions &options, InterSpec *interspec );

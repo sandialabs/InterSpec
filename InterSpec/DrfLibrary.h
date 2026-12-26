@@ -32,6 +32,7 @@
 #include <string>
 #include <vector>
 #include <cstdint>
+#include <utility>
 #include <functional>
 
 #include "InterSpec/DetectorPeakResponse.h"
@@ -386,6 +387,14 @@ namespace DrfLibrary
    */
   std::shared_ptr<const DetectorPeakResponse> loadDrf( const Entry &entry,
                                                       std::shared_ptr<DataBaseUtils::DbSession> sql );
+
+
+  /** The detectors at `locations`, one per name: the one a lookup by that name gets
+   (UserLibrary::resolve: the user's recorded choice, else the user's own over a package's over
+   InterSpec's).  Hidden locations and disabled items are left out.  Sorted by name.
+   Blocking (it calls #scan); safe on any thread.
+   */
+  std::vector<std::pair<std::string,Entry>> entriesByName( const std::vector<Location> &locations );
 
 
   /** Drops cached summaries and DRFs for a path (a file, or everything under a folder). */

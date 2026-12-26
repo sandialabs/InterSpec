@@ -706,7 +706,8 @@ nlohmann::json executePeakBasedRelativeEfficiency(
     // If no detector loaded, we'll skip the physical model - can't proceed without a valid DRF
     if( !input.phys_model_detector || !input.phys_model_detector->isValid() )
     {
-      throw runtime_error( "FramPhysicalModel requires a valid detector efficiency function (DRF) - none is loaded" );
+      throw runtime_error( "FramPhysicalModel requires a valid detector efficiency function (DRF) - none is loaded (a"
+                           " stand-in DRF is not used for isotopics)" );
     }
     
     const std::shared_ptr<const MaterialDB> materialDB = MaterialDB::instance();

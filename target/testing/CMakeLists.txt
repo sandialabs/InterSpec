@@ -1067,6 +1067,14 @@ add_test( NAME TPeakSearchNearStrongLine
   WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
 )
 
+# The detector-class guess, and the stand-in DRF the LLM assistant's qualitative tools use without a DRF
+add_executable( test_DrfStandIn test_DrfStandIn.cpp )
+target_link_libraries( test_DrfStandIn PRIVATE InterSpecLib ${Wt_TEST_LIBRARY} )
+add_test( NAME TDrfStandIn
+  COMMAND $<TARGET_FILE:test_DrfStandIn> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
 if( USE_LLM_INTERFACE )
   add_executable( test_LlmToolRegistry test_LlmToolRegistry.cpp )
   target_link_libraries( test_LlmToolRegistry PRIVATE InterSpecLib ${Wt_TEST_LIBRARY} )
