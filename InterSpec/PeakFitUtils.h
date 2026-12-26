@@ -168,12 +168,85 @@ CoarseResolutionType classify_det_type(
 CoarseResolutionType coarse_type_for_detector_type( const SpecUtils::DetectorType type );
 
 
+/** For a `SpecUtils::DetectorType` whose units come with different crystals, the class other than
+ #coarse_type_for_detector_type's: LaBr for an identiFINDER of unknown model, an Exploranium (GR-135
+ is NaI, GR-130 LaBr3), an RSI system, a SAM 940 or a SAIC unit; NaI for the FLIR units SpecUtils
+ types as Interceptor (the R440 and R700 have NaI).  Unknown for a type with one crystal.
+ */
+CoarseResolutionType alternate_type_for_detector_type( const SpecUtils::DetectorType type );
+
+
 /** Whether `text` contains `keyword` as a whole word (case-insensitive), where a word boundary is
  any non-letter character.  E.g., "NaI" is found in "3x3 NaI(Tl)" and "3x3NaI", but not "Original".
 
  Used by #coarse_det_type to search spectrum-file metadata for detector-type keywords.
  */
 bool contains_keyword( const std::string &text, const std::string &keyword );
+
+
+/** The FWHM of the fitted peaks between 250 and 2000 keV, scaled to 662 keV as sqrt(E), in percent
+ of 662 keV: the median of the peaks, each weighted by its detection significance (as for
+ #coarse_resolution_from_peaks, capped at 20; peaks under 4 sigma are not used).  Above 250 keV the
+ widths separate the crystals much better than lower down, where x-ray blends and, for LaBr3, its own
+ Ba x-rays look wide.  Returns a negative value if no peak qualifies.
+ */
+double fwhm_percent_at_662( const std::vector<std::shared_ptr<const PeakDef>> &peaks,
+                            const std::shared_ptr<const SpecUtils::Measurement> &data );
+
+
+/** Where #guess_detector_class got its answer. */
+enum class DetectorClassBasis : int
+{
+  /** The parsed `SpecUtils::DetectorType` is a model with one crystal. */
+  FileDetectorType,
+
+  /** Instrument or detector strings in the file name the crystal (e.g., "LaBr3", "Kind: NaI", "H3D"). */
+  Metadata,
+
+  /** The widths of the peaks; for a detector type whose units have different crystals (see
+   #alternate_type_for_detector_type), the widths chose between them. */
+  PeakWidths,
+
+  /** No usable peaks, but more channels than a scintillator spectrum has. */
+  ChannelCount,
+
+  /** Could not tell. */
+  None
+};//enum class DetectorClassBasis
+
+/** E.g., "file detector type", "metadata", "peak widths". */
+const char *to_str( const DetectorClassBasis basis );
+
+
+struct DetectorClassGuess
+{
+  CoarseResolutionType type = CoarseResolutionType::Unknown;
+  DetectorClassBasis basis = DetectorClassBasis::None;
+};//struct DetectorClassGuess
+
+
+/** Guesses the detector class (crystal), for choosing a stand-in detector response when a spectrum
+ has none.  Does not change #coarse_det_type, which sets peak-fit preferences app-wide; this one uses
+ more of the file metadata, and peak widths that tell NaI, LaBr3 and CZT apart:
+ 1. A `SpecUtils::DetectorType` with one crystal.
+ 2. Crystal names in any metadata string (instrument, detector descriptions and names, remarks,
+    titles) and model names in the manufacturer/model/type strings (e.g., "Detective", "LGH", "H3D").
+ 3. For a detector type whose units have different crystals, the one of them the widths agree with
+    (#fwhm_percent_at_662; the type's own class if there are no usable peaks).
+ 4. The widths alone, or with no usable peaks, a channel count only HPGe spectra have.
+ Widths that cannot be told apart (CZT or LaBr3; pixelated CZT or HPGe in a spectrum with up to 4096
+ channels), or scintillator widths in a spectrum binned like an HPGe one, give MedRes or Unknown.
+
+ The thresholds were measured on ~18,000 field and lab spectra (NaI, LaBr3, CZT, HPGe).
+ Touches no session state, so may be called from any thread.
+
+ @param meas  The spectrum the peaks were fit to (for peak significances and the channel count).
+ @param spec  The file (detector type and metadata); may be null.
+ @param peaks The peaks to measure widths from, e.g., the automated-search peaks.
+ */
+DetectorClassGuess guess_detector_class( const std::shared_ptr<const SpecUtils::Measurement> &meas,
+                                         const std::shared_ptr<const SpecMeas> &spec,
+                                         const std::vector<std::shared_ptr<const PeakDef>> &peaks );
 
 
 /** Determines the coarse detector resolution type using a three-tier approach:
