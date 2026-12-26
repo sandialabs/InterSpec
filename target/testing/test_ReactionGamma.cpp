@@ -26,9 +26,11 @@
 
 #include <set>
 #include <cmath>
+#include <tuple>
 #include <string>
 #include <vector>
 #include <fstream>
+#include <algorithm>
 #include <stdexcept>
 
 #define BOOST_TEST_MODULE ReactionGamma_suite
@@ -722,7 +724,7 @@ BOOST_AUTO_TEST_CASE( shippedDataFile )
 
   BOOST_REQUIRE_NO_THROW( names = db->gammas( "S32(n,a)", lines ) );
   BOOST_CHECK_EQUAL( names, "S(n,a)" );
-  BOOST_CHECK_EQUAL( lines.size(), 2 );
+  BOOST_CHECK_EQUAL( lines.size(), 3 );  // Two of the Atlas, and one measured with fission neutrons
   BOOST_CHECK_NO_THROW( db->gammas( "B10(n,a)", lines ) );
 
   // The decay of the (n,alpha) product is a delayed line
@@ -858,6 +860,12 @@ BOOST_AUTO_TEST_CASE( shippedDataFile )
   }//for( loop over U(n,g) lines )
   BOOST_CHECK( !found_u_186 && found_u_75 && found_np239_106 );
 
+  // The primary gammas of Np237 and Pu239 that have no published intensity
+  const vector<pair<string,double>> no_intensity = {
+    { "Np237(n,g)", 5162.8 }, { "Np237(n,g)", 5202.2 }, { "Pu239(n,g)", 4652.7 },
+    { "Pu239(n,g)", 4757.7 }, { "Pu239(n,g)", 5045.8 }, { "Pu239(n,g)", 5094.8 }
+  };
+
   // Isotopes of elements the IAEA capture data does not have
   for( const char * const nuc : { "Tc99(n,g)", "Np237(n,g)", "Pu239(n,g)", "Am241(n,g)" } )
   {
@@ -865,9 +873,181 @@ BOOST_AUTO_TEST_CASE( shippedDataFile )
     BOOST_CHECK_EQUAL( names, nuc );
     BOOST_CHECK( !lines.empty() );
     for( const ReactionGamma::ReactionPhotopeak &line : lines )
-      BOOST_CHECK( line.reaction && line.reaction->isotopic && line.yield_known() );
-  }
+    {
+      BOOST_CHECK( line.reaction && line.reaction->isotopic );
+      const bool unknown = std::any_of( begin(no_intensity), end(no_intensity),
+        [&]( const pair<string,double> &val ){ return (val.first == nuc) && (fabs(val.second - line.energy) < 0.1); } );
+      BOOST_CHECK_MESSAGE( line.yield_known() != unknown, nuc << " " << line.energy );
+    }
+  }//for( isotopes the IAEA capture data does not have )
 }//BOOST_AUTO_TEST_CASE( shippedDataFile )
+
+
+// The lines added December 2026: capture on Pu242 and U234, primary gammas, (n,n') lines the Baghdad
+//  Atlas does not list, and more product-level gammas of the alpha reactions.
+BOOST_AUTO_TEST_CASE( shippedDataAdditions )
+{
+  set_data_dir();
+
+  const ReactionGamma * const db = ReactionGammaServer::database();
+  BOOST_REQUIRE( db );
+
+  // The line of `rctn` nearest `energy`, which must be within 0.05 keV
+  const auto get_line = [db]( const string &rctn, const double energy ) -> ReactionGamma::ReactionPhotopeak {
+    vector<ReactionGamma::ReactionPhotopeak> lines;
+    BOOST_REQUIRE_NO_THROW( db->gammas( rctn, lines ) );
+    BOOST_REQUIRE_MESSAGE( !lines.empty(), "no lines for " << rctn );
+    const vector<ReactionGamma::ReactionPhotopeak>::const_iterator pos
+      = std::min_element( begin(lines), end(lines), [energy]( const ReactionGamma::ReactionPhotopeak &lhs,
+                                                              const ReactionGamma::ReactionPhotopeak &rhs ){
+          return fabs(lhs.energy - energy) < fabs(rhs.energy - energy);
+        } );
+    BOOST_CHECK_MESSAGE( fabs(pos->energy - energy) < 0.05, rctn << " has no " << energy << " keV line" );
+    return *pos;
+  };//get_line
+
+  // Pu242(n,g): 287.4 keV is the strongest line, 416.5 keV the next; primaries are on the same scale
+  BOOST_CHECK_CLOSE( get_line( "Pu242(n,g)", 287.4 ).abundance, 1.0, 0.01 );
+  BOOST_CHECK_CLOSE( get_line( "Pu242(n,g)", 416.5 ).abundance, 1.16/8.51, 1.0 );
+  BOOST_CHECK_CLOSE( get_line( "Pu242(n,g)", 3519.1 ).abundance, 0.05/8.51, 1.0 );
+  for( const double energy : { 242.0, 275.1, 343.9, 402.6, 526.2, 564.7, 813.8, 1176.5 } )
+    BOOST_CHECK( get_line( "Pu242(n,g)", energy ).yield_known() );
+
+  BOOST_CHECK_CLOSE( get_line( "U234(n,g)", 637.77 ).abundance, 1.0, 0.01 );
+
+  // Primary gammas: the strongest of Np237, Am241 and Am243 are about 1% of the strongest line, as the three
+  //  have the same spacing of resonances (the ENSDF scale of the Np237 ones is ten times too high)
+  for( const pair<const char *,double> &primary : { make_pair("Np237(n,g)",5352.0), make_pair("Am241(n,g)",5174.0),
+                                                    make_pair("Am243(n,g)",4909.5) } )
+  {
+    const ReactionGamma::ReactionPhotopeak line = get_line( primary.first, primary.second );
+    BOOST_CHECK_MESSAGE( line.yield_known() && (line.abundance > 0.003) && (line.abundance < 0.03),
+                         primary.first << " " << primary.second << ": " << line.abundance );
+    BOOST_CHECK( line.line && (line.line->yield_type != ReactionGamma::Reaction::YieldType::Measured) );
+  }//for( loop over primary gammas )
+  BOOST_CHECK( get_line( "Np237(n,g)", 2630.7 ).yield_known() );
+  BOOST_CHECK( get_line( "Pu240(n,g)", 3883.89 ).yield_known() );
+  BOOST_CHECK( !get_line( "Pu239(n,g)", 4652.7 ).yield_known() );
+
+  // Capture by an isotope that is a negligible part of its element: there when asked for by isotope,
+  //  and far too weak to matter in the element
+  const ReactionGamma::ReactionPhotopeak gd158 = get_line( "Gd158(n,g)", 507.727 );
+  BOOST_CHECK( gd158.yield_known() && gd158.line && gd158.line->isotope && (gd158.line->isotope->symbol == "Gd158") );
+  BOOST_CHECK_LT( get_line( "Gd(n,g)", 507.727 ).abundance, 1.0E-4 );
+  BOOST_CHECK_LT( get_line( "Pb(n,g)", 1567.1 ).abundance, 0.01 );
+
+  // (n,n') lines the Atlas does not list, on the scale of their element
+  for( const pair<const char *,double> &added : { make_pair("U(n,n)",1209.2), make_pair("Gd(n,n)",762.69),
+        make_pair("Pb(n,n)",510.74), make_pair("Cu(n,n)",955.0), make_pair("Nd(n,n)",601.57), make_pair("K(n,n)",1593.4),
+        make_pair("Ba(n,n)",516.7), make_pair("Mo(n,n)",791.646), make_pair("Nb(n,n)",964.0), make_pair("Ga(n,n)",430.31),
+        make_pair("Ge(n,n)",1113.6), make_pair("Sn(n,n)",515.78), make_pair("Sr(n,n)",4035.5), make_pair("Ce(n,n)",1877.51),
+        make_pair("Au(n,n)",594.4), make_pair("Au(n,n)",433.1), make_pair("Au(n,n)",234.4), make_pair("Cu(n,n)",1119.0),
+        make_pair("Cu(n,n)",1261.0), make_pair("Cu(n,n)",3355.2) } )
+  {
+    const ReactionGamma::ReactionPhotopeak line = get_line( added.first, added.second );
+    BOOST_CHECK_MESSAGE( line.yield_known() && (line.abundance < 0.25), added.first << " " << added.second );
+  }
+
+  // The Atlas line of Cu at 1050.7 keV (2.6%) is two lines, which share its yield
+  const double cu_doublet = get_line( "Cu(n,n)", 1049.0 ).abundance + get_line( "Cu(n,n)", 1052.0 ).abundance;
+  BOOST_CHECK( (cu_doublet > 0.02) && (cu_doublet < 0.04) );
+
+  // Lines measured with fission neutrons, on the same scale as the Atlas
+  BOOST_CHECK_CLOSE( get_line( "K(n,n)", 2143.71 ).abundance, 0.0470, 2.0 );
+  BOOST_CHECK_CLOSE( get_line( "Nd(n,n)", 1323.43 ).abundance, 0.0335, 2.0 );
+  BOOST_CHECK( get_line( "Tb(n,n)", 103.6 ).yield_known() );
+  // ... with the values of the papers, typed in from their tables
+  BOOST_CHECK_CLOSE( get_line( "Ni58(n,p)", 58.49 ).abundance, 0.0139, 1.0 );
+  BOOST_CHECK_CLOSE( get_line( "Ca40(n,p)", 29.83 ).abundance, 15.89, 1.0 );
+  BOOST_CHECK_CLOSE( get_line( "Ce(n,n)", 1877.51 ).abundance, 0.0065, 1.0 );
+  BOOST_CHECK_CLOSE( get_line( "Tb(n,n)", 183.10 ).abundance, 0.127, 1.0 );
+  // Sm is not on the scale of the Atlas in its paper (12.1 for this line)
+  BOOST_CHECK( get_line( "Sm(n,n)", 1049.04 ).abundance < 0.09 );
+
+  // The lines of (n,p) and (n,a) reactions, of samples of the element, are lines of the element as well
+  const vector<pair<string,string>> also_in_element = {
+    { "K39(n,p)", "K(n,n)" }, { "S32(n,p)", "S(n,n)" }, { "S32(n,a)", "S(n,n)" }, { "Ca40(n,p)", "Ca(n,n)" },
+    { "Ni58(n,p)", "Ni(n,n)" }, { "Cl35(n,p)", "Cl(n,n)" }, { "Cl35(n,a)", "Cl(n,n)" }
+  };
+  for( const pair<string,string> &names : also_in_element )
+  {
+    vector<ReactionGamma::ReactionPhotopeak> reaction_lines;
+    BOOST_REQUIRE_NO_THROW( db->gammas( names.first, reaction_lines ) );
+    BOOST_CHECK( !reaction_lines.empty() );
+    for( const ReactionGamma::ReactionPhotopeak &line : reaction_lines )
+      BOOST_CHECK_CLOSE( get_line( names.second, line.energy ).abundance, line.abundance, 0.1 );
+  }
+
+  // One gamma is one line, when the Atlas and another source have it at a slightly different energy, and an Atlas
+  //  line that is two gammas is not listed along with them
+  const vector<tuple<string,double,double,size_t>> num_lines = {
+    { "Tb(n,n)", 147.5, 149.5, 1 }, { "Tb(n,n)", 182.5, 185.5, 2 }, { "Tb(n,n)", 1092.0, 1096.0, 2 },
+    { "Dy(n,n)", 291.5, 295.5, 2 }, { "La(n,n)", 1253.0, 1258.0, 2 }, { "Cu(n,n)", 1048.0, 1053.0, 2 }
+  };
+  for( const tuple<string,double,double,size_t> &range : num_lines )
+  {
+    vector<ReactionGamma::ReactionPhotopeak> lines;
+    BOOST_REQUIRE_NO_THROW( db->gammas( get<0>(range), lines ) );
+    const size_t num = std::count_if( begin(lines), end(lines), [&]( const ReactionGamma::ReactionPhotopeak &line ){
+      return (line.energy > get<1>(range)) && (line.energy < get<2>(range));
+    } );
+    BOOST_CHECK_MESSAGE( num == get<3>(range), get<0>(range) << " has " << num << " lines from " << get<1>(range) );
+  }
+
+  // Lines that were calculated on too high a scale: now measured, or within the total inelastic cross section
+  BOOST_CHECK_CLOSE( get_line( "U(n,n)", 103.5 ).abundance, 0.71, 2.0 );
+  BOOST_CHECK_CLOSE( get_line( "U(n,n)", 44.915 ).abundance, 0.034, 2.0 );
+  BOOST_CHECK( get_line( "Hf(n,n)", 93.324 ).abundance < 0.5 );
+  BOOST_CHECK_CLOSE( get_line( "Er(n,n)", 79.804 ).abundance, 0.69, 2.0 );
+  const double dy_80 = get_line( "Dy(n,n)", 80.659 ).abundance;
+  BOOST_CHECK( (dy_80 > 2.5) && (dy_80 < 3.6) );
+  // The sample of the Ca measurement was a carbonate: the lines of its oxygen are not lines of Ca
+  vector<ReactionGamma::ReactionPhotopeak> ca_lines;
+  BOOST_REQUIRE_NO_THROW( db->gammas( "Ca(n,n)", ca_lines ) );
+  for( const ReactionGamma::ReactionPhotopeak &line : ca_lines )
+    BOOST_CHECK( fabs(line.energy - 6129.5) > 3.0 );
+
+  // Lines the Atlas has, but that newer measurements show, or suspect, are not of the element, were removed
+  const vector<pair<string,vector<double>>> removed_lines = {
+    { "Cu(n,n)", { 525.0, 1013.5, 1955.4 } },
+    { "Al(n,n)", { 4307.0 } },
+    { "Cl(n,n)", { 824.8, 922.0, 1676.4, 2832.9, 3195.9 } },
+    { "Ti(n,n)", { 134.8, 708.2, 962.8, 1613.6, 1911.2, 1932.6, 2088.2, 2140.5, 2575.1, 3287.0 } },
+    { "Fe(n,n)", { 1213.0, 1454.5, 1528.6, 1760.8, 3634.9, 4541.7 } },
+    { "Sm(n,n)", { 228.5, 361.6 } }
+  };
+  for( const pair<string,vector<double>> &removed : removed_lines )
+  {
+    vector<ReactionGamma::ReactionPhotopeak> lines;
+    BOOST_REQUIRE_NO_THROW( db->gammas( removed.first, lines ) );
+    for( const ReactionGamma::ReactionPhotopeak &line : lines )
+    {
+      for( const double energy : removed.second )
+        BOOST_CHECK_MESSAGE( fabs(line.energy - energy) > 0.3, removed.first << " still has a " << energy << " keV line" );
+    }
+  }//for( loop over removed_lines )
+
+  // ... but not these, that are known gammas of Fe56 and Fe57
+  for( const double energy : { 2027.0, 2062.4, 2192.9 } )
+    BOOST_CHECK( get_line( "Fe(n,n)", energy ).yield_known() );
+
+  // Yields that were calculated, and are now from a measurement: Gd157 95.7 keV was 58.1, W183 107.9 keV was 17
+  const ReactionGamma::ReactionPhotopeak gd_96 = get_line( "Gd(n,n)", 95.7 ), w_108 = get_line( "W(n,n)", 107.931 );
+  BOOST_CHECK( (gd_96.abundance > 0.10) && (gd_96.abundance < 0.20) );
+  BOOST_CHECK( (w_108.abundance > 0.25) && (w_108.abundance < 0.45) );
+
+  // Energies that were off with the energy scale of the Atlas
+  get_line( "Mn(n,n)", 2976.1 );   // was 2977.5
+  get_line( "Co(n,n)", 2585.8 );   // was 2586.8
+  get_line( "Br(n,n)", 1513.0 );   // was 1511.7
+
+  // Li7(a,n)B10 has no measured yields
+  for( const double energy : { 414.1, 718.353, 1021.7, 1435.8, 1740.0, 2154.1, 4054.8, 4772.8 } )
+    BOOST_CHECK( !get_line( "Li7(a,n)", energy ).yield_known() );
+  BOOST_CHECK( get_line( "Li7(a,n)", 1021.7 ).line->doppler_broadened );
+  BOOST_CHECK( get_line( "F19(a,p)", 4088.4 ).yield_known() );
+  BOOST_CHECK( !get_line( "K39(a,p)", 1227.65 ).yield_known() );
+}//BOOST_AUTO_TEST_CASE( shippedDataAdditions )
 
 
 BOOST_AUTO_TEST_CASE( unknownYieldReferenceLines )
