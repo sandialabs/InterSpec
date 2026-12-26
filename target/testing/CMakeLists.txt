@@ -1075,6 +1075,14 @@ add_test( NAME TDrfStandIn
   WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
 )
 
+# Neutron counts from N42-2006 <CountDoseData> nodes (PGT SAM gamma gross counts are not neutrons)
+add_executable( test_N42CountDoseData test_N42CountDoseData.cpp )
+target_link_libraries( test_N42CountDoseData PRIVATE InterSpecLib ${Wt_TEST_LIBRARY} )
+add_test( NAME TN42CountDoseData
+  COMMAND $<TARGET_FILE:test_N42CountDoseData> ${BOOST_TEST_CL_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
 if( USE_LLM_INTERFACE )
   add_executable( test_LlmToolRegistry test_LlmToolRegistry.cpp )
   target_link_libraries( test_LlmToolRegistry PRIVATE InterSpecLib ${Wt_TEST_LIBRARY} )
