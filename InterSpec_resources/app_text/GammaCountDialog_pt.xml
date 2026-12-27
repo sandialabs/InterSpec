@@ -6,11 +6,13 @@
   <message id="gcd-lower-energy-label">Energia Inferior</message>
   <message id="gcd-upper-energy-label">Energia Superior</message>
   <message id="gcd-shift-alt-drag">Shift-Alt-Arrastar</message>
-  <message id="gcd-shift-option-drag">Shift-⌘-Arrastar</message>
+  <message id="gcd-shift-option-drag">Shift-⌥-Arrastar</message>
   <message id="gcd-select-shortcut">Você também pode fazer <b>{1}</b> no gráfico para selecionar a faixa de energia</message>
   <message id="gcd-foreground-counts-label">Contagens Primeiro Plano:</message>
   <message id="gcd-secondary-counts-label">Contagens Secundárias:</message>
   <message id="gcd-background-counts-label">Contagens Fundo:</message>
+  <message id="gcd-net-counts-label">Contagens Líquidas:</message>
+  <message id="gcd-tt-scaled">As contagens e a incerteza mostradas foram multiplicadas por {1}, o fator de escala deste espectro no gráfico.</message>
   <message id="gcd-tt-n-sigma">
     O número de diferença sigma é calculado dividindo a
     diferença entre o primeiro plano e o fundo (escalonado),
@@ -20,9 +22,6 @@
   </message>
   <message id="gcd-qr-window-title">Estado da Soma de Faixa de Energia</message>
   <message id="gcd-qr-window-text">Estado atual da ferramenta de soma de faixa de energia.</message>
-  <message id="gcd-background-scale-note">O fundo está sendo escalonado por {1}</message>
-  <message id="gcd-and-secondary-scaled"> e secundário por </message>
-  <message id="gcd-secondary-scale-note">O fundo secundário está sendo escalonado por </message>
   <message id="gcd-foreground-above-background">Primeiro plano está {1} σ acima do fundo.</message>
   <message id="gcd-foreground-below-background">Primeiro plano está {1} σ abaixo do fundo.</message>
 </messages>

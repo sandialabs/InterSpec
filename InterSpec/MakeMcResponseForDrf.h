@@ -40,6 +40,7 @@
 #include "InterSpec/DetectorGeometryInput.h"
 
 class DrfChart;
+class GroupBox;
 class InterSpec;
 class SimpleDialog;
 class DetectorPeakResponse;
@@ -58,7 +59,6 @@ namespace Wt
   class WTimer;
   class WCheckBox;
   class WTableRow;
-  class WGroupBox;
   class WComboBox;
   class WLineEdit;
   class WPushButton;
@@ -615,7 +615,7 @@ protected:
 
   //Response-preview chart (per-angle efficiency curves), shown once a response
   // has been generated.
-  Wt::WGroupBox *m_chartBox;
+  GroupBox *m_chartBox;
   DrfChart *m_chart;
   Wt::WComboBox *m_chartMode;       //Absolute | Intrinsic
   Wt::WLineEdit *m_chartDistance;   //source distance for the absolute curves

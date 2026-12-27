@@ -80,6 +80,7 @@ void RelActTxtResults::updateResults( const RelActCalcAuto::RelActAutoSolution &
     txt->setInline( false );
   }catch( std::exception &e )
   {
-    addNew<WText>( "Error displaying results" );
+    // Only what is in the layout, i.e. `m_txt`, gets displayed.
+    m_txt->addNew<WText>( "Error displaying results" );
   }
 }//void updateResults( const RelActCalcAuto::RelActAutoSolution &solution );

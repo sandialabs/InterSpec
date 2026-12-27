@@ -1,61 +1,99 @@
-.AuxWindow-content.GammaCountDialog
+/* The width is what makes the text wrap, rather than stretch the window. */
+.GammaCountDialog .GcdBody
+{
+  width: 315px;
+  max-width: 100%;
+  box-sizing: border-box;
+  padding: 8px 10px 4px 10px;
+}
+
+.GammaCountDialog .GcdInputs
 {
   display: flex;
+  flex-direction: row;
+  align-items: flex-end;
+  gap: 6px;
+}
+
+/* The dash and units, in line with the text of the inputs */
+.GammaCountDialog .GcdInputs > span
+{
+  padding-bottom: 3px;
+}
+
+.GammaCountDialog .GcdEnergy
+{
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
   flex-direction: column;
-  width: 285px;
-  margin-left: 5px;
-  margin-right: 5px;
-  margin-top: 5px;
+  justify-content: flex-end;
+  align-self: stretch;
+  gap: 2px;
 }
 
-.GammaCountDialog .inputs, .GammaCountDialog .answers
+.GammaCountDialog .GcdEnergy > input
 {
-  display: grid;
-  column-gap: 2px;
-  row-gap: 5px;
-  align-items: center; /* Aligns grid items along the vertical axis */
-  justify-content: stretch; /* resizes the grid items to allow the grid to fill the full width of the grid container */
+  width: 100%;
+  box-sizing: border-box;
 }
 
-.GammaCountDialog .EnergyLabel
+.GammaCountDialog .GcdHint
 {
-  
-}
-
-.GammaCountDialog .nsigma
-{
-  display: inline-block;
-  padding-left: 15px;
-}
-
-.GammaCountDialog .line-below
-{
-    border-bottom: 1px solid var(--interspec-border-color);
-    padding-bottom: 7px;
-    margin-bottom: 5px;
-}
-
-.GammaCountDialog .line-above
-{
-    border-top: 1px solid var(--interspec-border-color);
-    padding-top: 7px;
-    margin-top: 5px;
-}
-
-.GammaCountDialog .shortcut-info
-{
+  margin-top: 6px;
   font-size: small;
-  text-align: center;
-  font-style: italic;
-  margin-top: 5px;
 }
 
-.GammaCountDialog .LiveTimeScaleNote
+.GammaCountDialog .GcdSection
 {
-  font-style: italic;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--interspec-border-color);
 }
 
-.GammaCountDialog .inputs > input
+.GammaCountDialog .GcdCounts
 {
-  width: 80px;
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.GammaCountDialog .GcdCounts td
+{
+  padding: 2px 0 2px 6px;
+  text-align: right;
+  vertical-align: baseline;
+  white-space: nowrap;
+}
+
+/* The label takes the spare space, and wraps if it needs to */
+.GammaCountDialog .GcdCounts td:first-child
+{
+  width: 100%;
+  padding-left: 0;
+  text-align: left;
+  white-space: normal;
+}
+
+.GammaCountDialog .GcdScale
+{
+  margin-left: 4px;
+  white-space: nowrap;
+}
+
+.GammaCountDialog .GcdNet > td
+{
+  border-top: 1px solid var(--interspec-border-color);
+  font-weight: bold;
+}
+
+.GammaCountDialog .GcdSigma
+{
+  margin-top: 6px;
+}
+
+.GammaCountDialog .GcdSigma > .Wt-icon
+{
+  margin: 0 0 0 4px;
+  padding: 0;
+  vertical-align: middle;
 }

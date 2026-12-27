@@ -4,11 +4,13 @@
   <message id="gcd-lower-energy-label">Énergie inférieure</message>
   <message id="gcd-upper-energy-label">Énergie supérieure</message>
   <message id="gcd-shift-alt-drag">Shift-Alt-Glisser</message>
-  <message id="gcd-shift-option-drag">Shift-⌘-Glisser</message>
+  <message id="gcd-shift-option-drag">Shift-⌥-Glisser</message>
   <message id="gcd-select-shortcut">Vous pouvez également <b>{1}</b> sur le graphique pour sélectionner la plage d'énergie</message>
   <message id="gcd-foreground-counts-label">Comptes du premier plan :</message>
   <message id="gcd-secondary-counts-label">Comptes secondaires :</message>
   <message id="gcd-background-counts-label">Comptes d'arrière-plan :</message>
+  <message id="gcd-net-counts-label">Comptes nets :</message>
+  <message id="gcd-tt-scaled">Les comptes et l'incertitude affichés ont été multipliés par {1}, le facteur d'échelle de ce spectre sur le graphique.</message>
   <message id="gcd-tt-n-sigma">
     Le nombre de sigma de différence est calculé en divisant la
     différence entre le premier plan et l'arrière-plan (mis à l'échelle),
@@ -18,9 +20,6 @@
   </message>
   <message id="gcd-qr-window-title">État de l'outil de somme de la plage d'énergie</message>
   <message id="gcd-qr-window-text">État actuel de l'outil de somme de la plage d'énergie.</message>
-  <message id="gcd-background-scale-note">L'arrière-plan est mis à l'échelle par {1}</message>
-  <message id="gcd-and-secondary-scaled"> et le secondaire par </message>
-  <message id="gcd-secondary-scale-note">L'arrière-plan secondaire est mis à l'échelle par </message>
   <message id="gcd-foreground-above-background">Le premier plan est à {1} σ au-dessus de l'arrière-plan.</message>
   <message id="gcd-foreground-below-background">Le premier plan est à {1} σ en dessous de l'arrière-plan.</message>
 </messages>

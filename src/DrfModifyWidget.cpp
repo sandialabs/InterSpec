@@ -47,7 +47,6 @@
 #include <Wt/WTextArea.h>
 #include <Wt/WMenuItem.h>
 #include <Wt/WFileUpload.h>
-#include <Wt/WGroupBox.h>
 #include <Wt/WTableCell.h>
 #include <Wt/WPushButton.h>
 #include <Wt/WGridLayout.h>
@@ -62,6 +61,7 @@
 #include "io/DetectorResponse.h"
 
 #include "InterSpec/DrfChart.h"
+#include "InterSpec/GroupBox.h"
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/CeeLoUtils.h"
 #include "InterSpec/HelpSystem.h"
@@ -650,7 +650,7 @@ DrfModifyWidget::DrfModifyWidget( InterSpec *viewer,
       m_coefEditor = coefOwned.get();
       m_coefEditor->addStyleClass( "DrfModifyCoefs" );
 
-      WGroupBox *coefBox = m_coefEditor->addNew<WGroupBox>( WString::tr("dmw-anchor-coefs") );
+      GroupBox *coefBox = m_coefEditor->addNew<GroupBox>( WString::tr("dmw-anchor-coefs") );
       coefBox->addStyleClass( "DrfModifyCoefBox" );
       m_coefParams = coefBox->addNew<WContainerWidget>();
       m_coefParams->addStyleClass( "DrfModifyCoefParams" );

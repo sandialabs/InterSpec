@@ -1744,6 +1744,7 @@ void BatchGuiActShieldAnaWidget::useDetectorOverrideChanged()
     const size_t num_kids = m_detector_file_drop->children().size();
     if( num_kids )
       m_detector_file_drop->clear();
+    m_uploaded_detector.reset();
     const bool has_drop_class = m_detector_file_drop->hasStyleClass( "EmptyDetectorUpload" );
     if( !has_drop_class )
       m_detector_file_drop->addStyleClass( "EmptyDetectorUpload" );

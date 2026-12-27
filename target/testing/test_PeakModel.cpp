@@ -2873,3 +2873,13 @@ BOOST_AUTO_TEST_CASE( colorsFromFiles )
     BOOST_CHECK_CLOSE( src.at("rel_act").get<double>(), 10.0, 0.001 );
   }//for( loop over colors )
 }//BOOST_AUTO_TEST_CASE( colorsFromFiles )
+
+
+// Tools clear their peaks without first checking if they have a spectrum; this used to throw, which ended
+//  the users session when the Detection Confidence Tool was opened with no spectrum loaded.
+BOOST_AUTO_TEST_CASE( removeAllPeaksWithoutSpectrum )
+{
+  const shared_ptr<PeakModel> model = PeakModel::create();
+  BOOST_CHECK_NO_THROW( model->removeAllPeaks() );
+  BOOST_CHECK_EQUAL( model->npeaks(), 0 );
+}//BOOST_AUTO_TEST_CASE( removeAllPeaksWithoutSpectrum )

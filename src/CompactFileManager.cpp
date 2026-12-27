@@ -34,7 +34,6 @@
 #include <Wt/WImage.h>
 #include <Wt/WLabel.h>
 #include <Wt/WTable.h>
-#include <Wt/WSlider.h>
 #include <Wt/WLineEdit.h>
 #include <Wt/WComboBox.h>
 #include <Wt/WTableCell.h>

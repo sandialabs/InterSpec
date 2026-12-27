@@ -3,7 +3,7 @@
 /* The form's controls and the drawing sit side by side when there is room beside the form, and the
    drawing is hidden outright when there is not - it never wraps underneath, which read as a stray
    panel with odd spacing.  `nowrap` is what stops the wrap; the JS measures the room left over and
-   applies `DgdNoRoom` (see minRoomPx).  The WGroupBox fieldset itself is deliberately not the flex
+   applies `DgdNoRoom` (see minRoomPx).  The GroupBox fieldset itself is deliberately not the flex
    container - fieldset flex is quirky. */
 .DetectorGeometryInput .DgiBody
 {

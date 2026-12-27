@@ -453,7 +453,6 @@
   margin-bottom: 6px;
 }
 
-.LlmThinkingContent > .Wt-text,
 .LlmThinkingContent > .LlmMarkdownBody {
   color: var(--interspec-text-color);
   font-size: 13px;

@@ -17,6 +17,25 @@
   min-width: 0;
 }
 
+/* On phones the form only just fits, so give it the space the padding would take. */
+.IsPhone .MakeMcResponseForDrf
+{
+  padding-left: 0;
+  padding-right: 0;
+}
+
+.IsPhone .MakeMcResponseForDrf .McGeomBox,
+.IsPhone .MakeMcResponseForDrf .McOptsBox
+{
+  padding-left: 4px;
+  padding-right: 4px;
+}
+
+.IsPhone .MakeMcResponseForDrf .McOptsTable select
+{
+  max-width: 14em;
+}
+
 .DetectorGeometryInput .DgiTable td,
 .MakeMcResponseForDrf .McOptsTable td
 {

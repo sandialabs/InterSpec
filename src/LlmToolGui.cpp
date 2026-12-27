@@ -431,8 +431,8 @@ void LlmToolGui::showWelcomeMessage()
   WText *summary = m_welcomeMessage->addNew<WText>( WString::tr(summaryKey) );
   summary->addStyleClass( "LlmWelcomeSummary" );
 
-  // Empty WLink => an <a> with no href, so the browser does nothing on click while the
-  // server-side clicked() still fires and opens the help window.
+  // Empty WLink => Wt gives the <a> a placeholder href="#", and prevents its default action, so the
+  // browser goes nowhere on click while the server-side clicked() still fires and opens the help window.
   WAnchor *learnMore = m_welcomeMessage->addNew<WAnchor>( WLink() );
   learnMore->setText( WString::tr("lcw-welcome-learn-more") );
   learnMore->addStyleClass( "LlmWelcomeLearnMore" );

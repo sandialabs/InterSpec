@@ -581,18 +581,6 @@ void InterSpecApp::setupDomEnvironment()
       useStyleSheet( "InterSpec_resources/InterSpecMobileDroid.css" );
     else
       useStyleSheet( "InterSpec_resources/InterSpecMobileApple.css" );
-    
-    //Prevent mobile from showing spinner
-    const char *prevent_spinner_js = INLINE_JAVASCRIPT(
-      var s = document.createElement('style');
-      s.textContent = '.Wt-spinbox {background-image: inherit !important; '
-        + 'background-repeat: inherit !important; '
-        + 'background-position: inherit !important; '
-        + 'padding-right: inherit !important; }';
-      document.head.appendChild(s);
-    );
-
-    doJavaScript( prevent_spinner_js );
   }//if( isMobile() )
 
   

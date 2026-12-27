@@ -514,27 +514,31 @@ for( const [file, chart_type] of [['external_libs/SpecUtils/d3_resources/Spectru
 
 /* ---- Which dialog is in front (src/SimpleDialog.cpp) ---- */
 
-/** Calls a JavaScript function of SimpleDialog.cpp with `id`.  `elements` are the [id, classes, z-index] of what is on the page, in the
+/** Calls a JavaScript function of SimpleDialog.cpp with `id`, and if it is modal.  `elements` are the [id, classes, z-index] of what is on the page, in the
  order they were opened; returns their styles afterwards. */
-function callDialogFunction( name, elements, id ){
+function callDialogFunction( name, elements, id, modal ){
   const source = read( 'src/SimpleDialog.cpp' );
-  const start = source.indexOf( 'function( id )', source.indexOf( '"' + name + '",' ) ), end = source.indexOf( '\n);', start );
+  const start = source.indexOf( 'function( id', source.indexOf( '"' + name + '",' ) ), end = source.indexOf( '\n);', start );
   assert.ok( (start > 0) && (end > start) );
 
   const items = elements.map( ([id, classes, z], index) => ({ id, index, style: { zIndex: z, display: '' },
     get offsetWidth(){ return (this.style.display === 'none') ? 0 : 100; },
     classList: { contains: name => classes.split( ' ' ).includes( name ) },
     compareDocumentPosition( other ){ return (other.index > index) ? 4 : (other.index < index) ? 2 : 0; } }) );
-  const select = selector => items.filter( item => selector.split( ',' ).some( s => item.classList.contains( s.trim().slice(1) ) ) );
+  // Selectors like ".a,.b", or ".a:not(.b)"
+  const select = selector => items.filter( item => selector.split( ',' ).some( s => {
+    const [ , wanted, excluded ] = s.trim().match( /^\.([\w-]+)(?::not\(\.([\w-]+)\))?$/ );
+    return item.classList.contains( wanted ) && !(excluded && item.classList.contains( excluded ));
+  } ) );
   const page = { getComputedStyle: item => ({ zIndex: String( item.style.zIndex ) }), Node: { DOCUMENT_POSITION_FOLLOWING: 4 },
     document: { getElementById: id => items.find( item => item.id === id ) || null, querySelectorAll: select,
                 querySelector: selector => select( selector )[0] || null } };
-  vm.runInNewContext( '(' + source.slice( start, end ) + ')', page )( id );
+  vm.runInNewContext( '(' + source.slice( start, end ) + ')', page )( id, modal );
   return Object.fromEntries( items.map( item => [item.id, item.style] ) );
 }//callDialogFunction
 
 /** The z-indexes after `id` is brought to the front. */
-const bringToFront = (elements, id) => Object.fromEntries( Object.entries( callDialogFunction( 'SimpleDialogBringToFront', elements, id ) )
+const bringToFront = (elements, id) => Object.fromEntries( Object.entries( callDialogFunction( 'SimpleDialogBringToFront', elements, id, true ) )
                                                                  .map( ([id, style]) => [id, style.zIndex] ) );
 
 test( 'SimpleDialog.cpp: a dialog is not brought in front of a dialog that was opened after it', () => {
@@ -546,6 +550,7 @@ test( 'SimpleDialog.cpp: a dialog is not brought in front of a dialog that was o
     const z = bringToFront( elements, id );
     assert.deepStrictEqual( [z.picture, z.batch, z.question], [3300, 4400, 5500], id );
     assert.ok( (z.window_buttons > z.question) && (z.suggestions > z.question), id );
+    assert.ok( (z.cover < z.question) && (z.cover > z.batch), id );
   }
 } );
 
@@ -556,6 +561,15 @@ test( 'SimpleDialog.cpp: a dialog is brought in front of windows, and of the dia
   const z = bringToFront( elements, 'dialog' );
   assert.ok( (z.dialog > z.window) && (z.dialog > z.newer_window) && (z.dialog > z.older) && (z.window_buttons > z.dialog) );
   assert.deepStrictEqual( [z.older, z.window, z.newer_window], [2200, 4401, 4402] );
+
+  // The windows are then below the cover, so can not be clicked
+  const cover = bringToFront( [...elements, ['upload', 'Wt-dialogcover UploadProgressCover', 9000], ['cover', 'Wt-dialogcover', 2199]], 'dialog' );
+  assert.ok( (cover.cover === cover.dialog - 1) && (cover.cover > cover.newer_window) && (cover.upload === 9000) );
+
+  // A window was clicked while two dialogs are open: the older one still does not get in front of the newer one
+  const clicked = [ ['older', 'Wt-dialog simple-dialog', 2200], ['window', 'Wt-dialog', 4401], ['newer', 'Wt-dialog simple-dialog', 3300], ['cover', 'Wt-dialogcover', 3299] ];
+  const after = bringToFront( clicked, 'older' );
+  assert.ok( (after.older < after.cover) && (after.cover < after.newer) );
 
   // Also when it has no z-index
   assert.ok( bringToFront( [ ['window', 'Wt-dialog', 1100], ['dialog', 'Wt-dialog simple-dialog', 'auto'] ], 'dialog' ).dialog > 1100 );

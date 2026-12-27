@@ -2038,6 +2038,10 @@ void PeakModel::removePeakInternal( PeakModel::PeakShrdPtr peak )
 
 void PeakModel::removeAllPeaks()
 {
+  // Without a spectrum there can not be any peaks to remove, and #setPeaks would throw.
+  if( !m_peaks )
+    return;
+
   setPeaks( vector<PeakDef>{} );
 }//void removeAllPeaks()
 

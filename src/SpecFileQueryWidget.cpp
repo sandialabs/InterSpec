@@ -1700,7 +1700,7 @@ void SpecFileQueryWidget::init()
   m_maxFileSize->setMaximum( sm_max_file_size_mb );
   m_maxFileSize->setMinimum( 0 );
   m_maxFileSize->setValue( maxsize );
-  m_maxFileSize->setWidth( 55 );
+  m_maxFileSize->setWidth( 45 );
   label->setBuddy( m_maxFileSize );
   m_maxFileSize->valueChanged().connect( this, &SpecFileQueryWidget::basePathChanged );
 

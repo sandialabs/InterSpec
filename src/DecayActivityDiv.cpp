@@ -1958,6 +1958,7 @@ void DecayActivityDiv::openBatchDecayTool()
   if( !win )
     return;
 
+  win->show();  //Raises it, if it was already open
   win->clearNuclides();
 
   for( const Nuclide &nuc : m_nuclides )

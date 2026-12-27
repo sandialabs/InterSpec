@@ -1669,7 +1669,7 @@ void DetectionLimitTool::update_spectrum_for_currie_result( D3SpectrumDisplayDiv
   
   chart->removeAllDecorativeHighlightRegions();
   if( pmodel )
-    pmodel->setPeaks( vector<shared_ptr<const PeakDef>>{} );
+    pmodel->removeAllPeaks();
   
   shared_ptr<const SpecUtils::Measurement> spectrum = input.spectrum;
   if( !spectrum )
@@ -4677,7 +4677,7 @@ void DetectionLimitTool::doCalc()
         m_errorMsg->setText( WString::tr("dlt-err-no-peaks-selected") );
         m_errorMsg->show();
       }
-      m_peakModel->setPeaks( vector<shared_ptr<const PeakDef>>{} );
+      m_peakModel->removeAllPeaks();
       
       return;
     }//if( !nused )
@@ -4834,7 +4834,7 @@ void DetectionLimitTool::doCalc()
     m_bestChi2Act->setText( "" );
     m_upperLimit->setText( "" );
     m_results->hide();
-    m_peakModel->setPeaks( vector<shared_ptr<const PeakDef>>{} );
+    m_peakModel->removeAllPeaks();
     m_errorMsg->setText( WString::tr("dlt-err-calculating-chi2").arg(e.what()) );
     
     const string jsgraph = m_chi2Chart->jsRef() + ".chart";
@@ -4909,6 +4909,10 @@ void DetectionLimitTool::updateShownPeaks()
                  WarningWidget::WarningMsgHigh );
     return;
   }//try / catch
+
+  // With no spectrum loaded there are no peaks, and #PeakModel::setPeaks would throw
+  if( peaks.empty() )
+    return;
 
   m_peakModel->setPeaks( peaks );
     
