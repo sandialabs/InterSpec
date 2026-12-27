@@ -117,8 +117,10 @@ struct SessionState
   /** Either a file-system path, or app-url to open when the session is first constructed. */
   std::string initial_file_to_open;
   
-  /** File-system paths and app-urls given to us while the session was starting, for it to open once it has. */
-  std::vector<std::string> open_once_started;
+  /** File-system paths and app-urls given to us while the session was starting, for it to open once it has; an entry for
+   each time we were given some.
+   */
+  std::vector<std::vector<std::string>> open_once_started;
   
   /** If #InterSpecServer::session_started has been called for the session. */
   bool started;
@@ -172,8 +174,7 @@ bool ns_allow_untokened_sessions = true;
          && ((pos->second.current_state == SessionState::State::AuthorizedNotLoaded)
              || (pos->second.current_state == SessionState::State::AuthorizedLoaded)) )
       {
-        vector<string> &waiting = pos->second.open_once_started;
-        waiting.insert( end(waiting), begin(files_and_urls), end(files_and_urls) );
+        pos->second.open_once_started.push_back( files_and_urls );
         kept = true;
         return "";
       }
@@ -1204,21 +1205,7 @@ void killServer()
     
     int numopened = 0;
     const bool had_session = InterSpecApp::runInSession( session_id, [&]( InterSpecApp *app ){
-      for( const string &filename : files )
-      {
-        if( app->userOpenFromFileSystem( filename ) )
-          numopened += 1;
-        else
-          cerr << "InterSpec failed to open file: '" << filename << "'" << endl;
-      }
-      
-      for( const string &url : appurls )
-      {
-        if( app->handleAppUrl( url ) )
-          numopened += 1;
-        else
-          cerr << "InterSpec failed to open app-url: '" << url << "'"  << endl;
-      }
+      numopened = app->userOpenAllAtOnce( files_and_urls );
     } );
     
     if( had_session )
@@ -1238,7 +1225,7 @@ void killServer()
       {
         cerr << "Will ask ALL current sesssions to open file." << endl;
         
-        server->postAll( std::bind( [files,appurls](){
+        server->postAll( std::bind( [files_and_urls](){
           Wt::WApplication *wtap = wApp;
           if( !wtap )
           {
@@ -1250,21 +1237,7 @@ void killServer()
           InterSpecApp *app = dynamic_cast<InterSpecApp *>( wtap );
           assert( app );
           
-          InterSpec *interspec = app->viewer();
-          assert( interspec );
-          
-          for( auto filename : files )
-          {
-            if( !app->userOpenFromFileSystem( filename ) )
-              cerr << "InterSpec failed to open file filename" << endl;
-          }
-          
-          for( const string &url : appurls )
-          {
-            if( !app->handleAppUrl( url ) )
-              cerr << "InterSpec failed to open app-url: '" << url << "'"  << endl;
-          }
-          
+          app->userOpenAllAtOnce( files_and_urls );
           app->triggerUpdate();
         }) );
       }else
@@ -1334,9 +1307,9 @@ void clear_file_to_open_on_load( const std::string &session_token )
 }//void clear_file_to_open_on_load( const std::string &session_token )
 
 
-std::vector<std::string> session_started( const std::string &session_token )
+std::vector<std::vector<std::string>> session_started( const std::string &session_token )
 {
-  vector<string> waiting;
+  vector<vector<string>> waiting;
   
   lock_guard<mutex> lock( ns_sessions_mutex );
   auto pos = ns_sessions.find( session_token );
@@ -1347,7 +1320,7 @@ std::vector<std::string> session_started( const std::string &session_token )
   }
   
   return waiting;
-}//std::vector<std::string> session_started( const std::string &session_token )
+}//std::vector<std::vector<std::string>> session_started( const std::string &session_token )
 
 
 #if( !NO_WT_HTTP_SERVER )

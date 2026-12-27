@@ -146,7 +146,7 @@
     from any nuclide, will be summed and attributed to the peak. The default value is 1.25 sigma, but if the peak is
     obviously widened due to interferences, or its a poor fit, you may wish to increase this value.
     Decreasing it to 0.0 will cause only the gammas associated with the peak to be used
-    (same as unchecking \"Multiple nuclides contribute to peak\").
+    (same as unchecking "Multiple nuclides contribute to peak").
   </message>
   <message id="ssd-cb-atten-for-air">Attenuate for air</message>
   <message id="ssd-tt-atten-for-air">When checked attenuation due to air between the source, or outer shielding, and detector will be accounted for in the calculations.</message>

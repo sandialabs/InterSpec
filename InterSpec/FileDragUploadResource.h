@@ -65,6 +65,13 @@ public:
   */
   const std::vector<std::tuple<std::string,std::string,bool>> &spooledFiles() const;
 
+  /** Adds files that are already on this computer, as if the user had dropped them all at once.
+
+   They are the users own files, and not temporary copies, so they will not be deleted.
+   The display name of each is its filename, without the folder.
+   */
+  void addLocalFiles( const std::vector<std::string> &paths );
+
   /** Clear all files currently owned by this object; e.g., deletes from disk. */
   void clearSpooledFiles();
 

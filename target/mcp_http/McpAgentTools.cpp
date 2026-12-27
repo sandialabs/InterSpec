@@ -45,6 +45,7 @@
 #include "InterSpec/PeakModel.h"
 #include "target/mcp_http/McpAgentTools.h"
 #include "InterSpec/ExportSpecFile.h"
+#include "InterSpec/LlmToolRegistry.h"
 #include "target/mcp_http/McpSessionManager.h"
 
 using namespace std;
@@ -362,9 +363,10 @@ nlohmann::json exportAnalysis( InterSpec *viewer, const std::string &handle, con
   if( args.contains( "items" ) && !args["items"].is_null() )
   {
     // A single name is taken as a list of one.
-    const json given = args["items"].is_string() ? json::array( { args["items"] } ) : args["items"];
+    json given = args["items"].is_string() ? json::array( { args["items"] } ) : args["items"];
     if( !given.is_array() )
       throw runtime_error( "'items' must be a list of n42, peaks_csv, or spectrum_html." );
+    LlmTools::use_listed_values( given, toolDefinition( "export_analysis" )->schema["properties"]["items"] );
 
     for( const json &item : given )
     {

@@ -79,6 +79,11 @@ public:
   static BatchGuiDialog *createDialog( FileDragUploadResource *uploadResource,
                                        const bool allow_adding_open_files );
 
+  /** Also sizes the #BatchGuiWidget; the size of the window isnt known yet, if InterSpec is started with files for this
+   tool, and may change later.
+   */
+  virtual void updateBodySizeForWindow() override;
+
 protected:
   /** Constructor is protected; use SimpleDialog::make<BatchGuiDialog>() to create.
 

@@ -17,7 +17,7 @@
   <message id="dcw-neutron">中性子</message>
   <message id="dcw-tt-neut-not-imp">中性子線量計算はまだ実装されていません。</message>
   <message id="dcw-tt-distance">線源の中心から検出器面までの距離。数値の後に単位が必要です。有効な単位は: meters, m, cm, mm, km, feet,
-    ft, ', in, inches, または \"。複数の距離を追加することもできます。
+    ft, ', in, inches, または "。複数の距離を追加することもできます。
     例: '3ft 4in'、または'3.6E-2 m 12 cm'はそれぞれ
     40インチと15.6cmに相当します。</message>
   <message id="dcw-shield-empty-text">遮蔽材料</message>

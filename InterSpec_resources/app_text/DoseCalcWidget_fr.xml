@@ -15,11 +15,11 @@
   <message id="dcw-source-label">Source :</message>
   <message id="dcw-neutron">Neutron</message>
   <message id="dcw-tt-neut-not-imp">Calcul de la dose de neutrons non implémenté pour l'instant.</message>
-  <message id="dcw-tt-distance">Distance du centre de la source à la face du détecteur.  Le nombre doit être"
-    " suivi des unités ; les unités valides sont : meters, m, cm, mm, km, feet,"
-    " ft, ', in, inches, ou \".  Vous pouvez également ajouter plusieurs distances,"
-    " comme '3ft 4in', ou '3.6E-2 m 12 cm' qui sont équivalentes à "
-    " 40 pouces et 15.6 cm respectivement.</message>
+  <message id="dcw-tt-distance">Distance du centre de la source à la face du détecteur.  Le nombre doit être
+    suivi des unités ; les unités valides sont : meters, m, cm, mm, km, feet,
+    ft, ', in, inches, ou ".  Vous pouvez également ajouter plusieurs distances,
+    comme '3ft 4in', ou '3.6E-2 m 12 cm' qui sont équivalentes à 
+    40 pouces et 15.6 cm respectivement.</message>
   <message id="dcw-shield-empty-text">Matériau de blindage</message>
   <message id="dcw-runtime-checks-failed">Les vérifications d'exécution ont échoué !</message>
   <message id="dcw-runtime-check-msg">

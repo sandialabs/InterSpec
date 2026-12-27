@@ -353,24 +353,24 @@ namespace
 
   optional<bool> bool_param( const json &obj, const char * const key )
   {
-    const json * const val = find( obj, key );
-    if( !val )
+    if( !LlmTools::is_given( obj, key ) )
       return nullopt;
 
-    if( val->is_boolean() )
-      return val->get<bool>();
-
-    if( val->is_string() )
-    {
-      const string text = SpecUtils::to_lower_ascii_copy( val->get<string>() );
-      if( (text == "true") || (text == "yes") || (text == "1") )
-        return true;
-      if( (text == "false") || (text == "no") || (text == "0") )
-        return false;
-    }
-
-    throw runtime_error( "'" + string(key) + "' must be true or false." );
+    return LlmTools::parse_boolean( obj[key], key );
   }//bool_param(...)
+
+
+  /** A length for a DetectorGeometryState, as its text; empty if it is not there.  `name` names it in the error if it is not a length with
+   units, as they must be here, while the state takes a number to be in cm. */
+  string length_param( const json &obj, const char * const key, const string &name )
+  {
+    const string text = string_param( obj, key );
+    if( text.empty() )
+      return text;
+
+    const double length = LlmTools::parse_length( text, name );
+    return (length == 0.0) ? string("0 cm") : text;  //zero may be without units
+  }//length_param(...)
 
 
   /** A number for a result: `nsig` significant figures, null if not finite. */
@@ -385,18 +385,9 @@ namespace
   /** A distance given as text with units; `what` names it in the error. */
   double parse_distance( const string &text, const string &what, const bool allow_zero )
   {
-    double value = -1.0;
-    try
-    {
-      value = PhysicalUnits::stringToDistance( PhysicalUnits::removeThousandsCommas( text ) );
-    }catch( std::exception & )
-    {
-      throw runtime_error( "The " + what + " '" + text + "' is not a distance: give a number with"
-                           " units, e.g. \"20.5 cm\" or \"0.7 mm\"." );
-    }
-
-    if( !std::isfinite(value) || (value < 0.0) || (!allow_zero && (value <= 0.0)) )
-      throw runtime_error( "The " + what + " '" + text + "' must be " + (allow_zero ? "zero or more." : "greater than zero.") );
+    const double value = LlmTools::parse_length( text, what );
+    if( !allow_zero && (value <= 0.0) )
+      throw runtime_error( "The " + what + " '" + text + "' must be greater than zero." );
 
     return value;
   }//parse_distance(...)
@@ -1760,7 +1751,7 @@ nlohmann::json set_detector_geometry( const nlohmann::json &params, InterSpec *i
     const auto take = [&given]( const json &obj, const char * const key, const string &name, string &into ){
       if( has( obj, key ) )
       {
-        into = string_param( obj, key );
+        into = length_param( obj, key, name );
         given.insert( name );
       }
     };
@@ -1848,9 +1839,10 @@ nlohmann::json set_detector_geometry( const nlohmann::json &params, InterSpec *i
         check_fields( layer, { "material", "front", "side", "back" }, "a layer" );
         DetectorGeometryState::Layer l;
         l.material = string_param( layer, "material" );
-        l.frontThickness = string_param( layer, "front" );
-        l.sideThickness = string_param( layer, "side" );
-        l.backThickness = string_param( layer, "back" );
+        const string name = "layers[" + std::to_string( state.layers.size() ) + "].";
+        l.frontThickness = length_param( layer, "front", name + "front" );
+        l.sideThickness = length_param( layer, "side", name + "side" );
+        l.backThickness = length_param( layer, "back", name + "back" );
         state.layers.push_back( l );
       }
       given.insert( "layers" );
@@ -1870,7 +1862,11 @@ nlohmann::json set_detector_geometry( const nlohmann::json &params, InterSpec *i
       }else
       {
         state.hasCollimator = true;
-        take( *collimator, "material", "collimator.material", state.collimatorMaterial );
+        if( has( *collimator, "material" ) )
+        {
+          state.collimatorMaterial = string_param( *collimator, "material" );
+          given.insert( "collimator.material" );
+        }
         take( *collimator, "thickness", "collimator.thickness", state.collimatorThickness );
         take( *collimator, "extension", "collimator.extension", state.collimatorExtension );
       }

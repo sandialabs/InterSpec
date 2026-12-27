@@ -32,20 +32,28 @@
 #include <map>
 #include <array>
 #include <cmath>
+#include <cctype>
+#include <cstdio>
 #include <limits>
 #include <string>
 #include <vector>
 #include <fstream>
 #include <sstream>
 #include <iostream>
+#include <iterator>
+#include <algorithm>
 #include <functional>
 
 #include <boost/version.hpp>
+
+#include "rapidxml/rapidxml.hpp"
+#include "rapidxml/rapidxml_print.hpp"
 
 #include "SpecUtils/Filesystem.h"
 #include "SpecUtils/StringAlgo.h"
 
 #include "InterSpec/InterSpec.h"
+#include "InterSpec/DrfImport.h"
 #include "InterSpec/CeeLoUtils.h"
 #include "InterSpec/PeakFitDetPrefs.h"
 #include "InterSpec/PeakFitUtils.h"
@@ -206,8 +214,8 @@ BOOST_AUTO_TEST_CASE( test_parse_xml_czt_scientific )
 }
 
 
-/** "NaN" is zero, as in the text format, and so is a number too small for a float; other text that is not a usable
- number is refused, rather than guessed at.
+/** A number too small for a float is zero, and so is "NaN" for the length; other text that is not a usable number is refused for
+ the width, rather than guessed at.
  */
 BOOST_AUTO_TEST_CASE( test_parse_xml_nan )
 {
@@ -216,29 +224,508 @@ BOOST_AUTO_TEST_CASE( test_parse_xml_nan )
   stringstream original;
   original << input.rdbuf();
 
-  // Reads the file with another value for the clutter
-  const auto with_clutter = [&original]( const string &value ) -> GadrasDetectorDat {
+  // Reads the file with another value for a field
+  const auto with_value = [&original]( const string &tag, const string &value ) -> GadrasDetectorDat {
     string xml = original.str();
-    const size_t pos = xml.find( "<value>", xml.find( "<clutter>" ) ) + 7;
+    const size_t pos = xml.find( "<value>", xml.find( "<" + tag + ">" ) ) + 7;
     xml.replace( pos, xml.find( "</value>", pos ) - pos, value );
     stringstream strm( xml );
     return GadrasDetectorDat::fromStream( strm );
   };
 
   const GadrasDetectorDat expected = load( "Detective_X_xml" );
-  BOOST_CHECK_CLOSE( with_clutter( "1.25" ).value( 22 ), 1.25, 1.0e-6 );
-  for( const char * const zero : { "NaN", "nan", "1.0E-42", "0" } )
+  BOOST_CHECK_CLOSE( with_value( "clutter", "1.25" ).value( 22 ), 1.25, 1.0e-6 );
+  for( const char * const zero : { "1.0E-42", "0" } )
   {
     GadrasDetectorDat dat;
-    BOOST_REQUIRE_NO_THROW( dat = with_clutter( zero ) );
+    BOOST_REQUIRE_NO_THROW( dat = with_value( "clutter", zero ) );
     BOOST_CHECK_SMALL( dat.value( 22 ), 1.0e-37f );
     BOOST_CHECK_EQUAL( dat.length(), expected.length() );
     BOOST_CHECK_EQUAL( dat.resFWHM661(), expected.resFWHM661() );
   }
 
+  for( const char * const nan : { "NaN", "nan" } )
+  {
+    GadrasDetectorDat dat;
+    BOOST_REQUIRE_NO_THROW( dat = with_value( "length", nan ) );
+    BOOST_CHECK_EQUAL( dat.length(), 0.0f );
+    BOOST_CHECK_EQUAL( dat.width(), expected.width() );
+    BOOST_CHECK_EQUAL( dat.resFWHM661(), expected.resFWHM661() );
+  }
+
   for( const char * const bad : { "Infinity", "1e39", "none" } )
-    BOOST_CHECK_THROW( with_clutter( bad ), std::exception );
+    BOOST_CHECK_THROW( with_value( "width", bad ), std::exception );
 }
+
+
+namespace
+{
+  /** A Detector.dat, with its Efficiency.csv, that a test puts other values in. */
+  struct DatFile
+  {
+    bool m_is_xml = false;
+    string m_dat, m_csv;
+
+    static string slurp( const string &path )
+    {
+      ifstream input( path.c_str(), ios::in | ios::binary );
+      BOOST_REQUIRE_MESSAGE( input.is_open(), "Could not open " << path );
+      stringstream contents;
+      contents << input.rdbuf();
+      return contents.str();
+    }
+
+    explicit DatFile( const bool is_xml )
+      : m_is_xml( is_xml )
+    {
+      const string dir = SpecUtils::append_path( gadras_dir(), is_xml ? "Detective_X_xml" : "HPGe_Planar50_text" );
+      m_dat = slurp( SpecUtils::append_path( dir, "Detector.dat" ) );
+      m_csv = slurp( SpecUtils::append_path( dir, "Efficiency.csv" ) );
+    }
+
+    /** Sets the value of a field: parameter `param` of the text format, or the (first) element `tag` of the XML format. */
+    DatFile with( const int param, const string &tag, const string &value ) const
+    {
+      DatFile answer = *this;
+      if( m_is_xml )
+      {
+        const size_t tag_pos = m_dat.find( "<" + tag + ">" );
+        BOOST_REQUIRE_MESSAGE( tag_pos != string::npos, "No <" << tag << ">" );
+        const size_t pos = m_dat.find( "<value>", tag_pos ) + 7;
+        answer.m_dat.replace( pos, m_dat.find( "</value>", pos ) - pos, value );
+      }else
+      {
+        // The lines are (I3,F13.5,I7,3X,A)
+        char index[8];
+        snprintf( index, sizeof(index), "%3d", param );
+        const size_t pos = (param == 1) ? size_t(0) : (m_dat.find( "\n" + string(index) ) + 1);
+        BOOST_REQUIRE_MESSAGE( (pos != 0) || (param == 1), "No parameter " << param );
+        answer.m_dat.replace( pos + 3, 13, string( (value.size() < 13) ? (13 - value.size()) : size_t(0), ' ' ) + value );
+      }
+      return answer;
+    }//with(...)
+
+    GadrasDetectorDat parse() const
+    {
+      istringstream strm( m_dat );
+      return GadrasDetectorDat::fromStream( strm );
+    }
+
+    /** The detector, the way a folder with both files is read. */
+    shared_ptr<DetectorPeakResponse> detector() const
+    {
+      istringstream dat( m_dat ), csv( m_csv );
+      auto drf = make_shared<DetectorPeakResponse>();
+      drf->fromGadrasDefinition( csv, dat );
+      return drf;
+    }
+
+    /** The warnings the user gets when the file is imported. */
+    vector<string> import_notes() const
+    {
+      return DrfImport::parseFile( "Detector.dat", make_shared<const string>( m_dat ), false )->notes;
+    }
+
+    /** The message with which the import refuses the file; blank if it does not. */
+    string import_error() const
+    {
+      try
+      {
+        import_notes();
+      }catch( std::exception &e )
+      {
+        return e.what();
+      }
+      return "";
+    }//import_error()
+
+    /** The message with which a folder with both files is refused; blank if it is not. */
+    string detector_error() const
+    {
+      try
+      {
+        detector();
+      }catch( std::exception &e )
+      {
+        return e.what();
+      }
+      return "";
+    }//detector_error()
+  };//struct DatFile
+
+
+  /** If the text has the name of a field: "shaping time" of the text format, or "shaping_time" of the XML format. */
+  bool names_field( string text, const string &field )
+  {
+    SpecUtils::ireplace_all( text, "_", " " );
+    return SpecUtils::icontains( text, field );
+  }
+
+  size_t num_naming( const vector<string> &notes, const string &field )
+  {
+    return static_cast<size_t>( std::count_if( begin(notes), end(notes), [&]( const string &note ){ return names_field( note, field ); } ) );
+  }
+
+  /** The detector as it is saved. */
+  string saved_xml( const DetectorPeakResponse &drf )
+  {
+    rapidxml::xml_document<char> doc;
+    drf.toXml( &doc, &doc );
+    string xml;
+    rapidxml::print( std::back_inserter(xml), doc, 0 );
+    return xml;
+  }
+
+  /** If there is a number that is not finite in a file, like " nan", ">-inf<", or " Infinity". */
+  bool has_non_finite( string text )
+  {
+    SpecUtils::to_lower_ascii( text );
+    for( const char * const bad : { "nan", "inf" } )
+    {
+      for( size_t pos = text.find( bad ); pos != string::npos; pos = text.find( bad, pos + 1 ) )
+      {
+        const size_t end_pos = SpecUtils::istarts_with( text.substr( pos, 8 ), "infinity" ) ? (pos + 8) : (pos + 3);
+        const bool starts = (pos == 0) || !isalpha( static_cast<unsigned char>( text[pos-1] ) );
+        const bool ends = (end_pos >= text.size()) || !isalpha( static_cast<unsigned char>( text[end_pos] ) );
+        if( starts && ends )
+          return true;
+      }
+    }
+    return false;
+  }//has_non_finite(...)
+}//namespace
+
+
+/** A value that is no usable number, in a field that is not used for anything, does not keep the detector from loading, or change it.  The
+ field becomes NaN, and one warning names it.
+ */
+BOOST_AUTO_TEST_CASE( test_bad_value_in_unused_field )
+{
+  BOOST_REQUIRE_NO_THROW( MaterialDB::initialize() );
+
+  struct Field{ int param; const char *tag; const char *name; };
+  const vector<Field> fields = { {22, "clutter", "clutter"}, {34, "shaping_time", "shaping time"}, {61, "air_pressure", "air pressure"} };
+
+  for( const bool is_xml : { false, true } )
+  {
+    const DatFile original( is_xml );
+    const uint64_t expected_hash = original.detector()->hashValue();
+    const size_t num_notes = original.import_notes().size();
+
+    vector<string> values = { "NaN", "Infinity", "-Infinity", "1e39", "1e400", "none" };
+    if( !is_xml )
+      values.push_back( "*************" );  //What Fortran writes for a number that does not fit
+
+    for( const string &value : values )
+    {
+      for( const Field &field : fields )
+      {
+        BOOST_TEST_CONTEXT( (is_xml ? "XML" : "Text") << " format, '" << value << "' for '" << field.name << "'" )
+        {
+          const DatFile file = original.with( field.param, field.tag, value );
+          BOOST_REQUIRE_EQUAL( file.detector_error(), "" );
+          BOOST_REQUIRE_EQUAL( file.import_error(), "" );
+          BOOST_CHECK_MESSAGE( std::isnan( file.parse().value( field.param ) ), "The value is " << file.parse().value( field.param ) );
+          BOOST_CHECK_EQUAL( file.detector()->hashValue(), expected_hash );
+          BOOST_CHECK( !has_non_finite( saved_xml( *file.detector() ) ) );
+          BOOST_CHECK_EQUAL( num_naming( file.import_notes(), field.name ), 1 );
+          BOOST_CHECK_EQUAL( file.import_notes().size(), num_notes + 1 );
+        }//BOOST_TEST_CONTEXT
+      }//for( loop over fields )
+    }//for( loop over values )
+
+    // Several of them give one warning
+    DatFile file = original;
+    for( const Field &field : fields )
+      file = file.with( field.param, field.tag, "NaN" );
+    BOOST_REQUIRE_EQUAL( file.import_error(), "" );
+    BOOST_CHECK_EQUAL( file.import_notes().size(), num_notes + 1 );
+    for( const Field &field : fields )
+      BOOST_CHECK_EQUAL( num_naming( file.import_notes(), field.name ), 1 );
+  }//for( const bool is_xml : { false, true } )
+
+  // In the text format, the value of parameters 62 and 63 is not used, but the integer after it is: the range of energies
+  const DatFile text( false );
+  BOOST_REQUIRE_CLOSE( text.parse().lowerEnergyKeV(), 10.0f, 1.0e-4f );
+  for( const char * const value : { "NaN", "Infinity", "none", "1.0E-320", "*************" } )
+  {
+    const GadrasDetectorDat dat = text.with( 62, "", value ).parse();
+    BOOST_CHECK_MESSAGE( dat.lowerEnergyKeV() == 10.0f, "'" << value << "' made the lowest energy " << dat.lowerEnergyKeV() << " keV" );
+  }
+
+  // The first parameters are the energy calibration, which is not used; but it is by them that a text file is recognized
+  for( const int param : { 1, 2, 3 } )
+  {
+    for( const char * const value : { "NaN", "none", "*************" } )
+    {
+      const DatFile file = text.with( param, "", value );
+      BOOST_CHECK_MESSAGE( file.import_error().empty(), "'" << value << "' for parameter " << param << ": " << file.import_error() );
+    }
+  }
+
+  // A line of text that starts with a number is not a parameter
+  DatFile with_text = text;
+  with_text.m_dat += "\n7 mm of aluminum\n22 inches\n";
+  BOOST_CHECK_EQUAL( with_text.import_error(), "" );
+  BOOST_CHECK( with_text.parse().m_warnings.empty() );
+  BOOST_CHECK_EQUAL( with_text.parse().resFWHM661(), text.parse().resFWHM661() );
+}//BOOST_AUTO_TEST_CASE( test_bad_value_in_unused_field )
+
+
+/** The same in a field without which there is no useful detector refuses the file, with a message that says which field, and what is in it. */
+BOOST_AUTO_TEST_CASE( test_bad_value_in_needed_field )
+{
+  BOOST_REQUIRE_NO_THROW( MaterialDB::initialize() );
+
+  struct Field{ int param; const char *tag; const char *name; bool nan_too; };
+  const vector<Field> fields = { {11, "width", "width", true}, {12, "height_to_width_ratio", "width", true}, {7, "fwhm_at_661keV", "fwhm", false} };
+
+  for( const bool is_xml : { false, true } )
+  {
+    const DatFile original( is_xml );
+    for( const Field &field : fields )
+    {
+      for( const string value : { "NaN", "Infinity", "1e39", "none" } )
+      {
+        if( (value == "NaN") && !field.nan_too )
+          continue;
+
+        BOOST_TEST_CONTEXT( (is_xml ? "XML" : "Text") << " format, '" << value << "' for '" << field.tag << "'" )
+        {
+          const DatFile file = original.with( field.param, field.tag, value );
+          for( const string &error : { file.detector_error(), file.import_error() } )
+          {
+            BOOST_CHECK_MESSAGE( !error.empty(), "The file is not refused" );
+            BOOST_CHECK_MESSAGE( names_field( error, field.name ), "The message is '" << error << "'" );
+            BOOST_CHECK_MESSAGE( SpecUtils::icontains( error, value ), "The message is '" << error << "'" );
+          }
+        }//BOOST_TEST_CONTEXT
+      }//for( loop over values )
+    }//for( loop over fields )
+  }//for( const bool is_xml : { false, true } )
+
+  // "NaN" for the FWHM is zero, which is no reason to refuse a folder with the efficiency; but without it, a text file needs the FWHM
+  const DatFile nan_fwhm = DatFile( false ).with( 7, "", "NaN" );
+  BOOST_CHECK_EQUAL( nan_fwhm.detector_error(), "" );
+  BOOST_CHECK_EQUAL( num_naming( nan_fwhm.parse().m_warnings, "fwhm" ), 1 );
+  BOOST_CHECK_MESSAGE( names_field( nan_fwhm.import_error(), "fwhm" ), "The message is '" << nan_fwhm.import_error() << "'" );
+}//BOOST_AUTO_TEST_CASE( test_bad_value_in_needed_field )
+
+
+/** Released versions load detectors with such a value in these fields, so they still have to: the value is zero, as it is for "NaN" already,
+ and a warning names the field.
+ */
+BOOST_AUTO_TEST_CASE( test_bad_value_in_optional_field )
+{
+  BOOST_REQUIRE_NO_THROW( MaterialDB::initialize() );
+
+  struct Field{ int param; const char *tag; const char *name; };
+  const vector<Field> fields = { {10, "length", "length"}, {40, "setback", "setback"}, {51, "dead_layer", "dead layer"},
+                                 {47, "low_energy_skew", "skew"}, {18, "scalar", "scalar"} };
+
+  for( const bool is_xml : { false, true } )
+  {
+    const DatFile original( is_xml );
+    for( const Field &field : fields )
+    {
+      const DatFile with_zero = original.with( field.param, field.tag, "0" );
+      const string expected = saved_xml( *with_zero.detector() );
+      const vector<string> zero_notes = with_zero.import_notes();
+      BOOST_REQUIRE( !has_non_finite( expected ) );
+
+      for( const string value : { "NaN", "Infinity", "1e39", "none" } )
+      {
+        BOOST_TEST_CONTEXT( (is_xml ? "XML" : "Text") << " format, '" << value << "' for '" << field.name << "'" )
+        {
+          const DatFile file = original.with( field.param, field.tag, value );
+          BOOST_REQUIRE_EQUAL( file.detector_error(), "" );
+          BOOST_REQUIRE_EQUAL( file.import_error(), "" );
+          BOOST_CHECK_EQUAL( file.parse().value( field.param ), 0.0f );
+          BOOST_CHECK_EQUAL( file.detector()->hashValue(), with_zero.detector()->hashValue() );
+          BOOST_CHECK( !has_non_finite( saved_xml( *file.detector() ) ) );
+          BOOST_CHECK_EQUAL( num_naming( file.import_notes(), field.name ), num_naming( zero_notes, field.name ) + 1 );
+        }//BOOST_TEST_CONTEXT
+      }//for( loop over values )
+    }//for( loop over fields )
+  }//for( const bool is_xml : { false, true } )
+
+  // The range of energies, and the material of the text format, are integers
+  for( const char * const value : { "NaN", "Infinity", "1e12", "none" } )
+  {
+    const GadrasDetectorDat dat = DatFile( true ).with( 63, "weight_range_upper", value ).parse();
+    BOOST_CHECK_EQUAL( dat.upperEnergyKeV(), 0.0f );
+    BOOST_CHECK_EQUAL( num_naming( dat.m_warnings, "weight range upper" ), 1 );
+  }
+
+  // The lines of the text format are (I3,F13.5,I7,3X,A); a number that does not fit is '*' over the full width
+  const DatFile original( false );
+  const auto with_line = [&original]( const int param, const string &line ) -> DatFile {
+    DatFile answer = original;
+    char index[8];
+    snprintf( index, sizeof(index), "\n%3d", param );
+    const size_t pos = answer.m_dat.find( index ) + 1;
+    BOOST_REQUIRE( pos != 0 );
+    answer.m_dat.replace( pos, answer.m_dat.find_first_of( "\r\n", pos ) - pos, index + 1 + line );
+    return answer;
+  };//with_line
+
+  struct IntField{ int param; const char *label; const char *name; bool material; };
+  const vector<IntField> int_fields = {
+    {62, "template error      / min energy, keV", "min energy", false},
+    {63, "chi-square          / max energy, keV", "max energy", false},
+    {59, "scatter environment / gamma detector", "gamma detector", true}
+  };
+  const auto int_value = []( const GadrasDetectorDat &dat, const int param ) -> int { return dat.m_params[param].int_col; };
+
+  for( const IntField &field : int_fields )
+  {
+    BOOST_REQUIRE_GT( int_value( original.parse(), field.param ), 0 );
+    const string label = string("   ") + field.label;
+    const DatFile with_zero = with_line( field.param, "      1.50000      0" + label );
+    BOOST_REQUIRE_EQUAL( int_value( with_zero.parse(), field.param ), 0 );
+
+    for( const string columns : { "      1.50000    NaN", "      1.50000 999999999999", "      1.50000*******", "      1.50000   none",
+                                   "      1.50000   1e12", "*************    NaN", "********************", " 1.5 none", "         none    NaN" } )
+    {
+      BOOST_TEST_CONTEXT( "Text format, parameter " << field.param << " with '" << columns << "'" )
+      {
+        const DatFile file = with_line( field.param, columns + label );
+        BOOST_REQUIRE_EQUAL( file.detector_error(), "" );
+        BOOST_REQUIRE_EQUAL( file.import_error(), "" );
+        const GadrasDetectorDat dat = file.parse();
+        BOOST_CHECK_EQUAL( int_value( dat, field.param ), 0 );
+        BOOST_CHECK_EQUAL( num_naming( dat.m_warnings, field.name ), 1 );
+        BOOST_CHECK_EQUAL( num_naming( dat.m_warnings, field.material ? "material is not known" : "zero is used" ), 1 );
+        BOOST_CHECK_EQUAL( num_naming( file.import_notes(), field.name ), 1 );
+        BOOST_CHECK_EQUAL( file.detector()->hashValue(), with_zero.detector()->hashValue() );
+      }//BOOST_TEST_CONTEXT
+    }//for( loop over what is in the columns )
+
+    // Without an integer column, there is nothing to warn about
+    for( const string line : { string(" 1.5"), string("      1.50000"), string(" 1.5 ") + field.label, "      1.50000       " + label } )
+    {
+      BOOST_TEST_CONTEXT( "Text format, parameter " << field.param << " with '" << line << "'" )
+      {
+        const GadrasDetectorDat dat = with_line( field.param, line ).parse();
+        BOOST_CHECK_EQUAL( dat.m_warnings.size(), 0 );
+        BOOST_CHECK_EQUAL( dat.value( field.param ), 1.5f );
+        BOOST_CHECK_EQUAL( int_value( dat, field.param ), 0 );
+      }//BOOST_TEST_CONTEXT
+    }//for( loop over lines without an integer column )
+  }//for( const IntField &field : int_fields )
+
+  // An integer that is not used is named with the other values that are not; a fit flag is of no interest
+  const GadrasDetectorDat channels = with_line( 64, "      0.00000*******   local xray 2 scalar / # of channels" ).parse();
+  BOOST_REQUIRE_EQUAL( channels.m_warnings.size(), 1 );
+  BOOST_CHECK_EQUAL( num_naming( channels.m_warnings, "does not need" ), 1 );
+  BOOST_CHECK_EQUAL( num_naming( channels.m_warnings, "# channels" ), 1 );
+  const GadrasDetectorDat fit_flag = with_line( 10, "      2.97000*******   det. length (cm)" ).parse();
+  BOOST_CHECK( fit_flag.m_warnings.empty() );
+  BOOST_CHECK_EQUAL( fit_flag.length(), original.parse().length() );
+
+  // A line of text that starts with a number, and has a '*', is still not a parameter
+  DatFile with_text = original;
+  with_text.m_dat += "\n11 detectors * 3\n63 of the * detectors\n";
+  BOOST_CHECK_EQUAL( with_text.import_error(), "" );
+  BOOST_CHECK( with_text.parse().m_warnings.empty() );
+  BOOST_CHECK_EQUAL( with_text.parse().width(), original.parse().width() );
+  BOOST_CHECK_EQUAL( with_text.parse().upperEnergyKeV(), original.parse().upperEnergyKeV() );
+}//BOOST_AUTO_TEST_CASE( test_bad_value_in_optional_field )
+
+
+/** What could not be read is not written as "nan" or "inf", which other programs can not read. */
+BOOST_AUTO_TEST_CASE( test_bad_values_are_not_written )
+{
+  for( const bool is_xml : { false, true } )
+  {
+    for( const string value : { "NaN", "Infinity", "none" } )
+    {
+      BOOST_TEST_CONTEXT( (is_xml ? "XML" : "Text") << " format, '" << value << "'" )
+      {
+        GadrasDetectorDat dat;
+        BOOST_REQUIRE_NO_THROW( dat = DatFile( is_xml ).with( 22, "clutter", value ).parse() );
+        stringstream xml, text;
+        dat.toXml( xml );
+        dat.toText( text );
+        BOOST_CHECK( !has_non_finite( xml.str() ) );
+        BOOST_CHECK( !has_non_finite( text.str() ) );
+        BOOST_CHECK_CLOSE( GadrasDetectorDat::fromStream( xml ).width(), dat.width(), 1.0e-3f );
+        BOOST_CHECK_CLOSE( GadrasDetectorDat::fromStream( text ).width(), dat.width(), 1.0e-3f );
+      }//BOOST_TEST_CONTEXT
+    }//for( loop over values )
+  }//for( const bool is_xml : { false, true } )
+}//BOOST_AUTO_TEST_CASE( test_bad_values_are_not_written )
+
+
+/** Text in the file that starts with a number, such as a date, is not taken for a parameter. */
+BOOST_AUTO_TEST_CASE( test_remarks_are_not_values )
+{
+  const DatFile original( false );
+  const GadrasDetectorDat expected = original.parse();
+  for( const string remark : { "11 Dec 2023", "10 Jan 2020", " 6 Mar 2021 calibrated by the lab", "59 keV 2 peaks" } )
+  {
+    for( const bool at_end : { true, false } )
+    {
+      BOOST_TEST_CONTEXT( "'" << remark << "' at the " << (at_end ? "end" : "start") )
+      {
+        DatFile file = original;
+        file.m_dat = at_end ? (file.m_dat + "\n" + remark + "\n") : (remark + "\n" + file.m_dat);
+        GadrasDetectorDat dat;
+        BOOST_REQUIRE_NO_THROW( dat = file.parse() );
+        BOOST_CHECK( dat.m_warnings.empty() );
+        for( int param = 1; param <= GadrasDetectorDat::sm_num_params; ++param )
+        {
+          BOOST_CHECK_EQUAL( dat.value( param ), expected.value( param ) );
+          BOOST_CHECK_EQUAL( dat.intCol( param ), expected.intCol( param ) );
+        }
+      }//BOOST_TEST_CONTEXT
+    }//for( const bool at_end : { true, false } )
+  }//for( loop over remarks )
+}//BOOST_AUTO_TEST_CASE( test_remarks_are_not_values )
+
+
+/** Files without such values get no warning about them, also if a number is too small for a float. */
+BOOST_AUTO_TEST_CASE( test_good_values_give_no_warning )
+{
+  BOOST_REQUIRE_NO_THROW( MaterialDB::initialize() );
+
+  vector<string> paths;
+  for( const string &dir : { gadras_dir(), SpecUtils::append_path( g_data_dir, "GenericGadrasDetectors" ) } )
+  {
+    for( const string &detector : SpecUtils::ls_directories_in_directory( dir ) )
+      paths.push_back( SpecUtils::append_path( detector, "Detector.dat" ) );
+  }
+  BOOST_REQUIRE_GT( paths.size(), 15 );
+
+  for( const string &path : paths )
+  {
+    BOOST_TEST_CONTEXT( path )
+    {
+      // The only notes are those of the geometry
+      vector<string> expected;
+      try
+      {
+        CeeLoUtils::buildGadrasGeometry( GadrasDetectorDat::fromFile( path ), expected );
+      }catch( std::exception &e )
+      {
+        expected = { e.what() };
+      }
+
+      DatFile file( false );
+      file.m_dat = DatFile::slurp( path );
+      const vector<string> notes = file.import_notes();
+      BOOST_CHECK_EQUAL_COLLECTIONS( begin(notes), end(notes), begin(expected), end(expected) );
+    }//BOOST_TEST_CONTEXT
+  }//for( const string &path : paths )
+
+  for( const bool is_xml : { false, true } )
+  {
+    const DatFile original( is_xml ), tiny = original.with( 22, "clutter", "1.0E-42" );
+    BOOST_CHECK_SMALL( tiny.parse().value( 22 ), 1.0e-37f );
+    BOOST_CHECK_EQUAL( tiny.import_notes().size(), original.import_notes().size() );
+    BOOST_CHECK_EQUAL( tiny.detector()->hashValue(), original.detector()->hashValue() );
+  }
+}//BOOST_AUTO_TEST_CASE( test_good_values_give_no_warning )
 
 
 BOOST_AUTO_TEST_CASE( test_equivalent_diameter )

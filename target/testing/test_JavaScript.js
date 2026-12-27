@@ -512,6 +512,65 @@ for( const [file, chart_type] of [['external_libs/SpecUtils/d3_resources/Spectru
 }
 
 
+/* ---- Which dialog is in front (src/SimpleDialog.cpp) ---- */
+
+/** Calls a JavaScript function of SimpleDialog.cpp with `id`.  `elements` are the [id, classes, z-index] of what is on the page, in the
+ order they were opened; returns their styles afterwards. */
+function callDialogFunction( name, elements, id ){
+  const source = read( 'src/SimpleDialog.cpp' );
+  const start = source.indexOf( 'function( id )', source.indexOf( '"' + name + '",' ) ), end = source.indexOf( '\n);', start );
+  assert.ok( (start > 0) && (end > start) );
+
+  const items = elements.map( ([id, classes, z], index) => ({ id, index, style: { zIndex: z, display: '' },
+    get offsetWidth(){ return (this.style.display === 'none') ? 0 : 100; },
+    classList: { contains: name => classes.split( ' ' ).includes( name ) },
+    compareDocumentPosition( other ){ return (other.index > index) ? 4 : (other.index < index) ? 2 : 0; } }) );
+  const select = selector => items.filter( item => selector.split( ',' ).some( s => item.classList.contains( s.trim().slice(1) ) ) );
+  const page = { getComputedStyle: item => ({ zIndex: String( item.style.zIndex ) }), Node: { DOCUMENT_POSITION_FOLLOWING: 4 },
+    document: { getElementById: id => items.find( item => item.id === id ) || null, querySelectorAll: select,
+                querySelector: selector => select( selector )[0] || null } };
+  vm.runInNewContext( '(' + source.slice( start, end ) + ')', page )( id );
+  return Object.fromEntries( items.map( item => [item.id, item.style] ) );
+}//callDialogFunction
+
+/** The z-indexes after `id` is brought to the front. */
+const bringToFront = (elements, id) => Object.fromEntries( Object.entries( callDialogFunction( 'SimpleDialogBringToFront', elements, id ) )
+                                                                 .map( ([id, style]) => [id, style.zIndex] ) );
+
+test( 'SimpleDialog.cpp: a dialog is not brought in front of a dialog that was opened after it', () => {
+  // As when a picture with a QR code is opened together with four spectra
+  const elements = [ ['picture', 'Wt-dialog simple-dialog', 3300], ['batch', 'Wt-dialog simple-dialog', 4400],
+                     ['question', 'Wt-dialog simple-dialog', 5500], ['cover', 'Wt-dialogcover', 5499],
+                     ['window_buttons', 'window-controls-container', 5500], ['suggestions', 'suggestion', 10] ];
+  for( const id of ['picture', 'batch', 'question', 'already_closed'] ){
+    const z = bringToFront( elements, id );
+    assert.deepStrictEqual( [z.picture, z.batch, z.question], [3300, 4400, 5500], id );
+    assert.ok( (z.window_buttons > z.question) && (z.suggestions > z.question), id );
+  }
+} );
+
+test( 'SimpleDialog.cpp: a dialog is brought in front of windows, and of the dialogs opened before it', () => {
+  // The window was clicked, so is now above the dialogs
+  const elements = [ ['older', 'Wt-dialog simple-dialog', 2200], ['window', 'Wt-dialog', 4401], ['dialog', 'Wt-dialog simple-dialog', 3300],
+                     ['newer_window', 'Wt-dialog', 4402], ['menu_button', 'MobileMenuButton', 'auto'], ['window_buttons', 'window-controls-container', 2] ];
+  const z = bringToFront( elements, 'dialog' );
+  assert.ok( (z.dialog > z.window) && (z.dialog > z.newer_window) && (z.dialog > z.older) && (z.window_buttons > z.dialog) );
+  assert.deepStrictEqual( [z.older, z.window, z.newer_window], [2200, 4401, 4402] );
+
+  // Also when it has no z-index
+  assert.ok( bringToFront( [ ['window', 'Wt-dialog', 1100], ['dialog', 'Wt-dialog simple-dialog', 'auto'] ], 'dialog' ).dialog > 1100 );
+} );
+
+test( 'SimpleDialog.cpp: closing a dialog keeps the cover if other dialogs are open', () => {
+  const picture = ['picture', 'Wt-dialog simple-dialog', 3300], batch = ['batch', 'Wt-dialog simple-dialog', 4400],
+        question = ['question', 'Wt-dialog simple-dialog', 5500], cover = ['cover', 'Wt-dialogcover', 5499], tool = ['tool', 'Wt-dialog', 1100];
+  const hidden = elements => Object.entries( callDialogFunction( 'SimpleDialogHide', elements, 'question' ) )
+                                   .filter( ([id, style]) => (style.display === 'none') ).map( ([id]) => id );
+  assert.deepStrictEqual( hidden( [picture, batch, question, cover] ), ['question'] );
+  assert.deepStrictEqual( hidden( [tool, question, cover] ), ['question', 'cover'] );
+} );
+
+
 /* ---- DetectorPeakResponseJS.js ---- */
 
 test( 'DetectorPeakResponseJS.js: interpolates efficiencies as the C++ does', () => {

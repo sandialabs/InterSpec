@@ -27,6 +27,7 @@
 #include <limits>
 #include <array>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <cctype>
 #include <memory>
@@ -304,29 +305,131 @@ namespace
   };
 
 
+  /** A value that could not be read is written as zero. */
+  double finite_or_zero( const double v )
+  {
+    return std::isfinite(v) ? v : 0.0;
+  }
+
   /** Format a value as GADRAS writes it: fixed with 6 decimals. */
   string fmt_f( const double v )
   {
     char buffer[64] = { '\0' };
-    snprintf( buffer, sizeof(buffer), "%.6f", v );
+    snprintf( buffer, sizeof(buffer), "%.6f", finite_or_zero(v) );
     return string( buffer );
   }
 
-  /** Parse a float from XML text, tolerating scientific notation ("8.060000e-01").  "NaN" is taken
-   as zero, as in the text format, and so is a number too small for a float ("1.0E-42"). */
-  float parse_float( const string &str )
+  /** What InterSpec needs a field for, which decides what happens if its value is not a usable number. */
+  enum class FieldUse
   {
-    float val = 0.0f;
-    if( stringstream(str) >> val )
-      return val;
+    Unused,    //!< Nothing; the value becomes NaN, with a warning.
+    Optional,  //!< Zero is used instead, with a warning, as released versions of InterSpec load such files.
+    Needed     //!< The file is refused.
+  };
 
-    double dval = 0.0;
-    if( SpecUtils::iequals_ascii( str, "NaN" )
-        || ((stringstream(str) >> dval) && (std::fabs(dval) < std::numeric_limits<float>::min())) )
-      return 0.0f;
+  FieldUse field_use( const int param, const bool int_col )
+  {
+    if( int_col )
+      return ((param == 59) || (param == 62) || (param == 63)) ? FieldUse::Optional : FieldUse::Unused;  //crystal material, and energy range
 
-    throw runtime_error( "Non-numeric value '" + str + "'" );
+    switch( param )
+    {
+      case 6: case 7: case 8:                     //FWHM
+      case 11: case 12:                           //crystal width, and height
+        return FieldUse::Needed;
+
+      case 10: case 13: case 40: case 51:         //crystal length, shape, setback, and dead layer
+      case 14: case 15: case 16:                  //inner attenuator
+      case 19: case 20: case 32:                  //outer attenuator
+      case 18:                                    //efficiency scalar
+      case 29: case 47: case 57:                  //skew
+      case 71: case 73: case 77:
+      case 35:                                    //lower level discriminator
+      case 65: case 66: case 67:                  //side shield
+      case 81: case 82: case 83:
+      case 68: case 69: case 70:                  //back shield
+        return FieldUse::Optional;
+
+      default:
+        break;
+    }//switch( param )
+
+    return FieldUse::Unused;
+  }//field_use(...)
+
+
+  /** What a column of the text format holds, by the labels of GADRAS, like "min energy keV" for the integer column of parameter 62
+   ("template error / min energy keV").  Blank for an integer column that is only the fit flag. */
+  string column_label( const int param, const bool int_col )
+  {
+    const string label = GadrasDetectorDat::canonicalLabel( param );
+    const size_t pos = label.find( " / " );
+    if( pos == string::npos )
+      return int_col ? string() : label;
+    return int_col ? label.substr( pos + 3 ) : label.substr( 0, pos );
+  }//column_label(...)
+
+
+  /** If a text is a number as a whole, also one that can not be used, like "NaN", "999999999999", or "*******" for one too large to be written. */
+  bool is_number_text( const string &text )
+  {
+    char *end = nullptr;
+    std::strtod( text.c_str(), &end );
+    return SpecUtils::starts_with( text, "*******" ) || ((end != text.c_str()) && (*end == '\0'));
   }
+
+
+  /** Reads the values of a file, and keeps track of the ones that are not usable numbers. */
+  class ValueReader
+  {
+    vector<string> m_zeroed;
+    string m_unused;
+
+  public:
+    /** A number too small for a float ("1.0E-42") is zero; what comes after a number is ignored.
+
+     @param int_col If the value is for the integer column of the parameter.
+     @param name What the user will find the value under in the file.
+
+     Throws exception if the value is not a usable number, and is needed.
+     */
+    double read( const string &text, const int param, const bool int_col, const string &name )
+    {
+      char *end = nullptr;
+      const double value = std::strtod( text.c_str(), &end );
+      const double max_value = int_col ? static_cast<double>( std::numeric_limits<int>::max() )
+                                       : static_cast<double>( std::numeric_limits<float>::max() );
+      if( (end != text.c_str()) && (std::fabs(value) <= max_value) )
+        return (std::fabs(value) < std::numeric_limits<float>::min()) ? 0.0 : value;
+
+      const FieldUse use = field_use( param, int_col );
+      if( use == FieldUse::Unused )
+      {
+        m_unused += (m_unused.empty() ? "'" : ", '") + name + "' is '" + text + "'";
+        return std::numeric_limits<double>::quiet_NaN();
+      }
+
+      // GADRAS takes "NaN" as zero, which files with it in the FWHM have always been loaded with
+      const string problem = "The value of '" + name + "' in the Detector.dat is '" + text + "', which is not a usable number";
+      const bool is_fwhm = ((param == 6) || (param == 7) || (param == 8));
+      if( (use == FieldUse::Needed) && !(is_fwhm && std::isnan(value)) )
+        throw runtime_error( problem + "." );
+
+      const bool is_material = (int_col && (param == 59));
+      m_zeroed.push_back( problem + (is_material ? "; the crystal material is not known." : "; zero is used instead.") );
+      return 0.0;
+    }//read(...)
+
+    /** Messages for the user; all the values that are not used are in one of them. */
+    vector<string> warnings() const
+    {
+      vector<string> answer = m_zeroed;
+      if( !m_unused.empty() )
+        answer.push_back( "The Detector.dat has values that are not usable numbers, but InterSpec does not need them: "
+                          + m_unused + "." );
+      return answer;
+    }
+  };//class ValueReader
 
   /** Walk a slash-delimited @p path from @p parent, returning the leaf node or nullptr. */
   const rapidxml::xml_node<char> *node_by_path( const rapidxml::xml_node<char> *parent,
@@ -754,13 +857,18 @@ void GadrasDetectorDat::parseText( std::istream &input )
 {
   m_format = SourceFormat::LegacyText;
 
-  string line;
-  while( SpecUtils::safe_get_line( input, line, 64 * 1024 ) )
-  {
-    // The literal text "NaN" is replaced with 0 before parsing (doc §1.1).
-    SpecUtils::ireplace_all( line, "NaN", "0" );
-    SpecUtils::trim( line );
+  vector<string> lines;
+  for( string line; SpecUtils::safe_get_line( input, line, 64 * 1024 ); )
+    lines.push_back( SpecUtils::trim_copy( line ) );
 
+  // A line with a word as the value, like "11 Dec 2023", is a remark if another line has the parameter; so these are looked at last
+  const size_t num_lines = lines.size();
+  vector<bool> have_param( sm_num_params + 1, false );
+
+  ValueReader values;
+  for( size_t line_index = 0; line_index < lines.size(); ++line_index )
+  {
+    string line = lines[line_index];
     if( line.empty() )
       continue;
 
@@ -776,40 +884,72 @@ void GadrasDetectorDat::parseText( std::istream &input )
     if( !std::isdigit( static_cast<unsigned char>(line[0]) ) )
       continue;
 
+    // A number too large for its column is written as '*' over the full width: 13 of them for the value, right after the index
+    const size_t index_end = line.find_first_not_of( "0123456789" );
+    if( (index_end != string::npos) && (line[index_end] == '*') )
+      line.insert( index_end, " " );
+
+    // and 7 of them for the integer column, right after the value
+    const size_t value_start = std::min( line.find_first_not_of( " \t", index_end ), line.size() );
+    const size_t value_end = std::min( line.find_first_of( " \t*", value_start ), line.size() );
+    const size_t int_col_start = (value_end == value_start) ? (value_start + 13) : value_end;
+    if( (int_col_start < line.size()) && (line[int_col_start] == '*') )
+      line.insert( int_col_start, " " );
+
     vector<string> parts;
     SpecUtils::split( parts, line, " \t" );
     if( parts.size() < 2 )
       continue;
 
-    try
-    {
-      const int parnum = std::stoi( parts[0] );
-      if( (parnum < 1) || (parnum > sm_num_params) )
-        continue;
-
-      m_params[parnum].value = static_cast<float>( std::stod( parts[1] ) );
-      if( parts.size() > 2 )
-      {
-        try{ m_params[parnum].int_col = std::stoi( parts[2] ); }catch( ... ){}
-      }
-
-      // Capture the verbatim label (everything after the first three tokens) for lossless
-      //  text round-trip.
-      if( parts.size() > 3 )
-      {
-        string label;
-        for( size_t i = 3; i < parts.size(); ++i )
-          label += (i == 3 ? "" : " ") + parts[i];
-        m_labels[parnum] = label;
-      }
-
-      m_highest_param = std::max( m_highest_param, parnum );
-    }catch( ... )
-    {
-      // Skip malformed lines rather than abort the whole parse.
+    int parnum = 0, int_col = 0;
+    if( !SpecUtils::parse_int( parts[0].c_str(), parts[0].size(), parnum )
+        || (parnum < 1) || (parnum > sm_num_params) )
       continue;
+
+    if( std::isalpha( static_cast<unsigned char>(parts[1][0]) ) && !is_number_text( parts[1] ) )
+    {
+      if( line_index < num_lines )
+        lines.push_back( line );
+      if( (line_index < num_lines) || have_param[parnum] )
+        continue;
+    }//if( the value is a word )
+
+    // Without a value or an integer column its not a parameter, but text, like "3 inch NaI"
+    double number = 0.0;
+    const bool has_int_col = (parts.size() > 2) && SpecUtils::parse_int( parts[2].c_str(), parts[2].size(), int_col );
+    const bool has_bad_int_col = !has_int_col && (parts.size() > 2) && is_number_text( parts[2] );
+    if( !has_int_col && !has_bad_int_col && (parts[1][0] != '*')
+        && !SpecUtils::parse_double( parts[1].c_str(), parts[1].size(), number ) )
+      continue;
+
+    m_params[parnum].value = static_cast<float>( values.read( parts[1], parnum, false, parts[0] + " " + column_label(parnum, false) ) );
+    const string int_label = column_label( parnum, true );
+    if( int_label.empty() )
+    {
+      if( has_int_col )
+        m_params[parnum].int_col = int_col;  //only the fit flag, which is not used
+    }else if( has_int_col || has_bad_int_col
+              || ((parts.size() > 2) && !SpecUtils::icontains( canonicalLabel(parnum), parts[2] )) )  //text like "none", and not the label
+    {
+      const double val = values.read( parts[2], parnum, true, parts[0] + " " + int_label );
+      m_params[parnum].int_col = std::isnan(val) ? 0 : static_cast<int>( val );
     }
-  }//while( read a line )
+
+    // Capture the verbatim label (everything after the first three tokens) for lossless
+    //  text round-trip.
+    if( parts.size() > 3 )
+    {
+      string label;
+      for( size_t i = 3; i < parts.size(); ++i )
+        label += (i == 3 ? "" : " ") + parts[i];
+      m_labels[parnum] = label;
+    }
+
+    have_param[parnum] = true;
+    m_highest_param = std::max( m_highest_param, parnum );
+  }//for( loop over lines )
+
+  m_warnings = values.warnings();
 
   if( m_highest_param < 1 )
     throw runtime_error( "Detector.dat contained no valid parameter lines." );
@@ -838,6 +978,7 @@ void GadrasDetectorDat::parseXml( std::istream &input )
       throw runtime_error( "Missing <gamma_detector> node." );
 
     // Numeric leaves from the shared mapping table.
+    ValueReader values;
     for( const XmlNumMap &m : sm_xml_num_map )
     {
       const rapidxml::xml_node<char> * const node = node_by_path( root, m.path );
@@ -860,12 +1001,14 @@ void GadrasDetectorDat::parseXml( std::istream &input )
       if( val_str.empty() )
         continue;
 
-      const float val = parse_float( val_str );
+      const double val = values.read( val_str, m.param, m.use_int_col, m.path );
       if( m.use_int_col )
-        m_params[m.param].int_col = static_cast<int>( std::lround(val) );
+        m_params[m.param].int_col = std::isnan(val) ? 0 : static_cast<int>( std::lround(val) );
       else
-        m_params[m.param].value = val;
+        m_params[m.param].value = static_cast<float>( val );
     }//for( each numeric leaf )
+
+    m_warnings = values.warnings();
 
     // String / meta leaves, preserved for round-trip.
     auto capture_str = [&]( const string &path ) {
@@ -918,7 +1061,7 @@ void GadrasDetectorDat::toText( std::ostream &out ) const
     char buffer[128] = { '\0' };
     // GADRAS format: (I3,F13.5,I7,3X,A)
     snprintf( buffer, sizeof(buffer), "%3d%13.5f%7d   %s",
-              i, m_params[i].value, m_params[i].int_col, label.c_str() );
+              i, finite_or_zero(m_params[i].value), m_params[i].int_col, label.c_str() );
     out << buffer << "\n";
 
     // The "Version" line is wedged in between params 64 and 65 in newer files.

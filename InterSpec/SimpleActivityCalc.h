@@ -255,6 +255,12 @@ protected:
   
   void updateGeometryOptions();
   
+  /** If the thickness of the shielding is the radius that was found for a self-attenuating source, and not what the user entered. */
+  bool thicknessIsRadius() const;
+  
+  /** Puts back the thickness the user entered, unless the geometry is the self-attenuating one, or the thickness was edited since. */
+  void restoreEnteredThickness();
+  
   enum RenderActions
   {
     UpdateResult = 0x01,
@@ -303,6 +309,12 @@ protected:
   std::vector<const SandiaDecay::Nuclide *> m_peakNuclides;  // And their nuclides
   
   std::shared_ptr<const SimpleActivityCalcState> m_previous_state;
+  
+  /** For a self-attenuating source, the radius that is found is shown as the thickness of the shielding; these are its text, and the text the
+   user had entered before.  They are blank for the other geometries.
+   */
+  Wt::WString m_radiusShown;
+  Wt::WString m_enteredThickness;
 };
 
 #endif //SimpleActivityCalc_h

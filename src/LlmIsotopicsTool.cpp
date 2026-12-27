@@ -1730,12 +1730,8 @@ namespace
     const bool min_given = !isUnsetValue( nuc_json, "age_min" );
     const bool max_given = !isUnsetValue( nuc_json, "age_max" );
 
-    // A non-boolean would otherwise give an opaque JSON type error, that doesn't name the field
     const auto fit_age_value = [&]() -> bool {
-      const nlohmann::json &val = nuc_json.at( "fit_age" );
-      if( !val.is_boolean() )
-        throw runtime_error( "Invalid fit_age for '" + name + "': must be true or false (got " + val.dump() + ")." );
-      return val.get<bool>();
+      return LlmTools::parse_boolean( nuc_json.at( "fit_age" ), name + " fit_age" );
     };
 
     if( !RelActCalcAuto::nuclide( nuc.source ) )
@@ -2134,11 +2130,9 @@ namespace
       shield->atomic_number = 0.0; // Must be 0 when material is specified
 
       // Handle thickness (only valid with material)
-      if( shield_json.contains( "thickness" ) )
+      if( const std::optional<double> thickness = LlmTools::get_length( shield_json, "thickness" ) )
       {
-        const std::string thickness_str = shield_json.at( "thickness" ).get<std::string>();
-        const double thickness = PhysicalUnits::stringToDistance( PhysicalUnits::removeThousandsCommas( thickness_str ) );
-        shield->areal_density = thickness * mat->density;
+        shield->areal_density = *thickness * mat->density;
       }
       else if( shield_json.contains( "areal_density" ) )
       {
@@ -2159,15 +2153,10 @@ namespace
       throw std::runtime_error( "Shielding must specify either 'material' or 'atomic_number'" );
     }
 
-    if( shield_json.contains( "fit_areal_density" ) )
-      shield->fit_areal_density = shield_json.at( "fit_areal_density" ).get<bool>();
-
-    if( shield_json.contains( "fit_atomic_number" ) )
-    {
-      shield->fit_atomic_number = shield_json.at( "fit_atomic_number" ).get<bool>();
-      if( shield->fit_atomic_number && shield->material )
-        throw std::runtime_error( "fit_atomic_number cannot be true when a material is specified" );
-    }
+    shield->fit_areal_density = LlmTools::get_bool( shield_json, "fit_areal_density", shield->fit_areal_density );
+    shield->fit_atomic_number = LlmTools::get_bool( shield_json, "fit_atomic_number", shield->fit_atomic_number );
+    if( shield->fit_atomic_number && shield->material )
+      throw std::runtime_error( "fit_atomic_number cannot be true when a material is specified" );
 
     return shield;
   }//parseShieldingFromJson()
@@ -2576,7 +2565,7 @@ nlohmann::json executeModifyIsotopicsCurveSettings(
   // Handle nucs_of_el_same_age
   if( params.contains( "nucs_of_el_same_age" ) )
   {
-    curve.nucs_of_el_same_age = params.at( "nucs_of_el_same_age" ).get<bool>();
+    curve.nucs_of_el_same_age = LlmTools::parse_boolean( params.at( "nucs_of_el_same_age" ), "nucs_of_el_same_age" );
     changes.push_back( string( "nucs_of_el_same_age=" ) + (curve.nucs_of_el_same_age ? "true" : "false") );
   }
 
@@ -2586,7 +2575,7 @@ nlohmann::json executeModifyIsotopicsCurveSettings(
     if( !is_physical )
       throw runtime_error( "use_hoerl is only applicable for FramPhysicalModel equation type" );
 
-    const bool use_hoerl = params.at( "use_hoerl" ).get<bool>();
+    const bool use_hoerl = LlmTools::parse_boolean( params.at( "use_hoerl" ), "use_hoerl" );
     curve.phys_model_corr.corr_fcn = use_hoerl ? RelActCalc::PhysModelCorrFcn::Hoerl
                                                : RelActCalc::PhysModelCorrFcn::None;
     changes.push_back( string( "use_hoerl=" ) + (use_hoerl ? "true" : "false") );
@@ -2718,7 +2707,7 @@ nlohmann::json executeModifyIsotopicsOptions(
   // Handle background_subtract
   if( params.contains( "background_subtract" ) )
   {
-    const bool bg_sub = params.at( "background_subtract" ).get<bool>();
+    const bool bg_sub = LlmTools::parse_boolean( params.at( "background_subtract" ), "background_subtract" );
 
     // Validate that a background spectrum is loaded if enabling
     if( bg_sub )
@@ -2750,7 +2739,7 @@ nlohmann::json executeModifyIsotopicsOptions(
   // Handle show_ref_lines
   if( params.contains( "show_ref_lines" ) )
   {
-    state.show_ref_lines = params.at( "show_ref_lines" ).get<bool>();
+    state.show_ref_lines = LlmTools::parse_boolean( params.at( "show_ref_lines" ), "show_ref_lines" );
     changes.push_back( string( "show_ref_lines=" ) + (state.show_ref_lines ? "true" : "false") );
   }
 

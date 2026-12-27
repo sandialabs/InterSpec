@@ -26,6 +26,7 @@
   <message id="sac-error-invalid-age">Invalid age entered; it should be something like "20 y", "6.5 days", or "2 half-lives"</message>
   <message id="sac-error-no-counts-expected">The activity can not be determined, since hardly any counts are expected at {2} keV, whatever the activity of {1} is. The age may be too short for this gamma to be emitted, or the detector efficiency, or the transmission through the shielding, may be nearly zero at this energy.</message>
   <message id="sac-error-too-many-counts">The {2} keV peak has more counts than a self-attenuating sphere of this material can give, however large the sphere is. Please check the distance, the shielding material, and the detector response, or use another geometry; the source may, for example, not be a solid piece of {1}.</message>
+  <message id="sac-warn-nearly-most-counts">The counts are, within their uncertainty, the most that a sphere of this material can give, so it could also be much larger, up to one that touches the detector.</message>
   <message id="sac-warn-no-such-peak">There is no peak assigned to {1} near {2} keV, so the settings, except for the age, were applied to the peak that is selected instead.</message>
   
   <message id="sac-error-no-background-peak">

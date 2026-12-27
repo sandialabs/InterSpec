@@ -602,6 +602,8 @@ static bool add_claude_chat_reasoning( const LlmInteractionTurn &turn, const boo
 
   // The server gives thinking as blocks in the content of its messages
   json content = details.front()["blocks"];
+  if( !content.is_array() )
+    return false;  // From a damaged file
   if( msg["content"].is_string() && !msg["content"].get<string>().empty() )
     content.push_back( { {"type", "text"}, {"text", msg["content"]} } );
   msg["content"] = std::move( content );

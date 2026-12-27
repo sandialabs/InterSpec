@@ -30,6 +30,7 @@
 #include <string>
 #include <thread>
 #include <chrono>
+#include <vector>
 #include <stdlib.h>
 
 //We gotta fix some wierd errors...
@@ -236,7 +237,9 @@
   const bool have_session = (server && !session_id.empty());
   if( !have_session )
     NSLog( @"\topenURLs: _UrlUniqueId unable to get session for apptoken='%@' - not handling URL! ", _UrlUniqueId );
-    
+  
+  std::vector<std::string> to_open;  //given to the session together, as many spectrum files open the batch tool
+  
   for( NSURL *url in urls )
   {
     // NSLog( @"scheme: %@", [url scheme] );
@@ -266,20 +269,7 @@
     }// if( [url isFileURL] ) / else
     
     if( have_session && !urlcontent.empty() )
-    {
-      const bool is_file = [url isFileURL];
-      server->post( session_id, [urlcontent,is_file](){
-        InterSpecApp * const specapp = dynamic_cast<InterSpecApp *>( wApp );
-        if( !specapp )
-          return;
-        
-        if( is_file )
-          specapp->userOpenFromFileSystem( urlcontent );
-        else
-          specapp->handleAppUrl( urlcontent );
-        specapp->triggerUpdate();
-      } );
-    }//if( have_session )
+      to_open.push_back( urlcontent );
     
     if( !have_session && !urlcontent.empty() )
     {
@@ -297,6 +287,18 @@
     }//if( !have_session )
     
   }//for( NSURL *url in urls )
+  
+  if( !to_open.empty() )
+  {
+    server->post( session_id, [to_open](){
+      InterSpecApp * const specapp = dynamic_cast<InterSpecApp *>( wApp );
+      if( !specapp )
+        return;
+      
+      specapp->userOpenAllAtOnce( to_open );
+      specapp->triggerUpdate();
+    } );
+  }//if( !to_open.empty() )
 }//openURLs
 
 
@@ -636,24 +638,26 @@ Wt::WApplication *createApplication(const Wt::WEnvironment& env)
     NSString *actualURL = [NSString stringWithFormat:@"%@?apptoken=%@&primary=yes", _UrlServingOn, _UrlUniqueId];
     
     
-    // The session opens the first file as it starts; we open the others once it has, see `didFinishNavigation`
-    NSURL *firstUrl = [_urlsNeedOpening firstObject];
-    if( firstUrl )
+    std::vector<std::string> to_open;
+    for( NSURL *url in _urlsNeedOpening )
+      to_open.push_back( [url isFileURL] ? [url fileSystemRepresentation] : [[url absoluteString] UTF8String] );
+    
+    // The session opens the first file as it starts; we open the others once it has, see `didFinishNavigation`.  But if
+    //  there are files for the batch tool, we open all of them then, as they must be given to the session together.
+    if( !to_open.empty() && InterSpecApp::filesForBatchTool( to_open ).empty() )
     {
       NSLog( @"There isa  file that needs opening" );
       NSLog( @"UrlUniqueId %@", _UrlUniqueId );
       NSLog( @"urlsNeedOpening %@", _urlsNeedOpening );
       
       const std::string session_token = [_UrlUniqueId UTF8String];
-      const std::string file_path = [firstUrl isFileURL] ? [firstUrl fileSystemRepresentation]
-                                                         : [[firstUrl absoluteString] UTF8String];
       
-      InterSpecServer::set_file_to_open_on_load( session_token.c_str(), file_path );
+      InterSpecServer::set_file_to_open_on_load( session_token.c_str(), to_open.front() );
       
       NSLog( @"Have called InterSpecServer::set_file_to_open_on_load" );
       
       [_urlsNeedOpening removeObjectAtIndex: 0];
-    }//if( firstUrl )
+    }//if( open the first file as the session starts )
     
     //Note: this bit of code does not seem to work from the themeChanged notification.
 #ifdef AVAILABLE_MAC_OS_X_VERSION_10_14_AND_LATER   //preproccessor to compile on older macOS

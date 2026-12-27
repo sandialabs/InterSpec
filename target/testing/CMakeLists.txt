@@ -1179,6 +1179,8 @@ add_test( NAME TFitPeaksForSources
   COMMAND $<TARGET_FILE:test_fitPeaksForSources> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
   WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
 )
+# test_norm_fit_preserves_existing_rois fits all background peaks of a crowded spectrum, which alone can take 25 minutes
+set_tests_properties( TFitPeaksForSources PROPERTIES TIMEOUT 7200 )
 
 add_executable( test_BackgroundPeakRecovery test_BackgroundPeakRecovery.cpp )
 target_link_libraries( test_BackgroundPeakRecovery PRIVATE InterSpecLib )

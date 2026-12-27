@@ -219,7 +219,8 @@ Two source types are supported:
     detector efficiency / shielding for the purposes of line display.
   </li>
   <li><code>NucMixture</code>: a named mixture of nuclides at specified relative
-    activities, with per-nuclide colors and optional age offsets.  When entered into
+    activities (<em>act-frac</em>) or masses (<em>mass-frac</em>), with per-nuclide
+    colors and optional age offsets.  When entered into
     this tab the mixture's nuclide lines are displayed, and peaks fit near them are
     associated with the underlying nuclide (not the mixture name).
   </li>
@@ -227,7 +228,7 @@ Two source types are supported:
 </p>
 
 <p>
-For the full list of attributes (<em>default-age</em>, <em>reference-age</em>,
+For the full list of attributes (<em>act-frac</em>, <em>mass-frac</em>, <em>default-age</em>, <em>reference-age</em>,
 <em>age-offset</em>, <em>color</em>, <em>atten</em>, <em>info</em>, <em>nuc</em>, etc.),
 and worked examples, see the comments in the shipped
 <a target="_blank" href="https://github.com/sandialabs/InterSpec/blob/master/data/add_ref_line.xml">data/add_ref_line.xml</a>

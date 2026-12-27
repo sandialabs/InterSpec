@@ -845,7 +845,18 @@ class AnthropicProtocol : public LlmApiProtocol
             break;
           json msg;
           msg["role"] = "assistant";
-          json arr = received_content( *req );
+          json arr = json::array();
+          for( const json &received : received_content( *req ) )
+          {
+            // A call with an id that was already used got another one (some local servers use the same again), and is added below
+            const bool is_call = (string_member( received, "type" ) == "tool_use");
+            const string id = string_member( received, "id" );
+            if( !is_call || (!has_block( arr, "tool_use", id )
+                             && std::any_of( begin(req->toolCalls()), end(req->toolCalls()), [&id]( const LlmToolCall &tc ){
+                                  return tc.invocationId == id; } )) )
+              arr.push_back( received );
+          }//for( const json &received : received_content( *req ) )
+
           if( !req->content().empty() && !has_block( arr, "text" ) )
           {
             json textBlock;
@@ -855,7 +866,7 @@ class AnthropicProtocol : public LlmApiProtocol
           }
           for( const LlmToolCall &tc : req->toolCalls() )
           {
-            // Only calls that we found in the text of the reply are not in what was received.
+            // Calls that we found in the text of the reply, or gave another id, are not in what was received.
             if( has_block( arr, "tool_use", tc.invocationId ) )
               continue;
 
@@ -1190,7 +1201,8 @@ public:
         }else if( block.is_string() )
         {
           out.content += block.get<string>();
-          content.push_back( json{ {"type", "text"}, {"text", block} } );
+          if( !block.get<string>().empty() )
+            content.push_back( json{ {"type", "text"}, {"text", block} } );
         }else if( (blockType == "thinking") || (blockType == "redacted_thinking") )
         {
           add_thinking_block( block, out, content );
@@ -1596,7 +1608,6 @@ public:
           out.toolCalls.push_back( std::move(call) );
         }else if( itemType == "reasoning" )
         {
-          out.hasThinking = true;
           // Capture the reasoning item verbatim (incl. id + encrypted_content, requested via
           // include=["reasoning.encrypted_content"]) so it can be echoed back across tool rounds when
           // store=false (see addConversation).  Also surface any summary text for display.

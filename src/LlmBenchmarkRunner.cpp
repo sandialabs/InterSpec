@@ -883,15 +883,8 @@ LlmBenchmarkRunner::JudgeVerdict LlmBenchmarkRunner::parseJudgeResponse( const s
   const nlohmann::json &j = *verdict;
   JudgeVerdict result;
 
-  // Accept a judge's "correct": "true" as well as true
-  std::optional<bool> correct;
-  const nlohmann::json correct_json = j.value( "correct", nlohmann::json() );
-  if( correct_json.is_boolean() )
-    correct = correct_json.get<bool>();
-  else if( correct_json.is_string() && SpecUtils::iequals_ascii( correct_json.get<string>(), "true" ) )
-    correct = true;
-  else if( correct_json.is_string() && SpecUtils::iequals_ascii( correct_json.get<string>(), "false" ) )
-    correct = false;
+  // Accept a judge's "correct": "true", "Yes", or 1 as well as true
+  const std::optional<bool> correct = LlmConfig::boolFromText( j.value( "correct", nlohmann::json() ).dump() );
 
   // Accept a judge's "score": 3.5 or "4" as well as 4
   const auto as_int = []( const nlohmann::json &v, const int fallback ) -> int {

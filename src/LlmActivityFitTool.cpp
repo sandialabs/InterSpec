@@ -78,9 +78,7 @@ namespace {
 
   // Helper functions for activity/shielding fitting
 
-  /** Parse a boolean value from a JSON object field.
-
-   Handles boolean, string ("true"/"false"), and numeric (0/non-zero) values.
+  /** Parse a boolean value from a JSON object field, see #parse_boolean.
 
    @param parent The parent JSON object.
    @param name The field name of the boolean to parse.
@@ -92,34 +90,7 @@ namespace {
     if( !parent.contains(name) )
       throw runtime_error( "'" + name + "' parameter must be specified." );
 
-    if( parent[name].is_boolean() )
-      return parent.at(name).get<bool>();
-
-    if( parent[name].is_string() )
-    {
-      string strval = parent.at(name).get<string>();
-
-      // Convert to lowercase for case-insensitive comparison
-      for( char &c : strval )
-        c = std::tolower( static_cast<unsigned char>(c) );
-
-      if( strval == "true" || strval == "1" || strval == "yes" )
-        return true;
-
-      if( strval == "false" || strval == "0" || strval == "no" )
-        return false;
-
-      throw runtime_error( "'" + name + "' parameter must be a boolean (received '" + strval + "')." );
-    }//if( parent[name].is_string() )
-
-    // Handle numeric values as booleans (0 = false, non-zero = true)
-    if( parent[name].is_number() )
-    {
-      const double val = parent.at(name).get<double>();
-      return (val != 0.0);
-    }
-
-    throw runtime_error( "'" + name + "' parameter must be a boolean." );
+    return parse_boolean( parent[name], name );
   }//bool get_boolean( const json& parent, const string &name )
 
 
@@ -147,23 +118,6 @@ namespace {
 
     throw runtime_error( "Value must be a number." );
   }//double get_double( const json& val )
-
-
-  /** Overload of get_boolean that returns a default value if the field is not present.
-
-   @param parent The parent JSON object.
-   @param name The field name of the boolean to parse.
-   @param default_value The value to return if the field is not present.
-
-   An exception will be thrown if the field exists but cant be converted to a boolean.
-   */
-  bool get_boolean( const json& parent, const string &name, const bool default_value )
-  {
-    if( !parent.contains(name) )
-      return default_value;
-
-    return get_boolean( parent, name );
-  }//bool get_boolean( const json& parent, const string &name, const bool default_value )
 
 
   /** Overload of get_double that returns a default value if the value is null or missing.
@@ -297,7 +251,8 @@ namespace {
   {
     for( const char * const name : unused )
     {
-      if( is_given( layer, name ) && (layer[name] != json(false)) )
+      const bool is_flag = SpecUtils::starts_with( name, "fit_" );
+      if( is_flag ? get_bool( layer, name, false ) : is_given( layer, name ) )
         throw runtime_error( "'" + string(name) + "' does not apply to a shielding layer in "
                              + GammaInteractionCalc::to_str(geometry) + " geometry" );
     }
@@ -887,7 +842,7 @@ nlohmann::json executeMarkPeaksForActivityFit(
   if( peak_energies.empty() )
     throw runtime_error( "peak_energies must not be empty" );
 
-  const bool use_for_fit = params.value( "use_for_fit", true );
+  const bool use_for_fit = get_bool( params, "use_for_fit", true );
   const string spec_type_str = params.value( "specType", string() );
   if( !spec_type_str.empty() && !SpecUtils::iequals_ascii( spec_type_str, "Foreground" ) )
     throw runtime_error( "Only 'Foreground' peaks can be marked for the activity fit (received specType '" + spec_type_str
@@ -1414,18 +1369,17 @@ static nlohmann::json modify_shielding_source_config(
   // Apply the requested operation
   if( operation == "set_distance" )
   {
-    const string distance_str = params.value( "distance", string() );
-
     if( detector && detector->isFixedGeometry() )
     {
-      if( !distance_str.empty() )
+      if( is_given( params, "distance" ) )
         throw runtime_error( "The current detector efficiency function is for a fixed geometry - you can not set the distance for this setup." );
     }else
     {
-      if( distance_str.empty() )
+      const std::optional<double> distance = get_length( params, "distance" );
+      if( !distance )
         throw runtime_error( "distance parameter is required for set_distance operation" );
 
-      modified_config.distance = parse_distance_string( distance_str );
+      modified_config.distance = *distance;
       const double distance_cm = modified_config.distance / PhysicalUnits::cm;
       result["new_distance_cm"] = distance_cm;
     }
@@ -1511,14 +1465,14 @@ static nlohmann::json modify_shielding_source_config(
     shielding.m_forFitting = true;
 
     // Handle dimensions based on geometry
-    const string radial_thickness_str = params.value( "radial_thickness", string() );
-    const string radius_str = params.value( "radius", string() );
-    const string length_str = params.value( "length", string() );
+    const std::optional<double> given_thickness = get_length( params, "radial_thickness" );
+    const std::optional<double> given_radius = get_length( params, "radius" );
+    const std::optional<double> given_length = get_length( params, "length" );
 
     // Get fit flags
-    const bool fit_thickness = params.value( "fit_thickness", radial_thickness_str.empty() );
-    const bool fit_radius = params.value( "fit_radius", radius_str.empty() );
-    const bool fit_length = params.value( "fit_length", length_str.empty() );
+    const bool fit_thickness = get_bool( params, "fit_thickness", !given_thickness );
+    const bool fit_radius = get_bool( params, "fit_radius", !given_radius );
+    const bool fit_length = get_bool( params, "fit_length", !given_length );
 
     switch( modified_config.geometry )
     {
@@ -1526,10 +1480,7 @@ static nlohmann::json modify_shielding_source_config(
       {
         check_unused_dimensions( params, { "radius", "fit_radius", "length", "fit_length" }, modified_config.geometry );
 
-        if( !radial_thickness_str.empty() )
-          shielding.m_dimensions[0] = parse_distance_string( radial_thickness_str );
-        else
-          shielding.m_dimensions[0] = 0.5 * PhysicalUnits::cm; // Default to 0.5 cm
+        shielding.m_dimensions[0] = given_thickness.value_or( 0.5 * PhysicalUnits::cm ); // Default to 0.5 cm
 
         shielding.m_fitDimensions[0] = fit_thickness;
         const double thickness_cm = shielding.m_dimensions[0] / PhysicalUnits::cm;
@@ -1543,12 +1494,9 @@ static nlohmann::json modify_shielding_source_config(
       {
         check_unused_dimensions( params, { "radial_thickness", "fit_thickness" }, modified_config.geometry );
 
-        if( !radius_str.empty() )
-          shielding.m_dimensions[0] = parse_distance_string( radius_str );
-        else
-          shielding.m_dimensions[0] = 5.0 * PhysicalUnits::cm; // Default radius 5 cm
+        shielding.m_dimensions[0] = given_radius.value_or( 5.0 * PhysicalUnits::cm ); // Default radius 5 cm
 
-        const double length = length_str.empty() ? 10.0*PhysicalUnits::cm : parse_distance_string( length_str );
+        const double length = given_length.value_or( 10.0 * PhysicalUnits::cm );
         shielding.m_dimensions[1] = length / length_multiple( modified_config.shieldings, modified_config.shieldings.size() );
 
         shielding.m_fitDimensions[0] = fit_radius;
@@ -1965,6 +1913,8 @@ static nlohmann::json modify_shielding_source_config(
       return modified_config.shieldings[matching[0]];
     };//resolve_shielding lambda
 
+    const std::optional<double> relaxation_distance = get_relaxation_distance( params, "relaxation_distance" );
+
     // --- source_type transition ---
     const string source_type_str = params.value( "source_type", string() );
     if( !source_type_str.empty() )
@@ -2017,13 +1967,7 @@ static nlohmann::json modify_shielding_source_config(
 
         // Relaxation distance: only meaningful for ExponentialDistribution
         if( trace_act_type == GammaInteractionCalc::TraceActivityType::ExponentialDistribution )
-        {
-          const string relax_str = params.value( "relaxation_distance", string() );
-          if( !relax_str.empty() )
-            trace.m_relaxationDistance = static_cast<float>( parse_distance_string( relax_str ) );
-          else
-            trace.m_relaxationDistance = static_cast<float>( 1.0 * PhysicalUnits::cm );
-        }
+          trace.m_relaxationDistance = static_cast<float>( relaxation_distance.value_or( 1.0 * PhysicalUnits::cm ) );
 
         target.m_traceSources.push_back( trace );
         src_def.sourceType = ShieldingSourceFitCalc::ModelSourceType::Trace;
@@ -2082,7 +2026,6 @@ static nlohmann::json modify_shielding_source_config(
       modify_warnings.push_back( "'material'/'index' ignored without a source_type of Trace or Intrinsic" );
 
     // --- activity_type and relaxation_distance update for an already-Trace source (source_type not changing) ---
-    const std::optional<double> relaxation_distance = get_relaxation_distance( params, "relaxation_distance" );
     if( source_type_str.empty() && (src_def.sourceType == ShieldingSourceFitCalc::ModelSourceType::Trace) )
     {
       for( size_t i = 0; i < modified_config.shieldings.size(); ++i )
@@ -3570,7 +3513,7 @@ nlohmann::json executeActivityFitOneOff(
 
   // When correcting for random summing, sum peaks may be fit too, and every peak's area is needed
   //  (the random sums of their photons are added to the peaks they fall on).
-  const bool random_sum_opt = opts.value( "correct_for_random_summing", false );
+  const bool random_sum_opt = get_bool( opts, "correct_for_random_summing", false );
 
   // The session's peaks the caller asked for (the originals, before any marked copy below)
   std::set<std::shared_ptr<const PeakDef>> requested;
@@ -3663,19 +3606,19 @@ nlohmann::json executeActivityFitOneOff(
   // Parse options
   if( !opts.empty() )
   {
-    chi_input.config.options.multiple_nucs_contribute_to_peaks = opts.value( "multiple_nucs_contribute_to_peaks", true );
-    chi_input.config.options.attenuate_for_air = opts.value( "attenuate_for_air", true );
-    chi_input.config.options.account_for_decay_during_meas = opts.value( "account_for_decay_during_meas", false );
+    chi_input.config.options.multiple_nucs_contribute_to_peaks = get_bool( opts, "multiple_nucs_contribute_to_peaks", true );
+    chi_input.config.options.attenuate_for_air = get_bool( opts, "attenuate_for_air", true );
+    chi_input.config.options.account_for_decay_during_meas = get_bool( opts, "account_for_decay_during_meas", false );
     chi_input.config.options.photopeak_cluster_sigma = opts.value( "photopeak_cluster_sigma", 1.25 );
-    chi_input.config.options.background_peak_subtract = opts.value( "background_peak_subtract", true );
-    chi_input.config.options.same_age_isotopes = opts.value( "same_age_isotopes", true );
-    chi_input.config.options.correct_for_cascade_summing = opts.value( "correct_for_cascade_summing", false );
+    chi_input.config.options.background_peak_subtract = get_bool( opts, "background_peak_subtract", true );
+    chi_input.config.options.same_age_isotopes = get_bool( opts, "same_age_isotopes", true );
+    chi_input.config.options.correct_for_cascade_summing = get_bool( opts, "correct_for_cascade_summing", false );
     if( chi_input.config.options.correct_for_cascade_summing
         && !GammaInteractionCalc::CascadeSummingCalc::drfHasNeededInfo( detector ) )
       throw runtime_error( "correct_for_cascade_summing needs a detector efficiency function with"
                            " total-efficiency information (e.g., a Monte-Carlo characterization)." );
-    chi_input.config.options.random_sum.enabled = opts.value( "correct_for_random_summing", false );
-    chi_input.config.options.random_sum.fit_time = opts.value( "fit_random_sum_time", true );
+    chi_input.config.options.random_sum.enabled = random_sum_opt;
+    chi_input.config.options.random_sum.fit_time = get_bool( opts, "fit_random_sum_time", true );
     const double tau_us = opts.value( "random_sum_time_us", 0.0 );
     if( !(tau_us >= 0.0) || !(tau_us <= 50.0) )
       throw runtime_error( "random_sum_time_us must be between 0 and 50 (microseconds)" );
@@ -3775,16 +3718,7 @@ nlohmann::json executeActivityFitOneOff(
       }
 
       // Optional field: fit_activity (boolean)
-      if( source_json.contains("fit_activity") )
-      {
-        if( !source_json["fit_activity"].is_boolean() )
-          throw runtime_error( "Source 'fit_activity' must be a boolean" );
-        srcdef.fitActivity = source_json["fit_activity"].get<bool>();
-      }
-      else
-      {
-        srcdef.fitActivity = true; // Default: fit activity
-      }
+      srcdef.fitActivity = get_bool( source_json, "fit_activity", true ); // Default: fit activity
 
       // Optional field: age (string with units or number)
       if( is_given( source_json, "age" ) )
@@ -3793,16 +3727,7 @@ nlohmann::json executeActivityFitOneOff(
         srcdef.age = PeakDef::defaultDecayTime( nuc ); // Default age
 
       // Optional field: fit_age (boolean)
-      if( source_json.contains("fit_age") )
-      {
-        if( !source_json["fit_age"].is_boolean() )
-          throw runtime_error( "Source 'fit_age' must be a boolean" );
-        srcdef.fitAge = source_json["fit_age"].get<bool>();
-      }
-      else
-      {
-        srcdef.fitAge = false; // Default: don't fit age
-      }
+      srcdef.fitAge = get_bool( source_json, "fit_age", false ); // Default: don't fit age
 
       // Optional field: age_defining_nuclide (string)
       if( is_given( source_json, "age_defining_nuclide" ) )
@@ -3988,7 +3913,7 @@ nlohmann::json executeActivityFitOneOff(
           value = get_length( shield_json, names[i] );
 
         shielding.m_dimensions[index] = value.value_or( default_value );
-        shielding.m_fitDimensions[index] = is_given( shield_json, fit_name ) ? get_boolean( shield_json, fit_name ) : !value;
+        shielding.m_fitDimensions[index] = get_bool( shield_json, fit_name, !value );
       };//set_dimension lambda
 
       // Parse dimensions based on geometry
@@ -4055,16 +3980,7 @@ nlohmann::json executeActivityFitOneOff(
           trace_info.m_nuclide = trace_nuc;
 
           // Optional field: fit_activity (boolean)
-          if( trace_json.contains("fit_activity") )
-          {
-            if( !trace_json["fit_activity"].is_boolean() )
-              throw runtime_error( "Trace source 'fit_activity' must be a boolean" );
-            trace_info.m_fitActivity = trace_json["fit_activity"].get<bool>();
-          }
-          else
-          {
-            trace_info.m_fitActivity = true; // Default: fit activity
-          }
+          trace_info.m_fitActivity = get_bool( trace_json, "fit_activity", true ); // Default: fit activity
 
           // Optional field: activity_type (string)
           // If not specified explicitly, will be inferred from activity string units

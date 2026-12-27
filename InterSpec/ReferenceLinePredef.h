@@ -59,7 +59,11 @@ namespace ReferenceLinePredef
      */
     double m_age_offset;
     
-    /** The relative activity for this nuclide - the total activity fractions dont need to add up to 1, they will be normalized. */
+    /** The relative activity for this nuclide - the total activity fractions dont need to add up to 1, they will be normalized.
+     
+     From the "act-frac" attribute of the <Nuc /> element, or calculated from its "mass-frac" attribute; a mixture can
+     not use both.
+     */
     double m_rel_act;
     
     /** The nuclide - must not be nullptr. */

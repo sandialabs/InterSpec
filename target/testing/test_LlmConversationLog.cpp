@@ -541,6 +541,71 @@ BOOST_AUTO_TEST_CASE( ConfigBooleans )
 }//ConfigBooleans
 
 
+// The settings take true and false in the same ways as the arguments of the tools.
+BOOST_AUTO_TEST_CASE( ConfigBooleanSpellings )
+{
+  const auto load = []( const string &value ) -> LlmConfig::LlmApi {
+    const string attrib = "=\"" + value + "\"";
+    return load_api_config( "supportsImages" + attrib + " requireToolInStateMachine" + attrib + " reasoning" + attrib, "",
+                            "<LogConversations>" + value + "</LogConversations>" );
+  };
+  const auto reasons = []( const LlmConfig::LlmApi &api ) -> bool {
+    const auto reasoning = api.activeModel().reasoning;
+    return !std::holds_alternative<bool>( reasoning ) || std::get<bool>( reasoning );
+  };
+
+  for( const string yes : { "true", "Yes", "1", "on", "ON", "y", "T", "Enabled", " on ", "'true'" } )
+  {
+    BOOST_TEST_CONTEXT( "Value '" << yes << "'" )
+    {
+      LlmConfig::LlmApi api;
+      BOOST_CHECK_NO_THROW( api = load( yes ) );
+      if( api.providers.empty() )
+        continue;  // It could not be read
+      BOOST_CHECK( api.supportsImages() );
+      BOOST_CHECK( api.activeModel().requireToolInStateMachine );
+      BOOST_CHECK( api.logConversations );
+      BOOST_CHECK( reasons( api ) );
+    }
+  }//for( const string yes : ... )
+
+  for( const string no : { "false", "No", "0", "off", "OFF", "n", "F", "disabled", " off ", "'false'" } )
+  {
+    BOOST_TEST_CONTEXT( "Value '" << no << "'" )
+    {
+      LlmConfig::LlmApi api;
+      BOOST_CHECK_NO_THROW( api = load( no ) );
+      if( api.providers.empty() )
+        continue;
+      BOOST_CHECK( !api.supportsImages() );
+      BOOST_CHECK( !api.logConversations );
+      BOOST_CHECK( !reasons( api ) );
+    }
+  }//for( const string no : ... )
+
+  // This is not refused when it can not be read, but was then taken as false
+  BOOST_CHECK( reasons( load_api_config( "reasoning=\"on\"", "" ) ) );
+  BOOST_CHECK( reasons( load_api_config( "reasoning=\" High \"", "" ) ) );
+  BOOST_CHECK( !reasons( load_api_config( "reasoning=\"off\"", "" ) ) );
+
+  for( const string bad : { "2", "maybe", "truee", "-1", "onn" } )
+    BOOST_CHECK_THROW( load_api_config( "supportsImages=\"" + bad + "\"", "" ), std::exception );
+
+  // The switches of the assistant and the MCP server, that are elements
+  for( const string value : { "on", "Enabled", " true " } )
+  {
+    string xml = sm_minimal_config;
+    SpecUtils::ireplace_all( xml, "<Enabled>true</Enabled>", ("<Enabled>" + value + "</Enabled>").c_str() );
+    SpecUtils::ireplace_all( xml, "<Enabled>false</Enabled>", ("<Enabled>" + value + "</Enabled>").c_str() );
+    const string path = write_temp_file( xml );
+    pair<LlmConfig::LlmApi, LlmConfig::McpServer> configs;
+    BOOST_CHECK_NO_THROW( configs = LlmConfig::loadApiAndMcpConfigs( path ) );
+    SpecUtils::remove_file( path );
+    BOOST_CHECK_MESSAGE( configs.first.enabled && configs.second.enabled, value );
+  }
+}//ConfigBooleanSpellings
+
+
 // "32,00" used to be read as 32 tokens, and "200x" as 200.
 BOOST_AUTO_TEST_CASE( ConfigNumbers )
 {

@@ -206,6 +206,23 @@ public:
   static bool runInSession( const std::string &session_id, const std::function<void(InterSpecApp *)> &fcn );
 
   bool userOpenFromFileSystem( const std::string &path );
+
+  /** Opens files, and app-urls (e.g., "interspec://..."), that the operating system asked us to open all at once.
+
+   If there are #filesForBatchTool, the rest is opened first, and then the batch tool is opened with them (or they are
+   added to it, if it is already open).  The rest is opened one after the other, using #userOpenFromFileSystem and
+   #handleAppUrl.
+
+   @returns how many of them were opened.
+   */
+  int userOpenAllAtOnce( const std::vector<std::string> &files_and_urls );
+
+  /** Returns which of the files that are opened at once go to the batch tool: the spectrum files, if there are four or
+   more of them; otherwise, or if this build doesnt have the batch tool, none.
+
+   Files are not read; if one is a spectrum file is decided from its name.
+   */
+  static std::vector<std::string> filesForBatchTool( const std::vector<std::string> &files_and_urls );
   
   /** Has the session with this external token store its state, as when a session ends (so only if the user has
    that option on); the session goes on.  For when the app can be ended without notice from now on, like on

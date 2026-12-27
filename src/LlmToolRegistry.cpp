@@ -231,23 +231,31 @@ std::optional<double> plain_number( const string &text )
 }//std::optional<double> plain_number( const string &str )
 
 
-double parse_distance_string( const string &distance_str )
+double parse_length( const json &value, const string &name )
 {
-  const string trimmed = PhysicalUnits::removeThousandsCommas( SpecUtils::trim_copy( distance_str ) );
-  const std::optional<double> number_cm = plain_number( trimmed );
+  const string text = value.is_string() ? SpecUtils::trim_copy( value.get<string>() ) : value.dump();
+  const std::optional<double> number = plain_number( text );
+  if( number && (*number == 0.0) )
+    return 0.0;
 
+  if( number && (*number > 0.0) )
+    throw runtime_error( "'" + name + "' of " + text + " has no unit; give it with units, like '" + text + " cm' or '" + text + " mm'." );
+
+  double length = -1.0;
   try
   {
-    const double distance = number_cm ? (*number_cm * PhysicalUnits::cm) : PhysicalUnits::stringToDistance( trimmed );
-    if( distance >= 0.0 )
-      return distance;
+    if( value.is_string() && !number )
+      length = PhysicalUnits::stringToDistance( PhysicalUnits::removeThousandsCommas( text ) );
   }catch( std::exception & )
   {
   }
 
-  throw runtime_error( "Could not use distance '" + distance_str + "': it must be a non-negative number, with units"
-                       " like '1.5 m' (without units, cm is assumed)." );
-}//parse_distance_string(...)
+  if( !(length >= 0.0) || !std::isfinite( length ) )
+    throw runtime_error( "Could not use the '" + name + "' of " + value.dump() + ": it must be a length with units, like '1.5 m', and"
+                         " not negative." );
+
+  return length;
+}//double parse_length( const json &value, const string &name )
 
 
 std::optional<double> get_length( const json &parent, const string &name )
@@ -255,12 +263,77 @@ std::optional<double> get_length( const json &parent, const string &name )
   if( !is_given( parent, name ) )
     return std::nullopt;
 
-  const json &val = parent[name];
-  if( !val.is_string() && !val.is_number() )
-    throw runtime_error( "'" + name + "' must be a length with units, or a number of cm." );
-
-  return parse_distance_string( val.is_string() ? val.get<string>() : val.dump() );
+  return parse_length( parent[name], name );
 }//std::optional<double> get_length( const json &parent, const string &name )
+
+
+bool parse_boolean( const json &value, const string &name )
+{
+  if( value.is_boolean() )
+    return value.get<bool>();
+
+  if( value.is_number() && ((value.get<double>() == 0.0) || (value.get<double>() == 1.0)) )
+    return (value.get<double>() == 1.0);
+
+  const std::optional<bool> answer = value.is_string() ? LlmConfig::boolFromText( value.get<string>() ) : std::nullopt;
+  if( !answer )
+    throw runtime_error( "'" + name + "' must be true or false (received " + value.dump() + ")." );
+
+  return *answer;
+}//bool parse_boolean( const json &value, const string &name )
+
+
+bool get_bool( const json &parent, const string &name, const bool default_value )
+{
+  return is_given( parent, name ) ? parse_boolean( parent[name], name ) : default_value;
+}//bool get_bool( const json &parent, const string &name, const bool default_value )
+
+
+void use_listed_values( json &value, const json &schema )
+{
+  if( !schema.is_object() )
+    return;
+
+  if( value.is_object() && schema.contains( "properties" ) )
+  {
+    for( const auto &item : value.items() )
+    {
+      for( const auto &property : schema["properties"].items() )
+      {
+        if( SpecUtils::iequals_ascii( SpecUtils::trim_copy( item.key() ), property.key() ) )
+          use_listed_values( item.value(), property.value() );
+      }
+    }//for( const auto &item : value.items() )
+  }else if( value.is_array() && schema.contains( "items" ) )
+  {
+    for( json &element : value )
+      use_listed_values( element, schema["items"] );
+  }else if( schema.contains( "items" ) )
+  {
+    use_listed_values( value, schema["items"] );  // LLMs sometimes give a single element instead of the array
+  }else if( value.is_string() )
+  {
+    const auto simplified = []( const json &text ) -> string {
+      string answer = SpecUtils::to_lower_ascii_copy( SpecUtils::trim_copy( text.get<string>() ) );
+      std::replace_if( begin(answer), end(answer), []( const char c ){ return (c == '-') || (c == ' '); }, '_' );
+      return answer;
+    };//simplified
+
+    json listed = schema.value( "enum", json::array() );
+    for( const json &option : schema.value( "oneOf", json::array() ) )
+      listed.push_back( option.value( "const", json() ) );
+
+    vector<json> matches;
+    for( const json &option : listed )
+    {
+      if( option.is_string() && (simplified( option ) == simplified( value )) )
+        matches.push_back( option );
+    }
+
+    if( matches.size() == 1 )
+      value = matches.front();
+  }//if( value is an object ) / else if( an array ) / else if( text )
+}//void use_listed_values( json &value, const json &schema )
 
 
 std::optional<double> number_from_text( const string &text )
@@ -431,34 +504,7 @@ namespace {
     if( !parent.contains(key) || parent[key].is_null() )
       throw runtime_error( "'" + name + "' parameter must be specified." );
 
-    if( parent[key].is_boolean() )
-      return parent.at(key).get<bool>();
-
-    if( parent[key].is_string() )
-    {
-      string strval = parent.at(key).get<string>();
-
-      // Convert to lowercase for case-insensitive comparison
-      for( char &c : strval )
-        c = std::tolower( static_cast<unsigned char>(c) );
-
-      if( strval == "true" || strval == "1" || strval == "yes" )
-        return true;
-
-      if( strval == "false" || strval == "0" || strval == "no" )
-        return false;
-
-      throw runtime_error( "'" + name + "' parameter must be a boolean (received '" + strval + "')." );
-    }//if( parent[key].is_string() )
-
-    // Handle numeric values as booleans (0 = false, non-zero = true)
-    if( parent[key].is_number() )
-    {
-      const double val = parent.at(key).get<double>();
-      return (val != 0.0);
-    }
-
-    throw runtime_error( "'" + name + "' parameter must be a boolean." );
+    return LlmTools::parse_boolean( parent[key], name );
   }//bool get_boolean( const json& parent, const string &name )
 
 
@@ -570,11 +616,7 @@ namespace {
    */
   bool get_boolean( const json& parent, const string &name, const bool default_value )
   {
-    const string key = find_case_insensitive_key( name, parent );
-    if( !parent.contains(key) || parent[key].is_null() )
-      return default_value;
-
-    return get_boolean( parent, key );
+    return LlmTools::get_bool( parent, find_case_insensitive_key( name, parent ), default_value );
   }//bool get_boolean( const json& parent, const string &name, const bool default_value )
 
 
@@ -1837,20 +1879,7 @@ namespace {
     }
 
     // Parse optional distance parameter
-    if( j.contains("distance") && !j["distance"].is_null() )
-    {
-      const std::string distanceStr = j["distance"].get<std::string>();
-      if( !distanceStr.empty() )
-      {
-        try
-        {
-          p.distance = PhysicalUnits::stringToDistance( PhysicalUnits::removeThousandsCommas( distanceStr ) );
-        }catch( const std::exception &e )
-        {
-          throw std::runtime_error( "Invalid distance value '" + distanceStr + "': " + e.what() );
-        }
-      }//if( !distanceStr.empty() )
-    }//if( j.contains("distance") && !j["distance"].is_null() )
+    p.distance = LlmTools::get_length( j, "distance" );
   }//void from_json( const json &j, AnalystChecks::SumPeakCheckOptions &p )
 
   void to_json( json &j, const AnalystChecks::SumPeakCheckStatus &p )
@@ -2680,12 +2709,10 @@ std::string resolve_client_file_path( const std::string &path )
  */
 static SharedTool::AsyncCallback save_chart_image_callback( const json &params, SharedTool::AsyncCallback callback )
 {
-  if( params.contains( "return_image" ) && !params["return_image"].is_boolean() )
-    throw runtime_error( "'return_image' must be true or false." );
   if( params.contains( "save_path" ) && !params["save_path"].is_string() )
     throw runtime_error( "'save_path' must be a string." );
 
-  const bool return_image = params.value( "return_image", true );
+  const bool return_image = LlmTools::get_bool( params, "return_image", true );
   const string given = params.value( "save_path", string() );
   if( given.empty() )
   {
@@ -2913,8 +2940,42 @@ ToolRegistry::ToolRegistry( const LlmConfig &config )
   
 
 void ToolRegistry::registerTool(const SharedTool& tool) {
-  m_tools[tool.name] = tool;
-}
+  SharedTool &added = m_tools[tool.name];
+  added = tool;
+
+  // For all the tools, the values from a list may be written a little differently than in the list
+  const auto to_listed = [schema = tool.parameters_schema]( json params ) -> json {
+    use_listed_values( params, schema );
+    return params;
+  };
+
+  if( tool.executor )
+  {
+    added.executor = [to_listed, executor = tool.executor]( const json &params, InterSpec *interspec,
+                                      shared_ptr<LlmInteraction> convo, LlmConversationHistory *history ) -> json {
+      return executor( to_listed( params ), interspec, convo, history );
+    };
+  }//if( tool.executor )
+
+  if( tool.asyncExecutor )
+  {
+    added.asyncExecutor = [to_listed, executor = tool.asyncExecutor]( const json &params, InterSpec *interspec,
+                                      shared_ptr<LlmInteraction> convo, LlmConversationHistory *history,
+                                      SharedTool::AsyncCallback callback, SharedTool::CancelFlag cancel ) {
+      executor( to_listed( params ), interspec, convo, history, std::move(callback), std::move(cancel) );
+    };
+  }//if( tool.asyncExecutor )
+
+  if( tool.asyncStreamingExecutor )
+  {
+    added.asyncStreamingExecutor = [to_listed, executor = tool.asyncStreamingExecutor]( const json &params, InterSpec *interspec,
+                                      shared_ptr<LlmInteraction> convo, LlmConversationHistory *history,
+                                      SharedTool::AsyncCallback callback, SharedTool::AsyncProgressFn progress,
+                                      SharedTool::CancelFlag cancel ) {
+      executor( to_listed( params ), interspec, convo, history, std::move(callback), std::move(progress), std::move(cancel) );
+    };
+  }//if( tool.asyncStreamingExecutor )
+}//void ToolRegistry::registerTool( const SharedTool &tool )
 
 SharedTool ToolRegistry::createToolWithExecutor( const std::string &toolName )
 {
@@ -7950,7 +8011,6 @@ nlohmann::json ToolRegistry::executeCurrieMdaCalc(const nlohmann::json& params, 
     {
       // Material shielding
       const string material_name = shielding_json["Material"].get<string>();
-      const string thickness_str = shielding_json["Thickness"].get<string>();
       
       const std::shared_ptr<const MaterialDB> materialDB = MaterialDB::instance();
       if( !materialDB )
@@ -7960,10 +8020,7 @@ nlohmann::json ToolRegistry::executeCurrieMdaCalc(const nlohmann::json& params, 
       if( !material )
         throw runtime_error( "Material '" + material_name + "' not found in material database." );
       
-      const double thickness = PhysicalUnits::stringToDistance( PhysicalUnits::removeThousandsCommas( thickness_str ) );
-      if( thickness < 0.0 )
-        throw runtime_error( "Thickness must be non-negative for material '" + material_name + "', got '" + thickness_str + "'." );
-      
+      const double thickness = LlmTools::parse_length( shielding_json["Thickness"], "Thickness" );
       const double mu = GammaInteractionCalc::transmition_coefficient_material( material.get(),
                                                                                 energy * PhysicalUnits::keV, thickness );
       shield_transmission *= exp( -mu );
@@ -8144,11 +8201,11 @@ nlohmann::json ToolRegistry::executeCalculateDose(const nlohmann::json& params, 
 
   // 2. Parse required parameters
   const string nuclide_str = params.at( find_case_insensitive_key("nuclide", params) ).get<string>();
-  const string distance_str = params.at( find_case_insensitive_key("distance", params) ).get<string>();
+  const json &distance_given = params.at( find_case_insensitive_key("distance", params) );
   const string activity_str = params.at( find_case_insensitive_key("activity", params) ).get<string>();
 
   // 3. Parse distance and activity
-  const double distance = stringToDistance( PhysicalUnits::removeThousandsCommas( distance_str ) );
+  const double distance = LlmTools::parse_length( distance_given, "distance" );
   const double activity = stringToActivity( PhysicalUnits::removeThousandsCommas( activity_str ) );
 
   // 4. Get nuclide from database
@@ -8235,8 +8292,7 @@ nlohmann::json ToolRegistry::executeCalculateDose(const nlohmann::json& params, 
     else if( params.contains( thickness_key ) && !params[thickness_key].is_null() )
     {
       // Parse thickness and compute areal density
-      const string thickness_str = params[thickness_key].get<string>();
-      const double thickness = stringToDistance( PhysicalUnits::removeThousandsCommas( thickness_str ) );
+      const double thickness = LlmTools::parse_length( params[thickness_key], "thickness" );
       const double density = mat->density; // in PhysicalUnits (g/cm³)
       areal_density = static_cast<float>( thickness * density );
     }
@@ -8279,7 +8335,7 @@ nlohmann::json ToolRegistry::executeCalculateDose(const nlohmann::json& params, 
   result["dose_rate_REM_per_hr"] = (dose / (rem/hour));
   result["dose_rate_REM_str"] = rem_hr;
   result["nuclide"] = nuclide_str;
-  result["distance"] = distance_str;
+  result["distance"] = distance_given;
   result["activity"] = activity_str;
   result["age"] = printToBestTimeUnits( age, 4 );
 
@@ -8939,11 +8995,7 @@ nlohmann::json ToolRegistry::executeGetAttenuationOfShielding( nlohmann::json pa
     if( !material )
       throw runtime_error( "Material '" + material_name + "' not found." );
 
-    const string thickness_str = shielding["Thickness"].get<string>();
-    const double thickness = PhysicalUnits::stringToDistance( PhysicalUnits::removeThousandsCommas( thickness_str ) );
-
-    if( thickness < 0.0 )
-      throw runtime_error( "Thickness must be positive." );
+    const double thickness = LlmTools::parse_length( shielding["Thickness"], "Thickness" );
 
     for( const double energy : energies )
     {
@@ -9277,17 +9329,12 @@ nlohmann::json ToolRegistry::executePhotopeakDetectionCalc(nlohmann::json params
       // Material shielding
       info.is_generic = false;
       const string material_name = shield_json["Material"].get<string>();
-      const string thickness_str = shield_json["Thickness"].get<string>();
 
       info.material = materialDB->material( material_name );
       if( !info.material )
         throw runtime_error( "Material '" + material_name + "' not found in material database" );
 
-      info.thickness = PhysicalUnits::stringToDistance( PhysicalUnits::removeThousandsCommas( thickness_str ) );
-
-      if( info.thickness < 0.0 )
-        throw runtime_error( "Thickness must be non-negative for material '" + material_name + "', got " + thickness_str );
-
+      info.thickness = LlmTools::parse_length( shield_json["Thickness"], "Thickness" );
       total_shielding_thickness += info.thickness;
     }
     else
@@ -11754,12 +11801,7 @@ json ToolRegistry::executeFitEnergyCalibration( const json& params, InterSpec* i
   {
     const json &fc = *fit_coefficients;
     for( size_t i = 0; i < fc.size() && i < fitfor.size(); ++i )
-    {
-      if( fc[i].is_boolean() )
-        fitfor[i] = fc[i].get<bool>();
-      else if( fc[i].is_string() )
-        fitfor[i] = (fc[i].get<string>() == "true" || fc[i].get<string>() == "1");
-    }
+      fitfor[i] = LlmTools::parse_boolean( fc[i], "fit_coefficients" );
   }else
   {
     // Intelligent defaults: always fit gain only for this agent's primary use case

@@ -967,9 +967,7 @@ InterSpecWxApp::InterSpecWxApp() :
 
     const bool no_restore = ((!sm_try_restore) || (num_load_attempts >= 2));
 
-    // The first file (or URI) is opened as the session is created, the others once it has started.
-    wxString file_to_open;
-    nlohmann::json other_files = nlohmann::json::array();
+    std::vector<std::string> files_to_open;
     for( size_t i = 0; i < m_command_line_args.size(); ++i )
     {
       wxString to_open;
@@ -985,12 +983,18 @@ InterSpecWxApp::InterSpecWxApp() :
         to_open = m_command_line_args[i];
       }
 
-      if( file_to_open.empty() )
-        file_to_open = to_open;
-      else if( !to_open.empty() )
-        other_files.push_back( to_open.utf8_string() );
+      if( !to_open.empty() )
+        files_to_open.push_back( to_open.utf8_string() );
     }//for( size_t i = 0; i < m_command_line_args.size(); ++i )
 
+    // The first file (or URI) is opened as the session is created, the others once it has started; but if there are files
+    //  for the batch tool, all are opened once it has started, as they must be given to the session together.
+    wxString file_to_open;
+    if( !files_to_open.empty() && InterSpecApp::filesForBatchTool( files_to_open ).empty() )
+    {
+      file_to_open = wxString::FromUTF8( files_to_open.front() );
+      files_to_open.erase( std::begin(files_to_open) );
+    }
 
     if( sm_test_load_only )
     {
@@ -1011,8 +1015,9 @@ InterSpecWxApp::InterSpecWxApp() :
     m_active_frame = frame;
     frame->Show();
 
-    if( !other_files.empty() )
-      InterSpecServer::open_file_in_session( frame->app_token().utf8_string().c_str(), other_files.dump().c_str() );
+    if( !files_to_open.empty() )
+      InterSpecServer::open_file_in_session( frame->app_token().utf8_string().c_str(),
+                                            nlohmann::json( files_to_open ).dump().c_str() );
 
     wxLogMessage("Serving InterSpec at: %s", m_url.c_str());
 

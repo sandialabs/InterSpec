@@ -103,7 +103,7 @@ extern "C"
    \param session_token session token you want to open the file.
    \param files_json: a JSON array of files to open.  Opened,
    ex. ["/path/to/some/file","/some/other/file"] .
-   Input files are opened one at a time using #InterSpecApp::userOpenFromFileSystem
+   Four or more spectrum files are opened in the batch tool, and otherwise one at a time; see #InterSpecApp::userOpenAllAtOnce
    \returns number of files opened.
    Will be zero if files were not valid spectrum files.
    -1 if files_json is invalid format.

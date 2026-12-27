@@ -156,6 +156,11 @@ class LlmConfig
   static const int sm_xmlSerializationVersion = 0;
 
 public:
+  /** Reads text that is true or false, however it is written: true/false, yes/no, y/n, t/f, on/off, 1/0, or enabled/disabled, in any
+   case, and with spaces or quotes around it.  Returns empty if it is anything else.  For settings, and the arguments LLMs give tools.
+   */
+  static std::optional<bool> boolFromText( std::string text );
+
 
   /** Configuration for a specific agent (MainAgent, NuclideId, ActivityFit, etc.) */
   struct AgentConfig
@@ -270,7 +275,7 @@ public:
     /** The canonical attribute string for a HttpBackend (returns a static literal). */
     static const char *httpBackendToString( HttpBackend backend );
 
-    /** Parse a `reasoning` attribute value: "true"/"1"/"yes", "false"/"0"/"no", or an effort level
+    /** Parse a `reasoning` attribute value: true or false (see #boolFromText), or an effort level
      "low"/"medium"/"high" (case-insensitive).  Returns an empty optional if not recognized.
      */
     static std::optional<std::variant<bool,ReasoningEffort>> parseReasoning( std::string str );

@@ -1122,7 +1122,7 @@ Further investigation of top returned candidates is required to make sure they m
         },
         "distance": {
           "type": "string",
-          "description": "Optional: Distance from source to detector face (e.g., '10 cm', '1 m'; for a number without units, cm is assumed). Required for activity calculations when nuclide is specified."
+          "description": "Optional: Distance from source to detector face, with units (e.g., '10 cm', '1 m'). Required for activity calculations when nuclide is specified."
         },
         "age": {
           "type": "string",
@@ -1232,7 +1232,7 @@ Further investigation of top returned candidates is required to make sure they m
         },
         "Distance": {
           "type": "string",
-          "description": "Optional: Distance from source to detector face (e.g., '10 cm', '1 m'; for a number without units, cm is assumed)"
+          "description": "Optional: Distance from source to detector face, with units (e.g., '10 cm', '1 m')"
         },
         "Shielding": {
           "type": "array",
@@ -1323,11 +1323,11 @@ Further investigation of top returned candidates is required to make sure they m
         },
         "detectorDiameter": {
           "type": "string",
-          "description": "Optional: Detector face diameter with units (e.g., '5.08 cm', '2 in'). Required for FarField geometry when using formula or energyEfficiencyPairs. If a number is given without units, cm is assumed."
+          "description": "Optional: Detector face diameter with units (e.g., '5.08 cm', '2 in'). Required for FarField geometry when using formula or energyEfficiencyPairs."
         },
         "characterizationDistance": {
           "type": "string",
-          "description": "Optional: Distance from source to detector face for absolute efficiency (e.g., '25 cm'). Required for, and only used with, FarFieldAbsolute geometry. If a number without units, cm is assumed."
+          "description": "Optional: Distance from source to detector face for absolute efficiency, with units (e.g., '25 cm'). Required for, and only used with, FarFieldAbsolute geometry."
         },
         "geometryType": {
           "type": "string",
@@ -1421,7 +1421,7 @@ Further investigation of top returned candidates is required to make sure they m
         },
         "distance": {
           "type": "string",
-          "description": "Distance from the CENTER of the source (e.g. a sphere's center, not its surface) to the FACE of the detector (front of its endcap), with units (e.g., '100 cm', '3 ft', '1.5 m'); the detector response accounts for the crystal's setback behind the face. If numeric value provided, assumes cm. Required for non-fixed-geometry detectors."
+          "description": "Distance from the CENTER of the source (e.g. a sphere's center, not its surface) to the FACE of the detector (front of its endcap), with units (e.g., '100 cm', '3 ft', '1.5 m'); the detector response accounts for the crystal's setback behind the face. Required for non-fixed-geometry detectors."
         },
         "geometry": {
           "type": "string",

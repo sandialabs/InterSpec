@@ -1493,10 +1493,8 @@ protected:
     m_viewer->checkEnableViewImageMenuItem();
     
     passMessage( WString::tr("uid-image-embed-conf"), WarningWidget::WarningMsgInfo );
-          
-    wApp->doJavaScript( "document.querySelectorAll('.Wt-dialogcover').forEach(function(e){e.style.display='none';});" );
-      
-    m_close_parent_dialog();
+    
+    m_close_parent_dialog();  //Wt then also hides the dialog cover, or moves it to below another open dialog
   }//void embed_in_n42()
   
 public:
@@ -2931,13 +2929,14 @@ void SpecMeasManager::closeNonSpecFileDialog()
     return;
 
   const string dialog_id = m_nonSpecFileDialog->id();
-  // The dialog-hide and cover-hide JS are queued for the next client response.  Wt's own
+  // The dialog-hide JS is queued for the next client response.  Wt's own
   // teardown of the dialog (triggered by `accept()` below) may also run `Wt.remove(<id>)`
   // in the same response — and may emit it *before* this snippet — so guard the
   // getElementById result against null.
-  wApp->doJavaScript( "{var d=document.getElementById('" + dialog_id + "');"
-                      " if(d) d.style.display='none';"
-                      " document.querySelectorAll('.Wt-dialogcover').forEach(function(e){e.style.display='none';});}" );
+  // The dialog cover is left to Wt: `accept()` hides it, or moves it to below the dialog that is now the
+  // top one.  Wt doesnt know if we hide it here, so for a dialog opened in this same response the cover
+  // would stay hidden, and the dialogs below that one would look usable, while Wt ignores their clicks.
+  wApp->doJavaScript( "{var d=document.getElementById('" + dialog_id + "'); if(d) d.style.display='none';}" );
 
   // `accept()` synchronously fires `finished()`, whose handlers will (a) null out
   // `m_nonSpecFileDialog` (the lambda registered when the dialog was created) and
@@ -4569,6 +4568,12 @@ void SpecMeasManager::handleBatchDialogFinished()
 {
   m_batchDialog = nullptr;
 }//void handleBatchDialogFinished()
+
+
+bool SpecMeasManager::isBatchDialogShown() const
+{
+  return (m_batchDialog != nullptr);
+}//bool isBatchDialogShown() const
 #endif
 
 #if( USE_QR_CODES )

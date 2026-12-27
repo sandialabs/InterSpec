@@ -1099,3 +1099,69 @@ BOOST_AUTO_TEST_CASE( test_fram_physical_model )
   params["self_atten_shielding"] = "Uranium";
   BOOST_CHECK( run_rel_eff( fixture, params ).contains( "thrown" ) );
 }//test_fram_physical_model
+
+
+/** The thickness of a shielding needs a unit; true and false, and the values from a fixed list, may be written in any way that is clear. */
+BOOST_AUTO_TEST_CASE( test_units_and_spellings )
+{
+  RelActManualTestFixture fixture;
+  BOOST_REQUIRE( fixture.peaksAreSetup() );
+  const json drf = fixture.llmToolRegistry().executeTool( "load_detector_efficiency_function",
+                                                  {{"identifier", "ORTEC Detective-X_LANL_100cm (59%)"}}, fixture.m_interspec );
+  BOOST_REQUIRE_MESSAGE( drf.value( "success", false ), drf.dump() );
+
+  const json base = { {"sources", {"U235", "U238"}}, {"eqn_form", "FramPhysicalModel"}, {"eqn_order", 0} };
+  const auto with_iron = [&]( const json &fields ) -> json {
+    json params = base, iron = { {"material", "Iron"}, {"thickness", "1 mm"}, {"fit_areal_density", false} };
+    iron.update( fields );
+    params["external_shieldings"] = json::array( {iron} );
+    return run_rel_eff( fixture, params );
+  };
+  const auto same = []( const json &lhs, const json &rhs ) -> bool {
+    return lhs.value( "success", false ) && rhs.value( "success", false ) && (lhs["fit_quality"] == rhs["fit_quality"]) && (lhs["sources"] == rhs["sources"]);
+  };
+
+  // Lengths
+  const json one_mm = with_iron( json::object() );
+  BOOST_REQUIRE_MESSAGE( one_mm.value( "success", false ), one_mm.dump() );
+  BOOST_CHECK( with_iron( {{"thickness", "0.1 cm"}} ).value( "success", false ) );
+  for( const json &value : { json(1), json(0.1), json("1"), json(" 0.1 ") } )
+  {
+    const string error = with_iron( {{"thickness", value}} ).value( "thrown", string() );
+    BOOST_CHECK_MESSAGE( SpecUtils::icontains( error, "unit" ) && SpecUtils::contains( error, "thickness" ), value.dump() << " gives '" << error << "'" );
+  }
+  {
+    json params = base;
+    params["self_atten_shielding"] = {{"material", "Uranium"}, {"thickness", 1}, {"fit_areal_density", false}};
+    const string error = run_rel_eff( fixture, params ).value( "thrown", string() );
+    BOOST_CHECK_MESSAGE( SpecUtils::icontains( error, "unit" ) && SpecUtils::contains( error, "thickness" ), "'" << error << "'" );
+  }
+
+  // True and false
+  const json fitted = with_iron( {{"fit_areal_density", true}} );
+  BOOST_REQUIRE( fitted.value( "success", false ) && !same( fitted, one_mm ) );
+  for( const json &value : vector<json>{ "True", " yes ", "Y", "on", "enabled", "1", 1, "\"true\"" } )
+    BOOST_CHECK_MESSAGE( same( with_iron( {{"fit_areal_density", value}} ), fitted ), value.dump() );
+  for( const json &value : vector<json>{ "False", "no ", "n", "OFF", "disabled", "0", 0, "'false'" } )
+    BOOST_CHECK_MESSAGE( same( with_iron( {{"fit_areal_density", value}} ), one_mm ), value.dump() );
+  for( const json &value : vector<json>{ "maybe", 2, "2", 0.5 } )
+  {
+    const string error = with_iron( {{"fit_areal_density", value}} ).value( "thrown", string() );
+    BOOST_CHECK_MESSAGE( SpecUtils::contains( error, "fit_areal_density" ), value.dump() << " gives '" << error << "'" );
+  }
+
+  // Values from a list
+  const auto simple = [&]( const json &fields ) -> json {
+    json params = { {"sources", {"U235"}}, {"eqn_order", 1} };
+    params.update( fields );
+    return run_rel_eff( fixture, params );
+  };
+  const json lnx = simple( {{"eqn_form", "LnX"}} ), unweighted = simple( {{"additional_uncertainty", "Unweighted"}} );
+  BOOST_REQUIRE( lnx.value( "success", false ) && unweighted.value( "success", false ) );
+  for( const string value : { "lnx", " LNX " } )
+    BOOST_CHECK_MESSAGE( same( simple( {{"eqn_form", value}} ), lnx ), value );
+  for( const string value : { "unweighted", " UNWEIGHTED" } )
+    BOOST_CHECK_MESSAGE( same( simple( {{"additional_uncertainty", value}} ), unweighted ), value );
+  for( const json &fields : vector<json>{ {{"eqn_form", "Ln"}}, {{"eqn_form", "Fram"}}, {{"additional_uncertainty", "Percent"}}, {{"additional_uncertainty", "Stat"}} } )
+    BOOST_CHECK_MESSAGE( simple( fields ).contains( "thrown" ), "Not refused: " << fields.dump() );
+}//test_units_and_spellings

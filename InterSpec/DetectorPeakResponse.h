@@ -458,8 +458,11 @@ public:
   //  detector, so I could try to only accept this one file, but this isnt
   //  too important right now, since Efficiency.csv is also provided.
   //  Recomputes hash value.
+  //  If `notes` is not null, messages for the user about values of the
+  //  Detector.dat that could not be used are appended to it.
   void fromGadrasDefinition( std::istream &efficiencyCsvFile,
-                             std::istream &detDatFile );
+                             std::istream &detDatFile,
+                             std::vector<std::string> *notes = nullptr );
 
   /** Everything a GADRAS `Detector.dat` defines on its own: crystal diameter and
    setback, the FWHM curve, the valid energy range, and the GADRAS peak-shape
@@ -472,8 +475,10 @@ public:
    shape but no sensitivity, and callers must not hand it to a user as finished.
 
    Recomputes the hash value.
+
+   @param notes If not null, messages for the user about values of the file that could not be used are appended to it.
    */
-  void fromGadrasDatOnly( std::istream &detDatFile );
+  void fromGadrasDatOnly( std::istream &detDatFile, std::vector<std::string> *notes = nullptr );
 
   /** Convience function that calls #fromGadrasDefinition with the
       Efficiency.csv and Detector.dat files in the specified directory.
@@ -482,11 +487,14 @@ public:
              a `Detector.dat`, falls back to #fromGadrasDatOnly and returns a DRF
              that is NOT `isValid()` - see there.  The default keeps every
              existing caller's contract: both files or an exception.
+      @param notes If not null, messages for the user about values of the
+             Detector.dat that could not be used are appended to it.
 
       Throws exception on issue.
    */
   void fromGadrasDirectory( const std::string &dir,
-                            const bool allow_missing_efficiency_csv = false );
+                            const bool allow_missing_efficiency_csv = false,
+                            std::vector<std::string> *notes = nullptr );
   
   
   /** Sets the detectors as a kExpOfLogPowerSeries effiency detector, using the

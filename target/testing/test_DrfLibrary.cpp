@@ -63,6 +63,7 @@
 #include "InterSpec/CeeLoUtils.h"
 #include "InterSpec/InterSpecUser.h"
 #include "InterSpec/DataBaseUtils.h"
+#include "InterSpec/BatchActivity.h"
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/DetectorEfficiency.h"
 #include "InterSpec/DetectorPeakResponse.h"
@@ -1338,3 +1339,61 @@ BOOST_AUTO_TEST_CASE( location_settings_round_trip )
 
   std::filesystem::remove_all( dir );
 }//location_settings_round_trip
+
+
+/** What could not be read of a Detector.dat is said wherever a folder with a detector is loaded: in the Library, and by the batch tools. */
+BOOST_AUTO_TEST_CASE( GadrasFolderWithBadValue )
+{
+  set_dirs();
+  clearCache();
+
+  const string root = make_temp_dir( "bad_value" );
+  const string dir = SpecUtils::append_path( root, "Odd detector" );
+  std::filesystem::create_directories( dir );
+  for( const char * const file : { "Detector.dat", "Efficiency.csv" } )
+    std::filesystem::copy_file( SpecUtils::append_path( generic_dir("NaI 3x3"), file ), SpecUtils::append_path( dir, file ) );
+
+  ScanRequest request;
+  request.locations.push_back( folder_location( root, false ) );
+  const auto library_notes = [&request]() -> vector<string> {
+    const Snapshot found = scan( request );
+    BOOST_REQUIRE_EQUAL( found.unreadable.size(), 0 );
+    BOOST_REQUIRE_EQUAL( found.entries.size(), 1 );
+    BOOST_CHECK_EQUAL( found.entries.front().error, "" );
+    return found.entries.front().notes;
+  };//library_notes
+  const auto batch_notes = [&dir]() -> vector<string> {
+    vector<string> notes;
+    shared_ptr<DetectorPeakResponse> drf;
+    BOOST_REQUIRE_NO_THROW( drf = BatchActivity::init_drf_from_name( dir, "", &notes ) );
+    BOOST_REQUIRE( drf && drf->isValid() );
+    return notes;
+  };//batch_notes
+
+  BOOST_CHECK( library_notes().empty() );
+  BOOST_CHECK( batch_notes().empty() );
+
+  // Parameter 22, "clutter", is not used
+  {
+    const string path = SpecUtils::append_path( dir, "Detector.dat" );
+    string contents;
+    {
+      ifstream input( path.c_str(), ios::in | ios::binary );
+      contents.assign( istreambuf_iterator<char>(input), istreambuf_iterator<char>() );
+    }
+    const size_t pos = contents.find( "\n 22" );
+    BOOST_REQUIRE( pos != string::npos );
+    contents.replace( pos + 4, 13, "          NaN" );
+    ofstream output( path.c_str(), ios::out | ios::binary | ios::trunc );
+    output << contents;
+  }
+  clearCache();
+
+  for( const vector<string> &notes : { library_notes(), batch_notes() } )
+  {
+    BOOST_CHECK_EQUAL( notes.size(), 1 );
+    BOOST_CHECK_MESSAGE( !notes.empty() && SpecUtils::icontains( notes.front(), "clutter" ), "There is no note that names the field" );
+  }
+
+  std::filesystem::remove_all( root );
+}//BOOST_AUTO_TEST_CASE( GadrasFolderWithBadValue )

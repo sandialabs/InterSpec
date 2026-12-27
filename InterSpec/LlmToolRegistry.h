@@ -167,14 +167,28 @@ std::optional<double> plain_number( const std::string &str );
  */
 std::optional<double> number_from_text( const std::string &text );
 
-/** Parse a distance/length string with units (e.g., "100 cm", "3 ft", "1.5 m").
- Returns value in PhysicalUnits (mm base unit).
- If input is numeric without units, assumes cm.  Throws if negative.
+/** Returns the value, in PhysicalUnits, of a distance, thickness, or other length, that is text with units (e.g., "100 cm", "3 ft").
+ Zero is the same in all units, so needs none.  Throws, with `name` being what it is the value of, if it is a number without units, which
+ could be in cm as well as in mm, or if it is anything else, or negative.
  */
-double parse_distance_string( const std::string &distance_str );
+double parse_length( const nlohmann::json &value, const std::string &name );
 
-/** Returns a length field, that is a string with units, or a number of cm; empty if not given. */
+/** Returns a length field, see #parse_length; empty if not given. */
 std::optional<double> get_length( const nlohmann::json &parent, const std::string &name );
+
+/** Returns a value that is true or false, which some LLMs give as text, or as 1 or 0, see #LlmConfig::boolFromText.
+ Throws, with `name` being what it is the value of, if it is anything else.
+ */
+bool parse_boolean( const nlohmann::json &value, const std::string &name );
+
+/** Returns a field that is true or false, see #parse_boolean, or `default_value` if it is not given. */
+bool get_bool( const nlohmann::json &parent, const std::string &name, const bool default_value );
+
+/** Changes text in `value` that can only mean one of the values its schema lists (as "enum", or as "const" in a "oneOf") to that value, as
+ LLMs may give it in another case, with spaces around it, or with "_", "-", and spaces in place of each other.  Anything else is left as it
+ is, as a tool may know more values than the ones listed, and has its own error for those it does not.
+ */
+void use_listed_values( nlohmann::json &value, const nlohmann::json &schema );
 
 
 /** `val` rounded to `n` significant figures, as a double that serializes to JSON without spurious

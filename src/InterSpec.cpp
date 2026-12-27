@@ -5908,6 +5908,12 @@ void InterSpec::showWelcomeDialogWorker( const bool force )
   if( m_useInfoWindow )
     return;
   
+#if( USE_BATCH_GUI_TOOLS )
+  // InterSpec may have been started with files for the batch tool, which wouldnt react while another modal window is open
+  if( !force && m_fileManager && m_fileManager->isBatchDialogShown() )
+    return;
+#endif
+  
   std::function<void(bool)> dontShowAgainCallback;
   if( !force )
   {

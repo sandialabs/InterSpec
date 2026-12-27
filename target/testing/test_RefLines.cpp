@@ -43,6 +43,7 @@
 #include <cstdlib>
 #include <functional>
 #include <fstream>
+#include <iomanip>
 #include <sstream>
 #include <filesystem>
 
@@ -1393,6 +1394,250 @@ BOOST_AUTO_TEST_CASE( testPlutoniumMixtures )
     }
   }//for( loop over mixtures )
 }//BOOST_AUTO_TEST_CASE( testPlutoniumMixtures )
+
+
+/** Writes a reference-line file with the given <NucMixture> elements, reads it back, and returns what was wrong with it. */
+vector<string> load_mixtures( const string &mixture_xml, std::map<string,ReferenceLinePredef::NucMix> &mixes )
+{
+  const string filename = SpecUtils::temp_file_name( "test_RefLines_mixtures", SpecUtils::temp_dir() );
+  {
+    ofstream file( filename.c_str(), ios::binary );
+    file << "<RefLineDefinitions>" << mixture_xml << "</RefLineDefinitions>";
+  }
+  std::map<string,ReferenceLinePredef::CustomSrcLines> lines;
+  const vector<string> problems = ReferenceLinePredef::load_ref_line_file( filename, mixes, lines, nullptr );
+  SpecUtils::remove_file( filename );
+  return problems;
+}//load_mixtures(...)
+
+
+/** The activity of the second nuclide of a mixture, relative to the one of the first. */
+double activity_ratio( const std::map<string,ReferenceLinePredef::NucMix> &mixes, const string &name )
+{
+  const auto pos = mixes.find( name );
+  BOOST_REQUIRE_MESSAGE( pos != end(mixes), "The mixture '" << name << "' was not used" );
+  BOOST_REQUIRE_GE( pos->second.m_components.size(), 2 );
+  return pos->second.m_components[1].m_rel_act / pos->second.m_components[0].m_rel_act;
+}
+
+
+// The nuclides of a mixture can be given by mass, with "mass-frac" in place of "act-frac"
+BOOST_AUTO_TEST_CASE( testMixtureMassFractions )
+{
+  SetDataDirs::set_data_dir();
+
+  const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
+  BOOST_REQUIRE( db );
+  const SandiaDecay::Nuclide * const pu239 = db->nuclide( "Pu239" ), * const pu241 = db->nuclide( "Pu241" );
+  BOOST_REQUIRE( pu239 && pu241 );
+  const double expected = (0.2*pu241->activityPerGram()) / (93.78*pu239->activityPerGram());
+  BOOST_CHECK_CLOSE( expected, 3.568, 0.5 );  //73.849/20.696, see the comment at "Pu low burnup"
+  const double ten_years = PhysicalUnits::stringToTimeDuration( "10 y" );
+
+  std::map<string,ReferenceLinePredef::NucMix> mixes;
+  const vector<string> problems = load_mixtures(
+      "<NucMixture name=\"Percent\" default-age=\"20y\" reference-age=\"0y\">"
+        "<Nuc name=\"Pu239\" mass-frac=\"93.78\" color=\"#ffa600\"/><Nuc name=\"Pu241\" mass-frac=\"0.2\" age-offset=\"1y\"/></NucMixture>"
+      "<NucMixture name=\"Sum is not one\" reference-age=\"0y\">"
+        "<Nuc name=\"Pu239\" mass-frac=\"6.5646E2\"/><Nuc name=\"Pu241\" mass-frac=\"1.4\"/></NucMixture>"
+      "<NucMixture name=\"No reference age\" default-age=\"20y\">"
+        "<Nuc name=\"Pu239\" mass-frac=\"0.9378\"/><Nuc name=\"Pu241\" mass-frac=\"0.002\"/></NucMixture>"
+      "<NucMixture name=\"Measured at ten years\" reference-age=\"10 y\">"
+        "<Nuc name=\"Pu239\" mass-frac=\"93.78\"/><Nuc name=\"Pu241\" mass-frac=\"0.2\"/></NucMixture>"
+      "<NucMixture name=\"Some of none\" reference-age=\"0y\">"
+        "<Nuc name=\"Pu239\" mass-frac=\"93.78\"/><Nuc name=\"Pu241\" mass-frac=\"0.2\"/><Nuc name=\"Pu242\" mass-frac=\"0\"/></NucMixture>"
+      "<NucMixture name=\"With a stable one\" reference-age=\"0y\">"
+        "<Nuc name=\"Pu239\" mass-frac=\"9.378\"/><Nuc name=\"Pu241\" mass-frac=\"0.02\"/><Nuc name=\"Al27\" mass-frac=\"90\"/></NucMixture>",
+      mixes );
+  for( const string &problem : problems )
+    BOOST_ERROR( problem );
+
+  BOOST_CHECK_CLOSE( activity_ratio( mixes, "percent" ), expected, 1.0E-6 );
+  BOOST_CHECK_CLOSE( activity_ratio( mixes, "sumisnotone" ), expected, 1.0E-6 );
+  BOOST_CHECK_CLOSE( activity_ratio( mixes, "noreferenceage" ), expected, 1.0E-6 );
+  BOOST_CHECK_CLOSE( activity_ratio( mixes, "someofnone" ), expected, 1.0E-6 );
+  BOOST_CHECK_CLOSE( activity_ratio( mixes, "withastableone" ), expected, 1.0E-6 );
+
+  // The masses are those at the reference age, while the activities kept are those at an age of zero
+  BOOST_CHECK_CLOSE( activity_ratio( mixes, "measuredattenyears" ),
+                     expected * exp( ten_years * (pu241->decayConstant() - pu239->decayConstant()) ), 1.0E-6 );
+
+  // Everything else is as for "act-frac"
+  const ReferenceLinePredef::NucMix &mix = mixes["percent"];
+  BOOST_CHECK_EQUAL( mix.m_name, "Percent" );
+  BOOST_CHECK_EQUAL( mix.m_default_age_str, "20y" );
+  BOOST_CHECK( !mix.m_fixed_act_fractions );
+  BOOST_CHECK( !mix.m_components[0].m_color.isDefault() );
+  BOOST_CHECK_CLOSE( mix.m_components[1].m_age_offset, PhysicalUnits::stringToTimeDuration( "1y" ), 1.0E-6 );
+  BOOST_CHECK_CLOSE( mix.m_components[0].m_rel_act + mix.m_components[1].m_rel_act, 1.0, 1.0E-6 );
+  BOOST_CHECK( mixes["noreferenceage"].m_fixed_act_fractions );
+}//BOOST_AUTO_TEST_CASE( testMixtureMassFractions )
+
+
+// Activities and masses can not be mixed; such a mixture is left out, and the message says what is wrong, and with which one
+BOOST_AUTO_TEST_CASE( testMixtureActAndMassFractions )
+{
+  SetDataDirs::set_data_dir();
+
+  const pair<string,string> wrong[] = {
+    { "Different ones",   "<Nuc name=\"Pu239\" act-frac=\"0.9\"/><Nuc name=\"Pu241\" mass-frac=\"0.1\"/>" },
+    { "Mass comes first", "<Nuc name=\"Pu239\" mass-frac=\"0.9\"/><Nuc name=\"Pu241\" act-frac=\"0.1\"/>" },
+    { "Both for one",     "<Nuc name=\"Pu239\" act-frac=\"0.9\" mass-frac=\"0.9\"/><Nuc name=\"Pu241\" act-frac=\"0.1\"/>" }
+  };
+  for( const pair<string,string> &mixture : wrong )
+  {
+    std::map<string,ReferenceLinePredef::NucMix> mixes;
+    const vector<string> problems = load_mixtures( "<NucMixture name=\"" + mixture.first + "\">" + mixture.second + "</NucMixture>"
+          "<NucMixture name=\"After\"><Nuc name=\"Cs137\" act-frac=\"1\"/></NucMixture>", mixes );
+    BOOST_CHECK_MESSAGE( (mixes.size() == 1) && mixes.count("after"), "'" << mixture.first << "' was used, or the one after it not" );
+    BOOST_REQUIRE_EQUAL( problems.size(), 1 );
+    BOOST_CHECK_MESSAGE( SpecUtils::contains( problems[0], mixture.first.c_str() ), problems[0] );
+    BOOST_CHECK_MESSAGE( SpecUtils::contains( problems[0], "act-frac" ) && SpecUtils::contains( problems[0], "mass-frac" ), problems[0] );
+  }
+}//BOOST_AUTO_TEST_CASE( testMixtureActAndMassFractions )
+
+
+// Mistakes that a mixture is refused for, whichever way its nuclides are given
+BOOST_AUTO_TEST_CASE( testMixtureInvalidFractions )
+{
+  SetDataDirs::set_data_dir();
+
+  for( const string attribute : { "act-frac", "mass-frac" } )
+  {
+    for( const string value : { "-0.1", "abc", "", "0" } )
+    {
+      std::map<string,ReferenceLinePredef::NucMix> mixes;
+      const vector<string> problems = load_mixtures( "<NucMixture name=\"Wrong value\"><Nuc name=\"Pu239\" "
+            + attribute + "=\"" + value + "\"/></NucMixture>", mixes );
+      BOOST_CHECK_MESSAGE( mixes.empty(), attribute << "=\"" << value << "\" was used" );
+      BOOST_REQUIRE_EQUAL( problems.size(), 1 );
+      BOOST_CHECK_MESSAGE( SpecUtils::contains( problems[0], "Wrong value" ), problems[0] );
+    }
+  }//for( loop over attributes )
+
+  std::map<string,ReferenceLinePredef::NucMix> mixes;
+  BOOST_CHECK_EQUAL( load_mixtures( "<NucMixture name=\"Neither\"><Nuc name=\"Pu239\"/></NucMixture>", mixes ).size(), 1 );
+  BOOST_CHECK( mixes.empty() );
+}//BOOST_AUTO_TEST_CASE( testMixtureInvalidFractions )
+
+
+// Activities stay as they are given, also at a reference age, and for the uranium mixtures of "data/add_ref_line.xml"
+BOOST_AUTO_TEST_CASE( testMixtureActivityFractions )
+{
+  SetDataDirs::set_data_dir();
+
+  std::map<string,ReferenceLinePredef::NucMix> mixes;
+  const vector<string> problems = load_mixtures(
+      "<NucMixture name=\"Now\" reference-age=\"0y\"><Nuc name=\"Eu152\" act-frac=\"9\"/><Nuc name=\"Eu154\" act-frac=\"1\"/></NucMixture>"
+      "<NucMixture name=\"Later\" reference-age=\"5y\"><Nuc name=\"Eu152\" act-frac=\"9\"/><Nuc name=\"Eu154\" act-frac=\"1\"/></NucMixture>",
+      mixes );
+  BOOST_CHECK( problems.empty() );
+  BOOST_CHECK_CLOSE( activity_ratio( mixes, "now" ), 1.0/9.0, 1.0E-6 );
+  const vector<ReferenceLinePredef::NucMixComp> &comps = mixes["now"].m_components;
+  const double decayed = exp( PhysicalUnits::stringToTimeDuration("5y")
+                              * (comps[1].m_nuclide->decayConstant() - comps[0].m_nuclide->decayConstant()) );
+  BOOST_CHECK_CLOSE( activity_ratio( mixes, "later" ), decayed/9.0, 1.0E-6 );
+
+  mixes.clear();
+  std::map<string,ReferenceLinePredef::CustomSrcLines> lines;
+  const string filename = SpecUtils::append_path( SetDataDirs::sm_static_data_dir, "add_ref_line.xml" );
+  BOOST_CHECK( ReferenceLinePredef::load_ref_line_file( filename, mixes, lines, nullptr ).empty() );
+  BOOST_CHECK_EQUAL( mixes.size(), 7 );
+  BOOST_CHECK_EQUAL( lines.size(), 3 );
+  BOOST_CHECK_CLOSE( activity_ratio( mixes, "udepleted" ), 1.080/84.039, 1.0E-6 );  //U235 to U238
+  BOOST_CHECK_CLOSE( activity_ratio( mixes, "unatural" ), 2.223/48.260, 1.0E-6 );
+  BOOST_CHECK_CLOSE( activity_ratio( mixes, "u3%enriched" ), 3.153/15.858, 1.0E-6 );
+  BOOST_CHECK_CLOSE( activity_ratio( mixes, "u93.3%enriched" ), 3.592/0.035, 1.0E-6 );
+}//BOOST_AUTO_TEST_CASE( testMixtureActivityFractions )
+
+
+// The plutonium mixtures in "data/add_ref_line.xml" have the weight percents of the table they are from, as "mass-frac"
+BOOST_AUTO_TEST_CASE( testPlutoniumMixturesGivenByMass )
+{
+  SetDataDirs::set_data_dir();
+
+  std::vector<char> data;
+  SpecUtils::load_file_data( SpecUtils::append_path( SetDataDirs::sm_static_data_dir, "add_ref_line.xml" ).c_str(), data );
+  rapidxml::xml_document<char> doc;
+  doc.parse<rapidxml::parse_trim_whitespace>( &data.front() );
+  const rapidxml::xml_node<char> * const base = doc.first_node( "RefLineDefinitions" );
+  BOOST_REQUIRE( base );
+
+  const std::map<string,vector<double>> weight_percents{  //Pu238 through Pu242
+    { "Pu low burnup",  { 0.01, 93.78, 6.0, 0.2, 0.02 } },
+    { "Pu high burnup", { 1.5, 58.1, 24.1, 11.4, 4.9 } },
+    { "Pu heat source", { 83.89, 13.8, 1.9, 0.32, 0.09 } }
+  };
+  size_t num_found = 0;
+  for( const rapidxml::xml_node<char> *mix = base->first_node("NucMixture"); mix; mix = mix->next_sibling("NucMixture") )
+  {
+    const rapidxml::xml_attribute<char> * const name = mix->first_attribute( "name" );
+    const auto pos = weight_percents.find( name ? string(name->value(), name->value_size()) : string() );
+    if( pos == end(weight_percents) )
+      continue;
+    num_found += 1;
+
+    BOOST_TEST_CONTEXT( pos->first )
+    {
+      vector<double> given;
+      for( const rapidxml::xml_node<char> *nuc = mix->first_node("Nuc"); nuc; nuc = nuc->next_sibling("Nuc") )
+      {
+        const rapidxml::xml_attribute<char> * const mass_frac = nuc->first_attribute( "mass-frac" );
+        BOOST_CHECK( !nuc->first_attribute( "act-frac" ) );
+        given.push_back( mass_frac ? std::stod( string(mass_frac->value(), mass_frac->value_size()) ) : -1.0 );
+      }
+      BOOST_CHECK_EQUAL_COLLECTIONS( begin(given), end(given), begin(pos->second), end(pos->second) );
+    }//BOOST_TEST_CONTEXT
+  }//for( loop over mixtures )
+  BOOST_CHECK_EQUAL( num_found, weight_percents.size() );
+}//BOOST_AUTO_TEST_CASE( testPlutoniumMixturesGivenByMass )
+
+
+// The lines shown for the plutonium mixtures, relative to the 413.7 keV line of Pu239; these must not depend on how the
+//  mixture is written in "data/add_ref_line.xml".
+BOOST_AUTO_TEST_CASE( testPlutoniumMixtureLines )
+{
+  SetDataDirs::set_data_dir();
+
+  const auto intensities = []( const string &name, const string &age ) -> vector<double> {
+    RefLineInput input;
+    input.m_input_txt = name;
+    input.m_age = age;
+    input.m_showGammas = true;
+    const std::shared_ptr<ReferenceLineInfo> ref_lines = ReferenceLineInfo::generateRefLineInfo( input );
+    BOOST_REQUIRE( ref_lines && (ref_lines->m_validity == ReferenceLineInfo::InputValidity::Valid) );
+    vector<double> answer;
+    for( const pair<const char *,double> &line : { pair<const char *,double>{"Pu239",413.71}, {"Pu238",152.72},
+                                                   {"Pu240",160.31}, {"Pu241",208.0}, {"Pu241",59.54}, {"Pu242",44.9} } )
+    {
+      double intensity = 0.0;
+      for( const ReferenceLineInfo::RefLine &l : ref_lines->m_ref_lines )
+      {
+        if( l.m_parent_nuclide && (l.m_parent_nuclide->symbol == line.first) && (fabs(l.m_energy - line.second) < 0.1)
+           && (l.m_particle_type == ReferenceLineInfo::RefLine::Particle::Gamma) )
+          intensity += l.m_decay_intensity;
+      }
+      answer.push_back( answer.empty() ? intensity : intensity/answer.front() );
+    }
+    return answer;
+  };//intensities lambda
+
+  const std::tuple<const char *,const char *,vector<double>> expected[] = {
+    { "Pu low burnup",  "20y", { 0.0159367, 0.0641027, 0.518887, 1761.20, 3.32707E-4 } },
+    { "Pu high burnup", "20y", { 3.85865, 0.415605, 47.7404, 162040., 0.131576 } },
+    { "Pu heat source", "20y", { 908.524, 0.137944, 5.64184, 19149.5, 0.0101743 } },
+    { "Pu low burnup",  "0y",  { 0.0186551, 0.0642014, 0.0, 0.0, 3.32528E-4 } }
+  };
+  for( const auto &[name, age, ratios] : expected )
+  {
+    const vector<double> found = intensities( name, age );
+    BOOST_REQUIRE_EQUAL( found.size(), ratios.size() + 1 );
+    BOOST_CHECK_GT( found[0], 0.0 );
+    for( size_t i = 0; i < ratios.size(); ++i )
+      BOOST_CHECK_MESSAGE( fabs( found[i+1] - ratios[i] ) <= 2.0E-4*ratios[i],
+                           name << " at " << age << ", line " << i << ": " << std::setprecision(7) << found[i+1] << ", and not " << ratios[i] );
+  }
+}//BOOST_AUTO_TEST_CASE( testPlutoniumMixtureLines )
 
 
 /** All types of sources in a "dynamic_ref_lines.xml" are among the kinetic reference lines, as they are in that file, and

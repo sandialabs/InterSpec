@@ -549,7 +549,7 @@ namespace
         case EntryKind::GadrasFolder:
         {
           auto drf = make_shared<DetectorPeakResponse>( SpecUtils::filename( item.path ), "" );
-          drf->fromGadrasDirectory( item.path, true /* allow a missing Efficiency.csv */ );
+          drf->fromGadrasDirectory( item.path, true /* allow a missing Efficiency.csv */, &notes );
 
           // Matches what choosing a detector automatically for a spectrum has always recorded.
           if( drf->isValid() )

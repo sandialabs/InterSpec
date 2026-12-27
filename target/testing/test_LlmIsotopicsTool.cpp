@@ -799,7 +799,7 @@ BOOST_AUTO_TEST_CASE( test_executeModifyIsotopicsNuclides_AgeBoundsAndSameElemen
     { R"([{"name":"U234"},{"name":"U238","age_max":"5 dayz"}])", "age_max" },  //bad unit
     { R"([{"name":"U238","age":"2"}])", "age" },                               //no units
     { R"([{"name":"U238","age_min":2}])", "age_min" },                         //not a string
-    { R"([{"name":"U238","fit_age":"false"}])", "fit_age" },                   //not a bool
+    { R"([{"name":"U238","fit_age":"maybe"}])", "fit_age" },                   //not a bool
     { R"([{"name":"U238","age":"-2 days"}])", "age" }                          //negative
   };
   for( const pair<string,string> &bad : bad_inputs )
@@ -2803,3 +2803,109 @@ BOOST_AUTO_TEST_CASE( test_getMaterials_IncludesPresetMaterials )
 
   BOOST_CHECK( num_checked > 0 );
 }
+
+
+// The thickness of a shielding needs a unit; true and false, and the values from a fixed list, may be written in any way that is clear.
+BOOST_AUTO_TEST_CASE( test_isotopicsUnitsAndSpellings )
+{
+  InterSpecTestFixture fixture;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+  BOOST_REQUIRE_NO_THROW( registry.executeTool( "reset_isotopics_config", json::object(), fixture.m_interspec ) );
+  BOOST_REQUIRE_NO_THROW( registry.executeTool( "modify_isotopics_nuclides",
+                      json::parse( R"({"action":"add","nuclides":[{"name":"U235","age":"20 years"},{"name":"U238","age":"20 years"}]})" ), fixture.m_interspec ) );
+  BOOST_REQUIRE_NO_THROW( registry.executeTool( "modify_isotopics_curve_settings", {{"rel_eff_eqn_type", "FramPhysicalModel"}}, fixture.m_interspec ) );
+
+  // The error of a call; empty if it worked
+  const auto refusal = [&]( const string &tool, const json &params ) -> string {
+    string error;
+    try
+    {
+      registry.executeTool( tool, params, fixture.m_interspec );
+    }catch( std::exception &e )
+    {
+      error = e.what();
+    }
+    BOOST_TEST_MESSAGE( tool << " " << params.dump() << " -> " << (error.empty() ? string("taken") : error) );
+    return error;
+  };//refusal
+  const auto config = [&]() -> json {
+    return registry.executeTool( "get_isotopics_config", json::object(), fixture.m_interspec );
+  };
+
+  // The thickness
+  for( const string field : { "external_attenuation", "self_attenuation" } )
+  {
+    json layer = {{"material", "Uranium"}, {"thickness", "2 mm"}};
+    BOOST_CHECK_EQUAL( refusal( "modify_isotopics_curve_settings", {{field, layer}} ), "" );
+    const json before = config();
+    for( const json &value : { json(2), json(0.5), json("2"), json(" 0.5 ") } )
+    {
+      layer["thickness"] = value;
+      const string error = refusal( "modify_isotopics_curve_settings", {{field, layer}} );
+      BOOST_CHECK_MESSAGE( SpecUtils::icontains( error, "unit" ) && SpecUtils::contains( error, "thickness" ), value.dump() << " gives '" << error << "'" );
+    }
+    BOOST_CHECK( config() == before );
+    BOOST_CHECK_EQUAL( refusal( "modify_isotopics_curve_settings", {{field, {{"material", "Uranium"}, {"areal_density", 3.8}}}} ), "" );
+  }
+
+  // True and false
+  const vector<json> yes_values = { "True", " yes ", "Y", "on", "enabled", "1", 1, "\"true\"" };
+  const vector<json> no_values = { "False", "no ", "n", "OFF", "disabled", "0", 0, "'false'" };
+  const auto check_boolean = [&]( const string &tool, const json &params, const string &pointer ){
+    const auto with = [&]( const json &value ) -> json {
+      json answer = params;
+      answer[json::json_pointer( pointer )] = value;
+      return answer;
+    };
+    BOOST_TEST_CONTEXT( tool << " " << pointer )
+    {
+      for( const bool wanted : { true, false } )
+      {
+        BOOST_CHECK_EQUAL( refusal( tool, with( wanted ) ), "" );
+        const json expected = config();
+        for( const json &value : (wanted ? yes_values : no_values) )
+        {
+          BOOST_CHECK_EQUAL( refusal( tool, with( !wanted ) ), "" );
+          BOOST_CHECK_EQUAL( refusal( tool, with( value ) ), "" );
+          BOOST_CHECK_MESSAGE( config() == expected, value.dump() << " is not " << wanted );
+        }
+      }
+      for( const json &value : vector<json>{ "maybe", 2, "2", 0.5 } )
+        BOOST_CHECK( SpecUtils::contains( refusal( tool, with( value ) ), pointer.c_str() + pointer.rfind( '/' ) + 1 ) );
+    }
+  };//check_boolean
+
+  const json iron = {{"material", "Iron"}, {"thickness", "2 mm"}};
+  check_boolean( "modify_isotopics_curve_settings", json::object(), "/nucs_of_el_same_age" );
+  check_boolean( "modify_isotopics_curve_settings", json::object(), "/use_hoerl" );
+  check_boolean( "modify_isotopics_curve_settings", {{"external_attenuation", json::array( {iron} )}}, "/external_attenuation/0/fit_areal_density" );
+  check_boolean( "modify_isotopics_options", json::object(), "/show_ref_lines" );
+  check_boolean( "modify_isotopics_options", json::object(), "/background_subtract" );
+  const json u235 = {{"name", "U235"}};
+  check_boolean( "modify_isotopics_nuclides", {{"action", "update"}, {"nuclides", json::array( {u235} )}}, "/nuclides/0/fit_age" );
+
+  // Values from a list
+  const auto check_listed = [&]( const string &tool, const string &field, const string &other, const string &value,
+                                 const vector<string> &same, const vector<string> &refused ){
+    BOOST_TEST_CONTEXT( tool << " " << field )
+    {
+      BOOST_CHECK_EQUAL( refusal( tool, {{field, value}} ), "" );
+      const json expected = config();
+      for( const string &given : same )
+      {
+        BOOST_CHECK_EQUAL( refusal( tool, {{field, other}} ), "" );
+        BOOST_CHECK_EQUAL( refusal( tool, {{field, given}} ), "" );
+        BOOST_CHECK_MESSAGE( config() == expected, "'" << given << "' is not '" << value << "'" );
+      }
+      for( const string &given : refused )
+        BOOST_CHECK_MESSAGE( !refusal( tool, {{field, given}} ).empty(), "'" << given << "' is taken" );
+    }
+  };//check_listed
+  check_listed( "modify_isotopics_options", "energy_cal_type", "NoFit", "LinearFit", { "linearfit", " LINEARFIT " }, { "Linear", "fit" } );
+  check_listed( "modify_isotopics_options", "fwhm_form", "Gadras", "Berstein_3", { "berstein_3", "Berstein 3", "BERSTEIN-3" }, { "Berstein", "Berstein_33" } );
+  check_listed( "modify_isotopics_options", "skew_type", "NoSkew", "GaussExp", { "gaussexp", " GaussExp " }, { "Gauss" } );
+  check_listed( "modify_isotopics_curve_settings", "rel_eff_eqn_type", "LnX", "LnY", { "lny", " LNY " }, { "Ln" } );
+  for( const string action : { "Update", " UPDATE " } )
+    BOOST_CHECK_EQUAL( refusal( "modify_isotopics_nuclides", {{"action", action}, {"nuclides", json::array( {u235} )}} ), "" );
+  BOOST_CHECK( !refusal( "modify_isotopics_nuclides", {{"action", "up"}, {"nuclides", json::array( {u235} )}} ).empty() );
+}//test_isotopicsUnitsAndSpellings

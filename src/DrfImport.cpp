@@ -26,6 +26,7 @@
 #include <string>
 #include <vector>
 #include <memory>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -127,7 +128,14 @@ namespace
 
       int idx = 0;
       double value = 0.0, flag = 0.0;
-      const bool parsed = (sscanf( line.c_str(), "%d %lf %lf", &idx, &value, &flag ) == 3);
+      bool parsed = (sscanf( line.c_str(), "%d %lf %lf", &idx, &value, &flag ) == 3);
+      if( !parsed )
+      {
+        // The value can also be text, like "none", or '*' (right after the index) if it was too large to be written
+        char text[32] = { '\0' };
+        parsed = (sscanf( line.c_str(), "%d%31s %lf", &idx, text, &flag ) == 3)
+                 && ((text[0] == '*') || isalpha( static_cast<unsigned char>(text[0]) ));
+      }
 
       if( !parsed || ((run == 0) ? ((idx != 0) && (idx != 1)) : (idx != expect)) )
         break;   //the table has to start the file, not appear somewhere in it
@@ -283,12 +291,18 @@ namespace
 
       case FileKind::GadrasDetectorDat:
       {
-        if( !GadrasDetectorDat::isCandidateDetectorDat( strm ) )
-          throw runtime_error( "Not a GADRAS Detector.dat file." );
+        const GadrasDetectorDat dat = GadrasDetectorDat::fromStream( strm );  //the exception says which value is not usable
+        out.notes = dat.m_warnings;
 
         strm.clear();
         strm.seekg( 0, ios::beg );
-        const GadrasDetectorDat dat = GadrasDetectorDat::fromStream( strm );
+        if( !GadrasDetectorDat::isCandidateDetectorDat( strm ) )
+        {
+          string msg = "Not a GADRAS Detector.dat file.";
+          for( const string &warning : dat.m_warnings )  //such as for the FWHM
+            msg += "  " + warning;
+          throw runtime_error( msg );
+        }
 
         // Everything the file defines except an efficiency; applyGadrasDat attaches the geometry,
         //  but swallows why one could not be built, so ask for that here.

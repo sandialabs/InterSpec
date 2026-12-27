@@ -28,6 +28,7 @@
 #include <memory>
 #include <string>
 #include <stdio.h>
+#include <algorithm>
 
 #if( !(defined(WIN32) || defined(UNDER_CE) || defined(_WIN32) || defined(WIN64)) )
 #include <pwd.h>
@@ -72,8 +73,10 @@
 #include "InterSpec/InterSpecUser.h"
 #include "InterSpec/DataBaseUtils.h"
 #include "InterSpec/WarningWidget.h"
+#include "InterSpec/SpecMeasManager.h"
 #include "InterSpec/UndoRedoManager.h"
 #include "InterSpec/UserPreferences.h"
+#include "InterSpec/FileDragUploadResource.h"
 
 #if( BUILD_AS_ELECTRON_APP )
 #include "target/electron/ElectronUtils.h"
@@ -204,13 +207,8 @@ InterSpecApp::InterSpecApp( const WEnvironment &env )
 
 #if( !BUILD_FOR_WEB_DEPLOYMENT )
   // Open what the user asked us to while we were starting.
-  for( const string &to_open : InterSpecServer::session_started( m_externalToken ) )
-  {
-    if( !SpecUtils::istarts_with( to_open, "interspec:" ) && !SpecUtils::istarts_with( to_open, "raddata:" ) )
-      userOpenFromFileSystem( to_open );
-    else if( m_viewer )
-      handleAppUrl( to_open );
-  }
+  for( const vector<string> &files_and_urls : InterSpecServer::session_started( m_externalToken ) )
+    userOpenAllAtOnce( files_and_urls );
 #endif
 
   Wt::log("debug") << "Done in InterSpecApp constructor.";
@@ -1419,6 +1417,67 @@ bool InterSpecApp::userOpenFromFileSystem( const std::string &path )
     return false;
   return m_viewer->userOpenFileFromFilesystem( path );
 }//bool userOpenFromFileSystem(...)
+
+
+std::vector<std::string> InterSpecApp::filesForBatchTool( const std::vector<std::string> &files_and_urls )
+{
+  vector<string> spectra;
+  
+#if( USE_BATCH_GUI_TOOLS )
+  // Names of other files InterSpec opens, or gets asked to, that `SpecUtils::likely_not_spec_file(...)` doesnt know
+  const char * const other_endings[] = {
+    ".ispkg", ".json", ".calp", ".act.shield.xml", "_releff.xml",
+    "drf.xml", "drfinfo.csv", "efficiency.csv", ".tsv", ".ecc", ".gis", ".par", ".outx", ".savx", ".detx",
+    ".svg", ".heic", ".7z", ".rar", ".tar"
+  };
+  
+  for( const string &path : files_and_urls )
+  {
+    // ".lis" is taken to not be a spectrum file, but we do open ORTEC list mode files
+    bool is_other = !SpecUtils::is_file( path )
+                    || (SpecUtils::likely_not_spec_file( path ) && !SpecUtils::iends_with( path, ".lis" ));
+    for( const char * const ending : other_endings )
+      is_other = (is_other || SpecUtils::iends_with( path, ending ));
+    
+    if( !is_other )
+      spectra.push_back( path );
+  }//for( const string &path : files_and_urls )
+  
+  if( spectra.size() < 4 )
+    spectra.clear();
+#endif //USE_BATCH_GUI_TOOLS
+  
+  return spectra;
+}//std::vector<std::string> filesForBatchTool(...)
+
+
+int InterSpecApp::userOpenAllAtOnce( const std::vector<std::string> &files_and_urls )
+{
+  if( !m_viewer )
+    return 0;
+  
+  const vector<string> batch_files = filesForBatchTool( files_and_urls );
+  int num_opened = static_cast<int>( batch_files.size() );
+  
+  for( const string &to_open : files_and_urls )
+  {
+    if( std::find( begin(batch_files), end(batch_files), to_open ) != end(batch_files) )
+      continue;
+    
+    const bool is_url = (SpecUtils::istarts_with( to_open, "interspec:" ) || SpecUtils::istarts_with( to_open, "raddata:" ));
+    if( is_url ? handleAppUrl( to_open ) : userOpenFromFileSystem( to_open ) )
+      num_opened += 1;
+    else
+      cerr << "InterSpec failed to open " << (is_url ? "app-url" : "file") << ": '" << to_open << "'" << endl;
+  }//for( const string &to_open : files_and_urls )
+  
+#if( USE_BATCH_GUI_TOOLS )
+  // Last, as the others may open modal windows (e.g., to select a file from a ZIP), and only the one opened last reacts
+  m_viewer->fileManager()->batchDragNDrop()->addLocalFiles( batch_files );
+#endif
+  
+  return num_opened;
+}//int userOpenAllAtOnce(...)
 
 
 void InterSpecApp::saveStateOfSession( const std::string &externalToken )

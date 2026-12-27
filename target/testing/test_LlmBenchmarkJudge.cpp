@@ -122,6 +122,7 @@ BOOST_AUTO_TEST_CASE( LenientCorrectAndReason )
 {
   struct Example{ string correct; int score; bool expected; };
   const vector<Example> examples{ {"true", 2, true}, {"\"true\"", 2, true}, {"\"True\"", 2, true}, {"false", 4, false}, {"\"false\"", 4, false},
+                                  {"\" Yes\"", 2, true}, {"1", 2, true}, {"\"No\"", 4, false}, {"0", 4, false}, {"\"mostly\"", 3, false},
                                   {"null", 3, false}, {"null", 4, true} };
   for( const Example &example : examples )
   {

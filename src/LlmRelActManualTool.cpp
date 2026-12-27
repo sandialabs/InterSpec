@@ -51,6 +51,7 @@
 #include "InterSpec/MaterialDB.h"
 #include "InterSpec/RelActCalc.h"
 #include "InterSpec/PeakFitUtils.h"
+#include "InterSpec/LlmToolRegistry.h"
 #include "InterSpec/AnalystChecks.h"
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/RelActManualGui.h"
@@ -256,26 +257,6 @@ double toNumber( const json &val, const string &what )
 }//toNumber
 
 
-/** Returns a boolean field, which some LLMs give as a string; or `default_value` if it is not given. */
-bool getBoolean( const json &parent, const string &name, const bool default_value )
-{
-  if( !isGiven( parent, name ) )
-    return default_value;
-
-  const json &val = parent[name];
-  if( val.is_boolean() )
-    return val.get<bool>();
-
-  const string str = val.is_string() ? SpecUtils::trim_copy( val.get<string>() ) : string();
-  if( SpecUtils::iequals_ascii( str, "true" ) )
-    return true;
-  if( SpecUtils::iequals_ascii( str, "false" ) )
-    return false;
-
-  throw runtime_error( "'" + name + "' must be true or false (received " + val.dump() + ")." );
-}//getBoolean
-
-
 /** Returns if an array field is given, throwing if it has a value that is not an array. */
 bool isArrayGiven( const json &parent, const string &name )
 {
@@ -393,13 +374,13 @@ nlohmann::json executePeakBasedRelativeEfficiency(
   if( !(match_tolerance >= 0.0) )
     throw runtime_error( "'match_tolerance' can not be negative." );
   
-  const bool background_subtract = getBoolean( params, "background_subtract", false );
+  const bool background_subtract = LlmTools::get_bool( params, "background_subtract", false );
   
   RelActManualGui::AddUncert add_uncert = RelActManualGui::AddUncert::StatOnly;
   if( isGiven( params, "additional_uncertainty" ) )
     add_uncert = parseAddUncert( params["additional_uncertainty"].get<string>() );
   
-  const bool save_to_state = getBoolean( params, "save_to_state", false );
+  const bool save_to_state = LlmTools::get_bool( params, "save_to_state", false );
 
   vector<string> warnings;
 
@@ -883,7 +864,7 @@ nlohmann::json executePeakBasedRelativeEfficiency(
       const bool has_material = shield.contains("material") && shield["material"].is_string();
       const bool has_atomic_number = shield.contains("atomic_number") && shield["atomic_number"].is_number();
       const bool has_areal_density = shield.contains("areal_density") && shield["areal_density"].is_number();
-      const bool has_thickness = shield.contains("thickness") && shield["thickness"].is_string();
+      const bool has_thickness = isGiven( shield, "thickness" );
 
       if( has_material && has_atomic_number )
         throw runtime_error( context + ": 'material' and 'atomic_number' are mutually exclusive" );
@@ -918,17 +899,7 @@ nlohmann::json executePeakBasedRelativeEfficiency(
         }
         else if( has_thickness )
         {
-          const string thickness_str = shield["thickness"].get<string>();
-          try
-          {
-            const double thickness = PhysicalUnits::stringToDistance( PhysicalUnits::removeThousandsCommas( thickness_str ) );
-            // areal_density = thickness * density
-            shield_input->areal_density = thickness * mat->density;
-          }
-          catch( exception &e )
-          {
-            throw runtime_error( context + ": Failed to parse thickness '" + thickness_str + "': " + e.what() );
-          }
+          shield_input->areal_density = LlmTools::parse_length( shield["thickness"], context + "/thickness" ) * mat->density;
         }
         else
         {
@@ -946,8 +917,8 @@ nlohmann::json executePeakBasedRelativeEfficiency(
       }
       
       // Fit options
-      shield_input->fit_areal_density = getBoolean( shield, "fit_areal_density", shield_input->fit_areal_density );
-      shield_input->fit_atomic_number = getBoolean( shield, "fit_atomic_number", false );
+      shield_input->fit_areal_density = LlmTools::get_bool( shield, "fit_areal_density", shield_input->fit_areal_density );
+      shield_input->fit_atomic_number = LlmTools::get_bool( shield, "fit_atomic_number", false );
       if( shield_input->fit_atomic_number && shield_input->material )
         throw runtime_error( context + ": Cannot fit atomic_number when using a material" );
       
@@ -988,7 +959,7 @@ nlohmann::json executePeakBasedRelativeEfficiency(
   //  RelEffInput::profile_targets), for each nuclide whose element has at least two isotopes in
   //  the problem.  The solver would drop the others anyway, but with a warning apiece - and a
   //  request the caller could not have known was invalid is not worth telling them about.
-  if( getBoolean( params, "profile_uncertainty", false ) )
+  if( LlmTools::get_bool( params, "profile_uncertainty", false ) )
   {
     // `database()` throws rather than returning null; catch it here so a missing decay database
     //  degrades to "no profiles requested" instead of failing the whole tool call.

@@ -55,16 +55,11 @@ namespace
     if( !attrib )
       return std::nullopt;
 
-    string value = SpecUtils::xml_value_str( attrib );
-    SpecUtils::trim( value );
-    SpecUtils::to_lower_ascii( value );
-    if( (value == "true") || (value == "1") || (value == "yes") )
-      return true;
-    if( (value == "false") || (value == "0") || (value == "no") )
-      return false;
-
-    cerr << "llm_model_presets.xml: invalid boolean '" << value << "' for " << name << "; ignoring." << endl;
-    return std::nullopt;
+    const string value = SpecUtils::xml_value_str( attrib );
+    const std::optional<bool> answer = LlmConfig::boolFromText( value );
+    if( !answer )
+      cerr << "llm_model_presets.xml: invalid boolean '" << value << "' for " << name << "; ignoring." << endl;
+    return answer;
   }//bool_attrib(...)
 
 

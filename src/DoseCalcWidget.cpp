@@ -101,6 +101,21 @@ namespace
     menu->select( item );
   }
   
+  
+  /** The name of an activity or dose unit in a link: as in the menu, but with "micro", "milli", and "mega" spelled out, so that no
+   other unit is meant if capital letters are not kept, as with "mBq" and "MBq".
+   */
+  string unit_name_for_link( const string &menu_name )
+  {
+    if( SpecUtils::starts_with( menu_name, MU_CHARACTER ) )
+      return "micro" + menu_name.substr( string(MU_CHARACTER).size() );
+    if( SpecUtils::starts_with( menu_name, "m" ) )
+      return "milli" + menu_name.substr( 1 );
+    if( SpecUtils::starts_with( menu_name, "M" ) )
+      return "mega" + menu_name.substr( 1 );
+    return menu_name;
+  }//unit_name_for_link(...)
+  
 }//namespace
 
 
@@ -774,15 +789,17 @@ void DoseCalcWidget::handleAppUrl( std::string path, std::string query_str )
     if( act_unit_iter == end(parts) )
       return -1;
     
-    // The case matters for "mBq" and "MBq", so only ignore it if that leaves no doubt which unit is meant.
+    // Links used to have the names of the menu.  For these the case matters for "m" and "M", so only ignore it if that leaves no
+    //  doubt which unit is meant; "MCi" is not in the menu, but is not "mCi" either.
+    const string &unit = act_unit_iter->second;
     int index = -1, num_match = 0;
     for( int i = 0; i < combo->count(); ++i )
     {
       const string item_txt = combo->itemText(i).toUTF8();
-      if( item_txt == act_unit_iter->second )
+      if( (item_txt == unit) || SpecUtils::iequals_ascii( unit_name_for_link(item_txt), unit ) )
         return i;
       
-      if( SpecUtils::iequals_ascii( item_txt, act_unit_iter->second ) )
+      if( SpecUtils::iequals_ascii( item_txt, unit ) && !SpecUtils::starts_with( unit, "M" ) )
       {
         index = i;
         num_match += 1;
@@ -897,11 +914,11 @@ std::string DoseCalcWidget::encodeStateToUrl( const bool ageAsTyped ) const
   }
   
   addTxtField( "ACT", m_activityEnter );
-  answer += "&ACTINUNIT=" + m_activityEnterUnits->currentText().toUTF8();
+  answer += "&ACTINUNIT=" + unit_name_for_link( m_activityEnterUnits->currentText().toUTF8() );
   answer += "&ACTOUTUNIT=" + m_activityAnswerUnits->currentText().toUTF8();
   
   addTxtField( "DOSE", m_doseEnter );
-  answer += "&DOSEINUNIT=" + m_doseEnterUnits->currentText().toUTF8();
+  answer += "&DOSEINUNIT=" + unit_name_for_link( m_doseEnterUnits->currentText().toUTF8() );
   answer += "&DOSEOUTUNIT=" + m_doseAnswerUnits->currentText().toUTF8();
   
   addTxtField( "DIST", m_distanceEnter );

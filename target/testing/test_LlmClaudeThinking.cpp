@@ -23,6 +23,7 @@
 #include "InterSpec_config.h"
 
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 #include <fstream>
@@ -323,6 +324,43 @@ BOOST_AUTO_TEST_CASE( RepliesSentBackUnchanged )
     }
   }//for( const string &model : sm_models )
 }//RepliesSentBackUnchanged
+
+
+// Some local servers with this API use the ids of calls again; each call that is sent back must have its own, and its result.
+BOOST_AUTO_TEST_CASE( ReusedToolCallIds )
+{
+  Fixture fixture( "local-model", "http://localhost:1/v1/messages", ApiFormat::Anthropic );
+  const shared_ptr<LlmInteraction> convo = fixture.llm().sendUserMessage( "What is it?" );
+  const json co60 = { {"source", "Co60"} };
+  fixture.respond( reply( json::array( { block( "text", "Both." ), tool_use( "call_0", "source_info", sm_lookup ),
+                                         tool_use( "call_0", "source_info", co60 ) } ) ) );
+  fixture.respond( reply( json::array( { tool_use( "call_0", "source_info", co60 ) } ) ) );
+
+  vector<string> called, answered;
+  vector<json> inputs;
+  const json request = fixture.request( convo );
+  for( const json &message : request["messages"] )
+  {
+    if( !message["content"].is_array() )
+      continue;
+    for( const json &b : message["content"] )
+    {
+      if( b["type"] == "tool_use" )
+      {
+        called.push_back( b["id"].get<string>() );
+        inputs.push_back( b["input"] );
+      }else if( b["type"] == "tool_result" )
+      {
+        answered.push_back( b["tool_use_id"].get<string>() );
+      }
+    }//for( const json &b : message["content"] )
+  }//for( loop over messages )
+
+  BOOST_CHECK_EQUAL( called.size(), 3 );
+  BOOST_CHECK_EQUAL_COLLECTIONS( begin(called), end(called), begin(answered), end(answered) );
+  BOOST_CHECK( inputs == (vector<json>{ sm_lookup, co60, co60 }) );
+  BOOST_CHECK_EQUAL( std::set<string>( begin(called), end(called) ).size(), called.size() );
+}//ReusedToolCallIds
 
 
 // The reasoning is often all there is of its thinking that Claude gives no text of; its turn is not over then.

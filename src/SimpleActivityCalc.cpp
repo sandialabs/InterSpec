@@ -75,6 +75,7 @@
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/PhysicalUnitsLocalized.h"
 #include "InterSpec/MassAttenuationTool.h"
+#include "InterSpec/NativeFloatSpinBox.h"
 #include "InterSpec/GadrasShieldScatter.h"
 #include "InterSpec/ShieldingSelect.h"
 #include "InterSpec/SpecMeasManager.h"
@@ -190,49 +191,99 @@ namespace
 #endif
   
   
-  /** Returns the radius of the self-attenuating sphere to start its fit at, which is about where it gives the counts of the peak,
-   or zero if there is no radius that does.
+  /** The counts in the peak of a self-attenuating sphere, as a function of its radius.
    
    The expected counts go up with the radius, but drop again once the surface gets close to the detector.  So there may be a second,
    meaningless, radius that also gives the counts, which the fit can end up at if it is not started close to the first one.
-   
-   @param pars The parameters of `fcn`, of which only the radius is fit.
    */
-  double self_atten_start_radius( const GammaInteractionCalc::ShieldingSourceChi2Fcn &fcn,
-                                  const ShieldingSourceFitCalc::FitParameters &pars, const double distance )
+  class SelfAttenCounts
   {
-    const vector<ShieldingSourceFitCalc::FitParameter> &parameters = pars.parameters();
-    const auto radius_pos = std::find_if( begin(parameters), end(parameters),
-                                []( const ShieldingSourceFitCalc::FitParameter &par ){ return !par.is_const; } );
-    assert( (radius_pos != end(parameters)) && (pars.numVariable() == 1) );
-    if( radius_pos == end(parameters) )
-      throw logic_error( "Radius of self-attenuating source is not being fit" );
+    const shared_ptr<const GammaInteractionCalc::ShieldingSourceChi2Fcn> m_fcn;
+    const double m_distance;
+    vector<double> m_parameters;
+    size_t m_radius_index;
+    GammaInteractionCalc::ShieldingSourceChi2Fcn::NucMixtureCache m_cache;
     
-    vector<double> values = pars.values();
-    double &radius = values[radius_pos - begin(parameters)];
-    GammaInteractionCalc::ShieldingSourceChi2Fcn::NucMixtureCache cache;
-    
-    // Double the radius, and then halve the distance of the surface to the detector
-    double prev_radius = 0.0, prev_expected = 0.0;
-    for( radius = 0.1*PhysicalUnits::mm; radius < 0.99*distance;
-         radius = ((radius < 0.25*distance) ? 2.0*radius : 0.5*(radius + distance)) )
+    /** The expected counts, minus the observed ones, and minus `num_sigma` times the uncertainty of these. */
+    double excess( const double radius, const double num_sigma )
     {
-      const vector<GammaInteractionCalc::PeakResultPlotInfo> info = fcn.energy_chi_contributions( values, {}, cache );
+      m_parameters[m_radius_index] = radius;
+      const vector<GammaInteractionCalc::PeakResultPlotInfo> info = m_fcn->energy_chi_contributions( m_parameters, {}, m_cache );
       if( info.size() != 1 )
         throw logic_error( "Unexpected number of peaks for self-attenuating source" );
-      
-      const double observed = info.front().observedCounts, expected = info.front().expectedCounts;
-      if( (expected >= observed) && (prev_expected > 0.0) )
-        return prev_radius * std::pow( radius/prev_radius, std::log(observed/prev_expected)/std::log(expected/prev_expected) );
-      if( expected >= observed )
-        return radius;
-      
-      prev_radius = radius;
-      prev_expected = expected;
-    }//for( loop over radii )
+      return info.front().expectedCounts - info.front().observedCounts - num_sigma*info.front().observedUncert;
+    }//excess(...)
     
-    return 0.0;
-  }//double self_atten_start_radius(...)
+  public:
+    /** @param pars The parameters of `fcn`, of which only the radius is fit. */
+    SelfAttenCounts( const shared_ptr<const GammaInteractionCalc::ShieldingSourceChi2Fcn> &fcn,
+                     const ShieldingSourceFitCalc::FitParameters &pars, const double distance )
+      : m_fcn( fcn ), m_distance( distance ), m_parameters( pars.values() ), m_radius_index( 0 )
+    {
+      const vector<ShieldingSourceFitCalc::FitParameter> &parameters = pars.parameters();
+      const auto radius_pos = std::find_if( begin(parameters), end(parameters),
+                                  []( const ShieldingSourceFitCalc::FitParameter &par ){ return !par.is_const; } );
+      assert( (radius_pos != end(parameters)) && (pars.numVariable() == 1) );
+      if( radius_pos == end(parameters) )
+        throw logic_error( "Radius of self-attenuating source is not being fit" );
+      m_radius_index = radius_pos - begin(parameters);
+    }
+    
+    /** Two radii, between which the expected counts first get to the observed ones plus `num_sigma` times their uncertainty: the first gives
+     less, or is zero, and the second at least as many.  Both are zero if no sphere that fits in front of the detector gives that many.
+     */
+    pair<double,double> radius_range( const double num_sigma )
+    {
+      const double max_radius = 0.9999*m_distance;
+      
+      // Double the radius, and then halve the distance of the surface to the detector, until there are enough counts, or they drop again
+      double before_prev = 0.0, prev = 0.0, prev_excess = -std::numeric_limits<double>::infinity(), radius = 0.1*PhysicalUnits::mm;
+      for( ; radius < max_radius; radius = ((radius < 0.25*m_distance) ? 2.0*radius : 0.5*(radius + m_distance)) )
+      {
+        const double value = excess( radius, num_sigma );
+        if( value >= 0.0 )
+          return { prev, radius };
+        if( value < prev_excess )
+          break;
+        
+        before_prev = prev;
+        prev = radius;
+        prev_excess = value;
+      }//for( loop over radii )
+      
+      // The most counts are for a radius in between
+      double lower = before_prev, upper = std::min( radius, max_radius );
+      while( (upper - lower) > 1.0E-4*m_distance )
+      {
+        const double left = lower + (upper - lower)/3.0, right = upper - (upper - lower)/3.0;
+        const double left_excess = excess( left, num_sigma ), right_excess = excess( right, num_sigma );
+        if( left_excess >= 0.0 )
+          return { before_prev, left };
+        if( right_excess >= 0.0 )
+          return { before_prev, right };
+        if( left_excess < right_excess )
+          lower = left;
+        else
+          upper = right;
+      }//while( looking for the most counts )
+      
+      return { 0.0, 0.0 };
+    }//radius_range(...)
+    
+    /** The radius to start the fit at, which is the one that gives the observed counts; it is zero if there is none, and not looked for
+     further if it is less than 0.1 mm.
+     */
+    double start_radius()
+    {
+      pair<double,double> range = radius_range( 0.0 );
+      while( (range.first > 0.0) && ((range.second - range.first) > 1.0E-6*range.second) )
+      {
+        const double middle = 0.5*(range.first + range.second);
+        (excess( middle, 0.0 ) < 0.0 ? range.first : range.second) = middle;
+      }
+      return range.second;
+    }//start_radius()
+  };//class SelfAttenCounts
 }//namespace
 
 
@@ -1098,6 +1149,8 @@ std::shared_ptr<SimpleActivityCalcState> SimpleActivityCalc::currentState() cons
     try
     {
       state->shielding = m_shieldingSelect->toShieldingInfo( true );
+      if( thicknessIsRadius() )
+        state->shielding->m_dimensions[0] = PhysicalUnits::stringToDistance( m_enteredThickness.toUTF8() );
     }catch( const std::exception &e )
     {
       // If error getting shielding, leave it as empty optional
@@ -1120,6 +1173,7 @@ std::shared_ptr<SimpleActivityCalcState> SimpleActivityCalc::currentState() cons
 
 void SimpleActivityCalc::setState( const SimpleActivityCalcState &state )
 {
+  m_radiusShown = m_enteredThickness = WString();
   updatePeakListAndSelection();
   
   // Set peak based on energy and nuclide name
@@ -1621,8 +1675,37 @@ void SimpleActivityCalc::handleDetectorChanged( std::shared_ptr<DetectorPeakResp
   scheduleRender( AddUndoRedoStep );
 }
 
+bool SimpleActivityCalc::thicknessIsRadius() const
+{
+  return !m_radiusShown.empty() && (m_shieldingSelect->thicknessEdit()->text() == m_radiusShown);
+}
+
+
+void SimpleActivityCalc::restoreEnteredThickness()
+{
+  if( geometryTypeFromString( m_geometrySelect->currentText().key() ) == SimpleActivityGeometryType::SelfAttenuating )
+    return;
+  
+  if( thicknessIsRadius() )
+  {
+    m_shieldingSelect->thicknessEdit()->setText( m_enteredThickness );
+    
+    // If the user just made the shielding generic, its areal density is the one of the radius
+    const std::shared_ptr<const Material> material = m_shieldingSelect->currentMaterial();
+    if( m_shieldingSelect->isGenericMaterial() && material )
+    {
+      const double ad = material->density * PhysicalUnits::stringToDistance( m_enteredThickness.toUTF8() ) / PhysicalUnits::g_per_cm2;
+      m_shieldingSelect->arealDensityEdit()->setValue( static_cast<float>( std::min( ad, GammaInteractionCalc::sm_max_areal_density_g_cm2 ) ) );
+    }
+  }//if( thicknessIsRadius() )
+  
+  m_radiusShown = m_enteredThickness = WString();
+}//void restoreEnteredThickness()
+
+
 void SimpleActivityCalc::handleGeometryChanged()
 {
+  restoreEnteredThickness();
   scheduleRender( UpdateResult );
   scheduleRender( AddUndoRedoStep );
 }
@@ -1991,7 +2074,10 @@ void SimpleActivityCalc::updateResult()
               const std::string dimStr = PhysicalUnits::printToBestLengthUnits(result.sourceDimensions);
               resultStr += "<span class=\"SrcRad\">Source radius: " + dimStr + "</span>";
               
+              if( !thicknessIsRadius() )
+                m_enteredThickness = m_shieldingSelect->thicknessEdit()->text();
               m_shieldingSelect->setSphericalThickness( result.sourceDimensions );
+              m_radiusShown = m_shieldingSelect->thicknessEdit()->text();
             }
             if( result.nuclideMass > 0.0 )
             {
@@ -2555,9 +2641,11 @@ SimpleActivityCalcResult SimpleActivityCalc::performCalculation( const SimpleAct
     const bool self_atten = (input.geometryType == SimpleActivityGeometryType::SelfAttenuating);
     const WString too_many_counts_msg = WString::tr("sac-error-too-many-counts")
                                           .arg( nuc->symbol ).arg( SpecUtils::printCompact(gamma_energy, 5) );
+    std::unique_ptr<SelfAttenCounts> self_atten_counts;
     if( self_atten )
     {
-      const double radius = self_atten_start_radius( *fcn_pars.first, fcn_pars.second, input.distance );
+      self_atten_counts = make_unique<SelfAttenCounts>( fcn_pars.first, fcn_pars.second, input.distance );
+      const double radius = self_atten_counts->start_radius();
       if( radius <= 0.0 )
         throw std::runtime_error( too_many_counts_msg.toUTF8() );
       chi_input.config.shieldings.front().m_dimensions[0] = radius;
@@ -2637,7 +2725,17 @@ SimpleActivityCalcResult SimpleActivityCalc::performCalculation( const SimpleAct
     // Check if this is self-attenuating
     result.isSelfAttenuating = self_atten;
     if( self_atten && !fit_results->final_shieldings.empty() )
+    {
       result.sourceDimensions = fit_results->final_shieldings.front().m_dimensions[0]; //radius
+      
+      // Near the most counts that a sphere can give, they hardly depend on the radius, so the uncertainty of the fit gets larger than
+      //  possible: the sphere has to fit in front of the detector.
+      const double max_activity = result.activity * std::pow( input.distance/result.sourceDimensions, 3.0 );
+      result.activityUncertainty = std::min( result.activityUncertainty, max_activity - result.activity );
+      
+      if( self_atten_counts->radius_range( 1.0 ).second <= 0.0 )
+        result.warnings.push_back( WString::tr("sac-warn-nearly-most-counts").toUTF8() );
+    }//if( self_atten )
     
     if( (input.geometryType == SimpleActivityGeometryType::Point)
        && !input.detector->isFixedGeometry()
@@ -2708,6 +2806,7 @@ void SimpleActivityCalc::updateGeometryOptions()
     m_geometrySelect->clear();
     m_geometrySelect->addItem( WString::tr("sac-geometry-point") );
     m_geometrySelect->setCurrentIndex( 0 );
+    restoreEnteredThickness();
     return;
   }
   
@@ -2786,6 +2885,7 @@ void SimpleActivityCalc::updateGeometryOptions()
   }
   
   m_geometrySelect->setCurrentIndex( newIndex );
+  restoreEnteredThickness();
 }//void updateGeometryOptions()
 
 

@@ -143,26 +143,31 @@ namespace
   }//set_values_from_cdata(...)
 
 
-  /** Reads a setting that is true or false (or, if it is empty, false), like `XmlUtils::get_bool_node_value(...)` does.
+  /** Reads a setting that is true or false (or, if it is empty, false), see #LlmConfig::boolFromText.
    @throws std::runtime_error if it is anything else.
    */
   bool parse_bool( const string &value, const char *name )
   {
-    const string trimmed = SpecUtils::trim_copy( value );
-    for( const char * const yes : { "true", "yes", "1" } )
-    {
-      if( SpecUtils::iequals_ascii( trimmed, yes ) )
-        return true;
-    }
+    if( SpecUtils::trim_copy( value ).empty() )
+      return false;
 
-    for( const char * const no : { "", "false", "no", "0" } )
-    {
-      if( SpecUtils::iequals_ascii( trimmed, no ) )
-        return false;
-    }
-
-    throw runtime_error( "Invalid '" + string(name) + "' value '" + value + "'; it must be true or false." );
+    const std::optional<bool> answer = LlmConfig::boolFromText( value );
+    if( !answer )
+      throw runtime_error( "Invalid '" + string(name) + "' value '" + value + "'; it must be true or false." );
+    return *answer;
   }//parse_bool(...)
+
+
+  /** Reads a setting that is an element of `parent`, and is true or false.
+   @throws std::runtime_error if it is missing, empty, or anything else.
+   */
+  bool get_bool_element( const rapidxml::xml_node<char> *parent, const char *name )
+  {
+    const string value = SpecUtils::xml_value_str( parent->first_node( name ) );
+    if( SpecUtils::trim_copy( value ).empty() )
+      throw runtime_error( "'" + string(name) + "' is missing, or empty; it must be true or false." );
+    return parse_bool( value, name );
+  }//get_bool_element(...)
 
 
   /** Reads an optional token count of a model (e.g., "32000", "32,000", or "32k"); 0 if there is none.
@@ -221,6 +226,28 @@ std::optional<int> LlmConfig::tokenCountFromText( const std::string &text )
 
   return static_cast<int>( count );
 }//std::optional<int> tokenCountFromText( const std::string &text )
+
+
+std::optional<bool> LlmConfig::boolFromText( std::string text )
+{
+  SpecUtils::trim( text );
+  if( (text.size() > 1) && ((text.front() == '"') || (text.front() == '\'')) && (text.back() == text.front()) )
+    text = SpecUtils::trim_copy( text.substr( 1, text.size() - 2 ) );
+
+  for( const char * const yes : { "true", "yes", "y", "t", "on", "1", "enabled" } )
+  {
+    if( SpecUtils::iequals_ascii( text, yes ) )
+      return true;
+  }
+
+  for( const char * const no : { "false", "no", "n", "f", "off", "0", "disabled" } )
+  {
+    if( SpecUtils::iequals_ascii( text, no ) )
+      return false;
+  }
+
+  return std::nullopt;
+}//std::optional<bool> boolFromText( std::string text )
 
 
 std::string LlmConfig::resolveEnvReference( const std::string &value, bool &wasReference )
@@ -423,10 +450,8 @@ std::optional<std::variant<bool,LlmConfig::LlmApi::ReasoningEffort>> LlmConfig::
   SpecUtils::trim( str );
   SpecUtils::to_lower_ascii( str );
 
-  if( (str == "true") || (str == "1") || (str == "yes") )
-    return true;
-  if( (str == "false") || (str == "0") || (str == "no") )
-    return false;
+  if( const std::optional<bool> on = LlmConfig::boolFromText( str ) )
+    return *on;
   if( str == "low" )
     return ReasoningEffort::low;
   if( str == "medium" )
@@ -680,7 +705,7 @@ std::pair<LlmConfig::LlmApi, LlmConfig::McpServer> LlmConfig::loadApiAndMcpConfi
 
       const int apiVersion = XmlUtils::get_int_attribute( llmApiNode, "version" );
 
-      llmApi.enabled = XmlUtils::get_bool_node_value( llmApiNode, "Enabled" );
+      llmApi.enabled = get_bool_element( llmApiNode, "Enabled" );
 #if( BUILD_AS_UNIT_TEST_SUITE )
       // The default config is to disable the LLM stuff, but we need this enabled for unit tests
       //  (none of the unit-tests actually call out to the LLM - they just test the interfaces)
@@ -1026,7 +1051,7 @@ std::pair<LlmConfig::LlmApi, LlmConfig::McpServer> LlmConfig::loadApiAndMcpConfi
                     "needs to be updated for new serialization version." );
       XmlUtils::check_xml_version( mcpServerNode, McpServer::sm_xmlSerializationVersion );
 
-      mcpServer.enabled = XmlUtils::get_bool_node_value(mcpServerNode, "Enabled");
+      mcpServer.enabled = get_bool_element( mcpServerNode, "Enabled" );
 #if( MCP_ENABLE_AUTH )
       mcpServer.bearerToken = XmlUtils::get_string_node_value( mcpServerNode, "BearerToken" );
 #endif
@@ -1034,11 +1059,11 @@ std::pair<LlmConfig::LlmApi, LlmConfig::McpServer> LlmConfig::loadApiAndMcpConfi
       // Version 1 fields - gracefully default to false if missing (backwards compat with version 0)
       const rapidxml::xml_node<char> *allowPromptNode = XML_FIRST_NODE( mcpServerNode, "AllowAssistantPrompt" );
       if( allowPromptNode )
-        mcpServer.allowAssistantPrompt = XmlUtils::get_bool_node_value( mcpServerNode, "AllowAssistantPrompt" );
+        mcpServer.allowAssistantPrompt = get_bool_element( mcpServerNode, "AllowAssistantPrompt" );
 
       const rapidxml::xml_node<char> *allowAgentNode = XML_FIRST_NODE( mcpServerNode, "AllowAgentInvocation" );
       if( allowAgentNode )
-        mcpServer.allowAgentInvocation = XmlUtils::get_bool_node_value( mcpServerNode, "AllowAgentInvocation" );
+        mcpServer.allowAgentInvocation = get_bool_element( mcpServerNode, "AllowAgentInvocation" );
 
       // Optional multi-session server settings; each absent element keeps its default.
       const rapidxml::xml_node<char> * const agentNode = XML_FIRST_NODE( mcpServerNode, "AgentServer" );

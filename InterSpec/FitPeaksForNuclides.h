@@ -2405,6 +2405,8 @@ bool is_near_strong_norm_gamma( double energy_kev, double tolerance_kev );
  When the ExistingPeaksAsFreePeak option is specified:
  - Potential peaks for the sources being fit, that are adjacent to, or within an existing ROI may be combined with the existing ROI (potentially, and likely altering its energy extent); the existing peaks will be treated as freely-floating peaks, and included in the results (and the set of peaks to delete).  If a new peak for a source being fit is not added to (or combined with) an existing ROI, the existing ROI will not be altered (either its energy range, or the peaks in it).
  
+ The single and double escape peaks of the lines being fit are treated like the lines themselves.  With ExistingPeaksAsFreePeak, an existing peak at the energy of an escape peak is not joined by a second one, an existing peak near an escape peak, or whose ROI is closer to it than `PeakFitForNuclideConfig::auto_roi_core_num_fwhm`, shares one ROI with it even if the fit finds no signal for the existing peak, and an existing escape peak that the fit does not find is kept.
+
  DoNotUseExistingRois can not be used in combination with ExistingPeaksAsFreePeak.
  */
 enum FitSrcPeaksOptions

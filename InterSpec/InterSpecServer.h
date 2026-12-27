@@ -240,7 +240,8 @@ namespace InterSpecServer
    \param session_token session token you want to open the file.
    \param files_json: a JSON array of files to open.  Opened,
    ex. ["/path/to/some/file","/some/other/file","interspec://drf/define?..."] .
-   Input files are opened one at a time using #InterSpecApp::userOpenFromFileSystem
+   If there are four or more spectrum files, they are opened in the batch tool, in builds that have it; the other files are
+   opened one at a time, see #InterSpecApp::userOpenAllAtOnce.
    
    If the session is still starting, it will open the files once it has started; see #session_started.  Otherwise this
    waits for the session to open them, so must not be called from within a session.
@@ -252,7 +253,8 @@ namespace InterSpecServer
    sessions to open the files... ToDo: decide on this behavior).
 
    TODO: currently if session_token is valid, and its session has started, file will be opened synchronously,
-         meaning you can delete the file immediately after this call.  But if token is invalid, it will
+         meaning you can delete the file immediately after this call (unless it is for the batch tool, which reads it
+         later).  But if token is invalid, it will
          open it asynchonously (in all open sessions), meaning you cant delete the file yet... 
          Not a very nice interface, should brobably remove this latter behaviour
    */
@@ -294,9 +296,10 @@ namespace InterSpecServer
   /** A session calls this when it has started, i.e., once #InterSpecApp::sessionIdFromExternalToken finds it.
    
    \returns the files and app urls that #open_file_in_session and #pass_app_url_to_session were given for the
-   session until now, which the session should open; from now on they will be passed to it directly.
+   session until now, which the session should open; from now on they will be passed to it directly.  There is one entry
+   for each of these calls, as what is opened at once matters to #InterSpecApp::userOpenAllAtOnce.
    */
-  InterSpec_API std::vector<std::string> session_started( const std::string &session_token );
+  InterSpec_API std::vector<std::vector<std::string>> session_started( const std::string &session_token );
 
 #if( !NO_WT_HTTP_SERVER )
   /** Asynchronously fetches `url` from the embedded Wt server's I/O service

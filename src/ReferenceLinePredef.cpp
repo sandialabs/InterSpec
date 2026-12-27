@@ -152,10 +152,12 @@ std::vector<std::string> load_ref_line_file( const string& filepath,
           cerr << "Failed to parse mixture '" << mix_name_str << "' weight attribute." << endl;
       }
       
+      bool have_act_frac = false, have_mass_frac = false;
       XML_FOREACH_CHILD( nuc, nuc_mix, "Nuc" )
       {
         const XmlAttribute *nuc_name = XML_FIRST_ATTRIB( nuc, "name" );
         const XmlAttribute *nuc_act_frac = XML_FIRST_ATTRIB( nuc, "act-frac" );
+        const XmlAttribute *nuc_mass_frac = XML_FIRST_ATTRIB( nuc, "mass-frac" );
         const XmlAttribute *age_offset = XML_FIRST_ATTRIB( nuc, "age-offset" );
         const XmlAttribute *color = XML_FIRST_ATTRIB( nuc, "color" );
         
@@ -164,9 +166,14 @@ std::vector<std::string> load_ref_line_file( const string& filepath,
         
         const string nuc_name_str = SpecUtils::xml_value_str( nuc_name );
         
-        if( !nuc_act_frac || !nuc_act_frac->value_size() )
-          throw runtime_error( "No activity fraction for " + nuc_name_str
-                              + " in " + mix_name_str );
+        have_act_frac = (have_act_frac || nuc_act_frac);
+        have_mass_frac = (have_mass_frac || nuc_mass_frac);
+        if( have_act_frac && have_mass_frac )
+          throw runtime_error( "Both 'act-frac' and 'mass-frac' are given; all nuclides must use the same one" );
+        
+        const XmlAttribute * const nuc_frac = nuc_mass_frac ? nuc_mass_frac : nuc_act_frac;
+        if( !nuc_frac || !nuc_frac->value_size() )
+          throw runtime_error( "No 'act-frac' (activity fraction) or 'mass-frac' (mass fraction) for " + nuc_name_str );
         
         NucMixComp comp;
         comp.m_age_offset = 0.0;
@@ -174,10 +181,12 @@ std::vector<std::string> load_ref_line_file( const string& filepath,
         if( !comp.m_nuclide )
           throw runtime_error( "Invalid nuclide: " + nuc_name_str );
         
-        if( !SpecUtils::parse_double( nuc_act_frac->value(), nuc_act_frac->value_size(),
-                                     comp.m_rel_act )
+        if( !SpecUtils::parse_double( nuc_frac->value(), nuc_frac->value_size(), comp.m_rel_act )
            || (comp.m_rel_act < 0.0) )
-          throw runtime_error( "Invalid activity fraction: " + nuc_name_str );
+          throw runtime_error( string("Invalid ") + (nuc_mass_frac ? "mass" : "activity") + " fraction: " + nuc_name_str );
+        
+        if( nuc_mass_frac )
+          comp.m_rel_act *= comp.m_nuclide->activityPerGram();
         
         if( age_offset && age_offset->value_size() )
         {

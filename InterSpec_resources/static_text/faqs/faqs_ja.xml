@@ -1174,7 +1174,7 @@
           フィットされたピークにその核種が割り当てられます）、ラインごとの色を指定したり、
           ライン表示の際に検出器効率／遮蔽を無視するよう指定したりできます。
         </li>
-        <li><code>NucMixture</code>：指定した相対放射能の核種からなる名前付きの混合物で、
+        <li><code>NucMixture</code>：指定した相対放射能（<em>act-frac</em>）または相対質量（<em>mass-frac</em>）の核種からなる名前付きの混合物で、
           核種ごとの色と、任意で経過時間のオフセットを指定できます。
           「<b>参照光電ピーク</b>」タブに入力すると、混合物を構成する核種のラインが
           表示され、その近くでフィットされたピークには（混合物の名前ではなく）
@@ -1183,7 +1183,7 @@
       </ul>
     </p>
     <p>
-      属性の完全な一覧（<em>default-age</em>、<em>reference-age</em>、
+      属性の完全な一覧（<em>act-frac</em>、<em>mass-frac</em>、<em>default-age</em>、<em>reference-age</em>、
       <em>age-offset</em>、<em>color</em>、<em>atten</em>、<em>info</em>、<em>nuc</em>
       など）と具体例については、同梱の
       <a target="_blank" href="https://github.com/sandialabs/InterSpec/blob/master/data/add_ref_line.xml">data/add_ref_line.xml</a>

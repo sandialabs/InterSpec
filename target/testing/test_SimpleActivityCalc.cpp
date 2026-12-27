@@ -41,14 +41,17 @@
 
 #include <Wt/WText.h>
 #include <Wt/WLocale.h>
+#include <Wt/WComboBox.h>
 #include <Wt/WLineEdit.h>
 #include <Wt/WApplication.h>
 #include <Wt/WContainerWidget.h>
 #include <Wt/Test/WTestEnvironment.h>
 
+#include "SpecUtils/SpecFile.h"
 #include "SpecUtils/Filesystem.h"
 #include "SpecUtils/StringAlgo.h"
 #include "SpecUtils/RapidXmlUtils.hpp"
+#include "SpecUtils/EnergyCalibration.h"
 
 #include "SandiaDecay/SandiaDecay.h"
 
@@ -65,6 +68,7 @@
 #include "InterSpec/DetectorEfficiency.h"
 #include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/GammaInteractionCalc.h"
+#include "InterSpec/ShieldingSourceFitCalc.h"
 #include "InterSpec/DetectorPeakResponse.h"
 #include "InterSpec/NuclideAgeSensitivity.h"
 #include "InterSpec/InterSpecApp.h"
@@ -1248,6 +1252,47 @@ struct CalcAccess : public SimpleActivityCalc
     edit->changed().emit();
   }
 
+  static string shielding_thickness( const SimpleActivityCalc &calc )
+  {
+    return (calc.*(&CalcAccess::m_shieldingSelect))->thicknessEdit()->text().toUTF8();
+  }
+
+  static void enter_shielding_material( SimpleActivityCalc &calc, const string &material )
+  {
+    Wt::WLineEdit * const edit = (calc.*(&CalcAccess::m_shieldingSelect))->materialEdit();
+    edit->setText( Wt::WString::fromUTF8(material) );
+    edit->changed().emit();
+  }
+
+  /** Makes the shielding generic, like the button does, and returns its areal density, in g/cm2. */
+  static double make_shielding_generic( SimpleActivityCalc &calc )
+  {
+    struct Access : public ShieldingSelect
+    {
+      static void choose_generic( ShieldingSelect &select ){ (select.*(&Access::handleMaterialTypeToggle))( true ); }
+    };//struct Access
+    ShieldingSelect &shielding = *(calc.*(&CalcAccess::m_shieldingSelect));
+    Access::choose_generic( shielding );
+    BOOST_REQUIRE( shielding.isGenericMaterial() );
+    return shielding.arealDensity() / PhysicalUnits::g_per_cm2;
+  }
+
+  /** Selects the geometry, like "Point" or "Self-attenuating", in the menu. */
+  static void choose_geometry( SimpleActivityCalc &calc, const string &geometry )
+  {
+    Wt::WComboBox * const menu = calc.*(&CalcAccess::m_geometrySelect);
+    const string key = geometryTypeToStringKey( geometryTypeFromString( geometry ) );
+    int index = -1;
+    for( int i = 0; i < menu->count(); ++i )
+      index = (menu->itemText(i).key() == key) ? i : index;
+    BOOST_REQUIRE_MESSAGE( index >= 0, "There is no geometry '" << geometry << "'" );
+    menu->setCurrentIndex( index );
+    menu->changed().emit();
+  }
+
+  /** What is done at the end of each event: adds the step to undo, and updates the result. */
+  static void finish_event( SimpleActivityCalc &calc ){ (calc.*(&CalcAccess::render))( Wt::RenderFlag::Update ); }
+
   /** For a shielding that is generic already. */
   static void enter_generic_shielding( SimpleActivityCalc &calc, const string &atomic_number, const string &areal_density )
   {
@@ -2053,3 +2098,368 @@ BOOST_AUTO_TEST_CASE( SimpleActivityCalc_HalfEnteredGenericShielding )
     }//BOOST_TEST_CONTEXT
   }//for( loop over geometries )
 }//BOOST_AUTO_TEST_CASE( SimpleActivityCalc_HalfEnteredGenericShielding )
+
+
+namespace
+{
+/** A sphere of a material that is its own source, seen by a detector. */
+class SelfAttenuatingSphere
+{
+public:
+  const SandiaDecay::Nuclide *m_nuclide = nullptr;
+  shared_ptr<const Material> m_material;
+  shared_ptr<DetectorPeakResponse> m_detector;
+  shared_ptr<SpecUtils::Measurement> m_foreground;
+  string m_source;
+  double m_energy, m_distance;
+
+  /** \param source Like "U235 185.715 keV" */
+  SelfAttenuatingSphere( const string &source, const double energy, const string &material, const double distance )
+    : m_source( source ), m_energy( energy ), m_distance( distance )
+  {
+    m_nuclide = DecayDataBaseServer::database()->nuclide( source.substr( 0, source.find(' ') ) );
+    m_material = MaterialDB::instance()->material( material );
+    BOOST_REQUIRE( m_nuclide && m_material );
+    m_detector = far_field_detector();
+    m_foreground = make_shared<SpecUtils::Measurement>();
+    auto cal = make_shared<SpecUtils::EnergyCalibration>();
+    cal->set_polynomial( 3000, {0.0f, 1.0f}, {} );
+    m_foreground->set_gamma_counts( make_shared<vector<float>>( 3000, 10.0f ), 1000.0f, 1000.0f );
+    m_foreground->set_energy_calibration( cal );
+  }
+
+  shared_ptr<PeakDef> peak( const double counts, const double uncert ) const
+  {
+    auto answer = make_shared<PeakDef>( source_peak( m_source, m_energy ) );
+    answer->setAmplitude( counts );
+    answer->setAmplitudeUncert( uncert );
+    answer->useForShieldingSourceFit( true );
+    return answer;
+  }
+
+  ShieldingSourceFitCalc::ShieldingInfo shielding( const double radius ) const
+  {
+    const SandiaDecay::Element * const element = DecayDataBaseServer::database()->element( m_nuclide->atomicNumber );
+    ShieldingSourceFitCalc::ShieldingInfo info;
+    info.m_geometry = GammaInteractionCalc::GeometryType::Spherical;
+    info.m_isGenericMaterial = false;
+    info.m_forFitting = true;
+    info.m_material = m_material;
+    info.m_dimensions[0] = radius;
+    info.m_dimensions[1] = info.m_dimensions[2] = 0.0;
+    info.m_fitDimensions[0] = true;
+    info.m_fitDimensions[1] = info.m_fitDimensions[2] = false;
+    info.m_nuclideFractions_[element].push_back( make_tuple( m_nuclide, 1.0, false ) );
+    return info;
+  }
+
+  /** The model of the Activity/Shielding Fit, with its radius to be fit. */
+  pair<shared_ptr<ShieldingSourceChi2Fcn>,ShieldingSourceFitCalc::FitParameters> model( const shared_ptr<const PeakDef> &peak, const double radius ) const
+  {
+    ShieldingSourceFitCalc::SourceFitDef source;
+    source.nuclide = m_nuclide;
+    source.activity = PhysicalUnits::curie;
+    source.fitActivity = source.fitAge = false;
+    source.age = 20.0*PhysicalUnits::year;
+    source.ageDefiningNuc = nullptr;
+    source.sourceType = ShieldingSourceFitCalc::ModelSourceType::Intrinsic;
+
+    ShieldingSourceChi2Fcn::ShieldSourceInput input;
+    input.config.options.multiple_nucs_contribute_to_peaks = true;
+    input.config.options.attenuate_for_air = true;
+    input.config.options.photopeak_cluster_sigma = 1.25;
+    input.config.options.drf_uncert_method = ShieldingSourceFitCalc::DrfUncertaintyMethod::None;
+    input.config.distance = m_distance;
+    input.config.geometry = GammaInteractionCalc::GeometryType::Spherical;
+    input.config.shieldings = { shielding( radius ) };
+    input.config.sources = { source };
+    input.detector = m_detector;
+    input.foreground = m_foreground;
+    input.foreground_peaks = { peak };
+    input.background_sf = 1.0;
+    return ShieldingSourceChi2Fcn::create( input );
+  }//model(...)
+
+  double counts( const double radius ) const
+  {
+    const auto fcn = model( peak( 1000.0, 30.0 ), radius );
+    ShieldingSourceChi2Fcn::NucMixtureCache cache;
+    return fcn.first->energy_chi_contributions( fcn.second.values(), {}, cache ).at( 0 ).expectedCounts;
+  }
+
+  double mass( const double radius ) const { return (4.0/3.0)*PhysicalUnits::pi*radius*radius*radius*m_material->density; }
+
+  /** What the calculator gives. */
+  SimpleActivityCalcResult calculate( const double counts, const double uncert ) const
+  {
+    SimpleActivityCalcInput input;
+    input.peak = peak( counts, uncert );
+    input.detector = m_detector;
+    input.foreground = m_foreground;
+    input.distance = m_distance;
+    input.geometryType = SimpleActivityGeometryType::SelfAttenuating;
+    input.age = 20.0*PhysicalUnits::year;
+    input.shielding = { shielding( 1.0*PhysicalUnits::cm ) };
+    input.shielding.front().m_forFitting = false;
+    return SimpleActivityCalc::performCalculation( input );
+  }
+
+  /** What the Activity/Shielding Fit gives, if started at the radius. */
+  shared_ptr<ShieldingSourceFitCalc::ModelFitResults> fit( const double counts, const double uncert, const double radius ) const
+  {
+    const auto fcn = model( peak( counts, uncert ), radius );
+    auto results = make_shared<ShieldingSourceFitCalc::ModelFitResults>();
+    ShieldingSourceFitCalc::fit_model( "", fcn.first, make_shared<ShieldingSourceFitCalc::FitParameters>( fcn.second ),
+                                       make_shared<ShieldingSourceFitCalc::ModelFitProgress>(), [](){}, results, [](){} );
+    BOOST_REQUIRE( results->successful == ShieldingSourceFitCalc::ModelFitResults::FitStatus::Final );
+    return results;
+  }
+};//class SelfAttenuatingSphere
+}//namespace
+
+
+/** The calculator has to give back the sphere that gives the counts, as the Activity/Shielding Fit does, also if it is nearly the one that gives
+ the most counts there can be (of larger ones, the surface gets too close to the detector).
+ */
+BOOST_AUTO_TEST_CASE( SimpleActivityCalc_SelfAttenuatingRadius )
+{
+  set_data_dir();
+
+  // The radii with the most counts, which depend on the distance, material, and energy
+  struct Case{ string source; double energy; string material; double distance_cm, max_radius_cm; vector<double> radii_cm; };
+  const vector<Case> cases = {
+    { "U235 185.715 keV", 185.715, "U (uranium)", 25.0, 22.413, { 0.03, 0.5, 5.0, 17.0, 20.0, 21.0, 21.5, 21.9, 22.2, 22.3 } },
+    { "U235 185.715 keV", 185.715, "U (uranium)", 100.0, 96.078, { 0.1, 5.0, 50.0, 90.0, 95.0, 95.7 } },
+    { "U238 1001.03 keV", 1001.03, "U (uranium)", 25.0, 22.884, { 0.1, 5.0, 20.0, 22.0, 22.4, 22.6, 22.8 } },
+    { "U238 1001.03 keV", 1001.03, "U (uranium)", 100.0, 96.573, { 0.5, 10.0, 90.0, 95.9, 96.4 } },
+    { "Pu239 413.713 keV", 413.713, "Pu (plutonium)", 25.0, 22.532, { 0.03, 5.0, 20.0, 21.5, 21.9, 22.4 } },
+    { "Pu239 413.713 keV", 413.713, "Pu (plutonium)", 100.0, 96.207, { 0.1, 10.0, 90.0, 95.0, 95.9 } }
+  };
+
+  for( const Case &c : cases )
+  {
+    const SelfAttenuatingSphere sphere( c.source, c.energy, c.material, c.distance_cm*PhysicalUnits::cm );
+    const double most_counts = sphere.counts( c.max_radius_cm*PhysicalUnits::cm );
+    for( const double other : { 0.99*c.max_radius_cm, 1.01*c.max_radius_cm } )
+      BOOST_REQUIRE_LT( sphere.counts( other*PhysicalUnits::cm ), most_counts );
+
+    for( const double radius_cm : c.radii_cm )
+    {
+      BOOST_TEST_CONTEXT( c.source << " at " << c.distance_cm << " cm, radius " << radius_cm << " cm" )
+      {
+        const double radius = radius_cm*PhysicalUnits::cm, counts = sphere.counts( radius ), uncert = std::sqrt( counts );
+        const SimpleActivityCalcResult result = sphere.calculate( counts, uncert );
+        BOOST_CHECK_MESSAGE( result.successful, "Refused with " << 100.0*counts/most_counts << "% of the most counts: " << result.errorMessage );
+        if( !result.successful )
+          continue;
+
+        BOOST_CHECK_CLOSE( result.sourceDimensions/PhysicalUnits::cm, radius_cm, 0.2 );
+        BOOST_CHECK_CLOSE( result.nuclideMass/PhysicalUnits::gram, sphere.mass( radius )/PhysicalUnits::gram, 0.6 );
+
+        const auto fit = sphere.fit( counts, uncert, radius );
+        BOOST_CHECK_CLOSE( result.sourceDimensions/PhysicalUnits::cm, fit->final_shieldings.at(0).m_dimensions[0]/PhysicalUnits::cm, 0.2 );
+        BOOST_CHECK_CLOSE( result.activity/PhysicalUnits::curie, fit->fit_src_info.at(0).activity/PhysicalUnits::curie, 0.6 );
+      }//BOOST_TEST_CONTEXT
+    }//for( loop over radii )
+
+    for( const double too_many : { 1.02, 2.0 } )
+      BOOST_CHECK( !sphere.calculate( too_many*most_counts, 0.001*most_counts ).successful );
+  }//for( loop over cases )
+}//BOOST_AUTO_TEST_CASE( SimpleActivityCalc_SelfAttenuatingRadius )
+
+
+/** The uncertainty of the activity is the change with the counts; but near the most counts that there can be, where the radius hardly changes the
+ counts, it is limited by the sphere having to fit in front of the detector.
+ */
+BOOST_AUTO_TEST_CASE( SimpleActivityCalc_SelfAttenuatingUncertainty )
+{
+  set_data_dir();
+
+  const double distance_cm = 25.0;
+  const SelfAttenuatingSphere sphere( "U235 185.715 keV", 185.715, "U (uranium)", distance_cm*PhysicalUnits::cm );
+  for( const double radius_cm : { 1.0, 10.0, 20.0 } )
+  {
+    BOOST_TEST_CONTEXT( "Radius " << radius_cm << " cm" )
+    {
+      const double counts = sphere.counts( radius_cm*PhysicalUnits::cm ), uncert = 0.02*counts;
+      const SimpleActivityCalcResult result = sphere.calculate( counts, uncert ), lower = sphere.calculate( counts - uncert, uncert ),
+                                     upper = sphere.calculate( counts + uncert, uncert );
+      BOOST_REQUIRE( result.successful && lower.successful && upper.successful );
+      BOOST_CHECK_CLOSE( result.activityUncertainty/PhysicalUnits::curie, 0.5*(upper.activity - lower.activity)/PhysicalUnits::curie, 5.0 );
+      BOOST_CHECK( result.warnings.empty() );
+    }
+  }//for( loop over radii )
+
+  // The most counts are for a radius of 22.413 cm; the largest sphere there is room for has 39% more activity than this one
+  const double radius_cm = 22.40, counts = sphere.counts( radius_cm*PhysicalUnits::cm );
+  const SimpleActivityCalcResult result = sphere.calculate( counts, 0.02*counts );
+  BOOST_CHECK_MESSAGE( result.successful, result.errorMessage );
+  BOOST_CHECK_GT( result.activityUncertainty, 0.05*result.activity );
+  BOOST_CHECK_LT( result.activityUncertainty, 0.5*result.activity );
+  BOOST_CHECK_EQUAL( result.warnings.size(), 1 );  //that it could be much larger
+}//BOOST_AUTO_TEST_CASE( SimpleActivityCalc_SelfAttenuatingUncertainty )
+
+
+/** The radius of a self-attenuating source is shown as the thickness of the shielding; but it must not become a shield in front of a source with
+ another geometry, in place of the thickness that was entered.
+ */
+BOOST_AUTO_TEST_CASE( SimpleActivityCalc_ThicknessAfterSelfAttenuating )
+{
+  set_data_dir();
+
+  const string url = "V=1&E=185.72&N=U235&DIST=1 m&MAT=U (uranium)&THICK=1 mm&GEOM=";
+  const auto thickness = []( const string &text ) -> double { return PhysicalUnits::stringToDistance( text ) / PhysicalUnits::mm; };
+  const auto state_thickness = []( const SimpleActivityCalcState &state ) -> double {
+    return state.shielding ? (state.shielding->m_dimensions[0] / PhysicalUnits::mm) : -1.0;
+  };
+
+  CalcFixture fixture( far_field_detector(), { source_peak("U235 185.715 keV",185.72), source_peak("Cs137 661.657 keV",661.66) } );
+  SimpleActivityCalc &calc = *fixture.m_calc;
+
+  // Chooses "Self-attenuating", after which the thickness is the radius
+  const auto self_attenuate = [&](){
+    CalcAccess::choose_geometry( calc, "Self-attenuating" );
+    BOOST_REQUIRE( CalcAccess::shown( calc ).result.find("Source radius: ") != string::npos );
+    BOOST_REQUIRE_GT( thickness( CalcAccess::shielding_thickness( calc ) ), 2.0 );
+  };//self_attenuate
+
+  for( const string geometry : { "Point", "Plane", "Trace-source" } )
+  {
+    BOOST_TEST_CONTEXT( "Geometry " << geometry )
+    {
+      calc.handleAppUrl( url + "Point" );
+      CalcAccess::choose_geometry( calc, geometry );
+      const string expected = CalcAccess::shown( calc ).result;
+      BOOST_REQUIRE( !expected.empty() );
+      const double expected_activity = CalcAccess::calculate( calc ).activity;
+
+      self_attenuate();
+      CalcAccess::choose_geometry( calc, geometry );
+      BOOST_CHECK_EQUAL( CalcAccess::shown( calc ).result, expected );
+      BOOST_CHECK_CLOSE( CalcAccess::calculate( calc ).activity, expected_activity, 0.01 );
+      BOOST_CHECK_CLOSE( thickness( CalcAccess::shielding_thickness( calc ) ), 1.0, 0.01 );
+
+      // The saved state, and the link, of the self-attenuating source
+      self_attenuate();
+      const SimpleActivityCalcState state = *calc.currentState();
+      const string link = calc.encodeStateToUrl();
+      BOOST_CHECK_CLOSE( state_thickness( state ), 1.0, 0.01 );
+      SimpleActivityCalcState from_link;
+      BOOST_REQUIRE_NO_THROW( from_link.decodeFromUrl( link ) );
+      BOOST_CHECK_CLOSE( state_thickness( from_link ), 1.0, 0.01 );
+      const string self_attenuating_result = CalcAccess::shown( calc ).result;
+      for( const bool use_link : { false, true } )
+      {
+        calc.handleAppUrl( url + "Point" );
+        if( use_link )
+          calc.handleAppUrl( link );
+        else
+          calc.setState( state );
+        BOOST_CHECK_EQUAL( CalcAccess::shown( calc ).result, self_attenuating_result );
+        CalcAccess::choose_geometry( calc, geometry );
+        BOOST_CHECK_EQUAL( CalcAccess::shown( calc ).result, expected );
+      }
+
+      // A thickness the user enters in the meantime is the one to use
+      self_attenuate();
+      CalcAccess::enter_shielding_thickness( calc, "3 mm" );
+      BOOST_CHECK( !CalcAccess::shown( calc ).result.empty() );
+      CalcAccess::choose_geometry( calc, geometry );
+      BOOST_CHECK( !CalcAccess::shown( calc ).result.empty() );
+      BOOST_CHECK_CLOSE( thickness( CalcAccess::shielding_thickness( calc ) ), 3.0, 0.01 );
+
+      // Another material does not make the radius a thickness that was entered
+      self_attenuate();
+      CalcAccess::enter_shielding_material( calc, "Uranium hexafluoride" );
+      BOOST_CHECK( CalcAccess::shown( calc ).result.find("Source radius: ") != string::npos );
+      CalcAccess::choose_geometry( calc, geometry );
+      BOOST_CHECK( !CalcAccess::shown( calc ).result.empty() );
+      BOOST_CHECK_CLOSE( thickness( CalcAccess::shielding_thickness( calc ) ), 3.0, 0.01 );
+    }//BOOST_TEST_CONTEXT
+  }//for( loop over geometries )
+
+  // For the peak of another element, the geometry becomes "Point" by itself
+  calc.handleAppUrl( url + "Point" );
+  self_attenuate();
+  BOOST_REQUIRE( calc.setPeakFromEnergy( 661.66, DecayDataBaseServer::database()->nuclide("Cs137") ) );
+  BOOST_CHECK( !CalcAccess::shown( calc ).result.empty() );
+  BOOST_REQUIRE( calc.currentState()->geometryType == SimpleActivityGeometryType::Point );
+  BOOST_CHECK_CLOSE( state_thickness( *calc.currentState() ), 1.0, 0.01 );
+
+  // The same if the shielding is made generic, whose areal density is of the thickness
+  calc.handleAppUrl( url + "Point" );
+  const double areal_density = CalcAccess::make_shielding_generic( calc );
+  BOOST_CHECK_CLOSE( areal_density, 1.9, 2.0 );
+  calc.handleAppUrl( url + "Point" );
+  self_attenuate();
+  BOOST_CHECK_CLOSE( CalcAccess::make_shielding_generic( calc ), areal_density, 0.01 );
+  BOOST_REQUIRE( calc.currentState()->geometryType == SimpleActivityGeometryType::Point );
+}//BOOST_AUTO_TEST_CASE( SimpleActivityCalc_ThicknessAfterSelfAttenuating )
+
+
+/** The same with undo and redo. */
+BOOST_AUTO_TEST_CASE( SimpleActivityCalc_UndoAfterSelfAttenuating )
+{
+  set_data_dir();
+
+  CalcFixture fixture( far_field_detector(), { source_peak("U235 185.715 keV",185.72) } );
+  UndoRedoManager * const undo = fixture.m_interspec->undoRedoManager();
+  BOOST_REQUIRE( undo );
+  SimpleActivityCalc &calc = *fixture.m_calc;
+  calc.handleAppUrl( "V=1&E=185.72&N=U235&DIST=1 m&MAT=U (uranium)&THICK=1 mm&GEOM=Point" );
+  CalcAccess::finish_event( calc );
+  undo->clearUndoRedu();
+  CalcAccess::finish_event( calc );
+
+  // The geometry, and the thickness on screen
+  const auto shown = [&calc]() -> pair<string,double> {
+    return { SimpleActivityCalc::to_str( calc.currentState()->geometryType ),
+             PhysicalUnits::stringToDistance( CalcAccess::shielding_thickness( calc ) )/PhysicalUnits::mm };
+  };//shown
+  const auto check = [&shown]( const string &geometry, const double thickness_mm, const char *when ){
+    const pair<string,double> now = shown();
+    BOOST_CHECK_MESSAGE( (now.first == geometry) && (fabs(now.second - thickness_mm) < 1.0E-3*thickness_mm),
+                         when << ": " << now.first << " with " << now.second << " mm, instead of " << geometry << " with " << thickness_mm << " mm" );
+  };//check
+
+  check( "Point", 1.0, "At the start" );
+  CalcAccess::choose_geometry( calc, "Self-attenuating" );
+  CalcAccess::finish_event( calc );
+  const double radius = shown().second;
+  BOOST_REQUIRE_GT( radius, 2.0 );
+
+  // Something else is changed, while the radius is shown
+  CalcAccess::enter_distance( calc, "2 m" );
+  CalcAccess::finish_event( calc );
+  const double far_radius = shown().second;
+  BOOST_REQUIRE_GT( far_radius, 1.5*radius );
+
+  CalcAccess::choose_geometry( calc, "Point" );
+  CalcAccess::finish_event( calc );
+  check( "Point", 1.0, "After choosing the point geometry" );
+
+  const auto step = [&]( const bool is_undo ){
+    BOOST_REQUIRE( is_undo ? undo->canUndo() : undo->canRedo() );
+    if( is_undo )
+      undo->executeUndo();
+    else
+      undo->executeRedo();
+    CalcAccess::finish_event( calc );
+  };//step
+
+  step( true );
+  check( "Self-attenuating", far_radius, "First undo" );
+  step( true );
+  check( "Self-attenuating", radius, "Second undo" );
+  step( true );
+  check( "Point", 1.0, "Third undo" );
+  step( false );
+  check( "Self-attenuating", radius, "First redo" );
+  step( false );
+  check( "Self-attenuating", far_radius, "Second redo" );
+
+  // Also if the geometry is changed after undo and redo
+  CalcAccess::choose_geometry( calc, "Point" );
+  CalcAccess::finish_event( calc );
+  check( "Point", 1.0, "After choosing the point geometry again" );
+}//BOOST_AUTO_TEST_CASE( SimpleActivityCalc_UndoAfterSelfAttenuating )

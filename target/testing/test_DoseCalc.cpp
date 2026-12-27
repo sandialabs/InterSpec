@@ -33,6 +33,7 @@
 #include <Wt/WContainerWidget.h>
 #include <Wt/WLocale.h>
 #include <Wt/WLineEdit.h>
+#include <Wt/WComboBox.h>
 #include <Wt/Test/WTestEnvironment.h>
 
 #ifdef _WIN32
@@ -1184,6 +1185,12 @@ BOOST_AUTO_TEST_CASE( ToolActivityUnits )
   InterSpec * const interspec = app->viewer();
   BOOST_REQUIRE( interspec );
   
+  struct Access : public DoseCalcWidget
+  {
+    /** The name of the selected unit, as it is on screen. */
+    static string activity_unit( const DoseCalcWidget *tool ){ return (tool->*(&Access::m_activityEnterUnits))->currentText().toUTF8(); }
+  };//struct Access
+  
   const string mu = "\xCE\xBC";
   const auto field = []( const string &url, const string &key ) -> string {
     const size_t start = url.find( "&" + key + "=" );
@@ -1198,7 +1205,7 @@ BOOST_AUTO_TEST_CASE( ToolActivityUnits )
     UserPreferences::setPreferenceValue<bool>( "DisplayBecquerel", use_bq, interspec );
     DoseCalcWidget * const tool = app->root()->addNew<DoseCalcWidget>( interspec );
     BOOST_REQUIRE_NO_THROW( tool->handleAppUrl( "dose", "VER=1&NUC=Cs137&AGE=20 y&DIST=100 cm" ) );
-    BOOST_CHECK_EQUAL( field( tool->encodeStateToUrl(), "ACTINUNIT" ), (use_bq ? string("MBq") : (mu + "Ci")) );
+    BOOST_CHECK_EQUAL( Access::activity_unit( tool ), (use_bq ? string("MBq") : (mu + "Ci")) );
   }
   
   DoseCalcWidget * const tool = app->root()->addNew<DoseCalcWidget>( interspec );
@@ -1213,12 +1220,18 @@ BOOST_AUTO_TEST_CASE( ToolActivityUnits )
     string name = unit.first;
     SpecUtils::ireplace_all( name, "&mu;", mu.c_str() );
     BOOST_REQUIRE_NO_THROW( tool->handleAppUrl( "dose", url_with( "5", name ) ) );
-    BOOST_CHECK_EQUAL( field( tool->encodeStateToUrl(), "ACTINUNIT" ), name );
+    BOOST_CHECK_EQUAL( Access::activity_unit( tool ), name );
+    
+    // The link that is written now gives the same unit
+    const string url = tool->encodeStateToUrl();
+    BOOST_REQUIRE_NO_THROW( tool->handleAppUrl( "dose", url_with( "5", (name == "ci") ? "bq" : "ci" ) ) );
+    BOOST_REQUIRE_NO_THROW( tool->handleAppUrl( "dose", url.substr( url.find('?') + 1 ) ) );
+    BOOST_CHECK_EQUAL( Access::activity_unit( tool ), name );
   }
   
   // The case is not important, unless there is no telling which unit is meant
   BOOST_REQUIRE_NO_THROW( tool->handleAppUrl( "dose", url_with( "5", "GBQ" ) ) );
-  BOOST_CHECK_EQUAL( field( tool->encodeStateToUrl(), "ACTINUNIT" ), "GBq" );
+  BOOST_CHECK_EQUAL( Access::activity_unit( tool ), "GBq" );
   BOOST_CHECK_THROW( tool->handleAppUrl( "dose", url_with( "5", "MBQ" ) ), std::exception );
   
   // Typed in activities, with units; the text is split into the number, and the unit menu
@@ -1231,10 +1244,120 @@ BOOST_AUTO_TEST_CASE( ToolActivityUnits )
       BOOST_REQUIRE_NO_THROW( tool->handleAppUrl( "dose", url_with( c.text, "ci" ) ) );
       const string url = tool->encodeStateToUrl();
       BOOST_CHECK_EQUAL( field( url, "ACT" ), c.number );
-      BOOST_CHECK_EQUAL( field( url, "ACTINUNIT" ), c.unit );
+      BOOST_CHECK_EQUAL( Access::activity_unit( tool ), c.unit );
     }
   }
 }//BOOST_AUTO_TEST_CASE( ToolActivityUnits )
+
+
+/** The units in a link do not depend on capital letters: "mBq" and "MBq" are "milliBq" and "megaBq".  This also goes for undo and redo, which use
+ the same text; the names on screen, and links that were written before, stay as they are. */
+BOOST_AUTO_TEST_CASE( LinkUnitsWithoutCapitals )
+{
+  get_scatter();  //sets the data directory
+  BOOST_REQUIRE_NO_THROW( MaterialDB::initialize() );
+
+  Wt::Test::WTestEnvironment env( "", "", Wt::EntryPointType::Application );
+  env.setAppRoot( SpecUtils::lexically_normalize_path( SpecUtils::append_path( InterSpec::staticDataDirectory(), ".." ) ) );
+  InterSpecApp * const app = new InterSpecApp( env );
+  Wt::WApplication::UpdateLock lock( app );
+  BOOST_REQUIRE( app->viewer() );
+  DoseCalcWidget * const tool = app->root()->addNew<DoseCalcWidget>( app->viewer() );
+
+  struct Access : public DoseCalcWidget
+  {
+    static Wt::WComboBox *activity_units( DoseCalcWidget *tool ){ return tool->*(&Access::m_activityEnterUnits); }
+    static Wt::WComboBox *dose_units( DoseCalcWidget *tool ){ return tool->*(&Access::m_doseEnterUnits); }
+    static string answer_units( DoseCalcWidget *tool )
+    {
+      return (tool->*(&Access::m_activityAnswerUnits))->currentText().toUTF8() + ", " + (tool->*(&Access::m_doseAnswerUnits))->currentText().toUTF8();
+    }
+  };//struct Access
+
+  const auto field = []( const string &url, const string &key ) -> string {
+    const size_t start = url.find( "&" + key + "=" );
+    BOOST_REQUIRE_MESSAGE( start != string::npos, "No " << key << " in " << url );
+    const size_t val_start = start + key.size() + 2;
+    return url.substr( val_start, url.find( '&', val_start ) - val_start );
+  };
+  const auto url_with = []( const string &act_unit, const string &dose_unit ) -> string {
+    return "VER=1&NUC=Cs137&AGE=20 y&ACT=5&ACTINUNIT=" + act_unit + "&ACTOUTUNIT=becquerels&DOSE=100&DOSEINUNIT=" + dose_unit
+           + "&DOSEOUTUNIT=sievert/hr&DIST=100 cm";
+  };
+  const auto menu_texts = []( const Wt::WComboBox *menu ) -> vector<string> {
+    vector<string> answer;
+    for( int i = 0; i < menu->count(); ++i )
+      answer.push_back( menu->itemText(i).toUTF8() );
+    return answer;
+  };
+
+  // On screen, and in the links of released versions, which have to stay readable
+  const string mu = "\xCE\xBC";
+  const vector<string> act_units = menu_texts( Access::activity_units( tool ) ), dose_units = menu_texts( Access::dose_units( tool ) );
+  BOOST_REQUIRE( act_units == vector<string>( { mu + "Bq", "mBq", "bq", "kBq", "MBq", "GBq", "TBq", "fCi", "pCi", "nCi", mu + "Ci", "mCi", "ci" } ) );
+  BOOST_REQUIRE( dose_units == vector<string>( { mu + "R/hr", "mR/hr", "R/hr", mu + "Sv/hr", "mSv/hr", "Sv/hr" } ) );
+
+  // In a new link; the units that can not be confused stay the same, so released versions can read those
+  const vector<string> act_link = { "microBq", "milliBq", "bq", "kBq", "megaBq", "GBq", "TBq", "fCi", "pCi", "nCi", "microCi", "milliCi", "ci" };
+  const vector<string> dose_link = { "microR/hr", "milliR/hr", "R/hr", "microSv/hr", "milliSv/hr", "Sv/hr" };
+
+  for( const bool is_act : { true, false } )
+  {
+    const vector<string> &units = is_act ? act_units : dose_units, &expected = is_act ? act_link : dose_link;
+    Wt::WComboBox * const menu = is_act ? Access::activity_units( tool ) : Access::dose_units( tool );
+    const string key = is_act ? "ACTINUNIT" : "DOSEINUNIT";
+
+    // Loads a link with the unit, and returns what is then selected, or a negative number if the link is refused
+    const auto load = [&]( const string &unit ) -> int {
+      menu->setCurrentIndex( (unit == units.front()) ? 1 : 0 );
+      try
+      {
+        tool->handleAppUrl( "dose", is_act ? url_with( unit, "R/hr" ) : url_with( "bq", unit ) );
+      }catch( std::exception & )
+      {
+        return -1;
+      }
+      BOOST_CHECK_EQUAL( Access::answer_units( tool ), "becquerels, sievert/hr" );
+      return menu->currentIndex();
+    };//load
+
+    for( size_t i = 0; i < units.size(); ++i )
+    {
+      BOOST_TEST_CONTEXT( "Unit '" << units[i] << "'" )
+      {
+        const int index = static_cast<int>( i );
+        BOOST_CHECK_EQUAL( load( units[i] ), index );
+
+        const string link_unit = field( tool->encodeStateToUrl(), key );
+        BOOST_CHECK_EQUAL( link_unit, expected[i] );
+        BOOST_CHECK_EQUAL( menu->currentText().toUTF8(), units[i] );  //on screen it is as before
+        BOOST_CHECK_EQUAL( load( link_unit ), index );
+        BOOST_CHECK_EQUAL( load( SpecUtils::to_lower_ascii_copy( link_unit ) ), index );
+        string upper = link_unit;
+        SpecUtils::to_upper_ascii( upper );
+        BOOST_CHECK_EQUAL( load( upper ), index );
+
+        // Released versions take the first unit that is the same without regard to case, and refuse the link if there is none
+        int released = -1;
+        for( size_t j = 0; (released < 0) && (j < units.size()); ++j )
+          released = SpecUtils::iequals_ascii( units[j], link_unit ) ? static_cast<int>(j) : -1;
+        const string released_unit = (released < 0) ? string("") : units[released];
+        BOOST_CHECK_MESSAGE( released_unit.empty() || (released == index), "Version 1.0.14 reads '" << link_unit << "' as '" << released_unit << "'" );
+      }//BOOST_TEST_CONTEXT
+    }//for( size_t i = 0; i < units.size(); ++i )
+  }//for( const bool is_act : { true, false } )
+
+  // There is no mega-curie, and so on, to select, which should not become the milli one
+  for( const char * const unit : { "MCi", "MCI" } )
+    BOOST_CHECK_THROW( tool->handleAppUrl( "dose", url_with( unit, "R/hr" ) ), std::exception );
+  for( const char * const unit : { "MSv/hr", "MR/hr" } )
+    BOOST_CHECK_THROW( tool->handleAppUrl( "dose", url_with( "bq", unit ) ), std::exception );
+
+  // The units of the answer are words already, that released versions can read
+  tool->handleAppUrl( "dose", url_with( "bq", "R/hr" ) );
+  BOOST_CHECK_EQUAL( field( tool->encodeStateToUrl(), "ACTOUTUNIT" ), "becquerels" );
+  BOOST_CHECK_EQUAL( field( tool->encodeStateToUrl(), "DOSEOUTUNIT" ), "sievert/hr" );
+}//BOOST_AUTO_TEST_CASE( LinkUnitsWithoutCapitals )
 
 
 /** "1,500" may be entered for 1500, with a unit, or with the one of the menu.  What is saved, or put in a link, has to be read by versions of

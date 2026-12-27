@@ -3241,18 +3241,23 @@ void DetectorPeakResponse::applyGadrasDat( const GadrasDetectorDat &dat,
 
 
 void DetectorPeakResponse::fromGadrasDefinition( std::istream &csvFile,
-                                                 std::istream &detDatFile )
+                                                 std::istream &detDatFile,
+                                                 std::vector<std::string> *notes )
 {
   // Parse the Detector.dat (either legacy text or XML variant) into a single representation.
   const GadrasDetectorDat dat = GadrasDetectorDat::fromStream( detDatFile );
   applyGadrasDat( dat, &csvFile );
+  if( notes )
+    notes->insert( end(*notes), begin(dat.m_warnings), end(dat.m_warnings) );
 }//void fromGadrasDefinition(...)
 
 
-void DetectorPeakResponse::fromGadrasDatOnly( std::istream &detDatFile )
+void DetectorPeakResponse::fromGadrasDatOnly( std::istream &detDatFile, std::vector<std::string> *notes )
 {
   const GadrasDetectorDat dat = GadrasDetectorDat::fromStream( detDatFile );
   applyGadrasDat( dat, nullptr );
+  if( notes )
+    notes->insert( end(*notes), begin(dat.m_warnings), end(dat.m_warnings) );
 
   if( m_detectorDiameter <= 0.0f )
     throw runtime_error( "Detector.dat does not give usable crystal dimensions." );
@@ -3281,7 +3286,8 @@ void DetectorPeakResponse::fromGadrasDatOnly( std::istream &detDatFile )
 
 
 void DetectorPeakResponse::fromGadrasDirectory( const std::string &dir,
-                                               const bool allow_missing_efficiency_csv )
+                                               const bool allow_missing_efficiency_csv,
+                                               std::vector<std::string> *notes )
 {
   string eff_file, dat_file;
   
@@ -3316,7 +3322,7 @@ void DetectorPeakResponse::fromGadrasDirectory( const std::string &dir,
     if( !onlyDat.is_open() )
       throw runtime_error( "Could not open file '" + dat_file + "'." );
 
-    fromGadrasDatOnly( onlyDat );
+    fromGadrasDatOnly( onlyDat, notes );
     return;
   }//if( eff_file.empty() )
   
@@ -3336,7 +3342,7 @@ void DetectorPeakResponse::fromGadrasDirectory( const std::string &dir,
   if( !datFile.is_open() )
     throw runtime_error( "Could not open file '" + dat_file + "'." );
   
-  fromGadrasDefinition( csv, datFile );
+  fromGadrasDefinition( csv, datFile, notes );
 }//void fromGadrasDirectory( const std::string &dir )
 
 

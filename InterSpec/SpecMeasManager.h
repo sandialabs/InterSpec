@@ -536,6 +536,9 @@ public:
   void showBatchDialogForFile( std::shared_ptr<SpecMeas> meas );
 
   void handleBatchDialogFinished();
+
+  /** Whether the batch analysis dialog is showing. */
+  bool isBatchDialogShown() const;
 #endif
 
 #if( USE_QR_CODES )

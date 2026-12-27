@@ -5939,13 +5939,13 @@ BOOST_AUTO_TEST_CASE( test_thousands_separators_in_numbers )
   for( const char * const locale : { "en-US", "de-DE" } )
   {
     fixture.m_app->setLocale( Wt::WLocale( locale ) );
-    for( const char * const text : { "1,500 cm", "1,500", "15 m" } )
+    for( const char * const text : { "1,500 cm", "15,000 mm", "15 m" } )
     {
       double distance = -1.0;
-      BOOST_CHECK_NO_THROW( distance = LlmTools::parse_distance_string( text ) );
+      BOOST_CHECK_NO_THROW( distance = LlmTools::parse_length( text, "distance" ) );
       BOOST_CHECK_MESSAGE( fabs(distance - 1500.0*PhysicalUnits::cm) < 1.0E-6, "In " << locale << ", '" << text << "' is " << distance/PhysicalUnits::cm << " cm" );
     }
-    BOOST_CHECK_THROW( LlmTools::parse_distance_string( "2,5 cm" ), std::exception );
+    BOOST_CHECK_THROW( LlmTools::parse_length( "2,5 cm", "distance" ), std::exception );
   }
 }//test_thousands_separators_in_numbers
 
@@ -6188,8 +6188,7 @@ BOOST_AUTO_TEST_CASE( test_efficiency_and_mda_argument_types )
   };
   const json expected_eff = efficiency( "100 cm" );
   BOOST_CHECK( expected_eff["results"][0].contains( "detectorAbsoluteEfficiency" ) );
-  BOOST_CHECK( efficiency( 100 ) == expected_eff );
-  BOOST_CHECK( efficiency( "100" ) == expected_eff );
+  BOOST_CHECK( efficiency( "1 m" ) == expected_eff );
   BOOST_CHECK( efficiency( nullptr ) == efficiency( "" ) );
   BOOST_CHECK( efficiency( "" ) != expected_eff );
   for( const json &distance : { json(-5), json(true), json::array( {100} ), json("far") } )
@@ -6212,7 +6211,7 @@ BOOST_AUTO_TEST_CASE( test_efficiency_and_mda_argument_types )
   BOOST_CHECK_GT( shielded["detectionLimitActivity"].get<double>(), 5.0*unshielded["detectionLimitActivity"].get<double>() );
   BOOST_CHECK( currie( {{"shielding", lead.dump()}} ) == shielded );
   BOOST_CHECK( currie( {{"shielding", json::array( {lead} )}} ) == shielded );
-  BOOST_CHECK( currie( {{"distance", 100}} ) == unshielded );
+  BOOST_CHECK( currie( {{"distance", "1 m"}} ) == unshielded );
   BOOST_CHECK( currie( {{"shielding", nullptr}, {"age", ""}} ) == unshielded );
   BOOST_CHECK( currie( {{"shielding", ""}, {"age", nullptr}} ) == unshielded );
   BOOST_CHECK( currie( {{"age", "1 minute"}} ) != unshielded );
@@ -6325,7 +6324,7 @@ BOOST_AUTO_TEST_CASE( test_load_detector_efficiency_arguments )
   BOOST_CHECK_CLOSE( current()->farFieldIntrinsicEfficiency( 661.66f ), 0.001/solid_angle, 0.5 ); //0.5% for the air
   BOOST_CHECK_CLOSE( current()->efficiency( 661.66f, 25.0*PhysicalUnits::cm ), 0.001, 0.5 );
   BOOST_CHECK( load( pairs )["efficienciesAtStandardEnergies"] == formula_info["efficienciesAtStandardEnergies"] );
-  formula["characterizationDistance"] = "25";
+  formula["characterizationDistance"] = "250 mm";
   BOOST_CHECK( load( formula )["efficienciesAtStandardEnergies"] == formula_info["efficienciesAtStandardEnergies"] );
 
   formula.erase( "characterizationDistance" );
@@ -6352,8 +6351,8 @@ BOOST_AUTO_TEST_CASE( test_load_detector_efficiency_arguments )
   }
   BOOST_CHECK( SpecUtils::contains( load_error( with_pairs( {59.5, 662, 2614}, "GeV" ) ), "energyUnits" ) );
 
-  // The diameter that is reported can be given back, and a number without units is in cm
-  for( const json &diameter : { json("5.08 cm"), json("2 in"), json(5.08), json("5.08") } )
+  // The diameter that is reported can be given back
+  for( const json &diameter : { json("5.08 cm"), json("2 in"), json(" 50.8mm ") } )
   {
     const json info = load( {{"formula", "0.5"}, {"detectorDiameter", diameter}} );
     BOOST_CHECK_CLOSE( current()->detectorDiameter(), 5.08*PhysicalUnits::cm, 0.001 );
@@ -6708,3 +6707,375 @@ BOOST_AUTO_TEST_CASE( test_base64_param )
     BOOST_CHECK_EQUAL( images[0].mimeType, "image/png" );
   }
 }//test_base64_param
+
+
+namespace
+{
+/** The error a tool gives for its arguments, thrown or returned; empty if it takes them. */
+string refusal_of( InterSpecTestFixture &fixture, const string &tool, const json &params )
+{
+  string error;
+  try
+  {
+    const json result = fixture.llmToolRegistry().executeTool( tool, params, fixture.m_interspec );
+    if( result.is_object() && result.contains( "error" ) )
+      error = result["error"].dump();
+  }catch( const std::exception &e )
+  {
+    error = string( "threw: " ) + e.what();
+  }
+  BOOST_TEST_MESSAGE( tool << " " << params.dump() << " -> " << (error.empty() ? string("taken") : error) );
+  return error;
+}//refusal_of(...)
+
+
+/** An argument of a tool, that may be inside of others, and the other arguments the tool needs. */
+struct ArgumentPlace
+{
+  string tool;
+  json params;
+  string pointer;
+
+  json with( const json &value ) const
+  {
+    json answer = params;
+    answer[json::json_pointer( pointer )] = value;
+    return answer;
+  }
+
+  string name() const { return pointer.substr( pointer.rfind( '/' ) + 1 ); }
+};//struct ArgumentPlace
+
+
+/** The places of a distance, thickness, or diameter; a detector response, that is not for a fixed geometry, must be loaded. */
+vector<ArgumentPlace> length_places()
+{
+  const json lead = {{"Material", "Pb"}, {"Thickness", "1 cm"}};
+  return {
+    { "sum_peak_check", {{"energy", 1330.8}}, "/distance" },
+    { "currie_mda_calc", {{"energy", 661.66}, {"nuclide", "Cs137"}}, "/distance" },
+    { "currie_mda_calc", {{"energy", 661.66}, {"nuclide", "Cs137"}, {"distance", "100 cm"}, {"shielding", lead}}, "/shielding/Thickness" },
+    { "calculate_dose", {{"nuclide", "Cs137"}, {"activity", "1 uCi"}}, "/distance" },
+    { "calculate_dose", {{"nuclide", "Cs137"}, {"activity", "1 uCi"}, {"distance", "1 m"}, {"material", "water"}}, "/thickness" },
+    { "photopeak_detection_efficiency", {{"Energies", {661.7}}}, "/Distance" },
+    { "photopeak_detection_efficiency", {{"Energies", {661.7}}, {"Shielding", lead}}, "/Shielding/Thickness" },
+    { "photopeak_detection_efficiency", {{"Energies", {661.7}}, {"Shielding", json::array( {lead, lead} )}}, "/Shielding/1/Thickness" },
+    { "load_detector_efficiency_function", {{"formula", "0.5"}}, "/detectorDiameter" },
+    { "load_detector_efficiency_function", {{"formula", "0.000001"}, {"detectorDiameter", "5 cm"}, {"geometryType", "FarFieldAbsolute"}},
+      "/characterizationDistance" }
+  };
+}//length_places()
+
+
+void load_far_field_detector( InterSpecTestFixture &fixture )
+{
+  BOOST_REQUIRE_NO_THROW( fixture.llmToolRegistry().executeTool( "load_detector_efficiency_function",
+                                    {{"identifier", "ORTEC Detective-EX100_LANL_025cm (40%)"}}, fixture.m_interspec ) );
+}
+}//namespace
+
+
+// A distance without a unit is refused, with a message that says that the unit is missing, and not taken as cm.
+BOOST_AUTO_TEST_CASE( test_distance_needs_unit )
+{
+  InterSpecTestFixture fixture;
+  load_far_field_detector( fixture );
+
+  for( const ArgumentPlace &place : length_places() )
+  {
+    BOOST_TEST_CONTEXT( place.tool << " " << place.pointer )
+    {
+      for( const json &value : { json(7), json(2.5), json("7"), json(" 7 "), json("1,000"), json("2.5e1") } )
+      {
+        const string error = refusal_of( fixture, place.tool, place.with( value ) );
+        BOOST_CHECK_MESSAGE( !error.empty(), value.dump() << " is not refused" );
+        BOOST_CHECK_MESSAGE( error.empty() || (SpecUtils::icontains( error, "unit" ) && SpecUtils::icontains( error, place.name() )),
+                             value.dump() << " gives '" << error << "'" );
+      }
+
+      // The example has the number that was given
+      BOOST_CHECK( SpecUtils::contains( refusal_of( fixture, place.tool, place.with( 7 ) ), "7 cm" ) );
+      BOOST_CHECK( SpecUtils::contains( refusal_of( fixture, place.tool, place.with( "2.5" ) ), "2.5 cm" ) );
+    }
+  }//for( const ArgumentPlace &place : length_places() )
+}//test_distance_needs_unit
+
+
+// Zero is the same in all units.
+BOOST_AUTO_TEST_CASE( test_zero_distance_needs_no_unit )
+{
+  InterSpecTestFixture fixture;
+  load_far_field_detector( fixture );
+
+  for( const ArgumentPlace &place : length_places() )
+  {
+    if( !SpecUtils::icontains( place.name(), "thickness" ) )
+      continue;
+
+    const json expected = fixture.llmToolRegistry().executeTool( place.tool, place.with( "0 cm" ), fixture.m_interspec );
+    for( const json &zero : { json("0"), json(0), json(0.0), json("0.0"), json(" 0 ") } )
+    {
+      BOOST_TEST_CONTEXT( place.tool << " " << place.pointer << " " << zero.dump() )
+      {
+        json result;
+        BOOST_CHECK_NO_THROW( result = fixture.llmToolRegistry().executeTool( place.tool, place.with( zero ), fixture.m_interspec ) );
+        BOOST_CHECK( result == expected );
+      }
+    }
+  }//for( const ArgumentPlace &place : length_places() )
+}//test_zero_distance_needs_no_unit
+
+
+// What must stay: lengths with a unit are taken, however they are written, and areal densities and the like are plain numbers.
+BOOST_AUTO_TEST_CASE( test_distance_with_unit )
+{
+  InterSpecTestFixture fixture;
+  load_far_field_detector( fixture );
+
+  for( const ArgumentPlace &place : length_places() )
+  {
+    BOOST_TEST_CONTEXT( place.tool << " " << place.pointer )
+    {
+      for( const string value : { "7 cm", "7cm", " 70 mm ", "0.07 m", "2.5 in", "1 ft 3 in", "1,000 mm" } )
+        BOOST_CHECK( refusal_of( fixture, place.tool, place.with( value ) ).empty() );
+
+      for( const json &value : { json("far"), json("7 parsnips"), json("7 cm 5"), json(true), json::array( {7} ) } )
+        BOOST_CHECK( !refusal_of( fixture, place.tool, place.with( value ) ).empty() );
+    }
+  }//for( const ArgumentPlace &place : length_places() )
+
+  // (the detector response is another one now, but that does not matter for these)
+  const json generic = {{"AN", 82}, {"AD", 11.35}}, generic_text = {{"AN", "82"}, {"AD", "11.35 g/cm2"}};
+  const auto run = [&]( const string &tool, const json &params ) -> json {
+    json result;
+    BOOST_TEST_CONTEXT( tool << " " << params.dump() )
+      BOOST_REQUIRE_NO_THROW( result = fixture.llmToolRegistry().executeTool( tool, params, fixture.m_interspec ) );
+    return result;
+  };
+  BOOST_CHECK( run( "photopeak_detection_efficiency", {{"Energies", {661.7}}, {"Shielding", generic}} )
+               == run( "photopeak_detection_efficiency", {{"Energies", {661.7}}, {"Shielding", generic_text}} ) );
+  const json dose = {{"nuclide", "Cs137"}, {"activity", "1 uCi"}, {"distance", "1 m"}, {"atomicNumber", 82}, {"arealDensity", 11.35}};
+  json dose_text = dose;
+  dose_text["arealDensity"] = "11.35";
+  BOOST_CHECK( run( "calculate_dose", dose ) == run( "calculate_dose", dose_text ) );
+
+  // An optional distance that is left blank is one that is not given
+  BOOST_CHECK( run( "photopeak_detection_efficiency", {{"Energies", {661.7}}, {"Distance", ""}} )
+               == run( "photopeak_detection_efficiency", {{"Energies", {661.7}}} ) );
+  BOOST_CHECK( run( "sum_peak_check", {{"energy", 1330.8}, {"distance", ""}} ) == run( "sum_peak_check", {{"energy", 1330.8}} ) );
+}//test_distance_with_unit
+
+
+// The descriptions the model gets must not say that a unit can be left out.
+BOOST_AUTO_TEST_CASE( test_descriptions_ask_for_unit )
+{
+  InterSpecTestFixture fixture;
+
+  std::function<void( const string &, const json & )> check = [&check]( const string &where, const json &schema ){
+    if( schema.is_object() && schema.contains( "description" ) && schema["description"].is_string() )
+    {
+      const string text = schema["description"].get<string>();
+      for( const char * const phrase : { "assumes cm", "cm is assumed", "assumed to be cm", "assumed to be in cm" } )
+        BOOST_CHECK_MESSAGE( !SpecUtils::icontains( text, phrase ), where << ": " << text );
+    }
+    if( schema.is_structured() )
+    {
+      for( const auto &item : schema.items() )
+        check( where + "/" + item.key(), item.value() );
+    }
+  };//check
+
+  for( const auto &name_tool : fixture.llmToolRegistry().getTools() )
+    check( name_tool.first, name_tool.second.parameters_schema );
+
+  for( const pair<string,string> &place : vector<pair<string,string>>{ {"currie_mda_calc", "distance"}, {"photopeak_detection_efficiency", "Distance"},
+        {"load_detector_efficiency_function", "detectorDiameter"}, {"load_detector_efficiency_function", "characterizationDistance"},
+        {"activity_fit_one_off", "distance"} } )
+  {
+    const LlmTools::SharedTool * const tool = fixture.llmToolRegistry().getTool( place.first );
+    BOOST_REQUIRE( tool );
+    const string text = tool->parameters_schema["properties"][place.second]["description"].get<string>();
+    BOOST_CHECK_MESSAGE( SpecUtils::icontains( text, "with unit" ), place.first << ": " << text );
+  }
+}//test_descriptions_ask_for_unit
+
+
+namespace
+{
+/** The ways to write true and false that can only mean that. */
+const vector<json> &yes_values()
+{
+  static const vector<json> answer{ "true", "True", " TRUE ", "yes", "Yes", "y", "T", "on", "enabled", "1", 1, 1.0, "\"true\"", "'Yes'", "true\n" };
+  return answer;
+}
+
+const vector<json> &no_values()
+{
+  static const vector<json> answer{ "false", "FalSe", " false", "no", "NO ", "N", "f", "Off", "disabled", "0", 0, 0.0, "\"False\"", "'no'" };
+  return answer;
+}
+
+const vector<json> &not_booleans()
+{
+  static const vector<json> answer{ "maybe", "yes please", "truee", "2", 2, -1, 0.5, "10", json::array( {true} ), {{"value", true}} };
+  return answer;
+}
+}//namespace
+
+
+// True and false may be written in any way that is clear, for every tool; anything else is refused, and the message names the argument.
+BOOST_AUTO_TEST_CASE( test_boolean_spellings )
+{
+  // Only the description of the image is looked at
+  SpectrumChartImage::setRasterRenderer( []( int, int, const string &, const Wt::WColor &,
+                                             const std::function<void( Wt::WPaintDevice & )> & ) -> string { return "image"; } );
+
+  InterSpecTestFixture fixture;
+  load_far_field_detector( fixture );
+
+  const vector<ArgumentPlace> places = {
+    { "decay_calculator", {{"nuclide", "Cs137"}, {"activity", "1 mCi"}, {"time_duration", "10 years"}}, "/include_progeny" },
+    { "source_photons", {{"source", "Co60"}}, "/includePhotonParent" },
+    { "source_photons", {{"source", "Co60"}}, "/includeCascadeSumEnergies" },
+    { "photopeak_detection_efficiency", {{"Energies", {59.5}}, {"Distance", "3 m"}}, "/IncludeAirAttenuation" },
+    { "currie_mda_calc", {{"energy", 661.66}}, "/assertBackgroundSpectrum" },
+    { "get_spectrum_info", {{"specType", "Foreground"}}, "/fileInfo" },
+    { "get_spectrum_image", json::object(), "/background_subtract" }
+  };
+
+  for( const ArgumentPlace &place : places )
+  {
+    const auto run = [&]( const json &value ) -> json {
+      json result;
+      BOOST_CHECK_NO_THROW( result = fixture.llmToolRegistry().executeTool( place.tool, place.with( value ), fixture.m_interspec ) );
+      return result;
+    };
+
+    BOOST_TEST_CONTEXT( place.tool << " " << place.pointer )
+    {
+      const json yes_result = run( true ), no_result = run( false );
+      BOOST_REQUIRE( yes_result != no_result );
+      for( const json &value : yes_values() )
+        BOOST_CHECK_MESSAGE( run( value ) == yes_result, value.dump() << " is not true" );
+      for( const json &value : no_values() )
+        BOOST_CHECK_MESSAGE( run( value ) == no_result, value.dump() << " is not false" );
+      for( const json &value : not_booleans() )
+      {
+        const string error = refusal_of( fixture, place.tool, place.with( value ) );
+        BOOST_CHECK_MESSAGE( SpecUtils::icontains( error, place.name() ), value.dump() << " gives '" << error << "'" );
+      }
+    }
+  }//for( const ArgumentPlace &place : places )
+
+  SpectrumChartImage::setRasterRenderer( nullptr );
+}//test_boolean_spellings
+
+
+// "True" and 1 in this array used to be read as false, so that another part of the calibration was fit, or none.
+BOOST_AUTO_TEST_CASE( test_energy_calibration_boolean_spellings )
+{
+  // The calibration after a fit, from the same start each time
+  const auto fit = []( const json &which ) -> vector<float> {
+    InterSpecTestFixture fixture;
+    for( const double energy : { 554.35, 776.52 } )
+      BOOST_REQUIRE_NO_THROW( fixture.llmToolRegistry().executeTool( "add_analysis_peak", {{"energy", energy}, {"source", "Br82"}}, fixture.m_interspec ) );
+    if( !refusal_of( fixture, "fit_energy_calibration",
+                     {{"specType", "Foreground"}, {"peak_energies", {554.3, 776.5}}, {"fit_coefficients", which}} ).empty() )
+      return {};
+    return fixture.m_interspec->displayedHistogram( SpecUtils::SpectrumType::Foreground )->energy_calibration()->coefficients();
+  };//fit
+
+  const vector<float> offset = fit( {true, false} ), gain = fit( {false, true} ), both = fit( {true, true} );
+  BOOST_REQUIRE( !offset.empty() && !gain.empty() && !both.empty() && (offset != gain) && (offset != both) && (gain != both) );
+  for( const json &which : { json::array( {"False", "True"} ), json::array( {"no", "Yes"} ), json::array( {0, 1} ), json::array( {"off", " true "} ) } )
+    BOOST_CHECK_MESSAGE( fit( which ) == gain, which.dump() );
+  BOOST_CHECK( fit( {1, 0} ) == offset );
+  BOOST_CHECK( fit( {"yes", 1} ) == both );
+  BOOST_CHECK( fit( {"maybe", true} ).empty() );
+  BOOST_CHECK( fit( {2, true} ).empty() );
+}//test_energy_calibration_boolean_spellings
+
+
+// A value from a fixed list can be in another case, have spaces around it, and have "_", "-" and spaces for each other.
+BOOST_AUTO_TEST_CASE( test_listed_value_spellings )
+{
+  SpectrumChartImage::setRasterRenderer( []( int, int, const string &, const Wt::WColor &,
+                                             const std::function<void( Wt::WPaintDevice & )> & ) -> string { return "image"; } );
+
+  InterSpecTestFixture fixture;
+  BOOST_REQUIRE_NO_THROW( fixture.llmToolRegistry().executeTool( "add_analysis_peak", {{"energy", 776.52}, {"source", "Br82"}}, fixture.m_interspec ) );
+
+  struct ListedValue
+  {
+    ArgumentPlace place;
+    string value;
+    vector<string> same, refused;
+  };
+
+  const json search = {{"energies", {{{"energy", 661.66}, {"window", 1.0}}}}, {"max_results", 3}};
+  const json formula = {{"formula", "0.0000001*x"}, {"detectorDiameter", "5 cm"}, {"characterizationDistance", "25 cm"}};
+  const vector<ListedValue> values = {
+    { { "get_peaks", {{"filter", "analysis"}}, "/specType" }, "Foreground", { "foreground", " FOREGROUND " }, { "fore", "Foregrounds" } },
+    { { "get_peaks", json::object(), "/filter" }, "analysis", { "Analysis", " analysis " }, { "analyse" } },
+    { { "get_identified_sources", json::object(), "/specType" }, "Background", { "background", "BACKGROUND " }, { "back" } },
+    { { "escape_peak_check", {{"energy", 776.52}}, "/specType" }, "Foreground", { "foreground" }, { "fore" } },
+    { { "source_photons", {{"source", "Ba133"}}, "/sortOrder" }, "intensity", { "Intensity", " INTENSITY" }, { "intensities", "int" } },
+    { { "search_sources_by_energy", search, "/source_category" }, "Medical Nuclides",
+      { "medical nuclides", "Medical_Nuclides", " medical-nuclides " }, { "Medical", "Nuclides" } },
+    { { "search_sources_by_energy", search, "/sort_by" }, "SumEnergyDifference", { "sumenergydifference" }, { "EnergyDifference" } },
+    { { "load_detector_efficiency_function", formula, "/geometryType" }, "FarFieldAbsolute", { "farfieldabsolute", " FarFieldAbsolute " }, { "FarField" } },
+    { { "load_detector_efficiency_function", formula, "/energyUnits" }, "MeV", { "mev", " MeV " }, { "M" } },
+    { { "get_spectrum_image", json::object(), "/y_axis_scale" }, "linear", { "Linear", " LINEAR " }, { "lin" } },
+    { { "get_spectrum_image", json::object(), "/format" }, "png", { "PNG", "Png " }, { "p", "image/png" } }
+  };
+
+  for( const ListedValue &value : values )
+  {
+    const auto run = [&]( const json &given ) -> json {
+      json result;
+      BOOST_CHECK_NO_THROW( result = fixture.llmToolRegistry().executeTool( value.place.tool, value.place.with( given ), fixture.m_interspec ) );
+      return result;
+    };
+
+    BOOST_TEST_CONTEXT( value.place.tool << " " << value.place.pointer )
+    {
+      const json expected = run( value.value );
+      BOOST_REQUIRE( !expected.is_null() );
+      for( const string &same : value.same )
+        BOOST_CHECK_MESSAGE( run( same ) == expected, "'" << same << "' is not '" << value.value << "'" );
+      for( const string &refused : value.refused )
+        BOOST_CHECK_MESSAGE( !refusal_of( fixture, value.place.tool, value.place.with( refused ) ).empty(), "'" << refused << "' is taken" );
+    }
+  }//for( const ListedValue &value : values )
+
+  SpectrumChartImage::setRasterRenderer( nullptr );
+}//test_listed_value_spellings
+
+
+// The tool of the MCP server that starts one of the assistant's agents is not in the configuration file of the tools.
+BOOST_AUTO_TEST_CASE( test_agent_name_spellings )
+{
+  InterSpecTestFixture fixture;
+
+  LlmConfig config = *LlmConfig::load();
+  config.mcpServer.allowAgentInvocation = true;
+  config.llmApi.enabled = true;
+  config.llmApi.providers.resize( 1 );
+  config.llmApi.activeProviderIndex = 0;
+  config.llmApi.providers[0].apiEndpoint = "http://localhost:1/unused";
+  const LlmTools::ToolRegistry registry( config );
+  const LlmTools::SharedTool * const tool = registry.getTool( "invoke_agent" );
+  BOOST_REQUIRE( tool );
+
+  // Without a prompt nothing is sent, but the name is looked at first
+  const auto error_of = [&]( const string &name ) -> string {
+    string error;
+    tool->asyncStreamingExecutor( {{"agent_type", name}}, fixture.m_interspec, nullptr, nullptr,
+                                  [&error]( std::variant<json,string> answer ){ error = std::get<string>( answer ); }, []( const json & ){}, nullptr );
+    return error;
+  };
+  for( const string name : { "NuclideId", "nuclideid", " NUCLIDEID " } )
+    BOOST_CHECK_EQUAL( error_of( name ), "Empty prompt: nothing to submit." );
+  for( const string name : { "Nuclide", "" } )
+    BOOST_CHECK( SpecUtils::starts_with( error_of( name ), "Unknown agent type" ) );
+}//test_agent_name_spellings

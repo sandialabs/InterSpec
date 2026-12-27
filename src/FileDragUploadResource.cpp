@@ -223,6 +223,18 @@ const std::vector<std::tuple<std::string,std::string,bool>> &FileDragUploadResou
 }
 
 
+void FileDragUploadResource::addLocalFiles( const vector<string> &paths )
+{
+  if( paths.empty() )
+    return;
+
+  for( const string &path : paths )
+    m_spooledFiles.emplace_back( SpecUtils::filename(path), path, false );  //false: not a temporary file, so never delete it
+
+  m_fileDrop.emit( SpecUtils::filename(paths.back()), paths.back() );
+}//void addLocalFiles( const vector<string> &paths )
+
+
 void FileDragUploadResource::clearSpooledFiles()
 {
   for( size_t i = 0; i < m_spooledFiles.size(); ++i )

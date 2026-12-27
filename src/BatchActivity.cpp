@@ -413,7 +413,12 @@ static shared_ptr<DetectorPeakResponse> load_drf( const std::string &drf_file, c
       try
       {
         auto drf = make_shared<DetectorPeakResponse>();
-        drf->fromGadrasDirectory( drf_file );
+        vector<string> dat_notes;
+        drf->fromGadrasDirectory( drf_file, false, &dat_notes );
+        if( notes )
+          notes->insert( end(*notes), begin(dat_notes), end(dat_notes) );
+        for( size_t i = 0; !notes && (i < dat_notes.size()); ++i )
+          cerr << "Warning, from '" << drf_file << "': " << dat_notes[i] << endl;
         
         string name = SpecUtils::filename( drf_file );
         string full_path = drf_file;

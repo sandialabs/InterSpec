@@ -1517,6 +1517,34 @@ BOOST_AUTO_TEST_CASE( ref_lines_and_materials )
 }//BOOST_AUTO_TEST_CASE( ref_lines_and_materials )
 
 
+// The check of a reference-line file, as the Packages window shows it, takes nuclides given by mass, and says which mixture mixes
+//  masses with activities.
+BOOST_AUTO_TEST_CASE( ref_lines_mass_fractions )
+{
+  set_dirs();
+  const string user = make_temp_dir( "mass_frac_user" );
+  use_user_dir( user );
+  write_file( SpecUtils::append_path( user, "ref_lines/by_mass.xml" ), "<RefLineDefinitions>"
+              "<NucMixture name=\"By mass\" reference-age=\"0y\">"
+                "<Nuc name=\"Pu239\" mass-frac=\"94\"/><Nuc name=\"Pu240\" mass-frac=\"6\"/></NucMixture>"
+              "<NucMixture name=\"By both\" reference-age=\"0y\">"
+                "<Nuc name=\"Pu239\" mass-frac=\"94\"/><Nuc name=\"Pu240\" act-frac=\"6\"/></NucMixture>"
+              "<NucMixture name=\"By activity\"><Nuc name=\"Co60\" act-frac=\"1\"/></NucMixture>"
+              "</RefLineDefinitions>" );
+
+  const vector<UserLibrary::Item> items = user_items( "ref_lines" );
+  BOOST_REQUIRE_EQUAL( items.size(), 1 );
+  UserLibrary::Validation v = UserLibrary::validateItem( "ref_lines", items[0].found );
+  std::sort( begin(v.names), end(v.names) );
+  BOOST_CHECK( v.status == UserLibrary::Status::Ok );
+  BOOST_CHECK_MESSAGE( v.names == (vector<string>{ "By activity", "By mass" }), "The mixture given by mass is not used" );
+  BOOST_CHECK_MESSAGE( !SpecUtils::contains( v.message, "By mass" ), v.message );
+  BOOST_CHECK_MESSAGE( SpecUtils::contains( v.message, "By both" ) && SpecUtils::contains( v.message, "mass-frac" ), v.message );
+
+  std::filesystem::remove_all( fs_path( user ) );
+}//BOOST_AUTO_TEST_CASE( ref_lines_mass_fractions )
+
+
 BOOST_AUTO_TEST_CASE( source_libs_and_agents )
 {
   set_dirs();

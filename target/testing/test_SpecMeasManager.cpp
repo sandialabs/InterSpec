@@ -50,6 +50,7 @@
 #include <sstream>
 #include <algorithm>
 #include <stdexcept>
+#include <filesystem>
 #include <functional>
 
 #include <Wt/WEvent.h>
@@ -102,6 +103,8 @@
 #include "InterSpec/DoseCalcWidget.h"
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/InterSpec.h"
+#include "InterSpec/DecayWindow.h"
+#include "InterSpec/ColorTheme.h"
 #include "InterSpec/ZipArchive.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/SimpleDialog.h"
@@ -110,11 +113,17 @@
 #include "InterSpec/SwitchCheckbox.h"
 #include "InterSpec/PeakFitDetPrefs.h"
 #include "InterSpec/SpecFileSummary.h"
+#include "InterSpec/UseInfoWindow.h"
+#include "InterSpec/ColorThemeWindow.h"
 #include "InterSpec/InterSpecServer.h"
 #include "InterSpec/UndoRedoManager.h"
 #include "InterSpec/SpectraFileModel.h"
 #include "InterSpec/DetectorPeakResponse.h"
 #include "InterSpec/RowStretchTreeView.h"
+#if( USE_BATCH_GUI_TOOLS )
+#include "InterSpec/BatchGuiWidget.h"
+#include "InterSpec/BatchGuiInputFile.h"
+#endif
 #include "InterSpec/DetectorPeakResponse.h"
 
 using namespace std;
@@ -1992,6 +2001,456 @@ BOOST_AUTO_TEST_CASE( FilesOpenedWhileStarting )
   SpecUtils::remove_file( second );
   SpecUtils::remove_file( dir );
 }//FilesOpenedWhileStarting
+
+
+#if( USE_BATCH_GUI_TOOLS )
+/** A session as a native launcher (wxWidgets, Electron, macOS) starts it, and some files of the user to open in it.
+
+ The files are the user's own, and not temporary copies, so they must always stay as they are.
+ */
+class LaunchedSession
+{
+public:
+  const string m_token, m_dir;
+  vector<pair<string,string>> m_files;  //path, and contents
+  std::unique_ptr<Wt::Test::WTestEnvironment> m_env;
+  InterSpecApp *m_app = nullptr;
+  std::unique_ptr<Wt::WApplication::UpdateLock> m_lock;
+
+  explicit LaunchedSession( const string &token )
+  : m_token( token ),
+    m_dir( SpecUtils::temp_file_name( token, InterSpecApp::tempDirectory() ) )
+  {
+    set_test_data_dir();
+    BOOST_REQUIRE_EQUAL( SpecUtils::create_directory( m_dir ), 1 );
+    BOOST_REQUIRE_EQUAL( InterSpecServer::add_allowed_session_token( m_token.c_str(),
+                                                    InterSpecServer::SessionType::PrimaryAppInstance ), 0 );
+  }
+
+  ~LaunchedSession()
+  {
+    end();
+    std::error_code ec;
+#ifdef _WIN32
+    std::filesystem::remove_all( std::filesystem::path( SpecUtils::convert_from_utf8_to_utf16( m_dir ) ), ec );
+#else
+    std::filesystem::remove_all( std::filesystem::path( m_dir ), ec );
+#endif
+  }
+
+  void start()
+  {
+    m_env.reset( new Wt::Test::WTestEnvironment( "", "", Wt::EntryPointType::Application ) );
+    m_env->setAppRoot( SpecUtils::lexically_normalize_path( SpecUtils::append_path( InterSpec::staticDataDirectory(), ".." ) ) );
+    m_env->setParameterMap( { {"apptoken", {m_token}} } );
+    m_app = new InterSpecApp( *m_env );  // owned by `m_env`
+    m_lock.reset( new Wt::WApplication::UpdateLock( m_app ) );
+    BOOST_REQUIRE( m_app->viewer() );
+    pump( 200 );
+  }
+
+  void end()
+  {
+    m_lock.reset();
+    m_env.reset();
+    m_app = nullptr;
+  }
+
+  /** Lets the session run what other threads post to it, for `milliseconds`, or until `done`. */
+  void pump( const int milliseconds, const std::function<bool()> &done = nullptr )
+  {
+    for( int i = 0; (i < milliseconds/20) && !(done && done()); ++i )
+    {
+      m_lock.reset();
+      m_env->endRequest();
+      std::this_thread::sleep_for( std::chrono::milliseconds(20) );
+      m_env->startRequest();
+      m_lock.reset( new Wt::WApplication::UpdateLock( m_app ) );
+    }
+  }
+
+  string add_file( const string &name, const string &contents )
+  {
+    const string path = SpecUtils::append_path( m_dir, name );
+    if( !SpecUtils::is_directory( SpecUtils::parent_path( path ) ) )
+      BOOST_REQUIRE_EQUAL( SpecUtils::create_directory( SpecUtils::parent_path( path ) ), 1 );
+    ofstream( path.c_str(), ios::out | ios::binary ) << contents;
+    m_files.push_back( { path, contents } );
+    return path;
+  }
+
+  string add_spectrum( const string &name )
+  {
+    return add_file( name, pcf_of( make_low_count_file( SpecUtils::filename(name), 1024 ) ) );
+  }
+
+  string add_color_theme( const string &name )
+  {
+    ColorTheme theme;
+    theme.theme_name = "A theme from a file";
+    return add_file( name, ColorTheme::toJson( theme ) );
+  }
+
+  /** Gives all of the files, and links, to the session at once.  A session that has started does this while we wait. */
+  int open( const vector<string> &files )
+  {
+    const string json = nlohmann::json( files ).dump();
+    if( !m_app )
+      return InterSpecServer::open_file_in_session( m_token.c_str(), json.c_str() );
+
+    std::atomic<int> answer{ -100 };
+    std::thread launcher( [&](){ answer = InterSpecServer::open_file_in_session( m_token.c_str(), json.c_str() ); } );
+    pump( 60*1000, [&answer](){ return (answer != -100); } );
+    BOOST_REQUIRE_MESSAGE( answer != -100, "The session did not open the files" );
+    launcher.join();
+    pump( 200 );  //the batch tool adds its files a little later
+    return answer;
+  }
+
+  vector<BatchGuiDialog *> batch_tools() const
+  {
+    return SessionFixture::widgets_of_type<BatchGuiDialog>( m_app->domRoot() );
+  }
+
+  /** The files in the batch tool: the names shown, and the paths. */
+  vector<pair<string,string>> batch_files() const
+  {
+    vector<pair<string,string>> answer;
+    for( BatchGuiInputSpectrumFile * const file : SessionFixture::widgets_of_type<BatchGuiInputSpectrumFile>( m_app->domRoot() ) )
+      answer.push_back( { file->display_name(), file->path_to_file() } );
+    return answer;
+  }
+
+  static vector<pair<string,string>> names_and_paths( const vector<string> &paths )
+  {
+    vector<pair<string,string>> answer;
+    for( const string &path : paths )
+      answer.push_back( { SpecUtils::filename( path ), path } );
+    return answer;
+  }
+
+  /** The number of files opened in the "Spectrum Manager". */
+  int num_opened() const
+  {
+    return m_app->viewer()->fileManager()->model()->rowCount();
+  }
+
+  string foreground() const
+  {
+    const shared_ptr<const SpecMeas> meas = m_app->viewer()->measurment( SpecUtils::SpectrumType::Foreground );
+    return meas ? meas->filename() : string();
+  }
+
+  size_t num_theme_windows() const
+  {
+    return SessionFixture::widgets_of_type<ColorThemeWindow>( m_app->domRoot() ).size();
+  }
+
+  /** The list of files of the window that asks what to open from a ZIP file; null if there is no such window. */
+  Wt::WWidget *zip_table() const
+  {
+    for( Wt::WTreeView * const view : SessionFixture::widgets_of_type<Wt::WTreeView>( m_app->domRoot() ) )
+    {
+      if( view->hasStyleClass( "FilesInZipTable" ) )
+        return view;
+    }
+    return nullptr;
+  }
+
+  /** If Wt accepts clicks, etc., on a widget; only the modal window that was opened last gets them. */
+  bool reacts( Wt::WWidget * const widget ) const
+  {
+    struct Access : public Wt::WApplication
+    {
+      static bool is_exposed( const Wt::WApplication * const app, Wt::WWidget * const w )
+      {
+        return (app->*(&Access::isExposed))( w );
+      }
+    };
+    return widget && Access::is_exposed( m_app, widget );
+  }
+
+  /** Clicks on "Close" of the batch tool, if it reacts to that. */
+  void close_batch_tool()
+  {
+    for( Wt::WPushButton * const button : SessionFixture::widgets_of_type<Wt::WPushButton>( batch_tools().at(0)->footer() ) )
+    {
+      if( (button->text().toUTF8() == "Close") && reacts( button ) )
+      {
+        button->clicked().emit( Wt::WMouseEvent() );
+        break;
+      }
+    }
+    pump( 200 );
+  }
+
+  void check_files_untouched( const string &when ) const
+  {
+    for( const pair<string,string> &file : m_files )
+    {
+      BOOST_REQUIRE_MESSAGE( SpecUtils::is_file( file.first ), "'" << file.first << "' was deleted " << when );
+      ifstream input( file.first.c_str(), ios::in | ios::binary );
+      const string contents( (std::istreambuf_iterator<char>( input )), std::istreambuf_iterator<char>() );
+      BOOST_CHECK_MESSAGE( contents == file.second, "'" << file.first << "' was changed " << when );
+    }
+  }
+};//class LaunchedSession
+
+
+// Which files are taken to be spectra, and so count towards the four that open the batch tool, goes by their names.
+BOOST_AUTO_TEST_CASE( FilesForBatchTool )
+{
+  LaunchedSession session( "files_for_batch_tool" );
+  const string contents( 256, ' ' );
+  vector<string> spectra, others;
+  for( const char * const name : { "a.n42", "b.PCF", "c.csv", "d.xml", "e.txt", "f.lis", "g h.spc" } )
+    spectra.push_back( session.add_file( name, contents ) );
+  for( const char * const name : { "My det.drf.xml", "drfinfo.csv", "Efficiency.csv", "Detector.dat", "fit.act.shield.xml",
+                                   "nuclides_releff.xml", "cal.CALp", "mine.ispkg", "theme.json", "det.ecc", "photo.jpg", "all.zip" } )
+    others.push_back( session.add_file( name, contents ) );
+  others.push_back( "interspec://decay/chain?nuclide=U238" );
+  others.push_back( SpecUtils::append_path( session.m_dir, "not_there.n42" ) );
+
+  vector<string> given = others;
+  given.insert( begin(given) + 3, begin(spectra), end(spectra) );
+  BOOST_CHECK( InterSpecApp::filesForBatchTool( given ) == spectra );
+
+  given = others;
+  given.insert( end(given), begin(spectra), begin(spectra) + 3 );
+  BOOST_CHECK( InterSpecApp::filesForBatchTool( given ).empty() );
+  given.push_back( spectra[3] );
+  BOOST_CHECK_EQUAL( InterSpecApp::filesForBatchTool( given ).size(), 4 );
+}//FilesForBatchTool
+
+
+// Four or more spectrum files opened at once by the operating system ("open with", the Dock icon, ...) start the batch tool with
+//  these files, like dropping them does; the files are the user's own, so they are neither deleted nor changed.
+BOOST_AUTO_TEST_CASE( FourSpectraOpenBatchTool )
+{
+  LaunchedSession session( "four_spectra" );
+  const vector<string> files{ session.add_spectrum( "one.pcf" ), session.add_spectrum( "two.n42" ),
+                              session.add_spectrum( "a_folder/one.pcf" ), session.add_spectrum( "UPPER.SPC" ) };
+  session.start();
+  BOOST_CHECK( session.batch_tools().empty() );
+
+  BOOST_CHECK_EQUAL( session.open( files ), 4 );
+  BOOST_REQUIRE_MESSAGE( session.batch_tools().size() == 1, "The batch tool is not open" );
+  BOOST_CHECK( session.batch_files() == LaunchedSession::names_and_paths( files ) );
+  BOOST_CHECK_EQUAL( session.num_opened(), 0 );
+  session.check_files_untouched( "by opening the batch tool" );
+
+  // While the tool is open, more files are added to it, as when they are dropped on it
+  const vector<string> more{ session.add_spectrum( "5.pcf" ), session.add_spectrum( "6.pcf" ), session.add_spectrum( "7.pcf" ),
+                             session.add_spectrum( "8.pcf" ), session.add_spectrum( "9.pcf" ) };
+  BOOST_CHECK_EQUAL( session.open( more ), 5 );
+  BOOST_REQUIRE_EQUAL( session.batch_tools().size(), 1 );
+  vector<string> all = files;
+  all.insert( end(all), begin(more), end(more) );
+  BOOST_CHECK( session.batch_files() == LaunchedSession::names_and_paths( all ) );
+
+  // Once the files are read, they can be analyzed
+  const auto num_read = [&session]() -> size_t {
+    return session.batch_tools().at(0)->widget()->currentInputSpecMeas().size();
+  };
+  session.pump( 20*1000, [&](){ return (num_read() == all.size()); } );
+  BOOST_CHECK_EQUAL( num_read(), all.size() );
+
+  // The user removes a file from the list, then closes the tool, and later ends the session
+  vector<BatchGuiInputSpectrumFile *> inputs = SessionFixture::widgets_of_type<BatchGuiInputSpectrumFile>( session.m_app->domRoot() );
+  BOOST_REQUIRE( !inputs.empty() );
+  inputs[0]->requestRemoveSelf();
+  session.pump( 100 );
+  BOOST_CHECK_EQUAL( session.batch_files().size(), all.size() - 1 );
+  session.check_files_untouched( "by removing one from the list" );
+
+  session.batch_tools().at(0)->reject();
+  session.pump( 200 );
+  BOOST_CHECK( session.batch_tools().empty() );
+  session.check_files_untouched( "by closing the batch tool" );
+
+  // It starts anew the next time, and is still open when the session ends
+  BOOST_CHECK_EQUAL( session.open( files ), 4 );
+  BOOST_REQUIRE_EQUAL( session.batch_tools().size(), 1 );
+  BOOST_CHECK( session.batch_files() == LaunchedSession::names_and_paths( files ) );
+  session.end();
+  session.check_files_untouched( "by ending the session" );
+}//FourSpectraOpenBatchTool
+
+
+// The same for files that are given to a session that is still starting.
+BOOST_AUTO_TEST_CASE( FourSpectraWhileStartingOpenBatchTool )
+{
+  LaunchedSession session( "four_spectra_starting" );
+  const vector<string> files{ session.add_spectrum( "one.pcf" ), session.add_spectrum( "two.pcf" ),
+                              session.add_spectrum( "three.pcf" ), session.add_spectrum( "four.pcf" ) };
+  BOOST_CHECK_EQUAL( session.open( files ), 4 );
+  session.start();
+  BOOST_REQUIRE_MESSAGE( session.batch_tools().size() == 1, "The batch tool is not open" );
+  BOOST_CHECK( session.batch_files() == LaunchedSession::names_and_paths( files ) );
+  BOOST_CHECK_EQUAL( session.num_opened(), 0 );
+
+  // The browser asks for the "Welcome" window a little after the start; it would keep the batch tool from being used
+  InterSpec * const viewer = session.m_app->viewer();
+  UserPreferences::setPreferenceValue<bool>( "ShowSplashScreen", true, viewer );
+  const auto num_welcome = [&session]() -> size_t {
+    return SessionFixture::widgets_of_type<UseInfoWindow>( session.m_app->domRoot() ).size();
+  };
+  viewer->showWelcomeDialog( false );
+  session.pump( 200 );
+  BOOST_CHECK_EQUAL( num_welcome(), 0 );
+
+  session.batch_tools().at(0)->reject();
+  session.pump( 200 );
+  viewer->showWelcomeDialog( false );
+  session.pump( 200 );
+  BOOST_CHECK_EQUAL( num_welcome(), 1 );
+
+  session.end();
+  session.check_files_untouched( "by the batch tool" );
+}//FourSpectraWhileStartingOpenBatchTool
+
+
+// Files of another kind, and links, among four or more spectrum files are opened as always, and dont get into the batch tool.
+//  Some open a modal window, which must not keep the batch tool from being used, and closed.
+BOOST_AUTO_TEST_CASE( FourSpectraAndOthersOpenBatchTool )
+{
+  for( const bool zip : { false, true } )
+  {
+    for( const bool while_starting : { false, true } )
+    {
+      BOOST_TEST_CONTEXT( (zip ? "With a ZIP file" : "With a color theme") << (while_starting ? ", while starting" : "") )
+      {
+        LaunchedSession session( string("four_spectra_and_") + (zip ? "zip" : "theme") + (while_starting ? "_starting" : "") );
+        const vector<string> spectra{ session.add_spectrum( "one.pcf" ), session.add_spectrum( "two.pcf" ),
+                                      session.add_spectrum( "three.pcf" ), session.add_spectrum( "four.pcf" ) };
+        vector<string> files = spectra;
+        const string spectrum = pcf_of( make_low_count_file( "in_zip", 1024 ) );
+        files.insert( begin(files) + 1, zip ? session.add_file( "two.zip", zip_of( { {"a.pcf", spectrum}, {"b.pcf", spectrum} } ) )
+                                            : session.add_color_theme( "theme.json" ) );
+        files.push_back( "interspec://decay/chain?nuclide=U238" );
+        if( !while_starting )
+          session.start();
+        session.open( files );
+        if( while_starting )
+          session.start();
+
+        BOOST_REQUIRE_MESSAGE( session.batch_tools().size() == 1, "The batch tool is not open" );
+        BOOST_CHECK( session.batch_files() == LaunchedSession::names_and_paths( spectra ) );
+        BOOST_CHECK_EQUAL( session.num_opened(), 0 );
+        BOOST_CHECK_EQUAL( session.num_theme_windows(), (zip ? 0 : 1) );
+        BOOST_CHECK_EQUAL( !!session.zip_table(), zip );
+        BOOST_CHECK_EQUAL( SessionFixture::widgets_of_type<DecayWindow>( session.m_app->domRoot() ).size(), 1 );
+
+        // The user can use the batch tool, and once it is closed, the other window
+        BOOST_CHECK_MESSAGE( session.reacts( session.batch_tools()[0]->widget() ), "The batch tool ignores all clicks" );
+        session.close_batch_tool();
+        BOOST_CHECK( session.batch_tools().empty() );
+        BOOST_CHECK( !session.m_app->viewer()->fileManager()->isBatchDialogShown() );
+        if( zip )
+          BOOST_CHECK( session.reacts( session.zip_table() ) );
+
+        BOOST_CHECK_EQUAL( session.open( spectra ), 4 );
+        BOOST_REQUIRE_MESSAGE( session.batch_tools().size() == 1, "The batch tool does not open again" );
+        BOOST_CHECK( session.reacts( session.batch_tools()[0]->widget() ) );
+        BOOST_CHECK( session.batch_files() == LaunchedSession::names_and_paths( spectra ) );
+        session.end();
+        session.check_files_untouched( "by the batch tool" );
+      }//BOOST_TEST_CONTEXT
+    }//for( const bool while_starting : { false, true } )
+  }//for( const bool zip : { false, true } )
+}//FourSpectraAndOthersOpenBatchTool
+
+
+// InterSpec doesnt know the size of its window when it is started with the files; the batch tool must fit once it does, or its
+//  buttons cant be reached.
+BOOST_AUTO_TEST_CASE( BatchToolFitsWindow )
+{
+  LaunchedSession session( "batch_tool_fits_window" );
+  BOOST_CHECK_EQUAL( session.open( { session.add_spectrum( "one.pcf" ), session.add_spectrum( "two.pcf" ),
+                                     session.add_spectrum( "three.pcf" ), session.add_spectrum( "four.pcf" ) } ), 4 );
+  session.start();
+  BOOST_REQUIRE_EQUAL( session.batch_tools().size(), 1 );
+  BatchGuiDialog * const dialog = session.batch_tools()[0];
+  InterSpec * const viewer = session.m_app->viewer();
+
+  // The dialog takes up to 95% of the height of the window; its padding and buttons need about 90 pixels
+  for( const pair<int,double> height : { make_pair(580, 461.0), make_pair(850, 560.0), make_pair(600, 480.0) } )
+  {
+    viewer->layoutSizeChanged( 1280, height.first );
+    BOOST_CHECK_CLOSE( dialog->widget()->height().toPixels(), height.second, 0.1 );
+    BOOST_CHECK_CLOSE( dialog->widget()->minimumHeight().toPixels(), height.second, 0.1 );
+    BOOST_CHECK_CLOSE( dialog->widget()->maximumHeight().toPixels(), height.second, 0.1 );
+    BOOST_CHECK_CLOSE( dialog->widget()->width().toPixels(), 720.0, 0.1 );
+  }
+}//BatchToolFitsWindow
+
+
+// Fewer than four spectrum files are opened one after the other, whatever else is opened with them.
+BOOST_AUTO_TEST_CASE( FewSpectraDontOpenBatchTool )
+{
+  {
+    LaunchedSession session( "three_spectra" );
+    const vector<string> files{ session.add_spectrum( "one.pcf" ), session.add_spectrum( "two.pcf" ), session.add_spectrum( "three.pcf" ) };
+    session.start();
+    BOOST_CHECK_EQUAL( session.open( files ), 3 );
+    BOOST_CHECK( session.batch_tools().empty() );
+    BOOST_CHECK_EQUAL( session.num_opened(), 3 );
+    BOOST_CHECK_EQUAL( session.foreground(), "three.pcf" );
+    session.check_files_untouched( "by opening them" );
+  }
+
+  {
+    LaunchedSession session( "three_spectra_and_others" );
+    const vector<string> files{ session.add_spectrum( "one.pcf" ), session.add_color_theme( "theme.json" ), session.add_spectrum( "two.pcf" ),
+                                session.add_spectrum( "three.pcf" ), "interspec://decay/chain?nuclide=U238" };
+    session.start();
+    BOOST_CHECK_EQUAL( session.open( files ), 4 );  //the theme is not counted
+    BOOST_CHECK( session.batch_tools().empty() );
+    BOOST_CHECK_EQUAL( session.num_opened(), 3 );
+    BOOST_CHECK_EQUAL( session.foreground(), "three.pcf" );
+    BOOST_CHECK_EQUAL( session.num_theme_windows(), 1 );
+    BOOST_CHECK_EQUAL( SessionFixture::widgets_of_type<DecayWindow>( session.m_app->domRoot() ).size(), 1 );
+  }
+
+  {
+    LaunchedSession session( "three_spectra_while_starting" );
+    BOOST_CHECK_EQUAL( session.open( { session.add_spectrum( "one.pcf" ), session.add_spectrum( "two.pcf" ), session.add_spectrum( "three.pcf" ) } ), 3 );
+    session.start();
+    BOOST_CHECK( session.batch_tools().empty() );
+    BOOST_CHECK_EQUAL( session.num_opened(), 3 );
+    BOOST_CHECK_EQUAL( session.foreground(), "three.pcf" );
+  }
+
+  // Files that come one by one, however many and however soon after each other, are not opened "at once"
+  for( const bool while_starting : { true, false } )
+  {
+    LaunchedSession session( while_starting ? "separate_requests_starting" : "separate_requests" );
+    if( !while_starting )
+      session.start();
+    for( const char * const name : { "1.pcf", "2.pcf", "3.pcf", "4.pcf", "5.pcf" } )
+      BOOST_CHECK_EQUAL( session.open( { session.add_spectrum( name ) } ), 1 );
+    if( while_starting )
+      session.start();
+    BOOST_CHECK( session.batch_tools().empty() );
+    if( while_starting )  //otherwise the user is asked how to open the second one
+    {
+      BOOST_CHECK_EQUAL( session.num_opened(), 5 );
+      BOOST_CHECK_EQUAL( session.foreground(), "5.pcf" );
+    }
+  }
+
+  {
+    LaunchedSession session( "no_spectra" );
+    vector<string> files;
+    for( const char * const name : { "a.json", "b.json", "c.json", "d.json" } )
+      files.push_back( session.add_color_theme( name ) );
+    session.start();
+    BOOST_CHECK_EQUAL( session.open( files ), 0 );
+    BOOST_CHECK( session.batch_tools().empty() );
+    BOOST_CHECK_EQUAL( session.num_theme_windows(), 1 );
+  }
+}//FewSpectraDontOpenBatchTool
+#endif  //USE_BATCH_GUI_TOOLS
 
 
 BOOST_FIXTURE_TEST_CASE( TarIsUnsupportedArchive, SessionFixture )
