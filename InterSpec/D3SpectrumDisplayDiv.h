@@ -798,6 +798,20 @@ protected:
                                 double window_xpx, double window_ypx,
                                 SpecUtils::SpectrumType spec_type );
   
+  /** Uses the result of a fit started by #performDragCreateRoiWork: shows the peaks, or if `isfinal`, adds the
+   peaks last shown to the #PeakModel, and offers other numbers of peaks.
+   
+   @param fit_peaks The peaks fit; empty if the fit failed.
+   @param num_peaks_fit_for The number of peaks asked for in the fit.
+   */
+  void useDragCreateRoiFit( std::vector<std::shared_ptr<PeakDef>> fit_peaks,
+                            const size_t num_peaks_fit_for,
+                            const std::shared_ptr<const SpecUtils::Measurement> &fit_data,
+                            const double lower_energy, const double upper_energy,
+                            const bool isfinal,
+                            const double window_xpx, const double window_ypx,
+                            const SpecUtils::SpectrumType spec_type );
+  
   void yAxisScaled( const double scale, const std::string &spectrum );
   
   //chartXRangeChangedCallback(...): rebins the displayed data, and sets the

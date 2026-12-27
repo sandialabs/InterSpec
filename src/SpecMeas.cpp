@@ -729,8 +729,18 @@ void SpecMeas::save2012N42FileInClientThread( std::shared_ptr<SpecMeas> info,
     return;
   }//if( !info )
   
-  std::function<void()> worker = [info, filename, error_callback, success_callback](){
-    if( info->save2012N42File( filename, error_callback ) && success_callback )
+  const std::shared_ptr<SampleNumsToPeakMap> peaks = std::make_shared<SampleNumsToPeakMap>();
+  if( info->m_peaks )
+  {
+    for( const SampleNumsToPeakMap::value_type &samples_peaks : *info->m_peaks )
+    {
+      if( samples_peaks.second )
+        (*peaks)[samples_peaks.first] = std::make_shared<PeakDeque>( *samples_peaks.second );
+    }
+  }//if( info->m_peaks )
+  
+  std::function<void()> worker = [info, peaks, filename, error_callback, success_callback](){
+    if( info->save2012N42File( filename, error_callback, peaks ) && success_callback )
       success_callback();
   };
 
@@ -766,19 +776,27 @@ bool SpecMeas::save2012N42File( const std::string &filename )
 
 
 bool SpecMeas::save2012N42File( const std::string &filename,
-                              std::function<void()> error_callback )
+                              std::function<void()> error_callback,
+                              std::shared_ptr<const SampleNumsToPeakMap> peaks )
 {
   bool status = false;
   
-  try
   {
-    status = save2012N42File( filename );
-  }catch( const std::exception &e )
-  {
-    cerr << "SpecMeas::save2012N42File(...)\n\tCaught: " << e.what() << endl;
-  }catch( ... )
-  {
-    cerr << "SpecMeas::save2012N42File(...)\n\tCaught unknown exception" << endl;
+    std::lock_guard<std::recursive_mutex> scoped_lock( mutex_ );
+    m_peaksToWrite = peaks;
+    
+    try
+    {
+      status = save2012N42File( filename );
+    }catch( const std::exception &e )
+    {
+      cerr << "SpecMeas::save2012N42File(...)\n\tCaught: " << e.what() << endl;
+    }catch( ... )
+    {
+      cerr << "SpecMeas::save2012N42File(...)\n\tCaught unknown exception" << endl;
+    }
+    
+    m_peaksToWrite = nullptr;
   }
   
   // `mutex_` must not be locked here; `SpectraFileHeader` locks its own mutex, and then ours, so its callback
@@ -899,11 +917,20 @@ void SpecMeas::addPeaksToXmlHelper( const SpecMeas::SampleNumsToPeakMap &inpeaks
 }//void addPeaksToXmlHelper(...)
 
 
+std::shared_ptr<const SpecMeas::SampleNumsToPeakMap> SpecMeas::peaksToWrite() const
+{
+  if( m_peaksToWrite )
+    return m_peaksToWrite;
+  return m_peaks;
+}
+
+
 void SpecMeas::addPeaksToXml( rapidxml::xml_node<char> *peaksnode ) const
 {
   std::lock_guard<std::recursive_mutex> scoped_lock( mutex_ );
   
-  if( !m_peaks )
+  const std::shared_ptr<const SampleNumsToPeakMap> user_peaks = peaksToWrite();
+  if( !user_peaks )
     return;
   
   rapidxml::xml_document<char> *doc = peaksnode->document();
@@ -925,7 +952,7 @@ void SpecMeas::addPeaksToXml( rapidxml::xml_node<char> *peaksnode ) const
   
   std::map<std::shared_ptr<const PeakDef>,int> peakids;
   std::map<std::shared_ptr<PeakContinuum>,int> continuumids;
-  addPeaksToXmlHelper( *m_peaks, UserPeaks, peaksnode, continuumids, peakids );
+  addPeaksToXmlHelper( *user_peaks, UserPeaks, peaksnode, continuumids, peakids );
   addPeaksToXmlHelper( m_autoSearchPeaks, AutomatedSearchPeaks, peaksnode, continuumids, peakids );
 //  addPeaksToXmlHelper( m_autoSearchInitialPeaks, AutomatedSearchInitialPeaks, peaksnode, continuumids, peakids );
 }//void addPeaksToXml(...)
@@ -2211,14 +2238,15 @@ rapidxml::xml_node<char> *SpecMeas::appendDisplayedDetectorsToXml(
   }
   
   
-  if( !!m_peaks && m_peaks->size() )
+  const std::shared_ptr<const SampleNumsToPeakMap> user_peaks = peaksToWrite();
+  if( user_peaks && user_peaks->size() )
   {
     std::map<std::shared_ptr<PeakContinuum>,int> continuums;
     xml_node<char> *peaksnode = doc->allocate_node( node_element, "Peaks" );
     interspec_node->append_node( peaksnode );
     
     addPeaksToXml( peaksnode );
-  }//if( !!m_peaks )
+  }//if( there are user peaks )
   
   if( !!m_detector && m_detector->isValid() )
     m_detector->toXml( interspec_node, doc );
@@ -3279,6 +3307,8 @@ void SpecMeas::displayedSpectrumChangedCallback( SpecUtils::SpectrumType type,
   if( measurment.get() != this )
     return;
 
+  std::lock_guard<std::recursive_mutex> scoped_lock( mutex_ );  //another thread may be writing this file
+  
   if( ((*m_displayType) == type)
       && (((*m_displayedSampleNumbers) != sample_numbers) || (*m_displayedDetectors != detectors)) )
   {

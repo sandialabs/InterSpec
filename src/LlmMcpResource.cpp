@@ -690,29 +690,24 @@ std::string LlmMcpResource::resolve_target_session( const std::string &user_sess
     return info->wt_session_id;
   }
 #else
-  // Find the target InterSpecApp: by session id or external token, or else the most recent one.
-  const std::set<InterSpecApp *> instances = InterSpecApp::runningInstances();
+  // Find the target session: by session id or external token, or else the most recent one.
   std::string session_id;
   std::chrono::steady_clock::time_point latest_start{};
 
-  for( InterSpecApp *app : instances )
+  for( const InterSpecApp::RunningSession &session : InterSpecApp::runningSessions() )
   {
-    Wt::WApplication::UpdateLock lock( app );
-    if( !lock )
-      continue;
-
     if( user_session.empty() )
     {
-      if( session_id.empty() || (app->startTime() > latest_start) )
+      if( session_id.empty() || (session.start_time > latest_start) )
       {
-        session_id = app->sessionId();
-        latest_start = app->startTime();
+        session_id = session.session_id;
+        latest_start = session.start_time;
       }
-    }else if( (app->sessionId() == user_session) || (app->externalToken() == user_session) )
+    }else if( (session.session_id == user_session) || (session.external_token == user_session) )
     {
-      return app->sessionId();
+      return session.session_id;
     }
-  }//for( InterSpecApp *app : instances )
+  }//for( loop over running sessions )
 
   if( session_id.empty() )
     throw std::runtime_error( "No active InterSpec session found"

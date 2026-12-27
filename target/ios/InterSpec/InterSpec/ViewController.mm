@@ -279,31 +279,31 @@ std::unique_ptr<Wt::WApplication> createApplication(const Wt::WEnvironment& env)
       return YES;
 
     NSLog( @"We should open up a file though" );
-    InterSpecApp *app = InterSpecApp::instanceFromExtenalToken( [_UrlUniqueId UTF8String] );
+    const std::string session_id = InterSpecApp::sessionIdFromExternalToken( [_UrlUniqueId UTF8String] );
 
-    if( app )
+    if( [_fileNeedsOpening isFileURL] )
     {
-      Wt::WApplication::UpdateLock applock( app );
-        
-      if( applock )
+      bool success = false;
+      const std::string filepath = [_fileNeedsOpening fileSystemRepresentation];
+      if( InterSpecApp::runInSession( session_id, [&success,&filepath]( InterSpecApp *app ){
+            success = app->userOpenFromFileSystem( filepath );
+          } ) )
       {
-        if( [_fileNeedsOpening isFileURL] )
-        {
-          const bool success = app->userOpenFromFileSystem( [_fileNeedsOpening fileSystemRepresentation] );
-          _fileNeedsOpening = nil;
-          app->triggerUpdate();
-          NSLog( @"wakeupFromBackground: Success opening file = %i", int(success) );
-          return YES;
-        }else
-        {
-          const std::string urlcontent = [[_fileNeedsOpening absoluteString] UTF8String];
-          NSLog( @"wakeupFromBackground: Will pass '%s' in InterSpec!", urlcontent.c_str() );
-          app->handleAppUrl( urlcontent );
-          app->triggerUpdate();
-          NSLog( @"wakeupFromBackground: finished passing URL to application" );
-        }
-      }//if( applock && wtapp )
-    }//if( app )
+        _fileNeedsOpening = nil;
+        NSLog( @"wakeupFromBackground: Success opening file = %i", int(success) );
+        return YES;
+      }
+    }else
+    {
+      const std::string urlcontent = [[_fileNeedsOpening absoluteString] UTF8String];
+      NSLog( @"wakeupFromBackground: Will pass '%s' in InterSpec!", urlcontent.c_str() );
+      if( InterSpecApp::runInSession( session_id, [&urlcontent]( InterSpecApp *app ){
+            app->handleAppUrl( urlcontent );
+          } ) )
+      {
+        NSLog( @"wakeupFromBackground: finished passing URL to application" );
+      }
+    }//if( [_fileNeedsOpening isFileURL] ) / else
     
     //If were here, we failed to get the WApplication or something, so lets kill
     //  off the server (to save any active sessions), and then restore the state
@@ -504,18 +504,14 @@ std::unique_ptr<Wt::WApplication> createApplication(const Wt::WEnvironment& env)
     
     // If there is a running session, it opens the file, whatever type of file it is, or tells the user it
     //  can not; either way, we are then done with the file.
-    InterSpecApp *app = InterSpecApp::instanceFromExtenalToken( [_UrlUniqueId UTF8String] );
-    if( app )
+    const std::string session_id = InterSpecApp::sessionIdFromExternalToken( [_UrlUniqueId UTF8String] );
+    if( InterSpecApp::runInSession( session_id, [&urlstr]( InterSpecApp *app ){
+          app->userOpenFromFileSystem( urlstr );
+        } ) )
     {
-      Wt::WApplication::UpdateLock applock( app );
-      if( applock )
-      {
-        app->userOpenFromFileSystem( urlstr );
-        app->triggerUpdate();
-        NSLog( @"Passed file at '%@' to the running session.", [url path] );
-        return YES;
-      }
-    }//if( app )
+      NSLog( @"Passed file at '%@' to the running session.", [url path] );
+      return YES;
+    }
     
     NSLog( @"Will open '%@' once the session has loaded.", [url path] );
     
@@ -999,23 +995,20 @@ std::unique_ptr<Wt::WApplication> createApplication(const Wt::WEnvironment& env)
   
   NSLog( @"openURLs: After making UTF-8, url is len %i.", int(urlcontent.size())  );
   
-  InterSpecApp *specapp = nullptr;
-  
+  std::string session_id;
   if( _UrlUniqueId )
-    specapp = InterSpecApp::instanceFromExtenalToken( [_UrlUniqueId UTF8String] );
+    session_id = InterSpecApp::sessionIdFromExternalToken( [_UrlUniqueId UTF8String] );
   
-  std::unique_ptr<Wt::WApplication::UpdateLock> lock = specapp ? std::make_unique<Wt::WApplication::UpdateLock>(specapp) : nullptr;
-  
-  if( !lock || !(*lock) )
+  if( !InterSpecApp::runInSession( session_id, [&urlcontent]( InterSpecApp *app ){
+        app->handleAppUrl( urlcontent );
+      } ) )
   {
     _fileNeedsOpening = url;
-    NSLog( @"\thandleURL: unable to get app or lock for apptoken='%@' - not handling URL! ", _UrlUniqueId );
+    NSLog( @"\thandleURL: unable to get session for apptoken='%@' - not handling URL! ", _UrlUniqueId );
     return YES;
   }
   
-  NSLog( @"openURLs: Passing URL to active session." );
-  specapp->handleAppUrl( urlcontent );
-  specapp->triggerUpdate();
+  NSLog( @"openURLs: Passed URL to active session." );
   
   return YES;
 }//handleURL

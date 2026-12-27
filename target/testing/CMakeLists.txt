@@ -329,6 +329,13 @@ add_test( NAME TRelActAutoGui
   WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
 )
 
+add_executable( test_Lifetime test_Lifetime.cpp )
+target_link_libraries( test_Lifetime PRIVATE InterSpecLib ${Wt_TEST_LIBRARY} )
+add_test( NAME TLifetime
+  COMMAND $<TARGET_FILE:test_Lifetime> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
 add_executable( test_RelActAutoReport test_RelActAutoReport.cpp )
 target_link_libraries( test_RelActAutoReport PRIVATE InterSpecLib )
 add_test( NAME TRelActAutoReport

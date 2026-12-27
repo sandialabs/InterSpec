@@ -712,10 +712,7 @@ vector<NuclideStatWeightPair> gammasNearInEnergy( float x, double dx )
   {//begin codeblock to ensure thread safety
     std::lock_guard<std::mutex> lock( energyToNucMutex );
     if( !energyToNuc )
-    {
-      EnergyToNuclideServer::setLowerLimits( min_halflife, min_br );
-      energyToNuc = EnergyToNuclideServer::energyToNuclide();
-    }
+      energyToNuc = EnergyToNuclideServer::energyToNuclide( min_halflife, min_br );
   }//end codeblock to ensure thread safety
 
   assert( energyToNuc && !energyToNuc->empty() );

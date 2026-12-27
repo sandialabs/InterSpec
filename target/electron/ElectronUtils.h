@@ -170,7 +170,7 @@ namespace ElectronUtils
 
   /**
  
-   Returns true if session was found, and message delivered.
+   Does not wait for the session; returns true if it was found, and the message was posted to it.
   */
   bool handle_message_from_nodejs( const std::string &session_token,
                                    const std::string &msg_name, const std::string &msg_data );

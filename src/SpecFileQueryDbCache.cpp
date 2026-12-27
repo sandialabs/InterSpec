@@ -1687,25 +1687,24 @@ void SpecFileQueryDbCache::cache_results( const std::vector<std::string> &&files
         trans.commit();
       }//end lock on m_db_mutex
       
-      auto dbinfoOwner = std::make_unique<SpecFileInfoToQuery>();
-      SpecFileInfoToQuery * const dbinforaw = dbinfoOwner.get();
-      Wt::Dbo::ptr<SpecFileInfoToQuery> dbinfo( std::move(dbinfoOwner) );
-      dbinforaw->fill_info_from_file(filename);
+      auto fileinfo = std::make_unique<SpecFileInfoToQuery>();
+      fileinfo->fill_info_from_file(filename);
       
-      {//begin lock on m_db_mutex
-        std::lock_guard<std::mutex> lock( m_db_mutex );
+      //The `Dbo::ptr` has to be gone before `m_db_mutex` is let go, as its destructor changes the session.
+      std::lock_guard<std::mutex> lock( m_db_mutex );
+      Wt::Dbo::ptr<SpecFileInfoToQuery> dbinfo( std::move(fileinfo) );
+      
+      {//begin add to database
         Wt::Dbo::Transaction trans( *m_db_session );
         
         //We could be adding this file info uncessarily to the database, but I think end-logic will be fine...
         m_db_session->add( dbinfo );
         
         trans.commit();
-      }//end lock on m_db_mutex
+      }//end add to database
       
 #if( PERFORM_DEVELOPER_CHECKS )
       {//Begin check we can read back in the identical object from the database
-        std::lock_guard<std::mutex> lock( m_db_mutex );
-        
         Wt::Dbo::Transaction trans( *m_db_session );
         auto results = m_db_session->find<SpecFileInfoToQuery>().where( "file_path_hash = ?" ).bind(dbinfo->file_path_hash).resultList();
         if( !results.size() )
@@ -1984,18 +1983,14 @@ std::unique_ptr<SpecFileInfoToQuery> SpecFileQueryDbCache::spec_file_info( const
     info->fill_info_from_file( filepath );
     info->event_xml_filter_values = event_xml;
     
-    auto dbinfoOwner2 = std::make_unique<SpecFileInfoToQuery>();
-    SpecFileInfoToQuery * const dbinforaw2 = dbinfoOwner2.get();
-    Wt::Dbo::ptr<SpecFileInfoToQuery> dbinfo( std::move(dbinfoOwner2) );
-    *dbinforaw2 = *info;
-    
-    {//begin check in DB
+    {//begin add to DB
+      //The `Dbo::ptr` has to be gone before `m_db_mutex` is let go, as its destructor changes the session.
       std::lock_guard<std::mutex> lock( m_db_mutex );
       Wt::Dbo::Transaction trans( *m_db_session );
       
-      m_db_session->add( dbinfo );
+      m_db_session->add( std::make_unique<SpecFileInfoToQuery>( *info ) );
       trans.commit();
-    }//end check in DB
+    }//end add to DB
   }catch( Wt::Dbo::Exception &e )
   {
     cerr << "Caught Dbo::Exception in spec_file_info: '" << e.what() <<"', backend code: '"

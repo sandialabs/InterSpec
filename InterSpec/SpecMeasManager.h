@@ -505,7 +505,7 @@ public:
   //Handles a file dropped onto the application, or finishes opening files from
   //  filesystem URL.
   //  Does not delete the file after opening.
-  //  Note: This function may return immediately, posting doing the actual work to another thread.
+  //  Note: This function may return immediately, and do the actual work in a later event of the session.
   //        If you want to complete the parsing/opening of the file before returning, call
   //        #handleFileDropWorker.
   void handleFileDrop( const std::string &name,
@@ -514,13 +514,7 @@ public:
   
   /** Parses + displays a dropped/uploaded spectrum file.
 
-   May run on the IO service worker thread (from `handleFileDrop`'s
-   large-file path), or directly on the session thread.  Always acquires a
-   `WApplication::UpdateLock` internally before touching session state.
-
-   `app` must be captured by the caller from the session thread — on the IO
-   service thread `WApplication::instance()` is null, so the worker cannot
-   obtain it itself.
+   Must be called in the session, whose application is `app`.
 
    The caller is responsible for any "please wait" UI feedback and for
    dismissing it when this returns (see `handleFileDrop`).

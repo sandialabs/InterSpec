@@ -55,6 +55,7 @@
 #include "InterSpec/PeakModel.h"
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/ColorTheme.h"
+#include "InterSpec/WidgetUtils.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/PeakFitUtils.h"
 #include "InterSpec/PeakFitDetPrefs.h"
@@ -3492,8 +3493,6 @@ void D3SpectrumDisplayDiv::performDragCreateRoiWork( double lower_energy, double
   if( !viewer )
     return;
   
-  // Captured into the background fit worker below; co-owning the model (shared_ptr) keeps it alive for
-  //  the duration of the async fit even if the chart/model owner goes away mid-fit.
   const std::shared_ptr<PeakModel> peakModel = spectrum->m_peakModel;
   std::shared_ptr<const SpecMeas> meas = viewer ? viewer->measurment(SpecUtils::SpectrumType::Foreground) : nullptr;
   std::shared_ptr<const DetectorPeakResponse> detector = meas ? meas->detector() : nullptr;
@@ -3531,10 +3530,18 @@ void D3SpectrumDisplayDiv::performDragCreateRoiWork( double lower_energy, double
 
   std::vector<std::shared_ptr<const PeakDef>> prev_shown_peaks = m_last_being_added_peaks;
 
-  auto fcnworker = [fit_data,detector,lower_energy,upper_energy,nForcedPeaks,isfinal,window_xpx,window_ypx,app,spectrum,peakModel,det_type,prev_shown_peaks,fitPrefs,spec_type](){
+  // The worker only fits; what it finds is used in the session, if this chart is still there by then ("Clear Session..."
+  //  replaces the charts, and the session may end).
+  const WidgetUtils::WidgetHandle chart_handle( this );
+  const std::string session_id = app->sessionId();
+
+  auto fcnworker = [fit_data,detector,lower_energy,upper_energy,nForcedPeaks,isfinal,window_xpx,window_ypx,chart_handle,session_id,det_type,prev_shown_peaks,fitPrefs,spec_type](){
 
     const float erange = upper_energy - lower_energy;
     const float midenergy = 0.5f*(lower_energy + upper_energy);
+
+    size_t num_peaks_fit_for = 0;
+    std::vector<std::shared_ptr<PeakDef>> fit_peaks;  //empty if the fit failed
 
     try
     {
@@ -3709,254 +3716,20 @@ void D3SpectrumDisplayDiv::performDragCreateRoiWork( double lower_energy, double
         }
       }//if( need to apply fit preferences )
 
-      WApplication::UpdateLock lock( app );
-      
-      if( !lock )
-      {
-        cerr << "Failed to get WApplication::UpdateLock in D3SpectrumDisplayDiv::dragCreateRoiCallback(...)" << endl;
-        return;
-      }
-      
-      InterSpec *viewer = app ? app->viewer() : nullptr;
-      
-
-      //Assign nuclide from reference lines
-      const ReferencePhotopeakDisplay * const refwidget = viewer ? viewer->referenceLinesWidget() : nullptr;
-      if( viewer && refwidget && (best_choice >= 0) )
-      {
-        const bool showingEscape = viewer->showingFeatureMarker(FeatureMarkerType::EscapePeakMarker);
-        const bool colorFromRefLines = viewer->colorPeaksBasedOnReferenceLines();
-        
-        if( results[best_choice].size() == 1 )
-        {
-          PeakSearchGuiUtils::assign_nuclide_from_reference_lines( *results[best_choice].front(),
-                                                                  peakModel, fit_data, refwidget,
-                                                                  colorFromRefLines, showingEscape );
-        }else if( results[best_choice].size() > 1 )
-        {
-          vector<shared_ptr<const PeakDef>> orig_peaks;
-          for( const auto &p : results[best_choice] )
-            orig_peaks.push_back( p );
-          
-          const vector<shared_ptr<const PeakDef>> assigned
-            = PeakSearchGuiUtils::assign_srcs_from_ref_lines( fit_data, orig_peaks, refwidget,
-                                                           colorFromRefLines, showingEscape, true );
-          
-          if( assigned.size() == results[best_choice].size() && (assigned != orig_peaks) )
-          {
-            results[best_choice].clear();
-            for( const auto &p : assigned )
-              results[best_choice].push_back( make_shared<PeakDef>(*p) );
-          }
-        }//if( results[best_choice].size() == 1 ) / else
-      }//if( viewer && (best_choice >= 0) )
-      
-      
-      if( isfinal )
-      {
-        vector<shared_ptr<const PeakDef>> shown_peaks = std::move( spectrum->m_last_being_added_peaks );
-        spectrum->m_last_being_added_peaks.clear();
-        
-        
-        UndoRedoManager::PeakModelChange peak_undo_creator;
-        
-        deque<shared_ptr<const PeakDef>> preaddpeaks, postaddpeaks;
-        if( peakModel->peaks(spec_type) ) //should always be true, but JIC
-          preaddpeaks = *peakModel->peaks(spec_type);
-        
-        if( shown_peaks.empty() && (best_choice >= 0) )
-        {
-          for( const auto &p : results[best_choice] )
-            shown_peaks.push_back( p );
-        }
-        
-        if( spec_type == SpecUtils::SpectrumType::Foreground )
-        {
-          peakModel->addPeaks( shown_peaks );
-        }else
-        {
-          // Background/secondary peaks are only set all at once
-          deque<shared_ptr<const PeakDef>> newpeaks = preaddpeaks;
-          newpeaks.insert( end(newpeaks), begin(shown_peaks), end(shown_peaks) );
-          std::sort( begin(newpeaks), end(newpeaks), &PeakDef::lessThanByMeanShrdPtr );
-          peakModel->setPeaks( newpeaks, spec_type );
-        }
-          
-        if( peakModel->peaks(spec_type) ) //should always be true, but JIC
-          postaddpeaks = *peakModel->peaks(spec_type);
-        
-        vector<shared_ptr<const PeakDef>> added_peaks;
-        for( const auto &p : postaddpeaks )
-        {
-          if( !std::count(begin(preaddpeaks), end(preaddpeaks), p) )
-            added_peaks.push_back( p );
-        }
-        
-        // If the coordinates of the event that triggered this fitting are on the page
-        // (i.e. at least one not negative), then pop-up a menu to allow the user to
-        //  select number of peaks.
-        if( window_xpx >= 0 || window_ypx >= 0 )
-        {
-          // Wt4: own the menu via the spectrum widget (addChild) so it can't leak as an ownerless
-          //  global widget, and remove it (deferred, routed through the owner) when it hides.  The
-          //  old `new` + setHidden `delete this` both double-freed (wApp owns popups) and, per the
-          //  observed leak, often never fired.
-          //
-          //  `aboutToHide()` alone is not enough to bound this.  `WPopupMenu::done()` starts with
-          //  `if( isHidden() ) return;`, so the signal is skipped whenever the menu is already
-          //  hidden by the time an item is selected - always on mobile (PopupDivMenu::isHidden()
-          //  used to force `true` there) and, for the tap-outside dismissal, there is no server-side
-          //  signal at all.  So also drop any menu still hanging around from the previous drag.
-          if( spectrum->m_roiPeakCountMenu )
-            spectrum->removeChild( spectrum->m_roiPeakCountMenu.get() );
-
-          DeleteOnClosePopupMenu *menu = spectrum->addChild( std::make_unique<DeleteOnClosePopupMenu>() );
-          spectrum->m_roiPeakCountMenu = menu;
-          const string menuownerid = spectrum->id();
-          menu->aboutToHide().connect( menu, [menuownerid, menu](){
-            WServer::instance()->post( wApp->sessionId(), [menuownerid, menu](){
-              D3SpectrumDisplayDiv *owner = dynamic_cast<D3SpectrumDisplayDiv *>( wApp->domRoot() ? wApp->domRoot()->findById(menuownerid) : nullptr );
-              // Identity-check before removing: the owner also drops the previous menu when it puts
-              //  up a new one, so by the time this deferred task runs `menu` may already be gone and
-              //  a *replacement* may sit at the same address.  Without this, a late continuation
-              //  could destroy the menu the user is currently looking at.
-              if( owner && (owner->m_roiPeakCountMenu.get() == menu) )
-                owner->removeChild( menu );  // still the live menu; frees it exactly once
-            } );
-          } );
-
-          PopupDivMenuItem *item = nullptr, *selecteditem = nullptr;
-          
-          menu->setPositionScheme( Wt::PositionScheme::Absolute );
-          if( menu->isMobile() )
-            item = menu->addPhoneBackItem( NULL );
-          
-          item = menu->addMenuItem( "Peaks To Keep In ROI:" );
-          item->disable();
-          item->setSelectable( false );
-          menu->addSeparator();
-          
-          const vector<const char *> numnames{ "Cancel", "Single Peak", "Two Peaks",
-            "Three Peaks", "Four Peaks", "Five Peaks", "Six Peaks", "Seven Peaks",
-            "Eight Peaks", "Nine Peaks", "Ten Peaks", "Eleven Peaks"
-          };
-          
-          for( size_t i = 0; i < (shown_peaks.size() + 3); ++i )
-          {
-            string name = ((i < numnames.size()) ? std::string(numnames[i]) : (std::to_string(i) + " Peaks"));
-            if( i == npeakstry[best_choice] )
-              name = "Keep " + name;
-            item = menu->addMenuItem( name );
-            if( i == npeakstry[best_choice] )
-            {
-              item->setFocus();
-              item->decorationStyle().font().setWeight( Wt::WFont::Weight::Bold );
-              //item->decorationStyle().setBackgroundColor(<#WColor color#>)
-              selecteditem = item;
-            }
-            
-            
-            item->triggered().connect( item, [=](){
-              // Deliberately no `menu->setHidden(true)` here: `WMenu::select()` emits triggered()
-              //  *before* itemSelected() reaches `WPopupMenu::done()`, so hiding now would make
-              //  done() take its `if( isHidden() ) return;` early-out and skip aboutToHide() - which
-              //  is what tears this menu down.  done() hides it for us on desktop; on mobile
-              //  PopupDivMenu::insertMenuItem wires triggered() -> mobileHideMenuAndParents.
-              if( i == npeakstry[best_choice] )
-              {
-                //m_peakModel->addPeaks( shown_peaks );
-                return;
-              }
-
-              try
-              {
-                if( spec_type == SpecUtils::SpectrumType::Foreground )
-                {
-                  peakModel->removePeaks( added_peaks );
-                }else if( peakModel->peaks(spec_type) )
-                {
-                  deque<shared_ptr<const PeakDef>> kept;
-                  for( const auto &p : *peakModel->peaks(spec_type) )
-                  {
-                    if( !std::count( begin(added_peaks), end(added_peaks), p ) )
-                      kept.push_back( p );
-                  }
-                  peakModel->setPeaks( kept, spec_type );
-                }
-              }catch(std::exception &e)
-              {
-                cerr << "Unexpected error removing peaks - must not be a valid peak any more...: "
-                     << e.what() << endl;
-              }
-
-              if( i > 0 )
-                spectrum->dragCreateRoiCallback( lower_energy, upper_energy, static_cast<int>(i), true, window_xpx, window_ypx, spec_type );
-            } );
-          }//for( size_t i = 0; i < (shown_peaks.size() + 3); ++i )
-          
-          if( selecteditem )
-            menu->select( selecteditem );
-          
-          if( menu->isMobile() )
-          {
-            menu->addStyleClass( " Wt-popupmenu Wt-outset" );
-            menu->showMobile();
-          }else
-          {
-            menu->addStyleClass( " Wt-popupmenu Wt-outset NumPeakSelect" );
-            menu->popup( WPoint(window_xpx-30,window_ypx-30) );
-            //menu->popup( WPoint(200,200) );
-          }
-        }
-      }else if( spectrum->m_last_being_added_type == spec_type ) // (not if B/S retargeted the drag meanwhile)
-      {
-        spectrum->m_last_being_added_peaks.clear();
-        spectrum->m_last_being_added_peaks.insert( end(spectrum->m_last_being_added_peaks),
-                                        begin(results[best_choice]), end(results[best_choice]) );
-        spectrum->updateRoiBeingDragged( spectrum->m_last_being_added_peaks );
-      }
-      
-      app->triggerUpdate();
+      num_peaks_fit_for = static_cast<size_t>( npeakstry[best_choice] );
+      fit_peaks = std::move( results[best_choice] );
     }catch( std::exception &e )
     {
-      WApplication::UpdateLock lock( app );
-      
-      if( !lock )
-      {
-        cerr << "Failed to get WApplication::UpdateLock in (2) D3SpectrumDisplayDiv::dragCreateRoiCallback(...)" << endl;
-        return;
-      }
-      
-      cerr << "D3SpectrumDisplayDiv::dragCreateRoiCallback: caught exception  " << e.what() << endl;
-      
-      // If the user hasnt dragged at least 1 keV, dont try to fit things
-      if( spectrum->m_last_being_added_type != spec_type )
-      {
-        // B/S retargeted the drag meanwhile
-      }else if( (lower_energy + 1.0) < upper_energy )
-      {
-        try
-        {
-          PeakDef tmppeak(midenergy, 0.5*erange, 0);
-          std::shared_ptr<PeakContinuum> cont = tmppeak.continuum();
-          cont->calc_linear_continuum_eqn( fit_data, midenergy, lower_energy, upper_energy, 2, 2 );
-          
-          spectrum->m_last_being_added_peaks.clear();
-          spectrum->m_last_being_added_peaks.push_back( make_shared<const PeakDef>(tmppeak) );
-          
-          spectrum->updateRoiBeingDragged( spectrum->m_last_being_added_peaks );
-        }catch( std::exception &e )
-        {
-          cerr << "D3SpectrumDisplayDiv::dragCreateRoiCallback: couldnt ." << endl;
-        }//try / catch
-      }else
-      {
-        spectrum->m_last_being_added_peaks.clear();
-        spectrum->updateRoiBeingDragged( {} );
-      }
-      
-      app->triggerUpdate();
+      cerr << "D3SpectrumDisplayDiv::performDragCreateRoiWork: caught exception  " << e.what() << endl;
+      fit_peaks.clear();
     }//try / catch
+    
+    WServer::instance()->post( session_id, [=](){
+      D3SpectrumDisplayDiv * const chart = chart_handle.resolve_as<D3SpectrumDisplayDiv>();
+      if( chart )
+        chart->useDragCreateRoiFit( fit_peaks, num_peaks_fit_for, fit_data, lower_energy, upper_energy,
+                                    isfinal, window_xpx, window_ypx, spec_type );
+    } );
   };//fcnworker
   
   if( allowAsync )
@@ -3968,6 +3741,256 @@ void D3SpectrumDisplayDiv::performDragCreateRoiWork( double lower_energy, double
     fcnworker();
   }
 }//void performDragCreateRoiWork(...)
+
+
+void D3SpectrumDisplayDiv::useDragCreateRoiFit( std::vector<std::shared_ptr<PeakDef>> fit_peaks,
+                                                 const size_t num_peaks_fit_for,
+                                                 const std::shared_ptr<const Measurement> &fit_data,
+                                                 const double lower_energy, const double upper_energy,
+                                                 const bool isfinal,
+                                                 const double window_xpx, const double window_ypx,
+                                                 const SpecUtils::SpectrumType spec_type )
+{
+  D3SpectrumDisplayDiv * const spectrum = this;
+  const std::shared_ptr<PeakModel> peakModel = m_peakModel;
+  InterSpec * const viewer = InterSpec::instance();
+  
+  const float erange = upper_energy - lower_energy;
+  const float midenergy = 0.5f*(lower_energy + upper_energy);
+  
+  try
+  {
+    if( fit_peaks.empty() )
+      throw runtime_error( "Failed to fit for peaks." );
+    
+    //Assign nuclide from reference lines
+    const ReferencePhotopeakDisplay * const refwidget = viewer ? viewer->referenceLinesWidget() : nullptr;
+    if( viewer && refwidget )
+    {
+      const bool showingEscape = viewer->showingFeatureMarker(FeatureMarkerType::EscapePeakMarker);
+      const bool colorFromRefLines = viewer->colorPeaksBasedOnReferenceLines();
+      
+      if( fit_peaks.size() == 1 )
+      {
+        PeakSearchGuiUtils::assign_nuclide_from_reference_lines( *fit_peaks.front(),
+                                                                peakModel, fit_data, refwidget,
+                                                                colorFromRefLines, showingEscape );
+      }else if( fit_peaks.size() > 1 )
+      {
+        vector<shared_ptr<const PeakDef>> orig_peaks;
+        for( const auto &p : fit_peaks )
+          orig_peaks.push_back( p );
+        
+        const vector<shared_ptr<const PeakDef>> assigned
+          = PeakSearchGuiUtils::assign_srcs_from_ref_lines( fit_data, orig_peaks, refwidget,
+                                                         colorFromRefLines, showingEscape, true );
+        
+        if( assigned.size() == fit_peaks.size() && (assigned != orig_peaks) )
+        {
+          fit_peaks.clear();
+          for( const auto &p : assigned )
+            fit_peaks.push_back( make_shared<PeakDef>(*p) );
+        }
+      }//if( fit_peaks.size() == 1 ) / else
+    }//if( viewer && refwidget )
+    
+    
+    if( isfinal )
+    {
+      vector<shared_ptr<const PeakDef>> shown_peaks = std::move( spectrum->m_last_being_added_peaks );
+      spectrum->m_last_being_added_peaks.clear();
+      
+      
+      UndoRedoManager::PeakModelChange peak_undo_creator;
+      
+      deque<shared_ptr<const PeakDef>> preaddpeaks, postaddpeaks;
+      if( peakModel->peaks(spec_type) ) //should always be true, but JIC
+        preaddpeaks = *peakModel->peaks(spec_type);
+      
+      if( shown_peaks.empty() )
+      {
+        for( const auto &p : fit_peaks )
+          shown_peaks.push_back( p );
+      }
+      
+      if( spec_type == SpecUtils::SpectrumType::Foreground )
+      {
+        peakModel->addPeaks( shown_peaks );
+      }else
+      {
+        // Background/secondary peaks are only set all at once
+        deque<shared_ptr<const PeakDef>> newpeaks = preaddpeaks;
+        newpeaks.insert( end(newpeaks), begin(shown_peaks), end(shown_peaks) );
+        std::sort( begin(newpeaks), end(newpeaks), &PeakDef::lessThanByMeanShrdPtr );
+        peakModel->setPeaks( newpeaks, spec_type );
+      }
+        
+      if( peakModel->peaks(spec_type) ) //should always be true, but JIC
+        postaddpeaks = *peakModel->peaks(spec_type);
+      
+      vector<shared_ptr<const PeakDef>> added_peaks;
+      for( const auto &p : postaddpeaks )
+      {
+        if( !std::count(begin(preaddpeaks), end(preaddpeaks), p) )
+          added_peaks.push_back( p );
+      }
+      
+      // If the coordinates of the event that triggered this fitting are on the page
+      // (i.e. at least one not negative), then pop-up a menu to allow the user to
+      //  select number of peaks.
+      if( window_xpx >= 0 || window_ypx >= 0 )
+      {
+        // Wt4: own the menu via the spectrum widget (addChild) so it can't leak as an ownerless
+        //  global widget, and remove it (deferred, routed through the owner) when it hides.  The
+        //  old `new` + setHidden `delete this` both double-freed (wApp owns popups) and, per the
+        //  observed leak, often never fired.
+        //
+        //  `aboutToHide()` alone is not enough to bound this.  `WPopupMenu::done()` starts with
+        //  `if( isHidden() ) return;`, so the signal is skipped whenever the menu is already
+        //  hidden by the time an item is selected - always on mobile (PopupDivMenu::isHidden()
+        //  used to force `true` there) and, for the tap-outside dismissal, there is no server-side
+        //  signal at all.  So also drop any menu still hanging around from the previous drag.
+        if( spectrum->m_roiPeakCountMenu )
+          spectrum->removeChild( spectrum->m_roiPeakCountMenu.get() );
+
+        DeleteOnClosePopupMenu *menu = spectrum->addChild( std::make_unique<DeleteOnClosePopupMenu>() );
+        spectrum->m_roiPeakCountMenu = menu;
+        const string menuownerid = spectrum->id();
+        menu->aboutToHide().connect( menu, [menuownerid, menu](){
+          WServer::instance()->post( wApp->sessionId(), [menuownerid, menu](){
+            D3SpectrumDisplayDiv *owner = dynamic_cast<D3SpectrumDisplayDiv *>( wApp->domRoot() ? wApp->domRoot()->findById(menuownerid) : nullptr );
+            // Identity-check before removing: the owner also drops the previous menu when it puts
+            //  up a new one, so by the time this deferred task runs `menu` may already be gone and
+            //  a *replacement* may sit at the same address.  Without this, a late continuation
+            //  could destroy the menu the user is currently looking at.
+            if( owner && (owner->m_roiPeakCountMenu.get() == menu) )
+              owner->removeChild( menu );  // still the live menu; frees it exactly once
+          } );
+        } );
+
+        PopupDivMenuItem *item = nullptr, *selecteditem = nullptr;
+        
+        menu->setPositionScheme( Wt::PositionScheme::Absolute );
+        if( menu->isMobile() )
+          item = menu->addPhoneBackItem( NULL );
+        
+        item = menu->addMenuItem( "Peaks To Keep In ROI:" );
+        item->disable();
+        item->setSelectable( false );
+        menu->addSeparator();
+        
+        const vector<const char *> numnames{ "Cancel", "Single Peak", "Two Peaks",
+          "Three Peaks", "Four Peaks", "Five Peaks", "Six Peaks", "Seven Peaks",
+          "Eight Peaks", "Nine Peaks", "Ten Peaks", "Eleven Peaks"
+        };
+        
+        for( size_t i = 0; i < (shown_peaks.size() + 3); ++i )
+        {
+          string name = ((i < numnames.size()) ? std::string(numnames[i]) : (std::to_string(i) + " Peaks"));
+          if( i == num_peaks_fit_for )
+            name = "Keep " + name;
+          item = menu->addMenuItem( name );
+          if( i == num_peaks_fit_for )
+          {
+            item->setFocus();
+            item->decorationStyle().font().setWeight( Wt::WFont::Weight::Bold );
+            //item->decorationStyle().setBackgroundColor(<#WColor color#>)
+            selecteditem = item;
+          }
+          
+          
+          item->triggered().connect( item, [=](){
+            // Deliberately no `menu->setHidden(true)` here: `WMenu::select()` emits triggered()
+            //  *before* itemSelected() reaches `WPopupMenu::done()`, so hiding now would make
+            //  done() take its `if( isHidden() ) return;` early-out and skip aboutToHide() - which
+            //  is what tears this menu down.  done() hides it for us on desktop; on mobile
+            //  PopupDivMenu::insertMenuItem wires triggered() -> mobileHideMenuAndParents.
+            if( i == num_peaks_fit_for )
+            {
+              //m_peakModel->addPeaks( shown_peaks );
+              return;
+            }
+
+            try
+            {
+              if( spec_type == SpecUtils::SpectrumType::Foreground )
+              {
+                peakModel->removePeaks( added_peaks );
+              }else if( peakModel->peaks(spec_type) )
+              {
+                deque<shared_ptr<const PeakDef>> kept;
+                for( const auto &p : *peakModel->peaks(spec_type) )
+                {
+                  if( !std::count( begin(added_peaks), end(added_peaks), p ) )
+                    kept.push_back( p );
+                }
+                peakModel->setPeaks( kept, spec_type );
+              }
+            }catch(std::exception &e)
+            {
+              cerr << "Unexpected error removing peaks - must not be a valid peak any more...: "
+                   << e.what() << endl;
+            }
+
+            if( i > 0 )
+              spectrum->dragCreateRoiCallback( lower_energy, upper_energy, static_cast<int>(i), true, window_xpx, window_ypx, spec_type );
+          } );
+        }//for( size_t i = 0; i < (shown_peaks.size() + 3); ++i )
+        
+        if( selecteditem )
+          menu->select( selecteditem );
+        
+        if( menu->isMobile() )
+        {
+          menu->addStyleClass( " Wt-popupmenu Wt-outset" );
+          menu->showMobile();
+        }else
+        {
+          menu->addStyleClass( " Wt-popupmenu Wt-outset NumPeakSelect" );
+          menu->popup( WPoint(window_xpx-30,window_ypx-30) );
+          //menu->popup( WPoint(200,200) );
+        }
+      }
+    }else if( spectrum->m_last_being_added_type == spec_type ) // (not if B/S retargeted the drag meanwhile)
+    {
+      spectrum->m_last_being_added_peaks.clear();
+      spectrum->m_last_being_added_peaks.insert( end(spectrum->m_last_being_added_peaks),
+                                      begin(fit_peaks), end(fit_peaks) );
+      spectrum->updateRoiBeingDragged( spectrum->m_last_being_added_peaks );
+    }
+  }catch( std::exception &e )
+  {
+    cerr << "D3SpectrumDisplayDiv::useDragCreateRoiFit: caught exception  " << e.what() << endl;
+    
+    // If the user hasnt dragged at least 1 keV, dont try to fit things
+    if( spectrum->m_last_being_added_type != spec_type )
+    {
+      // B/S retargeted the drag meanwhile
+    }else if( (lower_energy + 1.0) < upper_energy )
+    {
+      try
+      {
+        PeakDef tmppeak(midenergy, 0.5*erange, 0);
+        std::shared_ptr<PeakContinuum> cont = tmppeak.continuum();
+        cont->calc_linear_continuum_eqn( fit_data, midenergy, lower_energy, upper_energy, 2, 2 );
+        
+        spectrum->m_last_being_added_peaks.clear();
+        spectrum->m_last_being_added_peaks.push_back( make_shared<const PeakDef>(tmppeak) );
+        
+        spectrum->updateRoiBeingDragged( spectrum->m_last_being_added_peaks );
+      }catch( std::exception &e )
+      {
+        cerr << "D3SpectrumDisplayDiv::dragCreateRoiCallback: couldnt ." << endl;
+      }//try / catch
+    }else
+    {
+      spectrum->m_last_being_added_peaks.clear();
+      spectrum->updateRoiBeingDragged( {} );
+    }
+  }//try / catch
+  
+  wApp->triggerUpdate();
+}//void useDragCreateRoiFit(...)
 
 
 void D3SpectrumDisplayDiv::updateRoiBeingDragged( const vector<shared_ptr<const PeakDef> > &peaks )

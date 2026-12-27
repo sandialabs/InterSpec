@@ -201,6 +201,7 @@ struct QueryAccess : public SpecFileQueryWidget
   using SpecFileQueryWidget::eventXmlFiltersToJson;
 
   static void search( SpecFileQueryWidget &tool, const string &json ){ (tool.*(&QueryAccess::searchRequestedCallback))( json ); }
+  static void cancel( SpecFileQueryWidget &tool ){ (tool.*(&QueryAccess::cancelUpdate))(); }
   static bool searching( SpecFileQueryWidget &tool ){ return (tool.*(&QueryAccess::m_update))->isHidden(); }
   static DirectorySelector *base_path( SpecFileQueryWidget &tool ){ return tool.*(&QueryAccess::m_baseLocation); }
   static Wt::WSpinBox *max_size( SpecFileQueryWidget &tool ){ return tool.*(&QueryAccess::m_maxFileSize); }
@@ -1016,3 +1017,54 @@ BOOST_AUTO_TEST_CASE( DuplicatesOfFilesNotPassing )
   std::error_code ec;
   filesystem::remove_all( dir, ec );
 }//BOOST_AUTO_TEST_CASE( DuplicatesOfFilesNotPassing )
+
+
+/** When a search is canceled, some files are still being tested; this must end well too. */
+BOOST_AUTO_TEST_CASE( CancelSearch )
+{
+  const string datadir = command_line_arg( "--datadir=" );
+  set_data_dir();
+
+  const string dir = SpecUtils::temp_file_name( "file_query_cancel", SpecUtils::temp_dir() );
+  filesystem::create_directories( dir );
+  const string first_file = SpecUtils::append_path( dir, "0.n42" );
+  write_n42( first_file, { 16384 }, 299.0f );
+  for( int i = 1; i < 2000; ++i )
+    filesystem::copy_file( first_file, SpecUtils::append_path( dir, to_string(i) + ".n42" ) );
+
+  {//begin session
+    Wt::Test::WTestEnvironment env( "", "", Wt::EntryPointType::Application );
+    env.setAppRoot( SpecUtils::lexically_normalize_path( SpecUtils::append_path( datadir, ".." ) ) );
+    InterSpecApp * const app = new InterSpecApp( env );  //owned by `env`
+    auto update_lock = make_unique<Wt::WApplication::UpdateLock>( app );
+    InterSpec * const viewer = app->viewer();
+    BOOST_REQUIRE( viewer );
+    UserPreferences::setPreferenceValue( "SpecFileQueryUnique", false, viewer );
+    UserPreferences::setPreferenceValue( "SpecFileQueryCacheParse", false, viewer );
+    SpecFileQueryWidget * const tool = app->root()->addNew<SpecFileQueryWidget>( viewer );
+    QueryAccess::base_path( *tool )->setPath( dir );
+
+    for( int i = 0; i < 5; ++i )
+    {
+      QueryAccess::search( *tool, query_json( "Spectrum live time", "less", "300s" ) );
+      BOOST_CHECK( QueryAccess::searching( *tool ) );
+      std::this_thread::sleep_for( std::chrono::milliseconds( 50 + 10*i ) );
+      QueryAccess::cancel( *tool );
+      for( size_t j = 0; (j < 1200) && QueryAccess::searching( *tool ); ++j )
+      {
+        update_lock.reset();
+        env.endRequest();
+        std::this_thread::sleep_for( std::chrono::milliseconds(50) );
+        env.startRequest();
+        update_lock = make_unique<Wt::WApplication::UpdateLock>( app );
+      }
+      BOOST_CHECK( !QueryAccess::searching( *tool ) );
+      BOOST_CHECK_LT( QueryAccess::results( *tool )->rowCount(), 2000 );
+    }
+
+    update_lock.reset();
+  }//end session
+
+  std::error_code ec;
+  filesystem::remove_all( dir, ec );
+}//BOOST_AUTO_TEST_CASE( CancelSearch )

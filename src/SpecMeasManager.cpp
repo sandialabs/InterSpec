@@ -461,6 +461,23 @@ namespace
   };//class PreviousDbEntry
 
 
+  /** Posts saving the file to the database to the session. */
+  void post_save_to_database( const std::shared_ptr<SpecMeas> &meas,
+                              const std::shared_ptr<SpectraFileHeader> &header,
+                              const std::chrono::milliseconds delay = std::chrono::milliseconds(0),
+                              const std::function<void()> &fallback = std::function<void()>() )
+  {
+    // What the function captures is let go of by another thread, without the session's lock.  This is not safe for the header,
+    //  as it has pointers into the database, but is wanted for `meas`: if it is the last reference, the file gets written to
+    //  a temporary file, which the session should not have to wait for.
+    const auto header_holder = std::make_shared<std::shared_ptr<SpectraFileHeader>>( header );
+    WServer::instance()->schedule( delay, wApp->sessionId(), [meas, header_holder](){
+      const std::shared_ptr<SpectraFileHeader> session_header = std::move( *header_holder );
+      SpectraFileHeader::saveToDatabaseWorker( meas, session_header );
+    }, fallback );
+  }//void post_save_to_database(...)
+  
+  
   void setHeadersDbEntry( std::shared_ptr<SpectraFileHeader> header, Wt::Dbo::ptr<UserFileInDb> entry )
   {
     header->setDbEntry( entry );
@@ -1974,8 +1991,8 @@ SpecMeasManager::~SpecMeasManager()
   for( int row = 0; m_fileModel && (row < m_fileModel->rowCount()); ++row )
   {
     const shared_ptr<SpectraFileHeader> header = m_fileModel->fileHeader( row );
-    if( header && header->m_aboutToBeDeletedConnection.isConnected() )
-      header->m_aboutToBeDeletedConnection.disconnect();
+    if( header )
+      header->dontSaveWhenDeleted();
   }//for( loop over files )
 
   for( const string &filename : m_uploadedZipFiles )
@@ -3189,9 +3206,11 @@ bool SpecMeasManager::tryFitPeaksFromCsv( const NonSpecFileKind kind,
         [currdata, candidate_peaks, orig_peaks, csvFitPrefs, sessionid,
          destruct_mutex, destructed]()
       {
-        std::lock_guard<std::mutex> guard( *destruct_mutex );
-        if( *destructed )
-          return;
+        {// Not kept locked during the fit, as the session waits for this mutex to open a file, or be cleared
+          std::lock_guard<std::mutex> guard( *destruct_mutex );
+          if( *destructed )
+            return;
+        }
         PeakSearchGuiUtils::fit_template_peaks( currdata, candidate_peaks,
                                                orig_peaks, PeakSearchGuiUtils::PeakTemplateFitSrc::CsvFile, csvFitPrefs, sessionid );
       } );
@@ -3211,9 +3230,11 @@ bool SpecMeasManager::tryFitPeaksFromCsv( const NonSpecFileKind kind,
         [currdata, candidate_peaks, orig_peaks, gadrasFitPrefs, gadrasDrf, sessionid,
          destruct_mutex, destructed]()
       {
-        std::lock_guard<std::mutex> guard( *destruct_mutex );
-        if( *destructed )
-          return;
+        {// Not kept locked during the fit, as the session waits for this mutex to open a file, or be cleared
+          std::lock_guard<std::mutex> guard( *destruct_mutex );
+          if( *destructed )
+            return;
+        }
         PeakSearchGuiUtils::prepare_and_add_gadras_peaks( currdata, candidate_peaks,
                                                orig_peaks, gadrasFitPrefs, gadrasDrf, sessionid );
       } );
@@ -4302,10 +4323,17 @@ void SpecMeasManager::handleDataRecievedStatus( uint64_t num_bytes_recieved, uin
     //  completion on the worker thread, and copying an observing_ptr there would race the session
     //  thread on Wt::Core::observable's unsynchronized observer list.
     const WidgetUtils::WidgetHandle dialog_obs( dialog );
-    m_processingUploadTimer->async_wait( [this, dialog_obs, app, sessionId, server]( const boost::system::error_code &ec ){
+    m_processingUploadTimer->async_wait( [this, dialog_obs, sessionId, server, mutex = m_destructMutex,
+                                          destructed = m_destructed]( const boost::system::error_code &ec ){
       if( !ec )
-        server->post( sessionId, [this, dialog_obs, app](){
-          checkCloseUploadDialog( dialog_obs.resolve_as<SimpleDialog>(), app ); } );
+        server->post( sessionId, [this, dialog_obs, mutex, destructed](){
+          {// This runs in the session, so `this` cant be destructed after this check
+            std::lock_guard<std::mutex> lock( *mutex );
+            if( *destructed )
+              return;
+          }
+          checkCloseUploadDialog( dialog_obs.resolve_as<SimpleDialog>(), wApp );
+        } );
     } );
   };//make_timer lamda
   
@@ -4365,11 +4393,7 @@ void SpecMeasManager::handleFileDropWorker( const std::string &name,
                      SpecUtils::SpectrumType type,
                      Wt::WApplication *app )
 {
-  // May run on the IO service worker thread (the large-file path in
-  //  handleFileDrop posts us there); on that thread `WApplication::instance()`
-  //  is null until `UpdateLock` binds it, so the caller passes `app` in.
-  //  The caller owns any "please wait" UI and dismisses it from its
-  //  completion lambda; this worker does not.
+  // The caller owns any "please wait" UI and dismisses it; this worker does not.
   if( !app )
     app = Wt::WApplication::instance();
   WApplication::UpdateLock lock( app );
@@ -4469,46 +4493,25 @@ void SpecMeasManager::handleFileDrop( const std::string &name,
 
   wApp->triggerUpdate();
 
-  // Capture `app` here on the session thread; on the IO service worker thread
-  //  `WApplication::instance()` is null until `UpdateLock` binds it.  Only the
-  //  session-thread completion captures the dialog (via observing_ptr, so the
-  //  dismiss is a safe no-op if the user closed it meanwhile).
+  // `this` and the dialog may be gone by the time this runs ("Clear Session..."), and the session may have ended.
   //
-  // We also capture the SpecMeasManager's destruction sentinels by value: when
-  // the user clears the session between scheduling this lambda and the IO
-  // worker picking it up, `this` becomes dangling.  Lock order is UpdateLock
-  // first, then destruct mutex — matching the destructor, which always runs
-  // under the session-thread's UpdateLock.  While we hold UpdateLock the
-  // destructor cannot proceed, so once the destructed-check passes, `this`
-  // is safe for the rest of this call.
-  // Only the widget id crosses the thread boundary: WServer::post() copy-constructs the
-  //  completion on the worker thread, and copying an observing_ptr there would race the session
-  //  thread on Wt::Core::observable's unsynchronized observer list.
-  const WidgetUtils::WidgetHandle dialog_obs( dialog );
-  Wt::WApplication * const app = wApp;
-  std::shared_ptr<std::mutex> destruct_mutex = m_destructMutex;
-  std::shared_ptr<bool> destructed = m_destructed;
-
-  AppUtils::run_on_ioservice(
-    [this, name, spoolName, type, app, destruct_mutex, destructed]()
-    {
-      Wt::WApplication::UpdateLock lock( app );
-      if( !lock )
-        return;
-
-      {
-        std::lock_guard<std::mutex> guard( *destruct_mutex );
+  // A delayed schedule() rather than post(), so the dialog gets sent to the browser before the parsing starts, and
+  //  because the parsing would hold up everything posted to other sessions (Wt runs posts one after the other).
+  const WidgetUtils::WidgetHandle dialog_handle( dialog );
+  WServer::instance()->schedule( std::chrono::milliseconds(50), wApp->sessionId(),
+    [this, name, spoolName, type, dialog_handle, mutex = m_destructMutex, destructed = m_destructed](){
+      {// This runs in the session, so `this` cant be destructed after this check
+        std::lock_guard<std::mutex> lock( *mutex );
         if( *destructed )
           return;
       }
 
-      handleFileDropWorker( name, spoolName, type, app );
-    },
-    [dialog_obs]()
-    {
-      SimpleDialog * const dlg = dialog_obs.resolve_as<SimpleDialog>();
+      // The browser only gets to know this, together with the result, once we are done
+      SimpleDialog * const dlg = dialog_handle.resolve_as<SimpleDialog>();
       if( dlg )
         dlg->accept();
+
+      handleFileDropWorker( name, spoolName, type, wApp );
     } );
 }//handleFileDrop(...)
 
@@ -5993,7 +5996,7 @@ void SpecMeasManager::displayFile( int row,
   {
     // Capture the destruction sentinels by value, so they can be checked after `this` is gone.
     const std::string sessionId = app->sessionId();
-    WServer::instance()->post( sessionId, [this, sessionId, header, type,
+    AppUtils::post_to_session( sessionId, [this, sessionId, header, type,
                                            mutex = m_destructMutex, destructed = m_destructed](){
       {// This runs in the session, so `this` cant be destructed after this check
         std::lock_guard<std::mutex> lock( *mutex );
@@ -6044,8 +6047,7 @@ void SpecMeasManager::removeFile( const std::shared_ptr<SpectraFileHeader> &head
   }//if( meas )
 
   // So the SpecMeas wont be written to a temporary file, if/when it is destructed
-  if( header->m_aboutToBeDeletedConnection.isConnected() )
-    header->m_aboutToBeDeletedConnection.disconnect();
+  header->dontSaveWhenDeleted();
 
   // Undisplaying above may have changed things, so we'll get the row again
   const WModelIndex current_index = m_fileModel->index( header );
@@ -7058,17 +7060,13 @@ void SpecMeasManager::saveToDatabase( std::shared_ptr<const SpecMeas> input ) co
       return;
     
     std::shared_ptr<SpecMeas> meas = header->parseFile();
-    std::function<void(void)> worker
-                      = [meas, header](){ SpectraFileHeader::saveToDatabaseWorker( meas, header ); };
     
-    // Instead of posting immediately, we'll
-    //WServer::instance()->post( wApp->sessionId(), worker );
-    
+    // Instead of posting immediately, we'll wait a little
     std::function<void ()> fallback = [](){
       cerr << "Failed to save file to database." << endl;
     };
     
-    WServer::instance()->schedule( std::chrono::milliseconds(50), wApp->sessionId(), worker, fallback );
+    post_save_to_database( meas, header, std::chrono::milliseconds(50), fallback );
   }//if( headermeas && (headermeas==meas) )
 }//void saveToDatabase( std::shared_ptr<const SpecMeas> meas ) const
 
@@ -7099,15 +7097,10 @@ void SpecMeasManager::userCanceledResumeFromPreviousOpened( shared_ptr<SpectraFi
 {
   std::shared_ptr<SpecMeas> meas = header->measurementIfInMemory();
   
-  std::function<void(void)> f;
-  
   if( meas )
-    f = [meas, header](){ SpectraFileHeader::saveToDatabaseWorker( meas, header ); };
+    post_save_to_database( meas, header );
   else
-    f = [header](){ if( header ) header->saveToDatabaseFromTempFileWorker(); };
-  
-  WServer::instance()->post( wApp->sessionId(), f );
-  //boost::asio::post( WServer::instance()->ioService(), f );
+    AppUtils::post_to_session( wApp->sessionId(), [header](){ header->saveToDatabaseFromTempFileWorker(); } );
 }//userCanceledResumeFromPreviousOpened(..)
 
 
@@ -7371,7 +7364,7 @@ void SpecMeasManager::checkIfPreviouslyOpened( const std::string sessionID,
            << dbentry->uploadTime.toString(DATE_TIME_FORMAT_STR).toUTF8()
            << endl;
       
-      WServer::instance()->post( sessionID, [header, dbentry](){ setHeadersDbEntry( header, dbentry ); } );
+      AppUtils::post_to_session( sessionID, [header, dbentry](){ setHeadersDbEntry( header, dbentry ); } );
       
       return;
     }//if( user has opened the file, but didnt modify or save it )
@@ -7386,7 +7379,7 @@ void SpecMeasManager::checkIfPreviouslyOpened( const std::string sessionID,
       return;
 #endif
 
-    WServer::instance()->post( sessionID,
+    AppUtils::post_to_session( sessionID,
                               [this, header, type, modifiedFiles, unModifiedFiles, userStatesWithFile, mutex, destructed](){
                                 {// Runs in the session; make sure we havent been destructed since posting
                                   std::lock_guard<std::mutex> lock( *mutex );

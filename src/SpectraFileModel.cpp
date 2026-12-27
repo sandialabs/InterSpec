@@ -73,6 +73,7 @@
 #include "InterSpec/PeakDef.h"
 #include "SpecUtils/DateTime.h"
 #include "SpecUtils/SpecFile.h"
+#include "InterSpec/AppUtils.h"
 #include "InterSpec/PopupDiv.h"
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/AuxWindow.h"
@@ -121,6 +122,21 @@ namespace
     WServer *server = WServer::instance();  //can this ever be NULL?
     if( server )
       server->post( appId, [msg, level](){ giveMessageToApp( msg, level); } );
+  }
+  
+  /** Lets go of a header that may have been used by a thread that does not have the session's lock.  If it is the last
+   reference, the destructor lets go of pointers into the database, which is only safe with the lock.
+   */
+  void let_go_in_session( std::shared_ptr<const SpectraFileHeader> &&header )
+  {
+    if( WApplication::instance() || !WServer::instance() )
+    {
+      header.reset();
+      return;
+    }
+    
+    const string session_id = header->m_appId;
+    AppUtils::post_to_session( session_id, [header = std::move(header)](){} );
   }
   
   const char * const error_saving_spectrum_msg
@@ -345,6 +361,7 @@ SpectraFileHeader::SpectraFileHeader( bool keepInMemmory,
   m_candidateForSavingToDb = true;
   m_userStateDbId = -1;
   m_userStateDbIdSetDirectly = false;
+  m_saveWhenDeletedId = 0;
   m_app = wApp;
   if( m_app )
     m_appId = m_app->sessionId();
@@ -360,7 +377,6 @@ SpectraFileHeader::~SpectraFileHeader() noexcept(true)
     
     {
       RecursiveLock lock( m_mutex);
-      m_aboutToBeDeletedConnection.disconnect();
       memObj = m_weakMeasurmentPtr.lock();
       fileSystemLocation = m_fileSystemLocation;
     }
@@ -1155,6 +1171,32 @@ void SpectraFileHeader::saveToFileSystemImmediately( SpecMeas *meas ) const
 
 
 
+void SpectraFileHeader::saveWhenDeleted( const std::shared_ptr<SpecMeas> &info ) const
+{
+  const int id = ++m_saveWhenDeletedId;
+  const std::weak_ptr<const SpectraFileHeader> weak_this = weak_from_this();
+  
+  info->aboutToBeDeleted().connect( [weak_this, id, rawInfo = info.get()](){
+    std::shared_ptr<const SpectraFileHeader> self = weak_this.lock();
+    if( !self )
+      return;
+    
+    {
+      RecursiveLock lock( self->m_mutex );
+      if( id == self->m_saveWhenDeletedId )
+        self->saveToFileSystemImmediately( rawInfo );
+    }
+    let_go_in_session( std::move(self) );
+  } );
+}//void saveWhenDeleted( const std::shared_ptr<SpecMeas> &info ) const
+
+
+void SpectraFileHeader::dontSaveWhenDeleted() const
+{
+  ++m_saveWhenDeletedId;
+}//void dontSaveWhenDeleted() const
+
+
 void SpectraFileHeader::saveToFileSystem( std::shared_ptr<SpecMeas> measurment ) const
 {
   bool success = false;
@@ -1208,25 +1250,33 @@ void SpectraFileHeader::saveToFileSystem( std::shared_ptr<SpecMeas> measurment )
     
     const std::function<void()> error_callback = [weak_this, tempfile, info](){
       SpecUtils::remove_file( tempfile );  //It may be partially written
-      if( const std::shared_ptr<const SpectraFileHeader> self = weak_this.lock() )
+      if( std::shared_ptr<const SpectraFileHeader> self = weak_this.lock() )
+      {
         self->errorSavingCallback( tempfile, info );
+        let_go_in_session( std::move(self) );
+      }
     };
     
     // Only replace the previous copy once the new one is written, so a failure doesnt lose the file.
     const std::function<void()> success_callback = [weak_this, tempfile, info](){
-      if( const std::shared_ptr<const SpectraFileHeader> self = weak_this.lock() )
+      bool wanted = false;
+      if( std::shared_ptr<const SpectraFileHeader> self = weak_this.lock() )
       {
-        RecursiveLock lock( self->m_mutex );
-        if( self->measurementIfInMemory() == info )
         {
-          if( !self->m_fileSystemLocation.empty() )
-            SpecUtils::remove_file( self->m_fileSystemLocation );
-          self->m_fileSystemLocation = tempfile;
-          return;
+          RecursiveLock lock( self->m_mutex );
+          wanted = (self->measurementIfInMemory() == info);
+          if( wanted )
+          {
+            if( !self->m_fileSystemLocation.empty() )
+              SpecUtils::remove_file( self->m_fileSystemLocation );
+            self->m_fileSystemLocation = tempfile;
+          }
         }
+        let_go_in_session( std::move(self) );
       }//if( this object still exists )
       
-      SpecUtils::remove_file( tempfile );  //No longer wanted
+      if( !wanted )
+        SpecUtils::remove_file( tempfile );
     };
     
     SpecMeas::save2012N42FileInClientThread( info, tempfile, error_callback, success_callback );
@@ -1323,12 +1373,7 @@ void SpectraFileHeader::setMeasurmentInfo( std::shared_ptr<SpecMeas> info )
 
 
   if( info )
-  {
-    if( m_aboutToBeDeletedConnection.isConnected() )
-      m_aboutToBeDeletedConnection.disconnect();
-    m_aboutToBeDeletedConnection
-             = info->aboutToBeDeleted().connect( [this, rawInfo = info.get()](){ saveToFileSystemImmediately( rawInfo); } );
-  }
+    saveWhenDeleted( info );
 }//void setMeasurmentInfo( std::shared_ptr<SpecMeas>);
 
 
@@ -1580,10 +1625,7 @@ std::shared_ptr<SpecMeas> SpectraFileHeader::parseFile() const
       m_userStateDbId = -1;
       m_userStateDbIdSetDirectly = false;
       
-      if( m_aboutToBeDeletedConnection.isConnected() )
-        m_aboutToBeDeletedConnection.disconnect();
-      m_aboutToBeDeletedConnection = info->aboutToBeDeleted().connect(
-                  [this, rawInfo = info.get()](){ saveToFileSystemImmediately( rawInfo); } );
+      saveWhenDeleted( info );
     }//if( info )
 
   }//end mutex protected code

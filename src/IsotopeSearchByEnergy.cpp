@@ -533,8 +533,7 @@ void IsotopeSearchByEnergy::render( Wt::WFlags<Wt::RenderFlag> flags )
     //  time, so this way it will be ever so slightly quicker when the user does the first search.
     const double minHl = m_minHl, minBr = m_minRelativeBr;
     boost::asio::post( WServer::instance()->ioService(), [minHl,minBr](){
-      EnergyToNuclideServer::setLowerLimits( minHl, minBr );
-      EnergyToNuclideServer::energyToNuclide();
+      EnergyToNuclideServer::energyToNuclide( minHl, minBr );
     } );
   }
 }//void render( Wt::WFlags<Wt::RenderFlag> flags )

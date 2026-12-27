@@ -66,11 +66,10 @@ FileDragUploadResource::FileDragUploadResource()
 {
   setUploadProgress( true );
 
-  //If we enable this next call, then we dont get immediate action to
-  //  the event loop when we upload a file, as we would expect.
-  //  Not sure why.
-  //  But this is fine as `handleRequest(...)` explicitly takes a `WApplication::UpdateLock`
-  //setTakesUpdateLock( true );
+  // Wt keeps the session lock for `handleRequest(...)`.  If we took it there ourselves, the destructor, which waits for
+  //  requests to finish, could wait with the lock that the request waits for.
+  //  The browser gets the changes as soon as Wt lets go of the lock, because of the call to `triggerUpdate()`.
+  setTakesUpdateLock( true );
 }
 
 
@@ -105,22 +104,13 @@ void FileDragUploadResource::handleRequest( const Http::Request& request,
     return;
   }//if( request.tooLarge() )
 
-  auto app = WApplication::instance();
+  auto app = WApplication::instance();  //we have the session lock (see constructor)
   if( !app )
   {
     cerr << "Uploaded file to a non Wt-Sesssion - bailing" << endl;
     response.setStatus( 403 ); //Forbidden
     return;
   }//if( !app )
-
-  WApplication::UpdateLock lock( app );
-  if( !lock )
-  {
-    response.setStatus( 500 );  //Internal Server error
-    output << "App session may be over.";
-    return;
-  }//if( !lock )
-  
   
 #if( BUILD_AS_ELECTRON_APP || BUILD_AS_OSX_APP )
   // See FileUploadFcn in InterSpec.js

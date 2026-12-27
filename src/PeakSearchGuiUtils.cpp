@@ -3201,11 +3201,18 @@ void automated_search_for_peaks( InterSpec *viewer,
   //  thread on Wt::Core::observable's unsynchronized observer list.
   const WidgetUtils::WidgetHandle msg_obs( msg );
 
+  // "Clear Session..." during the search replaces the viewer, but not the session the completion runs in.
+  const WidgetUtils::WidgetHandle viewer_handle( viewer );
+
   //Make it so users cant keep clicking the search button
   viewer->automatedPeakSearchStarted();
 
   const auto originalPeaks = peakModel->peakVec();
-  auto startingPeaks = peakModel->peaks();
+  
+  // A copy, as the user can change the peaks of the model during the search
+  shared_ptr<const deque<shared_ptr<const PeakDef>>> startingPeaks = peakModel->peaks();
+  if( startingPeaks )
+    startingPeaks = make_shared<const deque<shared_ptr<const PeakDef>>>( *startingPeaks );
 
   if( !keep_old_peaks )
     startingPeaks.reset();
@@ -3256,12 +3263,15 @@ void automated_search_for_peaks( InterSpec *viewer,
     },
     // Completion (session thread, UpdateLock already held by Wt::WServer::post):
     // dismiss the wait dialog if it still exists, then dispatch results.
-    [viewer, displayed, searchresults, dataPtr, originalPeaks, msg_obs]()
+    [viewer_handle, displayed, searchresults, dataPtr, originalPeaks, msg_obs]()
     {
       SimpleDialog * const msg_dlg = msg_obs.resolve_as<SimpleDialog>();
       if( msg_dlg )
         msg_dlg->accept();
-      set_peaks_from_search( viewer, displayed, searchresults, dataPtr, originalPeaks );
+
+      InterSpec * const search_viewer = viewer_handle.resolve_as<InterSpec>();
+      if( search_viewer )
+        set_peaks_from_search( search_viewer, displayed, searchresults, dataPtr, originalPeaks );
     } );
 }//void automated_search_for_peaks( InterSpec *interspec, const bool keep_old_peaks )
 

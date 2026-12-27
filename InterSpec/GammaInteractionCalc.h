@@ -2100,12 +2100,8 @@ public:
                               const std::vector<double> *random_sum_in_counts = nullptr );
 protected:
   
-  void zombieCallback( const boost::system::error_code &ec );
-
-
-protected:
-  
-  std::atomic<CalcStatus> m_cancel;
+  //Shared with m_zombieCheckTimer, that may set it when this object is already gone
+  const std::shared_ptr<std::atomic<CalcStatus>> m_cancel;
   
   //Used to determine if m_guiUpdateInfo related stuff should be checked on
   std::atomic<bool> m_isFitting;

@@ -154,15 +154,16 @@ bool ns_allow_untokened_sessions = true;
 #if( !BUILD_FOR_WEB_DEPLOYMENT )
   /** Finds the session to open files and app-urls in.
    
-   If the session is still starting, they are kept for it to open once it has started, `kept` is set to true,
-   and nullptr is returned.
+   If the session is still starting, they are kept for it to open once it has started, and `kept` is set to true.
+   
+   @returns the id of the session, for #InterSpecApp::runInSession; empty if there is none, or it is still starting.
    */
-  InterSpecApp *session_to_open_in( const string &token, const vector<string> &files_and_urls, bool &kept )
+  string session_to_open_in( const string &token, const vector<string> &files_and_urls, bool &kept )
   {
     kept = false;
-    InterSpecApp * const app = InterSpecApp::instanceFromExtenalToken( token );
-    if( app )
-      return app;
+    const string session_id = InterSpecApp::sessionIdFromExternalToken( token );
+    if( !session_id.empty() )
+      return session_id;
     
     {
       lock_guard<mutex> lock( ns_sessions_mutex );
@@ -174,12 +175,12 @@ bool ns_allow_untokened_sessions = true;
         vector<string> &waiting = pos->second.open_once_started;
         waiting.insert( end(waiting), begin(files_and_urls), end(files_and_urls) );
         kept = true;
-        return nullptr;
+        return "";
       }
     }
     
     // It may have finished starting since we looked for it
-    return InterSpecApp::instanceFromExtenalToken( token );
+    return InterSpecApp::sessionIdFromExternalToken( token );
   }//session_to_open_in(...)
 #endif
 }
@@ -1187,15 +1188,12 @@ void killServer()
     files_and_urls.insert( end(files_and_urls), begin(appurls), end(appurls) );
     
     bool kept = false;
-    InterSpecApp *app = session_to_open_in( externalid, files_and_urls, kept );
+    const string session_id = session_to_open_in( externalid, files_and_urls, kept );
     if( kept )
       return static_cast<int>( files_and_urls.size() );
     
-    if( app )
-    {
-      int numopened = 0;
-      Wt::WApplication::UpdateLock applock( app );
-      
+    int numopened = 0;
+    const bool had_session = InterSpecApp::runInSession( session_id, [&]( InterSpecApp *app ){
       for( const string &filename : files )
       {
         if( app->userOpenFromFileSystem( filename ) )
@@ -1211,9 +1209,10 @@ void killServer()
         else
           cerr << "InterSpec failed to open app-url: '" << url << "'"  << endl;
       }
-
-      app->triggerUpdate();
-      
+    } );
+    
+    if( had_session )
+    {
       return numopened;
     }else
     {
@@ -1262,7 +1261,7 @@ void killServer()
       {
         cerr << "There is no server running, not opening file." << endl;
       }
-    }//if( app ) / else
+    }//if( had_session ) / else
     
     return -2;
   }
@@ -1270,14 +1269,13 @@ void killServer()
   bool pass_app_url_to_session( const char *session_token, const std::string &url )
   {
     bool used = false;
-    InterSpecApp *app = session_to_open_in( session_token, {url}, used );
-    if( app )
-    {
+    const string session_id = session_to_open_in( session_token, {url}, used );
+    const bool had_session = InterSpecApp::runInSession( session_id, [&used,&url]( InterSpecApp *app ){
       // TODO: need to figure out which platforms go through here, and if they are encoded.
-      Wt::WApplication::UpdateLock applock( app );
       used = app->handleAppUrl( url );
-      app->triggerUpdate();
-    }else if( !used )
+    } );
+    
+    if( !had_session && !used )
     {
       cerr << "Failed to find session with token '" << session_token << "'" << endl;
     }

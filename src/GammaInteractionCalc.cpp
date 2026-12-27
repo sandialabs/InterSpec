@@ -2555,7 +2555,7 @@ ShieldingSourceChi2Fcn::ShieldingSourceChi2Fcn(
                                  const std::vector<ShieldingSourceFitCalc::ShieldingInfo> &shieldings,
                                  const GeometryType geometry,
                                  const ShieldingSourceFitCalc::ShieldingSourceFitOptions &options )
-  : m_cancel( CalcStatus::NotCanceled ),
+  : m_cancel( make_shared<std::atomic<CalcStatus>>( CalcStatus::NotCanceled ) ),
     m_isFitting( false ),
     m_distance( distance ),
     m_liveTime( liveTime ),
@@ -2704,13 +2704,13 @@ const GeometryType ShieldingSourceChi2Fcn::geometry() const
 
 void ShieldingSourceChi2Fcn::cancelFit()
 {
-  m_cancel = CalcStatus::UserCanceled;
+  *m_cancel = CalcStatus::UserCanceled;
 }
   
   
 void ShieldingSourceChi2Fcn::cancelFitWithNoUpdate()
 {
-  m_cancel = CalcStatus::CanceledNoUpdate;
+  *m_cancel = CalcStatus::CanceledNoUpdate;
 }
   
 
@@ -2719,17 +2719,6 @@ void ShieldingSourceChi2Fcn::setGuiProgressUpdater( std::shared_ptr<GuiProgressU
 {
   m_guiUpdateInfo = updateInfo;
 }//void setGuiUpdater(...)
-  
-  
-void ShieldingSourceChi2Fcn::zombieCallback( const boost::system::error_code &ec )
-{
-  if( ec )  //timer was cancelled
-    return;
-  
-  m_cancel = CalcStatus::Timeout;
-
-  cerr << "In Zombie callback!" << endl;
-}//void zombieCallback( const boost::system::error_code &ec )
   
   
 void ShieldingSourceChi2Fcn::fittingIsStarting( const size_t deadlineMs )
@@ -2742,7 +2731,15 @@ void ShieldingSourceChi2Fcn::fittingIsStarting( const size_t deadlineMs )
     std::lock_guard<std::mutex> scoped_lock( m_zombieCheckTimerMutex );
     m_zombieCheckTimer = make_shared<boost::asio::deadline_timer>( server->ioService() );
     m_zombieCheckTimer->expires_from_now( boost::posix_time::milliseconds(deadlineMs) );
-    m_zombieCheckTimer->async_wait( [this](const boost::system::error_code &ec){ zombieCallback(ec); } );
+    // If the time runs out just as the fit ends, it is too late to cancel the timer, so it must not use `this`
+    m_zombieCheckTimer->async_wait( [cancel = m_cancel]( const boost::system::error_code &ec ){
+      if( ec )  //timer was cancelled
+        return;
+      
+      *cancel = CalcStatus::Timeout;
+      
+      cerr << "In Zombie callback!" << endl;
+    } );
   }//if( deadlineMs )
 
   if( m_guiUpdateInfo )
@@ -4971,7 +4968,7 @@ ShieldingSourceChi2Fcn::CancelException::CancelException( const ShieldingSourceC
 
 ShieldingSourceChi2Fcn::CalcStatus ShieldingSourceChi2Fcn::currentCancelStatus() const
 {
-  return m_cancel.load();
+  return m_cancel->load();
 }
 
 
@@ -5832,7 +5829,7 @@ void ShieldingSourceChi2Fcn::reportCompletedEval( const double chi2, const std::
 
 double ShieldingSourceChi2Fcn::DoEval( const std::vector<double> &x ) const
 {
-  const CalcStatus cancelCode = m_cancel.load();
+  const CalcStatus cancelCode = m_cancel->load();
   switch( cancelCode )
   {
     case ShieldingSourceChi2Fcn::CalcStatus::NotCanceled:
@@ -5844,7 +5841,7 @@ double ShieldingSourceChi2Fcn::DoEval( const std::vector<double> &x ) const
     case ShieldingSourceChi2Fcn::CalcStatus::CanceledNoUpdate:
       throw CancelException( cancelCode );
       break;
-  }//switch( m_cancel.load() )
+  }//switch( cancelCode )
 
   try
   {

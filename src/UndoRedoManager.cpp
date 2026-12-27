@@ -35,6 +35,7 @@
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/PeakModel.h"
+#include "InterSpec/WidgetUtils.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/WarningWidget.h"
 #include "InterSpec/UndoRedoManager.h"
@@ -668,8 +669,7 @@ void UndoRedoManager::insertStepInternal( UndoRedoStep step )
   //  are #ns_nsteps_histerious over the max limit, to bother to clean things up.
   //  Also, we'll clean things up outside of the main event loop
   if( (max_steps != 0) && (m_num_steps_in_mem > (max_steps + ns_nsteps_histerious)) )
-    Wt::WServer::instance()->schedule( std::chrono::milliseconds(100), wApp->sessionId(),
-                                  [this](){ limitTotalStepsInMemory(); } );
+    scheduleLimitTotalSteps( std::chrono::milliseconds(100) );
 }//void insertStepInternal( UndoRedoStep step )
 
 
@@ -1171,6 +1171,20 @@ void UndoRedoManager::handleSpectrumChange( const SpecUtils::SpectrumType type,
 }//void handleSpectrumChange( SpecUtils::SpectrumType type )
 
 
+void UndoRedoManager::scheduleLimitTotalSteps( const std::chrono::milliseconds delay )
+{
+  // "Clear Session..." may replace the viewer, and with it this manager, before this gets run.
+  const WidgetUtils::WidgetHandle viewer_handle( m_interspec );
+  
+  Wt::WServer::instance()->schedule( delay, wApp->sessionId(), [viewer_handle](){
+    InterSpec * const viewer = viewer_handle.resolve_as<InterSpec>();
+    UndoRedoManager * const manager = viewer ? viewer->undoRedoManager() : nullptr;
+    if( manager )
+      manager->limitTotalStepsInMemory();
+  } );
+}//void scheduleLimitTotalSteps( const std::chrono::milliseconds delay )
+
+
 void UndoRedoManager::limitTotalStepsInMemory()
 {
   // We shouldnt be in undo or redo state, but just in case, well check,
@@ -1178,8 +1192,7 @@ void UndoRedoManager::limitTotalStepsInMemory()
   assert( m_state == State::Neither );
   if( m_state != State::Neither )
   {
-    Wt::WServer::instance()->schedule( std::chrono::milliseconds(1000), wApp->sessionId(),
-                                  [this](){ limitTotalStepsInMemory(); } );
+    scheduleLimitTotalSteps( std::chrono::milliseconds(1000) );
     return;
   }
     

@@ -24,6 +24,8 @@
 #include "InterSpec_config.h"
 
 #include <mutex>
+#include <future>
+#include <memory>
 #include <string>
 #include <stdio.h>
 
@@ -138,7 +140,7 @@ namespace
 {
 #if( !BUILD_FOR_WEB_DEPLOYMENT )
   std::mutex AppInstancesMutex;
-  std::set<InterSpecApp *> AppInstances;
+  std::map<const InterSpecApp *,InterSpecApp::RunningSession> AppInstances;  //the pointer is only used as a key
   //note: could potentially use Wt::WServer::instance()->sessions() to retrieve
   //      sessionIds.
 #endif
@@ -1097,7 +1099,7 @@ void InterSpecApp::setupWidgets( const bool attemptStateLoad  )
 #if( !BUILD_FOR_WEB_DEPLOYMENT )
   {
     std::lock_guard<std::mutex> lock( AppInstancesMutex );
-    AppInstances.insert( this );
+    AppInstances[this] = RunningSession{ sessionId(), m_externalToken, m_startTime };
   }
 #endif
 
@@ -1342,23 +1344,73 @@ bool InterSpecApp::clientWindowClosed() const
 }//bool clientWindowClosed() const
 
 
-InterSpecApp *InterSpecApp::instanceFromExtenalToken( const std::string &idstr )
+std::vector<InterSpecApp::RunningSession> InterSpecApp::runningSessions()
 {
-  if( idstr.empty() )
-    return (InterSpecApp *)0;
+  std::vector<RunningSession> sessions;
   
   std::lock_guard<std::mutex> lock( AppInstancesMutex );
-  //Wt::log("debug") << "There are AppInstances=" << AppInstances.size() << "; we want session: '" << idstr << "'";
-  for( InterSpecApp *app : AppInstances )
+  for( const auto &app_session : AppInstances )
+    sessions.push_back( app_session.second );
+  
+  return sessions;
+}//std::vector<RunningSession> runningSessions()
+
+
+std::string InterSpecApp::sessionIdFromExternalToken( const std::string &idstr )
+{
+  if( idstr.empty() )
+    return "";
+  
+  for( const RunningSession &session : runningSessions() )
   {
-    Wt::WApplication::UpdateLock lock( app );
-    //Wt::log("debug") << "\tSession '" << idstr << "' An instance=" << app->externalToken();
-    if( app->externalToken() == idstr )
-      return app;
+    if( session.external_token == idstr )
+      return session.session_id;
   }
   
-  return nullptr;
-}//InterSpecApp *instanceFromExtenalToken( const std::string &idstr )
+  return "";
+}//std::string sessionIdFromExternalToken( const std::string &idstr )
+
+
+bool InterSpecApp::runInSession( const std::string &session_id, const std::function<void(InterSpecApp *)> &fcn )
+{
+  assert( !WApplication::instance() );
+  
+  WServer * const server = WServer::instance();
+  if( !server || session_id.empty() )
+    return false;
+  
+  // If the session ends before `fcn` gets run, the promise is destroyed without having been set
+  auto done = std::make_shared<std::promise<void>>();
+  std::future<void> result = done->get_future();
+  
+  // A delayed schedule() rather than post(), as Wt runs posts, of all sessions, one after the other, and `fcn` may
+  //  take a while (e.g., to open a file).
+  server->schedule( std::chrono::milliseconds(1), session_id, [fcn, done = std::move(done)](){
+    try
+    {
+      InterSpecApp * const app = dynamic_cast<InterSpecApp *>( WApplication::instance() );
+      if( !app )
+        throw std::runtime_error( "Not an InterSpec session" );
+      
+      fcn( app );
+      app->triggerUpdate();
+      done->set_value();
+    }catch( ... )
+    {
+      done->set_exception( std::current_exception() );
+    }
+  } );
+  
+  try
+  {
+    result.get();
+  }catch( std::future_error & )
+  {
+    return false;
+  }
+  
+  return true;
+}//bool runInSession(...)
 
 
 bool InterSpecApp::userOpenFromFileSystem( const std::string &path )
@@ -1367,13 +1419,6 @@ bool InterSpecApp::userOpenFromFileSystem( const std::string &path )
     return false;
   return m_viewer->userOpenFileFromFilesystem( path );
 }//bool userOpenFromFileSystem(...)
-
-
-std::set<InterSpecApp *> InterSpecApp::runningInstances()
-{
-  std::lock_guard<std::mutex> lock( AppInstancesMutex );
-  return AppInstances;
-}//set<InterSpecApp *> runningInstances()
 
 
 void InterSpecApp::saveStateOfSession( const std::string &externalToken )

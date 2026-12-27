@@ -25,6 +25,7 @@
 
 #include <regex>
 #include <chrono>
+#include <memory>
 #include <string>
 #include <vector>
 #include <cstdlib>
@@ -857,6 +858,27 @@ void run_on_ioservice( std::function<void()> work,
     } );
   } );
 }//run_on_ioservice(...)
+
+
+void post_to_session( const std::string &session_id,
+                      std::function<void()> fcn,
+                      const std::chrono::milliseconds delay,
+                      std::function<void()> fallback )
+{
+  Wt::WServer * const server = Wt::WServer::instance();
+  assert( server );
+  if( !server )
+    return;
+
+  // Wt copies the function it is given, and destroys the copies on whatever thread; they all share the one `fcn`.
+  const auto shared_fcn = std::make_shared<std::function<void()>>( std::move(fcn) );
+  server->schedule( delay, session_id, [shared_fcn](){
+    std::function<void()> session_fcn;
+    session_fcn.swap( *shared_fcn );
+    if( session_fcn )
+      session_fcn();
+  }, fallback );
+}//post_to_session(...)
 
 
 std::string find_localized_xml_file( const std::string &resource_base )

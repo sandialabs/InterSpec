@@ -177,9 +177,7 @@ namespace
     NuclideMatches filteredNuclides;
     
     //Get isotopes with gammas in all ranges...
-    EnergyToNuclideServer::setLowerLimits( minHalfLife, min_relative_br );
-
-    auto nucnuc = EnergyToNuclideServer::energyToNuclide();
+    auto nucnuc = EnergyToNuclideServer::energyToNuclide( minHalfLife, min_relative_br );
     if( !nucnuc )
       throw runtime_error( "Couldnt get EnergyToNuclideServer" );
 

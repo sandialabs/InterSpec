@@ -3735,11 +3735,7 @@ void LlmInteractionDisplay::showMenu()
     // LlmSubAgentFollowup self-deletes when done
     try
     {
-      // Owned by wApp (Wt4 has no parent-taking WObject ctor); it hands itself back via
-      //  removeChild() in startDeleteSelf() when the user closes its dialog.
-      LlmSubAgentFollowup *followup
-            = wApp->addChild( std::make_unique<LlmSubAgentFollowup>( m_interaction ) );
-      followup->showDialog();
+      LlmSubAgentFollowup::start( m_interaction );
     }catch( const std::exception &e )
     {
       cerr << "LlmSubAgentFollowup: failed to create: " << e.what() << endl;

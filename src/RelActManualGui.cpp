@@ -2057,10 +2057,10 @@ void RelActManualGui::prepare_calc_input( const RelActCalcRawInput &setup_input,
 
 void RelActManualGui::calculateSolution()
 {
+  m_calc_number += 1;
   m_currentSolution.reset();
   m_chart->setData( vector<RelActCalcManual::GenericPeakInfo>{}, {}, "", {}, "" );
   m_results->clear();
-  m_calc_number += 1;
   
   try
   {
@@ -2069,6 +2069,7 @@ void RelActManualGui::calculateSolution()
     const string sessionId = wApp->sessionId();
     // Wt4: the post-back below runs on the session thread later; this tool may have been closed by
     //  then.  Re-resolve via findById() instead of capturing a raw `this` -> avoids use-after-free.
+    //  Another calculation may also have been started by then, and even be done already.
     const string thisid = id();
     const size_t calc_number = m_calc_number;
     auto solution = make_shared<RelActCalcManual::RelEffSolution>();

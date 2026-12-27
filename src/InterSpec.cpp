@@ -632,6 +632,7 @@ InterSpec::InterSpec()
   m_multimedia( nullptr ),
 #if( USE_REMOTE_RID )
   m_autoRemoteRidResultDialog( nullptr ),
+  m_autoRemoteRidNumber( 0 ),
 #endif
   m_gammaXsToolWindow( nullptr ),
   m_doseCalcWindow( nullptr ),
@@ -5961,7 +5962,12 @@ void InterSpec::showWelcomeDialog( const bool force )
      confused by it.
      I tried setting a new loading indicator in deleteWelcomeDialog(), but it didnt work
      */
-    WServer::instance()->post( wApp->sessionId(), std::bind(&InterSpec::showWelcomeDialogWorker, this, force ) );
+    const WidgetUtils::WidgetHandle viewer_handle( this );  //"Clear Session..." may delete us before then
+    WServer::instance()->post( wApp->sessionId(), [viewer_handle, force](){
+      InterSpec * const viewer = viewer_handle.resolve_as<InterSpec>();
+      if( viewer )
+        viewer->showWelcomeDialogWorker( force );
+    } );
   }
 }//void showWelcomeDialog()
 
@@ -11857,6 +11863,19 @@ void InterSpec::programaticallyCloseAutoRemoteRidResultDialog()
   if( dialog )
     dialog->done( Wt::DialogCode::Accepted );
 }//programaticallyCloseAutoRemoteRidResultDialog()
+
+
+int InterSpec::newAutoRemoteRidNumber()
+{
+  m_autoRemoteRidNumber += 1;
+  return m_autoRemoteRidNumber;
+}//int newAutoRemoteRidNumber()
+
+
+int InterSpec::lastAutoRemoteRidNumber() const
+{
+  return m_autoRemoteRidNumber;
+}//int lastAutoRemoteRidNumber() const
 #endif  //#if( USE_REMOTE_RID )
 
 
@@ -13674,7 +13693,13 @@ void InterSpec::setSpectrum( std::shared_ptr<SpecMeas> meas,
     //  the next go around of the event loop.
     // In Wt4, WApplication::bind() was removed; lambda passed directly to WServer::post()
     const std::string sessionId = wApp->sessionId();
-    WServer::instance()->post( sessionId, [this](){ deleteWelcomeDialog( false ); wApp->triggerUpdate(); } );
+    const WidgetUtils::WidgetHandle viewer_handle( this );  //"Clear Session..." may delete us before then
+    WServer::instance()->post( sessionId, [viewer_handle](){
+      InterSpec * const viewer = viewer_handle.resolve_as<InterSpec>();
+      if( viewer )
+        viewer->deleteWelcomeDialog( false );
+      wApp->triggerUpdate();
+    } );
   }//if( meas )
   
   std::shared_ptr<SpecMeas> previous = measurment(spec_type);

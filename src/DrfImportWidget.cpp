@@ -195,7 +195,7 @@ public:
   DrfBatchUploadResource() : WResource()
   {
     // Wt holds the session lock across handleRequest.  Taking it ourselves inside handleRequest
-    //  instead (as FileDragUploadResource does) can deadlock: Wt releases it before calling us, and
+    //  instead can deadlock: Wt releases it before calling us, and
     //  if the dialog closes meanwhile, ~WResource (on the session thread, holding the lock) waits
     //  for this request to finish while this request waits for the lock.
     setTakesUpdateLock( true );

@@ -1747,14 +1747,33 @@ BOOST_AUTO_TEST_CASE( FilesOpenedWhileStarting )
 
     BOOST_CHECK_EQUAL( files->rowCount(), 2 );
     BOOST_CHECK_EQUAL( displayed_file(), SpecUtils::filename( second ) );
-
-    // From now on, files are opened right away, and the earlier ones are not opened again
-    BOOST_CHECK_EQUAL( open( first ), 1 );
-    BOOST_CHECK_EQUAL( files->rowCount(), 3 );
-    BOOST_CHECK_EQUAL( displayed_file(), SpecUtils::filename( first ) );
   }
 
-  BOOST_CHECK_EQUAL( InterSpecServer::open_file_in_session( "not-a-session", "[]" ), -2 );
+  // From now on, files are opened right away, and the earlier ones are not opened again.  Like the native launchers do it, from
+  //  a thread that is not in a session, and waits for this one.
+  std::atomic<bool> done{ false };
+  int num_opened = -100, not_a_session = -100;
+  std::thread launcher( [&](){
+    num_opened = open( first );
+    not_a_session = InterSpecServer::open_file_in_session( "not-a-session", "[]" );
+    done = true;
+  } );
+  env.endRequest();
+  for( size_t i = 0; !done && (i < 3000); ++i )
+    std::this_thread::sleep_for( std::chrono::milliseconds(20) );
+  env.startRequest();
+  BOOST_REQUIRE_MESSAGE( done, "The session did not open the file" );
+  launcher.join();
+  BOOST_CHECK_EQUAL( num_opened, 1 );
+  BOOST_CHECK_EQUAL( not_a_session, -2 );
+
+  {
+    Wt::WApplication::UpdateLock lock( app );
+    BOOST_CHECK_EQUAL( app->viewer()->fileManager()->model()->rowCount(), 2 );  //this file was open already
+    const shared_ptr<const SpecMeas> meas = app->viewer()->measurment( SpecUtils::SpectrumType::Foreground );
+    BOOST_REQUIRE( meas );
+    BOOST_CHECK_EQUAL( meas->filename(), SpecUtils::filename( first ) );
+  }
 
   SpecUtils::remove_file( first );
   SpecUtils::remove_file( second );

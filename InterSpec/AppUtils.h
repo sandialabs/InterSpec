@@ -26,6 +26,7 @@
 #include "InterSpec_config.h"
 
 #include <map>
+#include <chrono>
 #include <string>
 #include <vector>
 #include <cstdint>
@@ -214,6 +215,19 @@ namespace AppUtils
    */
   InterSpec_API void run_on_ioservice( std::function<void()> work,
                                        std::function<void()> on_session_complete );
+
+  /** Runs `fcn` in the session `session_id`, after `delay`, and destroys it there too, with the session's lock still held.
+
+   `Wt::WServer::post(...)` and `schedule(...)` destroy the function on one of the server's threads, after the lock was let
+   go; so use this instead if `fcn` captures something that is not safe to let go of while the session is running, such as a
+   `Wt::Dbo::ptr` (its count is a plain number), or an object that has one, as `SpectraFileHeader`.
+
+   If the session has ended, `fcn` is not run, but `fallback` is, if given, by one of the server's threads.
+   */
+  InterSpec_API void post_to_session( const std::string &session_id,
+                                      std::function<void()> fcn,
+                                      const std::chrono::milliseconds delay = std::chrono::milliseconds(0),
+                                      std::function<void()> fallback = std::function<void()>() );
   
 #ifdef _WIN32
 /** Get command line arguments encoded as UTF-8.

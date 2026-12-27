@@ -172,19 +172,40 @@ public:
    */
   bool clientWindowClosed() const;
   
-  /** Get a pointer to the app-instance, using the external token to identify the instance.
+  /** What other threads may know about a running session.
    
-   Returns nullptr on failure.
-   
-   Note that you still need to take an WApplication::UpdateLock before accessing the app instance,
-   and you may need to call WApplication::triggerUpdate() to cause changes to propagate to user.
+   There is deliberately no pointer to the app-instance, as the session may end at any time; to do something in the
+   session, use its id with `Wt::WServer::post(...)`, or #runInSession.
    */
-  static InterSpecApp *instanceFromExtenalToken( const std::string &externalToken );
+  struct RunningSession
+  {
+    std::string session_id;
+    
+    /** See #externalToken; empty if the session was opened without one. */
+    std::string external_token;
+    
+    std::chrono::steady_clock::time_point start_time;
+  };//struct RunningSession
   
+  /** The sessions running now.  Does not wait for any session, so may be called from any thread. */
+  static std::vector<RunningSession> runningSessions();
+  
+  /** Returns the id of the session opened with the external token, or an empty string if there is none.
+   
+   Does not wait for any session, so may be called from any thread.
+   */
+  static std::string sessionIdFromExternalToken( const std::string &externalToken );
+  
+  /** Runs `fcn` in the session, and waits until it is done, however long the session is busy.  Exceptions thrown by `fcn`
+   are passed on.
+   
+   For the threads of the native launchers; must not be called from within a session, as it would wait for itself.
+   
+   @returns false if there is no such session, or if it ended before `fcn` got run.
+   */
+  static bool runInSession( const std::string &session_id, const std::function<void(InterSpecApp *)> &fcn );
 
   bool userOpenFromFileSystem( const std::string &path );
-  
-  static std::set<InterSpecApp *> runningInstances();
   
   /** Has the session with this external token store its state, as when a session ends (so only if the user has
    that option on); the session goes on.  For when the app can be ended without notice from now on, like on

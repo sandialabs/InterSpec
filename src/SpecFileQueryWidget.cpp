@@ -2872,11 +2872,13 @@ void SpecFileQueryWidget::doSearch( const std::string basedir,
     //  would really reduce the number of accesses, and speed things up.
     const int nfile_at_a_time = SpecUtilsAsync::num_physical_cpu_cores();
     
+#if( USE_DIRECTORY_ITERATOR_METHOD )
+    std::mutex result_mutex; //before `pool`, whose destructor waits for the jobs that use it (e.g., if canceled)
+#endif
     SpecUtilsAsync::ThreadPool pool;
     
 #if( USE_DIRECTORY_ITERATOR_METHOD )
     size_t ncheckssubmitted = 0;
-    std::mutex result_mutex;
     
 #ifdef _WIN32
     const std::wstring wbasedir = SpecUtils::convert_from_utf8_to_utf16( basedir );

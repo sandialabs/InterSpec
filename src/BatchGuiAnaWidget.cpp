@@ -2289,9 +2289,13 @@ BatchRelActAuto::Options BatchGuiIsotopicsByNuclidesWidget::getIsotopicsOptions(
     const shared_ptr<const SpecMeas> &bg_meas = std::get<0>( bg );
     if( bg_meas )
     {
+      // A copy, as the user can change the file displayed during the analysis
+      const shared_ptr<SpecMeas> bg_copy = make_shared<SpecMeas>();
+      bg_copy->uniqueCopyContents( *bg_meas );
+      
       options.background_subtract_file = std::get<1>( bg );
       options.background_subtract_samples = std::get<2>( bg );
-      options.cached_background_subtract_spec = std::const_pointer_cast<SpecMeas>( bg_meas );
+      options.cached_background_subtract_spec = bg_copy;
       options.background_subtract = true;
     }
     // else: leave both unset → defer to exemplar/state

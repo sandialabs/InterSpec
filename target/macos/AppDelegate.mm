@@ -40,6 +40,7 @@
 #undef require
 #endif
 
+#include <Wt/WServer.h>
 #include <Wt/WString.h>
 #include <Wt/Json/Array.h>
 #include <Wt/Json/Value.h>
@@ -224,25 +225,17 @@
   //  [url standardizedURL]: interspec://drf
   //  [[url absoluteString] stringByRemovingPercentEncoding]: interspec://drf:v1:MyName:"My other Par":Eqn=323.32+5.2l(x)-3.5E-6*ln(y);someOtherPar
   
-  std::unique_ptr<Wt::WApplication::UpdateLock> app_lock;
-  InterSpecApp *specapp = nullptr;
+  // This is the main thread, so what there is to open is posted to the session, rather than waiting for the session; posts
+  //  are run in the order they are made.
+  Wt::WServer * const server = _isServing ? Wt::WServer::instance() : nullptr;
+  std::string session_id;
   
   if( _UrlUniqueId )
-    specapp = InterSpecApp::instanceFromExtenalToken( [_UrlUniqueId UTF8String] );
+    session_id = InterSpecApp::sessionIdFromExternalToken( [_UrlUniqueId UTF8String] );
   
-  if( specapp )
-  {
-    app_lock.reset( new Wt::WApplication::UpdateLock( specapp ) );
-    if( !(*app_lock) )
-    {
-      NSLog( @"\topenURLs: _UrlUniqueId unable to get WApplication::UpdateLock for apptoken='%@' - not handling URL!", _UrlUniqueId );
-      
-      app_lock.reset();
-    }
-  }else
-  {
-    NSLog( @"\topenURLs: _UrlUniqueId unable to get app for apptoken='%@' - not handling URL! ", _UrlUniqueId );
-  }
+  const bool have_session = (server && !session_id.empty());
+  if( !have_session )
+    NSLog( @"\topenURLs: _UrlUniqueId unable to get session for apptoken='%@' - not handling URL! ", _UrlUniqueId );
     
   for( NSURL *url in urls )
   {
@@ -260,12 +253,6 @@
       urlcontent = [url fileSystemRepresentation];
       
       NSLog( @"Will open specfile '%s'", urlcontent.c_str() );
-      
-      if( app_lock )
-      {
-        specapp->userOpenFromFileSystem( urlcontent );
-        specapp->triggerUpdate();
-      }
     }else
     {
       NSString *absStr = [url absoluteString];
@@ -276,16 +263,25 @@
       }
       
       urlcontent = [absStr UTF8String];
-      
-      if( app_lock )
-      {
-        specapp->handleAppUrl( urlcontent );
-        specapp->triggerUpdate();
-      }
     }// if( [url isFileURL] ) / else
     
+    if( have_session && !urlcontent.empty() )
+    {
+      const bool is_file = [url isFileURL];
+      server->post( session_id, [urlcontent,is_file](){
+        InterSpecApp * const specapp = dynamic_cast<InterSpecApp *>( wApp );
+        if( !specapp )
+          return;
+        
+        if( is_file )
+          specapp->userOpenFromFileSystem( urlcontent );
+        else
+          specapp->handleAppUrl( urlcontent );
+        specapp->triggerUpdate();
+      } );
+    }//if( have_session )
     
-    if( !app_lock && !urlcontent.empty() )
+    if( !have_session && !urlcontent.empty() )
     {
       //The WebView may not have requested the URL yet when this function gets
       //  called, in the case a user double clicks on a file in the Finder to launch
@@ -298,7 +294,7 @@
       [_urlsNeedOpening addObject: url];
       
       NSLog( @"urlsNeedOpening %@", _urlsNeedOpening );
-    }//if( !app_lock )
+    }//if( !have_session )
     
   }//for( NSURL *url in urls )
 }//openURLs
@@ -1226,8 +1222,17 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
 {
   NSLog( @"applicationShouldTerminate called" );
   
-  InterSpecServer::killServer();
-  return NSTerminateNow;
+  // Stopping the server waits for the sessions, and these may be waiting for the main thread (see `do_in_main_sync(...)` in
+  //  NativeMenu.mm), so it is done on another thread.  Until the reply, the main thread still runs what is dispatched to it.
+  _isServing = NO;
+  dispatch_async( dispatch_get_global_queue( QOS_CLASS_USER_INITIATED, 0 ), ^{
+    InterSpecServer::killServer();
+    dispatch_async( dispatch_get_main_queue(), ^{
+      [sender replyToApplicationShouldTerminate:YES];
+    } );
+  } );
+  
+  return NSTerminateLater;
 }
 
 - (void)applicationWillTerminate:(NSNotification *)notification
