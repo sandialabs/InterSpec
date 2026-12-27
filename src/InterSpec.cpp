@@ -516,7 +516,7 @@ static const string LlmAssistantTabTitleKey(   "app-tab-llm-assistant" );
 
       const shared_ptr<const SpecMeas::PeakDeque> hint_peaks = meas.automatedSearchPeaks( samples );
       if( (det_type == PeakFitUtils::CoarseResolutionType::Unknown) && hint_peaks && !hint_peaks->empty() )
-        det_type = PeakFitUtils::coarse_resolution_from_peaks( *hint_peaks, data );
+        det_type = PeakFitUtils::guess_type_from_search_peaks( *hint_peaks, data );
 
       if( det_type != PeakFitUtils::CoarseResolutionType::Unknown )
       {
@@ -15342,7 +15342,7 @@ void InterSpec::searchForHintPeaks( const std::shared_ptr<SpecMeas> &data,
         const vector<shared_ptr<const PeakDef>> peaks( begin(*found), end(*found) );
         PeakFitUtils::CoarseResolutionType det_type = skew_detect_prefs->m_det_type;
         if( det_type == PeakFitUtils::CoarseResolutionType::Unknown )
-          det_type = PeakFitUtils::coarse_resolution_from_peaks( peaks, spectrum_meas );
+          det_type = PeakFitUtils::guess_type_from_search_peaks( *found, spectrum_meas );
 
         // A re-detection that joined a search another caller launched with the skew held cannot
         //  detect from its peaks; the skew is kept, as when nothing is detected.
@@ -15704,7 +15704,7 @@ void InterSpec::setHintPeaks( std::weak_ptr<SpecMeas> weak_spectrum,
          && (*search_data->energy_calibration() != *searchCal) )
         search_data = nullptr;
       const PeakFitUtils::CoarseResolutionType peak_fwhm_type
-              = PeakFitUtils::coarse_resolution_from_peaks( *resultpeaks, search_data );
+              = PeakFitUtils::guess_type_from_search_peaks( *resultpeaks, search_data );
       if( peak_fwhm_type != PeakFitUtils::CoarseResolutionType::Unknown )
       {
         // Only the detector type is guessed; the rest of the prefs (e.g., a skew the user chose while

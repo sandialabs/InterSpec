@@ -58,6 +58,7 @@
 #include "InterSpec/IsotopeId.h"
 #include "InterSpec/ReactionGamma.h"
 #include "InterSpec/FitPeaksForNuclides.h"
+#include "InterSpec/FitPeaksForNuclidesGui.h"
 #include "InterSpec/DetectorPeakResponse.h"
 #include "InterSpec/IsotopeSearchByEnergy.h"
 #include "InterSpec/UndoRedoManager.h"
@@ -3336,6 +3337,7 @@ namespace AnalystChecks
       // The skew type comes from the peak-fit prefs (e.g., a GADRAS detector's peak shape), as in the GUI
       if( peak_fit_prefs )
         fit_config.skew_type = peak_fit_prefs->m_peak_skew_type;
+      fit_config.use_scene_fit = FitPeaksForNuclidesGui::use_scene_fit( FitPeaksForNuclidesGui::fit_method_pref( interspec ), det_type );
 
       // TODO: we will need to update `config` from default in the future
 
@@ -3569,6 +3571,7 @@ namespace AnalystChecks
       // The skew type comes from the peak-fit prefs (e.g., a GADRAS detector's peak shape), as in the GUI
       if( peak_fit_prefs )
         fit_config.skew_type = peak_fit_prefs->m_peak_skew_type;
+      fit_config.use_scene_fit = FitPeaksForNuclidesGui::use_scene_fit( FitPeaksForNuclidesGui::fit_method_pref( interspec ), det_type );
 
       // Make copies of spectra for the background thread (same pattern as FitPeaksForNuclidesGui.cpp)
       shared_ptr<SpecUtils::Measurement> target_copy = make_shared<SpecUtils::Measurement>( *target_spectrum );

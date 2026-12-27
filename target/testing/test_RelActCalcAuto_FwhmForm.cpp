@@ -115,6 +115,27 @@ BOOST_AUTO_TEST_CASE( noise_plus_curved_power_fit_recovers_its_own_curve )
 }//BOOST_AUTO_TEST_CASE( noise_plus_curved_power_fit_recovers_its_own_curve )
 
 
+BOOST_AUTO_TEST_CASE( noise_plus_curved_power_fit_ignores_collapsed_extrapolation )
+{
+  using RelActCalcAuto::FwhmForm;
+
+  // A detector's cubic sqrt-polynomial, sampled 10 keV - 4.2 MeV, falls to ~1E-13 keV below
+  //  ~30 keV, where it was extrapolated; the fit must follow the curve where it is real.
+  const vector<double> energies{ 10, 13, 17, 22, 29, 37, 48, 63, 82, 107, 139, 181, 235, 306, 398,
+                                 518, 673, 876, 1140, 1482, 1929, 2509, 3264, 4246 };
+  const vector<double> fwhms{ 1.19E-13, 1.27E-13, 1.42E-13, 1.71E-13, 2.67E-13, 3.53, 6.86, 9.61, 12.3,
+                              15.1, 18.2, 21.6, 25.4, 29.7, 34.6, 40.2, 46.9, 54.6, 63.9, 75, 88.5, 105,
+                              125, 151 };
+  const vector<double> fit = RelActCalcAuto::fit_noise_plus_curved_power( energies, fwhms, 10.0, 4246.0 );
+  for( size_t i = 7; i < energies.size(); ++i )
+  {
+    const double model = RelActCalcAuto::eval_fwhm( energies[i], FwhmForm::NoisePlusCurvedPower, fit );
+    BOOST_CHECK_MESSAGE( std::fabs( model/fwhms[i] - 1.0 ) < 0.1,
+                         "At " << energies[i] << " keV: model " << model << " vs " << fwhms[i] );
+  }
+}//BOOST_AUTO_TEST_CASE( noise_plus_curved_power_fit_ignores_collapsed_extrapolation )
+
+
 BOOST_AUTO_TEST_CASE( noise_plus_curved_power_follows_detector_class_curves )
 {
   using RelActCalcAuto::FwhmForm;

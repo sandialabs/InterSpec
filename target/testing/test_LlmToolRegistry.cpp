@@ -54,7 +54,10 @@
 #include "InterSpec/PeakFitDetPrefs.h"
 #include "InterSpec/UndoRedoManager.h"
 #include "InterSpec/InterSpec.h"
+#include "InterSpec/PeakFitUtils.h"
 #include "InterSpec/PhysicalUnits.h"
+#include "InterSpec/UserPreferences.h"
+#include "InterSpec/FitPeaksForNuclidesGui.h"
 #include "InterSpec/LlmConfig.h"
 #include "InterSpec/LlmToolGui.h"
 #include "InterSpec/InterSpecApp.h"
@@ -4468,6 +4471,46 @@ BOOST_AUTO_TEST_CASE( test_fitPeaksForNuclides_uses_prefs_skew )
   }
   BOOST_CHECK( num_ra226 >= 3 );
 }//test_fitPeaksForNuclides_uses_prefs_skew
+
+
+// ... and the kind of fit the user chose, as every other fit for sources does; never for HPGe
+BOOST_AUTO_TEST_CASE( test_fitPeaksForNuclides_uses_the_chosen_fit )
+{
+  typedef PeakFitUtils::CoarseResolutionType T;
+  InterSpecTestFixture fixture;
+  InterSpec * const viewer = fixture.m_interspec;
+  load_spectrum_as_foreground( viewer, SpecUtils::append_path( g_test_file_dir, "AnalystTests/NSDD_2025Jan_Q4_Pb203_NaI.CHN" ) );
+
+  AnalystChecks::FitPeaksForNuclideOptions options;
+  options.sources = { "Pb203" };
+  options.specType = SpecUtils::SpectrumType::Foreground;
+  options.doNotAddPeaksToUserSession = true;
+
+  using FitPeaksForNuclidesGui::FitMethod;
+  BOOST_CHECK( FitPeaksForNuclidesGui::fit_method_pref( viewer ) == FitMethod::Automatic );
+  UserPreferences::setPreferenceValue( "FitSourcesMethod", 17, viewer );   // from a later version, say
+  BOOST_CHECK( FitPeaksForNuclidesGui::fit_method_pref( viewer ) == FitMethod::Automatic );
+
+  vector<vector<double>> areas;
+  for( const FitMethod method : { FitMethod::Standard, FitMethod::WholeNuclide, FitMethod::Automatic } )
+  {
+    UserPreferences::setPreferenceValue( "FitSourcesMethod", static_cast<int>(method), viewer );
+    BOOST_CHECK( FitPeaksForNuclidesGui::fit_method_pref( viewer ) == method );
+    BOOST_CHECK_EQUAL( FitPeaksForNuclidesGui::use_scene_fit( method, T::Low ), method != FitMethod::Standard );
+    BOOST_CHECK_EQUAL( FitPeaksForNuclidesGui::use_scene_fit( method, T::LowOrMedRes ), method != FitMethod::Standard );
+    BOOST_CHECK_EQUAL( FitPeaksForNuclidesGui::use_scene_fit( method, T::CZT ), method == FitMethod::WholeNuclide );
+    BOOST_CHECK( !FitPeaksForNuclidesGui::use_scene_fit( method, T::High ) );
+
+    const AnalystChecks::FitPeaksForNuclideStatus status = AnalystChecks::fit_peaks_for_nuclides( options, viewer );
+    BOOST_REQUIRE( !status.fitPeaks.empty() );
+    areas.emplace_back();
+    for( const shared_ptr<const PeakDef> &p : status.fitPeaks )
+      areas.back().push_back( p->amplitude() );
+  }
+  UserPreferences::setPreferenceValue( "FitSourcesMethod", static_cast<int>(FitMethod::Automatic), viewer );
+  BOOST_CHECK_MESSAGE( areas[0] != areas[1], "the tool did not use the fit the user chose" );
+  BOOST_CHECK_MESSAGE( areas[2] == areas[1], "a NaI spectrum was not fit with the whole-nuclide fit by default" );
+}//test_fitPeaksForNuclides_uses_the_chosen_fit
 
 
 BOOST_AUTO_TEST_CASE( test_editAnalysisPeak_Ra226 )

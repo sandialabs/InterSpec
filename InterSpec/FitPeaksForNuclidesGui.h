@@ -36,6 +36,7 @@
 
 #include "InterSpec/FitPeaksForNuclides.h"
 #include "InterSpec/SimpleDialog.h"
+#include "InterSpec/PeakFitUtils.h"
 
 namespace Wt
 {
@@ -55,6 +56,7 @@ class D3SpectrumDisplayDiv;
 class NativeFloatSpinBox;
 class PeakModel;
 class RelEffChart;
+class InterSpec;
 class RelActTxtResults;
 struct ReferenceLineInfo;
 class DetectorPeakResponse;
@@ -80,6 +82,26 @@ namespace FitPeaksForNuclidesGui
    @return Pointer to the created SimpleDialog, or nullptr if creation failed.
    */
   SimpleDialog *showAdvancedDialog();
+
+  /** How peaks are fit for sources, for every fit of the session, the LLM tools' as well.
+   The values of the integer "FitSourcesMethod" preference, so they must not be renumbered. */
+  enum class FitMethod : int
+  {
+    /** What `PeakFitForNuclideConfig::default_config` has for the detector type. */
+    Automatic = 0,
+    /** The whole-nuclide fit (`SceneFit`). */
+    WholeNuclide = 1,
+    /** The standard fit (`JointPeakPlanner`). */
+    Standard = 2
+  };//enum class FitMethod
+
+  /** The user's "FitSourcesMethod" preference; `Automatic` if it has a value this version does not know.
+
+   Must be called from the Wt application thread. */
+  FitMethod fit_method_pref( InterSpec *viewer );
+
+  /** Whether peaks are to be fit with the whole-nuclide fit (`SceneFit`); never for HPGe. */
+  bool use_scene_fit( const FitMethod method, const PeakFitUtils::CoarseResolutionType det_type );
 
   /** Starts the peak fitting workflow for currently displayed nuclides.
 
@@ -185,6 +207,7 @@ private:
   Wt::WCheckBox *m_opt_fit_bkgnd_peaks;
   Wt::WCheckBox *m_opt_fit_bkgnd_dont_use;
   Wt::WCheckBox *m_opt_use_background;
+  Wt::WComboBox *m_opt_fit_method;   // indices are `FitPeaksForNuclidesGui::FitMethod`; disabled for HPGe
   NativeFloatSpinBox *m_opt_roi_sig_z;
   NativeFloatSpinBox *m_opt_obs_initial_sig;
   NativeFloatSpinBox *m_opt_obs_final_sig;

@@ -1478,6 +1478,9 @@ struct PeakFitForNuclideConfig
    */
   static const PeakFitForNuclideConfig &default_config( const PeakFitUtils::CoarseResolutionType det_type );
 
+  /** Whether `default_config( det_type )` has `use_scene_fit` set. */
+  static bool scene_fit_is_default( const PeakFitUtils::CoarseResolutionType det_type );
+
 
   // FWHM functional form
   DetectorPeakResponse::ResolutionFnctForm fwhm_functional_form = DetectorPeakResponse::ResolutionFnctForm::kSqrtPolynomial;
@@ -2346,6 +2349,18 @@ struct PeakFitForNuclideConfig
   /** Return as soon as the ROIs are planned, skipping the solve entirely.  For evaluating planning
    changes across whole corpora quickly; the returned peak lists are empty. */
   bool stop_after_plan = false;
+
+  /** Scintillators (any type but High): fit with `JointPeakPlanner` - one model of the whole spectrum decides
+   which of the sources' lines are present and their widths, `PeakRoiPolicy` draws their ROIs and `PeakFitLM`
+   fits each - instead of the RelActManual/RelActAuto path.  False keeps the older path reachable, for one
+   release, as `PeakRoiPolicy`'s legacy rules are.  Ignored for HPGe. */
+  bool use_joint_planner = true;
+
+  /** With `use_joint_planner`: `SceneFit::fit` decides which lines are present and their areas and widths, instead
+   of `JointPeakPlanner::fit`; everything around it (user ROIs, calibration, `PeakRoiPolicy` ROIs) stays the same.
+   The planner still does what the scene fit can not (a source with strong lines above 3 MeV).
+   `default_config` sets it for the detector types of `scene_fit_is_default`; ignored for HPGe. */
+  bool use_scene_fit = false;
 
   /** Names of every scalar/enum/string field that can be read or set by name (development
    harnesses, parameter sweeps, config files).  The `phys_model_*` shielding vectors are excluded. */

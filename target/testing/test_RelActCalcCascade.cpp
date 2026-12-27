@@ -1126,7 +1126,27 @@ BOOST_AUTO_TEST_CASE( solver_options_xml_round_trip )
 //  partners, leaves the ones that do not, and moves the answer.
 BOOST_AUTO_TEST_CASE( solver_fixed_distance )
 {
-  const UraniumProblem problem = load_uranium_problem();
+  UraniumProblem problem = load_uranium_problem();
+
+  // The spectrum's thick source (see below) and a thin source behind iron are minima of nearly the same
+  //  chi2 - the thin one, wrong, a little lower (123.5 vs 127.4, 2026-12-18) - and which one a solve ends in
+  //  has turned on the automated-search peaks it starts from (the solve starts from its own estimate, not the
+  //  input areal density).  A lower limit on the self-attenuation, under the source's, keeps the solves out of
+  //  the thin one, so this tests the thick-source cascade factors rather than that choice; 5 g/cm2 was too low
+  //  (the solves sat on it), 15 g/cm2 holds.  (Fitting no iron instead also finds a thick source, but another
+  //  one: 202.1 keV's factor 0.88, and the U-235 fraction moves only 0.08 %, 2026-12-19.)
+  {
+    BOOST_REQUIRE( problem.options.rel_eff_curves[0].phys_model_self_atten );
+    RelActCalc::PhysicalModelShieldInput self_atten = *problem.options.rel_eff_curves[0].phys_model_self_atten;
+    BOOST_REQUIRE( self_atten.fit_areal_density );
+    if( self_atten.upper_fit_areal_density <= self_atten.lower_fit_areal_density )  // both 0: no limits
+      self_atten.upper_fit_areal_density
+                 = RelActCalc::PhysicalModelShieldInput::sm_upper_allowed_areal_density_in_g_per_cm2 * PhysicalUnits::g_per_cm2;
+    self_atten.lower_fit_areal_density = 15.0*PhysicalUnits::g_per_cm2;
+    self_atten.areal_density = std::max( self_atten.areal_density, self_atten.lower_fit_areal_density );
+    problem.options.rel_eff_curves[0].phys_model_self_atten
+                                  = make_shared<const RelActCalc::PhysicalModelShieldInput>( self_atten );
+  }
   typedef RelActCalcAuto::RelActAutoSolution::PhysicalModelFitInfo::CascadeSummingInfo CascadeInfo;
 
   const RelActCalcAuto::RelActAutoSolution off = solve_problem( problem, problem.options );
@@ -1164,13 +1184,14 @@ BOOST_AUTO_TEST_CASE( solver_fixed_distance )
 
   // The spectrum is of a 100 g, 60%-enriched uranium-metal sphere 1.08 cm in radius (about 1 m away), so its
   //  self-attenuation is large - 41 g/cm2 through its centre, 27 g/cm2 along a mean chord - and the factors
-  //  checked below are those of a thick source.  (Until 2026-11-27 the automated-search peaks led the solve
-  //  to a thin source behind ~2 cm of iron instead, at 25% U-235: a wrong basin of nearly the same chi2.)
+  //  checked below are those of a thick source.  (The automated-search peaks have led the solve to a thin
+  //  source behind ~2 cm of iron instead, at 25% U-235: a wrong basin of nearly the same chi2; the solves now
+  //  keep the self-attenuation above 15 g/cm2 - see above - and must find the thick minimum, not sit on that.)
   {
     const auto &self_atten = near_sol.m_phys_model_results[0]->self_atten;
     BOOST_REQUIRE( self_atten.has_value() );
     const double areal_density = self_atten->areal_density / (PhysicalUnits::g/PhysicalUnits::cm2);
-    BOOST_CHECK_MESSAGE( areal_density > 10.0, "the fit's self-attenuation is " << areal_density
+    BOOST_CHECK_MESSAGE( areal_density > 20.0, "the fit's self-attenuation is " << areal_density
                          << " g/cm2 - not the thick source the spectrum is of" );
   }
   {

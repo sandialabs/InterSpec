@@ -38,7 +38,7 @@ def main():
     ap.add_argument('--lost', type=int, default=15, help='lost/gained lines to list')
     ap.add_argument('--min-class', default='moderate', help='list lines of this class and above')
     args = ap.parse_args()
-    work = os.environ.get('FPR_WORK', os.path.expanduser('~/fit_peaks_work'))
+    work = os.environ.get('FPR_WORK', os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', 'scratch', 'fit_peaks_work'))
     if os.path.isdir(args.a) and os.path.isdir(args.b):
         pairs = [(os.path.basename(args.b.rstrip('/')), args.a, args.b)]
     else:

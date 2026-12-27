@@ -123,6 +123,12 @@ CoarseResolutionType coarse_resolution_from_peaks( const std::vector<std::shared
 /** Convenience function */
 CoarseResolutionType coarse_resolution_from_peaks( const std::deque<std::shared_ptr<const PeakDef>> &peaks,
                                                    const std::shared_ptr<const SpecUtils::Measurement> &data = nullptr );
+
+/** For a spectrum of an unknown detector: `coarse_resolution_from_peaks`, except that a detector whose peaks are too wide for
+ any HPGe, if nearer to HPGe's than to a usual CZT's widths, is a CZT (an H3D M400).  Only if the spectrum itself
+ (`PeakFitSpec::initial_lowres_highres_classify`) does not say HPGe either. */
+CoarseResolutionType guess_type_from_search_peaks( const std::deque<std::shared_ptr<const PeakDef>> &peaks,
+                                                   const std::shared_ptr<const SpecUtils::Measurement> &data );
   
   
 /** Tries to guess if the passed in spectrum is from a high-resolution system (i.e., HPGe), or a lower resolution system.

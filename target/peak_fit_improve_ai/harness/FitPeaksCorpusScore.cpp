@@ -388,27 +388,68 @@ ProblemScore score_problem( PeakSet &truth, PeakSet &fitted, const ScoreWeights 
         || !(fwhm > 0.0) )
       return std::numeric_limits<double>::infinity();   // no spectrum: never excuse a miss
     const vector<float> &counts = *foreground->gamma_counts();
-    vector<float> lo_side, hi_side;
+    const size_t nchan = counts.size();
+    const auto center = [&foreground]( const size_t ch ) -> double {
+      return 0.5*( foreground->gamma_channel_lower(ch) + foreground->gamma_channel_upper(ch) );
+    };
     double gross = 0.0;
-    size_t nchan_core = 0;
-    for( size_t ch = 0; ch < counts.size(); ++ch )
+    size_t nchan_core = 0, core_first = nchan, core_last = 0;
+    for( size_t ch = 0; ch < nchan; ++ch )
     {
-      const double e = 0.5*( foreground->gamma_channel_lower(ch) + foreground->gamma_channel_upper(ch) );
-      const double d = e - energy;
-      if( std::fabs(d) <= fwhm ){ gross += counts[ch]; ++nchan_core; }
-      else if( (d < -1.5*fwhm) && (d >= -3.0*fwhm) ) lo_side.push_back( counts[ch] );
-      else if( (d > 1.5*fwhm) && (d <= 3.0*fwhm) ) hi_side.push_back( counts[ch] );
+      if( std::fabs( center(ch) - energy ) <= fwhm )
+      {
+        gross += counts[ch];
+        nchan_core += 1;
+        core_first = std::min( core_first, ch );
+        core_last = ch;
+      }
     }
-    if( !nchan_core || (lo_side.size() < 2) || (hi_side.size() < 2) )
+    if( !nchan_core )
+      return std::numeric_limits<double>::infinity();
+    // Sidebands 1.5-3 FWHM out; on coarse binning (a few channels per FWHM) each takes at least two channels,
+    //  as far out as it must
+    vector<float> lo_side, hi_side;
+    for( size_t ch = core_first; ch-- > 0; )
+    {
+      const double d = energy - center(ch);
+      if( (d > 3.0*fwhm) && (lo_side.size() >= 2) )
+        break;
+      if( d >= 1.5*fwhm )
+        lo_side.push_back( counts[ch] );
+    }
+    for( size_t ch = core_last + 1; ch < nchan; ++ch )
+    {
+      const double d = center(ch) - energy;
+      if( (d > 3.0*fwhm) && (hi_side.size() >= 2) )
+        break;
+      if( d >= 1.5*fwhm )
+        hi_side.push_back( counts[ch] );
+    }
+    if( (lo_side.size() < 2) && (hi_side.size() < 2) )
       return std::numeric_limits<double>::infinity();
     // Take the LOWER of the two side medians.  A single median over both sides sits on whatever
     // neighbours crowd the window, which in an x-ray multiplet cancels the very excess being tested
     // (it excused a 2678-count Np237 94.7 keV reference peak).  In a multiplet at least one side is
-    // usually clean, and erring toward a larger net keeps a real peak scored as a miss.
-    std::sort( begin(lo_side), end(lo_side) );
-    std::sort( begin(hi_side), end(hi_side) );
-    const double level = std::min( static_cast<double>( lo_side[lo_side.size()/2] ),
-                                   static_cast<double>( hi_side[hi_side.size()/2] ) );
+    // usually clean, and erring toward a larger net keeps a real peak scored as a miss.  But a side
+    // with no counts beside one of several per channel is below the detector's turn-on (or past the
+    // spectrum's end), not a continuum: there the other side is the level (else the rising edge in the
+    // core reads as a peak - a GR1's I125 28.6 keV line, below its turn-on, at z 244).
+    const auto median = []( vector<float> &v ) -> double {
+      std::sort( begin(v), end(v) );
+      return v.empty() ? -1.0 : static_cast<double>( v[v.size()/2] );
+    };
+    const double lo = (lo_side.size() >= 2) ? median( lo_side ) : -1.0;
+    const double hi = (hi_side.size() >= 2) ? median( hi_side ) : -1.0;
+    const double sk_live_side_counts = 5.0;   // a side median this high beside a zero one: the zero is a cutoff
+    double level = 0.0;
+    if( (lo < 0.0) || (hi < 0.0) )
+      level = std::max( lo, hi );
+    else if( (lo <= 0.0) && (hi >= sk_live_side_counts) )
+      level = hi;
+    else if( (hi <= 0.0) && (lo >= sk_live_side_counts) )
+      level = lo;
+    else
+      level = std::min( lo, hi );
     const double net = gross - level*static_cast<double>( nchan_core );
     return net / std::sqrt( std::max( 1.0, gross ) );
   };
@@ -960,8 +1001,9 @@ InjectTruth parse_inject_truth_csv( const string &path )
     throw runtime_error( "Could not open '" + path + "'" );
 
   string line;
-  int section = 0;   // 1 = signal, 2 = background, 0/other = not a section we keep
+  int section = 0;   // 1 = signal, 2 = background, 3 = combined, 0/other = not a section we keep
   bool have_signal_section = false, past_header = false;
+  bool have_cluster = false;   // the section's last cluster row was kept, so line rows attach to it
   while( SpecUtils::safe_get_line( input, line, 4096 ) )
   {
     SpecUtils::trim( line );
@@ -981,11 +1023,15 @@ InjectTruth parse_inject_truth_csv( const string &path )
       }else if( SpecUtils::istarts_with( line, "Expected Background Photopeaks:" ) )
       {
         section = 2;
+      }else if( SpecUtils::istarts_with( line, "Expected Photopeaks:" ) )
+      {
+        section = 3;
       }else
       {
         section = 0;
       }
       past_header = false;
+      have_cluster = false;
       continue;
     }
     if( section == 0 )
@@ -997,8 +1043,24 @@ InjectTruth parse_inject_truth_csv( const string &path )
     }
     vector<string> fields;
     SpecUtils::split( fields, line, "," );
+    vector<TruthPhotopeak> &dest = (section == 1) ? truth.signal : ((section == 2) ? truth.background : truth.combined);
+    if( fields.size() == 6 )
+    {
+      // A line of the cluster row above it: Energy, CPS, Area, FWHM, FullWidth, Label
+      TruthLine l;
+      if( have_cluster && !dest.empty()
+         && SpecUtils::parse_double( fields[0].c_str(), fields[0].size(), l.energy )
+         && SpecUtils::parse_double( fields[2].c_str(), fields[2].size(), l.area )
+         && SpecUtils::parse_double( fields[3].c_str(), fields[3].size(), l.fwhm ) )
+      {
+        l.label = SpecUtils::trim_copy( fields[5] );
+        dest.back().lines.push_back( l );
+      }
+      continue;
+    }
+    have_cluster = false;
     if( fields.size() != 8 )
-      continue;   // per-gamma-line rows carry six fields
+      continue;
     TruthPhotopeak p;
     double num_lines = 0.0;
     if( !SpecUtils::parse_double( fields[0].c_str(), fields[0].size(), p.nsigma )
@@ -1014,8 +1076,9 @@ InjectTruth parse_inject_truth_csv( const string &path )
       continue;
     p.energy_lo = p.energy_hi = p.energy;
     p.num_lines = static_cast<size_t>( std::max( 0.0, num_lines ) );
-    p.signal = (section == 1);
-    (p.signal ? truth.signal : truth.background).push_back( p );
+    p.signal = (section != 2);
+    dest.push_back( p );
+    have_cluster = true;
   }//while( lines )
 
   if( !have_signal_section )
@@ -1024,6 +1087,7 @@ InjectTruth parse_inject_truth_csv( const string &path )
   const auto by_energy = []( const TruthPhotopeak &a, const TruthPhotopeak &b ){ return a.energy < b.energy; };
   std::stable_sort( begin(truth.signal), end(truth.signal), by_energy );
   std::stable_sort( begin(truth.background), end(truth.background), by_energy );
+  std::stable_sort( begin(truth.combined), end(truth.combined), by_energy );
   truth.merged_signal = merge_unresolved_photopeaks( truth.signal );
   truth.merged_background = merge_unresolved_photopeaks( truth.background );
   return truth;
@@ -1057,6 +1121,7 @@ vector<TruthPhotopeak> merge_unresolved_photopeaks( const vector<TruthPhotopeak>
         prev.nsigma = std::max( prev.nsigma, row.nsigma );
         prev.num_lines += row.num_lines;
         prev.num_rows += 1;
+        prev.lines.insert( end(prev.lines), begin(row.lines), end(row.lines) );
         continue;
       }
     }
@@ -1280,6 +1345,21 @@ CorpusProblem load_inject_problem( const string &truth_csv_path )
       problem.notes.push_back( "record 1 of the PCF is not titled Background; no background used" );
   }
 
+  // Record 3: the noise-free source + background at the foreground's live time; record 2: a long
+  // Poisson background.  Diagnostics only (fidelity metrics and plots); never given to a fit.
+  if( meas.num_measurements() >= 4 )
+  {
+    const shared_ptr<const SpecUtils::Measurement> expected = meas.measurement_at_index( 3 );
+    const shared_ptr<const SpecUtils::Measurement> long_bg = meas.measurement_at_index( 2 );
+    if( expected && (expected->num_gamma_channels() == fg->num_gamma_channels())
+       && (std::fabs( expected->live_time() - fg->live_time() ) <= 1.0E-3 * fg->live_time()) )
+      problem.expected = expected;
+    else
+      problem.notes.push_back( "record 3 of the PCF does not match the foreground; no noise-free reference" );
+    if( long_bg && (long_bg->num_gamma_channels() == fg->num_gamma_channels()) && (long_bg->live_time() > 0.0f) )
+      problem.long_background = long_bg;
+  }
+
   // Truth: the resolution-merged "Expected Signal Photopeaks" rows as Gaussians on flat continua.
   auto truth = make_shared<InjectTruth>( parse_inject_truth_csv( truth_csv_path ) );
   problem.inject_truth = truth;
@@ -1467,5 +1547,139 @@ string fitted_fingerprint( const PeakSet &fitted )
   }
   return answer;
 }
+
+
+vector<double> truth_line_counts( const InjectTruth &truth, const SpecUtils::Measurement &expected )
+{
+  const size_t nchannel = expected.num_gamma_channels();
+  vector<double> answer( nchannel, 0.0 );
+  const shared_ptr<const vector<float>> &edges = expected.channel_energies();
+  if( !nchannel || !edges || (edges->size() <= nchannel) )
+    return answer;
+
+  const auto add_line = [&]( const double energy, const double fwhm, const double area ){
+    if( !(fwhm > 0.0) || !(area > 0.0) )
+      return;
+    const double sigma = fwhm / PhysicalUnits::fwhm_nsigma;
+    const size_t lo = expected.find_gamma_channel( static_cast<float>(energy - 6.0*sigma) );
+    const size_t hi = std::min( expected.find_gamma_channel( static_cast<float>(energy + 6.0*sigma) ), nchannel - 1 );
+    for( size_t c = lo; c <= hi; ++c )
+    {
+      const double x0 = ((*edges)[c] - energy) / (sigma * std::sqrt( 2.0 ));
+      const double x1 = ((*edges)[c+1] - energy) / (sigma * std::sqrt( 2.0 ));
+      answer[c] += 0.5 * area * (std::erf( x1 ) - std::erf( x0 ));
+    }
+  };
+
+  for( const TruthPhotopeak &cluster : truth.combined )
+  {
+    if( cluster.lines.empty() )
+      add_line( cluster.energy, cluster.fwhm, cluster.area );
+    for( const TruthLine &line : cluster.lines )
+      add_line( line.energy, line.fwhm, line.area );
+  }
+  return answer;
+}//truth_line_counts
+
+
+vector<double> true_continuum( const InjectTruth &truth, const SpecUtils::Measurement &expected )
+{
+  vector<double> answer = truth_line_counts( truth, expected );
+  const shared_ptr<const vector<float>> &counts = expected.gamma_counts();
+  for( size_t c = 0; c < answer.size(); ++c )
+    answer[c] = ((counts && (c < counts->size())) ? (*counts)[c] : 0.0) - answer[c];
+  return answer;
+}//true_continuum
+
+
+double expected_excess_z( const SpecUtils::Measurement &expected, const SpecUtils::Measurement &data,
+                          const double energy, const double fwhm )
+{
+  if( !(fwhm > 0.0) )
+    return 0.0;
+  const auto integral = [&expected]( const double lo, const double hi ) -> double {
+    return expected.gamma_integral( static_cast<float>(lo), static_cast<float>(hi) );
+  };
+  const double core = integral( energy - fwhm, energy + fwhm );
+  const double left = integral( energy - 3.0*fwhm, energy - 1.5*fwhm );
+  const double right = integral( energy + 1.5*fwhm, energy + 3.0*fwhm );
+  const double continuum = (left + right) * (2.0*fwhm) / (3.0*fwhm);
+  const double measured = data.gamma_integral( static_cast<float>(energy - fwhm), static_cast<float>(energy + fwhm) );
+  return (core - continuum) / std::sqrt( std::max( measured, 1.0 ) );
+}//expected_excess_z
+
+
+void compute_roi_fidelity( ProblemResult &result )
+{
+  result.roi_fidelity.clear();
+  const shared_ptr<const SpecUtils::Measurement> &fg = result.foreground;
+  if( !result.expected || !result.inject_truth || !fg || !fg->channel_energies() || !fg->gamma_counts()
+     || !result.expected->gamma_counts() || (result.expected->num_gamma_channels() != fg->num_gamma_channels()) )
+    return;
+
+  const size_t nchannel = fg->num_gamma_channels();
+  const vector<float> &energies = *fg->channel_energies();
+  const vector<float> &data = *fg->gamma_counts();
+  const vector<float> &expected = *result.expected->gamma_counts();
+  const vector<double> lines = truth_line_counts( *result.inject_truth, *result.expected );
+
+  const PeakSet &set = result.fitted;
+  for( size_t ri = 0; ri < set.rois.size(); ++ri )
+  {
+    const ScoredRoi &roi = set.rois[ri];
+    const size_t first = std::min( fg->find_gamma_channel( static_cast<float>(roi.lower) ), nchannel - 1 );
+    const size_t last = std::min( std::max( fg->find_gamma_channel( static_cast<float>(roi.upper) ), first ), nchannel - 1 );
+    const size_t n = last - first + 1;
+
+    vector<shared_ptr<const PeakDef>> roi_peaks;
+    for( const size_t pi : roi.peaks )
+      roi_peaks.push_back( set.peaks[pi].peak );
+
+    vector<double> cont( n, 0.0 ), peaks( n, 0.0 );
+    const shared_ptr<const PeakContinuum> c = roi_peaks.empty() ? nullptr : roi_peaks.front()->continuum();
+    if( c && c->parametersProbablySet() )
+    {
+      try
+      {
+        c->offset_integral( &energies[first], &cont[0], n, fg, roi_peaks );
+      }catch( std::exception & )
+      {
+        std::fill( begin(cont), end(cont), 0.0 );
+      }
+    }
+    for( const shared_ptr<const PeakDef> &p : roi_peaks )
+    {
+      if( p && p->gausPeak() )
+        p->gauss_integral( &energies[first], &peaks[0], n );
+    }
+
+    RoiFidelityRecord rec;
+    rec.roi = ri;
+    rec.lower = roi.lower;
+    rec.upper = roi.upper;
+    rec.num_peaks = roi.peaks.size();
+    rec.num_channels = n;
+    for( size_t i = 0; i < n; ++i )
+    {
+      const size_t ch = first + i;
+      const double m = cont[i] + peaks[i];
+      rec.data += data[ch];
+      rec.expected += expected[ch];
+      rec.model += m;
+      rec.cont += cont[i];
+      rec.peaks += peaks[i];
+      rec.true_peaks += lines[ch];
+      rec.true_cont += expected[ch] - lines[ch];
+      rec.shape_chi2_expected += (m - expected[ch]) * (m - expected[ch]) / std::max( 1.0, static_cast<double>(expected[ch]) );
+      rec.shape_chi2_data += (m - data[ch]) * (m - data[ch]) / std::max( 1.0, static_cast<double>(data[ch]) );
+    }
+    rec.shape_chi2_expected /= static_cast<double>( n );
+    rec.shape_chi2_data /= static_cast<double>( n );
+    const double noise = std::sqrt( std::max( 1.0, rec.expected ) );
+    rec.cont_z = (rec.cont - rec.true_cont) / noise;
+    rec.total_z = (rec.model - rec.expected) / noise;
+    result.roi_fidelity.push_back( rec );
+  }//for( loop over fitted ROIs )
+}//compute_roi_fidelity
 
 }//namespace FitPeaksCorpus
