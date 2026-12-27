@@ -1017,6 +1017,13 @@ button.Wt-btn.LinkBtn.Wt-disabled, button.Wt-btn.LinkBtn.Wt-disabled:hover
 
 
 
+/* Set by AuxWindow::setHidden() - see the note there.  `!important`, and the descendants, because Wt's
+   JavaScript makes dialogs, and the layouts in them, visible through their inline styles. */
+.AuxWindowHidden, .AuxWindowHidden *
+{
+  visibility: hidden !important;
+}
+
 .AuxWindow-content
 {
 padding: 0px;
