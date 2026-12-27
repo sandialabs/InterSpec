@@ -163,7 +163,8 @@ public:
 
    Swaps the config, tool registry, protocol, and debug logging (like resetWithConfig), but does
    not clear `m_history`/`m_currentConversation`.  Any in-flight request is finalized.  When
-   `stripReasoning` is true, the model-specific reasoning state (thinking signatures,
+   `stripReasoning` is true, and not both models are Claude at the same endpoint (which leaves out
+   thinking a model can not read by itself), the model-specific reasoning state (thinking signatures,
    reasoning_content, reasoning_details) is cleared from every stored turn so it is not replayed to
    a model that did not produce it; the human-readable thinking text is kept for display.
 
@@ -789,6 +790,27 @@ private:
    */
   std::string makeApiCallWithId(const nlohmann::json& requestJson, int requestId);
 
+  /** The conversations that are sent, in order, in a request for `convo`: for the MainAgent the history up to and including
+   `convo`; for other agents just `convo`. */
+  std::vector<std::shared_ptr<LlmInteraction>> conversationsToSend( const std::shared_ptr<LlmInteraction> &convo ) const;
+
+  /** The newer Claude models reject a request (`response` is the error) if anything ahead of the thinking in it is not as it
+   was when they gave that thinking.  We only add to a conversation, but it can also be continued with other settings, or a
+   newer version of InterSpec, so with another system prompt or other tools.
+
+   If this is what went wrong, sends the request again without that thinking, for the rest of the conversation: by having the
+   provider leave it out (see LlmInteraction::dropMismatchedThinking), or, if it can not, or that did not help, by removing it.
+   @returns if the request was sent again.
+   */
+  bool resendWithoutMismatchedThinking( const std::shared_ptr<LlmInteraction> &convo, const std::string &response );
+
+  /** Whether requests get a reminder of the current state of the workflow (which is not kept in the conversation) added.
+
+   It repeats what is in the system prompt, and the replies of set_workflow_state, so only small models may need it.  Claude
+   never gets it, as its thinking is only valid if what is ahead of it stays the same.
+   */
+  bool sendsWorkflowReminders() const;
+
   /** Handle response from LLM API */
   void handleApiResponse( const std::string &response, const std::shared_ptr<LlmInteraction> &convo, const int requestId );
   
@@ -801,8 +823,8 @@ private:
                                          const std::shared_ptr<LlmInteraction> &convo,
                                          const int requestId,
                                          const std::string &rawResponseContent,
+                                         const std::string &content,
                                          const std::string &thinkingContent,
-                                         const std::string &thinkingSignature,
                                          const std::string &reasoningContent,
                                          const std::string &reasoningDetails,
                                          std::optional<size_t> promptTokens = std::nullopt,
@@ -818,7 +840,6 @@ private:
                                                 const int requestId,
                                                 const std::string &rawResponseContent,
                                                 const std::string &thinkingContent,
-                                                const std::string &thinkingSignature,
                                                 const std::string &reasoningContent,
                                                 const std::string &reasoningDetails );
   

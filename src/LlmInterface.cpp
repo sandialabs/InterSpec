@@ -59,6 +59,7 @@
 #include "InterSpec/LlmInterface.h"
 #include "InterSpec/SessionTimer.h"
 #include "InterSpec/LlmApiProtocol.h"
+#include "InterSpec/LlmModelPresets.h"
 #include "InterSpec/LlmToolRegistry.h"
 #include "InterSpec/LlmConversationHistory.h"
 
@@ -340,6 +341,13 @@ namespace
 
     convo->conversationFinished.emit();
   }//finish_conversation(...)
+
+
+  /** If the active model is a Claude one, from whichever provider. */
+  bool is_claude( const LlmConfig::LlmApi &api )
+  {
+    return SpecUtils::icontains( api.model(), "claude" );
+  }
 
 
   /** The start of the question shown for a context compaction's conversation (see
@@ -1986,6 +1994,8 @@ void LlmInterface::applyConfigPreservingHistory( const std::shared_ptr<const Llm
   // conversation history.  recordErrorTurn=true so a half-finished turn is visibly closed out.
   failInFlightConversations( "Request ended: the LLM settings were updated.", true );
 
+  const bool bothClaude = (is_claude( m_config->llmApi ) && is_claude( config->llmApi )
+                           && (m_config->llmApi.apiEndpoint() == config->llmApi.apiEndpoint()));
   m_config = config;
   m_tool_registry = tool_registry;
   m_protocol = LlmApiProtocol::create( m_config->llmApi.apiFormat() );
@@ -1998,7 +2008,7 @@ void LlmInterface::applyConfigPreservingHistory( const std::shared_ptr<const Llm
   m_block_tool_calls = false;
   m_plainSystemPrompt.reset();
 
-  if( stripReasoning )
+  if( stripReasoning && !bothClaude )
     stripReasoningFromHistory();
 
   initDebugLoggingFromConfig();
@@ -3247,7 +3257,7 @@ std::string LlmInterface::makeApiCallWithId(const nlohmann::json& requestJson, i
   // Build the per-format HTTP headers object (auth scheme, version header, etc.) for this provider.
   const std::string endpoint = m_config->llmApi.apiEndpoint();
   const std::vector<std::pair<std::string,std::string>> headerList
-                              = m_protocol->headers( endpoint, m_config->llmApi.bearerToken() );
+                              = m_protocol->headers( endpoint, m_config->llmApi.bearerToken(), requestJson );
   nlohmann::json headersJson = nlohmann::json::object();
   for( const std::pair<std::string,std::string> &kv : headerList )
     headersJson[kv.first] = kv.second;
@@ -3359,7 +3369,6 @@ void LlmInterface::handleApiResponse( const std::string &response,
     // an assistant turn.
     string content = parsed.content;
     string thinkingContent = parsed.thinkingContent;
-    const string thinkingSignature = parsed.thinkingSignature;
     const string reasoningContent = parsed.reasoningContent;
     const string reasoningDetails = parsed.reasoningDetails;
 
@@ -3371,6 +3380,7 @@ void LlmInterface::handleApiResponse( const std::string &response,
       content = cleanContent;
       thinkingContent = extractedThinking;
     }
+    SpecUtils::trim( content );  // As it will be when a saved conversation is read back
 
     pair<shared_ptr<LlmToolRequest>,shared_ptr<LlmToolResults>> call_interactions;
     if( !parsed.toolCalls.empty() )
@@ -3391,12 +3401,12 @@ void LlmInterface::handleApiResponse( const std::string &response,
       }
 
       call_interactions = executeToolCallsAndSendResults( toolCallsJson, conversation, requestId, response,
-        thinkingContent, thinkingSignature, reasoningContent, reasoningDetails, promptTokens, completionTokens );
+        content, thinkingContent, reasoningContent, reasoningDetails, promptTokens, completionTokens );
     }else
     {
       // Parse the text content for tool requests (for models that don't emit structured tool calls).
       call_interactions = parseContentForToolCallsAndSendResults( content, conversation, requestId, response,
-        thinkingContent, thinkingSignature, reasoningContent, reasoningDetails );
+        thinkingContent, reasoningContent, reasoningDetails );
     }
 
     request_interaction = call_interactions.first;
@@ -3414,19 +3424,17 @@ void LlmInterface::handleApiResponse( const std::string &response,
       request_interaction = m_history->addAssistantMessageWithThinking( content, thinkingContent, response, conversation );
       if( request_interaction )
       {
-        request_interaction->setThinkingSignature( thinkingSignature );
         request_interaction->setReasoningContent( reasoningContent );
         request_interaction->setReasoningDetails( reasoningDetails );
       }
     }
 
-    // Sometimes a model might need a little prompting to continue: it gave reasoning but no answer or
-    //  tool call, or its reply was cut off at the output-token limit before it got to either (its
-    //  reasoning may not be returned, so the reply can be entirely empty).
-    SpecUtils::trim( content );
+    // Sometimes a model might need a little prompting to continue: it gave reasoning (the text of which
+    //  is often not given) but no answer or tool call, or its reply was cut off at the output-token limit
+    //  before it got to either (its reasoning may not be returned, so the reply can be entirely empty).
     const bool emptyAtOutputLimit = parsed.hitOutputLimit();
-    if( (number_tool_calls == 0) && content.empty()
-       && (!thinkingContent.empty() || !reasoningContent.empty() || emptyAtOutputLimit) )
+    if( (number_tool_calls == 0) && content.empty() && (parsed.stopReason != "refusal")
+       && (parsed.hasThinking || !thinkingContent.empty() || !reasoningContent.empty() || emptyAtOutputLimit) )
     {
       // Bound this: a model that keeps returning thinking but no content/tool-calls would otherwise
       // be re-prompted forever.  (The previous `lastWasAutoReply` guard was dead code - the empty
@@ -3985,8 +3993,8 @@ LlmInterface::executeToolCallsAndSendResults( const nlohmann::json &toolCalls,
                                     const std::shared_ptr<LlmInteraction> &convo,
                                     const int parentRequestId,
                                     const std::string &rawResponseContent,
+                                    const std::string &content,
                                     const std::string &thinkingContent,
-                                    const std::string &thinkingSignature,
                                     const std::string &reasoningContent,
                                     const std::string &reasoningDetails,
                                     std::optional<size_t> promptTokens,
@@ -4791,14 +4799,13 @@ LlmInterface::executeToolCallsAndSendResults( const nlohmann::json &toolCalls,
   if( !toolCallRequests.empty() )
   {
     tool_request = m_history->addToolCalls( std::move(toolCallRequests), rawResponseContent, convo,
-                                            roundDuration );
+                                            roundDuration, content );
 
     // Set reasoning details on the tool request BEFORE sendToolResultsToLLM is called
     // These must be set now so they can be included when building the messages array
     if( tool_request )
     {
       tool_request->setThinkingContent( thinkingContent );
-      tool_request->setThinkingSignature( thinkingSignature );
       tool_request->setReasoningContent( reasoningContent );
       tool_request->setReasoningDetails( reasoningDetails );
     }
@@ -4869,7 +4876,6 @@ LlmInterface::parseContentForToolCallsAndSendResults( const std::string &content
                                                             const int requestId,
                                                             const std::string &rawResponseContent,
                                                             const std::string &thinkingContent,
-                                                            const std::string &thinkingSignature,
                                                             const std::string &reasoningContent,
                                                             const std::string &reasoningDetails )
 {
@@ -4960,8 +4966,8 @@ LlmInterface::parseContentForToolCallsAndSendResults( const std::string &content
     if( m_debug_stream )
       (*m_debug_stream) << "=== Found " << tool_calls.size() << " tool calls from markdown code blocks ===" << endl;
 
-    return executeToolCallsAndSendResults( tool_calls, convo, requestId, rawResponseContent,
-      thinkingContent, thinkingSignature, reasoningContent, reasoningDetails );
+    return executeToolCallsAndSendResults( tool_calls, convo, requestId, rawResponseContent, "",
+      thinkingContent, reasoningContent, reasoningDetails );
   }
 
   // Look for various tool call patterns
@@ -5158,8 +5164,8 @@ LlmInterface::parseContentForToolCallsAndSendResults( const std::string &content
     (*m_debug_stream) << "=== Complete extracting " << tool_calls.size() << " text-based tool calls ===" << endl;
 
   pair<shared_ptr<LlmToolRequest>,shared_ptr<LlmToolResults>> result
-        = executeToolCallsAndSendResults( tool_calls, convo, requestId, rawResponseContent,
-            thinkingContent, thinkingSignature, reasoningContent, reasoningDetails );
+        = executeToolCallsAndSendResults( tool_calls, convo, requestId, rawResponseContent, "",
+            thinkingContent, reasoningContent, reasoningDetails );
 
   return result;
 }//parseContentForToolCallsAndSendResults
@@ -5577,6 +5583,67 @@ std::optional<std::string> LlmInterface::subAgentPrerequisiteError( const AgentT
 }//subAgentPrerequisiteError(...)
 
 
+std::vector<std::shared_ptr<LlmInteraction>> LlmInterface::conversationsToSend( const std::shared_ptr<LlmInteraction> &convo ) const
+{
+  if( convo->agent_type != AgentType::MainAgent )
+    return { convo };
+
+  std::vector<std::shared_ptr<LlmInteraction>> convos;
+  for( const std::shared_ptr<LlmInteraction> &c : m_history->getConversations() )
+  {
+    // Agents invoked directly (see invokeAgentDirectly) ran without the MainAgent, and with tools it
+    //  does not have, so they are not part of its conversation.
+    if( c && (c != convo) && (c->agent_type != AgentType::MainAgent) )
+      continue;
+
+    convos.push_back( c );
+    if( c == convo )
+      break;
+  }
+
+  return convos;
+}//conversationsToSend(...)
+
+
+bool LlmInterface::resendWithoutMismatchedThinking( const std::shared_ptr<LlmInteraction> &convo, const std::string &response )
+{
+  // There is no code for this error; Anthropic says to look for this text.
+  if( !SpecUtils::icontains( response, "The block is bound to a different conversation" ) )
+    return false;
+
+  const std::vector<std::shared_ptr<LlmInteraction>> convos = conversationsToSend( convo );
+  const bool alreadyDropped = std::any_of( begin(convos), end(convos), []( const std::shared_ptr<LlmInteraction> &c ){
+    return c && c->dropMismatchedThinking;
+  } );
+
+  json unused = { {"model", m_config->llmApi.model()} };
+  const bool drop = !alreadyDropped && m_protocol->dropMismatchedThinking( m_config->llmApi.apiEndpoint(), unused );
+  if( drop )
+    convo->dropMismatchedThinking = true;
+  else if( !LlmConversationHistory::removeClaudeThinking( convos ) )
+    return false;
+
+  cerr << "Claude's earlier thinking does not fit the conversation any more; sending the request again without it." << endl;
+  if( m_debug_stream )
+    (*m_debug_stream) << "Thinking is bound to a different conversation - sending the request again "
+                      << (drop ? "with drop_block" : "without thinking") << endl;
+
+  makeTrackedApiCall( buildMessagesArray( convo ), convo );
+  return true;
+}//resendWithoutMismatchedThinking(...)
+
+
+bool LlmInterface::sendsWorkflowReminders() const
+{
+  const LlmConfig::LlmApi &api = m_config->llmApi;
+  if( is_claude( api ) || (api.apiFormat() == LlmConfig::LlmApi::ApiFormat::Anthropic) )
+    return false;
+
+  const LlmConfig::LlmApi::ModelTier tier = LlmModelPresets::loadCached()->tierFor( api.activeModel(), api.apiEndpoint() );
+  return (tier == LlmConfig::LlmApi::ModelTier::Small);
+}//sendsWorkflowReminders()
+
+
 nlohmann::json LlmInterface::buildMessagesArray( const std::shared_ptr<LlmInteraction> &convo )
 {
   if( !m_config || !m_config->llmApi.enabled )
@@ -5605,21 +5672,9 @@ nlohmann::json LlmInterface::buildMessagesArray( const std::shared_ptr<LlmIntera
   // and including the current conversation; for sub-agents it is just the current conversation.
   // The protocol places the system prompt itself (top-level for Anthropic/Responses, or as the
   // leading message for OpenAI Chat).
-  std::vector<std::shared_ptr<LlmInteraction>> convos;
+  const std::vector<std::shared_ptr<LlmInteraction>> convos = conversationsToSend( convo );
   if( convo->agent_type == AgentType::MainAgent )
   {
-    for( const std::shared_ptr<LlmInteraction> &c : m_history->getConversations() )
-    {
-      // Agents invoked directly (see invokeAgentDirectly) ran without the MainAgent, and with tools it
-      //  does not have, so they are not part of its conversation.
-      if( c && (c != convo) && (c->agent_type != AgentType::MainAgent) )
-        continue;
-
-      convos.push_back( c );
-      if( c == convo )
-        break;
-    }
-
     if( m_debug_stream )
     {
       const size_t nConvos = m_history->getConversations().size();
@@ -5628,12 +5683,9 @@ nlohmann::json LlmInterface::buildMessagesArray( const std::shared_ptr<LlmIntera
       else
         (*m_debug_stream) << "=== No history to include ===" << endl;
     }
-  }else
-  {
-    convos.push_back( convo );
   }
 
-  json messages = m_protocol->serializeConversations( convos );
+  json messages = m_protocol->serializeConversations( convos, is_claude( m_config->llmApi ) );
 
   // Place the provider's conversation prompt-cache breakpoints now, while `messages` still holds
   // only content that is persisted in history - i.e. content the *next* request will reproduce
@@ -5642,12 +5694,12 @@ nlohmann::json LlmInterface::buildMessagesArray( const std::shared_ptr<LlmIntera
   // prefix the next request cannot match, paying the cache-write premium and never reading back.
   m_protocol->placeConversationCacheBreakpoints( messages );
 
-  // Add ephemeral state machine reminder as the last message (not persisted in history).
+  // For small models, add ephemeral state machine reminder as the last message (not persisted in history).
   // Only inject after the first call (when there are already responses), to avoid consecutive
   // user messages on the initial request where the system prompt already has the state info.
   // Skip if the most recent interaction was a set_workflow_state call, since that tool's response
   // already contains all the state information.
-  if( convo->state_machine && (convo->responses.size() > 1) )
+  if( convo->state_machine && (convo->responses.size() > 1) && sendsWorkflowReminders() )
   {
     bool skipEphemeral = false;
     if( !convo->responses.empty() )
@@ -5738,7 +5790,14 @@ nlohmann::json LlmInterface::buildMessagesArray( const std::shared_ptr<LlmIntera
     toolChoice = ToolChoice::Required;
   }
 
-  return m_protocol->buildRequestBody( m_config->llmApi, systemPrompt, messages, tools, toolChoice );
+  json request = m_protocol->buildRequestBody( m_config->llmApi, systemPrompt, messages, tools, toolChoice );
+  for( const std::shared_ptr<LlmInteraction> &c : convos )
+  {
+    if( c && c->dropMismatchedThinking )
+      m_protocol->dropMismatchedThinking( m_config->llmApi.apiEndpoint(), request );
+  }
+
+  return request;
 }//nlohmann::json LlmInterface::buildMessagesArray( convo )
 
 
@@ -6687,6 +6746,9 @@ void LlmInterface::handleJavaScriptResponse(std::string response, int requestId)
                                 && !responseJson["choices"][0]["error"].is_null();
     if( (responseJson.contains("error") && !responseJson["error"].is_null()) || choiceHasError )
     {
+      if( resendWithoutMismatchedThinking( convo, response ) )
+        return;
+
 #if( PERFORM_DEVELOPER_CHECKS && BUILD_AS_LOCAL_SERVER )
       const auto now = chrono::time_point_cast<chrono::microseconds>( chrono::system_clock::now() );
       string now_str = SpecUtils::to_iso_string( now );
@@ -6871,8 +6933,11 @@ void LlmInterface::handleJavaScriptResponse(std::string response, int requestId)
         // Add the summary response to the summarization conversation (visible in the widget)
         m_history->addAssistantMessageWithThinking( summaryText, "", response, convo );
 
-        // Apply the summary to replace older conversations
-        m_history->applySummary( summaryText );
+        // Apply the summary to replace older conversations; it does not cover what was added since it was
+        //  asked for (`convo`, and any newer), so that is kept in addition.
+        const vector<shared_ptr<LlmInteraction>> &convos = m_history->getConversations();
+        const size_t numAdded = static_cast<size_t>( end(convos) - std::find( begin(convos), end(convos), convo ) );
+        m_history->applySummary( SpecUtils::trim_copy( summaryText ), LlmConversationHistory::sm_keepRecentCount + numAdded );
       }
 
       // The compaction conversation is done - mark it so, as with an empty summary it got no final

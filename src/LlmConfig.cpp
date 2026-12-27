@@ -1107,6 +1107,7 @@ std::string LlmConfig::toXmlString( const LlmConfig &config )
     "         requireToolInStateMachine - \"true\" forces tool_choice=\"required\" in non-final state-machine states.\n"
     "         modelTier                 - \"auto\" (default), \"small\", \"medium\", or \"frontier\": the capability tier the\n"
     "                                     agent instructions are tailored to; auto uses llm_model_presets.xml.\n"
+    "                                     Small models, other than Claude, are also reminded of the workflow state.\n"
     "         judge                     - \"true\" for the model that grades LLM benchmark answers (only the\n"
     "                                     active provider's is used); without one, the active model grades\n"
     "                                     its own answers.\n"

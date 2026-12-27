@@ -189,9 +189,9 @@ protected:
   std::chrono::system_clock::time_point m_timestamp;
   std::weak_ptr<LlmInteraction> m_conversation;
   std::string m_thinkingContent;  // Raw thinking content from LLM (e.g., <think>...</think>)
-  std::string m_thinkingSignature;  // Encrypted signature for Claude thinking blocks (must be passed back unmodified)
+  std::string m_thinkingSignature;  // Signature of the Claude thinking block, in conversations saved before m_reasoningDetails had it
   std::string m_reasoningContent;   // reasoning_content field (must be passed back during tool calls) - untested with models that require it
-  std::string m_reasoningDetails;   // OpenRouter reasoning_details JSON array (must be passed back unmodified)
+  std::string m_reasoningDetails;   // JSON array that must be passed back unmodified; see ParsedLlmResponse::reasoningDetails
   /** For a turn sent to the LLM (InitialRequest, ToolResult, AutoReply): the round-trip time of the
    API request that carried it.  For a ToolCall turn: the wall-clock time to run its tools.  Unset
    for other turns, or until the request/tools have finished.
@@ -250,6 +250,7 @@ class LlmToolRequest : public LlmInteractionTurn
 {
 protected:
   std::vector<LlmToolCall> m_toolCalls;
+  std::string m_content;
 
 public:
   LlmToolRequest( const std::shared_ptr<LlmInteraction> &convo )
@@ -260,6 +261,10 @@ public:
   const std::vector<LlmToolCall>& toolCalls() const { return m_toolCalls; }
   std::vector<LlmToolCall>& toolCalls() { return m_toolCalls; }
   void setToolCalls( std::vector<LlmToolCall> &&calls ) { m_toolCalls = std::move(calls); }
+
+  /** What the LLM wrote along with the calls (e.g., what it found so far); usually empty. */
+  const std::string& content() const { return m_content; }
+  void setContent( const std::string &content ) { m_content = content; }
 };//class LlmToolRequest
 
 
@@ -617,6 +622,12 @@ struct LlmInteraction
   size_t totalNonFinalAutoReplies = 0;
   bool requestedNonFinalSummary = false;
 
+  /** Claude's thinking is only valid after exactly what it was given after, and a request with thinking that is not gets
+   rejected.  Set once that happened - e.g., the conversation was continued with other settings - to have the provider leave
+   out such thinking from then on; see LlmInterface::resendWithoutMismatchedThinking().
+   */
+  bool dropMismatchedThinking = false;
+
   /** Function called when the conversation with the LLM has ended.
    For the main agent, this will be to update the GUI.
    For sub-agents, this will be to fill-in the agent summary and send the chat history back to the LLM
@@ -758,11 +769,13 @@ public:
 
    This creates a single LlmToolRequest containing all the tool calls.
    `callDuration`, if given (the tools have all run already), is set before the turn is announced.
+   `content` is what the LLM wrote along with the calls.
    */
   std::shared_ptr<LlmToolRequest> addToolCalls( std::vector<LlmToolCall> &&toolCalls,
                                                const std::string &rawResponseContent,
                      const std::shared_ptr<LlmInteraction> &convo,
-                     const std::optional<std::chrono::milliseconds> &callDuration = std::nullopt );
+                     const std::optional<std::chrono::milliseconds> &callDuration = std::nullopt,
+                     const std::string &content = "" );
 
   /** Add tool call results (potentially multiple) as a follow-up to the last message.
 
@@ -817,9 +830,18 @@ public:
   /** Adds the given conversation to the messages array - to send to the LLM.
    @param conv The conversation you want to add to the messages
    @param messages The "messages" array that you will sent to the LLM.  Just be a `json::array()`, or exception will be thrown..
+   @param forClaude Whether to include the reasoning of Claude, which only Claude has a use for.
    */
-  static void addConversationToLlmApiHistory( const LlmInteraction &conv, nlohmann::json &messages );
+  static void addConversationToLlmApiHistory( const LlmInteraction &conv, nlohmann::json &messages, const bool forClaude = true );
   
+  /** If `details` (see ParsedLlmResponse::reasoningDetails) is the content of a reply of the Anthropic API. */
+  static bool isAnthropicContent( const nlohmann::json &details );
+
+  /** Removes the thinking of Claude that is sent back to it, from whichever API; its text, if any, is still displayed.
+   @returns if there was any.
+   */
+  static bool removeClaudeThinking( const std::vector<std::shared_ptr<LlmInteraction>> &conversations );
+
   /** Serialize to XML for saving with SpecMeas */
   void toXml(rapidxml::xml_node<char>* parent, rapidxml::xml_document<char>* doc) const;
   
@@ -891,12 +913,15 @@ public:
    */
   bool shouldSummarize( const size_t contextLengthLimit ) const;
 
+  /** The number of most recent exchanges that are, by default, not summarized. */
+  static constexpr size_t sm_keepRecentCount = 5;
+
   /** Build a prompt asking the LLM to summarize older conversation exchanges.
 
    @param keepRecentCount Number of recent exchanges to keep fully intact
    @return The summarization prompt text, or empty string if nothing to summarize
    */
-  std::string buildSummarizationPrompt( const size_t keepRecentCount = 5 ) const;
+  std::string buildSummarizationPrompt( const size_t keepRecentCount = sm_keepRecentCount ) const;
 
   /** Apply an LLM-generated summary, replacing older conversations.
 
@@ -904,10 +929,14 @@ public:
    LlmInteraction containing a ConversationSummary turn. If a previous
    summary exists at index 0, it is incorporated into the new summary.
 
+   Also removes Claude's thinking from the exchanges that are kept, as it is
+   not valid after the summary, and adds to the summary the workflow state of
+   summarized conversations that did not get to a final state.
+
    @param summaryText The LLM-generated summary text
    @param keepRecentCount Number of recent exchanges that were kept intact
    */
-  void applySummary( const std::string &summaryText, const size_t keepRecentCount = 5 );
+  void applySummary( const std::string &summaryText, const size_t keepRecentCount = sm_keepRecentCount );
 
   /** Check if the first conversation is a summary placeholder. */
   bool hasSummary() const;

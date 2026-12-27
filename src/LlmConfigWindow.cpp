@@ -1771,7 +1771,7 @@ void LlmConfigWindow::requestFetchModels( const size_t pi )
     std::unique_ptr<const LlmApiProtocol> proto = LlmApiProtocol::create( resolvedFormat(pi) );
     if( proto )
     {
-      const vector<pair<string,string>> hdrs = proto->headers( modelsUrl, prov.bearerToken );
+      const vector<pair<string,string>> hdrs = proto->headers( modelsUrl, prov.bearerToken, nlohmann::json::object() );
       for( const pair<string,string> &kv : hdrs )
         headersJson[kv.first] = kv.second;
     }
