@@ -1431,19 +1431,10 @@ std::variant<std::monostate, const SandiaDecay::Nuclide *, const SandiaDecay::El
   
   try
   {
-    const ReactionGamma::Reaction *reaction = nullptr;
-    vector<ReactionGamma::ReactionPhotopeak> possible_rctns;
-    reaction_db->gammas( nucstr, possible_rctns );
-    
-    // TODO: we are currently taking the first reaction; however, in principle there could be multiple - however, `ReactionGamma` doesnt have an interface to just return a reaction by name, I guess because
-    for( size_t i = 0; !reaction && (i < possible_rctns.size()); ++i )
-      reaction = possible_rctns[i].reaction;
-    
-    if( reaction )
-      return reaction;
+    return reaction_db->reaction( nucstr );
   }catch( std::exception & )
   {
-    //ReactionGamma::gammas(...) throws if not a valid reaction
+    //ReactionGamma::reaction(...) throws if not a valid reaction
   }//try / catch
   
   return std::monostate{};

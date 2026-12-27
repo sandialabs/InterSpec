@@ -116,6 +116,9 @@
   <message id="ramg-mi-chart">Graph</message>
   <message id="ramg-back-sub-neg">After background subtraction, peak at {1} keV had negative counts so was not used.</message>
   <message id="ramg-warn-reaction">Using reaction photopeaks is likely not valid, unless the gammas are emitted homogeneously from a single object.</message>
+  <message id="ramg-warn-broad-reaction-lines">The fit uses Doppler-broadened gammas, which are wider than the peaks of a germanium detector: {1}.  The activity of {2}, and of anything tied to it, is unreliable.  Leaving the ROI of a broadened gamma out of the fit avoids this.</message>
+  <message id="ramg-warn-unknown-yield">The peak at {1} keV was not used, as the yield of its {2} gamma is not known.</message>
+  <message id="ramg-warn-estimated-yield">The peak at {1} keV was not used, as the yield of its {2} gamma is only a rough estimate.</message>
   <message id="ramg-warn-ext-shield-fluor">{1} is in an external shielding, but fluorescence x-rays produced in a shielding are not modelled; the {1} x-rays are treated as if emitted by the source, which is only reasonable for thin shielding.</message>
   <message id="ramg-warn-no-bkg-sub-used">Subtraction of background peaks was selected, but no background peaks matched to the selected foreground peaks.</message>
   <message id="ramg-warn-rel-eff-u/pu-xray">The relative efficiency curve does not account for x-ray absorption edges - using peaks under 120 keV for U or Pu problems is not recommended.</message>

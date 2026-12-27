@@ -981,6 +981,7 @@ void SpecMeas::addPeaksFromXml( const ::rapidxml::xml_node<char> *peaksnode )
   //  the other peaks are still loaded.
   size_t num_unread_peaks = 0;
   string first_error;
+  vector<string> source_updates;
   const auto note_error = [&first_error]( const std::exception &e ){
     if( first_error.empty() )
       first_error = e.what();
@@ -1028,7 +1029,7 @@ void SpecMeas::addPeaksFromXml( const ::rapidxml::xml_node<char> *peaksnode )
         try
         {
           std::shared_ptr<PeakDef> peak( new PeakDef() );
-          peak->fromXml( peak_node, continuums );
+          peak->fromXml( peak_node, continuums, &source_updates );
           peaks->push_back( peak );
         }catch( std::exception &e )
         {
@@ -1050,7 +1051,7 @@ void SpecMeas::addPeaksFromXml( const ::rapidxml::xml_node<char> *peaksnode )
       try
       {
         std::shared_ptr<PeakDef> peak( new PeakDef() );
-        peak->fromXml( peak_node, continuums );
+        peak->fromXml( peak_node, continuums, &source_updates );
       
         const xml_attribute<char> *idatt = peak_node->first_attribute( "id" );
         const string peakidstr = SpecUtils::xml_value_str( idatt );
@@ -1138,6 +1139,24 @@ void SpecMeas::addPeaksFromXml( const ::rapidxml::xml_node<char> *peaksnode )
   if( num_unread_peaks )
     parse_warnings_.push_back( std::to_string(num_unread_peaks) + " of the InterSpec peaks in the N42 file could not"
                                " be read, and will not be shown: " + first_error );
+  
+  // The message of an earlier time is saved with the file
+  const string updates_msg_start = "The gammas listed for some reactions have been corrected since the peaks in this file were"
+                                   " saved, so the sources of some peaks were updated: ";
+  parse_warnings_.erase( std::remove_if( begin(parse_warnings_), end(parse_warnings_),
+                                         [&updates_msg_start]( const string &msg ) -> bool {
+                                           return SpecUtils::starts_with( msg, updates_msg_start.c_str() );
+                                         } ), end(parse_warnings_) );
+  
+  if( !source_updates.empty() )
+  {
+    // Peaks of different samples usually share their sources; say each update once
+    const set<string> unique_updates( begin(source_updates), end(source_updates) );
+    string msg = updates_msg_start;
+    for( const string &update : unique_updates )
+      msg += ((update == *begin(unique_updates)) ? "" : "; ") + update;
+    parse_warnings_.push_back( msg + "." );
+  }//if( !source_updates.empty() )
 }//void addPeaksFromXml( ::rapidxml::xml_node<char> *peaksnode );
 
 

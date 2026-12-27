@@ -25,6 +25,8 @@
 
 #include <cmath>
 #include <map>
+#include <set>
+#include <tuple>
 #include <limits>
 #include <string>
 #include <vector>
@@ -1452,5 +1454,52 @@ std::optional<FluorescenceDepthModel> fluorescence_depth_model( const Material &
 
   return model;
 }//fluorescence_depth_model(...)
+
+
+void describe_broad_reaction_lines( const std::vector<BroadReactionLine> &lines,
+                                    std::string &reactions, std::string &descriptions )
+{
+  map<tuple<string,double,double>,set<double>> roi_energies;  //{reaction, ROI lower, ROI upper} to its lines
+  for( const BroadReactionLine &line : lines )
+    roi_energies[make_tuple(line.reaction, line.roi_lower, line.roi_upper)].insert( line.energy );
+
+  const auto energy_str = []( const double energy ) -> string {
+    char buffer[64];
+    snprintf( buffer, sizeof(buffer), "%.1f", energy );
+    return buffer;
+  };
+
+  reactions.clear();
+  descriptions.clear();
+  string prev_reaction;
+  for( const auto &roi_lines : roi_energies )
+  {
+    const string &reaction = get<0>( roi_lines.first );
+    if( reaction != prev_reaction )
+      reactions += (reactions.empty() ? "" : ", ") + reaction;
+    prev_reaction = reaction;
+
+    string energies;
+    for( const double energy : roi_lines.second )
+      energies += (energies.empty() ? "" : ", ") + energy_str( energy );
+
+    descriptions += (descriptions.empty() ? "" : "; ") + reaction + " " + energies + " keV (ROI "
+                    + energy_str( get<1>(roi_lines.first) ) + " to " + energy_str( get<2>(roi_lines.first) ) + " keV)";
+  }//for( const auto &roi_lines : roi_energies )
+}//describe_broad_reaction_lines(...)
+
+
+std::string broad_reaction_lines_warning( const std::vector<BroadReactionLine> &lines )
+{
+  assert( !lines.empty() );
+
+  string reactions, descriptions;
+  describe_broad_reaction_lines( lines, reactions, descriptions );
+
+  // Keep in step with "ramg-warn-broad-reaction-lines", in RelActManualGui.xml
+  return "The fit uses Doppler-broadened gammas, which are wider than the peaks of a germanium detector: "
+         + descriptions + ".  The activity of " + reactions + ", and of anything tied to it, is unreliable."
+         "  Leaving the ROI of a broadened gamma out of the fit avoids this.";
+}//broad_reaction_lines_warning(...)
 
 }//namespace RelActCalc

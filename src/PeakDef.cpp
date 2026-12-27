@@ -131,6 +131,79 @@ namespace
     }
   }//void clone_node_deep(...)
 
+  /** A line the reaction data had before it was corrected in December 2026, but not since: it was an escape peak, was
+   of another reaction, or was listed with a poor energy.  Peaks saved with it are really of the new line.
+   */
+  struct ReplacedReactionLine
+  {
+    const char *old_reaction;
+    float old_energy;
+    const char *new_reaction;
+    float new_energy;
+    PeakDef::SourceGammaType new_type;  //an escape type, if the old line was that peak of the new line
+  };//struct ReplacedReactionLine
+
+  const ReplacedReactionLine sm_replaced_reaction_lines[] = {
+    { "O(a,n)",  870.7f,   "N(a,p)",       870.73f,   PeakDef::NormalGamma       },
+    { "O(a,n)",  2789.5f,  "O(a,n)",       2787.87f,  PeakDef::NormalGamma       },
+    { "F(a,n)",  109.9f,   "F(a,a)",       109.9f,    PeakDef::NormalGamma       },
+    { "F(a,n)",  197.1f,   "F(a,a)",       197.1f,    PeakDef::NormalGamma       },
+    { "F(a,n)",  511.0f,   "Annihilation", 510.999f,  PeakDef::NormalGamma       },
+    { "F(a,n)",  1235.8f,  "F(a,a)",       1235.8f,   PeakDef::NormalGamma       },
+    { "F(a,n)",  1261.6f,  "F(a,a)",       1261.6f,   PeakDef::NormalGamma       },
+    { "F(a,n)",  1274.5f,  "F(a,p)",       1274.357f, PeakDef::NormalGamma       },
+    { "F(a,n)",  1348.8f,  "F(a,a)",       1348.8f,   PeakDef::NormalGamma       },
+    { "F(a,n)",  1356.9f,  "F(a,a)",       1356.9f,   PeakDef::NormalGamma       },
+    { "F(a,n)",  1458.7f,  "F(a,a)",       1458.7f,   PeakDef::NormalGamma       },
+    { "F(a,n)",  2081.7f,  "F(a,p)",       2082.6f,   PeakDef::NormalGamma       },
+    { "F(a,n)",  3181.8f,  "F(a,p)",       3181.4f,   PeakDef::NormalGamma       },
+    { "B(a,n)",  1291.0f,  "B(a,n)",       2312.59f,  PeakDef::DoubleEscapeGamma },
+    { "B(a,n)",  1802.0f,  "B(a,n)",       2312.59f,  PeakDef::SingleEscapeGamma },
+    { "Mg(a,n)", 2328.0f,  "Mg(a,n)",      2838.7f,   PeakDef::SingleEscapeGamma },
+    { "Si(a,p)", 1213.0f,  "Si(a,a)",      2235.23f,  PeakDef::DoubleEscapeGamma },
+    { "Si(a,p)", 1724.0f,  "Si(a,a)",      2235.23f,  PeakDef::SingleEscapeGamma },
+    { "B(a,p)",  768.0f,   "B(a,p)",       764.316f,  PeakDef::NormalGamma       },
+    { "B(a,p)",  2313.0f,  "B(a,n)",       2312.59f,  PeakDef::NormalGamma       },
+    { "B(a,p)",  2662.0f,  "B(a,p)",       3683.92f,  PeakDef::DoubleEscapeGamma },
+    { "B(a,p)",  2832.0f,  "B(a,p)",       3853.17f,  PeakDef::DoubleEscapeGamma },
+    { "B(a,p)",  3086.0f,  "B(a,p)",       3089.05f,  PeakDef::NormalGamma       },
+    { "B(a,p)",  3173.0f,  "B(a,p)",       3683.92f,  PeakDef::SingleEscapeGamma },
+    { "B(a,p)",  3343.0f,  "B(a,p)",       3853.17f,  PeakDef::SingleEscapeGamma },
+    { "Cl(a,p)", 1146.0f,  "Cl(a,p)",      2167.405f, PeakDef::DoubleEscapeGamma },
+    { "Cl(a,p)", 1657.0f,  "Cl(a,p)",      2167.405f, PeakDef::SingleEscapeGamma },
+    { "F(a,p)",  1570.0f,  "F(a,p)",       2082.6f,   PeakDef::SingleEscapeGamma },
+    { "F(a,p)",  2160.0f,  "F(a,p)",       3181.4f,   PeakDef::DoubleEscapeGamma },
+    { "F(a,p)",  2671.0f,  "F(a,p)",       3181.4f,   PeakDef::SingleEscapeGamma },
+    { "Na(a,p)", 787.0f,   "Na(a,p)",      1808.68f,  PeakDef::DoubleEscapeGamma },
+    { "Na(a,p)", 1298.0f,  "Na(a,p)",      1808.68f,  PeakDef::SingleEscapeGamma },
+    { "Na(a,p)", 1916.0f,  "Na(a,p)",      2938.16f,  PeakDef::DoubleEscapeGamma },
+    { "Na(a,p)", 2427.0f,  "Na(a,p)",      2938.16f,  PeakDef::SingleEscapeGamma },
+    { "Mo(a,a)", 786.0f,   "Mo(a,a)",      787.37f,   PeakDef::NormalGamma       },
+    { "Re(a,a)", 167.0f,   "Re(a,a)",      168.5f,    PeakDef::NormalGamma       },
+    { "Re(a,a)", 301.0f,   "Re(a,a)",      303.0f,    PeakDef::NormalGamma       },
+  };//sm_replaced_reaction_lines
+
+
+  /** The line nearest to `energy`, and within `max_diff` of it, of the reactions with the given name; its `reaction` is
+   nullptr if there is none.
+   */
+  ReactionGamma::ReactionPhotopeak nearest_reaction_line( const ReactionGamma &reactions, const string &name,
+                                                          const float energy, const float max_diff )
+  {
+    vector<ReactionGamma::ReactionPhotopeak> lines;
+    reactions.reactions( energy - max_diff, energy + max_diff, lines );
+
+    ReactionGamma::ReactionPhotopeak answer;
+    for( const ReactionGamma::ReactionPhotopeak &line : lines )
+    {
+      if( (line.reaction->name() == name)
+         && (!answer.reaction || (fabs(line.energy - energy) < fabs(answer.energy - energy))) )
+        answer = line;
+    }
+
+    return answer;
+  }//nearest_reaction_line(...)
+
 }//namespace
 
 
@@ -3135,8 +3208,40 @@ rapidxml::xml_node<char> *PeakDef::toXml( rapidxml::xml_node<char> *parent,
 
 
 
+bool PeakDef::replacedReactionLine( const std::string &reaction, const float energy, SourceGammaType &type,
+                                    std::string &new_reaction, float &new_energy )
+{
+  const ReactionGamma * const rctns = ReactionGammaServer::database();
+  if( !rctns )
+    return false;
+  
+  for( const ReplacedReactionLine &replaced : sm_replaced_reaction_lines )
+  {
+    if( !SpecUtils::iequals_ascii( reaction, replaced.old_reaction ) || (fabs(energy - replaced.old_energy) > 1.0f) )
+      continue;
+    
+    const bool to_escape = (replaced.new_type != PeakDef::NormalGamma);
+    if( to_escape && (type != PeakDef::NormalGamma) )
+      continue;  //no escape peak of an escape peak
+    
+    if( nearest_reaction_line( *rctns, replaced.old_reaction, energy, 1.0f ).reaction
+       || !nearest_reaction_line( *rctns, replaced.new_reaction, replaced.new_energy, 1.0f ).reaction )
+      return false;
+    
+    new_reaction = replaced.new_reaction;
+    new_energy = replaced.new_energy;
+    if( to_escape )
+      type = replaced.new_type;
+    return true;
+  }//for( loop over replaced lines )
+  
+  return false;
+}//bool replacedReactionLine(...)
+
+
 void PeakDef::fromXml( const rapidxml::xml_node<char> *peak_node,
-             const std::map<int,std::shared_ptr<PeakContinuum> > &continuums )
+             const std::map<int,std::shared_ptr<PeakContinuum> > &continuums,
+             std::vector<std::string> *source_updates )
 {
   using namespace rapidxml;
   using ::rapidxml::internal::compare;
@@ -3597,6 +3702,41 @@ void PeakDef::fromXml( const rapidxml::xml_node<char> *peak_node,
         if( as_element.name() == reaction )
           m_reaction = cand;
       }//for( loop over candidates )
+      
+      // The line may have been removed from the reaction data since the peak was saved.
+      if( !m_reaction )
+      {
+        const float saved_energy = m_reactionEnergy;
+        ReactionGamma::ReactionPhotopeak new_line;
+        PeakDef::SourceGammaType new_type = m_sourceGammaType;
+        
+        string new_reaction;
+        float new_energy = 0.0f;
+        if( replacedReactionLine( reaction, saved_energy, new_type, new_reaction, new_energy ) )
+          new_line = nearest_reaction_line( *rctns, new_reaction, new_energy, 1.0f );
+        
+        if( !new_line.reaction )
+          new_line = nearest_reaction_line( *rctns, reaction, saved_energy, 2.0f );
+        
+        if( new_line.reaction )
+        {
+          m_reaction = new_line.reaction;
+          m_reactionEnergy = new_line.energy;
+          m_sourceGammaType = new_type;
+          
+          string update = reaction + " " + SpecUtils::printCompact( saved_energy, 6 ) + " keV is now ";
+          if( new_type == PeakDef::SingleEscapeGamma )
+            update += "the single escape peak of ";
+          else if( new_type == PeakDef::DoubleEscapeGamma )
+            update += "the double escape peak of ";
+          update += m_reaction->name() + " " + SpecUtils::printCompact( m_reactionEnergy, 6 ) + " keV";
+          
+          if( source_updates )
+            source_updates->push_back( update );
+          else
+            cerr << "PeakDef::fromXml: " << update << endl;
+        }//if( new_line.reaction )
+      }//if( !m_reaction )
       
       if( !m_reaction )
         throw std::runtime_error( "Couldnt find reaction '" + reaction + "'" );

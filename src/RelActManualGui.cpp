@@ -73,6 +73,7 @@
 #include "InterSpec/RelActCalc.h"
 #include "InterSpec/RelEffChart.h"
 #include "InterSpec/InterSpecApp.h"
+#include "InterSpec/PeakFitUtils.h"
 #include "InterSpec/InterSpecUser.h"
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/ReactionGamma.h"
@@ -1482,6 +1483,16 @@ RelActManualGui::RelActCalcRawInput RelActManualGui::get_raw_info_for_calc_input
   const auto fore = m_interspec->measurment(SpecUtils::SpectrumType::Foreground);
   if( fore )
     setup_input.detector = fore->detector();
+
+  // Finding the detector type can need a search for peaks, so only do it if it is needed
+  const bool uses_reaction = std::any_of( begin(setup_input.peaks), end(setup_input.peaks),
+                          []( const shared_ptr<const PeakDef> &p ) -> bool { return (p->reaction() != nullptr); } );
+  if( uses_reaction )
+  {
+    const PeakFitUtils::CoarseResolutionType det_type
+        = PeakFitUtils::effective_det_type( fore ? fore->peakFitDetPrefs() : nullptr, setup_input.fore_spec, fore );
+    setup_input.is_hpge = (det_type == PeakFitUtils::CoarseResolutionType::High);
+  }//if( uses_reaction )
   
   if( setup_input.state->m_relEffEqnFormIndex == RelActCalc::RelEffEqnForm::FramPhysicalModel )
   {
@@ -1593,6 +1604,7 @@ void RelActManualGui::prepare_calc_input( const RelActCalcRawInput &setup_input,
   }
   
   bool has_reaction = false;
+  vector<RelActCalc::BroadReactionLine> broad_lines;
   set<pair<float,float>> energy_cal_match_warning_energies;
   
   vector<SandiaDecayNuc> nuclides_to_match_to;
@@ -1609,6 +1621,18 @@ void RelActManualGui::prepare_calc_input( const RelActCalcRawInput &setup_input,
 
     if( p && (p->parentNuclide() || p->reaction() || p->xrayElement()) && p->useForManualRelEff() )
     {
+      const ReactionGamma::Reaction::EnergyYield * const rctn_line
+                             = p->reaction() ? p->reaction()->nearest_line( p->reactionEnergy() ) : nullptr;
+      if( rctn_line && !p->reaction()->used_by_isotopics( *rctn_line ) )
+      {
+        // `fill_in_nuclide_info(...)` does not use these lines
+        char buffer[32];
+        snprintf( buffer, sizeof(buffer), "%.2f", p->mean() );
+        const char * const key = rctn_line->yield_known() ? "ramg-warn-estimated-yield" : "ramg-warn-unknown-yield";
+        setup_output.prep_warnings.push_back( WString::tr(key).arg( buffer ).arg( p->reaction()->name() ).toUTF8() );
+        continue;
+      }//if( the line is not used )
+
       GenericPeakInfo peak;
       peak.m_mean = peak.m_energy = p->mean();
       peak.m_fwhm = p->gausPeak() ? p->fwhm() : (2.35482 * 0.25 * p->roiWidth());
@@ -1655,13 +1679,18 @@ void RelActManualGui::prepare_calc_input( const RelActCalcRawInput &setup_input,
       //  calibration is slightly off for HPGe detectors, we will miss the match
       if( srcData == RelActCalcManual::PeakCsvInput::NucDataSrc::SandiaDecay )
       {
-        if( (fabs(peak.m_energy - p->gammaParticleEnergy()) > (match_tol_sigma*(peak.m_fwhm/2.35482)))
+        // The energy of a reaction line may have been corrected a little since the peak was saved
+        const bool is_escape = (p->sourceGammaType() == PeakDef::SingleEscapeGamma)
+                               || (p->sourceGammaType() == PeakDef::DoubleEscapeGamma);
+        const float line_energy = (rctn_line && !is_escape) ? rctn_line->energy : p->gammaParticleEnergy();
+
+        if( (fabs(peak.m_energy - line_energy) > (match_tol_sigma*(peak.m_fwhm/2.35482)))
            && (match_tol_sigma > 0.0) )
         {
-          energy_cal_match_warning_energies.emplace( static_cast<float>(peak.m_energy), p->gammaParticleEnergy() );
+          energy_cal_match_warning_energies.emplace( static_cast<float>(peak.m_energy), line_energy );
         }
         
-        peak.m_energy = p->gammaParticleEnergy();
+        peak.m_energy = line_energy;
       }//if( using SandiaDecay nuc data )
       
       SandiaDecayNuc nuc;
@@ -1767,6 +1796,8 @@ void RelActManualGui::prepare_calc_input( const RelActCalcRawInput &setup_input,
       {
         assert( p->reaction() );
         unique_isotopes.insert( p->reaction()->name() );
+        if( setup_input.is_hpge && rctn_line && rctn_line->doppler_broadened )
+          broad_lines.push_back( { p->reaction()->name(), rctn_line->energy, p->lowerX(), p->upperX() } );
       }
     }//
   }//for( const PeakModel::PeakShrdPtr &p : *m_peakModel->peaks() )
@@ -1775,6 +1806,14 @@ void RelActManualGui::prepare_calc_input( const RelActCalcRawInput &setup_input,
   {
     setup_output.prep_warnings.push_back( WString::tr("ramg-warn-reaction").toUTF8() );
   }//if( user is using reactions )
+  
+  if( !broad_lines.empty() )
+  {
+    string reactions, descriptions;
+    RelActCalc::describe_broad_reaction_lines( broad_lines, reactions, descriptions );
+    setup_output.prep_warnings.push_back( WString::tr("ramg-warn-broad-reaction-lines")
+                                            .arg( descriptions ).arg( reactions ).toUTF8() );
+  }//if( !broad_lines.empty() )
   
   if( background_sub && !num_peaks_back_sub )
   {

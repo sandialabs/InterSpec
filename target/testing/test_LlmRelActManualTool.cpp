@@ -55,8 +55,11 @@
 #include "InterSpec/LlmToolGui.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/LlmInterface.h"
+#include "InterSpec/PeakFitUtils.h"
 #include "InterSpec/PhysicalUnits.h"
+#include "InterSpec/ReactionGamma.h"
 #include "InterSpec/LlmToolRegistry.h"
+#include "InterSpec/PeakFitDetPrefs.h"
 #include "InterSpec/RelActManualGui.h"
 #include "InterSpec/RelEffShieldWidget.h"
 #include "InterSpec/DecayDataBaseServer.h"
@@ -912,6 +915,92 @@ BOOST_AUTO_TEST_CASE( test_sources_ages_and_value_types )
   const string age = state["nuclide_ages"]["U235"].get<string>();
   BOOST_CHECK_CLOSE( std::stod( age ), 40.0*PhysicalUnits::year/PhysicalUnits::second, 0.1 );
 }//test_sources_ages_and_value_types
+
+
+/** Peaks of reactions: Doppler-broadened gammas make for a warning, and gammas with an estimated yield are not used. */
+BOOST_AUTO_TEST_CASE( test_reaction_peaks )
+{
+  RelActManualTestFixture fixture;
+
+  const auto add_peak = [&fixture]( const string &reaction, const double energy, const double area ){
+    PeakDef peak( energy, 1.0, area );
+    peak.setAmplitudeUncert( sqrt(area) );
+    peak.setReaction( ReactionGammaServer::database()->reaction( reaction ), static_cast<float>(energy), PeakDef::NormalGamma );
+    peak.useForManualRelEff( true );
+    fixture.m_interspec->peakModel()->addNewPeak( peak );
+  };//add_peak
+
+  const auto set_det_type = [&fixture]( const PeakFitUtils::CoarseResolutionType type ){
+    const shared_ptr<SpecMeas> meas = fixture.m_interspec->measurment( SpecUtils::SpectrumType::Foreground );
+    BOOST_REQUIRE( meas );
+    const auto prefs = make_shared<PeakFitDetPrefs>();
+    prefs->m_det_type = type;
+    meas->setPeakFitDetPrefs( prefs );
+  };//set_det_type
+
+  const auto broad_warnings = []( const json &result ) -> vector<string> {
+    vector<string> answer;
+    for( const json &w : result.value( "warnings", json::array() ) )
+    {
+      if( SpecUtils::icontains( w.get<string>(), "Doppler" ) )
+        answer.push_back( w.get<string>() );
+    }
+    return answer;
+  };//broad_warnings
+
+  set_det_type( PeakFitUtils::CoarseResolutionType::High );
+  add_peak( "O(a,n)", 350.725, 1.0E5 );
+  add_peak( "O(a,n)", 2437.84, 5950.0 );
+
+  json params = { {"sources", {"O(a,n)"}}, {"eqn_form", "LnX"}, {"eqn_order", 0} };
+  json result = run_rel_eff( fixture, params );
+  BOOST_REQUIRE_MESSAGE( result.value( "success", false ), result.dump() );
+  BOOST_CHECK_EQUAL( result["peaks"].size(), 2 );
+  BOOST_CHECK( broad_warnings( result ).empty() );
+
+  add_peak( "O(a,n)", 1395.131, 10000.0 );
+  add_peak( "O(a,n)", 1633.602, 8000.0 );
+  result = run_rel_eff( fixture, params );
+  BOOST_REQUIRE_MESSAGE( result.value( "success", false ), result.dump() );
+  BOOST_CHECK_EQUAL( result["peaks"].size(), 4 );
+  const vector<string> warnings = broad_warnings( result );
+  BOOST_REQUIRE_EQUAL( warnings.size(), 1 );
+  for( const char * const txt : { "O(a,n)", "1395.1 keV (ROI ", "1633.6 keV (ROI " } )
+    BOOST_CHECK_MESSAGE( SpecUtils::contains( warnings[0], txt ), "No '" << txt << "' in: " << warnings[0] );
+  BOOST_CHECK( !SpecUtils::contains( warnings[0], "350.7" ) && !SpecUtils::contains( warnings[0], "2437.8" ) );
+
+  for( const PeakFitUtils::CoarseResolutionType type : { PeakFitUtils::CoarseResolutionType::Low,
+                                      PeakFitUtils::CoarseResolutionType::CZT, PeakFitUtils::CoarseResolutionType::LaBr } )
+  {
+    set_det_type( type );
+    result = run_rel_eff( fixture, params );
+    BOOST_REQUIRE_MESSAGE( result.value( "success", false ), result.dump() );
+    BOOST_CHECK( broad_warnings( result ).empty() );
+  }
+
+  // The yield of the 78.07 keV line of Si(a,p) is an estimate
+  add_peak( "Si(a,p)", 1266.1, 20000.0 );
+  add_peak( "Si(a,p)", 78.07, 20000.0 );
+  params["sources"] = { "O(a,n)", "Si(a,p)" };
+  result = run_rel_eff( fixture, params );
+  BOOST_REQUIRE_MESSAGE( result.value( "success", false ), result.dump() );
+  BOOST_CHECK_EQUAL( result["peaks"].size(), 5 );
+  BOOST_CHECK( has_warning( result, "78.07 keV was not used" ) );
+
+  // Peaks saved before the reaction data was corrected: the energy of the 122 keV line is now 122.64 keV, and there is no yield
+  //  for the 874.84 keV line, so it must not be warned of as broad either
+  set_det_type( PeakFitUtils::CoarseResolutionType::High );
+  add_peak( "W(a,a)", 111.0, 98800.0 );
+  add_peak( "W(a,a)", 122.0, 1.0E5 );
+  add_peak( "O(a,n)", 874.84, 20000.0 );
+  params["sources"] = { "O(a,n)", "W(a,a)" };
+  result = run_rel_eff( fixture, params );
+  BOOST_REQUIRE_MESSAGE( result.value( "success", false ), result.dump() );
+  BOOST_CHECK_EQUAL( result["peaks"].size(), 6 );
+  BOOST_CHECK( has_warning( result, "874.84 keV was not used" ) );
+  BOOST_REQUIRE_EQUAL( broad_warnings( result ).size(), 1 );
+  BOOST_CHECK( !SpecUtils::contains( broad_warnings( result )[0], "874.8" ) );
+}//test_reaction_peaks
 
 
 /** The match tolerance is in sigma of the peak, while the app keeps it in FWHM. */

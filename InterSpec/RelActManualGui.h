@@ -381,6 +381,8 @@ public:
      */
     double background_scale = -1.0;
     std::shared_ptr<const DetectorPeakResponse> detector;
+    /** Whether the foreground is from a germanium detector; only filled out if a peak of a reaction is used. */
+    bool is_hpge = false;
   };//struct RelActCalcRawInput
 
   /** Collects together the 'raw' information that is needed to then prepair the actual actual input for computation.

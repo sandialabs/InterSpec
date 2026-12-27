@@ -50,6 +50,7 @@
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/MaterialDB.h"
 #include "InterSpec/RelActCalc.h"
+#include "InterSpec/PeakFitUtils.h"
 #include "InterSpec/AnalystChecks.h"
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/RelActManualGui.h"
@@ -313,6 +314,17 @@ set<string> peakSourceNames( const string &source, const SandiaDecay::SandiaDeca
 
   return names;
 }//peakSourceNames
+
+
+/** Returns the reaction line a peak is of, or nullptr if its source is not a reaction, or it is an escape peak. */
+const ReactionGamma::Reaction::EnergyYield *reactionLine( const PeakDef &peak )
+{
+  const PeakDef::SourceGammaType type = peak.sourceGammaType();
+  if( !peak.reaction() || (type == PeakDef::SingleEscapeGamma) || (type == PeakDef::DoubleEscapeGamma) )
+    return nullptr;
+
+  return peak.reaction()->nearest_line( peak.reactionEnergy() );
+}//reactionLine
 
 }//anonymous namespace
 
@@ -642,6 +654,21 @@ nlohmann::json executePeakBasedRelativeEfficiency(
     }
   }//if( has_peak_energies ) / else
   
+  // The calculation does not use reaction lines whose yield is not known, or only a rough estimate
+  const auto is_unused_line = []( const shared_ptr<const PeakDef> &p ) -> bool {
+    const ReactionGamma::Reaction::EnergyYield * const line = reactionLine( *p );
+    return line && !p->reaction()->used_by_isotopics( *line );
+  };
+  for( const shared_ptr<const PeakDef> &p : selected_peaks )
+  {
+    if( is_unused_line( p ) )
+      warnings.push_back( "The peak at " + SpecUtils::printCompact( p->mean(), 6 ) + " keV was not used, as the yield of"
+                          " its " + p->reaction()->name() + " gamma is "
+                          + (reactionLine( *p )->yield_known() ? "only a rough estimate." : "not known.") );
+  }
+  selected_peaks.erase( std::remove_if( begin(selected_peaks), end(selected_peaks), is_unused_line ),
+                        end(selected_peaks) );
+
   // Verify all peaks have sources
   for( const auto &p : selected_peaks )
   {
@@ -674,6 +701,7 @@ nlohmann::json executePeakBasedRelativeEfficiency(
   const float foreground_live_time = foreground ? foreground->live_time() : 1.0f;
   const float background_live_time = background ? background->live_time() : 1.0f;
   
+  vector<RelActCalc::BroadReactionLine> broad_lines;
   for( const shared_ptr<const PeakDef> &p : selected_peaks )
   {
     GenericPeakInfo peak;
@@ -686,6 +714,11 @@ nlohmann::json executePeakBasedRelativeEfficiency(
     // Use gamma particle energy instead of fit mean if available
     if( p->gammaParticleEnergy() > 0.0 )
       peak.m_energy = p->gammaParticleEnergy();
+    
+    // The energy of a reaction line may have been corrected a little since the peak was saved
+    const ReactionGamma::Reaction::EnergyYield * const rctn_line = reactionLine( *p );
+    if( rctn_line )
+      peak.m_energy = rctn_line->energy;
     
     // Background subtraction
     if( background_subtract )
@@ -719,10 +752,18 @@ nlohmann::json executePeakBasedRelativeEfficiency(
     }//if( background_subtract )
     
     peak_infos.push_back( peak );
+
+    if( rctn_line && rctn_line->doppler_broadened )
+      broad_lines.push_back( { p->reaction()->name(), rctn_line->energy, p->lowerX(), p->upperX() } );
   }//for( selected peaks )
   
   if( peak_infos.empty() )
     throw runtime_error( "No valid peaks after processing" );
+
+  if( !broad_lines.empty()
+     && (PeakFitUtils::effective_det_type( spec->peakFitDetPrefs(), foreground, spec )
+           == PeakFitUtils::CoarseResolutionType::High) )
+    warnings.push_back( RelActCalc::broad_reaction_lines_warning( broad_lines ) );
   
   // Build nuclides_to_match_to
   vector<SandiaDecayNuc> nuclides_to_match_to;

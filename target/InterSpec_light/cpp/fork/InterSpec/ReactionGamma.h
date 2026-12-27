@@ -139,8 +139,8 @@ public:
      
      If false, yields are for the natural-abundance element - also when #targetNuclide is set,
      which then only says which isotope the lines are attributed to - so all such targets of an
-     element, for a reaction type, share one yield scale, and are what the element's reaction
-     (ex. "Fe(n,n)") is made of.
+     element, for a reaction type, share one yield scale.  They are made into one reaction (ex.
+     "Fe(n,n)") when the data file is read, with #targetNuclide set only if it is the same for all.
      */
     bool isotopic;
     

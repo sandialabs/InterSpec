@@ -1453,11 +1453,24 @@ public:
               rapidxml::xml_node<char> *continuum_parent,
               std::map<std::shared_ptr<PeakContinuum>,int> &continuums ) const;
   
+  /** If `energy` of `reaction` is a line the reaction data had, before it was corrected in December 2026, but not any more,
+   gives the line that peaks with it are really of.
+
+   @param type The type of the peak, which is changed if the old line was an escape peak of the new one.
+   @returns false, with nothing changed, if it is not such a line, or the reaction data (still) has a line within 1 keV of it.
+   */
+  static bool replacedReactionLine( const std::string &reaction, const float energy, SourceGammaType &type,
+                                    std::string &new_reaction, float &new_energy );
+
   //fromXml(...) reverses toXml, with the exception of if the continuum ID isnt
   //  in continuums, an exeption will be thrown.
   //An exception will be thrown if errors are ran into
+  //If the peak was saved with a reaction line that has since been removed from the reaction data,
+  //  it is given the line now thought to be behind the peak, and a description of the change, like
+  //  "O(a,n) 870.7 keV is now N(a,p) 870.73 keV", is added to `source_updates` (if not nullptr).
   void fromXml( const rapidxml::xml_node<char> *node,
-            const std::map<int,std::shared_ptr<PeakContinuum> > &continuums );
+            const std::map<int,std::shared_ptr<PeakContinuum> > &continuums,
+            std::vector<std::string> *source_updates = nullptr );
   
 
 #if( SpecUtils_ENABLE_D3_CHART )

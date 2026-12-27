@@ -8401,7 +8401,10 @@ struct RelActAutoCostFcn
             {
               gammas.reserve( nuc_reaction->gammas.size() );
               for( const ReactionGamma::Reaction::EnergyYield &rctn_gamma : nuc_reaction->gammas )
-                gammas.emplace_back( ns_decay_act_mult*rctn_gamma.abundance, rctn_gamma.energy );
+              {
+                if( !nuc_reaction->yield_is_rough( rctn_gamma ) )
+                  gammas.emplace_back( ns_decay_act_mult*rctn_gamma.abundance, rctn_gamma.energy );
+              }
             }else
             {
               assert( 0 );
@@ -13037,7 +13040,10 @@ struct RelActAutoCostFcn
         }else if( const ReactionGamma::Reaction *rctn = RelActCalcAuto::reaction(nuc_output.source) )
         {
           for( const ReactionGamma::Reaction::EnergyYield &reaction : rctn->gammas )
-            gammas.emplace_back( ns_decay_act_mult*reaction.abundance, reaction.energy );
+          {
+            if( !rctn->yield_is_rough( reaction ) )
+              gammas.emplace_back( ns_decay_act_mult*reaction.abundance, reaction.energy );
+          }
         }else
         {
           assert( 0 );
@@ -13991,6 +13997,9 @@ struct RelActAutoCostFcn
       
       for( const ReactionGamma::Reaction::EnergyYield &reaction_yield : gammas )
       {
+        if( reaction->yield_is_rough( reaction_yield ) )
+          continue;
+
         NucInputGamma::EnergyYield info;
         info.energy = reaction_yield.energy;
         info.yield = reaction_yield.abundance;
@@ -22621,14 +22630,7 @@ SrcVariant source_from_string( const std::string &name )
   if( !reaction_db )
     throw runtime_error( "Couldnt load reaction DB" );
       
-  vector<ReactionGamma::ReactionPhotopeak> possible_rctns;
-  reaction_db->gammas( name, possible_rctns );
-      
-  // TODO: we are currently taking the first reaction; however, in principle there could be multiple - however, `ReactionGamma` doesnt have an interface to just return a reaction by name, I guess because
-  for( const ReactionGamma::ReactionPhotopeak &r : possible_rctns )
-    return r.reaction;
-
-  return std::monostate();
+  return reaction_db->reaction( name );  //throws if not a reaction
 }//source_from_string()
 
 
@@ -24027,18 +24029,7 @@ void NucInputInfo::fromXml( const ::rapidxml::xml_node<char> *nuc_info_node )
       if( !reaction_db )
         throw runtime_error( "Couldnt load reaction DB" );
       
-      vector<ReactionGamma::ReactionPhotopeak> possible_rctns;
-      reaction_db->gammas( reaction_str, possible_rctns );
-      
-      const ReactionGamma::Reaction *reaction = nullptr;
-      // TODO: we are currently taking the first reaction; however, in principle there could be multiple - however, `ReactionGamma` doesnt have an interface to just return a reaction by name, I guess because
-      for( size_t i = 0; !reaction && (i < possible_rctns.size()); ++i )
-        reaction = possible_rctns[i].reaction;
-      
-      if( !reaction )
-        throw runtime_error( "Invalid reaction '" + reaction_str + "'" );
-
-      source = reaction;
+      source = reaction_db->reaction( reaction_str );  //throws if not a reaction
     }else
     {
       assert( 0 );
@@ -35994,6 +35985,53 @@ namespace
       }//for( const NucInputInfo &nuc : curve.nuclides )
     }//for( loop over curves )
   }//add_age_fit_results(...)
+
+
+  /** Warns about the Doppler-broadened lines of reactions that are in the ROIs fit, if it is a germanium detector; see
+   `RelActCalc::BroadReactionLine`.
+
+   @param det_type If Unknown, the type is found from `prefs`, or else from the spectrum.
+   */
+  void add_broad_reaction_line_warning( RelActAutoSolution &sol, const PeakFitUtils::CoarseResolutionType det_type,
+                                        const std::shared_ptr<const PeakFitDetPrefs> &prefs,
+                                        const std::shared_ptr<const SpecUtils::Measurement> &foreground )
+  {
+    if( !RelActAutoSolution::is_usable_status(sol.m_status) )
+      return;
+
+    vector<RelActCalc::BroadReactionLine> lines;
+    for( const RelEffCurveInput &curve : sol.m_options.rel_eff_curves )
+    {
+      for( const NucInputInfo &nuc : curve.nuclides )
+      {
+        const ReactionGamma::Reaction * const rctn = RelActCalcAuto::reaction( nuc.source );
+        if( !rctn )
+          continue;
+
+        for( const ReactionGamma::Reaction::EnergyYield &line : rctn->gammas )
+        {
+          // Only the lines the fit used
+          if( !line.doppler_broadened || !(line.abundance > 0.0f) || rctn->yield_is_rough( line ) )
+            continue;
+
+          for( const RoiRange &roi : sol.m_final_roi_ranges )
+          {
+            if( (line.energy >= roi.lower_energy) && (line.energy <= roi.upper_energy) )
+              lines.push_back( { rctn->name(), line.energy, roi.lower_energy, roi.upper_energy } );
+          }
+        }//for( loop over lines of the reaction )
+      }//for( const NucInputInfo &nuc : curve.nuclides )
+    }//for( loop over curves )
+
+    if( lines.empty() )
+      return;
+
+    const PeakFitUtils::CoarseResolutionType type = (det_type != PeakFitUtils::CoarseResolutionType::Unknown)
+                                              ? det_type
+                                              : PeakFitUtils::effective_det_type( prefs, foreground, nullptr );
+    if( type == PeakFitUtils::CoarseResolutionType::High )
+      sol.m_warnings.push_back( RelActCalc::broad_reaction_lines_warning( lines ) );
+  }//add_broad_reaction_line_warning(...)
 }//namespace
 
 
@@ -36028,8 +36066,10 @@ static RelActAutoSolution solve_given_options( const Options &input_options,
   // Plain-language messages about parameters that ended at a limit, built once on the solution that is
   //  returned (not on the intermediate solves the rescues and comparisons make along the way).
   vector<string> age_fit_warnings;
-  const auto add_bound_limit_messages = [&age_fit_warnings]( RelActAutoSolution &sol ){
+  const auto add_bound_limit_messages = [&age_fit_warnings, &peak_fit_prefs, &foreground, det_type]( RelActAutoSolution &sol ){
     sol.m_warnings.insert( end(sol.m_warnings), begin(age_fit_warnings), end(age_fit_warnings) );
+    add_broad_reaction_line_warning( sol, det_type, peak_fit_prefs, foreground );
+
     try
     {
       add_age_fit_results( sol );

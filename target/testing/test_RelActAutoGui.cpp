@@ -61,15 +61,19 @@
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/AuxWindow.h"
 #include "InterSpec/InterSpec.h"
+#include "InterSpec/PeakModel.h"
 #include "InterSpec/MaterialDB.h"
 #include "InterSpec/RelActCalc.h"
 #include "InterSpec/WidgetUtils.h"
 #include "InterSpec/InterSpecApp.h"
+#include "InterSpec/PeakFitUtils.h"
 #include "InterSpec/InterSpecUser.h"
 #include "InterSpec/PhysicalUnits.h"
+#include "InterSpec/ReactionGamma.h"
 #include "InterSpec/RelActAutoGui.h"
 #include "InterSpec/RelActCalcAuto.h"
 #include "InterSpec/RelActCalcManual.h"
+#include "InterSpec/PeakFitDetPrefs.h"
 #include "InterSpec/RelActManualGui.h"
 #include "InterSpec/UndoRedoManager.h"
 #include "InterSpec/UserPreferences.h"
@@ -267,6 +271,22 @@ void show_result( RelActManualGui * const gui, const shared_ptr<RelActCalcManual
   };
   Access::show( gui, solution );
 }//show_result(...)
+
+
+/** The input the tool makes for its calculation, from its options and the peaks; the functions are protected. */
+RelActCalcManual::RelEffInput manual_calc_input( RelActManualGui * const gui )
+{
+  struct Access : public RelActManualGui
+  {
+    static RelActCalcManual::RelEffInput get( RelActManualGui *g )
+    {
+      RelActCalcManual::RelEffInput answer;
+      prepare_calc_input( (g->*(&Access::get_raw_info_for_calc_input))(), answer );
+      return answer;
+    }
+  };
+  return Access::get( gui );
+}//manual_calc_input(...)
 }//namespace
 
 
@@ -565,6 +585,118 @@ BOOST_AUTO_TEST_CASE( UnreadableSavedShieldMaterial )
   BOOST_CHECK_NO_THROW( BOOST_CHECK_EQUAL( load( state_xml( "Unobtainium", "false" ) ).size(), size_t(1) ) );
   BOOST_CHECK_NO_THROW( BOOST_CHECK( load( state_xml( "" ) ).empty() ) );
 }//BOOST_AUTO_TEST_CASE( UnreadableSavedShieldMaterial )
+
+
+// "Isotopics from peaks" with peaks of reactions
+BOOST_AUTO_TEST_CASE( ManualToolReactionPeaks )
+{
+  ToolFixture fixture;
+  InterSpec * const viewer = fixture.m_app->viewer();
+  RelActManualGui * const tool = viewer->createRelActManualWidget();
+  BOOST_REQUIRE( tool );
+
+  const auto set_det_type = [viewer]( const PeakFitUtils::CoarseResolutionType type ){
+    const auto prefs = make_shared<PeakFitDetPrefs>();
+    prefs->m_det_type = type;
+    viewer->measurment( SpecUtils::SpectrumType::Foreground )->setPeakFitDetPrefs( prefs );
+  };//set_det_type
+
+  // A peak of O(a,n) at 350.7 keV is matched to its line; the 1395.1 keV line is Doppler broadened, and the yield of the
+  //  78.07 keV line of Si(a,p) is an estimate.
+  vector<shared_ptr<const PeakDef>> peaks;
+  for( const pair<string,double> &line : vector<pair<string,double>>{ {"Si(a,p)", 78.07}, {"O(a,n)", 350.725},
+                                                                      {"O(a,n)", 1395.131}, {"O(a,n)", 2437.84} } )
+  {
+    auto peak = make_shared<PeakDef>( line.second, 1.0, 1.0E4 );
+    peak->setAmplitudeUncert( 100.0 );
+    peak->setReaction( ReactionGammaServer::database()->reaction( line.first ), static_cast<float>(line.second),
+                       PeakDef::NormalGamma );
+    peak->useForManualRelEff( true );
+    peaks.push_back( peak );
+  }
+  viewer->peakModel()->setPeaks( peaks );
+
+  for( const PeakFitUtils::CoarseResolutionType type : { PeakFitUtils::CoarseResolutionType::High,
+                                                         PeakFitUtils::CoarseResolutionType::Low } )
+  {
+    const bool is_hpge = (type == PeakFitUtils::CoarseResolutionType::High);
+    BOOST_TEST_CONTEXT( (is_hpge ? "HPGe" : "NaI") )
+    {
+      set_det_type( type );
+      RelActCalcManual::RelEffInput input;
+      BOOST_REQUIRE_NO_THROW( input = manual_calc_input( tool ) );
+      BOOST_REQUIRE_EQUAL( input.peaks.size(), 3 );
+      for( const RelActCalcManual::GenericPeakInfo &peak : input.peaks )
+      {
+        BOOST_REQUIRE_EQUAL( peak.m_source_gammas.size(), 1 );
+        BOOST_CHECK_EQUAL( peak.m_source_gammas[0].m_isotope, "O(a,n)" );
+      }
+      BOOST_CHECK_CLOSE( input.peaks[0].m_source_gammas[0].m_yield, 1.0, 0.01 );
+
+      size_t num_broad = 0, num_estimated = 0;
+      for( const string &warning : input.prep_warnings )
+      {
+        BOOST_CHECK_MESSAGE( !SpecUtils::contains( warning, "??" ), "Text is missing: " << warning );
+        num_broad += (SpecUtils::contains( warning, "Doppler" ) && SpecUtils::contains( warning, "O(a,n) 1395.1 keV (ROI " ));
+        num_estimated += (SpecUtils::contains( warning, "78.07 keV" ) && SpecUtils::contains( warning, "Si(a,p)" ));
+      }
+      BOOST_CHECK_EQUAL( num_broad, (is_hpge ? 1 : 0) );
+      BOOST_CHECK_EQUAL( num_estimated, 1 );
+    }//BOOST_TEST_CONTEXT
+  }//for( loop over detector types )
+}//BOOST_AUTO_TEST_CASE( ManualToolReactionPeaks )
+
+
+// Peaks saved before the reaction data was corrected keep their old energy, if it is within 1 keV of the new one; and some lines
+//  do not have a yield any more.  Neither may stop the calculation.
+BOOST_AUTO_TEST_CASE( ManualToolPeaksOfOldReactionData )
+{
+  ToolFixture fixture;
+  InterSpec * const viewer = fixture.m_app->viewer();
+  RelActManualGui * const tool = viewer->createRelActManualWidget();
+  BOOST_REQUIRE( tool );
+
+  // The energies the peaks were saved with, and of their lines now; zero for a line without a yield
+  const vector<pair<string,vector<pair<double,double>>>> sources{
+    { "W(a,a)", { {100.0, 100.11}, {111.0, 111.22}, {122.0, 122.64} } },
+    { "F(a,n)", { {73.9, 0.0}, {583.04, 583.04}, {890.89, 890.87} } },
+  };
+  for( const auto &[reaction, energies] : sources )
+  {
+    BOOST_TEST_CONTEXT( reaction )
+    {
+      vector<shared_ptr<const PeakDef>> peaks;
+      vector<double> expected;
+      for( const pair<double,double> &energy : energies )
+      {
+        auto peak = make_shared<PeakDef>( energy.first, 0.3, 1.0E4 );
+        peak->setAmplitudeUncert( 100.0 );
+        peak->setReaction( ReactionGammaServer::database()->reaction( reaction ), static_cast<float>(energy.first),
+                           PeakDef::NormalGamma );
+        peak->useForManualRelEff( true );
+        peaks.push_back( peak );
+        if( energy.second > 0.0 )
+          expected.push_back( energy.second );
+      }
+      viewer->peakModel()->setPeaks( peaks );
+
+      RelActCalcManual::RelEffInput input;
+      BOOST_REQUIRE_NO_THROW( input = manual_calc_input( tool ) );
+      BOOST_REQUIRE_EQUAL( input.peaks.size(), expected.size() );
+      for( size_t i = 0; i < expected.size(); ++i )
+      {
+        BOOST_CHECK_SMALL( input.peaks[i].m_energy - expected[i], 0.01 );
+        BOOST_REQUIRE_EQUAL( input.peaks[i].m_source_gammas.size(), 1 );
+        BOOST_CHECK_EQUAL( input.peaks[i].m_source_gammas[0].m_isotope, reaction );
+      }
+
+      const size_t num_unknown = std::count_if( begin(input.prep_warnings), end(input.prep_warnings), []( const string &warning ){
+        return SpecUtils::contains( warning, "73.90 keV" ) && SpecUtils::contains( warning, "not known" );
+      } );
+      BOOST_CHECK_EQUAL( num_unknown, energies.size() - expected.size() );
+    }//BOOST_TEST_CONTEXT
+  }//for( loop over reactions )
+}//BOOST_AUTO_TEST_CASE( ManualToolPeaksOfOldReactionData )
 
 
 // The source an activity ratio is relative to must not move to another one of the list

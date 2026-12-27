@@ -447,6 +447,10 @@ namespace
       // Convert reaction gammas to EnergyRatePair format
       for( const ReactionGamma::Reaction::EnergyYield &gamma : rxn->gammas )
       {
+        // `RelActCalcAuto` does not use these lines, so would not fit peaks for them
+        if( rxn->yield_is_rough( gamma ) )
+          continue;
+
         // abundance is yield per reaction
         // Scale by activity to get rate
         result.emplace_back( activity * gamma.abundance, gamma.energy );

@@ -3217,6 +3217,12 @@ PeakModel::SetGammaSource PeakModel::setNuclideXrayReaction( PeakDef &peak,
       nuclide_window = (sigma > 0.0) ? (last_digit / sigma) : 0.0;
       reaction_window = reaction_max_delta_e = last_digit;
     }
+    
+    // As for peaks read from an N42 file: e.g., the 870.7 keV that O(a,n) had is of N(a,p)
+    string new_reaction;
+    float new_energy = 0.0f;
+    if( PeakDef::replacedReactionLine( SpecUtils::trim_copy(label), static_cast<float>(ref_energy), srcType, new_reaction, new_energy ) )
+      return setReaction( peak, new_reaction, srcType, new_energy, 0.0 );
   }else
   {
     ref_energy = peak.mean();

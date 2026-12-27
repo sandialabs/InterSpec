@@ -55,6 +55,7 @@
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/InterSpecUser.h"
+#include "InterSpec/ReactionGamma.h"
 #include "InterSpec/DecayDataBaseServer.h"
 
 #if( USE_LLM_INTERFACE )
@@ -1520,6 +1521,136 @@ BOOST_AUTO_TEST_CASE( PeakSourceNotInDecayDatabase )
     }
   }//for( const string parent : ... )
 }//BOOST_AUTO_TEST_CASE( PeakSourceNotInDecayDatabase )
+
+
+// Peaks saved with a line that was removed from the reaction data (December 2026) are given the line that is now
+//  thought to be behind them, and the user is told.
+BOOST_AUTO_TEST_CASE( PeakOfRemovedReactionLine )
+{
+  set_data_dir();
+
+  const ReactionGamma * const reactions = ReactionGammaServer::database();
+  BOOST_REQUIRE( reactions );
+  const ReactionGamma::Reaction * const hydrogen = reactions->reaction( "H(n,g)" );
+
+  const set<int> samples{ 2 }, other_samples{ 3 };
+  const shared_ptr<SpecMeas> meas = create_file( search_mode_layout( range_inclusive( 1, 3 ) ) );
+  auto peak = make_shared<PeakDef>( *make_peaks( 661.7, 500.0 ).front() );
+  peak->setReaction( hydrogen, 2223.25f, PeakDef::NormalGamma );
+  meas->setPeaks( { peak }, samples );
+  const string xml = write_n42( *meas );
+
+  // Loads `file_xml` with its first peak saved as the given line
+  const auto load_as = []( const string &file_xml, const string &name, const double energy, const string &type ){
+    string this_xml = replace_element( file_xml, "<Reaction>", "Name", name );
+    this_xml = replace_element( this_xml, "<Reaction>", "Energy", std::to_string(energy) );
+    return load_n42( replace_element( this_xml, "<Reaction>", "Type", type ) );
+  };//load_as
+
+  struct Reassigned
+  {
+    const char *old_name;
+    double old_energy;
+    const char *new_name;  //nullptr if the peak is to lose its source
+    double new_energy;
+    PeakDef::SourceGammaType new_type;
+  };//struct Reassigned
+
+  const PeakDef::SourceGammaType normal = PeakDef::NormalGamma, single = PeakDef::SingleEscapeGamma,
+                                 dbl = PeakDef::DoubleEscapeGamma;
+  const vector<Reassigned> lines = {
+    { "O(a,n)", 870.7, "N(a,p)", 870.73, normal },     { "O(a,n)", 2789.5, "O(a,n)", 2787.87, normal },
+    { "F(a,n)", 109.9, "F(a,a)", 109.9, normal },      { "F(a,n)", 197.1, "F(a,a)", 197.1, normal },
+    { "F(a,n)", 1235.8, "F(a,a)", 1235.8, normal },    { "F(a,n)", 1261.6, "F(a,a)", 1261.6, normal },
+    { "F(a,n)", 1348.8, "F(a,a)", 1348.8, normal },    { "F(a,n)", 1356.9, "F(a,a)", 1356.9, normal },
+    { "F(a,n)", 1458.7, "F(a,a)", 1458.7, normal },    { "F(a,n)", 1274.5, "F(a,p)", 1274.357, normal },
+    { "F(a,n)", 1274.51, "F(a,p)", 1274.357, normal }, { "F(a,n)", 2081.7, "F(a,p)", 2082.6, normal },
+    { "F(a,n)", 3181.8, "F(a,p)", 3181.4, normal },    { "F(a,n)", 511.0, "Annihilation", 510.9989, normal },
+    { "F(a,n)", 87.3, nullptr, 0.0, normal },
+    { "B(a,n)", 1291.0, "B(a,n)", 2312.59, dbl },      { "B(a,n)", 1802.0, "B(a,n)", 2312.59, single },
+    { "Mg(a,n)", 2328.0, "Mg(a,n)", 2838.7, single },
+    { "Si(a,p)", 1213.0, "Si(a,a)", 2235.23, dbl },    { "Si(a,p)", 1724.0, "Si(a,a)", 2235.23, single },
+    { "B(a,p)", 2662.0, "B(a,p)", 3683.92, dbl },      { "B(a,p)", 3173.0, "B(a,p)", 3683.92, single },
+    { "B(a,p)", 2832.0, "B(a,p)", 3853.17, dbl },      { "B(a,p)", 3343.0, "B(a,p)", 3853.17, single },
+    { "B(a,p)", 768.0, "B(a,p)", 764.316, normal },    { "B(a,p)", 3086.0, "B(a,p)", 3089.05, normal },
+    { "B(a,p)", 2313.0, "B(a,n)", 2312.59, normal },
+    { "Cl(a,p)", 1146.0, "Cl(a,p)", 2167.405, dbl },   { "Cl(a,p)", 1657.0, "Cl(a,p)", 2167.405, single },
+    { "F(a,p)", 1570.0, "F(a,p)", 2082.6, single },    { "F(a,p)", 2160.0, "F(a,p)", 3181.4, dbl },
+    { "F(a,p)", 2671.0, "F(a,p)", 3181.4, single },
+    { "Na(a,p)", 787.0, "Na(a,p)", 1808.68, dbl },     { "Na(a,p)", 1298.0, "Na(a,p)", 1808.68, single },
+    { "Na(a,p)", 1916.0, "Na(a,p)", 2938.16, dbl },    { "Na(a,p)", 2427.0, "Na(a,p)", 2938.16, single },
+    { "Mo(a,a)", 786.0, "Mo(a,a)", 787.37, normal },   { "Re(a,a)", 167.0, "Re(a,a)", 168.5, normal },
+    { "Re(a,a)", 301.0, "Re(a,a)", 303.0, normal },
+    { "Fe(a,a)", 1238.0, nullptr, 0.0, normal },       { "Fe(a,a)", 1811.0, nullptr, 0.0, normal },
+    { "Fe(a,a)", 2658.0, nullptr, 0.0, normal },       { "Pd(a,a)", 440.0, nullptr, 0.0, normal },
+    { "Zr(a,a)", 1594.0, nullptr, 0.0, normal },
+    // Not a line there ever was, but within 2 keV of one
+    { "N(a,p)", 872.2, "N(a,p)", 870.73, normal },     { "N(a,p)", 873.5, nullptr, 0.0, normal }
+  };
+
+  for( const Reassigned &line : lines )
+  {
+    BOOST_TEST_CONTEXT( line.old_name << " " << line.old_energy )
+    {
+      const shared_ptr<const SpecMeas> reloaded = load_as( xml, line.old_name, line.old_energy, "NormalGamma" );
+      BOOST_REQUIRE( reloaded->peaks( samples ) && (reloaded->peaks( samples )->size() == 1) );
+      const PeakDef &read = *reloaded->peaks( samples )->front();
+      BOOST_CHECK_CLOSE( read.mean(), 661.7, 1.0E-4 );
+      BOOST_CHECK_EQUAL( num_peak_warnings( *reloaded, " keV is now " ), (line.new_name ? 1 : 0) );
+      BOOST_CHECK_EQUAL( read.hasSourceGammaAssigned(), (line.new_name != nullptr) );
+      if( line.new_name )
+      {
+        BOOST_REQUIRE( read.reaction() );
+        BOOST_CHECK_EQUAL( read.reaction()->name(), line.new_name );
+        BOOST_CHECK_CLOSE( read.reactionEnergy(), line.new_energy, 1.0E-3 );
+        BOOST_CHECK( read.sourceGammaType() == line.new_type );
+      }
+    }//BOOST_TEST_CONTEXT
+  }//for( const Reassigned &line : lines )
+
+  // A line that is still there, within 1 keV, is left as it was saved
+  for( const pair<const char *,double> &line : { make_pair("O(a,n)",350.272), make_pair("O(a,n)",1633.8),
+                                                 make_pair("Mg(a,n)",1273.0), make_pair("F(a,n)",890.5) } )
+  {
+    const shared_ptr<const SpecMeas> reloaded = load_as( xml, line.first, line.second, "NormalGamma" );
+    BOOST_REQUIRE( reloaded->peaks( samples ) && (reloaded->peaks( samples )->size() == 1) );
+    const PeakDef &read = *reloaded->peaks( samples )->front();
+    BOOST_REQUIRE( read.reaction() );
+    BOOST_CHECK_EQUAL( read.reaction()->name(), line.first );
+    BOOST_CHECK_CLOSE( read.reactionEnergy(), line.second, 1.0E-4 );
+    BOOST_CHECK( reloaded->parse_warnings() == load_n42( xml )->parse_warnings() );
+  }//for( loop over lines that are still there )
+
+  // An escape peak stays one, but is not made an escape peak of an escape peak
+  shared_ptr<const SpecMeas> reloaded = load_as( xml, "O(a,n)", 870.7, "SingleEscapeGamma" );
+  BOOST_REQUIRE( reloaded->peaks( samples ) && (reloaded->peaks( samples )->size() == 1) );
+  BOOST_REQUIRE( reloaded->peaks( samples )->front()->reaction() );
+  BOOST_CHECK_EQUAL( reloaded->peaks( samples )->front()->reaction()->name(), "N(a,p)" );
+  BOOST_CHECK( reloaded->peaks( samples )->front()->sourceGammaType() == PeakDef::SingleEscapeGamma );
+  reloaded = load_as( xml, "B(a,n)", 1802.0, "SingleEscapeGamma" );
+  BOOST_REQUIRE( reloaded->peaks( samples ) && (reloaded->peaks( samples )->size() == 1) );
+  BOOST_CHECK( !reloaded->peaks( samples )->front()->hasSourceGammaAssigned() );
+
+  // Two peaks with the same change are one message, that says each change once
+  const SpecMeas::PeakDeque two_peaks{ make_shared<PeakDef>( *peak ), make_shared<PeakDef>( *peak ) };
+  meas->setPeaks( two_peaks, other_samples );
+  meas->setPeaks( {}, samples );
+  string two_xml = write_n42( *meas );
+  for( size_t pos = two_xml.find( "H(n,g)" ); pos != string::npos; pos = two_xml.find( "H(n,g)" ) )
+    two_xml.replace( pos, 6, "O(a,n)" );
+  for( size_t pos = two_xml.find( "2.22325" ); pos != string::npos; pos = two_xml.find( "2.22325" ) )
+    two_xml.replace( two_xml.rfind( '>', pos ) + 1, two_xml.find( '<', pos ) - two_xml.rfind( '>', pos ) - 1, "870.7" );
+  reloaded = load_n42( two_xml );
+  BOOST_REQUIRE( reloaded->peaks( other_samples ) && (reloaded->peaks( other_samples )->size() == 2) );
+  for( const shared_ptr<const PeakDef> &p : *reloaded->peaks( other_samples ) )
+    BOOST_CHECK( p->reaction() && (p->reaction()->name() == "N(a,p)") );
+  BOOST_CHECK_EQUAL( num_peak_warnings( *reloaded, " updated: O(a,n) 870.7 keV is now N(a,p) 870.73 keV." ), 1 );
+
+  // Once the file was saved with the new sources, there is nothing to tell any more
+  reloaded = load_n42( write_n42( *reloaded ) );
+  BOOST_REQUIRE( reloaded->peaks( other_samples ) && (reloaded->peaks( other_samples )->size() == 2) );
+  BOOST_CHECK_EQUAL( num_peak_warnings( *reloaded, " updated: " ), 0 );
+}//BOOST_AUTO_TEST_CASE( PeakOfRemovedReactionLine )
 
 
 BOOST_AUTO_TEST_CASE( PeakColorRoundTrip )

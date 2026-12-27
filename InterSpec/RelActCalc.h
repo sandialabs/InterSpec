@@ -26,6 +26,7 @@
 #include "InterSpec_config.h"
 
 #include <tuple>
+#include <string>
 #include <vector>
 #include <cstddef>
 #include <optional>
@@ -631,6 +632,34 @@ std::string physical_model_rel_eff_eqn_js_function( const std::optional<PhysMode
  */
 std::vector<PeakDef> refit_roi_continuums( const std::vector<PeakDef> &solution_peaks,
                                           std::shared_ptr<const SpecUtils::Measurement> foreground );
+
+
+/** A Doppler-broadened line of a reaction that a fit used, and the ROI it is in.
+
+ The line is emitted by a nucleus that is still recoiling, so for a germanium detector it is several times wider
+ than the peak it is fit with, which then has too little area - and the activity is shared with the reaction's other
+ lines.  The resolution of other types of detectors hides this.
+ */
+struct BroadReactionLine
+{
+  std::string reaction;    //ex. "O(a,n)"
+  double energy = 0.0;     //keV
+  double roi_lower = 0.0;  //keV
+  double roi_upper = 0.0;  //keV
+};//struct BroadReactionLine
+
+/** Puts the lines into words, for a warning; an exact repeat of a line is given once.
+
+ @param reactions Set to the names of the reactions, ex. "Mg(a,n), O(a,n)"
+ @param descriptions Set to the lines and their ROIs, ex. "O(a,n) 1395.1 keV (ROI 1380.0 to 1410.0 keV)", separated by "; "
+ */
+void describe_broad_reaction_lines( const std::vector<BroadReactionLine> &lines,
+                                    std::string &reactions, std::string &descriptions );
+
+/** The (English) warning that the lines make the activity of their reactions unreliable; `lines` must not be empty.
+ Only applies to germanium detectors.
+ */
+std::string broad_reaction_lines_warning( const std::vector<BroadReactionLine> &lines );
 
 }//namespace RelActCalc
 

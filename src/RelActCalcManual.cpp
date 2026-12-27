@@ -2729,7 +2729,8 @@ vector<GenericPeakInfo> add_nuclides_to_peaks( const std::vector<GenericPeakInfo
         const double upper_x = p.first + cluster_sigma*p.second;
         for( const ReactionGamma::Reaction::EnergyYield &rxctn : n.reaction->gammas )
         {
-          if( (rxctn.energy >= lower_x) && (rxctn.energy <= upper_x) )
+          if( (rxctn.energy >= lower_x) && (rxctn.energy <= upper_x)
+             && !n.reaction->yield_is_rough( rxctn ) )
             src_yield += rxctn.abundance;
         }
         
@@ -7400,13 +7401,7 @@ NucMatchResults fill_in_nuclide_info( const vector<RelActCalcManual::GenericPeak
       
       try
       {
-        vector<ReactionGamma::ReactionPhotopeak> reactions;
-        reactiondb->gammas( iso, reactions );
-        if( reactions.empty() )
-          throw runtime_error( "unknown reaction" );
-        
-        // TODO: currently just using first possible reaction; need to implement retrieving reactions by name from ReactionGamma.
-        rctn = reactions[0].reaction;
+        rctn = reactiondb->reaction( iso );
       }catch( std::exception &e )
       {
         cerr << "Invalid reaction ("<< iso << "): " << e.what() << endl;
@@ -7526,7 +7521,7 @@ NucMatchResults fill_in_nuclide_info( const vector<RelActCalcManual::GenericPeak
         {
           for( const auto &g : rctn->gammas )
           {
-            if( g.abundance > std::numeric_limits<float>::min() )
+            if( (g.abundance > std::numeric_limits<float>::min()) && !rctn->yield_is_rough( g ) )
               initial_nucs_info.emplace_back( rctn->name().c_str(), "", true, g.energy, g.abundance );
           }
         }else if( nuc )
