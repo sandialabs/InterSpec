@@ -59,6 +59,7 @@
 #include "InterSpec/PeakDef.h"
 #include "InterSpec/PeakFit.h"
 #include "InterSpec/PeakModel.h"
+#include "InterSpec/SceneFit.h"
 #include "InterSpec/PeakFit_imp.hpp"
 #include "InterSpec/EnergyCal.h"
 #include "InterSpec/InterSpec.h"
@@ -8646,15 +8647,15 @@ static const std::array<StrongNormGammaLine, 3> sk_detector_intrinsic_lines = {{
 }};
 
 
-/** The known background line with a parent (the common list, the strong NORM lines, a detector's own
- lines, then the ambient ones) nearest `energy` within `window`, else nullptr. */
-const StrongNormGammaLine *known_background_line( const double energy, const double window )
+/** The known background line (the common list, the strong NORM lines, a detector's own lines, then the ambient
+ ones) nearest `energy` within `window`, else nullptr; of those with a parent, or also of lead's and bismuth's x-rays. */
+const StrongNormGammaLine *known_background_line( const double energy, const double window, const bool with_parent = true )
 {
   const StrongNormGammaLine *nearest = nullptr;
   double nearest_dist = window;
-  const auto consider = [energy, &nearest, &nearest_dist]( const StrongNormGammaLine &known ) {
+  const auto consider = [energy, with_parent, &nearest, &nearest_dist]( const StrongNormGammaLine &known ) {
     const double dist = std::fabs( known.energy - energy );
-    if( known.parent_symbol && (dist < nearest_dist) )
+    if( (known.parent_symbol || !with_parent) && (dist < nearest_dist) )
     {
       nearest = &known;
       nearest_dist = dist;
@@ -8673,13 +8674,14 @@ const StrongNormGammaLine *known_background_line( const double energy, const dou
 
 
 /** Labels a delivered background line with the parent of the nearest known background line within half
- its FWHM (see known_background_line), and gives it `color_css`. */
-void label_background_line( PeakDef &line, const std::string &color_css )
+ its FWHM (see known_background_line), and gives it `color_css`.  With `leave_xrays`, one that is rather the shield's x-rays
+ gets no nuclide. */
+void label_background_line( PeakDef &line, const std::string &color_css, const bool leave_xrays = false )
 {
-  const StrongNormGammaLine * const nearest = known_background_line( line.mean(), 0.5*line.fwhm() );
+  const StrongNormGammaLine * const nearest = known_background_line( line.mean(), 0.5*line.fwhm(), !leave_xrays );
 
   const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
-  const SandiaDecay::Nuclide * const nuclide = (nearest && db) ? db->nuclide( nearest->parent_symbol ) : nullptr;
+  const SandiaDecay::Nuclide * const nuclide = (nearest && nearest->parent_symbol && db) ? db->nuclide( nearest->parent_symbol ) : nullptr;
   if( nuclide )
   {
     const SandiaDecay::Transition *transition = nullptr;
@@ -22451,6 +22453,28 @@ PeakFitResult fit_peaks_for_nuclide_relactauto(
 }//fit_peaks_for_nuclide_relactauto
 
 
+bool PeakFitForNuclideConfig::scene_fit_is_default( const PeakFitUtils::CoarseResolutionType det_type )
+{
+  switch( det_type )
+  {
+    case PeakFitUtils::CoarseResolutionType::Low:
+    case PeakFitUtils::CoarseResolutionType::LaBr:
+    // A scintillator, or a CZT not recognized as one: both measured better than with the standard fit
+    case PeakFitUtils::CoarseResolutionType::MedRes:
+    case PeakFitUtils::CoarseResolutionType::LowOrMedRes:
+      return true;
+
+    // CZT peaks have tails neither fit models; the scene fit finds more of the peaks, but leaves out ~10 % of their area
+    case PeakFitUtils::CoarseResolutionType::CZT:
+    case PeakFitUtils::CoarseResolutionType::Unknown:
+    case PeakFitUtils::CoarseResolutionType::High:
+      break;
+  }//switch( det_type )
+
+  return false;
+}//scene_fit_is_default(...)
+
+
 const PeakFitForNuclideConfig &PeakFitForNuclideConfig::default_config( const PeakFitUtils::CoarseResolutionType det_type )
 {
   static const PeakFitForNuclideConfig s_default_hpge_config;
@@ -22462,10 +22486,14 @@ const PeakFitForNuclideConfig &PeakFitForNuclideConfig::default_config( const Pe
   static std::mutex s_have_inited_non_hpge_config_mutex;
   static bool s_have_inited_non_hpge_config = false;
   static PeakFitForNuclideConfig s_default_non_hpge_config;
+  static PeakFitForNuclideConfig s_default_scene_fit_config;  // the same, but with `use_scene_fit`
+
+  const PeakFitForNuclideConfig &answer = scene_fit_is_default( det_type ) ? s_default_scene_fit_config
+                                                                           : s_default_non_hpge_config;
 
   std::unique_lock<std::mutex> lock( s_have_inited_non_hpge_config_mutex );
   if( s_have_inited_non_hpge_config )
-    return s_default_non_hpge_config;
+    return answer;
 
   // Settings from a single Genetic Algorithm optimization, using only 50 individuals, and 8 sources - so could be a lot better!
   s_default_non_hpge_config.fwhm_functional_form = DetectorPeakResponse::ResolutionFnctForm::kSqrtPolynomial;
@@ -22621,9 +22649,12 @@ const PeakFitForNuclideConfig &PeakFitForNuclideConfig::default_config( const Pe
   // step-trial parameterization (the former step_cont_left_right_nsigma gene it replaces was
   // tuned against the old probe-window test).
 
+  s_default_scene_fit_config = s_default_non_hpge_config;
+  s_default_scene_fit_config.use_scene_fit = true;
+
   s_have_inited_non_hpge_config = true;
 
-  return s_default_non_hpge_config;
+  return answer;
 }
 
 namespace
@@ -22838,6 +22869,7 @@ namespace
       FPN_DOUBLE_FIELD( auto_rel_eff_sol_min_fwhm_roi );
       FPN_BOOL_FIELD( stop_after_plan );
       FPN_BOOL_FIELD( use_joint_planner );
+      FPN_BOOL_FIELD( use_scene_fit );
       FPN_BOOL_FIELD( auto_roi_partition_overwide );
       FPN_BOOL_FIELD( auto_roi_final_fitted_partition );
       FPN_DOUBLE_FIELD( auto_roi_partition_min_gap_fwhm );
@@ -23851,14 +23883,46 @@ PeakFitResult fit_peaks_for_nuclides_joint(
       }
     }//if( prepass_cal )
 
-    JointPeakPlanner::Options planner_options;
-    planner_options.fit_centroid_shifts = vary_cal;
-    planner_options.cancel_flag = cancel_calc;
-    JointPeakPlanner::Result planned = JointPeakPlanner::fit( fit_fg, fit_bkg, planner_sources, fit_search_peaks,
-                                                              det_type, drf, planner_options );
+    // The planner, unless the scene fit is asked for and can do it (not, say, for lines above 3 MeV)
+    JointPeakPlanner::Result planned;
+    bool scene_fit_planned = false;
+    if( config.use_scene_fit )
+    {
+      SceneFit::Options scene_options;
+      scene_options.fit_energy_scale = vary_cal;
+      scene_options.cancel_flag = cancel_calc;
+      planned = SceneFit::fit( fit_fg, fit_bkg, planner_sources, fit_search_peaks, det_type, drf, scene_options );
+      if( cancelled() )
+        throw std::runtime_error( "cancelled" );
+      scene_fit_planned = planned.ok;
+    }
+    if( !planned.ok )
+    {
+      if( config.use_scene_fit )
+      {
+        const string prefix = "SceneFit: ";
+        const string why = SpecUtils::starts_with( planned.error, prefix.c_str() ) ? planned.error.substr( prefix.size() ) : planned.error;
+        result.warnings.push_back( "The whole-nuclide fit could not be used (" + why + "); the standard fit was used instead." );
+      }
+      result.roi_plan_trace.insert( end(result.roi_plan_trace), begin(planned.trace), end(planned.trace) );
+      JointPeakPlanner::Options planner_options;
+      planner_options.fit_centroid_shifts = vary_cal;
+      planner_options.cancel_flag = cancel_calc;
+      planned = JointPeakPlanner::fit( fit_fg, fit_bkg, planner_sources, fit_search_peaks, det_type, drf, planner_options );
+    }
     result.roi_plan_trace.insert( end(result.roi_plan_trace), begin(planned.trace), end(planned.trace) );
     if( !planned.ok )
       throw std::runtime_error( "the spectrum model failed: " + planned.error );
+    result.warnings.insert( end(result.warnings), begin(planned.notes), end(planned.notes) );
+    std::string absent;    // of the user's sources, not of those only fit for the background
+    for( size_t i = 0; i < num_requested; ++i )
+    {
+      const std::string name = RelActCalcAuto::to_name( planner_sources[i] );
+      if( std::find( begin(planned.absent_sources), end(planned.absent_sources), name ) != end(planned.absent_sources) )
+        absent += (absent.empty() ? "" : ", ") + name;
+    }
+    if( !absent.empty() )
+      result.warnings.push_back( "No peaks are given for " + absent + ": the spectrum is described as well without." );
     if( cancelled() )
       throw std::runtime_error( "cancelled" );
 
@@ -23912,9 +23976,34 @@ PeakFitResult fit_peaks_for_nuclides_joint(
     }
     std::vector<std::shared_ptr<const PeakDef>> context = fit_search_peaks;
     context.insert( end(context), begin(obstacles), end(obstacles) );
+    // (the areas of the user's own peaks that join are not)
+    const auto is_known = [&]( const PeakDef &p ) -> bool {
+      for( size_t i = 0; i < fit_kept.size(); ++i )
+      {
+        if( joined[i] && (fit_kept[i]->mean() == p.mean()) && (fit_kept[i]->amplitude() == p.amplitude()) )
+          return false;
+      }
+      return scene_fit_planned;
+    };
     std::vector<std::shared_ptr<const PeakDef>> fit = JointPeakPlanner::refit_in_policy_rois( to_refit, fit_fg, context,
                                                         peak_fit_prefs, det_type, planned.turn_on_energy, cancel_calc, result.roi_plan_trace,
-                                                        kept_ranges );
+                                                        kept_ranges, is_known, planned.widths_are_known );
+    if( scene_fit_planned )
+    {
+      // The peaks of other sources it handed over were held for this refit only, also beside a joined peak of the user's
+      for( std::shared_ptr<const PeakDef> &p : fit )
+      {
+        const bool was_held = std::any_of( begin(planned.peaks), end(planned.peaks), [&p]( const PeakDef &q ){
+          return !q.fitFor( PeakDef::Mean ) && (std::fabs( q.mean() - p->mean() ) < 1.0E-3);
+        } );
+        if( !was_held )
+          continue;
+        auto freed = std::make_shared<PeakDef>( *p );
+        freed->setFitFor( PeakDef::Mean, true );
+        freed->setFitFor( PeakDef::GaussAmplitude, true );
+        p = freed;
+      }
+    }//if( scene_fit_planned )
     if( fit_fg != foreground )
       fit = translate_peaks_in_order( fit, fit_fg->energy_calibration(), foreground->energy_calibration() );
 
@@ -23936,9 +24025,37 @@ PeakFitResult fit_peaks_for_nuclides_joint(
         const size_t index = source_index( *p );
         if( (index < source_colors.size()) && !source_colors[index].empty() )
           result.observable_peaks.back().setLineColor( Wt::WColor( Wt::WString::fromUTF8( source_colors[index] ) ) );
+        if( scene_fit_planned && (p->userLabel() == "background") )
+        {
+          PeakDef &line = result.observable_peaks.back();
+          if( !p->parentNuclide() )
+            label_background_line( line, config.norm_css_color, true );
+          else if( !config.norm_css_color.empty() )   // the crystal's own La138: no line of the room's
+            line.setLineColor( Wt::WColor( Wt::WString::fromUTF8( config.norm_css_color ) ) );
+          // Its nuclide may be one the user has in a source as well: this peak is not of that
+          line.useForShieldingSourceFit( false );
+          line.useForManualRelEff( false );
+        }
       }
     }
     std::sort( begin(result.observable_peaks), end(result.observable_peaks), &PeakDef::lessThanByMean );
+    if( scene_fit_planned )
+    {
+      // Peaks nobody asked for, fit since they are in a delivered ROI
+      std::string background, unidentified;
+      for( const PeakDef &p : result.observable_peaks )
+      {
+        const std::string where = SpecUtils::printCompact( p.mean(), 4 ) + " keV";
+        if( p.userLabel() == "background" )
+          background += (background.empty() ? "" : ", ") + (p.parentNuclide() ? (p.parentNuclide()->symbol + " ") : std::string()) + where;
+        else if( p.userLabel() == "unidentified" )
+          unidentified += (unidentified.empty() ? "" : ", ") + where;
+      }
+      if( !background.empty() )
+        result.warnings.push_back( "Also fit, because they share a region with the source's peaks: background at " + background + "." );
+      if( !unidentified.empty() )
+        result.warnings.push_back( "Also fit, beside the source's peaks: something else at " + unidentified + "; is a source missing from the list?" );
+    }//if( scene_fit_planned )
     result.fit_peaks = result.observable_peaks;
     result.uncombined_fit_peaks = result.observable_peaks;
 

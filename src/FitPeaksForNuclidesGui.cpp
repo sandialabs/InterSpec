@@ -232,6 +232,36 @@ SimpleDialog *showAdvancedDialog()
 }//SimpleDialog *showAdvancedDialog()
 
 
+FitMethod fit_method_pref( InterSpec *viewer )
+{
+  const FitMethod method = viewer ? static_cast<FitMethod>( UserPreferences::preferenceValue<int>( "FitSourcesMethod", viewer ) )
+                                  : FitMethod::Automatic;
+  switch( method )
+  {
+    case FitMethod::Automatic:
+    case FitMethod::WholeNuclide:
+    case FitMethod::Standard:
+      return method;
+  }
+  return FitMethod::Automatic;
+}//fit_method_pref(...)
+
+
+bool use_scene_fit( const FitMethod method, const PeakFitUtils::CoarseResolutionType det_type )
+{
+  if( det_type == PeakFitUtils::CoarseResolutionType::High )
+    return false;
+
+  switch( method )
+  {
+    case FitMethod::WholeNuclide: return true;
+    case FitMethod::Standard:     return false;
+    case FitMethod::Automatic:    break;
+  }
+  return FitPeaksForNuclides::PeakFitForNuclideConfig::scene_fit_is_default( det_type );
+}//use_scene_fit(...)
+
+
 void startFitSources( const bool /*from_advanced_dialog*/ )
 {
   InterSpec *viewer = InterSpec::instance();
@@ -375,6 +405,15 @@ void startFitSources( const bool /*from_advanced_dialog*/ )
   if( peak_fit_prefs )
     config.skew_type = peak_fit_prefs->m_peak_skew_type;
 
+  const FitMethod fit_method = fit_method_pref( viewer );
+  config.use_scene_fit = use_scene_fit( fit_method, det_type );
+
+  // What the result says of the method.  For HPGe only if the user asked for another one: a CZT can be taken for
+  //  HPGe when the file does not name its detector.
+  const char *method_note = config.use_scene_fit ? "fpn-summary-method-whole-nuclide" : "fpn-summary-method-standard";
+  if( det_type == PeakFitUtils::CoarseResolutionType::High )
+    method_note = (fit_method == FitMethod::WholeNuclide) ? "fpn-summary-method-hpge" : nullptr;
+
   // Let user continue using app while fitting.
   wApp->useStyleSheet( "InterSpec_resources/FitPeaksForNuclidesGui.css" );
   SimpleDialog *wait_dlg = SimpleDialog::make( WString::tr("fpn-wait-title"),
@@ -420,7 +459,7 @@ void startFitSources( const bool /*from_advanced_dialog*/ )
   //  so the "please wait" dialog has a chance to render before we start work.
   Wt::WServer::instance()->post( wApp->sessionId(),
     [viewer, wait_dlg_obs, fg_copy, bg_copy, weak_foreground, ref_lines_for_display,
-     base_nucs, drf_input, options, config, peak_fit_prefs, result]()
+     base_nucs, drf_input, options, config, method_note, peak_fit_prefs, result]()
   {
     InterSpec *viewer_a = InterSpec::instance();
     if( !wApp || !viewer_a )
@@ -491,7 +530,7 @@ void startFitSources( const bool /*from_advanced_dialog*/ )
         }
       },
       // Completion (session thread): dismiss wait dialog, dispatch on result.
-      [result, wait_dlg_obs, weak_foreground, ref_lines_for_display]()
+      [result, wait_dlg_obs, weak_foreground, ref_lines_for_display, method_note]()
       {
         SimpleDialog * const dlg = wait_dlg_obs.resolve_as<SimpleDialog>();
         if( dlg )
@@ -593,6 +632,13 @@ void startFitSources( const bool /*from_advanced_dialog*/ )
         summary_text->addStyleClass( "FitSourcesSummary" );
         summary_text->addStyleClass( "SelectableTxt" );
         summary_text->setInline( false );
+
+        if( method_note )
+        {
+          Wt::WText *method_text = contents->addNew<Wt::WText>( WString::tr( method_note ) );
+          method_text->addStyleClass( "FitSourcesSummary FainterTxt" );
+          method_text->setInline( false );
+        }
 
         // Size the chart to a comfortable width, then (below) size the dialog to match it so
         // the summary/warnings don't stretch the dialog far wider than the chart.
@@ -828,6 +874,7 @@ FitPeaksAdvancedWidget::FitPeaksAdvancedWidget()
     m_opt_fit_bkgnd_peaks( nullptr ),
     m_opt_fit_bkgnd_dont_use( nullptr ),
     m_opt_use_background( nullptr ),
+    m_opt_fit_method( nullptr ),
     m_opt_roi_sig_z( nullptr ),
     m_opt_obs_initial_sig( nullptr ),
     m_opt_obs_final_sig( nullptr ),
@@ -1293,7 +1340,7 @@ void FitPeaksAdvancedWidget::startComputation()
     try
     {
       *result = FitPeaksForNuclides::fit_peaks_for_nuclides( peaks_to_use, fg_copy, base_nucs, user_peaks,
-                                                            bg_to_use, drf, options, config, fit_prefs_to_use );
+                                                            bg_to_use, drf, options, config, fit_prefs_to_use, cancel_calc );
       WServer::instance()->post( sessionid, [=](){
         WApplication *app = WApplication::instance();
         if( app )
@@ -1397,7 +1444,10 @@ void FitPeaksAdvancedWidget::updateFromResult( std::shared_ptr<FitPeaksForNuclid
         summary += WString::tr("fpn-summary-rel-activities").arg( WString::fromUTF8( rel_str ) );
       }
     }
-    const size_t num_rois = result->fit_peaks.size();
+    std::set<const PeakContinuum *> continua;
+    for( const PeakDef &peak : result->fit_peaks )
+      continua.insert( peak.continuum().get() );
+    const size_t num_rois = continua.size();
     summary += WString::fromUTF8( " " );
     summary += WString::tr("fpn-summary-rois").arg( static_cast<int>( num_rois ) );
     m_status->setText( summary );
@@ -1567,7 +1617,8 @@ void FitPeaksAdvancedWidget::buildOptionsFromConfig()
   };
 
   auto add_form_row = [this, show_tool_tips]( const WString &label, WFormWidget *input,
-                                              const WString &tooltip = WString() ) {
+                                              const WString &tooltip = WString(),
+                                              const bool always_show_tooltip = false ) {
     WContainerWidget *row = m_options_div->addNew<WContainerWidget>();
     row->addStyleClass( "fpn-option-row" );
     WLabel *lbl = row->addNew<WLabel>( label );
@@ -1577,7 +1628,9 @@ void FitPeaksAdvancedWidget::buildOptionsFromConfig()
     inp_div->addStyleClass( "fpn-option-input" );
     inp_div->addWidget( std::unique_ptr<WWidget>( input ) );
     if( !tooltip.empty() )
-      HelpSystem::attachToolTipOn( {lbl, input}, tooltip, show_tool_tips );
+      HelpSystem::attachToolTipOn( {lbl, input}, tooltip, show_tool_tips,
+                                   always_show_tooltip ? HelpSystem::ToolTipPrefOverride::AlwaysShow
+                                                       : HelpSystem::ToolTipPrefOverride::RespectPreference );
   };
 
   // On phones, use shortened option labels so rows fit the narrow width; the
@@ -1684,6 +1737,29 @@ void FitPeaksAdvancedWidget::buildOptionsFromConfig()
     obs_fin->setRange( 0.1f, 20.f );
     obs_fin->valueChanged().connect( this, &FitPeaksAdvancedWidget::scheduleOptionsUpdate );
     add_form_row( trOpt("fpn-opt-obs-final-sig","fpn-opt-obs-final-sig-phone"), obs_fin.release(), WString::tr("fpn-opt-tt-obs-final-sig") );
+  }
+
+  // A preference, so the quick fit and the LLM tools use it as well.
+  {
+    using FitPeaksForNuclidesGui::FitMethod;
+    const bool high_res = (det_type == PeakFitUtils::CoarseResolutionType::High);
+    const WString whole_nuclide = WString::tr("fpn-fit-method-whole-nuclide"), standard = WString::tr("fpn-fit-method-standard");
+
+    auto fit_method = std::make_unique<WComboBox>();
+    m_opt_fit_method = fit_method.get();
+    m_opt_fit_method->addItem( WString::tr("fpn-fit-method-automatic")   // the items are in the order of `FitMethod`
+                .arg( FitPeaksForNuclidesGui::use_scene_fit( FitMethod::Automatic, det_type ) ? whole_nuclide : standard ) );
+    m_opt_fit_method->addItem( whole_nuclide );
+    m_opt_fit_method->addItem( standard );
+    m_opt_fit_method->setCurrentIndex( static_cast<int>( high_res ? FitMethod::Automatic
+                                                                  : FitPeaksForNuclidesGui::fit_method_pref( viewer ) ) );
+    m_opt_fit_method->setDisabled( high_res );
+    m_opt_fit_method->changed().connect( this, [this, viewer](){
+      UserPreferences::setPreferenceValue( "FitSourcesMethod", m_opt_fit_method->currentIndex(), viewer );
+      scheduleOptionsUpdate();
+    } );
+    add_form_row( WString::tr("fpn-opt-fit-method"), fit_method.release(),
+                  WString::tr( high_res ? "fpn-opt-tt-fit-method-hpge" : "fpn-opt-tt-fit-method" ), high_res );
   }
 
   {
@@ -1822,6 +1898,9 @@ FitPeaksForNuclides::PeakFitForNuclideConfig FitPeaksAdvancedWidget::currentConf
     config.rel_eff_eqn_type = static_cast<RelActCalc::RelEffEqnForm>( m_opt_rel_eff_type->currentIndex() );
   if( m_opt_rel_eff_order )
     config.rel_eff_eqn_order = static_cast<size_t>( m_opt_rel_eff_order->value() );
+  if( m_opt_fit_method )
+    config.use_scene_fit = FitPeaksForNuclidesGui::use_scene_fit(
+                static_cast<FitPeaksForNuclidesGui::FitMethod>( m_opt_fit_method->currentIndex() ), det_type );
   return config;
 }
 

@@ -495,6 +495,13 @@ add_test( NAME TJointPeakPlanner
   WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
 )
 
+add_executable( test_SceneFit test_SceneFit.cpp )
+target_link_libraries( test_SceneFit PRIVATE InterSpecLib )
+add_test( NAME TSceneFit
+  COMMAND $<TARGET_FILE:test_SceneFit> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
 add_executable( test_RelActCalcAuto_FwhmForm test_RelActCalcAuto_FwhmForm.cpp )
 target_link_libraries( test_RelActCalcAuto_FwhmForm PRIVATE InterSpecLib )
 add_test( NAME TRelActCalcAuto_FwhmForm

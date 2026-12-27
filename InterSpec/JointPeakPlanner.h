@@ -52,6 +52,7 @@
 #include <string>
 #include <vector>
 #include <memory>
+#include <functional>
 
 #include "InterSpec/PeakDef.h"
 #include "InterSpec/PeakFitUtils.h"
@@ -83,6 +84,7 @@ struct Result
   std::string error;
   std::vector<PeakDef> peaks;                 // delivered, ROIs share PeakContinuum instances
   std::vector<std::string> trace;
+  std::vector<std::string> notes;             // for the user: decisions the peaks alone do not show
   /** Per-channel components over channels [first_channel, first_channel + n): total, continuum (spline +
    physics + background template), spline, physics, bg_template, lines (background and nuisance columns),
    features (every source-feature column), delivered. */
@@ -94,6 +96,10 @@ struct Result
   std::vector<LineComponent> line_components;
   /** The detector turn-on's midpoint (keV) the model fit, or 0 if it fit none. */
   double turn_on_energy = 0.0;
+  /** Requested sources the fit found no peak of (SceneFit). */
+  std::vector<std::string> absent_sources;
+  /** The peaks' widths were measured on this spectrum's plain single lines: a ROI does not know them better. */
+  bool widths_are_known = false;
 };//struct Result
 
 
@@ -113,7 +119,11 @@ Result fit( const std::shared_ptr<const SpecUtils::Measurement> &foreground,
  planned amplitudes; no peak keeps the planner's External continuum.  Peaks fit to no area are dropped; the others
  keep the width and skew fit-for flags they came in with.  A ROI starts no lower than `turn_on_energy`
  (Result::turn_on_energy; 0 for none), and stays clear of `kept_ranges` (existing ROIs that are kept: a planned peak
- inside one gets no ROI).  Throws if `cancel_flag` is raised. */
+ inside one gets no ROI).  `is_known`, if not null: whether a planned peak's area comes from a fit that tells it
+ better than a ROI often can (SceneFit).  In a ROI of only such peaks the areas are a prior of its fit, which picks the
+ simple continuum that suits the data and the plan best; a weak peak the data do not show is dropped; and all peaks go out
+ with their mean and amplitude free, whatever was held for this fit.  `widths_are_known`: such a fit may change the widths only little
+ (Result::widths_are_known).  Throws if `cancel_flag` is raised. */
 std::vector<std::shared_ptr<const PeakDef>> refit_in_policy_rois( const std::vector<PeakDef> &planned,
                                         const std::shared_ptr<const SpecUtils::Measurement> &foreground,
                                         const std::vector<std::shared_ptr<const PeakDef>> &auto_search_peaks,
@@ -122,8 +132,23 @@ std::vector<std::shared_ptr<const PeakDef>> refit_in_policy_rois( const std::vec
                                         const double turn_on_energy,
                                         const std::shared_ptr<std::atomic_bool> &cancel_flag,
                                         std::vector<std::string> &trace,
-                                        const std::vector<std::pair<double,double>> &kept_ranges = {} );
+                                        const std::vector<std::pair<double,double>> &kept_ranges = {},
+                                        const std::function<bool(const PeakDef &)> &is_known = nullptr,
+                                        const bool widths_are_known = false );
 
+
+
+/** Whether a detector response's resolution curve describes this spectrum's peaks: false when the strong search
+ peaks' median width is more than sk_drf_width_tolerance off it (a response for another detector; a GR1 CZT's peaks
+ are 1.8x a 1.5 cm CZT's curve).  With fewer than sk_drf_width_min_peaks strong peaks the tolerance widens as
+ 1/sqrt(n) (one peak: 1.68x); with none, true.  `ratio` gets the median width ratio, `num_peaks` the count. */
+bool drf_resolution_fits( const std::shared_ptr<const DetectorPeakResponse> &drf,
+                          const std::vector<std::shared_ptr<const PeakDef>> &auto_search_peaks, double &ratio, size_t &num_peaks );
+
+
+/** The detector response's FWHM at `energy`, or the detector class' where the response's curve is no width there: a
+ fitted resolution polynomial can fall to zero, or be undefined, outside the energies it was fit at. */
+double drf_fwhm( const DetectorPeakResponse &drf, const PeakFitUtils::CoarseResolutionType det_type, const double energy );
 
 
 /** A linear energy-calibration error the strong search peaks agree on: measured = offset + (1 + gain) true. */
@@ -136,12 +161,13 @@ struct CalibrationCorrection
   std::vector<std::string> trace;
 };//struct CalibrationCorrection
 
-/** Before the planner, for detectors whose calibration may be several percent off: the significant search peaks
- vote for the offset and gain that put a strong requested-source or common background line (511, Bi214 609/1120/
- 1764, K40 1461, Tl208 2614 keV) under each of them, with a prior toward no change; the matched pairs then fix the
- map by weighted least squares (gain only, unless they span enough energy).  Applied only when at least two
- anchors agree, it matches more of them than the calibration as it is, and it moves a matched line by a quarter
- FWHM or more; smaller errors are left to the planner's centroid shifts.  Searched to +-8 % gain, +-10 keV. */
+/** Before the planner, for detectors whose calibration may be several percent off: weighs every offset and gain within
+ +-10 keV and +-8 %, "no error" among them, by how likely the significant search peaks are to sit where they do.  Under
+ each, a peak is on a line of a requested source (weaker ones only as far as a shield could make them its plainest), on
+ one of the background's or the crystal's, or on none, by chance; "on a line" takes the widths the peaks show.  Since
+ some correction puts a few peaks on lines by chance in most spectra, one is applied only if, over all of them, it at
+ least halves the expected harm (matched lines lost for being off their peaks), matches two peaks or more, and moves a
+ matched line by a third of a FWHM or more; smaller errors are left to the planner's centroid shifts. */
 CalibrationCorrection calibration_prepass( const std::shared_ptr<const SpecUtils::Measurement> &foreground,
                                            const std::vector<RelActCalcAuto::SrcVariant> &sources,
                                            const std::vector<std::shared_ptr<const PeakDef>> &auto_search_peaks,

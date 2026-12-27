@@ -25,6 +25,7 @@
 
 #include <map>
 #include <set>
+#include <array>
 #include <cmath>
 #include <atomic>
 #include <thread>
@@ -36,6 +37,8 @@
 #include <sstream>
 #include <algorithm>
 #include <stdexcept>
+
+#include <boost/math/distributions/students_t.hpp>
 
 #include "Eigen/Dense"
 
@@ -128,26 +131,39 @@ const double sk_evidence_prominent_yield = 0.1;  // only a source with an own li
 const double sk_width_refine_min_z = 30.0;   // features this strong measure their width; a resolution model off by
 const double sk_width_refine_min_change = 1.05;  // ... this much somewhere is corrected and the fit rerun, ...
 const double sk_width_refine_max_scale = 1.15;   // ... widening capped (deviance favours wide peaks)
-// Calibration pre-pass (see calibration_prepass): a field scintillator's gain can be off by several percent
-const double sk_cal_min_rel_yield = 0.05;     // source lines at least this strong (relative to the source's strongest) are matched
+// Calibration pre-pass (see calibration_prepass): a field scintillator's gain can be off by several percent.  The widths
+//  and shares describe where the strong search peaks of well-calibrated spectra sit; the answer hardly depends on them.
 const double sk_cal_min_energy = 30.0;       // keV; search peaks below are not anchors
-const double sk_cal_anchor_min_z = 10.0;     // search peaks at least this significant are anchors
-const double sk_cal_match_fwhm = 0.3;        // an anchor matches a line within this many FWHM (the vote's sigma)
+const double sk_cal_anchor_min_z = 5.0;      // search peaks at least this significant are anchors
 const double sk_cal_max_gain = 0.08;         // the gain error searched, +-
 const double sk_cal_gain_step = 0.0005;
 const double sk_cal_max_offset = 10.0;       // keV, the offset error searched, +-
 const double sk_cal_offset_step = 0.25;
-const double sk_cal_prior_weight = 0.25;     // the no-change prior costs a quarter of an anchor's vote at ...
-const double sk_cal_prior_gain = 0.04;       // ... 4 % gain, or ...
-const double sk_cal_prior_offset = 5.0;      // ... 5 keV offset
-const double sk_cal_min_span_for_offset = 1.5;  // matched lines must span this energy ratio to fit an offset too
-const double sk_cal_min_move_fwhm = 0.25;    // the correction is applied only if it moves a matched line this far
-const double sk_cal_rms_ratio = 0.5;         // ... and matches more anchors, or as many with their pair rms cut to this
-const double sk_cal_blend_fwhm = 1.0;        // lines closer than this blend into one peak (one target)
-const double sk_cal_point_dominance = 0.8;   // a blend is a point target if one source's line carries this much of it
-const double sk_cal_weak_rel_yield = 0.001;  // a source's lines this strong, below sk_cal_min_rel_yield, veto anchors on them
-const double sk_cal_max_pull_fwhm = 0.2;     // a correction may not leave a pair farther than this off its line (if closer before)
-                                             //  fraction (fitting noise cuts it only by sqrt((n - k)/n))
+const double sk_cal_core_fwhm = 0.10;        // a peak sits within this many FWHM (sigma) of its line, or, ...
+const double sk_cal_tail_fwhm = 0.25;        // ... blended, scattered or tailing, within this many, ...
+const double sk_cal_tail_share = 0.3;        // ... this share of the time ...
+const double sk_cal_nonlinearity = 0.003;    // ... with this much (fraction of the energy) left of a linear calibration ...
+const double sk_cal_min_sigma = 0.5;         // ... and this many keV
+const double sk_cal_visible_decades = 1.2;   // a line this many decades under its source's strongest is not expected as a peak
+const double sk_cal_chance_share = 0.1;      // this share of the peaks is on no known line (Compton edges, scatter), or, ...
+const double sk_cal_poor_list_share = 0.5;   // ... if the list lacks a source in the spectrum, this one, ...
+const double sk_cal_poor_list_prob = 0.2;    // ... which has this probability
+const double sk_cal_background_share = 0.25; // ... and this share of the others is background, ...
+const double sk_cal_background_plainest = 3.0;  // ... whose K40 and Tl208 peaks are this likely, relative to its other plain ones, ...
+const double sk_cal_background_minor = 0.1;  // ... and its lesser lines this
+const double sk_cal_good_prob = 0.85;        // before looking: the calibration is good, to about ...
+const double sk_cal_good_gain = 0.006;       // ... this gain and ...
+const double sk_cal_good_offset = 1.0;       // ... offset (keV), with this probability; ...
+const double sk_cal_drift_prob = 0.09;       // ... its gain alone has drifted (temperature, high voltage), with this one; ...
+const double sk_cal_bad_gain = 0.04;         // ... else both are off, by about this gain ...
+const double sk_cal_bad_offset = 4.0;        // ... and offset (keV)
+const double sk_cal_harm_fwhm = 0.5;         // a line this many FWHM off its peak is lost
+const double sk_cal_max_harm_ratio = 0.5;    // a correction must cut the expected harm to this fraction, ...
+const double sk_cal_min_move_fwhm = 0.35;    // ... and move a matched line this far (less is sk_max_shift_fwhm's to take)
+const double sk_cal_same_map_fwhm = 0.25;    // maps this close at every matched line are one correction
+const double sk_cal_min_span_for_offset = 1.5;  // three matched lines spanning this energy ratio can fit an offset and a gain, ...
+const double sk_cal_offset_confidence = 0.99;   // ... used if they call for the offset with this confidence (F test): it
+                                                //  extrapolates to the lines below them
 const double sk_shift_min_z = 20.0;          // features this strong may shift their centroid ...
 const double sk_max_shift_fwhm = 0.3;        // ... by up to this much (scatter, calibration); the others take the
 const double sk_shift_kernel_ln = 0.5;       // ... strong ones' shifts through a Gaussian kernel this wide in ln(E), ...
@@ -157,6 +173,17 @@ const double sk_calibration_search_min_z = 8.0;  // a search peak this significa
 const double sk_deliver_background_z = 5.0;  // background lines delivered (labelled "background") at this z
 const double sk_deliver_nuisance_z = 5.0;    // unexplained peaks delivered (labelled "unidentified") at this z, ...
 const double sk_labr_alpha_min_energy = 1600.0;  // ... except, for LaBr3, above this (its alpha-contamination bumps)
+const double sk_sure_planned_z = 6.0;        // a planned peak more significant than this is there, whatever its ROI says ...
+// ... (fit_planned_roi): how far, relative to it, a planned area may be off as a prior, for a requested source's peak ...
+const double sk_planned_area_scatter = 0.15;
+const double sk_planned_unrequested_scatter = 0.5;  // ... and another's; ...
+const double sk_planned_mean_scatter = 0.1;  // ... its mean (FWHM); the relative errors of ...
+const double sk_planned_peak_error = 0.03;   // ... a Gaussian peak's shape, and of ...
+const double sk_planned_continuum_error = 0.01;  // ... a simple continuum's; and ...
+const double sk_planned_equal_chi2 = 16.0;   // ... continua whose chi2 is this close to the chosen one's do as well
+// ... Where the widths are known: how far (ratio) a ROI's own may be off, as they trade with the continuum's bend; and a
+//     continuum lower than this times both its ends has given its counts to a peak
+const double sk_planned_known_width = 1.25, sk_planned_continuum_dip = 0.5;
 const double sk_merge_delivered_fwhm = 0.5;  // delivered peaks closer than this become one peak
 const double sk_split_feature_fwhm = 0.5;    // a delivered feature's line groups this far apart become their own peaks ...
 const double sk_split_min_share = 0.10;      // ... each this much of the area and alone above present_z
@@ -513,10 +540,11 @@ vector<SourceLine> make_source_lines( const vector<RelActCalcAuto::SrcVariant> &
 }//make_source_lines(...)
 
 
-/** Whether a detector response's resolution curve describes this spectrum's peaks: false when the strong search
- peaks' median width is more than sk_drf_width_tolerance off it (a response for another detector; a GR1 CZT's peaks
- are 1.8x a 1.5 cm CZT's curve).  With fewer than sk_drf_width_min_peaks strong peaks the tolerance widens as
- 1/sqrt(n) (one peak: 1.68x); with none, true.  `ratio` gets the median width ratio, `num_peaks` the count. */
+}//namespace
+
+
+namespace JointPeakPlanner
+{
 bool drf_resolution_fits( const shared_ptr<const DetectorPeakResponse> &drf,
                           const vector<shared_ptr<const PeakDef>> &auto_search_peaks, double &ratio, size_t &num_peaks )
 {
@@ -548,8 +576,6 @@ bool drf_resolution_fits( const shared_ptr<const DetectorPeakResponse> &drf,
 }//drf_resolution_fits(...)
 
 
-/** The detector response's FWHM at `energy`, or the detector class' where the response's curve is no width there: a
- fitted resolution polynomial can fall to zero, or be undefined, outside the energies it was fit at. */
 double drf_fwhm( const DetectorPeakResponse &drf, const PeakFitUtils::CoarseResolutionType det_type, const double energy )
 {
   const double f = drf.peakResolutionFWHM( static_cast<float>( energy ) );
@@ -558,7 +584,13 @@ double drf_fwhm( const DetectorPeakResponse &drf, const PeakFitUtils::CoarseReso
     return f;
   return class_fwhm;
 }//drf_fwhm(...)
+}//namespace JointPeakPlanner
 
+
+namespace
+{
+using JointPeakPlanner::drf_fwhm;
+using JointPeakPlanner::drf_resolution_fits;
 
 /** Relative weight of a line: source scale x yield x relative efficiency. */
 double line_weight( const SourceLine &l, const RelEff &eff, const vector<double> &source_scale )
@@ -3127,13 +3159,15 @@ Result fit_impl( const shared_ptr<const SpecUtils::Measurement> &foreground,
  and widths held at the planner's, peak amplitudes and a polynomial continuum are a linear fit.  When even that
  is under-determined or gives a non-positive amplitude (lines closer than a channel), the planner's own
  amplitudes, from its whole-spectrum fit, are kept and only the continuum under them is fit.  Either way the
- peaks get an ordinary continuum: the planner's External one must not reach the user.  A CDF step becomes the
+ peaks get an ordinary continuum: the planner's External one must not reach the user.  `hold_amplitudes`: only
+ the continuum is fit.  A CDF step becomes the
  data-defined step of the same order (its step coefficient is the non-linear part).  Returns the peaks, or an
  empty vector if the ROI has too few channels for even a continuum. */
 vector<shared_ptr<const PeakDef>> linear_fallback_fit( const vector<shared_ptr<const PeakDef>> &roi_peaks,
                                                        const shared_ptr<const SpecUtils::Measurement> &data,
                                                        const double roi_lower, const double roi_upper,
-                                                       PeakContinuum::OffsetType continuum, string &how )
+                                                       PeakContinuum::OffsetType continuum,
+                                                       const bool hold_amplitudes, string &how )
 {
   vector<shared_ptr<const PeakDef>> answer;
   const shared_ptr<const vector<float>> channel_energies = data ? data->channel_energies() : nullptr;
@@ -3220,6 +3254,8 @@ vector<shared_ptr<const PeakDef>> linear_fallback_fit( const vector<shared_ptr<c
                                                      PeakContinuum::OffsetType::Constant };
   for( const bool free_amplitudes : { true, false } )
   {
+    if( free_amplitudes && hold_amplitudes )
+      continue;
     for( const PeakContinuum::OffsetType type : orders )
     {
       if( try_fit( type, free_amplitudes ) )
@@ -3254,6 +3290,395 @@ Result fit( const shared_ptr<const SpecUtils::Measurement> &foreground,
   return second;
 }//fit(...)
 
+namespace
+{
+/** A ROI's fit with the areas of the whole-spectrum fit as a prior (see fit_planned_roi). */
+struct PlannedRoiFit
+{
+  vector<shared_ptr<PeakDef>> peaks;      // as planned: same order and number
+  double chi2 = 0.0, prior = 0.0;
+  size_t num_continuum_par = 0, num_channel = 0;
+  bool ok = false;
+  bool dips = false;    // the continuum, under a peak, as none does
+  /** With the Bayesian information criterion's price for each parameter of the continuum. */
+  double cost() const { return chi2 + prior + std::log( std::max<size_t>( num_channel, 3 ) )*num_continuum_par; }
+  bool is_better_than( const PlannedRoiFit &rhs, const double price = 0.0 ) const
+  {
+    return (dips != rhs.dips) ? rhs.dips : ((cost() + price) < rhs.cost());
+  }
+};//struct PlannedRoiFit
+
+
+/** Whether the peak is of a source nobody asked for, handed over since it is beside one of a requested source. */
+bool is_unrequested( const PeakDef &p )
+{
+  return (p.userLabel() == "background") || (p.userLabel() == "unidentified");
+}
+
+
+/** The variance of a planned area as a prior. */
+double planned_area_variance( const PeakDef &p )
+{
+  // Without a background record (nothing else ties them) the areas of other sources' lines are known less well
+  const double scatter = is_unrequested( p ) ? sk_planned_unrequested_scatter : sk_planned_area_scatter;
+  return std::pow( std::max( p.amplitudeUncert(), 1.0 ), 2.0 ) + std::pow( scatter*p.amplitude(), 2.0 );
+}
+
+
+/** How far a peak's area and mean are from a planned one's, as a chi2. */
+double distance_from_plan( const PeakDef &p, const PeakDef &planned )
+{
+  return std::pow( p.amplitude() - planned.amplitude(), 2.0 ) / planned_area_variance( planned )
+         + std::pow( (p.mean() - planned.mean())/(sk_planned_mean_scatter*planned.fwhm()), 2.0 );
+}
+
+
+/** Fills in chi2, prior and num_channel of a fit from its peaks and their continuum, as anyone drawing them would.
+ The variance has the relative errors of the shapes as well, which a Gaussian on a simple continuum always has. */
+void judge_planned_fit( PlannedRoiFit &fit, const vector<shared_ptr<const PeakDef>> &planned,
+                        const shared_ptr<const SpecUtils::Measurement> &data )
+{
+  fit.ok = false;
+  const vector<shared_ptr<const PeakDef>> peaks( begin(fit.peaks), end(fit.peaks) );
+  if( peaks.empty() || (peaks.size() != planned.size()) )
+    return;
+  const PeakContinuum &continuum = *peaks.front()->continuum();
+  const vector<float> &energies = *data->channel_energies(), &counts = *data->gamma_counts();
+  const size_t first = data->find_gamma_channel( static_cast<float>( continuum.lowerEnergy() ) );
+  const size_t last = std::min( data->find_gamma_channel( static_cast<float>( continuum.upperEnergy() ) ), energies.size() - 2 );
+  if( last <= first )
+    return;
+  const size_t n = last - first + 1;
+  vector<double> under( n, 0.0 ), above( n, 0.0 );
+  continuum.offset_integral( &energies[first], &under[0], n, data, peaks );
+  for( const shared_ptr<const PeakDef> &p : peaks )
+    p->gauss_integral( &energies[first], &above[0], n );
+  fit.chi2 = fit.prior = 0.0;
+  fit.num_channel = n;
+  for( size_t i = 0; i < n; ++i )
+  {
+    under[i] = std::max( under[i], 0.0 );
+    const double model = under[i] + above[i];
+    const double variance = std::max( model, 1.0 ) + std::pow( sk_planned_peak_error*above[i], 2.0 )
+                            + std::pow( sk_planned_continuum_error*under[i], 2.0 );
+    fit.chi2 += std::pow( counts[first+i] - model, 2.0 ) / variance;
+  }
+  fit.dips = (*std::min_element( begin(under), end(under) ) < sk_planned_continuum_dip*std::min( under.front(), under.back() ));
+  for( size_t j = 0; j < planned.size(); ++j )
+    fit.prior += distance_from_plan( *peaks[j], *planned[j] );
+  fit.ok = std::isfinite( fit.cost() );
+}//judge_planned_fit(...)
+
+
+/** Puts a free fit's peaks in the plan's order, and gives each the source, label and color of its planned one (`named`).
+ Overlapping peaks can pass each other in a fit: which is which is what brings them closest to the plan, not which one the
+ fit started where. */
+void match_to_plan( vector<shared_ptr<PeakDef>> &fit, const vector<shared_ptr<const PeakDef>> &named,
+                    const vector<shared_ptr<const PeakDef>> &planned )
+{
+  std::stable_sort( begin(fit), end(fit), []( const shared_ptr<PeakDef> &a, const shared_ptr<PeakDef> &b ){ return a->mean() < b->mean(); } );
+  for( bool improved = true; improved; )
+  {
+    improved = false;
+    for( size_t i = 0; i < fit.size(); ++i )
+    {
+      for( size_t j = i + 1; j < fit.size(); ++j )
+      {
+        const double now = distance_from_plan( *fit[i], *planned[i] ) + distance_from_plan( *fit[j], *planned[j] );
+        const double swapped = distance_from_plan( *fit[j], *planned[i] ) + distance_from_plan( *fit[i], *planned[j] );
+        if( swapped < (now - 1.0E-6) )
+        {
+          std::swap( fit[i], fit[j] );
+          improved = true;
+        }
+      }
+    }
+  }//while( improved )
+  for( size_t j = 0; j < fit.size(); ++j )
+  {
+    auto p = make_shared<PeakDef>( *named[j] );
+    for( int c = 0; c < static_cast<int>( PeakDef::NumCoefficientTypes ); ++c )
+    {
+      const PeakDef::CoefficientType type = static_cast<PeakDef::CoefficientType>( c );
+      p->set_coefficient( fit[j]->coefficient( type ), type );
+      p->set_uncertainty( fit[j]->uncertainty( type ), type );
+    }
+    p->setContinuum( fit[j]->continuum() );
+    fit[j] = p;
+  }
+}//match_to_plan(...)
+
+
+/** Least squares for the areas (not negative) and one form of continuum, at the planned means and widths, with
+ the planned areas as a prior if `use_prior`.  The step of a CDF continuum follows the areas, so a few rounds. */
+PlannedRoiFit fit_planned_areas( const vector<shared_ptr<const PeakDef>> &planned,
+                                 const shared_ptr<const SpecUtils::Measurement> &data,
+                                 const PeakContinuum::OffsetType type, const bool use_prior )
+{
+  typedef PeakContinuum::OffsetType T;
+  PlannedRoiFit answer;
+  const double lower = planned.front()->continuum()->lowerEnergy(), upper = planned.front()->continuum()->upperEnergy();
+  const vector<float> &energies = *data->channel_energies(), &counts = *data->gamma_counts();
+  const size_t first = data->find_gamma_channel( static_cast<float>( lower ) );
+  const size_t last = std::min( data->find_gamma_channel( static_cast<float>( upper ) ), energies.size() - 2 );
+  const Eigen::Index num_step = ((type == T::FlatStepCDF) || (type == T::LinearStepCDF)) ? 1 : ((type == T::BiLinearStepCDF) ? 2 : 0);
+  const Eigen::Index num_poly = static_cast<Eigen::Index>( PeakContinuum::num_parameters( type ) ) - num_step;
+  const Eigen::Index num_cont = num_poly + num_step, num_peak = static_cast<Eigen::Index>( planned.size() );
+  const Eigen::Index n = (last > first) ? static_cast<Eigen::Index>( last - first + 1 ) : 0;
+  if( n < (num_cont + num_peak + 1) )
+    return answer;
+
+  Eigen::MatrixXd X = Eigen::MatrixXd::Zero( n, num_cont + num_peak );
+  for( Eigen::Index i = 0; i < n; ++i )
+  {
+    const double x0 = energies[first+i] - lower, x1 = energies[first+i+1] - lower;
+    for( Eigen::Index k = 0; k < num_poly; ++k )
+      X(i,k) = (std::pow( x1, k + 1.0 ) - std::pow( x0, k + 1.0 )) / (k + 1.0);
+  }
+  // The step of all peaks together, one count high per keV
+  auto unit_step = make_shared<PeakContinuum>();
+  unit_step->setType( T::FlatStepCDF );
+  unit_step->setRange( lower, upper );
+  unit_step->setParameters( lower, vector<double>{ 0.0, 1.0 }, vector<double>{ 0.0, 0.0 } );
+  for( Eigen::Index j = 0; j < num_peak; ++j )
+  {
+    PeakDef unit( *planned[j] );
+    unit.setAmplitude( 1.0 );
+    vector<double> shape( n, 0.0 );
+    unit.gauss_integral( &energies[first], &shape[0], static_cast<size_t>( n ) );
+    X.col( num_cont + j ) = Eigen::Map<const Eigen::VectorXd>( shape.data(), n );
+    answer.peaks.push_back( make_shared<PeakDef>( *planned[j] ) );
+    answer.peaks.back()->setContinuum( unit_step );
+  }
+
+  Eigen::VectorXd y( n ), variance( n ), coef;
+  for( Eigen::Index i = 0; i < n; ++i )
+  {
+    y(i) = counts[first+i];
+    variance(i) = std::max( 1.0, y(i) );
+  }
+  Eigen::MatrixXd covariance;
+  vector<char> is_zero( planned.size(), 0 );
+  for( int round = 0; round < 6; ++round )
+  {
+    if( num_step )
+    {
+      vector<double> step( n, 0.0 );
+      const vector<shared_ptr<const PeakDef>> peaks( begin(answer.peaks), end(answer.peaks) );
+      unit_step->offset_integral( &energies[first], &step[0], static_cast<size_t>( n ), data, peaks );
+      for( Eigen::Index i = 0; i < n; ++i )
+      {
+        X(i,num_poly) = step[i];
+        if( num_step > 1 )
+          X(i,num_poly+1) = step[i] * (0.5*(energies[first+i] + energies[first+i+1]) - lower);
+      }
+    }
+    const Eigen::MatrixXd weighted = variance.cwiseInverse().asDiagonal() * X;
+    Eigen::MatrixXd H = X.transpose() * weighted;
+    Eigen::VectorXd b = weighted.transpose() * y;
+    for( Eigen::Index j = 0; j < num_peak; ++j )
+    {
+      const Eigen::Index k = num_cont + j;
+      if( use_prior )
+      {
+        const double weight = 1.0/planned_area_variance( *planned[j] );
+        H(k,k) += weight;
+        b(k) += weight * planned[j]->amplitude();
+      }
+      if( is_zero[j] )
+      {
+        H.row( k ).setZero();
+        H.col( k ).setZero();
+        H(k,k) = 1.0;
+        b(k) = 0.0;
+      }
+    }
+    const Eigen::VectorXd scale = H.diagonal().cwiseMax( 1.0E-300 ).cwiseSqrt().cwiseInverse();
+    Eigen::MatrixXd scaled = scale.asDiagonal() * H * scale.asDiagonal();
+    scaled.diagonal().array() += 1.0E-12;
+    const Eigen::LDLT<Eigen::MatrixXd> ldlt( scaled );
+    coef = scale.asDiagonal() * ldlt.solve( scale.asDiagonal() * b );
+    covariance = scale.asDiagonal() * ldlt.solve( Eigen::MatrixXd::Identity( H.rows(), H.cols() ) ) * scale.asDiagonal();
+    if( !coef.allFinite() || !covariance.allFinite() )
+      return answer;
+    for( Eigen::Index j = 0; j < num_peak; ++j )
+    {
+      is_zero[j] |= (coef(num_cont+j) < 0.0);
+      answer.peaks[j]->setAmplitude( std::max( 0.0, coef(num_cont+j) ) );
+    }
+    const Eigen::VectorXd above = X.rightCols( num_peak ) * coef.tail( num_peak ).cwiseMax( 0.0 );
+    const Eigen::VectorXd under = (X.leftCols( num_cont ) * coef.head( num_cont )).cwiseMax( 0.0 );
+    variance = (above + under).cwiseMax( 1.0 ) + (sk_planned_peak_error*above).cwiseAbs2() + (sk_planned_continuum_error*under).cwiseAbs2();
+  }//for( rounds )
+
+  vector<double> values, uncertainties;
+  for( Eigen::Index k = 0; k < num_cont; ++k )
+  {
+    values.push_back( coef(k) );
+    uncertainties.push_back( std::sqrt( std::max( 0.0, covariance(k,k) ) ) );
+  }
+  auto continuum = make_shared<PeakContinuum>();
+  continuum->setType( type );
+  continuum->setRange( lower, upper );
+  continuum->setParameters( lower, values, uncertainties );
+  for( Eigen::Index j = 0; j < num_peak; ++j )
+  {
+    answer.peaks[j]->setAmplitudeUncert( std::sqrt( std::max( 0.0, covariance(num_cont+j,num_cont+j) ) ) );
+    answer.peaks[j]->setContinuum( continuum );
+  }
+  answer.num_continuum_par = static_cast<size_t>( num_cont );
+  judge_planned_fit( answer, planned, data );
+  return answer;
+}//fit_planned_areas(...)
+
+
+/** Fits a ROI's peaks, planned by a whole-spectrum fit that knows their areas better than a ROI often can (what is a
+ weak peak and what a bend of the continuum), but has a continuum the ROI's simple one can not follow everywhere.  So
+ the planned areas are a prior, every simple continuum is tried, and the one that describes the data and the plan best is
+ taken: never a peak held against the data.  Means, then widths (little, if `widths_are_known`), are freed where the data
+ still disagree.  The spread of the areas among the continua that do about as well, and what they are off the plan, are part
+ of their uncertainty.  Peaks the data refute are taken out of `planned`; empty if none is left, or if nothing can be fit. */
+vector<shared_ptr<const PeakDef>> fit_planned_roi( vector<shared_ptr<const PeakDef>> &planned,
+                                                   const shared_ptr<const SpecUtils::Measurement> &data,
+                                                   const PeakContinuum::OffsetType policy_type,
+                                                   const PeakFitUtils::CoarseResolutionType det_type,
+                                                   const bool widths_are_known,
+                                                   const shared_ptr<std::atomic_bool> &cancel_flag,
+                                                   size_t &num_dropped, vector<string> &trace )
+{
+  typedef PeakContinuum::OffsetType T;
+  vector<T> types{ policy_type };      // more flexible ones (cubic, bi-linear step) take counts from the peaks
+  for( const T type : { T::Linear, T::Quadratic, T::FlatStepCDF, T::LinearStepCDF } )
+  {
+    if( type != policy_type )
+      types.push_back( type );
+  }
+
+  vector<PlannedRoiFit> fits;
+  const auto best_of_all = [&]() -> const PlannedRoiFit * {
+    fits.clear();
+    for( const T type : types )
+    {
+      fits.push_back( fit_planned_areas( planned, data, type, true ) );
+      fits.back().dips = fits.back().dips && widths_are_known;
+    }
+    const PlannedRoiFit *best = nullptr;
+    for( const PlannedRoiFit &fit : fits )
+      best = (fit.ok && (!best || fit.is_better_than( *best ))) ? &fit : best;
+    return best;
+  };
+  const PlannedRoiFit *best = best_of_all();
+  if( !best )
+    return {};
+
+  // A weak planned peak that the ROI's data alone do not show, on the same continuum, was a mistake
+  const PlannedRoiFit data_only = fit_planned_areas( planned, data, best->peaks.front()->continuum()->type(), false );
+  if( data_only.ok )
+  {
+    vector<shared_ptr<const PeakDef>> kept;
+    for( size_t j = 0; j < planned.size(); ++j )
+    {
+      const PeakDef &p = *planned[j], &q = *data_only.peaks[j];
+      const double missing = p.amplitude() - q.amplitude();
+      const bool refuted = (p.amplitude() < sk_sure_planned_z*p.amplitudeUncert()) && (q.amplitude() < 0.3*p.amplitude())
+                           && (missing > 2.0*std::hypot( p.amplitudeUncert(), q.amplitudeUncert() ));
+      if( !refuted )
+        kept.push_back( planned[j] );
+    }
+    if( kept.size() < planned.size() )
+    {
+      num_dropped += planned.size() - kept.size();
+      trace.push_back( "policy refit: " + std::to_string( planned.size() - kept.size() ) + " weak planned peaks the ROI does not show are dropped" );
+      planned = kept;
+      best = planned.empty() ? nullptr : best_of_all();
+      if( !best )
+        return {};
+    }
+  }//if( data_only.ok )
+
+  PlannedRoiFit answer = *best;
+  string how = "planned means";
+  for( const bool free_widths : { false, true } )
+  {
+    // Freeing them must be called for: a width trades with the continuum
+    if( answer.chi2 < (free_widths ? 2.0 : 1.0)*answer.num_channel )
+      break;
+    vector<shared_ptr<const PeakDef>> input;
+    for( const shared_ptr<PeakDef> &p : answer.peaks )
+    {
+      auto np = make_shared<PeakDef>( *p );
+      np->setAmplitude( std::max( np->amplitude(), 1.0 ) );
+      np->setFitFor( PeakDef::Mean, true );
+      np->setFitFor( PeakDef::GaussAmplitude, true );
+      np->setFitFor( PeakDef::Sigma, free_widths );
+      for( const PeakDef::CoefficientType c : { PeakDef::SkewPar0, PeakDef::SkewPar1, PeakDef::SkewPar2,
+                                                PeakDef::SkewPar3, PeakDef::SkewPar4, PeakDef::SkewPar5 } )
+        np->setFitFor( c, false );
+      input.push_back( np );
+    }
+    PlannedRoiFit freed;
+    freed.num_continuum_par = answer.num_continuum_par;
+    try
+    {
+      for( const shared_ptr<const PeakDef> &p : PeakFitLM::fit_peaks_in_roi_LM( input, data, det_type, {}, cancel_flag ) )
+        freed.peaks.push_back( make_shared<PeakDef>( *p ) );
+      if( freed.peaks.size() == planned.size() )
+        match_to_plan( freed.peaks, input, planned );
+      judge_planned_fit( freed, planned, data );
+    }catch( std::exception & )
+    {
+      freed.ok = false;
+    }
+    freed.dips = freed.dips && widths_are_known;
+    for( size_t j = 0; freed.ok && widths_are_known && (j < planned.size()); ++j )
+      freed.ok = (std::fabs( std::log( freed.peaks[j]->fwhm()/planned[j]->fwhm() ) ) < std::log( sk_planned_known_width ));
+    if( freed.ok && freed.is_better_than( answer, 2.0*planned.size() ) )
+    {
+      answer = freed;
+      how = free_widths ? "means and widths free" : "means free";
+    }
+  }//for( means free, then widths as well )
+
+  vector<double> spread( planned.size(), 0.0 );
+  for( const PlannedRoiFit &other : fits )
+  {
+    for( size_t j = 0; other.ok && (other.chi2 < (best->chi2 + sk_planned_equal_chi2)) && (j < planned.size()); ++j )
+      spread[j] = std::max( spread[j], std::fabs( other.peaks[j]->amplitude() - best->peaks[j]->amplitude() ) );
+  }
+  // ... as is what the whole spectrum and the ROI make of the same counts differently: both are sensible fits, and simulated
+  // spectra show errors of about that size on top of the statistical ones.  Nor does a ROI, with the widths held, know an area
+  // better than the whole spectrum does.
+  for( size_t j = 0; j < planned.size(); ++j )
+  {
+    PeakDef &p = *answer.peaks[j];
+    const double sigma = std::sqrt( std::pow( std::max( p.amplitudeUncert(), 0.0 ), 2.0 ) + spread[j]*spread[j]
+                                    + std::pow( p.amplitude() - planned[j]->amplitude(), 2.0 ) );
+    p.setAmplitudeUncert( std::max( planned[j]->amplitudeUncert(), sigma ) );
+  }
+
+  char buffer[256];
+  snprintf( buffer, sizeof(buffer), "policy refit: %s, %s; chi2 %.1f for %zu channels, %.1f against the plan", how.c_str(),
+            PeakContinuum::offset_type_str( answer.peaks.front()->continuum()->type() ), answer.chi2, answer.num_channel, answer.prior );
+  trace.push_back( buffer );
+
+  // Nor is a weak one left to draw where next to nothing is
+  vector<shared_ptr<const PeakDef>> peaks;
+  for( size_t j = 0; j < planned.size(); ++j )
+  {
+    const bool is_weak = (planned[j]->amplitude() < sk_sure_planned_z*planned[j]->amplitudeUncert());
+    if( !is_weak || (answer.peaks[j]->amplitude() > answer.peaks[j]->amplitudeUncert()) )
+      peaks.push_back( answer.peaks[j] );
+  }
+  num_dropped += answer.peaks.size() - peaks.size();
+  if( peaks.empty() )
+    planned.clear();
+  return peaks;
+}//fit_planned_roi(...)
+
+
+}//namespace
+
+
 vector<shared_ptr<const PeakDef>> refit_in_policy_rois( const vector<PeakDef> &planned,
                                                         const shared_ptr<const SpecUtils::Measurement> &foreground,
                                                         const vector<shared_ptr<const PeakDef>> &input_search_peaks,
@@ -3262,7 +3687,9 @@ vector<shared_ptr<const PeakDef>> refit_in_policy_rois( const vector<PeakDef> &p
                                                         const double turn_on_energy,
                                                         const shared_ptr<std::atomic_bool> &cancel_flag,
                                                         vector<string> &trace,
-                                                        const vector<pair<double,double>> &kept_ranges )
+                                                        const vector<pair<double,double>> &kept_ranges,
+                                                        const std::function<bool(const PeakDef &)> &is_known,
+                                                        const bool widths_are_known )
 {
   const vector<shared_ptr<const PeakDef>> auto_search_peaks = by_mean( input_search_peaks );
   vector<shared_ptr<const PeakDef>> peaks;
@@ -3455,20 +3882,24 @@ vector<shared_ptr<const PeakDef>> refit_in_policy_rois( const vector<PeakDef> &p
       np->setFitFor( PeakDef::Sigma, false );
       input.push_back( np );
     }
+    const bool roi_is_known = is_known && std::all_of( begin(roi.members), end(roi.members), [&]( const size_t i ){ return is_known( *peaks[i] ); } );
     vector<shared_ptr<const PeakDef>> fit;
     string failure = "no peaks returned";
     try
     {
-      fit = PeakFitLM::fit_peaks_in_roi_LM( input, foreground, det_type, {}, cancel_flag );
+      fit = roi_is_known ? fit_planned_roi( input, foreground, roi.choice.continuum, det_type, widths_are_known, cancel_flag, num_dropped, trace )
+                              : PeakFitLM::fit_peaks_in_roi_LM( input, foreground, det_type, {}, cancel_flag );
     }catch( std::exception &e )
     {
       failure = e.what();
     }
+    if( input.empty() )
+      continue;    // the data refute all of its peaks
     if( fit.empty() )
     {
       num_failed += 1;
       string how;
-      fit = linear_fallback_fit( input, foreground, roi.choice.lower, roi.choice.upper, roi.choice.continuum, how );
+      fit = linear_fallback_fit( input, foreground, roi.choice.lower, roi.choice.upper, roi.choice.continuum, false, how );
       trace.push_back( "policy refit: ROI fit failed (" + failure + "); "
                        + (fit.empty() ? string( "too few channels, peaks not delivered" ) : ("linear fit of " + how)) );
       if( fit.empty() )
@@ -3490,6 +3921,11 @@ vector<shared_ptr<const PeakDef>> refit_in_policy_rois( const vector<PeakDef> &p
       for( const PeakDef::CoefficientType c : { PeakDef::Sigma, PeakDef::SkewPar0, PeakDef::SkewPar1, PeakDef::SkewPar2,
                                                 PeakDef::SkewPar3, PeakDef::SkewPar4, PeakDef::SkewPar5 } )
         out->setFitFor( c, peaks[nearest]->fitFor( c ) );
+      if( roi_is_known )
+      {
+        for( const PeakDef::CoefficientType c : { PeakDef::Mean, PeakDef::GaussAmplitude } )
+          out->setFitFor( c, true );
+      }
       answer.push_back( out );
     }
   }//for( const Roi &roi : rois )
@@ -3562,96 +3998,15 @@ CalibrationCorrection calibration_prepass( const shared_ptr<const SpecUtils::Mea
   double drf_ratio = 1.0;
   size_t drf_num_peaks = 0;
   const bool use_drf = drf_resolution_fits( drf, auto_search_peaks, drf_ratio, drf_num_peaks );
-  const WarpedSplineFit::FwhmFcn fwhm = [use_drf, drf, det_type]( const double e ) -> double {
-    return use_drf ? drf_fwhm( *drf, det_type, e )
-                   : FitPeaksForNuclides::detail::class_shape_fwhm( det_type, e );
+  const auto expected_fwhm = [use_drf, &drf, det_type]( const double e ) -> double {
+    return std::max( 0.1, use_drf ? drf_fwhm( *drf, det_type, e )
+                                  : FitPeaksForNuclides::detail::class_shape_fwhm( det_type, e ) );
   };
 
-  // Lines to match: each requested source's strong ones, the common background lines (Cs137 included: a
-  //  background Cs137 peak otherwise passes for Ra226's 609 keV at +8 % gain), and a LaBr3 crystal's
-  //  own La138 peaks, Ba K x-rays included (else its 1436 keV peak passes for K40's 1461)
-  struct TargetLine { double energy; int origin; bool xray; double yield; };  // origin: source index, -1 background, -2 crystal
-  vector<TargetLine> target_lines;
-  vector<double> weak_lines;
-  {
-    vector<string> unused_trace;
-    for( const SourceLine &l : make_source_lines( sources, det_type, lo, hi, fwhm, unused_trace ) )
-    {
-      if( l.iodine_escape || (l.pair_escape != 0) )
-        continue;
-      if( l.rel_yield >= sk_cal_min_rel_yield )
-        target_lines.push_back( { l.energy, static_cast<int>( l.source ), l.xray, l.yield } );
-      else if( !l.xray && (l.rel_yield >= sk_cal_weak_rel_yield) )
-        weak_lines.push_back( l.energy );
-    }
-    for( const double e : { 511.0, 609.31, 661.66, 1120.29, 1460.82, 1764.49, 2614.51 } )
-      target_lines.push_back( { e, -1, false, 0.0 } );
-    if( det_type == PeakFitUtils::CoarseResolutionType::LaBr )
-    {
-      for( const double e : { 32.19, 37.26 } )
-        target_lines.push_back( { e, -2, true, 0.0 } );
-      for( const double e : { 1435.80, 1468.0 } )
-        target_lines.push_back( { e, -2, false, 0.0 } );
-    }
-    std::sort( begin(target_lines), end(target_lines), []( const TargetLine &a, const TargetLine &b ){
-      return a.energy < b.energy;
-    } );
-  }
-
-  // Targets: lines closer than sk_cal_blend_fwhm make one peak, whose centroid hangs on intensities the pre-pass
-  //  does not know (K40 among a LaBr3's La138 lines, a source line beside a background one) or on the detector (an
-  //  x-ray cluster; scintillator non-proportionality and CZT hole tailing also move low-energy peaks off a linear
-  //  calibration).  Such a target is an interval: a peak on it is explained, but it does not pull the calibration.
-  //  A point target is a gamma line alone, or a one-source blend one line dominates (at the yield centroid).
-  struct Target { double lo, hi; bool point; };
-  vector<Target> targets;
-  for( size_t i = 0; i < target_lines.size(); )
-  {
-    size_t j = i + 1;
-    while( (j < target_lines.size())
-           && ((target_lines[j].energy - target_lines[j-1].energy) < sk_cal_blend_fwhm * fwhm( target_lines[j].energy )) )
-      ++j;
-    // The same line listed twice (a requested source's and the background's) is one line
-    vector<TargetLine> group;
-    for( size_t k = i; k < j; ++k )
-    {
-      if( group.empty() || ((target_lines[k].energy - group.back().energy) > 0.1) )
-        group.push_back( target_lines[k] );
-    }
-    double sum_y = 0.0, sum_ye = 0.0, max_y = 0.0;
-    bool point = true;
-    for( const TargetLine &t : group )
-    {
-      point = point && !t.xray && (t.origin == group.front().origin);
-      sum_y += t.yield;
-      sum_ye += t.yield * t.energy;
-      max_y = std::max( max_y, t.yield );
-    }
-    if( group.size() > 1 )
-      point = point && (sum_y > 0.0) && (max_y >= sk_cal_point_dominance * sum_y);
-    if( point )
-    {
-      const double center = (group.size() > 1) ? (sum_ye / sum_y) : group.front().energy;
-      targets.push_back( { center, center, true } );
-    }else
-    {
-      targets.push_back( { group.front().energy, group.back().energy, false } );
-    }
-    i = j;
-  }
-
-  // Distance, in units of `sigma`, from a measured energy to a target under a map
-  const auto target_distance = []( const Target &t, const double measured, const double offset, const double gain,
-                                   const double sigma ) -> double {
-    const double tlo = offset + (1.0 + gain) * t.lo, thi = offset + (1.0 + gain) * t.hi;
-    return std::max( 0.0, std::max( tlo - measured, measured - thi ) ) / sigma;
-  };
-
-  // Anchors: well-measured search peaks.  One sitting, as calibrated, on a requested source's weaker line is
-  //  counted as on a line as calibrated (I123's 529 keV is not a 2.9 %-off 511 keV): a correction must then
-  //  do better than match it
-  struct Anchor { double energy, sigma, weight; bool on_weak; };
-  vector<Anchor> anchors;
+  // Anchors: well-measured search peaks (their energies as measured), and the widths they show
+  vector<double> anchors;
+  vector<pair<double,double>> width_ratios;  // ln(measured / expected), weight
+  double sum_weight = 0.0;
   for( const shared_ptr<const PeakDef> &p : auto_search_peaks )
   {
     if( !p || !p->gausPeak() || (p->amplitudeUncert() <= 0.0) || (p->mean() < sk_cal_min_energy) )
@@ -3659,226 +4014,341 @@ CalibrationCorrection calibration_prepass( const shared_ptr<const SpecUtils::Mea
     const double z = p->amplitude() / p->amplitudeUncert();
     if( z < sk_cal_anchor_min_z )
       continue;
-    const double f = std::max( fwhm( p->mean() ), 0.1 );
-    Anchor a{ p->mean(), sk_cal_match_fwhm * f, 1.0, false };
-    a.on_weak = std::any_of( begin(weak_lines), end(weak_lines), [&a]( const double e ){
-      return std::fabs( a.energy - e ) < 2.0 * a.sigma;
-    } );
-    anchors.push_back( a );
+    anchors.push_back( p->mean() );
+    if( p->fwhm() > 0.0 )
+    {
+      width_ratios.push_back( { std::log( p->fwhm() / expected_fwhm( p->mean() ) ), std::min( z, 100.0 ) } );
+      sum_weight += width_ratios.back().second;
+    }
   }
-  if( (anchors.size() < 2) || targets.empty() )
+  if( anchors.size() < 2 )
   {
     answer.trace.push_back( "calibration pre-pass: fewer than two search peaks strong enough to anchor it" );
     return answer;
   }
 
-  // Consensus: every anchor votes for the (offset, gain) that puts a target under it, with a prior toward
-  //  no change; measured energy = offset + (1 + gain) true energy
-  const auto score = [&]( const double offset, const double gain, size_t *num_matched ) -> double {
-    double s = 0.0;
-    size_t n = 0;
-    for( const Anchor &a : anchors )
-    {
-      double best = std::numeric_limits<double>::infinity();
-      for( const Target &t : targets )
-        best = std::min( best, target_distance( t, a.energy, offset, gain, a.sigma ) );
-      s += a.weight * std::exp( -0.5 * best * best );
-      n += (best < 2.0) ? 1 : 0;
-    }
-    if( num_matched )
-      *num_matched = n;
-    return s - sk_cal_prior_weight * (std::pow( gain / sk_cal_prior_gain, 2.0 ) + std::pow( offset / sk_cal_prior_offset, 2.0 ));
-  };
-  size_t zero_matched = 0;
-  const double zero_score = score( 0.0, 0.0, &zero_matched );
+  // A detector can resolve several times better than its class (a pixelated CZT): the weighted median width of its
+  //  peaks, shrunk toward the class' for few of them, then says what "on a line" means.  Never wider: blends and
+  //  Compton edges are.
+  double width_scale = 1.0;
+  std::sort( begin(width_ratios), end(width_ratios) );
+  double cumulative = 0.0;
+  for( const pair<double,double> &r : width_ratios )
   {
-    size_t weak_only = 0;
-    for( const Anchor &a : anchors )
-    {
-      const bool on_target = std::any_of( begin(targets), end(targets), [&]( const Target &t ){
-        return target_distance( t, a.energy, 0.0, 0.0, a.sigma ) < 2.0;
-      } );
-      weak_only += (a.on_weak && !on_target) ? 1 : 0;
-    }
-    zero_matched += weak_only;
+    cumulative += r.second;
+    if( cumulative < 0.5*sum_weight )
+      continue;
+    const double n = static_cast<double>( width_ratios.size() );
+    width_scale = std::clamp( std::exp( r.first * n / (n + 1.0) ), 0.15, 1.0 );
+    break;
   }
-  double best_score = zero_score, best_offset = 0.0, best_gain = 0.0;
-  for( double gain = -sk_cal_max_gain; gain <= (sk_cal_max_gain + 1.0E-9); gain += sk_cal_gain_step )
-  {
-    for( double offset = -sk_cal_max_offset; offset <= (sk_cal_max_offset + 1.0E-9); offset += sk_cal_offset_step )
-    {
-      const double s = score( offset, gain, nullptr );
-      if( s > best_score )
-      {
-        best_score = s;
-        best_offset = offset;
-        best_gain = gain;
-      }
-    }
-  }
-
-  // The anchors the best map puts on a target, and a weighted least-squares refinement on them (offset only when
-  //  they span enough energy to tell an offset from a gain, and with a pair to spare: two pairs always fit an offset
-  //  and a gain exactly, which confirms nothing).  An interval target is a dead zone: its pair aims at the nearest
-  //  point of the interval, so it pulls only a peak the map puts outside it (a 4 % gain error moves K40's 1461 keV
-  //  58 keV, well beyond a LaBr3's +-16 keV La138 blend).
-  struct Pair { double measured, lo, hi, weight, line; };
-  vector<Pair> pairs;
-  for( const Anchor &a : anchors )
-  {
-    double best = std::numeric_limits<double>::infinity();
-    const Target *nearest = nullptr;
-    for( const Target &t : targets )
-    {
-      const double d = target_distance( t, a.energy, best_offset, best_gain, a.sigma );
-      if( d < best )
-      {
-        best = d;
-        nearest = &t;
-      }
-    }
-    if( nearest && (best < 2.0) )
-      pairs.push_back( { a.energy, nearest->lo, nearest->hi, 1.0 / (a.sigma * a.sigma), nearest->lo } );
-  }
-  char buffer[256];
-  if( pairs.size() < 2 )
-  {
-    snprintf( buffer, sizeof(buffer), "calibration pre-pass: %zu of %zu anchors on a line at best; calibration kept",
-              pairs.size(), anchors.size() );
-    answer.trace.push_back( buffer );
-    return answer;
-  }
-  // Weighted least squares over the pairs, from the vote's map (an interval pair re-aims each pass)
-  const auto fit_pairs = [&]( vector<Pair> &prs, double &offset, double &gain ){
-    double min_line = prs.front().lo, max_line = prs.front().hi;
-    for( const Pair &pr : prs )
-    {
-      min_line = std::min( min_line, pr.lo );
-      max_line = std::max( max_line, pr.hi );
-    }
-    const bool fit_offset = (prs.size() >= 3) && ((max_line / min_line) >= sk_cal_min_span_for_offset);
-    offset = best_offset;
-    gain = best_gain;
-    for( int iter = 0; iter < 10; ++iter )
-    {
-      for( Pair &pr : prs )
-        pr.line = std::clamp( (pr.measured - offset) / (1.0 + gain), pr.lo, pr.hi );
-      double new_offset = 0.0, new_gain = 0.0;
-      if( fit_offset )
-      {
-        double sw = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
-        for( const Pair &pr : prs )
-        {
-          sw += pr.weight; sx += pr.weight * pr.line; sy += pr.weight * pr.measured;
-          sxx += pr.weight * pr.line * pr.line; sxy += pr.weight * pr.line * pr.measured;
-        }
-        const double det = sw * sxx - sx * sx;
-        if( det > 0.0 )
-        {
-          const double slope = (sw * sxy - sx * sy) / det;
-          new_offset = (sy - slope * sx) / sw;
-          new_gain = slope - 1.0;
-        }
-      }else
-      {
-        double num = 0, den = 0;
-        for( const Pair &pr : prs )
-        {
-          num += pr.weight * pr.line * pr.measured;
-          den += pr.weight * pr.line * pr.line;
-        }
-        new_gain = (den > 0.0) ? ((num / den) - 1.0) : 0.0;
-      }
-      new_gain = std::clamp( new_gain, -sk_cal_max_gain, sk_cal_max_gain );
-      new_offset = std::clamp( new_offset, -sk_cal_max_offset, sk_cal_max_offset );
-      const bool converged = (std::fabs( new_gain - gain ) < 1.0E-6) && (std::fabs( new_offset - offset ) < 1.0E-3);
-      offset = new_offset;
-      gain = new_gain;
-      if( converged )
-        break;
-    }
-    for( Pair &pr : prs )
-      pr.line = std::clamp( (pr.measured - offset) / (1.0 + gain), pr.lo, pr.hi );
-  };
-  double offset = 0.0, gain = 0.0;
-  fit_pairs( pairs, offset, gain );
-
-  // How far, in FWHM, a pair's peak sits from its target under a map (zero inside an interval)
-  const auto pair_off = [&]( const Pair &pr, const double o, const double g ) -> double {
-    const double tlo = o + (1.0 + g) * pr.lo, thi = o + (1.0 + g) * pr.hi;
-    return std::max( 0.0, std::max( tlo - pr.measured, pr.measured - thi ) ) / fwhm( 0.5*(pr.lo + pr.hi) );
+  const WarpedSplineFit::FwhmFcn fwhm = [&expected_fwhm, width_scale]( const double e ) -> double {
+    return std::max( 0.1, width_scale * expected_fwhm( std::max( e, 10.0 ) ) );
   };
 
-  // A calibration error moves every anchor together: a correction that pulls a pair off its line says that pair,
-  //  or the others, are not the lines they were taken for.  A minority is dropped and the rest refit (Ac225's
-  //  221 keV peak is not its 218 keV line 4 % off); otherwise the correction is refused (a shielded Co57's weak
-  //  692 keV line taken for background Cs137 pulls its 122 keV line off)
-  bool pulls_off = false;
-  for( int round = 0; round < 3; ++round )
+  // The lines a strong peak can be, each with the chance that a given peak is it: a requested source's by how
+  //  plainly it shows, relative to the source's strongest as it is, and to its strongest at or above the line (a
+  //  shield takes a source's lower lines away: a shielded Se75's plainest are 572 and 618 keV, 1E-3 of its 265 keV
+  //  and less); the background's; and a LaBr3 crystal's own La138 lines.
+  struct Line { double energy, weight; };
+  vector<Line> lines;
+  // True energies the search can put a peak at
+  const double true_lo = std::max( 5.0, (lo - sk_cal_max_offset) / (1.0 + sk_cal_max_gain) );
+  const double true_hi = (hi + sk_cal_max_offset) / (1.0 - sk_cal_max_gain);
   {
-    vector<Pair> kept;
-    for( const Pair &pr : pairs )
-    {
-      const double before = pair_off( pr, 0.0, 0.0 ), after = pair_off( pr, offset, gain );
-      if( !((after > sk_cal_max_pull_fwhm) && (after > before)) )
-        kept.push_back( pr );
-    }
-    if( kept.size() == pairs.size() )
-      break;
-    if( (2*(pairs.size() - kept.size()) >= pairs.size()) || (kept.size() < 2) )
-    {
-      pulls_off = true;
-      break;
-    }
-    pairs = kept;
-    fit_pairs( pairs, offset, gain );
-  }
-
-  // Applied only when it moves some matched line by a good part of a FWHM: smaller errors are the planner's
-  //  own centroid shifts to take (and leave a well-calibrated spectrum exactly as it was)
-  double max_move = 0.0;
-  for( const Pair &pr : pairs )
-    max_move = std::max( max_move, std::fabs( offset + gain * pr.line ) / fwhm( pr.line ) );
-  size_t best_matched = 0;
-  score( offset, gain, &best_matched );
-
-  // How closely the pairs sit on their targets (rms, in FWHM) as calibrated and after the correction
-  const auto pair_rms = [&]( const double o, const double g ) -> double {
+    vector<string> unused_trace;
+    const vector<SourceLine> source_lines = make_source_lines( sources, det_type, true_lo, true_hi, fwhm, unused_trace );
+    const auto visibility = []( const double relative_yield ) -> double {
+      return (relative_yield > 0.0) ? std::max( 0.0, 1.0 + std::log10( relative_yield )/sk_cal_visible_decades ) : 0.0;
+    };
+    // Where the peak of a line sits if its neighbours blend into it
+    const auto blend_energy = [&source_lines, &fwhm]( const SourceLine &line ) -> double {
+      double sum = 0.0, sum_energy = 0.0;
+      for( const SourceLine &l : source_lines )
+      {
+        if( (l.source == line.source) && (std::fabs( l.energy - line.energy ) < fwhm( line.energy )) )
+        {
+          sum += l.yield;
+          sum_energy += l.yield * l.energy;
+        }
+      }
+      return sum_energy / sum;
+    };
     double sum = 0.0;
-    for( const Pair &pr : pairs )
-      sum += std::pow( pair_off( pr, o, g ), 2.0 );
-    return std::sqrt( sum / pairs.size() );
-  };
-  const double rms_before = pair_rms( 0.0, 0.0 ), rms_after = pair_rms( offset, gain );
-  snprintf( buffer, sizeof(buffer), "calibration pre-pass: %zu anchors, %zu on a line as calibrated, %zu after"
-            " offset %+.2f keV and gain %+.2f %% (moves lines up to %.2f FWHM; pair rms %.2f -> %.2f FWHM)",
-            anchors.size(), zero_matched, best_matched, offset, 100.0 * gain, max_move, rms_before, rms_after );
-  answer.trace.push_back( buffer );
-  {
-    string pair_list = "calibration pre-pass pairs (measured->line keV):";
-    for( const Pair &pr : pairs )
+    for( size_t s = 0; s < sources.size(); ++s )
     {
-      if( pr.hi > pr.lo )
-        snprintf( buffer, sizeof(buffer), " %.1f->[%.1f-%.1f]", pr.measured, pr.lo, pr.hi );
-      else
-        snprintf( buffer, sizeof(buffer), " %.1f->%.1f", pr.measured, pr.lo );
-      pair_list += buffer;
-    }
-    answer.trace.push_back( pair_list );
-  }
-  answer.num_anchors = pairs.size();
-  if( pulls_off )
-    answer.trace.push_back( "calibration pre-pass: the correction pulls pairs off their lines" );
-  // A correction must put more anchors on a line or, as a gain error of a few percent leaves anchors within
-  //  the match window, pull the same pairs onto their lines far better than fitting noise could
-  const bool more_matched = (best_matched > zero_matched);
-  const bool much_closer = (best_matched == zero_matched) && (rms_before > 0.0) && (rms_after <= sk_cal_rms_ratio * rms_before);
+      double max_gamma = 0.0, max_xray = 0.0, max_above = 0.0;
+      for( const SourceLine &l : source_lines )
+      {
+        if( l.source == s )
+          (l.xray ? max_xray : max_gamma) = std::max( (l.xray ? max_xray : max_gamma), l.yield );
+      }
+      for( vector<SourceLine>::const_reverse_iterator l = source_lines.rbegin(); l != source_lines.rend(); ++l )
+      {
+        if( l->source != s )
+          continue;
+        if( !l->xray )
+          max_above = std::max( max_above, l->yield );
+        const double weight = l->xray ? visibility( l->yield / max_xray )
+                                      : 0.5*(visibility( l->yield / max_gamma ) + visibility( l->yield / max_above ));
+        if( !(weight > 0.0) )
+          continue;
+        // Lines about a FWHM apart may show as two peaks or as one
+        lines.push_back( { l->energy, 0.5*weight } );
+        lines.push_back( { blend_energy( *l ), 0.5*weight } );
+        sum += weight;
+      }
+    }//for( size_t s = 0; s < sources.size(); ++s )
+    const size_t num_source = lines.size();
 
-  if( (max_move < sk_cal_min_move_fwhm) || !(more_matched || much_closer) || pulls_off )
+    const bool labr = (det_type == PeakFitUtils::CoarseResolutionType::LaBr);
+    double background_sum = 1.0;
+    lines.push_back( { 511.0, 1.0 } );
+    for( const KnownLine &k : sk_known_background )
+    {
+      const auto is_any_of = [&k]( const std::initializer_list<double> &energies ) -> bool {
+        return std::any_of( begin(energies), end(energies), [&k]( const double e ){ return std::fabs( e - k.energy ) < 0.1; } );
+      };
+      double weight = is_any_of( { 1460.82, 2614.51 } ) ? sk_cal_background_plainest
+                      : (is_any_of( { 609.31, 661.66, 1120.29, 1764.49 } ) ? 1.0 : sk_cal_background_minor);
+      if( string(k.parent) == "La138" )
+      {
+        // Its Ba K x-rays are Cs137's as well (an instrument's own check source)
+        const bool barium = (k.energy < 40.0);
+        if( labr && (barium || (k.energy > 1400.0)) )
+          weight = 2.0;
+        else if( !labr && !barium )
+          continue;
+      }
+      lines.push_back( { k.energy, weight } );
+      background_sum += weight;
+    }
+
+    const double background_share = (sum > 0.0) ? sk_cal_background_share : 1.0;
+    for( size_t i = 0; i < lines.size(); ++i )
+      lines[i].weight *= (i < num_source) ? ((1.0 - background_share)/sum) : (background_share/background_sum);
+  }
+
+  // The density (per keV) of strong peaks over true energy, if all are on lines, and if all fall anywhere (evenly in FWHM)
+  double num_fwhm = 0.0;
+  for( double e = std::max( lo, sk_cal_min_energy ); e < hi; e += fwhm( e ) )
+    num_fwhm += 1.0;
+  num_fwhm = std::max( num_fwhm, 1.0 );
+  const auto chance_density = [&fwhm, num_fwhm]( const double e ) -> double {
+    return 1.0 / (num_fwhm * fwhm( e ));
+  };
+  // How far (sigma, keV) a peak sits from its line
+  const auto line_sigma = [&fwhm]( const double e, const bool tail ) -> double {
+    return std::sqrt( std::pow( (tail ? sk_cal_tail_fwhm : sk_cal_core_fwhm) * fwhm( e ), 2.0 )
+                      + std::pow( sk_cal_nonlinearity * e, 2.0 ) + std::pow( sk_cal_min_sigma, 2.0 ) );
+  };
+  const double step = 0.5;  // keV
+  vector<double> line_density( static_cast<size_t>( (true_hi - true_lo)/step ) + 2, 0.0 );
+  for( const Line &l : lines )
+  {
+    for( const bool tail : { false, true } )
+    {
+      const double sigma = line_sigma( l.energy, tail );
+      const double height = l.weight * (tail ? sk_cal_tail_share : (1.0 - sk_cal_tail_share)) / (sigma * std::sqrt( 2.0*PhysicalUnits::pi ));
+      const double first = std::max( 0.0, std::ceil( (l.energy - 4.0*sigma - true_lo)/step ) );
+      for( size_t i = static_cast<size_t>( first ); (i < line_density.size()) && ((true_lo + i*step) < (l.energy + 4.0*sigma)); ++i )
+        line_density[i] += height * std::exp( -0.5*std::pow( (true_lo + i*step - l.energy)/sigma, 2.0 ) );
+    }
+  }
+  // ... and ln of their mixtures: the list explains the spectrum, or lacks a source
+  const double chance_shares[2] = { sk_cal_chance_share, sk_cal_poor_list_share };
+  vector<array<double,2>> ln_density( line_density.size() );
+  for( size_t i = 0; i < ln_density.size(); ++i )
+  {
+    for( size_t k = 0; k < 2; ++k )
+      ln_density[i][k] = std::log( (1.0 - chance_shares[k])*line_density[i] + chance_shares[k]*chance_density( true_lo + i*step ) );
+  }
+  const auto table_index = [&line_density, true_lo, step]( const double e ) -> size_t {
+    return static_cast<size_t>( std::clamp( std::round( (e - true_lo)/step ), 0.0, line_density.size() - 1.0 ) );
+  };
+  const auto on_line = [&]( const double e ) -> bool {
+    return ((1.0 - sk_cal_chance_share) * line_density[table_index( e )]) > (sk_cal_chance_share * chance_density( e ));
+  };
+
+  // The probability of every map, measured energy = offset + (1 + gain) true energy, "no error" among them, given
+  //  where the peaks are.  Over +-10 keV and +-8 % some map puts a couple of peaks on lines by chance: each such map
+  //  is one of many, so it does not outweigh a calibration that is usually good.
+  struct Map { double offset, gain, probability; };
+  vector<Map> maps;
+  {
+    const auto gauss = []( const double x, const double sigma ){ return std::exp( -0.5*x*x/(sigma*sigma) ) / sigma; };
+    const int num_gain = static_cast<int>( std::lround( sk_cal_max_gain / sk_cal_gain_step ) );
+    const int num_offset = static_cast<int>( std::lround( sk_cal_max_offset / sk_cal_offset_step ) );
+    maps.reserve( (2*num_gain + 1) * (2*num_offset + 1) );
+    double best = -std::numeric_limits<double>::infinity();
+    for( int i = -num_gain; i <= num_gain; ++i )
+    {
+      const double gain = i * sk_cal_gain_step;
+      const double good = sk_cal_good_prob * gauss( gain, sk_cal_good_gain );
+      const double drift = sk_cal_drift_prob * gauss( gain, sk_cal_bad_gain );
+      const double bad = (1.0 - sk_cal_good_prob - sk_cal_drift_prob) * gauss( gain, sk_cal_bad_gain );
+      for( int j = -num_offset; j <= num_offset; ++j )
+      {
+        const double offset = j * sk_cal_offset_step;
+        array<double,2> ln_like{ std::log( 1.0 - sk_cal_poor_list_prob ), std::log( sk_cal_poor_list_prob ) };
+        for( const double e : anchors )
+        {
+          const array<double,2> &d = ln_density[table_index( (e - offset)/(1.0 + gain) )];
+          ln_like[0] += d[0];
+          ln_like[1] += d[1];
+        }
+        const double larger = std::max( ln_like[0], ln_like[1] );
+        const double ln_prob = std::log( (good + drift) * gauss( offset, sk_cal_good_offset ) + bad * gauss( offset, sk_cal_bad_offset ) )
+                               + larger + std::log1p( std::exp( std::min( ln_like[0], ln_like[1] ) - larger ) );
+        maps.push_back( { offset, gain, ln_prob } );
+        best = std::max( best, ln_prob );
+      }
+    }
+    // Only maps with a noticeable probability are kept, the most probable first
+    maps.erase( std::remove_if( begin(maps), end(maps), [best]( const Map &m ){ return m.probability < (best - 12.0); } ), end(maps) );
+    double sum = 0.0;
+    for( Map &m : maps )
+      sum += (m.probability = std::exp( m.probability - best ));
+    for( Map &m : maps )
+      m.probability /= sum;
+    std::iter_swap( begin(maps), std::max_element( begin(maps), end(maps), []( const Map &a, const Map &b ){
+      return a.probability < b.probability;
+    } ) );
+  }
+
+  // The correction: the mean of the maps that agree with the most probable one, at the peaks it puts on lines
+  double offset = maps.front().offset, gain = maps.front().gain;
+  const auto miss = [&fwhm]( const Map &m, const double e, const double o, const double g ) -> double {
+    return std::fabs( (m.offset - o) + (m.gain - g)*e ) / fwhm( e );  // of a line at true energy e, in FWHM
+  };
+  vector<double> matched;  // true energies, under the correction, of the anchors on a line
+  for( int round = 0; round < 2; ++round )
+  {
+    matched.clear();
+    for( const double e : anchors )
+    {
+      if( on_line( (e - offset)/(1.0 + gain) ) )
+        matched.push_back( (e - offset)/(1.0 + gain) );
+    }
+    double sum = 0.0, sum_offset = 0.0, sum_gain = 0.0;
+    for( const Map &m : maps )
+    {
+      const bool agrees = std::all_of( begin(matched), end(matched), [&]( const double e ){
+        return miss( m, e, offset, gain ) < sk_cal_same_map_fwhm;
+      } );
+      if( !agrees )
+        continue;
+      sum += m.probability;
+      sum_offset += m.probability * m.offset;
+      sum_gain += m.probability * m.gain;
+    }
+    if( sum > 0.0 )
+    {
+      offset = sum_offset / sum;
+      gain = sum_gain / sum;
+    }
+  }//for( int round = 0; round < 2; ++round )
+
+  // What keeping the calibration, and correcting it, are expected to cost over all the maps: the matched lines lost
+  //  (each by the square of how far off it is, up to all of it at sk_cal_harm_fwhm)
+  double harm_kept = 0.0, harm_corrected = 0.0, max_move = 0.0;
+  for( const double e : matched )
+  {
+    for( const Map &m : maps )
+    {
+      const double weight = m.probability / matched.size();
+      harm_kept += weight * std::min( 1.0, std::pow( miss( m, e, 0.0, 0.0 )/sk_cal_harm_fwhm, 2.0 ) );
+      harm_corrected += weight * std::min( 1.0, std::pow( miss( m, e, offset, gain )/sk_cal_harm_fwhm, 2.0 ) );
+    }
+    max_move = std::max( max_move, std::fabs( offset + gain*e )/fwhm( e ) );
+  }
+
+  char buffer[320];
+  snprintf( buffer, sizeof(buffer), "calibration pre-pass: %zu anchors, %zu on a line as calibrated, %zu after"
+            " offset %+.2f keV and gain %+.2f %% (moves lines up to %.2f FWHM; expected harm %.3f -> %.3f; widths %.2f of the"
+            " expected)", anchors.size(), static_cast<size_t>( std::count_if( begin(anchors), end(anchors), on_line ) ),
+            matched.size(), offset, 100.0*gain, max_move, harm_kept, harm_corrected, width_scale );
+  answer.trace.push_back( buffer );
+  string pair_list = "calibration pre-pass pairs (measured->line keV):";
+  for( const double e : matched )
+  {
+    const vector<Line>::const_iterator nearest = std::min_element( begin(lines), end(lines), [e]( const Line &a, const Line &b ){
+      return std::fabs( a.energy - e ) < std::fabs( b.energy - e );
+    } );
+    snprintf( buffer, sizeof(buffer), " %.1f->%.1f", offset + (1.0 + gain)*e, nearest->energy );
+    pair_list += buffer;
+  }
+  answer.trace.push_back( pair_list );
+  answer.num_anchors = matched.size();
+
+  // Smaller moves are the planner's own centroid shifts to take (and leave a well-calibrated spectrum exactly as it
+  //  was); one matched peak could as well be another line
+  if( (matched.size() < 2) || (max_move < sk_cal_min_move_fwhm) || (harm_corrected > sk_cal_max_harm_ratio*harm_kept) )
   {
     answer.trace.push_back( "calibration pre-pass: calibration kept" );
     return answer;
   }
+
+  // The maps' mean leans toward no offset.  Where peaks enough to tell an offset from a gain plainly call for one, least
+  //  squares on them finds it.  Each peak aims at the lines it can be under the mean map, weighted by how probably it is
+  //  each (so a blend's peak aims between its lines) and how closely it would sit on it.
+  if( (matched.size() >= 3) && (matched.back() >= sk_cal_min_span_for_offset*matched.front()) )
+  {
+    struct Aim { double measured, line, weight; };
+    vector<Aim> aims;
+    double sw = 0.0, sx = 0.0, sy = 0.0, sxx = 0.0, sxy = 0.0;
+    for( const double e : matched )
+    {
+      double sum = 0.0, w = 0.0, wx = 0.0;
+      for( const Line &l : lines )
+      {
+        for( const bool tail : { false, true } )
+        {
+          const double sigma = line_sigma( l.energy, tail ), pull = (e - l.energy)/sigma;
+          if( std::fabs( pull ) > 4.0 )
+            continue;
+          const double p = l.weight * (tail ? sk_cal_tail_share : (1.0 - sk_cal_tail_share)) * std::exp( -0.5*pull*pull ) / sigma;
+          sum += p;
+          w += p / (sigma*sigma);
+          wx += p * l.energy / (sigma*sigma);
+        }
+      }
+      if( !(w > 0.0) )
+        continue;
+      const Aim a{ offset + (1.0 + gain)*e, wx/w, w/sum };
+      aims.push_back( a );
+      sw += a.weight;
+      sx += a.weight * a.line;
+      sy += a.weight * a.measured;
+      sxx += a.weight * a.line * a.line;
+      sxy += a.weight * a.line * a.measured;
+    }//for( const double e : matched )
+
+    const double det = sw*sxx - sx*sx;
+    const double slope = (det > 0.0) ? ((sw*sxy - sx*sy)/det) : 1.0;
+    const double fit_gain = slope - 1.0, fit_offset = (det > 0.0) ? ((sy - slope*sx)/sw) : 0.0;
+    const auto scatter = [&aims]( const double o, const double g ) -> double {
+      double sum = 0.0;
+      for( const Aim &a : aims )
+        sum += a.weight * std::pow( a.measured - o - (1.0 + g)*a.line, 2.0 );
+      return sum;
+    };
+    const bool usable = (aims.size() >= 3) && (det > 0.0)
+                        && (std::fabs( fit_offset ) <= sk_cal_max_offset) && (std::fabs( fit_gain ) <= sk_cal_max_gain)
+                        && std::all_of( begin(matched), end(matched), [&]( const double e ){
+      return miss( Map{ fit_offset, fit_gain, 0.0 }, e, offset, gain ) < sk_cal_same_map_fwhm;
+    } );
+    // One more parameter always cuts the scatter, by chance alone as well
+    const double num_free = std::max( 1.0, static_cast<double>( aims.size() ) - 2.0 );
+    const double t = boost::math::quantile( boost::math::students_t( num_free ), 0.5*(1.0 + sk_cal_offset_confidence) );
+    if( usable && ((scatter( fit_offset, fit_gain )*(1.0 + t*t/num_free)) < scatter( offset, gain )) )
+    {
+      offset = fit_offset;
+      gain = fit_gain;
+      snprintf( buffer, sizeof(buffer), "calibration pre-pass: refined to offset %+.2f keV and gain %+.2f %%", offset, 100.0*gain );
+      answer.trace.push_back( buffer );
+    }
+  }//if( enough matched peaks to fit an offset and a gain )
   answer.applied = true;
   answer.offset = offset;
   answer.gain = gain;
