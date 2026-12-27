@@ -163,6 +163,9 @@ public:
      */
     std::atomic<uint64_t> wake_generation{ 0 };
 
+    /** For the transport: its wake-up timer, which is cancelled when this is replaced, or destroyed. */
+    std::shared_ptr<void> wake_timer;
+
     /** The `notifications/progress` messages to send now, for a streaming reply whose client gave a
      progress token: one per progress item since the last call, or else a heartbeat, so clients that
      time out calls with no activity keep waiting.  Empty otherwise.

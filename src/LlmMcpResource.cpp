@@ -14,6 +14,8 @@
 #include <algorithm>
 #include <functional>
 
+#include <boost/asio/steady_timer.hpp>
+
 #include <Wt/Utils.h>
 #include <Wt/WServer.h>
 #include <Wt/WResource.h>
@@ -815,10 +817,8 @@ void LlmMcpResource::suspend( Wt::Http::Response &response, const std::shared_pt
       wake();
   };
 
-  // And at the deadline, or sooner: in time to send a keepalive (SSE), and in any case at least every
-  //  LlmMcpDispatcher::sm_keepalive_ms - Wt's io_service does not finish stopping until every pending timer has
-  //  fired, so a long deadline must not become a long timer (a woken call that is not done just
-  //  suspends again).
+  // And at the deadline, or sooner, in time to send a keepalive (SSE).  Not with `WIOService::schedule()`, as that can not
+  //  be cancelled, and Wt's io_service does not finish stopping until every pending timer has fired.
   const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
   long long delay_ms = std::chrono::duration_cast<std::chrono::milliseconds>( call->deadline - now ).count();
   delay_ms = std::min<long long>( delay_ms, LlmMcpDispatcher::sm_keepalive_ms );
@@ -826,5 +826,13 @@ void LlmMcpResource::suspend( Wt::Http::Response &response, const std::shared_pt
 
   Wt::WServer * const server = Wt::WServer::instance();
   if( server )
-    server->ioService().schedule( std::chrono::milliseconds( delay_ms ), timer_wake );
+  {
+    const std::shared_ptr<boost::asio::steady_timer> timer = std::make_shared<boost::asio::steady_timer>( server->ioService() );
+    timer->expires_after( std::chrono::milliseconds( delay_ms ) );
+    timer->async_wait( [timer_wake]( const boost::system::error_code &ec ){
+      if( !ec )
+        timer_wake();
+    } );
+    call->wake_timer = timer;
+  }//if( server )
 }//suspend(...)

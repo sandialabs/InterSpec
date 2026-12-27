@@ -199,6 +199,29 @@ namespace
     /** Called once, when the call finishes; set before the call is dispatched. */
     std::function<void()> on_finish;
 
+    /** See `callAtDeadline(...)`. */
+    std::unique_ptr<boost::asio::steady_timer> deadline_timer;
+
+    /** Calls `fcn` (from a server thread, not in a session) after `delay`, unless the call finishes before.
+
+     It has its own timer, rather than using `WServer::schedule()`, so it can be cancelled when the call finishes - Wt's IO
+     service does not finish stopping until every pending timer has fired.
+     */
+    void callAtDeadline( const std::chrono::milliseconds delay, std::function<void()> fcn )
+    {
+      Wt::WServer * const server = Wt::WServer::instance();
+      std::lock_guard<std::mutex> lock( mutex );
+      if( done || !server )
+        return;
+
+      deadline_timer = std::make_unique<boost::asio::steady_timer>( server->ioService() );
+      deadline_timer->expires_after( delay );
+      deadline_timer->async_wait( [fcn]( const boost::system::error_code &ec ){
+        if( !ec )
+          fcn();
+      } );
+    }//callAtDeadline(...)
+
     void finish( std::variant<json, std::string> value )
     {
       std::function<void()> finished_fcn;
@@ -209,6 +232,7 @@ namespace
         done = true;
         result = std::move( value );
         finished_fcn.swap( on_finish );
+        deadline_timer.reset();
       }
       if( finished_fcn )
         finished_fcn();
@@ -1000,17 +1024,22 @@ LlmMcpDispatcher::Outcome LlmMcpDispatcher::handle_tool_call( const json &id, co
             // At its deadline, the call is stopped from this session's thread - the thread a tool changes
             //  the session on, after checking its cancel flag - so its result either came before, or it
             //  makes no change.  A turn is not stopped: its client is told it is still running.
-            Wt::WServer * const server = Wt::WServer::instance();
-            if( server && !is_turn )
+            if( !is_turn )
             {
               const int timeout_ms = LlmTools::effective_async_timeout_ms( *tool );
               const bool stops = tool->stopsWhenCancelled;
-              server->schedule( std::chrono::milliseconds( timeout_ms ), Wt::WApplication::instance()->sessionId(),
-                [pending, cancel, tool_name, timeout_ms, stops](){
-                  if( pending->isDone() )
-                    return;
-                  cancel->store( true );
-                  pending->finish( LlmTools::async_timeout_error_message( tool_name, timeout_ms, stops ) );
+              const std::weak_ptr<PendingCall> weak_pending = pending;
+              const std::function<void()> stop_call = [weak_pending, cancel, tool_name, timeout_ms, stops](){
+                const std::shared_ptr<PendingCall> call = weak_pending.lock();
+                if( !call || call->isDone() )
+                  return;
+                cancel->store( true );
+                call->finish( LlmTools::async_timeout_error_message( tool_name, timeout_ms, stops ) );
+              };
+
+              const std::string session_id = Wt::WApplication::instance()->sessionId();
+              pending->callAtDeadline( std::chrono::milliseconds( timeout_ms ), [session_id, stop_call](){
+                post_to_session( session_id, stop_call, [](){} );
               } );
             }//if( stop the call at its deadline )
           }else
