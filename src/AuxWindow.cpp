@@ -142,20 +142,27 @@ function( el )
 
 WT_DECLARE_WT_MEMBER
 (AuxWindowBringToFront, Wt::JavaScriptFunction, "AuxWindowBringToFront",
- function( id )
+ function( id, modal )
 {
-  var maxz = 0;
+  var idEl = document.getElementById(id);
+  var idZ = idEl ? (parseInt(getComputedStyle(idEl).zIndex) || 0) : 0;
+  var maxz = 0; //of all the other windows
   document.querySelectorAll('.Wt-dialog,.MobileMenuButton').forEach( function(value){
-    let z = parseInt(getComputedStyle(value).zIndex) || 0;
+    let z = (value !== idEl) ? (parseInt(getComputedStyle(value).zIndex) || 0) : 0;
     //if( value.offsetParent !== null ) //seems to not be reliable, so leaving commented out.
     maxz = Math.max(maxz,z);
   } );
-  var idEl = document.getElementById(id);
-  var idZ = idEl ? (parseInt(getComputedStyle(idEl).zIndex) || 0) : 0;
-  if( maxz > idZ )
-  { if( idEl ) idEl.style.zIndex = maxz+1; }
-  document.querySelectorAll('.window-controls-container').forEach(function(e){ e.style.zIndex = maxz+1; }); //for wxWidgets and Electron builds
-  document.querySelectorAll('.suggestion').forEach(function(e){ e.style.zIndex = maxz+2; }); //For any ShieldMaterialSuggestion popups
+
+  // The dialog cover needs to be just below a modal window, and above all others; any window left above
+  //  the cover could be clicked on, which would bring it in front of the modal window - with the user
+  //  then not able to use either one.
+  var cover = modal ? document.querySelector('.Wt-dialogcover:not(.UploadProgressCover)') : null;
+  var top = Math.max( idZ, maxz + (cover ? 2 : 1) );
+  if( idEl ) idEl.style.zIndex = top;
+  if( cover ) cover.style.zIndex = top - 1;
+
+  document.querySelectorAll('.window-controls-container').forEach(function(e){ e.style.zIndex = top; }); //for wxWidgets and Electron builds
+  document.querySelectorAll('.suggestion').forEach(function(e){ e.style.zIndex = top + 1; }); //For any ShieldMaterialSuggestion popups
 }
 );
 
@@ -1220,8 +1227,6 @@ void AuxWindow::rejectWhenEscapePressed( bool enable )
 
 void AuxWindow::show()
 {
-    doJavaScript( "Wt.WT.AuxWindowBringToFront('" + id() + "');" );
-
     //Check original modal value, as modal doesn't work well with hide/show
     if( m_modalOrig )
       WDialog::setModal( true );
@@ -1229,7 +1234,7 @@ void AuxWindow::show()
     // visibility:hidden on the DOM element.  Undo that here so the next paint shows the dialog.
     doJavaScript( "(function(){var el=document.getElementById('" + id() + "');"
                     "if(el){el.style.visibility='';}})();" );
-    setHidden( false, WAnimation() );
+    setHidden( false, WAnimation() ); //Also brings the window to the front
 }//void show()
 
 
@@ -1311,7 +1316,10 @@ void AuxWindow::setHidden( bool hide, const WAnimation &/*animation*/ ) //TODO: 
   {
     WDialog::setHidden( false, WAnimation() );
 
-    doJavaScript( "Wt.WT.AuxWindowBringToFront('" + id() + "');" );
+    // If the user clicked a button in another window to open this one, then Wt raises that other
+    //  window for the mouse-press, using JavaScript that runs after this widget's own JavaScript.  So
+    //  raise this window through the application, which puts it in the same queue, after the other.
+    wApp->doJavaScript( "Wt.WT.AuxWindowBringToFront('" + id() + "'," + (isModal() ? "true" : "false") + ");" );
 
     if( changingState && m_escapeIsReject )
     {

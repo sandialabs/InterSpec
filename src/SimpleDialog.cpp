@@ -54,7 +54,7 @@ using namespace Wt;
 
 WT_DECLARE_WT_MEMBER
  (SimpleDialogBringToFront, Wt::JavaScriptFunction, "SimpleDialogBringToFront",
-  function( id )
+  function( id, modal )
   {
    const maxz = Array.from(document.querySelectorAll('.Wt-dialog,.MobileMenuButton')).reduce( function(result, item){
      if( item.id === id ) return result;
@@ -63,13 +63,21 @@ WT_DECLARE_WT_MEMBER
     }, 0);
 
    const el = document.getElementById(id);
-   const z = el ? parseInt( getComputedStyle(el).zIndex ) : NaN;
+   const z = (el && parseInt( getComputedStyle(el).zIndex )) || 0;
 
-   if( el && (isNaN(z) || maxz >= z) )
-     el.style.zIndex = maxz + 1;
+   // This function is called on delays, so the dialog may have since been closed, and the dialog cover
+   //  now be for another one.
+   const cover = (modal && el && (el.offsetWidth > 0))
+                    ? document.querySelector('.Wt-dialogcover:not(.UploadProgressCover)') : null;
+   const top = Math.max( z, maxz + (cover ? 2 : 1) );
+   if( el )
+     el.style.zIndex = top;
+   // Keep other windows below the cover; see notes in AuxWindowBringToFront.
+   if( cover )
+     cover.style.zIndex = top - 1;
    var wcc = document.querySelector('.window-controls-container');
-   if( wcc ) wcc.style.zIndex = maxz + 2; //for wxWidgets and Electron builds
-   document.querySelectorAll('.suggestion').forEach( function(s){ s.style.zIndex = maxz + 2; } );
+   if( wcc ) wcc.style.zIndex = top + 1; //for wxWidgets and Electron builds
+   document.querySelectorAll('.suggestion').forEach( function(s){ s.style.zIndex = top + 1; } );
  }
 );
 
@@ -246,7 +254,7 @@ void SimpleDialog::render( Wt::WFlags<Wt::RenderFlag> flags )
     const string time_delays_array = m_multipleBringToFront ? "[5,100,500]" : "[5]";
     
     doJavaScript( "for( const d of " + time_delays_array + "){"
-                    "setTimeout( function(){ Wt.WT.SimpleDialogBringToFront('" + id() + "');}, d);"
+                    "setTimeout( function(){ Wt.WT.SimpleDialogBringToFront('" + id() + "'," + (isModal() ? "true" : "false") + ");}, d);"
                   "}");
   }//if( flags & RenderFull )
 }//render( flags )

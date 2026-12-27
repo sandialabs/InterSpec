@@ -6,11 +6,13 @@
   <message id="gcd-lower-energy-label">Alsó energia</message>
   <message id="gcd-upper-energy-label">Felső energia</message>
   <message id="gcd-shift-alt-drag">Shift-Alt-Húzás</message>
-  <message id="gcd-shift-option-drag">Shift-⌘-Húzás</message>
+  <message id="gcd-shift-option-drag">Shift-⌥-Húzás</message>
   <message id="gcd-select-shortcut">Az energiatartomány kiválasztásához a diagramon a <b>{1}</b> műveletet is használhatja</message>
   <message id="gcd-foreground-counts-label">Előtér beütésszám:</message>
   <message id="gcd-secondary-counts-label">Másodlagos beütésszám:</message>
   <message id="gcd-background-counts-label">Háttér beütésszám:</message>
+  <message id="gcd-net-counts-label">Nettó beütésszám:</message>
+  <message id="gcd-tt-scaled">A megjelenített beütésszám és bizonytalanság a spektrum diagramon használt skálázási tényezőjével ({1}) van megszorozva.</message>
   <message id="gcd-tt-n-sigma">
     A szigma-különbség kiszámítása az előtér és a (skálázott) háttér
     különbségének a bizonytalansággal való osztásával történik. A bizonytalanság
@@ -19,9 +21,6 @@
   </message>
   <message id="gcd-qr-window-title">Energiatartomány-összeg állapota</message>
   <message id="gcd-qr-window-text">Az energiatartomány-összeg eszköz jelenlegi állapota.</message>
-  <message id="gcd-background-scale-note">A háttér skálázási tényezője: {1}</message>
-  <message id="gcd-and-secondary-scaled"> és a másodlagosé: </message>
-  <message id="gcd-secondary-scale-note">A másodlagos háttér skálázási tényezője: </message>
   <message id="gcd-foreground-above-background">Az előtér {1} σ-val a háttér felett van.</message>
   <message id="gcd-foreground-below-background">Az előtér {1} σ-val a háttér alatt van.</message>
 </messages>

@@ -1784,7 +1784,7 @@ void DetectionLimitSimple::updateSpectrumDecorationsAndResultText()
   }//if( m_currentCurrieInput )
 
   m_moreInfoButton->hide();
-  m_peakModel->setPeaks( vector<shared_ptr<const PeakDef>>{} );
+  m_peakModel->removeAllPeaks();
   m_spectrum->removeAllDecorativeHighlightRegions();
   
   const double confidence_level = m_currentDeconResults ? m_currentDeconResults->confidenceLevel : currentConfidenceLevel();

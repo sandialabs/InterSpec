@@ -4823,7 +4823,9 @@ void InterSpec::loadStateFromDb( Wt::Dbo::ptr<UserState> entry )
 #endif
     
 #if( USE_REL_ACT_TOOL )
-    if( (entry->shownDisplayFeatures & UserState::kShowingRelActManual) )
+    // Phones do not have the "Isotopics from peaks" tool (see #addToolsMenu), but may be restoring a
+    //  state that was saved on another type of device.
+    if( (entry->shownDisplayFeatures & UserState::kShowingRelActManual) && !isPhone() )
       createRelActManualWidget();
     
     if( (entry->shownDisplayFeatures & UserState::kShowingRelActAuto) )

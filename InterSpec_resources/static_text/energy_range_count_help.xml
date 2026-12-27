@@ -11,16 +11,19 @@
          <u>select</u>
          an energy range, manually
          <u>input</u>
-         ,
-         <u>click</u>
-         the up/down arrows 
-in each box to toggle to the desired number, or
+         the lower and upper energies, or
          <u>hold</u>
          both the
          <b><kbd>SHIFT</kbd></b>
          and
-         <b><kbd>ALT</kbd></b>
+         <b><kbd>ALT</kbd></b> (<b><kbd>&#8997;</kbd></b> on macOS)
          keys on your keyboard while simultaneously <u>dragging</u> the desired region for energy count.
+         <p>
+         The counts, and their statistical uncertainties, are given for each spectrum you have loaded.
+         If the secondary or background spectrum is scaled on the chart, then so are its counts, and the
+         scale factor is shown next to its label.  When there is a background, the net counts (foreground,
+         minus the scaled background) are also given.
+         </p>
       </div>
 	  <div align="center" style="padding-top: 10px">
 	  <img src="InterSpec_resources/static_text/images/ERCount1.png" class="imageBorder"  style="max-width:40%; max-height:300px;"/>
