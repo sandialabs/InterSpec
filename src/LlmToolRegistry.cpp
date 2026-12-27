@@ -5151,7 +5151,14 @@ namespace
         {
           drf = found.first;
           source = found.second ? "user's preferred DRF for this detector" : "InterSpec default for this detector type";
+
+          // As when InterSpec loads it, this does not make the file count as modified by the user
+          const bool was_modified = meas->modified(), was_modified_since_decode = meas->modified_since_decode();
           interspec->detectorChanged().emit( drf );
+          if( !was_modified )
+            meas->reset_modified();
+          if( !was_modified_since_decode )
+            meas->reset_modified_since_decode();
         }
       }//if( load default DRFs )
     }else
