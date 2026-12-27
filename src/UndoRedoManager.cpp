@@ -1002,6 +1002,7 @@ void UndoRedoManager::clearUndoRedu()
 
   if( m_steps )
     m_steps->clear();
+  m_step_offset = 0;
 
   updateMenuItemStates();
 }//void clearUndoRedu()

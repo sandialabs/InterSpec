@@ -277,6 +277,39 @@ BOOST_AUTO_TEST_CASE( SumPeakJson )
 }//SumPeakJson
 
 
+// The peaks of a background or secondary spectrum are drawn faintly, whichever way their color is written.
+BOOST_AUTO_TEST_CASE( FaintPeakColors )
+{
+  set_data_dir();
+
+  const vector<pair<string,string>> color_rgb{
+    { "rgb(1, 2, 3)", "1,2,3" }, { "rgba(1, 2, 3, 0.9)", "1,2,3" }, { "#010203", "1,2,3" }, { "red", "255,0,0" },
+    { "black", "0,0,0" }, { "rgb(0, 0, 0)", "0,0,0" },
+    { "darkred", "139,0,0" }, { "Yellow", "255,255,0" }, { "hsl(210, 50%, 40%)", "51,102,153" },
+    { "#000000", "0,0,0" }, { "#000", "0,0,0" }, { "rgb(1 2 3)", "1,2,3" }
+  };
+
+  for( const pair<string,string> &color : color_rgb )
+  {
+    PeakDef p = make_peak( 661.7, 50.0 );
+    p.setLineColor( Wt::WColor( color.first ) );
+    const vector<shared_ptr<const PeakDef>> peaks{ make_shared<const PeakDef>( p ) };
+    const auto line_color = [&peaks]( const int alpha ) -> string {
+      const string json = PeakDef::gaus_peaks_to_json( peaks, make_flat_spectrum(), Wt::WColor(), alpha );
+      const string key = "\"lineColor\":\"";
+      const size_t pos = json.find( key );
+      BOOST_REQUIRE_MESSAGE( pos != string::npos, "No color in " << json );
+      return json.substr( pos + key.size(), json.find( '"', pos + key.size() ) - pos - key.size() );
+    };//line_color
+
+    BOOST_CHECK_EQUAL( line_color( 255 ), color.first );  // of the foreground
+    const string faint = line_color( 55 );
+    BOOST_CHECK_MESSAGE( SpecUtils::starts_with( faint, ("rgba(" + color.second + ",0.2").c_str() ),
+                         "'" << color.first << "' gives '" << faint << "'" );
+  }//for( loop over ways to write a color )
+}//FaintPeakColors
+
+
 BOOST_AUTO_TEST_CASE( SumPeakUserInput )
 {
   set_data_dir();

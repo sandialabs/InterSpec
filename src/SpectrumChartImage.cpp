@@ -519,9 +519,9 @@ std::string renderImage( const int width, const int height, const std::string &f
                          const std::function<void( Wt::WPaintDevice & )> &paint,
                          const Wt::WColor &input_background )
 {
-  // A default WColor is opaque black to the paint devices; it means white here, as in the browser.
-  const WColor background = input_background.isDefault() ? WColor( 255, 255, 255 )
-                                                         : ColorTheme::withRgb( input_background );
+  // A default WColor, or "transparent", is opaque black to the paint devices; it means white here, as in the browser.
+  const WColor background = ColorTheme::isVisible( input_background ) ? ColorTheme::withRgb( input_background )
+                                                                      : WColor( 255, 255, 255 );
 
   if( (width <= 0) || (height <= 0) )
     throw std::runtime_error( "Invalid image size." );

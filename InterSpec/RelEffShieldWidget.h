@@ -162,6 +162,8 @@ private:
   Wt::WStackedWidget *m_stackedWidget;
   Wt::WContainerWidget *m_materialFrame;
   Wt::WLineEdit *m_materialEdit;
+  /** The material text to go back to, if the user enters something that isnt a material. */
+  Wt::WString m_prevMaterial;
   /** See RelEffShieldState::materialDefinition. */
   std::shared_ptr<const Material> m_materialDefinition;
   /** Used until the user un-checks the respective "Fit" (or "Bias AD"), or changes what the shield is of. */
@@ -183,6 +185,7 @@ private:
   Wt::WCheckBox *m_biasArealDensity;
 
   void userUpdated();
+  /** Goes back to the previous text, with a message, if it isnt a material. */
   void materialUpdated();
   /** Takes a number without units as cm; goes back to the previous text, with a message, if it isnt a thickness. */
   void thicknessUpdated();

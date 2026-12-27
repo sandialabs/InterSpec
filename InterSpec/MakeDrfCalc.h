@@ -692,6 +692,9 @@ namespace MakeDrfCalc
 
     /** The parts of the text that should be one of the above, but could not be read. */
     std::vector<std::string> unread;
+
+    /** The one of #unread that is for the activity, or empty; it is not needed if there is a source with the #libraryName. */
+    std::string unreadActivity;
   };//struct TitleSource
 
   /** Reads what a person, or another program, wrote about a source of `nuclide` - e.g., "137Cs,100uC{26,10} Age=2 y, on the
@@ -702,7 +705,8 @@ namespace MakeDrfCalc
 
    \param isRemark If the text is what follows "Source:" in a remark; a number after the comma is then an activity, while in
           a title it may be something else (e.g., "137Cs, 25 cm, 300 s"), so is not put in TitleSource::unread, unless only
-          the separators of the number keep it from being an activity (e.g., "137Cs, 1,500 uCi").
+          the separators of the number, or a number before it, keep it from being an activity (e.g., "137Cs, 1,500 uCi", or
+          "137Cs, 10 - 20 uCi").
    \returns Nothing if the text is not of `nuclide`.
    */
   std::optional<TitleSource> sourceFromTitle( const std::string &text, const SandiaDecay::Nuclide *nuclide,

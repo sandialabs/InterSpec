@@ -27,6 +27,7 @@
 
 #include "rapidxml/rapidxml.hpp"
 
+#include <Wt/Utils.h>
 #include <Wt/WText.h>
 #include <Wt/WCheckBox.h>
 #include <Wt/WLineEdit.h>
@@ -65,7 +66,10 @@ RelEffShieldWidget::RelEffShieldWidget( ShieldType type )
     throw std::runtime_error( "RelEffShieldWidget: InterSpec instance not found" );
 
   if( interspec )
+  {
     interspec->useMessageResourceBundle( "RelEffShieldWidget" );
+    interspec->useMessageResourceBundle( "ShieldingSelect" ); //For "ss-err-invalid-material"
+  }
 
   app->useStyleSheet( "InterSpec_resources/GridLayoutHelpers.css" );
   app->useStyleSheet( "InterSpec_resources/RelEffShieldWidget.css" );
@@ -227,8 +231,8 @@ std::shared_ptr<const Material> RelEffShieldWidget::material() const
   if( !isMaterialSelected() )
     return nullptr;
 
-  const string text = m_materialEdit->text().toUTF8();
-  if( m_materialDefinition && (m_materialDefinition->name == text) )
+  const string text = SpecUtils::trim_copy( m_materialEdit->text().toUTF8() ); //Phone keyboards may add a space
+  if( m_materialDefinition && (SpecUtils::trim_copy(m_materialDefinition->name) == text) )
     return m_materialDefinition;
 
   const std::shared_ptr<const Material> mat = material( text );
@@ -252,6 +256,7 @@ void RelEffShieldWidget::setMaterial(const std::string &material)
 {
   m_materialDefinition.reset();
   m_materialEdit->setText(material);
+  m_prevMaterial = m_materialEdit->text();
 }
 
 
@@ -450,8 +455,25 @@ void RelEffShieldWidget::userUpdated()
 void RelEffShieldWidget::materialUpdated()
 { 
   const std::shared_ptr<const Material> mat = material();
+  const string txt = SpecUtils::trim_copy( m_materialEdit->text().toUTF8() );
+  if( !mat && !txt.empty() )
+  {
+    // When the user picks a suggestion, we first get here with only the part of its name they typed, so there is no message then;
+    //  see `ShieldingSelect::handleUserChangedMaterialName()`
+    const std::vector<std::shared_ptr<const Material>> &materials = MaterialDB::instance()->materials();
+    const bool is_partial = std::any_of( begin(materials), end(materials), [&txt]( const std::shared_ptr<const Material> &m ) -> bool {
+      return m && (SpecUtils::icontains(m->name, txt) || SpecUtils::icontains(m->description, txt));
+    } );
+    if( !is_partial )
+      passMessage( WString::tr("ss-err-invalid-material").arg( Wt::Utils::htmlEncode(txt) ), WarningWidget::WarningMsgHigh );
+    
+    m_materialEdit->setText( m_prevMaterial );
+    return;
+  }//if( the text isnt a material )
+  
   std::string name = mat ? mat->name : ""s;
   m_materialEdit->setText( name );
+  m_prevMaterial = m_materialEdit->text();
   if( mat != m_materialDefinition )
   {
     m_materialDefinition.reset();

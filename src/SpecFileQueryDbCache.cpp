@@ -1971,6 +1971,8 @@ std::unique_ptr<SpecFileInfoToQuery> SpecFileQueryDbCache::spec_file_info( const
           info->event_xml_filter_values = event_xml;
           return info;
         }
+        
+        c.remove();  //The file has changed since; a second row for it can not be added
       }else
       {
         for( auto p : results )

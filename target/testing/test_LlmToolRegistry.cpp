@@ -23,6 +23,7 @@
 
 #include "InterSpec_config.h"
 
+#include <map>
 #include <set>
 #include <cctype>
 #include <limits>
@@ -59,6 +60,7 @@
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/LlmInterface.h"
 #include "InterSpec/DrfSelect.h"
+#include "InterSpec/PeakDef.h"
 #include "InterSpec/PeakModel.h"
 #include "InterSpec/AnalystChecks.h"
 #include "InterSpec/LlmApiProtocol.h"
@@ -1175,6 +1177,91 @@ BOOST_AUTO_TEST_CASE( test_executePeakDetection )
   params["specType"] = "InvalidType";
   BOOST_CHECK_THROW( registry.executeTool("get_peaks", params, fixture.m_interspec), std::runtime_error );
 }
+
+
+// Region ("data defined") peaks, in the foreground and the background, do not have a width; the other peaks are the same with them
+BOOST_AUTO_TEST_CASE( test_getPeaks_with_region_peaks )
+{
+  map<int,json> unidentified[2];  //by energy; without, and with, region peaks
+  for( const bool with_regions : { false, true } )
+  {
+    InterSpecTestFixture fixture;
+    InterSpec * const viewer = fixture.m_interspec;
+
+    // Ra226, as its lines are also in the background
+    const string filename = SpecUtils::append_path( InterSpec::staticDataDirectory(),
+                                          "reference_spectra/Common_Field_Nuclides/Detective X/Ra226_Unshielded.txt" );
+    const shared_ptr<SpecMeas> foreground = make_shared<SpecMeas>();
+    BOOST_REQUIRE( foreground->load_file( filename, SpecUtils::ParserType::Auto, filename ) );
+    viewer->setSpectrum( foreground, { foreground->measurement_at_index(size_t(0))->sample_number() }, SpecUtils::SpectrumType::Foreground, {} );
+
+    const auto add_region = [viewer]( const SpecUtils::SpectrumType type, const double lower, const double upper ){
+      const shared_ptr<PeakDef> region = make_shared<PeakDef>( 0.5*(lower + upper), 1.0, 1.0 );
+      region->m_type = PeakDef::DataDefined;
+      region->continuum()->setType( PeakContinuum::Linear );
+      region->continuum()->setRange( lower, upper );
+      region->continuum()->calc_linear_continuum_eqn( viewer->displayedHistogram(type), region->mean(), lower, upper, 4, 4 );
+      region->setAreaFromData( viewer->displayedHistogram(type) );
+      viewer->measurment(type)->setPeaks( { region }, viewer->displayedSamples(type) );
+    };//add_region
+
+    if( with_regions )
+    {
+      add_region( SpecUtils::SpectrumType::Foreground, 1110.0, 1130.0 );  //the line at 1120.3 keV
+      add_region( SpecUtils::SpectrumType::Background, 600.0, 618.0 );    //the line at 609.3 keV
+    }
+
+    json result;
+    BOOST_REQUIRE_NO_THROW( result = fixture.llmToolRegistry().executeTool( "get_peaks", {{"filter", "elevated_above_background"}}, viewer ) );
+    size_t num_regions = 0;
+    set<int> energies;
+    for( const json &roi : result.at("rois") )
+    {
+      for( const json &peak : roi.at("peaks") )
+      {
+        if( peak.contains("energy") )
+          energies.insert( static_cast<int>( std::round( peak["energy"].get<double>() ) ) );
+        else
+          num_regions += (peak.at("type") == "DataDefined");
+      }
+    }//for( const json &roi : result.at("rois") )
+    BOOST_CHECK_EQUAL( num_regions, (with_regions ? size_t(1) : size_t(0)) );
+    BOOST_CHECK_EQUAL( energies.count(1120), (with_regions ? size_t(0) : size_t(1)) );
+    BOOST_CHECK( energies.count(609) && energies.count(352) && !energies.count(1461) );
+
+    BOOST_REQUIRE_NO_THROW( result = fixture.llmToolRegistry().executeTool( "get_peaks", {{"filter", "unidentified"}, {"maxResults", 200}}, viewer ) );
+    double last_area = std::numeric_limits<double>::max();
+    for( const json &peak : result.at("peaks") )
+    {
+      BOOST_CHECK_LE( peak.at("amplitude").get<double>(), last_area );
+      last_area = peak["amplitude"].get<double>();
+      unidentified[with_regions][static_cast<int>( std::round( peak.at("energy").get<double>() ) )] = peak;
+    }
+
+    // The region peak is not in the short form, and does not take the place of another peak
+    BOOST_REQUIRE_NO_THROW( result = fixture.llmToolRegistry().executeTool( "get_peaks", {{"filter", "unidentified"}, {"maxResults", 5}}, viewer ) );
+    BOOST_CHECK_EQUAL( result.at("peaks").size(), size_t(5) );
+  }//for( const bool with_regions : { false, true } )
+
+  // How much each peak is above the background is given with the right peak
+  BOOST_CHECK_EQUAL( unidentified[0].count(1120), size_t(1) );
+  unidentified[0].erase( 1120 );
+  BOOST_CHECK_EQUAL( unidentified[0].size(), unidentified[1].size() );
+  size_t num_elevated = 0;
+  for( const pair<const int,json> &energy_peak : unidentified[1] )
+  {
+    BOOST_REQUIRE_MESSAGE( unidentified[0].count(energy_peak.first), "There is no peak at " << energy_peak.first << " keV without region peaks" );
+    const json &without = unidentified[0][energy_peak.first];
+    const string key = "elevatedOverBackgroundPeakPercent";
+    BOOST_CHECK_EQUAL( energy_peak.second.contains(key), without.contains(key) );
+    if( energy_peak.second.contains(key) && without.contains(key) )
+    {
+      num_elevated += 1;
+      BOOST_CHECK_CLOSE( energy_peak.second[key].get<double>(), without[key].get<double>(), 10.0 );  //the search fits the peaks a little differently if there are peaks already
+    }
+  }//for( const pair<const int,json> &energy_peak : unidentified[1] )
+  BOOST_CHECK_GT( num_elevated, size_t(3) );
+}//test_getPeaks_with_region_peaks
 
 
 BOOST_AUTO_TEST_CASE( test_executePeakDetection_energy_range_filtering )
@@ -4054,6 +4141,59 @@ BOOST_AUTO_TEST_CASE( test_decayCalculator_HalfLifeNotation )
 
   BOOST_TEST_MESSAGE( "Co60 forward 3hl: " << co60_final["activity"].get<string>() );
 }
+
+
+// The time zones that two times are given with must be used: the same moment may be written with different ones.
+BOOST_AUTO_TEST_CASE( test_decayCalculator_TimeZones )
+{
+  InterSpecTestFixture fixture;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+
+  const auto time_span = [&]( const string &start, const string &end ) -> double {
+    const json params{ {"nuclide", "F18"}, {"activity", "1 mCi"}, {"start_date", start}, {"end_date", end} };
+    json result;
+    try
+    {
+      result = registry.executeTool( "decay_calculator", params, fixture.m_interspec );
+    }catch( const std::exception &e )
+    {
+      BOOST_TEST_MESSAGE( start << " to " << end << ": " << e.what() );
+      return 0.0;  //the tool refuses to decay by no time
+    }
+    BOOST_TEST_MESSAGE( start << " to " << end << ": " << result.dump() );
+    const double span = PhysicalUnits::stringToTimeDuration( result["time_span"].get<string>() );
+    return (result["direction"] == "forward") ? span : -span;
+  };//time_span
+
+  const double hour = PhysicalUnits::hour;
+  const vector<tuple<string,string,double>> examples{
+    { "2024-01-15T10:00:00-05:00", "2024-01-15T15:00:00Z", 0.0 },
+    { "2024-01-15T10:00:00-05:00", "2024-01-15T17:00:00Z", 2.0*hour },
+    { "2024-01-15T17:00:00Z", "2024-01-15T10:00:00-05:00", -2.0*hour },
+    { "2024-01-15T10:00:00+05:30", "2024-01-15T10:00:00Z", 5.5*hour },
+    { "2024-01-15T23:00:00-05:00", "2024-01-16T05:00:00+00:00", 1.0*hour },
+    { "2024-01-15 10:00 AM -0500", "2024-01-15 5:00 PM UTC", 2.0*hour },
+    { "20240115T100000-05", "20240115T170000Z", 2.0*hour },
+    { "2024-01-15 10:00:00 EST", "2024-01-15 15:00:00 EST", 5.0*hour },
+    { "2024-01-15 10:00:00 EST", "2024-01-15 17:00:00 UTC", 0.0 },  //refused, as it does not know EST
+    { "2024-01-15T10:00:00", "2024-01-15T17:00:00Z", 7.0*hour },     //as written, as the other one is not known
+    // As before, if both have the same one, or none
+    { "2024-01-15T10:00:00-05:00", "2024-01-15T15:00:00-05:00", 5.0*hour },
+    { "2024-01-15T10:00:00Z", "2024-01-15T15:00:00Z", 5.0*hour },
+    { "2024-01-15T10:00:00", "2024-01-15T15:00:00", 5.0*hour },
+    { "2024-01-15", "2024-01-16", 24.0*hour }
+  };
+  for( const tuple<string,string,double> &example : examples )
+  {
+    const double span = time_span( get<0>(example), get<1>(example) );
+    BOOST_CHECK_MESSAGE( fabs( span - get<2>(example) ) < 0.01*hour, get<0>(example) << " to " << get<1>(example) << " was taken as "
+                         << span/hour << " hours instead of " << get<2>(example)/hour );
+  }
+
+  // The reply says so if a time zone was not used
+  const json params{ {"nuclide", "F18"}, {"activity", "1 mCi"}, {"start_date", "2024-01-15T10:00:00"}, {"end_date", "2024-01-15T17:00:00Z"} };
+  BOOST_CHECK( registry.executeTool( "decay_calculator", params, fixture.m_interspec ).contains( "note" ) );
+}//BOOST_AUTO_TEST_CASE( test_decayCalculator_TimeZones )
 
 
 BOOST_AUTO_TEST_CASE( test_decayCalculator_ErrorCases )

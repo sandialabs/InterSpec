@@ -2646,6 +2646,12 @@ ShieldingSelect::~ShieldingSelect()
 
 void ShieldingSelect::emitRemoveSignal()
 {
+  m_removeSignal.emit( this );
+}//void emitRemoveSignal()
+
+
+void ShieldingSelect::releaseSources()
+{
   if( m_asSourceCBs )
   {
     for( const ElementToNuclideMap::value_type &etnp : m_sourceIsotopes )
@@ -2680,10 +2686,7 @@ void ShieldingSelect::emitRemoveSignal()
         removeTraceSourceWidget( src );
     }
   }//if( m_traceSources )
-  
-  
-  m_removeSignal.emit( this );
-}//void emitRemoveSignal()
+}//void releaseSources()
 
 
 void ShieldingSelect::emitAddBeforeSignal()
@@ -4585,7 +4588,7 @@ void ShieldingSelect::handleToggleGeneric()
     if( ad >= 0.0 && mat )
     {
       m_atomicNumberEdit->setValue( mat->massWeightedAtomicNumber() );
-      m_arealDensityEdit->setValue( ad*PhysicalUnits::cm2/PhysicalUnits::g );
+      m_arealDensityEdit->setValue( std::min( ad*PhysicalUnits::cm2/PhysicalUnits::g, GammaInteractionCalc::sm_max_areal_density_g_cm2 ) );
     }else
     {
       m_atomicNumberEdit->setValue( 26.0f );
@@ -4709,6 +4712,11 @@ void ShieldingSelect::handleMaterialTypeToggle( const bool wantGeneric )
     return;  // Already showing the requested type - nothing to do.
 
   handleToggleGeneric();          // Does the actual switch, conversions, and updateMaterialTypeToggle().
+  
+  const double max_ad = GammaInteractionCalc::sm_max_areal_density_g_cm2;
+  if( m_isGenericMaterial && (m_arealDensityEdit->value() >= max_ad) )
+    passMessage( WString::tr("ss-warn-max-areal-density").arg( static_cast<int>(max_ad) ), WarningWidget::WarningMsgMedium );
+  
   handleUserChangeForUndoRedo();  // Mirror the old click-to-toggle undo/redo behavior.
 }//void ShieldingSelect::handleMaterialTypeToggle( const bool wantGeneric )
 
@@ -5722,6 +5730,10 @@ void ShieldingSelect::deSerialize( const rapidxml::xml_node<char> *shield_node,
     info.m_traceSources.clear();
     info.m_geometry = GammaInteractionCalc::GeometryType::Spherical;
   }//if( is_fixed_geom_det )
+  
+  // Earlier versions could store a larger areal density than can be entered; see #handleToggleGeneric
+  if( info.m_isGenericMaterial )
+    info.m_dimensions[1] = std::min( info.m_dimensions[1], GammaInteractionCalc::sm_max_areal_density_g_cm2 * PhysicalUnits::g / PhysicalUnits::cm2 );
   
   fromShieldingInfo( info );
   

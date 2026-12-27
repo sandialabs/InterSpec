@@ -253,7 +253,8 @@ public:
    folder; the detectors in the database are not looked at.
 
    Uses the detector with exactly this name; else the one whose name only differs in punctuation, capitals, or by
-   not having the " (40%)" many names end with; else the one that has `name` as part of its name.
+   not having the " (40%)" many names end with; else the one that has `name` as part of its name.  If one of the user's
+   detectors has the same name as one that comes with InterSpec, the user's is used.
    Throws exception if there is no such detector, or, listing them, if there are more than one.
    */
   static std::shared_ptr<DetectorPeakResponse> detectorByName( const std::string &name );

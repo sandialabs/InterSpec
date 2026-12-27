@@ -28,8 +28,10 @@
 #include <cmath>
 #include <cctype>
 #include <cstdio>
+#include <locale>
 #include <string>
 #include <vector>
+#include <sstream>
 #include <assert.h>
 #include <stdexcept>
 
@@ -215,6 +217,24 @@ namespace XmlUtils
 
     return parsed;
   }//parse_exact_floats(...)
+
+
+  /** Reads a double, like `SpecUtils::parse_double(...)`, but always gives back the double that was written with 17 digits;
+   `SpecUtils::parse_double(...)` can be off in the last one if there are more than about 15.
+   */
+  inline bool parse_exact_double( const char *input, const size_t length, double &answer )
+  {
+    const bool parsed = SpecUtils::parse_double( input, length, answer );
+
+    const std::string text( input, length );
+    std::istringstream strm( text );
+    strm.imbue( std::locale::classic() );
+    double value = 0.0;
+    if( parsed && is_number_text( text, false ) && (strm >> value) )
+      answer = value;
+
+    return parsed;
+  }//parse_exact_double(...)
 
 
   template<size_t n>

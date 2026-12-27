@@ -2304,7 +2304,17 @@ string PeakDef::peak_json(const vector<std::shared_ptr<const PeakDef> > &inpeaks
 
   string json = "[";
   for( const ContinuumToPeakMap_t::value_type *vt : rois )
-    json += ((json.size()>2) ? "," : "") + gaus_peaks_to_json(vt->second,foreground,defaultPeakColor,override_alpha);
+  {
+    // Leave out a ROI that can not be drawn, so it does not keep the others, or the spectrum, from being drawn
+    try
+    {
+      const string roi_json = gaus_peaks_to_json(vt->second,foreground,defaultPeakColor,override_alpha);
+      json += ((json.size()>2) ? "," : "") + roi_json;
+    }catch( std::exception &e )
+    {
+      cerr << "Not drawing ROI at " << vt->second.front()->mean() << " keV: " << e.what() << endl;
+    }//try / catch
+  }//for( loop over ROIs )
 
   json += "]";
   
@@ -2405,6 +2415,58 @@ double PeakDef::areaFromData( std::shared_ptr<const Measurement> data ) const
   
   return sumval;
 }//double areaFromData( std::shared_ptr<const Measurement> data ) const;
+
+
+double PeakDef::netAreaFromData( const std::shared_ptr<const Measurement> &data, double *data_counts ) const
+{
+  if( data_counts )
+    *data_counts = 0.0;
+  
+  const shared_ptr<const SpecUtils::EnergyCalibration> cal = data ? data->energy_calibration() : nullptr;
+  if( !cal || !cal->valid() || !m_continuum->energyRangeDefined() )
+    return 0.0;
+  
+  const double lower = std::max( m_continuum->lowerEnergy(), static_cast<double>(data->gamma_energy_min()) );
+  const double upper = std::min( m_continuum->upperEnergy(), static_cast<double>(data->gamma_energy_max()) );
+  if( !(lower < upper) )
+    return 0.0;
+  
+  // A CDF-step continuum is defined by the Gaussian peaks of the ROI; only its polynomial part is used here
+  double continuum_counts = 0.0;
+  if( PeakContinuum::is_step_continuum( m_continuum->type() ) )
+  {
+    // How much of the step there is, is defined for each channel
+    const size_t last_channel = data->find_gamma_channel( upper );
+    for( size_t i = data->find_gamma_channel( lower ); i <= last_channel; ++i )
+    {
+      const double x0 = std::max( lower, static_cast<double>(data->gamma_channel_lower(i)) );
+      const double x1 = std::min( upper, static_cast<double>(data->gamma_channel_upper(i)) );
+      if( x0 < x1 )
+        continuum_counts += m_continuum->offset_integral( x0, x1, data, nullptr, 0 );
+    }
+  }else
+  {
+    continuum_counts = m_continuum->offset_integral( lower, upper, data, nullptr, 0 );
+  }//if( a step continuum ) / else
+  
+  const double counts = data->gamma_integral( lower, upper );
+  if( data_counts )
+    *data_counts = counts;
+  
+  return counts - continuum_counts;
+}//double netAreaFromData(...) const
+
+
+void PeakDef::setAreaFromData( const std::shared_ptr<const Measurement> &data )
+{
+  if( m_type != DefintionType::DataDefined )
+    return;
+  
+  double data_counts = 0.0;
+  const double area = netAreaFromData( data, &data_counts );
+  setPeakArea( std::max( area, 0.0 ) );
+  setPeakAreaUncert( std::sqrt( std::max( data_counts, 0.0 ) ) );
+}//void setAreaFromData( data )
 
 bool PeakDef::lessThanByMean( const PeakDef &lhs, const PeakDef &rhs )
 {
@@ -4083,7 +4145,7 @@ double PeakContinuum::offset_integral_cdf_step( const double x0, const double x1
   for( size_t j = 0; j < num_peaks; ++j )
   {
     const PeakDef *peak = roi_peaks[j];
-    if( !peak )
+    if( !peak || !peak->gausPeak() )  //a data-defined peak has no shape, so makes no step
       continue;
 
     const double f0 = anchored ? PeakDists::peak_cdf( anchor_lower, peak->mean(), peak->sigma(),
@@ -4138,7 +4200,7 @@ void PeakContinuum::offset_integral_cdf_step( const float *energies, double *cha
   for( size_t j = 0; j < num_peaks; ++j )
   {
     const PeakDef *peak = roi_peaks[j];
-    if( !peak )
+    if( !peak || !peak->gausPeak() )  //a data-defined peak has no shape, so makes no step
       continue;
 
     const double * const skew_pars = peak->coefficients() + PeakDef::CoefficientType::SkewPar0;

@@ -1437,6 +1437,103 @@ BOOST_AUTO_TEST_CASE( ToolCallWithFenceInArgument )
 }//ToolCallWithFenceInArgument
 
 
+// If the JSON of a call in a code block is not complete, a ``` in one of its texts can be taken for the end of the block.  The call must
+//  not be run with only the start of that text: either with all of it, or not at all, as if the block has no end.
+BOOST_AUTO_TEST_CASE( FencedToolCallWithTextLeftOpen )
+{
+  ResumeFixture fixture;
+  LlmInterface &llm = fixture.llm();
+  const auto calls = make_shared<vector<json>>();
+  register_recording_tool( llm, "test_record", calls );
+
+  vector<string> replies;
+  for( const string note : { "put it in ``` marks", "see {a} ``` marks", "range [1] ``` marks" } )
+  {
+    const string start = "```json\n{\"name\": \"test_record\", \"arguments\": {\"note\": \"" + note;
+    replies.push_back( start + "\", \"zenergy\": 661.7}" );        // last bracket, and end of the block, left off
+    replies.push_back( start + "\", \"zenergy\": 661.7}\n" );
+    replies.push_back( start + ", \"zenergy\": 661.7}}\n```" );    // closing quote left off
+    replies.push_back( start + "}}\n```\nDone." );
+  }
+  replies.push_back( "```json {\"name\": \"test_record\", \"arguments\": {\"note\": \"put it in ``` marks\", \"zenergy\": 661.7}" );
+  replies.push_back( "```json\n{\"name\": \"test_record\", \"arguments\": {\"note\": \"{a}\n```\nmarks\", \"zenergy\": 661.7}" );
+
+  for( const string &text : replies )
+  {
+    BOOST_TEST_CONTEXT( text )
+    {
+      calls->clear();
+      const shared_ptr<LlmInteraction> convo = llm.sendUserMessage( "Note the energy" );
+      llm.handleJavaScriptResponse( final_response( text ), pending_request_id( llm ) );
+      const string note = calls->empty() ? string() : calls->front().value( "note", string() );
+      BOOST_CHECK_MESSAGE( calls->empty() || SpecUtils::contains( note, "marks" ), "The tool was run with " << json( *calls ).dump() );
+      if( calls->empty() && llm.isConversationActive( convo ) )  //the model was told that the call was not made
+        BOOST_CHECK( last_result( convo ).status == LlmToolCall::CallStatus::Error );
+      llm.cancelAll();
+    }
+  }//for( const string &text : replies )
+
+  // The same if the model puts the arguments of a tool call of its own in a code block.
+  for( const string note : { "put it in ``` marks", "see {a} ``` marks" } )
+  {
+    calls->clear();
+    const shared_ptr<LlmInteraction> convo = llm.sendUserMessage( "Note the energy" );
+    llm.handleJavaScriptResponse( calls_response( { native_call( "test_record", "call_a",
+                                    "```json\n{\"note\": \"" + note + ", \"zenergy\": 661.7}\n```" ) }, "tool_calls" ), pending_request_id( llm ) );
+    BOOST_CHECK_MESSAGE( calls->empty(), "The tool was run with " << json( *calls ).dump() );
+    BOOST_CHECK( last_result( convo ).status == LlmToolCall::CallStatus::Error );
+    llm.cancelAll();
+  }//for( const string note : ... )
+
+  // If the closing quote was left off, but there is no ``` in the text, the call is run, also if there is something after it.
+  const string quote_off = "```json\n{\"name\": \"test_record\", \"arguments\": {\"note\": \"put it in marks}}\n```";
+  for( const string &text : { quote_off, quote_off + "\nDone.", quote_off + "\nand\n```json\n{\"name\": \"test_record\", \"arguments\": {}}\n```" } )
+  {
+    BOOST_TEST_CONTEXT( text )
+    {
+      calls->clear();
+      llm.sendUserMessage( "Note the energy" );
+      llm.handleJavaScriptResponse( final_response( text ), pending_request_id( llm ) );
+      BOOST_REQUIRE( !calls->empty() );
+      BOOST_CHECK( SpecUtils::contains( calls->front().value( "note", string() ), "marks" ) );
+      llm.cancelAll();
+    }
+  }//for( const string &text : ... )
+}//FencedToolCallWithTextLeftOpen
+
+
+// A closing tag that is in the text of an argument does not end the call.
+BOOST_AUTO_TEST_CASE( ToolCallWithClosingTagInArgument )
+{
+  ResumeFixture fixture;
+  LlmInterface &llm = fixture.llm();
+  const auto calls = make_shared<vector<json>>();
+  register_recording_tool( llm, "test_record", calls );
+
+  const vector<pair<string,string>> tags{ { "<tool_call>", "</tool_call>" }, { "[TOOL_REQUEST]", "[END_TOOL_REQUEST]" },
+                                          { "[TOOL_REQUEST]", "[/TOOL_REQUEST]" } };
+  for( const pair<string,string> &tag : tags )
+  {
+    const json arguments{ {"note", "end with " + tag.second + " please"}, {"zenergy", 661.7} };
+    const string call = tag.first + "{\"name\": \"test_record\", \"arguments\": " + arguments.dump() + "}" + tag.second;
+    const string named = tag.first + "test_record " + arguments.dump() + tag.second;
+    for( const string &text : { call, named, call + "\n" + named + " Done." } )
+    {
+      BOOST_TEST_CONTEXT( text )
+      {
+        calls->clear();
+        llm.sendUserMessage( "Note the energy" );
+        llm.handleJavaScriptResponse( final_response( text ), pending_request_id( llm ) );
+        BOOST_CHECK_EQUAL( calls->size(), (text.size() > call.size()) ? 2 : 1 );
+        for( const json &made : *calls )
+          BOOST_CHECK_EQUAL( made, arguments );
+        llm.cancelAll();
+      }
+    }//for( const string &text : ... )
+  }//for( const pair<string,string> &tag : tags )
+}//ToolCallWithClosingTagInArgument
+
+
 // The result of a call that runs in the background is put in the conversation by the id of the call, so each call has to
 //  have its own.
 BOOST_AUTO_TEST_CASE( ToolCallsHaveTheirOwnIds )

@@ -51,6 +51,7 @@
 
 #include <Wt/WComboBox.h>
 #include <Wt/WLineEdit.h>
+#include <Wt/WPushButton.h>
 #include <Wt/WApplication.h>
 #include <Wt/WContainerWidget.h>
 #include <Wt/Test/WTestEnvironment.h>
@@ -870,6 +871,7 @@ BOOST_AUTO_TEST_CASE( OpeningModelWithTraceSourcePerVolume )
     config->shieldings = { sphere( "Fe (iron)", 1.0*PhysicalUnits::cm ), sphere( "Pb (lead)", 0.5*PhysicalUnits::cm ) };
     config->shieldings[0].m_traceSources = { trace };
     config->sources = { point_source( "U238", 40.0*PhysicalUnits::year ) };
+    config->sources[0].fitAge = true;
     config->sources[0].sourceType = ModelSourceType::Trace;
     config->sources[0].activity = saved_mult * act_per_cm3 * volume_cm3;
     config->sources[0].activityUncertainty = 0.05 * config->sources[0].activity;
@@ -882,6 +884,7 @@ BOOST_AUTO_TEST_CASE( OpeningModelWithTraceSourcePerVolume )
     BOOST_REQUIRE( src.activityUncertainty.has_value() );
     BOOST_CHECK_CLOSE( *src.activityUncertainty, 0.05*src.activity, 1.0E-3 );
     BOOST_CHECK_CLOSE( src.age, 40.0*PhysicalUnits::year, 1.0E-3 );
+    BOOST_CHECK( src.fitAge );
   }//for( const double saved_mult : { 1.0, 1.01 } )
 
   // A change by the user recalculates the activity, which removes the uncertainty; the age stays, also when undoing the change
@@ -1244,6 +1247,111 @@ BOOST_AUTO_TEST_CASE( ShieldingStateWithIncompleteThickness )
     }//BOOST_TEST_CONTEXT
   }//for( loop over thicknesses )
 }//BOOST_AUTO_TEST_CASE( ShieldingStateWithIncompleteThickness )
+
+
+/** Undoing the removal of a layer must bring back the sources that were in it too, with their activity and age, and redoing it
+ must make them point sources again. */
+BOOST_AUTO_TEST_CASE( UndoRemovingLayerWithSource )
+{
+  const SandiaDecay::Nuclide * const u235 = nuclide( "U235" );
+  const SandiaDecay::Nuclide * const cs137 = nuclide( "Cs137" );
+  const SandiaDecay::Element * const uranium = DecayDataBaseServer::database()->element( 92 );
+
+  ToolFixture fixture( { make_peak("U235",185.7), make_peak("Cs137",661.66) } );
+  UndoRedoManager * const undo = fixture.m_interspec->undoRedoManager();
+  BOOST_REQUIRE( undo );
+
+  ShieldingSourceFitCalc::TraceSourceInfo trace;
+  trace.m_type = GammaInteractionCalc::TraceActivityType::TotalActivity;
+  trace.m_fitActivity = true;
+  trace.m_nuclide = cs137;
+  trace.m_activity = 3.0*PhysicalUnits::microCi;
+  trace.m_relaxationDistance = 0.0f;
+
+  // The uranium oxide has U235 as a self-attenuating source, and the iron has Cs137 as a trace source
+  const auto set_model = [&](){
+    auto [state, config] = fixture.state();
+    config->shieldings = { sphere( "UO2", 1.0*PhysicalUnits::cm ), sphere( "Fe (iron)", 0.5*PhysicalUnits::cm ) };
+    config->shieldings[0].m_nuclideFractions_[uranium].emplace_back( u235, 0.2, false );
+    config->shieldings[1].m_traceSources = { trace };
+    config->options.same_age_isotopes = false;
+    config->sources = { point_source( "U235", 30.0*PhysicalUnits::year ), point_source( "Cs137", PeakDef::defaultDecayTime(cs137) ) };
+    config->sources[0].sourceType = ModelSourceType::Intrinsic;
+    config->sources[1].sourceType = ModelSourceType::Trace;
+    config->sources[1].activity = trace.m_activity;
+    BOOST_REQUIRE_NO_THROW( fixture.m_gui->deSerialize( from_xml( to_xml(state) ), ns_keep_peaks ) );
+  };//set_model
+
+  const auto source = [&fixture]( const SandiaDecay::Nuclide * const nuc ) -> SourceFitDef {
+    const shared_ptr<const GammaInteractionCalc::ShieldSourceConfig> config = fixture.state().second;
+    for( const SourceFitDef &src : config->sources )
+    {
+      if( src.nuclide == nuc )
+        return src;
+    }
+    BOOST_REQUIRE_MESSAGE( false, "No " << nuc->symbol << " in the model" );
+    return SourceFitDef();
+  };//source
+
+  for( const size_t layer : { size_t(0), size_t(1) } )
+  {
+    BOOST_TEST_CONTEXT( (layer ? "Trace source in iron" : "Self-attenuating source in uranium oxide") )
+    {
+      set_model();
+      const SandiaDecay::Nuclide * const nuc = layer ? cs137 : u235;
+      const SourceFitDef orig = source( nuc );
+      const ModelSourceType type = layer ? ModelSourceType::Trace : ModelSourceType::Intrinsic;
+      BOOST_REQUIRE( orig.sourceType == type );
+
+      vector<ShieldingSelect *> selects;
+      find_widgets( fixture.m_gui, selects );
+      BOOST_REQUIRE_EQUAL( selects.size(), 2 );
+      vector<Wt::WPushButton *> buttons;
+      find_widgets( static_cast<Wt::WWidget *>( selects[layer] ), buttons );
+      Wt::WPushButton *remove = nullptr;
+      for( Wt::WPushButton * const button : buttons )
+        remove = button->hasStyleClass( "ShieldingDelete" ) ? button : remove;
+      BOOST_REQUIRE( remove );
+
+      undo->clearUndoRedu();
+      remove->clicked().emit( Wt::WMouseEvent() );
+
+      const auto check_removed = [&](){
+        BOOST_CHECK_EQUAL( fixture.m_gui->numberShieldings(), 1 );
+        BOOST_CHECK( source( nuc ).sourceType == ModelSourceType::Point );
+      };
+      const auto check_restored = [&](){
+        const shared_ptr<GammaInteractionCalc::ShieldSourceConfig> config = fixture.state().second;
+        BOOST_REQUIRE_EQUAL( config->shieldings.size(), 2 );
+        const ShieldingInfo &shield = config->shieldings[layer];
+        const bool in_layer = layer ? (shield.m_traceSources.size() == 1) && (shield.m_traceSources[0].m_nuclide == cs137)
+                                    : (shield.m_nuclideFractions_.size() == 1);
+        BOOST_CHECK_MESSAGE( in_layer, nuc->symbol << " is no longer a source in the layer" );
+        const SourceFitDef src = source( nuc );
+        BOOST_CHECK_MESSAGE( src.sourceType == type, nuc->symbol << " is now a source of type " << static_cast<int>(src.sourceType) );
+        BOOST_CHECK_CLOSE( src.activity, orig.activity, 1.0E-3 );
+        BOOST_CHECK_CLOSE( src.age, orig.age, 1.0E-3 );
+        BOOST_CHECK_EQUAL( src.fitActivity, orig.fitActivity );
+        // The source in the other layer is not affected
+        BOOST_CHECK( source( layer ? u235 : cs137 ).sourceType == (layer ? ModelSourceType::Intrinsic : ModelSourceType::Trace) );
+      };//check_restored
+
+      check_removed();
+      BOOST_REQUIRE( undo->canUndo() );
+      undo->executeUndo();
+      check_restored();
+      BOOST_REQUIRE( undo->canRedo() );
+      undo->executeRedo();
+      check_removed();
+      undo->executeUndo();
+      check_restored();
+
+      // Once the steps are cleared, there is nothing left to redo
+      undo->clearUndoRedu();
+      BOOST_CHECK( !undo->canRedo() );
+    }//BOOST_TEST_CONTEXT
+  }//for( const size_t layer : { size_t(0), size_t(1) } )
+}//BOOST_AUTO_TEST_CASE( UndoRemovingLayerWithSource )
 
 
 /** If set, deleted memory is overwritten, and not given to anything else, so that using it does not go unnoticed. */

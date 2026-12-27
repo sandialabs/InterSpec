@@ -296,16 +296,25 @@ pair<const SandiaDecay::Nuclide *, std::string> detect_nuclide( std::string val 
     }//if( nucptr && !nucptr->isStable() )
   }//for( const string &nucstr : parts )
   
-  // Try successive works, like "U 238", "60 Cobalt", etc
+  // Try successive works, like "U 238", "60 Cobalt", etc; also if the word found above may just be a mass, as in "28mg U 235"
   //  TODO: not super robust or extensive (but we mostly expect single word input to specify nuclides)
-  if( !nuc )
+  const string mass_word = (nuc && !convert_length_or_mass( nuc_word, nuc ).empty()) ? nuc_word : string();
+  if( !nuc || !mass_word.empty() )
   {
     for( size_t i = 0; (i + 1) < parts.size(); ++i )
     {
       const string &first_word = parts[i];
       const string &second_word = parts[i+1];
       
+      if( !mass_word.empty() && ((first_word == mass_word) || (second_word == mass_word)) )
+        continue;
+      
       auto nucptr = db->nuclide( first_word + " " + second_word );
+      
+      // In "28mg 120 in" there is no nuclide besides the first word
+      if( !mass_word.empty() && nucptr && !convert_length_or_mass( first_word + " " + second_word, nucptr ).empty() )
+        continue;
+      
       if( nucptr && !nucptr->isStable() )
       {
         //Check for "meta", "meta-2", etc - not currently a very robust check

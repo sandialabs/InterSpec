@@ -28,6 +28,7 @@
 #include <string>
 #include <memory>
 #include <iostream>
+#include <iterator>
 
 #define BOOST_TEST_MODULE RelActAutoReport_suite
 #include <boost/test/included/unit_test.hpp>
@@ -42,6 +43,7 @@
 #include "external_libs/SpecUtils/3rdparty/nlohmann/json.hpp"
 
 #include "rapidxml/rapidxml.hpp"
+#include "rapidxml/rapidxml_print.hpp"
 
 #include "SpecUtils/SpecFile.h"
 #include "SpecUtils/Filesystem.h"
@@ -52,7 +54,10 @@
 #include "InterSpec/PeakDef.h"
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/InterSpec.h"
+#include "InterSpec/MaterialDB.h"
+#include "InterSpec/RelActCalc.h"
 #include "InterSpec/PeakFitUtils.h"
+#include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/RelActCalcAuto.h"
 #include "InterSpec/RelActAutoReport.h"
 #include "InterSpec/DecayDataBaseServer.h"
@@ -1484,3 +1489,93 @@ BOOST_AUTO_TEST_CASE( curve_names_are_not_html )
     check_html( "report of a failed fit that can be downloaded in the app", strm.str() );
   }
 }//BOOST_AUTO_TEST_CASE( curve_names_are_not_html )
+
+
+/** The name of a shielding material, which is in the relative efficiency equation, and can be from someone else's file, must
+ not become HTML in the reports.
+ */
+BOOST_AUTO_TEST_CASE( material_names_are_not_html )
+{
+  set_data_dir();
+
+  const string spec_path = SpecUtils::append_path( g_test_file_dir, "RelActAutoReport/U235_Unshielded_6000.n42" );
+  SpecMeas meas;
+  BOOST_REQUIRE( meas.load_file( spec_path, SpecUtils::ParserType::Auto ) );
+  const unique_ptr<RelActCalcAuto::RelActAutoGuiState> state = meas.getRelActAutoGuiState();
+  BOOST_REQUIRE( state && !state->options.rel_eff_curves.empty() && meas.detector() );
+  shared_ptr<const SpecUtils::Measurement> foreground;
+  for( const shared_ptr<const SpecUtils::Measurement> &m : meas.measurements() )
+  {
+    if( !foreground && m && (m->source_type() != SpecUtils::SourceType::Background) )
+      foreground = m;
+  }
+  BOOST_REQUIRE( foreground );
+
+  // The shielding is read from a configuration, with the definition of the material in it
+  const string name = "<img src=x onerror=alert`1`>";
+  const auto material = make_shared<Material>( *MaterialDB::instance()->material( "Fe (iron)" ) );
+  material->name = name;
+  material->description = "";
+  RelActCalc::PhysicalModelShieldInput saved_shield;
+  saved_shield.material = material;
+  saved_shield.areal_density = 0.5 * PhysicalUnits::g_per_cm2;
+  saved_shield.fit_areal_density = false;
+  rapidxml::xml_document<char> doc;
+  rapidxml::xml_node<char> * const parent = doc.allocate_node( rapidxml::node_element, "Parent" );
+  doc.append_node( parent );
+  saved_shield.toXml( parent );
+  string xml;
+  rapidxml::print( std::back_inserter(xml), doc, 0 );
+  BOOST_REQUIRE( xml.find( "<MaterialDefinition" ) != string::npos );
+  rapidxml::xml_document<char> read_doc;
+  BOOST_REQUIRE_NO_THROW( read_doc.parse<rapidxml::parse_default>( &(xml[0]) ) );
+  const auto shield = make_shared<RelActCalc::PhysicalModelShieldInput>();
+  BOOST_REQUIRE_NO_THROW( shield->fromXml( read_doc.first_node()->first_node() ) );
+  BOOST_REQUIRE( shield->material && (shield->material->name == name) );
+
+  RelActCalcAuto::Options options = state->options;
+  options.rel_eff_curves.resize( 1 );
+  RelActCalcAuto::RelEffCurveInput &curve = options.rel_eff_curves[0];
+  curve.rel_eff_eqn_type = RelActCalc::RelEffEqnForm::FramPhysicalModel;
+  curve.rel_eff_eqn_order = 0;
+  curve.phys_model_self_atten.reset();
+  curve.phys_model_external_atten = { shield };
+
+  const RelActCalcAuto::RelActAutoSolution sol = RelActCalcAuto::solve( options, foreground, nullptr, meas.detector(), {},
+                                                          PeakFitUtils::CoarseResolutionType::High, nullptr );
+  BOOST_REQUIRE_MESSAGE( RelActCalcAuto::RelActAutoSolution::is_usable_status( sol.m_status ), sol.m_error_message );
+
+  const string html_eqn = sol.rel_eff_txt( true, 0 ), txt_eqn = sol.rel_eff_txt( false, 0 );
+  BOOST_CHECK_MESSAGE( html_eqn.find( "<img" ) == string::npos, html_eqn );
+  BOOST_CHECK_MESSAGE( html_eqn.find( "&lt;img src=x" ) != string::npos, html_eqn );
+  BOOST_CHECK_MESSAGE( txt_eqn.find( name ) != string::npos, txt_eqn );  //plain text is not escaped
+
+  const auto check_html = [&name]( const string &what, const string &html ){
+    const size_t pos = html.find( name );
+    BOOST_CHECK_MESSAGE( html.find( "img src=x" ) != string::npos, "The " << what << " does not have the name of the material" );
+    BOOST_CHECK_MESSAGE( pos == string::npos, "The " << what << " has the name as HTML: "
+                         << html.substr( (pos < 60) ? size_t(0) : (std::min)(pos - 60, html.size()), (pos == string::npos) ? 0 : 160 ) );
+  };//check_html
+
+  nlohmann::json data = RelActAutoReport::solution_to_json( sol );
+  inja::Environment env = RelActAutoReport::get_default_inja_env( "" );
+  string html;
+  BOOST_REQUIRE_NO_THROW( html = RelActAutoReport::render_template( env, data, "html", "" ) );
+  check_html( "report from the template", html );
+
+  nlohmann::json summary = { {"NumFiles", 1}, {"NumSucceeded", 1}, {"NumFailed", 0}, {"assets", data["assets"]} };
+  data.erase( "assets" );
+  data["Filename"] = "a.n42";
+  data["Success"] = true;
+  data["HasErrorMessage"] = data["HasWarnings"] = false;
+  summary["Files"] = nlohmann::json::array( { data } );
+  BOOST_REQUIRE_NO_THROW( html = RelActAutoReport::render_template( env, summary, "html-summary", "" ) );
+  check_html( "summary of a batch", html );
+
+  if( html_report_resources_available() )
+  {
+    std::stringstream strm;
+    BOOST_REQUIRE_NO_THROW( sol.print_html_report( strm ) );
+    check_html( "report that can be downloaded in the app", strm.str() );
+  }
+}//BOOST_AUTO_TEST_CASE( material_names_are_not_html )

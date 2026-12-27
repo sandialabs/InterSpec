@@ -227,6 +227,12 @@ namespace InterSpecServer
     return sm_urlServedOn;
   }
 
+  std::shared_ptr<std::atomic_bool> closingFlag()
+  {
+    static const std::shared_ptr<std::atomic_bool> s_closing = std::make_shared<std::atomic_bool>( false );
+    return s_closing;
+  }
+
 #if( !NO_WT_HTTP_SERVER )
   Wt::WServer *get_wt_server()
   {
@@ -912,6 +918,8 @@ std::string start_server_error( const int error_code )
   
 void killServer()
 {
+  closingFlag()->store( true );
+  
 #if( BUILD_AS_MCP_HTTP_SERVER )
   // Ends the agent sessions (and removes their directories), and stops the browser.
   McpSessionManager::stop();
@@ -943,6 +951,8 @@ void killServer()
       std::cerr << "Got exception stopping server: " << e.what() << std::endl;
     }
   }//if( ns_server )
+  
+  closingFlag()->store( false );
 }//void killServer()
   
 

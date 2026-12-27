@@ -301,7 +301,9 @@ std::unique_ptr<Wt::WApplication> createApplication(const Wt::WEnvironment& env)
             app->handleAppUrl( urlcontent );
           } ) )
       {
+        _fileNeedsOpening = nil;
         NSLog( @"wakeupFromBackground: finished passing URL to application" );
+        return YES;
       }
     }//if( [_fileNeedsOpening isFileURL] ) / else
     

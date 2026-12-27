@@ -276,11 +276,14 @@ translatePeaksForCalibrationChange( const std::deque<std::shared_ptr<const PeakD
  does.
  
  Throws exception if any input #SpecUtils::EnergyCalibration is null or invalid, or if applying
- the difference causes 'other_cal' to become invalid.  'orig_cal' and 'new_cal' should be of the
- same calibration type (polynomial, full range fraction, or lower channel energy).
+ the difference causes 'other_cal' to become invalid.  'orig_cal' and 'new_cal' can be of different
+ calibration types (polynomial, full range fraction, or lower channel energy).
  
  @returns a valid #SpecUtils::EnergyCalibration pointer that is the same calibration type, and same
-          number of channels as 'other_cal'.
+          number of channels as 'other_cal'; except that if 'orig_cal' or 'new_cal' is lower channel
+          energies, and the equation of 'other_cal' can not follow the change, it is lower channel
+          energies as well.  If lower channel energies are only shifted and stretched, 'other_cal'
+          always keeps its type.
  */
 std::shared_ptr<const SpecUtils::EnergyCalibration>
 propogate_energy_cal_change( const std::shared_ptr<const SpecUtils::EnergyCalibration> &orig_cal,

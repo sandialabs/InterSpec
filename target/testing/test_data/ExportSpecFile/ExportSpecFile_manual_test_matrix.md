@@ -9,7 +9,7 @@ the download path, and the formats' actual writers.
 Run the app, then **InterSpec → "Export File..."** for every case.
 
 ```bash
-cd build_vscode && ./InterSpec --docroot . --http-address 127.0.0.1 --http-port 8081 -c ./data/config/wt_config_localweb.xml
+cd build_vscode && ./InterSpec --docroot . --http-address 127.0.0.1 --http-port 8081 -c ./data/config/wt_config_desktop.xml
 ```
 
 ---

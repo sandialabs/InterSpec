@@ -2661,8 +2661,10 @@ void SpecFileQueryWidget::finishUpdate( std::shared_ptr< std::vector< std::vecto
   if( wasCanceled )
   {
     m_csv->disable();
-    m_numberResults->setText( "Search Canceled" );
     setResultsStale();
+    if( !m_numberResults->hasStyleClass( "SpecFileQueryErrorTxt" ) )  //dont hide what is wrong with the query
+      m_numberResults->setText( "Search Canceled" );
+    wApp->triggerUpdate();
     return;
   }
   

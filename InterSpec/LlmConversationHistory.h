@@ -831,10 +831,12 @@ public:
    @param include_raw_content Whether to include each turn's raw JSON (the requests sent to, and
           responses from, the LLM API - each request repeating the system prompt and conversation so
           far); used only by the assistant's raw-JSON view, not to continue a conversation.
+   @param include_user_images Whether to include the images the user sent; see `setSaveUserImages(...)`.
    */
   static void toXml(const std::vector<std::shared_ptr<LlmInteraction>>& conversations,
                     rapidxml::xml_node<char>* parent, rapidxml::xml_document<char>* doc,
-                    const bool include_raw_content = true);
+                    const bool include_raw_content = true,
+                    const bool include_user_images = saveUserImages());
 
   /** Static function to deserialize conversations from XML */
   static void fromXml(const rapidxml::xml_node<char>* node,

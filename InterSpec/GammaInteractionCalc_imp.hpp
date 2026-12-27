@@ -429,9 +429,9 @@ T sphere_exit_distance_scaled( const T source_over_rad[3], T exit_point[3],
  Makes `exit_point` the intersection of the sphere of radius `sphere_rad` (centered at origin) with
  the line from `source_point` toward {0,0,observation_dist}; returns the distance from source to exit
  point.  Validates that the source is inside the sphere (with a rounding tolerance for a source on the
- surface), then forwards to #sphere_exit_distance_scaled with the source pre-divided by the radius - so
- this is only ever reached with a real, non-vanishing shell radius (the single source-shell path, where
- the radius can vanish, calls sphere_exit_distance_scaled directly with a radius-free q).  Safe to pass
+ surface), then forwards to #sphere_exit_distance_scaled with the source pre-divided by the radius (the
+ single source-shell path calls sphere_exit_distance_scaled directly with a radius-free q, so that the
+ derivative stays right as the radius vanishes).  A radius of exactly zero is handled here.  Safe to pass
  the same array for source and exit point.
  */
 template<typename T>
@@ -471,7 +471,17 @@ T exit_point_of_sphere_z_imp( const T source_point[3],
                               + std::to_string( scalar_of(sphere_rad) ) + ")" );
   }//if( r > sphere_rad )
 
-  // Source is inside the sphere and the radius is bounded > 0 here, so forward to the radius-scaled
+  // The source, and all layers out to this one, have no size (a fit can step there), so q below would
+  //  be 0/0.  The source is at the center, where the distance is, to first order, S -/+ c.
+  if( scalar_of(sphere_rad) == 0.0 )
+  {
+    exit_point[0] = T(0.0);
+    exit_point[1] = T(0.0);
+    exit_point[2] = postiveSolution ? sphere_rad : -sphere_rad;
+    return postiveSolution ? (sphere_rad - c) : (sphere_rad + c);
+  }//if( sphere has no size )
+
+  // Source is inside the sphere and the radius is > 0 here, so forward to the radius-scaled
   //  solver with q = source/S.  q is a local copy, so writing exit_point is safe even when it aliases
   //  source_point.  (The single source-shell path, where S can vanish, calls the scaled solver
   //  directly with a radius-free q, keeping the ceres::Jet derivative finite through S -> 0.)

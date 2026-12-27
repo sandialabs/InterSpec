@@ -172,17 +172,6 @@ namespace
   }//temp_file_stem(...)
   
   
-  /** Makes the database session forget the changes to `obj` that a failed transaction could not store. */
-  template<class T>
-  void forget_changes( Dbo::ptr<T> &obj )
-  {
-    if( obj.isTransient() )
-      obj.remove();   //it was never stored
-    else
-      obj.reread();
-  }//forget_changes(...)
-  
-  
   /** Calls `change`, which adds or changes `entry` and `data`, and commits this to the database.
    
    If that fails (e.g., the database is locked, or another session has changed the entry), the database is left as
@@ -201,8 +190,8 @@ namespace
     }catch( ... )
     {
       transaction.rollback();
-      forget_changes( data );
-      forget_changes( entry );
+      DataBaseUtils::forgetChanges( data );
+      DataBaseUtils::forgetChanges( entry );
       throw;
     }
   }//change_stored_file(...)

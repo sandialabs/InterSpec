@@ -42,6 +42,7 @@
 
 #include <Wt/WServer.h>
 #include <Wt/WIOService.h>
+#include <Wt/WApplication.h>
 
 #include "SandiaDecay/SandiaDecay.h"
 
@@ -202,6 +203,26 @@ namespace
     XML_FOREACH_CHILD( group, parent, "CharacteristicGroup" )
       read_characteristics( group, characteristics );
   }//read_characteristics(...)
+
+
+#if( USE_LLM_INTERFACE )
+  /** Returns independent copies of the conversations, of what is written to files; made by writing and reading them.
+   The user's images are always kept, as `LlmConversationHistory::saveUserImages()` is for when a file is written.
+   */
+  std::shared_ptr<std::vector<std::shared_ptr<LlmInteraction>>> copy_conversations(
+                          const std::shared_ptr<std::vector<std::shared_ptr<LlmInteraction>>> &conversations )
+  {
+    if( !conversations )
+      return nullptr;
+
+    rapidxml::xml_document<char> doc;
+    LlmConversationHistory::toXml( *conversations, &doc, &doc, !BUILD_AS_MCP_HTTP_SERVER, true );
+
+    auto copies = std::make_shared<std::vector<std::shared_ptr<LlmInteraction>>>();
+    LlmConversationHistory::fromXml( &doc, *copies );
+    return copies;
+  }//copy_conversations(...)
+#endif //#if( USE_LLM_INTERFACE )
 
 }//namespace
 
@@ -654,6 +675,9 @@ void SpecMeas::uniqueCopyContents( const SpecMeas &rhs )
 
 #if( USE_LLM_INTERFACE )
   m_llmConversationHistory = rhs.m_llmConversationHistory;
+  m_llmHistoryCopies = rhs.m_llmHistoryCopies;
+  if( WApplication::instance() )
+    updateLlmHistoryCopies();  //`*this` may be for another thread, like that of a batch analysis
 #endif
   
   m_radItems = rhs.m_radItems;
@@ -738,6 +762,10 @@ void SpecMeas::save2012N42FileInClientThread( std::shared_ptr<SpecMeas> info,
         (*peaks)[samples_peaks.first] = std::make_shared<PeakDeque>( *samples_peaks.second );
     }
   }//if( info->m_peaks )
+  
+#if( USE_LLM_INTERFACE )
+  info->updateLlmHistoryCopies();
+#endif
   
   std::function<void()> worker = [info, peaks, filename, error_callback, success_callback](){
     if( info->save2012N42File( filename, error_callback, peaks ) && success_callback )
@@ -1331,6 +1359,7 @@ void SpecMeas::setLlmConversationHistory( const std::set<int> &samplenums, std::
   }
   
   m_llmConversationHistory[samplenums] = history;
+  m_llmHistoryCopies[samplenums] = copy_conversations( history );
   
   if( is_diff )
     modified_ = modifiedSinceDecode_ = true;
@@ -1345,6 +1374,7 @@ void SpecMeas::removeLlmConversationHistory( const std::set<int> &samplenums )
   if( pos != m_llmConversationHistory.end() )
   {
     m_llmConversationHistory.erase( pos );
+    m_llmHistoryCopies.erase( samplenums );
     modified_ = modifiedSinceDecode_ = true;
   }
 }
@@ -1369,10 +1399,20 @@ void SpecMeas::removeAllLlmConversationHistory()
   if( !m_llmConversationHistory.empty() )
   {
     m_llmConversationHistory.clear();
+    m_llmHistoryCopies.clear();
     modified_ = modifiedSinceDecode_ = true;
   }
 }
 
+
+void SpecMeas::updateLlmHistoryCopies()
+{
+  std::lock_guard<std::recursive_mutex> scoped_lock( mutex_ );
+  
+  m_llmHistoryCopies.clear();
+  for( const SampleNumsToLlmHistoryMap::value_type &samples_history : m_llmConversationHistory )
+    m_llmHistoryCopies[samples_history.first] = copy_conversations( samples_history.second );
+}//void updateLlmHistoryCopies()
 #endif //#if( USE_LLM_INTERFACE )
 
 bool SpecMeas::write_2006_N42( std::ostream &ostr ) const
@@ -2098,6 +2138,7 @@ void SpecMeas::decodeSpecMeasStuffFromXml( const ::rapidxml::xml_node<char> *int
 #if( USE_LLM_INTERFACE )
   // Clear any existing LLM history
   m_llmConversationHistory.clear();
+  m_llmHistoryCopies.clear();
   
   // Look for all LlmConversationHistory nodes
   XML_FOREACH_CHILD(node, interspecnode, "LlmConversationHistory")
@@ -2284,7 +2325,12 @@ rapidxml::xml_node<char> *SpecMeas::appendDisplayedDetectorsToXml(
     for( const auto &entry : m_llmConversationHistory )
     {
       const std::set<int> &samplenums = entry.first;
-      const std::shared_ptr<std::vector<std::shared_ptr<LlmInteraction>>> &conversations = entry.second;
+      std::shared_ptr<std::vector<std::shared_ptr<LlmInteraction>>> conversations = entry.second;
+
+      // Without the session, the conversations may be changing while they are written; see `m_llmHistoryCopies`
+      const auto copy_pos = m_llmHistoryCopies.find( samplenums );
+      if( (copy_pos != end(m_llmHistoryCopies)) && !WApplication::instance() )
+        conversations = copy_pos->second;
 
       if( conversations->empty() )
         continue;
@@ -3825,6 +3871,7 @@ void SpecMeas::transformSampleKeyedInfo(
   
 #if( USE_LLM_INTERFACE )
   transform_map( m_llmConversationHistory );
+  transform_map( m_llmHistoryCopies );
 #endif
 
   for( SampleKeyedToolStates &states : m_toolStates )

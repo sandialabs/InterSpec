@@ -661,8 +661,8 @@ std::shared_ptr<const std::vector<FissionLine>> fission_photons( const SandiaDec
  Returns false (leaving outputs unchanged) if the text does not contain "Fission", or the nuclide or
  fission type can not be determined; on success `buildup_time` is set (in `PhysicalUnits` time units)
  if a buildup was given, otherwise it is set to 0 (callers should pick a default for induced fission);
- it is also set to 0 if it is not clear what buildup is meant, or only a part of it is understood, e.g., "1,5 d", "2 1 d", or
- "1 week 3 d".
+ it is also set to 0 if it is not clear what buildup is meant, or only a part of it is understood, e.g., "1,5 d", "2 1 d",
+ "1 week 3 d", or "30 d, decay, 2 h".
  A time after the irradiation, e.g., the 5 hours of "1 d, 5 h decay" or "1 d, cooled for 5 h", is ignored.
  Does not check that fission-yield data exists for the nuclide (fission_photons(...) will throw).
  */

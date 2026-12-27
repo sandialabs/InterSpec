@@ -40,6 +40,7 @@
 #include "SpecUtils/SpecFile.h"
 #include "SpecUtils/Filesystem.h"
 #include "SpecUtils/StringAlgo.h"
+#include "SpecUtils/EnergyCalibration.h"
 
 #include "SandiaDecay/SandiaDecay.h"
 
@@ -562,6 +563,64 @@ BOOST_AUTO_TEST_CASE( RecoveryReducesLeakAtLowStats )
   // remove-and-recover cases above carry the positive proof that recovery re-finds real lines.
   BOOST_CHECK_MESSAGE( leak_after <= leak_before, "Recovery increased the NORM leak" );
 }//BOOST_AUTO_TEST_CASE( RecoveryReducesLeakAtLowStats )
+
+
+// The user's region ("data defined") peaks are part of the background's automated-search peaks, but have no FWHM.  They stay as they
+//  are, and a line in the region that the search missed is still recovered, as the region does not say which lines are in it.
+BOOST_AUTO_TEST_CASE( RecoveryWithRegionPeakInBackground )
+{
+  set_data_dir();
+
+  for( const bool isHPGe : { true, false } )
+  {
+    BOOST_TEST_CONTEXT( (isHPGe ? "HPGe" : "NaI") )
+    {
+      const size_t nchannel = isHPGe ? 4096 : 1024;
+      const double width = 1638.4 / nchannel;
+      const vector<double> lines{ 300.0, 757.0, 1300.0 };
+      const auto sigma = [isHPGe]( const double energy ) -> double {
+        return (isHPGe ? PeakFitUtils::hpge_fwhm_fcn( energy ) : PeakFitUtils::nai_fwhm_fcn( energy )) / 2.35482;
+      };
+
+      const shared_ptr<vector<float>> counts = make_shared<vector<float>>( nchannel, static_cast<float>(100.0*width) );
+      vector<shared_ptr<const PeakDef>> foreground_peaks;
+      for( const double line : lines )
+      {
+        for( size_t i = 0; i < nchannel; ++i )
+        {
+          const double x = (width*(i + 0.5) - line) / sigma( line );
+          (*counts)[i] += static_cast<float>( 5000.0*width/(sigma( line )*std::sqrt(2.0*3.14159265)) * std::exp( -0.5*x*x ) );
+        }
+        foreground_peaks.push_back( make_shared<PeakDef>( line, sigma( line ), 5000.0 ) );
+      }//for( const double line : lines )
+
+      const shared_ptr<SpecUtils::EnergyCalibration> cal = make_shared<SpecUtils::EnergyCalibration>();
+      cal->set_polynomial( nchannel, { 0.0f, static_cast<float>(width) }, {} );
+      const shared_ptr<SpecUtils::Measurement> background = make_shared<SpecUtils::Measurement>();
+      background->set_gamma_counts( counts, 300.0f, 300.0f );
+      background->set_energy_calibration( cal );
+
+      // The line at 757 keV is not in the middle of the region; only the one at 300 keV was found by the search
+      const shared_ptr<PeakDef> region = make_shared<PeakDef>( 750.0, 1.0, 1.0 );
+      region->m_type = PeakDef::DataDefined;
+      region->continuum()->setType( PeakContinuum::Linear );
+      region->continuum()->setRange( isHPGe ? 735.0 : 600.0, isHPGe ? 765.0 : 900.0 );
+      region->continuum()->setParameters( 750.0, vector<double>{ 100.0, 0.0 }, vector<double>{} );
+      region->setAreaFromData( background );
+
+      typedef deque<shared_ptr<const PeakDef>> PeakDeque;
+      const shared_ptr<const PeakDeque> searched = make_shared<PeakDeque>( PeakDeque{ foreground_peaks[0], region } );
+      shared_ptr<const PeakDeque> augmented;
+      BOOST_REQUIRE_NO_THROW( augmented = ExperimentalAutomatedPeakSearch::recover_background_peaks_under_foreground(
+                                                    foreground_peaks, background, searched, nullptr, prefs_for(isHPGe) ) );
+      BOOST_REQUIRE( augmented );
+      BOOST_CHECK_EQUAL( augmented->size(), lines.size() + 1 );
+      BOOST_CHECK_EQUAL( std::count( begin(*augmented), end(*augmented), shared_ptr<const PeakDef>(region) ), 1 );
+      for( const double line : lines )
+        BOOST_CHECK_MESSAGE( has_peak_near( *augmented, line, sigma( line ) ), "No background peak at " << line << " keV" );
+    }//BOOST_TEST_CONTEXT
+  }//for( const bool isHPGe : { true, false } )
+}//BOOST_AUTO_TEST_CASE( RecoveryWithRegionPeakInBackground )
 
 
 // -----------------------------------------------------------------------------

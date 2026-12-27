@@ -142,6 +142,7 @@
 #include "InterSpec/WarningWidget.h"
 #include "InterSpec/PeakFitDetPrefs.h"
 #include "InterSpec/ExportSpecFile.h"
+#include "InterSpec/SessionTimer.h"
 #include "InterSpec/SpecMeasManager.h"
 #include "InterSpec/UndoRedoManager.h"
 #include "InterSpec/ColorThemeWindow.h"
@@ -2162,9 +2163,13 @@ bool SpecMeasManager::handleZippedFile( const std::string &name,
     vector<uint32_t> uncompresssize;
     for( const ZipArchive::FilenameToZipHeaderMap::value_type &t : headers )
     {
-      // Folders cant be opened, and "__MACOSX/" only has information macOS keeps about the other files.
+      // Folders cant be opened, and "__MACOSX/", and files with the names below, only have information macOS or Windows
+      //  keeps about the other files.
+      const string leaf_name = t.first.substr( t.first.find_last_of( "/\\" ) + 1 );
       if( t.first.empty() || t.second->is_directory()
-         || SpecUtils::iends_with( t.first, ".zip" ) || SpecUtils::starts_with( t.first, "__MACOSX/" ) )
+         || SpecUtils::iends_with( t.first, ".zip" ) || SpecUtils::starts_with( t.first, "__MACOSX/" )
+         || (leaf_name == ".DS_Store") || SpecUtils::starts_with( leaf_name, "._" )
+         || SpecUtils::iequals_ascii( leaf_name, "Thumbs.db" ) || SpecUtils::iequals_ascii( leaf_name, "desktop.ini" ) )
         continue;
       filenames.push_back( t.first );
       uncompresssize.push_back( t.second->uncompressed_size );
@@ -2974,32 +2979,23 @@ void SpecMeasManager::registerNonSpecDialogUndoRedo( SimpleDialog *dialog,
     infile.seekg(0, std::ios::beg);
 
     // If file is more than 64 kb (arbitrarily chosen), we will only keep the data in memory for
-    //  ~5 minutes
-    std::weak_ptr<vector<uint8_t>> wk_ptr = file_data;
+    //  ~5 minutes.  The timer lives as long as `reOpenDialog` does, so ends with the session, at the latest.
+    shared_ptr<SessionTimer> clear_timer;
     if( fileSize > 64*1024 )
     {
-      shared_ptr<vector<uint8_t>> data_ptr = file_data;
-      file_data = nullptr;
-
-      auto clear_mem = [data_ptr](){
-        cout << "Clearing memory of file: " << data_ptr.use_count() << endl;
-      };
-
-      WServer::instance()->schedule( std::chrono::milliseconds(5*60*1000), wApp->sessionId(), clear_mem, clear_mem );
+      clear_timer = make_shared<SessionTimer>( [file_data](){ vector<uint8_t>().swap( *file_data ); } );
+      clear_timer->setSingleShot( true );
+      clear_timer->setInterval( std::chrono::minutes(5) );
+      clear_timer->start();
     }
 
     const std::string dispname = displayName;
 
-    reOpenDialog = [wk_ptr, file_data, dispname, type](){
-      shared_ptr<vector<uint8_t>> data_ptr = wk_ptr.lock();
-      if( !data_ptr )
+    reOpenDialog = [file_data, clear_timer, dispname, type](){
+      if( clear_timer && !clear_timer->isActive() )
       {
         cout << "Was NOT able to get `file_data` - must have been cleared in memory" << endl;
         return;
-      }else
-      {
-        // Not sure if we need to force the compiler to potentially keep `file_data` around
-        cout << "file_data.use_count=" << file_data.use_count() << endl;
       }
 
       InterSpec *interspec = InterSpec::instance();
@@ -3021,7 +3017,7 @@ void SpecMeasManager::registerNonSpecDialogUndoRedo( SimpleDialog *dialog,
         ofstream outfilestrm( tmpname.c_str(), ios::out | ios::binary );
 #endif
         wrote_tmp_file = (outfilestrm
-                            && outfilestrm.write( (char *)data_ptr->data(), data_ptr->size()) );
+                            && outfilestrm.write( (char *)file_data->data(), file_data->size()) );
       }
 
       if( wrote_tmp_file )
@@ -4158,7 +4154,13 @@ bool SpecMeasManager::handleShieldingSourceFile( std::istream &input, SimpleDial
       {
         ShieldingSourceDisplay *display = viewer->shieldingSourceFit();
         if( display )
+        {
+#if( USE_DB_TO_STORE_SPECTRA )
+          // This is another setup, so saving it, or closing the tool, must not change the database entry of the previous one
+          display->setModelInDb( {} );
+#endif
           display->deSerialize( test_state, ShieldingSourceDisplay::DeserializeOptions::UpdatePeaksUseForFittingFromState );
+        }//if( display )
       }catch( std::exception &e )
       {
         passMessage( WString::tr("smm-err-act-shield").arg(e.what()), WarningWidget::WarningMsgHigh );

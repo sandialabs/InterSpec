@@ -902,6 +902,86 @@ BOOST_AUTO_TEST_CASE( calpPerDetectorTranslatesPeaksOnce )
 }//BOOST_AUTO_TEST_CASE( calpPerDetectorTranslatesPeaksOnce )
 
 
+/** A CALp file with one calibration, with exact energies that are not on a straight line, for detectors that have different
+ calibrations: a peak that is at the same energy in the detectors before, still is so after.
+ */
+BOOST_AUTO_TEST_CASE( calpExactEnergiesForDifferentCals )
+{
+  EnergyCalSessionFixture session;
+
+  const shared_ptr<SpecMeas> f = make_file( {1}, {"Aa1","Aa2"}, true );
+  session.show( f, {1}, SpecUtils::SpectrumType::Foreground );
+
+  const vector<double> energies = { 100.0, sm_peak_energy, 1500.0, 2900.0 };
+  map<string,vector<double>> channels;
+  for( const string det : { "Aa1", "Aa2" } )
+  {
+    for( const double energy : energies )
+      channels[det].push_back( cal_of( f, 1, det )->channel_for_energy( energy ) );
+  }
+
+  vector<float> exact( 1025 );
+  for( size_t i = 0; i < exact.size(); ++i )
+    exact[i] = static_cast<float>( 1.0 + 2.9*i + 2.0E-4*i*i );
+  auto cal = make_shared<SpecUtils::EnergyCalibration>();
+  cal->set_lower_channel_energy( 1024, std::move(exact) );
+
+  BOOST_REQUIRE_NO_THROW( session.m_tool->applyCALpEnergyCal( { {"", cal} },
+                                              SpecUtils::SpectrumType::Foreground, true, true ) );
+
+  BOOST_CHECK( (cal_of( f, 1, "Aa1" ) == cal) != (cal_of( f, 1, "Aa2" ) == cal) );
+  for( size_t i = 0; i < energies.size(); ++i )
+  {
+    const double e1 = cal_of( f, 1, "Aa1" )->energy_for_channel( channels["Aa1"][i] );
+    const double e2 = cal_of( f, 1, "Aa2" )->energy_for_channel( channels["Aa2"][i] );
+    BOOST_CHECK_MESSAGE( fabs(e1 - e2) < 0.05, "What was at " << energies[i] << " keV is now at " << e1 << " and " << e2 );
+  }
+}//BOOST_AUTO_TEST_CASE( calpExactEnergiesForDifferentCals )
+
+
+/** The same, but the displayed detector already has exact energies, and the other one has deviation pairs. */
+BOOST_AUTO_TEST_CASE( calpExactEnergiesWhenAlreadyExact )
+{
+  EnergyCalSessionFixture session;
+
+  const auto make_exact = []( const double offset, const double gain, const double quad ){
+    vector<float> energies( 1025 );
+    for( size_t i = 0; i < energies.size(); ++i )
+      energies[i] = static_cast<float>( offset + gain*i + quad*i*i );
+    auto cal = make_shared<SpecUtils::EnergyCalibration>();
+    cal->set_lower_channel_energy( 1024, std::move(energies) );
+    return cal;
+  };//make_exact
+
+  const shared_ptr<SpecMeas> f = make_file( {1}, {"Aa1","Aa2"}, true );
+  auto other = make_shared<SpecUtils::EnergyCalibration>();
+  other->set_polynomial( 1024, {0.0f, 3.05f}, {{0.0f,0.0f}, {661.0f,-10.0f}, {2614.0f,0.0f}} );
+  f->set_energy_calibration( make_exact( 0.0, 3.1, 0.0 ), f->measurement( 1, "Aa1" ) );
+  f->set_energy_calibration( other, f->measurement( 1, "Aa2" ) );
+  session.show( f, {1}, SpecUtils::SpectrumType::Foreground );
+
+  const vector<double> energies = { 100.0, sm_peak_energy, 1460.0, 2900.0 };
+  vector<double> channels1, channels2;
+  for( const double energy : energies )
+  {
+    channels1.push_back( cal_of( f, 1, "Aa1" )->channel_for_energy( energy ) );
+    channels2.push_back( cal_of( f, 1, "Aa2" )->channel_for_energy( energy ) );
+  }
+
+  const shared_ptr<const SpecUtils::EnergyCalibration> cal = make_exact( 1.0, 3.0, 1.0E-4 );
+  BOOST_REQUIRE_NO_THROW( session.m_tool->applyCALpEnergyCal( { {"", cal} },
+                                              SpecUtils::SpectrumType::Foreground, true, true ) );
+
+  BOOST_CHECK( cal_of( f, 1, "Aa1" ) == cal );
+  for( size_t i = 0; i < energies.size(); ++i )
+  {
+    const double e1 = cal_of( f, 1, "Aa1" )->energy_for_channel( channels1[i] );
+    const double e2 = cal_of( f, 1, "Aa2" )->energy_for_channel( channels2[i] );
+    BOOST_CHECK_MESSAGE( fabs(e1 - e2) < 0.05, "What was at " << energies[i] << " keV is now at " << e1 << " and " << e2 );
+  }
+}//BOOST_AUTO_TEST_CASE( calpExactEnergiesWhenAlreadyExact )
+
+
 /** The CALp file that is downloaded has the calibrations of the detectors that arent displayed too, so it can be used for all
  of the detectors again.
  */

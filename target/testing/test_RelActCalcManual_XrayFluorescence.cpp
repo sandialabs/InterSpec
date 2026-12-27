@@ -435,6 +435,55 @@ BOOST_AUTO_TEST_CASE( exact_data_with_fluorescence_is_fit_exactly )
 }//exact_data_with_fluorescence_is_fit_exactly
 
 
+/** The name of a shielding material, which can be from someone else's file, must not become HTML in the report.  Also, the app
+ shows its results as HTML, so the "&" of InterSpec's own "Steel & Pine" made them all be shown as the code of the HTML.
+ */
+BOOST_AUTO_TEST_CASE( material_name_is_not_html )
+{
+  UProblem problem = make_u_problem( "U", true );
+  RelActCalcManual::RelEffInput &input = problem.input;
+  set_exact_counts( input, { {"U235", 2.0E8}, {"U238", 1.0E9}, {"U", 1.0E8} }, 10.0*PhysicalUnits::g_per_cm2 );
+
+  const auto material = make_shared<Material>( *input.phys_model_self_atten->material );
+  material->name = "<img src=x onerror=alert`1`>";
+  material->description = "";
+  const auto self_atten = make_shared<RelActCalc::PhysicalModelShieldInput>( *input.phys_model_self_atten );
+  self_atten->material = material;
+  input.phys_model_self_atten = self_atten;
+
+  RelActCalcManual::RelEffSolution sol = RelActCalcManual::solve_relative_efficiency( input );
+  BOOST_REQUIRE_MESSAGE( sol.m_status == RelActCalcManual::ManualSolutionStatus::Success, sol.m_error_message );
+
+  const string html_eqn = sol.rel_eff_eqn_txt( true ), txt_eqn = sol.rel_eff_eqn_txt( false );
+  BOOST_CHECK_MESSAGE( html_eqn.find( "<img" ) == string::npos, html_eqn );
+  BOOST_CHECK_MESSAGE( html_eqn.find( "&lt;img src=x" ) != string::npos, html_eqn );
+  BOOST_CHECK_MESSAGE( txt_eqn.find( material->name ) != string::npos, txt_eqn );  //plain text is not escaped
+
+  stringstream shields;
+  sol.get_phys_model_shield_text( shields );
+  BOOST_CHECK_MESSAGE( shields.str().find( "<img" ) == string::npos, shields.str() );
+
+  namespace fs = std::filesystem;
+  const fs::path orig_cwd = fs::current_path();
+  const fs::path base_dir = fs::canonical( g_data_dir ).parent_path();
+  if( fs::is_directory( base_dir / "InterSpec_resources" ) )
+  {
+    stringstream html;
+    fs::current_path( base_dir );
+    BOOST_CHECK_NO_THROW( sol.print_html_report( html, "exact U", nullptr, {}, nullptr, 0.0, {} ) );
+    fs::current_path( orig_cwd );
+    BOOST_CHECK( html.str().find( "img src=x" ) != string::npos );
+    BOOST_CHECK_MESSAGE( html.str().find( "<img src=x" ) == string::npos, "The name is HTML in the report" );
+  }
+
+  BOOST_REQUIRE( sol.m_phys_model_self_atten_shield );
+  sol.m_phys_model_self_atten_shield->m_material = MaterialDB::instance()->material( "Steel & Pine" );
+  shields.str( "" );
+  sol.get_phys_model_shield_text( shields );
+  BOOST_CHECK_MESSAGE( shields.str().find( "Steel &amp; Pine" ) != string::npos, shields.str() );
+}//material_name_is_not_html
+
+
 BOOST_AUTO_TEST_CASE( gui_input_accepts_element_xray_peaks )
 {
   set_data_dir();

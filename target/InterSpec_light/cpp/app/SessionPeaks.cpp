@@ -834,18 +834,21 @@ json Session::setContinuumType( const json &p )
     new_continuum->setExternalContinuum( estimateContinuum( fore.summed ) );
 
   PeakShrdVec new_peaks;
+  bool has_region_peak = false;
   for( const auto &pk : old_roi_peaks )
   {
     auto newpeak = make_shared<PeakDef>( *pk );
     newpeak->setContinuum( new_continuum );
+    newpeak->setAreaFromData( fore.summed );  //only for a region peak; the others are fit
+    has_region_peak = (has_region_peak || !newpeak->gausPeak());
     new_peaks.push_back( newpeak );
   }
 
   const auto det_type = static_cast<PeakFitUtils::CoarseResolutionType>( effectiveDetType() );
 
-  if( !peak->gausPeak() )
+  if( has_region_peak )
   {
-    // Data-defined peaks: just change the type
+    // A ROI with a data-defined peak is not fit: just change the type
   }else if( new_peaks.size() > 1 )
   {
     const PeakShrdVec result = refitPeaksThatShareROI( fore.summed, nullptr, new_peaks, det_type, {} );

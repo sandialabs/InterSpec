@@ -53,6 +53,7 @@
 
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/InterSpec.h"
+#include "InterSpec/InterSpecServer.h"
 #include "InterSpec/LlmToolGui.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/LlmInterface.h"
@@ -1968,6 +1969,12 @@ BOOST_AUTO_TEST_CASE( test_executeModifyIsotopicsCurveSettings_ChangeModel )
 
   run( "modify_isotopics_curve_settings", { {"rel_eff_eqn_type", "LnX"}, {"rel_eff_eqn_order", 3} } );
   check_calculation( "LnX" );
+
+  // A calculation holds the session, so has to stop if InterSpec is closed
+  InterSpecServer::closingFlag()->store( true );
+  const json stopped = run( "perform_isotopics_calculation", json::object() );
+  InterSpecServer::closingFlag()->store( false );
+  BOOST_CHECK_MESSAGE( !stopped.value( "success", true ), stopped.dump().substr( 0, 500 ) );
 
   run( "modify_isotopics_curve_settings", { {"rel_eff_eqn_type", "FramPhysicalModel"} } );
   check_calculation( "FramPhysicalModel, after LnX" );

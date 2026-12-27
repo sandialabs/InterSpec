@@ -528,6 +528,54 @@ BOOST_AUTO_TEST_CASE( VolumetricContributionZeroThicknessLimit )
 }//VolumetricContributionZeroThicknessLimit
 
 
+/** A source, and the layer around it, that both have no size: a fit can get there, as for a self-attenuating source whose peaks are
+ not in the spectrum.  Then the outer surface of the layer has a radius of zero too. */
+BOOST_AUTO_TEST_CASE( SourceAndLayerAroundItBothZeroSize )
+{
+  // All of the source, and the surface of the layer, are at the center, so there is nothing left to go through.
+  {
+    Jet1 radius( 0.0 );
+    radius.v[0] = 1.0;
+    Jet1 point[3] = { Jet1(0.0), Jet1(0.0), Jet1(0.0) };
+    const Jet1 dist = GammaInteractionCalc::exit_point_of_sphere_z_imp<Jet1>( point, point, radius, Jet1(15.0*cm) );
+    BOOST_TEST_MESSAGE( "Exit of a sphere with no size: distance " << dist.a << ", derivative " << dist.v[0] << ", at " << point[2].a );
+    BOOST_CHECK_SMALL( dist.a, 1.0E-12 );
+    BOOST_CHECK( std::isfinite( dist.v[0] ) );
+    for( const Jet1 &coord : point )
+      BOOST_CHECK_SMALL( coord.a, 1.0E-12 );
+    // An assert in the integration below would end the program
+    BOOST_REQUIRE( std::isfinite( dist.a ) && std::isfinite( dist.v[0] ) );
+  }
+
+  for( const GeometryType geom : { GeometryType::Spherical, GeometryType::CylinderEndOn, GeometryType::CylinderSideOn, GeometryType::Rectangular } )
+  {
+    // A thin source in a thin layer, both with this size (for the radius, or the size along the way to the detector, only)
+    const int ndim = (geom == GeometryType::Spherical) ? 1 : ((geom == GeometryType::Rectangular) ? 3 : 2);
+    double prev_contrib = -1.0;
+    for( const double t : { 1.0E-2*cm, 1.0E-5*cm, 1.0E-8*cm, 0.0 } )
+    {
+      std::array<double,3> dims = { 0.0, 0.0, 0.0 };
+      for( int i = 0; i < ndim; ++i )
+        dims[i] = t;
+      DistributedSrcCalcT<Jet1> calc = make_vol_calc( geom, dims, 0, 15.0*cm, false, 0.0 );
+      DistributedSrcCalcT<Jet1>::ShellInfo layer = calc.m_shells[0];
+      for( int i = 0; i < ndim; ++i )
+        layer.dims[i] = calc.m_shells[0].dims[i] + Jet1( t );
+      calc.m_shells.push_back( layer );
+      calc.m_normalizeByVolume = true;  //so that it does not go to zero with the volume
+      calc.m_srcVolumetricActivity = Jet1( 1.0E6 );
+      self_shielding_integration_imp( calc, 1.0E-6, 2000000 );
+      const double contrib = (calc.integral * calc.m_srcVolumetricActivity).a;
+      BOOST_TEST_MESSAGE( "Geometry " << static_cast<int>(geom) << ", size " << t/cm << " cm: " << contrib );
+      BOOST_CHECK_MESSAGE( std::isfinite( contrib ) && (contrib > 0.0), "Geometry " << static_cast<int>(geom) << ", size " << t/cm << " cm: " << contrib );
+      if( (prev_contrib > 0.0) && (t < 1.0E-6*cm) )
+        BOOST_CHECK_CLOSE( contrib, prev_contrib, 0.01 );
+      prev_contrib = contrib;
+    }//for( loop over sizes )
+  }//for( loop over geometries )
+}//SourceAndLayerAroundItBothZeroSize
+
+
 // Nested multi-shell probe: a non-source inner shell surrounded by the source shell, sweeping the
 //  source shell's outer dimension so its (annular) volume -> 0.  This is the multi-shell
 //  (m_materialIndex>0) path - NOT what the single-shell reformulation above targets (sphere uses the

@@ -59,8 +59,12 @@ namespace BatchActivity
    Throws exception if DRF file is invalid, or specified detector could not be loaded, or, when only a name is given, if
    it could be for more than one detector.
    If both input strings are empty, returns nullptr.
+   
+   @param notes What could not be used of the file, such as the FWHM, or another detector, is appended to it, as messages for
+          the user; if null, these are printed to stderr.
    */
-  InterSpec_API std::shared_ptr<DetectorPeakResponse> init_drf_from_name( std::string drf_file, std::string drf_name );
+  InterSpec_API std::shared_ptr<DetectorPeakResponse> init_drf_from_name( std::string drf_file, std::string drf_name,
+                                                                          std::vector<std::string> *notes = nullptr );
   
   struct InterSpec_API BatchActivityFitOptions
     : public BatchPeak::BatchPeakFitOptions

@@ -1114,9 +1114,15 @@ namespace
               
               have_set_nuc_info = true;
               
+              const SrcLibLineInfo * const lib_src
+                      = SrcLibLineInfo::source_named_in( srcdef->lib_srcs_for_nuc(), source->libraryName );
+              
               const MakeDrfCalc::SourceSpec &spec = source->spec;
               for( const string &part : source->unread )
               {
+                if( lib_src && (part == source->unreadActivity) )
+                  continue;
+                
                 if( std::find( begin(unread), end(unread), part ) == end(unread) ) //the title is often the same as the remark
                   unread.push_back( part );
               }
@@ -1133,8 +1139,6 @@ namespace
                 shield_areal_density = spec.shieldArealDensity;
               }
               
-              const SrcLibLineInfo * const lib_src
-                      = SrcLibLineInfo::source_named_in( srcdef->lib_srcs_for_nuc(), source->libraryName );
               if( lib_src )
               {
                 activityDate = lib_src->m_activity_date;

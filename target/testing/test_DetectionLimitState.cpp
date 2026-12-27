@@ -69,6 +69,8 @@
 #include "InterSpec/DetectionLimitSimple.h"
 #include "InterSpec/SimpleActivityCalc.h"
 #include "InterSpec/ExportSpecFileCAM.h"
+#include "InterSpec/NativeFloatSpinBox.h"
+#include "InterSpec/ReferencePhotopeakDisplay.h"
 
 using namespace std;
 using namespace boost::unit_test;
@@ -801,6 +803,38 @@ struct ToolAccess : public DetectionLimitTool
     const Wt::WText * const txt = tool.*(&ToolAccess::m_errorMsg);
     return txt->isHidden() ? string() : txt->text().toUTF8();
   }
+
+  static void enter_nuclide( const DetectionLimitTool &tool, const string &text )
+  {
+    Wt::WLineEdit * const edit = tool.*(&ToolAccess::m_nuclideEdit);
+    edit->setText( Wt::WString::fromUTF8(text) );
+    edit->changed().emit();
+  }
+
+  static void enter_distance( const DetectionLimitTool &tool, const string &text )
+  {
+    Wt::WLineEdit * const edit = tool.*(&ToolAccess::m_distanceForActivityLimit);
+    edit->setText( Wt::WString::fromUTF8(text) );
+    edit->changed().emit();
+  }
+
+  static void enter_min_intensity( const DetectionLimitTool &tool, const float value )
+  {
+    NativeFloatSpinBox * const edit = tool.*(&ToolAccess::m_minRelIntensity);
+    edit->setValue( value );
+    edit->valueChanged().emit( value );
+  }
+
+  static float min_intensity( const DetectionLimitTool &tool ){ return (tool.*(&ToolAccess::m_minRelIntensity))->value(); }
+
+  /** Does the calculation that is waiting for the tool to be drawn, and returns the number of peaks its chart shows. */
+  static size_t num_shown_peaks( DetectionLimitTool &tool )
+  {
+    if( tool.*(&ToolAccess::m_needsUpdate) )
+      (tool.*(&ToolAccess::doCalc))();
+    tool.*(&ToolAccess::m_needsUpdate) = false;
+    return (tool.*(&ToolAccess::m_peakModel))->npeaks();
+  }
 };//struct ToolAccess
 }//namespace
 
@@ -977,6 +1011,336 @@ BOOST_AUTO_TEST_CASE( DetectionLimitToolUnfinishedThickness )
     }//for( loop over whether the detector response is another one )
   }//for( loop over thicknesses )
 }// BOOST_AUTO_TEST_CASE( DetectionLimitToolUnfinishedThickness )
+
+
+/** The tool starts with the source and shielding of the reference lines, whose thickness may be blank, or not finished
+ being entered; that must not keep the tool from being opened.
+ */
+BOOST_AUTO_TEST_CASE( DetectionLimitToolOpenWithUnfinishedReferenceShielding )
+{
+  const string link = "interspec://detection-limit/?VER=2&NUC=Co60&AGE=1y&LIM=ACT&DIST=100 cm&CL=95&SHIELD=&V=1&N=Pb (lead)&G=S&D1=3 cm";
+
+  const vector<pair<string,string>> ref_shieldings = {
+    { "Fe (iron)", "2 cm" }, { " Fe (iron) ", "2 cm" }, { "Fe (iron)", "" }, { "Fe (iron)", "1 c" }, { "Fe (iron)", "1 2 cm" }, { "Unobtainium", "2 cm" }
+  };
+  for( const pair<string,string> &ref_shield : ref_shieldings )
+  {
+    const string &material = ref_shield.first, &thickness = ref_shield.second;
+    for( const string &url : { string(), link } )
+    {
+      BOOST_TEST_CONTEXT( "Reference lines with " << thickness << " of '" << material << "', opened with '" << url << "'" )
+      {
+        ToolSessionFixture fixture;
+        InterSpec &viewer = *fixture.m_interspec;
+        ReferencePhotopeakDisplay * const ref_lines = viewer.referenceLinesWidget();
+        BOOST_REQUIRE( ref_lines );
+        ref_lines->setNuclideAndAge( "Cs137", "" );
+        ref_lines->setShieldingMaterialAndThickness( "Fe (iron)", "1 cm" );
+        const ShieldingSelect &ref_shielding = *ref_lines->shieldingSelect();
+        Wt::WLineEdit * const edit = const_cast<ShieldingSelect &>( ref_shielding ).thicknessEdit();
+        edit->setText( thickness );
+        BOOST_REQUIRE_NO_THROW( edit->changed().emit() );
+        Wt::WLineEdit * const material_edit = const_cast<ShieldingSelect &>( ref_shielding ).materialEdit();
+        material_edit->setText( material );
+        BOOST_REQUIRE_NO_THROW( material_edit->changed().emit() );
+
+        if( url.empty() )
+          BOOST_CHECK_NO_THROW( viewer.showDetectionLimitTool( "" ) );  //as the item in the "Tools" menu does
+        else
+          BOOST_CHECK_NO_THROW( viewer.handleAppUrl( url ) );
+
+        DetectionLimitWindow * const window = ViewerAccess::detection_limit_window( viewer );
+        BOOST_CHECK_MESSAGE( window && window->tool(), "The tool did not open" );
+        if( !window || !window->tool() )
+          continue;
+
+        const DetectionLimitTool &tool = *window->tool();
+        const string state = tool.encodeStateToUrl();
+        BOOST_CHECK_MESSAGE( state.find( url.empty() ? "NUC=Cs137" : "NUC=Co60" ) != string::npos, state );
+
+        // A valid shielding is that of the reference lines, or link
+        const bool is_valid = ((thickness == "2 cm") && (material != "Unobtainium"));
+        const string expected = !url.empty() ? "3 cm" : (is_valid ? "2 cm" : "");
+        if( !expected.empty() )
+        {
+          BOOST_CHECK_EQUAL( ToolAccess::shielding( tool )->thicknessEdit()->text().toUTF8(), expected );
+          BOOST_CHECK_GT( ToolAccess::num_gamma_lines( tool ), 0u );
+          BOOST_CHECK_EQUAL( ToolAccess::error_message( tool ), "" );
+        }
+      }//BOOST_TEST_CONTEXT
+    }//for( loop over opening from the menu, and with a link )
+  }//for( loop over shieldings of the reference lines )
+}// BOOST_AUTO_TEST_CASE( DetectionLimitToolOpenWithUnfinishedReferenceShielding )
+
+
+/** Lets a test use the shielding of a tool as the user does. */
+struct ShieldingAccess : public ShieldingSelect
+{
+  static void choose_generic( ShieldingSelect &select, const bool generic ){ (select.*(&ShieldingAccess::handleMaterialTypeToggle))( generic ); }
+
+  static void enter( NativeFloatSpinBox *edit, const string &text )
+  {
+    edit->setText( text );
+    edit->changed().emit();
+  }
+};//struct ShieldingAccess
+
+
+/** After "Generic" is chosen without a material, the atomic number and areal density are blank; the reference lines must still be
+ cleared, as the "Clear" button, loading a state, and closing the session, do.
+ */
+BOOST_AUTO_TEST_CASE( ReferenceLinesClearWithGenericShielding )
+{
+  const vector<pair<string,string>> an_ads = { { "", "" }, { "26", "" }, { "", "10" }, { "26", "10" } };
+
+  for( const pair<string,string> &an_ad : an_ads )
+  {
+    for( const bool with_nuclide : { false, true } )
+    {
+      BOOST_TEST_CONTEXT( "Atomic number '" << an_ad.first << "', areal density '" << an_ad.second << "', "
+                          << (with_nuclide ? "with" : "without") << " a nuclide" )
+      {
+        ToolSessionFixture fixture;
+        ReferencePhotopeakDisplay * const ref_lines = fixture.m_interspec->referenceLinesWidget();
+        BOOST_REQUIRE( ref_lines );
+        if( with_nuclide )
+          ref_lines->setNuclideAndAge( "Cs137", "" );
+
+        ShieldingSelect &shielding = const_cast<ShieldingSelect &>( *ref_lines->shieldingSelect() );
+        BOOST_REQUIRE_NO_THROW( ShieldingAccess::choose_generic( shielding, true ) );
+        BOOST_REQUIRE( shielding.isGenericMaterial() );
+        if( !an_ad.first.empty() )
+          BOOST_CHECK_NO_THROW( ShieldingAccess::enter( shielding.atomicNumberEdit(), an_ad.first ) );
+        if( !an_ad.second.empty() )
+          BOOST_CHECK_NO_THROW( ShieldingAccess::enter( shielding.arealDensityEdit(), an_ad.second ) );
+
+        BOOST_TEST_MESSAGE( "The fields are '" << shielding.atomicNumberEdit()->text().toUTF8() << "' and '"
+                            << shielding.arealDensityEdit()->text().toUTF8() << "'" );
+
+        string xml;
+        BOOST_CHECK_NO_THROW( ref_lines->serialize( xml ) );
+        BOOST_CHECK_NO_THROW( ref_lines->clearAllLines() );
+        BOOST_CHECK( !ref_lines->currentlyShowingNuclide().m_nuclide );
+        BOOST_CHECK( shielding.isNoShielding() );
+        BOOST_CHECK_NO_THROW( ref_lines->deSerialize( xml ) );
+        BOOST_CHECK_EQUAL( !!ref_lines->currentlyShowingNuclide().m_nuclide, with_nuclide );
+      }//BOOST_TEST_CONTEXT, which closes the session, where the lines are cleared too
+    }//for( loop over if there is a nuclide )
+  }//for( loop over what is entered )
+}// BOOST_AUTO_TEST_CASE( ReferenceLinesClearWithGenericShielding )
+
+
+/** After "Generic" is chosen without a material, the atomic number and areal density are entered one after the other; the first one
+ must still be there when the second one is entered.
+ */
+BOOST_AUTO_TEST_CASE( ReferenceLinesEnterGenericShielding )
+{
+  for( const bool an_first : { true, false } )
+  {
+    BOOST_TEST_CONTEXT( (an_first ? "Atomic number" : "Areal density") << " first" )
+    {
+      ToolSessionFixture fixture;
+      ReferencePhotopeakDisplay * const ref_lines = fixture.m_interspec->referenceLinesWidget();
+      BOOST_REQUIRE( ref_lines );
+      ref_lines->setNuclideAndAge( "Cs137", "" );
+      ShieldingSelect &shielding = const_cast<ShieldingSelect &>( *ref_lines->shieldingSelect() );
+      ShieldingAccess::choose_generic( shielding, true );
+
+      NativeFloatSpinBox * const an_edit = shielding.atomicNumberEdit(), * const ad_edit = shielding.arealDensityEdit();
+      ShieldingAccess::enter( an_first ? an_edit : ad_edit, an_first ? "26" : "10" );
+      BOOST_CHECK_EQUAL( (an_first ? an_edit : ad_edit)->text().toUTF8(), an_first ? "26" : "10" );
+      ShieldingAccess::enter( an_first ? ad_edit : an_edit, an_first ? "10" : "26" );
+      BOOST_CHECK_EQUAL( an_edit->text().toUTF8(), "26" );
+      BOOST_CHECK_EQUAL( ad_edit->text().toUTF8(), "10" );
+      BOOST_CHECK_EQUAL( ref_lines->currentlyShowingNuclide().m_input.m_shielding_an, "26" );
+      BOOST_CHECK_EQUAL( ref_lines->currentlyShowingNuclide().m_input.m_shielding_ad, "10" );
+    }//BOOST_TEST_CONTEXT
+  }//for( loop over which one is entered first )
+}// BOOST_AUTO_TEST_CASE( ReferenceLinesEnterGenericShielding )
+
+
+/** The Detection Confidence Tool opens also if the generic shielding of the reference lines is not finished being entered, or is of
+ a thick material that was switched to "Generic", which can be more than the tool allows.
+ */
+BOOST_AUTO_TEST_CASE( DetectionLimitToolOpenWithGenericReferenceShielding )
+{
+  const string link = "interspec://detection-limit/?VER=2&NUC=Co60&AGE=1y&LIM=ACT&DIST=100 cm&CL=95&SHIELD=&V=1&N=Pb (lead)&G=S&D1=3 cm";
+
+  // The thickness of lead before "Generic" was chosen, and the atomic number and areal density entered then, if any
+  struct Shielding { string thickness, an, ad; };
+  const vector<Shielding> shieldings = { { "1 cm", "", "" }, { "", "", "" }, { "", "", "10" }, { "", "26", "" }, { "", "26", "10" }, { "1 m", "", "" } };
+
+  for( const Shielding &shield : shieldings )
+  {
+    for( const string &url : { string(), link } )
+    {
+      BOOST_TEST_CONTEXT( "Lead of '" << shield.thickness << "', then AN='" << shield.an << "', AD='" << shield.ad << "', opened with '" << url << "'" )
+      {
+        ToolSessionFixture fixture;
+        InterSpec &viewer = *fixture.m_interspec;
+        ReferencePhotopeakDisplay * const ref_lines = viewer.referenceLinesWidget();
+        BOOST_REQUIRE( ref_lines );
+        ref_lines->setNuclideAndAge( "Cs137", "" );
+        if( !shield.thickness.empty() )
+          ref_lines->setShieldingMaterialAndThickness( "Pb (lead)", shield.thickness );
+        ShieldingSelect &ref_shielding = const_cast<ShieldingSelect &>( *ref_lines->shieldingSelect() );
+        BOOST_REQUIRE_NO_THROW( ShieldingAccess::choose_generic( ref_shielding, true ) );
+        if( !shield.an.empty() )
+          BOOST_CHECK_NO_THROW( ShieldingAccess::enter( ref_shielding.atomicNumberEdit(), shield.an ) );
+        if( !shield.ad.empty() )
+          BOOST_CHECK_NO_THROW( ShieldingAccess::enter( ref_shielding.arealDensityEdit(), shield.ad ) );
+        BOOST_TEST_MESSAGE( "The fields are '" << ref_shielding.atomicNumberEdit()->text().toUTF8() << "' and '"
+                            << ref_shielding.arealDensityEdit()->text().toUTF8() << "'" );
+
+        if( url.empty() )
+          BOOST_CHECK_NO_THROW( viewer.showDetectionLimitTool( "" ) );
+        else
+          BOOST_CHECK_NO_THROW( viewer.handleAppUrl( url ) );
+
+        DetectionLimitWindow * const window = ViewerAccess::detection_limit_window( viewer );
+        BOOST_CHECK_MESSAGE( window && window->tool(), "The tool did not open" );
+        if( window && window->tool() )
+        {
+          const DetectionLimitTool &tool = *window->tool();
+          BOOST_CHECK_GT( ToolAccess::num_gamma_lines( tool ), 0u );
+          BOOST_CHECK_EQUAL( ToolAccess::error_message( tool ), "" );
+          if( url.empty() && (shield.thickness == "1 cm") )
+          {
+            BOOST_CHECK( ToolAccess::shielding( tool )->isGenericMaterial() );
+            BOOST_CHECK_CLOSE( ToolAccess::shielding( tool )->arealDensity()*PhysicalUnits::cm2/PhysicalUnits::g, 11.35, 1.0 );
+          }
+        }//if( the tool opened )
+      }//BOOST_TEST_CONTEXT
+    }//for( loop over opening from the menu, and with a link )
+  }//for( loop over shieldings of the reference lines )
+}// BOOST_AUTO_TEST_CASE( DetectionLimitToolOpenWithGenericReferenceShielding )
+
+
+/** The areal density of a thick material that is switched to "Generic" can not be more than what can be entered, or read back. */
+BOOST_AUTO_TEST_CASE( ThickMaterialToGenericShielding )
+{
+  ToolSessionFixture fixture;
+  InterSpec &viewer = *fixture.m_interspec;
+  ReferencePhotopeakDisplay * const ref_lines = viewer.referenceLinesWidget();
+  BOOST_REQUIRE( ref_lines );
+  ref_lines->setNuclideAndAge( "Cs137", "" );
+  ref_lines->setShieldingMaterialAndThickness( "Pb (lead)", "1 m" );
+  ShieldingSelect &shielding = const_cast<ShieldingSelect &>( *ref_lines->shieldingSelect() );
+  const auto entered = [&shielding]() -> string {
+    return shielding.isGenericMaterial() ? (shielding.atomicNumberEdit()->text() + "," + shielding.arealDensityEdit()->text()).toUTF8() : "material";
+  };
+
+  ShieldingAccess::choose_generic( shielding, true );
+  BOOST_CHECK_EQUAL( entered(), "82,500" );
+
+  // The shielding comes back when clearing the lines is undone
+  ref_lines->clearAllLines();
+  BOOST_CHECK_EQUAL( entered(), "," );
+  viewer.undoRedoManager()->executeUndo();
+  BOOST_CHECK_EQUAL( entered(), "82,500" );
+  BOOST_CHECK_EQUAL( ref_lines->currentlyShowingNuclide().m_input.m_input_txt, "Cs137" );
+
+  // A state of an earlier version may have more
+  string xml;
+  ref_lines->serialize( xml );
+  const size_t ad_pos = xml.find( "<ArealDensity" ), begin_pos = xml.find( '>', ad_pos ) + 1, end_pos = xml.find( '<', begin_pos );
+  BOOST_REQUIRE( (ad_pos != string::npos) && (end_pos != string::npos) );
+  xml.replace( begin_pos, end_pos - begin_pos, to_string( 1135.0 * PhysicalUnits::g / PhysicalUnits::cm2 ) );
+  ref_lines->clearAllLines();
+  BOOST_CHECK_NO_THROW( ref_lines->deSerialize( xml ) );
+  BOOST_CHECK_EQUAL( entered(), "82,500" );
+
+  // The Detection Confidence Tool can read back its own state
+  BOOST_REQUIRE_NO_THROW( viewer.showDetectionLimitTool( "" ) );
+  DetectionLimitWindow * const window = ViewerAccess::detection_limit_window( viewer );
+  BOOST_REQUIRE( window && window->tool() );
+  const string state = window->tool()->encodeStateToUrl();
+  BOOST_CHECK_MESSAGE( state.find( "AD=500" ) != string::npos, state );
+  BOOST_CHECK_NO_THROW( window->tool()->handleAppUrl( state ) );
+  BOOST_CHECK_EQUAL( window->tool()->encodeStateToUrl(), state );
+}// BOOST_AUTO_TEST_CASE( ThickMaterialToGenericShielding )
+
+
+/** Only about the 20 strongest lines are listed to start with, also if the shielding was not finished when the nuclide was chosen. */
+BOOST_AUTO_TEST_CASE( DetectionLimitToolManyLinesUnfinishedThickness )
+{
+  const string cs137 = "interspec://detection-limit/?VER=2&NUC=Cs137&AGE=20y&LIM=ACT&DIST=100 cm&CL=95&SHIELD=&V=1&N=Fe (iron)&G=S&D1=2 cm";
+
+  size_t num_usual = 0;
+  for( const string thickness : { "2 cm", "", "1 c" } )
+  {
+    BOOST_TEST_CONTEXT( "Thickness '" << thickness << "'" )
+    {
+      ToolSessionFixture fixture;
+      BOOST_REQUIRE_NO_THROW( fixture.m_interspec->handleAppUrl( cs137 ) );
+      const DetectionLimitTool &tool = *ViewerAccess::detection_limit_window( *fixture.m_interspec )->tool();
+      Wt::WLineEdit * const edit = ToolAccess::shielding( tool )->thicknessEdit();
+      edit->setText( thickness );
+      BOOST_REQUIRE_NO_THROW( edit->changed().emit() );
+      BOOST_REQUIRE_NO_THROW( ToolAccess::enter_nuclide( tool, "Ra226" ) );
+      edit->setText( "2 cm" );
+      BOOST_REQUIRE_NO_THROW( edit->changed().emit() );
+      BOOST_CHECK_EQUAL( ToolAccess::error_message( tool ), "" );
+
+      const size_t num_lines = ToolAccess::num_gamma_lines( tool );
+      if( num_usual == 0 )
+        num_usual = num_lines;
+      BOOST_CHECK_GE( num_lines, 10u );
+      BOOST_CHECK_MESSAGE( num_lines <= 2*num_usual, num_lines << " lines are listed, instead of the usual " << num_usual );
+
+      // What the user entered is kept
+      ToolAccess::enter_min_intensity( tool, 0.5f );
+      const size_t num_strong = ToolAccess::num_gamma_lines( tool );
+      BOOST_CHECK_LT( num_strong, num_usual );
+      for( const string next : { "", "1 c", "2 cm" } )
+      {
+        edit->setText( next );
+        BOOST_REQUIRE_NO_THROW( edit->changed().emit() );
+        BOOST_CHECK_EQUAL( ToolAccess::min_intensity( tool ), 0.5f );
+      }
+      BOOST_CHECK_EQUAL( ToolAccess::num_gamma_lines( tool ), num_strong );
+    }//BOOST_TEST_CONTEXT
+  }//for( loop over thicknesses )
+}// BOOST_AUTO_TEST_CASE( DetectionLimitToolManyLinesUnfinishedThickness )
+
+
+/** While there is an error instead of a limit, the peak for the previous limit must not be left on the chart. */
+BOOST_AUTO_TEST_CASE( DetectionLimitToolNoPeaksWithError )
+{
+  ToolSessionFixture fixture;
+  BOOST_REQUIRE_NO_THROW( fixture.m_interspec->handleAppUrl( "interspec://detection-limit/?VER=2&NUC=Cs137&AGE=20y&LIM=ACT&DIST=100 cm"
+                             "&CL=95&ROW0=E:661.657,U:1,L:650,H:670,N:4,CN:FLOAT,CT:LIN&SHIELD=&V=1&N=Fe (iron)&G=S&D1=2 cm" ) );
+  DetectionLimitTool &tool = *ViewerAccess::detection_limit_window( *fixture.m_interspec )->tool();
+  Wt::WLineEdit * const thickness = ToolAccess::shielding( tool )->thicknessEdit();
+
+  const auto check_valid = [&tool](){
+    BOOST_CHECK_EQUAL( ToolAccess::num_shown_peaks( tool ), 1u );
+    BOOST_CHECK_EQUAL( ToolAccess::error_message( tool ), "" );
+    BOOST_CHECK( ToolAccess::has_reference_lines( tool ) );
+  };
+  const auto check_error = [&tool]( const string &what ){
+    BOOST_CHECK_MESSAGE( ToolAccess::num_shown_peaks( tool ) == 0, what << ": the chart still shows a peak, next to '"
+                         << ToolAccess::error_message( tool ) << "'" );
+    BOOST_CHECK_MESSAGE( !ToolAccess::error_message( tool ).empty(), what );
+  };
+
+  check_valid();
+  ToolAccess::enter_distance( tool, "1 c" );
+  check_error( "Distance" );
+  ToolAccess::enter_distance( tool, "100 cm" );
+  check_valid();
+
+  thickness->setText( "1 c" );
+  thickness->changed().emit();
+  check_error( "Thickness" );
+  thickness->setText( "2 cm" );
+  thickness->changed().emit();
+  check_valid();
+
+  ToolAccess::enter_nuclide( tool, "" );
+  check_error( "Nuclide" );
+  BOOST_CHECK_MESSAGE( !ToolAccess::has_reference_lines( tool ), "The chart still shows the lines of the previous nuclide" );
+}// BOOST_AUTO_TEST_CASE( DetectionLimitToolNoPeaksWithError )
 
 
 /** Undo and redo of closing the tool has to be for this tool, and not for the simple one. */

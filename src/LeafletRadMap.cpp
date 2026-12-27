@@ -710,7 +710,7 @@ std::string LeafletRadMap::createGeoLocationJson( const std::shared_ptr<const Sp
           {
             if( meass.size() == 1 )
             {
-              gammaCounts += peak->areaFromData(meass[0]);
+              gammaCounts += peak->netAreaFromData(meass[0]);
             }else
             {
               const float lower_x = static_cast<float>(peak->lowerX());

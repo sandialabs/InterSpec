@@ -671,7 +671,21 @@ static std::vector<std::shared_ptr<const PeakDef> > search_for_peaks_imp(
 
   const auto detResolution = PeakFitUtils::coarse_resolution_from_peaks( fitpeakvec, meas );
   if( detResolution == PeakFitUtils::CoarseResolutionType::High )
+  {
+    // The user's region peaks do not have a width to check
+    const auto region_begin = std::stable_partition( begin(fitpeakvec), end(fitpeakvec),
+                                                     []( const PeakConstPtr &p ){ return p->gausPeak(); } );
+    const PeakShrdVec region_peaks( region_begin, end(fitpeakvec) );
+    fitpeakvec.erase( region_begin, end(fitpeakvec) );
+
     fitpeakvec = filter_anomolous_width_peaks_highres( meas, fitpeakvec, fitPrefs, cancel_flag );
+
+    if( !region_peaks.empty() )
+    {
+      fitpeakvec.insert( end(fitpeakvec), begin(region_peaks), end(region_peaks) );
+      std::sort( begin(fitpeakvec), end(fitpeakvec), &PeakDef::lessThanByMeanShrdPtr );
+    }
+  }//if( detResolution == PeakFitUtils::CoarseResolutionType::High )
 
   return fitpeakvec;
 }//search_for_peaks_imp(...)
@@ -813,10 +827,13 @@ recover_background_peaks_under_foreground(
     if( (fwhm <= 0.0) || (sigma <= 0.0) || (energy <= min_energy) || (energy >= max_energy) )
       continue;
 
-    // Skip if a background auto peak already matches (same rule the elevation test uses).
+    // Skip if a background auto peak already matches (same rule the elevation test uses).  A region peak
+    //  of the user has no FWHM, and does not say which lines are in it, so does not count.
     bool matched = false;
     for( const PeakConstPtr &bg : bg_peaks )
     {
+      if( !bg || !bg->gausPeak() )
+        continue;
       const double ediff = fabs( energy - bg->mean() );
       const double tol = 0.75 * 0.5 * (fwhm + bg->fwhm());
       if( ediff < tol )

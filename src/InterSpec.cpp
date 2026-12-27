@@ -305,7 +305,7 @@ static const string LlmAssistantTabTitleKey(   "app-tab-llm-assistant" );
   int add_hint_peak_pos( const std::shared_ptr<const PeakDef> &peak,
                         const std::deque< std::shared_ptr<const PeakDef> > &existing )
   {
-    if( !peak )
+    if( !peak || !peak->gausPeak() )  //a region peak has no width, and what uses the hint peaks expects one
       return -1;
     
     if( existing.empty() )
@@ -1561,7 +1561,14 @@ InterSpec::~InterSpec() noexcept(true)
   
   if( m_referencePhotopeakLines )
   {
-    m_referencePhotopeakLines->clearAllLines();
+    try
+    {
+      m_referencePhotopeakLines->clearAllLines();
+    }catch(...)
+    {
+      cerr << "Caught exception clearing reference lines - shouldnt have happened" << endl;
+    }
+    
     if( m_toolsTabs && m_toolsTabs->indexOf(m_referencePhotopeakLines.get()) >= 0 )
       safeRemoveTab( m_toolsTabs, m_referencePhotopeakLines.get(), false );
     else
@@ -2329,17 +2336,20 @@ void InterSpec::makePeakFromRightClickHaveOwnContinuum()
   
   const bool isHPGe = PeakFitUtils::is_likely_high_res( this );
   
-  cont->setRange( -1.0, -1.0 );
-  size_t lowbin = findROILimit( newpeak, data, false, isHPGe );
-  size_t upbin  = findROILimit( newpeak, data, true, isHPGe );
-  double minx = data->gamma_channel_lower( lowbin );
-  double maxx = data->gamma_channel_upper( upbin );
-  cont->setRange( minx, maxx );
+  // A region peak does not have a width to get a range from, and is not fit, so stays as it is
+  if( newpeak.gausPeak() )
+  {
+    cont->setRange( -1.0, -1.0 );
+    const size_t lowbin = findROILimit( newpeak, data, false, isHPGe );
+    const size_t upbin  = findROILimit( newpeak, data, true, isHPGe );
+    cont->setRange( data->gamma_channel_lower( lowbin ), data->gamma_channel_upper( upbin ) );
+  }//if( newpeak.gausPeak() )
   
   m_peakModel->removePeak( peak );
   addPeak( newpeak, true, SpecUtils::SpectrumType::Foreground );
   
-  refitPeakFromRightClick( PeakSearchGuiUtils::RefitPeakType::Standard );
+  if( newpeak.gausPeak() )
+    refitPeakFromRightClick( PeakSearchGuiUtils::RefitPeakType::Standard );
   
   //Now we gotta refit the peaks that have the continuum we took this peak from
   std::shared_ptr<const std::deque< PeakModel::PeakShrdPtr > > peaks;
@@ -2347,22 +2357,33 @@ void InterSpec::makePeakFromRightClickHaveOwnContinuum()
   if( !peaks )
     return;
   
-  //const cast hack!  (I *think* its okay since the peak is refit anyway)
-  std::const_pointer_cast<PeakContinuum>(oldcont)->setRange( -1.0, -1.0 );
+  // The peaks left in the ROI get a new continuum too: the old one is that of the peaks undo brings back
+  const std::shared_ptr<PeakContinuum> neighborcont = std::make_shared<PeakContinuum>( *oldcont );
+  neighborcont->setRange( -1.0, -1.0 );
   
-  minx = std::numeric_limits<double>::infinity();
-  maxx = -std::numeric_limits<double>::infinity();
+  double minx = std::numeric_limits<double>::infinity();
+  double maxx = -std::numeric_limits<double>::infinity();
+  bool have_gaus_neighbor = false;
   vector<PeakModel::PeakShrdPtr > oldneighbors;
+  vector<PeakDef> newneighbors;
   for( deque< PeakModel::PeakShrdPtr >::const_iterator iter = peaks->begin();
        iter != peaks->end(); ++iter )
   {
     if( (*iter)->continuum() == oldcont )
     {
       oldneighbors.push_back( *iter );
-      lowbin = findROILimit( *(*iter), data, false, isHPGe );
-      upbin  = findROILimit( *(*iter), data, true, isHPGe );
-      const double a = data->gamma_channel_lower( lowbin );
-      const double z = data->gamma_channel_upper( upbin );
+      newneighbors.push_back( *(*iter) );
+      newneighbors.back().setContinuum( neighborcont );
+      
+      double a = (*iter)->lowerX(), z = (*iter)->upperX();  //of a region peak, see above
+      if( (*iter)->gausPeak() )
+      {
+        have_gaus_neighbor = true;
+        const size_t lowbin = findROILimit( newneighbors.back(), data, false, isHPGe );
+        const size_t upbin  = findROILimit( newneighbors.back(), data, true, isHPGe );
+        a = data->gamma_channel_lower( lowbin );
+        z = data->gamma_channel_upper( upbin );
+      }//if( (*iter)->gausPeak() )
       minx = std::min( minx, a );
       maxx = std::max( maxx, z );
     }//if( (*iter)->continuum() == oldcont )
@@ -2371,8 +2392,13 @@ void InterSpec::makePeakFromRightClickHaveOwnContinuum()
   if( oldneighbors.empty() )
     return;
   
-  //const cast hack!  (I *think* its okay since the peak is refit anyway)
-  std::const_pointer_cast<PeakContinuum>(oldcont)->setRange( minx, maxx );
+  neighborcont->setRange( minx, maxx );
+  for( PeakDef &neighbor : newneighbors )
+    neighbor.setAreaFromData( data );  //only for a region peak; the others are fit
+  m_peakModel->updatePeaks( oldneighbors, newneighbors );
+  if( !have_gaus_neighbor )
+    return;
+  
   const double oldenergy = m_rightClickEnergy;
   m_rightClickEnergy = oldneighbors[0]->mean();
   refitPeakFromRightClick( PeakSearchGuiUtils::RefitPeakType::Standard );
@@ -3816,32 +3842,6 @@ void InterSpec::setPeaks( const SpecUtils::SpectrumType spectrum, std::shared_pt
 
 
 #if( USE_DB_TO_STORE_SPECTRA )
-namespace
-{
-  /** After a failed database transaction, undoes the in-memory changes to `obj`, so they wont be
-   written by a later flush: `Wt::Dbo` rollbacks leave objects added (but not yet flushed) in the
-   session to be added later, and re-queue already persisted, modified, objects to be saved again.
-   */
-  template<class T>
-  void discardFailedDbChanges( Wt::Dbo::ptr<T> &obj )
-  {
-    if( !obj )
-      return;
-    
-    try
-    {
-      if( obj.isTransient() )
-        obj.remove();  //For an object not in the database, this just drops it from the session
-      else
-        obj.reread();  //Discards any changes, so it will be re-read from the database
-    }catch( std::exception &e )
-    {
-      Wt::log("error") << "discardFailedDbChanges: caught: " << e.what();
-    }
-  }//discardFailedDbChanges(...)
-}//namespace
-
-
 std::vector<std::shared_ptr<SpecMeas>> InterSpec::saveStateToDb( Wt::Dbo::ptr<UserState> entry,
                                    const std::vector<std::shared_ptr<SpectraFileHeader>> &otherFileHeaders,
                                    const bool skipUnstorableOtherFiles )
@@ -3934,11 +3934,11 @@ std::vector<std::shared_ptr<SpecMeas>> InterSpec::saveStateToDb( Wt::Dbo::ptr<Us
   vector<long long int> unusedRowIds;
 
   const auto discardChanges = [&](){
-    discardFailedDbChanges( entry );
-    for( Dbo::ptr<UserFileInDb> &row : touchedRows )
-      discardFailedDbChanges( row );
-    for( Dbo::ptr<UserFileInDbData> &data : touchedData )
-      discardFailedDbChanges( data );
+    DataBaseUtils::forgetChanges( entry );
+    for( const Dbo::ptr<UserFileInDb> &row : touchedRows )
+      DataBaseUtils::forgetChanges( row );
+    for( const Dbo::ptr<UserFileInDbData> &data : touchedData )
+      DataBaseUtils::forgetChanges( data );
   };//discardChanges
 
   try
@@ -9142,6 +9142,22 @@ void InterSpec::finishHardBackgroundSub( std::shared_ptr<bool> truncate_neg, std
         for( const auto &i : *orig_peaks )
           input_peaks.push_back( *i );
         
+        // Region peaks are not fit: their continuum, and area, are from the new spectrum
+        unique_copy_continuum( input_peaks );
+        for( PeakDef &peak : input_peaks )
+        {
+          if( peak.gausPeak() )
+            continue;
+          
+          const std::shared_ptr<PeakContinuum> continuum = peak.continuum();
+          const PeakContinuum::OffsetType type = continuum->type();
+          if( type == PeakContinuum::External )
+            continuum->setExternalContinuum( estimateContinuum( newspec ) );
+          else if( continuum->isPolynomial() && PeakSearchGuiUtils::estimate_linear_continuum( peak, newspec ) )
+            continuum->setType( type );
+          peak.setAreaFromData( newspec );
+        }//for( PeakDef &peak : input_peaks )
+        
         std::shared_ptr<const SpecMeas> fore = measurment( SpecUtils::SpectrumType::Foreground );
         std::shared_ptr<const PeakFitDetPrefs> fitPrefs = fore ? fore->peakFitDetPrefs() : nullptr;
         assert( fitPrefs );
@@ -9155,6 +9171,18 @@ void InterSpec::finishHardBackgroundSub( std::shared_ptr<bool> truncate_neg, std
         //re_fit_options |= PeakFitLM::PeakFitLMOptions::MediumRefinementOnly;
 
         refit_peaks = fitPeaksInRange( lowE, upE, 0.0, 0.0, 0.0, input_peaks, newspec, re_fit_options, detType );
+        
+        // The fit only gives back the region peaks that share their ROI with a Gaussian peak
+        for( const PeakDef &peak : input_peaks )
+        {
+          const bool have = peak.gausPeak()
+                            || std::any_of( begin(refit_peaks), end(refit_peaks), [&peak]( const PeakDef &p ){
+            return !p.gausPeak() && (p.mean() == peak.mean()) && (p.lowerX() == peak.lowerX()) && (p.upperX() == peak.upperX());
+          } );
+          if( !have )
+            refit_peaks.push_back( peak );
+        }//for( const PeakDef &peak : input_peaks )
+        std::sort( begin(refit_peaks), end(refit_peaks), &PeakDef::lessThanByMean );
         
         std::deque<std::shared_ptr<const PeakDef> > peakdeque;
         for( const auto &p : refit_peaks )
@@ -9913,9 +9941,9 @@ namespace
    */
   WColor chart_image_background( const ColorTheme *theme )
   {
-    if( theme && !theme->spectrumChartMargins.isDefault() )
+    if( theme && ColorTheme::isVisible( theme->spectrumChartMargins ) )
       return theme->spectrumChartMargins;
-    if( theme && !theme->spectrumChartBackground.isDefault() )
+    if( theme && ColorTheme::isVisible( theme->spectrumChartBackground ) )
       return theme->spectrumChartBackground;
     return WColor( 255, 255, 255 );
   }//chart_image_background(...)
@@ -15739,8 +15767,15 @@ void InterSpec::startBackgroundPeakRecoveryIfReady()
   std::thread(
     [viewerHandle, fg_meas, fg_samples, fg_spectrum, bg_meas, bg_samples, bg_spectrum, fitPrefs, sessionId]()
   {
-    const bool changed = PeakSearchGuiUtils::ensure_background_peaks_recovered(
+    bool changed = false;
+    try
+    {
+      changed = PeakSearchGuiUtils::ensure_background_peaks_recovered(
         fg_meas, fg_samples, fg_spectrum, bg_meas, bg_samples, bg_spectrum, fitPrefs );
+    }catch( std::exception &e )  //would end the program, if not caught in this thread
+    {
+      cerr << "startBackgroundPeakRecoveryIfReady: background peak recovery failed: " << e.what() << endl;
+    }
 
     if( !changed )
       return;
@@ -15792,6 +15827,9 @@ void InterSpec::excludePeaksFromRange( double x0, double x1, const SpecUtils::Sp
     if( iter != all_peaks.end() )
       all_peaks.erase( iter );
   }//for( peak in range ...)
+  
+  // The ROIs are changed below, but the original peaks, that undo brings back, still have their continuums
+  unique_copy_continuum( peaks_in_range );
   
   const bool isHPGe = PeakFitUtils::is_likely_high_res( this );
   

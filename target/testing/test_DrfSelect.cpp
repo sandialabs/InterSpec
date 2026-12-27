@@ -427,9 +427,9 @@ BOOST_FIXTURE_TEST_CASE( PastedSpreadsheetCells, FormulaFixture )
     BOOST_CHECK_CLOSE( det->farFieldIntrinsicEfficiency( 661.7f ), absolute, 0.01 );
   }
 
-  // A cell without the radius does not shift the others, and a column does not need the energies
+  // A cell without the radius does not shift the others (it has to be entered then), and a column does not need the energies
   enter( m_text, "Yes\tDetX\tcal\tcomment\tYes\t\t25\t0\t0.5\t19.6\t25.5\t40\t50\t3000\t" + coef_cells );
-  BOOST_CHECK_EQUAL( m_diameter->text().toUTF8(), "5.08 cm" );
+  BOOST_CHECK_EQUAL( m_diameter->text().toUTF8(), "" );
   BOOST_CHECK_EQUAL( m_distance->text().toUTF8(), "25 cm" );
   BOOST_CHECK_EQUAL( m_setback->text().toUTF8(), "0.5 cm" );
   enter( m_text, "DetX\nPoint\n\nYes\n\n2.5\n25\n0\n0.5\n19.6\n25.5\n40\n\n\n\n\n\n\nMeV\n-6.21\n-1.12\n-0.23" );
@@ -794,6 +794,226 @@ BOOST_FIXTURE_TEST_CASE( PastedTwoDetectors, FormulaFixture )
 }//PastedTwoDetectors
 
 
+// A blank cell between the coefficients is not skipped, as then the ones after it would be of the wrong terms
+BOOST_FIXTURE_TEST_CASE( PastedBlankCoefficient, FormulaFixture )
+{
+  set_mev( true );
+  const string row = "Yes\tDetX\tcal\tcomment\tYes\t2.5\t25\t0\t0.5\t19.6\t25.5\t40\t50\t3000\t";
+  const string column = "DetX\nPoint\n\nYes\n\n2.5\n25\n0\n0.5\n19.6\n25.5\n40\n\n\n50\n3000\n\n\n";
+
+  // The cells of the coefficients, and what they are if a blank one is zero
+  const vector<pair<string,vector<double>>> blanks = {
+    { "-6.21\t\t-0.23\t0.05", { -6.21, 0, -0.23, 0.05 } }, { "-6.21\t\t-0.23", { -6.21, 0, -0.23 } },
+    { "-6.21\t-1.12\t\t0.05", { -6.21, -1.12, 0, 0.05 } }, { "\t-1.12\t-0.23\t0.05", { 0, -1.12, -0.23, 0.05 } }
+  };
+  for( const pair<string,vector<double>> &cells : blanks )
+  {
+    const double x = 0.6617, gfactor = DetectorPeakResponse::fractionalSolidAngle( 5.0*PhysicalUnits::cm, 25.5*PhysicalUnits::cm );
+    const double expected = exp_log_series( cells.second, x );
+    vector<pair<string,double>> texts = { { row + "MeV\t" + cells.first, expected/gfactor } };
+    for( const string delim : { ",", ";" } )
+    {
+      string other = texts[0].first;
+      SpecUtils::ireplace_all( other, "\t", delim.c_str() );
+      texts.push_back( { other, expected/gfactor } );
+    }
+    string column_coefs = cells.first;
+    SpecUtils::ireplace_all( column_coefs, "\t", "\n" );
+    texts.push_back( { column + "MeV\n" + column_coefs, expected/gfactor } );
+    texts.push_back( { "MeV\t" + cells.first, expected } );
+    if( cells.first[0] != '\t' )
+      texts.push_back( { cells.first, expected } );
+
+    // Either it is refused, as when a file with detectors is read, or the blank one is zero
+    for( const pair<string,double> &text : texts )
+    {
+      enter( m_text, "" );
+      enter( m_text, text.first );
+      const shared_ptr<const DetectorPeakResponse> det = drf();
+      if( det )
+        BOOST_CHECK_MESSAGE( fabs( det->farFieldIntrinsicEfficiency( 661.7f ) - text.second ) < 1.0E-3*text.second,
+                             text.first << ": the efficiency is " << det->efficiencyFormula() );
+      else
+        BOOST_CHECK_MESSAGE( !message().empty() && !SpecUtils::contains( message(), "??" ), message() );
+    }
+  }//for( const pair<string,vector<double>> &cells : blanks )
+
+  // Blank cells after the last one are fine, and more than one space, or a blank line, is not a blank cell
+  const double expected = exp_log_series( { -6.21, -1.12, -0.23 }, 0.6617 );
+  for( const string text : { "MeV\t-6.21\t-1.12\t-0.23\t\t\t", "MeV,-6.21,-1.12,-0.23,,", "MeV  -6.21   -1.12  -0.23", "-6.21,  -1.12,  -0.23",
+                             "-6.21\t-1.12\t-0.23\n", "-6.21\n\n-1.12\n\n-0.23" } )
+  {
+    enter( m_text, text );
+    const shared_ptr<const DetectorPeakResponse> det = drf();
+    BOOST_CHECK_MESSAGE( det, text << ": " << message() );
+    if( det )
+      BOOST_CHECK_CLOSE( det->farFieldIntrinsicEfficiency( 661.7f ), expected, 0.01 );
+    set_mev( true );
+  }
+}//PastedBlankCoefficient
+
+
+// If the titles of the spreadsheet are pasted together with a row, the first title is not the name of the detector
+BOOST_FIXTURE_TEST_CASE( PastedRowWithHeader, FormulaFixture )
+{
+  const string row = "Yes\tDetX\tcal\tcomment\tYes\t2.5\t25\t0\t0.5\t19.6\t25.5\t40\t50\t3000\tMeV\t-6.21\t-1.12\t-0.23";
+  const vector<string> headers = {
+    "Visible\tName\tCal\tComment\tFar-field\tRadius\tDistance\tSource radius\tSetback\tArea\tCrystal distance\tRel. eff.\tLower\tUpper\tUnits\ta\tb\tc",
+    "Visible\tDetector Name\tCalibration Geometry\tComments\tFar-Field Point Source Eff Cal?\tDetector Radius - a (cm)\t"
+      "Source to Detector Face - d (cm)\tSource Radius - r (cm)\tDetector Setback (cm)\tDetector Area - (cm2)\tSource to Crystal Face - d (cm)\t"
+      "Relative Efficiency (%)\tLower Energy Cutoff (keV)\tUpper Energy Cutoff (keV)\tkeV or MeV\tCoefficient a\tCoefficient b\tCoefficient c",
+    "My detectors"
+  };
+  for( const string &header : headers )
+  {
+    for( const string delim : { "\t", ",", ";", " " } )
+    {
+      string text = header + "\n" + row;
+      SpecUtils::ireplace_all( text, "\t", delim.c_str() );
+      enter( m_text, "" );
+      enter( m_text, text );
+      const shared_ptr<const DetectorPeakResponse> det = drf();
+      BOOST_CHECK_MESSAGE( !message().empty() && !SpecUtils::contains( message(), "??" ), message() );
+      if( det )  //else the user was told why not
+        BOOST_CHECK_MESSAGE( det->name() == "DetX", text << ": the name is '" << det->name() << "'" );
+    }
+  }//for( const string &header : headers )
+
+  // A blank line before the row is fine; and so is a new line in a cell, which a spreadsheet puts in quotes
+  string with_lines = row;
+  SpecUtils::ireplace_all( with_lines, "\tcomment\t", "\t\"comment\nwith two lines\"\t" );
+  string no_quotes = with_lines;
+  SpecUtils::ireplace_all( no_quotes, "\"", "" );
+  for( const string &text : { "\n" + row, "\t\t\t\n" + row, with_lines, no_quotes, headers[0] + "\n" + with_lines, headers[0] + "\r\n" + no_quotes,
+                              headers[0] + "\n" + row.substr( 4 ), headers[0] + "\n" + row.substr( 3 ) } )  //also without the "Yes" for visible
+  {
+    enter( m_text, "" );
+    enter( m_text, text );
+    BOOST_CHECK_MESSAGE( drf(), text << ": " << message() );
+    BOOST_CHECK_EQUAL( m_name->text().toUTF8(), "DetX" );
+    BOOST_CHECK_EQUAL( m_diameter->text().toUTF8(), "5 cm" );
+  }
+
+  // Also if it is in the name
+  for( const string name : { "Det\nX", "\"Det\nX\"" } )
+  {
+    string text = headers[0] + "\n" + row;
+    SpecUtils::ireplace_all( text, "DetX", name.c_str() );
+    enter( m_text, "" );
+    enter( m_text, text );
+    BOOST_CHECK_MESSAGE( drf(), text << ": " << message() );
+    BOOST_CHECK_EQUAL( m_name->text().toUTF8(), name );
+  }
+
+  // A new line in double quotes does not start a row, also if several commas or semicolons are after it
+  const string numbers = "Yes,2.5,25,0,0.5,19.6,25.5,40,50,3000,MeV,-6.21,-1.12,-0.23";
+  for( const string &start : { "Yes,DetX,cal,\"a\nb, c, d, e\",", "DetX,cal,\"a\nb, c, d\",", "Yes,DetX,cal,\"3\"\" x 3\"\", a\nYes, c, d, e\",",
+                               "Titles,b,c,d\nYes,DetX,cal,\"a\nb, c, d, e\",", "\"Two\nTitles\",b,c,d\nDetX,cal,\"a\nb, c, d\"," } )
+  {
+    for( const string delim : { ",", ";" } )
+    {
+      string text = start + numbers;
+      SpecUtils::ireplace_all( text, ",", delim.c_str() );
+      enter( m_text, "" );
+      enter( m_text, text );
+      BOOST_CHECK_MESSAGE( drf(), text << ": " << message() );
+      BOOST_CHECK_MESSAGE( m_name->text().toUTF8() == "DetX", text << ": the name is '" << m_name->text().toUTF8() << "'" );
+      BOOST_CHECK_EQUAL( m_diameter->text().toUTF8(), "5 cm" );
+    }
+  }//for( const string &start : ... )
+
+  // The kind of a fixed geometry is not taken from the lines before the row
+  enter( m_text, "" );
+  enter( m_text, "Soil in Bq-g\nYes\tDetX\tcal\tcomment\tNo\t2.5\t0\t10\t0.5\t19.6\t0.5\t50\t3000\tMeV\t-6.21\t-1.12\t-0.23" );
+  const shared_ptr<const DetectorPeakResponse> det = drf();
+  BOOST_REQUIRE_MESSAGE( det, message() );
+  BOOST_CHECK( det->geometryType() == GeomType::FixedGeomActPerCm2 );
+}//PastedRowWithHeader
+
+
+// Two rows are also not a mix of both detectors if the first one does not have an energy unit
+BOOST_FIXTURE_TEST_CASE( PastedTwoDetectorsNoUnit, FormulaFixture )
+{
+  const string row_1 = "Yes\tDet One\tcal\tcomment\tYes\t2.5\t25\t0\t0.5\t19.6\t25.5\t40\t50\t3000";
+  const string row_2 = "Yes\tDet Two\tcal\tcomment\tYes\t3.5\t100\t0\t0.5\t38.5\t100.5\t80\t60\t2800\tMeV\t-7.5\t-1.02\t-0.13";
+  const string column_1 = "Det One\nPoint\nA comment\nYes\n\n2.5\n25\n0\n0.5\n19.6\n25.5\n40\n\n\n50\n3000\n\n\n\n-6.21\n-1.12\n-0.23";
+  const string column_2 = "Det Two\nPoint\nA comment\nYes\n\n3.5\n100\n0\n0.5\n38.5\n100.5\n80\n\n\n60\n2800\n\n\nMeV\n-7.5\n-1.02\n-0.13";
+
+  vector<string> texts = { column_1 + "\n" + column_2 };
+  for( const string &first : { row_1 + "\t\t-6.21\t-1.12\t-0.23", row_1, row_1 + "\t\t-6.21\t-1.12\t-0.23\n" + row_1 } )
+  {
+    for( const string delim : { "\t", ",", ";", " " } )
+    {
+      string text = first + "\n" + row_2;
+      SpecUtils::ireplace_all( text, "\t", delim.c_str() );
+      texts.push_back( text );
+    }
+  }
+
+  // Rows that end after the comment, or the radius
+  texts.push_back( "Yes\tDet One\tcal\tcomment\n" + row_2 );
+  texts.push_back( "Yes\tDet One\tcal\tcomment\tYes\t2.5\n" + row_2 );
+
+  // Rows that start with the name, where the first only has a few numbers, as for a fixed geometry with only the energies
+  const string fixed_2 = "Soil Two\tcal\tcomment\tNo\t\t\t\t\t\t\t\t50\t3000\tMeV\t-7.5\t-1.02\t-0.13";
+  for( const string &text : { "Soil Bq-g\tcal\tcomment\tNo\t\t\t\t\t\t\t\t50\t3000\n" + fixed_2, "Det One\tcal\tcomment\tYes\t2.5\n" + row_2.substr( 4 ),
+                              "Det One\tcal\t\"two\nlines\"\tYes\t2.5\t25\t0\n" + row_2.substr( 4 ), "Yes\tDet One\tcal\tcomment\tYes\t2.5\n" + row_2.substr( 4 ),
+                              "\"HPGe\" 40%\tcal\tcomment\tYes\t2.5\n\"HPGe\" 50%\tcal\t\"b\"" + row_2.substr( row_2.find( "\tYes\t" ) ) } )
+  {
+    texts.push_back( text );
+    for( const string delim : { ",", ";" } )
+    {
+      texts.push_back( text );
+      SpecUtils::ireplace_all( texts.back(), "\t", delim.c_str() );
+    }
+  }//for( const string &text : ... )
+  texts.push_back( "Soil Bq-g\ncal\ncomment\nNo\n\n\n\n\n\n\n\n\n\n\n50\n3000\n\n\n" + column_2 );
+
+  for( const string &text : texts )
+  {
+    enter( m_text, "" );
+    enter( m_text, text );
+    BOOST_CHECK_MESSAGE( !drf(), text << ": accepted, for '" << m_name->text().toUTF8() << "', with a diameter of "
+                                 << m_diameter->text().toUTF8() );
+    BOOST_CHECK_EQUAL( message(), Wt::WString::tr("dsl-f-err-several").toUTF8() );
+  }
+}//PastedTwoDetectorsNoUnit
+
+
+// The default diameter is not used for a row without the radius, unless the user enters it
+BOOST_FIXTURE_TEST_CASE( PastedRowWithoutRadius, FormulaFixture )
+{
+  const string start = "Yes\tDetX\tcal\tcomment\t", coef_cells = "MeV\t-6.21\t-1.12\t-0.23";
+  const vector<string> texts = {
+    start + "Yes\t\t25\t0\t0.5\t19.6\t25.5\t50\t3000\t" + coef_cells, start + "Yes\t\t25\t0\t0.5\t19.6\t25.5\t40\t50\t3000\t" + coef_cells,
+    "Yes,DetX,cal,comment,Yes,,25,0,0.5,19.6,25.5,50,3000,MeV,-6.21,-1.12,-0.23",
+    "DetX\nPoint\n\nYes\n\n\n25\n0\n0.5\n19.6\n25.5\n40\n\n\n50\n3000\n\n\nMeV\n-6.21\n-1.12\n-0.23"
+  };
+  for( const string &text : texts )
+  {
+    enter( m_text, "" );
+    enter( m_text, text );
+    BOOST_CHECK_MESSAGE( !drf(), text << ": accepted, with a diameter of " << m_diameter->text().toUTF8() );
+    BOOST_CHECK_MESSAGE( !message().empty() && !SpecUtils::contains( message(), "??" ), message() );
+
+    // The rest of the row is used
+    BOOST_CHECK_EQUAL( m_distance->text().toUTF8(), "25 cm" );
+    BOOST_CHECK_EQUAL( m_setback->text().toUTF8(), "0.5 cm" );
+  }
+
+  enter( m_diameter, "5 cm" );
+  shared_ptr<const DetectorPeakResponse> det = drf();
+  BOOST_REQUIRE_MESSAGE( det, message() );
+  BOOST_CHECK_CLOSE( det->detectorDiameter(), 5.0*PhysicalUnits::cm, 1.0E-3 );
+
+  // The size is not used for a fixed geometry
+  enter( m_text, start + "No\t\t0\t10\t0.5\t\t0.5\t50\t3000\t" + coef_cells );
+  det = drf();
+  BOOST_REQUIRE_MESSAGE( det, message() );
+  BOOST_CHECK( det->isFixedGeometry() );
+}//PastedRowWithoutRadius
+
+
 BOOST_FIXTURE_TEST_CASE( CoefficientSeparators, FormulaFixture )
 {
   set_mev( true );
@@ -1042,6 +1262,57 @@ BOOST_AUTO_TEST_CASE( KeptDetectorByName )
 
   std::filesystem::remove_all( base );
 }//KeptDetectorByName
+
+
+// A detector of the user goes before one that comes with InterSpec and has the same name, whatever kinds of files they are in
+BOOST_AUTO_TEST_CASE( KeptDetectorWithNameOfBuiltIn )
+{
+  set_data_dir();
+
+  const string base = SpecUtils::temp_file_name( "InterSpec_user_data", SpecUtils::temp_dir() );
+  const string drfs_dir = SpecUtils::append_path( base, "drfs" );
+  std::filesystem::create_directories( drfs_dir );
+
+  // The first is in the built-in table, and the second one of the generic GADRAS detectors
+  const vector<string> names = { "GR135 (9%)", "HPGe 40%" };
+  for( size_t i = 0; i < names.size(); ++i )
+  {
+    DetectorPeakResponse drf( names[i], "Of the user" );
+    drf.setIntrinsicEfficiencyFormula( "0.123", 5.0f*static_cast<float>(PhysicalUnits::cm), static_cast<float>(PhysicalUnits::MeV),
+                                       0.0f, 0.0f, GeomType::FarFieldIntrinsic );
+    rapidxml::xml_document<char> doc;
+    drf.toXml( &doc, &doc );
+    ofstream output( SpecUtils::append_path( drfs_dir, "kept_" + std::to_string(i) + ".xml" ).c_str(), ios::binary );
+    rapidxml::print( static_cast<std::basic_ostream<char> &>( output ), doc, 0 );
+  }
+
+  for( const bool have_user_dir : { true, false } )
+  {
+    InterSpec::setWritableDataDirectory( have_user_dir ? base : string() );
+    for( const string &name : names )
+    {
+      shared_ptr<DetectorPeakResponse> det;
+      BOOST_CHECK_NO_THROW( det = BatchActivity::init_drf_from_name( "", name ) );
+      BOOST_REQUIRE( det );
+      BOOST_CHECK_EQUAL( det->name(), name );
+      BOOST_CHECK_MESSAGE( (det->description() == "Of the user") == have_user_dir, "With" << (have_user_dir ? "" : "out")
+                           << " a detector of the user, '" << name << "' gave the one with the description '" << det->description() << "'" );
+    }
+  }//for( const bool have_user_dir : { true, false } )
+
+  // If the user's detector can not be used, the error gives the reason
+  InterSpec::setWritableDataDirectory( base );
+  {
+    ofstream output( SpecUtils::append_path( drfs_dir, "site.tsv" ).c_str(), ios::binary );
+    output << "#Name\tRelative Eff\nSite det\t40%\tHPGe\t-9.2\t-0.66\t-0.1\t0\t0\t0\t0\t0\t0\t0\t0\t100\t-3.81\t0\n";
+  }
+  BOOST_CHECK_EXCEPTION( BatchActivity::init_drf_from_name( "", "Site det (40%)" ), std::exception, []( const std::exception &e ){
+    return SpecUtils::contains( e.what(), "the radius is not larger than zero" );
+  } );
+  InterSpec::setWritableDataDirectory( "" );
+
+  std::filesystem::remove_all( base );
+}//KeptDetectorWithNameOfBuiltIn
 
 
 // When a file with more than one detector is opened, what is shown, and used, is for the detector the menu shows

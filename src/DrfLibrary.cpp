@@ -172,6 +172,7 @@ namespace
     vector<shared_ptr<const DrfLibrary::Summary>> summaries;
     size_t numUnreadable = 0;
     string error;
+    vector<string> notes;  ///< see DrfLibrary::Entry::notes
   };//struct ItemResult
 
 
@@ -530,10 +531,10 @@ namespace
   }//collect_work(...)
 
 
-  /** Reads the DRFs of one work item.  Never throws. */
+  /** Reads the DRFs of one work item; `notes` is for what was left out of them.  Never throws. */
   vector<shared_ptr<DetectorPeakResponse>> read_item( const WorkItem &item,
                                                       const DrfLibrary::Location &loc,
-                                                      size_t &num_unreadable, string &error )
+                                                      size_t &num_unreadable, string &error, vector<string> &notes )
   {
     using DrfLibrary::EntryKind;
 
@@ -566,9 +567,10 @@ namespace
           if( !input )
             throw runtime_error( "Could not open file." );
 
+          size_t num_left_out = 0;
           vector<string> credits;
           vector<shared_ptr<DetectorPeakResponse>> drfs;
-          DetectorPeakResponse::parseMultipleRelEffDrfCsv( input, credits, drfs );
+          DetectorPeakResponse::parseMultipleRelEffDrfCsv( input, credits, drfs, &notes, &num_left_out );
 
           for( const shared_ptr<DetectorPeakResponse> &drf : drfs )
           {
@@ -578,6 +580,9 @@ namespace
               drf->setDrfSource( DetectorPeakResponse::DrfSource::DefaultRelativeEfficiencyDrf );
             answer.push_back( drf );
           }
+
+          if( !answer.empty() )
+            num_unreadable += num_left_out;
 
           // Not a one-detector-per-row table: maybe another complete-DRF CSV (Make DRF, GammaQuant).
           if( answer.empty() )
@@ -590,6 +595,7 @@ namespace
               for( const shared_ptr<const DetectorPeakResponse> &drf : parsed->drfs )
                 if( drf && drf->isValid() )
                   answer.push_back( make_shared<DetectorPeakResponse>( *drf ) );
+              notes = parsed->notes;
             }
           }//if( answer.empty() )
 
@@ -1335,7 +1341,10 @@ Snapshot scan( const ScanRequest &request )
 
       const vector<shared_ptr<const Summary>> &sums = results[i].summaries;
       for( size_t j = 0; j < sums.size(); ++j )
+      {
         located.push_back( make_located_entry( item, loc, j, sums.size(), sums[j] ) );
+        located.back().notes = results[i].notes;
+      }
     }//for( size_t i = 0; i < work.size(); ++i )
 
     vector<Entry> db_entries;
@@ -1382,7 +1391,7 @@ Snapshot scan( const ScanRequest &request )
         const WorkItem &item = work[index];
         ItemResult &result = results[index];
         const vector<shared_ptr<DetectorPeakResponse>> drfs
-                 = read_item( item, request.locations[item.locationIndex], result.numUnreadable, result.error );
+                 = read_item( item, request.locations[item.locationIndex], result.numUnreadable, result.error, result.notes );
         for( const shared_ptr<DetectorPeakResponse> &drf : drfs )
         {
           try
@@ -1670,7 +1679,8 @@ std::shared_ptr<const DetectorPeakResponse> loadDrf( const Entry &entry,
 
       size_t num_unreadable = 0;
       string error;
-      const vector<shared_ptr<DetectorPeakResponse>> drfs = read_item( item, loc, num_unreadable, error );
+      vector<string> notes;
+      const vector<shared_ptr<DetectorPeakResponse>> drfs = read_item( item, loc, num_unreadable, error, notes );
       if( entry.record >= drfs.size() )
         throw runtime_error( error.empty() ? string("Could not read the detector file.") : error );
       drf = drfs[entry.record];

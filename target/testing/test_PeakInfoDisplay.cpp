@@ -36,14 +36,18 @@
 #include <thread>
 #include <vector>
 #include <sstream>
+#include <algorithm>
 #include <functional>
 
+#include <Wt/WAny.h>
 #include <Wt/WText.h>
 #include <Wt/WCheckBox.h>
+#include <Wt/WComboBox.h>
 #include <Wt/WEvent.h>
 #include <Wt/WLineEdit.h>
 #include <Wt/WTreeView.h>
 #include <Wt/WPushButton.h>
+#include <Wt/WSplitButton.h>
 #include <Wt/WApplication.h>
 #include <Wt/WContainerWidget.h>
 #include <Wt/Test/WTestEnvironment.h>
@@ -122,7 +126,8 @@ namespace
   }//void set_data_dir()
 
 
-  shared_ptr<SpecMeas> make_spectrum()
+  /** 100 counts per channel of 3 keV, with peaks at `ns_peak_means`; and `other_counts`, starting at `first_channel`. */
+  shared_ptr<SpecMeas> make_spectrum( const size_t first_channel = 0, const vector<float> &other_counts = {} )
   {
     auto cal = make_shared<SpecUtils::EnergyCalibration>();
     cal->set_polynomial( 1024, {0.0f, 3.0f}, {} );
@@ -138,6 +143,7 @@ namespace
           (*counts)[channel] += static_cast<float>( 1000.0*exp(-0.5*x*x/4.0) );
       }
     }//for( const double mean : ns_peak_means )
+    std::copy( begin(other_counts), end(other_counts), begin(*counts) + first_channel );
 
     auto m = make_shared<SpecUtils::Measurement>();
     m->set_gamma_counts( counts, 100.0f, 101.0f );
@@ -674,6 +680,295 @@ BOOST_AUTO_TEST_CASE( PeakEditorMeanOutsideOfSpectrum )
   BOOST_CHECK_CLOSE( table.m_model->peak( table.m_model->index(1,0) )->upperX(), peak->upperX(), 1.0E-6 );
   AuxWindow::deleteAuxWindow( window );
 }//BOOST_AUTO_TEST_CASE( PeakEditorMeanOutsideOfSpectrum )
+
+
+namespace
+{
+  /** The Peak Editor, opened for the peak at `energy`. */
+  struct PeakEditorFixture : public PeakTableFixture
+  {
+    PeakEditWindow *m_window = nullptr;
+
+    ~PeakEditorFixture()
+    {
+      if( m_window )
+        AuxWindow::deleteAuxWindow( m_window );
+    }
+
+    /** Opens the editor for a region peak, which is the only peak of the displayed spectrum, over the 100 counts per channel
+     there are next to the peaks; or over `continuum_per_keV`.
+     */
+    void open_for_region( const double lower, const double upper, const double continuum_per_keV = 100.0/3.0 )
+    {
+      const double mean = 0.5*(lower + upper);
+      const shared_ptr<PeakDef> region = make_shared<PeakDef>( mean, 6.0, 1.0 );
+      region->m_type = PeakDef::DataDefined;
+      region->continuum()->setType( PeakContinuum::Linear );
+      region->continuum()->setRange( lower, upper );
+      region->continuum()->setParameters( mean, vector<double>{ continuum_per_keV, 0.0 }, vector<double>{} );
+      region->setAreaFromData( data() );
+      m_model->setPeaks( vector<shared_ptr<const PeakDef>>{ region } );
+      open( mean );
+    }//void open_for_region(...)
+
+    void open( const double energy )
+    {
+      m_window = AuxWindow::make<PeakEditWindow>( energy, m_model, m_interspec );
+      BOOST_REQUIRE( m_window );
+    }
+
+    shared_ptr<const SpecUtils::Measurement> data() const
+    {
+      return m_interspec->displayedHistogram( SpecUtils::SpectrumType::Foreground );
+    }
+
+    /** Types `text` into the field that shows `old_value`. */
+    void set_text( const double old_value, const string &text )
+    {
+      vector<Wt::WLineEdit *> edits;
+      find_widgets<Wt::WLineEdit>( m_window->contents(), edits );
+      for( Wt::WLineEdit * const edit : edits )
+      {
+        double value = 0.0;
+        if( (stringstream( edit->text().toUTF8() ) >> value) && (fabs(value - old_value) < 0.001) )
+        {
+          edit->setText( text );
+          edit->textInput().emit();
+          return;
+        }
+      }//for( Wt::WLineEdit * const edit : edits )
+      BOOST_REQUIRE_MESSAGE( false, "No field with value " << old_value );
+    }//void set_text(...)
+
+    /** Chooses `item` in the drop-down that has it. */
+    void choose( const Wt::WString &item )
+    {
+      vector<Wt::WComboBox *> combos;
+      find_widgets<Wt::WComboBox>( m_window->contents(), combos );
+      for( Wt::WComboBox * const combo : combos )
+      {
+        const int index = combo->findText( item );
+        if( index >= 0 )
+        {
+          combo->setCurrentIndex( index );
+          combo->activated().emit( index );
+          return;
+        }
+      }//for( Wt::WComboBox * const combo : combos )
+      BOOST_REQUIRE_MESSAGE( false, "No drop-down with '" << item.toUTF8() << "'" );
+    }//void choose(...)
+
+    void apply()
+    {
+      vector<Wt::WPushButton *> buttons;
+      find_widgets<Wt::WPushButton>( m_window->footer(), buttons );
+      for( Wt::WPushButton * const button : buttons )
+      {
+        if( button->text() == Wt::WString::tr("Apply") )
+          BOOST_CHECK_NO_THROW( button->clicked().emit( Wt::WMouseEvent() ) );
+      }
+    }//void apply()
+
+    /** The only peak, which has to be a region peak. */
+    shared_ptr<const PeakDef> region_peak() const
+    {
+      BOOST_REQUIRE_EQUAL( m_model->rowCount(), 1 );
+      const shared_ptr<const PeakDef> peak = m_model->peak( m_model->index(0,0) );
+      BOOST_REQUIRE( peak && (peak->type() == PeakDef::DataDefined) );
+      return peak;
+    }
+  };//struct PeakEditorFixture
+}//namespace
+
+
+// The area of a region peak is the counts over its continuum, both as they are after the change that is made in the Peak Editor
+BOOST_AUTO_TEST_CASE( PeakEditorRegionPeakAreaAfterChange )
+{
+  const Wt::WString no_continuum = Wt::WString::tr( PeakContinuum::offset_type_label_tr(PeakContinuum::NoOffset) );
+  for( const string change : { "nothing", "upper limit", "lower limit", "both limits", "coefficient", "continuum type" } )
+  {
+    BOOST_TEST_CONTEXT( "Changed: " << change )
+    {
+      // The peak at 1050 keV has 5013 counts, over 33.33 counts per keV
+      PeakEditorFixture editor;
+      editor.open_for_region( 1020.0, 1080.0 );
+      BOOST_CHECK_CLOSE( editor.region_peak()->peakArea(), 5013.0, 0.5 );
+
+      double lower = 1020.0, upper = 1080.0, continuum_per_keV = 100.0/3.0;
+      if( (change == "upper limit") || (change == "both limits") )
+      {
+        upper = 1059.0;
+        editor.set_text( 1080.0, "1059" );
+      }
+      if( (change == "lower limit") || (change == "both limits") )
+      {
+        lower = 1041.0;
+        editor.set_text( 1020.0, "1041" );
+      }
+      if( change == "coefficient" )
+      {
+        continuum_per_keV = 30.0;
+        editor.set_text( 100.0/3.0, "30" );
+      }
+      if( change == "continuum type" )
+      {
+        continuum_per_keV = 0.0;
+        editor.choose( no_continuum );
+      }
+      editor.apply();
+
+      const shared_ptr<const PeakDef> peak = editor.region_peak();
+      BOOST_CHECK_CLOSE( peak->lowerX(), lower, 1.0E-6 );
+      BOOST_CHECK_CLOSE( peak->upperX(), upper, 1.0E-6 );
+      const double counts = editor.data()->gamma_integral( lower, upper );
+      BOOST_CHECK_CLOSE( peak->peakArea(), counts - continuum_per_keV*(upper - lower), 0.1 );
+      if( change != "nothing" )
+        BOOST_CHECK_CLOSE( peak->peakAreaUncert(), std::sqrt(counts), 0.1 );
+    }//BOOST_TEST_CONTEXT
+  }//for( const string change : ... )
+}//BOOST_AUTO_TEST_CASE( PeakEditorRegionPeakAreaAfterChange )
+
+
+// A Gaussian peak that is made a region peak in the Peak Editor, at the same time as its region is changed
+BOOST_AUTO_TEST_CASE( PeakEditorGaussianToRegionPeak )
+{
+  PeakEditorFixture editor;
+  PeakDef gaus = make_peak( 1050.0 );  //1020 to 1080 keV
+  gaus.continuum()->setParameters( 1050.0, vector<double>{ 100.0/3.0, 0.0 }, vector<double>{} );
+  editor.m_model->setPeaks( vector<PeakDef>{ gaus } );
+  editor.open( 1050.0 );
+  editor.choose( Wt::WString::tr("pe-peak-model-data") );
+  editor.set_text( 1080.0, "1059" );
+  editor.apply();
+
+  const double counts = editor.data()->gamma_integral( 1020.0, 1059.0 );
+  BOOST_CHECK_CLOSE( editor.region_peak()->upperX(), 1059.0, 1.0E-6 );
+  BOOST_CHECK_CLOSE( editor.region_peak()->peakArea(), counts - (100.0/3.0)*39.0, 0.1 );
+}//BOOST_AUTO_TEST_CASE( PeakEditorGaussianToRegionPeak )
+
+
+// If a Gaussian peak that shares its region with a region peak is edited, the area of the region peak is calculated again
+BOOST_AUTO_TEST_CASE( PeakEditorSharedRegionPeakArea )
+{
+  PeakEditorFixture editor;
+  const shared_ptr<PeakDef> gaus = make_shared<PeakDef>( make_peak( 1050.0 ) );  //1020 to 1080 keV
+  gaus->continuum()->setParameters( 1050.0, vector<double>{ 100.0/3.0, 0.0 }, vector<double>{} );
+  const shared_ptr<PeakDef> region = make_shared<PeakDef>( 1057.0, 6.0, 1.0 );
+  region->m_type = PeakDef::DataDefined;
+  region->setContinuum( gaus->continuum() );
+  region->setAreaFromData( editor.data() );
+  editor.m_model->setPeaks( vector<shared_ptr<const PeakDef>>{ gaus, region } );
+  editor.open( 1050.0 );
+  editor.set_text( 1080.0, "1062" );
+  editor.apply();
+
+  const deque<shared_ptr<const PeakDef>> peaks = *editor.m_model->peaks();
+  BOOST_REQUIRE_EQUAL( peaks.size(), size_t(2) );
+  BOOST_CHECK( peaks[0]->continuum() == peaks[1]->continuum() );
+  BOOST_CHECK_CLOSE( peaks[0]->peakArea(), 5000.0, 1.0E-6 );
+  BOOST_REQUIRE( peaks[1]->type() == PeakDef::DataDefined );
+  BOOST_CHECK_CLOSE( peaks[1]->upperX(), 1062.0, 1.0E-6 );
+  const double counts = editor.data()->gamma_integral( 1020.0, 1062.0 );
+  BOOST_CHECK_CLOSE( peaks[1]->peakArea(), counts - (100.0/3.0)*42.0, 0.1 );
+}//BOOST_AUTO_TEST_CASE( PeakEditorSharedRegionPeakArea )
+
+
+// Such a Gaussian peak can be fit again in the Peak Editor; the region peak gets the continuum of the fit, and its area for it
+BOOST_AUTO_TEST_CASE( PeakEditorRefitSharedRegionPeak )
+{
+  PeakEditorFixture editor;
+  const shared_ptr<PeakDef> gaus = make_shared<PeakDef>( make_peak( 1050.0 ) );  //1020 to 1080 keV
+  gaus->setPeakArea( 3000.0 );
+  gaus->continuum()->setParameters( 1050.0, vector<double>{ 50.0, 0.0 }, vector<double>{} );
+  const shared_ptr<PeakDef> region = make_shared<PeakDef>( 1057.0, 6.0, 1.0 );
+  region->m_type = PeakDef::DataDefined;
+  region->setContinuum( gaus->continuum() );
+  editor.m_model->setPeaks( vector<shared_ptr<const PeakDef>>{ gaus, region } );
+  editor.open( 1050.0 );
+
+  vector<Wt::WSplitButton *> buttons;
+  find_widgets<Wt::WSplitButton>( editor.m_window->footer(), buttons );
+  BOOST_REQUIRE_EQUAL( buttons.size(), size_t(1) );
+  buttons[0]->actionButton()->clicked().emit( Wt::WMouseEvent() );
+
+  const deque<shared_ptr<const PeakDef>> peaks = *editor.m_model->peaks();
+  BOOST_REQUIRE_EQUAL( peaks.size(), size_t(2) );
+  BOOST_CHECK( peaks[0]->continuum() == peaks[1]->continuum() );
+  BOOST_CHECK( peaks[0]->gausPeak() && !peaks[1]->gausPeak() );
+  BOOST_CHECK_CLOSE( peaks[0]->peakArea(), 5013.0, 1.0 );
+  BOOST_CHECK_CLOSE( peaks[1]->peakArea(), 5013.0, 1.0 );
+}//BOOST_AUTO_TEST_CASE( PeakEditorRefitSharedRegionPeak )
+
+
+// The button that estimates the continuum from the data also changes the area, and not the peak that undo brings back
+BOOST_AUTO_TEST_CASE( PeakEditorEstimateContinuum )
+{
+  PeakEditorFixture editor;
+  editor.open_for_region( 1020.0, 1080.0, 10.0 );
+  const shared_ptr<const PeakDef> before = editor.region_peak();
+  const double counts = editor.data()->gamma_integral( 1020.0, 1080.0 );
+  BOOST_CHECK_CLOSE( before->peakArea(), counts - 600.0, 0.1 );
+
+  vector<Wt::WPushButton *> buttons;
+  find_widgets<Wt::WPushButton>( editor.m_window->contents(), buttons );
+  for( Wt::WPushButton * const button : buttons )
+  {
+    if( button->text() == Wt::WString::tr("pe-btn-cont-to-linear") )
+      button->clicked().emit( Wt::WMouseEvent() );
+  }
+
+  const shared_ptr<const PeakDef> after = editor.region_peak();
+  BOOST_CHECK_CLOSE( after->continuum()->parameters().at(0), 100.0/3.0, 0.5 );
+  BOOST_CHECK_CLOSE( after->peakArea(), counts - 2000.0, 0.5 );
+  BOOST_CHECK_CLOSE( before->continuum()->parameters().at(0), 10.0, 1.0E-6 );
+  BOOST_CHECK_CLOSE( before->peakArea(), counts - 600.0, 0.1 );
+}//BOOST_AUTO_TEST_CASE( PeakEditorEstimateContinuum )
+
+
+// The editor shows the area of a region peak as its amplitude, and not the counts of the region; there is no width to show
+BOOST_AUTO_TEST_CASE( PeakEditorShowsRegionPeakArea )
+{
+  PeakEditorFixture editor;
+  editor.open_for_region( 1020.0, 1080.0 );
+  const double area = editor.region_peak()->peakArea(), counts = editor.data()->gamma_integral( 1020.0, 1080.0 );
+
+  vector<Wt::WLineEdit *> edits;
+  find_widgets<Wt::WLineEdit>( editor.m_window->contents(), edits );
+  size_t num_area = 0, num_counts = 0;
+  for( Wt::WLineEdit * const edit : edits )
+  {
+    double value = 0.0;
+    if( stringstream( edit->text().toUTF8() ) >> value )
+    {
+      num_area += (fabs(value - area) < 0.01);
+      num_counts += (fabs(value - counts) < 150.0);
+    }
+  }//for( Wt::WLineEdit * const edit : edits )
+  BOOST_CHECK_EQUAL( num_area, size_t(1) );
+  BOOST_CHECK_EQUAL( num_counts, size_t(0) );
+}//BOOST_AUTO_TEST_CASE( PeakEditorShowsRegionPeakArea )
+
+
+// Counts below the continuum are subtracted too: noise around the continuum, from 1500 to 1590 keV, is not an area.  The channel
+//  that is added to the region has as many counts as the continuum.
+BOOST_AUTO_TEST_CASE( PeakEditorRegionPeakAreaOfNoise )
+{
+  vector<float> noise;
+  for( size_t i = 0; i < 30; ++i )
+    noise.push_back( (i % 2) ? 120.0f : 80.0f );
+
+  PeakEditorFixture editor;
+  editor.m_interspec->setSpectrum( make_spectrum( 500, noise ), {1}, SpecUtils::SpectrumType::Foreground, {} );
+  editor.open_for_region( 1500.0, 1590.0 );
+  BOOST_CHECK_SMALL( editor.region_peak()->peakArea(), 0.1 );
+  editor.set_text( 1590.0, "1593" );
+  editor.apply();
+
+  BOOST_CHECK_CLOSE( editor.region_peak()->upperX(), 1593.0, 1.0E-6 );
+  BOOST_CHECK_SMALL( editor.region_peak()->peakArea(), 0.1 );
+  const Wt::cpp17::any shown = editor.m_model->data( editor.m_model->index( 0, PeakModel::kAmplitude ), Wt::ItemDataRole::Display );
+  BOOST_CHECK_SMALL( Wt::asNumber( shown ) - editor.region_peak()->peakArea(), 0.1 );  //what the Peak Manager shows
+}//BOOST_AUTO_TEST_CASE( PeakEditorRegionPeakAreaOfNoise )
 
 
 // The peaks table of the energy calibration tab. Fixing the mean of a peak takes away its check box for the calibration.

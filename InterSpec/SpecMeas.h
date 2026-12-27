@@ -369,8 +369,8 @@ public:
   /** Calls `info->save2012N42File( filename, error_callback )` from one of the WServer's threads, and then
    `success_callback` if the write succeeded.
    
-   The user's peaks written are the ones there are when this function is called, which must be by the session `info`
-   is used in, as changing them does not lock `info` (see `PeakModel`).
+   The user's peaks, and conversations with the assistant, written are the ones there are when this function is called,
+   which must be by the session `info` is used in, as changing them does not lock `info` (see `PeakModel`).
 
    Either callback may be null.  They are called from the WServer's thread, so must make sure what they use
    is still alive.
@@ -816,7 +816,18 @@ protected:
   std::map<int,std::vector<RadItemState>> m_radItemStates;
 
 #if( USE_LLM_INTERFACE )
+  /** Makes `m_llmHistoryCopies` the same as `m_llmConversationHistory` is now; only to be called by the session. */
+  void updateLlmHistoryCopies();
+
   SampleNumsToLlmHistoryMap m_llmConversationHistory;
+
+  /** Copies of the conversations in `m_llmConversationHistory`, which are what other threads than the session's write to N42
+   files, as the assistant may be adding to the conversations themselves, without locking anything.
+
+   They are of when the session last set the conversations, or last gave this file to another thread.  Conversations without
+   a copy are as they were read from a file.  The copies are never modified, so can be shared.
+   */
+  SampleNumsToLlmHistoryMap m_llmHistoryCopies;
 #endif
   
   Wt::Signal<> m_aboutToBeDeleted;

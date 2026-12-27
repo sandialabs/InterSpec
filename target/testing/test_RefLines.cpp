@@ -637,6 +637,12 @@ BOOST_AUTO_TEST_CASE( testFissionSourceParsing )
     { "Fission U235 Thermal, 1 d, 5 h of cooling",        "U235", "1 d" },
     { "Fission U235 Thermal, 1 d, 5 h 30 m decay",        "U235", "1 d" },
     { "Fission U235 Thermal, 1 d, 5 h after irradiation", "U235", "1 d" },
+    { "Fission U235 Thermal, 30 d buildup, decay, 2 h",   "U235", "30 d" },
+    { "Fission U235 Thermal, 5 h, decay, 3 d buildup",    "U235", "3 d" },
+    { "Fission U235 Thermal, 5 h decay 3 d irradiation",  "U235", "3 d" },
+    { "Fission U235 Thermal, 5 h, decay, irradiated 3 d", "U235", "3 d" },
+    { "Fission U235 Thermal, decay 5 h irradiated for 3 d", "U235", "3 d" },
+    { "Fission U235 Thermal, 30 d, measured",             "U235", "30 d" },
     
     // It isnt clear what the build-up is, so it is left to the caller, which tells the user
     { "Fission U235 Thermal, 1,5 d",             "U235",  "0 s" },
@@ -657,6 +663,26 @@ BOOST_AUTO_TEST_CASE( testFissionSourceParsing )
     BOOST_CHECK_MESSAGE( fabs(buildup - expected) <= 1.0E-6*expected,
                          "'" << val.text << "' gave a build-up of " << buildup/PhysicalUnits::day << " days" );
   }//for( const auto &val : fission_inputs )
+
+  // A time that is, or may be, after the irradiation is not silently used as (part of) the build-up: either the time that is
+  //  clearly the build-up is used, or none, in which case the caller tells the user
+  const struct { const char *text, *buildup; } unclear_inputs[] = {
+    { "30 d, decay, 2 h", "30 d" }, { "30 d, cooling, 2 h", "30 d" }, { "decay, 2 h, buildup 30 d", "30 d" }, { "decay, 2 h", "0 s" },
+    { "2 h decay build up 30 d", "30 d" }, { "2 h decay 30 d build up", "30 d" },
+    { "1 d, 5 h age", "1 d" }, { "1 d 5 h age", "1 d" }, { "1 d, 5 h old", "1 d" }, { "1 d, 5 h since irradiation", "1 d" }, { "5 h age", "0 s" },
+    { "1 d, age 5 h", "1 d" }, { "aged 5 h", "0 s" }, { "2 h, buildup 30 d", "30 d" }, { "2 h, build up 30 d", "30 d" }, { "count 2 h, buildup 30 d", "30 d" },
+    { "30 d, 2 h measurement", "30 d" }, { "30 d, 2 h count", "30 d" }, { "30 d, 2 h rest", "30 d" }, { "30 d, 2 h elapsed", "30 d" }, { "30 d count 2 h", "30 d" },
+    // These are read already
+    { "30 d build up", "30 d" }, { "build up 30 d, 2 h decay", "30 d" }, { "2 h decay, build up 30 d", "30 d" }, { "2 h decay, 30 d build up", "30 d" }
+  };
+  for( const auto &val : unclear_inputs )
+  {
+    const string text = string("Fission U235 Thermal, ") + val.text;
+    BOOST_REQUIRE_MESSAGE( parse_fission_source_text( text, nuc, type, buildup ), "Failed to parse '" << text << "'" );
+    const double expected = PhysicalUnits::stringToTimeDuration( val.buildup );
+    BOOST_CHECK_MESSAGE( (buildup == 0.0) || (fabs(buildup - expected) <= 1.0E-6*expected),
+                         "'" << text << "' gave a build-up of " << buildup/PhysicalUnits::hour << " hours" );
+  }//for( const auto &val : unclear_inputs )
 
   // Meta-stable states arent supported, so shouldnt be taken as the ground state
   BOOST_CHECK( !parse_fission_source_text( "Fission Am242m Thermal, 1d", nuc, type, buildup ) );
@@ -1429,6 +1455,46 @@ BOOST_AUTO_TEST_CASE( testKineticAlwaysSources )
 }//BOOST_AUTO_TEST_CASE( testKineticAlwaysSources )
 
 
+// Region peaks do not have an amplitude or width; asking for them ended the program, as this is done in another thread
+BOOST_AUTO_TEST_CASE( testKineticLinesWithRegionPeak )
+{
+  SessionFixture session( "" );
+  const shared_ptr<const SpecMeas> foreground = session.m_interspec->measurment( SpecUtils::SpectrumType::Foreground );
+  const shared_ptr<SpecMeas> background = make_shared<SpecMeas>();
+  background->uniqueCopyContents( *foreground );
+  session.m_interspec->setSpectrum( background, { 1 }, SpecUtils::SpectrumType::Background, {} );
+
+  // Far enough above 1022 keV to have escape lines
+  const shared_ptr<PeakDef> region = make_shared<PeakDef>( 2700.0, 2.0, 5000.0 );
+  region->m_type = PeakDef::DataDefined;
+  region->continuum()->setType( PeakContinuum::Linear );
+  region->continuum()->setRange( 2680.0, 2720.0 );
+
+  RefLineDynamic * const kinetic = session.m_interspec->refLineDynamic();
+  BOOST_REQUIRE( kinetic );
+  kinetic->setActive( true );
+  for( const bool in_background : { false, true } )
+  {
+    const shared_ptr<const vector<pair<double,ReferenceLineInfo>>> prev_lines = kinetic->current_lines();
+    const shared_ptr<PeakModel> model = session.m_interspec->peakModel();
+    model->setPeaks( vector<shared_ptr<const PeakDef>>{ region } );
+    model->setPeaks( in_background ? deque<shared_ptr<const PeakDef>>{ region } : deque<shared_ptr<const PeakDef>>{},
+                     SpecUtils::SpectrumType::Background );
+    BOOST_REQUIRE( session.run_posted( [&]() -> bool {
+      kinetic->startPushUpdates();  //only does something if the lines need updating
+      return kinetic->current_lines() && (kinetic->current_lines() != prev_lines);
+    } ) );
+
+    size_t num_escape = 0;
+    for( const pair<double,ReferenceLineInfo> &src : *kinetic->current_lines() )
+    {
+      for( const ReferenceLineInfo::RefLine &line : src.second.m_ref_lines )
+        num_escape += (fabs( line.m_energy - (2700.0 - 510.999) ) < 0.1);
+    }
+    BOOST_CHECK_EQUAL( num_escape, size_t(1) );
+  }//for( const bool in_background : { false, true } )
+}//BOOST_AUTO_TEST_CASE( testKineticLinesWithRegionPeak )
+
 
 BOOST_AUTO_TEST_CASE( testCascade )
 {
@@ -1883,4 +1949,33 @@ BOOST_AUTO_TEST_CASE( testMajorLines )
   }
 }//BOOST_AUTO_TEST_CASE( testMajorLines )
 
-
+// The chart shows the lines while the user has not finished entering the shielding thickness, e.g. "1 c"; a developer check in
+//  #ReferenceLineInfo::toJson used to throw for this, after which nothing in InterSpec could be used until the text was corrected.
+BOOST_AUTO_TEST_CASE( testJsonWithUnfinishedShieldingThickness )
+{
+  SetDataDirs::set_data_dir();
+  
+  for( const string thickness : { "1 c", "1.0 cm", "" } )
+  {
+    RefLineInput input;
+    input.m_input_txt = "Ba133";
+    input.m_showGammas = true;
+    input.m_shielding_name = "Fe (iron)";
+    input.m_shielding_thickness = thickness;
+    
+    shared_ptr<ReferenceLineInfo> ref_lines;
+    BOOST_REQUIRE_NO_THROW( ref_lines = ReferenceLineInfo::generateRefLineInfo(input) );
+    BOOST_REQUIRE( ref_lines );
+    
+    string json;
+    BOOST_REQUIRE_NO_THROW( ref_lines->toJson(json) );
+    
+    nlohmann::json parsed;
+    BOOST_REQUIRE_NO_THROW( parsed = nlohmann::json::parse(json) );
+    BOOST_CHECK( !parsed["lines"].empty() );
+    
+    // The lines are not attenuated by a thickness that can not be read, so the chart should not say that they are
+    BOOST_CHECK_EQUAL( parsed.contains("shielding"), (thickness == "1.0 cm") );
+    BOOST_CHECK_EQUAL( parsed.contains("shieldingThickness"), (thickness == "1.0 cm") );
+  }//for( loop over thicknesses )
+}//BOOST_AUTO_TEST_CASE( testJsonWithUnfinishedShieldingThickness )

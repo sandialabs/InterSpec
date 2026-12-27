@@ -2354,6 +2354,7 @@ static std::string resolveToolNameCaseInsensitive( const std::string &candidateN
 
 
 static size_t find_closing_fence( const std::string &text, const size_t start );
+static bool fence_is_in_string( const std::string &text, const std::string &json, const size_t fence );
 
 
 /** Extract JSON from a markdown code fence if one is present.
@@ -2398,6 +2399,9 @@ static std::string extractFromMarkdown( const std::string &s )
 
     // For the unlabelled fence, require the body to start with { or [
     if( fence == "```" && body[0] != '{' && body[0] != '[' )
+      continue;
+
+    if( fence_is_in_string( s, body, closePos ) )
       continue;
 
     return body;
@@ -2880,6 +2884,27 @@ static size_t find_closing_fence( const std::string &text, const size_t start )
 }//find_closing_fence(...)
 
 
+/** If the ``` at `fence` of `text`, which find_closing_fence(...) gave as the end of a block with `json`, may be part of a string, as
+ the JSON ends within one there, although the text goes on.
+ */
+static bool fence_is_in_string( const std::string &text, const std::string &json, const size_t fence )
+{
+  const char * const space = " \t\r\n";
+  const size_t start = json.find_first_of( "{[" );
+  const size_t next = text.find_first_not_of( space, fence + 3 );
+  if( (start == std::string::npos) || (next == std::string::npos) || !json_extent( json, start ).in_string )
+    return false;
+
+  // If the string is closed further on, then the ``` is within it.
+  if( !json_extent( json + text.substr( fence ), start, "```" ).in_string )
+    return true;
+
+  // Or else a closing quote was left off; then the block ends here if the ``` comes after a bracket, and is the last thing on its line.
+  const char last = json[json.find_last_not_of( space )];
+  return ((last != '}') && (last != ']')) || (text.find( '\n', fence ) > next);
+}//fence_is_in_string(...)
+
+
 /** If `json` stops part way through an object or array, right after a digit of a number - which then may be missing its
  other digits.
  */
@@ -2982,6 +3007,7 @@ struct TextToolCall
   std::string arguments;      // JSON as the model wrote it, so it may need to be repaired
   size_t begin = 0, end = 0;  // Where in the text it is
   bool closed = true;         // False if the text ends before the arguments do
+  bool incomplete = false;    // If the arguments stop part way through a string, although the text goes on
 };//struct TextToolCall
 
 
@@ -3057,6 +3083,7 @@ static std::vector<TextToolCall> find_fenced_tool_calls( const std::string &text
     // If the reply ends within the text of an argument, then a ``` in that text is taken to end the block.
     const size_t json_start = body.find_first_of( "{[" );
     const bool ends_in_string = (json_start != std::string::npos) && json_extent( body, json_start ).in_string;
+    const bool incomplete = fence_is_in_string( text, body, close );
 
     for( const nlohmann::json &item : items )
     {
@@ -3068,6 +3095,7 @@ static std::vector<TextToolCall> find_fenced_tool_calls( const std::string &text
         call.begin = open;
         call.end = end;
         call.closed = !ends_in_string;
+        call.incomplete = incomplete;
         calls.push_back( std::move(call) );
       }
     }//for( const nlohmann::json &item : items )
@@ -3145,6 +3173,22 @@ static std::vector<TextToolCall> find_text_tool_calls( const std::string &text, 
       call.name = "unknown_tool_parse_error";
   };//set_from_tagged(...)
 
+  // Finds the closing `tag` of a call; one that is in a string of the arguments does not end it.
+  const auto find_closing_tag = [&]( const std::string &tag, const size_t start ) -> size_t {
+    const size_t close = text.find( tag, start );
+    if( close == npos )
+      return npos;
+
+    const size_t json = std::find( text.begin() + start, text.begin() + close, '{' ) - text.begin();
+    if( json == close )
+      return close;
+
+    const JsonExtent extent = json_extent( text, json );
+    const bool in_json = extent.closed && (extent.end > close)
+                         && nlohmann::json::accept( text.begin() + json, text.begin() + extent.end );
+    return in_json ? text.find( tag, extent.end ) : close;
+  };//find_closing_tag(...)
+
   std::vector<TextToolCall> calls;
   size_t pos = 0;
   while( pos < text.size() )
@@ -3157,7 +3201,7 @@ static std::vector<TextToolCall> find_text_tool_calls( const std::string &text, 
     {
       // [TOOL_REQUEST] ... [END_TOOL_REQUEST]   or   [TOOL_REQUEST] ... [/TOOL_REQUEST]
       const size_t body = pos + 14;
-      const size_t close = std::min( text.find( "[END_TOOL_REQUEST]", body ), text.find( "[/TOOL_REQUEST]", body ) );
+      const size_t close = std::min( find_closing_tag( "[END_TOOL_REQUEST]", body ), find_closing_tag( "[/TOOL_REQUEST]", body ) );
       if( close != npos )
       {
         found = true;
@@ -3168,7 +3212,7 @@ static std::vector<TextToolCall> find_text_tool_calls( const std::string &text, 
     {
       // <tool_call> ... </tool_call>   or   <tool_call name="tool_name">{"param": "value"}</tool_call>
       const size_t tag_end = text.find( '>', pos );
-      const size_t close = (tag_end == npos) ? npos : text.find( "</tool_call>", tag_end );
+      const size_t close = (tag_end == npos) ? npos : find_closing_tag( "</tool_call>", tag_end );
       if( close != npos )
       {
         std::string attribute = text.substr( pos + 10, tag_end - pos - 10 );
@@ -5184,7 +5228,7 @@ LlmInterface::parseContentForToolCallsAndSendResults( const std::string &content
     call_def["type"] = "function";
     call_def["function"]["name"] = resolveToolNameCaseInsensitive( sanitizeToolName( call.name ), *m_tool_registry );
     call_def["function"]["arguments"] = call.arguments;
-    if( cutOff && !call.closed )
+    if( (cutOff && !call.closed) || call.incomplete )
       call_def["cut_off"] = true;
     tool_calls.push_back( std::move(call_def) );
   }//for( const TextToolCall &call : textCalls )

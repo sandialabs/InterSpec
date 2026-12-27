@@ -887,11 +887,11 @@ Each returned source includes its characteristic energies (keV) that fall inside
         },
         "start_date": {
           "type": "string",
-          "description": "The starting date/time. Used with end_date to determine the decay duration. If end_date is before start_date, back-decay is performed. Examples: '2020-01-15', '2020-01-15T10:30:00'. Either time_duration, or both start_date and end_date must be provided."
+          "description": "The starting date/time. Used with end_date to determine the decay duration. If end_date is before start_date, back-decay is performed. Examples: '2020-01-15', '2020-01-15T10:30:00', '2020-01-15T10:30:00-05:00'. Time zones are only accounted for if both dates have one. Either time_duration, or both start_date and end_date must be provided."
         },
         "end_date": {
           "type": "string",
-          "description": "The ending date/time. Used with start_date to determine the decay duration. Examples: '2025-06-01', '2025-06-01T14:00:00'. Either time_duration, or both start_date and end_date must be provided."
+          "description": "The ending date/time. Used with start_date to determine the decay duration. Examples: '2025-06-01', '2025-06-01T14:00:00', '2025-06-01T14:00:00Z'. Either time_duration, or both start_date and end_date must be provided."
         },
         "initial_age": {
           "type": "string",

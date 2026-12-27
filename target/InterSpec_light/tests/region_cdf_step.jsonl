@@ -1,0 +1,8 @@
+# requires: peakFileIo
+# The steps that follow the peaks' own shape ("CDF") are made by the Gaussian peaks of a region; a region peak has no shape, so
+#  makes none, but does not keep the region from being drawn, or saved
+{"method":"loadFile","params":{"path":"@REPO@/target/InterSpec_light/tests/data/region_peak.spe","name":"region.spe","type":"FOREGROUND"},"expectPeakCount":2}
+{"method":"setContinuumType","params":{"energy":1060,"type":8}}
+{"method":"getState","params":{},"expectPeakCount":2}
+{"method":"exportFile","params":{"format":"SPE","path":"region_cdf_step.spe"}}
+{"method":"loadFile","params":{"path":"region_cdf_step.spe","name":"region_cdf_step.spe","type":"FOREGROUND"},"expectPeakValues":[{"mean":1050,"fwhm":15,"area":4500},{"mean":1060,"fwhm":0,"area":4614}]}

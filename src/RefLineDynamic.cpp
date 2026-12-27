@@ -802,8 +802,8 @@ void RefLineDynamic::startUpdateLines()
         {
           if( (foreground_lt > 0.1) && (background_lt > 0.1) )
           {
-            const double fore_rate = p->amplitude() / foreground_lt;
-            const double back_rate = unique_background_peaks[back_index]->amplitude() / background_lt;
+            const double fore_rate = p->peakArea() / foreground_lt;
+            const double back_rate = unique_background_peaks[back_index]->peakArea() / background_lt;
             overlaps_background = (fore_rate - back_rate) < 0.25*std::max(fore_rate, back_rate);
           }
         }
@@ -1489,7 +1489,7 @@ void RefLineDynamic::startUpdateLines()
         continue;
       
       const double peak_energy = peak->mean();
-      const double peak_amplitude = peak->amplitude();
+      const double peak_amplitude = peak->peakArea();
       
       // Single escape peak at energy - 511 keV
       const double se_energy = peak_energy - 510.9989;
@@ -1725,7 +1725,7 @@ void RefLineDynamic::startUpdateLines()
                 for( const shared_ptr<const PeakDef> &peak : unique_foreground_peaks )
                 {
                   const double peak_energy = peak->mean();
-                  const double fwhm = peak->fwhm();
+                  const double fwhm = peak->gausPeak() ? peak->fwhm() : 0.5*peak->roiWidth();
                   const double tolerance = fwhm > 0 ? fwhm : 5.0;  // Use FWHM or 5 keV default
                   
                   if( fabs(peak_energy - gamma.energy) <= tolerance )

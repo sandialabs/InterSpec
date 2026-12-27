@@ -53,6 +53,7 @@
 #include "SpecUtils/SpecFile.h"
 #include "SpecUtils/EnergyCalibration.h"
 
+#include "InterSpec/ColorTheme.h"
 #include "InterSpec/PeakDef.h"
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/ReferenceLineInfo.h"
@@ -313,6 +314,89 @@ BOOST_AUTO_TEST_CASE( ColorsHaveRgb )
   BOOST_CHECK( svg.find( "yellow" ) == string::npos );
   BOOST_CHECK( svg.find( "hsl(" ) == string::npos );
 }//BOOST_AUTO_TEST_CASE( ColorsHaveRgb )
+
+
+// Colors written in other ways that browsers know are drawn as such, and not black, in the images InterSpec draws itself.
+BOOST_AUTO_TEST_CASE( OtherColorNotations )
+{
+  Wt::WColor background;
+  SpectrumChartImage::setRasterRenderer( [&background]( int, int, const string &, const Wt::WColor &color,
+                                              const function<void( Wt::WPaintDevice & )> & ) -> string {
+    background = color;
+    return "";
+  } );
+
+  for( const string color : { "rgb(255, 255, 0)", "RGB(255,255,0)", "rgb(255 255 0)", "Rgba(255, 255, 0, 1)" } )
+  {
+    SpectrumChartImage::renderImage( 64, 48, "png", paint_spectrum, Wt::WColor( color ) );
+    BOOST_CHECK_MESSAGE( (background.red() == 255) && (background.green() == 255) && (background.blue() == 0)
+                         && (background.alpha() == 255), "'" << color << "' is drawn as (" << background.red() << ","
+                         << background.green() << "," << background.blue() << "), alpha " << background.alpha() );
+  }
+
+  SpectrumChartImage::renderImage( 64, 48, "png", paint_spectrum, Wt::WColor( "transparent" ) );
+  const bool is_black = !background.red() && !background.green() && !background.blue() && (background.alpha() == 255);
+  BOOST_CHECK_MESSAGE( !is_black, "'transparent' is drawn black" );
+
+  SpectrumChartImage::setRasterRenderer( nullptr );
+
+  // The same for the areas of the chart: the painters would draw "transparent" black, and an SVG shows if they are given it
+  const auto theme = make_shared<ColorTheme>();
+  theme->spectrumChartMargins = theme->spectrumChartBackground = Wt::WColor( "transparent" );
+  SpectrumChartImage::SpectrumOptions options;
+  options.foreground = make_spectrum();
+  options.theme = theme;
+  const string svg = SpectrumChartImage::renderImage( 800, 400, "svg", [&options]( Wt::WPaintDevice &device ){
+    BOOST_REQUIRE( SpectrumChartImage::paintSpectrum( device, options ) );
+  } );
+  BOOST_CHECK( svg.find( "transparent" ) == string::npos );
+}//BOOST_AUTO_TEST_CASE( OtherColorNotations )
+
+
+// Lines and text that a theme has as "transparent" are not drawn, as in the browser; they were drawn black
+BOOST_AUTO_TEST_CASE( TransparentLinesAndText )
+{
+  const auto peak = make_shared<PeakDef>( 500.3, 5.0, 2.0E4 );
+  peak->getContinuum()->setType( PeakContinuum::Linear );
+  peak->getContinuum()->setParameters( 480.0, vector<double>{ 100.0, 0.0 }, vector<double>{} );
+  peak->getContinuum()->setRange( 480.0, 520.0 );
+
+  const auto image = [&peak]( const string &format, const string &field, const string &color ) -> string {
+    const string value = "\"" + field + "\":\"" + color + "\"";
+    const auto theme = make_shared<ColorTheme>();
+    ColorTheme::fromJson( "{\"name\":\"x\"," + value + ",\"spectrum\":{" + value + "}}", *theme );
+
+    SpectrumChartImage::SpectrumOptions options;
+    options.foreground = options.background = options.secondary = make_spectrum();
+    options.background_scale = 0.5;
+    options.secondary_scale = 0.25;
+    options.peaks = make_shared<const deque<shared_ptr<const PeakDef>>>( 1, peak );
+    options.energy_range = make_pair( 400.0, 600.0 );
+    options.theme = theme;
+    const string data = SpectrumChartImage::renderImage( 800, 400, format, [&options]( Wt::WPaintDevice &device ){
+      BOOST_REQUIRE( SpectrumChartImage::paintSpectrum( device, options ) );
+    } );
+    // (Wt numbers the clip paths of all SVGs it makes)
+    return (format == "svg") ? regex_replace( data, regex( "clip[0-9]+" ), "clip" ) : data;
+  };//image
+
+  vector<string> formats{ "svg" };
+  SpectrumChartImage::setDefaultRasterRenderer();
+  if( SpectrumChartImage::canRenderRaster() )
+    formats.push_back( "png" );
+
+  for( const string field : { "foregroundColor", "backgroundColor", "secondaryColor", "axisLines", "chartText", "defaultPeakLineColor" } )
+  {
+    for( const string &format : formats )
+    {
+      const string transparent = image( format, field, "transparent" );
+      BOOST_CHECK_MESSAGE( transparent == image( format, field, "rgba(0,0,0,0)" ), field << " is not transparent in a " << format );
+      BOOST_CHECK_MESSAGE( transparent != image( format, field, "#000000" ), field << " is drawn black in a " << format );
+    }
+  }//for( loop over colors of a theme )
+
+  SpectrumChartImage::setRasterRenderer( nullptr );
+}//BOOST_AUTO_TEST_CASE( TransparentLinesAndText )
 
 
 BOOST_AUTO_TEST_CASE( TextWidth )

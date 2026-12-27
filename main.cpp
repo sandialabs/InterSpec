@@ -32,8 +32,11 @@
 #include "InterSpec_config.h"
 
 #include <string>
+#include <vector>
 #include <cstdlib>
 #include <iostream>
+#include <algorithm>
+#include <stdexcept>
 
 #include <boost/program_options.hpp>
 
@@ -110,6 +113,10 @@ int main( int argc, char **argv )
   ( "http-address", po::value<std::string>(&http_address),
    "The network HTTP address to bind the web-server too; '127.0.0.1' is localhost, while '0.0.0.0' will serve the web-app to the external network."
    )
+#else
+  ( "http-address", po::value<std::string>(),
+   "Not used by this build, which always serves the web-app to only this computer, i.e., '127.0.0.1'."
+   )
 #endif
 #if( USE_LLM_INTERFACE )
   ("llm-config-dir", po::value<std::string>(&llm_config_dir),
@@ -156,6 +163,7 @@ int main( int argc, char **argv )
 #endif
   ;
   
+  bool is_batch = false;
   po::variables_map cl_vm;
   try
   {
@@ -169,6 +177,22 @@ int main( int argc, char **argv )
     
     po::store( parsed_opts, cl_vm );
     po::notify( cl_vm );
+    
+#if( USE_BATCH_CLI_TOOLS )
+    is_batch = (batch_peak_fit || batch_act_fit || batch_iso_from_nucs || batch_cascade_factors);
+#endif
+    
+    // The batch modes have options of their own, and check these themselves; for the server, options we dont have, or
+    //  values without an option, are mistakes.
+    std::vector<std::string> unused = po::collect_unrecognized( parsed_opts.options, po::include_positional );
+#ifdef __APPLE__
+    // Xcode can add this, followed by "YES", when it starts a program.
+    const auto xcode_arg = std::find( begin(unused), end(unused), "-NSDocumentRevisionsDebugMode" );
+    if( xcode_arg != end(unused) )
+      unused.erase( xcode_arg, xcode_arg + std::min( std::ptrdiff_t(2), end(unused) - xcode_arg ) );
+#endif
+    if( !is_batch && !cl_vm.count("help") && !unused.empty() )
+      throw std::runtime_error( "unrecognised option or value '" + unused.front() + "'" );
   }catch( std::exception &e )
   {
     std::cerr << "Command line argument error: " << e.what() << std::endl << std::endl;
@@ -176,12 +200,6 @@ int main( int argc, char **argv )
     return 1;
   }//try catch
   
-  
-#if( USE_BATCH_CLI_TOOLS )
-  const bool is_batch = (batch_peak_fit || batch_act_fit || batch_iso_from_nucs || batch_cascade_factors);
-#else
-  const bool is_batch = false;
-#endif
   
   if( cl_vm.count("help") && !is_batch )
   {
@@ -211,6 +229,10 @@ int main( int argc, char **argv )
     std::cerr << "You must specify the HTTP document root directory to use (the 'docroot' option)" << std::endl;
     return -22;
   }
+#else
+  if( cl_vm.count("http-address") && (cl_vm["http-address"].as<std::string>() != "127.0.0.1")
+     && (cl_vm["http-address"].as<std::string>() != "localhost") )
+    std::cerr << "Warning: not using the 'http-address' given, as this build only serves to '127.0.0.1'." << std::endl;
 #endif
   
 #if( USE_LLM_INTERFACE )

@@ -404,6 +404,38 @@ test( 'InterSpec.js: a "fore" that is a part of another word does not win over t
   }
 } );
 
+test( 'InterSpec.js: "cal", "check", and "fore" that are a part of another word do not say what a file is', () => {
+  const uploads = names => dropOnWindow( names ).sent;
+
+  // With the background, the other file is the foreground
+  for( const name of ['Tc99m_medical.n42', 'local_source.n42', 'checkpoint5.n42'] )
+    assert.deepStrictEqual( uploads( [name, 'bkg.n42'] ), ['fore ' + name, 'back bkg.n42'] );
+  for( const word of ['forensics', 'forest', 'before'] )
+    assert.deepStrictEqual( uploads( [word + '_item.n42', word + '_bkg.n42'] ), ['fore ' + word + '_item.n42', 'back ' + word + '_bkg.n42'] );
+
+  // The same for the "unk", "inter" and "back" in these
+  for( const word of ['trunk', 'winter', 'feedback'] )
+    assert.deepStrictEqual( uploads( [word + '.n42', word + '_cal.n42'] ), ['fore ' + word + '.n42', 'second ' + word + '_cal.n42'] );
+
+  // With a foreground, they are used as they always were
+  assert.deepStrictEqual( uploads( ['local_source.n42', 'item.n42'] ), ['fore item.n42', 'second local_source.n42'] );
+  assert.strictEqual( dropOnWindow( ['forest.n42', 'item.n42'] ).messages.length, 1 );
+  assert.strictEqual( dropOnWindow( ['local_1.n42', 'local_2.n42'] ).messages.length, 1 );
+} );
+
+test( 'InterSpec.js: "cal", "check", and "fore" say what a file is, also when joined to other words', () => {
+  const uploads = names => dropOnWindow( names ).sent;
+
+  assert.deepStrictEqual( uploads( ['cal.n42', 'bkg.n42'] ), ['back bkg.n42', 'second cal.n42'] );
+  assert.deepStrictEqual( uploads( ['item.n42', 'bkg.n42', 'cal.n42'] ), ['fore item.n42', 'back bkg.n42', 'second cal.n42'] );
+  for( const name of ['calib.n42', 'Calibration.n42', 'DetCal.n42', 'NaICal.n42', 'cal_Cs137.n42', 'Cs137_cal2.n42', 'checksource.n42', 'Cs137check.n42'] ){
+    assert.deepStrictEqual( uploads( ['item.n42', name] ), ['fore item.n42', 'second ' + name] );
+    assert.deepStrictEqual( uploads( ['fore.n42', 'bkg.n42', name] ), ['fore fore.n42', 'back bkg.n42', 'second ' + name] );
+  }
+  for( const name of ['before_fore.n42', 'forensics_fore.n42', 'DetForeground.n42', 'foregnd.n42'] )
+    assert.deepStrictEqual( uploads( ['bkg.n42', name] ), ['fore ' + name, 'back bkg.n42'] );
+} );
+
 test( 'InterSpec.js: a failed upload is reported, and does not stop the next file', () => {
   const too_large = dropOnWindow( ['fore.n42', 'back.n42'], null, [413] );
   assert.strictEqual( too_large.alerts.length, 1 );
@@ -446,6 +478,38 @@ test( 'BatchGuiWidget.js: paths are only used for dropped files, with their whol
   page.input.listeners.change( { preventDefault(){}, target: { files: [{ name: 'spec.n42' }] } } );
   assert.deepStrictEqual( page.sent, ['batch spec.n42'] );
 } );
+
+
+/* ---- Saving a picture of a chart ---- */
+
+/** Gives the fill of the area inside of the axes in the picture of a chart, when the browser says it has the color `fill`. */
+function savedChartAreaFill( file, chart_type, fill ){
+  const source = read( file );
+  const start = source.indexOf( chart_type + '.prototype.getStaticSvg = function' ), end = source.indexOf( '\n}', start );
+  assert.ok( (start > 0) && (end > start) );
+
+  const element = new Proxy( function(){}, { get: (target, key) => (key === 'innerHTML') ? '' : (key === Symbol.toPrimitive) ? () => '100' : element,
+                                             apply: () => element } );
+  const page = { window: null, console: quiet, document: { querySelector: selector => selector },
+    getComputedStyle: selector => ({ fill: selector.startsWith( '#chartarea' ) ? fill : 'rgb(9, 9, 9)', background: 'rgb(90, 90, 90)' }) };
+  page.window = page;
+  page[chart_type] = function(){};
+  vm.createContext( page );
+  vm.runInContext( source.slice( start, end + 2 ), page );
+
+  const chart = { svg: element, rectG: element, refLineInfo: element, mouseInfo: element, chart: { id: 'x' }, size: {} };
+  const svg = page[chart_type].prototype.getStaticSvg.call( chart );
+  return svg.match( /\.chartarea\{ *fill: *([^;]*);/ )[1].replace( / /g, '' );
+}//savedChartAreaFill
+
+for( const [file, chart_type] of [['external_libs/SpecUtils/d3_resources/SpectrumChartD3.js', 'SpectrumChartD3'],
+                                  ['InterSpec_resources/D3TimeChart.js', 'D3TimeChart']] ){
+  test( chart_type + '.js: the saved picture of a chart has its background color, also if it is black', () => {
+    // Browsers give all colors like this
+    for( const fill of ['rgb(32, 32, 32)', 'rgba(1, 2, 3, 0.5)', 'rgba(0, 0, 0, 0)', 'rgb(0, 0, 0)'] )
+      assert.strictEqual( savedChartAreaFill( file, chart_type, fill ), fill.replace( / /g, '' ) );
+  } );
+}
 
 
 /* ---- DetectorPeakResponseJS.js ---- */

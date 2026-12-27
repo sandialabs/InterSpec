@@ -35,16 +35,21 @@
 #include "InterSpec_config.h"
 
 #include <set>
+#include <atomic>
 #include <chrono>
 #include <memory>
 #include <string>
 #include <thread>
 #include <vector>
 #include <fstream>
+#include <sstream>
+#include <iostream>
 #include <functional>
 #include <filesystem>
 
 #include <Wt/WText.h>
+#include <Wt/WLogger.h>
+#include <Wt/WServer.h>
 #include <Wt/WSpinBox.h>
 #include <Wt/WCheckBox.h>
 #include <Wt/WPushButton.h>
@@ -209,7 +214,29 @@ struct QueryAccess : public SpecFileQueryWidget
   static Wt::WCheckBox *filter_unique_cb( SpecFileQueryWidget &tool ){ return tool.*(&QueryAccess::m_filterUnique); }
   static string status_text( SpecFileQueryWidget &tool ){ return (tool.*(&QueryAccess::m_numberResults))->text().toUTF8(); }
   static shared_ptr<Wt::WAbstractItemModel> results( SpecFileQueryWidget &tool ){ return (tool.*(&QueryAccess::m_resultview))->model(); }
+
+  /** What the session runs once the search is done, or has been canceled. */
+  static void finish( SpecFileQueryWidget &tool, const bool canceled )
+  {
+    (tool.*(&QueryAccess::finishUpdate))( make_shared<vector<vector<string>>>(), "", 1.0, 0, canceled, make_shared<atomic<bool>>(false) );
+  }
 };//struct QueryAccess
+
+
+/** What is stored in the cache of a directory. */
+struct CacheAccess : public SpecFileQueryDbCache
+{
+  /** The sizes of a file for each row there is for it. */
+  static vector<long long> stored_sizes( SpecFileQueryDbCache &cache, const string &path )
+  {
+    Wt::Dbo::Session &session = *(cache.*(&CacheAccess::m_db_session));
+    Wt::Dbo::Transaction trans( session );
+    vector<long long> answer;
+    for( const auto &row : session.find<SpecFileInfoToQuery>().where( "file_path = ?" ).bind( path ).resultList() )
+      answer.push_back( row->file_size );
+    return answer;
+  }
+};//struct CacheAccess
 
 
 /** The JSON the JavaScript makes of a query with a single condition. */
@@ -446,6 +473,63 @@ BOOST_AUTO_TEST_CASE( PersistedCacheEventXml )
     BOOST_CHECK_EQUAL( event_value( *info, "Code" ), "yy" );
   }
 }//BOOST_AUTO_TEST_CASE( PersistedCacheEventXml )
+
+
+// A file that was changed after it was stored has to be read again once, and must not keep other files from being stored.
+BOOST_AUTO_TEST_CASE( FileChangedSinceCached )
+{
+  for( const bool persist : { false, true } )
+  {
+    const TestDir dir;
+    const string changed = dir.m_file, before = SpecUtils::append_path( dir.m_dir, "before.n42" ),
+                 after = SpecUtils::append_path( dir.m_dir, "after.n42" );
+    write_n42( before, { 512 }, 100.0f );
+    write_n42( after, { 512 }, 200.0f );
+
+    auto cache = make_unique<SpecFileQueryDbCache>( true, dir.m_dir, vector<EventXmlFilterInfo>{} );
+    BOOST_REQUIRE( cache->caching_enabled() );
+    if( persist )
+    {
+      BOOST_REQUIRE_NO_THROW( cache->set_persist( true ) );
+    }
+    cache->spec_file_info( before );
+    cache->spec_file_info( changed );
+    const vector<long long> old_size{ static_cast<long long>( SpecUtils::file_size( changed ) ) };
+    BOOST_REQUIRE( CacheAccess::stored_sizes( *cache, changed ) == old_size );
+
+    // The user changes the file, and searches again, perhaps in another session
+    SpecUtils::remove_file( changed );
+    write_n42( changed, { 1024, 2048 }, 60.0f );
+    const vector<long long> new_size{ static_cast<long long>( SpecUtils::file_size( changed ) ) };
+    BOOST_REQUIRE( new_size != old_size );
+    if( persist )
+    {
+      cache.reset();
+      cache = make_unique<SpecFileQueryDbCache>( true, dir.m_dir, vector<EventXmlFilterInfo>{} );
+      BOOST_REQUIRE( cache->is_persistand() );
+    }
+
+    for( int i = 0; i < 2; ++i )
+    {
+      const unique_ptr<SpecFileInfoToQuery> info = cache->spec_file_info( changed );
+      BOOST_REQUIRE( info );
+      BOOST_CHECK_EQUAL( info->individual_spectrum_live_time.count( 60.0f ), 1 );
+      BOOST_CHECK_EQUAL( info->number_of_gamma_channels.size(), 2 );
+    }
+    cache->spec_file_info( after );
+
+    const auto check_stored = [&cache]( const string &path ){
+      vector<long long> sizes;
+      BOOST_CHECK_NO_THROW( sizes = CacheAccess::stored_sizes( *cache, path ) );
+      const vector<long long> expected( 1, static_cast<long long>( SpecUtils::file_size( path ) ) );
+      BOOST_CHECK_MESSAGE( sizes == expected, SpecUtils::filename( path ) << ": " << sizes.size() << " rows, first of size "
+                           << (sizes.empty() ? -1 : sizes.front()) << " instead of one of size " << expected.front() );
+    };
+    check_stored( changed );
+    check_stored( before );
+    check_stored( after );
+  }//for( const bool persist : { false, true } )
+}//BOOST_AUTO_TEST_CASE( FileChangedSinceCached )
 
 
 // The JavaScript that makes the query gives the names of the fields, which must be the ones the C++ knows.
@@ -1068,3 +1152,28 @@ BOOST_AUTO_TEST_CASE( CancelSearch )
   std::error_code ec;
   filesystem::remove_all( dir, ec );
 }//BOOST_AUTO_TEST_CASE( CancelSearch )
+
+
+/** When the files that are still being tested are done after a search was canceled, the browser has to be told, without the
+ user doing something else first. */
+BOOST_AUTO_TEST_CASE( CanceledSearchIsShown )
+{
+  ToolSession session;
+  SpecFileQueryWidget * const tool = session.open_tool();
+
+  // Wt gives a warning when an update for the browser is asked for while these are not enabled, which is what is looked for
+  while( session.m_app->updatesEnabled() )
+    session.m_app->enableUpdates( false );
+  const auto asks_for_update = [&]( const bool canceled ) -> bool {
+    stringstream log;
+    Wt::WServer::instance()->logger().setStream( log );
+    QueryAccess::finish( *tool, canceled );
+    Wt::WServer::instance()->logger().setStream( cerr );
+    return SpecUtils::contains( log.str(), "triggerUpdate()" );
+  };
+
+  BOOST_CHECK( asks_for_update( false ) );
+  BOOST_CHECK( asks_for_update( true ) );
+  BOOST_CHECK( !QueryAccess::searching( *tool ) );
+  BOOST_CHECK_EQUAL( QueryAccess::status_text( *tool ), "Search Canceled" );
+}//BOOST_AUTO_TEST_CASE( CanceledSearchIsShown )

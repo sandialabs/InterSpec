@@ -564,17 +564,22 @@ void ColorThemeWindow::removeThemeCallback()
   auto doDelete = [this,dbIndex,item,conf](){
     if( dbIndex >= 0 )
     {
+      Dbo::ptr<ColorThemeInfo> dbentry;
       try
       {
         std::shared_ptr<DataBaseUtils::DbSession> sql = m_interspec->sql();
         
         DataBaseUtils::DbTransaction transaction( *sql );
-        Dbo::ptr<ColorThemeInfo> dbentry = m_interspec->user()->colorThemes().find().where( "id = ?" ).bind( dbIndex );
+        dbentry = m_interspec->user()->colorThemes().find().where( "id = ?" ).bind( dbIndex );
         dbentry.remove();
         transaction.commit();
       }catch( Wt::Dbo::Exception & )
       {
+        // The theme is still there, so keep it in the list
+        DataBaseUtils::forgetChanges( dbentry );
         m_interspec->logMessage( "Error removing theme from database.", 2 ); //2 = WarningWidget::WarningMsgLevel::WarningMsgMedium
+        conf->hide();
+        return;
       }
     }//if( in DB )
     
@@ -924,13 +929,15 @@ unique_ptr<ColorTheme> ColorThemeWindow::saveThemeToDb( const ColorTheme *theme 
     }
   } else
   {
+    Wt::Dbo::ptr<ColorThemeInfo> dbtheme;
+    
     try
     {
       DataBaseUtils::DbTransaction transaction( *sql );
       
       const Wt::Dbo::collection< Wt::Dbo::ptr<ColorThemeInfo> > &userthemes = user->colorThemes();
       
-      Wt::Dbo::ptr<ColorThemeInfo> dbtheme = userthemes.find().where( "id = ?" ).bind( theme->dbIndex );
+      dbtheme = userthemes.find().where( "id = ?" ).bind( theme->dbIndex );
       
       if( !dbtheme )
         throw std::runtime_error( "Could not find wanted color theme in database." );
@@ -953,6 +960,9 @@ unique_ptr<ColorTheme> ColorThemeWindow::saveThemeToDb( const ColorTheme *theme 
       errormsg = "Error serializing existing color theme: " + string( e.what() );
       newTheme.reset();
     }
+    
+    if( !errormsg.empty() )
+      DataBaseUtils::forgetChanges( dbtheme );  //or the changes would be stored with whatever is stored next
   }//if( in not in database ) / else ( already in DB )
   
   if( errormsg.empty() )

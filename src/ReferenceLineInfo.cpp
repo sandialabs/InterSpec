@@ -1057,6 +1057,7 @@ bool parse_fission_source_text( const std::string &text, const SandiaDecay::Nucl
   const string buildup_mark = "|", other_mark = "||";
   SpecUtils::ireplace_all( input_txt, "buildup", " | " );
   SpecUtils::ireplace_all( input_txt, "build-up", " | " );
+  SpecUtils::ireplace_all( input_txt, "build up", " | " );
   SpecUtils::ireplace_all( input_txt, "  ", " " );
   SpecUtils::trim( input_txt );
 
@@ -1177,22 +1178,27 @@ bool parse_fission_source_text( const std::string &text, const SandiaDecay::Nucl
     } );
   };
   const auto is_decay_word = [&]( const string &field ) -> bool {
-    return starts_with_any( field, {"decay", "cool", "wait", "delay"} );
+    return starts_with_any( field, {"decay", "cool", "wait", "delay", "age"} );
   };
 
   // Returns the index of the time that comes after, and belongs to, a word like "decay" (e.g., "decay 5 h", or "cooled for
   //  5 h"), or `fields.size()` if there isnt one, in which case the word belongs to the time before it (e.g., "5 h decay").
+  //  The time may be after a comma only if the word is too (e.g., "decay, 5 h").
   const auto time_after_word = [&]( const size_t word ) -> size_t {
     if( has_digit(fields[word]) ) //e.g., "decay=5h"
       return word;
 
-    for( size_t i = word + 1; (i < fields.size()) && !after_comma[i]; ++i )
+    for( size_t i = word + 1; i < fields.size(); ++i )
     {
+      if( after_comma[i] && (!after_comma[word] || !starts_number(fields[i])) )
+        break;
+
       if( has_digit(fields[i]) )
       {
         // The second time of "5 d decay 3 d buildup" is the buildup, but the first one of "decay 5 h buildup 1 d" isnt
         const size_t next = end_of_time( i );
-        const bool is_buildup = ((next < fields.size()) && (fields[next] == buildup_mark) && !after_comma[next]
+        const bool is_buildup = ((next < fields.size()) && !after_comma[next]
+                  && ((fields[next] == buildup_mark) || SpecUtils::iequals_ascii(fields[next], "irradiation"))
                   && (((next + 1) >= fields.size()) || after_comma[next+1] || !starts_number(fields[next+1])));
         return is_buildup ? fields.size() : i;
       }//if( has_digit(fields[i]) )
@@ -1203,12 +1209,13 @@ bool parse_fission_source_text( const std::string &text, const SandiaDecay::Nucl
       // e.g., "5 h cooling after 1 d"
       if( !after_comma[word] && starts_with_any(fields[i], {"after", "and", "then", "with", "follow", "irradiat"}) )
         break;
-    }//for( loop over rest of the fields, up to the next comma )
+    }//for( loop over rest of the fields, up to a comma )
 
     return fields.size();
   };//time_after_word
 
   // The time after the irradiation isnt part of the buildup (e.g., "1 d, 5 h decay", or "1 d, decay 5 h"), so take it out
+  bool unclear_decay = false; //If it isnt clear which time is the one after the irradiation, e.g., "30 d, decay, 2 h"
   for( size_t i = 0; (type != FissionType::Spontaneous) && (i < fields.size()); ++i )
   {
     size_t first = i, last = i; //`last` is one past the last field to take out
@@ -1218,6 +1225,7 @@ bool parse_fission_source_text( const std::string &text, const SandiaDecay::Nucl
       const size_t time_end = end_of_time( time_start );
       if( time_end > time_start )
         last = time_end;
+      unclear_decay |= ((last > first) && (time_start > i) && after_comma[time_start] && (i > 0) && has_letter(fields[i-1]));
     }else if( starts_number(fields[i]) )
     {
       const size_t time_end = end_of_time( i );
@@ -1226,9 +1234,15 @@ bool parse_fission_source_text( const std::string &text, const SandiaDecay::Nucl
 
       bool is_decay = false;
       if( time_end < fields.size() )
-        is_decay = is_decay_word(fields[time_end])
-                    ? (time_after_word(time_end) == fields.size())
-                    : (!after_comma[time_end] && starts_with_any(fields[time_end], {"after", "later", "post", "ago"}));
+      {
+        const string &word = fields[time_end];
+        const bool same_clause = !after_comma[time_end];
+        if( is_decay_word(word)
+           || (same_clause && starts_with_any(word, {"old", "since", "elapse", "rest", "measure", "count"})) )
+          is_decay = (time_after_word(time_end) == fields.size());
+        else
+          is_decay = (same_clause && starts_with_any(word, {"after", "later", "post", "ago"}));
+      }//if( time_end < fields.size() )
 
       if( (i > 0) && (fields[i-1] == buildup_mark) && !after_comma[i] )
       {
@@ -1275,7 +1289,13 @@ bool parse_fission_source_text( const std::string &text, const SandiaDecay::Nucl
     if( !starts_number(field) )
     {
       if( (buildup > 0.0) && !has_letter(field) ) //one of the marks
+      {
+        // It isnt clear what the first time of "2 h, buildup 30 d" is
+        if( (field == buildup_mark) && after_comma[i] && ((i + 1) < fields.size())
+           && !after_comma[i+1] && starts_number(fields[i+1]) )
+          buildup = 0.0;
         break;
+      }
       other_word |= ((buildup > 0.0) && !starts_with_any(field, {"and", "plus"}));
       continue;
     }
@@ -1320,7 +1340,7 @@ bool parse_fission_source_text( const std::string &text, const SandiaDecay::Nucl
 
   nuc_out = nuc;
   type_out = type;
-  buildup_out = buildup;
+  buildup_out = unclear_decay ? 0.0 : buildup;
   return true;
 }//bool parse_fission_source_text(...)
 
@@ -2978,12 +2998,22 @@ void ReferenceLineInfo::toJson( string &json ) const
   {
     assert( m_input.m_shielding_an.empty() );
     assert( m_input.m_shielding_ad.empty() );
-#ifndef NDEBUG
-    PhysicalUnits::stringToDistance(m_input.m_shielding_thickness);
-#endif
 
-    jsons << "\"shielding\":" << jsQuote( m_input.m_shielding_name ) << ",";
-    jsons << "\"shieldingThickness\":" << jsQuote( m_input.m_shielding_thickness ) << ",";
+    // The user may not have finished entering the thickness, e.g. "1 c"; the lines are then not attenuated
+    bool valid_thickness = false;
+    try
+    {
+      PhysicalUnits::stringToDistance( m_input.m_shielding_thickness );
+      valid_thickness = true;
+    }catch( std::exception & )
+    {
+    }
+
+    if( valid_thickness )
+    {
+      jsons << "\"shielding\":" << jsQuote( m_input.m_shielding_name ) << ",";
+      jsons << "\"shieldingThickness\":" << jsQuote( m_input.m_shielding_thickness ) << ",";
+    }//if( valid_thickness )
   }else if( !m_input.m_shielding_an.empty() && !m_input.m_shielding_ad.empty() )
   {
     assert( m_input.m_shielding_name.empty() );

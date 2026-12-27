@@ -3288,6 +3288,63 @@ BOOST_AUTO_TEST_CASE( test_xml_numbers_are_exact )
 }//test_xml_numbers_are_exact
 
 
+/** Same, for the energy range, the setback, and the distance of an absolute efficiency, which have the precision of a double. */
+BOOST_AUTO_TEST_CASE( test_xml_doubles_are_exact )
+{
+  using GeomType = DetectorPeakResponse::EffGeometryType;
+
+  vector<DetectorPeakResponse> drfs;
+
+  // The energy range is the one of the points
+  vector<DetectorPeakResponse::EnergyEffPoint> points( 3 );
+  points[0].energy = 59.541f;
+  points[0].efficiency = 0.3f;
+  points[1].energy = 661.657f;
+  points[1].efficiency = 0.15f;
+  points[2].energy = 1332.49f;
+  points[2].efficiency = 0.08f;
+  drfs.emplace_back( "Points", "" );
+  drfs.back().setEfficiencyPoints( points, 76.2f, 0.0, GeomType::FarFieldIntrinsic );
+
+  drfs.emplace_back( "Setback", "" );
+  drfs.back().fromExpOfLogPowerSeries( { -1.6789f, -0.65432f, -0.098765f }, {}, 0.0, 76.2f, static_cast<float>(PhysicalUnits::MeV),
+                                       50.0f, 3000.0f, GeomType::FarFieldIntrinsic );
+  drfs.back().setDetectorSetback( 1.44*PhysicalUnits::cm );
+
+  drfs.emplace_back( "Distance", "" );
+  drfs.back().fromExpOfLogPowerSeries( { -1.6789f, -0.65432f, -0.098765f }, {}, 33.33*PhysicalUnits::cm, 76.2f,
+                                       static_cast<float>(PhysicalUnits::MeV), 50.0f, 3000.0f, GeomType::FarFieldAbsolute );
+
+  // As a table of detectors gives it: the distance in cm is first rounded to a float
+  string line = "Row,50%,,-9.2,-0.66,-0.096,0.0009,0,0,0,0,0,0,0,33.33,3.81,0,,,,,1.44,,59.541,1332.49";
+  const shared_ptr<DetectorPeakResponse> row = DetectorPeakResponse::parseSingleCsvLineRelEffDrf( line );
+  BOOST_REQUIRE( row );
+  BOOST_CHECK_CLOSE( row->detectorSetback(), 1.44*PhysicalUnits::cm, 1.0E-4 );
+  BOOST_CHECK_CLOSE( row->upperEnergy(), 1332.49, 1.0E-4 );
+  drfs.push_back( *row );
+
+  for( DetectorPeakResponse &drf : drfs )
+  {
+    BOOST_TEST_CONTEXT( drf.name() )
+    {
+      rapidxml::xml_document<char> doc;
+      drf.toXml( &doc, &doc );
+      DetectorPeakResponse from_xml;
+      BOOST_REQUIRE_NO_THROW( from_xml.fromXml( doc.first_node( "DetectorPeakResponse" ) ) );
+      BOOST_CHECK_EQUAL( from_xml.hashValue(), drf.hashValue() );  //this is saved
+      BOOST_CHECK_EQUAL( from_xml.lowerEnergy(), drf.lowerEnergy() );
+      BOOST_CHECK_EQUAL( from_xml.upperEnergy(), drf.upperEnergy() );
+      BOOST_CHECK_EQUAL( from_xml.detectorSetback(), drf.detectorSetback() );
+      BOOST_CHECK_EQUAL( from_xml.absoluteEfficiencyDistance(), drf.absoluteEfficiencyDistance() );
+
+      from_xml.setName( "Renamed" );
+      drf.setName( "Renamed" );
+      BOOST_CHECK_EQUAL( from_xml.hashValue(), drf.hashValue() );
+    }//BOOST_TEST_CONTEXT
+  }//for( DetectorPeakResponse &drf : drfs )
+}//test_xml_doubles_are_exact
+
+
 /** The energies of the points may be in MeV, but the range of the chart is always in keV. */
 BOOST_AUTO_TEST_CASE( test_json_for_chart )
 {

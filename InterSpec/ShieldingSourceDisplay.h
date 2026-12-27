@@ -784,13 +784,17 @@ public:
   
   //finishSaveModelToDatabase(...): Wont throw exception, and instead returns
   //  the success status.
-  //  Will set m_modelInDb to the result; if saving fails m_modelInDb will be
-  //  set to NULL.
+  //  Will set m_modelInDb to the result.  If saving fails, m_modelInDb still
+  //  is the entry that was stored before, unchanged, so trying again does not
+  //  add another one; it is NULL if there was none, or it is gone.
   bool finishSaveModelToDatabase( const Wt::WString &name,
                                   const Wt::WString &desc );
   void finishGuiSaveModelToDatabase( Wt::WLineEdit *name_edit,
                                   Wt::WLineEdit *desc_edit );
   void saveCloneModelToDatabase();
+  
+  /** Sets #m_modelInDb, the database entry that saving the setup changes; if NULL, saving stores a new entry. */
+  void setModelInDb( const Wt::Dbo::ptr<ShieldingSourceModel> &entry );
   
   //saveModelIfAlreadyInDatabase(...): wont throw, but may silently fail
   void saveModelIfAlreadyInDatabase();

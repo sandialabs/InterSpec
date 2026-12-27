@@ -523,8 +523,8 @@ public:
   
   /** Parses one line of the format described for #parseMultipleRelEffDrfCsv.
 
-   Returns nullptr if the line is not a valid DRF.  If it looks like one, but has invalid values, and `notes` is not
-   null, a message for the user is appended to it.
+   Returns nullptr if the line is not a valid DRF.  If it looks like one, but has invalid values, or ends too early, and
+   `notes` is not null, a message for the user is appended to it.
    */
   static std::shared_ptr<DetectorPeakResponse> parseSingleCsvLineRelEffDrf( std::string &line,
                                                             std::vector<std::string> *notes = nullptr );
@@ -565,11 +565,13 @@ public:
    @param drfs The DRFs parsed from the file.  If empty after return, not DRFs could be parsed.
    @param notes If not null, a message for the user is appended for each DRF that was left out because of invalid values, or
           whose URL has a geometry that can not be used.
+   @param num_left_out If not null, set to how many DRFs were left out, each of which has a message in `notes`.
    */
   static void parseMultipleRelEffDrfCsv( std::istream &input,
                                         std::vector<std::string> &credits,
                                         std::vector<std::shared_ptr<DetectorPeakResponse>> &drfs,
-                                        std::vector<std::string> *notes = nullptr );
+                                        std::vector<std::string> *notes = nullptr,
+                                        size_t *num_left_out = nullptr );
   
   /** Parses detector efficiency function originating from GammaQuant.
    These detector efficiency functions are defined in a column format.
@@ -1778,6 +1780,14 @@ public:
    that has something else in it, the ones before that. */
   static std::vector<float> floatsFromDbText( const std::string &text );
 
+  /** The same numbers, for ones that are used as doubles: the double that #doubleToDbText wrote, or if there are only digits
+   for a float, as in rows of released versions, that float. */
+  static std::vector<double> doublesFromDbText( const std::string &text );
+
+  /** The text for a number that is used as a double, but which other versions of InterSpec read as a float; it has more digits
+   than a float needs only if the number is not a float. */
+  static std::string doubleToDbText( const double value );
+
   /** Builds #m_efficiency (representation only; preserves any current rich
    uncertainty) from the marshalled database fields; tolerant of a bad
    formula (yields an invalid efficiency, matching legacy behavior).
@@ -2058,9 +2068,10 @@ protected:
   
 public:
   
+  /** `vDouble` are written after `vFloat`, see #doubleToDbText. */
   template<class Action>
   void saveFloatVectorToDB( std::vector<float> &vFloat,
-                            const std::string &dbname, Action &a )
+                            const std::string &dbname, Action &a, const std::vector<double> &vDouble = {} )
   {
     try
     {
@@ -2070,6 +2081,8 @@ public:
       ssv.precision( std::numeric_limits<float>::max_digits10 );
       for( size_t i = 0; i < vFloat.size(); ++i )
         ssv << (i?" ":"") << vFloat[i];
+      for( size_t i = 0; i < vDouble.size(); ++i )
+        ssv << ((i || !vFloat.empty()) ? " " : "") << doubleToDbText( vDouble[i] );
       std::string result = ssv.str();
       Wt::Dbo::field( a, result, dbname );
     }catch( std::exception & )
@@ -2079,9 +2092,10 @@ public:
     } //catch
   }//saveFloatVectorToDB(...)
   
+  /** If `vDouble` is not null, it is set to all the numbers too, see #doublesFromDbText. */
   template<class Action>
   void loadDBToFloatVector( std::vector<float> &vFloat,
-                            const std::string &dbname, Action &a )
+                            const std::string &dbname, Action &a, std::vector<double> *vDouble = nullptr )
   {
     vFloat.clear();
     
@@ -2089,6 +2103,8 @@ public:
     Wt::Dbo::field( a, result, dbname );
     
     vFloat = floatsFromDbText( result );
+    if( vDouble )
+      *vDouble = doublesFromDbText( result );
   } //loadDBToFloatVector(std::vector<float> vFloat, std::string dbname, Action a)
   
   template<class Action>
@@ -2290,16 +2306,17 @@ public:
     // Load order: pop setback (if flag set), then pop abs_dist (if FarFieldAbsolute)
     if( a.getsValue() )
     {
-      std::vector<float> uncerts_to_save = expOfLogCoeffUncerts;
+      std::vector<double> distances;
       if( m_geomType == EffGeometryType::FarFieldAbsolute )
-        uncerts_to_save.push_back( static_cast<float>(m_absoluteEfficiencyDistance) );
+        distances.push_back( m_absoluteEfficiencyDistance );
       if( m_detectorSetback > 0.0 )
-        uncerts_to_save.push_back( static_cast<float>(m_detectorSetback) );
-      saveFloatVectorToDB(uncerts_to_save, "m_expOfLogPowerSeriesUncerts", a);
+        distances.push_back( m_detectorSetback );
+      saveFloatVectorToDB(expOfLogCoeffUncerts, "m_expOfLogPowerSeriesUncerts", a, distances);
     }
     if( a.setsValue() || a.isSchema() )
     {
-      loadDBToFloatVector(expOfLogCoeffUncerts, "m_expOfLogPowerSeriesUncerts", a);
+      std::vector<double> distances;  //the last one or two of them are
+      loadDBToFloatVector(expOfLogCoeffUncerts, "m_expOfLogPowerSeriesUncerts", a, &distances);
 
       if( !a.isSchema() )
       {
@@ -2309,7 +2326,8 @@ public:
 
         if( has_packed_setback && !expOfLogCoeffUncerts.empty() )
         {
-          m_detectorSetback = static_cast<double>(expOfLogCoeffUncerts.back());
+          m_detectorSetback = distances.back();
+          distances.pop_back();
           expOfLogCoeffUncerts.pop_back();
         }else
         {
@@ -2322,7 +2340,7 @@ public:
           assert( !expOfLogCoeffUncerts.empty() );
           if( expOfLogCoeffUncerts.empty() )
             throw std::runtime_error( "DetectorPeakResponse: FarFieldAbsolute must have m_expOfLogPowerSeriesUncerts" );
-          m_absoluteEfficiencyDistance = static_cast<double>(expOfLogCoeffUncerts.back());
+          m_absoluteEfficiencyDistance = distances.back();
           expOfLogCoeffUncerts.pop_back();
         }
       }//if( !a.isSchema() )

@@ -1165,36 +1165,15 @@ void PeakEdit::refreshPeakInfo()
           break;
           
           case PeakDef::DataDefined:
-          {
-            std::shared_ptr<const Measurement> data = m_viewer->displayedHistogram(SpecUtils::SpectrumType::Foreground);
+            row->setHidden( t == PeakEdit::Sigma );  //a region peak does not have a width
             row->elementAt(1)->disable();
             row->elementAt(2)->disable();
-            
-            if( data )
+            if( t == PeakEdit::GaussAmplitude )
             {
-              assert( m_currentPeak.continuum()->energyRangeDefined() );
-              if( m_currentPeak.continuum()->energyRangeDefined() )
-              {
-                const size_t lower_channel = data->find_gamma_channel( m_currentPeak.lowerX() );
-                const size_t upper_channel = data->find_gamma_channel( m_currentPeak.upperX() - 0.00001 );
-                const double dataArea = data->gamma_channels_sum( lower_channel, upper_channel );
-                
-                val = data->gamma_channels_sum( lower_channel, upper_channel );
-                
-                // \TODO: The next line I think would be equivalent (or maybe more correct) than
-                //        previous line, but I think edge-cases need checking
-                //val = data->gamma_integral( m_currentPeak.lowerX(), m_currentPeak.upperX() );
-              }else
-              {
-                assert( 0 );
-                val = -1;
-              }
-            }else
-            {
-              val = 0.0;
-            }//if( data ) / else
-            break;
-          }//case PeakDef::DataDefined:
+              val = m_currentPeak.peakArea();
+              uncert = m_currentPeak.peakAreaUncert();
+            }//if( t == PeakEdit::GaussAmplitude )
+          break;
         }//switch( m_currentPeak.m_type )
       break;
         
@@ -2456,10 +2435,26 @@ void PeakEdit::estimateLinearContinuumFromData()
                                     meas, num_side_bins, num_side_bins,
                                     coefficients[1], coefficients[0] );
     
-    m_currentPeak.continuum()->setType( PeakContinuum::Linear );
-    m_currentPeak.continuum()->setParameters( ref_energy, coefficients, nullptr );
+    // As in `apply()`, all peaks of the ROI get a new continuum, as undo needs the old one
+    const shared_ptr<PeakContinuum> continuum = make_shared<PeakContinuum>( *m_currentPeak.continuum() );
+    continuum->setType( PeakContinuum::Linear );
+    continuum->setParameters( ref_energy, coefficients, nullptr );
+    
+    const vector<PeakModel::PeakShrdPtr> old_peaks = m_peakModel->peaksSharingRoi( m_peakModel->peak( m_peakIndex ) );
+    vector<PeakDef> new_peaks;
+    for( const PeakModel::PeakShrdPtr &p : old_peaks )
+    {
+      new_peaks.push_back( *p );
+      new_peaks.back().setContinuum( continuum );
+      new_peaks.back().setAreaFromData( meas );  //only for a region peak
+    }
+    
+    m_blockInfoRefresh = true;
+    m_peakModel->updatePeaks( old_peaks, new_peaks );
+    m_blockInfoRefresh = false;
   }catch( std::exception &e )
   {
+    m_blockInfoRefresh = false;
     passMessage( WString::tr("pe-failed-est-lin-cont").arg(e.what()), WarningWidget::WarningMsgHigh );
   }//try /catch
   
@@ -2687,9 +2682,18 @@ void PeakEdit::refit( const PeakEdit::RefitOption type )
     const PeakFitUtils::CoarseResolutionType det_type
       = PeakFitUtils::effective_det_type( fitPrefs, data, fg_meas );  //classifies if prefs say Unknown
 
-    const PeakShrdVec outp = refitPeaksThatShareROI( data, detector, inpkptrs, det_type, fit_options );
-    for( size_t i = 0; i < outp.size(); ++i )
-      outputPeak.push_back( *outp[i] );
+    const bool has_region_peak = std::any_of( begin(inputPeak), end(inputPeak), []( const PeakDef &p ){ return !p.gausPeak(); } );
+    if( has_region_peak )
+    {
+      // `refitPeaksThatShareROI(...)` can not fit a ROI that has a region peak; this fits the other peaks of the ROI
+      outputPeak = fitPeaksInRange( lowE, upE, ncausalitysigma, stat_threshold,
+                                    hypothesis_threshold, inputPeak, data, fit_options, det_type );
+    }else
+    {
+      const PeakShrdVec outp = refitPeaksThatShareROI( data, detector, inpkptrs, det_type, fit_options );
+      for( size_t i = 0; i < outp.size(); ++i )
+        outputPeak.push_back( *outp[i] );
+    }//if( has_region_peak ) / else
   }else
   {
     assert( type == RefitOption::Normal ); //
@@ -2754,38 +2758,6 @@ void PeakEdit::refit( const PeakEdit::RefitOption type )
   if( undo_manager )
     undo_manager->addUndoRedoStep( undo, redo, "Peak refit." );
 }//void refit()
-
-
-void PeakEdit::setAmplitudeForDataDefinedPeak()
-{
-  std::shared_ptr<const Measurement> data = m_viewer->displayedHistogram(SpecUtils::SpectrumType::Foreground);
-  std::shared_ptr<PeakContinuum> continuum = m_currentPeak.continuum();
-  if( !data || !continuum )
-    return;
-  
-  const float roilower = static_cast<float>( continuum->lowerEnergy() );
-  const float roiupper = static_cast<float>( continuum->upperEnergy() );
-  const size_t lower_channel = data->find_gamma_channel( roilower );
-  const size_t upper_channel = data->find_gamma_channel( roiupper );
-  
-  // CDF step types require peaks to evaluate, but data-defined peaks dont have Gaussian params
-  //  to define the CDF, so this combination shouldnt occur.
-  assert( !PeakContinuum::is_peak_cdf_step_continuum( continuum->type() ) );
-
-  double peaksum = 0.0, datasum = 0.0;
-  for( size_t channel = lower_channel; channel <= upper_channel; ++channel )
-  {
-    const float lowere = max( data->gamma_channel_lower(channel), roilower );
-    const float uppere = min( data->gamma_channel_upper(channel), roiupper );
-    const double dataarea = gamma_integral( data, lowere, uppere );
-    const double contarea = continuum->offset_integral( lowere, uppere, data, nullptr, 0 );
-    datasum += max( 0.0, dataarea);
-    peaksum += max( 0.0, (dataarea-contarea));
-  }//for( int bin = lowerbin; bin <= upperbin; ++bin )
-  
-  m_currentPeak.set_coefficient( peaksum, PeakDef::GaussAmplitude );
-  m_currentPeak.set_uncertainty( sqrt(datasum), PeakDef::GaussAmplitude );
-}//void setAmplitudeForDataDefinedPeak()
 
 
 void PeakEdit::apply()
@@ -3010,8 +2982,6 @@ void PeakEdit::apply()
           case PeakEdit::OffsetPolynomial3:
           case PeakEdit::OffsetPolynomial4:
             continuum->setPolynomialCoef( t-OffsetPolynomial0, val );
-            if( m_currentPeak.type()==PeakDef::DataDefined )
-              setAmplitudeForDataDefinedPeak();
             quantity_changed = true;
             break;
             
@@ -3027,10 +2997,6 @@ void PeakEdit::apply()
               throw runtime_error( "Error converting " + endtxt + " to float" );
             
             continuum->setRange( start, end );
-            
-            if( m_currentPeak.type() == PeakDef::DataDefined )
-              setAmplitudeForDataDefinedPeak();
-
             quantity_changed = true;
             break;
           }//case RangeStartEnergy/RangeEndEnergy
@@ -3150,16 +3116,14 @@ void PeakEdit::apply()
         case PeakDef::DataDefined:
         {
           if( !continuum->energyRangeDefined() )
-          {
-            std::shared_ptr<const Measurement> data = m_viewer->displayedHistogram(SpecUtils::SpectrumType::Foreground);
             continuum->setRange( m_currentPeak.lowerX(), m_currentPeak.upperX() );
-          }//if( !m_currentPeak.xRangeDefined() )
           
-          const double middle = 0.5*(m_currentPeak.lowerX() + m_currentPeak.upperX() );
+          const double middle = 0.5*(continuum->lowerEnergy() + continuum->upperEnergy());
           m_currentPeak.set_coefficient( middle, PeakDef::Mean );
           m_currentPeak.set_uncertainty( 0.0, PeakDef::Mean );
           
-          setAmplitudeForDataDefinedPeak();
+          // If the continuum changed too, this is done again below, with the new continuum
+          m_currentPeak.setAreaFromData( m_viewer->displayedHistogram(SpecUtils::SpectrumType::Foreground) );
           
           break;
         }//case PeakDef::DataDefined:
@@ -3308,6 +3272,7 @@ void PeakEdit::apply()
 
     if( !(orig_continuum == *continuum) )
     {
+      const std::shared_ptr<const Measurement> data = m_viewer->displayedHistogram(SpecUtils::SpectrumType::Foreground);
       bool found_orig_peak = false;
       vector<PeakDef> new_peaks;
       for( const auto p : starting_peaks )
@@ -3328,6 +3293,7 @@ void PeakEdit::apply()
           }
 
           new_peak.setContinuum( continuum );
+          new_peak.setAreaFromData( data );  //only for region peaks
           
           new_peaks.push_back( new_peak );
           m_peakModel->removePeak( p );

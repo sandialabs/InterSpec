@@ -23,6 +23,8 @@
  Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
  */
 
+#include <atomic>
+#include <memory>
 #include <string>
 #include <vector>
 #include <stdio.h>
@@ -137,6 +139,13 @@ namespace InterSpecServer
    */
   InterSpec_API Wt::WServer *get_wt_server();
 #endif //if( !NO_WT_HTTP_SERVER )
+  
+  /** Is true while #killServer stops the server.
+   
+   For long calculations that hold their session while they run, to give up on: the session, and so InterSpec, can not
+   be closed before they are done.
+   */
+  InterSpec_API std::shared_ptr<std::atomic_bool> closingFlag();
   
   enum class InterSpec_API SessionType
   {

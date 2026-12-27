@@ -75,7 +75,9 @@
 #include <Wt/WLineEdit.h>
 #include <Wt/WEvent.h>
 #include <Wt/WTextArea.h>
+#include <Wt/WServer.h>
 #include <Wt/WTreeView.h>
+#include <Wt/WIOService.h>
 #include <Wt/WFileUpload.h>
 #include <Wt/WPushButton.h>
 #include <Wt/WApplication.h>
@@ -90,6 +92,7 @@
 
 #include "SpecUtils/SpecFile.h"
 #include "SpecUtils/Filesystem.h"
+#include "SpecUtils/ParseUtils.h"
 #include "SpecUtils/StringAlgo.h"
 #include "SpecUtils/UriSpectrum.h"
 #include "SpecUtils/EnergyCalibration.h"
@@ -894,6 +897,40 @@ BOOST_FIXTURE_TEST_CASE( CoordinatesWithTheWordDegrees, SessionFixture )
 }//CoordinatesWithTheWordDegrees
 
 
+// Coordinates of MicroRaider and Aram files; the "s" of "seconds" was taken as South, and text with "degrees" or "minutes" ignored.
+BOOST_AUTO_TEST_CASE( CoordinatesOfFilesWithWords )
+{
+  struct Case{ string text; bool valid; double latitude, longitude; };
+  const vector<Case> cases = {
+    { "25\xC2\xB0" "47\"17.820' N / 80\xC2\xB0" "19\"25.500' W", true, 25.788283, -80.323750 },
+    { "39deg 18min 15.2sec N / 124deg 13min 51.8sec W", true, 39.304222, -124.231056 },
+    { "25 degree 47 minute 17.82 second N / 80 degree 19 minute 25.5 second W", true, 25.788283, -80.323750 },
+    { "25 deg 47 min 17.82 sec S / 80 deg 19 min 25.5 sec E", true, -25.788283, 80.323750 },
+    { "25deg 47min 17.82secS / 80deg 19min 25.5secE", true, -25.788283, 80.323750 },
+    { "25 deg 47 min 17.82 sec South / 80 deg 19 min 25.5 sec East", true, -25.788283, 80.323750 },
+    { "25 deg 47 min 17.82 seconds N / 80 deg 19 min 25.5 seconds E", true, 25.788283, 80.323750 },
+    { "25 deg 47 min 17.82 secs N / 80 deg 19 min 25.5 secs E", true, 25.788283, 80.323750 },
+    { "25 deg 47 min 17.82 seconds S / 80 deg 19 min 25.5 seconds W", true, -25.788283, -80.323750 },
+    { "25 degrees 47 minutes 17.82 seconds N / 80 degrees 19 minutes 25.5 seconds E", true, 25.788283, 80.323750 },
+    { "25 Degrees 47 Minutes 17.82 Seconds S / 80 Degrees 19 Minutes 25.5 Seconds W", true, -25.788283, -80.323750 },
+    { "25 degs 47 mins 17.82 secs N / 80 degs 19 mins 25.5 secs W", true, 25.788283, -80.323750 },
+    // Without a direction the sign is not known
+    { "25 deg 47 min 17.82 sec / 80 deg 19 min 25.5 sec", false, 0.0, 0.0 },
+    { "25 deg 47 min 17.82 seconds / 80 deg 19 min 25.5 seconds", false, 0.0, 0.0 }
+  };
+
+  for( const Case &c : cases )
+  {
+    double latitude = 0.0, longitude = 0.0;
+    const bool valid = SpecUtils::parse_deg_min_sec_lat_lon( c.text.c_str(), c.text.size(), latitude, longitude );
+    BOOST_CHECK_MESSAGE( valid == c.valid, "'" << c.text << "' was " << (valid ? "read" : "not read") );
+    if( valid )
+      BOOST_CHECK_MESSAGE( !c.valid || ((fabs(latitude - c.latitude) < 1.0E-5) && (fabs(longitude - c.longitude) < 1.0E-5)),
+                           "'" << c.text << "' gave " << latitude << ", " << longitude );
+  }//for( const Case &c : cases )
+}//CoordinatesOfFilesWithWords
+
+
 // Every reference in the notes about a nuclide, like "[GNRIM]", or a web address, is listed below them.
 BOOST_FIXTURE_TEST_CASE( ReferencesOfNuclideNotes, SessionFixture )
 {
@@ -1554,6 +1591,71 @@ BOOST_FIXTURE_TEST_CASE( FolderInZip, SessionFixture )
   const string msg = drop_file( "no_files.zip", zip_of( { {"spectra/", ""} } ) );
   BOOST_CHECK_MESSAGE( SpecUtils::icontains( msg, "invalid ZIP" ), msg );
 }//FolderInZip
+
+
+// macOS leaves a hidden ".DS_Store" file in many folders, which then ends up in ZIP files; it is not for the user to open.
+BOOST_FIXTURE_TEST_CASE( HiddenMacFileInZip, SessionFixture )
+{
+  const string first = pcf_of( make_low_count_file( "first", 1024 ) );
+  const string second = pcf_of( make_low_count_file( "second", 2048 ) );
+  const auto displayed_channels = [this]() -> size_t {
+    const shared_ptr<const SpecUtils::Measurement> hist
+                              = m_interspec->displayedHistogram( SpecUtils::SpectrumType::Foreground );
+    return hist ? hist->num_gamma_channels() : size_t(0);
+  };
+
+  // With only one file that can be opened, there is nothing to choose
+  drop_file( "one_file.zip", zip_of( { {"s/", ""}, {"s/.DS_Store", string( 6148, 'x' )}, {"s/b.pcf", first},
+                                       {"s/._b.pcf", "x"}, {"s/Thumbs.db", "x"}, {"desktop.ini", "x"} } ) );
+  BOOST_CHECK_EQUAL( displayed_channels(), 1024 );
+  BOOST_CHECK( !find_by_class( m_app->domRoot(), "FilesInZipTable" ) );
+
+  set<Wt::WWidget *> previous;
+  for( Wt::WTreeView * const view : widgets_of_type<Wt::WTreeView>( m_app->domRoot() ) )
+    previous.insert( view );
+  // Other files whose names start with a dot can be spectra
+  drop_file( "two_files.zip", zip_of( { {".DS_Store", string( 6148, 'x' )}, {"s/.b.pcf", first}, {"s/c.pcf", second} } ) );
+  Wt::WTreeView *table = nullptr;
+  for( Wt::WTreeView * const view : widgets_of_type<Wt::WTreeView>( m_app->domRoot() ) )
+    table = (view->hasStyleClass( "FilesInZipTable" ) && !previous.count( view )) ? view : table;
+  BOOST_REQUIRE( table );
+  string names;
+  for( int row = 0; row < table->model()->rowCount(); ++row )
+    names += cell_text( table->model()->index( row, 0 ) ) + ";";
+  BOOST_CHECK_EQUAL( names, "s/.b.pcf;s/c.pcf;" );
+}//HiddenMacFileInZip
+
+
+// The copy of a dropped file, kept for a while so opening it can be redone, does not hold up closing InterSpec.
+BOOST_AUTO_TEST_CASE( CloseAfterLargeNonSpectrumFile )
+{
+  // Drops a file on a new session, and gives the seconds it takes to close it.  This waits for all timers of the server, as
+  //  is so for the apps; if it takes more than 15 seconds, the waiting is ended.
+  const auto seconds_to_close = []( const size_t num_bytes ) -> double {
+    auto session = make_unique<SessionFixture>();
+    string contents = "%PDF-1.4\n";
+    contents.resize( num_bytes, 'x' );
+    const string msg = session->drop_file( "report.pdf", contents );
+    BOOST_CHECK_MESSAGE( SpecUtils::icontains( msg, "document file" ), "The user was told '" << msg << "'" );
+
+    boost::asio::io_context &io = Wt::WServer::instance()->ioService();
+    promise<void> closed;
+    thread watchdog( [&io, is_closed = closed.get_future()](){
+      if( is_closed.wait_for( chrono::seconds(15) ) == future_status::timeout )
+        io.stop();
+    } );
+
+    const auto start = chrono::steady_clock::now();
+    session.reset();
+    const chrono::duration<double> elapsed = chrono::steady_clock::now() - start;
+    closed.set_value();
+    watchdog.join();
+    return elapsed.count();
+  };//seconds_to_close
+
+  BOOST_CHECK_LT( seconds_to_close( 60*1024 ), 10.0 );
+  BOOST_CHECK_LT( seconds_to_close( 70*1024 ), 10.0 );
+}//CloseAfterLargeNonSpectrumFile
 
 
 // A ZIP file chosen in the "Open File..." dialog is handled like one that is dropped.

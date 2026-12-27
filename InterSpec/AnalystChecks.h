@@ -89,6 +89,15 @@ namespace AnalystChecks
   InterSpec_API double elevation_test_uncert( const PeakDef &peak,
                                               const std::vector<std::shared_ptr<const PeakDef>> &roi_peaks,
                                               const std::shared_ptr<const SpecUtils::Measurement> &data );
+
+  /** The background peak the elevated-above-background tests compare a foreground peak to: the closest one within
+   0.75 of their average FWHM; null if there is none.
+
+   A Gaussian peak is only compared to Gaussian peaks, as a region ("data defined") peak does not say which lines are
+   in it.  For a foreground region peak, half of the width of the region is used as its FWHM.
+   */
+  InterSpec_API std::shared_ptr<const PeakDef> elevation_test_background_peak( const PeakDef &foreground_peak,
+                                              const std::deque<std::shared_ptr<const PeakDef>> &background_peaks );
   
   
   struct FitPeakOptions {

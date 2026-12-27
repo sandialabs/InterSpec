@@ -532,6 +532,74 @@ BOOST_AUTO_TEST_CASE( UnreadableThicknessIsNotUsed )
 }//BOOST_AUTO_TEST_CASE( UnreadableThicknessIsNotUsed )
 
 
+// A material that can not be read used to be cleared without a message, so the shield was left out of the fit
+BOOST_AUTO_TEST_CASE( UnreadableMaterialGivesMessage )
+{
+  ToolFixture fixture;
+
+  const shared_ptr<const Material> iron = custom_iron( 1.0, "Fe (iron)" );
+  RelEffShieldWidget * const widget = fixture.m_gui->addNew<RelEffShieldWidget>( RelEffShieldWidget::ShieldType::ExternalAtten );
+  RelEffShieldState state;
+  state.setStateFromFitInput( *fixed_shield( iron, 2.0 ) );
+
+  Wt::WLineEdit *edit = nullptr;
+  widget->setState( state );
+  for( Wt::WLineEdit * const e : widgets_of<Wt::WLineEdit>( widget ) )
+    edit = (e->text() == widget->materialNameTxt()) ? e : edit;
+  BOOST_REQUIRE( edit );
+
+  vector<string> messages;
+  Wt::Signals::connection conn = fixture.m_app->viewer()->messageLogged().connect( [&messages]( const Wt::WString &msg, int ){
+    messages.push_back( msg.toUTF8() );
+  } );
+  const auto enter = [&]( const string &txt ){
+    messages.clear();
+    edit->setText( Wt::WString::fromUTF8(txt) );
+    edit->changed().emit();
+  };
+
+  for( const string txt : { "Unobtainium", "U235", "Fe1 d=7,87" } )
+  {
+    widget->setState( state );
+    enter( txt );
+    BOOST_CHECK_MESSAGE( messages.size() == 1, "'" << txt << "' gave " << messages.size() << " messages, and the material field has '"
+                         << widget->materialNameTxt().toUTF8() << "'" );
+    BOOST_CHECK_MESSAGE( messages.empty() || SpecUtils::contains( messages[0], txt.c_str() ), messages[0] );
+  }
+
+  // Materials that can be read, or removing the shield, need no message
+  for( const string txt : { "Pb (lead)", "lead", "cu7zn3 d=8.5", "" } )
+  {
+    widget->setState( state );
+    enter( txt );
+    BOOST_CHECK_MESSAGE( messages.empty(), "'" << txt << "': " << messages.front() );
+    BOOST_CHECK_EQUAL( !widget->material(), txt.empty() );
+  }
+
+  // Nor does a space before or after the name, as phone keyboards add
+  for( const pair<string,string> &txt_name : vector<pair<string,string>>{ {"water ", "water"}, {" lead", "lead"},
+                                                          {" Pb (lead) ", "Pb (lead)"}, {"cu7zn3 d=8.5 ", "cu7zn3 d=8.5"}, {" ", ""} } )
+  {
+    widget->setState( state );
+    enter( txt_name.first );
+    BOOST_CHECK_MESSAGE( messages.empty(), "'" << txt_name.first << "': " << messages.front() );
+    const shared_ptr<const Material> expected = RelEffShieldWidget::material( txt_name.second ), mat = widget->material();
+    BOOST_CHECK_EQUAL( !expected, txt_name.second.empty() );
+    BOOST_CHECK_EQUAL( mat ? mat->name : string(), expected ? expected->name : string() );
+    BOOST_CHECK_EQUAL( widget->materialNameTxt().toUTF8(), expected ? expected->name : string() );
+  }
+
+  // A space does not replace the definition the shield came with by the material of this name in the database
+  const shared_ptr<const Material> half_density = custom_iron( 0.5, "Fe (iron)" );
+  state.setStateFromFitInput( *fixed_shield( half_density, 2.0 ) );
+  widget->setState( state );
+  enter( "Fe (iron) " );
+  BOOST_CHECK( messages.empty() );
+  check_shield( widget->fitInput(), half_density, 2.0 );
+  conn.disconnect();
+}//BOOST_AUTO_TEST_CASE( UnreadableMaterialGivesMessage )
+
+
 // A shield of "Isotopics from peaks" with a material that can not be read used to be left out of the fit, without a message
 BOOST_AUTO_TEST_CASE( UnreadableSavedShieldMaterial )
 {
@@ -645,6 +713,39 @@ BOOST_AUTO_TEST_CASE( ManualToolReactionPeaks )
     }//BOOST_TEST_CONTEXT
   }//for( loop over detector types )
 }//BOOST_AUTO_TEST_CASE( ManualToolReactionPeaks )
+
+
+// The manual tool also uses region peaks; their area is a number of counts too, as for Gaussian peaks
+BOOST_AUTO_TEST_CASE( ManualToolRegionPeak )
+{
+  ToolFixture fixture;
+  InterSpec * const viewer = fixture.m_app->viewer();
+  RelActManualGui * const tool = viewer->createRelActManualWidget();
+  BOOST_REQUIRE( tool );
+
+  vector<shared_ptr<const PeakDef>> peaks;
+  for( const double energy : { 350.725, 2437.84 } )
+  {
+    auto peak = make_shared<PeakDef>( energy, 1.0, 1.0E4 );
+    peak->setAmplitudeUncert( 100.0 );
+    peak->setReaction( ReactionGammaServer::database()->reaction( "O(a,n)" ), static_cast<float>(energy), PeakDef::NormalGamma );
+    peak->useForManualRelEff( true );
+    peak->continuum()->setType( PeakContinuum::Linear );
+    peak->continuum()->setRange( energy - 5.0, energy + 5.0 );
+    peak->m_type = (peaks.empty() ? PeakDef::GaussianDefined : PeakDef::DataDefined);
+    peaks.push_back( peak );
+  }
+  viewer->peakModel()->setPeaks( peaks );
+
+  RelActCalcManual::RelEffInput input;
+  BOOST_REQUIRE_NO_THROW( input = manual_calc_input( tool ) );
+  BOOST_REQUIRE_EQUAL( input.peaks.size(), size_t(2) );
+  for( const RelActCalcManual::GenericPeakInfo &peak : input.peaks )
+  {
+    BOOST_CHECK_CLOSE( peak.m_counts, 1.0E4, 1.0E-6 );
+    BOOST_CHECK_CLOSE( peak.m_counts_uncert, 100.0, 1.0E-6 );
+  }
+}//BOOST_AUTO_TEST_CASE( ManualToolRegionPeak )
 
 
 // Peaks saved before the reaction data was corrected keep their old energy, if it is within 1 keV of the new one; and some lines

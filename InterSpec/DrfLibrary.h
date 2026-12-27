@@ -264,6 +264,9 @@ namespace DrfLibrary
     bool pending = false;       ///< being read (see the `progress` callback of #scan)
     std::string error;          ///< why it could not be read
 
+    /** What could not be used of its file, e.g. the FWHM, or another detector of a table (plain text, in English). */
+    std::vector<std::string> notes;
+
     bool hidden = false;        ///< its location is hidden from the Library, or it is disabled
     uint32_t suggestReasons = SuggestNone;
 
@@ -285,7 +288,7 @@ namespace DrfLibrary
     std::string id;
     bool found = false;           ///< the folder or file exists
     size_t numDetectors = 0;      ///< detectors listed from it (including hidden)
-    size_t numUnreadable = 0;     ///< detector-looking files that could not be read, or need input
+    size_t numUnreadable = 0;     ///< detector-looking files, or rows of tables, that could not be read, or need input
   };//struct LocationStatus
 
 

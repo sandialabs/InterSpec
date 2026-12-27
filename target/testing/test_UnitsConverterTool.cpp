@@ -188,6 +188,31 @@ BOOST_AUTO_TEST_CASE( MilligramsOfNuclide )
 }//BOOST_AUTO_TEST_CASE( MilligramsOfNuclide )
 
 
+// Mg20, Mg28, Mg30, etc., are radioactive, but next to another nuclide "28mg" is a mass, also if that is in two words
+BOOST_AUTO_TEST_CASE( MilligramsOfNuclideInTwoWords )
+{
+  const vector<pair<string,string>> same = {
+    { "28mg U 235", "28 mg U235" }, { "U 235 28mg", "28 mg U235" }, { "20mg U 235", "20 mg U235" }, { "30mg U 235", "30 mg U235" },
+    { "28mg Co 60", "28 mg Co60" }, { "Co 60 28mg", "28 mg Co60" }, { "28mg 60 Co", "28 mg Co60" }, { "28mg Cobalt 60", "28 mg Co60" },
+    { "28mg Am 242 meta", "28 mg Am 242 meta" }, { "28mg Cs 137", "28 mg Cs137" },
+    // These are read already
+    { "U 235 28 mg", "28 mg U235" }, { "25mg U 235", "25 mg U235" }, { "28mg", "28 mg" }, { "5 g 28mg", "5 g 28 mg" },
+    { "28mg 20 uCi", "20 uCi Mg28" }, { "20 uCi 28mg", "20 uCi Mg28" }
+  };
+  for( const pair<string,string> &val : same )
+  {
+    const string expected = UnitsConverterTool::convert( val.second );
+    string answer;
+    BOOST_CHECK_NO_THROW( answer = UnitsConverterTool::convert( val.first ) );
+    BOOST_CHECK_MESSAGE( answer == expected, "'" << val.first << "' gave '" << answer << "', but expected '" << expected << "'" );
+  }
+
+  // Two nuclides, or magnesium written as the element
+  for( const string val : { "28Mg U 235", "U 235 28Mg", "28mg U235 Co60" } )
+    BOOST_CHECK_THROW( UnitsConverterTool::convert( val ), std::exception );
+}//BOOST_AUTO_TEST_CASE( MilligramsOfNuclideInTwoWords )
+
+
 // The unit used to be picked without regard to the sign, so "-5 lb" gave "-2267960000000000.000 pg".
 BOOST_AUTO_TEST_CASE( NegativeMass )
 {

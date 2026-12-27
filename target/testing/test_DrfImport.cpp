@@ -1092,6 +1092,43 @@ BOOST_AUTO_TEST_CASE( DrfTableRows )
 }//BOOST_AUTO_TEST_CASE( DrfTableRows )
 
 
+/** A row of a detector table that ends too early, so has no radius. */
+BOOST_AUTO_TEST_CASE( DrfTableShortRows )
+{
+  set_dirs();
+
+  const string header = "#Menu Name\tRelative Eff\teff.c name\tc0\tc1\tc2\tc3\tc4\tc5\tc6\tc7\tp0\tp1\tp2\tCalib Distance\tRadius (cm)\tG factor\n";
+  const string good = "Good\t100%\t3x3 NaI\t-9.20\t-0.66\t-0.096\t0.0009\t0\t0\t0\t0\t0\t0\t0\t100\t3.81\t5.6E-05\n";
+
+  // In the second the cells are there, but blank, and in the last there are only the coefficients
+  for( const string row : { "Short\t\t\t-9.20\t-0.66\t-0.096\t0.0009\t0\t0\t0\t0\t0\t0\t0\t100\n",
+                            "Short\t\t\t-9.20\t-0.66\t-0.096\t0.0009\t0\t0\t0\t0\t0\t0\t0\t100\t\t\n",
+                            "Short\t\t\t-9.20\t-0.66\t-0.096\t0.0009\n" } )
+  {
+    for( const char * const delim : { "\t", "," } )
+    {
+      string contents = header + row + good;
+      SpecUtils::ireplace_all( contents, "\t", delim );
+      BOOST_TEST_CONTEXT( contents )
+      {
+        shared_ptr<const DrfImport::ParsedFile> parsed;
+        BOOST_REQUIRE_NO_THROW( parsed = parse_text( "short.csv", contents ) );
+        BOOST_CHECK_EQUAL( parsed->drfs.size(), 1u );
+        BOOST_CHECK_MESSAGE( (parsed->notes.size() == 1) && SpecUtils::contains( parsed->notes[0], "'Short'" ),
+                             "The user is not told that 'Short' was left out (" << parsed->notes.size() << " notes)" );
+      }
+    }//for( loop over delimiters )
+  }//for( loop over short rows )
+
+  // Other text, and short rows without coefficients, are still not mentioned
+  shared_ptr<const DrfImport::ParsedFile> parsed;
+  BOOST_REQUIRE_NO_THROW( parsed = parse_text( "text.tsv", header + "Some text\n\nMeasured\t2026\n" + header.substr(1)
+                                               + "Cs137\t662\tSNL\t0.15\t0.01\n1\t2\t3\t-4\t5\n" + good ) );
+  BOOST_CHECK_EQUAL( parsed->drfs.size(), 1u );
+  BOOST_CHECK_MESSAGE( parsed->notes.empty(), (parsed->notes.empty() ? string() : parsed->notes[0]) );
+}//BOOST_AUTO_TEST_CASE( DrfTableShortRows )
+
+
 /** Rows of a detector table that hold the detector as a URL. */
 BOOST_AUTO_TEST_CASE( DrfTableUrlRows )
 {
@@ -1899,6 +1936,84 @@ BOOST_AUTO_TEST_CASE( EfficiencyCsvDecimalCommasNotQuoted )
     }
   }
 }//BOOST_AUTO_TEST_CASE( EfficiencyCsvDecimalCommasNotQuoted )
+
+
+/** Same, but the rows end with text, like the name of the nuclide, so not all of the cells without a title are numbers. */
+BOOST_AUTO_TEST_CASE( EfficiencyCsvDecimalCommasBeforeText )
+{
+  set_dirs();
+
+  for( const char * const contents : { "Energy (keV),Efficiency (%),Nuclide\n60,40,5,Am241\n344,30,2,Eu152\n662,15,1,Cs137\n1332,8,7,Co60\n",
+                                       "Energy (keV),Efficiency (%),Nuclide\n59,5,40,5,Am241\n344,3,30,2,Eu152\n661,7,15,1,Cs137\n1332,5,8,7,Co60\n",
+                                       "Energy (keV),Efficiency (%),Nuclide\n60,4,05E+01,Am241\n344,3,02E+01,Eu152\n662,1,51E+01,Cs137\n1332,8,70E+00,Co60\n",
+                                       "Energy (keV),Efficiency (%),Eff Unc (%),Nuclide\n60,40,5,1,2,Am241\n344,30,2,1,1,Eu152\n662,15,1,0,9,Cs137\n1332,8,7,0,5,Co60\n",
+                                       "Energy (keV),Efficiency (%)\n60,40,5,Am241\n344,30,2,Eu152\n662,15,1,Cs137\n1332,8,7,Co60\n",
+                                       "Nuclide,Energy (keV),Efficiency (%),Lab\nAm241,60,40,5,SNL\nEu152,344,30,2,SNL\nCs137,662,15,1,SNL\nCo60,1332,8,7,SNL\n",
+                                       "Energy (keV),Efficiency (%),Nuclide\n60,40,Am241\n344,30,Eu152\n662,15,1,Cs137\n1332,8,Co60\n",
+                                       "Energy (keV),Efficiency (%),Nuclide\n60,40,5,\n344,30,2,\n662,15,1,\n1332,8,7,\n",
+                                       "Energy (keV),Efficiency (%),Source\n60,40,5,Am241\n344,30,2,\n662,15,1,\n1332,8,7,\n",
+                                       "Energy (keV),Efficiency (%),Nuclide,Comment\n60,40,5,Am241,\n344,30,2,Eu152,\n662,15,1,Cs137,\n1332,8,7,Co60,\n",
+                                       "Energy (keV),Efficiency (%),Nuclide,Comment\n60,40,5,Am-241\n344,30,2,Eu-152\n662,15,1,Cs-137\n1332,8,7,Co-60\n",
+                                       "Energy (keV),Efficiency (%),Nuclide,Comment\n60,40,5,,\n344,30,2,,\n662,15,1,,\n1332,8,7,,\n",
+                                       "Energy (keV),Efficiency (%),Counts,Nuclide\n60,40,1000,Am241\n344,30,2000,Eu152\n662,15,1,3000,Cs137\n1332,8,4000,Co60\n",
+                                       "Nuclide,Energy (keV),Efficiency (%)\nAm241,60,40\nEu152,344,30\nCs137,662,15,1,SNL\nCo60,1332,8\n",
+                                       "Energy (keV),Efficiency (%),Nuclide,Comment\n60,40,5,Am 241,\n344,30,2,Eu 152,\n662,15,1,Cs 137,\n1332,8,7,Co 60,\n",
+                                       "Energy (keV),Efficiency (%),Nuclide,Comment\n60,40,5,241 Am,\n344,30,2,152 Eu,\n662,15,1,137 Cs,\n1332,8,7,60 Co,\n",
+                                       "Energy (keV),Efficiency (%),Eff Unc (%),Nuclide,Lab,Comment\n60,40,5,0,9,Am241,,\n344,30,2,0,9,Eu152,,\n662,15,1,0,9,Cs137,,\n1332,8,7,0,9,Co60,,\n",
+                                       "Energy (keV),Efficiency (%),Isotope,Nuclide\n60,40,5,241,Am241\n344,30,2,152,Eu152\n662,15,1,137,Cs137\n1332,8,7,60,Co60\n",
+                                       "Energy (keV),Efficiency (%),Nuclide,Parent nuclide\n60,40,5,Am241,Pu241\n344,30,2,Eu152,\n662,15,1,Cs137,\n1332,8,7,Co60,\n" } )
+  {
+    BOOST_TEST_CONTEXT( contents )
+    {
+      try
+      {
+        const shared_ptr<const DrfImport::ParsedFile> parsed = parse_text( "eff.csv", contents );
+        BOOST_ERROR( "Was read, with an efficiency at 662 keV of " << parsed->drfs.at(0)->farFieldIntrinsicEfficiency( 662.0f )
+                     << ", and " << parsed->notes.size() << " notes" );
+      }catch( std::exception & )
+      {
+        // As it should be
+      }
+    }
+  }
+
+  // The same rows with decimal points, with no decimals, or with the commas in quotes or between tabs, are not ambiguous
+  for( const char * const contents : { "Energy (keV),Efficiency (%),Nuclide\n60,40.5,Am241\n344,30.2,Eu152\n662,15.0,Cs137\n1332,8.7,Co60\n",
+                                       "Energy (keV),Efficiency (%),Nuclide\n60,40,Am241\n344,30,Eu152\n662,15,Cs137\n1332,8,Co60\n",
+                                       "Energy (keV),Efficiency (%),Nuclide\n60,40,Am241,A note\n344,30,Eu152\n662,15,Cs137\n1332,8,Co60\n",
+                                       "Energy (keV),Efficiency (%),Eff Unc (%),Nuclide\n60,40,5,Am241\n344,30,2,Eu152\n662,15,1,Cs137\n1332,8,7,Co60\n",
+                                       "Energy (keV),Efficiency (%),Eff Unc (%)\n60,40,5,Am241\n344,30,2,Eu152\n662,15,1,Cs137\n1332,8,7,Co60\n",
+                                       "Energy (keV),Efficiency (%),Counts\n60,40,1000\n344,30,2000,weak\n662,15,3000\n1332,8,4000\n",
+                                       "Energy (keV),Efficiency (%),Counts,Source\n60,40,1000,Am241\n344,30,2000,Eu152,weak\n662,15,3000,Cs137\n1332,8,4000,Co60\n",
+                                       "Energy (keV),Efficiency (%)\n60,40\n344,30,2000,weak\n662,15\n1332,8\n",
+                                       "Energy (keV),Efficiency (%),Eff Unc (%)\n60,40,5,\n344,30,2,\n662,15,1,\n1332,8,7,\n",
+                                       "Energy (keV),Efficiency (%),Counts,Nuclide\n60,40,1000,Am241,\n344,30,2000,Eu152,\n662,15,3000,Cs137,\n1332,8,4000,Co60,\n",
+                                       "Energy (keV),Efficiency (%),Counts,Nuclide\n60,40,1000,Am241,weak\n344,30,2000,Eu152,ok\n662,15,3000,Cs137,ok\n1332,8,4000,Co60,ok\n",
+                                       "Energy (keV),Efficiency (%),Counts,Nuclide\n60,40,1000,Am241\n344,30,2000,,weak\n662,15,3000,Cs137\n1332,8,4000,Co60\n",
+                                       "Energy (keV),Efficiency (%),Nuclide,Comment\n60,40,Am241,,\n344,30,Eu152,2,\n662,15,Cs137,,\n1332,8,Co60,,\n",
+                                       "Energy (keV),Efficiency (%),Isotope,Element\n60,40,241,Am,\n344,30,152,Eu,\n662,15,137,Cs,\n1332,8,60,Co,\n",
+                                       "Energy (keV),Efficiency (%),Nuclide activity (Bq)\n60,40,1000,\n344,30,2000,\n662,15,3000,\n1332,8,4000,\n",
+                                       "Energy (keV),Efficiency (%),Counts,\n60,40,1000,\n344,30,2000,weak\n662,15,3000,\n1332,8,4000,\n",
+                                       "Energy (keV),Efficiency (%),Counts,Source,\n60,40,1000,Am241,\n344,30,2000,Eu152,weak\n662,15,3000,Cs137,\n1332,8,4000,Co60,\n",
+                                       "Nuclide,Energy (keV),Efficiency (%),Counts,\nAm241,60,40,1000,\nEu152,344,30,2000,weak\nCs137,662,15,3000,\nCo60,1332,8,4000,\n",
+                                       "Energy (keV),Efficiency (%),,\n60,40,,\n344,30,2000,weak\n662,15,,\n1332,8,,\n",
+                                       "Energy (keV),Efficiency (%),Isotope,Nuclide\n60,40,241,Am241\n344,30,152,Eu152\n662,15,137,Cs137\n1332,8,60,Co60\n",
+                                       "Energy (keV),Efficiency (%),Isotope,Nuclide\n60,40,241,Am241,\n344,30,152,Eu152,\n662,15,137,Cs137,\n1332,8,60,Co60,\n",
+                                       "Energy (keV),Efficiency (%),Isotope,Nuclide\n60,40,241,Am241\n344,30,152,Eu152,weak\n662,15,137,Cs137\n1332,8,60,Co60\n",
+                                       "Energy (keV),Efficiency (%),Number of isotopes,Nuclide\n60,40,1,Am241\n344,30,1,Eu152\n662,15,1,Cs137\n1332,8,1,Co60\n",
+                                       "Energy (keV),Efficiency (%),Isotope,Counts,Source\n60,40,241,1000,Am241,\n344,30,152,2000,Eu152,\n662,15,137,3000,Cs137,\n1332,8,60,4000,Co60,\n",
+                                       "Energy (keV),Efficiency (%),Counts,Nuclide\n60,40,1000,Am 241,ok\n344,30,2000,Eu 152,ok\n662,15,3000,Cs 137,ok\n1332,8,4000,Co 60,ok\n",
+                                       "Element,Energy (keV),Efficiency (%),Isotope,Distance\nAm,60,40,241,25 cm\nEu,344,30,152,25 cm\nCs,662,15,137,25 cm\nCo,1332,8,60,25 cm\n" } )
+  {
+    BOOST_TEST_CONTEXT( contents )
+    {
+      shared_ptr<const DrfImport::ParsedFile> parsed;
+      BOOST_CHECK_NO_THROW( parsed = parse_text( "eff.csv", contents ) );
+      if( parsed )
+        BOOST_CHECK_CLOSE( parsed->drfs.at(0)->farFieldIntrinsicEfficiency( 662.0f ), 0.15f, 1.0E-3 );
+    }
+  }
+}//BOOST_AUTO_TEST_CASE( EfficiencyCsvDecimalCommasBeforeText )
 
 
 /** The uncertainties of a file with many points are used as well. */

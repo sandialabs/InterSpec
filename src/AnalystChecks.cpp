@@ -529,6 +529,35 @@ namespace
   }//displayed_peak_fit_prefs(...)
 
 
+  /** If the files say that a displayed background or secondary is from another kind of detector than the foreground, so the type of
+   detector of the foreground is not that of this spectrum.  This compares the same as InterSpec::determinePeakFitDetPrefs does for a
+   new foreground, but a file that does not say what it is from is taken to be from the detector of the foreground. */
+  bool is_from_other_detector( InterSpec *interspec, const SpecUtils::SpectrumType type )
+  {
+    const shared_ptr<const SpecMeas> foreground = interspec->measurment( SpecUtils::SpectrumType::Foreground );
+    const shared_ptr<const SpecMeas> meas = interspec->measurment( type );
+    if( !meas || !foreground || (meas == foreground) )
+      return false;
+
+    if( !meas->instrument_id().empty() && (meas->instrument_id() == foreground->instrument_id()) )
+      return false;
+
+    if( meas->detector_type() != SpecUtils::DetectorType::Unknown )
+      return (meas->detector_type() != foreground->detector_type());
+
+    if( !meas->manufacturer().empty() && (meas->manufacturer() == foreground->manufacturer())
+       && (meas->instrument_model() == foreground->instrument_model()) )
+      return false;
+
+    const auto differ = []( const string &lhs, const string &rhs ) -> bool {
+      return !lhs.empty() && !rhs.empty() && (lhs != rhs);
+    };
+    return differ( meas->instrument_id(), foreground->instrument_id() )
+           || differ( meas->manufacturer(), foreground->manufacturer() )
+           || differ( meas->instrument_model(), foreground->instrument_model() );
+  }//is_from_other_detector(...)
+
+
   /** The detector class for expected-FWHM estimates: from the peak-fit preferences (`fit_prefs`, else
    the spectrum's, else the DRF's), else classified from the spectrum; an undetermined class is
    taken as HPGe when the spectrum looks high resolution.  GUI thread (`is_likely_high_res` reads the
@@ -611,14 +640,41 @@ namespace AnalystChecks
   double elevation_test_uncert( const PeakDef &peak, const vector<shared_ptr<const PeakDef>> &roi_peaks,
                                 const shared_ptr<const SpecUtils::Measurement> &data )
   {
-    if( data && (peak.amplitude() > 0.0) )
+    if( data && (peak.peakArea() > 0.0) )
     {
       const double z = PeakFitLM::peak_detection_significance( peak, roi_peaks, data, /*chi2_weights=*/ true );
       if( z > 0.0 )
-        return peak.amplitude() / z;
+        return peak.peakArea() / z;
     }
     return peak.amplitudeUncert();
   }//elevation_test_uncert(...)
+
+
+  std::shared_ptr<const PeakDef> elevation_test_background_peak( const PeakDef &foreground_peak,
+                                              const std::deque<std::shared_ptr<const PeakDef>> &background_peaks )
+  {
+    const auto width = []( const PeakDef &peak ) -> double {
+      return peak.gausPeak() ? peak.fwhm() : 0.5*peak.roiWidth();
+    };
+
+    shared_ptr<const PeakDef> closest;
+    double smallest_energy_diff = std::numeric_limits<double>::infinity();
+    for( const shared_ptr<const PeakDef> &bg_peak : background_peaks )
+    {
+      if( !bg_peak || (foreground_peak.gausPeak() && !bg_peak->gausPeak()) )
+        continue;
+
+      const double energy_diff = fabs( foreground_peak.mean() - bg_peak->mean() );
+      const double avg_fwhm = 0.75 * (width(foreground_peak) + width(*bg_peak)) / 2.0;
+      if( (energy_diff < avg_fwhm) && (energy_diff < smallest_energy_diff) )
+      {
+        closest = bg_peak;
+        smallest_energy_diff = energy_diff;
+      }
+    }//for( const shared_ptr<const PeakDef> &bg_peak : background_peaks )
+
+    return closest;
+  }//elevation_test_background_peak(...)
 
 
   DetectedPeakStatus detected_peaks( const DetectedPeaksOptions& options, InterSpec *interspec )
@@ -860,8 +916,8 @@ namespace AnalystChecks
         if( background_auto_peaks )
         {
           for( const shared_ptr<const PeakDef> &bp : *background_auto_peaks )
-            cerr << "  bg E=" << bp->mean() << " keV  amp=" << bp->amplitude()
-                 << " cps=" << (bp->amplitude()/background_live_time) << endl;
+            cerr << "  bg E=" << bp->mean() << " keV  amp=" << bp->peakArea()
+                 << " cps=" << (bp->peakArea()/background_live_time) << endl;
         }
         cerr << " Foreground candidate peaks (" << all_peaks.size() << "):" << endl;
       }
@@ -898,13 +954,14 @@ namespace AnalystChecks
         FgPeakDecision dec;
         dec.peak = fg_peak;
         dec.mean = fg_peak->mean();
-        dec.fg_cps = fg_peak->amplitude() / foreground_live_time;
+        dec.fg_cps = fg_peak->peakArea() / foreground_live_time;
         dec.is_user = (std::find(user_analysis_peaks.begin(), user_analysis_peaks.end(), fg_peak) != user_analysis_peaks.end());
 
         // Known NORM/background lines are held to a stricter bar (they are expected in any background
         // and fluctuate).  Seed nuclides (Cs-137/Na-22) on low-res detectors get only a significance
         // test (stable background intensity).  Tolerance scales with resolution (peak FWHM).
-        const double norm_tol = std::max( 2.0, 0.5 * fg_peak->fwhm() );
+        const double fg_fwhm = fg_peak->gausPeak() ? fg_peak->fwhm() : 0.5*fg_peak->roiWidth();
+        const double norm_tol = std::max( 2.0, 0.5 * fg_fwhm );
         dec.series = norm_series_for_energy( fg_peak->mean(), norm_tol );
         const bool is_norm = (dec.series != NormSeries::None);
         dec.is_seed = (!isHPGe && is_seed_energy( fg_peak->mean(), norm_tol ));
@@ -914,24 +971,14 @@ namespace AnalystChecks
         if( background_auto_peaks )
         {
           // Find the closest matching background peak
-          shared_ptr<const PeakDef> closest_bg_peak;
-          double smallest_energy_diff = std::numeric_limits<double>::infinity();
-          for( const shared_ptr<const PeakDef> &bg_peak : *background_auto_peaks )
-          {
-            assert( fg_peak != bg_peak );
-            const double energy_diff = fabs(fg_peak->mean() - bg_peak->mean());
-            const double avg_fwhm = 0.75 * (fg_peak->fwhm() + bg_peak->fwhm()) / 2.0;
-            if( (energy_diff < avg_fwhm) && (energy_diff < smallest_energy_diff) )
-            {
-              closest_bg_peak = bg_peak;
-              smallest_energy_diff = energy_diff;
-            }
-          }
+          const shared_ptr<const PeakDef> closest_bg_peak
+                                      = elevation_test_background_peak( *fg_peak, *background_auto_peaks );
+          assert( fg_peak != closest_bg_peak );
 
           if( closest_bg_peak )
           {
             const double fg_cps = dec.fg_cps;
-            const double bg_cps = (closest_bg_peak->amplitude() / background_live_time);
+            const double bg_cps = (closest_bg_peak->peakArea() / background_live_time);
             dec.bg_cps = bg_cps;
             const double fg_amp_uncert = elevation_test_uncert( *fg_peak, all_peaks, spectrum );
             const double bg_amp_uncert = elevation_test_uncert( *closest_bg_peak, background_auto_peak_vec,
@@ -986,9 +1033,9 @@ namespace AnalystChecks
             // the peak region (a weak background NORM line may simply have been too small to fit).
             if( is_norm && !dec.is_seed )
             {
-              const double bg_net = estimate_net_counts_in_hist( background_spectrum, fg_peak->mean(), fg_peak->fwhm() );
+              const double bg_net = estimate_net_counts_in_hist( background_spectrum, fg_peak->mean(), fg_fwhm );
               const double bg_net_cps = std::max( 0.0, bg_net ) / background_live_time;
-              const double fg_net_cps = fg_peak->amplitude() / foreground_live_time;
+              const double fg_net_cps = fg_peak->peakArea() / foreground_live_time;
               const double fg_cps_uncert = elevation_test_uncert( *fg_peak, all_peaks, spectrum ) / foreground_live_time;
               const double bg_net_uncert_cps = sqrt( std::max( fabs(bg_net), 1.0 ) ) / background_live_time;
               const double combined = sqrt( fg_cps_uncert*fg_cps_uncert + bg_net_uncert_cps*bg_net_uncert_cps );
@@ -1038,7 +1085,7 @@ namespace AnalystChecks
       for( const FgPeakDecision &dec : decisions )
       {
 #if( PERFORM_DEVELOPER_CHECKS )
-        cerr << "  fg E=" << dec.mean << " keV  amp=" << dec.peak->amplitude() << " cps=" << dec.fg_cps
+        cerr << "  fg E=" << dec.mean << " keV  amp=" << dec.peak->peakArea() << " cps=" << dec.fg_cps
              << (dec.is_seed ? "  [SEED]" : ((dec.series != NormSeries::None) ? "  [NORM]" : "        "))
              << (dec.borderline_norm ? " (borderline)" : "")
              << "  -> " << (dec.include ? "KEEP" : "drop (background)") << endl;
@@ -3104,7 +3151,8 @@ namespace AnalystChecks
       // TODO: we will need to update `config` from default in the future
 
       const FitPeaksForNuclides::PeakFitResult fit_results = FitPeaksForNuclides::fit_peaks_for_nuclides(
-        auto_search_peaks, target_spectrum, sources, user_peaks, background, drf, fit_options, fit_config, peak_fit_prefs
+        auto_search_peaks, target_spectrum, sources, user_peaks, background, drf, fit_options, fit_config, peak_fit_prefs,
+        meas->peak_search_cancel_flag()
       );
 
       switch( fit_results.status )
@@ -3334,6 +3382,9 @@ namespace AnalystChecks
       const string sessionid = wApp->sessionId();
       const bool doNotAddPeaksToUserSession = options.doNotAddPeaksToUserSession;
 
+      // Stops the fit when the session ends (or the file is closed), so it does not hold up closing InterSpec
+      const shared_ptr<atomic_bool> cancel_flag = meas->peak_search_cancel_flag();
+
       // Stage B (background thread): run the expensive peak fitting
       shared_ptr<FitPeaksForNuclides::PeakFitResult> fit_result
         = make_shared<FitPeaksForNuclides::PeakFitResult>();
@@ -3345,7 +3396,8 @@ namespace AnalystChecks
         try
         {
           *fit_result = FitPeaksForNuclides::fit_peaks_for_nuclides(
-            auto_search_peaks, target_copy, sources, user_peaks, bg_copy, drf, fit_options, fit_config, peak_fit_prefs
+            auto_search_peaks, target_copy, sources, user_peaks, bg_copy, drf, fit_options, fit_config, peak_fit_prefs,
+            cancel_flag
           );
         }catch( const exception &e )
         {
@@ -4787,8 +4839,17 @@ namespace AnalystChecks
                           + " spectrum" );
     }
 
-    // Determine detector type for pair production threshold
-    const bool isHPGe = PeakFitUtils::is_likely_high_res( interspec );
+    // The type of detector this spectrum is from, for the detector x-rays, and the pair production threshold
+    //  (`is_likely_high_res` goes by the foreground).
+    const bool other_detector = is_from_other_detector( interspec, options.specType );
+    shared_ptr<const PeakFitDetPrefs> fit_prefs = other_detector ? meas->peakFitDetPrefs()
+                                                                 : displayed_peak_fit_prefs( interspec, options.specType );
+    if( !fit_prefs && meas->detector() )
+      fit_prefs = meas->detector()->peakFitDetPrefs();
+    const PeakFitUtils::CoarseResolutionType det_type = PeakFitUtils::effective_det_type( fit_prefs, spectrum, meas );
+
+    const bool isHPGe = other_detector ? (det_type == PeakFitUtils::CoarseResolutionType::High)
+                                       : PeakFitUtils::is_likely_high_res( interspec );
     const double pair_prod_thresh = isHPGe ? 1255.0 : 2585.0;  // escape peaks are rarely visible below these
 
     // Initialize result
@@ -5142,11 +5203,6 @@ namespace AnalystChecks
                                   {"Te", "Ka", 27.38, 31.81}, {"Te", "Kb", 31.0, 31.81} };
     const DetXray labr_lines[] = { {"La", "Ka", 33.30, 38.92}, {"La", "Kb", 37.8, 38.92},
                                    {"Br", "Ka", 11.91, 13.47}, {"Br", "Kb", 13.29, 13.47} };
-
-    shared_ptr<const PeakFitDetPrefs> fit_prefs = meas->peakFitDetPrefs();
-    if( !fit_prefs && meas->detector() )
-      fit_prefs = meas->detector()->peakFitDetPrefs();
-    const PeakFitUtils::CoarseResolutionType det_type = PeakFitUtils::effective_det_type( fit_prefs, spectrum, meas );
 
     vector<DetXray> xray_lines;
     switch( det_type )
@@ -6400,8 +6456,10 @@ namespace AnalystChecks
                                                                           std::end(detectable_peaks.peaks) );
 
     // The detector resolution at the energy, checked against this spectrum's peaks.
+    const shared_ptr<const PeakFitDetPrefs> fit_prefs = is_from_other_detector( interspec, options.specType )
+                                  ? meas->peakFitDetPrefs() : displayed_peak_fit_prefs( interspec, options.specType );
     const std::function<float(double)> fwhm_fcn = make_expected_fwhm_fcn( meas->detector(), all_peaks, spectrum,
-                                                                          resolve_det_type( interspec, meas, spectrum ) );
+                                                                          resolve_det_type( interspec, meas, spectrum, fit_prefs ) );
     const double expected_fwhm = fwhm_fcn( options.energy );
 
     // The candidate: the Gaussian peak nearest the energy.

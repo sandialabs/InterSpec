@@ -924,6 +924,21 @@ public:
    */
   double areaFromData( std::shared_ptr<const SpecUtils::Measurement> data ) const;
   
+  /** Returns the counts of `data` in the ROI, minus the counts of the continuum; the area of a data-defined peak.
+
+   Unlike for #areaFromData, channels with fewer counts than the continuum are subtracted, so noise averages out.
+   Only the part of the ROI that is within the spectrum is used.
+
+   @param data_counts If not null, set to the counts of `data`, without the continuum being subtracted.
+   */
+  double netAreaFromData( const std::shared_ptr<const SpecUtils::Measurement> &data,
+                          double *data_counts = nullptr ) const;
+  
+  /** Sets the area of a data-defined peak, and its uncertainty, using #netAreaFromData.  To be called when the ROI,
+   continuum, or spectrum of the peak changes; does nothing for Gaussian peaks, whose area is fit.
+   */
+  void setAreaFromData( const std::shared_ptr<const SpecUtils::Measurement> &data );
+  
   
   inline double meanUncert() const;
   inline double sigmaUncert() const;

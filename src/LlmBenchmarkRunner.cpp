@@ -2921,7 +2921,11 @@ void LlmBenchmarkRunner::writeInProgressCheckpoint()
   //  partial results are discarded on resume).
   const string jsonStr = resultsToJsonStr( m_results, m_currentProblem, m_totalExpectedQuestions );
 
+#ifdef _WIN32
+  std::ofstream out( SpecUtils::convert_from_utf8_to_utf16(m_inProgressPath).c_str(), ios::binary | ios::out | ios::trunc );
+#else
   std::ofstream out( m_inProgressPath.c_str(), ios::binary | ios::out | ios::trunc );
+#endif
   if( !out )
   {
     logError( "Failed to write checkpoint file: " + m_inProgressPath );
@@ -2948,7 +2952,11 @@ void LlmBenchmarkRunner::finalizeResults()
   const string jsonStr = resultsToJsonStr( m_results, m_problems.size(), m_totalExpectedQuestions );
 
   {
+#ifdef _WIN32
+    std::ofstream out( SpecUtils::convert_from_utf8_to_utf16(resultsPath).c_str(), ios::binary | ios::out | ios::trunc );
+#else
     std::ofstream out( resultsPath.c_str(), ios::binary | ios::out | ios::trunc );
+#endif
     if( out )
       out << jsonStr;
     else

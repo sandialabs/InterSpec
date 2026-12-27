@@ -5,16 +5,15 @@ function()
 {
   const target = document.querySelector('.Wt-domRoot');
   
-  var urlIdFromName = function(name)
+  // Gives where to upload the file with the (lower case) name `str` to, or null if the name does not say.
+  var urlIdFromName = function(str)
   {
-    var str = name.toLowerCase();
-
     // Prefixes, and words that say what the file is, come before the hints below, which may be part of another word
-    //  (e.g., the "inter" of "Interceptor" and "winter").  "backpack", "backscatter", and "unknown" do not count as
+    //  (e.g., the "inter" of "Interceptor").  "backpack", "backscatter", and "unknown" do not count as
     //  such words, nor do nuclides, such as "I-131" and "K-40", as a prefix.  Of the words, only "fore" comes before the
-    //  prefixes "b-" and "k-" (e.g., "B-DetForeground.n42"), but not the one in "before", "foreign", "forensic", or "forest".
+    //  prefixes "b-" and "k-" (e.g., "B-DetForeground.n42").
     const prefix = /^(b-|i-(?!1[23][0-9](?![0-9]))|k-(?!4[0-9](?![0-9])))/.test(str) ? str[0] : '';
-    if( prefix === 'i' || (prefix ? /([^e]|[^b]e|[a-z]be)fore(?!ign|nsic|sts?(?![a-z]))/ : /fore/).test(str) )
+    if( prefix === 'i' || str.indexOf('fore')>-1 )
       return 'ForegroundUpUrl';
     if( prefix === 'b' || (!prefix && /back(?!pack|scatter)|bkg|bgd|(^|[^a-z])bg(?![a-z])/.test(str)) )
       return 'BackgroundUpUrl';
@@ -32,6 +31,12 @@ function()
       return 'SecondUpUrl';
     return null;
   };
+
+  // Ordinary words with one of the words or hints above in them (e.g., the "cal" of "medical"), that do not say
+  //  what a file is.  Of a "before" joined to other letters (e.g., "TubeFore"), the "fore" does count.
+  const ordinaryWords = new RegExp( '(^|[^a-z])before|foreign|forensic|forests?(?![a-z])|feedback|trunk|bunker|winter|printer|pointer'
+    + '|(med|clin|crit|vert|typ|phys|chem|opt|electr|mechan|pract|tact|histor|ident|techn|cylindr|spher|log)ical'
+    + '|local|scaled|calculat|calcium|californi|check(point|ed|list|out)', 'g' );
 
   // The two halves of a detector definition, dropped together (the server checks their contents).
   var isDrfPair = function(files){
@@ -100,15 +105,30 @@ function()
         // Map files to upload slots (max one per type), maintaining upload order
         const uploadOrder = ["ForegroundUpUrl", "BackgroundUpUrl", "SecondUpUrl"];
         const toUpload = Object.fromEntries(uploadOrder.map(id => [id, null]));
+        const setUpload = function(uid,file){
+          if ( !uid || (toUpload[uid] !== null) )
+            throw 'invalid file';
+          toUpload[uid] = file;
+        };
         
         try
         {
+          let undecided = [];
           for( let file of files )
           {
-            const uid = urlIdFromName(file.name);
-            if ( !uid || (toUpload[uid] !== null) )
-              throw 'invalid file';
-            toUpload[uid] = file;
+            const uid = urlIdFromName( file.name.toLowerCase().replace(ordinaryWords, '$1 ') );
+            if( uid )
+              setUpload( uid, file );
+            else
+              undecided.push( file );
+          }
+
+          // A file whose name only has a hint in an ordinary word is the foreground, if there is no other file for that
+          for( let file of undecided )
+          {
+            const uid = urlIdFromName( file.name.toLowerCase() );
+            const useAsFore = (uid && (undecided.length === 1) && !toUpload.ForegroundUpUrl);
+            setUpload( useAsFore ? 'ForegroundUpUrl' : uid, file );
           }
 
           files_to_upload = uploadOrder

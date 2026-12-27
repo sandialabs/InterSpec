@@ -833,7 +833,7 @@ void LlmConversationHistory::toXml(rapidxml::xml_node<char>* parent, rapidxml::x
 
 void LlmConversationHistory::toXml( const vector<shared_ptr<LlmInteraction>> &conversations,
                                    rapidxml::xml_node<char>* parent, rapidxml::xml_document<char>* doc,
-                                   const bool include_raw_content )
+                                   const bool include_raw_content, const bool include_user_images )
 {
   rapidxml::xml_node<char>* historyNode = doc->allocate_node(rapidxml::node_element, "LlmHistory");
   parent->append_node(historyNode);
@@ -972,7 +972,7 @@ void LlmConversationHistory::toXml( const vector<shared_ptr<LlmInteraction>> &co
             XmlUtils::append_attrib( responseNode, "requestType", reqTypeStr );
 
             // Images the user sent along with the message; see `setSaveUserImages(...)`.
-            if( saveUserImages() && !initialReq->imageContent().empty() )
+            if( include_user_images && !initialReq->imageContent().empty() )
             {
               rapidxml::xml_node<char> *imagesNode = doc->allocate_node( rapidxml::node_element, "Images" );
               responseNode->append_node( imagesNode );
@@ -1067,7 +1067,7 @@ void LlmConversationHistory::toXml( const vector<shared_ptr<LlmInteraction>> &co
               // Recursively serialize the sub-agent conversation (for invoke_* tool calls) so it
               // survives a save/reload round-trip, mirroring ConversationSummary::originalConversations.
               if( toolCall.sub_agent_conversation )
-                toXml( { toolCall.sub_agent_conversation }, toolCallNode, doc, include_raw_content );
+                toXml( { toolCall.sub_agent_conversation }, toolCallNode, doc, include_raw_content, include_user_images );
             }//for( loop over toolCalls )
           }//if( toolCalls && numToolCalls > 0 )
           break;
@@ -1106,7 +1106,7 @@ void LlmConversationHistory::toXml( const vector<shared_ptr<LlmInteraction>> &co
 
             // Recursively serialize the archived original conversations
             if( !summary->originalConversations().empty() )
-              toXml( summary->originalConversations(), responseNode, doc, include_raw_content );
+              toXml( summary->originalConversations(), responseNode, doc, include_raw_content, include_user_images );
           }
           break;
         }

@@ -1385,6 +1385,76 @@ BOOST_FIXTURE_TEST_CASE( test_escape_check_thresholds_and_xrays, InterSpecTestFi
 }//test_escape_check_thresholds_and_xrays
 
 
+// The detector of the background is that of the foreground, so if the user sets its type for the foreground, the x-ray escape peaks of
+//  the background are those of the same crystal - unless the background has settings of its own.
+BOOST_FIXTURE_TEST_CASE( test_xray_escape_background_det_type, InterSpecTestFixture )
+{
+  using SpecUtils::SpectrumType;
+  using PeakFitUtils::CoarseResolutionType;
+  load_analyst_test_spectrum( m_interspec, sm_q567_file );
+
+  const shared_ptr<SpecMeas> foreground = m_interspec->measurment( SpectrumType::Foreground );
+  const auto background = make_shared<SpecMeas>();
+  static_cast<SpecUtils::SpecFile &>( *background ) = static_cast<const SpecUtils::SpecFile &>( *foreground );
+  m_interspec->setSpectrum( background, m_interspec->displayedSamples( SpectrumType::Foreground ), SpectrumType::Background, {} );
+  BOOST_REQUIRE( !background->peakFitDetPrefs() );
+
+  const auto material = [this]( const SpectrumType type ) -> string {
+    AnalystChecks::EscapePeakCheckOptions options;
+    options.energy = 60.0;
+    options.specType = type;
+    const AnalystChecks::EscapePeakCheckStatus result = AnalystChecks::escape_peak_check( options, m_interspec );
+    BOOST_REQUIRE( !result.xrayEscapes.empty() );
+    return result.detectorMaterialAssumed + ", " + result.xrayEscapes.front().element;
+  };//material
+
+  const auto set_type = [this]( const CoarseResolutionType type ){
+    const shared_ptr<SpecMeas> meas = m_interspec->measurment( SpectrumType::Foreground );
+    auto prefs = meas->peakFitDetPrefs() ? make_shared<PeakFitDetPrefs>( *meas->peakFitDetPrefs() ) : make_shared<PeakFitDetPrefs>();
+    prefs->m_det_type = type;
+    meas->setPeakFitDetPrefs( prefs );
+  };//set_type
+
+  for( const CoarseResolutionType type : { CoarseResolutionType::High, CoarseResolutionType::CZT, CoarseResolutionType::LaBr, CoarseResolutionType::Low } )
+  {
+    set_type( type );
+    const string fore = material( SpectrumType::Foreground ), back = material( SpectrumType::Background );
+    BOOST_TEST_MESSAGE( "Foreground: " << fore << "; background: " << back );
+    BOOST_CHECK_EQUAL( fore, back );
+  }//for( loop over types )
+
+  auto own_prefs = make_shared<PeakFitDetPrefs>();
+  own_prefs->m_det_type = CoarseResolutionType::CZT;
+  background->setPeakFitDetPrefs( own_prefs );
+  BOOST_CHECK( SpecUtils::icontains( material( SpectrumType::Background ), "CZT" ) || SpecUtils::icontains( material( SpectrumType::Background ), "CdZnTe" ) );
+
+  // If the files say that they are from different detectors, each has its own type, and not that of the foreground.
+  const auto load = [this]( const string &name, const SpecUtils::DetectorType det_type, const SpectrumType type ){
+    const auto meas = make_shared<SpecMeas>();
+    BOOST_REQUIRE( meas->load_file( SpecUtils::append_path( g_test_file_dir, "AnalystTests/" + name ), SpecUtils::ParserType::Auto, name ) );
+    meas->set_detector_type( det_type );
+    m_interspec->setSpectrum( meas, { *meas->sample_numbers().begin() }, type, {} );
+  };//load
+
+  const string nai_file = "NSDD_2025Jan_Q4_Pb203_NaI.CHN";
+  const auto hpge = SpecUtils::DetectorType::DetectiveEx, nai = SpecUtils::DetectorType::IdentiFinderNG, unknown = SpecUtils::DetectorType::Unknown;
+  for( const auto fore_type : { hpge, unknown } )
+  {
+    load( sm_q567_file, fore_type, SpectrumType::Foreground );
+    if( fore_type == unknown )  //InterSpec then finds the type from the spectrum, once its search for peaks is done
+      set_type( CoarseResolutionType::High );
+    load( nai_file, nai, SpectrumType::SecondForeground );
+    BOOST_CHECK_EQUAL( material( SpectrumType::Foreground ), "Ge (HPGe), Ge" );
+    BOOST_CHECK( SpecUtils::istarts_with( material( SpectrumType::SecondForeground ), "NaI" ) );
+  }
+
+  load( nai_file, nai, SpectrumType::Foreground );
+  load( sm_q567_file, hpge, SpectrumType::SecondForeground );
+  BOOST_CHECK( SpecUtils::istarts_with( material( SpectrumType::Foreground ), "NaI" ) );
+  BOOST_CHECK_EQUAL( material( SpectrumType::SecondForeground ), "Ge (HPGe), Ge" );
+}//test_xray_escape_background_det_type
+
+
 BOOST_FIXTURE_TEST_CASE( test_sum_check_xray_cascade_and_pileup, InterSpecTestFixture )
 {
   load_analyst_test_spectrum( m_interspec, sm_q567_file );
@@ -1930,6 +2000,22 @@ BOOST_FIXTURE_TEST_CASE( test_added_peaks_colored_per_source, InterSpecTestFixtu
   BOOST_REQUIRE( colors.count("Ba133") && colors.count("Cs137") );
   check_one_color_per_source( colors );
 }//test_added_peaks_colored_per_source
+
+
+// Fitting the peaks of a source can take minutes, so it is stopped if the session ends, or closing InterSpec would wait for it.
+BOOST_FIXTURE_TEST_CASE( test_source_peak_fit_can_be_stopped, InterSpecTestFixture )
+{
+  load_analyst_test_spectrum( m_interspec, "Ba133_Cs137_RandomSummingOnly.n42" );
+
+  AnalystChecks::FitPeaksForNuclideOptions fit_options;
+  fit_options.sources = { "Ba133" };
+  fit_options.doNotAddPeaksToUserSession = true;
+  BOOST_REQUIRE( !AnalystChecks::fit_peaks_for_nuclides( fit_options, m_interspec ).fitPeaks.empty() );
+
+  // This is done when the session ends
+  m_interspec->measurment( SpecUtils::SpectrumType::Foreground )->cancel_in_progress_peak_search();
+  BOOST_CHECK_THROW( AnalystChecks::fit_peaks_for_nuclides( fit_options, m_interspec ), std::exception );
+}//test_source_peak_fit_can_be_stopped
 
 
 /** Lets a test enter text as the user does, and see what is shown. */

@@ -955,15 +955,11 @@ std::vector<PeakDef> PeakModel::csv_to_candidate_fit_peaks(
                 datasum = meas->gamma_integral( lx, ux );
 
                 assert( peak_type == PeakDef::DefintionType::DataDefined );
-                // A data-defined peak should never have a CDF-step continuum; if it somehow did,
-                //  and its coefficients were the pre-version-3 BiLinearStepCDF ones, this area
-                //  would be computed before the conversion pass below runs.
-                assert( !PeakContinuum::is_peak_cdf_step_continuum( peak.continuum()->type() ) );
 
                 if( PeakContinuum::is_peak_cdf_step_continuum( peak.continuum()->type() ) )
                 {
-                  // Collect ROI peers that share the same continuum
-                  //. The offset type shouldnt be a step-CDF type, so we dont really need to do this, but we will in case of bad input.
+                  // Collect ROI peers that share the same continuum; as a data-defined peak makes no step itself,
+                  //  this normally only gives the polynomial part, as `PeakDef::netAreaFromData(...)` does.
                   vector<shared_ptr<const PeakDef>> roi_peaks;
                   for( const PeakDef &p : answer )
                   {

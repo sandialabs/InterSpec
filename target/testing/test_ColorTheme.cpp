@@ -741,14 +741,16 @@ BOOST_AUTO_TEST_CASE( WithRgb )
     { "hsl(60, 100%, 50%)", "255,255,0,255" }, { "hsl(10, 69%, 47%)", "203,65,37,255" },
     { "hsl(210,50%,40%)", "51,102,153,255" }, { "hsl(360, 100%, 50%)", "255,0,0,255" },
     { "hsl(-120, 100%, 50%)", "0,0,255,255" }, { "hsl(0, 0%, 100%)", "255,255,255,255" },
-    { "hsla(120, 100%, 25%, 0.6)", "0,128,0,153" }, { "HSL(120 100% 25%)", "0,128,0,255" }
+    { "hsla(120, 100%, 25%, 0.6)", "0,128,0,153" }, { "HSL(120 100% 25%)", "0,128,0,255" },
+    { "RGB(255,153,0)", "255,153,0,255" }, { "rgb(255 153 0)", "255,153,0,255" }, { "rgb(1, 2, 3, 0.2)", "1,2,3,51" },
+    { "rgba(1 2 3 / 20%)", "1,2,3,51" }, { "Rgb(100% 40% 0%)", "255,102,0,255" }, { "rgb(300 -5 0)", "255,0,0,255" }
   };
   for( const pair<string,string> &expected : text_rgba )
     BOOST_CHECK_MESSAGE( rgba_str( ColorTheme::withRgb( Wt::WColor(expected.first) ) ) == expected.second, expected.first
                    << " gives " << rgba_str( ColorTheme::withRgb( Wt::WColor(expected.first) ) ) << ", not " << expected.second );
 
   // The text of a color that Wt understands is kept, as is the one of a color that is not known
-  for( const string text : { "#aabbcc", "rgb(1, 2, 3)", "transparent", "inherit", "hsl(1, 2%)", "hsl(a, 2%, 3%)", "hsl(1, %, 3%)" } )
+  for( const string text : { "#aabbcc", "rgb(1, 2, 3)", "rgba(1, 2, 3, 0.2)", "rgb(50%, 33%, 1%)", "rgb(a b c)", "transparent", "inherit", "hsl(1, 2%)", "hsl(a, 2%, 3%)", "hsl(1, %, 3%)" } )
     BOOST_CHECK_EQUAL( ColorTheme::withRgb( Wt::WColor(text) ).cssText(), text );
   BOOST_CHECK( ColorTheme::withRgb( Wt::WColor() ).isDefault() );
   BOOST_CHECK_EQUAL( ColorTheme::withRgb( Wt::WColor(1,2,3,4) ).cssText(true), Wt::WColor(1,2,3,4).cssText(true) );
@@ -756,6 +758,12 @@ BOOST_AUTO_TEST_CASE( WithRgb )
   BOOST_CHECK( ColorTheme::sameRgb( Wt::WColor("red"), Wt::WColor("#ff0000") ) );
   BOOST_CHECK( !ColorTheme::sameRgb( Wt::WColor("red"), Wt::WColor("blue") ) );
   BOOST_CHECK( !ColorTheme::sameRgb( Wt::WColor("red"), Wt::WColor("#000000") ) );
+
+  for( const string text : { "transparent", " Transparent", "rgba(0, 0, 0, 0)", "#12345600" } )
+    BOOST_CHECK_MESSAGE( !ColorTheme::isVisible( Wt::WColor(text) ), text );
+  for( const string text : { "black", "#000000", "rgba(0, 0, 0, 0.1)" } )
+    BOOST_CHECK_MESSAGE( ColorTheme::isVisible( Wt::WColor(text) ), text );
+  BOOST_CHECK( !ColorTheme::isVisible( Wt::WColor() ) );
 }//BOOST_AUTO_TEST_CASE( WithRgb )
 
 
@@ -1047,6 +1055,137 @@ BOOST_AUTO_TEST_CASE( FailedSaveOnCloseKeepsEdits )
   BOOST_CHECK_EQUAL( num, 1 );
   transaction.commit();
 }//BOOST_AUTO_TEST_CASE( FailedSaveOnCloseKeepsEdits )
+
+
+// Edits to an already stored theme that could not be stored, and are then discarded, are not stored later on, with
+//  whatever InterSpec stores next.
+BOOST_AUTO_TEST_CASE( DiscardAfterFailedSave )
+{
+  AppFixture fixture;
+  InterSpec * const viewer = fixture.m_app->viewer();
+
+  const auto execute = [viewer]( const string &sql ){
+    DataBaseUtils::DbTransaction transaction( *viewer->sql() );
+    viewer->sql()->session()->execute( sql );
+    transaction.commit();
+  };
+  const auto num_named = [viewer]( const string &name ) -> int {
+    DataBaseUtils::DbTransaction transaction( *viewer->sql() );
+    const int num = viewer->sql()->session()->query<int>( "SELECT COUNT(*) FROM ColorThemeInfo" )
+                                             .where( "ThemeName = ?" ).bind( name );
+    transaction.commit();
+    return num;
+  };
+
+  ColorThemeWindow * const window = viewer->showColorThemeWindow();
+  BOOST_REQUIRE( window );
+  Wt::WContainerWidget * const copy = find_widget<Wt::WContainerWidget>( window, []( Wt::WContainerWidget *w ){
+    return w->hasStyleClass( "AddColorTheme" );
+  } );
+  Wt::WPushButton * const save = find_widget<Wt::WPushButton>( window, []( Wt::WPushButton *w ){
+    return w->text().key() == "Save";
+  } );
+  Wt::WMenu * const menu = find_widget<Wt::WMenu>( window, []( Wt::WMenu * ){ return true; } );
+  ColorThemeWidget * const editor = find_widget<ColorThemeWidget>( window, []( ColorThemeWidget * ){ return true; } );
+  BOOST_REQUIRE( copy && save && menu && editor );
+  Wt::WLineEdit * const title = find_widget<Wt::WLineEdit>( editor, []( Wt::WLineEdit * ){ return true; } );
+  BOOST_REQUIRE( title );
+  const auto edit_title = [title]( const string &name ){
+    title->setText( name );
+    title->changed().emit();
+  };
+
+  copy->clicked().emit( Wt::WMouseEvent() );
+  edit_title( "Stored theme" );
+  save->clicked().emit( Wt::WMouseEvent() );
+  BOOST_REQUIRE_EQUAL( num_named( "Stored theme" ), 1 );
+
+  string messages;
+  viewer->messageLogged().connect( [&messages]( Wt::WString msg, int ){ messages += msg.toUTF8() + "\n"; } );
+
+  edit_title( "Discarded edits" );
+  execute( "CREATE TRIGGER NoThemeChange BEFORE UPDATE ON ColorThemeInfo BEGIN SELECT RAISE(ABORT,'database is locked'); END" );
+  save->clicked().emit( Wt::WMouseEvent() );
+  BOOST_CHECK_MESSAGE( messages.find( "Error writing existing color theme" ) != string::npos, "The user was told: " << messages );
+  BOOST_CHECK_EQUAL( window->currentThemeTitle(), "Discarded edits" );
+  execute( "DROP TRIGGER NoThemeChange" );
+
+  // Select another theme, and choose "Discard" in the question about the edits
+  menu->select( 0 );
+  SimpleDialog * const prompt = find_widget<SimpleDialog>( fixture.m_app->domRoot(), []( SimpleDialog *d ){ return !d->isHidden(); } );
+  BOOST_REQUIRE_MESSAGE( prompt, "The user was not asked about the edits" );
+  Wt::WPushButton * const discard = find_widget<Wt::WPushButton>( prompt, []( Wt::WPushButton *w ){
+    return w->text().key() == "ctw-discard-btn";
+  } );
+  BOOST_REQUIRE( discard );
+  discard->clicked().emit( Wt::WMouseEvent() );
+
+  // Anything else that is stored
+  UserPreferences::setPreferenceValue( "ColorThemeIndex", -2, viewer );
+
+  BOOST_CHECK_EQUAL( num_named( "Discarded edits" ), 0 );
+  BOOST_CHECK_EQUAL( num_named( "Stored theme" ), 1 );
+}//BOOST_AUTO_TEST_CASE( DiscardAfterFailedSave )
+
+
+// A theme that could not be removed stays in the list, and is not removed later on, with whatever InterSpec stores next.
+BOOST_AUTO_TEST_CASE( FailedRemovalKeepsTheme )
+{
+  AppFixture fixture;
+  InterSpec * const viewer = fixture.m_app->viewer();
+
+  const auto execute = [viewer]( const string &sql ){
+    DataBaseUtils::DbTransaction transaction( *viewer->sql() );
+    viewer->sql()->session()->execute( sql );
+    transaction.commit();
+  };
+  const auto num_stored = [viewer]() -> int {
+    DataBaseUtils::DbTransaction transaction( *viewer->sql() );
+    const int num = viewer->sql()->session()->query<int>( "SELECT COUNT(*) FROM ColorThemeInfo" );
+    transaction.commit();
+    return num;
+  };
+
+  ColorThemeWindow * const window = viewer->showColorThemeWindow();
+  BOOST_REQUIRE( window );
+  const auto click_icon = [window]( const char * const style_class ){
+    Wt::WContainerWidget * const icon = find_widget<Wt::WContainerWidget>( window, [style_class]( Wt::WContainerWidget *w ){
+      return w->hasStyleClass( style_class );
+    } );
+    BOOST_REQUIRE( icon );
+    icon->clicked().emit( Wt::WMouseEvent() );
+  };
+  const auto remove_theme = [&](){
+    click_icon( "DeleteColorTheme" );
+    Wt::WPushButton * const yes = find_widget<Wt::WPushButton>( fixture.m_app->domRoot(), []( Wt::WPushButton *w ){
+      return (w->text().key() == "Yes") && w->isVisible();
+    } );
+    BOOST_REQUIRE( yes );
+    yes->clicked().emit( Wt::WMouseEvent() );
+  };
+
+  const int num_before = num_stored();
+  click_icon( "AddColorTheme" );
+  Wt::WPushButton * const save = find_widget<Wt::WPushButton>( window, []( Wt::WPushButton *w ){
+    return w->text().key() == "Save";
+  } );
+  Wt::WMenu * const menu = find_widget<Wt::WMenu>( window, []( Wt::WMenu * ){ return true; } );
+  BOOST_REQUIRE( save && menu );
+  save->clicked().emit( Wt::WMouseEvent() );
+  BOOST_REQUIRE_EQUAL( num_stored(), num_before + 1 );
+  const int num_listed = menu->count();
+
+  execute( "CREATE TRIGGER NoRemoval BEFORE DELETE ON ColorThemeInfo BEGIN SELECT RAISE(ABORT,'database is locked'); END" );
+  remove_theme();
+  execute( "DROP TRIGGER NoRemoval" );
+  UserPreferences::setPreferenceValue( "ColorThemeIndex", -2, viewer );
+  BOOST_CHECK_EQUAL( num_stored(), num_before + 1 );
+  BOOST_CHECK_EQUAL( menu->count(), num_listed );
+
+  remove_theme();
+  BOOST_CHECK_EQUAL( num_stored(), num_before );
+  BOOST_CHECK_EQUAL( menu->count(), num_listed - 1 );
+}//BOOST_AUTO_TEST_CASE( FailedRemovalKeepsTheme )
 
 
 // Selecting another theme in the Color Themes window does not lose edits: the user is asked about them first.

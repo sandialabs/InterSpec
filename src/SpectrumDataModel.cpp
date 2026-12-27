@@ -40,6 +40,7 @@
 #include <Wt/WAbstractItemModel.h>
 
 #include "SpecUtils/SpecFile.h"
+#include "InterSpec/ColorTheme.h"
 #include "InterSpec/SpectrumChart.h"
 #include "InterSpec/SpectrumDataModel.h"
 
@@ -846,15 +847,15 @@ bool SpectrumDataModel::secondDataOwnAxis() const
 
 void SpectrumDataModel::setForegroundSpectrumColor( const Wt::WColor &color )
 {
-  m_seriesColors[0] = color.isDefault() ? ns_default_foreground_color : color;
+  m_seriesColors[0] = color.isDefault() ? ns_default_foreground_color : ColorTheme::forPainting( color );
 }
 void SpectrumDataModel::setBackgroundSpectrumColor( const Wt::WColor &color )
 {
-  m_seriesColors[1] = color.isDefault() ? ns_default_background_color : color;
+  m_seriesColors[1] = color.isDefault() ? ns_default_background_color : ColorTheme::forPainting( color );
 }
 void SpectrumDataModel::setSecondarySpectrumColor( const Wt::WColor &color )
 {
-  m_seriesColors[2] = color.isDefault() ? ns_default_secondary_color : color;
+  m_seriesColors[2] = color.isDefault() ? ns_default_secondary_color : ColorTheme::forPainting( color );
 }
 
 vector< Chart::WDataSeries > SpectrumDataModel::suggestDataSeries() const

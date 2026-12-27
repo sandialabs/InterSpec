@@ -6,6 +6,8 @@
 #include <set>
 #include <map>
 #include <mutex>
+#include <regex>
+#include <chrono>
 #include <sstream>
 #include <fstream>
 #include <optional>
@@ -310,8 +312,8 @@ namespace {
 
   /** Deadline for add_analysis_peaks_for_source.  Fits of rich (HPGe, 100+ peak, many-Mcount)
    spectra or many-line sources legitimately take several minutes; abandoning them at the default
-   5 minutes leaves the fit running anyway (it can not be cancelled), with later session calls
-   queued behind it, so give it more time.
+   5 minutes leaves the fit running anyway (it is only cancelled if the session ends), with later
+   session calls queued behind it, so give it more time.
    */
   const int sm_fit_peaks_for_source_timeout_ms = 900000;  // 15 minutes
 
@@ -4452,6 +4454,9 @@ nlohmann::json ToolRegistry::executeGetUnidentifiedDetectedPeaks( const nlohmann
   vector<shared_ptr<const PeakDef>> unidentified_peaks;
   for( const shared_ptr<const PeakDef> &peak : result.peaks )
   {
+    if( !verbose && !peak->gausPeak() )
+      continue;  //`peak_to_simplified_json` is only for Gaussian peaks
+
     if( !peak->hasSourceGammaAssigned()
        && (peak->userLabel().empty() || SpecUtils::icontains(peak->userLabel(), "unknown") ) )
     {
@@ -4462,7 +4467,7 @@ nlohmann::json ToolRegistry::executeGetUnidentifiedDetectedPeaks( const nlohmann
   // Sort peaks by amplitude (largest first)
   std::sort( unidentified_peaks.begin(), unidentified_peaks.end(),
     []( const shared_ptr<const PeakDef> &lhs, const shared_ptr<const PeakDef> &rhs ) -> bool {
-      return lhs->amplitude() > rhs->amplitude();
+      return lhs->peakArea() > rhs->peakArea();
     }
   );
 
@@ -4514,31 +4519,15 @@ nlohmann::json ToolRegistry::executeGetUnidentifiedDetectedPeaks( const nlohmann
           if( !fg_peak )
             return std::nullopt;
           
-          // Find the closest matching background peak (same logic as detected_peaks(...) in AnalystChecks.cpp)
-          shared_ptr<const PeakDef> closest_bg_peak;
-          double smallest_energy_diff = std::numeric_limits<double>::infinity();
-          
-          for( const shared_ptr<const PeakDef> &bg_peak : *bg_peaks )
-          {
-            if( !bg_peak )
-              continue;
-            
-            const double energy_diff = fabs(fg_peak->mean() - bg_peak->mean());
-            const double avg_fwhm = 0.75 * (fg_peak->fwhm() + bg_peak->fwhm()) / 2.0;
-            
-            if( (energy_diff < avg_fwhm) && (energy_diff < smallest_energy_diff) )
-            {
-              closest_bg_peak = bg_peak;
-              smallest_energy_diff = energy_diff;
-            }
-          }
-          
+          // Find the closest matching background peak, as detected_peaks(...) in AnalystChecks.cpp does
+          const shared_ptr<const PeakDef> closest_bg_peak
+                                      = AnalystChecks::elevation_test_background_peak( *fg_peak, *bg_peaks );
           if( !closest_bg_peak )
             return std::nullopt;
           
           // Calculate CPS for both peaks
-          const double fg_cps = fg_peak->amplitude() / fg_live_time;
-          const double bg_cps = closest_bg_peak->amplitude() / bg_live_time;
+          const double fg_cps = fg_peak->peakArea() / fg_live_time;
+          const double bg_cps = closest_bg_peak->peakArea() / bg_live_time;
           
           if( bg_cps <= 0.0 )
             return std::nullopt;
@@ -4586,8 +4575,8 @@ nlohmann::json ToolRegistry::executeGetUnidentifiedDetectedPeaks( const nlohmann
               
               for( json &peak_json : peaks_in_roi )
               {
-                assert( peak_json.is_object() && peak_json.contains("energy") );
-                if( !peak_json.is_object() || !peak_json.contains("energy") )
+                assert( peak_json.is_object() );
+                if( !peak_json.is_object() || !peak_json.contains("energy") )  //region peaks do not have an energy
                   continue;
                 
                 const double peak_energy = get_number( peak_json, "energy" );
@@ -7109,6 +7098,45 @@ nlohmann::json ToolRegistry::executeGetNuclideDecayChain(const nlohmann::json& p
 }//nlohmann::json ToolRegistry::executeGetNuclideDecayChain(const nlohmann::json& params )
 
 
+namespace
+{
+  /** The time zone that a date with a time of day ends with, like "Z", "-05:00", or "EST", in upper case; empty if it has none.
+   AppUtils::time_from_user_text(...) ignores it.
+   */
+  string time_zone_text( const string &date )
+  {
+    // The time of day, up to the first character of the time zone
+    static const std::regex time_regex( R"((\d:\d{2}(:\d{2}([.,]\d+)?)?|\d{8}[T ]\d{4}(\d{2}([.,]\d+)?)?)\s*([AP]M)?\s*(?![AP]M)[A-Z+-])",
+                                        std::regex::ECMAScript | std::regex::icase );
+    std::smatch match;
+    if( !std::regex_search( date, match, time_regex ) )
+      return "";
+
+    string zone = SpecUtils::trim_copy( date.substr( match.position() + match.length() - 1 ) );
+    SpecUtils::to_upper_ascii( zone );
+    return zone;
+  }//time_zone_text(...)
+
+
+  /** How far a time zone, from #time_zone_text, is ahead of UTC.  Throws if it is not UTC, or an offset from it. */
+  std::chrono::minutes time_zone_offset( const string &zone )
+  {
+    static const std::regex offset_regex( R"((UTC|GMT)?\s*([+-])(\d{1,2})(:?([0-5]\d))?)" );
+
+    if( (zone == "Z") || (zone == "UTC") || (zone == "GMT") )
+      return std::chrono::minutes( 0 );
+
+    std::smatch match;
+    if( !std::regex_match( zone, match, offset_regex ) || (std::stoi( match[3].str() ) > 14) )
+      throw runtime_error( "The time zone '" + zone + "' is not understood; please give the dates with 'Z', or an offset from UTC"
+                           " like '-05:00', at their end, or both without a time zone." );
+
+    const int minutes = 60*std::stoi( match[3].str() ) + (match[5].matched ? std::stoi( match[5].str() ) : 0);
+    return std::chrono::minutes( (match[2].str() == "-") ? -minutes : minutes );
+  }//time_zone_offset(...)
+}//namespace
+
+
 nlohmann::json ToolRegistry::executeDecayCalculator( const nlohmann::json &params )
 {
   using namespace std;
@@ -7145,6 +7173,7 @@ nlohmann::json ToolRegistry::executeDecayCalculator( const nlohmann::json &param
 
   // Determine time span
   double timeSpan = 0.0;
+  string timeZoneNote;
 
   const string durKey = find_case_insensitive_key( "time_duration", params );
   const string startKey = find_case_insensitive_key( "start_date", params );
@@ -7176,7 +7205,15 @@ nlohmann::json ToolRegistry::executeDecayCalculator( const nlohmann::json &param
     if( SpecUtils::is_special( endTime ) )
       throw runtime_error( "Could not parse end_date: '" + endStr + expected );
 
-    const auto duration = endTime - startTime;
+    auto duration = endTime - startTime;
+
+    // The times are as written, so if they are for different time zones, account for that.
+    const string startZone = time_zone_text( startStr ), endZone = time_zone_text( endStr );
+    if( startZone.empty() != endZone.empty() )
+      timeZoneNote = "Only one of start_date and end_date has a time zone, so it was ignored, and both were taken to be in the same one.";
+    else if( startZone != endZone )
+      duration -= time_zone_offset( endZone ) - time_zone_offset( startZone );
+
     timeSpan = chrono::duration<double>( duration ).count() * PhysicalUnits::second;
   }
   else
@@ -7231,6 +7268,8 @@ nlohmann::json ToolRegistry::executeDecayCalculator( const nlohmann::json &param
   result["half_life"] = PhysicalUnits::printToBestTimeUnits( nuc->halfLife, 4 );
   result["direction"] = isBackDecay ? "back_decay" : "forward";
   result["time_span"] = PhysicalUnits::printToBestTimeUnits( absTimeSpan, 4 );
+  if( !timeZoneNote.empty() )
+    result["note"] = timeZoneNote;
 
   if( initialAge > DBL_EPSILON )
     result["initial_age"] = PhysicalUnits::printToBestTimeUnits( initialAge, 4 );

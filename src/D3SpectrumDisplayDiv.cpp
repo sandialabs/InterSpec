@@ -3504,9 +3504,10 @@ void D3SpectrumDisplayDiv::performDragCreateRoiWork( double lower_energy, double
                      : ((spec_type == SpecUtils::SpectrumType::Background) ? m_background : m_secondary);
 
   // Peaks being shown were for the other spectrum, so cant be reused
-  if( spec_type != m_last_being_added_type )
+  if( (spec_type != m_last_being_added_type) || (fit_data != m_last_being_added_data.lock()) )
     m_last_being_added_peaks.clear();
   m_last_being_added_type = spec_type;
+  m_last_being_added_data = fit_data;
 
   if( !fit_data || !meas || !fit_meas || !peakModel->peaks(spec_type) )
   {
@@ -3757,6 +3758,16 @@ void D3SpectrumDisplayDiv::useDragCreateRoiFit( std::vector<std::shared_ptr<Peak
   
   const float erange = upper_energy - lower_energy;
   const float midenergy = 0.5f*(lower_energy + upper_energy);
+  
+  // Check if another spectrum has been displayed while the peaks were being fit; they are not for that one.
+  const std::shared_ptr<const Measurement> &displayed = (spec_type == SpecUtils::SpectrumType::Foreground) ? m_foreground
+                     : ((spec_type == SpecUtils::SpectrumType::Background) ? m_background : m_secondary);
+  if( fit_data != displayed )
+  {
+    updateRoiBeingDragged( {} );
+    wApp->triggerUpdate();
+    return;
+  }
   
   try
   {

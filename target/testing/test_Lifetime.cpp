@@ -1064,6 +1064,138 @@ BOOST_FIXTURE_TEST_CASE( PeaksChangedWhileSavedToTemp, SessionFixture )
 }
 
 
+#if( USE_LLM_INTERFACE )
+/** The assistant works on a conversation, that is also in the file, while another thread writes the file to a temporary file
+ (e.g., the assistant has opened another file, and there now is too much in memory). */
+BOOST_FIXTURE_TEST_CASE( AssistantAnswersWhileSavedToTemp, SessionFixture )
+{
+  const shared_ptr<SpecMeas> meas = load_spectrum();
+  const set<int> samples = m_app->viewer()->displayedSamples( SpecUtils::SpectrumType::Foreground );
+
+  LlmToolCall::ImageContent image;
+  image.base64Data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+  image.mimeType = "image/png";
+  image.caption = "Photo A";
+  image.widthPx = image.heightPx = 1;
+
+  LlmConversationHistory history;
+  const shared_ptr<LlmInteraction> convo = history.addUserMessageToMainConversation( "Which nuclides are there?", { image } );
+  const auto add_turn = [&history,&convo](){
+    LlmToolCall call( "get_peaks", "id", nlohmann::json{ {"specType", "Foreground"} } );
+    call.status = LlmToolCall::CallStatus::Success;
+    call.content = string( 200, 'x' );
+    history.addToolResults( { call }, "{}", convo );
+  };
+  while( convo->responses.size() < 200 )
+    add_turn();
+  meas->setLlmConversationHistory( samples, make_shared<vector<shared_ptr<LlmInteraction>>>( history.getConversations() ) );
+
+  // What is written is what there is when it is asked for, as for the peaks
+  auto header = make_shared<SpectraFileHeader>( false, m_app->viewer() );
+  header->setFile( "a_file.n42", meas );
+  {
+    const BusyWorkers busy;
+    header->saveToFileSystem( meas );
+    add_turn();
+    convo->finishTime = std::chrono::system_clock::now();
+  }
+  wait_for_workers();
+  SpecMeas written;
+  BOOST_REQUIRE( written.load_file( header->m_fileSystemLocation, SpecUtils::ParserType::N42_2012 ) );
+  const shared_ptr<vector<shared_ptr<LlmInteraction>>> read_back = written.llmConversationHistory( samples );
+  BOOST_REQUIRE( read_back && (read_back->size() == 1) );
+  BOOST_REQUIRE_EQUAL( read_back->front()->responses.size(), 200 );  //the rest would crash, if the other thread uses `convo`
+  BOOST_CHECK( !read_back->front()->finishTime.has_value() );
+
+  // Going back to the file gives the conversation that goes on, and not a copy
+  BOOST_REQUIRE( meas->llmConversationHistory( samples ) );
+  BOOST_CHECK( meas->llmConversationHistory( samples )->front() == convo );
+
+  // The part of the file with the conversations, as the session writes it, or as another thread does: the last to let go of
+  //  the file writes it too, and a batch analysis writes a copy of it.
+  const auto written_by = []( SpecMeas &file, const bool other_thread ) -> string {
+    const string path = SpecUtils::temp_file_name( "lifetime_convo", SpecUtils::temp_dir() );
+    bool wrote = false;
+    if( other_thread )
+      std::thread( [&](){ wrote = file.save2012N42File( path ); } ).join();
+    else
+      wrote = file.save2012N42File( path );
+    BOOST_REQUIRE( wrote );
+    vector<char> data;
+    SpecUtils::load_file_data( path.c_str(), data );
+    SpecUtils::remove_file( path );
+    const string xml = data.data(), end_tag = "</LlmConversationHistory>";
+    const size_t start = xml.find( "<LlmConversationHistory" ), end = xml.find( end_tag );
+    BOOST_REQUIRE( (start != string::npos) && (end != string::npos) );
+    return xml.substr( start, end + end_tag.size() - start );
+  };
+  const auto num_turns = []( const string &xml ){
+    size_t num = 0;
+    for( size_t pos = xml.find( "<Response " ); pos != string::npos; pos = xml.find( "<Response ", pos + 1 ) )
+      ++num;
+    return num;
+  };
+
+  BOOST_CHECK_EQUAL( num_turns( written_by( *meas, false ) ), 201 );
+  BOOST_CHECK_EQUAL( num_turns( written_by( *meas, true ) ), 200 );
+  SpecMeas copy;
+  copy.uniqueCopyContents( *meas );
+  add_turn();
+  BOOST_CHECK_EQUAL( num_turns( written_by( copy, true ) ), 201 );
+  const auto store = [&](){
+    meas->setLlmConversationHistory( samples, make_shared<vector<shared_ptr<LlmInteraction>>>( history.getConversations() ) );
+  };
+  store();
+  add_turn();
+  BOOST_CHECK_EQUAL( num_turns( written_by( *meas, true ) ), 202 );
+  BOOST_CHECK_EQUAL( num_turns( written_by( *meas, false ) ), 203 );
+
+  // Nothing of the conversation is lost if another thread writes it
+  history.addAutoReplyMessage( "Go on <please> & \"thanks\"", convo );
+  history.addErrorMessage( "No answer", "{\"a\":1}", convo, LlmInteractionError::ErrorType::Timeout );
+  LlmToolCall sub_agent( "invoke_NuclideId", "id2", nlohmann::json{ {"task", "\xC2\xB5" "Ci & <Cs137>"}, {"num", 0.1} } );
+  sub_agent.status = LlmToolCall::CallStatus::Error;
+  sub_agent.executionDuration = std::chrono::milliseconds( 1234 );
+  sub_agent.extra_content = nlohmann::json{ {"signature", "abc"} };
+  sub_agent.sub_agent_conversation = LlmInteraction::createAgent( LlmInteraction::Type::System, "Find it", AgentType::NuclideId, nullptr );
+  sub_agent.sub_agent_conversation->finishTime = std::chrono::system_clock::now();
+  history.addToolCalls( { sub_agent }, "{}", convo, std::chrono::milliseconds( 5 ), "I will look" );
+  history.addAssistantMessageWithThinking( "It is Cs137", "Hmm", "raw", convo, true );
+  LlmConversationHistory::addTokenUsage( convo, 100, 20, 120, 50, 10, 0.0000123 );
+  history.addUserMessageToMainConversation( "Thanks" )->finishTime = std::chrono::system_clock::now();
+  history.applySummary( "It was Cs137", 1 );
+  store();
+  BOOST_CHECK_EQUAL( num_turns( written_by( *meas, true ) ), 210 );  //203, the 5 added above, the sub-agents one, and the summary
+  BOOST_CHECK_EQUAL( written_by( *meas, true ), written_by( *meas, false ) );
+
+  // Whether the user's images are written is decided when the file is written, not when the conversation is stored
+  const bool save_images = LlmConversationHistory::saveUserImages();
+  for( const bool save : { true, false } )
+  {
+    LlmConversationHistory::setSaveUserImages( save );
+    const string by_other_thread = written_by( *meas, true ), by_session = written_by( *meas, false );
+    LlmConversationHistory::setSaveUserImages( save_images );
+    BOOST_CHECK_EQUAL( by_other_thread, by_session );
+    BOOST_CHECK_EQUAL( by_other_thread.find( image.base64Data ) != string::npos, save );
+  }
+
+  for( int i = 0; i < 20; ++i )
+  {
+    header->saveToFileSystem( meas );
+    const auto start = std::chrono::steady_clock::now();
+    while( std::chrono::steady_clock::now() < (start + std::chrono::milliseconds(200)) )
+    {
+      for( int j = 0; j < 200; ++j )
+        add_turn();
+      convo->responses.resize( 200 );
+      convo->responses.shrink_to_fit();
+    }
+  }
+  wait_for_workers();
+}
+#endif //#if( USE_LLM_INTERFACE )
+
+
 /** The user changes the energy while a search for nuclides goes on: the result of that search comes after the new one was
  started, or even after the new one is done, and must not be shown. */
 BOOST_FIXTURE_TEST_CASE( OlderNuclideSearchIsDropped, SessionFixture )

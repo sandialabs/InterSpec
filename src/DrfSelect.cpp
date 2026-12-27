@@ -175,6 +175,7 @@ namespace
     string m_invalid_cell;               // A cell of a spreadsheet row that should be a positive number, but isnt; else empty
     bool m_unused_numbers = false;       // If there are numbers before the energy units, but they arent a spreadsheet row
     bool m_several_detectors = false;    // If more than one row or column was pasted; then nothing else is filled in
+    bool m_blank_coefficient = false;    // If a cell before the last coefficient is blank
   };//struct CoefToFormulaInfo
   
   
@@ -212,6 +213,31 @@ namespace
 
     return answer;
   }//split_coefficients(...)
+
+
+  /** If there is a blank cell before the last number of a list, like the second one of "-6.21<tab><tab>-0.23".  More than one space
+   is not a blank cell, nor is a blank line, unless `cells_are_lines`, as in a column of a spreadsheet.
+   */
+  bool has_blank_cell( const string &txt, const bool cells_are_lines )
+  {
+    const size_t length = txt.find_last_not_of( ",; \t\n\r" ) + 1;  //zero if there is nothing else
+
+    char last_separator = txt.empty() ? '\0' : txt.front();  //the cell before a separator at the start is blank too
+    for( size_t i = 0; i < length; ++i )
+    {
+      const char c = txt[i];
+      const bool is_separator = ((c == ',') || (c == ';') || (c == '\t') || (cells_are_lines && (c == '\n')));
+      if( is_separator && (c == last_separator) )
+        return true;
+
+      if( is_separator )
+        last_separator = c;
+      else if( (c != ' ') && (c != '\r') && (c != '\n') )
+        last_separator = '\0';
+    }//for( loop over characters )
+
+    return false;
+  }//has_blank_cell(...)
 
 
   /** Function to check if someone copy-pasted in coefficiecnts from a spreadsheet, instead
@@ -255,15 +281,17 @@ namespace
     }//for( loop over words )
     
     string coef_txt = fcn, info_txt;
+    string coef_cells = fcn;  //the coefficients, and the unit if it is before them
     if( unit_pos != string::npos )
     {
-      coef_txt = fcn.substr( 0, unit_pos );
+      coef_txt = coef_cells = fcn.substr( 0, unit_pos );
       const size_t coef_pos = fcn.find_first_not_of( word_delims, unit_pos + 3 );
       if( coef_pos != string::npos )
       {
         info_txt = coef_txt;
         info_txt.erase( info_txt.find_last_not_of( ' ' ) + 1 );
         coef_txt = fcn.substr( coef_pos );
+        coef_cells = fcn.substr( unit_pos );
       }
     }//if( unit_pos != string::npos )
     
@@ -278,9 +306,9 @@ namespace
              && (info_txt[pos] == ',') && is_digit( info_txt[pos-1] ) && is_digit( info_txt[pos+1] );
     };
     
-    const auto split_cells = [&]( const char * const delims, const bool split_numbers ) -> vector<string> {
+    const auto split_cells = [&]( const char * const delims, const bool split_numbers, const size_t start_pos = 0 ) -> vector<string> {
       vector<string> cells;
-      for( size_t start = 0, end = 0; start < info_txt.size(); start = end + 1 )
+      for( size_t start = start_pos, end = 0; start < info_txt.size(); start = end + 1 )
       {
         end = info_txt.find_first_of( delims, start );
         while( !split_numbers && is_in_number( end ) )
@@ -315,13 +343,14 @@ namespace
     };
     vector<string> description, dims;
     const char *cell_delims = word_delims;
-    bool have_dims = false, have_energies = false, is_fixed_geom = false;
+    bool have_dims = false, have_energies = false, is_fixed_geom = false, cells_split_numbers = false;
     for( size_t i = 0; !have_dims && (i < delims_and_split_numbers.size()); ++i )
     {
       const char * const delims = delims_and_split_numbers[i].first;
       const bool split_numbers = delims_and_split_numbers[i].second;
       const vector<string> cells = split_cells( delims, split_numbers );
       cell_delims = delims;
+      cells_split_numbers = split_numbers;
       
       // Find the last "Yes" or "No" - which indicates if it is a far-field point source
       //   calibration, or if "No", then a fixed geometry DRF.  Only numbers follow it.
@@ -425,8 +454,99 @@ namespace
       }
     }//for( const size_t unit : earlier_units )
     
+    const bool cells_are_lines = (have_dims && (cell_delims[0] == '\n'));
+    results.m_blank_coefficient = has_blank_cell( coef_cells, cells_are_lines );
+    
     if( have_dims )
     {
+      // If a "Yes" or "No" before the row has numbers after it, they are of another detector, unless there are so few that they
+      //  can be a name, calibration, and comment.  In a column, these can only be after the "Yes" or "No" if it is one of the first cells.
+      bool several_detectors = false, after_yes_no = false;
+      size_t num_numbers = 0, max_num_numbers = 3;
+      for( size_t i = 0; i < description.size(); ++i )
+      {
+        const string &cell = description[i];
+        double dummy;
+        if( is_yes_no( cell ) || (!cell.empty() && !dim_value( cell, dummy )) )
+        {
+          after_yes_no = is_yes_no( cell );
+          max_num_numbers = (cells_are_lines && (i >= 3)) ? 0 : 3;
+          num_numbers = 0;
+        }else if( !cell.empty() )
+        {
+          num_numbers += 1;
+        }
+        several_detectors = (several_detectors || (after_yes_no && (num_numbers > max_num_numbers)));
+      }//for( loop over description )
+      
+      // The lines before the row, like one with the titles of the spreadsheet, are not a part of it.  A cell can have more than one
+      //  line too, so the row is only taken to start on a line that has at least the name, calibration, and comment.  Spreadsheets
+      //  put such a cell in double quotes, so new lines within these are not looked at.
+      const bool is_words = (cell_delims == word_delims);
+      const string separators = string("\r\n") + cell_delims;
+      const auto is_cell_end = [&info_txt, &separators, is_words]( const size_t pos ) -> bool {
+        const size_t next = is_words ? pos : info_txt.find_first_not_of( ' ', pos );
+        return (next >= info_txt.size()) || (separators.find( info_txt[next] ) != string::npos);
+      };//is_cell_end lambda
+      
+      vector<size_t> line_starts;
+      bool at_cell_start = true;
+      for( size_t pos = 0; !cells_are_lines && (pos < info_txt.size()); ++pos )
+      {
+        const char c = info_txt[pos];
+        if( at_cell_start && (c == '"') )
+        {
+          // Quotes that are in the text of such a cell are doubled; if not, they are only of a part of the text, as in "HPGe" 40%
+          size_t end = info_txt.find( '"', pos + 1 );
+          while( (end != string::npos) && (info_txt.compare( end, 2, "\"\"" ) == 0) )
+            end = info_txt.find( '"', end + 2 );
+          if( (end != string::npos) && is_cell_end( end + 1 ) )
+            pos = end;
+        }else if( c == '\n' )
+        {
+          line_starts.push_back( pos + 1 );
+        }
+        at_cell_start = ((separators.find( c ) != string::npos) || (at_cell_start && (c == ' ')));
+      }//for( loop over characters )
+      
+      for( auto line_start = line_starts.rbegin(); line_start != line_starts.rend(); ++line_start )
+      {
+        vector<string> cells = split_cells( cell_delims, cells_split_numbers, *line_start );
+        const size_t num_to_far_field = cells.rend() - std::find_if( cells.rbegin(), cells.rend(), is_yes_no );
+        if( num_to_far_field < 4 )
+          continue;
+        
+        if( is_words && !is_yes_no( cells[0] ) )
+          break;  //a comment can have this many words
+        
+        cells.resize( num_to_far_field - 1 );
+        const auto last_line_is_yes_no = [&is_yes_no]( const string &cell ) -> bool {
+          return is_yes_no( cell.substr( cell.rfind( '\n' ) + 1 ) );
+        };
+        
+        // If the "Yes" or "No" for visible, which is the first cell of a line, is directly before, the new line is in the name
+        const auto cells_before_end = end(description) - cells.size();
+        if( !is_words && (cells.size() == 3) && (cells_before_end != begin(description)) )
+        {
+          const string &previous = *(cells_before_end - 1);
+          const bool is_first = ((cells_before_end - 1) == begin(description)) || SpecUtils::contains( previous, "\n" );
+          if( is_first && last_line_is_yes_no( previous ) )
+            continue;
+        }//if( the new line could be in the name )
+        
+        several_detectors = (several_detectors
+                             || (!is_words && std::any_of( begin(description), cells_before_end, last_line_is_yes_no )));
+        description = cells;
+        break;
+      }//for( loop over lines, from the last one )
+      
+      if( several_detectors )
+      {
+        results = CoefToFormulaInfo();
+        results.m_several_detectors = true;
+        return results;
+      }
+      
       // The first cell could be Yes/No, to indicate if DRF is visible or not; the name is after it
       size_t name_pos = 0;
       while( (name_pos < description.size())
@@ -717,9 +837,11 @@ namespace
 
 
   /** Reads a table of relative efficiency detectors; `is_default` is whether the file comes with InterSpec.
-   Returns the valid detectors, which are none if the file can not be opened.
+   Returns the valid detectors, which are none if the file can not be opened; if `notes` is not null, the reasons that others
+   were left out are appended to it.
    */
-  vector<shared_ptr<DetectorPeakResponse>> read_rel_eff_detectors( const string &filename, const bool is_default )
+  vector<shared_ptr<DetectorPeakResponse>> read_rel_eff_detectors( const string &filename, const bool is_default,
+                                                                   vector<string> *notes = nullptr )
   {
 #ifdef _WIN32
     const std::wstring wfilename = SpecUtils::convert_from_utf8_to_utf16(filename);
@@ -731,7 +853,7 @@ namespace
     vector<string> credits;
     vector<shared_ptr<DetectorPeakResponse>> dets;
     if( input.is_open() )
-      DetectorPeakResponse::parseMultipleRelEffDrfCsv( input, credits, dets );
+      DetectorPeakResponse::parseMultipleRelEffDrfCsv( input, credits, dets, notes );
     
     dets.erase( std::remove_if( begin(dets), end(dets), []( const shared_ptr<DetectorPeakResponse> &det ){
       return !det || !det->isValid();
@@ -2159,22 +2281,39 @@ std::shared_ptr<DetectorPeakResponse> DrfSelect::detectorByName( const std::stri
     return have ? nullptr : matches;
   };//matches_for
   
-  // If files have detectors with the same name, the first is used; the user's files are first.
-  for( const string &filename : potential_rel_eff_det_files() )
-  {
-    const bool is_default = (std::find(begin(default_paths), end(default_paths), filename ) != end(default_paths));
-    for( const shared_ptr<DetectorPeakResponse> &det : read_rel_eff_detectors( filename, is_default ) )
+  // If a detector with this name was left out, since its row in a table is not valid, this is the reason
+  string left_out;
+  const string quoted_name = "'" + name.substr( 0, name.rfind( " (" ) ) + "'";
+  const auto check_notes = [&left_out,&quoted_name]( const vector<string> &notes ){
+    for( const string &note : notes )
     {
-      vector<shared_ptr<DetectorPeakResponse>> * const matches = matches_for( det->name() );
-      if( matches )
-        matches->push_back( det );
+      if( left_out.empty() && SpecUtils::icontains( note, quoted_name ) )
+        left_out = note;
     }
-  }//for( const string &filename : potential_rel_eff_det_files() )
+  };//check_notes
   
-  // Then the detectors that are not in these tables: the ones in the user's data folder, and the generic GADRAS ones.
-  DrfLibrary::ScanRequest request;
+  // If files have detectors with the same name, the first is used; the user's files are first.
   for( const bool built_in : { false, true } )
   {
+    for( const string &filename : potential_rel_eff_det_files() )
+    {
+      const bool is_default = (std::find(begin(default_paths), end(default_paths), filename ) != end(default_paths));
+      if( is_default != built_in )
+        continue;
+      
+      vector<string> notes;
+      for( const shared_ptr<DetectorPeakResponse> &det : read_rel_eff_detectors( filename, is_default, &notes ) )
+      {
+        vector<shared_ptr<DetectorPeakResponse>> * const matches = matches_for( det->name() );
+        if( matches )
+          matches->push_back( det );
+      }
+      
+      check_notes( notes );
+    }//for( const string &filename : potential_rel_eff_det_files() )
+    
+    // Then the detectors that are not in these tables: the ones in the user's data folder, or the generic GADRAS ones.
+    DrfLibrary::ScanRequest request;
     for( const DrfLibrary::Location &loc : DrfLibrary::standardLocations() )
     {
       const bool other_program = (loc.role == DrfLibrary::LocationRole::GadrasInstall)
@@ -2183,18 +2322,26 @@ std::shared_ptr<DetectorPeakResponse> DrfSelect::detectorByName( const std::stri
       if( (loc.builtIn == built_in) && !other_program && (loc.role != DrfLibrary::LocationRole::BuiltInTable) )
         request.locations.push_back( loc );
     }
+    
+    const DrfLibrary::Snapshot library = DrfLibrary::scan( request );
+    for( const DrfLibrary::UnreadableItem &item : library.unreadable )
+      check_notes( { item.error } );
+    
+    for( const DrfLibrary::Entry &entry : library.entries )
+    {
+      if( entry.hidden || !entry.summary || !entry.summary->hasEfficiency )
+        continue;
+      
+      check_notes( entry.notes );
+      
+      vector<shared_ptr<DetectorPeakResponse>> * const matches = matches_for( entry.summary->name );
+      if( matches )
+        matches->push_back( make_shared<DetectorPeakResponse>( *DrfLibrary::loadDrf( entry, nullptr ) ) );
+    }//for( const DrfLibrary::Entry &entry : library.entries )
   }//for( const bool built_in : { false, true } )
   
-  const DrfLibrary::Snapshot library = DrfLibrary::scan( request );
-  for( const DrfLibrary::Entry &entry : library.entries )
-  {
-    if( entry.hidden || !entry.summary || !entry.summary->hasEfficiency )
-      continue;
-    
-    vector<shared_ptr<DetectorPeakResponse>> * const matches = matches_for( entry.summary->name );
-    if( matches )
-      matches->push_back( make_shared<DetectorPeakResponse>( *DrfLibrary::loadDrf( entry, nullptr ) ) );
-  }//for( const DrfLibrary::Entry &entry : library.entries )
+  if( !left_out.empty() )
+    cerr << "Warning: " << left_out << endl;
   
   for( const vector<shared_ptr<DetectorPeakResponse>> *matches : { &exact, &same, &partial } )
   {
@@ -2210,7 +2357,7 @@ std::shared_ptr<DetectorPeakResponse> DrfSelect::detectorByName( const std::stri
     throw runtime_error( "The detector name '" + name + "' could be for any of: " + names + "." );
   }//for( loop over how good the match is )
   
-  throw runtime_error( "Could not find a detector named '" + name + "'." );
+  throw runtime_error( "Could not find a detector named '" + name + "'." + (left_out.empty() ? "" : "  ") + left_out );
 }//detectorByName(...)
 
 
@@ -2769,10 +2916,10 @@ void DrfFormulaForm::fillFieldsFromText()
     info = CoefToFormulaInfo();
 
   // The default is put back when the text no longer gives a value.
-  const auto fill = [this]( WLineEdit *edit, const string &value ){
+  const auto fill = [this]( WLineEdit *edit, const string &value, const bool use_default = true ){
     pair<string,string> &default_and_last = m_autoText[edit];
     const bool user_changed = (edit->text().toUTF8() != default_and_last.second);
-    default_and_last.second = value.empty() ? default_and_last.first : value;
+    default_and_last.second = (value.empty() && use_default) ? default_and_last.first : value;
     if( !user_changed )
       edit->setText( WString::fromUTF8( default_and_last.second ) );
   };//fill
@@ -2780,7 +2927,7 @@ void DrfFormulaForm::fillFieldsFromText()
   // An energy that is missing, or is not valid, is left for #build to tell the user about
   const bool have_range = ((info.m_lower_energy != 0.0f) || (info.m_upper_energy != 0.0f));
   fill( m_name, info.m_det_name );
-  fill( m_diameter, info.m_det_diam );
+  fill( m_diameter, info.m_det_diam, (info.m_geom_type != GeomType::FarFieldAbsolute) );  //a row without the size needs it from the user
   fill( m_setback, info.m_detector_setback );
   fill( m_distance, info.m_source_to_face_distance );
   fill( m_minEnergy, have_range ? SpecUtils::printCompact( info.m_lower_energy, 6 ) : string() );
@@ -2837,6 +2984,8 @@ std::shared_ptr<DetectorPeakResponse> DrfFormulaForm::build() const
     fcn = coefs.m_fcn;
     if( coefs.m_unused_numbers )
       throw runtime_error( WString::tr("dsl-f-err-row").toUTF8() );
+    if( coefs.m_blank_coefficient )
+      throw runtime_error( WString::tr("dsl-f-err-blank-coef").toUTF8() );
     if( !coefs.m_invalid_cell.empty() )
       throw runtime_error( WString::tr("dsl-f-err-cell").arg( Wt::Utils::htmlEncode( coefs.m_invalid_cell ) ).toUTF8() );
   }else if( m_coefMode )
@@ -4624,6 +4773,21 @@ void DrfSelect::updatePreview()
   }
 #endif
 
+  // Such as an FWHM that can not be read, or another detector of the same table
+  if( !entry->notes.empty() )
+  {
+    const size_t num_shown = std::min( entry->notes.size(), size_t(3) );
+    string notes;
+    for( size_t i = 0; i < num_shown; ++i )
+      notes += (i ? " " : "") + entry->notes[i];
+    if( num_shown < entry->notes.size() )
+      notes += " ...";
+
+    if( !details.warning.empty() )
+      details.warning += " ";
+    details.warning += WString::tr( "dsl-pv-file-notes" ).arg( WString::fromUTF8( notes ) );
+  }//if( !entry->notes.empty() )
+
   m_preview->showSummary( entry->summary, details );
   m_preview->setDetector( m_pickedDrf );
   if( !m_pickedError.empty() )
@@ -5307,25 +5471,35 @@ void DrfSelect::confirmDeletePicked()
 
 void DrfSelect::deleteEntry( const long long dbId, const std::string &name )
 {
+  vector<Dbo::ptr<DetectorPeakResponse>> rows;
+  vector<Dbo::ptr<UseDrfPref>> prefs;
   try
   {
     DataBaseUtils::DbTransaction transaction( *m_sql );
     const long long user_id = m_interspec->user().id();
 
-    const auto rows = m_sql->session()->find<DetectorPeakResponse>()
+    const auto row_list = m_sql->session()->find<DetectorPeakResponse>()
                         .where( "InterSpecUser_id = ? AND id = ?" ).bind( user_id ).bind( dbId ).resultList();
-    for( Dbo::ptr<DetectorPeakResponse> row : rows )
+    rows.assign( row_list.begin(), row_list.end() );
+    for( Dbo::ptr<DetectorPeakResponse> &row : rows )
       row.remove();
 
     // Nor pick it automatically for any spectrum any more.
-    const auto prefs = m_sql->session()->find<UseDrfPref>()
+    const auto pref_list = m_sql->session()->find<UseDrfPref>()
                          .where( "InterSpecUser_id = ? AND DrfIndex = ?" ).bind( user_id ).bind( dbId ).resultList();
-    for( Dbo::ptr<UseDrfPref> pref : prefs )
+    prefs.assign( pref_list.begin(), pref_list.end() );
+    for( Dbo::ptr<UseDrfPref> &pref : prefs )
       pref.remove();
 
     transaction.commit();
   }catch( std::exception &e )
   {
+    // The user is told it was not deleted, so do not delete it with whatever is stored next
+    for( const Dbo::ptr<DetectorPeakResponse> &row : rows )
+      DataBaseUtils::forgetChanges( row );
+    for( const Dbo::ptr<UseDrfPref> &pref : prefs )
+      DataBaseUtils::forgetChanges( pref );
+    
     passMessage( WString::tr("dsl-delete-error").arg( Wt::Utils::htmlEncode( name ) ).arg( Wt::Utils::htmlEncode( string(e.what()) ) ), WarningWidget::WarningMsgHigh );
     return;
   }//try / catch

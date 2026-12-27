@@ -37,6 +37,7 @@
 #include <Wt/WText.h>
 #include <Wt/Utils.h>
 #include <Wt/WLineEdit.h>
+#include <Wt/WComboBox.h>
 #include <Wt/WPushButton.h>
 #include <Wt/WApplication.h>
 #include <Wt/WStackedWidget.h>
@@ -306,6 +307,31 @@ namespace
       BOOST_FAIL( "No submit button" );
     }//void submit()
 
+    /** Clicks the button that asks the program for its detectors. */
+    void retrieve_detectors()
+    {
+      vector<Wt::WStackedWidget *> stacks;
+      find_all( m_page, "DrfStack", stacks );
+      BOOST_REQUIRE_EQUAL( stacks.size(), 1 );
+      vector<Wt::WPushButton *> buttons;
+      find_all( stacks[0], "", buttons );
+      BOOST_REQUIRE_EQUAL( buttons.size(), 1 );
+      BOOST_REQUIRE( buttons[0]->isEnabled() );
+      buttons[0]->clicked().emit( Wt::WMouseEvent() );
+    }//void retrieve_detectors()
+
+    /** The detectors to choose from, separated by commas. */
+    string detectors() const
+    {
+      vector<Wt::WComboBox *> selects;
+      find_all( m_page, "", selects );
+      BOOST_REQUIRE_EQUAL( selects.size(), 1 );
+      string answer;
+      for( int i = 0; i < selects[0]->count(); ++i )
+        answer += (i ? "," : "") + selects[0]->itemText(i).toUTF8();
+      return answer;
+    }//string detectors() const
+
     /** The one of the status, error, and result texts that is showing. */
     Wt::WText *showing() const
     {
@@ -528,3 +554,81 @@ BOOST_FIXTURE_TEST_CASE( NoneAppUrl, RidFixture )
 
   BOOST_CHECK_THROW( RemoteRid::handleAppUrl( "ver=1" ), std::exception );
 }//BOOST_AUTO_TEST_CASE( NoneAppUrl )
+
+
+#ifndef _WIN32
+// The user asks a program for its detectors, but enters another program before it has answered: the answer, or error, is
+//  not of the program that is entered now.
+BOOST_FIXTURE_TEST_CASE( DetectorsOfPreviousProgram, RidFixture )
+{
+  const string done = m_dir + "/done";
+  const auto wait_until_answered = [&](){
+    BOOST_REQUIRE( wait_for( [&](){ return SpecUtils::is_file( done ); } ) );
+    int num = 0;
+    wait_for( [&num](){ return (++num > 10); } ); //the answer is given to the session after the program is done
+    SpecUtils::remove_file( done );
+  };
+
+  // Waits for the program to start too, since one that is started at the same moment can hold up the answer of the other
+  const auto ask = [&]( ToolPage &tool, const string &path ){
+    SpecUtils::remove_file( m_dir + "/pid" );
+    tool.enter_url( path );
+    tool.retrieve_detectors();
+    BOOST_REQUIRE( wait_for( [&](){ return SpecUtils::file_size( m_dir + "/pid" ) > 0; } ) );
+  };
+
+  const string other = make_executable( "echo '[\"auto\",\"OtherDet\"]'", "other" );
+  for( const char * const slow_body : { "echo '[\"auto\",\"SlowDet\"]'", "echo 'No license' >&2; false" } )
+  {
+    const string slow = make_executable( string("sleep 2; ") + "touch '" + done + "'; " + slow_body, "slow" );
+    BOOST_TEST_CONTEXT( slow_body )
+    {
+      ToolPage exe( m_interspec, 1 );
+      exe.select();
+      ask( exe, slow );
+      exe.enter_url( other );
+      const string status = exe.showing()->text().toUTF8();
+      wait_until_answered();
+      BOOST_CHECK_EQUAL( exe.detectors(), "" );
+      BOOST_CHECK_EQUAL( exe.showing()->text().toUTF8(), status );
+
+      // The same if the other program has answered already
+      ask( exe, slow );
+      ask( exe, other );
+      wait_for( [&](){ return !exe.detectors().empty(); } );
+      BOOST_CHECK_EQUAL( exe.detectors(), "auto,OtherDet" );
+      wait_until_answered();
+      BOOST_CHECK_EQUAL( exe.detectors(), "auto,OtherDet" );
+
+      // The answer of the program that is entered is used
+      ask( exe, slow );
+      wait_until_answered();
+      const bool is_error = !SpecUtils::contains( slow_body, "SlowDet" );
+      BOOST_CHECK_EQUAL( exe.detectors(), is_error ? "" : "auto,SlowDet" );
+      BOOST_CHECK_EQUAL( exe.showing()->hasStyleClass( "RestRidError" ), is_error );
+    }
+  }//for( const char * const slow_body : ... )
+}//BOOST_AUTO_TEST_CASE( DetectorsOfPreviousProgram )
+
+
+// The user turns off the automatic analysis while one is running: its result is then not wanted anymore
+BOOST_FIXTURE_TEST_CASE( AutomaticAnalysisTurnedOff, RidFixture )
+{
+  const string done = m_dir + "/done";
+  set_pref( "ExternalRidExe", make_executable( "sleep 1; touch '" + done + "'\n"
+                 "echo '{\"code\":0,\"isotopeString\":\"Cs137 (H)\",\"isotopes\":[]}'" ) );
+  for( const int pref_value : { 2, 4 } )
+  {
+    set_pref( "AlwaysCallExternalRid", pref_value );
+    const size_t num_messages = messages().size(), num_dialogs = dialogs().size();
+    RemoteRid::startAutomatedOnLoadAnalysis( m_interspec );
+    RemoteRid::disableAutoRemoteRid( m_interspec );  //what the "Disable Remote RID" button of a notification does
+    BOOST_REQUIRE( wait_for( [&](){ return SpecUtils::is_file( done ); } ) );
+    int num = 0;
+    wait_for( [&num](){ return (++num > 10); } ); //the result is given to the session after the program is done
+    SpecUtils::remove_file( done );
+    BOOST_CHECK_EQUAL( messages().size(), num_messages );
+    BOOST_CHECK_EQUAL( dialogs().size(), num_dialogs );
+  }
+}//BOOST_AUTO_TEST_CASE( AutomaticAnalysisTurnedOff )
+#endif  //#ifndef _WIN32

@@ -29,6 +29,7 @@
 #include "InterSpec/PeakFitDetPrefs.h"
 #include "InterSpec/DataBaseUtils.h"
 #include "InterSpec/RelActAutoGui.h"
+#include "InterSpec/InterSpecServer.h"
 #include "InterSpec/LlmToolRegistry.h"
 #include "InterSpec/UndoRedoManager.h"
 #include "InterSpec/UserPreferences.h"
@@ -1421,7 +1422,7 @@ nlohmann::json executePerformIsotopics(
       drf,
       all_peaks,
       det_type,
-      nullptr,  // no cancel callback
+      InterSpecServer::closingFlag(),  // this holds the session, so InterSpec can not close before it is done
       fitPrefs
     );
 

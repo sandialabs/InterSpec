@@ -1992,7 +1992,7 @@ public:
       }//if( peak is an escape peak, without a matching reference line )
 
       size_t nitems = 0;
-      const double fwhm = p->fwhm();
+      const double fwhm = p->gausPeak() ? p->fwhm() : 0.25*p->roiWidth();
       for( auto iter = begin(distToChoices); iter != end(distToChoices); ++iter )
       {
         const double energydiff = iter->first;
@@ -2166,7 +2166,7 @@ void set_peaks_from_search( InterSpec *viewer,
   for( size_t i = 0; i < peaks->size(); ++i )
   {
     const std::shared_ptr<const PeakDef> p = (*peaks)[i];
-    if( fabs(p->mean()) > 0.1 && fabs(p->amplitude()) > 0.1 )
+    if( !p->gausPeak() || ((fabs(p->mean()) > 0.1) && (fabs(p->amplitude()) > 0.1)) )
       filtered_peaks.push_back( p );
   }
 
@@ -2379,7 +2379,7 @@ void fit_peak_from_double_click( InterSpec *interspec, const double x, const dou
     {
       origPeaks.push_back( p );
 
-      if( ((x >= p->lowerX()) && (x <= p->upperX())) || (fabs(x - p->mean()) < 3.0*p->fwhm()) )
+      if( ((x >= p->lowerX()) && (x <= p->upperX())) || (p->gausPeak() && (fabs(x - p->mean()) < 3.0*p->fwhm())) )
         nearbyOrigPeaks.push_back( p );
 
       //Avoid fitting a peak in the same area a data defined peak is.
@@ -3587,7 +3587,7 @@ std::unique_ptr<std::pair<PeakModel::PeakShrdPtr,std::string>>
         //  to check that we shouldnt swap them, based on relative intensities.
         //
         //  TODO: Havent fully verified this logic when a S.E. or D.E. peak is involved
-        const bool prevAmpSmaller = (prevpeak->amplitude()<peak.amplitude());
+        const bool prevAmpSmaller = (prevpeak->peakArea() < peak.peakArea());
         const bool prevIntenitySmaller = (prevIntensity < thisIntensity);
         if( prevAmpSmaller != prevIntenitySmaller )
         {
@@ -3941,7 +3941,7 @@ vector<shared_ptr<const PeakDef>> assign_srcs_from_ref_lines( const std::shared_
   std::sort( begin(*answerpeaks), end(*answerpeaks), peak_less_than_by_energy );
   
   auto peak_less_than_by_amp = [](const shared_ptr<PeakDef> &lhs, const shared_ptr<PeakDef> &rhs) -> bool {
-    return lhs->amplitude() > rhs->amplitude();
+    return lhs->peakArea() > rhs->peakArea();
   };
   std::sort( begin(unassignedpeaks), end(unassignedpeaks), peak_less_than_by_amp );
   
@@ -4265,10 +4265,13 @@ void refit_peaks_with_drf_fwhm( InterSpec * const interspec, const double rightC
     {
       PeakDef p = *m;
       
-      p.setSigma( drf->peakResolutionSigma(p.mean()) );
-      p.setSigmaUncert( 0.0 );
-      //p.setSigmaUncert( ... DRF FWHM uncert not implemented ... )
-      p.setFitFor( PeakDef::CoefficientType::Sigma, false );
+      if( p.gausPeak() )
+      {
+        p.setSigma( drf->peakResolutionSigma(p.mean()) );
+        p.setSigmaUncert( 0.0 );
+        //p.setSigmaUncert( ... DRF FWHM uncert not implemented ... )
+        p.setFitFor( PeakDef::CoefficientType::Sigma, false );
+      }//if( p.gausPeak() )
       
       inputPeak.push_back( p );
     }
@@ -4887,9 +4890,12 @@ void change_continuum_type_from_right_click( const std::shared_ptr<PeakModel> &m
       throw std::runtime_error( "Somehow no input/starting peaks???" );
     }
     
-    if( peak->type() == PeakDef::DefintionType::DataDefined )
+    const bool has_region_peak = std::any_of( begin(oldPeaksInRoi), end(oldPeaksInRoi),
+                          []( const shared_ptr<const PeakDef> &p ){ return !p->gausPeak(); } );
+    if( has_region_peak )
     {
-      // A region peak is not fit: only the continuum of its ROI, and its area, change; as in `PeakModel::setData(...)`
+      // A ROI with a region peak is not fit: only its continuum, and the area of the region peaks, change; as in
+      //  `PeakModel::setData(...)`
       vector<PeakDef> newPeaks;
       for( const auto &p : newCandidatePeaks )
       {
@@ -4898,7 +4904,7 @@ void change_continuum_type_from_right_click( const std::shared_ptr<PeakModel> &m
       }
       model->updatePeaks( oldPeaksInRoi, newPeaks );
       return;
-    }//if( peak->type() == PeakDef::DefintionType::DataDefined )
+    }//if( has_region_peak )
     
     if( newCandidatePeaks.size() > 1 )
     {
@@ -5071,14 +5077,14 @@ void change_skew_type_from_right_click( const std::shared_ptr<PeakModel> &model,
     vector<shared_ptr<const PeakDef>> peaks_in_roi = model->peaksSharingRoi( peak );
     for( const auto &p : peaks_in_roi )
     {
-      if( peak->type() == PeakDef::DefintionType::DataDefined )
+      if( p->type() == PeakDef::DefintionType::DataDefined )
       {
         const WString msg = WString::tr("psgu-change-skew-not-gaus")
           .arg( std::to_string(rightClickEnergy) );
         
         passMessage( msg, WarningWidget::WarningMsgInfo );
         return;
-      }//if( peak not Gaussian defined )
+      }//if( p not Gaussian defined )
     }//for( const auto &p : peaks_in_roi )
     
     // `peak` should be in peaks_in_roi
@@ -5250,13 +5256,6 @@ void change_skew_type_from_right_click( const std::shared_ptr<PeakModel> &model,
 }//change_skew_type_from_right_click(...)
   
 
-namespace
-{
-/** Makes the continuum of `peak` a line through the data on either side of its ROI.
-
- The peak may be from another spectrum, or program, so only the part of its ROI that is in the range of `data`
- is kept.  Returns false, without changing the peak, if its mean, or all of its ROI, is outside of this range.
- */
 bool estimate_linear_continuum( PeakDef &peak, const shared_ptr<const SpecUtils::Measurement> &data )
 {
   const double min_energy = data->gamma_energy_min(), max_energy = data->gamma_energy_max();
@@ -5273,6 +5272,8 @@ bool estimate_linear_continuum( PeakDef &peak, const shared_ptr<const SpecUtils:
 }//estimate_linear_continuum(...)
 
 
+namespace
+{
 /** Tells the user that peaks from a file, or the previous spectrum, could not be fit; can be called from any thread. */
 void post_template_fit_error( const string &sessionid, const string &error )
 {
@@ -5340,7 +5341,7 @@ try
     bool already_has = false;
     const double centroid = peak.mean();
     for( const PeakDef &p : orig_peaks )
-      already_has = (already_has || (fabs(p.mean() - centroid) < 1.5*p.sigma()));
+      already_has = (already_has || (fabs(p.mean() - centroid) < 1.5*(p.gausPeak() ? p.sigma() : 0.25*p.roiWidth())));
     if( already_has )
       continue;
     
@@ -5477,7 +5478,7 @@ try
     bool already_has = false;
     const double centroid = peak.mean();
     for( const PeakDef &p : orig_peaks )
-      already_has = (already_has || (fabs(p.mean() - centroid) < 1.5*p.sigma()));
+      already_has = (already_has || (fabs(p.mean() - centroid) < 1.5*(p.gausPeak() ? p.sigma() : 0.25*p.roiWidth())));
     if( already_has )
       continue;
     

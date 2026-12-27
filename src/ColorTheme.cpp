@@ -559,14 +559,18 @@ namespace
     return names;
   }//css_color_names()
 
-  /** Fills in the red, green, blue, and alpha of "hsl(h, s%, l%)" or "hsla(h, s%, l%, alpha)"; returns false if
-   `text` is something else.
+  /** Fills in the red, green, blue, and alpha of, e.g., "rgb(r, g, b)", "rgb(r g b / alpha)", "hsl(h, s%, l%)" or
+   "hsla(h, s%, l%, alpha)", in lower case; returns false if `text` is something else.
    */
-  bool parse_hsl( const string &text, Wt::WColor &color )
+  bool parse_color_function( const string &text, Wt::WColor &color )
   {
     vector<string> fields;
-    SpecUtils::split( fields, text, "(), " );
-    if( ((fields.size() != 4) && (fields.size() != 5)) || ((fields[0] != "hsl") && (fields[0] != "hsla")) )
+    SpecUtils::split( fields, text, "(), /" );
+    if( (fields.size() != 4) && (fields.size() != 5) )
+      return false;
+
+    const bool is_rgb = ((fields[0] == "rgb") || (fields[0] == "rgba"));
+    if( !is_rgb && (fields[0] != "hsl") && (fields[0] != "hsla") )
       return false;
 
     double vals[4] = { 0.0, 0.0, 0.0, 1.0 };
@@ -578,9 +582,19 @@ namespace
         field.pop_back();
       if( !SpecUtils::parse_double( field.c_str(), field.size(), vals[i-1] ) || IsNan(vals[i-1]) || IsInf(vals[i-1]) )
         return false;
-      if( percent || (i == 2) || (i == 3) )  //saturation and lightness are always percents
+      if( is_rgb && (i < 4) )
+        vals[i-1] = std::clamp( (percent ? (vals[i-1] * 255 / 100) : vals[i-1]), 0.0, 255.0 );
+      else if( percent || (i == 2) || (i == 3) )  //saturation and lightness are always percents
         vals[i-1] /= 100.0;
     }//for( loop over fields )
+
+    const int alpha = static_cast<int>( std::round( 255.0*std::clamp( vals[3], 0.0, 1.0 ) ) );
+    if( is_rgb )
+    {
+      // Wt does not round these either
+      color = Wt::WColor( static_cast<int>(vals[0]), static_cast<int>(vals[1]), static_cast<int>(vals[2]), alpha );
+      return true;
+    }
 
     const double hue = std::fmod( std::fmod( vals[0], 360.0 ) + 360.0, 360.0 );
     const double saturation = std::clamp( vals[1], 0.0, 1.0 );
@@ -594,10 +608,9 @@ namespace
       return static_cast<int>( std::round( 255.0*value ) );
     };
 
-    color = Wt::WColor( channel(0.0), channel(8.0), channel(4.0),
-                        static_cast<int>( std::round( 255.0*std::clamp( vals[3], 0.0, 1.0 ) ) ) );
+    color = Wt::WColor( channel(0.0), channel(8.0), channel(4.0), alpha );
     return true;
-  }//bool parse_hsl(...)
+  }//bool parse_color_function(...)
 }//namespace
 
 
@@ -613,8 +626,28 @@ Wt::WColor ColorTheme::withRgb( const Wt::WColor &color )
     return Wt::WColor( (pos->second >> 16) & 0xFF, (pos->second >> 8) & 0xFF, pos->second & 0xFF );
 
   Wt::WColor answer;
-  return parse_hsl( text, answer ) ? answer : color;
+  if( !parse_color_function( text, answer ) )
+    return color;
+
+  // Wt reads "rgb(1, 2, 3)" itself, but not, e.g., "RGB(1, 2, 3)" or "rgb(1 2 3)"
+  const bool wt_read_it = SpecUtils::starts_with( text, "rgb" ) && (answer.red() == color.red())
+                          && (answer.green() == color.green()) && (answer.blue() == color.blue())
+                          && (answer.alpha() == color.alpha());
+  return wt_read_it ? color : answer;
 }//withRgb(...)
+
+
+bool ColorTheme::isVisible( const Wt::WColor &color )
+{
+  return !color.isDefault() && color.alpha()
+         && !SpecUtils::iequals_ascii( SpecUtils::trim_copy( color.name().toUTF8() ), "transparent" );
+}//isVisible(...)
+
+
+Wt::WColor ColorTheme::forPainting( const Wt::WColor &color )
+{
+  return (color.isDefault() || isVisible( color )) ? withRgb( color ) : Wt::WColor( 0, 0, 0, 0 );
+}//forPainting(...)
 
 
 bool ColorTheme::sameRgb( const Wt::WColor &lhs, const Wt::WColor &rhs )

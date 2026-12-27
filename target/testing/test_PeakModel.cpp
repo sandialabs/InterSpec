@@ -66,18 +66,24 @@
 #include "InterSpec/PeakFit.h"
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/InterSpec.h"
+#include "InterSpec/IsotopeId.h"
 #include "InterSpec/PeakModel.h"
 #include "InterSpec/AuxWindow.h"
 #include "InterSpec/RelEffChart.h"
+#include "InterSpec/AnalystChecks.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/PeakFitUtils.h"
 #include "InterSpec/InterSpecUser.h"
 #include "InterSpec/PeakFitDetPrefs.h"
 #include "InterSpec/PeakInfoDisplay.h"
 #include "InterSpec/UndoRedoManager.h"
+#include "InterSpec/MakeFwhmForDrf.h"
 #include "InterSpec/RelActCalcAuto.h"
 #include "InterSpec/UserPreferences.h"
 #include "InterSpec/ReferenceLineInfo.h"
+#include "InterSpec/DetectorPeakResponse.h"
+#include "InterSpec/IsotopeSearchByEnergy.h"
+#include "InterSpec/ReferencePhotopeakDisplay.h"
 #include "InterSpec/PeakSearchGuiUtils.h"
 #include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/D3SpectrumDisplayDiv.h"
@@ -911,6 +917,40 @@ struct SessionFixture
     return false;
   }//run_posted(...)
 
+  /** The spectrum chart. */
+  D3SpectrumDisplayDiv *find_chart()
+  {
+    D3SpectrumDisplayDiv *chart = nullptr;
+    const std::function<void(Wt::WWidget *)> find_in = [&]( Wt::WWidget * const w ){
+      if( !chart )
+        chart = dynamic_cast<D3SpectrumDisplayDiv *>( w );
+      for( Wt::WWidget * const child : w->children() )
+        find_in( child );
+    };
+    find_in( m_interspec );
+    BOOST_REQUIRE( chart );
+    return chart;
+  }//find_chart()
+
+  /** Displays a spectrum from 0 to 3000 keV, with `per_keV` counts per keV, and peaks of 5000 counts, with a sigma of 2 keV,
+   at `means`.
+   */
+  void display_peaks( const vector<double> &means, const float per_keV, const SpecUtils::SpectrumType type )
+  {
+    const shared_ptr<SpecUtils::Measurement> meas = make_shared<SpecUtils::Measurement>( *make_flat_spectrum() );
+    const shared_ptr<vector<float>> counts = make_shared<vector<float>>( meas->num_gamma_channels(), per_keV );
+    for( const double mean : means )
+    {
+      for( size_t i = 0; i < counts->size(); ++i )
+        (*counts)[i] += static_cast<float>( 5000.0/std::sqrt(2.0*3.14159265*4.0) * std::exp( -0.125*(i + 0.5 - mean)*(i + 0.5 - mean) ) );
+    }
+    meas->set_gamma_counts( counts, 300.0f, 300.0f );
+    meas->set_sample_number( 1 );
+    const shared_ptr<SpecMeas> spec = make_shared<SpecMeas>();
+    spec->add_measurement( meas, true );
+    m_interspec->setSpectrum( spec, { 1 }, type, {} );
+  }//display_peaks(...)
+
   /** Displays a spectrum, from 0 to 3000 keV, with peaks of 5000 counts at 6, 1000, and 2992 keV.  Its energies are given by
    its channel edges, so can not be used past the ends of the spectrum; where a peak from elsewhere may be.
    */
@@ -1238,6 +1278,664 @@ BOOST_FIXTURE_TEST_CASE( sharedRegionPeakContinuumType, SessionFixture )
     }//BOOST_TEST_CONTEXT
   }//for( loop over types )
 }//BOOST_FIXTURE_TEST_CASE( sharedRegionPeakContinuumType, SessionFixture )
+
+
+// The same, from a Gaussian peak that shares its region with a region peak
+BOOST_FIXTURE_TEST_CASE( gaussianPeakSharingRegionPeakContinuumType, SessionFixture )
+{
+  // The Gaussian peak has 5000 counts, on 10 counts per keV; the region peak has the same region, so also the same counts
+  display_peaks( { 1000.0 }, 10.0f, SpecUtils::SpectrumType::Foreground );
+  const shared_ptr<PeakModel> model = m_interspec->peakModel();
+
+  for( const PeakContinuum::OffsetType type : { PeakContinuum::Quadratic, PeakContinuum::Constant, PeakContinuum::FlatStep,
+                                                PeakContinuum::NoOffset, PeakContinuum::External } )
+  {
+    for( const bool right_click : { true, false } )
+    {
+      BOOST_TEST_CONTEXT( "Continuum type " << PeakContinuum::offset_type_name(type) << (right_click ? ", right-click" : ", Peak Manager") )
+      {
+        const shared_ptr<PeakDef> gaus = make_shared<PeakDef>( 1000.0, 2.0, 5000.0 );
+        gaus->continuum()->setType( PeakContinuum::Linear );
+        gaus->continuum()->setRange( 985.0, 1030.0 );
+        gaus->continuum()->setParameters( 1000.0, vector<double>{ 10.0, 0.0 }, vector<double>{} );
+        const shared_ptr<PeakDef> region = make_shared<PeakDef>( 1015.0, 2.0, 1.0 );
+        region->m_type = PeakDef::DataDefined;
+        region->setContinuum( gaus->continuum() );
+        model->setPeaks( vector<shared_ptr<const PeakDef>>{ gaus, region } );
+
+        if( right_click )
+        {
+          PeakSearchGuiUtils::change_continuum_type_from_right_click( m_interspec, 1000.0, type );
+        }else
+        {
+          const string label = Wt::WString::tr( PeakContinuum::offset_type_label_tr(type) ).toUTF8();
+          BOOST_CHECK( model->setData( model->index( 0, PeakModel::kContinuumType ), Wt::WString::fromUTF8(label), Wt::ItemDataRole::Edit ) );
+        }
+
+        BOOST_REQUIRE_EQUAL( model->npeaks(), size_t(2) );
+        const shared_ptr<const PeakDef> new_gaus = model->peakPtr( 0 ), new_region = model->peakPtr( 1 );
+        BOOST_CHECK( new_gaus->type() == PeakDef::GaussianDefined );
+        BOOST_CHECK( new_region->type() == PeakDef::DataDefined );
+        BOOST_CHECK( new_gaus->continuum() == new_region->continuum() );
+        BOOST_CHECK_EQUAL( static_cast<int>(new_gaus->continuum()->type()), static_cast<int>(type) );
+        BOOST_CHECK_CLOSE( new_gaus->peakArea(), 5000.0, 10.0 );
+        BOOST_CHECK_CLOSE( new_region->peakArea(), (type == PeakContinuum::NoOffset) ? 5450.0 : 5000.0, 2.0 );
+        BOOST_CHECK_EQUAL( static_cast<int>(gaus->continuum()->type()), static_cast<int>(PeakContinuum::Linear) );  //undo needs this
+      }//BOOST_TEST_CONTEXT
+    }//for( const bool right_click : { true, false } )
+  }//for( loop over types )
+
+  // The skew type can not be changed, as for a region peak; the user is told why
+  string message;
+  Wt::Signals::connection conn = m_interspec->messageLogged().connect( [&message]( const Wt::WString &msg, int ){
+    message += msg.toUTF8();
+  } );
+  const shared_ptr<const PeakDef> before = model->peakPtr( 0 );
+  PeakSearchGuiUtils::change_skew_type_from_right_click( m_interspec, 1000.0, PeakDef::Bortel );
+  conn.disconnect();
+  BOOST_CHECK_MESSAGE( message.find( "is not Gaussian defined" ) != string::npos, "The message was '" << message << "'" );
+  BOOST_CHECK( model->peakPtr( 0 ) == before );
+}//BOOST_FIXTURE_TEST_CASE( gaussianPeakSharingRegionPeakContinuumType, SessionFixture )
+
+
+// Fitting a Gaussian peak that shares its region with a region peak again leaves one region: the region peak gets the continuum
+//  of the fit, and its area for it
+BOOST_FIXTURE_TEST_CASE( refitPeakSharingRegionPeak, SessionFixture )
+{
+  // The Gaussian peak at 1000 keV has 5000 counts, on 10 counts per keV; the continuum starts at 14 counts per keV
+  display_peaks( { 1000.0, 1017.0 }, 10.0f, SpecUtils::SpectrumType::Foreground );
+  const shared_ptr<DetectorPeakResponse> drf = make_shared<DetectorPeakResponse>();
+  drf->setFwhmCoefficients( { 4.71f*4.71f }, DetectorPeakResponse::kSqrtPolynomial );
+  m_interspec->measurment( SpecUtils::SpectrumType::Foreground )->setDetector( drf );
+  const shared_ptr<PeakModel> model = m_interspec->peakModel();
+
+  typedef PeakSearchGuiUtils::RefitPeakType RefitType;
+  for( const RefitType type : { RefitType::Standard, RefitType::Delicate, RefitType::RoiAgressive, RefitType::WithDrfFwhm } )
+  {
+    for( const size_t num_gaus : { size_t(1), size_t(2) } )
+    {
+      BOOST_TEST_CONTEXT( "Type of refit " << static_cast<int>(type) << ", with " << num_gaus << " Gaussian peaks" )
+      {
+        const shared_ptr<PeakDef> gaus = make_shared<PeakDef>( 1000.5, 2.2, 4500.0 );
+        gaus->continuum()->setType( PeakContinuum::Linear );
+        gaus->continuum()->setRange( 985.0, (num_gaus == 1) ? 1009.0 : 1030.0 );
+        gaus->continuum()->setParameters( 1000.0, vector<double>{ 14.0, 0.0 }, vector<double>{} );
+        const shared_ptr<PeakDef> region = make_shared<PeakDef>( 1007.0, 2.0, 1.0 );
+        region->m_type = PeakDef::DataDefined;
+        region->setContinuum( gaus->continuum() );
+        vector<shared_ptr<const PeakDef>> peaks{ gaus, region };
+        if( num_gaus == 2 )
+        {
+          const shared_ptr<PeakDef> other = make_shared<PeakDef>( *gaus );
+          other->setMean( 1016.5 );
+          peaks.push_back( other );
+        }
+        model->setPeaks( peaks );
+
+        PeakSearchGuiUtils::refit_peaks_from_right_click( m_interspec, 1000.0, type );
+
+        BOOST_REQUIRE_EQUAL( model->npeaks(), peaks.size() );
+        double region_area = 0.0;
+        for( const shared_ptr<const PeakDef> &p : *model->peaks() )
+        {
+          BOOST_CHECK( p->continuum() == model->peakPtr( 0 )->continuum() );
+          BOOST_CHECK_CLOSE( p->continuum()->offset_integral( 990.0, 1000.0, nullptr, nullptr, 0 ), 100.0, 10.0 );
+          BOOST_CHECK_CLOSE( p->lowerX(), 985.0, 1.0E-6 );
+          if( p->gausPeak() )
+            BOOST_CHECK_CLOSE( p->peakArea(), 5000.0, 2.0 );
+          else
+            region_area += p->peakArea();
+        }
+        BOOST_CHECK_CLOSE( region_area, 5000.0*num_gaus, 2.0 );
+        BOOST_CHECK_CLOSE( gaus->continuum()->parameters().at(0), 14.0, 1.0E-6 );  //undo needs this
+      }//BOOST_TEST_CONTEXT
+    }//for( const size_t num_gaus : { 1, 2 } )
+  }//for( loop over types of refit )
+}//BOOST_FIXTURE_TEST_CASE( refitPeakSharingRegionPeak, SessionFixture )
+
+
+// A region peak does not have a width, but does not keep a double-click elsewhere in the spectrum from fitting a peak
+BOOST_FIXTURE_TEST_CASE( doubleClickWithRegionPeakElsewhere, SessionFixture )
+{
+  for( const SpecUtils::SpectrumType type : { SpecUtils::SpectrumType::Foreground, SpecUtils::SpectrumType::Background,
+                                              SpecUtils::SpectrumType::SecondForeground } )
+  {
+    BOOST_TEST_CONTEXT( "Spectrum type " << static_cast<int>(type) )
+    {
+      const Wt::WFlags<Wt::KeyboardModifier> mods = (type == SpecUtils::SpectrumType::Foreground) ? Wt::KeyboardModifier::None
+                           : ((type == SpecUtils::SpectrumType::Background) ? Wt::KeyboardModifier::Alt : Wt::KeyboardModifier::Shift);
+      const shared_ptr<PeakModel> model = m_interspec->peakModel();
+
+      display_peaks( { 1000.0, 1500.0 }, 10.0f, type );
+      BOOST_CHECK_NO_THROW( m_interspec->searchForSinglePeak( 1000.0, "", mods ) );
+      BOOST_REQUIRE( model->peaks( type ) && (model->peaks( type )->size() == 1) );
+      const shared_ptr<const PeakDef> alone = model->peaks( type )->front();
+
+      display_peaks( { 1000.0, 1500.0 }, 10.0f, type );
+      const shared_ptr<PeakDef> region = make_shared<PeakDef>( 1500.0, 2.0, 1.0 );
+      region->m_type = PeakDef::DataDefined;
+      region->continuum()->setType( PeakContinuum::Linear );
+      region->continuum()->setRange( 1485.0, 1515.0 );
+      region->continuum()->setParameters( 1500.0, vector<double>{ 10.0, 0.0 }, vector<double>{} );
+      region->setAreaFromData( m_interspec->displayedHistogram( type ) );
+      model->setPeaks( { region }, type );
+      BOOST_CHECK_NO_THROW( m_interspec->searchForSinglePeak( 1000.0, "", mods ) );
+
+      const deque<shared_ptr<const PeakDef>> peaks = *model->peaks( type );
+      BOOST_CHECK_EQUAL( peaks.size(), size_t(2) );
+      if( peaks.size() != 2 )
+        continue;
+      BOOST_CHECK( peaks[0]->type() == PeakDef::GaussianDefined );
+      BOOST_CHECK_CLOSE( peaks[0]->mean(), alone->mean(), 1.0E-3 );
+      BOOST_CHECK_CLOSE( peaks[0]->peakArea(), alone->peakArea(), 0.1 );
+      BOOST_CHECK( peaks[1]->type() == PeakDef::DataDefined );
+      BOOST_CHECK_CLOSE( peaks[1]->peakArea(), 5000.0, 0.1 );
+    }//BOOST_TEST_CONTEXT
+  }//for( loop over spectrum types )
+}//BOOST_FIXTURE_TEST_CASE( doubleClickWithRegionPeakElsewhere, SessionFixture )
+
+
+// The peak search that keeps the existing peaks also finds the other peaks if one of the existing ones is a region peak
+BOOST_FIXTURE_TEST_CASE( peakSearchWithRegionPeak, SessionFixture )
+{
+  // 0.4 keV per channel, with a FWHM of 1.6 keV, as for HPGe; the region peak, at 750 keV, has no counts above the continuum
+  const shared_ptr<SpecUtils::EnergyCalibration> cal = make_shared<SpecUtils::EnergyCalibration>();
+  cal->set_polynomial( 4096, { 0.0f, 0.4f }, {} );
+  const shared_ptr<vector<float>> counts = make_shared<vector<float>>( 4096, 40.0f );
+  const vector<double> means{ 300.0, 600.0, 750.0, 900.0, 1173.2, 1332.5, 1500.0 };
+  for( const double mean : means )
+  {
+    for( size_t i = 0; (mean != 750.0) && (i < counts->size()); ++i )
+    {
+      const double x = (0.4*(i + 0.5) - mean) / 0.7;
+      (*counts)[i] += static_cast<float>( 5000.0*0.4/(0.7*std::sqrt(2.0*3.14159265)) * std::exp( -0.5*x*x ) );
+    }
+  }
+  const shared_ptr<SpecUtils::Measurement> meas = make_shared<SpecUtils::Measurement>();
+  meas->set_gamma_counts( counts, 300.0f, 300.0f );
+  meas->set_energy_calibration( cal );
+  meas->set_sample_number( 1 );
+  const shared_ptr<SpecMeas> spec = make_shared<SpecMeas>();
+  spec->add_measurement( meas, true );
+  m_interspec->setSpectrum( spec, { 1 }, SpecUtils::SpectrumType::Foreground, {} );
+
+  const shared_ptr<PeakDef> region = make_shared<PeakDef>( 750.0, 1.0, 1.0 );
+  region->m_type = PeakDef::DataDefined;
+  region->continuum()->setType( PeakContinuum::Linear );
+  region->continuum()->setRange( 740.0, 760.0 );
+  region->continuum()->setParameters( 750.0, vector<double>{ 100.0, 0.0 }, vector<double>{} );
+  region->setAreaFromData( meas );
+  m_interspec->peakModel()->setPeaks( vector<shared_ptr<const PeakDef>>{ region } );
+
+  // The peaks get their source from the reference lines
+  BOOST_REQUIRE( m_interspec->referenceLinesWidget() );
+  m_interspec->referenceLinesWidget()->setNuclideAndAge( "Co60", "" );
+
+  PeakSearchGuiUtils::automated_search_for_peaks( m_interspec, true );
+  accept_fit_peaks();
+
+  const deque<shared_ptr<const PeakDef>> &peaks = *m_interspec->peakModel()->peaks();
+  BOOST_REQUIRE_EQUAL( peaks.size(), means.size() );
+  for( size_t i = 0; i < means.size(); ++i )
+  {
+    BOOST_CHECK_SMALL( peaks[i]->mean() - means[i], 0.2 );
+    BOOST_CHECK_SMALL( peaks[i]->peakArea() - ((i == 2) ? 0.0 : 5000.0), 250.0 );
+    BOOST_CHECK_EQUAL( peaks[i]->gausPeak(), (i != 2) );
+    BOOST_CHECK_EQUAL( peaks[i]->hasSourceGammaAssigned(), ((i == 4) || (i == 5)) );
+  }
+
+  // So does the search that is done when a file with a region peak is opened
+  const shared_ptr<SpecMeas> with_region = make_shared<SpecMeas>();
+  with_region->add_measurement( make_shared<SpecUtils::Measurement>( *meas ), true );
+  with_region->setPeaks( { region }, { 1 } );
+  m_interspec->setSpectrum( with_region, { 1 }, SpecUtils::SpectrumType::Foreground, {} );
+  BOOST_REQUIRE_EQUAL( m_interspec->peakModel()->npeaks(), size_t(1) );
+  bool is_set = false;
+  m_interspec->hintPeaksSet().connect( [&is_set]( const SpecUtils::SpectrumType ){ is_set = true; } );
+  m_interspec->searchForHintPeaks( with_region, { 1 }, m_interspec->displayedHistogram( SpecUtils::SpectrumType::Foreground ), nullptr );
+  BOOST_CHECK( run_posted( [&is_set](){ return is_set; } ) );
+  BOOST_REQUIRE( with_region->automatedSearchPeaks( { 1 } ) );
+  BOOST_CHECK_EQUAL( with_region->automatedSearchPeaks( { 1 } )->size(), means.size() );
+
+  // Region peaks do not have a width, so are not used to fit the width of the peaks of the detector
+  MakeFwhmForDrfWindow * const window = m_interspec->fwhmFromForegroundWindow( true );
+  BOOST_REQUIRE( window );
+  int num_rows = 0;
+  const std::function<void(Wt::WWidget *)> count_rows = [&]( Wt::WWidget * const w ){
+    const Wt::WAbstractItemView * const table = dynamic_cast<const Wt::WAbstractItemView *>( w );
+    if( table && table->model() )
+      num_rows += table->model()->rowCount();
+    for( Wt::WWidget * const child : w->children() )
+      count_rows( child );
+  };
+  BOOST_CHECK( run_posted( [&]() -> bool { num_rows = 0; count_rows( window->tool() ); return num_rows; } ) );
+  BOOST_CHECK_EQUAL( num_rows, static_cast<int>(means.size()) - 1 );
+  BOOST_CHECK_NO_THROW( m_interspec->deleteFwhmFromForegroundWindow() );
+}//BOOST_FIXTURE_TEST_CASE( peakSearchWithRegionPeak, SessionFixture )
+
+
+// A background with a region peak, opened with a foreground.  When the peak searches of both are done, the background is searched for
+//  the peaks of the foreground, in another thread, where an exception ends the program
+BOOST_FIXTURE_TEST_CASE( backgroundWithRegionPeak, SessionFixture )
+{
+  for( const bool is_hpge : { true, false } )
+  {
+    BOOST_TEST_CONTEXT( (is_hpge ? "High resolution" : "Low resolution") )
+    {
+      const size_t nchannel = is_hpge ? 4096 : 1024;
+      const double width = 1638.4 / nchannel;
+
+      // Each line has 5000 counts in the foreground, and in the background
+      const auto make_spec = [=]( const vector<double> &lines ) -> shared_ptr<SpecMeas> {
+        const shared_ptr<vector<float>> counts = make_shared<vector<float>>( nchannel, static_cast<float>(100.0*width) );
+        for( const double line : lines )
+        {
+          const double sigma = is_hpge ? 0.7 : 0.03*std::sqrt(line*661.0);
+          for( size_t i = 0; i < nchannel; ++i )
+          {
+            const double x = (width*(i + 0.5) - line) / sigma;
+            (*counts)[i] += static_cast<float>( 5000.0*width/(sigma*std::sqrt(2.0*3.14159265)) * std::exp( -0.5*x*x ) );
+          }
+        }//for( const double line : lines )
+
+        const shared_ptr<SpecUtils::EnergyCalibration> cal = make_shared<SpecUtils::EnergyCalibration>();
+        cal->set_polynomial( nchannel, { 0.0f, static_cast<float>(width) }, {} );
+        const shared_ptr<SpecUtils::Measurement> meas = make_shared<SpecUtils::Measurement>();
+        meas->set_gamma_counts( counts, 300.0f, 300.0f );
+        meas->set_energy_calibration( cal );
+        meas->set_sample_number( 1 );
+        const shared_ptr<SpecMeas> spec = make_shared<SpecMeas>();
+        spec->add_measurement( meas, true );
+        return spec;
+      };//make_spec
+
+      const auto add_region = [width]( const shared_ptr<SpecMeas> &spec, const vector<pair<double,double>> &ranges ){
+        deque<shared_ptr<const PeakDef>> peaks;
+        for( const pair<double,double> &range : ranges )
+        {
+          const double mean = 0.5*(range.first + range.second);
+          const shared_ptr<PeakDef> region = make_shared<PeakDef>( mean, 1.0, 1.0 );
+          region->m_type = PeakDef::DataDefined;
+          region->continuum()->setType( PeakContinuum::Linear );
+          region->continuum()->setRange( range.first, range.second );
+          region->continuum()->setParameters( mean, vector<double>{ 100.0, 0.0 }, vector<double>{} );
+          region->setAreaFromData( spec->measurement_at_index( size_t(0) ) );
+          peaks.push_back( region );
+        }
+        spec->setPeaks( peaks, { 1 } );
+      };//add_region
+
+      // The region peak of the background has no line in it; of those of the foreground, only the one at 600 keV has a line that is
+      //  not in the background
+      const shared_ptr<SpecMeas> fore = make_spec( { 300.0, 600.0, 900.0, 1300.0 } );
+      const shared_ptr<SpecMeas> back = make_spec( { 300.0, 1300.0 } );
+      const double half = is_hpge ? 10.0 : 75.0;
+      add_region( fore, { {600.0 - half, 600.0 + half}, {1300.0 - half, 1300.0 + half} } );
+      add_region( back, { {750.0 - half, 750.0 + half} } );
+      m_interspec->setSpectrum( fore, { 1 }, SpecUtils::SpectrumType::Foreground, {} );
+      m_interspec->setSpectrum( back, { 1 }, SpecUtils::SpectrumType::Background, {} );
+
+      // As the app does when a file is opened
+      m_interspec->searchForHintPeaks( fore, { 1 }, m_interspec->displayedHistogram( SpecUtils::SpectrumType::Foreground ), nullptr );
+      m_interspec->searchForHintPeaks( back, { 1 }, m_interspec->displayedHistogram( SpecUtils::SpectrumType::Background ), nullptr );
+      BOOST_REQUIRE( run_posted( [&back](){ return back->hasRecoveredBackgroundForForeground( { 1 }, { 1 } ); } ) );
+      BOOST_REQUIRE( back->automatedSearchPeaks( { 1 } ) );
+      BOOST_CHECK_EQUAL( back->automatedSearchPeaks( { 1 } )->size(), size_t(3) );
+
+      // The peaks that are not in the background, as the assistant is given them
+      AnalystChecks::DetectedPeaksOptions options;
+      options.specType = SpecUtils::SpectrumType::Foreground;
+      options.nonBackgroundPeaksOnly = true;
+      AnalystChecks::DetectedPeakStatus detected;
+      BOOST_REQUIRE_NO_THROW( detected = AnalystChecks::detected_peaks( options, m_interspec ) );
+      BOOST_REQUIRE_EQUAL( detected.peaks.size(), size_t(2) );
+      BOOST_CHECK( !detected.peaks[0]->gausPeak() );
+      BOOST_CHECK_CLOSE( detected.peaks[0]->mean(), 600.0, 0.1 );
+      BOOST_CHECK( detected.peaks[1]->gausPeak() );
+      BOOST_CHECK_CLOSE( detected.peaks[1]->mean(), 900.0, 0.5 );
+    }//BOOST_TEST_CONTEXT
+  }//for( const bool is_hpge : { true, false } )
+}//BOOST_FIXTURE_TEST_CASE( backgroundWithRegionPeak, SessionFixture )
+
+
+// Peaks from a CSV, or GADRAS, can be fit if there is a region peak already; only one in its region is skipped
+BOOST_FIXTURE_TEST_CASE( templatePeaksWithExistingRegionPeak, SessionFixture )
+{
+  display_peaks( { 1000.0, 1500.0 }, 10.0f, SpecUtils::SpectrumType::Foreground );
+  const shared_ptr<const SpecUtils::Measurement> data = m_interspec->displayedHistogram( SpecUtils::SpectrumType::Foreground );
+  PeakDef region( 1500.0, 2.0, 5000.0 );
+  region.m_type = PeakDef::DataDefined;
+  region.continuum()->setType( PeakContinuum::Linear );
+  region.continuum()->setRange( 1485.0, 1515.0 );
+  region.continuum()->setParameters( 1500.0, vector<double>{ 10.0, 0.0 }, vector<double>{} );
+
+  for( const bool from_gadras : { false, true } )
+  {
+    BOOST_TEST_CONTEXT( (from_gadras ? "GADRAS" : "CSV") )
+    {
+      vector<PeakDef> input;
+      for( const double mean : { 1000.0, 1500.0 } )
+      {
+        PeakDef peak( mean, 2.0, 5000.0 );
+        peak.continuum()->setType( from_gadras ? PeakContinuum::NoOffset : PeakContinuum::Linear );
+        peak.continuum()->setRange( mean - 15.0, mean + 15.0 );
+        input.push_back( peak );
+      }
+
+      m_interspec->peakModel()->setPeaks( vector<PeakDef>{ region } );
+      if( from_gadras )
+        PeakSearchGuiUtils::prepare_and_add_gadras_peaks( data, input, { region }, make_shared<PeakFitDetPrefs>(), nullptr, m_app->sessionId() );
+      else
+        PeakSearchGuiUtils::fit_template_peaks( data, input, { region }, PeakSearchGuiUtils::PeakTemplateFitSrc::CsvFile,
+                                                make_shared<PeakFitDetPrefs>(), m_app->sessionId() );
+      accept_fit_peaks();
+
+      const deque<shared_ptr<const PeakDef>> &peaks = *m_interspec->peakModel()->peaks();
+      BOOST_REQUIRE_EQUAL( peaks.size(), size_t(2) );
+      BOOST_CHECK( peaks[0]->gausPeak() );
+      BOOST_CHECK_SMALL( peaks[0]->mean() - 1000.0, 0.5 );
+      BOOST_CHECK( peaks[1]->type() == PeakDef::DataDefined );
+      BOOST_CHECK_CLOSE( peaks[1]->peakArea(), 5000.0, 0.1 );
+    }//BOOST_TEST_CONTEXT
+  }//for( const bool from_gadras : { false, true } )
+}//BOOST_FIXTURE_TEST_CASE( templatePeaksWithExistingRegionPeak, SessionFixture )
+
+
+// The nuclide search compares the lines of a nuclide to all peaks, also region peaks; those get their area, with the counts that
+//  are below the continuum subtracted
+BOOST_FIXTURE_TEST_CASE( nuclideSearchWithRegionPeak, SessionFixture )
+{
+  display_peaks( { 1000.0, 1500.0 }, 10.0f, SpecUtils::SpectrumType::Foreground );
+  const shared_ptr<const SpecUtils::Measurement> data = m_interspec->displayedHistogram( SpecUtils::SpectrumType::Foreground );
+  vector<shared_ptr<const PeakDef>> peaks;
+  double weights[2] = { 0.0, 0.0 };
+  for( const bool region_peaks : { false, true } )
+  {
+    peaks.clear();
+    for( const double mean : { 1000.0, 1500.0 } )
+    {
+      const shared_ptr<PeakDef> peak = make_shared<PeakDef>( mean, 2.0, 5000.0 );
+      peak->continuum()->setType( PeakContinuum::Linear );
+      peak->continuum()->setRange( mean - 15.0, mean + 15.0 );
+      peak->continuum()->setParameters( mean, vector<double>{ 10.0, 0.0 }, vector<double>{} );
+      if( region_peaks )
+        peak->m_type = PeakDef::DataDefined;
+      peaks.push_back( peak );
+    }
+
+    const vector<SandiaDecay::EnergyRatePair> lines{ { 1.0, 1000.0 }, { 0.5, 1500.0 }, { 0.4, 2000.0 } };
+    BOOST_REQUIRE_NO_THROW( weights[region_peaks] = IsotopeId::profile_weight( nullptr, data, peaks, {}, lines, { 1000.0 }, { 5.0 },
+                                                                               26.0, 0.0, "" ) );
+  }//for( const bool region_peaks : { false, true } )
+  BOOST_CHECK_CLOSE( weights[0], weights[1], 0.1 );
+
+  // Selecting a result looks for the peaks that were searched for
+  m_interspec->peakModel()->setPeaks( peaks );
+  IsotopeSearchByEnergy * const search = m_interspec->nuclideSearch();
+  BOOST_REQUIRE( search );
+  search->setNextSearchEnergy( 1000.0, 5.0 );
+  int num_peaks = -1;
+  BOOST_CHECK_NO_THROW( num_peaks = search->numSearchEnergiesOnPeaks() );
+  BOOST_CHECK_EQUAL( num_peaks, 1 );
+}//BOOST_FIXTURE_TEST_CASE( nuclideSearchWithRegionPeak, SessionFixture )
+
+
+// The background-subtracted file has all peaks, also the region peaks, with their continuum and area for the new spectrum
+BOOST_FIXTURE_TEST_CASE( backgroundSubtractWithRegionPeak, SessionFixture )
+{
+  for( const string what : { "In a region of its own", "On a global continuum", "Sharing its region with a Gaussian peak" } )
+  {
+    BOOST_TEST_CONTEXT( what )
+    {
+      const bool shared_region = (what.find( "Sharing" ) == 0);
+      // Subtracting the background leaves 6 of the 10 counts per keV, and all 5000 counts of each peak
+      display_peaks( { 1000.0, 1500.0 }, 10.0f, SpecUtils::SpectrumType::Foreground );
+      display_peaks( {}, 4.0f, SpecUtils::SpectrumType::Background );
+
+      vector<shared_ptr<const PeakDef>> orig;
+      for( const double mean : { 1000.0, 1500.0 } )
+      {
+        const shared_ptr<PeakDef> peak = make_shared<PeakDef>( mean, 2.0, 5000.0 );
+        peak->continuum()->setType( PeakContinuum::Linear );
+        peak->continuum()->setRange( mean - 15.0, mean + 15.0 );
+        peak->continuum()->setParameters( mean, vector<double>{ 10.0, 0.0 }, vector<double>{} );
+        orig.push_back( peak );
+      }
+      const shared_ptr<PeakDef> region = make_shared<PeakDef>( *orig[1] );
+      region->m_type = PeakDef::DataDefined;
+      if( shared_region )
+      {
+        region->setMean( 1505.0 );
+        orig.push_back( region );
+      }else
+      {
+        orig[1] = region;
+        if( what == "On a global continuum" )
+        {
+          region->continuum()->setType( PeakContinuum::External );
+          region->continuum()->setExternalContinuum( estimateContinuum( m_interspec->displayedHistogram( SpecUtils::SpectrumType::Foreground ) ) );
+        }
+      }//if( shared_region ) / else
+      m_interspec->peakModel()->setPeaks( orig );
+
+      const shared_ptr<const SpecMeas> before = m_interspec->measurment( SpecUtils::SpectrumType::Foreground );
+      m_interspec->finishHardBackgroundSub( make_shared<bool>( false ), make_shared<bool>( false ) );
+      BOOST_REQUIRE( m_interspec->measurment( SpecUtils::SpectrumType::Foreground ) != before );
+
+      const deque<shared_ptr<const PeakDef>> peaks = *m_interspec->peakModel()->peaks();
+      BOOST_CHECK_EQUAL( peaks.size(), orig.size() );
+      for( size_t i = 0; i < std::min( peaks.size(), orig.size() ); ++i )
+      {
+        BOOST_CHECK( peaks[i]->type() == orig[i]->type() );
+        BOOST_CHECK_CLOSE( peaks[i]->peakArea(), 5000.0, 2.0 );
+        BOOST_CHECK_CLOSE( peaks[i]->continuum()->offset_integral( peaks[i]->lowerX(), peaks[i]->upperX(), nullptr, nullptr, 0 ), 180.0, 10.0 );
+      }
+      if( shared_region && (peaks.size() == 3) )
+        BOOST_CHECK( peaks[1]->continuum() == peaks[2]->continuum() );
+    }//BOOST_TEST_CONTEXT
+  }//for( const string what : ... )
+}//BOOST_FIXTURE_TEST_CASE( backgroundSubtractWithRegionPeak, SessionFixture )
+
+
+// Undo gives back all of the region, after a part of it was erased by dragging over it with the shift key
+BOOST_FIXTURE_TEST_CASE( undoErasingPartOfRegion, SessionFixture )
+{
+  for( const SpecUtils::SpectrumType type : { SpecUtils::SpectrumType::Foreground, SpecUtils::SpectrumType::Background,
+                                              SpecUtils::SpectrumType::SecondForeground } )
+  {
+    for( const string what : { "Gaussian peak", "region peak", "two peaks", "two peaks, of which one is erased" } )
+    {
+      BOOST_TEST_CONTEXT( what << ", spectrum type " << static_cast<int>(type) )
+      {
+        display_peaks( { 1000.0, 1500.0 }, 10.0f, type );
+        const shared_ptr<PeakModel> model = m_interspec->peakModel();
+        UndoRedoManager * const undo = m_interspec->undoRedoManager();
+        BOOST_REQUIRE( undo );
+
+        const shared_ptr<PeakDef> peak = make_shared<PeakDef>( 1000.0, 2.0, 5000.0 );
+        peak->continuum()->setType( PeakContinuum::Linear );
+        peak->continuum()->setRange( 985.0, 1015.0 );
+        peak->continuum()->setParameters( 1000.0, vector<double>{ 10.0, 0.0 }, vector<double>{} );
+        if( what == "region peak" )
+          peak->m_type = PeakDef::DataDefined;
+        deque<shared_ptr<const PeakDef>> orig( 1, peak );
+        if( what.find( "two peaks" ) == 0 )
+        {
+          const shared_ptr<PeakDef> other = make_shared<PeakDef>( (what == "two peaks") ? 1003.0 : 1011.0, 2.0, 50.0 );
+          other->setContinuum( peak->continuum() );
+          orig.push_back( other );
+        }
+        const size_t num_after = (what == "two peaks, of which one is erased") ? 1 : orig.size();
+        model->setPeaks( orig, type );
+
+        m_interspec->excludePeaksFromRange( 1009.0, 1020.0, type );
+        BOOST_REQUIRE_EQUAL( model->peaks( type )->size(), num_after );
+        for( const shared_ptr<const PeakDef> &p : *model->peaks( type ) )
+        {
+          BOOST_CHECK_CLOSE( p->lowerX(), 985.0, 1.0E-6 );
+          BOOST_CHECK_CLOSE( p->upperX(), 1009.0, 1.0E-6 );
+          BOOST_CHECK( p->continuum() == model->peaks( type )->front()->continuum() );
+        }
+
+        undo->executeUndo();
+        BOOST_REQUIRE_EQUAL( model->peaks( type )->size(), orig.size() );
+        for( const shared_ptr<const PeakDef> &p : *model->peaks( type ) )
+        {
+          BOOST_CHECK_CLOSE( p->lowerX(), 985.0, 1.0E-6 );
+          BOOST_CHECK_CLOSE( p->upperX(), 1015.0, 1.0E-6 );
+        }
+
+        undo->executeRedo();
+        BOOST_REQUIRE_EQUAL( model->peaks( type )->size(), num_after );
+        BOOST_CHECK_CLOSE( model->peaks( type )->front()->upperX(), 1009.0, 1.0E-6 );
+      }//BOOST_TEST_CONTEXT
+    }//for( const string what : ... )
+  }//for( loop over spectrum types )
+}//BOOST_FIXTURE_TEST_CASE( undoErasingPartOfRegion, SessionFixture )
+
+
+/** What the menu that is shown for a right-click does. */
+struct RightClickMenu : public InterSpec
+{
+  static void make_own_continuum( InterSpec * const viewer, const double energy )
+  {
+    viewer->*(&RightClickMenu::m_rightClickEnergy) = energy;
+    (viewer->*(&RightClickMenu::makePeakFromRightClickHaveOwnContinuum))();
+  }
+};//struct RightClickMenu
+
+
+// Undo gives back the region of two peaks, after one of them was given its own continuum
+BOOST_FIXTURE_TEST_CASE( undoOwnContinuum, SessionFixture )
+{
+  display_peaks( { 1000.0, 1015.0 }, 10.0f, SpecUtils::SpectrumType::Foreground );
+  const shared_ptr<PeakModel> model = m_interspec->peakModel();
+  UndoRedoManager * const undo = m_interspec->undoRedoManager();
+  BOOST_REQUIRE( undo );
+
+  for( const bool region_peak : { false, true } )
+  {
+    BOOST_TEST_CONTEXT( (region_peak ? "The other peak is a region peak" : "Two Gaussian peaks") )
+    {
+      const shared_ptr<PeakDef> first = make_shared<PeakDef>( 1000.0, 2.0, 5000.0 );
+      first->continuum()->setType( PeakContinuum::Linear );
+      first->continuum()->setRange( 985.0, 1030.0 );
+      first->continuum()->setParameters( 1000.0, vector<double>{ 10.0, 0.0 }, vector<double>{} );
+      const shared_ptr<PeakDef> second = make_shared<PeakDef>( 1015.0, 2.0, 5000.0 );
+      second->setContinuum( first->continuum() );
+      if( region_peak )
+      {
+        second->m_type = PeakDef::DataDefined;
+        second->setAreaFromData( m_interspec->displayedHistogram( SpecUtils::SpectrumType::Foreground ) );
+      }
+      model->setPeaks( vector<shared_ptr<const PeakDef>>{ first, second } );
+
+      RightClickMenu::make_own_continuum( m_interspec, 1000.0 );
+      BOOST_REQUIRE_EQUAL( model->npeaks(), size_t(2) );
+      const shared_ptr<const PeakDef> new_first = model->peakPtr( 0 ), new_second = model->peakPtr( 1 );
+      BOOST_CHECK( new_first->continuum() != new_second->continuum() );
+      BOOST_CHECK_CLOSE( new_first->peakArea(), 5000.0, 2.0 );
+      BOOST_CHECK_LT( new_first->upperX(), 1020.0 );
+      BOOST_CHECK_CLOSE( new_second->peakArea(), (region_peak ? 10000.0 : 5000.0), 2.0 );
+      if( region_peak )
+      {
+        BOOST_CHECK_CLOSE( new_second->lowerX(), 985.0, 1.0E-6 );
+        BOOST_CHECK_CLOSE( new_second->upperX(), 1030.0, 1.0E-6 );
+      }else
+      {
+        BOOST_CHECK_GT( new_second->lowerX(), 995.0 );
+      }
+
+      undo->executeUndo();
+      BOOST_REQUIRE_EQUAL( model->npeaks(), size_t(2) );
+      for( const shared_ptr<const PeakDef> &p : *model->peaks() )
+      {
+        BOOST_CHECK( p->continuum() == first->continuum() );
+        BOOST_CHECK_CLOSE( p->lowerX(), 985.0, 1.0E-6 );
+        BOOST_CHECK_CLOSE( p->upperX(), 1030.0, 1.0E-6 );
+      }
+
+      if( region_peak )
+      {
+        // The same, for the region peak: it keeps its region
+        RightClickMenu::make_own_continuum( m_interspec, 1015.0 );
+        BOOST_REQUIRE_EQUAL( model->npeaks(), size_t(2) );
+        BOOST_CHECK_LT( model->peakPtr( 0 )->upperX(), 1020.0 );
+        BOOST_CHECK( model->peakPtr( 1 )->type() == PeakDef::DataDefined );
+        BOOST_CHECK_CLOSE( model->peakPtr( 1 )->lowerX(), 985.0, 1.0E-6 );
+        BOOST_CHECK_CLOSE( model->peakPtr( 1 )->upperX(), 1030.0, 1.0E-6 );
+        BOOST_CHECK_CLOSE( model->peakPtr( 1 )->peakArea(), 10000.0, 2.0 );
+      }//if( region_peak )
+    }//BOOST_TEST_CONTEXT
+  }//for( const bool region_peak : { false, true } )
+}//BOOST_FIXTURE_TEST_CASE( undoOwnContinuum, SessionFixture )
+
+
+// The peaks of a dragged out region are only for the spectrum they were fit in, and not for one that is opened during the fit
+BOOST_FIXTURE_TEST_CASE( otherSpectrumDuringRegionDrag, SessionFixture )
+{
+  D3SpectrumDisplayDiv * const chart = find_chart();
+  const shared_ptr<PeakModel> model = m_interspec->peakModel();
+  for( const SpecUtils::SpectrumType type : { SpecUtils::SpectrumType::Foreground, SpecUtils::SpectrumType::Background } )
+  {
+    for( const bool other_spectrum : { false, true } )
+    {
+      BOOST_TEST_CONTEXT( "Spectrum type " << static_cast<int>(type) << (other_spectrum ? ", with" : ", without") << " another spectrum" )
+      {
+        display_peaks( { 1000.0 }, 10.0f, type );
+        const shared_ptr<const SpecMeas> first = m_interspec->measurment( type );
+        chart->performDragCreateRoiWork( 985.0, 1015.0, 1, true, -1.0, -1.0, type );
+        if( other_spectrum )
+          display_peaks( { 1500.0 }, 10.0f, type );
+
+        // The peak of a second drag, in what is displayed now, is there once the first fit is done; or a little earlier
+        const double second_mean = other_spectrum ? 1500.0 : 1000.0;
+        if( other_spectrum )
+          chart->performDragCreateRoiWork( 1485.0, 1515.0, 1, true, -1.0, -1.0, type );
+        const auto num_at = [&]( const double mean ) -> size_t {
+          size_t num = 0;
+          for( const shared_ptr<const PeakDef> &p : *model->peaks( type ) )
+            num += (fabs( p->mean() - mean ) < 5.0);
+          return num;
+        };
+        BOOST_CHECK( run_posted( [&](){ return num_at( second_mean ) > 0; } ) );
+        size_t num_waits = 0;
+        run_posted( [&num_waits](){ return (++num_waits) > 20; } );
+
+        BOOST_CHECK_EQUAL( num_at( second_mean ), size_t(1) );
+        if( other_spectrum )
+          BOOST_CHECK_EQUAL( num_at( 1000.0 ), size_t(0) );
+      }//BOOST_TEST_CONTEXT
+    }//for( const bool other_spectrum : { false, true } )
+  }//for( loop over spectrum types )
+}//BOOST_FIXTURE_TEST_CASE( otherSpectrumDuringRegionDrag, SessionFixture )
+
+
+// The same, for a spectrum that is opened during the drag: what is added is the peak in the new spectrum, and not the one that was
+//  shown before
+BOOST_FIXTURE_TEST_CASE( otherSpectrumBeforeEndOfRegionDrag, SessionFixture )
+{
+  D3SpectrumDisplayDiv * const chart = find_chart();
+  const shared_ptr<PeakModel> model = m_interspec->peakModel();
+  for( const SpecUtils::SpectrumType type : { SpecUtils::SpectrumType::Foreground, SpecUtils::SpectrumType::Background,
+                                              SpecUtils::SpectrumType::SecondForeground } )
+  {
+    BOOST_TEST_CONTEXT( "Spectrum type " << static_cast<int>(type) )
+    {
+      display_peaks( { 1000.0 }, 10.0f, type );
+      chart->performDragCreateRoiWork( 985.0, 1015.0, -1, false, -1.0, -1.0, type );
+      size_t num_waits = 0;
+      run_posted( [&num_waits](){ return (++num_waits) > 20; } );  //the peak at 1000 keV is shown now
+      BOOST_CHECK( model->peaks( type )->empty() );
+
+      display_peaks( { 1500.0 }, 10.0f, type );
+      chart->performDragCreateRoiWork( 1485.0, 1515.0, 1, true, -1.0, -1.0, type );
+      BOOST_CHECK( run_posted( [&](){ return !model->peaks( type )->empty(); } ) );
+      BOOST_REQUIRE_EQUAL( model->peaks( type )->size(), size_t(1) );
+      BOOST_CHECK_SMALL( model->peaks( type )->front()->mean() - 1500.0, 1.0 );
+    }//BOOST_TEST_CONTEXT
+  }//for( loop over spectrum types )
+}//BOOST_FIXTURE_TEST_CASE( otherSpectrumBeforeEndOfRegionDrag, SessionFixture )
 
 
 // A mean that is not in the spectrum is refused, with a message; it used to remove the peak
@@ -1800,15 +2498,7 @@ BOOST_FIXTURE_TEST_CASE( dragBackgroundRoiEdge, SessionFixture )
   background->uniqueCopyContents( *m_interspec->measurment( SpecUtils::SpectrumType::Foreground ) );
   m_interspec->setSpectrum( background, { 1 }, SpecUtils::SpectrumType::Background, {} );
 
-  D3SpectrumDisplayDiv *chart = nullptr;
-  const std::function<void(Wt::WWidget *)> find_chart = [&]( Wt::WWidget * const w ){
-    if( !chart )
-      chart = dynamic_cast<D3SpectrumDisplayDiv *>( w );
-    for( Wt::WWidget * const child : w->children() )
-      find_chart( child );
-  };
-  find_chart( m_interspec );
-  BOOST_REQUIRE( chart );
+  D3SpectrumDisplayDiv * const chart = find_chart();
 
   for( const SpecUtils::SpectrumType type : { SpecUtils::SpectrumType::Foreground, SpecUtils::SpectrumType::Background } )
   {

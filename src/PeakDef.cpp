@@ -3978,75 +3978,12 @@ std::string PeakDef::gaus_peaks_to_json(const std::vector<std::shared_ptr<const 
       
       if( use_alpha )
       {
-        // TODO: move all this into its own function
+        const Wt::WColor c = ColorTheme::withRgb( orig_color );
         
-        // The `WColor::cssText(bool)` function will return the string the WColor was
-        // created with, even if it was a string like "#FFA1GT", which WColor also parsed
-        // out the RGB components of.  So we will work around this for colors except
-        // black, or if a string like "red", "silver", etc was used.
-        // Unfortuanetly WColor doesnt currently have a great way to check for this, so we'll
-        // half-heartedly do some string checks
-#if( WT_VERSION > 0x4000000 )
-#pragma message( "Need to check if WColor can have a bit better of a treatment" )
-#endif
-        
-        if( (color_str.find("rgba(") != string::npos)
-           || (color_str.find("rgb(") != string::npos)
-           || orig_color.red() || orig_color.green() || orig_color.blue() )
-        {
-          // The WColor could have been created with string like "rgba(12,1,99,0.1)", so we will override the alpha
-          Wt::WColor c( orig_color.red(), orig_color.green(), orig_color.blue(), override_alpha );
-          color_str = c.cssText(true);
-        }else
-        {
-          Wt::WColor c;
-          if( color_str.empty()  )
-            c.setRgb(0, 0, 0, override_alpha);
-          else if( color_str == "black" )
-            c.setRgb(0, 0, 0, override_alpha);
-          else if( color_str == "silver" )
-            c.setRgb(192, 192, 192, override_alpha);
-          else if( color_str == "white" )
-            c.setRgb(255, 255, 255, override_alpha);
-          else if( color_str == "red" )
-            c.setRgb(255, 0, 0, override_alpha);
-          else if( color_str == "green" )
-            c.setRgb(0, 128, 0, override_alpha);
-          else if( color_str == "blue" )
-            c.setRgb(0, 0, 255, override_alpha);
-          else if( color_str == "yellow" )
-            c.setRgb(255, 255, 0, override_alpha);
-          else if( color_str == "cyan" )
-            c.setRgb(0, 255, 255, override_alpha);
-          else if( color_str == "magenta" )
-            c.setRgb(255, 0, 255, override_alpha);
-          else if( color_str == "orange" )
-            c.setRgb(255, 165, 0, override_alpha);
-          else if( color_str == "purple" )
-            c.setRgb(128, 0, 128, override_alpha);
-          else if( color_str == "lime" )
-            c.setRgb(0, 255, 0, override_alpha);
-          else if( color_str == "navy" )
-            c.setRgb(0, 0, 128, override_alpha);
-          else if( color_str == "gray" || color_str == "grey" )
-            c.setRgb(128, 128, 128, override_alpha);
-          else if( color_str == "maroon" )
-            c.setRgb(128, 0, 0, override_alpha);
-          else if( color_str == "olive" )
-            c.setRgb(128, 128, 0, override_alpha);
-          else if( color_str == "teal" )
-            c.setRgb(0, 128, 128, override_alpha);
-          else if( color_str == "aqua" )
-            c.setRgb(0, 255, 255, override_alpha);
-          else if( color_str == "fuchsia" )
-            c.setRgb(255, 0, 255, override_alpha);
-          
-          if( !c.isDefault() )
-            color_str = c.cssText(true);
-          else 
-            cerr << "Warning: not setting alpha color for WColor of text '" << color_str << "'." << endl;
-        }
-      }//if( !use_alpha ) / else
+        // A color that is not known, and "transparent", are left as they are
+        if( c.name().empty() || (color_str.find('#') != string::npos) || (color_str.find("rgb") != string::npos) )
+          color_str = Wt::WColor( c.red(), c.green(), c.blue(), override_alpha ).cssText(true);
+      }//if( use_alpha )
         
       answer << q << "lineColor" << q << ":" << q << D3SpectrumExport::escape_json_text( color_str ) << q << ",";
     }//if( !p.lineColor().isDefault() )
@@ -7044,7 +6981,7 @@ double PeakContinuum::offset_integral_cdf_step( const double x0, const double x1
   for( size_t j = 0; j < num_peaks; ++j )
   {
     const PeakDef *peak = roi_peaks[j];
-    if( !peak )
+    if( !peak || !peak->gausPeak() )  //a data-defined peak has no shape, so makes no step
       continue;
 
     const double f0 = anchored ? PeakDists::peak_cdf( anchor_lower, peak->mean(), peak->sigma(),
@@ -7099,7 +7036,7 @@ void PeakContinuum::offset_integral_cdf_step( const float *energies, double *cha
   for( size_t j = 0; j < num_peaks; ++j )
   {
     const PeakDef *peak = roi_peaks[j];
-    if( !peak )
+    if( !peak || !peak->gausPeak() )  //a data-defined peak has no shape, so makes no step
       continue;
 
     const double * const skew_pars = peak->coefficients() + PeakDef::CoefficientType::SkewPar0;

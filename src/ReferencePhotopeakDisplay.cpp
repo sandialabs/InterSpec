@@ -2676,7 +2676,7 @@ RefLineInput ReferencePhotopeakDisplay::userInput() const
       const double atomic_number = m_shieldingSelect->atomicNumber();
       const double areal_density = m_shieldingSelect->arealDensity();
       
-      if( areal_density > 0.0 )
+      if( (areal_density > 0.0) && (atomic_number >= 1.0) )  //a blank atomic number is zero
       {
         input.m_shielding_att = [atomic_number, areal_density]( float energy ) -> double {
           const double att_coef = GammaInteractionCalc::transmition_coefficient_generic( atomic_number, areal_density, energy );
@@ -2702,7 +2702,7 @@ RefLineInput ReferencePhotopeakDisplay::userInput() const
             input.m_shielding_ad = ad;
           }
         }//if( adEdit && adEdit )
-      }//if( areal_density > 0.0 )
+      }//if( (areal_density > 0.0) && (atomic_number >= 1.0) )
     }else
     {
       std::shared_ptr<const Material> material = m_shieldingSelect->material();
@@ -3457,10 +3457,11 @@ void ReferencePhotopeakDisplay::updateDisplayFromInput( RefLineInput user_input 
           m_shieldingSelect->setToNoShielding();
         }
       }//if( AN or AD needs changing )
-    }else
+    }else if( !m_shieldingSelect->isGenericMaterial()
+             || ((m_shieldingSelect->arealDensity() > 0.0) && (m_shieldingSelect->atomicNumber() >= 1.0)) )
     {
       m_shieldingSelect->setToNoShielding();
-    }
+    }//else the user may have only entered one of the atomic number and areal density so far, so leave them
   }// End handling shielding
   
   // Now check if m_options_icon should have a red background (non-default options) or not
@@ -4033,6 +4034,10 @@ void ReferencePhotopeakDisplay::deSerialize( std::string &xml_data  )
       try
       {
         m_shieldingSelect->deSerialize( node, is_fixed_geom );
+        
+        // Blank fields are stored as zeros
+        if( m_shieldingSelect->isGenericMaterial() && m_shieldingSelect->isNoShielding() )
+          m_shieldingSelect->setToNoShielding();
       }catch( std::exception &e )
       {
         warn_not_restored( e, "rpd-err-restore-shielding" );
@@ -4303,7 +4308,7 @@ void ReferencePhotopeakDisplay::clearAllLines()
   
   // Reset the shielding as well
   if( m_shieldingSelect->isGenericMaterial() )
-    m_shieldingSelect->setAtomicNumberAndArealDensity( m_shieldingSelect->atomicNumber(), 0.0 );
+    m_shieldingSelect->setToNoShielding();
   else
     m_shieldingSelect->setSphericalThickness( 0.0 );
   

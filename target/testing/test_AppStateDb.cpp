@@ -47,11 +47,19 @@
 
 #include <nlohmann/json.hpp>
 
+#include "rapidxml/rapidxml.hpp"
+
+#include <Wt/WTree.h>
 #include <Wt/WComboBox.h>
 #include <Wt/WLineEdit.h>
+#include <Wt/WTextArea.h>
+#include <Wt/WTreeNode.h>
+#include <Wt/WPushButton.h>
+#include <Wt/WSelectionBox.h>
 #include <Wt/WTabWidget.h>
 #include <Wt/WApplication.h>
 #include <Wt/Dbo/Dbo.h>
+#include <Wt/Dbo/QueryModel.h>
 #include <Wt/Test/WTestEnvironment.h>
 
 #include "SpecUtils/SpecFile.h"
@@ -62,6 +70,7 @@
 #include "InterSpec/PeakDef.h"
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/PeakModel.h"
+#include "InterSpec/AuxWindow.h"
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/InterSpecUser.h"
@@ -74,10 +83,12 @@
 #include "InterSpec/SpectraFileModel.h"
 #include "InterSpec/UserStatePackage.h"
 #include "InterSpec/PhysicalUnits.h"
+#include "InterSpec/SimpleDialog.h"
 #include "InterSpec/ReferenceLineInfo.h"
 #include "InterSpec/UserLibraryPackage.h"
 #include "InterSpec/RowStretchTreeView.h"
 #include "InterSpec/IsotopeSearchByEnergy.h"
+#include "InterSpec/ShieldingSourceDisplay.h"
 #include "InterSpec/ReferencePhotopeakDisplay.h"
 
 using namespace std;
@@ -2030,6 +2041,465 @@ BOOST_FIXTURE_TEST_CASE( DeletingStateRemovesOtherRows, StateFixture )
   BOOST_CHECK_EQUAL( snap.numStandaloneFilesWithUuid( "effA.n42-uuid" ), 1 );
   check_invariants( snap );
 }//DeletingStateRemovesOtherRows
+
+
+// If a state can not be removed, e.g., as the database is locked, the user is told so, and it is not removed later on, with
+//  whatever is stored next.
+BOOST_FIXTURE_TEST_CASE( FailedRemovalRemovesNothing, StateFixture )
+{
+  show( "fore.n42", {1} );
+  const long long int state = storeAs( "Group", { open( "effA.n42" ) } );
+  tag( "Tag" );
+  const DbSnapshot before = snapshot();
+  BOOST_REQUIRE_EQUAL( before.states.size(), 2 );
+
+  for( const string table : { "UserState", "UserFileInDb" } )
+  {
+    BOOST_TEST_CONTEXT( "Can not remove from " << table )
+    {
+      const Wt::Dbo::ptr<UserState> dbstate = stateById( state );
+      executeInOtherSession( "CREATE TRIGGER NoRemoval BEFORE DELETE ON " + table
+                             + " BEGIN SELECT RAISE(ABORT,'database is locked'); END" );
+      BOOST_CHECK_THROW( UserState::removeFromDatabase( dbstate, *m_interspec->sql() ), std::exception );
+      executeInOtherSession( "DROP TRIGGER NoRemoval" );
+
+      BOOST_CHECK_NO_THROW( touchAppSession() );
+      const DbSnapshot snap = snapshot();
+      check_same_states( before, snap );
+      BOOST_CHECK_EQUAL( snap.files.size(), before.files.size() );
+      check_invariants( snap );
+    }//BOOST_TEST_CONTEXT
+  }//for( loop over tables )
+
+  BOOST_CHECK_NO_THROW( UserState::removeFromDatabase( stateById( state ), *m_interspec->sql() ) );
+  BOOST_CHECK( snapshot().states.empty() );
+}//FailedRemovalRemovesNothing
+
+
+/** Lets a test edit a state as the user does in the "Previous..." window. */
+struct EditableBrowser : public SnapshotBrowser
+{
+  EditableBrowser( SpecMeasManager *manager, InterSpec *viewer )
+    : SnapshotBrowser( manager, viewer, nullptr )
+  {
+  }
+
+  /** Opens the window to edit the state, and returns the edits for its name. */
+  Wt::WLineEdit *edit( const long long int state )
+  {
+    for( const auto &node_state : m_UserStateLookup )
+    {
+      if( node_state.second.id() == state )
+        m_snapshotTable->select( node_state.first );
+    }
+    selectionChanged();
+    startEditSelected();
+    return m_editWindow ? child<Wt::WLineEdit>( m_editWindow.get() ) : nullptr;
+  }
+
+  void accept()
+  {
+    BOOST_REQUIRE( m_editWindow );
+    for( Wt::WWidget * const w : m_editWindow->footer()->children() )
+    {
+      Wt::WPushButton * const button = dynamic_cast<Wt::WPushButton *>( w );
+      if( button && (button->text().key() == "Accept") )
+        return button->clicked().emit( Wt::WMouseEvent() );
+    }
+    BOOST_ERROR( "No button to accept the edit" );
+  }
+
+  void store_something()
+  {
+    DataBaseUtils::DbTransaction transaction( *m_session );
+    m_session->session()->find<UserState>().resultList().size();
+    transaction.commit();
+  }
+
+  template<class T>
+  static T *child( Wt::WWidget *parent )
+  {
+    if( T * const w = dynamic_cast<T *>( parent ) )
+      return w;
+    for( Wt::WWidget * const w : parent->children() )
+    {
+      if( T * const found = child<T>( w ) )
+        return found;
+    }
+    return nullptr;
+  }
+};//struct EditableBrowser
+
+
+// If a new name for a state can not be stored, the user is told that it was not changed, and it is not stored later either.
+BOOST_FIXTURE_TEST_CASE( FailedRenameKeepsName, StateFixture )
+{
+  show( "fore.n42", {1} );
+  const long long int state = storeAs( "Stored" );
+  const auto stored_name = [this,state]() -> string {
+    DataBaseUtils::DbSession other;
+    DataBaseUtils::DbTransaction transaction( other );
+    const Wt::Dbo::ptr<UserState> row = other.session()->find<UserState>().where( "id = ?" ).bind( state ).resultValue();
+    const string name = row ? row->name.toUTF8() : string( "no state" );
+    transaction.commit();
+    return name;
+  };
+
+  EditableBrowser browser( m_manager, m_interspec );
+  Wt::WLineEdit *name = browser.edit( state );
+  BOOST_REQUIRE( name );
+  BOOST_CHECK_EQUAL( name->text().toUTF8(), "Stored" );
+  name->setText( "Not stored" );
+  executeInOtherSession( "CREATE TRIGGER NoUpdates BEFORE UPDATE ON UserState BEGIN SELECT RAISE(ABORT,'database is locked'); END" );
+  browser.accept();
+  executeInOtherSession( "DROP TRIGGER NoUpdates" );
+
+  browser.store_something();
+  touchAppSession();
+  BOOST_CHECK_EQUAL( stored_name(), "Stored" );
+
+  // It can be tried again
+  BOOST_REQUIRE_NO_THROW( name = browser.edit( state ) );
+  BOOST_REQUIRE( name );
+  BOOST_CHECK_EQUAL( name->text().toUTF8(), "Stored" );
+  name->setText( "New name" );
+  browser.accept();
+  BOOST_CHECK_EQUAL( stored_name(), "New name" );
+}//FailedRenameKeepsName
+
+
+// An Activity/Shielding setup that can not be stored is not stored later either, with whatever is stored next.
+BOOST_FIXTURE_TEST_CASE( FailedModelSaveStoresNothing, StateFixture )
+{
+  show( "fore.n42", {1} );
+  ShieldingSourceDisplay * const display = m_interspec->shieldingSourceFit();
+  BOOST_REQUIRE( display );
+  const auto stored_names = []() -> string {
+    DataBaseUtils::DbSession other;
+    DataBaseUtils::DbTransaction transaction( other );
+    string names;
+    for( const Wt::Dbo::ptr<ShieldingSourceModel> &model : other.session()->find<ShieldingSourceModel>().resultList() )
+      names += model->name.toUTF8() + ";";
+    transaction.commit();
+    return names;
+  };
+
+  for( const string action : { "INSERT", "UPDATE" } )
+  {
+    executeInOtherSession( "CREATE TRIGGER NoModels BEFORE " + action
+                           + " ON ShieldingSourceModel BEGIN SELECT RAISE(ABORT,'database is locked'); END" );
+    BOOST_CHECK( !display->finishSaveModelToDatabase( "Not stored", "" ) );
+    executeInOtherSession( "DROP TRIGGER NoModels" );
+    touchAppSession();
+    BOOST_CHECK_EQUAL( stored_names(), (action == "INSERT") ? "" : "Stored;" );
+
+    if( action == "INSERT" )
+      BOOST_CHECK( display->finishSaveModelToDatabase( "Stored", "" ) );
+  }//for( loop over a new, and an already stored model )
+
+  // Trying again, as the user can in the window for the name, changes the stored setup, instead of adding another one
+  BOOST_REQUIRE_NO_THROW( display->startSaveModelToDatabase( true ) );
+  Wt::WLineEdit name, description;
+  name.setText( "Renamed" );
+  display->finishGuiSaveModelToDatabase( &name, &description );
+  BOOST_CHECK_EQUAL( stored_names(), "Renamed;" );
+
+  // The same if the copy that "Clone" makes could not be stored
+  executeInOtherSession( "CREATE TRIGGER NoModels BEFORE INSERT ON ShieldingSourceModel BEGIN SELECT RAISE(ABORT,'database is locked'); END" );
+  display->saveCloneModelToDatabase();
+  executeInOtherSession( "DROP TRIGGER NoModels" );
+  touchAppSession();
+  BOOST_CHECK_EQUAL( stored_names(), "Renamed;" );
+  display->saveCloneModelToDatabase();
+  display->closeSaveModelToDatabaseWindow();
+  BOOST_CHECK_EQUAL( stored_names(), "Renamed;Renamed Clone;" );
+
+  // If the setup was removed in the meantime, it is stored as a new one, after an error
+  executeInOtherSession( "DELETE FROM ShieldingSourceModel" );
+  bool stored = false;
+  for( int i = 0; !stored && (i < 3); ++i )
+    stored = display->finishSaveModelToDatabase( "New", "" );
+  BOOST_CHECK( stored );
+  BOOST_CHECK_EQUAL( stored_names(), "New;" );
+}//FailedModelSaveStoresNothing
+
+
+// The usual case, that the foreground is stored in the database as well: the setup is then linked to it, which must not
+//  keep the setup from being saved again, nor the copy that "Clone" makes from getting its name.
+BOOST_FIXTURE_TEST_CASE( SaveModelAgainWithStoredForeground, StateFixture )
+{
+  executeInOtherSession( "DELETE FROM ShieldingSourceModel" );  //those of other tests
+  showAndSaveUnstored( "fore.n42", 1 );
+  ShieldingSourceDisplay * const display = m_interspec->shieldingSourceFit();
+  BOOST_REQUIRE( display );
+  const auto stored = []() -> string {  //the names, each with the number of spectra it is linked to
+    DataBaseUtils::DbSession other;
+    DataBaseUtils::DbTransaction transaction( other );
+    string answer;
+    for( const Wt::Dbo::ptr<ShieldingSourceModel> &model : other.session()->find<ShieldingSourceModel>().resultList() )
+      answer += model->name.toUTF8() + ":" + to_string( model->filesUsedWith.size() ) + ";";
+    transaction.commit();
+    return answer;
+  };
+
+  // If only the link can not be stored, nothing is
+  executeInOtherSession( "CREATE TRIGGER NoLinks BEFORE INSERT ON shielding_source_model BEGIN SELECT RAISE(ABORT,'database is locked'); END" );
+  BOOST_CHECK( !display->finishSaveModelToDatabase( "Not stored", "" ) );
+  executeInOtherSession( "DROP TRIGGER NoLinks" );
+  touchAppSession();
+  BOOST_CHECK_EQUAL( stored(), "" );
+
+  for( const string name : { "First", "Second", "Third" } )
+  {
+    BOOST_CHECK( display->finishSaveModelToDatabase( name, "" ) );
+    BOOST_CHECK_EQUAL( stored(), name + ":1;" );
+  }
+
+  // Trying again after a failure
+  executeInOtherSession( "CREATE TRIGGER NoModels BEFORE UPDATE ON ShieldingSourceModel BEGIN SELECT RAISE(ABORT,'database is locked'); END" );
+  BOOST_CHECK( !display->finishSaveModelToDatabase( "Not stored", "" ) );
+  executeInOtherSession( "DROP TRIGGER NoModels" );
+  touchAppSession();
+  BOOST_CHECK_EQUAL( stored(), "Third:1;" );
+  BOOST_CHECK( display->finishSaveModelToDatabase( "Again", "" ) );
+  BOOST_CHECK_EQUAL( stored(), "Again:1;" );
+
+  // "Clone" stores the copy, and then opens the window to name it
+  display->saveCloneModelToDatabase();
+  BOOST_CHECK_EQUAL( stored(), "Again:1;Again Clone:1;" );
+  Wt::WLineEdit name, description;
+  name.setText( "Named" );
+  display->finishGuiSaveModelToDatabase( &name, &description );
+  BOOST_CHECK_EQUAL( stored(), "Again:1;Named:1;" );
+  display->closeSaveModelToDatabaseWindow();
+}//SaveModelAgainWithStoredForeground
+
+
+/** Deletes the setup with this name, as the "Delete" button of the window to open setups does. */
+void deleteModelAsInGui( InterSpec *interspec, ShieldingSourceDisplay *display, const string &name )
+{
+  typedef Wt::Dbo::QueryModel<Wt::Dbo::ptr<ShieldingSourceModel>> Model_t;
+  const shared_ptr<Model_t> model = make_shared<Model_t>();
+  Wt::WSelectionBox box;
+  {
+    DataBaseUtils::DbTransaction transaction( *interspec->sql() );
+    model->setQuery( interspec->user()->shieldSrcModels().find().where( "Name = ?" ).bind( name ) );
+    model->addColumn( "Name" );
+    box.setModel( model );
+    box.setModelColumn( 0 );
+    BOOST_REQUIRE_EQUAL( box.count(), 1 );
+    box.setCurrentIndex( 0 );
+    transaction.commit();
+  }
+  display->removeModelFromDb( &box, nullptr );
+}//deleteModelAsInGui(...)
+
+
+/** Names of the stored Activity/Shielding setups, each with the number of spectra it is linked to. */
+string storedModels()
+{
+  DataBaseUtils::DbSession other;
+  DataBaseUtils::DbTransaction transaction( other );
+  string answer;
+  for( const Wt::Dbo::ptr<ShieldingSourceModel> &model : other.session()->find<ShieldingSourceModel>().resultList() )
+    answer += model->name.toUTF8() + ":" + to_string( model->filesUsedWith.size() ) + ";";
+  transaction.commit();
+  return answer;
+}//storedModels()
+
+
+// A setup that was deleted in this session is stored as a new one when it is saved again, instead of not being stored, which
+//  was said to have worked.
+BOOST_FIXTURE_TEST_CASE( SaveModelAgainAfterDeletingIt, StateFixture )
+{
+  executeInOtherSession( "DELETE FROM ShieldingSourceModel" );  //those of other tests
+  show( "fore.n42", {1} );
+  ShieldingSourceDisplay * const display = m_interspec->shieldingSourceFit();
+  BOOST_REQUIRE( display );
+
+  BOOST_REQUIRE( display->finishSaveModelToDatabase( "First", "" ) );
+  BOOST_CHECK_EQUAL( storedModels(), "First:0;" );
+  deleteModelAsInGui( m_interspec, display, "First" );
+  BOOST_CHECK_EQUAL( storedModels(), "" );
+
+  // Closing the tool saves the setup if it is in the database, which it is not any more
+  BOOST_CHECK_NO_THROW( display->saveModelIfAlreadyInDatabase() );
+  BOOST_CHECK_EQUAL( storedModels(), "" );
+
+  BOOST_CHECK( display->finishSaveModelToDatabase( "Second", "" ) );
+  BOOST_CHECK_EQUAL( storedModels(), "Second:0;" );
+  BOOST_CHECK( display->finishSaveModelToDatabase( "Third", "" ) );
+  BOOST_CHECK_EQUAL( storedModels(), "Third:0;" );
+}//SaveModelAgainAfterDeletingIt
+
+
+// The same with a foreground that is stored in the database too, which the setup is linked to.
+BOOST_FIXTURE_TEST_CASE( SaveModelAgainAfterDeletingItWithStoredForeground, StateFixture )
+{
+  executeInOtherSession( "DELETE FROM ShieldingSourceModel" );
+  showAndSaveUnstored( "fore.n42", 1 );
+  ShieldingSourceDisplay * const display = m_interspec->shieldingSourceFit();
+  BOOST_REQUIRE( display );
+
+  BOOST_REQUIRE( display->finishSaveModelToDatabase( "First", "" ) );
+  BOOST_CHECK_EQUAL( storedModels(), "First:1;" );
+  deleteModelAsInGui( m_interspec, display, "First" );
+  BOOST_CHECK_EQUAL( storedModels(), "" );
+
+  bool stored = false;
+  BOOST_REQUIRE_NO_THROW( stored = display->finishSaveModelToDatabase( "Second", "" ) );
+  BOOST_CHECK( stored );
+  BOOST_CHECK_EQUAL( storedModels(), "Second:1;" );
+}//SaveModelAgainAfterDeletingItWithStoredForeground
+
+
+// "Save To Database..." of the menu, which does not ask for a name if the setup is stored already.
+BOOST_FIXTURE_TEST_CASE( SaveToDatabaseMenuItem, StateFixture )
+{
+  executeInOtherSession( "DELETE FROM ShieldingSourceModel" );
+  show( "fore.n42", {1} );
+  ShieldingSourceDisplay * const display = m_interspec->shieldingSourceFit();
+  BOOST_REQUIRE( display );
+  const auto stored_xml_size = []() -> size_t {
+    DataBaseUtils::DbSession other;
+    DataBaseUtils::DbTransaction transaction( other );
+    size_t answer = 0;
+    for( const Wt::Dbo::ptr<ShieldingSourceModel> &model : other.session()->find<ShieldingSourceModel>().resultList() )
+      answer += model->xmlData.size();
+    transaction.commit();
+    return answer;
+  };
+
+  Wt::WLineEdit name, description;
+  name.setText( "First" );
+  display->startSaveModelToDatabase( false );  //asks for a name, as the setup is not stored yet
+  display->finishGuiSaveModelToDatabase( &name, &description );
+  BOOST_REQUIRE_EQUAL( storedModels(), "First:0;" );
+
+  // A changed setup is stored with the name it has
+  const size_t size_before = stored_xml_size();
+  display->addShielding( nullptr, false );
+  display->startSaveModelToDatabase( false );
+  BOOST_CHECK_EQUAL( storedModels(), "First:0;" );
+  BOOST_CHECK_MESSAGE( stored_xml_size() > size_before, "The changed setup was not stored" );
+
+  // After it was deleted, it can be stored again, with a new name
+  deleteModelAsInGui( m_interspec, display, "First" );
+  BOOST_REQUIRE_EQUAL( storedModels(), "" );
+  display->startSaveModelToDatabase( false );
+  name.setText( "Second" );
+  display->finishGuiSaveModelToDatabase( &name, &description );
+  BOOST_CHECK_EQUAL( storedModels(), "Second:0;" );
+  display->closeSaveModelToDatabaseWindow();
+}//SaveToDatabaseMenuItem
+
+
+// After another setup is opened, or imported, saving or closing the tool does not store it in the entry of the previous one.
+BOOST_FIXTURE_TEST_CASE( OpeningOtherModelKeepsStoredOne, StateFixture )
+{
+  executeInOtherSession( "DELETE FROM ShieldingSourceModel" );
+  show( "fore.n42", {1} );
+
+  // Names of the stored setups, each with its number of shieldings
+  const auto stored = []() -> string {
+    DataBaseUtils::DbSession other;
+    DataBaseUtils::DbTransaction transaction( other );
+    string answer;
+    for( const Wt::Dbo::ptr<ShieldingSourceModel> &model : other.session()->find<ShieldingSourceModel>().resultList() )
+    {
+      size_t count = 0;
+      for( size_t pos = model->xmlData.find( "<Shielding " ); pos != string::npos; pos = model->xmlData.find( "<Shielding ", pos + 1 ) )
+        ++count;
+      answer += model->name.toUTF8() + ":" + to_string( count ) + ";";
+    }
+    transaction.commit();
+    return answer;
+  };//stored lambda
+
+  const auto entry = [this]( const string &name ) -> Wt::Dbo::ptr<ShieldingSourceModel> {
+    DataBaseUtils::DbTransaction transaction( *m_interspec->sql() );
+    const Wt::Dbo::ptr<ShieldingSourceModel> answer
+                         = m_interspec->user()->shieldSrcModels().find().where( "Name = ?" ).bind( name ).resultValue();
+    transaction.commit();
+    BOOST_REQUIRE( answer );
+    return answer;
+  };//entry lambda
+
+  ShieldingSourceDisplay *display = m_interspec->shieldingSourceFit();
+  BOOST_REQUIRE( display );
+  BOOST_REQUIRE( display->finishSaveModelToDatabase( "A", "" ) );
+  display->saveCloneModelToDatabase();
+  display->closeSaveModelToDatabaseWindow();
+  display->addShielding( nullptr, false );
+  display->addShielding( nullptr, false );
+  BOOST_REQUIRE( display->finishSaveModelToDatabase( "B", "" ) );
+  BOOST_REQUIRE_EQUAL( stored(), "A:0;B:2;" );
+
+  // Opening the entry the setup is stored in, or one that can not be read, does not change where it is stored
+  BOOST_CHECK( display->loadModelFromDb( entry( "B" ) ) );
+  display->addShielding( nullptr, false );
+  display->saveModelIfAlreadyInDatabase();
+  BOOST_CHECK_EQUAL( stored(), "A:0;B:3;" );
+  {
+    Wt::Dbo::ptr<ShieldingSourceModel> unreadable;
+    DataBaseUtils::DbTransaction transaction( *m_interspec->sql() );
+    unreadable = m_interspec->sql()->session()->add( std::make_unique<ShieldingSourceModel>() );
+    unreadable.modify()->user = m_interspec->user();
+    unreadable.modify()->xmlData = "<NotASetup/>";
+    transaction.commit();
+    BOOST_CHECK( !display->loadModelFromDb( unreadable ) );
+  }
+  executeInOtherSession( "DELETE FROM ShieldingSourceModel WHERE XmlData = '<NotASetup/>'" );
+  display->addShielding( nullptr, false );
+  display->saveModelIfAlreadyInDatabase();
+  BOOST_CHECK_EQUAL( stored(), "A:0;B:4;" );
+
+  BOOST_CHECK( display->loadModelFromDb( entry( "A" ) ) );
+  m_interspec->closeShieldingSourceFit();
+  BOOST_CHECK_EQUAL( stored(), "A:0;B:4;" );
+
+  // The same for importing a setup, like from a file
+  display = m_interspec->shieldingSourceFit();
+  BOOST_REQUIRE( display );
+  BOOST_REQUIRE( display->loadModelFromDb( entry( "B" ) ) );
+  BOOST_REQUIRE( display->finishSaveModelToDatabase( "C", "" ) );  //a new entry, as this setup was only opened
+  BOOST_CHECK_EQUAL( stored(), "A:0;B:4;C:4;" );
+  {
+    string xml = entry( "A" )->xmlData;
+    rapidxml::xml_document<char> doc;
+    doc.parse<rapidxml::parse_normalize_whitespace | rapidxml::parse_trim_whitespace>( &(xml[0]) );
+    display->deSerialize( doc.first_node(), ShieldingSourceDisplay::DeserializeOptions::UpdatePeaksUseForFittingFromState );
+  }
+  display->saveModelIfAlreadyInDatabase();
+  BOOST_CHECK_EQUAL( stored(), "A:0;B:4;C:4;" );
+
+  // And for a file that is dropped on InterSpec, which asks whether to use it
+  BOOST_REQUIRE( display->loadModelFromDb( entry( "B" ) ) );
+  BOOST_REQUIRE( display->finishSaveModelToDatabase( "D", "" ) );
+  BOOST_CHECK_EQUAL( stored(), "A:0;B:4;C:4;D:4;" );
+  const string path = SpecUtils::temp_file_name( "dropped_setup", SpecUtils::temp_dir() ) + ".act.shield.xml";
+  {
+    ofstream out( path.c_str(), ios::binary | ios::out );
+    out << entry( "A" )->xmlData;
+  }
+  BOOST_REQUIRE( m_manager->handleNonSpectrumFile( "dropped.act.shield.xml", path, SpecUtils::SpectrumType::Foreground ) );
+  SpecUtils::remove_file( path );
+
+  Wt::WPushButton *yes = nullptr;
+  for( Wt::WWidget * const widget : m_app->domRoot()->children() )
+  {
+    SimpleDialog * const dialog = dynamic_cast<SimpleDialog *>( widget );
+    for( Wt::WWidget * const w : (dialog ? dialog->footer()->children() : vector<Wt::WWidget *>()) )
+    {
+      Wt::WPushButton * const button = dynamic_cast<Wt::WPushButton *>( w );
+      yes = (button && (button->text().toUTF8() == "Yes")) ? button : yes;
+    }
+  }
+  BOOST_REQUIRE_MESSAGE( yes, "No dialog asking to use the setup" );
+  yes->clicked().emit( Wt::WMouseEvent() );
+  m_interspec->closeShieldingSourceFit();
+  BOOST_CHECK_EQUAL( stored(), "A:0;B:4;C:4;D:4;" );
+}//OpeningOtherModelKeepsStoredOne
 
 
 // An other file too large for the database fails "Store As..." (leaving nothing behind), but is just left

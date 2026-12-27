@@ -39,6 +39,8 @@
 #include <cstring>
 #include <stdexcept>
 
+#include <Wt/Utils.h>
+
 #include "SpecUtils/Filesystem.h"
 #include "SpecUtils/StringAlgo.h"
 #include "SpecUtils/SpecUtilsAsync.h"
@@ -1084,6 +1086,12 @@ string physical_model_rel_eff_eqn_text( const std::optional<PhysModelShield<doub
                                        const double corr_pivot_energy,
                                        const PhysModelCorrFcn corr_fcn )
 {
+  // The name of a material may be from someone else's file, or have an "&" in it, like "Steel & Pine"
+  const auto material_name = [html_format]( const shared_ptr<const Material> &material ) -> string {
+    const string name = cleanup_mat_name( material );
+    return html_format ? Wt::Utils::htmlEncode( name ) : name;
+  };
+
   string eqn;
   
   if( self_atten.has_value() && (self_atten->material || ((self_atten->atomic_number > 0.9) && (self_atten->atomic_number < 98.1))) )
@@ -1091,7 +1099,7 @@ string physical_model_rel_eff_eqn_text( const std::optional<PhysModelShield<doub
     const double sa_an = self_atten->atomic_number;
     const double sa_ad = self_atten->areal_density / PhysicalUnits::g_per_cm2;
     const string sa_ad_str = SpecUtils::printCompact(sa_ad, 3);
-    const string mu_name = self_atten->material ? cleanup_mat_name(self_atten->material) : SpecUtils::printCompact(sa_an, 3);
+    const string mu_name = self_atten->material ? material_name(self_atten->material) : SpecUtils::printCompact(sa_an, 3);
     if( html_format )
     {
       eqn +=
@@ -1119,7 +1127,7 @@ string physical_model_rel_eff_eqn_text( const std::optional<PhysModelShield<doub
 
     ext_atten_eqn += (ext_atten_eqn.empty() ? "" : " * ");
     const shared_ptr<const Material> &mat = atten.material;
-    const string mu_name = mat ? cleanup_mat_name(mat) : SpecUtils::printCompact(atten.atomic_number, 3);
+    const string mu_name = mat ? material_name(mat) : SpecUtils::printCompact(atten.atomic_number, 3);
     const string ad_str = SpecUtils::printCompact(atten.areal_density/PhysicalUnits::g_per_cm2, 3);
     if( html_format )
     {

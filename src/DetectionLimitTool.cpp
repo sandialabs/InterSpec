@@ -1552,7 +1552,7 @@ DetectionLimitTool::DetectionLimitTool( InterSpec *viewer )
     if( shielding )
     {
       const bool isGeneric = shielding->isGenericMaterial();
-      if( isGeneric && (shielding->arealDensity() > 0.0) )
+      if( isGeneric && (shielding->arealDensity() > 0.0) && (shielding->atomicNumber() >= 1.0) ) //a blank atomic number is zero
       {
         const double an = shielding->atomicNumber();
         const double ad = shielding->arealDensity();
@@ -1561,11 +1561,21 @@ DetectionLimitTool::DetectionLimitTool( InterSpec *viewer )
       
       if( !isGeneric && shielding->materialEdit() && shielding->thicknessEdit() )
       {
-        const string material = shielding->materialEdit()->text().toUTF8();
+        const string material = SpecUtils::trim_copy( shielding->materialEdit()->text().toUTF8() );
         const string thick = shielding->thicknessEdit()->text().toUTF8();
         
-        if( !material.empty() && !thick.empty() )
-          m_shieldingSelect->setMaterialNameAndThickness( material, thick );
+        // The text may not be a material, which the user has already been told
+        if( shielding->currentMaterial() && !thick.empty() )
+        {
+          try
+          {
+            m_shieldingSelect->setMaterialNameAndThickness( material, thick );
+          }catch( std::exception & )
+          {
+            // The user may not have finished entering the thickness, e.g. "1 c"; leave it blank, so we will tell them it is needed
+            m_shieldingSelect->setMaterialNameAndThickness( material, "" );
+          }
+        }//if( shielding->currentMaterial() && !thick.empty() )
       }//if( generic ) / else
     }//if( shielding )
   }//if( reflines )
@@ -3267,7 +3277,10 @@ void DetectionLimitTool::calcAndSetDefaultMinRelativeIntensity()
     lines = gammaLines();
   }catch( std::exception & )
   {
-    // leave lines blank so value of 0.0 will be used
+    // The shielding thickness may be blank, or not finished being entered, so then choose the lines as if there is no shielding.
+    //  Without a nuclide, leave lines blank so value of 0.0 will be used
+    if( m_currentNuclide )
+      lines = gammaLines( false );
   }
   
   const size_t max_wanted_lines = 20;
@@ -3341,7 +3354,7 @@ void DetectionLimitTool::updateShownGammaLinesFromMinIntensity()
 }//void updateShownGammaLinesFromMinIntensity()
 
 
-vector<DetectionLimitTool::GammaLineInfo> DetectionLimitTool::gammaLines() const
+vector<DetectionLimitTool::GammaLineInfo> DetectionLimitTool::gammaLines( const bool use_shielding ) const
 {
   if( !m_currentNuclide )
     throw runtime_error( "No nuclide specified" );
@@ -3362,12 +3375,12 @@ vector<DetectionLimitTool::GammaLineInfo> DetectionLimitTool::gammaLines() const
   
   float shielding_an = 0.0f, shielding_ad = 0.0f, shielding_thickness = 0.0f;
   shared_ptr<const Material> shielding_material;
-  const bool generic_shielding = m_shieldingSelect->isGenericMaterial();
+  const bool generic_shielding = (use_shielding && m_shieldingSelect->isGenericMaterial());
   if( generic_shielding )
   {
     shielding_an = m_shieldingSelect->atomicNumber();
     shielding_ad = m_shieldingSelect->arealDensity();
-  }else
+  }else if( use_shielding )
   {
     // Without a material the thickness is not used, and may be blank, or not finished being entered
     shielding_material = m_shieldingSelect->material();
@@ -3456,6 +3469,11 @@ void DetectionLimitTool::handleInputChange()
   m_errorMsg->hide();
   m_warningMsg->setText( "&nbsp;" );
   m_warningMsg->hide();
+  
+  // If there is an error below, the chart must not keep showing the peaks and lines of the previous inputs
+  m_chart->clearAllReferncePhotoPeakLines();
+  if( m_our_meas )
+    m_peakModel->removeAllPeaks();
   
   DetectionLimitCalc::PlannedMeasurement eff;
   shared_ptr<const SpecUtils::Measurement> spec;

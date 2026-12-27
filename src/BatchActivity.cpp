@@ -399,7 +399,8 @@ const char *BatchActivityFitResult::to_str( const BatchActivityFitResult::Result
 }//const char *BatchActivityFitResult::to_str( const ResultCode code )
   
 /** Loads the detector for #init_drf_from_name; the only detector in a file is returned whatever its name is. */
-static shared_ptr<DetectorPeakResponse> load_drf( const std::string &drf_file, const std::string &drf_name )
+static shared_ptr<DetectorPeakResponse> load_drf( const std::string &drf_file, const std::string &drf_name,
+                                                  std::vector<std::string> *notes )
 {
   vector<string> problems;  //why a file that is a DRF can not be used
     
@@ -438,7 +439,7 @@ static shared_ptr<DetectorPeakResponse> load_drf( const std::string &drf_file, c
         SpecUtils::load_file_data( drf_file.c_str(), data );
         string url_query( begin(data), end(data) );
         SpecUtils::trim( url_query );
-        auto drf = DetectorPeakResponse::parseFromAppUrl( url_query );
+        auto drf = DetectorPeakResponse::parseFromAppUrl( url_query, notes );
         if( drf )
           return drf;
       }catch( std::exception &e )
@@ -451,7 +452,7 @@ static shared_ptr<DetectorPeakResponse> load_drf( const std::string &drf_file, c
       {
         string url_query = drf_file;
         SpecUtils::trim( url_query );
-        auto drf = DetectorPeakResponse::parseFromAppUrl( url_query );
+        auto drf = DetectorPeakResponse::parseFromAppUrl( url_query, notes );
         if( drf )
           return drf;
       }catch( std::exception &e )
@@ -505,17 +506,19 @@ static shared_ptr<DetectorPeakResponse> load_drf( const std::string &drf_file, c
     vector<shared_ptr<DetectorPeakResponse>> drfs;
     try
     {
-      vector<string> credits, notes;
+      vector<string> credits, table_notes;
         
       // This should also cover files that could be parsed by
       //  `DetectorPeakResponse::parseSingleCsvLineRelEffDrf(string &)`
         
-      DetectorPeakResponse::parseMultipleRelEffDrfCsv( input, credits, drfs, &notes );
+      DetectorPeakResponse::parseMultipleRelEffDrfCsv( input, credits, drfs, &table_notes );
       if( drfs.empty() )
-        problems.insert( end(problems), begin(notes), end(notes) );
+        problems.insert( end(problems), begin(table_notes), end(table_notes) );
+      else if( notes )
+        notes->insert( end(*notes), begin(table_notes), end(table_notes) );
       
-      for( size_t i = 0; !drfs.empty() && (i < notes.size()); ++i )
-        cerr << "Warning, from '" << drf_file << "': " << notes[i] << endl;
+      for( size_t i = 0; !notes && !drfs.empty() && (i < table_notes.size()); ++i )
+        cerr << "Warning, from '" << drf_file << "': " << table_notes[i] << endl;
     }catch(...)
     {
     }//try / catch for parseMultipleRelEffDrfCsv
@@ -565,11 +568,13 @@ static shared_ptr<DetectorPeakResponse> load_drf( const std::string &drf_file, c
       input.clear();
       input.seekg( 0, ios::beg );
       
-      vector<string> notes;
-      auto det = DrfSelect::parseInterSpecRelEffCsvFile( drf_file, &notes );
+      vector<string> csv_notes;  //already printed to stderr
+      auto det = DrfSelect::parseInterSpecRelEffCsvFile( drf_file, &csv_notes );
+      if( det && notes )
+        notes->insert( end(*notes), begin(csv_notes), end(csv_notes) );
       if( det )
         return det;
-      problems.insert( end(problems), begin(notes), end(notes) );
+      problems.insert( end(problems), begin(csv_notes), end(csv_notes) );
     }catch( std::exception &e )
     {
       
@@ -629,12 +634,13 @@ static shared_ptr<DetectorPeakResponse> load_drf( const std::string &drf_file, c
 }//shared_ptr<DetectorPeakResponse> load_drf( const std::string &drf_file, const std::string &drf_name )
 
 
-shared_ptr<DetectorPeakResponse> init_drf_from_name( std::string drf_file, std::string drf_name )
+shared_ptr<DetectorPeakResponse> init_drf_from_name( std::string drf_file, std::string drf_name,
+                                                     std::vector<std::string> *notes )
 {
   if( drf_file.empty() && drf_name.empty() )
     return nullptr;
   
-  const shared_ptr<DetectorPeakResponse> drf = load_drf( drf_file, drf_name );
+  const shared_ptr<DetectorPeakResponse> drf = load_drf( drf_file, drf_name, notes );
   
   // The given name may match either the DRF's name or its description.
   if( drf && !drf_file.empty() && !drf_name.empty()

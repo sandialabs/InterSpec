@@ -225,7 +225,7 @@ public:
           {
             use_peak = (fabs(p->mean() - solution->m_input.peaks[i].m_mean) < 1.0);
             if( use_peak )
-              background_subtract = (fabs(p->amplitude() - solution->m_input.peaks[i].m_counts) > 1.0); //I dont think we have any other way to tell if we background subtracted or not
+              background_subtract = (fabs(p->peakArea() - solution->m_input.peaks[i].m_counts) > 1.0); //I dont think we have any other way to tell if we background subtracted or not
           }//
 
           if( !use_peak )
@@ -1636,8 +1636,8 @@ void RelActManualGui::prepare_calc_input( const RelActCalcRawInput &setup_input,
       GenericPeakInfo peak;
       peak.m_mean = peak.m_energy = p->mean();
       peak.m_fwhm = p->gausPeak() ? p->fwhm() : (2.35482 * 0.25 * p->roiWidth());
-      peak.m_counts = p->amplitude();
-      peak.m_counts_uncert = p->amplitudeUncert();
+      peak.m_counts = p->peakArea();
+      peak.m_counts_uncert = p->peakAreaUncert();
       peak.m_base_rel_eff_uncert = addUncert;
       
       lowest_energy_peak = std::min( lowest_energy_peak, peak.m_energy );

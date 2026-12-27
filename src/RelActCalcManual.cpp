@@ -36,6 +36,7 @@
 
 #include <boost/math/distributions/chi_squared.hpp>
 
+#include <Wt/Utils.h>
 #include <Wt/WApplication.h>
 
 #ifdef _MSC_VER
@@ -4221,7 +4222,7 @@ void RelEffSolution::get_phys_model_shield_text( std::ostream &strm ) const
   const auto print_shield = [&strm]( const PhysModelShieldFit &shield, const std::string &label ){
     strm << "<div class=\"shieldfit\">" << label << ": ";
     if( shield.m_material )
-      strm << shield.m_material->name;
+      strm << Wt::Utils::htmlEncode( shield.m_material->name );
     else
     {
       strm << "AN=" << SpecUtils::printCompact( shield.m_atomic_number, 4 );

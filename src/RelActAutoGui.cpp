@@ -3677,14 +3677,14 @@ void RelActAutoGui::handlePresetChange()
   if( index >= m_preset_paths.size() || (index <= 0) )
     throw runtime_error( "RelActAutoGui::handlePresetChange: invalid selection index " );
 
-  unique_ptr<rapidxml::file<char>> input_file; // define file out here to keep in scope for catch
+  vector<char> file_data; // define out here to keep in scope for catch
 
   try
   {
     const string xml_path = m_preset_paths[index];
-    input_file.reset( new rapidxml::file<char>( xml_path.c_str() ) );
+    SpecUtils::load_file_data( xml_path.c_str(), file_data );
     rapidxml::xml_document<char> doc;
-    doc.parse<rapidxml::parse_trim_whitespace>( input_file->data() );
+    doc.parse<rapidxml::parse_trim_whitespace>( file_data.data() );
 
     setGuiStateFromXml( &doc );
   }catch( rapidxml::parse_error &e )

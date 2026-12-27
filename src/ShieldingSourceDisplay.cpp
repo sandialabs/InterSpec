@@ -9247,12 +9247,19 @@ void ShieldingSourceDisplay::removeModelFromDb( WSelectionBox *selec1,
     return;
   }
 
+  try
   {
     std::shared_ptr<DataBaseUtils::DbSession> sql = m_specViewer->sql();
     DataBaseUtils::DbTransaction transaction( *sql );
     shieldmodel.remove();
     transaction.commit();
+    if( shieldmodel == m_modelInDb )
+      setModelInDb( {} );  //so saving the setup again stores a new entry
     querymodel->reload();
+  }catch( std::exception & )
+  {
+    DataBaseUtils::forgetChanges( shieldmodel );
+    passMessage( WString::tr("ssd-err-saving-to-db"), WarningWidget::WarningMsgHigh );
   }
   
   
@@ -9271,6 +9278,7 @@ bool ShieldingSourceDisplay::loadModelFromDb( Dbo::ptr<ShieldingSourceModel> shi
   if( !shieldmodel )
     return false;
   
+  const Dbo::ptr<ShieldingSourceModel> original_entry = m_modelInDb;
   rapidxml::xml_document<char> original_doc;
   try
   {
@@ -9283,6 +9291,8 @@ bool ShieldingSourceDisplay::loadModelFromDb( Dbo::ptr<ShieldingSourceModel> shi
       new_doc.parse<flags>( &(data[0]) );
     
     deSerialize( new_doc.first_node(), DeserializeOptions::UpdatePeaksUseForFittingFromState );
+    if( shieldmodel == original_entry )
+      setModelInDb( original_entry );  //still the same setup, only as it was stored
   }catch( std::exception &e )
   {
     passMessage( WString::tr("ssd-err-opening-db-model").arg(e.what()), 
@@ -9291,6 +9301,7 @@ bool ShieldingSourceDisplay::loadModelFromDb( Dbo::ptr<ShieldingSourceModel> shi
     try
     {
       deSerialize( original_doc.first_node(), DeserializeOptions::UpdatePeaksUseForFittingFromState );
+      setModelInDb( original_entry );
     }catch( std::exception & )
     {
       passMessage( "Even worse, there was an error trying to recover",
@@ -9637,12 +9648,37 @@ void ShieldingSourceDisplay::startSaveModelToDatabase( bool prompt )
 {
   if( m_modelInDb && !prompt )
   {
-    finishGuiSaveModelToDatabase( nullptr, nullptr );
+    // It is stored with the name it already has, so there is no window for it
+    if( finishSaveModelToDatabase( "", "" ) )
+    {
+      passMessage( WString::tr("ssd-saved-to-db").arg( Wt::Utils::htmlEncode( m_modelInDb->name ) ), WarningWidget::WarningMsgInfo );
+    }else
+    {
+      passMessage( WString::tr("ssd-err-saving-to-db"), WarningWidget::WarningMsgHigh );
+    }
     return;
   }//if( m_modelInDb && !prompt )
   
   if( m_modelDbSaveWindow )
     return;
+  
+  WString name, description;
+  if( m_modelInDb )
+  {
+    try
+    {
+      // After a failed save, the entry is read from the database again here, which must be in a transaction
+      std::shared_ptr<DataBaseUtils::DbSession> sql = m_specViewer->sql();
+      DataBaseUtils::DbTransaction transaction( *sql );
+      name = m_modelInDb->name;
+      description = m_modelInDb->description;
+      transaction.commit();
+    }catch( std::exception &e )
+    {
+      passMessage( WString::tr("ssd-err-opening-db-model").arg(e.what()), WarningWidget::WarningMsgHigh );
+      return;
+    }//try / catch
+  }//if( m_modelInDb )
   
   m_modelDbSaveWindow = AuxWindow::make( WString::tr("ssd-save-model-to-db-window-title"),
                   (AuxWindowProperties::IsModal
@@ -9660,8 +9696,7 @@ void ShieldingSourceDisplay::startSaveModelToDatabase( bool prompt )
 
   WLineEdit *nameEdit = contents->addNew<WLineEdit>();
   nameEdit->setInline( false );
-  if( m_modelInDb )
-    nameEdit->setValueText( m_modelInDb->name );
+  nameEdit->setValueText( name );
 
   if( nameEdit->valueText().empty() )
     nameEdit->setValueText( defaultModelName() );
@@ -9671,8 +9706,7 @@ void ShieldingSourceDisplay::startSaveModelToDatabase( bool prompt )
 
   WLineEdit *descEdit = contents->addNew<WLineEdit>();
   descEdit->setInline( false );
-  if( m_modelInDb )
-    descEdit->setValueText( m_modelInDb->description );
+  descEdit->setValueText( description );
   
   if( descEdit->valueText().empty() )
     descEdit->setValueText( defaultModelDescription() );
@@ -9701,10 +9735,10 @@ void ShieldingSourceDisplay::startSaveModelToDatabase( bool prompt )
         shieldSourceFit->closeSaveModelToDatabaseWindow();
     };
     
-    auto redo = [prompt](){
+    auto redo = [](){
       ShieldingSourceDisplay *shieldSourceFit = InterSpec::instance()->shieldingSourceFit();
       if( shieldSourceFit )
-        shieldSourceFit->startSaveModelToDatabase(prompt);
+        shieldSourceFit->startSaveModelToDatabase( true );  //the setup may be stored by now, but this step only shows the dialog
     };
     
     undoRedo->addUndoRedoStep( undo, redo, "Show model save to database dialog." );
@@ -9759,10 +9793,22 @@ void ShieldingSourceDisplay::finishGuiSaveModelToDatabase( WLineEdit *name_edit,
   if( desc_edit )
     description = desc_edit->valueText();
   
-  finishSaveModelToDatabase( name, description );
+  if( !finishSaveModelToDatabase( name, description ) )
+  {
+    passMessage( WString::tr("ssd-err-saving-to-db"), WarningWidget::WarningMsgHigh );
+    return;  //keep what was entered, so the user can try again
+  }
   
   closeSaveModelToDatabaseWindow();
 }//finishGuiSaveModelToDatabase(...)
+
+
+void ShieldingSourceDisplay::setModelInDb( const Dbo::ptr<ShieldingSourceModel> &entry )
+{
+  m_modelInDb = entry;
+  if( m_saveAsNewModelInDb )
+    m_saveAsNewModelInDb->setDisabled( !m_modelInDb );
+}//void setModelInDb( const Dbo::ptr<ShieldingSourceModel> &entry )
 
 
 bool ShieldingSourceDisplay::finishSaveModelToDatabase( const Wt::WString &name,
@@ -9811,16 +9857,25 @@ bool ShieldingSourceDisplay::finishSaveModelToDatabase( const Wt::WString &name,
     {
     }
     
-    if( dbmeas )
+    // Adding a link that is already stored would make the database refuse the whole save
+    if( dbmeas && !model->filesUsedWith.count( dbmeas ) )
       model->filesUsedWith.insert( dbmeas );
     
     transaction.commit();
     if( m_saveAsNewModelInDb ) m_saveAsNewModelInDb->enable();
-  }catch( std::exception & )
+  }catch( std::exception &e )
   {
-    m_modelInDb.reset();
-    if( m_saveAsNewModelInDb ) m_saveAsNewModelInDb->disable();
     transaction.rollback();
+    DataBaseUtils::forgetChanges( m_modelInDb );
+    
+    // An entry that was stored before is kept, so trying again changes it, and does not add another one
+    const bool was_stored = (m_modelInDb.id() != Dbo::dbo_traits<ShieldingSourceModel>::invalidId());
+    const bool is_gone = !!dynamic_cast<const Dbo::ObjectNotFoundException *>( &e );
+    if( !was_stored || is_gone )
+    {
+      m_modelInDb.reset();
+      if( m_saveAsNewModelInDb ) m_saveAsNewModelInDb->disable();
+    }
     return false;
   }//try / catch
   
@@ -9833,6 +9888,7 @@ void ShieldingSourceDisplay::saveCloneModelToDatabase()
   if( !m_modelInDb )
     return;
   
+  const Dbo::ptr<ShieldingSourceModel> original = m_modelInDb;
   std::shared_ptr<DataBaseUtils::DbSession> sql = m_specViewer->sql();
   DataBaseUtils::DbTransaction transaction( *sql );
 
@@ -9865,11 +9921,16 @@ void ShieldingSourceDisplay::saveCloneModelToDatabase()
     transaction.commit();
   }catch( std::exception &e )
   {
-    m_modelInDb.reset();
-    if( m_saveAsNewModelInDb ) m_saveAsNewModelInDb->disable();
+    transaction.rollback();
+    DataBaseUtils::forgetChanges( m_modelInDb );
+    m_modelInDb = original;  //so the user can try again
+    if( dynamic_cast<const Dbo::ObjectNotFoundException *>( &e ) )  //the original is gone
+    {
+      m_modelInDb.reset();
+      if( m_saveAsNewModelInDb ) m_saveAsNewModelInDb->disable();
+    }
     cerr << "\n\nException caught in ShieldingSourceDisplay::saveCloneModelToDatabase(): "
          << e.what() << endl;
-    transaction.rollback();
     passMessage( WString::tr("ssd-err-saving-to-db"), WarningWidget::WarningMsgHigh );
     return;
   }//try / catch
@@ -10167,6 +10228,11 @@ void ShieldingSourceDisplay::deSerialize( const rapidxml::xml_node<char> *base_n
   state.deSerialize( base_node );
   
   deSerialize( state, flags );
+  
+#if( USE_DB_TO_STORE_SPECTRA )
+  // This is another setup now, so saving it, or closing this tool, must not change the database entry of the previous one
+  setModelInDb( {} );
+#endif
 }//void deSerialize( const rapidxml::xml_node<char> *base_node )
 
 
@@ -10967,6 +11033,9 @@ void ShieldingSourceDisplay::removeShielding( ShieldingSelect *select )
 
   ShieldSourceChange state_undo_creator( this, "Remove Shielding" );
   
+  // Only now that the state for undo has been kept, so that it still has these sources in the shielding
+  select->releaseSources();
+  
   m_stateNeedsSaving = true;
   
   bool foundShielding = false;
@@ -11482,7 +11551,7 @@ void ShieldingSourceDisplay::setWidgetStateForFitBeingDone()
   if( m_presetSelect ) m_presetSelect->enable();
 #if( USE_DB_TO_STORE_SPECTRA )
   if( m_dbButton ) m_dbButton->enable();
-  if( m_saveAsNewModelInDb ) m_saveAsNewModelInDb->enable();
+  if( m_saveAsNewModelInDb ) m_saveAsNewModelInDb->setDisabled( !m_modelInDb );
 #endif
 }//void setWidgetStateForFitBeingDone();
 

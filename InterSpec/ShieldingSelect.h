@@ -563,10 +563,14 @@ public:
 protected:
   void init();
 
-  //emitRemoveSignal():  not only emits the remove() signal, but first unchecks
-  //  all checkboxes in m_asSourceCBs, and emits the removingIsotopeAsSource()
-  //  signal
+  //emitRemoveSignal(): emits the remove() signal.
   void emitRemoveSignal();
+
+  //releaseSources(): unchecks all checkboxes in m_asSourceCBs, and removes all
+  //  trace sources, emitting the removingIsotopeAsSource() signal for each.
+  //  ShieldingSourceDisplay calls this when removing the shielding, after it has
+  //  kept the state for undo.
+  void releaseSources();
 
   //emitAddBeforeSignal(): emits the m_addShieldingBefore signal.
   void emitAddBeforeSignal();

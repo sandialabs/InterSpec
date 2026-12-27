@@ -167,14 +167,29 @@ namespace
     if( !version_str.empty() && !(stringstream(version_str) >> version) )
       throw runtime_error( "Peaks element has invalid version '" + version_str + "'" );
 
+    // A peak, or continuum, that can not be read (e.g., with energies that are not numbers) is left out, so the
+    //  other peaks are still loaded; as in InterSpec's SpecMeas::addPeaksFromXml
+    size_t num_unread_peaks = 0;
+    string first_error;
+    const auto note_error = [&first_error]( const std::exception &e ){
+      if( first_error.empty() )
+        first_error = e.what();
+    };
+
     map<int,shared_ptr<PeakContinuum>> continuums;
     for( const xml_node<char> *node = peaks_node->first_node( "PeakContinuum", 13 );
          node; node = node->next_sibling( "PeakContinuum", 13 ) )
     {
-      auto continuum = make_shared<PeakContinuum>();
-      int cont_id;
-      continuum->fromXml( node, cont_id );
-      continuums[cont_id] = continuum;
+      try
+      {
+        auto continuum = make_shared<PeakContinuum>();
+        int cont_id;
+        continuum->fromXml( node, cont_id );
+        continuums[cont_id] = continuum;
+      }catch( std::exception &e )
+      {
+        note_error( e );  //reading its peaks will fail, as they wont have a continuum
+      }
     }//for( loop over PeakContinuum nodes )
 
     const auto sample_nums = []( const xml_node<char> *set_node ) -> set<int> {
@@ -196,9 +211,16 @@ namespace
         for( const xml_node<char> *peak_node = set_node->first_node( "Peak", 4 );
              peak_node; peak_node = peak_node->next_sibling( "Peak", 4 ) )
         {
-          auto peak = make_shared<PeakDef>();
-          peak->fromXml( peak_node, continuums, &warnings );
-          peaks.push_back( peak );
+          try
+          {
+            auto peak = make_shared<PeakDef>();
+            peak->fromXml( peak_node, continuums, &warnings );
+            peaks.push_back( peak );
+          }catch( std::exception &e )
+          {
+            num_unread_peaks += 1;
+            note_error( e );
+          }
         }
         answer[sample_nums( set_node )] = peaks;
       }//for( loop over PeakSet nodes )
@@ -209,14 +231,21 @@ namespace
       for( const xml_node<char> *peak_node = peaks_node->first_node( "Peak", 4 );
            peak_node; peak_node = peak_node->next_sibling( "Peak", 4 ) )
       {
-        auto peak = make_shared<PeakDef>();
-        peak->fromXml( peak_node, continuums, &warnings );
+        try
+        {
+          auto peak = make_shared<PeakDef>();
+          peak->fromXml( peak_node, continuums, &warnings );
 
-        int id = 0;
-        const string id_str = SpecUtils::xml_value_str( peak_node->first_attribute( "id", 2 ) );
-        if( !(stringstream(id_str) >> id) || id_to_peak.count(id) )
-          throw runtime_error( "Peak elements must have a unique, numeric, \"id\" attribute." );
-        id_to_peak[id] = peak;
+          int id = 0;
+          const string id_str = SpecUtils::xml_value_str( peak_node->first_attribute( "id", 2 ) );
+          if( !(stringstream(id_str) >> id) || id_to_peak.count(id) )
+            throw runtime_error( "Peak elements must have a unique, numeric, \"id\" attribute." );
+          id_to_peak[id] = peak;
+        }catch( std::exception &e )
+        {
+          num_unread_peaks += 1;
+          note_error( e );
+        }
       }//for( loop over Peak nodes )
 
       for( const xml_node<char> *set_node = peaks_node->first_node( "PeakSet", 7 );
@@ -236,9 +265,10 @@ namespace
         for( const int id : ids )
         {
           const auto pos = id_to_peak.find( id );
-          if( pos == end(id_to_peak) )
+          if( pos != end(id_to_peak) )
+            peaks.push_back( pos->second );
+          else if( !num_unread_peaks )
             throw runtime_error( "Could not find peak with id " + std::to_string(id) );
-          peaks.push_back( pos->second );
         }
         answer[sample_nums( set_node )] = peaks;
       }//for( loop over PeakSet nodes )
@@ -249,6 +279,10 @@ namespace
 
     for( auto &sp : answer )
       std::sort( begin(sp.second), end(sp.second), &PeakDef::lessThanByMeanShrdPtr );
+
+    if( num_unread_peaks )
+      warnings.push_back( std::to_string(num_unread_peaks) + " of the peaks saved in the file could not be read,"
+                          " and will not be shown: " + first_error );
 
     return answer;
   }//peaks_from_xml(...)
@@ -991,7 +1025,7 @@ std::vector<PeakDef> read_peak_csv( std::istream &csv,
         }//if( linear continuum )
 
         double datasum = 0.0, continuumsum = 0.0;
-        if( cal && cal->valid() && !PeakContinuum::is_peak_cdf_step_continuum( peak.continuum()->type() ) )
+        if( cal && cal->valid() )
         {
           datasum = meas->gamma_integral( lx, ux );
           continuumsum = peak.continuum()->offset_integral( lx, ux, meas, nullptr, 0 );

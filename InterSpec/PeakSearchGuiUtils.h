@@ -480,6 +480,13 @@ void change_skew_type_from_right_click( const std::shared_ptr<PeakModel> &model,
                                         const double rightClickEnergy,
                                         const int skew_type );
 
+/** Makes the continuum of `peak` a line through the data on either side of its ROI.
+
+ The peak may be from another spectrum, or program, so only the part of its ROI that is in the range of `data`
+ is kept.  Returns false, without changing the peak, if its mean, or all of its ROI, is outside of this range.
+ */
+bool estimate_linear_continuum( PeakDef &peak, const std::shared_ptr<const SpecUtils::Measurement> &data );
+
 /** Enum to tell #fit_template_peaks where the candidate peaks to fit are
    comming from.  This info will be propagated through to the GUI and influence
    what the user can do and see.

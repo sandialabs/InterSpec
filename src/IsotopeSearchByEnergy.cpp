@@ -113,7 +113,7 @@ namespace
         continue;
       
       const double mean = peak->mean();
-      const double fwhm = peak->fwhm();
+      const double fwhm = peak->gausPeak() ? peak->fwhm() : 0.25*peak->roiWidth();
       const double diff = fabs( mean - energy );
       
       if( (diff < 0.5*fwhm) && (diff < window) )

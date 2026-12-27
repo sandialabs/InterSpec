@@ -365,6 +365,7 @@
   <message id="ssd-save-to-db-desc">Enter model description (optional):</message>
   <message id="ssd-must-enter-name">You must enter a name</message>
   <message id="ssd-err-saving-to-db">Error saving to the database</message>
+  <message id="ssd-saved-to-db">Saved “{1}” to the database.</message>
   <message id="ssd-Best">Best</message>
   <message id="ssd-fit-in-progress">Fit in progress - best so far</message>
   <message id="ssd-calculating">Calculating…</message>

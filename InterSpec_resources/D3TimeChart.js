@@ -4228,15 +4228,13 @@ D3TimeChart.prototype.getStaticSvg = function() {
       return el ? window.getComputedStyle( el ) : null;
     }
 
-    // Helper: return a non-transparent fill, or null
+    // Helper: return a non-transparent fill, or null.  Browsers give a color as "rgb(0, 0, 0)", or, if
+    //  it is not opaque, as "rgba(0, 0, 0, 0)".
     function getSvgFill( sel ) {
       const style = getStyle( sel );
       const fill = style && style.fill ? style.fill : "";
-      const comps = fill.match( /\d+/g );
-      if( (comps && (comps.reduce( function( a, b ){ return parseFloat( a ) + parseFloat( b ); } ) > 0.01))
-         || (fill.length > 2 && fill.substring( 0, 1 ) === '#') )
-        return fill;
-      return null;
+      const comps = fill.match( /[\d.]+/g );
+      return (comps && ((comps.length < 4) || (parseFloat( comps[3] ) > 0))) ? fill : null;
     }
 
     function getStroke( sel ) {

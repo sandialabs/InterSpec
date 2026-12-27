@@ -113,6 +113,20 @@ using namespace Wt;
 namespace
 {
 #if( !ANDROID && !IOS && !BUILD_FOR_WEB_DEPLOYMENT )
+/** A `std::wstring` on Windows, and a `std::string` otherwise. */
+typedef boost::filesystem::path::string_type native_string;
+
+/** On Windows, boost and `std::ofstream` would take a UTF-8 string to be in the code page of the computer. */
+native_string to_native( const string &utf8 )
+{
+#ifdef _WIN32
+  return SpecUtils::convert_from_utf8_to_utf16( utf8 );
+#else
+  return utf8;
+#endif
+}
+
+
 /** Runs an executable from the filesystem with the specified arguments.
  
  TODO: currently doesnt handle error super well - mostly because I dont fully trust the return codes of `full-spec` yet, but we can probably improve things a bit as that project matures.
@@ -121,16 +135,21 @@ std::string run_external_command( const string &exe, const vector<string> &args 
 {
   namespace bp = boost::process;
   
-  const auto pp = boost::filesystem::path(exe).parent_path();
+  const native_string native_exe = to_native( exe );
+  const auto pp = boost::filesystem::path(native_exe).parent_path();
+  
+  vector<native_string> native_args;
+  for( const string &arg : args )
+    native_args.push_back( to_native(arg) );
   
   bp::ipstream proc_stdout, proc_stderr; //reading pipe-stream
   
   
 #ifdef _WIN32
   // Keep from poping up a terminal window (also maybe try `bp::windows::hide`)
-  bp::child c( exe, bp::args(args), bp::start_dir(pp), bp::std_out > proc_stdout, bp::std_err > proc_stderr, bp::windows::create_no_window );
+  bp::child c( native_exe, bp::args(native_args), bp::start_dir(pp), bp::std_out > proc_stdout, bp::std_err > proc_stderr, bp::windows::create_no_window );
 #else
-  bp::child c( exe, bp::args(args), bp::start_dir(pp), bp::std_out > proc_stdout, bp::std_err > proc_stderr );
+  bp::child c( native_exe, bp::args(native_args), bp::start_dir(pp), bp::std_out > proc_stdout, bp::std_err > proc_stderr );
 #endif
   
   // Both pipes must be read until the program closes them, as it can not finish while either one is full.
@@ -214,7 +233,7 @@ std::string run_external_command( const string &exe, const vector<string> &args 
 bool is_executable_file( const std::string &path )
 {
   namespace fs = boost::filesystem;
-  const fs::file_status status = fs::status( path );
+  const fs::file_status status = fs::status( to_native(path) );
   return fs::exists( status )
          && ((status.permissions() & (fs::perms::owner_exe | fs::perms::group_exe | fs::perms::others_exe)) != 0);
 }
@@ -418,8 +437,9 @@ public:
 class RestRidInterface : public Wt::WContainerWidget
 {
 public:
-  JSignal<std::string> m_info_response_signal;
-  JSignal<std::string> m_info_error_signal;
+  /// The number is the one given to #requestRestServiceInfo.
+  JSignal<std::string,int> m_info_response_signal;
+  JSignal<std::string,int> m_info_error_signal;
   /// The number is the one of the analysis the result, or error, is of; see #isCurrent.
   JSignal<std::string,int> m_analysis_results_signal;
   JSignal<std::string,int> m_analysis_error_signal;
@@ -438,7 +458,7 @@ public:
   void setAnaFlags( Wt::WFlags<RemoteRid::AnaFileOptions> flags );
   void setDrf( const string &drf );
   void startRestAnalysis( const string ana_service_url );
-  void requestRestServiceInfo( const string url );
+  void requestRestServiceInfo( const string url, const int request_number );
   
   /** If the analysis is the last one started, and the spectrum it is of is still displayed; otherwise its result is of no use. */
   bool isCurrent( const int analysis_number ) const;
@@ -486,6 +506,10 @@ protected:
   
   /// Number of the last analysis started with an executable; #RestRidInterface has one of its own.
   int m_exe_analysis_number;
+  
+  /// Number of the last request for the detectors; also increased when the URL, or executable, is changed, as the answer to
+  /// come, or error, is then of the previous one.
+  int m_info_request_number;
   
   /** Returns the entries of the "ExternalRidUrl" or "ExternalRidExe" preference, most recent first.
 
@@ -642,7 +666,8 @@ public:
    m_alwaysDoAnalysisCb( nullptr ),
    m_autoAnaInDialog( nullptr ),
    m_rest_interface( nullptr ),
-   m_exe_analysis_number( 0 )
+   m_exe_analysis_number( 0 ),
+   m_info_request_number( 0 )
   {
     assert( m_remote_rid );
     assert( interspec );
@@ -825,8 +850,14 @@ public:
     {
       m_rest_interface = layout->addWidget( std::make_unique<RestRidInterface>( m_interspec ), 6, 0, 1, 2 );
       
-      m_rest_interface->m_info_response_signal.connect( this, &ExternalRidWidget::handleInfoResponse );
-      m_rest_interface->m_info_error_signal.connect( this, &ExternalRidWidget::handleInfoResponseError );
+      m_rest_interface->m_info_response_signal.connect( this, [this]( const string &msg, const int request_number ){
+        if( request_number == m_info_request_number )
+          handleInfoResponse( msg );
+      } );
+      m_rest_interface->m_info_error_signal.connect( this, [this]( const string &msg, const int request_number ){
+        if( request_number == m_info_request_number )
+          handleInfoResponseError( msg );
+      } );
       m_rest_interface->m_analysis_results_signal.connect( this, [this]( const string &msg, const int analysis_number ){
         if( m_rest_interface->isCurrent( analysis_number ) )
           handleResultResponse( msg );
@@ -1000,7 +1031,7 @@ protected:
   {
     assert( m_rest_interface );
     if( m_rest_interface )
-      m_rest_interface->requestRestServiceInfo( m_url->text().toUTF8() );
+      m_rest_interface->requestRestServiceInfo( m_url->text().toUTF8(), m_info_request_number );
   }//void requestRestServiceInfo()
 
 #if( !ANDROID && !IOS && !BUILD_FOR_WEB_DEPLOYMENT )
@@ -1052,9 +1083,8 @@ public:
     switch( pref )
     {
       case ExternalRidAuotCallPref::DoNotCall:
-        assert( 0 );
+        // Turned off since the analysis was started, or since what is being undone or redone
         return;
-        break;
         
       case ExternalRidAuotCallPref::AlwaysUseRestWithToast:
       case ExternalRidAuotCallPref::AlwaysUseExeWithToast:
@@ -1315,7 +1345,7 @@ public:
     }//if( SpecUtils::is_file(tmpfilename) || SpecUtils::is_directory(tmpfilename) )
     
     {//begin writing temp file
-      ofstream tmpfile( tmpfilename.c_str(), ios::out | ios::binary );
+      ofstream tmpfile( to_native(tmpfilename).c_str(), ios::out | ios::binary );
       if( !tmpfile.is_open() )
       {
         if( parent )
@@ -1489,9 +1519,9 @@ public:
     // Wt4: the worker re-posts this to the session thread; this widget may be destroyed (Remote RID
     //  window closed) by then.  Re-resolve via findById() instead of capturing a raw `this` (thread-safe).
     const string thisid = id();
-    auto doUpdateFcn = std::function<void()>( [thisid, success, result, m](){
+    auto doUpdateFcn = std::function<void()>( [thisid, success, result, m, number = m_info_request_number](){
       ExternalRidWidget *self = dynamic_cast<ExternalRidWidget *>( wApp->domRoot() ? wApp->domRoot()->findById(thisid) : nullptr );
-      if( self )
+      if( self && (self->m_info_request_number == number) )
         self->receiveExeDrfInfo( success, result, m );
     } );
     
@@ -1526,6 +1556,7 @@ public:
   
   void requestServiceInfo()
   {
+    m_info_request_number += 1;
     m_retrieve_drfs_btn->disable();
     m_status_stack->setCurrentIndex( m_status_stack->indexOf(m_status) );
     m_result->setText( "" );
@@ -1939,6 +1970,8 @@ public:
     const WString new_url = m_url->text();
     const WString old_url = m_prev_url;
     m_prev_url = new_url;
+    if( new_url != old_url )
+      m_info_request_number += 1;
     
     auto spec = m_interspec->displayedHistogram(SpecUtils::SpectrumType::Foreground);
     
@@ -2201,9 +2234,10 @@ void RestRidInterface::startRestAnalysis( const string ana_service_url )
   doJavaScript( js.str() );
 }//void startRestAnalysis()
 
-void RestRidInterface::requestRestServiceInfo( const string url )
+void RestRidInterface::requestRestServiceInfo( const string url, const int request_number )
 {
   WStringStream js;
+  const string number_literal = std::to_string( request_number );
   const string info_url = WString::fromUTF8( url + "/info" ).jsStringLiteral('\'');
   
   js <<
@@ -2212,12 +2246,12 @@ void RestRidInterface::requestRestServiceInfo( const string url )
   "  .then( data => {\n"
 //            << "console.log( 'Got service info data:', data );"
   "    const data_str = JSON.stringify(data);\n"
-  "    " << m_info_response_signal.createCall({"data_str"}) << ";\n"
+  "    " << m_info_response_signal.createCall({"data_str", number_literal}) << ";\n"
   "  })\n"
   "  .catch( error => {\n"
   "  console.error( 'Error retrieving info:', error);\n"
   "  const error_str = error.toString();\n"
-  "  " << m_info_error_signal.createCall({"error_str"}) << ";\n"
+  "  " << m_info_error_signal.createCall({"error_str", number_literal}) << ";\n"
   "});";
   
   doJavaScript( js.str() );

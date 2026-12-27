@@ -707,8 +707,8 @@ nlohmann::json executePeakBasedRelativeEfficiency(
     GenericPeakInfo peak;
     peak.m_mean = peak.m_energy = p->mean();
     peak.m_fwhm = p->gausPeak() ? p->fwhm() : (2.35482 * 0.25 * p->roiWidth());
-    peak.m_counts = p->amplitude();
-    peak.m_counts_uncert = p->amplitudeUncert();
+    peak.m_counts = p->peakArea();
+    peak.m_counts_uncert = p->peakAreaUncert();
     peak.m_base_rel_eff_uncert = add_uncert_val;
     
     // Use gamma particle energy instead of fit mean if available

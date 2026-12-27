@@ -1500,7 +1500,7 @@ uint64_t DetectorPeakResponse::stableHashValue( const DrfSource source ) const
   hasher.text( m_name );
   hasher.text( m_description );
   hasher.number( m_detectorDiameter );
-  add_rounded( hasher, m_detectorSetback );  //a double the database keeps as a float
+  add_rounded( hasher, m_detectorSetback );  //a double, which released versions keep as a float in the database
   hasher.number( eff.energyUnits() );
   hasher.integer( static_cast<int64_t>(m_resolutionForm) );
   hasher.integer( static_cast<int64_t>(m_resolutionCoeffs.size()) );
@@ -1533,7 +1533,7 @@ uint64_t DetectorPeakResponse::stableHashValue( const DrfSource source ) const
   hasher.integer( static_cast<int64_t>(m_geomType) );
   if( m_geomType == EffGeometryType::FarFieldAbsolute )
   {
-    add_rounded( hasher, m_absoluteEfficiencyDistance );  //a double the database keeps as a float
+    add_rounded( hasher, m_absoluteEfficiencyDistance );  //a double, which released versions keep as a float in the database
     hasher.flag( m_absEffCorrectForAirAtten );
   }
 
@@ -2614,6 +2614,38 @@ std::vector<float> DetectorPeakResponse::floatsFromDbText( const std::string &te
 }//floatsFromDbText(...)
 
 
+std::vector<double> DetectorPeakResponse::doublesFromDbText( const std::string &text )
+{
+  const vector<float> floats = floatsFromDbText( text );
+  vector<double> answer( begin(floats), end(floats) );
+
+  vector<string> words;
+  SpecUtils::split( words, text, " " );
+  for( size_t i = 0; (words.size() == answer.size()) && (i < words.size()); ++i )
+  {
+    // Zeros at the start do not count, like in "0.439999998", which is all nine digits of a float
+    const string &word = words[i];
+    const auto num_end = begin(word) + std::min( word.find_first_of( "eE" ), word.size() );
+    const auto num_start = std::find_if( begin(word), num_end, []( const char c ){ return (c >= '1') && (c <= '9'); } );
+    const auto num_digits = std::count_if( num_start, num_end, []( const char c ){ return (c >= '0') && (c <= '9'); } );
+    if( num_digits > std::numeric_limits<float>::max_digits10 )
+      XmlUtils::parse_exact_double( word.c_str(), word.size(), answer[i] );
+  }//for( loop over words )
+
+  return answer;
+}//doublesFromDbText(...)
+
+
+std::string DetectorPeakResponse::doubleToDbText( const double value )
+{
+  const bool is_float = (static_cast<double>( static_cast<float>(value) ) == value);
+
+  char buffer[64];
+  snprintf( buffer, sizeof(buffer), (is_float ? "%.9g" : "%1.16E"), value );
+  return buffer;
+}//doubleToDbText(...)
+
+
 void DetectorPeakResponse::setEfficiencyFromDbFields( const EfficiencyFnctForm form,
                                   const float energyUnits,
                                   const std::vector<EnergyEfficiencyPair> &pairs,
@@ -3393,7 +3425,17 @@ std::shared_ptr<DetectorPeakResponse> DetectorPeakResponse::parseSingleCsvLineRe
   }//if( a UrlEncoded DRF )
   
   if( fields.size() < 16 )
+  {
+    // The row of a detector may end too early.  Rows of other kinds of files can be similar, but c0 is the logarithm of an
+    //  efficiency, so is negative.
+    double c0 = 0.0, value = 0.0;
+    if( notes && (fields.size() > 4) && !SpecUtils::trim_copy( fields[0] ).empty()
+       && !XmlUtils::parse_number( fields[0], value ) && !XmlUtils::parse_number( fields[2], value )
+       && XmlUtils::parse_number( fields[3], c0 ) && (c0 < 0.0) && XmlUtils::parse_number( fields[4], value ) )
+      notes->push_back( "Detector '" + fields[0] + "' was left out: its row ends before the radius." );
+    
     return det;
+  }//if( fields.size() < 16 )
   
   try
   {
@@ -3485,10 +3527,12 @@ std::shared_ptr<DetectorPeakResponse> DetectorPeakResponse::parseSingleCsvLineRe
 void DetectorPeakResponse::parseMultipleRelEffDrfCsv( std::istream &input,
                                                      std::vector<std::string> &credits,
                                       std::vector<std::shared_ptr<DetectorPeakResponse>> &drfs,
-                                                     std::vector<std::string> *notes )
+                                                     std::vector<std::string> *notes, size_t *num_left_out )
 {
   credits.clear();
   drfs.clear();
+  if( num_left_out )
+    *num_left_out = 0;
   
   const std::streampos start_pos = input.tellg();
   
@@ -3511,10 +3555,16 @@ void DetectorPeakResponse::parseMultipleRelEffDrfCsv( std::istream &input,
     if( line.empty() || line[0]=='#' )
       continue;
     
-    std::shared_ptr<DetectorPeakResponse> det = parseSingleCsvLineRelEffDrf( line, notes );
+    vector<string> row_notes;
+    std::shared_ptr<DetectorPeakResponse> det = parseSingleCsvLineRelEffDrf( line, &row_notes );
     
     if( det )
       drfs.push_back( det );
+    else if( num_left_out && !row_notes.empty() )
+      *num_left_out += 1;
+    
+    if( notes )
+      notes->insert( end(*notes), begin(row_notes), end(row_notes) );
   }//while( SpecUtils::safe_get_line( input, line, 64 * 1024 ) )
 
   if( drfs.empty() )
@@ -5750,8 +5800,8 @@ DetectorPeakResponse::parseEfficiencyCsvFile( std::istream &input )
   };//remove_space_at_commas
 
   // Splits at commas and tabs, or for a line with neither, at spaces.  Empty cells are kept, so that each cell has the
-  //  same index as its title.
-  const auto split_cells = [&]( const string &txt ) -> vector<string> {
+  //  same index as its title, except for the ones at the end.
+  const auto split_cells = [&]( const string &txt, size_t *num_empty_at_end = nullptr ) -> vector<string> {
     vector<string> cells;
     if( is_space_separated( txt ) )
     {
@@ -5769,7 +5819,10 @@ DetectorPeakResponse::parseEfficiencyCsvFile( std::istream &input )
         cells.push_back( SpecUtils::trim_copy( token ) );
     }
 
+    const size_t num_cells = cells.size();
     remove_padding( cells );
+    if( num_empty_at_end )
+      *num_empty_at_end = num_cells - cells.size();
     return cells;
   };//split_cells
 
@@ -6077,8 +6130,26 @@ DetectorPeakResponse::parseEfficiencyCsvFile( std::istream &input )
   size_t ambiguous_index = 0;
   bool have_decimal_point = false;
 
-  // The first line with more numbers than there are titles, where some may be the decimals of the number before them
+  // The first line with more numbers than there are titles, where some may be the decimals of the number before them.
   size_t extra_digits_index = 0;
+
+  // Same, but with text at the end, which may also be a remark on that line, so this only counts if there are more of these
+  //  lines than ones where such numbers have a title each.
+  size_t text_digits_index = 0;
+  int num_text_digits = 0;  //the first minus the second kind of lines
+
+  // The columns for the names of nuclides, but not ones like "Nuclide activity"
+  vector<size_t> nuclide_columns;
+  for( size_t col = 0; col < titles.size(); ++col )
+  {
+    const vector<string> words = title_words( titles[col] );
+    if( !words.empty() && (SpecUtils::iends_with( words.back(), "nuclide" ) || SpecUtils::iends_with( words.back(), "nuclides" )
+                           || SpecUtils::iends_with( words.back(), "isotope" ) || SpecUtils::iends_with( words.back(), "isotopes" )) )
+      nuclide_columns.push_back( col );
+  }//for( loop over titles )
+
+  size_t num_empty_titles = 0;  //at the end
+  split_cells( all_lines[titles_index], &num_empty_titles );
 
   // The largest energy with a comma
   float max_comma_energy = 0.0f;
@@ -6093,7 +6164,8 @@ DetectorPeakResponse::parseEfficiencyCsvFile( std::istream &input )
     if( is_blank_or_comment( i ) )
       continue;
 
-    vector<string> cells = split_cells( all_lines[i] );
+    size_t num_empty_cells = 0;  //at the end
+    vector<string> cells = split_cells( all_lines[i], &num_empty_cells );
     if( cells.empty() )
       continue;  // an empty row of a spreadsheet
 
@@ -6171,31 +6243,102 @@ DetectorPeakResponse::parseEfficiencyCsvFile( std::istream &input )
       have_decimal_point = (cells[col].find( '.' ) != string::npos) && energy_value( cells, static_cast<int>(col), value );
     }
 
-    if( !extra_digits_index && (cells.size() > titles.size()) && (all_lines[i].find( ',' ) != string::npos) )
-    {
-      // The decimals may have an exponent, like the "05E+01" of "4,05E+01"
+    // The decimals may have an exponent, like the "05E+01" of "4,05E+01"
+    const auto can_be_decimals = []( const string &cell ) -> bool {
       static const std::regex decimals_regex( "\\d+(E[+\\-]?\\d{1,3})?\\s*%?", std::regex::icase );
-      const auto can_be_decimals = []( const string &cell ) -> bool {
-        return (cell.size() < 32) && std::regex_match( cell, decimals_regex );
-      };
+      return (cell.size() < 32) && std::regex_match( cell, decimals_regex );
+    };
+
+    // Starts like "Am241", "Cs-137", "Co 60", "99mTc", or "137 Cs", but not a number, like "51E+01", or a length, like "25 cm"
+    const auto is_nuclide = [&can_be_decimals]( const string &cell ) -> bool {
+      static const std::regex nuclide_regex( "([A-Za-z]{1,2}[\\- ]?\\d{2,3}[mM]?|\\d{2,3}[mM]?(-?[A-Za-z]| [A-Z])[A-Za-z]?)"
+                                             "(?![A-Za-z0-9])" );
+      return !can_be_decimals( cell ) && std::regex_search( cell, nuclide_regex, std::regex_constants::match_continuous );
+    };
+
+    // If there is a number where the nuclide should be, and then the nuclide, like in "662,15,1,Cs137", the number may be the
+    //  decimals of the one before it.  Same for "662,15,1,", if these are more cells than there are titles.  The empty cells
+    //  this takes at the end are not in `cells`.  And if the nuclide is where it should be, so are the cells before it.
+    size_t num_in_order = 0;
+    bool nuclide_after_number = false;
+    for( const size_t col : nuclide_columns )
+    {
+      if( col >= cells.size() )
+        break;
+
+      if( is_nuclide( cells[col] ) )
+      {
+        num_in_order = col + 1;
+      }else if( can_be_decimals( cells[col] ) )
+      {
+        // If more than one number may be split, the nuclide is as many cells further as the row is wider than the titles
+        const size_t num_cells = cells.size() + num_empty_cells, num_titles = titles.size() + num_empty_titles;
+        size_t next = col + 1;
+        while( ((next + num_titles) < (col + num_cells)) && (next < cells.size()) && can_be_decimals( cells[next] ) )
+          next += 1;
+
+        // In "662,15,137,Cs137", the number may also be under "Isotope", and the nuclide under its own title, but not if there
+        //  is another nuclide after it, like in "662,15,1,Cs137,Ba137m"
+        const string next_cell = (next < cells.size()) ? cells[next] : string();
+        const bool is_next_nuclide = is_nuclide( next_cell );
+        if( is_next_nuclide && std::count( begin(nuclide_columns), end(nuclide_columns), next )
+           && (((next + 1) >= cells.size()) || !is_nuclide( cells[next+1] )) )
+          continue;
+
+        nuclide_after_number = is_next_nuclide;
+        if( nuclide_after_number || ((num_cells > num_titles) && next_cell.empty()) )
+          cells.resize( std::max( cells.size(), titles.size() + 1 ) );
+        break;
+      }
+    }//for( const size_t col : nuclide_columns )
+
+    if( !extra_digits_index && (cells.size() >= titles.size()) && (all_lines[i].find( ',' ) != string::npos) )
+    {
+      // Whether what we use would still be numbers if the cells `col - 1` and `col` were one number, so not for the first two
+      //  of "60,40,Am241".  The uncertainty and the total efficiency may be blank.
+      const auto fits_titles = [&]( const size_t col ) -> bool {
+        bool fits = true;
+        for( const int title_col : { columns.energy, columns.efficiency, columns.uncertainty, total_col_index } )
+        {
+          float value;
+          const int cell_col = title_col + ((title_col >= static_cast<int>(col)) ? 1 : 0);
+          const bool can_be_blank = (title_col != columns.energy) && (title_col != columns.efficiency);
+          fits = fits && ((title_col < 0) || energy_value( cells, cell_col, value )
+                          || (can_be_blank && ((cell_col >= static_cast<int>(cells.size())) || cells[cell_col].empty())));
+        }
+        return fits;
+      };//fits_titles
+
+      size_t digits_col = 0;  //the last cell that may be the decimals of the one before it
+      for( size_t col = 1; col < cells.size(); ++col )
+      {
+        // An energy with an exponent has one digit before the comma, so "60,4E-1" are two numbers, and "6,04E+1" may be one
+        const string &before = cells[col - 1];
+        const bool have_exponent = (cells[col].find_first_of( "eE" ) != string::npos);
+        const bool is_energy = (static_cast<int>(col - 1) == columns.energy);
+        if( !before.empty() && (before.find_first_not_of( "0123456789" ) == string::npos)
+           && can_be_decimals( cells[col] ) && (!have_exponent || !is_energy || (before.size() == 1))
+           && fits_titles( col ) )
+          digits_col = col;
+      }//for( loop over cells )
 
       const vector<string> extra = without_empty( vector<string>( begin(cells) + titles.size(), end(cells) ) );
-      if( !extra.empty() && std::all_of( begin(extra), end(extra), can_be_decimals ) )
+      if( cells.size() == titles.size() )
       {
-        for( size_t col = 1; !extra_digits_index && (col < cells.size()); ++col )
-        {
-          // An energy with an exponent has one digit before the comma, so "60,4E-1" are two numbers, and "6,04E+1" may be one
-          const string &before = cells[col - 1];
-          const bool have_exponent = (cells[col].find_first_of( "eE" ) != string::npos);
-          const bool is_energy = (static_cast<int>(col - 1) == columns.energy);
-          if( !before.empty() && (before.find_first_not_of( "0123456789" ) == string::npos)
-             && can_be_decimals( cells[col] ) && (!have_exponent || !is_energy || (before.size() == 1)) )
-          {
-            extra_digits_index = i;
-          }
-        }//for( loop over cells )
-      }//if( the cells without a title are numbers )
-    }//if( there are more cells than titles )
+        // A spreadsheet writes as many commas on each line, so there may be as many empty cells as empty titles
+        if( (num_empty_cells <= num_empty_titles) && (digits_col || (count_numbers( cells ) == titles.size())) )
+          num_text_digits -= 1;
+      }else if( (digits_col > num_in_order)
+               && (nuclide_after_number || std::all_of( begin(extra), end(extra), can_be_decimals )) )
+      {
+        extra_digits_index = i;
+      }else if( digits_col > num_in_order )
+      {
+        num_text_digits += 1;
+        if( !text_digits_index )
+          text_digits_index = i;
+      }
+    }//if( there are as many cells as titles, or more )
 
     decimal_comma_energies.push_back( point.energy );
     const string &energy_txt = cells[columns.energy];
@@ -6308,6 +6451,8 @@ DetectorPeakResponse::parseEfficiencyCsvFile( std::istream &input )
     throw_comma_row( max_comma_index );
 
   // Without quotes, the decimal commas have split the numbers, such as "60,0,40" for an efficiency of 0.40 at 60 keV
+  if( !extra_digits_index && (num_text_digits > 0) )
+    extra_digits_index = text_digits_index;
   if( extra_digits_index && !have_decimal_point )
     throw_comma_row( extra_digits_index );
 
@@ -6774,6 +6919,15 @@ void DetectorPeakResponse::toXml( ::rapidxml::xml_node<char> *parent,
   using namespace rapidxml;
   
   char buffer[128];
+
+  // The text for a double; nine digits are enough for most, for others it takes 17 to be read back as it was.
+  const auto double_text = [doc,&buffer]( const double value ) -> const char * {
+    snprintf( buffer, sizeof(buffer), "%1.8E", value );
+    double read_back = 0.0;
+    if( !XmlUtils::parse_exact_double( buffer, strlen(buffer), read_back ) || (read_back != value) )
+      snprintf( buffer, sizeof(buffer), "%1.16E", value );
+    return doc->allocate_string( buffer );
+  };//double_text
   
   xml_node<char> *base_node = doc->allocate_node( node_element, "DetectorPeakResponse" );
   parent->append_node( base_node );
@@ -6865,9 +7019,7 @@ void DetectorPeakResponse::toXml( ::rapidxml::xml_node<char> *parent,
 
   if( m_detectorSetback > 0.0 )
   {
-    snprintf( buffer, sizeof(buffer), "%1.8E", m_detectorSetback );
-    val = doc->allocate_string( buffer );
-    node = doc->allocate_node( node_element, "DetectorSetback", val );
+    node = doc->allocate_node( node_element, "DetectorSetback", double_text( m_detectorSetback ) );
     base_node->append_node( node );
   }//if( m_detectorSetback > 0.0 )
 
@@ -7017,14 +7169,10 @@ void DetectorPeakResponse::toXml( ::rapidxml::xml_node<char> *parent,
   
   if( m_lowerEnergy != 0.0 || m_upperEnergy != 0.0 )
   {
-    snprintf( buffer, sizeof(buffer), "%1.8E", m_lowerEnergy );
-    val = doc->allocate_string( buffer );
-    node = doc->allocate_node( node_element, "LowerEnergy", val );
+    node = doc->allocate_node( node_element, "LowerEnergy", double_text( m_lowerEnergy ) );
     base_node->append_node( node );
     
-    snprintf( buffer, sizeof(buffer), "%1.8E", m_upperEnergy );
-    val = doc->allocate_string( buffer );
-    node = doc->allocate_node( node_element, "UpperEnergy", val );
+    node = doc->allocate_node( node_element, "UpperEnergy", double_text( m_upperEnergy ) );
     base_node->append_node( node );
   }
   
@@ -7057,9 +7205,7 @@ void DetectorPeakResponse::toXml( ::rapidxml::xml_node<char> *parent,
   // Serialize absolute efficiency parameters if applicable
   if( m_geomType == EffGeometryType::FarFieldAbsolute )
   {
-    snprintf( buffer, sizeof(buffer), "%1.8E", m_absoluteEfficiencyDistance );
-    val = doc->allocate_string( buffer );
-    node = doc->allocate_node( node_element, "AbsoluteEfficiencyDistance", val );
+    node = doc->allocate_node( node_element, "AbsoluteEfficiencyDistance", double_text( m_absoluteEfficiencyDistance ) );
     base_node->append_node( node );
 
     snprintf( buffer, sizeof(buffer), "%i", m_absEffCorrectForAirAtten ? 1 : 0 );
@@ -7219,6 +7365,8 @@ void DetectorPeakResponse::fromXml( const ::rapidxml::xml_node<char> *parent )
   if( m_geomType == EffGeometryType::FarFieldAbsolute )
   {
     m_absoluteEfficiencyDistance = XmlUtils::get_float_node_value( parent, "AbsoluteEfficiencyDistance" );
+    node = XML_FIRST_NODE( parent, "AbsoluteEfficiencyDistance" );
+    XmlUtils::parse_exact_double( node->value(), node->value_size(), m_absoluteEfficiencyDistance );
 
     if( m_absoluteEfficiencyDistance < 0.0 )
       throw runtime_error( "DetectorPeakResponse AbsoluteEfficiencyDistance must be >= 0 for FAR-FIELD-ABSOLUTE geometry" );
@@ -7255,7 +7403,7 @@ void DetectorPeakResponse::fromXml( const ::rapidxml::xml_node<char> *parent )
   node = parent->first_node( "DetectorSetback", 15 );
   if( node && node->value() )
   {
-    if( !SpecUtils::parse_double( node->value(), node->value_size(), m_detectorSetback ) )
+    if( !XmlUtils::parse_exact_double( node->value(), node->value_size(), m_detectorSetback ) )
       throw runtime_error( "DetectorPeakResponse invalid DetectorSetback value" );
     if( IsInf(m_detectorSetback) || IsNan(m_detectorSetback) )
       throw runtime_error( "DetectorPeakResponse DetectorSetback out of range" );
@@ -7495,7 +7643,7 @@ void DetectorPeakResponse::fromXml( const ::rapidxml::xml_node<char> *parent )
   node = parent->first_node( "LowerEnergy", 11 );
   if( node && node->value_size() )
   {
-    if( !SpecUtils::parse_double( node->value(), node->value_size(), m_lowerEnergy ) )
+    if( !XmlUtils::parse_exact_double( node->value(), node->value_size(), m_lowerEnergy ) )
       throw runtime_error( "DetectorPeakResponse invalid LowerEnergy value" );
     if( IsInf(m_lowerEnergy) || IsNan(m_lowerEnergy) )
       throw runtime_error( "DetectorPeakResponse LowerEnergy out of range" );
@@ -7507,7 +7655,7 @@ void DetectorPeakResponse::fromXml( const ::rapidxml::xml_node<char> *parent )
   node = parent->first_node( "UpperEnergy", 11 );
   if( node && node->value_size() )
   {
-    if( !SpecUtils::parse_double( node->value(), node->value_size(), m_upperEnergy ) )
+    if( !XmlUtils::parse_exact_double( node->value(), node->value_size(), m_upperEnergy ) )
       throw runtime_error( "DetectorPeakResponse invalid UpperEnergy value" );
     if( IsInf(m_upperEnergy) || IsNan(m_upperEnergy) )
       throw runtime_error( "DetectorPeakResponse UpperEnergy out of range" );
