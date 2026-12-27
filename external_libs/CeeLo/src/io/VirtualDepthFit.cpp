@@ -346,6 +346,7 @@ VpdFit load_vpd(const std::string& filename) {
     enum Section { NONE, COEFFS, POINTS, RAWGRID } section = NONE;
     std::string line;
     while (std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();   // Windows line ending
         if (line.empty()) continue;
 
         std::string key, value;
@@ -402,6 +403,8 @@ VpdFit load_vpd(const std::string& filename) {
             }
         }
     }
+    if (fit.coeffs.empty())
+        throw std::runtime_error("load_vpd: no coefficients in " + filename);
     return fit;
 }
 

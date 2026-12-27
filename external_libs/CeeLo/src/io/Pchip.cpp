@@ -92,9 +92,10 @@ double Pchip::operator()(double xq) const {
     assert(valid());
     if (xq <= x_.front()) return y_.front();
     if (xq >= x_.back()) return y_.back();
-    // Find interval i with x_[i] <= xq < x_[i+1].
+    // Find interval i with x_[i] <= xq < x_[i+1].  The last node is left out of the search, so
+    // that NaN, which nothing is above, gives the last interval (and a NaN result).
     const size_t i = static_cast<size_t>(
-        std::upper_bound(x_.begin(), x_.end(), xq) - x_.begin()) - 1;
+        std::upper_bound(x_.begin(), x_.end() - 1, xq) - x_.begin()) - 1;
     const double h = x_[i + 1] - x_[i];
     const double t = (xq - x_[i]) / h;
     const double t2 = t * t, t3 = t2 * t;
@@ -112,8 +113,8 @@ std::vector<double> hat_basis(double x, const std::vector<double>& knots) {
     if (n == 1) { B[0] = 1.0; return B; }
     if (x <= knots.front()) { B[0] = 1.0; return B; }
     if (x >= knots.back()) { B[n - 1] = 1.0; return B; }
-    const size_t i = static_cast<size_t>(
-        std::upper_bound(knots.begin(), knots.end(), x) - knots.begin()) - 1;
+    const size_t i = static_cast<size_t>(   // as in Pchip::operator()
+        std::upper_bound(knots.begin(), knots.end() - 1, x) - knots.begin()) - 1;
     const double t = (x - knots[i]) / (knots[i + 1] - knots[i]);
     B[i] = 1.0 - t;
     B[i + 1] = t;

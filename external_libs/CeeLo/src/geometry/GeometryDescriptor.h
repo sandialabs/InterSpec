@@ -130,11 +130,13 @@ enum class ReferencePoint : uint8_t {
 /// before it reaches a Geometry.
 enum class GeometryProblem : uint8_t {
     DimensionsMissing,     ///< dimensions_cm too short for the shape
+    CrystalMaterialMissing,///< crystal_material_index is not one of materials
     BulletOnNonCylinder,   ///< fillet requested on a box
     BulletNotFinite,       ///< NaN / inf / negative
     BulletTooWide,         ///< bullet_radius_cm >= crystal radius (rho_c <= 0)
     BulletTooLong,         ///< bullet_radius_cm >= crystal length
     BulletNoDeadLayerRoom, ///< dead layer leaves no active fillet
+    DeadLayerNotFinite,    ///< NaN / inf / negative
     DeadLayerTooThick,     ///< dead layer consumes the whole crystal
     BoreOnNonCylinder,
     BoreNotFinite,
@@ -143,8 +145,11 @@ enum class GeometryProblem : uint8_t {
     BoreTipTooBlunt,       ///< rounded_tip && radius > depth
     BoreOutsideFillet,     ///< bore_fits() fails against the fillet
     BoreInsideDeadLayer,   ///< bore radius >= (crystal radius - side dead layer)
-    AperturePlateInvalid   ///< aperture plate on a box, non-finite, hole >= outer,
+    LayerInvalid,          ///< layer or collimator with a NaN / inf / negative thickness, a
+                           ///< NaN / inf z, or a material_index that is not one of materials
+    AperturePlateInvalid,  ///< aperture plate on a box, non-finite, hole >= outer,
                            ///< z_start >= z_end, or not wholly in front of the shells
+    MaterialInvalid        ///< a material Material's constructor would refuse
 };
 
 /// Short English description of `p`; for developer-facing messages (InterSpec

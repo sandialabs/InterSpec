@@ -28,6 +28,7 @@
 // Storage/evaluation/XML tests for the parameterized detector response --
 // all MC-free (fabricated tables on real geometries), so they run fast.
 
+#include "cross_sections/CrossSectionData.h"
 #include "geometry/Geometry.h"
 #include "io/DetectorResponse.h"
 #include "io/ResponseGenerator.h"
@@ -218,6 +219,27 @@ BOOST_AUTO_TEST_CASE(pchip_monotone_no_overshoot) {
         prev = v;
     }
     BOOST_CHECK_LE(f(4.5), 3.1);  // no overshoot past the data range
+}
+
+// NaN is neither below the first node nor above the last, so it reaches the interval search,
+// which finds no node above it.
+BOOST_AUTO_TEST_CASE(nan_query_stays_in_bounds) {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const std::vector<double> x{4.0, 5.0, 6.0, 7.0};
+    BOOST_CHECK(std::isnan(Pchip(x, {0.0, 0.1, 0.11, 3.0})(nan)));
+
+    const std::vector<double> b = hat_basis(nan, x);
+    BOOST_REQUIRE_EQUAL(b.size(), x.size());
+    BOOST_CHECK(std::isnan(b[2]));   // the last interval, x[2] to x[3]
+    BOOST_CHECK(std::isnan(b[3]));
+
+    const auto r = make_synthetic_nai();
+    r->grounding.knot_ln_energies = x;
+    r->grounding.ln_k = {0.01, 0.02, 0.03, 0.04};
+    r->finalize();
+    bool clamped = false;
+    BOOST_CHECK(std::isnan(r->grounding.eval_ln_k(nan, clamped)));
+    BOOST_CHECK(std::isnan(r->mu_tables.at(0).eval(nan).mu_cs));
 }
 
 // --- K-edge segmentation ----------------------------------------------------
@@ -978,6 +1000,23 @@ BOOST_AUTO_TEST_CASE(problems_accepts_real_gem35) {
     BOOST_CHECK_NO_THROW(gd.build_geometry(owned));
 }
 
+BOOST_AUTO_TEST_CASE(problems_flags_bad_materials) {
+    // Everything Material's constructor refuses, and NaN; one next to nothing is the vacuum spacer.
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    for (const double density : {0.0, -5.3, nan, std::numeric_limits<double>::infinity(), 1e-25}) {
+        GeometryDescriptor gd = gem35_descriptor();
+        gd.materials[0].density_g_per_cm3 = density;
+        BOOST_CHECK_EQUAL(has_problem(gd, GeometryProblem::MaterialInvalid), density != 1e-25);
+    }
+    const std::vector<std::vector<MaterialComponent>> bad = {
+        {}, {{0, 1.0}}, {{kMaxZ + 1, 1.0}}, {{32, 0.5}}, {{32, nan}}, {{32, 1.5}, {8, -0.5}}};
+    for (const std::vector<MaterialComponent>& composition : bad) {
+        GeometryDescriptor gd = gem35_descriptor();
+        gd.materials.push_back(MaterialSpec{"unused", 1.0, composition});
+        BOOST_CHECK(has_problem(gd, GeometryProblem::MaterialInvalid));
+    }
+}
+
 BOOST_AUTO_TEST_CASE(problems_flags_bad_fillet) {
     {   // A fillet is a cylinder feature.
         GeometryDescriptor gd = gem35_descriptor();
@@ -1067,6 +1106,50 @@ BOOST_AUTO_TEST_CASE(build_geometry_rejects_illegal_descriptor) {
     gd.bullet_radius_cm = 3.0;   // >= crystal radius
     std::vector<std::unique_ptr<Material>> owned;
     BOOST_CHECK_THROW(gd.build_geometry(owned), std::runtime_error);
+}
+
+// Values only a damaged or hand-edited file can have.  Geometry's setters do not look at them.
+BOOST_AUTO_TEST_CASE(problems_flags_bad_dead_layer_layers_and_materials) {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const double inf = std::numeric_limits<double>::infinity();
+    GeometryDescriptor good = gem35_descriptor();
+    good.materials.push_back(MaterialSpec::from(make_Aluminum()));
+    good.layers.push_back(LayerSpec{1, 0.15, 0.1, 0.0, 6.89});
+    good.collimator = CollimatorSpec{1, 2.0, -3.0, 6.89};
+    BOOST_CHECK(good.problems().empty());
+
+    // Sets one value to something it can not be, and checks that it is the reported problem
+    const auto check = [&good](GeometryProblem expected, auto set) {
+        GeometryDescriptor gd = good;
+        set(gd);
+        const std::vector<GeometryProblem> probs = gd.problems();
+        BOOST_REQUIRE(!probs.empty());
+        BOOST_CHECK(probs.front() == expected);
+        std::vector<std::unique_ptr<Material>> owned;
+        BOOST_CHECK_THROW(gd.build_geometry(owned), std::runtime_error);
+    };
+
+    using GP = GeometryProblem;
+    using GD = GeometryDescriptor;
+    for (const double v : {nan, inf, -0.01}) {
+        check(GP::DeadLayerNotFinite, [v](GD& gd) { gd.dead_layer->front = v; });
+        check(GP::DeadLayerNotFinite, [v](GD& gd) { gd.dead_layer->side = v; });
+        check(GP::DeadLayerNotFinite, [v](GD& gd) { gd.dead_layer->back = v; });
+        check(GP::LayerInvalid, [v](GD& gd) { gd.layers[0].front_thickness_cm = v; });
+        check(GP::LayerInvalid, [v](GD& gd) { gd.layers[0].side_thickness_cm = v; });
+        check(GP::LayerInvalid, [v](GD& gd) { gd.collimator->side_thickness_cm = v; });
+    }
+    for (const double v : {nan, inf, -inf}) {
+        check(GP::LayerInvalid, [v](GD& gd) { gd.layers[0].z_start_cm = v; });
+        check(GP::LayerInvalid, [v](GD& gd) { gd.layers[0].z_end_cm = v; });
+        check(GP::LayerInvalid, [v](GD& gd) { gd.collimator->z_start_cm = v; });
+        check(GP::LayerInvalid, [v](GD& gd) { gd.collimator->z_end_cm = v; });
+    }
+    for (const int i : {-1, 2}) {
+        check(GP::CrystalMaterialMissing, [i](GD& gd) { gd.crystal_material_index = i; });
+        check(GP::LayerInvalid, [i](GD& gd) { gd.layers[0].material_index = i; });
+        check(GP::LayerInvalid, [i](GD& gd) { gd.collimator->material_index = i; });
+    }
 }
 
 // The named accessors must produce exactly the `dimensions_cm` layout that is
@@ -1241,10 +1324,17 @@ BOOST_AUTO_TEST_CASE(aperture_plate_xml_round_trip) {
     BOOST_CHECK_CLOSE(back.aperture_plates[1].z_start_cm, -2.3, 1e-12);
     BOOST_CHECK_EQUAL(back.to_xml_string(), gd.to_xml_string());
     BOOST_CHECK(back.problems().empty());
+
+    // A response with a plate is stamped v6, so a reader that would skip the plate refuses it.
+    const std::shared_ptr<DetectorResponse> r = make_synthetic_nai();
+    r->descriptor.aperture_plates.push_back({1, 0.5, 5.0, -2.0, -1.0});
+    BOOST_CHECK(r->to_xml_string().find("version=\"6\"") != std::string::npos);
+    BOOST_CHECK_EQUAL(DetectorResponse::from_xml_string(r->to_xml_string())->to_xml_string(),
+                      r->to_xml_string());
 }
 
 BOOST_AUTO_TEST_CASE(every_problem_has_a_description) {
-    for (int i = 0; i <= static_cast<int>(GeometryProblem::AperturePlateInvalid); ++i) {
+    for (int i = 0; i <= static_cast<int>(GeometryProblem::MaterialInvalid); ++i) {
         const char* d = to_string(static_cast<GeometryProblem>(i));
         BOOST_REQUIRE(d != nullptr);
         BOOST_CHECK_GT(std::string(d).size(), 0u);

@@ -31,7 +31,9 @@
 
 #include <cmath>
 #include <cstdio>
+#include <fstream>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -158,6 +160,21 @@ BOOST_AUTO_TEST_CASE(file_save_load_roundtrip) {
     BOOST_CHECK_CLOSE(loaded.delta_at(662.0), eval_exp_log(fit.coeffs, 662.0), 1e-4);
     BOOST_CHECK_CLOSE(loaded.delta_at(50.0), eval_exp_log(fit.coeffs, 122.0), 1e-4); // clamped low
     BOOST_CHECK_CLOSE(loaded.delta_at(5000.0), eval_exp_log(fit.coeffs, 1332.0), 1e-4); // clamped high
+
+    // The same file with Windows line endings reads the same; without its coefficients, not at all.
+    std::string text;
+    {
+        std::ifstream in(fname);
+        for (std::string line; std::getline(in, line);) text += line + "\r\n";
+    }
+    std::ofstream(fname, std::ios::binary) << text;
+    const VpdFit crlf = load_vpd(fname);
+    BOOST_CHECK(crlf.coeffs == loaded.coeffs);
+    BOOST_CHECK_EQUAL(crlf.points.size(), loaded.points.size());
+    BOOST_CHECK_EQUAL(crlf.points.at(0).eps.size(), loaded.points.at(0).eps.size());
+    std::ofstream(fname, std::ios::binary) << text.substr(0, text.find("COEFFS"));
+    BOOST_CHECK_THROW(load_vpd(fname), std::runtime_error);
+    std::remove(fname.c_str());
 }
 
 BOOST_AUTO_TEST_SUITE_END()
