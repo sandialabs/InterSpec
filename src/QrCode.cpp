@@ -407,7 +407,7 @@ SimpleDialog *displayTxtAsQrCode( const std::string &url,
     eclSelect->changed().connect( eclSelect, [eclSelect, sizeTxt, url, svgResource](){
       const int ecl = eclSelect->currentIndex();
       assert( ecl >= 0 && ecl <= 3 );
-      if( ecl < 0 || ecl > 4 )
+      if( ecl < 0 || ecl > 3 )
         return;
 
       try

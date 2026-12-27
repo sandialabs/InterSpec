@@ -3559,7 +3559,7 @@ ShieldingSourceDisplay::ShieldingSourceDisplay( std::shared_ptr<PeakModel> peakM
   
   setLayoutSizeAware( true );
   const bool isotopesHaveSameAge = true;
-  m_sourceModel = new SourceFitModel( m_peakModel, isotopesHaveSameAge );
+  m_sourceModel = addChild( std::make_unique<SourceFitModel>( m_peakModel, isotopesHaveSameAge ) );
   m_peakView = new RowStretchTreeView();
   m_peakView->setRootIsDecorated	(	false); //makes the tree look like a table! :)
   

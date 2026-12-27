@@ -1903,6 +1903,9 @@ void SnapshotBrowser::loadSnapshotSelected()
 {
   std::set<Wt::WTreeNode *> sets = m_snapshotTable->selectedNodes();
   
+  if( sets.empty() )
+    return;
+  
   //Only one row selected
   Wt::WTreeNode * selectedTreeNode = *sets.begin();
   
@@ -1956,6 +1959,9 @@ void SnapshotBrowser::loadSnapshotSelected()
 void SnapshotBrowser::loadSpectraSelected()
 {
     std::set<Wt::WTreeNode *> sets = m_snapshotTable->selectedNodes();
+    
+    if( sets.empty() )
+        return;
     
     //Only one row selected
     Wt::WTreeNode * selectedTreeNode = *sets.begin();

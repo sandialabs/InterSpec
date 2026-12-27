@@ -139,7 +139,6 @@ namespace
 
           Dbo::FixedSqlConnectionPool *pool
                     = new Wt::Dbo::FixedSqlConnectionPool( std::move(connection), nconn );
-          m_numconnection.store( nconn, std::memory_order_seq_cst );
           m_pool.reset( pool );
 
 #if( USE_SQLITE3_DB )
@@ -168,6 +167,9 @@ namespace
           {
             //    cerr << "Failed to createTables (if even one exists): " << e.what() << endl;
           }//try / catch to create tables
+          
+          // Other threads use `m_pool`, without taking the lock, once this is non-zero; so set it last.
+          m_numconnection.store( nconn, std::memory_order_seq_cst );
         }else if( nprevconn < 0 )
         {
           throw runtime_error( "Attempt to get DB Pool during program exit" );
