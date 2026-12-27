@@ -3262,13 +3262,21 @@ U
 U
 100
 !
-Uranium trioxide
+Triuranium octoxide (U3O8)
 U3O8
 2 0 3
 O
 15.2
 U
 84.8
+!
+Uranium trioxide
+UO3
+2 0 3
+O
+16.781
+U
+83.219
 !
 Uranium-aluminum alloy
 U-Al

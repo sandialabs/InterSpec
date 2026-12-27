@@ -306,3 +306,35 @@ BOOST_AUTO_TEST_CASE( MaterialLookupHelpers )
   BOOST_CHECK( MaterialDB::materialFromDefinitionOrName( broken_node, "Fe", db ) == iron );
   BOOST_CHECK( !MaterialDB::materialFromDefinitionOrName( broken_node, "Unobtainium", db ) );
 }//BOOST_AUTO_TEST_CASE( MaterialLookupHelpers )
+
+
+// "Uranium trioxide" used to have the composition of U3O8 (which can still be found by its formula).
+BOOST_AUTO_TEST_CASE( UraniumOxides )
+{
+  set_data_dir();
+
+  const shared_ptr<const MaterialDB> matdb = MaterialDB::instance();
+  BOOST_REQUIRE( matdb );
+
+  const double uranium = 238.029, oxygen = 15.999;
+
+  const auto check = [&]( const string &name, const string &full_name, const int num_u, const int num_o ){
+    const shared_ptr<const Material> mat = matdb->material( name );
+    BOOST_REQUIRE_MESSAGE( mat, name );
+    BOOST_CHECK_EQUAL( mat->name, full_name );
+    BOOST_CHECK_CLOSE( mat->density / g_cm3, 3.0, 1.0E-3 );
+    BOOST_REQUIRE_EQUAL( mat->elements.size(), 2u );
+    for( const Material::ElementFractionPair &el : mat->elements )
+    {
+      const double mass = (el.first->symbol == "U") ? num_u*uranium : num_o*oxygen;
+      BOOST_CHECK_MESSAGE( fabs( el.second - mass/(num_u*uranium + num_o*oxygen) ) < 0.001,
+                          name << " is " << (100.0*el.second) << "% " << el.first->symbol );
+    }
+  };//check
+
+  for( const char * const name : { "U3O8", "Triuranium octoxide", "Triuranium octoxide (U3O8)" } )
+    check( name, "Triuranium octoxide (U3O8)", 3, 8 );
+  for( const char * const name : { "UO3", "Uranium trioxide" } )
+    check( name, "Uranium trioxide", 1, 3 );
+  check( "UO2", "UO2 Uranium Dioxide", 1, 2 );
+}//BOOST_AUTO_TEST_CASE( UraniumOxides )

@@ -8522,7 +8522,7 @@ nlohmann::json ToolRegistry::executeGetMaterials( InterSpec * /*interspec*/ )
     "Salt water", "silver_iodide", "skin", "sodium_iodide", 
     "soft tissue", "soil", "stainless steel ss-304", "stainless-steel nist",
     "Steel - AISI 1040 Med. Carbon", "teflon",
-    "Thorium oxide", "titanium_dioxide", "UO2 Uranium Dioxide", "Uranium hexafluoride",
+    "Thorium oxide", "titanium_dioxide", "Triuranium octoxide (U3O8)", "UO2 Uranium Dioxide", "Uranium hexafluoride",
     "Uranium metal", "Uranium trioxide", "void", "water","wet soil"
   };
 
