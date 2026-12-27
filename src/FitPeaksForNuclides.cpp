@@ -31,6 +31,7 @@
 #include <atomic>
 #include <cstdint>
 #include <algorithm>
+#include <iterator>
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
@@ -23926,15 +23927,16 @@ static std::vector<std::shared_ptr<const PeakDef>> translate_peaks_in_order(
  peaks on the whole spectrum, JointPeakPlanner::refit_in_policy_rois fits them in PeakRoiPolicy ROIs.
 
  Existing peaks: a user ROI whose peaks are all of the fit's sources is replaced (default mode) when a delivered
- ROI overlaps it; every other user ROI is kept as it is - the new ROIs stay clear of its extent, and no new peak is
- delivered within a FWHM of one of its peaks.  DoNotUseExistingRois keeps every user ROI that way.  With
+ ROI overlaps it; every other user ROI, and any with a data-defined peak (which has no width, so can not be refit or
+ compared to a new one), is kept as it is - the new ROIs stay clear of its extent, and no new peak is delivered within
+ a FWHM of one of its Gaussian peaks.  DoNotUseExistingRois keeps every user ROI that way.  With
  ExistingPeaksAsFreePeak, a kept ROI of Gaussian peaks that a new peak falls in or beside joins that peak's refit,
  and its refit replaces it when delivered.  An existing peak removed with no delivered peak in its place gets a
  warning.  Delivered: each ROI with at least one peak of a requested source (or NORM, with FitNormBkgrndPeaks),
  with all its peaks; ROIs of only background or unexplained peaks are not.  Search peaks go to the planner as the
  search reports them (not `detection_evidence_peaks`): its z thresholds were set on those. */
 PeakFitResult fit_peaks_for_nuclides_joint(
-  const std::vector<std::shared_ptr<const PeakDef>> &auto_search_peaks,
+  const std::vector<std::shared_ptr<const PeakDef>> &input_auto_search_peaks,
   const std::shared_ptr<const SpecUtils::Measurement> &foreground,
   const std::vector<RelActCalcAuto::NucInputInfo> &sources,
   const std::vector<std::shared_ptr<const PeakDef>> &user_peaks,
@@ -23947,6 +23949,12 @@ PeakFitResult fit_peaks_for_nuclides_joint(
   const std::shared_ptr<std::atomic_bool> cancel_calc )
 {
   PeakFitResult result;
+
+  // The search peaks can be the user's own, some of which may be data-defined
+  std::vector<std::shared_ptr<const PeakDef>> auto_search_peaks;
+  std::copy_if( begin(input_auto_search_peaks), end(input_auto_search_peaks), std::back_inserter(auto_search_peaks),
+                []( const std::shared_ptr<const PeakDef> &p ){ return p && p->gausPeak(); } );
+
   const bool fit_norm = options.test( FitSrcPeaksOptions::FitNormBkgrndPeaks );
   const bool use_norm = fit_norm || options.test( FitSrcPeaksOptions::FitNormBkgrndPeaksDontUse );
   const bool keep_user_rois = options.test( FitSrcPeaksOptions::DoNotUseExistingRois );
@@ -24013,7 +24021,7 @@ PeakFitResult fit_peaks_for_nuclides_joint(
   {
     bool replaceable = !keep_user_rois;
     for( const std::shared_ptr<const PeakDef> &p : roi )
-      replaceable = replaceable && (source_index( *p ) < num_requested);
+      replaceable = replaceable && p->gausPeak() && (source_index( *p ) < num_requested);
     if( replaceable )
       replaceable_rois.push_back( roi );
     else
@@ -24136,7 +24144,8 @@ PeakFitResult fit_peaks_for_nuclides_joint(
         to_refit.push_back( *fit_kept[i] );
         continue;
       }
-      obstacles.push_back( fit_kept[i] );
+      if( fit_kept[i]->gausPeak() )  // for the others, `kept_ranges` does it
+        obstacles.push_back( fit_kept[i] );
       const std::shared_ptr<const PeakContinuum> cont = fit_kept[i]->continuum();
       if( cont && cont->energyRangeDefined() )
         kept_ranges.emplace_back( cont->lowerEnergy(), cont->upperEnergy() );
@@ -24144,7 +24153,7 @@ PeakFitResult fit_peaks_for_nuclides_joint(
     for( const PeakDef &p : planned.peaks )
     {
       const bool on_user_peak = std::any_of( begin(fit_kept), end(fit_kept), [&p]( const std::shared_ptr<const PeakDef> &u ){
-        return u && (std::fabs( u->mean() - p.mean() ) < p.fwhm());
+        return u && u->gausPeak() && (std::fabs( u->mean() - p.mean() ) < p.fwhm());
       } );
       if( !on_user_peak )
         to_refit.push_back( p );
