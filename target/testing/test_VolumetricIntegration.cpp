@@ -44,6 +44,7 @@
 #include "InterSpec/MaterialDB.h"
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/DecayDataBaseServer.h"
+#include "InterSpec/DetectorPeakResponse.h"
 #include "InterSpec/GammaInteractionCalc.h"
 
 #include "VolumetricIntegrationFixtures.h"
@@ -574,6 +575,281 @@ BOOST_AUTO_TEST_CASE( JetDerivativeOfIntegral )
                          << ") differs from double integration (" << calc_dbl.integral << ")" );
   }//for( loop over test cases )
 }//BOOST_AUTO_TEST_CASE( JetDerivativeOfIntegral )
+
+
+/** A source of one material, or with a core, as seen by a small detector. */
+VolumetricFixture::VolumetricSrcSpec opaque_spec( const GammaInteractionCalc::GeometryType geometry,
+                                                  const std::array<double,3> &dims, const double distance,
+                                                  const double energy = 185.7 )
+{
+  VolumetricFixture::VolumetricSrcSpec spec;
+  spec.geometry = geometry;
+  spec.energy = energy * PhysicalUnits::keV;
+  spec.distance = distance;
+  spec.shells = { {"U (uranium)", 0.0, 0.0, dims} };
+  return spec;
+}//opaque_spec(...)
+
+
+/** Self-attenuating sources from thinner to very much thicker than the distance the gammas go in them, seen from far away: all the
+ rays are parallel then, so the counts are known exactly.
+
+ Sources over about 450 mean free paths used to lose a part of their counts, up to 83% for the ones here, as the integration did not
+ notice that gammas also come out where the surface is seen at an angle.
+ */
+BOOST_AUTO_TEST_CASE( OpaqueSourcesFarAway )
+{
+  set_data_dir();
+
+  const std::shared_ptr<const MaterialDB> matdb = MaterialDB::instance();
+  BOOST_REQUIRE( matdb );
+
+  using GammaInteractionCalc::GeometryType;
+  const double cm = PhysicalUnits::cm, pi = PhysicalUnits::pi;
+
+  for( const double size : { 0.1*cm, 1.0*cm, 5.0*cm, 10.0*cm, 15.0*cm, 20.0*cm, 25.0*cm, 50.0*cm, 90.0*cm, 300.0*cm } )
+  {
+    // The front of the source is this far from the detector, for all geometries
+    const double front_distance = 20000.0 * size;
+
+    for( const GeometryType geometry : { GeometryType::Spherical, GeometryType::CylinderEndOn, GeometryType::CylinderSideOn,
+                                         GeometryType::Rectangular } )
+    {
+      VolumetricFixture::VolumetricSrcSpec spec = opaque_spec( geometry, { size, size, size }, front_distance + size );
+      spec.detector_radius = 100.0 * size;  //only so the solid angle does not get lost in rounding
+      GammaInteractionCalc::DistributedSrcCalcT<double> calc = VolumetricFixture::make_distributed_src_calc_t( spec, *matdb );
+      const double mu = calc.m_shells[0].trans_len_coef;
+
+      // The rays that get out, for one emitted in each unit of volume: the integral over the area, of (1 - exp(-mu*length))/mu
+      double expected = 0.0;
+      switch( geometry )
+      {
+        case GeometryType::Spherical:
+        {
+          const double x = 2.0*mu*size;
+          expected = (pi*size*size/mu) * (1.0 - 2.0/(x*x) + (2.0/x + 2.0/(x*x))*exp(-x));
+          break;
+        }
+
+        case GeometryType::CylinderEndOn:
+          expected = pi*size*size * (1.0 - exp(-2.0*mu*size)) / mu;
+          break;
+
+        case GeometryType::CylinderSideOn:
+        {
+          const size_t num = 20000;
+          for( size_t i = 0; i < num; ++i )  //over the angle from the side facing the detector
+          {
+            const double angle = 0.5*pi*(i + 0.5)/num;
+            expected += (0.5*pi/num) * 2.0*size*cos(angle) * (1.0 - exp(-2.0*mu*size*cos(angle))) / mu;
+          }
+          expected *= 2.0*size;
+          break;
+        }
+
+        case GeometryType::Rectangular:
+          expected = 4.0*size*size * (1.0 - exp(-2.0*mu*size)) / mu;
+          break;
+
+        case GeometryType::NumGeometryType:
+          break;
+      }//switch( geometry )
+      expected *= DetectorPeakResponse::fractionalSolidAngle( 2.0*spec.detector_radius, spec.distance );
+
+      GammaInteractionCalc::self_shielding_integration_imp( calc );
+      BOOST_CHECK_MESSAGE( fabs(calc.integral - expected) < 5.0E-4*expected,
+                           "Geometry " << static_cast<int>(geometry) << ", of " << size/cm << " cm (" << mu*size
+                           << " mean free paths): " << calc.integral/expected << " of the exact value" );
+
+      // The path of the gammas that get out of an opaque source is one mean free path on average, whatever the angle
+      if( mu*size > 100.0 )
+      {
+        const GammaInteractionCalc::EffShieldComponents comps = GammaInteractionCalc::integrate_effective_shielding( calc );
+        BOOST_CHECK_CLOSE( comps.c[0], expected, 0.05 );
+        BOOST_CHECK_CLOSE( comps.c[4]/comps.c[0], 1.0, 0.5 );
+      }
+    }//for( loop over geometries )
+  }//for( loop over sizes )
+}//BOOST_AUTO_TEST_CASE( OpaqueSourcesFarAway )
+
+
+/** The integral of `calc` on a fixed grid, with points that get closer together toward every surface: slow, but it can not overlook
+ where a thick source emits from.
+ */
+double graded_reference_integral( GammaInteractionCalc::DistributedSrcCalcT<double> calc )
+{
+  using GammaInteractionCalc::GeometryType;
+  typedef GammaInteractionCalc::DistributedSrcCalcT<double> Calc;
+
+  calc.finalize_shell_coefficients();
+  const bool sphere = (calc.m_geometry == GeometryType::Spherical), box = (calc.m_geometry == GeometryType::Rectangular);
+  const bool on_axis = (calc.m_detector.position[0] == 0.0) && (calc.m_detector.position[1] == 0.0);
+  const int ndim = (sphere || ((calc.m_geometry == GeometryType::CylinderEndOn) && on_axis)) ? 2 : 3;
+
+  const double (&gl_x)[5] = GammaInteractionCalc::QuadDetail::gl5_x, (&gl_w)[5] = GammaInteractionCalc::QuadDetail::gl5_w;
+
+  // Points and weights on [0,1]; with `first` not zero, the width of the panel at each end, and the others up to twice as wide each
+  const auto make_points = [&gl_x,&gl_w]( const double first ) -> vector<pair<double,double>> {
+    vector<double> edges;
+    if( first <= 0.0 )
+    {
+      for( size_t i = 0; i <= 24; ++i )
+        edges.push_back( i/24.0 );
+    }else
+    {
+      vector<double> half{ 0.0 };
+      for( double width = first; (half.back() + width) < 0.5; width *= 2.0 )
+        half.push_back( half.back() + width );
+      half.push_back( 0.5 );
+      edges = half;
+      for( size_t i = half.size() - 1; i > 0; --i )
+        edges.push_back( 1.0 - half[i-1] );
+    }
+
+    vector<pair<double,double>> points;
+    for( size_t i = 1; i < edges.size(); ++i )
+    {
+      for( size_t j = 0; j < 5; ++j )
+        points.emplace_back( edges[i-1] + (edges[i] - edges[i-1])*gl_x[j], (edges[i] - edges[i-1])*gl_w[j] );
+    }
+    return points;
+  };//make_points
+
+  double answer = 0.0;
+  for( const Calc &sub : GammaInteractionCalc::split_source_subdomains( calc ) )
+  {
+    const Calc::ShellInfo &shell = sub.m_shells[sub.m_materialIndex];
+    vector<pair<double,double>> points[3];
+    for( int d = 0; d < ndim; ++d )
+    {
+      const bool is_angle = !box && (d == 1) && (sphere || (ndim == 3));
+      const size_t dim = box ? static_cast<size_t>(d) : ((d == 0) ? size_t(0) : size_t(1));
+      const double width = sub.m_has_subdomain ? (sub.m_subdomain_hi[dim] - sub.m_subdomain_lo[dim]) : 2.0*shell.dims[dim];
+      points[d] = make_points( is_angle ? 0.0 : 0.2/(shell.fep_trans_len_coef*width) );
+    }
+    if( ndim == 2 )
+      points[2] = { {0.0, 1.0} };
+
+    for( const pair<double,double> &p0 : points[0] )
+    {
+      for( const pair<double,double> &p1 : points[1] )
+      {
+        for( const pair<double,double> &p2 : points[2] )
+        {
+          const double xx[3] = { p0.first, p1.first, p2.first };
+          const double value = sphere ? sub.eval_spherical( xx, ndim ) : (box ? sub.eval_rect( xx, ndim ) : sub.eval_cylinder( xx, ndim ));
+          answer += p0.second * p1.second * p2.second * value;
+        }
+      }
+    }
+  }//for( loop over parts of the source )
+
+  return answer;
+}//graded_reference_integral(...)
+
+
+/** Opaque sources close to the detector, off its axis, with a core or a shield, and of other energies and materials. */
+BOOST_AUTO_TEST_CASE( OpaqueSourcesVersusReference )
+{
+  set_data_dir();
+
+  const std::shared_ptr<const MaterialDB> matdb = MaterialDB::instance();
+  BOOST_REQUIRE( matdb );
+
+  using GammaInteractionCalc::GeometryType;
+  const double cm = PhysicalUnits::cm, m = PhysicalUnits::m;
+
+  vector<VolumetricFixture::VolumetricSrcSpec> specs;
+  const auto add = [&specs]( const string &name, VolumetricFixture::VolumetricSrcSpec spec ){
+    spec.name = name;
+    specs.push_back( spec );
+  };
+
+  for( const double radius : { 2.0*cm, 5.0*cm, 10.0*cm, 17.0*cm, 20.0*cm, 30.0*cm, 70.0*cm, 90.0*cm } )
+    add( "sphere of " + to_string(radius/cm) + " cm at 1 m", opaque_spec( GeometryType::Spherical, { radius, 0.0, 0.0 }, 1.0*m ) );
+  add( "sphere of 1 m at 10 m, 60 keV", opaque_spec( GeometryType::Spherical, { 1.0*m, 0.0, 0.0 }, 10.0*m, 60.0 ) );
+
+  VolumetricFixture::VolumetricSrcSpec spec = opaque_spec( GeometryType::Spherical, { 40.0*cm, 0.0, 0.0 }, 2.0*m );
+  spec.shells.push_back( {"Fe (iron)", 0.0, 0.0, {1.0*cm, 0.0, 0.0}} );
+  add( "shielded sphere", spec );
+  spec = opaque_spec( GeometryType::Spherical, { 40.0*cm, 0.0, 0.0 }, 2.0*m );
+  spec.shells.insert( begin(spec.shells), {"Al (aluminum)", 0.0, 0.0, {30.0*cm, 0.0, 0.0}} );
+  spec.source_shell_index = 1;
+  add( "sphere with a core", spec );
+
+  add( "drum end-on", opaque_spec( GeometryType::CylinderEndOn, { 30.0*cm, 45.0*cm, 0.0 }, 2.0*m ) );
+  add( "drum side-on", opaque_spec( GeometryType::CylinderSideOn, { 30.0*cm, 45.0*cm, 0.0 }, 2.0*m ) );
+  add( "large drum side-on", opaque_spec( GeometryType::CylinderSideOn, { 80.0*cm, 60.0*cm, 0.0 }, 2.0*m ) );
+  add( "wide plate", opaque_spec( GeometryType::CylinderEndOn, { 100.0*cm, 0.5*cm, 0.0 }, 1.0*m ) );
+  add( "box", opaque_spec( GeometryType::Rectangular, { 40.0*cm, 30.0*cm, 50.0*cm }, 2.0*m ) );
+
+  // From here both an end and the side can be seen
+  spec = opaque_spec( GeometryType::CylinderEndOn, { 30.0*cm, 45.0*cm, 0.0 }, 1.5*m );
+  spec.offset_x = 1.5*m;
+  add( "drum from the end and side", spec );
+  spec = opaque_spec( GeometryType::Rectangular, { 40.0*cm, 30.0*cm, 50.0*cm }, 1.5*m );
+  spec.offset_x = 1.5*m;
+  spec.offset_y = 1.0*m;
+  add( "box from a corner", spec );
+
+  spec = opaque_spec( GeometryType::CylinderSideOn, { 40.0*cm, 40.0*cm, 0.0 }, 2.0*m );
+  spec.shells.insert( begin(spec.shells), {"Al (aluminum)", 0.0, 0.0, {20.0*cm, 20.0*cm, 0.0}} );
+  spec.source_shell_index = 1;
+  add( "drum with a core", spec );
+
+  // The inside of the walls is seen through the lid
+  spec = opaque_spec( GeometryType::CylinderEndOn, { 20.0*cm, 0.01*cm, 0.0 }, 1.0*m );
+  spec.shells.insert( begin(spec.shells), {"Air", 0.0, 0.0, {20.0*cm, 20.0*cm, 0.0}} );
+  spec.source_shell_index = 1;
+  add( "drum with a thin lid", spec );
+
+  for( const VolumetricFixture::VolumetricSrcSpec &s : specs )
+  {
+    GammaInteractionCalc::DistributedSrcCalcT<double> calc = VolumetricFixture::make_distributed_src_calc_t( s, *matdb );
+    GammaInteractionCalc::self_shielding_integration_imp( calc );
+    const double expected = graded_reference_integral( calc );
+    BOOST_TEST_MESSAGE( s.name << ": " << calc.integral/expected << " of the reference, with " << calc.m_num_evals << " points" );
+    BOOST_CHECK_MESSAGE( fabs(calc.integral - expected) < 3.0E-4*expected, s.name << ": " << calc.integral/expected << " of the reference" );
+  }//for( const VolumetricFixture::VolumetricSrcSpec &s : specs )
+}//BOOST_AUTO_TEST_CASE( OpaqueSourcesVersusReference )
+
+
+/** The counts of an opaque sphere go with the square of its radius, so their derivative has to be twice the counts over the radius. */
+BOOST_AUTO_TEST_CASE( OpaqueSphereDerivative )
+{
+  set_data_dir();
+
+  const std::shared_ptr<const MaterialDB> matdb = MaterialDB::instance();
+  BOOST_REQUIRE( matdb );
+
+  typedef ceres::Jet<double,1> Jet;
+  const double cm = PhysicalUnits::cm;
+  for( const double radius : { 5.0*cm, 25.0*cm, 90.0*cm } )
+  {
+    const VolumetricFixture::VolumetricSrcSpec spec
+                      = opaque_spec( GammaInteractionCalc::GeometryType::Spherical, { radius, 0.0, 0.0 }, 5000.0*radius );
+    const GammaInteractionCalc::DistributedSrcCalcT<double> calc_dbl = VolumetricFixture::make_distributed_src_calc_t( spec, *matdb );
+
+    GammaInteractionCalc::DistributedSrcCalcT<Jet> calc;
+    calc.m_geometry = calc_dbl.m_geometry;
+    calc.m_materialIndex = 0;
+    calc.m_detector = GammaInteractionCalc::detector_geom_from_config<Jet>( spec.geometry, Jet(spec.distance), 100.0*radius, 0.0 );
+    calc.m_attenuateForAir = false;
+    calc.m_airTransLenCoef = 0.0;
+    calc.m_isInSituExponential = false;
+    calc.m_inSituRelaxationLength = -1.0;
+    calc.m_srcVolumetricActivity = Jet( 1.0 );
+    calc.m_energy = calc_dbl.m_energy;
+    GammaInteractionCalc::DistributedSrcCalcT<Jet>::ShellInfo shell;
+    shell.dims = { Jet( radius, 0 ), Jet( 0.0 ), Jet( 0.0 ) };
+    shell.trans_len_coef = Jet( calc_dbl.m_shells[0].trans_len_coef );
+    shell.type = GammaInteractionCalc::ShellType::Material;
+    calc.m_shells.push_back( shell );
+
+    GammaInteractionCalc::self_shielding_integration_imp( calc );
+    BOOST_CHECK_CLOSE( calc.integral.v[0]*radius/calc.integral.a, 2.0, 0.5 );
+  }//for( const double radius : ... )
+}//BOOST_AUTO_TEST_CASE( OpaqueSphereDerivative )
 
 
 /* Retired: TemplatedIntegrandPointCompare compared the double-only DistributedSrcCalc::eval_* to
