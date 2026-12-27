@@ -793,7 +793,7 @@ BOOST_AUTO_TEST_CASE( peakTableAnnihilationEnergy )
   }//for( loop over cases )
 
   const shared_ptr<PeakModel> model = make_model( make_source_peak( 1274.54, 1.0, "Na22 1274.54 keV" ) );
-  for( const string txt : { "1,274.5 keV", "1274.5 foo", "nan" } )
+  for( const string txt : { "1,2745 keV", "1274.5 foo", "nan" } )
     BOOST_CHECK_MESSAGE( !enter_text( model, PeakModel::kPhotoPeakEnergy, txt ), "'" << txt << "' was used" );
   BOOST_CHECK_EQUAL( source_description( *model->peaks()->front() ), "Na22 1274.54 keV" );
 }//BOOST_AUTO_TEST_CASE( peakTableAnnihilationEnergy )
@@ -810,10 +810,10 @@ BOOST_AUTO_TEST_CASE( peakTableNumbers )
   };
 
   const pair<PeakModel::Columns,string> refused[] = {
-    {PeakModel::kAmplitude, "12,345"}, {PeakModel::kAmplitude, "12345 \xC2\xB1 1,200"}, {PeakModel::kAmplitude, "12345 +- -5"},
+    {PeakModel::kAmplitude, "12,34"}, {PeakModel::kAmplitude, "12345 \xC2\xB1 1,20"}, {PeakModel::kAmplitude, "12345 +- -5"},
     {PeakModel::kAmplitude, "nan"}, {PeakModel::kAmplitude, "inf"}, {PeakModel::kAmplitude, "12345 keV"}, {PeakModel::kAmplitude, ""},
-    {PeakModel::kLowerX, "1,320"}, {PeakModel::kLowerX, "1.32 foo"}, {PeakModel::kUpperX, "1,345"},
-    {PeakModel::kMean, "1,332.5"}, {PeakModel::kMean, "1332.5 1"}, {PeakModel::kMean, "nan"},
+    {PeakModel::kLowerX, "1,32"}, {PeakModel::kLowerX, "1.32 foo"}, {PeakModel::kUpperX, "1,3450"},
+    {PeakModel::kMean, "1,33.5"}, {PeakModel::kMean, "1332.5 1"}, {PeakModel::kMean, "nan"},
     {PeakModel::kFwhm, "0"}, {PeakModel::kFwhm, "-3"}, {PeakModel::kFwhm, "nan"}, {PeakModel::kFwhm, "2,5"}, {PeakModel::kFwhm, "0.2%"}
   };
   for( const pair<PeakModel::Columns,string> &c : refused )
@@ -846,6 +846,15 @@ BOOST_AUTO_TEST_CASE( peakTableNumbers )
 
   BOOST_CHECK( enter_text( model, PeakModel::kLowerX, "1.32 MeV" ) );
   BOOST_CHECK_CLOSE( peak().lowerX(), 1320.0, 1.0E-3 );
+
+  // A comma may separate thousands
+  BOOST_CHECK( enter_text( model, PeakModel::kLowerX, "1,321" ) );
+  BOOST_CHECK_CLOSE( peak().lowerX(), 1321.0, 1.0E-3 );
+  BOOST_CHECK( enter_text( model, PeakModel::kMean, "1,332.5 keV" ) );
+  BOOST_CHECK_CLOSE( peak().mean(), 1332.5, 1.0E-6 );
+  BOOST_CHECK( enter_text( model, PeakModel::kAmplitude, "23,456 +- 1,200" ) );
+  BOOST_CHECK_CLOSE( peak().amplitude(), 23456.0, 1.0E-6 );
+  BOOST_CHECK_CLOSE( peak().amplitudeUncert(), 1200.0, 1.0E-6 );
 }//BOOST_AUTO_TEST_CASE( peakTableNumbers )
 
 
@@ -1035,7 +1044,7 @@ BOOST_FIXTURE_TEST_CASE( peakManagerMean, SessionFixture )
   const pair<string,double> cases[] = { {"1333.5", 1333.5}, {"1.3335 MeV", 1333.5}, {"1333.5 KeV", 1333.5}, {"1333.5 +- 0.2", 1333.5},
     {"1.3335 \xC2\xB1 0.0004 MeV", 1333.5}, {"1.3335 +- 0.0004 MeV", 1333.5}, {"1.3335 MeV +- 0.0004", 1333.5}, {"1333500 +- 400 eV", 1333.5},
     {"1333.5 +- ", 1333.5}, {"1844.5 keV - 511 keV", 1333.5}, {"1844.5 keV - 511 keV \xC2\xB1 0.2", 1333.5},
-    {"1,333.5", 1332.5}, {"1333.5 1", 1332.5}, {"nan", 1332.5}, {"foo", 1332.5}, {"1.3335 +- 0,0004 MeV", 1332.5}, {"1333.5 keV +- foo", 1332.5}
+    {"1,333.5", 1333.5}, {"1,333.5 keV", 1333.5}, {"1,33.5", 1332.5}, {"1333.5 1", 1332.5}, {"nan", 1332.5}, {"foo", 1332.5}, {"1.3335 +- 0,0004 MeV", 1332.5}, {"1333.5 keV +- foo", 1332.5}
   };
   for( const pair<string,double> &c : cases )
   {
@@ -1392,6 +1401,124 @@ BOOST_FIXTURE_TEST_CASE( refitPeakSharingRegionPeak, SessionFixture )
     }//for( const size_t num_gaus : { 1, 2 } )
   }//for( loop over types of refit )
 }//BOOST_FIXTURE_TEST_CASE( refitPeakSharingRegionPeak, SessionFixture )
+
+
+// "Use DRF FWHM" gives all peaks of the region the width of the detector, which then is not fit, also if there is more than one
+BOOST_FIXTURE_TEST_CASE( useDrfFwhmInSharedRoi, SessionFixture )
+{
+  // The peaks of the spectrum have a FWHM of 4.71 keV
+  for( const double drf_fwhm : { 4.0, 5.5, 10.0 } )
+  {
+    for( const size_t num_peaks : { size_t(1), size_t(2), size_t(3) } )
+    {
+      BOOST_TEST_CONTEXT( "Detector FWHM " << drf_fwhm << " keV, with " << num_peaks << " peaks" )
+      {
+        const double means[] = { 1000.0, 1016.0, 1034.0 };
+        display_peaks( { means[0], means[1], means[2], 1500.0 }, 10.0f, SpecUtils::SpectrumType::Foreground );
+        const shared_ptr<DetectorPeakResponse> drf = make_shared<DetectorPeakResponse>();
+        drf->setFwhmCoefficients( { static_cast<float>( drf_fwhm*drf_fwhm ) }, DetectorPeakResponse::kSqrtPolynomial );
+        m_interspec->measurment( SpecUtils::SpectrumType::Foreground )->setDetector( drf );
+        const shared_ptr<PeakModel> model = m_interspec->peakModel();
+
+        const shared_ptr<PeakContinuum> continuum = make_shared<PeakContinuum>();
+        continuum->setType( PeakContinuum::Linear );
+        continuum->setRange( means[0] - 14.0, means[num_peaks-1] + ((num_peaks == 3) ? 14.0 : 8.0) );
+        continuum->setParameters( 1000.0, vector<double>{ 10.0, 0.0 }, vector<double>{} );
+        vector<shared_ptr<const PeakDef>> peaks;
+        for( size_t i = 0; i < num_peaks; ++i )
+        {
+          const shared_ptr<PeakDef> peak = make_shared<PeakDef>( means[i], 2.0, 5000.0 );
+          peak->setContinuum( continuum );
+          peaks.push_back( peak );
+        }
+        const shared_ptr<PeakDef> other_roi = make_shared<PeakDef>( 1500.0, 2.0, 5000.0 );
+        other_roi->continuum()->setType( PeakContinuum::Linear );
+        other_roi->continuum()->setRange( 1485.0, 1515.0 );
+        other_roi->continuum()->setParameters( 1500.0, vector<double>{ 10.0, 0.0 }, vector<double>{} );
+        peaks.push_back( other_roi );
+        model->setPeaks( peaks );
+
+        PeakSearchGuiUtils::refit_peaks_from_right_click( m_interspec, means[0], PeakSearchGuiUtils::RefitPeakType::WithDrfFwhm );
+
+        const deque<shared_ptr<const PeakDef>> result = *model->peaks();
+        BOOST_REQUIRE_EQUAL( result.size(), num_peaks + 1 );
+        for( size_t i = 0; i < num_peaks; ++i )
+        {
+          BOOST_TEST_MESSAGE( "Detector " << drf_fwhm << " keV, " << num_peaks << " peaks: at " << result[i]->mean() << " keV, FWHM "
+                              << result[i]->fwhm() << ", area " << result[i]->peakArea() );
+          BOOST_CHECK_CLOSE( result[i]->fwhm(), drf_fwhm, 0.01 );
+          BOOST_CHECK( !result[i]->fitFor( PeakDef::CoefficientType::Sigma ) );
+          BOOST_CHECK( result[i]->continuum() == result[0]->continuum() );
+          BOOST_CHECK_SMALL( result[i]->mean() - means[i], 1.5 );
+          if( drf_fwhm < 6.0 )
+            BOOST_CHECK_CLOSE( result[i]->peakArea(), 5000.0, 25.0 );
+        }
+
+        // Peaks of other regions stay as they are
+        BOOST_CHECK_CLOSE( result.back()->fwhm(), other_roi->fwhm(), 1.0E-6 );
+        BOOST_CHECK( result.back()->fitFor( PeakDef::CoefficientType::Sigma ) );
+        // And undo needs the original peaks
+        BOOST_CHECK_CLOSE( peaks[0]->fwhm(), 2.0*2.35482, 1.0E-6 );
+        BOOST_CHECK_CLOSE( continuum->parameters().at(0), 10.0, 1.0E-6 );
+      }//BOOST_TEST_CONTEXT
+    }//for( loop over number of peaks )
+  }//for( loop over FWHM of the detector )
+}//BOOST_FIXTURE_TEST_CASE( useDrfFwhmInSharedRoi, SessionFixture )
+
+
+// "Fix to ... keV" sets the peak that was clicked to the energy of its line, also if other peaks share its region
+BOOST_FIXTURE_TEST_CASE( fixMeanInSharedRoi, SessionFixture )
+{
+  const double line = 1115.54;  //of Zn65
+
+  for( const double start : { 1115.0, 1116.2 } )
+  {
+    for( const size_t num_peaks : { size_t(1), size_t(2) } )
+    {
+      BOOST_TEST_CONTEXT( "Peak at " << start << " keV, with " << num_peaks << " peaks" )
+      {
+        // The peak of the spectrum is not quite at the energy of the line, so the mean would be fit to there
+        const double other_mean = 1131.0;
+        display_peaks( { start, other_mean }, 10.0f, SpecUtils::SpectrumType::Foreground );
+        const shared_ptr<PeakModel> model = m_interspec->peakModel();
+
+        const shared_ptr<PeakDef> peak = make_shared<PeakDef>( *make_source_peak( start, 2.0, "Zn65 1115.54 keV" ) );
+        peak->setAmplitude( 5000.0 );
+        peak->continuum()->setRange( 1101.0, (num_peaks == 1) ? 1124.0 : 1145.0 );
+        peak->continuum()->setParameters( 1115.0, vector<double>{ 10.0, 0.0 }, vector<double>{} );
+        BOOST_REQUIRE_CLOSE( peak->gammaParticleEnergy(), line, 0.001 );
+        vector<shared_ptr<const PeakDef>> peaks{ peak };
+        if( num_peaks == 2 )
+        {
+          const shared_ptr<PeakDef> other = make_shared<PeakDef>( other_mean, 2.0, 5000.0 );
+          other->setContinuum( peak->continuum() );
+          peaks.push_back( other );
+        }
+        model->setPeaks( peaks );
+
+        PeakSearchGuiUtils::refit_peak_with_photopeak_mean( m_interspec, start, "" );
+
+        const deque<shared_ptr<const PeakDef>> result = *model->peaks();
+        BOOST_REQUIRE_EQUAL( result.size(), num_peaks );
+        for( const shared_ptr<const PeakDef> &p : result )
+          BOOST_TEST_MESSAGE( "From " << start << " keV, " << num_peaks << " peaks: at " << p->mean() << " keV, FWHM " << p->fwhm()
+                              << ", area " << p->peakArea() << ", mean " << (p->fitFor( PeakDef::CoefficientType::Mean ) ? "fit" : "fixed") );
+        BOOST_CHECK_SMALL( result[0]->mean() - line, 0.001 );
+        BOOST_CHECK( !result[0]->fitFor( PeakDef::CoefficientType::Mean ) );
+        BOOST_CHECK_CLOSE( result[0]->peakArea(), 5000.0, 20.0 );
+        BOOST_CHECK( result[0]->parentNuclide() );
+        if( num_peaks == 2 )
+        {
+          BOOST_CHECK( result[1]->continuum() == result[0]->continuum() );
+          BOOST_CHECK_SMALL( result[1]->mean() - other_mean, 0.2 );
+          BOOST_CHECK( result[1]->fitFor( PeakDef::CoefficientType::Mean ) );
+          BOOST_CHECK_CLOSE( result[1]->peakArea(), 5000.0, 5.0 );
+        }
+        BOOST_CHECK_CLOSE( peak->mean(), start, 1.0E-6 );  //undo needs this
+      }//BOOST_TEST_CONTEXT
+    }//for( loop over number of peaks )
+  }//for( loop over where the peak is )
+}//BOOST_FIXTURE_TEST_CASE( fixMeanInSharedRoi, SessionFixture )
 
 
 // A region peak does not have a width, but does not keep a double-click elsewhere in the spectrum from fitting a peak
@@ -2138,10 +2265,19 @@ BOOST_AUTO_TEST_CASE( peakCsvFromSpreadsheet )
   BOOST_CHECK_EXCEPTION( PeakModel::csv_to_candidate_fit_peaks( meas, bad ), std::exception,
                          []( const std::exception &e ){ return SpecUtils::icontains( e.what(), "1332.5,many" ); } );
 
-  // As is a number that would only be read up to its comma
-  stringstream comma( "Centroid,Net_Area,Net_Area,FWHM\r\n661.70,\"12,345\",120,1.5\r\n" );
-  BOOST_CHECK_EXCEPTION( PeakModel::csv_to_candidate_fit_peaks( meas, comma ), std::exception,
-                         []( const std::exception &e ){ return SpecUtils::icontains( e.what(), "'12,345'" ); } );
+  // As is a number that would only be read up to its comma; it may be a decimal one, unless it separates the thousands of an area
+  for( const string row : { "661.70,\"12,34\",120,1.5", "661.70,12345,\"1,20\",1.5", "\"661,7\",12345,120,1.5", "\"661,657\",12345,120,1.5" } )
+  {
+    stringstream comma( "Centroid,Net_Area,Net_Area,FWHM\r\n" + row + "\r\n" );
+    BOOST_CHECK_EXCEPTION( PeakModel::csv_to_candidate_fit_peaks( meas, comma ), std::exception,
+                           []( const std::exception &e ){ return SpecUtils::icontains( e.what(), "there is a comma" ); } );
+  }
+  stringstream thousands( "Centroid,Net_Area,Net_Area,FWHM\r\n661.70,\"12,345\",\"1,200\",1.5\r\n" );
+  vector<PeakDef> large_peaks;
+  BOOST_CHECK_NO_THROW( large_peaks = PeakModel::csv_to_candidate_fit_peaks( meas, thousands ) );
+  BOOST_REQUIRE_EQUAL( large_peaks.size(), size_t(1) );
+  BOOST_CHECK_CLOSE( large_peaks[0].amplitude(), 12345.0, 1.0E-3 );
+  BOOST_CHECK_CLOSE( large_peaks[0].amplitudeUncert(), 1200.0, 1.0E-3 );
 
   for( const string bom : { "", "\xEF\xBB\xBF" } )
   {
@@ -2517,6 +2653,131 @@ BOOST_FIXTURE_TEST_CASE( dragBackgroundRoiEdge, SessionFixture )
     BOOST_CHECK_CLOSE( peaks->front()->upperX(), 1020.0, 0.1 );
   }
 }//BOOST_FIXTURE_TEST_CASE( dragBackgroundRoiEdge, SessionFixture )
+
+
+// Fitting the peaks of a background, or secondary, by dragging on the chart, goes by the detector it is from, if this is another kind than
+//  that of the foreground; and so does the search for its peaks when it is opened.
+BOOST_FIXTURE_TEST_CASE( dragForOtherDetector, SessionFixture )
+{
+  // The lines have 5000 counts
+  const vector<double> lines{ 300.0, 600.0, 900.0 };
+  const auto sigma_at = []( const bool is_hpge, const double energy ) -> double { return is_hpge ? 0.7 : 0.03*std::sqrt(energy*661.0); };
+  const auto make_spec = [&]( const bool is_hpge ) -> shared_ptr<SpecMeas> {
+    const size_t nchannel = is_hpge ? 4096 : 1024;
+    const double width = 1638.4 / nchannel;
+    const shared_ptr<vector<float>> counts = make_shared<vector<float>>( nchannel, static_cast<float>(10.0*width) );
+    for( const double line : lines )
+    {
+      const double sigma = sigma_at( is_hpge, line );
+      for( size_t i = 0; i < nchannel; ++i )
+      {
+        const double x = (width*(i + 0.5) - line) / sigma;
+        (*counts)[i] += static_cast<float>( 5000.0*width/(sigma*std::sqrt(2.0*3.14159265)) * std::exp( -0.5*x*x ) );
+      }
+    }//for( const double line : lines )
+
+    const shared_ptr<SpecUtils::EnergyCalibration> cal = make_shared<SpecUtils::EnergyCalibration>();
+    cal->set_polynomial( nchannel, { 0.0f, static_cast<float>(width) }, {} );
+    const shared_ptr<SpecUtils::Measurement> meas = make_shared<SpecUtils::Measurement>();
+    meas->set_gamma_counts( counts, 300.0f, 300.0f );
+    meas->set_energy_calibration( cal );
+    meas->set_sample_number( 1 );
+    const shared_ptr<SpecMeas> spec = make_shared<SpecMeas>();
+    spec->add_measurement( meas, true );
+    spec->set_detector_type( is_hpge ? SpecUtils::DetectorType::DetectiveEx : SpecUtils::DetectorType::IdentiFinderNG );
+    return spec;
+  };//make_spec
+
+  D3SpectrumDisplayDiv * const chart = find_chart();
+  const shared_ptr<PeakModel> model = m_interspec->peakModel();
+
+  for( const bool is_hpge : { true, false } )
+  {
+    for( const SpecUtils::SpectrumType type : { SpecUtils::SpectrumType::Background, SpecUtils::SpectrumType::SecondForeground } )
+    {
+      for( const bool with_drf : { false, true } )
+      {
+        BOOST_TEST_CONTEXT( (is_hpge ? "HPGe" : "NaI") << " spectrum, type " << static_cast<int>(type) << ", foreground of the other kind"
+                            << (with_drf ? " with" : " without") << " a detector response" )
+        {
+          const shared_ptr<SpecMeas> fore = make_spec( !is_hpge );
+          m_interspec->setSpectrum( fore, { 1 }, SpecUtils::SpectrumType::Foreground, {} );
+          if( with_drf )
+          {
+            const shared_ptr<DetectorPeakResponse> drf = make_shared<DetectorPeakResponse>( is_hpge ? *DetectorPeakResponse::getGenericNaIDetector()
+                                                                                                    : *DetectorPeakResponse::getGenericHPGeDetector() );
+            // The user has set that the width of the peaks is not fit, but is that of the detector
+            const shared_ptr<PeakFitDetPrefs> prefs = make_shared<PeakFitDetPrefs>( *fore->peakFitDetPrefs() );
+            prefs->m_fwhm_method = PeakFitDetPrefs::FwhmMethod::DetFwhm;
+            fore->setPeakFitDetPrefs( prefs );
+            drf->setPeakFitDetPrefs( prefs );
+            fore->setDetector( drf );
+          }
+          const shared_ptr<SpecMeas> other = make_spec( is_hpge );
+          m_interspec->setSpectrum( other, { 1 }, type, {} );
+          const shared_ptr<const SpecUtils::Measurement> data = m_interspec->displayedHistogram( type );
+
+          const double line = 600.0, sigma = sigma_at( is_hpge, line );
+          const auto check_peak = [&]( const string &what ){
+            const shared_ptr<const deque<shared_ptr<const PeakDef>>> peaks = model->peaks( type );
+            BOOST_REQUIRE_MESSAGE( peaks && (peaks->size() == 1), "There is no peak after " << what );
+            const PeakDef &p = *peaks->front();
+            BOOST_TEST_MESSAGE( (is_hpge ? "HPGe, " : "NaI, ") << what << ": at " << p.mean() << " keV, FWHM " << p.fwhm() << " keV, area " << p.peakArea() );
+            BOOST_CHECK_MESSAGE( fabs( p.fwhm() - 2.35482*sigma ) < 0.05*2.35482*sigma, "FWHM is " << p.fwhm() << " keV after " << what );
+            BOOST_CHECK_MESSAGE( fabs( p.peakArea() - 5000.0 ) < 150.0, "Area is " << p.peakArea() << " after " << what );
+          };//check_peak
+
+          // Drag out a new region
+          model->setPeaks( deque<shared_ptr<const PeakDef>>{}, type );
+          chart->performDragCreateRoiWork( line - 5.0*sigma, line + 5.0*sigma, -1, true, -1.0, -1.0, type );
+          size_t num_waits = 0;
+          run_posted( [&](){ return (++num_waits > 100) || !model->peaks( type )->empty(); } );
+          BOOST_CHECK_EQUAL( model->peaks( type )->size(), size_t(1) );
+          if( model->peaks( type )->size() == 1 )
+            check_peak( "dragging out a region" );
+
+          // Drag the edge of a region, or erase a part of it; the peak that is there is not quite right
+          for( const bool erase : { false, true } )
+          {
+            const shared_ptr<PeakDef> peak = make_shared<PeakDef>( line, 0.9*sigma, 4000.0 );
+            peak->continuum()->setRange( line - 5.0*sigma, line + 5.0*sigma );
+            peak->continuum()->calc_linear_continuum_eqn( data, line, line - 5.0*sigma, line + 5.0*sigma, 3, 3 );
+            model->setPeaks( deque<shared_ptr<const PeakDef>>{ peak }, type );
+            if( erase )
+              m_interspec->excludePeaksFromRange( line + 4.0*sigma, line + 6.0*sigma, type );
+            else
+              chart->performExistingRoiEdgeDragWork( line - 5.0*sigma, line + 6.0*sigma, 100.0, line - 5.0*sigma,
+                                          ((type == SpecUtils::SpectrumType::Background) ? "BACKGROUND" : "SECONDARY"), true );
+            check_peak( erase ? "erasing a part of the region" : "dragging the edge of the region" );
+          }//for( const bool erase : { false, true } )
+
+          if( type == SpecUtils::SpectrumType::Background )
+          {
+            // As the app does when a file is opened
+            m_interspec->searchForHintPeaks( other, { 1 }, data, nullptr );
+            BOOST_REQUIRE( run_posted( [&other](){ return !!other->automatedSearchPeaks( { 1 } ); } ) );
+            const shared_ptr<const deque<shared_ptr<const PeakDef>>> found = other->automatedSearchPeaks( { 1 } );
+            for( const double mean : lines )
+            {
+              const auto pos = std::find_if( begin(*found), end(*found), [mean]( const shared_ptr<const PeakDef> &p ){ return fabs(p->mean() - mean) < 1.0; } );
+              BOOST_CHECK_MESSAGE( (pos != end(*found)) && (fabs((*pos)->peakArea() - 5000.0) < 250.0), "The search did not find the line at " << mean << " keV" );
+            }
+          }//if( type == SpecUtils::SpectrumType::Background )
+
+#if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
+          // Which rules to use for the regions is a choice of the user, and not for a detector
+          const shared_ptr<PeakFitDetPrefs> legacy = make_shared<PeakFitDetPrefs>( *fore->peakFitDetPrefs() );
+          legacy->m_legacy_roi_rules = true;
+          fore->setPeakFitDetPrefs( legacy );
+          const shared_ptr<const PeakFitDetPrefs> used = PeakSearchGuiUtils::displayed_peak_fit_prefs( m_interspec, type );
+          BOOST_REQUIRE( used );
+          BOOST_CHECK( used->m_legacy_roi_rules && (used->m_det_type != legacy->m_det_type) );
+#endif
+        }//BOOST_TEST_CONTEXT
+      }//for( const bool with_drf : { false, true } )
+    }//for( loop over types of spectra )
+  }//for( const bool is_hpge : { true, false } )
+}//BOOST_FIXTURE_TEST_CASE( dragForOtherDetector, SessionFixture )
 
 
 // A color is written as it is into the JavaScript and CSS of the app, so a file must not be able to put script in it.

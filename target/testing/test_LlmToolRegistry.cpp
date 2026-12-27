@@ -5924,6 +5924,44 @@ BOOST_AUTO_TEST_CASE( test_analyst_checks_json )
 }//test_analyst_checks_json
 
 
+// The assistant may write a comma that separates thousands; any other one is refused, as it may be a decimal one, or separate two numbers
+BOOST_AUTO_TEST_CASE( test_thousands_separators_in_numbers )
+{
+  const auto value_of = []( const std::optional<double> &value ) -> double { return value.value_or( -1.0 ); };
+  BOOST_CHECK_EQUAL( value_of( LlmTools::number_from_text( "1,460" ) ), 1460.0 );
+  BOOST_CHECK_EQUAL( value_of( LlmTools::number_from_text( "1,332.5 keV" ) ), 1332.5 );
+  BOOST_CHECK_EQUAL( value_of( LlmTools::number_from_text( "1,234,567" ) ), 1234567.0 );
+  BOOST_CHECK_EQUAL( value_of( LlmTools::number_from_text( "3,600 s" ) ), 3600.0 );
+  BOOST_CHECK_EQUAL( value_of( LlmTools::plain_number( "12,500.5" ) ), 12500.5 );
+
+  // Also if the user has decimal commas, as it is not the user who writes these
+  InterSpecTestFixture fixture;
+  for( const char * const locale : { "en-US", "de-DE" } )
+  {
+    fixture.m_app->setLocale( Wt::WLocale( locale ) );
+    for( const char * const text : { "1,500 cm", "1,500", "15 m" } )
+    {
+      double distance = -1.0;
+      BOOST_CHECK_NO_THROW( distance = LlmTools::parse_distance_string( text ) );
+      BOOST_CHECK_MESSAGE( fabs(distance - 1500.0*PhysicalUnits::cm) < 1.0E-6, "In " << locale << ", '" << text << "' is " << distance/PhysicalUnits::cm << " cm" );
+    }
+    BOOST_CHECK_THROW( LlmTools::parse_distance_string( "2,5 cm" ), std::exception );
+  }
+}//test_thousands_separators_in_numbers
+
+
+BOOST_AUTO_TEST_CASE( test_other_commas_in_numbers )
+{
+  for( const char * const text : { "2,5", "661,7", "1,50", "0,500", "1,5000", "1,500,5", "1.500,5", "1, 460", "1,460,", "661.7,1332.5", "1,460-1,500" } )
+  {
+    BOOST_CHECK_MESSAGE( !LlmTools::number_from_text( text ), "'" << text << "' is read as a number" );
+    BOOST_CHECK_MESSAGE( !LlmTools::plain_number( text ), "'" << text << "' is read as a number" );
+  }
+  BOOST_CHECK_EQUAL( LlmTools::number_from_text( "1460" ).value_or( -1.0 ), 1460.0 );
+  BOOST_CHECK_EQUAL( LlmTools::number_from_text( "1.46 MeV" ).value_or( -1.0 ), 1460.0 );
+}//test_other_commas_in_numbers
+
+
 // Text given for a number must be the number as a whole: "1,460" used to be 1, and "0.7 MeV" to be 0.7 keV.
 BOOST_AUTO_TEST_CASE( test_numbers_given_as_text )
 {
@@ -5943,7 +5981,7 @@ BOOST_AUTO_TEST_CASE( test_numbers_given_as_text )
   BOOST_CHECK_EQUAL( counts( "700 keV", "800keV" ), expected );
   BOOST_CHECK_EQUAL( counts( "0.7 MeV", "0.8 MeV" ), expected );
 
-  for( const char * const text : { "1,460", "1 460", "700 cm", "95%", "700-800", "7e", "", "seven" } )
+  for( const char * const text : { "1,46", "1 460", "700 cm", "95%", "700-800", "7e", "", "seven" } )
   {
     BOOST_CHECK_THROW( registry.executeTool( "get_counts_in_energy_range", {{"lowerEnergy", 1}, {"upperEnergy", text}},
                                              fixture.m_interspec ), std::exception );
@@ -5953,14 +5991,14 @@ BOOST_AUTO_TEST_CASE( test_numbers_given_as_text )
                                              fixture.m_interspec ), std::exception );
   }
 
-  // "1,460" is not 1 keV for the energy calibration either; the message says what was wrong
+  // "1,46" is not 1 keV for the energy calibration either; the message says what was wrong
   try
   {
-    registry.executeTool( "fit_energy_calibration", {{"specType", "Foreground"}, {"peak_energies", {"1,460"}}}, fixture.m_interspec );
-    BOOST_ERROR( "Fit an energy calibration to '1,460'" );
+    registry.executeTool( "fit_energy_calibration", {{"specType", "Foreground"}, {"peak_energies", {"1,46"}}}, fixture.m_interspec );
+    BOOST_ERROR( "Fit an energy calibration to '1,46'" );
   }catch( const std::exception &e )
   {
-    BOOST_CHECK_MESSAGE( SpecUtils::icontains( e.what(), "'1,460'" ), e.what() );
+    BOOST_CHECK_MESSAGE( SpecUtils::icontains( e.what(), "'1,46'" ), e.what() );
   }
 }//test_numbers_given_as_text
 
@@ -6196,7 +6234,7 @@ BOOST_AUTO_TEST_CASE( test_efficiency_and_mda_argument_types )
   BOOST_REQUIRE_NO_THROW( info = registry.executeTool( "detector_efficiency_function_info", json::object(), fixture.m_interspec ) );
   BOOST_CHECK_CLOSE( info["lowerEnergy"].get<double>(), 50.0, 0.001 );
   BOOST_CHECK_CLOSE( info["upperEnergy"].get<double>(), 3000.0, 0.001 );
-  detector["upperEnergy"] = "3,000";
+  detector["upperEnergy"] = "3,00";
   BOOST_CHECK_THROW( registry.executeTool( "load_detector_efficiency_function", detector, fixture.m_interspec ), std::exception );
 }//test_efficiency_and_mda_argument_types
 

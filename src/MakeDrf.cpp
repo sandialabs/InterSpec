@@ -1977,6 +1977,7 @@ MakeDrf::MakeDrf( InterSpec *viewer )
   m_detDiameter = m_diameterDiv->addNew<WLineEdit>();
   add_form_row( m_diameterDiv, WString::tr("md-det-diam"), m_detDiameter );
   m_detDiameter->setValidator( distValidator );
+  WidgetUtils::acceptThousandsCommas( m_detDiameter );
   WidgetUtils::addMissingDistanceUnit( m_detDiameter );
   m_detDiameter->setText( "2.54 cm" );
   m_detDiameter->changed().connect( this, &MakeDrf::handleSourcesUpdates );
@@ -1989,6 +1990,7 @@ MakeDrf::MakeDrf( InterSpec *viewer )
   m_detSetback = m_diameterDiv->addNew<WLineEdit>();
   add_form_row( m_diameterDiv, WString::tr("md-det-setback"), m_detSetback );
   m_detSetback->setValidator( distValidator );
+  WidgetUtils::acceptThousandsCommas( m_detSetback );
   WidgetUtils::addMissingDistanceUnit( m_detSetback );
   m_detSetback->setPlaceholderText( WString::tr("md-det-setback-ph") );
   m_detSetback->changed().connect( this, &MakeDrf::handleSourcesUpdates );

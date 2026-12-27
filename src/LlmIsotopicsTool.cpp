@@ -1394,7 +1394,7 @@ nlohmann::json executePerformIsotopics(
     {
       for( const auto &peak : *peaks )
       {
-        if( peak )
+        if( peak && peak->gausPeak() )  //a region peak has no width
           all_peaks.push_back( peak );
       }
     }
@@ -1760,7 +1760,7 @@ namespace
       double duration = 0.0;
       try
       {
-        duration = PhysicalUnitsLocalized::stringToTimeDuration( str );
+        duration = PhysicalUnitsLocalized::stringToTimeDuration( PhysicalUnits::removeThousandsCommas( str ) );
       }catch( const std::exception &e )
       {
         throw runtime_error( prefix + "could not interpret '" + str + "' as a time duration ("
@@ -2137,7 +2137,7 @@ namespace
       if( shield_json.contains( "thickness" ) )
       {
         const std::string thickness_str = shield_json.at( "thickness" ).get<std::string>();
-        const double thickness = PhysicalUnits::stringToDistance( thickness_str );
+        const double thickness = PhysicalUnits::stringToDistance( PhysicalUnits::removeThousandsCommas( thickness_str ) );
         shield->areal_density = thickness * mat->density;
       }
       else if( shield_json.contains( "areal_density" ) )

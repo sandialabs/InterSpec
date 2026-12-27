@@ -28,6 +28,7 @@
 #include <string>
 #include <vector>
 #include <cstdlib>
+#include <functional>
 
 
 //#define BOOST_TEST_DYN_LINK
@@ -1005,3 +1006,116 @@ BOOST_AUTO_TEST_CASE( test_numDecimalsToKeepTime )
                          << (age/second) << " s" );
   }
 }//BOOST_AUTO_TEST_CASE( test_numDecimalsToKeepTime )
+
+
+// A comma that separates thousands is accepted: one to three digits, the first not a zero, and then groups of three.  There is no
+//  session here, as for text from a file or the command line, so the locale does not matter.
+BOOST_AUTO_TEST_CASE( test_thousandsSeparators )
+{
+  const double uCi = PhysicalUnits::microCi, cm = PhysicalUnits::cm, m = PhysicalUnits::m;
+  const auto check = []( const string &txt, const std::function<double(const string &)> &read, const double expected ){
+    double value = -1.0;
+    BOOST_CHECK_NO_THROW( value = read( txt ) );
+    BOOST_CHECK_MESSAGE( fabs(value - expected) <= 1.0E-9*fabs(expected), "'" << txt << "' is read as " << value << ", not " << expected );
+  };
+
+  const auto activity = []( const string &txt ){ return stringToActivity( txt ); };
+  check( "1,500 uCi", activity, 1500.0*uCi );
+  check( "1,500uCi", activity, 1500.0*uCi );
+  check( "+1,500 uCi", activity, 1500.0*uCi );
+  check( "12,500.5 uCi", activity, 12500.5*uCi );
+  check( "999,999 bq", activity, 999999.0*becquerel );
+  check( "1,234,567 Bq", activity, 1234567.0*becquerel );
+  check( "100,000 kilo-becquerel", activity, 1.0E8*becquerel );
+
+  const auto distance = []( const string &txt ){ return stringToDistance( txt ); };
+  check( "1,500 cm", distance, 1500.0*cm );
+  check( "1,500.25cm", distance, 1500.25*cm );
+  check( "1,000 m 1,500 cm", distance, 1015.0*m );
+  check( "2 m 1,500 mm", distance, 3.5*m );
+  check( "-1,500 cm", []( const string &txt ){ return PhysicalUnits::stringToSignedDistance( txt ); }, -1500.0*cm );
+
+  const auto time = []( const string &txt ){ return stringToTimeDuration( txt ); };
+  check( "1,500 s", time, 1500.0*second );
+  check( "1,000 years 1,500 days", time, 1000.0*year + 1500.0*day );
+  check( "2 h 1,800 s", time, 2.5*hour );
+  check( "1,000 hl", []( const string &txt ){ return stringToTimeDurationPossibleHalfLife( txt, 2.0*hour ); }, 2000.0*hour );
+
+  check( "1,500 rad", []( const string &txt ){ return PhysicalUnits::stringToAbsorbedDose( txt ); }, 1500.0*PhysicalUnits::rad );
+  check( "1,500 mrem", []( const string &txt ){ return PhysicalUnits::stringToEquivalentDose( txt ); }, 1.5*PhysicalUnits::rem );
+  check( "1,500 g", []( const string &txt ){ return PhysicalUnits::stringToMass( txt ); }, 1500.0*PhysicalUnits::gram );
+  check( "1,332.5 keV", []( const string &txt ){ return PhysicalUnits::stringToEnergy( txt ); }, 1332.5*PhysicalUnits::keV );
+}//BOOST_AUTO_TEST_CASE( test_thousandsSeparators )
+
+
+// Any other comma may be a decimal one, or separate two values, so the text is refused, and never read in part
+BOOST_AUTO_TEST_CASE( test_otherCommasAreRefused )
+{
+  for( const string number : { "2,5", "1,50", "0,500", "00,500", "01,500", "1,5000", "1,500,5", "1,500,50", "1500,500", "1234,567,890", ",500", "1,,500",
+                               "1,500,", "1, 500", "1 ,500", "1,500,000,", "1.5,500", "1.500,5", "1,500.5,5", "1,500.500,000", "1,5E3", "3x1,500" } )
+  {
+    BOOST_CHECK_THROW( stringToActivity( number + " uCi" ), std::exception );
+    BOOST_CHECK_THROW( stringToDistance( number + " cm" ), std::exception );
+    BOOST_CHECK_THROW( stringToDistance( "2 m " + number + " cm" ), std::exception );
+    BOOST_CHECK_THROW( PhysicalUnits::stringToSignedDistance( "-" + number + " cm" ), std::exception );
+    BOOST_CHECK_THROW( stringToTimeDuration( number + " s" ), std::exception );
+    BOOST_CHECK_THROW( stringToTimeDuration( "2 h " + number + " s" ), std::exception );
+    BOOST_CHECK_THROW( PhysicalUnits::stringToAbsorbedDose( number + " rad" ), std::exception );
+    BOOST_CHECK_THROW( PhysicalUnits::stringToEquivalentDose( number + " rem" ), std::exception );
+    BOOST_CHECK_THROW( PhysicalUnits::stringToMass( number + " g" ), std::exception );
+    BOOST_CHECK_THROW( PhysicalUnits::stringToEnergy( number + " keV" ), std::exception );
+  }//for( loop over numbers )
+
+  // Values with a comma between them are not one value
+  for( const string txt : { "5 m, 3 cm", "5 m,300 cm", "5 m,3 cm", "300 cm, 500 cm" } )
+    BOOST_CHECK_THROW( stringToDistance( txt ), std::exception );
+  for( const string txt : { "5 h, 3 s", "5 h,300 s", "1:00:00,500", "PT1,500S" } )
+    BOOST_CHECK_THROW( stringToTimeDuration( txt ), std::exception );
+}//BOOST_AUTO_TEST_CASE( test_otherCommasAreRefused )
+
+
+// Weeks used to only be read in the ISO form, "P2W"
+BOOST_AUTO_TEST_CASE( test_weeks )
+{
+  const double week = 7.0*day;
+  const vector<pair<string,double>> times{ {"1 week", week}, {"2 weeks", 2.0*week}, {"1.5 wk", 1.5*week}, {"3 wks", 3.0*week}, {"2weeks", 2.0*week},
+    {"2 WEEKS", 2.0*week}, {"1 Week", week}, {"2 weeks 3 days", 17.0*day}, {"2 weeks 3 d 4 h", 17.0*day + 4.0*hour}, {"1 y 2 weeks", year + 2.0*week},
+    {"2 wk 3 months", 2.0*week + 3.0*month}, {"1week 2wk", 3.0*week}, {"+1 wk + 2 d", 9.0*day} };
+  const boost::regex duration( PhysicalUnits::sm_timeDurationRegex, boost::regex::ECMAScript | boost::regex::icase );
+  const boost::regex with_half_life( PhysicalUnits::sm_timeDurationHalfLiveOptionalRegex, boost::regex::ECMAScript | boost::regex::icase );
+  const boost::regex with_negative( PhysicalUnits::sm_timeDurationHalfLiveOptionalPosOrNegRegex, boost::regex::ECMAScript | boost::regex::icase );
+  for( const pair<string,double> &time : times )
+  {
+    BOOST_TEST_CONTEXT( time.first )
+    {
+      double value = -1.0;
+      BOOST_CHECK_NO_THROW( value = stringToTimeDuration( time.first ) );
+      BOOST_CHECK_CLOSE_FRACTION( value, time.second, 1.0E-9 );
+      BOOST_CHECK( boost::regex_match( time.first, duration ) );
+      BOOST_CHECK( boost::regex_match( time.first, with_half_life ) );
+      if( time.first[0] != '+' )
+        BOOST_CHECK( boost::regex_match( time.first, with_negative ) );
+    }
+  }//for( loop over times )
+
+  double value = -1.0;
+  BOOST_CHECK_NO_THROW( value = stringToTimeDurationPossibleHalfLife( "2 hl 1 week", 3.0*hour ) );
+  BOOST_CHECK_CLOSE_FRACTION( value, 6.0*hour + week, 1.0E-9 );
+}//BOOST_AUTO_TEST_CASE( test_weeks )
+
+
+// The words for a week do not change what the other texts are read as
+BOOST_AUTO_TEST_CASE( test_timesWithoutWeeks )
+{
+  for( const string txt : { "2 w", "2w 3 d", "2 weekdays", "2 weekend", "1 wky", "week", "2 we" } )
+    BOOST_CHECK_THROW( stringToTimeDuration( txt ), std::exception );
+
+  const vector<pair<string,double>> times{ {"P2W", 14.0*day}, {"P1Y2W3D", year + 17.0*day}, {"2 d", 2.0*day}, {"36 hr", 36.0*hour}, {"30 mins", 30.0*minute},
+    {"5 m", 5.0*minute}, {"6 months", 6.0*month}, {"5 ms", 5.0*millisecond}, {"3 yrs 2 hrs", 3.0*year + 2.0*hour} };
+  for( const pair<string,double> &time : times )
+  {
+    double value = -1.0;
+    BOOST_CHECK_NO_THROW( value = stringToTimeDuration( time.first ) );
+    BOOST_CHECK_MESSAGE( fabs(value - time.second) <= 1.0E-9*time.second, "'" << time.first << "' is " << value/second << " s" );
+  }
+}//BOOST_AUTO_TEST_CASE( test_timesWithoutWeeks )

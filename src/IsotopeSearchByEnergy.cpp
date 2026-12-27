@@ -401,6 +401,7 @@ IsotopeSearchByEnergy::IsotopeSearchByEnergy( InterSpec *viewer,
   auto validator = std::make_shared<WRegExpValidator>( PhysicalUnitsLocalized::timeDurationRegex() );
   validator->setFlags(Wt::RegExpFlag::MatchCaseInsensitive);
   m_minHalfLife->setValidator( validator );
+  WidgetUtils::acceptThousandsCommas( m_minHalfLife );
   
   label->setBuddy( m_minHalfLife );
 
@@ -2088,7 +2089,7 @@ void IsotopeSearchByEnergy::WidgetState::serialize( std::string &xml_data ) cons
   base_node->append_node( node );
   
   name = "MinHalfLife";
-  value = doc.allocate_string( MinHalfLife.toUTF8().c_str() );
+  value = doc.allocate_string( PhysicalUnitsLocalized::toEnglishTimeDuration( MinHalfLife.toUTF8(), -1.0 ).c_str() );
   node = doc.allocate_node( rapidxml::node_element, name, value );
   base_node->append_node( node );
 

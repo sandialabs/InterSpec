@@ -226,6 +226,7 @@ public:
     auto val = std::make_shared<WRegExpValidator>( PhysicalUnits::sm_activityRegex );
     val->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
     m_activityInput->setValidator( val );
+    WidgetUtils::acceptThousandsCommas( m_activityInput );
     m_activityInput->changed().connect( this, &TraceSrcDisplay::handleUserActivityChange );
     m_activityInput->enterPressed().connect( this, &TraceSrcDisplay::handleUserActivityChange );
     m_activityInput->setText( (useBq ? "37 MBq" : "1 mCi") );
@@ -258,6 +259,8 @@ public:
 #endif
     m_relaxationDistance->setText( "1.0 cm" );
     m_relaxationDistance->setValidator( distValidator );
+    WidgetUtils::acceptThousandsCommas( m_relaxationDistance );
+    WidgetUtils::addMissingDistanceUnit( m_relaxationDistance );
     m_relaxationDistance->addStyleClass( "GridSecondCol GridStretchCol GridFirstRow" );
     m_relaxationDistance->changed().connect( this, &TraceSrcDisplay::handleUserRelaxDistChange );
     m_relaxationDistance->enterPressed().connect( this, &TraceSrcDisplay::handleUserRelaxDistChange );
@@ -1911,6 +1914,18 @@ bool ShieldingSelect::isNoShielding()
 }//bool isNoShielding();
 
 
+bool ShieldingSelect::isIncompleteGeneric() const
+{
+  if( !m_isGenericMaterial )
+    return false;
+  
+  if( m_atomicNumberEdit->text().empty() )
+    return (!m_arealDensityEdit->text().empty() && (m_arealDensityEdit->value() > 0.0));
+  
+  return m_arealDensityEdit->text().empty();
+}//bool isIncompleteGeneric() const
+
+
 WLineEdit *ShieldingSelect::materialEdit()
 {
   return m_materialEdit;
@@ -2533,6 +2548,7 @@ void ShieldingSelect::init()
     auto editUniq = std::make_unique<WLineEdit>( "1.0 cm" );
     edit = editUniq.get();
     edit->setValidator( distValidator );
+    WidgetUtils::acceptThousandsCommas( edit );
 
     edit->setAutoComplete( false );
 #if( BUILD_AS_OSX_APP || IOS )
@@ -4532,26 +4548,20 @@ void ShieldingSelect::removeUncertFromDistanceEdit( Wt::WLineEdit *edit )
   if( thickstr.empty() )
     return;
   
-  if( thickstr.find_first_not_of( " \t0123456789.eE+-\n" ) == string::npos )
-  {
-    thickstr += " cm";
-    edit->setText( thickstr );
-  }
-  
+  const string orig_thickstr = thickstr;
   const size_t open_pos = thickstr.find( '(' );
-  if( open_pos == string::npos )
-    return;
-  
   const size_t close_pos = thickstr.find( ')', open_pos );
-  if( close_pos == string::npos )
-    return;
+  if( (open_pos != string::npos) && (close_pos != string::npos) )
+  {
+    thickstr.erase( thickstr.begin()+open_pos, thickstr.begin()+close_pos+1 );
+    size_t pos;
+    while( (pos = thickstr.find( "  " )) != string::npos )
+      thickstr.erase( thickstr.begin()+pos, thickstr.begin()+pos+1 );
+  }//if( there is an uncertainty )
   
-  thickstr.erase( thickstr.begin()+open_pos, thickstr.begin()+close_pos+1 );
-  size_t pos;
-  while( (pos = thickstr.find( "  " )) != string::npos )
-    thickstr.erase( thickstr.begin()+pos, thickstr.begin()+pos+1 );
-  
-  edit->setText( thickstr );
+  thickstr = WidgetUtils::distanceWithUnit( thickstr );
+  if( thickstr != orig_thickstr )
+    edit->setText( thickstr );
 }//void ShieldingSelect::removeUncertFromThickness()
 
 
@@ -4559,6 +4569,20 @@ void ShieldingSelect::handleToggleGeneric()
 {
   m_isGenericMaterial = (!m_isGenericMaterial);
   
+  // The areal density is that of the dimension towards the detector, which is what a generic shielding attenuates by
+  WLineEdit *dist_edit = nullptr;
+  switch( m_geometry )
+  {
+    case GeometryType::Spherical:      dist_edit = m_thicknessEdit; break;
+    case GeometryType::CylinderEndOn:  dist_edit = m_cylLengthEdit; break;
+    case GeometryType::CylinderSideOn: dist_edit = m_cylRadiusEdit; break;
+    case GeometryType::Rectangular:    dist_edit = m_rectDepthEdit; break;
+    case GeometryType::NumGeometryType:
+      assert( 0 );
+      break;
+  }//switch( m_geometry )
+  
+  assert( dist_edit );
   
   if( m_isGenericMaterial )
   {
@@ -4576,10 +4600,9 @@ void ShieldingSelect::handleToggleGeneric()
     double ad = -1.0;
     if( mat )
     {
-      const string thick = m_thicknessEdit->text().toUTF8();
       try
       {
-        ad = mat->density * PhysicalUnits::stringToDistance(thick);
+        ad = mat->density * distance_of_input_text( dist_edit );
       }catch( std::exception & )
       {
       }
@@ -4638,20 +4661,6 @@ void ShieldingSelect::handleToggleGeneric()
     {
       //
     }// try / catch
-    
-    WLineEdit *dist_edit = nullptr;
-    switch( m_geometry )
-    {
-      case GeometryType::Spherical:      dist_edit = m_thicknessEdit; break;
-      case GeometryType::CylinderEndOn:  dist_edit = m_cylLengthEdit; break;
-      case GeometryType::CylinderSideOn: dist_edit = m_cylRadiusEdit; break;
-      case GeometryType::Rectangular:    dist_edit = m_rectDepthEdit; break;
-      case GeometryType::NumGeometryType:
-        assert( 0 );
-        break;
-    }//switch( m_geometry )
-    
-    assert( dist_edit );
     
     if( (an <= 0.0) || (ad <=0.0) )
     {
@@ -5303,8 +5312,7 @@ void ShieldingSelect::fromShieldingInfo( const ShieldingSourceFitCalc::Shielding
 
   if( info.m_isGenericMaterial )
   {
-    m_geometry = GeometryType::Spherical;
-    
+    // The geometry stays what the tool has set, as the info of a generic shielding does not have one
     if( !m_isGenericMaterial )
       handleToggleGeneric();
     

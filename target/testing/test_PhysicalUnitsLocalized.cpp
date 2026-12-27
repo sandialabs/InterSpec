@@ -670,3 +670,90 @@ BOOST_AUTO_TEST_CASE( englishUnitsMeanTheSameInAllLanguages )
     }//for( const double time : times )
   }//for( loop over languages )
 }//BOOST_AUTO_TEST_CASE( englishUnitsMeanTheSameInAllLanguages )
+
+
+// Weeks can be entered in English, and with the word of the language, in all the languages; also next to other units
+BOOST_AUTO_TEST_CASE( weeksInAllLanguages )
+{
+  set_app_text_dir();
+
+  const pair<const char *,vector<string>> languages[] = {
+    {"ar", {"أسبوع", "أسابيع"}}, {"bn", {"সপ্তাহ"}}, {"es", {"semana", "semanas"}}, {"fr", {"semaine", "semaines"}}, {"hi", {"सप्ताह"}},
+    {"hu", {"hét"}}, {"id", {"minggu"}}, {"ja", {"週", "週間"}}, {"pt", {"semana", "semanas"}}, {"ru", {"неделя", "недели", "недель"}}, {"zh", {"周", "星期"}}
+  };
+
+  Wt::WServer server("","");
+  for( const pair<const char *,vector<string>> &lang : languages )
+  {
+    const string path = SpecUtils::append_path( g_app_text_dir, string("InterSpec_") + lang.first );
+    const std::shared_ptr<WMessageResourceBundle> bundle = std::make_shared<WMessageResourceBundle>();
+    bundle->use( path, true );
+    server.setLocalizedStrings( bundle );
+    const boost::regex duration( PhysicalUnitsLocalized::timeDurationRegex().toUTF8(), boost::regex::ECMAScript | boost::regex::icase );
+    const boost::regex with_half_life( PhysicalUnitsLocalized::timeDurationHalfLiveOptionalRegex().toUTF8(), boost::regex::ECMAScript | boost::regex::icase );
+
+    vector<string> words = lang.second;
+    for( const char * const english : { "week", "weeks", "wk", "wks" } )
+      words.push_back( english );
+    for( const string &word : words )
+    {
+      for( const pair<string,double> &time : { make_pair( "2 " + word, 14.0*day ), make_pair( "1.5" + word, 10.5*day ),
+                                               make_pair( "2 " + word + " 3 h", 14.0*day + 3.0*hour ) } )
+      {
+        BOOST_TEST_CONTEXT( lang.first << ": '" << time.first << "'" )
+        {
+          double value = -1.0;
+          BOOST_CHECK_NO_THROW( value = stringToTimeDurationPossibleHalfLife( time.first, -1.0, second, *bundle ) );
+          BOOST_CHECK_CLOSE_FRACTION( value, time.second, 1.0E-9 );
+          BOOST_CHECK( boost::regex_match( time.first, duration ) );
+          BOOST_CHECK( boost::regex_match( time.first, with_half_life ) );
+        }
+      }//for( loop over times )
+    }//for( loop over words )
+  }//for( loop over languages )
+}//BOOST_AUTO_TEST_CASE( weeksInAllLanguages )
+
+
+// The Russian words for a unit have one form after 1, another after 2, and another after 5
+BOOST_AUTO_TEST_CASE( russianUnitsAfterNumbers )
+{
+  set_app_text_dir();
+  Wt::WServer server("","");
+  const std::shared_ptr<WMessageResourceBundle> russian = std::make_shared<WMessageResourceBundle>();
+  russian->use( SpecUtils::append_path( g_app_text_dir, "InterSpec_ru" ), true );
+  server.setLocalizedStrings( russian );
+  const boost::regex duration( PhysicalUnitsLocalized::timeDurationRegex().toUTF8(), boost::regex::ECMAScript | boost::regex::icase );
+
+  for( const auto &input : { make_pair("1 секунда", second), make_pair("2 секунды", 2.0*second), make_pair("5 секунд", 5.0*second),
+                             make_pair("2 минуты", 2.0*minute), make_pair("5 минут", 5.0*minute), make_pair("1 час", hour), make_pair("2 часа", 2.0*hour),
+                             make_pair("5 часов", 5.0*hour), make_pair("1 день", day), make_pair("2 дня", 2.0*day), make_pair("5 дней", 5.0*day),
+                             make_pair("1 год", year), make_pair("2 года", 2.0*year), make_pair("5 лет", 5.0*year), make_pair("5 лет 3 дня", 5.0*year + 3.0*day) } )
+  {
+    double value = -1.0;
+    BOOST_CHECK_NO_THROW( value = stringToTimeDurationPossibleHalfLife( input.first, -1.0, second, *russian ) );
+    BOOST_CHECK_MESSAGE( fabs(value - input.second) <= 1.0E-9*input.second, "'" << input.first << "' is " << value/second << " s" );
+    BOOST_CHECK_MESSAGE( boost::regex_match( input.first, duration ), "'" << input.first << "' is marked as wrong" );
+  }
+}//BOOST_AUTO_TEST_CASE( russianUnitsAfterNumbers )
+
+
+// Japanese and Chinese write 1500 as "1,500" too; the comma must not get the number and its unit read as two things
+BOOST_AUTO_TEST_CASE( thousandsSeparatorInOtherLanguages )
+{
+  set_app_text_dir();
+
+  for( const auto &input : { make_tuple("ja", "1,500 秒", 1500.0*second), make_tuple("ja", "1,500日 1,200 分", 1500.0*day + 1200.0*minute),
+                             make_tuple("zh", "1,500 天", 1500.0*day), make_tuple("ja", "1,500.5 s", 1500.5*second) } )
+  {
+    WMessageResourceBundle bundle;
+    bundle.use( SpecUtils::append_path( g_app_text_dir, string("InterSpec_") + get<0>(input) ), true );
+    double value = -1.0;
+    BOOST_CHECK_NO_THROW( value = stringToTimeDurationPossibleHalfLife( get<1>(input), -1.0, second, bundle ) );
+    BOOST_CHECK_MESSAGE( fabs(value - get<2>(input)) < 1.0E-6*get<2>(input), "'" << get<1>(input) << "' is " << value/second << " s" );
+  }
+
+  WMessageResourceBundle japanese;
+  japanese.use( SpecUtils::append_path( g_app_text_dir, "InterSpec_ja" ), true );
+  for( const string txt : { "1,5 秒", "1,50 秒", "0,500 秒", "1,5000 秒", "2 日,500 秒" } )
+    BOOST_CHECK_THROW( stringToTimeDurationPossibleHalfLife( txt, -1.0, second, japanese ), std::exception );
+}//BOOST_AUTO_TEST_CASE( thousandsSeparatorInOtherLanguages )

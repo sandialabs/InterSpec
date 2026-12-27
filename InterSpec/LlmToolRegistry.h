@@ -142,11 +142,12 @@ bool is_given( const nlohmann::json &parent, const std::string &name );
  */
 nlohmann::json get_object_array( const nlohmann::json &parent, const std::string &name );
 
-/** Returns the value of a (trimmed) string that is entirely a number, like "5" or "1.2E3"; empty if it is anything else. */
+/** Returns the value of a (trimmed) string that is entirely a number, like "5", "1.2E3", or "1,460"; empty if it is anything else.
+ A comma may only separate thousands (see PhysicalUnits::removeThousandsCommas), whatever the language of the user. */
 std::optional<double> plain_number( const std::string &str );
 
-/** Returns the value of a number that some LLMs give as text; empty if the text has anything else in it, so that "1,460" is not
- quietly taken as 1.  Only the units that numbers for the tools are in (keV, g/cm2, and seconds) may follow it, or MeV, which is
+/** Returns the value of a number that some LLMs give as text; empty if the text has anything else in it, so that "661,7" is not
+ quietly taken as 661.  Only the units that numbers for the tools are in (keV, g/cm2, and seconds) may follow it, or MeV, which is
  converted to keV.
  */
 std::optional<double> number_from_text( const std::string &text );

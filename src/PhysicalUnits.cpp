@@ -34,6 +34,7 @@
 #include "SpecUtils/DateTime.h"
 #include "SpecUtils/StringAlgo.h"
 #include "InterSpec/PhysicalUnits.h"
+#include "InterSpec/PhysicalUnitsLocalized.h"
 
 using namespace std;
 
@@ -51,7 +52,7 @@ namespace PhysicalUnits
 #define PLUS_MINUS_REGEX "(\\xC2?\\xB1|\\+\\-\\s*|\\-\\+\\s*)"
 // A unit has to be before the shorter ones it starts with (e.g., "ms" before "m"), for uses that do not match a whole text;
 //  `PhysicalUnitsLocalized` relies on "years" being the first unit, and "ns" the last.
-#define TIME_UNIT_REGEX "(years|year|yrs|yr|y|months|month|days|day|d|hours|hour|hrs|hr|h|minutes|minute|mins|min" \
+#define TIME_UNIT_REGEX "(years|year|yrs|yr|y|months|month|weeks|week|wks|wk|days|day|d|hours|hour|hrs|hr|h|minutes|minute|mins|min" \
                         "|(?:milli|micro|nano|pico)-*sec(?:ond)?s?|ms|m|seconds|second|secs|sec|s" \
                         "|us|" MU_CHARACTER_1 "s|" MU_CHARACTER_2 "s|ps|ns)"
 #define HALF_LIFE_REGEX "(hl|halflife|halflives|half-life|half-lives|half lives|half lifes|half live|halflive|half life)"
@@ -130,6 +131,8 @@ const char * const sm_timeDurationHalfLiveOptionalPosOrNegRegex
 const char * const sm_positiveDecimalRegex = POS_DECIMAL_REGEX;
   
 const char * const sm_decimalRegex = DECIMAL_REGEX;
+
+const char * const sm_thousandsCommaRegex = "(^|[^\\dA-Za-z.,])([1-9]\\d{0,2}(?:,\\d{3})+)(?![\\d,])";
 
 const UnitNameValuePairV sm_lengthUnitNameValues{
   {"nm", nm},
@@ -271,6 +274,20 @@ namespace
   }//void check_text_length( const string &str )
 }//namespace
 
+
+
+std::string removeThousandsCommas( const std::string &str )
+{
+  if( str.find(',') == string::npos )
+    return str;
+  
+  static const boost::regex expression( sm_thousandsCommaRegex, boost::regex::ECMAScript );
+  return boost::regex_replace( str, expression, []( const boost::smatch &match ) -> string {
+    string number = match[2].str();
+    number.erase( std::remove( begin(number), end(number), ',' ), end(number) );
+    return match[1].str() + number;
+  } );
+}//std::string removeThousandsCommas( const std::string &str )
 
 
 std::string printToBestLengthUnits( double length, int maxNpostDecimal,
@@ -842,6 +859,7 @@ double stringToTimeDurationPossibleHalfLife( std::string str,
     throw runtime_error( "Second definition must be larger than zero" );
   
   check_text_length( str );
+  str = PhysicalUnitsLocalized::removeTypedThousandsCommas( str );
   
   SpecUtils::trim( str );
   SpecUtils::to_lower_ascii( str );
@@ -948,6 +966,8 @@ double stringToTimeDurationPossibleHalfLife( std::string str,
         {
           str.erase( begin(str)+startpos, begin(str)+startpos+fullmatch.size() );
           SpecUtils::trim( str );
+          if( str.find(',') != string::npos )  //the comma of "PT1,500S" is a decimal one
+            throw runtime_error( "Time durations like '" + fullmatch + "' can not have a comma" );
           if( !str.empty() )
             time_dur += stringToTimeDurationPossibleHalfLife( str, hl, second_def );
         }
@@ -1007,6 +1027,8 @@ double stringToTimeDurationPossibleHalfLife( std::string str,
       unit = hour;
     else if( letters=="d" || SpecUtils::contains(letters, "day" ) )
       unit = day;
+    else if( SpecUtils::starts_with(letters, "w" ) )
+      unit = 7.0*day;
     else if( SpecUtils::starts_with(letters, "month" ) )
       unit = month;
     else if( letters=="y"
@@ -1051,6 +1073,7 @@ double stringToTimeDurationPossibleHalfLife( std::string str,
 //  throws std::runtime_error on failure
 double stringToActivity( std::string str, double bq_def )
 {
+  str = PhysicalUnitsLocalized::removeTypedThousandsCommas( str );
   SpecUtils::trim( str );
   
   // Letters after the unit are ignored (e.g., "5 curies"), except after a lone "c", which is how GADRAS writes curie
@@ -1183,7 +1206,7 @@ static double parse_distance( std::string str, const double cm_definition, const
 
 double stringToDistance( std::string str, double cm_definition )
 {
-  return parse_distance( str, cm_definition, false );
+  return parse_distance( PhysicalUnitsLocalized::removeTypedThousandsCommas( str ), cm_definition, false );
 }//double stringToDistance( std::string str )
 
 
@@ -1214,7 +1237,7 @@ double stringToSignedDistance( const std::string &str, const double cm_definitio
 }//double stringToSignedDistance(...)
 
 
-double stringToAbsorbedDose( const std::string &str, const double gray_definition )
+double stringToAbsorbedDose( const std::string &orig_str, const double gray_definition )
 {
   /*
   //A poor-persons test for this function:
@@ -1231,7 +1254,8 @@ double stringToAbsorbedDose( const std::string &str, const double gray_definitio
   }
   */
   
-  check_text_length( str );
+  check_text_length( orig_str );
+  const string str = PhysicalUnitsLocalized::removeTypedThousandsCommas( orig_str );
   
   const string regex_str = "(" POS_DECIMAL_REGEX ")"
                            "(" METRIC_PREFIX_UNITS ")?"
@@ -1286,7 +1310,7 @@ double stringToAbsorbedDose( const std::string &str, const double gray_definitio
 }//double stringToAbsorbedDose( std::string str, double gray_definition );
 
 
-double stringToEquivalentDose( const std::string &str, const double sievert_definition )
+double stringToEquivalentDose( const std::string &orig_str, const double sievert_definition )
 {
   /*
    //A poor-persons test for this function:
@@ -1301,7 +1325,8 @@ double stringToEquivalentDose( const std::string &str, const double sievert_defi
                << " and " << PhysicalUnits::printToBestEquivalentDoseUnits(val,4,false) << std::endl;
    }
    */
-  check_text_length( str );
+  check_text_length( orig_str );
+  const string str = PhysicalUnitsLocalized::removeTypedThousandsCommas( orig_str );
   
   const string regex_str = "(" POS_DECIMAL_REGEX ")"
                            "(" METRIC_PREFIX_UNITS ")?"
@@ -1357,9 +1382,10 @@ double stringToEquivalentDose( const std::string &str, const double sievert_defi
 }//double stringToEquivalentDose( std::string str, double gray_definition )
 
 
-double stringToMass( const std::string &str, const double gram_def )
+double stringToMass( const std::string &orig_str, const double gram_def )
 {
-  check_text_length( str );
+  check_text_length( orig_str );
+  const string str = PhysicalUnitsLocalized::removeTypedThousandsCommas( orig_str );
   
   const string regex_str =
   "(" DECIMAL_REGEX ")\\s*"
@@ -1415,9 +1441,10 @@ double stringToMass( const std::string &str, const double gram_def )
 }//double stringToMass( const std::string &str, const double gram_def )
 
 
-double stringToEnergy( const std::string &str, const double keV_def )
+double stringToEnergy( const std::string &orig_str, const double keV_def )
 {
-  check_text_length( str );
+  check_text_length( orig_str );
+  const string str = PhysicalUnitsLocalized::removeTypedThousandsCommas( orig_str );
   
   const string regex_str = "(" DECIMAL_REGEX ")"
                            "\\s*(k|M|kilo|mega)?"
@@ -1428,7 +1455,8 @@ double stringToEnergy( const std::string &str, const double keV_def )
   boost::smatch matches;
   boost::regex expression( regex_str, boost::regex::ECMAScript | boost::regex::icase );
 
-  if( !boost::regex_match( str, matches, expression ) )
+  // The spaces of what follows the first value are removed below, which would make "1, 500" be "1,500"
+  if( (str.find(',') != string::npos) || !boost::regex_match( str, matches, expression ) )
   {
     char msg[128];
     snprintf( msg, sizeof( msg ), "'%s' is not an energy", str.c_str() );

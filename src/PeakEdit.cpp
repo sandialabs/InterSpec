@@ -439,9 +439,11 @@ void PeakEdit::init()
     
     auto validator = std::make_shared<WDoubleValidator>();
     m_values[t]->setValidator( validator );
+    WidgetUtils::acceptThousandsCommas( m_values[t] );
     m_values[t]->addStyleClass( "numberValidator"); //used to detect mobile keyboard
     validator = std::make_shared<WDoubleValidator>();
     m_uncertainties[t]->setValidator( validator );
+    WidgetUtils::acceptThousandsCommas( m_uncertainties[t] );
     m_uncertainties[t]->addStyleClass( "numberValidator"); //used to detect mobile keyboard
 //    m_values[t]->changed().connect( boost::bind( &PeakEdit::checkIfDirty, this, t, false ) );
 //    m_uncertainties[t]->changed().connect( boost::bind( &PeakEdit::checkIfDirty, this, t, true ) );

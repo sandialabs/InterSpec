@@ -121,6 +121,7 @@
   <message id="units-labels-minute">minute|minutes|min|m</message>
   <message id="units-labels-hours">heures|heure|hrs|h</message>
   <message id="units-labels-days">jours|jour|j</message>
+  <message id="units-labels-weeks">semaines|semaine|weeks|week|wks|wk</message>
   <message id="units-labels-year">années|année|ans|an|a</message>
   <message id="units-labels-half-lives">dv|demi-vie|demi vie|demi-vies|demi vies|période|périodes</message>
   <!-- Unités à utiliser lors de l'écriture d'une durée -->

@@ -1,7 +1,7 @@
 
 WT_DECLARE_WT_MEMBER
 (FileQueryInit, Wt::JavaScriptFunction, "FileQueryInit",
-function( divid, parentid, additional_filters )
+function( divid, parentid, additional_filters, local_time_units )
 {
   var rules_basic = {
     condition: 'AND',
@@ -35,11 +35,14 @@ function( divid, parentid, additional_filters )
 
 
   var timeValObj = {
-    format: /\\s*((\\s*\\+?\\s*((\\d+(\\.\\d*)?)|(\\.\\d*))\\s*(?:[Ee][+\\-]?\\d+)?\\s*\\s*(year|yr|y|day|d|hrs|hour|h|minutes|min|m|second|s|ms|microseconds|us|nanoseconds|ns)\\s*)|((\\+?\\d+:\\d\\d:\\d+(\\.\\d+)?)\\s*)\\s*)+/,
+    format: /\\s*((\\s*\\+?\\s*((\\d+(\\.\\d*)?)|(\\.\\d*))\\s*(?:[Ee][+\\-]?\\d+)?\\s*\\s*(year|yr|y|weeks|week|wks|wk|day|d|hrs|hour|h|minutes|min|m|second|s|ms|microseconds|us|nanoseconds|ns)\\s*)|((\\+?\\d+:\\d\\d:\\d+(\\.\\d+)?)\\s*)\\s*)+/,
     messages: {
       format: 'Time durations can be specified like "3h 47m", "60s", "12:43:12.32", etc'
     }
   };
+
+  //The units can also be in the language of the user
+  timeValObj.format = new RegExp( timeValObj.format.source.replace( '(year|', '(' + local_time_units + '|year|' ), 'i' );
 
   var builderEl = document.getElementById( divid );
   var qb = null;

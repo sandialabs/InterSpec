@@ -117,11 +117,12 @@
     (you can leave the whole element out, to default to English, but if you put in a localized
     element, the node must hav a value)
   -->
-  <message id="units-labels-second">секунды|секунда|сек|с|СЕКУНДЫ|СЕКУНДА|СЕК|С</message>
-  <message id="units-labels-minute">минута|минуты|мин|м</message>
-  <message id="units-labels-hours">часы|час|ч</message>
-  <message id="units-labels-days">дни|день|д</message>
-  <message id="units-labels-year">годы|год|г</message>
+  <message id="units-labels-second">секунды|секунда|секунд|сек|с|СЕКУНДЫ|СЕКУНДА|СЕК|С</message>
+  <message id="units-labels-minute">минута|минуты|минут|мин|м</message>
+  <message id="units-labels-hours">часы|час|часа|часов|ч</message>
+  <message id="units-labels-days">дни|день|дня|дней|д</message>
+  <message id="units-labels-weeks">неделя|недели|недель|weeks|week|wks|wk</message>
+  <message id="units-labels-year">годы|год|года|лет|г</message>
   <message id="units-labels-half-lives">пж|полупериод|полупериоды|период полураспада|периоды полураспада</message>
   <!-- Units to use when writing a time duration out -->
   <message id="units-label-seconds-short">с</message>

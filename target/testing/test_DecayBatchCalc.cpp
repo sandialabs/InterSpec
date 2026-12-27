@@ -49,6 +49,8 @@
 #include <Wt/Test/WTestEnvironment.h>
 
 #include <Wt/WText.h>
+#include <Wt/WLocale.h>
+#include <Wt/WLineEdit.h>
 #include <Wt/WApplication.h>
 #include <Wt/WContainerWidget.h>
 #include <Wt/Test/WTestEnvironment.h>
@@ -62,6 +64,7 @@
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/PhysicalUnits.h"
+#include "InterSpec/PhysicalUnitsLocalized.h"
 #include "InterSpec/DecayBatchCalc.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/DecayBatchCalcWidget.h"
@@ -1498,6 +1501,8 @@ BOOST_AUTO_TEST_CASE( unit_in_own_cell )
     { "Product,Value,Unit,Units\nCs137,5,,Bq\n", 5.0*Bq },
     // Text that only somewhat looks like a unit
     { "Product,Value,Place\nCs137,5,Facility C\n", 5.0*Bq },
+    { "Cs137, \"1,000 uCi\"\n", 3.7E7*Bq },  //with the quotes the comma can only be in the number
+    { "Product,Value,Unit\nCs137,\"1,234,567.5\",Bq\n", 1234567.5*Bq },
     { "Product,Value,Shield\nCs137,5,Cu\n", 5.0*Bq }
   };
 
@@ -1514,6 +1519,7 @@ BOOST_AUTO_TEST_CASE( unit_in_own_cell )
     "Cs137, 1,000 uCi\n",
     "Cs137, 1,000\n",
     "Cs137,1,5 uCi\n",
+    "Cs137, \"1,5 uCi\"\n",
     "Cs137, 5, Facility C\n",
     "Cs137, 5, uCi/m2\n",
     "Product,Value,Activity unit\nCs137,5,uCi\n",
@@ -1900,6 +1906,38 @@ BOOST_AUTO_TEST_CASE( unusable_number_of_steps )
   tool->handleAppUrl( "calc", "time=1 y&nuc=U238&act=1 uCi" );
   BOOST_CHECK_EQUAL( num_steps_shown(), 4 );
 }//BOOST_AUTO_TEST_CASE( unusable_number_of_steps )
+
+
+/** The initial age that is filled in is in the language of the user, and the one in a link is in English. */
+BOOST_AUTO_TEST_CASE( initial_age_in_other_language )
+{
+  init_data_dirs();
+
+  Wt::Test::WTestEnvironment env( "", "", Wt::EntryPointType::Application );
+  env.setAppRoot( SpecUtils::lexically_normalize_path( SpecUtils::append_path( InterSpec::staticDataDirectory(), ".." ) ) );
+  InterSpecApp * const app = new InterSpecApp( env );
+  Wt::WApplication::UpdateLock lock( app );
+  BOOST_REQUIRE( app->viewer() );
+  app->viewer()->useMessageResourceBundle( "DecayBatchCalc" );
+  app->setLocale( Wt::WLocale( "fr" ) );
+  DecayBatchCalcWidget * const tool = app->root()->addNew<DecayBatchCalcWidget>( app->viewer() );
+  tool->handleAppUrl( "calc", "time=1 y&steps=1&nuc=U232&act=1 uCi&initialage=5 y" );
+
+  set<string> texts;
+  const std::function<void(Wt::WWidget *)> visit = [&]( Wt::WWidget * const widget ){
+    if( const Wt::WLineEdit * const edit = dynamic_cast<Wt::WLineEdit *>( widget ) )
+      texts.insert( edit->text().toUTF8() );
+    for( Wt::WWidget * const child : widget->children() )
+      visit( child );
+  };//visit
+  visit( tool );
+
+  const string expected = PhysicalUnitsLocalized::printToBestTimeUnits( 5.0*PhysicalUnits::year, 4 );
+  BOOST_CHECK_NE( expected, PhysicalUnits::printToBestTimeUnits( 5.0*PhysicalUnits::year, 4 ) );
+  BOOST_CHECK_MESSAGE( texts.count( expected ), "No input shows '" << expected << "'" );
+  const string url = tool->encodeStateToUrl();
+  BOOST_CHECK_MESSAGE( url.find( "&initialage=" + PhysicalUnits::printToBestTimeUnits( 5.0*PhysicalUnits::year, 6 ) ) != string::npos, url );
+}//BOOST_AUTO_TEST_CASE( initial_age_in_other_language )
 
 
 /** The number of steps, and of blank rows, a URL may ask for is limited. */

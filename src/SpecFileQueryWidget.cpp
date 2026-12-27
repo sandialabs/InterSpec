@@ -23,6 +23,7 @@
 
 #include "InterSpec_config.h"
 
+#include <cmath>
 #include <mutex>
 #include <list>
 #include <atomic>
@@ -79,11 +80,13 @@
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/PopupDiv.h"
 #include "InterSpec/InterSpec.h"
+#include "InterSpec/XmlUtils.hpp"
 #include "InterSpec/HelpSystem.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/WarningWidget.h"
 #include "InterSpec/SpecFileQuery.h"
 #include "InterSpec/PhysicalUnits.h"
+#include "InterSpec/PhysicalUnitsLocalized.h"
 #include "InterSpec/SpecMeasManager.h"
 #include "InterSpec/UserPreferences.h"
 #include "InterSpec/DirectorySelector.h"
@@ -347,7 +350,7 @@ namespace
             double value = 0.0;
             try
             {
-              value = PhysicalUnits::stringToTimeDuration( value_str );
+              value = PhysicalUnitsLocalized::stringToTimeDuration( value_str );
             }catch( std::exception & )
             {
               throw runtime_error( "Could not convert '" + Wt::Utils::htmlEncode(value_str) + "' to a time duration;"
@@ -663,6 +666,39 @@ namespace
   };//class ResultCsvResource : public Wt::WResource
 
   
+  /** The count rates of a result, like "1234.5;0.0341777", as they are shown: with at most six significant figures, and two
+   decimals; but two significant figures for a rate below 0.1, so that it is not shown as zero. */
+  string displayed_count_rates( const string &rates )
+  {
+    vector<string> parts;
+    SpecUtils::split( parts, rates, ";" );
+
+    string answer;
+    for( const string &part : parts )
+    {
+      string text = part;
+      double cps = 0.0;
+      if( XmlUtils::parse_number( part, cps ) && (cps < 1.0E6) )
+      {
+        const int num_digits = (cps < 1.0) ? 0 : (1 + static_cast<int>( std::log10(cps) ));  //before the decimal point
+        char buffer[64];
+        snprintf( buffer, sizeof(buffer), ((cps < 0.1) ? "%.*g" : "%.*f"), std::min( 2, 6 - num_digits ), cps );
+        text = buffer;
+        if( (cps >= 0.1) && (text.find('.') != string::npos) )
+        {
+          text.erase( text.find_last_not_of('0') + 1 );
+          if( text.back() == '.' )
+            text.pop_back();
+        }
+      }//if( not the "..." at the end of a long list, or a rate that has an exponent )
+
+      answer += (answer.empty() ? "" : ";") + text;
+    }//for( const string &part : parts )
+
+    return answer;
+  }//string displayed_count_rates( const string &rates )
+
+
   vector<string> get_result_fields( const SpecFileInfoToQuery &meas, const string &base_search_dir,
                                     const std::vector<EventXmlFilterInfo> &xmlfilters )
   {
@@ -1386,6 +1422,9 @@ public:
       return Wt::cpp17::any();
     }
     
+    if( (col == FileDataField::GammaCountRate) || (col == FileDataField::NeutronCountRate) )
+      return WString::fromUTF8( displayed_count_rates( fields[col] ) );  //sorting uses all the digits
+
     return WString::fromUTF8( fields[col] );
   }//data(...)
   
@@ -1856,7 +1895,8 @@ void SpecFileQueryWidget::init()
     layout->addWidget( std::move(line4_owner), 4, 0 );
   }
   
-  const string init_js_call = "Wt.WT.FileQueryInit('" + m_conditions->id() + "','" + id() + "', " + addfilters + ");";
+  const string init_js_call = "Wt.WT.FileQueryInit('" + m_conditions->id() + "','" + id() + "', " + addfilters
+                              + ", " + WWebWidget::jsStringLiteral( PhysicalUnitsLocalized::timeUnitsRegex() ) + ");";
   
   doJavaScript( init_js_call );
   

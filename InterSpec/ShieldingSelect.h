@@ -390,6 +390,11 @@ public:
    */
   bool isNoShielding();
   
+  /** Returns true if a generic shielding has only one of its two inputs: an areal density above zero but a blank atomic number, or
+   an atomic number but a blank areal density.  What gets through it is then not known, while with both blank there is no shielding.
+   */
+  bool isIncompleteGeneric() const;
+  
   //Simple accessors
   Wt::WLineEdit *materialEdit();
   Wt::WLineEdit *thicknessEdit();

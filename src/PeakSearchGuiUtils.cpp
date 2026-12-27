@@ -2334,6 +2334,103 @@ namespace PeakSearchGuiUtils
   }//renderChartToSvg(...)
   
   
+bool is_from_other_detector( InterSpec *interspec, const SpecUtils::SpectrumType type )
+{
+  const shared_ptr<const SpecMeas> foreground = interspec->measurment( SpecUtils::SpectrumType::Foreground );
+  const shared_ptr<const SpecMeas> meas = interspec->measurment( type );
+  if( !meas || !foreground || (meas == foreground) )
+    return false;
+
+  if( !meas->instrument_id().empty() && (meas->instrument_id() == foreground->instrument_id()) )
+    return false;
+
+  if( meas->detector_type() != SpecUtils::DetectorType::Unknown )
+    return (meas->detector_type() != foreground->detector_type());
+
+  if( !meas->manufacturer().empty() && (meas->manufacturer() == foreground->manufacturer())
+     && (meas->instrument_model() == foreground->instrument_model()) )
+    return false;
+
+  const auto differ = []( const string &lhs, const string &rhs ) -> bool {
+    return !lhs.empty() && !rhs.empty() && (lhs != rhs);
+  };
+  return differ( meas->instrument_id(), foreground->instrument_id() )
+         || differ( meas->manufacturer(), foreground->manufacturer() )
+         || differ( meas->instrument_model(), foreground->instrument_model() );
+}//is_from_other_detector(...)
+
+
+namespace
+{
+  /** The peak-fit preferences for the detector a displayed spectrum is from: its own, else those of its detector response, else the defaults
+   for the detector; with the type of detector found from the spectrum if they do not give it. */
+  shared_ptr<const PeakFitDetPrefs> own_peak_fit_prefs( InterSpec *interspec, const SpecUtils::SpectrumType type )
+  {
+    const shared_ptr<const SpecMeas> meas = interspec->measurment( type );
+    if( !meas )
+      return nullptr;
+
+    shared_ptr<const PeakFitDetPrefs> prefs = meas->peakFitDetPrefs();
+    if( !prefs && meas->detector() )
+      prefs = meas->detector()->peakFitDetPrefs();
+    if( !prefs )
+      prefs = PeakFitDetPrefs::defaultForDetectorType( static_cast<int>( meas->detector_type() ),
+                                                       meas->manufacturer(), meas->instrument_model() );
+    return PeakFitUtils::prefs_with_effective_det_type( prefs, interspec->displayedHistogram( type ), meas );
+  }//own_peak_fit_prefs(...)
+}//namespace
+
+
+bool is_from_other_detector_kind( InterSpec *interspec, const SpecUtils::SpectrumType type )
+{
+  using PeakFitUtils::CoarseResolutionType;
+
+  if( !is_from_other_detector( interspec, type ) )
+    return false;
+
+  const CoarseResolutionType kind = own_peak_fit_prefs( interspec, type )->m_det_type;
+  const CoarseResolutionType fore_kind = own_peak_fit_prefs( interspec, SpecUtils::SpectrumType::Foreground )->m_det_type;
+
+  // The type may only say roughly what the detector is, so compare what each could be
+  const auto possible_kinds = []( const CoarseResolutionType det_type ) -> unsigned int {
+    switch( det_type )
+    {
+      case CoarseResolutionType::Low:         return 0x01;
+      case CoarseResolutionType::LaBr:        return 0x02;
+      case CoarseResolutionType::CZT:         return 0x04;
+      case CoarseResolutionType::MedRes:      return (0x02 | 0x04);
+      case CoarseResolutionType::LowOrMedRes: return (0x01 | 0x02 | 0x04);
+      case CoarseResolutionType::High:        return 0x08;
+      case CoarseResolutionType::Unknown:     break;
+    }//switch( det_type )
+    return (0x01 | 0x02 | 0x04 | 0x08);
+  };//possible_kinds
+
+  return !(possible_kinds( kind ) & possible_kinds( fore_kind ));
+}//is_from_other_detector_kind(...)
+
+
+shared_ptr<const PeakFitDetPrefs> displayed_peak_fit_prefs( InterSpec *interspec, const SpecUtils::SpectrumType type )
+{
+  const shared_ptr<const SpecMeas> meas = interspec->measurment( type );
+  const shared_ptr<const PeakFitDetPrefs> prefs = meas ? meas->peakFitDetPrefs() : nullptr;
+  if( prefs || (type == SpecUtils::SpectrumType::Foreground) )
+    return prefs;
+
+  const shared_ptr<const SpecMeas> foreground = interspec->measurment( SpecUtils::SpectrumType::Foreground );
+  const shared_ptr<const PeakFitDetPrefs> fore_prefs = foreground ? foreground->peakFitDetPrefs() : nullptr;
+  if( !is_from_other_detector_kind( interspec, type ) )
+    return fore_prefs;
+
+  const shared_ptr<PeakFitDetPrefs> own_prefs = make_shared<PeakFitDetPrefs>( *own_peak_fit_prefs( interspec, type ) );
+#if( ALLOW_USE_LEGACY_ROI_CONTINUUM_RULES )
+  // This is a choice of the user, and not for a detector
+  own_prefs->m_legacy_roi_rules = PeakFitDetPrefs::legacy_roi_rules( fore_prefs );
+#endif
+  return own_prefs;
+}//displayed_peak_fit_prefs(...)
+
+
 void fit_peak_from_double_click( InterSpec *interspec, const double x, const double pixPerKeV,
                                 shared_ptr<const DetectorPeakResponse> det,
                                 std::string ref_line_name,
@@ -2352,16 +2449,9 @@ void fit_peak_from_double_click( InterSpec *interspec, const double x, const dou
   shared_ptr<SpecMeas> meas = interspec->measurment( spec_type );
   const std::set<int> sample_nums = interspec->displayedSamples( spec_type );
 
-  shared_ptr<const PeakFitDetPrefs> fitPrefs = meas ? meas->peakFitDetPrefs() : nullptr;
-
-  // If we're fitting a background/secondary spectrum that lacks its own prefs,
-  //  fall back to the foreground's PeakFitDetPrefs.
-  if( !fitPrefs && (spec_type != SpecUtils::SpectrumType::Foreground) )
-  {
-    const shared_ptr<SpecMeas> foreground
-      = interspec->measurment( SpecUtils::SpectrumType::Foreground );
-    fitPrefs = foreground ? foreground->peakFitDetPrefs() : nullptr;
-  }
+  const shared_ptr<const PeakFitDetPrefs> fitPrefs = displayed_peak_fit_prefs( interspec, spec_type );
+  if( is_from_other_detector_kind( interspec, spec_type ) )
+    det = meas ? meas->detector() : nullptr;
 
   assert( fitPrefs );
   // searchForPeakFromUser (and the routines it calls) consult fitPrefs->m_det_type via
@@ -4292,7 +4382,11 @@ void refit_peaks_with_drf_fwhm( InterSpec * const interspec, const double rightC
       const PeakFitUtils::CoarseResolutionType drfDetType
         = PeakFitUtils::effective_det_type( drfFitPrefs, data, foreground );
 
-      vector<shared_ptr<const PeakDef>> result = refitPeaksThatShareROI( data, detector, peaksInRoi, drfDetType, fit_options );
+      vector<shared_ptr<const PeakDef>> peaksToFit;
+      for( const PeakDef &p : inputPeak )
+        peaksToFit.push_back( make_shared<PeakDef>( p ) );
+
+      vector<shared_ptr<const PeakDef>> result = refitPeaksThatShareROI( data, detector, peaksToFit, drfDetType, fit_options );
 
       if( result.size() == inputPeak.size() )
       {
@@ -4707,7 +4801,11 @@ void refit_peak_with_photopeak_mean( InterSpec * const interspec,
       const PeakFitUtils::CoarseResolutionType ppDetType
         = PeakFitUtils::effective_det_type( ppFitPrefs, data, foreground );
 
-      vector<shared_ptr<const PeakDef>> result = refitPeaksThatShareROI( data, detector, peaksInRoi, ppDetType, fit_options );
+      vector<shared_ptr<const PeakDef>> peaksToFit;
+      for( const PeakDef &p : inputPeak )
+        peaksToFit.push_back( make_shared<PeakDef>( p ) );
+
+      vector<shared_ptr<const PeakDef>> result = refitPeaksThatShareROI( data, detector, peaksToFit, ppDetType, fit_options );
 
       if( result.size() == inputPeak.size() )
       {

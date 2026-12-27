@@ -1,6 +1,8 @@
 #include "InterSpec_config.h"
 #include "InterSpec/LlmConfig.h"
 
+#include <cmath>
+#include <limits>
 #include <mutex>
 #include <cctype>
 #include <algorithm>
@@ -21,6 +23,7 @@
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/XmlUtils.hpp"
 #include "InterSpec/UserLibrary.h"
+#include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/LlmModelPresets.h"
 
 
@@ -162,16 +165,19 @@ namespace
   }//parse_bool(...)
 
 
-  /** Reads an optional token count of a model; 0 if there is none.
-   @throws std::runtime_error if it is anything but an integer (e.g., "32,000" or "200k").
+  /** Reads an optional token count of a model (e.g., "32000", "32,000", or "32k"); 0 if there is none.
+   @throws std::runtime_error if it is anything else.
    */
   int parse_token_count( const rapidxml::xml_node<char> *model_node, const char *name )
   {
     const string value = SpecUtils::xml_value_str( model_node->first_node( name ) );
-    int answer = 0;
-    if( !SpecUtils::trim_copy( value ).empty() && !XmlUtils::parse_number( value, answer ) )
-      throw runtime_error( "Invalid <" + string(name) + "> value '" + value + "'; it must be only digits, like 32000." );
-    return answer;
+    if( SpecUtils::trim_copy( value ).empty() )
+      return 0;
+
+    const std::optional<int> answer = LlmConfig::tokenCountFromText( PhysicalUnits::removeThousandsCommas( value ) );
+    if( !answer )
+      throw runtime_error( "Invalid <" + string(name) + "> value '" + value + "'; it must be a number of tokens, like 32000, 128k, or 1M." );
+    return *answer;
   }//parse_token_count(...)
 }//namespace
 
@@ -188,6 +194,33 @@ std::string LlmConfig::configDirectory()
   std::lock_guard<std::mutex> lock( ns_config_dir_mutex );
   return ns_config_dir;
 }
+
+
+std::optional<int> LlmConfig::tokenCountFromText( const std::string &text )
+{
+  string number = SpecUtils::trim_copy( text );
+  const char suffix = number.empty() ? '\0' : number.back();
+  const double multiple = ((suffix == 'k') || (suffix == 'K')) ? 1.0E3 : (((suffix == 'm') || (suffix == 'M')) ? 1.0E6 : 1.0);
+
+  if( multiple == 1.0 )
+  {
+    int count = 0;
+    return XmlUtils::parse_number( number, count ) ? std::optional<int>( count ) : std::nullopt;
+  }
+
+  number.pop_back();
+  SpecUtils::trim( number );
+  double value = 0.0;
+  if( (number.find_first_not_of( "0123456789." ) != string::npos) || !XmlUtils::parse_number( number, value ) )
+    return std::nullopt;
+
+  // The product may be off in its last digits, e.g., that of "1.001k"
+  const double count = std::round( value * multiple );
+  if( (std::fabs( value*multiple - count ) > 1.0E-3) || (count > std::numeric_limits<int>::max()) )
+    return std::nullopt;
+
+  return static_cast<int>( count );
+}//std::optional<int> tokenCountFromText( const std::string &text )
 
 
 std::string LlmConfig::resolveEnvReference( const std::string &value, bool &wasReference )
@@ -702,8 +735,8 @@ std::pair<LlmConfig::LlmApi, LlmConfig::McpServer> LlmConfig::loadApiAndMcpConfi
         if( modelNode )
           modelInfo.reasoning = parseReasoningAttr( modelNode );
 
-        modelInfo.maxTokens = XmlUtils::get_int_node_value( llmApiNode, "MaxTokens" );
-        modelInfo.contextLengthLimit = XmlUtils::get_int_node_value( llmApiNode, "ContextLengthLimit" );
+        modelInfo.maxTokens = parse_token_count( llmApiNode, "MaxTokens" );
+        modelInfo.contextLengthLimit = parse_token_count( llmApiNode, "ContextLengthLimit" );
 
         const rapidxml::xml_node<char> * const tempNode = XML_FIRST_NODE( llmApiNode, "ModelTemperature" );
         modelInfo.temperature = parseTemperatureNode( tempNode );
@@ -1105,6 +1138,7 @@ std::string LlmConfig::toXmlString( const LlmConfig &config )
     "         <Name>               - required model identifier (e.g. gpt-5-mini).\n"
     "         <MaxTokens>          - max output tokens (omit/0 = API default; REQUIRED by Anthropic).\n"
     "         <ContextLengthLimit> - context window size (omit/0 = API default).\n"
+    "                                Both can be like 128000, 128k, or 1M.\n"
     "         <ModelTemperature>   - 0.0-2.0 (omit = API default); not supported by all models.\n"
     "                                0.0 = deterministic, 0.2-0.5 = balanced (recommended), 0.7+ = creative but riskier.\n"
     "                                Not sent to Anthropic models while thinking is enabled, nor to\n"

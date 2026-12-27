@@ -42,6 +42,7 @@
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/MaterialDB.h"
 #include "InterSpec/RelActCalc.h"
+#include "InterSpec/WidgetUtils.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/WarningWidget.h"
@@ -102,6 +103,7 @@ RelEffShieldWidget::RelEffShieldWidget( ShieldType type )
   distValidator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
   m_thicknessEdit = m_materialFrame->addNew<Wt::WLineEdit>();
   m_thicknessEdit->setValidator( distValidator );
+  WidgetUtils::acceptThousandsCommas( m_thicknessEdit );
   m_thicknessEdit->addStyleClass("GridSecondCol GridSecondRow");
   m_thicknessEdit->changed().connect( this, &RelEffShieldWidget::thicknessUpdated );
   m_thicknessEdit->enterPressed().connect( this, &RelEffShieldWidget::thicknessUpdated );

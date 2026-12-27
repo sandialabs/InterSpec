@@ -220,7 +220,7 @@ namespace
     has_unit = false;
     unit_token.clear();
 
-    std::string txt = input;
+    std::string txt = PhysicalUnitsLocalized::removeTypedThousandsCommas( input );
     SpecUtils::trim( txt );
     if( txt.empty() )
       return false;
@@ -302,6 +302,7 @@ DecayBatchCalcNuclide::DecayBatchCalcNuclide( WSuggestionPopup *nuclideSuggest )
   auto ageValidator = make_shared<WRegExpValidator>( PhysicalUnitsLocalized::timeDurationHalfLiveOptionalRegex() );
   ageValidator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
   m_ageEdit->setValidator( ageValidator );
+  WidgetUtils::acceptThousandsCommas( m_ageEdit );
   m_ageEdit->setAutoComplete( false );
   m_ageEdit->changed().connect( this, &DecayBatchCalcNuclide::handleAgeChange );
   m_ageEdit->enterPressed().connect( this, &DecayBatchCalcNuclide::handleAgeChange );
@@ -314,6 +315,7 @@ DecayBatchCalcNuclide::DecayBatchCalcNuclide( WSuggestionPopup *nuclideSuggest )
   actLabel->setBuddy( m_activityEdit );
   m_activityEdit->setWidth( WLength(80.0, WLength::Unit::Pixel) );
   m_activityEdit->setAutoComplete( false );
+  WidgetUtils::acceptThousandsCommas( m_activityEdit );
   m_activityEdit->changed().connect( this, &DecayBatchCalcNuclide::handleActivityChange );
   m_activityEdit->enterPressed().connect( this, &DecayBatchCalcNuclide::handleActivityChange );
 
@@ -440,7 +442,7 @@ void DecayBatchCalcNuclide::setNuclide( const SandiaDecay::Nuclide *nuc, double 
 
   updateAgeEnabledState();
   if( m_ageEdit->isEnabled() && (age > 0.0) )
-    m_ageEdit->setText( PhysicalUnits::printToBestTimeUnits( age, 4 ) );
+    m_ageEdit->setText( WString::fromUTF8( PhysicalUnitsLocalized::printToBestTimeUnits( age, 4 ) ) );
   else
     m_ageEdit->setText( "" );
   m_prevAgeText = m_ageEdit->text().toUTF8();
@@ -776,6 +778,7 @@ DecayBatchCalcWidget::DecayBatchCalcWidget( InterSpec *viewer )
   auto timeValidator = make_shared<WRegExpValidator>( PhysicalUnitsLocalized::timeDurationHalfLiveOptionalPosOrNegRegex() );
   timeValidator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
   m_timeEdit->setValidator( timeValidator );
+  WidgetUtils::acceptThousandsCommas( m_timeEdit );
   m_timeEdit->setAutoComplete( false );
   m_timeEdit->changed().connect( this, &DecayBatchCalcWidget::scheduleResultUpdate );
   m_timeEdit->enterPressed().connect( this, &DecayBatchCalcWidget::scheduleResultUpdate );
@@ -813,6 +816,7 @@ DecayBatchCalcWidget::DecayBatchCalcWidget( InterSpec *viewer )
   auto cutValidator = make_shared<WDoubleValidator>();
   cutValidator->setBottom( 0.0 );
   m_minActEdit->setValidator( cutValidator );
+  WidgetUtils::acceptThousandsCommas( m_minActEdit );
   m_minActEdit->setAutoComplete( false );
   m_minActEdit->changed().connect( this, &DecayBatchCalcWidget::scheduleResultUpdate );
   m_minActEdit->enterPressed().connect( this, &DecayBatchCalcWidget::scheduleResultUpdate );

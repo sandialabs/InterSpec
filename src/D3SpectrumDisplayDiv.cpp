@@ -3315,7 +3315,8 @@ void D3SpectrumDisplayDiv::performExistingRoiEdgeDragWork( double new_lower_ener
 
         // Prefer the foreground's DRF/prefs - they are what the user has characterized - but if
         //  the foreground doesnt provide them, and we are dragging a ROI on the background or
-        //  secondary spectrum, fall back to that spectrums own DRF/prefs.
+        //  secondary spectrum, fall back to that spectrums own DRF/prefs; if that spectrum is from
+        //  another kind of detector, only use its own.
         shared_ptr<const SpecMeas> fore_meas = viewer
           ? viewer->measurment( SpecUtils::SpectrumType::Foreground )
           : nullptr;
@@ -3329,11 +3330,17 @@ void D3SpectrumDisplayDiv::performExistingRoiEdgeDragWork( double new_lower_ener
             ? viewer->measurment( spec_type )
             : nullptr;
 
-        detector = fore_meas ? fore_meas->detector() : nullptr;
+        const bool other_kind = (drag_meas && PeakSearchGuiUtils::is_from_other_detector_kind( viewer, spec_type ));
+
+        detector = (fore_meas && !other_kind) ? fore_meas->detector() : nullptr;
         if( !detector && drag_meas )
           detector = drag_meas->detector();
 
-        shared_ptr<const PeakFitDetPrefs> prefs = fore_meas ? fore_meas->peakFitDetPrefs() : nullptr;
+        shared_ptr<const PeakFitDetPrefs> prefs;
+        if( other_kind )
+          prefs = PeakSearchGuiUtils::displayed_peak_fit_prefs( viewer, spec_type );
+        else if( fore_meas )
+          prefs = fore_meas->peakFitDetPrefs();
         if( !prefs && drag_meas )
           prefs = drag_meas->peakFitDetPrefs();
         if( !prefs && detector )
@@ -3495,7 +3502,6 @@ void D3SpectrumDisplayDiv::performDragCreateRoiWork( double lower_energy, double
   
   const std::shared_ptr<PeakModel> peakModel = spectrum->m_peakModel;
   std::shared_ptr<const SpecMeas> meas = viewer ? viewer->measurment(SpecUtils::SpectrumType::Foreground) : nullptr;
-  std::shared_ptr<const DetectorPeakResponse> detector = meas ? meas->detector() : nullptr;
 
   // The spectrum to fit in: the foreground, or the background or secondary (the user held B or S)
   const bool forForeground = (spec_type == SpecUtils::SpectrumType::Foreground);
@@ -3517,10 +3523,14 @@ void D3SpectrumDisplayDiv::performDragCreateRoiWork( double lower_energy, double
   }
 
   // Prefer the foreground's DRF/prefs - they are what the user has characterized - falling back to
-  //  those of the spectrum being fit (as performExistingRoiEdgeDragWork does)
+  //  those of the spectrum being fit, or only using those if it is from another kind of detector (as
+  //  performExistingRoiEdgeDragWork does)
+  const bool other_kind = PeakSearchGuiUtils::is_from_other_detector_kind( viewer, spec_type );
+  std::shared_ptr<const DetectorPeakResponse> detector = other_kind ? nullptr : meas->detector();
   if( !detector )
     detector = fit_meas->detector();
-  std::shared_ptr<const PeakFitDetPrefs> fitPrefs = meas->peakFitDetPrefs();
+  std::shared_ptr<const PeakFitDetPrefs> fitPrefs = other_kind ? PeakSearchGuiUtils::displayed_peak_fit_prefs( viewer, spec_type )
+                                                               : meas->peakFitDetPrefs();
   if( !fitPrefs )
     fitPrefs = fit_meas->peakFitDetPrefs();
   if( !fitPrefs && detector )

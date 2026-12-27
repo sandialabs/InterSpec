@@ -203,7 +203,7 @@ namespace
   /** A distance; a bare number is in cm. */
   double parse_distance( const string &text, const string &context )
   {
-    string str = trimmed( text );
+    string str = PhysicalUnits::removeThousandsCommas( trimmed( text ) );
     double number = 0.0;
     if( to_double( str, number ) )
       str += " cm";

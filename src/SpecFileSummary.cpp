@@ -135,9 +135,10 @@ namespace
 
 
   /** Parses a latitude or longitude, either decimal ("35.1234") or degrees-minutes-seconds with
-   a N/S/E/W designator ("35 7' 24.24\" N", or "35-07-24.24 N").  Returns -999.9 on failure.
+   a N/S/E/W designator ("35 7' 24.24\" N", or "35-07-24.24 N").  Returns -999.9 on failure, also if
+   the designator is not one of a latitude, or longitude.
    */
-  double coordVal( const Wt::WString &instr )
+  double coordVal( const Wt::WString &instr, const bool isLatitude )
   {
 #ifndef WT_NO_STD_WSTRING
     std::wstring input = instr.value();
@@ -179,6 +180,9 @@ namespace
       size_t pos = input.find_first_of( dirs[i] );
       if( pos != wstring::npos )
       {
+        if( isLatitude != (i < 2) )
+          return answer;
+
         input.erase( pos, 1 );
         sign = std::pow( -1.0, double(i) );
         has_direction = true;
@@ -248,7 +252,7 @@ namespace
 
     //If were here, weve failed
     return answer;
-  }//double coordVal( const Wt::WString &instr )
+  }//double coordVal( const Wt::WString &instr, const bool isLatitude )
 
 
   /** Formats seconds with up to millisecond precision, without trailing zeros, e.g. "3604.43 s". */
@@ -319,16 +323,17 @@ namespace
     try
     {
       // A plain number is seconds; otherwise interpret units, e.g., "5 min"
+      const string number = PhysicalUnitsLocalized::removeTypedThousandsCommas( text );
       size_t nchars = 0;
       try
       {
-        secs = std::stod( text, &nchars );
+        secs = std::stod( number, &nchars );
       }catch( std::exception & )
       {
         nchars = 0;
       }
 
-      if( text.empty() || (nchars != text.size()) )
+      if( number.empty() || (nchars != number.size()) )
         secs = PhysicalUnitsLocalized::stringToTimeDuration( text ) / PhysicalUnits::second;
     }catch( std::exception & )
     {
@@ -1638,7 +1643,7 @@ void SpecFileSummary::commitField( const Field f )
           double value = -999.9;
           if( !trimmed.empty() )
           {
-            value = coordVal( WString::fromUTF8(trimmed) );
+            value = coordVal( WString::fromUTF8(trimmed), isLat );
             if( IsNan(value) || (fabs(value) > (isLat ? 90.0 : 180.0)) )
               throw runtime_error( WString::tr("sfs-err-lat-lon").toUTF8() );
           }

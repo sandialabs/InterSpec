@@ -6,8 +6,8 @@
     x2g- is short for ShieldingSourceDisplay::Chi2Graphic - e.g., the chart on this page
   -->
   <message id="ssd-tt-distance">
-    Distance from center of source to face of detector. Number must be
-    followed by units; valid units are: meters, m, cm, mm, km, feet,
+    Distance from center of source to face of detector. A number without
+    units is in cm; valid units are: meters, m, cm, mm, km, feet,
     ft, ', in, inches, or ".  You may also add multiple distances,
     such as '3ft 4in', or '3.6E-2 m 12 cm' which are equivalent to
     40inches and 15.6cm respectively.  With a detector response that models the

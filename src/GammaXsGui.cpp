@@ -48,6 +48,7 @@
 #include "InterSpec/MaterialDB.h"
 #include "InterSpec/ShieldMaterialSuggestion.h"
 #include "InterSpec/InterSpecApp.h"
+#include "InterSpec/WidgetUtils.h"
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/UndoRedoManager.h"
 #include "InterSpec/UserPreferences.h"
@@ -125,6 +126,7 @@ GammaXsGui::GammaXsGui( InterSpec* viewer )
   m_energyValidator = std::make_shared<WDoubleValidator>( MassAttenuation::sm_min_xs_energy_keV,
                                                           MassAttenuation::sm_max_xs_energy_keV );
   m_energyEdit->setValidator( m_energyValidator );
+  WidgetUtils::acceptThousandsCommas( m_energyEdit );
 
   int row = 0;
   m_layout->addWidget( std::make_unique<WLabel>( WString::tr("energy-label") ), row, 0, 1, 1, AlignmentFlag::Left );
@@ -261,6 +263,7 @@ GammaXsGui::GammaXsGui( InterSpec* viewer )
   {
     auto doubValidator = std::make_shared<WDoubleValidator>();
     m_density->setValidator( doubValidator );
+    WidgetUtils::acceptThousandsCommas( m_density );
   }
 #ifndef WT_NO_STD_WSTRING
   m_layout->addWidget( std::make_unique<WLabel>( L"g/cm\x00B3" ), row, 2, 1, 1, AlignmentFlag::Left );
@@ -269,7 +272,7 @@ GammaXsGui::GammaXsGui( InterSpec* viewer )
 #endif
 
   // Create shared distance validator for thickness and detector distance fields
-  auto distValidator = std::make_shared<WRegExpValidator>( PhysicalUnits::sm_distanceRegex );
+  auto distValidator = std::make_shared<WRegExpValidator>( PhysicalUnits::sm_distanceUnitOptionalRegex );
   distValidator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
 
   ++row;
@@ -283,6 +286,8 @@ GammaXsGui::GammaXsGui( InterSpec* viewer )
     m_thickness->setAttributeValue( "spellcheck", "off" );
 #endif
     m_thickness->setValidator( distValidator );
+    WidgetUtils::acceptThousandsCommas( m_thickness );
+    WidgetUtils::addMissingDistanceUnit( m_thickness );
     m_thickness->changed().connect( this, &GammaXsGui::calculateCrossSections );
     m_thickness->enterPressed().connect( this, &GammaXsGui::calculateCrossSections );
     m_thickness->focussed().connect( this, &GammaXsGui::calculateCrossSections );
@@ -327,6 +332,8 @@ GammaXsGui::GammaXsGui( InterSpec* viewer )
     m_detectorDistance->setAttributeValue( "spellcheck", "off" );
 #endif
     m_detectorDistance->setValidator( distValidator );
+    WidgetUtils::acceptThousandsCommas( m_detectorDistance );
+    WidgetUtils::addMissingDistanceUnit( m_detectorDistance );
     m_detectorDistance->changed().connect( this, &GammaXsGui::updateDetectorCalc );
     m_detectorDistance->enterPressed().connect( this, &GammaXsGui::updateDetectorCalc );
     m_detectorDistance->focussed().connect( this, &GammaXsGui::updateDetectorCalc );

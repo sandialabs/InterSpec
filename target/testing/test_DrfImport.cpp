@@ -2949,6 +2949,17 @@ public:
     updateCandidate();
   }
 
+  /** Enters text, and leaves the field; returns what it then shows. */
+  string enterAndLeave( Wt::WLineEdit * const edit, const string &txt )
+  {
+    edit->setText( Wt::WString::fromUTF8( txt ) );
+    edit->textInput().emit();
+    edit->changed().emit();
+    return edit->text().toUTF8();
+  }
+
+  vector<Wt::WLineEdit *> distanceEdits(){ return { m_diameterEdit, m_setbackEdit, m_distanceEdit }; }
+
   void enterDiameter( const string &txt ){ enter( m_diameterEdit, txt ); }
   void enterSetback( const string &txt ){ enter( m_setbackEdit, txt ); }
 
@@ -3014,6 +3025,31 @@ BOOST_AUTO_TEST_CASE( ImportFormSetback )
   BOOST_CHECK( widget->candidate() );
   BOOST_CHECK( !widget->isError() );
 }//BOOST_AUTO_TEST_CASE( ImportFormSetback )
+
+
+// A plain number is taken as cm in the import form, which the field then has to show
+BOOST_AUTO_TEST_CASE( ImportFormShowsUnit )
+{
+  SessionFixture session;
+  TestImportWidget * const widget = session.m_app->root()->addNew<TestImportWidget>();
+  widget->drop( { { "eff.csv", "Energy (keV), Efficiency (%)\n50, 10\n100, 20\n500, 10\n1000, 5\n2000, 2\n" } } );
+  BOOST_REQUIRE( widget->hasFile() );
+  widget->setFarField();
+
+  for( Wt::WLineEdit * const edit : widget->distanceEdits() )
+  {
+    edit->setText( "7" );
+    BOOST_CHECK( edit->validate() == Wt::ValidationState::Valid );
+    BOOST_CHECK_EQUAL( widget->enterAndLeave( edit, "7" ), "7 cm" );
+    BOOST_CHECK_EQUAL( widget->enterAndLeave( edit, "3 in" ), "3 in" );
+    BOOST_CHECK_EQUAL( widget->enterAndLeave( edit, "0,5" ), "0,5" );
+    BOOST_CHECK_EQUAL( widget->enterAndLeave( edit, "" ), "" );
+  }
+
+  widget->enterAndLeave( widget->distanceEdits()[0], "7" );
+  BOOST_REQUIRE( widget->candidate() );
+  BOOST_CHECK_CLOSE( widget->candidate()->detectorDiameter(), 7.0*PhysicalUnits::cm, 1.0E-4 );
+}//BOOST_AUTO_TEST_CASE( ImportFormShowsUnit )
 
 
 // A DETECTOR.txt dropped on the app is recognized, also if it starts with many comments

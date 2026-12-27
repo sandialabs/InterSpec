@@ -152,6 +152,22 @@ namespace PhysicalUnits
   extern const char * const sm_decimalRegex;
   extern const char * const sm_positiveDecimalRegex;
 
+  /** A regular expression, for both C++ and JavaScript, that finds a number whose commas separate thousands (group 2), and
+   the character before it (group 1); see #removeThousandsCommas. */
+  extern const char * const sm_thousandsCommaRegex;
+
+  /** Removes the commas of numbers where they can only separate thousands: after one to three digits, that do not start with a
+   zero, with exactly three digits after each of them.  For example "1,500 cm" gives "1500 cm", and "12,500.5" gives "12500.5".
+
+   Any other comma is left as it is (e.g., those of "2,5", "1,50", "0,500", "1,5000", "1,500,5", "1.500,5", and "1, 500"), so the
+   text can then not be read as a number.  So are those of a number that is directly after a letter, as in "PT1,500S", where it is
+   a decimal one.
+
+   Use this for text from files, or the assistant.  Somebody may mean 1.5 by a "1,500" typed into the app, so for that see
+   #PhysicalUnitsLocalized::removeTypedThousandsCommas; it is what all of the stringTo____() functions here use.
+   */
+  std::string removeThousandsCommas( const std::string &str );
+
   //printToBest____Units(...): makes an attempt to turn the input into a user
   //  readable string.  The optional definitions of units are convenience
   //  variables for when you're working in units that are not from this
@@ -213,7 +229,7 @@ namespace PhysicalUnits
   
   //stringToTimeDuration(...): Takes a user string, and attempts to interpret
   //  if as a time duration. Takes for example '5.2 y', '52.3 s', '00:01:2.1',
-  //  '3.2d 15h', etc.
+  //  '3.2d 15h', '2 weeks', etc.
   // Also supports the extended format of ISO 8601, i.e., PnYnMnDTnHnMnS,
   //   Examples are: P1Y2M3DT10H30M, -P1347M, PT1M
   //

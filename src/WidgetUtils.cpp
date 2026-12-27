@@ -35,12 +35,14 @@
 #include <Wt/WPanel.h>
 #include <Wt/WServer.h>
 #include <Wt/WWidget.h>
+#include <Wt/WValidator.h>
 #include <Wt/WDateEdit.h>
 #include <Wt/WLineEdit.h>
 #include <Wt/WFormWidget.h>
 #include <Wt/WPushButton.h>
 #include <Wt/WApplication.h>
 #include <Wt/WDateValidator.h>
+#include <Wt/WDoubleValidator.h>
 #include <Wt/WContainerWidget.h>
 
 #include "SpecUtils/StringAlgo.h"
@@ -49,6 +51,8 @@
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/WidgetUtils.h"
+#include "InterSpec/PhysicalUnits.h"
+#include "InterSpec/PhysicalUnitsLocalized.h"
 
 
 namespace WidgetUtils
@@ -240,18 +244,86 @@ void revealAndFocus( Wt::WFormWidget *w )
 }//void revealAndFocus( Wt::WFormWidget *w )
 
 
+std::string distanceWithUnit( const std::string &text )
+{
+  const std::string txt = PhysicalUnitsLocalized::removeTypedThousandsCommas( SpecUtils::trim_copy( text ) );
+  double number = 0.0;
+  return XmlUtils::parse_number( txt, number ) ? (txt + " cm") : text;
+}//std::string distanceWithUnit( const std::string &text )
+
+
 void addMissingDistanceUnit( Wt::WLineEdit *edit )
 {
   const auto add_unit = [edit](){
-    const std::string txt = SpecUtils::trim_copy( edit->text().toUTF8() );
-    double number = 0.0;
-    if( XmlUtils::parse_number( txt, number ) )
-      edit->setText( Wt::WString::fromUTF8( txt + " cm" ) );
+    const std::string txt = edit->text().toUTF8(), with_unit = distanceWithUnit( txt );
+    if( with_unit != txt )
+      edit->setText( Wt::WString::fromUTF8( with_unit ) );
   };
 
   edit->changed().connect( edit, add_unit );
   edit->enterPressed().connect( edit, add_unit );
 }//void addMissingDistanceUnit( Wt::WLineEdit *edit )
+
+
+namespace
+{
+  /** The attribute of the <html> element that tells the browser if typed commas may separate thousands, as this changes with the language. */
+  const char * const sm_thousands_commas_attribute = "data-commas-separate-thousands";
+
+  /** Checks text without the commas that separate thousands; for the browser the "wtEncodeValue" function removes them. */
+  class ThousandsCommaValidator : public Wt::WValidator
+  {
+  public:
+    explicit ThousandsCommaValidator( const std::shared_ptr<Wt::WValidator> &validator )
+    : Wt::WValidator( validator->isMandatory() ),
+      m_validator( validator )
+    {
+    }
+
+    virtual Result validate( const Wt::WString &input ) const override
+    {
+      return m_validator->validate( Wt::WString::fromUTF8( PhysicalUnitsLocalized::removeTypedThousandsCommas( input.toUTF8() ) ) );
+    }
+
+    virtual std::string javaScriptValidate() const override
+    {
+      return m_validator->javaScriptValidate();
+    }
+
+  private:
+    const std::shared_ptr<Wt::WValidator> m_validator;
+  };//class ThousandsCommaValidator
+}//namespace
+
+
+void acceptThousandsCommas( Wt::WLineEdit *edit )
+{
+  wApp->setHtmlAttribute( sm_thousands_commas_attribute, PhysicalUnitsLocalized::typedCommaMayBeThousands() ? "true" : "false" );
+
+  // Wt calls this function, if there is one, to get the text both to validate it, and to send it to the server
+  edit->setJavaScriptMember( "wtEncodeValue",
+    "function(e){"
+      "if(document.documentElement.getAttribute('" + std::string(sm_thousands_commas_attribute) + "')!=='true')"
+        "return e.value;"
+      "return e.value.replace(/" + std::string(PhysicalUnits::sm_thousandsCommaRegex) + "/g,"
+        "function(m,before,number){return before+number.replace(/,/g,'');});"
+    "}" );
+
+  // A WDoubleValidator stays, as it may be looked for to change its range, and what the browser sends does not have the commas
+  const std::shared_ptr<Wt::WValidator> validator = edit->validator();
+  if( validator && !std::dynamic_pointer_cast<Wt::WDoubleValidator>(validator) )
+    edit->setValidator( std::make_shared<ThousandsCommaValidator>( validator ) );
+}//void acceptThousandsCommas( Wt::WLineEdit *edit )
+
+
+void updateThousandsCommas()
+{
+  // Wt sends this before the change of the attribute, so the commas are still removed by the previous rule
+  wApp->doJavaScript( "document.querySelectorAll('input').forEach(function(e){"
+                        "if(e.wtEncodeValue&&/\\d,\\d/.test(e.value))e.value=e.wtEncodeValue(e);"
+                      "});" );
+  wApp->setHtmlAttribute( sm_thousands_commas_attribute, PhysicalUnitsLocalized::typedCommaMayBeThousands() ? "true" : "false" );
+}//void updateThousandsCommas()
 
 
 void compensateRowHandleLeak( Wt::WContainerWidget *layoutOwner )

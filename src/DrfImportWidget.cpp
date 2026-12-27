@@ -55,7 +55,6 @@
 #include "InterSpec/AppUtils.h"
 #include "InterSpec/DrfChart.h"
 #include "InterSpec/DrfSelect.h"
-#include "InterSpec/XmlUtils.hpp"
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/HelpSystem.h"
@@ -139,17 +138,13 @@ namespace
   // A distance from a line edit (PhysicalUnits), with a plain number in cm; `fallback` if empty, or NaN if not a distance.
   double edit_distance( const WLineEdit *edit, const double fallback )
   {
-    string txt = SpecUtils::trim_copy( edit->text().toUTF8() );
+    const string txt = SpecUtils::trim_copy( edit->text().toUTF8() );
     if( txt.empty() )
       return fallback;
 
-    double number = 0.0;
-    if( XmlUtils::parse_number( txt, number ) )
-      txt += " cm";
-
     try
     {
-      return PhysicalUnits::stringToDistance( txt );
+      return PhysicalUnits::stringToDistance( WidgetUtils::distanceWithUnit( txt ) );
     }catch( std::exception & )
     {
     }
@@ -167,6 +162,8 @@ namespace
     WLineEdit *edit = row->addNew<WLineEdit>();
     lbl->setBuddy( edit );
     edit->setValidator( validator );
+    WidgetUtils::acceptThousandsCommas( edit );
+    WidgetUtils::addMissingDistanceUnit( edit );
     edit->setAttributeValue( "autocorrect", "off" );
     edit->setAttributeValue( "spellcheck", "false" );
     edit->setPlaceholderText( "cm" );

@@ -245,7 +245,7 @@ double toNumber( const json &val, const string &what )
 
   if( val.is_string() )
   {
-    const string str = SpecUtils::trim_copy( val.get<string>() );
+    const string str = PhysicalUnits::removeThousandsCommas( SpecUtils::trim_copy( val.get<string>() ) );
     double number = 0.0;
     stringstream strm( str );
     if( (strm >> number) && (strm.eof() || (strm.peek() == stringstream::traits_type::eof())) )
@@ -461,7 +461,7 @@ nlohmann::json executePeakBasedRelativeEfficiency(
       {
         try
         {
-          age = PhysicalUnits::stringToTimeDurationPossibleHalfLife( age_val.get<string>(), nuc->halfLife );
+          age = PhysicalUnits::stringToTimeDurationPossibleHalfLife( PhysicalUnits::removeThousandsCommas( age_val.get<string>() ), nuc->halfLife );
         }
         catch( exception &e )
         {
@@ -920,7 +920,7 @@ nlohmann::json executePeakBasedRelativeEfficiency(
           const string thickness_str = shield["thickness"].get<string>();
           try
           {
-            const double thickness = PhysicalUnits::stringToDistance( thickness_str );
+            const double thickness = PhysicalUnits::stringToDistance( PhysicalUnits::removeThousandsCommas( thickness_str ) );
             // areal_density = thickness * density
             shield_input->areal_density = thickness * mat->density;
           }

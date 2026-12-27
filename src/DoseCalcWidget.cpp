@@ -60,6 +60,7 @@
 #include "InterSpec/HelpSystem.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/PhysicalUnits.h"
+#include "InterSpec/WidgetUtils.h"
 #include "InterSpec/WarningWidget.h"
 #include "InterSpec/DoseCalcWidget.h"
 #include "InterSpec/GadrasShieldScatter.h"
@@ -473,6 +474,7 @@ void DoseCalcWidget::init()
         auto doseValidator = std::make_shared<WDoubleValidator>();
         doseValidator->setBottom( 0.0 );
         m_doseEnter->setValidator( doseValidator );
+        WidgetUtils::acceptThousandsCommas( m_doseEnter );
         m_doseEnter->changed().connect( this, &DoseCalcWidget::updateResult );
 //        m_doseEnter->blurred().connect( this, &DoseCalcWidget::updateResult );
 //        m_doseEnter->enterPressed().connect( this, &DoseCalcWidget::updateResult );
@@ -523,6 +525,7 @@ void DoseCalcWidget::init()
         actValidator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
 //        auto actValidator = std::make_shared<WDoubleValidator>();
         m_activityEnter->setValidator( actValidator );
+        WidgetUtils::acceptThousandsCommas( m_activityEnter );
 //        actValidator->setBottom( 0.0 );
         m_activityEnter->setText( "100" );
         m_activityEnter->blurred().connect( this, [this](){ updateResult(); } );
@@ -597,6 +600,8 @@ void DoseCalcWidget::init()
         auto distValidator = std::make_shared<WRegExpValidator>( PhysicalUnits::sm_distanceUnitOptionalRegex );
         distValidator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
         m_distanceEnter->setValidator( distValidator );
+        WidgetUtils::acceptThousandsCommas( m_distanceEnter );
+        WidgetUtils::addMissingDistanceUnit( m_distanceEnter );
         HelpSystem::attachToolTipOn( m_distanceEnter, WString::tr("dcw-tt-distance"), showToolTips );
 
         m_distanceEnter->changed().connect( this, [this](){ updateResult(); } );
@@ -824,7 +829,7 @@ void DoseCalcWidget::handleAppUrl( std::string path, std::string query_str )
     m_gammaSource->setNuclideAgeTxt( age_iter->second );
   
   if( act_iter != end(parts) )
-    m_activityEnter->setText( WString::fromUTF8(act_iter->second) );
+    m_activityEnter->setText( WString::fromUTF8( PhysicalUnitsLocalized::removeTypedThousandsCommas(act_iter->second) ) );
   else
     m_activityEnter->setText( "" );
   
@@ -835,7 +840,7 @@ void DoseCalcWidget::handleAppUrl( std::string path, std::string query_str )
   
   const auto dist_iter = parts.find("DIST");
   if( dist_iter != end(parts) )
-    m_distanceEnter->setText( WString::fromUTF8(dist_iter->second) );
+    m_distanceEnter->setText( WString::fromUTF8( PhysicalUnitsLocalized::removeTypedThousandsCommas(dist_iter->second) ) );
   else
     m_distanceEnter->setText( "" );
   
@@ -851,7 +856,7 @@ void DoseCalcWidget::handleAppUrl( std::string path, std::string query_str )
 }//void handleAppUrl( std::string uri )
 
 
-std::string DoseCalcWidget::encodeStateToUrl() const
+std::string DoseCalcWidget::encodeStateToUrl( const bool ageAsTyped ) const
 {
   // "interspec://dose/act?nuc=u238&dose=1.1ur/h&dist=100cm&..."
   
@@ -886,7 +891,10 @@ std::string DoseCalcWidget::encodeStateToUrl() const
     answer += "&NUC=" + nuc->symbol;
   
   if( nuc && !PeakDef::ageSetNotAllowed(nuc) )
-    answer += "&AGE=" + m_gammaSource->nuclideAgeStr().toUTF8();
+  {
+    const string age = m_gammaSource->nuclideAgeStr().toUTF8();
+    answer += "&AGE=" + (ageAsTyped ? age : PhysicalUnitsLocalized::toEnglishTimeDuration( age, nuc->halfLife ));
+  }
   
   addTxtField( "ACT", m_activityEnter );
   answer += "&ACTINUNIT=" + m_activityEnterUnits->currentText().toUTF8();
@@ -1287,6 +1295,9 @@ void DoseCalcWidget::updateResultForGammaSource()
   {
     if( m_enterShieldingSelect->isGenericMaterial() )
     {
+      if( (quantity != Shielding) && m_enterShieldingSelect->isIncompleteGeneric() )
+        throw runtime_error( "The atomic number, or areal density, is blank" );
+      
       string anstr;
       if( !m_enterShieldingSelect->atomicNumberEdit()->text().empty()
          && !m_enterShieldingSelect->arealDensityEdit()->text().empty() )
@@ -1337,7 +1348,7 @@ void DoseCalcWidget::updateResultForGammaSource()
     {
       string diststr = m_distanceEnter->text().toUTF8();
       SpecUtils::trim( diststr );
-      if( diststr.find_first_not_of( " \t0123456789.eE+-\n" ) == string::npos )
+      if( !diststr.empty() && (diststr.find_first_not_of( " \t0123456789.eE+-\n" ) == string::npos) )
       {
         diststr += " cm";
         m_distanceEnter->setText( diststr );
@@ -1571,7 +1582,7 @@ void DoseCalcWidget::updateResultForGammaSource()
   
   try
   {
-    string uri = encodeStateToUrl();
+    string uri = encodeStateToUrl( true );
     const bool sameAsPrev = (uri == m_stateUri);
     UndoRedoManager *undoRedo = UndoRedoManager::instance();
     if( undoRedo && undoRedo->canAddUndoRedoNow() && !sameAsPrev )

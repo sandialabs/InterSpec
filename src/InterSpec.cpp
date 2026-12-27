@@ -2146,6 +2146,8 @@ void InterSpec::changeLocale( std::string languageCode )
     passMessage( WString::tr("warn-language-restart"), WarningWidget::WarningMsgHigh );
   }
   
+  WidgetUtils::updateThousandsCommas();
+  
   // The legend tooltips are made here, in the session's language
   updateLegendInfo( SpecUtils::SpectrumType::Foreground );
   updateLegendInfo( SpecUtils::SpectrumType::SecondForeground );
@@ -12488,7 +12490,7 @@ void InterSpec::deleteDoseCalcTool()
   if( m_doseCalcWindow )
   {
     DoseCalcWidget *tool = m_doseCalcWindow->tool();
-    string uri = tool ? tool->encodeStateToUrl() : string();
+    string uri = tool ? tool->encodeStateToUrl( true ) : string();
     auto undo = [this,uri](){
       // TODO: the GUI layout can be a bit messed up when undoing the close - not totally sure why.
       DoseCalcWindow *dosewin = showDoseTool();
@@ -15226,7 +15228,8 @@ void InterSpec::searchForHintPeaks( const std::shared_ptr<SpecMeas> &data,
   // Grab the detector.  If this is the background measurement and it doesnt have a detector, try to
   //  grab it from the foreground.
   shared_ptr<DetectorPeakResponse> drf = data->detector();
-  if( !drf && (data != m_dataMeasurement) && (data == m_backgroundMeasurement) && m_dataMeasurement )
+  if( !drf && (data != m_dataMeasurement) && (data == m_backgroundMeasurement) && m_dataMeasurement
+     && !PeakSearchGuiUtils::is_from_other_detector_kind( this, SpecUtils::SpectrumType::Background ) )
     drf = m_dataMeasurement->detector();
 
   // If we dont yet have a confident detector-resolution type, let the peaks the search finds refine
@@ -15831,7 +15834,18 @@ void InterSpec::excludePeaksFromRange( double x0, double x1, const SpecUtils::Sp
   // The ROIs are changed below, but the original peaks, that undo brings back, still have their continuums
   unique_copy_continuum( peaks_in_range );
   
-  const bool isHPGe = PeakFitUtils::is_likely_high_res( this );
+  // Use the foreground's DRF/prefs, unless the spectrum being erased from is from another kind of detector
+  const shared_ptr<const SpecMeas> fgMeas = measurment( SpecUtils::SpectrumType::Foreground );
+  const shared_ptr<const SpecMeas> eraseMeas = forForeground ? fgMeas : measurment( type );
+  const bool otherKind = PeakSearchGuiUtils::is_from_other_detector_kind( this, type );
+  shared_ptr<const PeakFitDetPrefs> erasePrefs;
+  if( otherKind )
+    erasePrefs = PeakSearchGuiUtils::displayed_peak_fit_prefs( this, type );
+  else if( fgMeas )
+    erasePrefs = fgMeas->peakFitDetPrefs();
+
+  const bool isHPGe = otherKind ? (PeakFitUtils::effective_det_type( erasePrefs, data, eraseMeas ) == PeakFitUtils::CoarseResolutionType::High)
+                                : PeakFitUtils::is_likely_high_res( this );
   
   vector<PeakDef> peaks_to_keep;
   double minEffectedPeak = DBL_MAX, maxEffectedPeak = -DBL_MAX;
@@ -15883,17 +15897,14 @@ void InterSpec::excludePeaksFromRange( double x0, double x1, const SpecUtils::Sp
   }//for( PeakDef peak : peaks_in_range )
   
   
-  // Prefer the foreground's DRF/prefs, falling back to those of the spectrum being erased from
-  const shared_ptr<const SpecMeas> fgMeas = measurment( SpecUtils::SpectrumType::Foreground );
-  const shared_ptr<const SpecMeas> eraseMeas = forForeground ? fgMeas : measurment( type );
-  std::shared_ptr<const DetectorPeakResponse> detector = fgMeas ? fgMeas->detector() : nullptr;
+  // Fall back to the DRF/prefs of the spectrum being erased from, if the foreground has none
+  std::shared_ptr<const DetectorPeakResponse> detector = (fgMeas && !otherKind) ? fgMeas->detector() : nullptr;
   if( !detector && eraseMeas )
     detector = eraseMeas->detector();
   map<std::shared_ptr<const PeakContinuum>,PeakShrdVec > peaksinroi;
   for( PeakDef peak : peaks_to_keep )
     peaksinroi[peak.continuum()].push_back( std::make_shared<PeakDef>(peak) );
   
-  shared_ptr<const PeakFitDetPrefs> erasePrefs = fgMeas ? fgMeas->peakFitDetPrefs() : nullptr;
   if( !erasePrefs && eraseMeas )
     erasePrefs = eraseMeas->peakFitDetPrefs();
   if( !erasePrefs && detector )

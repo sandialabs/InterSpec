@@ -388,7 +388,7 @@ namespace
     double value = -1.0;
     try
     {
-      value = PhysicalUnits::stringToDistance( text );
+      value = PhysicalUnits::stringToDistance( PhysicalUnits::removeThousandsCommas( text ) );
     }catch( std::exception & )
     {
       throw runtime_error( "The " + what + " '" + text + "' is not a distance: give a number with"
@@ -648,7 +648,7 @@ namespace
     {
       try
       {
-        spec.activity = PhysicalUnits::stringToActivity( activity );
+        spec.activity = PhysicalUnits::stringToActivity( PhysicalUnits::removeThousandsCommas( activity ) );
       }catch( std::exception & )
       {
         throw runtime_error( "The " + who + " activity '" + activity + "' is not an activity: give a"
@@ -675,7 +675,7 @@ namespace
       {
         try
         {
-          spec.activityUncert = PhysicalUnits::stringToActivity( uncert );
+          spec.activityUncert = PhysicalUnits::stringToActivity( PhysicalUnits::removeThousandsCommas( uncert ) );
         }catch( std::exception & )
         {
           throw runtime_error( "The " + who + " activity_uncertainty '" + uncert + "' must be a percentage"
@@ -739,7 +739,7 @@ namespace
       {
         try
         {
-          spec.ageAtReference = PhysicalUnits::stringToTimeDurationPossibleHalfLife( age,
+          spec.ageAtReference = PhysicalUnits::stringToTimeDurationPossibleHalfLife( PhysicalUnits::removeThousandsCommas( age ),
                                                          spec.nuclide ? spec.nuclide->halfLife : -1.0 );
         }catch( std::exception & )
         {

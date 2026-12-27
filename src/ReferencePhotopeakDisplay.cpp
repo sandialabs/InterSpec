@@ -73,6 +73,7 @@
 #include "InterSpec/CeeLoUtils.h"
 #include "InterSpec/MaterialDB.h"
 #include "InterSpec/HelpSystem.h"
+#include "InterSpec/WidgetUtils.h"
 #include "InterSpec/ColorTheme.h"
 #include "InterSpec/ColorSelect.h"
 #include "InterSpec/InterSpecApp.h"
@@ -1087,6 +1088,7 @@ ReferencePhotopeakDisplay::ReferencePhotopeakDisplay(
     auto ageValidator = std::make_shared<WRegExpValidator>( PhysicalUnitsLocalized::timeDurationHalfLiveOptionalRegex() );
     ageValidator->setFlags(Wt::RegExpFlag::MatchCaseInsensitive);
     m_ageEdit->setValidator( ageValidator );
+    WidgetUtils::acceptThousandsCommas( m_ageEdit );
 
     m_ageEdit->setAutoComplete( false );
   #if( BUILD_AS_OSX_APP || IOS )
@@ -1263,11 +1265,12 @@ ReferencePhotopeakDisplay::ReferencePhotopeakDisplay(
 #if( BUILD_AS_OSX_APP || IOS )
     m_cascadeDistance->setAttributeValue( "autocorrect", "off" );
 #endif
-    //Require the units, so anything the validator accepts also parses.
     std::shared_ptr<WRegExpValidator> cascadeDistValidator
-        = std::make_shared<WRegExpValidator>( PhysicalUnits::sm_distanceRegex );
+        = std::make_shared<WRegExpValidator>( PhysicalUnits::sm_distanceUnitOptionalRegex );
     cascadeDistValidator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
     m_cascadeDistance->setValidator( cascadeDistValidator );
+    WidgetUtils::acceptThousandsCommas( m_cascadeDistance );
+    WidgetUtils::addMissingDistanceUnit( m_cascadeDistance );
     HelpSystem::attachToolTipOn( m_cascadeDistance, WString::tr("rpd-tt-cascade-dist"), showToolTips );
 
     // Warning shown when a default/example detector efficiency is being used.

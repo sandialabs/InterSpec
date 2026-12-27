@@ -102,7 +102,33 @@ SpectrumChart *createFixedSpectrumDisplay( std::shared_ptr<const SpecUtils::Meas
                             const int width, const int height,
                             std::shared_ptr<const ColorTheme> theme );
   
+/** If the files say that a displayed background or secondary is from another detector than the foreground, so the type of
+ detector of the foreground is not that of this spectrum.  This compares the same as InterSpec::determinePeakFitDetPrefs does for a
+ new foreground, but a file that does not say what it is from is taken to be from the detector of the foreground.
+ */
+bool is_from_other_detector( InterSpec *interspec, const SpecUtils::SpectrumType type );
+
+
+/** If a displayed background or secondary #is_from_other_detector, and that detector is of another kind than the one of the foreground
+ (e.g., NaI and HPGe), so the peak-fit preferences and detector response of the foreground are not for this spectrum.
+
+ If the kind of either is not known, they are taken to be the same.
+ */
+bool is_from_other_detector_kind( InterSpec *interspec, const SpecUtils::SpectrumType type );
+
+
+/** The peak-fit preferences of a displayed spectrum.
+
+ Only the foreground is given some when it is loaded, so if the background or secondary has none of its own, those of the foreground are
+ used; or if it #is_from_other_detector_kind, those of its detector response, or the defaults for its detector.
+ */
+std::shared_ptr<const PeakFitDetPrefs> displayed_peak_fit_prefs( InterSpec *interspec, const SpecUtils::SpectrumType type );
+
+
 /** Function that is called when the user double-left-clicks on the spectrum.
+
+ @param det The detector response of the foreground; if the peak is for a spectrum from another kind of detector, that of this spectrum
+        is used instead.
  */
 void fit_peak_from_double_click( InterSpec *interspec,
                                 const double energy_clicked,

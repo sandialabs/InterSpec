@@ -69,6 +69,7 @@
 #include "InterSpec/AuxWindow.h"
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/HelpSystem.h"
+#include "InterSpec/WidgetUtils.h"
 #include "InterSpec/MaterialDB.h"
 #include "InterSpec/RelActCalc.h"
 #include "InterSpec/RelEffChart.h"
@@ -357,6 +358,7 @@ public:
         auto validator = std::make_shared<WRegExpValidator>( PhysicalUnitsLocalized::timeDurationHalfLiveOptionalRegex() );
         validator->setFlags(Wt::RegExpFlag::MatchCaseInsensitive);
         m_age_edit_tmp->setValidator(validator);
+        WidgetUtils::acceptThousandsCommas( m_age_edit_tmp );
         label->setBuddy( m_age_edit_tmp );
         m_age_edit_tmp->addStyleClass( "AgeEdit" );
         

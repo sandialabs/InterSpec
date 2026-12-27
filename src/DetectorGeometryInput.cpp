@@ -214,6 +214,7 @@ void DetectorGeometryInput::init()
     edit->setAutoComplete( false );
     edit->setAttributeValue( "spellcheck", "off" );
     edit->setValidator( distance_validator() );
+    WidgetUtils::acceptThousandsCommas( edit );
     WidgetUtils::addMissingDistanceUnit( edit );
     edit->setTextSize( 8 );
     return edit;
@@ -349,10 +350,12 @@ void DetectorGeometryInput::init()
     m_collimatorThickness = m_collimatorRow->addNew<WLineEdit>();
     m_collimatorThickness->setTextSize( 6 );
     m_collimatorThickness->setValidator( distance_validator() );
+    WidgetUtils::acceptThousandsCommas( m_collimatorThickness );
     m_collimatorRow->addNew<WLabel>( WString::tr("dgi-collimator-extension") );
     m_collimatorExtension = m_collimatorRow->addNew<WLineEdit>();
     m_collimatorExtension->setTextSize( 6 );
     m_collimatorExtension->setValidator( distance_validator() );
+    WidgetUtils::acceptThousandsCommas( m_collimatorExtension );
     WidgetUtils::addMissingDistanceUnit( m_collimatorThickness );
     WidgetUtils::addMissingDistanceUnit( m_collimatorExtension );
     for( WLineEdit *edit : { m_collimatorMaterial, m_collimatorThickness, m_collimatorExtension } )
@@ -581,6 +584,7 @@ void DetectorGeometryInput::addLayerRow( const Wt::WString &material,
   for( WLineEdit *edit : { layer.frontThickness, layer.sideThickness, layer.backThickness } )
   {
     edit->setValidator( distance_validator() );
+    WidgetUtils::acceptThousandsCommas( edit );
     WidgetUtils::addMissingDistanceUnit( edit );
   }
   layer.backThickness->setPlaceholderText( WString::tr("dgi-layer-back-ph") );  //blank = open back

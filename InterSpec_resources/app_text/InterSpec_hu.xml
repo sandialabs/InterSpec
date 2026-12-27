@@ -121,6 +121,7 @@
   <message id="units-labels-minute">perc|percek|p|m|minute|minutes|min</message>
   <message id="units-labels-hours">óra|órák|ó|h|hours|hour|hrs</message>
   <message id="units-labels-days">nap|napok|n|d|days|day</message>
+  <message id="units-labels-weeks">hét|hetek|weeks|week|wks|wk</message>
   <message id="units-labels-year">év|évek|é|y|years|year|yr</message>
   <message id="units-labels-half-lives">hl|felezési idő|felezésiidő|felezési|halflife|halflives|half-life|half-lives|half lives|half life</message>
   <!-- Units to use when writing a time duration out -->

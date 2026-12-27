@@ -34,6 +34,7 @@
 #include <functional>
 
 #include <Wt/WText.h>
+#include <Wt/WLocale.h>
 #include <Wt/WLineEdit.h>
 #include <Wt/WApplication.h>
 #include <Wt/WContainerWidget.h>
@@ -1976,7 +1977,56 @@ namespace
 }//namespace
 
 
-// "128,000" used to be taken as 128 tokens, with the field still showing what was entered.
+// A token count may be entered in thousands or millions, and is then shown as the full number.  A comma may separate thousands, unless the
+//  user may mean a decimal one by it.
+BOOST_AUTO_TEST_CASE( TokenCountsInSettingsWindow )
+{
+  for( const char * const locale : { "en-US", "de-DE", "fr" } )
+  {
+    BOOST_TEST_CONTEXT( "The language is " << locale )
+    {
+      const bool decimal_comma = !SpecUtils::istarts_with( locale, "en" );
+      ResumeFixture fixture;
+      fixture.m_app->setLocale( Wt::WLocale( locale ) );
+      LlmConfigWindow * const window = AuxWindow::make<LlmConfigWindow>( fixture.m_interspec, function<void()>(), function<bool()>() );
+      vector<Wt::WContainerWidget *> headers;
+      find_widgets( window->contents(), "LcwProviderHeader", headers );
+      BOOST_REQUIRE_EQUAL( headers.size(), 1 );
+      headers[0]->clicked().emit( Wt::WMouseEvent() );
+      vector<Wt::WLineEdit *> fields;
+      find_widgets( window->contents(), "LcwNumInput", fields );
+      BOOST_REQUIRE_EQUAL( fields.size(), 3 );
+
+      for( Wt::WLineEdit * const field : { fields[0], fields[1] } )
+      {
+        const auto enter = [field]( const string &text ) -> string {
+          field->setText( text );
+          field->changed().emit();
+          return field->text().toUTF8();
+        };
+
+        for( const pair<const char *,const char *> &count : { make_pair("128k", "128000"), make_pair("200K", "200000"), make_pair("128 k", "128000"),
+                                       make_pair("1M", "1000000"), make_pair("2m", "2000000"), make_pair("1.5M", "1500000"), make_pair(" 64k ", "64000"), make_pair("0.5k", "500") } )
+        {
+          BOOST_CHECK_EQUAL( enter( "7" ), "7" );
+          BOOST_CHECK_MESSAGE( enter( count.first ) == count.second, "'" << count.first << "' gives '" << field->text().toUTF8() << "'" );
+        }
+
+        BOOST_CHECK_EQUAL( enter( "7" ), "7" );
+        BOOST_CHECK_EQUAL( enter( "128,000" ), (decimal_comma ? "7" : "128000") );
+        BOOST_CHECK_EQUAL( enter( "7" ), "7" );
+        BOOST_CHECK_EQUAL( enter( "1,000,000" ), (decimal_comma ? "7" : "1000000") );
+        BOOST_CHECK_EQUAL( enter( "7" ), "7" );
+
+        for( const char * const bad : { "128,5k", "1,5M", "0,500", "1,5000", "1.2345k", "1.5", "128kb", "128 k tokens", "k", "-5k", "3000M", "128kk", "lots" } )
+          BOOST_CHECK_MESSAGE( enter( bad ) == "7", "'" << bad << "' gives '" << field->text().toUTF8() << "'" );
+      }//for( loop over fields )
+    }
+  }//for( loop over locales )
+}//TokenCountsInSettingsWindow
+
+
+// "128,00" used to be taken as 128 tokens, with the field still showing what was entered.
 BOOST_AUTO_TEST_CASE( NumbersInSettingsWindow )
 {
   ResumeFixture fixture;
@@ -1998,9 +2048,9 @@ BOOST_AUTO_TEST_CASE( NumbersInSettingsWindow )
   for( Wt::WLineEdit * const field : { fields[0], fields[1] } )
   {
     const string initial = field->text().toUTF8();
-    BOOST_CHECK_EQUAL( enter( field, "128,000" ), initial );
+    BOOST_CHECK_EQUAL( enter( field, "128,00" ), initial );
     BOOST_CHECK_EQUAL( enter( field, " 32000 " ), "32000" );
-    for( const string bad : { "128,000", "200k", "-5", "lots" } )
+    for( const string bad : { "128,00", "200x", "-5", "lots" } )
       BOOST_CHECK_EQUAL( enter( field, bad ), "32000" );
     BOOST_CHECK_EQUAL( enter( field, "" ), "" );
   }
@@ -2024,7 +2074,7 @@ BOOST_AUTO_TEST_CASE( UnreadableSettingsAreExplained )
   BOOST_REQUIRE( SpecUtils::create_directory( bad_dir ) == 1 );
   {
     string config = sm_llm_config;
-    SpecUtils::ireplace_all( config, "</Model>", "<MaxTokens>32,000</MaxTokens></Model>" );
+    SpecUtils::ireplace_all( config, "</Model>", "<MaxTokens>32,00</MaxTokens></Model>" );
     ofstream out( SpecUtils::append_path( bad_dir, "llm_config.xml" ).c_str(), ios::binary | ios::out );
     out << config;
   }
@@ -2037,7 +2087,7 @@ BOOST_AUTO_TEST_CASE( UnreadableSettingsAreExplained )
     find_widgets( tool.get(), "LlmNotConfiguredMsg", messages );
     BOOST_CHECK_EQUAL( messages.size(), 1 );
     const string text = messages.empty() ? string() : messages[0]->text().toUTF8();
-    BOOST_CHECK_MESSAGE( SpecUtils::contains( text, "&lt;MaxTokens&gt;" ) && SpecUtils::contains( text, "32,000" ), text );
+    BOOST_CHECK_MESSAGE( SpecUtils::contains( text, "&lt;MaxTokens&gt;" ) && SpecUtils::contains( text, "32,00" ), text );
   }
   LlmConfig::setConfigDirectory( good_dir );
   InterSpecServer::set_llm_config( nullptr );
@@ -2049,7 +2099,7 @@ BOOST_AUTO_TEST_CASE( UnreadableDroppedSettingsAreExplained )
 {
   ResumeFixture fixture( false );
   string config = sm_llm_config;
-  SpecUtils::ireplace_all( config, "</Model>", "<MaxTokens>32,000</MaxTokens></Model>" );
+  SpecUtils::ireplace_all( config, "</Model>", "<MaxTokens>32,00</MaxTokens></Model>" );
   const string path = SpecUtils::temp_file_name( "llm_resume_dropped", SpecUtils::temp_dir() );
   {
     ofstream out( path.c_str(), ios::binary | ios::out );
@@ -2068,5 +2118,5 @@ BOOST_AUTO_TEST_CASE( UnreadableDroppedSettingsAreExplained )
         text += message->text().toUTF8();
     }
   }
-  BOOST_CHECK_MESSAGE( SpecUtils::contains( text, "&lt;MaxTokens&gt;" ) && SpecUtils::contains( text, "32,000" ), text );
+  BOOST_CHECK_MESSAGE( SpecUtils::contains( text, "&lt;MaxTokens&gt;" ) && SpecUtils::contains( text, "32,00" ), text );
 }//UnreadableDroppedSettingsAreExplained

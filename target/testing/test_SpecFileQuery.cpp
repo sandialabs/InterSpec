@@ -35,6 +35,7 @@
 #include "InterSpec_config.h"
 
 #include <set>
+#include <regex>
 #include <atomic>
 #include <chrono>
 #include <memory>
@@ -44,6 +45,7 @@
 #include <fstream>
 #include <sstream>
 #include <iostream>
+#include <algorithm>
 #include <functional>
 #include <filesystem>
 
@@ -53,6 +55,7 @@
 #include <Wt/WSpinBox.h>
 #include <Wt/WCheckBox.h>
 #include <Wt/WPushButton.h>
+#include <Wt/WLocale.h>
 #include <Wt/WApplication.h>
 #include <Wt/WAbstractItemModel.h>
 #include <Wt/WContainerWidget.h>
@@ -70,6 +73,7 @@
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/PhysicalUnits.h"
+#include "InterSpec/PhysicalUnitsLocalized.h"
 #include "InterSpec/SpecFileQuery.h"
 #include "InterSpec/UserPreferences.h"
 #include "InterSpec/DirectorySelector.h"
@@ -589,6 +593,95 @@ BOOST_AUTO_TEST_CASE( TimeDurations )
 }//BOOST_AUTO_TEST_CASE( TimeDurations )
 
 
+/** Weeks can be used in the time fields, where the browser and the search both check the text. */
+BOOST_AUTO_TEST_CASE( TimeDurationsInWeeks )
+{
+  for( const auto &[txt, days] : vector<pair<string,double>>{ {"1 week", 7.0}, {"2 weeks 3 days", 17.0}, {"1.5 wk", 10.5}, {"3 wks", 21.0} } )
+  {
+    SpecLogicTest less;
+    BOOST_CHECK_NO_THROW( less = QueryAccess::queryFromJson( query_json( "Sum real time", "less", txt ), {} ) );
+    for( const double factor : { 0.99, 1.01 } )
+    {
+      SpecFileInfoToQuery info;
+      info.is_file = info.is_spectrum_file = true;
+      info.total_livetime = info.total_realtime = static_cast<float>( factor * days * PhysicalUnits::day );
+      bool passes = false;
+      BOOST_CHECK_NO_THROW( passes = less.test( info ) );
+      BOOST_CHECK_MESSAGE( passes == (factor < 1.0), factor*days << " days, less than '" << txt << "'" );
+    }
+  }//for( loop over durations )
+}//BOOST_AUTO_TEST_CASE( TimeDurationsInWeeks )
+
+
+/** The regular expression in SpecFileQueryWidget.js, that the browser checks the time fields with. */
+string javascript_time_expression()
+{
+  const string testfiledir = command_line_arg( "--testfiledir=" );
+  BOOST_REQUIRE_MESSAGE( !testfiledir.empty(), "Need --testfiledir=... after the '--'" );
+  const string path = SpecUtils::append_path( testfiledir, "../../../src/js_inline/SpecFileQueryWidget.js" );
+  ifstream input( path.c_str() );
+  BOOST_REQUIRE_MESSAGE( input.is_open(), "Could not open '" << path << "'" );
+
+  string line, expression;
+  while( expression.empty() && SpecUtils::safe_get_line( input, line ) )
+  {
+    SpecUtils::trim( line );
+    if( SpecUtils::starts_with( line, "format: /" ) )
+      expression = line.substr( 9, line.rfind( '/' ) - 9 );
+  }
+  BOOST_REQUIRE( !expression.empty() );
+  SpecUtils::ireplace_all( expression, "\\\\", "\\" );  //the file is included as a C++ string
+  return expression;
+}//javascript_time_expression()
+
+
+/** The times can also be entered with the units of the user's language, as in the other tools; the English ones stay valid. */
+BOOST_AUTO_TEST_CASE( TimeDurationsInOtherLanguage )
+{
+  ToolSession session;
+  session.m_app->setLocale( Wt::WLocale( "fr" ) );
+  for( const auto &[txt, days] : vector<pair<string,double>>{ {"2 days", 2.0}, {"36 h", 1.5}, {"12:00:00", 0.5}, {"2 jours", 2.0}, {"2 semaines", 14.0} } )
+  {
+    SpecLogicTest less;
+    BOOST_CHECK_NO_THROW( less = QueryAccess::queryFromJson( query_json( "Sum real time", "less", txt ), {} ) );
+    for( const double factor : { 0.99, 1.01 } )
+    {
+      SpecFileInfoToQuery info;
+      info.is_file = info.is_spectrum_file = true;
+      info.total_livetime = info.total_realtime = static_cast<float>( factor * days * PhysicalUnits::day );
+      bool passes = false;
+      BOOST_CHECK_NO_THROW( passes = less.test( info ) );
+      BOOST_CHECK_MESSAGE( passes == (factor < 1.0), factor*days << " days, less than '" << txt << "'" );
+    }
+  }//for( loop over durations )
+  BOOST_CHECK_THROW( QueryAccess::queryFromJson( query_json( "Sum real time", "less", "2 foos" ), {} ), std::runtime_error );
+
+  // SpecFileQueryWidget.js puts these units before the English ones
+  string expression = javascript_time_expression();
+  const size_t pos = expression.find( "(year|" );
+  BOOST_REQUIRE( pos != string::npos );
+  expression.insert( pos + 1, PhysicalUnitsLocalized::timeUnitsRegex() + "|" );
+  const std::regex duration( expression, std::regex::icase );
+  for( const string txt : { "2 jours", "2 semaines", "3 h 10 min", "2 days", "1 an" } )
+    BOOST_CHECK_MESSAGE( std::regex_search( txt, duration ), "'" << txt << "' is refused" );
+  for( const string txt : { "2 foos", "2", "jours" } )
+    BOOST_CHECK_MESSAGE( !std::regex_search( txt, duration ), "'" << txt << "' is accepted" );
+}//BOOST_AUTO_TEST_CASE( TimeDurationsInOtherLanguage )
+
+
+/** What the browser refuses does not get to the search. */
+BOOST_AUTO_TEST_CASE( JavaScriptTimeDurations )
+{
+  const std::regex duration( javascript_time_expression() );
+
+  for( const string txt : { "300s", "10 min", "1h 5 min 8 sec", "3h 47m", "12:43:12.32", "1.5 hours", "2 days", "36 hr", "30 mins",
+                            "1 week", "2 weeks", "1.5 wk", "3 wks", "2 weeks 3 days" } )
+    BOOST_CHECK_MESSAGE( std::regex_search( txt, duration ), "'" << txt << "' is refused" );
+  for( const string txt : { "", "300", "garbage", "week" } )
+    BOOST_CHECK_MESSAGE( !std::regex_search( txt, duration ), "'" << txt << "' is accepted" );
+}//BOOST_AUTO_TEST_CASE( JavaScriptTimeDurations )
+
+
 /** Event XML filters with special characters must give valid JavaScript, and be recognized in the query. */
 BOOST_AUTO_TEST_CASE( EventXmlFilterCharacters )
 {
@@ -879,7 +972,7 @@ BOOST_AUTO_TEST_CASE( ToolResults )
     BOOST_CHECK_EQUAL( names, "a.n42;c.n42;b.n42;" + special_name + ";" );
 
     // "c.n42": 4096 channels with 3 counts, in 296 s
-    BOOST_CHECK_CLOSE( stod( cell( 1, FileDataField::GammaCountRate, Wt::ItemDataRole::Display ) ), 3.0*4096/296.0, 0.001 );
+    BOOST_CHECK_EQUAL( cell( 1, FileDataField::GammaCountRate, Wt::ItemDataRole::Display ), "41.51" );
 
 #ifndef _WIN32  //there the file would take all of its size on disk
     const string large_dir = SpecUtils::append_path( dir, "large" );
@@ -912,6 +1005,85 @@ BOOST_AUTO_TEST_CASE( ToolResults )
   std::error_code ec;
   filesystem::remove_all( dir, ec );
 }//BOOST_AUTO_TEST_CASE( ToolResults )
+
+
+/** Count rates have at most six significant digits, and two decimals, but one that is not zero is not shown as zero. */
+BOOST_AUTO_TEST_CASE( CountRateDigits )
+{
+  const string datadir = command_line_arg( "--datadir=" );
+  set_data_dir();
+
+  // The live times that give these rates, and how the rates are to be given
+  const vector<pair<double,string>> rates{ {1234.5, "1234.5"}, {12.346, "12.35"}, {12.341, "12.34"}, {12.344, "12.34"}, {123456.7, "123457"}, {1000.0, "1000"}, {200.0, "200"},
+    {99.996, "100"}, {0.5, "0.5"}, {0.126, "0.13"}, {0.0341, "0.034"}, {0.001234, "0.0012"} };
+
+  const string dir = SpecUtils::temp_file_name( "file_query_rates", SpecUtils::temp_dir() );
+  filesystem::create_directories( dir );
+  for( size_t i = 0; i < rates.size(); ++i )
+    write_n42( SpecUtils::append_path( dir, string(1, static_cast<char>('a' + i)) + ".n42" ), { 4096 }, static_cast<float>( 3.0*4096/rates[i].first ) );
+
+  {//begin session
+    Wt::Test::WTestEnvironment env( "", "", Wt::EntryPointType::Application );
+    env.setAppRoot( SpecUtils::lexically_normalize_path( SpecUtils::append_path( datadir, ".." ) ) );
+    InterSpecApp * const app = new InterSpecApp( env );  //owned by `env`
+    auto update_lock = make_unique<Wt::WApplication::UpdateLock>( app );
+    BOOST_REQUIRE( app->viewer() );
+
+    SpecFileQueryWidget * const tool = app->root()->addNew<SpecFileQueryWidget>( app->viewer() );
+    const auto search = [&]( const string &json ) -> shared_ptr<Wt::WAbstractItemModel> {
+      QueryAccess::search( *tool, json );
+      for( size_t i = 0; (i < 1200) && QueryAccess::searching( *tool ); ++i )
+      {
+        update_lock.reset();
+        env.endRequest();
+        std::this_thread::sleep_for( std::chrono::milliseconds(50) );
+        env.startRequest();
+        update_lock = make_unique<Wt::WApplication::UpdateLock>( app );
+      }
+      BOOST_REQUIRE( !QueryAccess::searching( *tool ) );
+      return QueryAccess::results( *tool );
+    };//search
+
+    QueryAccess::base_path( *tool )->setPath( dir );
+    shared_ptr<Wt::WAbstractItemModel> results = search( query_json( "Spectrum live time", "greater", "0.001s" ) );
+    BOOST_REQUIRE_EQUAL( results->rowCount(), static_cast<int>(rates.size()) );
+    const auto cell = [&results]( const int row, const FileDataField field ) -> string {
+      return Wt::asString( results->data( results->index( row, field ), Wt::ItemDataRole::Display ) ).toUTF8();
+    };
+
+    // Also after sorting, which is by the rate, and not by the digits that are shown ("12.341" and "12.344" are both "12.34")
+    vector<size_t> order( rates.size() );
+    for( size_t i = 0; i < order.size(); ++i )
+      order[i] = i;
+    std::sort( begin(order), end(order), [&rates]( const size_t a, const size_t b ){ return rates[a].first < rates[b].first; } );
+    results->sort( FileDataField::Filename, Wt::SortOrder::Descending );
+    results->sort( FileDataField::GammaCountRate, Wt::SortOrder::Ascending );
+    for( size_t row = 0; row < order.size(); ++row )
+    {
+      const string name( 1, static_cast<char>('a' + order[row]) );
+      BOOST_CHECK_EQUAL( cell( static_cast<int>(row), FileDataField::Filename ), name + ".n42" );
+    }
+    for( int row = 0; row < results->rowCount(); ++row )
+    {
+      const size_t index = static_cast<size_t>( cell( row, FileDataField::Filename ).at( 0 ) - 'a' );
+      BOOST_REQUIRE_LT( index, rates.size() );
+      BOOST_CHECK_MESSAGE( cell( row, FileDataField::GammaCountRate ) == rates[index].second, rates[index].first << " counts per second are given as '"
+                           << cell( row, FileDataField::GammaCountRate ) << "', not '" << rates[index].second << "'" );
+    }
+
+    // The search uses all the digits
+    nlohmann::json rate_query = nlohmann::json::parse( query_json( "Gamma CPS", "greater", "" ) );
+    rate_query["rules"][0]["value"] = 12.3425;  //the JavaScript gives a number
+    results = search( rate_query.dump() );
+    const auto is_larger = []( const pair<double,string> &rate ){ return rate.first > 12.3425; };
+    BOOST_CHECK_EQUAL( results->rowCount(), static_cast<int>( std::count_if( begin(rates), end(rates), is_larger ) ) );
+
+    update_lock.reset();
+  }//end session
+
+  std::error_code ec;
+  filesystem::remove_all( dir, ec );
+}//BOOST_AUTO_TEST_CASE( CountRateDigits )
 
 
 /** The query builder puts the placeholders between double quotes in its HTML, so they can not have any. */

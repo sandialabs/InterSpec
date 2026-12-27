@@ -91,6 +91,7 @@ struct XsAccess : public GammaXsGui
   static Wt::WLineEdit *energy( GammaXsGui &gui ){ return gui.*(&XsAccess::m_energyEdit); }
   static Wt::WLineEdit *material( GammaXsGui &gui ){ return gui.*(&XsAccess::m_materialEdit); }
   static Wt::WLineEdit *density( GammaXsGui &gui ){ return gui.*(&XsAccess::m_density); }
+  static Wt::WLineEdit *thickness( GammaXsGui &gui ){ return gui.*(&XsAccess::m_thickness); }
   static Wt::WLineEdit *distance( GammaXsGui &gui ){ return gui.*(&XsAccess::m_detectorDistance); }
   static string efficiency( GammaXsGui &gui ){ return (gui.*(&XsAccess::m_efficiency))->text().toUTF8(); }
   static double transmission( GammaXsGui &gui ){ return gui.*(&XsAccess::m_transmissionFractionVal); }
@@ -191,3 +192,40 @@ BOOST_AUTO_TEST_CASE( BlankEnergy )
     }
   }//for( loop over detectors )
 }//BOOST_AUTO_TEST_CASE( BlankEnergy )
+
+
+/** A thickness or distance without a unit is in cm; it is used the same as with the unit. */
+BOOST_AUTO_TEST_CASE( PlainNumberIsCentimeters )
+{
+  XsFixture fixture;
+  GammaXsGui &gui = *fixture.m_gui;
+
+  auto detector = make_shared<DetectorPeakResponse>();
+  detector->setIntrinsicEfficiencyFormula( "0.2", 5.0f*PhysicalUnits::cm, PhysicalUnits::keV, 0.0f, 0.0f,
+                                           DetectorPeakResponse::EffGeometryType::FarFieldIntrinsic );
+  gui.handleDetectorChange( detector );
+  gui.handleAppUrl( "V=1&E=661.657&M=Fe&D=7.874&T=1 cm&R=1 m" );
+
+  // The signals in the order the browser sends them when the field is left
+  const auto enter = []( Wt::WLineEdit * const edit, const string &text ){
+    edit->focussed().emit();
+    edit->setText( text );
+    edit->changed().emit();
+    edit->blurred().emit();
+  };//enter
+
+  enter( XsAccess::thickness( gui ), "2 cm" );
+  enter( XsAccess::distance( gui ), "30 cm" );
+  const double transmission = XsAccess::transmission( gui );
+  const string efficiency = XsAccess::efficiency( gui ), url = gui.encodeStateToUrl();
+  BOOST_REQUIRE_GT( transmission, 0.0 );
+  BOOST_REQUIRE_NE( efficiency, "n/a" );
+
+  enter( XsAccess::thickness( gui ), "1 cm" );
+  enter( XsAccess::distance( gui ), "1 m" );
+  enter( XsAccess::thickness( gui ), "2" );
+  enter( XsAccess::distance( gui ), "30" );
+  BOOST_CHECK_CLOSE( XsAccess::transmission( gui ), transmission, 1.0E-4 );
+  BOOST_CHECK_EQUAL( XsAccess::efficiency( gui ), efficiency );
+  BOOST_CHECK_EQUAL( gui.encodeStateToUrl(), url );
+}//BOOST_AUTO_TEST_CASE( PlainNumberIsCentimeters )

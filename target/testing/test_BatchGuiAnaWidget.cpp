@@ -43,6 +43,7 @@
 
 #include <Wt/WText.h>
 #include <Wt/WCheckBox.h>
+#include <Wt/WLineEdit.h>
 #include <Wt/Http/Request.h>
 #include <Wt/WApplication.h>
 #include <Wt/WContainerWidget.h>
@@ -187,6 +188,7 @@ struct ActShieldAccess : public BatchGuiActShieldAnaWidget
 {
   static Wt::WCheckBox *use_own( BatchGuiActShieldAnaWidget &w ){ return w.*(&ActShieldAccess::m_use_detector_override); }
   static FileDragUploadResource *upload( BatchGuiActShieldAnaWidget &w ){ return w.*(&ActShieldAccess::m_detector_file_resource); }
+  static Wt::WLineEdit *distance( BatchGuiActShieldAnaWidget &w ){ return w.*(&ActShieldAccess::m_distance_edit); }
 };//struct ActShieldAccess
 
 #if( USE_REL_ACT_TOOL )
@@ -347,3 +349,21 @@ BOOST_AUTO_TEST_CASE( UnusableDetectorFile )
                        "The user is not told that the configuration is not used: " << text );
 #endif
 }//BOOST_AUTO_TEST_CASE( UnusableDetectorFile )
+
+
+/** The distance for all files is in cm if it is entered without a unit, which is then shown. */
+BOOST_AUTO_TEST_CASE( OverrideDistanceWithoutUnit )
+{
+  BatchFixture fixture;
+  BatchGuiActShieldAnaWidget * const act = Wt::WApplication::instance()->root()->addNew<BatchGuiActShieldAnaWidget>();
+  Wt::WLineEdit * const edit = ActShieldAccess::distance( *act );
+  for( const pair<string,string> &c : vector<pair<string,string>>{ {"25", "25 cm"}, {"0.5 m", "0.5 m"}, {"0", "0 cm"}, {"", ""}, {"abc", ""} } )
+  {
+    edit->setText( c.first );
+    BOOST_CHECK_EQUAL( (edit->validate() == Wt::ValidationState::Valid), (c.first != "abc") );
+    edit->changed().emit();
+    BOOST_CHECK_EQUAL( edit->text().toUTF8(), c.second );
+    edit->enterPressed().emit();
+    BOOST_CHECK_EQUAL( edit->text().toUTF8(), c.second );
+  }
+}//BOOST_AUTO_TEST_CASE( OverrideDistanceWithoutUnit )

@@ -5901,6 +5901,7 @@ void add_floating_511_peak_if_appropriate(
  \param fit_norm_peaks Whether NORM background peaks are being fit
  \param min_valid_energy Minimum energy of the valid spectroscopic range (keV)
  \param max_valid_energy Maximum energy of the valid spectroscopic range (keV)
+ \param user_peaks The peaks of the user; no escape peak is added inside of the ROI of a region peak (one without a shape)
  */
 void add_escape_peak_floating_peaks_if_appropriate(
   RelActCalcAuto::Options &options,
@@ -5908,7 +5909,8 @@ void add_escape_peak_floating_peaks_if_appropriate(
   const PeakFitUtils::CoarseResolutionType det_type,
   const double min_valid_energy,
   const double max_valid_energy,
-  const PeakFitForNuclideConfig &config )
+  const PeakFitForNuclideConfig &config,
+  const std::vector<std::shared_ptr<const PeakDef>> &user_peaks )
 {
   // Other detectors only on request (see PeakFitForNuclideConfig::escape_peaks_non_hpge).
   const bool high_res = (det_type == PeakFitUtils::CoarseResolutionType::High);
@@ -6028,6 +6030,14 @@ void add_escape_peak_floating_peaks_if_appropriate(
     if( !model_se && (high_res || !model_de) )
       continue;
     
+    const auto in_region_peak = [&user_peaks]( const double energy ) -> bool {
+      return std::any_of( begin(user_peaks), end(user_peaks), [energy]( const std::shared_ptr<const PeakDef> &p ) {
+        return p && !p->gausPeak() && (energy >= p->lowerX()) && (energy <= p->upperX());
+      } );
+    };//in_region_peak
+    const bool add_se = model_se && !in_region_peak( se_energy );
+    const bool add_de = model_de && !in_region_peak( de_energy );
+    
     // Check if there's a ROI covering the parent energy
     bool have_parent_roi = false;
     for( const RelActCalcAuto::RoiRange &roi : options.rois )
@@ -6060,7 +6070,7 @@ void add_escape_peak_floating_peaks_if_appropriate(
     const double roi_width_upper = escape_half_width_fwhm * parent_peak->fwhm();
     
     // Check/add S.E. ROI
-    bool have_se_roi = !model_se;
+    bool have_se_roi = !add_se;
     for( const RelActCalcAuto::RoiRange &roi : options.rois )
     {
       if( (se_energy >= roi.lower_energy) && (se_energy <= roi.upper_energy) )
@@ -6114,7 +6124,7 @@ void add_escape_peak_floating_peaks_if_appropriate(
     }
     
     // Check/add D.E. ROI, when it is modelled (see model_de above).
-    bool have_de_roi = !model_de;
+    bool have_de_roi = !add_de;
     for( const RelActCalcAuto::RoiRange &roi : options.rois )
     {
       if( (de_energy >= roi.lower_energy) && (de_energy <= roi.upper_energy) )
@@ -6169,7 +6179,7 @@ void add_escape_peak_floating_peaks_if_appropriate(
     // Add single escape floating peak if not already present
     // Use tighter tolerance based on parent FWHM
     const double fp_check_tolerance = 0.5 * parent_peak->fwhm();
-    bool already_have_se = !model_se;
+    bool already_have_se = !add_se;
     for( const RelActCalcAuto::FloatingPeak &fp : options.floating_peaks )
     {
       if( std::fabs( fp.energy - se_energy ) < fp_check_tolerance )
@@ -6194,7 +6204,7 @@ void add_escape_peak_floating_peaks_if_appropriate(
     }
     
     // Add double escape floating peak if not already present (and it is being modelled)
-    bool already_have_de = !model_de;
+    bool already_have_de = !add_de;
     for( const RelActCalcAuto::FloatingPeak &fp : options.floating_peaks )
     {
       if( std::fabs( fp.energy - de_energy ) < fp_check_tolerance )
@@ -17096,10 +17106,22 @@ PeakFitResult fit_peaks_for_nuclide_relactauto(
 
   assert( !(do_not_use_existing_rois && existing_peaks_as_free) );
 
+  // Helper: returns true if a user peak is a region peak (one without a shape), or shares its ROI with one.  These
+  // ROIs cant be fit again, so all of their peaks are kept as they are.
+  const auto in_roi_with_region_peak = [&user_peaks]( const std::shared_ptr<const PeakDef> &peak ) -> bool {
+    return std::any_of( std::begin(user_peaks), std::end(user_peaks),
+      [&peak]( const std::shared_ptr<const PeakDef> &p ) {
+        return p && !p->gausPeak() && (p->continuum() == peak->continuum());
+      } );
+  };// in_roi_with_region_peak
+
   // Helper: returns true if a peak's assigned source matches any of the input sources (or NORM nuclides
   // when fit_norm_peaks is requested).  Used by ExistingPeaksAsFreePeak to decide whether an existing
   // peak is "owned" by this fit or is an unrelated bystander.
   const auto peak_source_is_in_fit = [&]( const std::shared_ptr<const PeakDef> &peak ) -> bool {
+    if( in_roi_with_region_peak( peak ) )
+      return false;
+
     const SandiaDecay::Nuclide    *peak_nuc  = peak->parentNuclide();
     const SandiaDecay::Element    *peak_el   = peak->xrayElement();
     const ReactionGamma::Reaction *peak_rxn  = peak->reaction();
@@ -17704,7 +17726,7 @@ PeakFitResult fit_peaks_for_nuclide_relactauto(
     {
       const std::vector<std::shared_ptr<const PeakDef>> &peaks = roi_group.second;
       assert( !peaks.empty() );
-      const bool touched = std::any_of( std::begin(peaks), std::end(peaks),
+      const bool touched = !in_roi_with_region_peak( peaks.front() ) && std::any_of( std::begin(peaks), std::end(peaks),
         [&options]( const std::shared_ptr<const PeakDef> &peak ) {
           return std::any_of( std::begin(options.rois), std::end(options.rois),
             [&peak]( const RelActCalcAuto::RoiRange &roi ) {
@@ -17951,7 +17973,7 @@ PeakFitResult fit_peaks_for_nuclide_relactauto(
   add_floating_511_peak_if_appropriate( options, sources, fit_norm_peaks, det_type, min_valid_energy, max_valid_energy );
 
   // Add floating peaks for escape peaks of high-energy gammas if appropriate
-  add_escape_peak_floating_peaks_if_appropriate( options, auto_search_peaks, det_type, min_valid_energy, max_valid_energy, config );
+  add_escape_peak_floating_peaks_if_appropriate( options, auto_search_peaks, det_type, min_valid_energy, max_valid_energy, config, user_peaks );
 
   // Compute auto-search peaks that don't correspond to user peaks -- these are peaks in the
   // auto-search that may interfere with our source/NORM ROIs.  Used during the iterative
@@ -18115,7 +18137,7 @@ PeakFitResult fit_peaks_for_nuclide_relactauto(
       no_ecal_opts.energy_cal_type = RelActCalcAuto::EnergyCalFitType::NoFit;
 
       add_floating_511_peak_if_appropriate( no_ecal_opts, sources, fit_norm_peaks, det_type, min_valid_energy, max_valid_energy );
-      add_escape_peak_floating_peaks_if_appropriate( no_ecal_opts, auto_search_peaks, det_type, min_valid_energy, max_valid_energy, config );
+      add_escape_peak_floating_peaks_if_appropriate( no_ecal_opts, auto_search_peaks, det_type, min_valid_energy, max_valid_energy, config, user_peaks );
       resolve_automatic_overlapping_rois( no_ecal_opts.rois, no_ecal_opts.floating_peaks,
           orig_foreground, global_cont.valid() ? &global_cont : nullptr, global_fwhm_at,
           unfit_auto_peaks, config, "no-ecal escape/overlap finalization",
@@ -18188,7 +18210,7 @@ PeakFitResult fit_peaks_for_nuclide_relactauto(
                             ? RelActCalc::PhysModelCorrFcn::Hoerl : RelActCalc::PhysModelCorrFcn::None;
         
         add_floating_511_peak_if_appropriate( desperation_opts, sources, fit_norm_peaks, det_type, min_valid_energy, max_valid_energy );
-        add_escape_peak_floating_peaks_if_appropriate( desperation_opts, auto_search_peaks, det_type, min_valid_energy, max_valid_energy, config );
+        add_escape_peak_floating_peaks_if_appropriate( desperation_opts, auto_search_peaks, det_type, min_valid_energy, max_valid_energy, config, user_peaks );
 
         resolve_automatic_overlapping_rois( desperation_opts.rois, desperation_opts.floating_peaks,
             orig_foreground, global_cont.valid() ? &global_cont : nullptr, global_fwhm_at,
@@ -20286,7 +20308,7 @@ PeakFitResult fit_peaks_for_nuclide_relactauto(
                             ? RelActCalc::PhysModelCorrFcn::Hoerl : RelActCalc::PhysModelCorrFcn::None;
 
             add_floating_511_peak_if_appropriate( desperation_opts, sources, fit_norm_peaks, det_type, min_valid_energy, max_valid_energy );
-            add_escape_peak_floating_peaks_if_appropriate( desperation_opts, auto_search_peaks, det_type, min_valid_energy, max_valid_energy, config );
+            add_escape_peak_floating_peaks_if_appropriate( desperation_opts, auto_search_peaks, det_type, min_valid_energy, max_valid_energy, config, user_peaks );
 
             if( auto_interferer_lines.empty() )
             {
@@ -20398,7 +20420,7 @@ PeakFitResult fit_peaks_for_nuclide_relactauto(
         refined_options.rois = filter_rois_for_existing( refined_rois, foreground );
 
         add_floating_511_peak_if_appropriate( refined_options, sources, fit_norm_peaks, det_type, min_valid_energy, max_valid_energy );
-        add_escape_peak_floating_peaks_if_appropriate( refined_options, auto_search_peaks, det_type, min_valid_energy, max_valid_energy, config );
+        add_escape_peak_floating_peaks_if_appropriate( refined_options, auto_search_peaks, det_type, min_valid_energy, max_valid_energy, config, user_peaks );
         cap_rel_eff_order_by_evidence( refined_options, foreground, solution_fwhm_at_energy, config.rel_eff_order_strong_roi_margin,
                                        auto_search_peaks, config.rel_eff_order_count_found_peaks );
 
@@ -23623,6 +23645,8 @@ void fit_fwhm_function_robust( const std::vector<std::shared_ptr<const PeakDef>>
  search peaks are detection tests - as they were tuned, on the search's conditional uncertainties before
  2026-10 - rather than tests of the larger, marginal, uncertainty the search reports.  The copies of one ROI
  keep sharing its continuum.  None of these copies is delivered.
+
+ Region peaks (ones without a shape; callers include the user's peaks) are left out, as they have no width or amplitude.
  */
 static std::vector<std::shared_ptr<const PeakDef>> detection_evidence_peaks(
                                       const std::vector<std::shared_ptr<const PeakDef>> &peaks,
@@ -23635,7 +23659,10 @@ static std::vector<std::shared_ptr<const PeakDef>> detection_evidence_peaks(
   answer.reserve( peaks.size() );
   for( const std::shared_ptr<const PeakDef> &p : peaks )
   {
-    if( !p || !p->gausPeak() || !(p->amplitude() > 0.0) )
+    if( p && !p->gausPeak() )
+      continue;
+
+    if( !p || !(p->amplitude() > 0.0) )
     {
       answer.push_back( p );
       continue;

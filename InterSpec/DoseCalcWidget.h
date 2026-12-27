@@ -119,8 +119,11 @@ public:
    "interspec://" protocol, or "dose" authority; so will look something like "dist?tab=act&nuc=u238&dose=1.1ur/h&dist=100cm&...",
    The path part of the URI specifies tab the tool is on.
    and it will not be url-encoded.
+   
+   @param ageAsTyped If false, the age is written in English, so the URL can be used in any language.  If true, it is as the user
+          typed it, for undo and redo.
    */
-  std::string encodeStateToUrl() const;
+  std::string encodeStateToUrl( const bool ageAsTyped = false ) const;
 protected:
   
   enum Quantity{ Dose, Activity, Distance, Shielding, NumQuantity };

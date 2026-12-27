@@ -602,7 +602,7 @@ namespace MakeDrfCalc
 
   /** The source-to-detector distance a spectrum title gives after an "@" (e.g., "U-232 @ 100 cm,
    H=100 cm", "60Co,58.599uCi @ 100cm H=83.5cm", "Cs137@1m 50cm"), PhysicalUnits; negative when it
-   has none. */
+   has none.  The thickness of a shield after it is not part of it: "Cs137 @ 1 m 2 cm Pb" is 1 m. */
   double distanceFromSpectrumTitle( const std::string &title );
 
 
@@ -705,8 +705,8 @@ namespace MakeDrfCalc
 
    \param isRemark If the text is what follows "Source:" in a remark; a number after the comma is then an activity, while in
           a title it may be something else (e.g., "137Cs, 25 cm, 300 s"), so is not put in TitleSource::unread, unless only
-          the separators of the number, or a number before it, keep it from being an activity (e.g., "137Cs, 1,500 uCi", or
-          "137Cs, 10 - 20 uCi").
+          the separators of the number, or what is before it, keep it from being an activity (e.g., "137Cs, 1,500 uCi",
+          "137Cs 2,5 uCi", or "137Cs, 10 - 20 uCi"; or "137Cs @ 25 cm, 22C", which may be a temperature).
    \returns Nothing if the text is not of `nuclide`.
    */
   std::optional<TitleSource> sourceFromTitle( const std::string &text, const SandiaDecay::Nuclide *nuclide,

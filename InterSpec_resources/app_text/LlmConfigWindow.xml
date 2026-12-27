@@ -94,7 +94,7 @@
   <message id="lcw-max-tokens">Max tokens</message>
   <message id="lcw-context-limit">Context limit</message>
   <message id="lcw-temperature">Temperature</message>
-  <message id="lcw-bad-token-count">&quot;{1}&quot; was not used, as it is not a number of tokens; please enter only digits, like 32000.</message>
+  <message id="lcw-bad-token-count">&quot;{1}&quot; was not used, as it is not a number of tokens; please enter one like 32000, 128k, or 1M.</message>
   <message id="lcw-bad-temperature">&quot;{1}&quot; was not used, as it is not a number; please enter a temperature from 0 to 2, like 0.5.</message>
   <message id="lcw-api-default">API default</message>
   <message id="lcw-default">default</message>

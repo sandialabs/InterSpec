@@ -65,6 +65,7 @@
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/PeakFitUtils.h"
 #include "InterSpec/PhysicalUnits.h"
+#include "InterSpec/PhysicalUnitsLocalized.h"
 #include "InterSpec/WarningWidget.h"
 #include "InterSpec/PeakInfoDisplay.h"  //Only for ALLOW_PEAK_COLOR_DELEGATE
 #include "InterSpec/UndoRedoManager.h"
@@ -120,10 +121,11 @@ namespace
   }
 
 
-  /** The number a field of a peak CSV starts with.  Throws if there is none, or if it has a thousands separator, as only
-   the 12 of "12,345" would be read. */
-  double csv_number( const string &txt )
+  /** The number a field of a peak CSV starts with.  Throws if there is none, or if there is a comma in it, as only the 12 of
+   "12,345" would be read; but for counts that comma separates thousands, while an energy of "661,657" may be 661.657 keV. */
+  double csv_number( const string &field, const bool is_counts = false )
   {
+    const string txt = is_counts ? PhysicalUnits::removeThousandsCommas( field ) : field;
     size_t num_read = 0;
     const double value = std::stod( txt, &num_read );
     if( (num_read < txt.size()) && (txt[num_read] == ',') )
@@ -208,6 +210,7 @@ bool PeakModel::read_table_number( std::string txt, const bool is_energy, double
     }//for( loop over units )
   }//if( is_energy )
 
+  txt = PhysicalUnitsLocalized::removeTypedThousandsCommas( txt );
   SpecUtils::trim( txt );
 
   try
@@ -624,7 +627,7 @@ std::vector<PeakDef> PeakModel::csv_to_candidate_fit_peaks(
     {
       const float centroid = csv_number( fields[mean_index] );
       const float fwhm = csv_number( fields[fwhm_index] );
-      const float area = csv_number( fields[area_index] );
+      const float area = csv_number( fields[area_index], true );
       
       if( !(centroid > minenergy) || !(centroid < maxenergy) || !(fwhm > 0.0) || !(area > 0.0) //also skips NaNs
          || !std::isfinite(fwhm) || !std::isfinite(area) )
@@ -635,7 +638,7 @@ std::vector<PeakDef> PeakModel::csv_to_candidate_fit_peaks(
       
       if( (area_uncert_index >= 0) && (area_uncert_index < nfields) && !fields[area_uncert_index].empty() )
       {
-        const float area_uncert = csv_number( fields[area_uncert_index] );
+        const float area_uncert = csv_number( fields[area_uncert_index], true );
         if( area_uncert > 0.0 )
           peak.setPeakAreaUncert( area_uncert );
       }//if( (area_uncert_index >= 0) && (area_uncert_index < nfields) )
@@ -1167,8 +1170,8 @@ vector<PeakDef> PeakModel::gadras_peak_csv_to_peaks( std::shared_ptr<const SpecU
         {
           energy = csv_number( fields[0] );
           energy_uncert = -1.0;
-          counts = csv_number( fields[1] );
-          counts_uncert = csv_number( fields[2] );
+          counts = csv_number( fields[1], true );
+          counts_uncert = csv_number( fields[2], true );
           fwhm = csv_number( fields[4] );
           fwhm_uncert = -1.0;
           
@@ -1190,8 +1193,8 @@ vector<PeakDef> PeakModel::gadras_peak_csv_to_peaks( std::shared_ptr<const SpecU
         {
           energy = csv_number( fields[0] );
           energy_uncert = csv_number( fields[1] );
-          counts = csv_number( fields[2] );
-          counts_uncert = csv_number( fields[3] );
+          counts = csv_number( fields[2], true );
+          counts_uncert = csv_number( fields[3], true );
           fwhm = csv_number( fields[4] );
           fwhm_uncert = csv_number( fields[5] );
           

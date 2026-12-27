@@ -55,13 +55,18 @@
 #include "InterSpec/PeakDef.h"
 #include "InterSpec/FluxTool.h"
 #include "InterSpec/SpecMeas.h"
+#include "InterSpec/GammaXsGui.h"
 #include "InterSpec/PhysicalUnits.h"
+#include "InterSpec/PhysicalUnitsLocalized.h"
+#include "InterSpec/NuclideSourceEnter.h"
+#include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/DetectorPeakResponse.h"
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/DataBaseUtils.h"
 #include "InterSpec/InterSpecUser.h"
 #include "InterSpec/UndoRedoManager.h"
+#include "InterSpec/DoseCalcWidget.h"
 #include "InterSpec/ShieldingSelect.h"
 #include "InterSpec/DetectionLimitCalc.h"
 #include "InterSpec/D3SpectrumDisplayDiv.h"
@@ -69,6 +74,7 @@
 #include "InterSpec/DetectionLimitSimple.h"
 #include "InterSpec/SimpleActivityCalc.h"
 #include "InterSpec/ExportSpecFileCAM.h"
+#include "InterSpec/ShieldingSourceDisplay.h"
 #include "InterSpec/NativeFloatSpinBox.h"
 #include "InterSpec/ReferencePhotopeakDisplay.h"
 
@@ -602,6 +608,205 @@ BOOST_AUTO_TEST_CASE( DistanceWithoutUnit )
 }//BOOST_AUTO_TEST_CASE( DistanceWithoutUnit )
 
 
+namespace
+{
+/** To get at the (protected) distance inputs of the tools. */
+struct XsDistances : public GammaXsGui
+{
+  static Wt::WLineEdit *thickness( GammaXsGui *tool ){ return tool->*(&XsDistances::m_thickness); }
+  static Wt::WLineEdit *distance( GammaXsGui *tool ){ return tool->*(&XsDistances::m_detectorDistance); }
+};
+struct DoseDistances : public DoseCalcWidget
+{
+  static Wt::WLineEdit *distance( DoseCalcWidget *tool ){ return tool->*(&DoseDistances::m_distanceEnter); }
+  static ShieldingSelect *shielding( DoseCalcWidget *tool ){ return tool->*(&DoseDistances::m_enterShieldingSelect); }
+};
+struct SimpleActivityDistances : public SimpleActivityCalc
+{
+  static Wt::WLineEdit *distance( SimpleActivityCalc *tool ){ return tool->*(&SimpleActivityDistances::m_distanceEdit); }
+};
+struct SimpleMdaDistances : public DetectionLimitSimple
+{
+  static Wt::WLineEdit *uncertainty( DetectionLimitSimple *tool ){ return tool->*(&SimpleMdaDistances::m_distanceUncert); }
+};
+struct RefLineDistances : public ReferencePhotopeakDisplay
+{
+  static Wt::WLineEdit *cascade( ReferencePhotopeakDisplay *tool ){ return tool->*(&RefLineDistances::m_cascadeDistance); }
+};
+struct ActShieldDistances : public ShieldingSourceDisplay
+{
+  static vector<Wt::WLineEdit *> all( ShieldingSourceDisplay *tool )
+  {
+    return { tool->*(&ActShieldDistances::m_distanceEdit), tool->*(&ActShieldDistances::m_offsetEdit1), tool->*(&ActShieldDistances::m_offsetEdit2) };
+  }
+};
+
+
+/** Enters numbers without a unit in a distance input, like the user would: when the field is left, or Enter is pressed, the text has to
+ say that they were taken as cm. */
+void check_plain_number_is_cm( Wt::WLineEdit * const edit, const string &name )
+{
+  BOOST_TEST_CONTEXT( "The " << name )
+  {
+    BOOST_REQUIRE( edit );
+    edit->setText( "7" );
+    BOOST_CHECK_MESSAGE( edit->validate() == Wt::ValidationState::Valid, "A number without a unit is marked as not valid" );
+    BOOST_CHECK_NO_THROW( edit->changed().emit() );
+    BOOST_CHECK_EQUAL( edit->text().toUTF8(), "7 cm" );
+    BOOST_CHECK_NO_THROW( edit->blurred().emit() );
+    BOOST_CHECK_EQUAL( edit->text().toUTF8(), "7 cm" );
+
+    edit->setText( " 8.5 " );
+    BOOST_CHECK_NO_THROW( edit->enterPressed().emit() );
+    BOOST_CHECK_EQUAL( edit->text().toUTF8(), "8.5 cm" );
+    BOOST_CHECK_NO_THROW( edit->changed().emit() );
+    BOOST_CHECK_EQUAL( edit->text().toUTF8(), "8.5 cm" );
+
+    // Text with a unit is left as it is
+    for( const string text : { "9 cm", "0.2 m", "3 in", "1 ft 2 in" } )
+    {
+      edit->setText( text );
+      BOOST_CHECK( edit->validate() == Wt::ValidationState::Valid );
+      BOOST_CHECK_NO_THROW( edit->changed().emit() );
+      BOOST_CHECK_EQUAL( edit->text().toUTF8(), text );
+    }
+
+    // A blank field does not get just a unit
+    edit->setText( "" );
+    BOOST_CHECK_NO_THROW( edit->changed().emit() );
+    BOOST_CHECK_NO_THROW( edit->blurred().emit() );
+    BOOST_CHECK_NE( SpecUtils::trim_copy( edit->text().toUTF8() ), "cm" );
+    edit->setText( "9 cm" );
+    BOOST_CHECK_NO_THROW( edit->changed().emit() );
+  }//BOOST_TEST_CONTEXT
+}//check_plain_number_is_cm(...)
+}//namespace
+
+
+/** The other distance inputs: a number without a unit was refused, or was used without it being shown that it is in cm. */
+BOOST_AUTO_TEST_CASE( PlainNumberInEveryDistanceField )
+{
+  ToolSessionFixture fixture;
+  InterSpec * const viewer = fixture.m_interspec;
+
+  GammaXsWindow * const xs = viewer->showGammaXsTool();
+  BOOST_REQUIRE( xs && xs->xstool() );
+  check_plain_number_is_cm( XsDistances::thickness( xs->xstool() ), "thickness of the gamma XS tool" );
+  check_plain_number_is_cm( XsDistances::distance( xs->xstool() ), "detector distance of the gamma XS tool" );
+
+  // There is no source yet, so nothing is calculated
+  DoseCalcWindow * const dose = viewer->showDoseTool();
+  BOOST_REQUIRE( dose && dose->tool() );
+  check_plain_number_is_cm( DoseDistances::distance( dose->tool() ), "distance of the dose tool" );
+
+  SimpleActivityCalcWindow * const simple_act = viewer->showSimpleActivityCalcWindow();
+  BOOST_REQUIRE( simple_act && simple_act->tool() );
+  check_plain_number_is_cm( SimpleActivityDistances::distance( simple_act->tool() ), "distance of the simple activity calculator" );
+
+  DetectionLimitSimpleWindow * const simple_mda = viewer->showSimpleMdaWindow();
+  BOOST_REQUIRE( simple_mda && simple_mda->tool() );
+  check_plain_number_is_cm( SimpleMdaDistances::uncertainty( simple_mda->tool() ), "distance uncertainty of the simple MDA tool" );
+
+  ReferencePhotopeakDisplay * const ref_lines = viewer->referenceLinesWidget();
+  BOOST_REQUIRE( ref_lines );
+  check_plain_number_is_cm( RefLineDistances::cascade( ref_lines ), "distance for cascade sums of the reference lines" );
+}//BOOST_AUTO_TEST_CASE( PlainNumberInEveryDistanceField )
+
+
+/** The distance inputs that already took a number without a unit to be in cm, and showed it; these must stay so. */
+BOOST_AUTO_TEST_CASE( PlainNumberInFieldsThatShowedUnit )
+{
+  ToolSessionFixture fixture;
+  InterSpec * const viewer = fixture.m_interspec;
+
+  ShieldingSourceDisplay * const act_shield = viewer->shieldingSourceFit();
+  BOOST_REQUIRE( act_shield );
+  const vector<Wt::WLineEdit *> edits = ActShieldDistances::all( act_shield );
+  for( size_t i = 0; i < edits.size(); ++i )
+    check_plain_number_is_cm( edits[i], "distance or offset " + to_string(i) + " of the Activity/Shielding Fit" );
+
+  // An offset may be negative
+  edits[1]->setText( "-3" );
+  edits[1]->changed().emit();
+  BOOST_CHECK_EQUAL( edits[1]->text().toUTF8(), "-3 cm" );
+
+  DoseCalcWindow * const dose = viewer->showDoseTool();
+  BOOST_REQUIRE( dose && dose->tool() && DoseDistances::shielding( dose->tool() ) );
+  check_plain_number_is_cm( DoseDistances::shielding( dose->tool() )->thicknessEdit(), "thickness of a shielding" );
+}//BOOST_AUTO_TEST_CASE( PlainNumberInFieldsThatShowedUnit )
+
+
+/** Adding the unit to a number is not another step to undo, and undoing it does not give the text without the unit. */
+BOOST_AUTO_TEST_CASE( PlainNumberIsOneUndoStep )
+{
+  ToolSessionFixture fixture;
+  InterSpec * const viewer = fixture.m_interspec;
+  UndoRedoManager * const undo = viewer->undoRedoManager();
+  BOOST_REQUIRE( undo );
+
+  GammaXsWindow * const xs = viewer->showGammaXsTool();
+  ShieldingSourceDisplay * const act_shield = viewer->shieldingSourceFit();
+  BOOST_REQUIRE( xs && xs->xstool() && act_shield );
+
+  for( Wt::WLineEdit * const edit : { XsDistances::thickness( xs->xstool() ), ActShieldDistances::all( act_shield )[0] } )
+  {
+    // Enters the text, as when the field is left; returns the number of steps this can be undone in, and the texts these and a redo give
+    const auto enter = [edit,undo]( const string &text ) -> string {
+      edit->setText( "50 cm" );
+      edit->changed().emit();
+      undo->clearUndoRedu();
+
+      edit->focussed().emit();
+      edit->setText( text );
+      edit->changed().emit();
+      edit->blurred().emit();
+
+      string answer;
+      size_t num_steps = 0;
+      for( ; (num_steps < 10) && undo->canUndo(); ++num_steps )
+      {
+        undo->executeUndo();
+        answer += edit->text().toUTF8() + ";";
+      }
+      for( size_t i = 0; i < num_steps; ++i )
+        undo->executeRedo();
+      return to_string( num_steps ) + " steps: " + answer + " redo: " + edit->text().toUTF8();
+    };//enter
+
+    const string with_unit = enter( "7 cm" );
+    BOOST_CHECK_EQUAL( with_unit, "1 steps: 50 cm; redo: 7 cm" );
+    BOOST_CHECK_EQUAL( enter( "7" ), with_unit );
+  }//for( loop over fields )
+}//BOOST_AUTO_TEST_CASE( PlainNumberIsOneUndoStep )
+
+
+/** The uncertainty of the distance in the simple MDA tool: "2" was used as text without a unit, which then stopped the calculation. */
+BOOST_AUTO_TEST_CASE( PlainNumberAsDistanceUncertainty )
+{
+  ToolSessionFixture fixture;
+  DetectionLimitSimpleWindow * const window = fixture.m_interspec->showSimpleMdaWindow();
+  BOOST_REQUIRE( window && window->tool() );
+  DetectionLimitSimple * const tool = window->tool();
+  BOOST_REQUIRE_NO_THROW( tool->handleAppUrl( "CURRIE?VER=2.1&NUC=Cs137&ENERGY=661.657&DIST=100 cm&LROI=640&UROI=680&CL=95&NSIDE=4&ADV=1" ) );
+
+  Wt::WLineEdit * const edit = SimpleMdaDistances::uncertainty( tool );
+  const vector<pair<string,string>> cases{ {"2", "2 cm"}, {"0", "0 cm"}, {"3 mm", "3 mm"} };
+  for( const pair<string,string> &c : cases )
+  {
+    edit->setText( c.first );
+    edit->changed().emit();
+    const string url = tool->encodeStateToUrl();
+    BOOST_CHECK_MESSAGE( (url + "&").find( "&DISTUNCERT=" + c.second + "&" ) != string::npos, "'" << c.first << "' gave " << url );
+  }
+
+  // Blank is no uncertainty
+  edit->setText( "" );
+  edit->changed().emit();
+  BOOST_CHECK_EQUAL( edit->text().toUTF8(), "" );
+  BOOST_CHECK( !SpecUtils::contains( tool->encodeStateToUrl(), "DISTUNCERT" ) );
+}//BOOST_AUTO_TEST_CASE( PlainNumberAsDistanceUncertainty )
+
+
 BOOST_AUTO_TEST_CASE( DetectionLimitToolStateRoundTrips )
 {
   ToolSessionFixture fixture;
@@ -791,6 +996,17 @@ struct ToolAccess : public DetectionLimitTool
   static size_t num_gamma_lines( const DetectionLimitTool &tool )
   {
     return (tool.*(&ToolAccess::m_peaks))->children().size();
+  }
+
+  /** The fraction of the gammas of a line that get through the shielding; throws if this can not be calculated. */
+  static double shield_transmission( const DetectionLimitTool &tool, const double energy )
+  {
+    for( const GammaLineInfo &line : (tool.*(&ToolAccess::gammaLines))( true ) )
+    {
+      if( fabs(line.energy - energy) < 0.1 )
+        return line.shield_transmission;
+    }
+    throw runtime_error( "No line at " + to_string(energy) + " keV" );
   }
 
   static bool has_reference_lines( const DetectionLimitTool &tool )
@@ -1216,6 +1432,81 @@ BOOST_AUTO_TEST_CASE( DetectionLimitToolOpenWithGenericReferenceShielding )
 }// BOOST_AUTO_TEST_CASE( DetectionLimitToolOpenWithGenericReferenceShielding )
 
 
+/** A generic shielding needs an atomic number: without one there is an error, as for a thickness that is blank, and no limit, instead of
+ one for hydrogen.  With both of its inputs blank, as clearing the shielding leaves them, or no areal density, there is no shielding.
+ */
+BOOST_AUTO_TEST_CASE( DetectionLimitToolBlankAtomicNumber )
+{
+  const string cs137 = "interspec://detection-limit/?VER=2&NUC=Cs137&AGE=20y&LIM=ACT&DIST=100 cm&CL=95";
+  const string shielding_error = "Error Calculating effects of shielding";
+
+  ToolSessionFixture fixture;
+  BOOST_REQUIRE_NO_THROW( fixture.m_interspec->handleAppUrl( cs137 ) );
+  const DetectionLimitTool &tool = *ViewerAccess::detection_limit_window( *fixture.m_interspec )->tool();
+  ShieldingSelect &shielding = *ToolAccess::shielding( tool );
+  const size_t num_lines = ToolAccess::num_gamma_lines( tool );
+  BOOST_REQUIRE_GT( num_lines, 0u );
+  ShieldingAccess::choose_generic( shielding, true );
+
+  const auto enter = [&shielding]( const string &an, const string &ad ){
+    ShieldingAccess::enter( shielding.atomicNumberEdit(), an );
+    ShieldingAccess::enter( shielding.arealDensityEdit(), ad );
+    BOOST_CHECK_EQUAL( shielding.atomicNumberEdit()->text().toUTF8(), an );
+    BOOST_CHECK_EQUAL( shielding.arealDensityEdit()->text().toUTF8(), ad );
+  };//enter
+
+  const auto check_transmission = [&]( const double expected ){
+    BOOST_CHECK_EQUAL( ToolAccess::error_message( tool ), "" );
+    BOOST_CHECK_EQUAL( ToolAccess::num_gamma_lines( tool ), num_lines );
+    BOOST_CHECK( ToolAccess::has_reference_lines( tool ) );
+    double transmission = -1.0;
+    BOOST_CHECK_NO_THROW( transmission = ToolAccess::shield_transmission( tool, 661.657 ) );
+    BOOST_CHECK_CLOSE( transmission, expected, 3.0 );
+  };//check_transmission
+
+  BOOST_TEST_CONTEXT( "Just switched to generic" )
+  {
+    check_transmission( 1.0 );
+  }
+
+  BOOST_TEST_CONTEXT( "Iron" )
+  {
+    enter( "26", "10" );
+    check_transmission( 0.48 );
+  }
+
+  BOOST_TEST_CONTEXT( "Atomic number blank" )
+  {
+    enter( "", "10" );
+    BOOST_CHECK_EQUAL( ToolAccess::error_message( tool ), shielding_error );
+    BOOST_CHECK_EQUAL( ToolAccess::num_gamma_lines( tool ), 0u );
+    BOOST_CHECK( !ToolAccess::has_reference_lines( tool ) );
+    double transmission = -1.0;
+    BOOST_CHECK_THROW( transmission = ToolAccess::shield_transmission( tool, 661.657 ), std::exception );
+    BOOST_TEST_MESSAGE( "Transmission " << transmission << ", state " << tool.encodeStateToUrl() );
+  }
+
+  BOOST_TEST_CONTEXT( "Atomic number entered again" )
+  {
+    enter( "26", "10" );
+    check_transmission( 0.48 );
+  }
+
+  BOOST_TEST_CONTEXT( "Both blank" )
+  {
+    enter( "", "" );
+    check_transmission( 1.0 );
+  }
+
+  BOOST_TEST_CONTEXT( "Shielding cleared" )
+  {
+    enter( "26", "10" );
+    BOOST_REQUIRE_NO_THROW( shielding.setToNoShielding() );
+    check_transmission( 1.0 );
+  }
+}// BOOST_AUTO_TEST_CASE( DetectionLimitToolBlankAtomicNumber )
+
+
 /** The areal density of a thick material that is switched to "Generic" can not be more than what can be entered, or read back. */
 BOOST_AUTO_TEST_CASE( ThickMaterialToGenericShielding )
 {
@@ -1421,6 +1712,7 @@ BOOST_AUTO_TEST_CASE( PlannedTimeInOtherLanguage )
   struct SimpleAccess : public DetectionLimitSimple
   {
     static Wt::WLineEdit *timeEdit( DetectionLimitSimple *tool ){ return tool->*(&SimpleAccess::m_planTimeEdit); }
+    static string age( DetectionLimitSimple *tool ){ return (tool->*(&SimpleAccess::m_nucEnterController))->nuclideAgeStr().toUTF8(); }
   };
   struct ToolAccess : public DetectionLimitTool
   {
@@ -1434,14 +1726,53 @@ BOOST_AUTO_TEST_CASE( PlannedTimeInOtherLanguage )
   BOOST_REQUIRE( simple_window && simple_window->tool() );
   DetectionLimitSimple * const simple = simple_window->tool();
   BOOST_REQUIRE_NO_THROW( simple->handleAppUrl( "DECON?VER=2.1&NUC=Cs137&ENERGY=661.657&DIST=100 cm&LROI=640&UROI=680&CL=95"
-                                                "&NSIDE=4&MODEL=BACKREF&CONTNORM=FLOAT&CONTTYPE=QUAD&SCALE=1800s" ) );
+                                                "&NSIDE=4&MODEL=BACKREF&CONTNORM=FLOAT&CONTTYPE=QUAD&SCALE=864000s" ) );
+  BOOST_CHECK_EQUAL( SimpleAccess::timeEdit( simple )->text().toUTF8(), PhysicalUnitsLocalized::printToBestTimeUnits( 10.0*PhysicalUnits::day, 4 ) );
   SimpleAccess::timeEdit( simple )->setText( "5 j" );
   BOOST_CHECK_MESSAGE( simple->encodeStateToUrl().find( "&SCALE=432000s" ) != string::npos, simple->encodeStateToUrl() );
+
+  // The age that is filled in for a peak
+  simple->setNuclide( DecayDataBaseServer::database()->nuclide( "Th232" ), 5.0*PhysicalUnits::year, 583.19 );
+  BOOST_CHECK_EQUAL( SimpleAccess::age( simple ), PhysicalUnitsLocalized::printToBestTimeUnits( 5.0*PhysicalUnits::year, 5 ) );
 
   DetectionLimitWindow * const window = fixture.m_interspec->createDetectionLimitTool();
   BOOST_REQUIRE( window && window->tool() );
   DetectionLimitTool * const tool = window->tool();
-  BOOST_REQUIRE_NO_THROW( tool->handleAppUrl( "VER=1&NUC=Cs137&LIM=ACT&DIST=100 cm&MODEL=BACKREF&SCALE=1800s" ) );
+  BOOST_REQUIRE_NO_THROW( tool->handleAppUrl( "VER=1&NUC=Cs137&LIM=ACT&DIST=100 cm&MODEL=BACKREF&SCALE=864000s" ) );
+  BOOST_CHECK_EQUAL( ToolAccess::timeEdit( tool )->text().toUTF8(), PhysicalUnitsLocalized::printToBestTimeUnits( 10.0*PhysicalUnits::day, 4 ) );
   ToolAccess::timeEdit( tool )->setText( "5 j" );
   BOOST_CHECK_MESSAGE( tool->encodeStateToUrl().find( "&SCALE=432000s" ) != string::npos, tool->encodeStateToUrl() );
 }//BOOST_AUTO_TEST_CASE( PlannedTimeInOtherLanguage )
+
+
+// The age of a nuclide in the table of the CNF export can be entered in the user's language, and is shown in it
+BOOST_AUTO_TEST_CASE( CnfLibraryAgeInOtherLanguage )
+{
+  using ExportSpecFileCAM::GenieLibraryModel;
+  ToolSessionFixture fixture;
+
+  ExportSpecFileCAM::GenieLibrarySource source;
+  source.name = "Test-1";
+  source.is_ageable = true;
+  source.half_life_seconds = static_cast<float>( 100.0*PhysicalUnits::year/PhysicalUnits::second );
+  source.age_seconds = 2.0*PhysicalUnits::year/PhysicalUnits::second;
+  GenieLibraryModel model;
+  model.setSources( { source } );
+  const Wt::WModelIndex index = model.index( 0, static_cast<int>(GenieLibraryModel::Column::Age) );
+
+  const auto entered_age = [&]( const string &text ) -> double {
+    const bool taken = model.setData( index, Wt::cpp17::any( Wt::WString::fromUTF8(text) ), Wt::ItemDataRole::Edit );
+    return taken ? model.sources()[0].age_seconds*PhysicalUnits::second/PhysicalUnits::day : -1.0;
+  };//entered_age
+
+  BOOST_CHECK_CLOSE( entered_age( "3 d" ), 3.0, 1.0E-4 );
+  BOOST_CHECK_LT( entered_age( "3 jours" ), 0.0 );
+
+  fixture.m_app->setLocale( Wt::WLocale("fr") );
+  BOOST_CHECK_CLOSE( entered_age( "3 d" ), 3.0, 1.0E-4 );
+  BOOST_CHECK_CLOSE( entered_age( "5 jours" ), 5.0, 1.0E-4 );
+  BOOST_CHECK_LT( entered_age( "5 foos" ), 0.0 );
+  BOOST_CHECK_CLOSE( model.sources()[0].age_seconds*PhysicalUnits::second/PhysicalUnits::day, 5.0, 1.0E-4 );
+  const Wt::WString shown = Wt::cpp17::any_cast<Wt::WString>( model.data( index, Wt::ItemDataRole::Edit ) );
+  BOOST_CHECK_EQUAL( shown.toUTF8(), PhysicalUnitsLocalized::printToBestTimeUnits( 5.0*PhysicalUnits::day ) );
+}//BOOST_AUTO_TEST_CASE( CnfLibraryAgeInOtherLanguage )

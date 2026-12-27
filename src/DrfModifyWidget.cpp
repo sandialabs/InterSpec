@@ -65,6 +65,7 @@
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/CeeLoUtils.h"
 #include "InterSpec/HelpSystem.h"
+#include "InterSpec/WidgetUtils.h"
 #include "InterSpec/SimpleDialog.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/SwitchCheckbox.h"
@@ -716,6 +717,7 @@ DrfModifyWidget::DrfModifyWidget( InterSpec *viewer,
       distRow->addNew<WLabel>( WString::tr("dmw-anchor-ref-dist") );
       m_anchorRefDistance = distRow->addNew<WLineEdit>();
       m_anchorRefDistance->setTextSize( 8 );
+      WidgetUtils::acceptThousandsCommas( m_anchorRefDistance );
       m_anchorRefDistance->changed().connect( this, &DrfModifyWidget::markEdited );
       if( refDistCm > 0.0 )
       {
@@ -1060,6 +1062,7 @@ void DrfModifyWidget::addAnchorRow( const float energy, const float efficiency,
     if( col == 1 )
       cell->addStyleClass( "DrfEffCol" );
     WLineEdit *edit = cell->addNew<WLineEdit>();
+    WidgetUtils::acceptThousandsCommas( edit );
     edit->setTextSize( 9 );
     const float shown = asPercent ? 100.0f*value : value;
     // A curve can have an efficiency of zero (e.g., below the lowest energy the detector sees)
@@ -1095,6 +1098,7 @@ void DrfModifyWidget::addAnchorRow( const float energy, const float efficiency,
 
     r.dist = m_anchorTable->elementAt(row,col++)->addNew<WLineEdit>();
     r.dist->setTextSize( 6 );
+    WidgetUtils::acceptThousandsCommas( r.dist );
     if( distance > 0.0f )
     {
       char buf[32];

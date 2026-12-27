@@ -210,8 +210,9 @@ json get_object_array( const json &parent, const string &name )
 }//json get_object_array( const json &parent, const string &name )
 
 
-std::optional<double> plain_number( const string &str )
+std::optional<double> plain_number( const string &text )
 {
+  const string str = PhysicalUnits::removeThousandsCommas( text );
   if( str.empty() || (str.find_first_not_of( "0123456789.eE+-" ) != string::npos) )
     return std::nullopt;
 
@@ -232,7 +233,7 @@ std::optional<double> plain_number( const string &str )
 
 double parse_distance_string( const string &distance_str )
 {
-  const string trimmed = SpecUtils::trim_copy( distance_str );
+  const string trimmed = PhysicalUnits::removeThousandsCommas( SpecUtils::trim_copy( distance_str ) );
   const std::optional<double> number_cm = plain_number( trimmed );
 
   try
@@ -547,7 +548,7 @@ namespace {
     try
     {
       if( parent[key].is_string() )
-        age = PhysicalUnits::stringToTimeDurationPossibleHalfLife( parent[key].get<string>(), half_life );
+        age = PhysicalUnits::stringToTimeDurationPossibleHalfLife( PhysicalUnits::removeThousandsCommas( parent[key].get<string>() ), half_life );
     }catch( const std::exception &e )
     {
       reason = e.what();
@@ -1844,7 +1845,7 @@ namespace {
       {
         try
         {
-          p.distance = PhysicalUnits::stringToDistance( distanceStr );
+          p.distance = PhysicalUnits::stringToDistance( PhysicalUnits::removeThousandsCommas( distanceStr ) );
         }catch( const std::exception &e )
         {
           throw std::runtime_error( "Invalid distance value '" + distanceStr + "': " + e.what() );
@@ -7153,7 +7154,7 @@ nlohmann::json ToolRegistry::executeDecayCalculator( const nlohmann::json &param
 
   // Parse activity
   const string actStr = params.at( find_case_insensitive_key( "activity", params ) ).get<string>();
-  const double activity = PhysicalUnits::stringToActivity( actStr );
+  const double activity = PhysicalUnits::stringToActivity( PhysicalUnits::removeThousandsCommas( actStr ) );
   if( activity <= 0.0 )
     throw runtime_error( "Activity must be positive, got: '" + actStr + "'." );
 
@@ -7165,7 +7166,7 @@ nlohmann::json ToolRegistry::executeDecayCalculator( const nlohmann::json &param
     {
       const string ageStr = params[ageKey].get<string>();
       if( !ageStr.empty() )
-        initialAge = PhysicalUnits::stringToTimeDurationPossibleHalfLife( ageStr, nuc->halfLife );
+        initialAge = PhysicalUnits::stringToTimeDurationPossibleHalfLife( PhysicalUnits::removeThousandsCommas( ageStr ), nuc->halfLife );
       if( initialAge < 0.0 )
         throw runtime_error( "initial_age must be non-negative, got: '" + ageStr + "'." );
     }
@@ -7189,7 +7190,7 @@ nlohmann::json ToolRegistry::executeDecayCalculator( const nlohmann::json &param
   if( hasDuration )
   {
     const string durStr = params[durKey].get<string>();
-    timeSpan = PhysicalUnits::stringToTimeDurationPossibleHalfLife( durStr, nuc->halfLife );
+    timeSpan = PhysicalUnits::stringToTimeDurationPossibleHalfLife( PhysicalUnits::removeThousandsCommas( durStr ), nuc->halfLife );
   }
   else if( hasStartDate && hasEndDate )
   {
@@ -7825,7 +7826,7 @@ nlohmann::json ToolRegistry::executeCurrieMdaCalc(const nlohmann::json& params, 
       if( !material )
         throw runtime_error( "Material '" + material_name + "' not found in material database." );
       
-      const double thickness = PhysicalUnits::stringToDistance( thickness_str );
+      const double thickness = PhysicalUnits::stringToDistance( PhysicalUnits::removeThousandsCommas( thickness_str ) );
       if( thickness < 0.0 )
         throw runtime_error( "Thickness must be non-negative for material '" + material_name + "', got '" + thickness_str + "'." );
       
@@ -8012,8 +8013,8 @@ nlohmann::json ToolRegistry::executeCalculateDose(const nlohmann::json& params, 
   const string activity_str = params.at( find_case_insensitive_key("activity", params) ).get<string>();
 
   // 3. Parse distance and activity
-  const double distance = stringToDistance( distance_str );
-  const double activity = stringToActivity( activity_str );
+  const double distance = stringToDistance( PhysicalUnits::removeThousandsCommas( distance_str ) );
+  const double activity = stringToActivity( PhysicalUnits::removeThousandsCommas( activity_str ) );
 
   // 4. Get nuclide from database
   const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
@@ -8038,7 +8039,7 @@ nlohmann::json ToolRegistry::executeCalculateDose(const nlohmann::json& params, 
     const string age_str = params[age_key].get<string>();
     try
     {
-      age = stringToTimeDuration( age_str );
+      age = stringToTimeDuration( PhysicalUnits::removeThousandsCommas( age_str ) );
     }catch( std::runtime_error & )
     {
       throw runtime_error( "Can not interpret age string ('" + age_str + "') as a time duration." );
@@ -8100,7 +8101,7 @@ nlohmann::json ToolRegistry::executeCalculateDose(const nlohmann::json& params, 
     {
       // Parse thickness and compute areal density
       const string thickness_str = params[thickness_key].get<string>();
-      const double thickness = stringToDistance( thickness_str );
+      const double thickness = stringToDistance( PhysicalUnits::removeThousandsCommas( thickness_str ) );
       const double density = mat->density; // in PhysicalUnits (g/cm³)
       areal_density = static_cast<float>( thickness * density );
     }
@@ -8804,7 +8805,7 @@ nlohmann::json ToolRegistry::executeGetAttenuationOfShielding( nlohmann::json pa
       throw runtime_error( "Material '" + material_name + "' not found." );
 
     const string thickness_str = shielding["Thickness"].get<string>();
-    const double thickness = PhysicalUnits::stringToDistance( thickness_str );
+    const double thickness = PhysicalUnits::stringToDistance( PhysicalUnits::removeThousandsCommas( thickness_str ) );
 
     if( thickness < 0.0 )
       throw runtime_error( "Thickness must be positive." );
@@ -9146,7 +9147,7 @@ nlohmann::json ToolRegistry::executePhotopeakDetectionCalc(nlohmann::json params
       if( !info.material )
         throw runtime_error( "Material '" + material_name + "' not found in material database" );
 
-      info.thickness = PhysicalUnits::stringToDistance( thickness_str );
+      info.thickness = PhysicalUnits::stringToDistance( PhysicalUnits::removeThousandsCommas( thickness_str ) );
 
       if( info.thickness < 0.0 )
         throw runtime_error( "Thickness must be non-negative for material '" + material_name + "', got " + thickness_str );
@@ -10537,7 +10538,7 @@ nlohmann::json ToolRegistry::executeSearchSourcesByEnergy(nlohmann::json params,
   double min_half_life = 0.0;
   try
   {
-    min_half_life = PhysicalUnits::stringToTimeDuration( min_half_life_str );
+    min_half_life = PhysicalUnits::stringToTimeDuration( PhysicalUnits::removeThousandsCommas( min_half_life_str ) );
   }catch( std::exception &e )
   {
     throw std::runtime_error( std::string("Invalid min_half_life format: ") + e.what()

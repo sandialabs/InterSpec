@@ -131,14 +131,42 @@ namespace
   
   /** Reads an activity of a Source.lib: a plain number is in becquerel, but it may also have units (e.g., "10uCi").
    Throws exception if it is neither (e.g., for the "5E+03 Cu backing" of a comment; see MakeDrfCalc::activityInText). */
-  double src_lib_activity( const string &text )
+  double src_lib_activity( const string &file_text )
   {
+    const string text = PhysicalUnits::removeThousandsCommas( file_text );
     double activity = 0.0;
     if( XmlUtils::parse_number( text, activity ) )
       return activity * PhysicalUnits::bq;
     
     return MakeDrfCalc::activityInText( text );
   }//double src_lib_activity( const string &text )
+  
+  
+  /** Reads the date of a line of a Source.lib; gives a special value (see SpecUtils::is_special) if it is not a date.
+
+   SpecUtils::time_from_string(...) reads most of them, but takes "8/5/22" as May 8, although "8/5/2022" is August 5, and does not know
+   "08-25-2022" or "25-Aug-22"; it is also used for spectrum files, so these are taken care of here.
+   */
+  SpecUtils::time_point_t src_lib_date( const string &field )
+  {
+    static const std::regex numbers_expr( "(\\d{1,2})(?:/(\\d{1,2})/(\\d{2}|\\d{4})|-(\\d{1,2})-(\\d{4}))[,;]*" );
+    static const std::regex month_name_expr( "(\\d{1,2}-[A-Za-z]{3}-)(\\d{2})[,;]*" );
+    
+    // As for SpecUtils, "69" to "99" are of the last century
+    const auto full_year = []( const string &year ) -> string {
+      return ((year.size() == 4) ? "" : ((year >= "69") ? "19" : "20")) + year;
+    };//full_year
+    
+    string text = field;
+    std::smatch mtch;
+    if( std::regex_match( field, mtch, numbers_expr ) )
+      text = mtch.str(1) + "/" + mtch.str(2) + mtch.str(4) + "/" + full_year( mtch.str(3) + mtch.str(5) );
+    else if( std::regex_match( field, mtch, month_name_expr ) )
+      text = mtch.str(1) + full_year( mtch.str(2) );
+    
+    // Month first, or day first if it is not possible otherwise
+    return SpecUtils::time_from_string( text, SpecUtils::DateParseEndianType::MiddleEndianFirst );
+  }//src_lib_date(...)
   
   
   /** If a line of a Source.lib, with no spaces before its text, is a comment, such as a source that is commented out. */
@@ -190,7 +218,7 @@ namespace
       return false;
     
     // `to_ptime(...)` gives 1970-Jan-01 for the special value a string that is not a date is read as
-    const SpecUtils::time_point_t datestr = SpecUtils::time_from_string( fields[2] );
+    const SpecUtils::time_point_t datestr = src_lib_date( fields[2] );
     if( SpecUtils::is_special( datestr ) )
       return false;
     src_info.m_activity_date = to_ptime( datestr );
@@ -587,6 +615,7 @@ void MakeDrfSrcDef::create()
   distValidator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
   distValidator->setInvalidNoMatchText( WString::tr("msd-tt-dist-format") );
   m_distanceEdit->setValidator( distValidator );
+  WidgetUtils::acceptThousandsCommas( m_distanceEdit );
   m_distanceEdit->setText( "50 cm" );
   WidgetUtils::addMissingDistanceUnit( m_distanceEdit );
   m_distanceEdit->changed().connect( this, &MakeDrfSrcDef::handleUserInput );
@@ -606,6 +635,7 @@ void MakeDrfSrcDef::create()
 #endif
   m_distanceUncertLabel->setBuddy( m_distanceUncertEdit );
   m_distanceUncertEdit->setValidator( distValidator );
+  WidgetUtils::acceptThousandsCommas( m_distanceUncertEdit );
   m_distanceUncertEdit->setPlaceholderText( WString::tr("msd-distance-uncert-ph") );
   WidgetUtils::addMissingDistanceUnit( m_distanceUncertEdit );
   m_distanceUncertEdit->changed().connect( this, &MakeDrfSrcDef::handleUserInput );
@@ -630,6 +660,7 @@ void MakeDrfSrcDef::create()
   val->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
   val->setInvalidNoMatchText( WString::tr("msd-tt-act-format") );
   m_activityEdit->setValidator( val );
+  WidgetUtils::acceptThousandsCommas( m_activityEdit );
   const bool useCi = !UserPreferences::preferenceValue<bool>( "DisplayBecquerel", InterSpec::instance() );
   m_activityEdit->setText( useCi ? "100 uCi" : "3.7 MBq" );
   m_activityEdit->changed().connect( this, &MakeDrfSrcDef::handleUserInput );
@@ -696,6 +727,7 @@ void MakeDrfSrcDef::create()
   val->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
   val->setInvalidNoMatchText( WString::tr("msd-tt-age-format") );
   m_sourceAgeAtAssay->setValidator( val );
+  WidgetUtils::acceptThousandsCommas( m_sourceAgeAtAssay );
   m_sourceAgeAtAssay->setText( "0s" );
   
   
@@ -997,9 +1029,15 @@ std::vector<MakeDrfSrcDef::InputProblem> MakeDrfSrcDef::validate()
   {
     if( m_shieldingSelect->isGenericMaterial() )
     {
+      // With both blank there is no shielding, but else both are needed
+      const bool incomplete = m_shieldingSelect->isIncompleteGeneric();
+      const bool blank_an = (incomplete && m_shieldingSelect->atomicNumberEdit()->text().empty());
+      
       try
       {
         m_shieldingSelect->atomicNumber();
+        if( blank_an )
+          throw runtime_error( "Blank atomic number" );
       }catch( std::exception & )
       {
         add( m_shieldingSelect->atomicNumberEdit(), WString::tr("msd-err-shield-an") );
@@ -1008,6 +1046,8 @@ std::vector<MakeDrfSrcDef::InputProblem> MakeDrfSrcDef::validate()
       try
       {
         m_shieldingSelect->arealDensity();
+        if( incomplete && !blank_an )
+          throw runtime_error( "Blank areal density" );
       }catch( std::exception & )
       {
         add( m_shieldingSelect->arealDensityEdit(), WString::tr("msd-err-shield-ad") );

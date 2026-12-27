@@ -335,11 +335,13 @@ namespace AnalystChecks
    @param energy The energy (in keV) to calculate the expected FWHM for
    @param interspec Pointer to the InterSpec session
    @param source If non-null, set to a short description of where the FWHM came from.
+   @param specType The spectrum the peak is in; see #make_expected_fwhm_fcn.
    @return The expected FWHM in keV
    @throws std::runtime_error if no InterSpec session, no foreground loaded, energy not positive,
            or FWHM cannot be determined
    */
-  InterSpec_API float get_expected_fwhm( const double energy, InterSpec *interspec, std::string *source = nullptr );
+  InterSpec_API float get_expected_fwhm( const double energy, InterSpec *interspec, std::string *source = nullptr,
+                                         const SpecUtils::SpectrumType specType = SpecUtils::SpectrumType::Foreground );
 
   /** Returns a callable giving the expected FWHM (keV) at an energy (keV).
 
@@ -355,10 +357,13 @@ namespace AnalystChecks
 
    @param interspec Pointer to the InterSpec session
    @param source If non-null, set to a short description of where the FWHM comes from.
+   @param specType The spectrum the peaks are in.  The FWHM is that of the foreground, unless this spectrum is from another
+          kind of detector (see #PeakSearchGuiUtils::is_from_other_detector_kind).
    @return Function mapping energy (keV) to expected FWHM (keV)
    @throws std::runtime_error if no InterSpec session or no foreground loaded
    */
-  InterSpec_API std::function<float(double)> make_expected_fwhm_fcn( InterSpec *interspec, std::string *source = nullptr );
+  InterSpec_API std::function<float(double)> make_expected_fwhm_fcn( InterSpec *interspec, std::string *source = nullptr,
+                                         const SpecUtils::SpectrumType specType = SpecUtils::SpectrumType::Foreground );
 
   /** Worker-safe implementation of `make_expected_fwhm_fcn(InterSpec *)`.
 

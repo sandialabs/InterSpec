@@ -57,6 +57,7 @@
 #include "InterSpec/PeakFitUtils.h"
 #include "InterSpec/ReactionGamma.h"
 #include "InterSpec/PhysicalUnits.h"
+#include "InterSpec/PhysicalUnitsLocalized.h"
 #include "InterSpec/MakeFwhmForDrf.h"
 #include "InterSpec/CeeLoUtils.h"
 #include "InterSpec/ExportSpecFileCAM.h"
@@ -1525,12 +1526,12 @@ Wt::cpp17::any GenieLibraryModel::data( const WModelIndex &index, Wt::ItemDataRo
         //  Just the time - the column header says what it is.
         if( role != Wt::ItemDataRole::Display )
           return Wt::cpp17::any();
-        return Wt::cpp17::any( WString::fromUTF8( PhysicalUnits::printToBestTimeUnits(source.half_life_seconds) ) );
+        return Wt::cpp17::any( WString::fromUTF8( PhysicalUnitsLocalized::printToBestTimeUnits(source.half_life_seconds) ) );
 
       case Column::Age:
         if( !source.is_ageable || ((role != Wt::ItemDataRole::Display) && (role != Wt::ItemDataRole::Edit)) )
           return Wt::cpp17::any();
-        return Wt::cpp17::any( WString::fromUTF8( PhysicalUnits::printToBestTimeUnits(source.age_seconds) ) );
+        return Wt::cpp17::any( WString::fromUTF8( PhysicalUnitsLocalized::printToBestTimeUnits(source.age_seconds) ) );
 
       case Column::Key: //the key line belongs to a line row, not the source row
         return Wt::cpp17::any();
@@ -1668,7 +1669,7 @@ bool GenieLibraryModel::setData( const WModelIndex &index, const Wt::cpp17::any 
         const string str_value = Wt::cpp17::any_cast<WString>(value).toUTF8();
         try
         {
-          const double age = PhysicalUnits::stringToTimeDurationPossibleHalfLife(
+          const double age = PhysicalUnitsLocalized::stringToTimeDurationPossibleHalfLife(
                                                 str_value, source.half_life_seconds );
           source.age_seconds = age / PhysicalUnits::second;
         }catch( std::exception & )
@@ -2033,6 +2034,7 @@ GenieCnfOptionsWidget::GenieCnfOptionsWidget( InterSpec *viewer )
   distValidator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
   distValidator->setMandatory( true );
   m_effDistanceEdit->setValidator( distValidator );
+  WidgetUtils::acceptThousandsCommas( m_effDistanceEdit );
 
   WidgetUtils::addMissingDistanceUnit( m_effDistanceEdit );
   m_effDistanceEdit->changed().connect( this, &GenieCnfOptionsWidget::handleEfficiencyOrEnergyCalChanged );

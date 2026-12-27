@@ -121,6 +121,7 @@
   <message id="units-labels-minute">minuto|minutos|min|m</message>
   <message id="units-labels-hours">horas|hora|hrs|h</message>
   <message id="units-labels-days">días|día|d</message>
+  <message id="units-labels-weeks">semanas|semana|weeks|week|wks|wk</message>
   <message id="units-labels-year">años|año|a|y</message>
   <message id="units-labels-half-lives">vmd|vidamedia|vidasmedias|vida-media|vidas-medias|vidas medias|vida media</message>
   <!-- Units to use when writing a time duration out -->

@@ -1503,6 +1503,7 @@ BatchGuiActShieldAnaWidget::BatchGuiActShieldAnaWidget()
   m_distance_edit->setWidth( 100 );
 
   m_distance_edit->setValidator( std::make_shared<WRegExpValidator>( PhysicalUnits::sm_distanceUnitOptionalRegex ) );
+  WidgetUtils::acceptThousandsCommas( m_distance_edit );
   m_distance_edit->changed().connect( this, &BatchGuiActShieldAnaWidget::distanceValueChanged );
   m_distance_edit->enterPressed().connect( this, &BatchGuiActShieldAnaWidget::distanceValueChanged );
 

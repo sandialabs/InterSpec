@@ -40,6 +40,7 @@
 #include <stdexcept>
 
 #include <Wt/WText.h>
+#include <Wt/WLocale.h>
 #include <Wt/WLineEdit.h>
 #include <Wt/WApplication.h>
 #include <Wt/WContainerWidget.h>
@@ -55,9 +56,12 @@
 #include "InterSpec/MaterialDB.h"
 #include "InterSpec/XmlUtils.hpp"
 #include "InterSpec/PhysicalUnits.h"
+#include "InterSpec/PhysicalUnitsLocalized.h"
 #include "InterSpec/ShieldingSelect.h"
 #include "InterSpec/UserPreferences.h"
+#include "InterSpec/UndoRedoManager.h"
 #include "InterSpec/SimpleActivityCalc.h"
+#include "InterSpec/NativeFloatSpinBox.h"
 #include "InterSpec/DetectorEfficiency.h"
 #include "InterSpec/DecayDataBaseServer.h"
 #include "InterSpec/GammaInteractionCalc.h"
@@ -1218,6 +1222,10 @@ struct CalcAccess : public SimpleActivityCalc
   static SimpleActivityCalcInput input( const SimpleActivityCalc &calc ){ return (calc.*(&CalcAccess::createCalcInput))(); }
 
   static string age( const SimpleActivityCalc &calc ){ return (calc.*(&CalcAccess::m_ageEdit))->text().toUTF8(); }
+  static bool age_is_marked_valid( const SimpleActivityCalc &calc )
+  {
+    return ((calc.*(&CalcAccess::m_ageEdit))->validate() == Wt::ValidationState::Valid);
+  }
 
   static void enter_age( SimpleActivityCalc &calc, const string &age )
   {
@@ -1238,6 +1246,19 @@ struct CalcAccess : public SimpleActivityCalc
     Wt::WLineEdit * const edit = (calc.*(&CalcAccess::m_shieldingSelect))->thicknessEdit();
     edit->setText( Wt::WString::fromUTF8(thickness) );
     edit->changed().emit();
+  }
+
+  /** For a shielding that is generic already. */
+  static void enter_generic_shielding( SimpleActivityCalc &calc, const string &atomic_number, const string &areal_density )
+  {
+    ShieldingSelect * const shielding = calc.*(&CalcAccess::m_shieldingSelect);
+    BOOST_REQUIRE( shielding->isGenericMaterial() );
+    for( const pair<Wt::WFormWidget *,string> &input : { pair<Wt::WFormWidget *,string>{ shielding->atomicNumberEdit(), atomic_number },
+                                                         pair<Wt::WFormWidget *,string>{ shielding->arealDensityEdit(), areal_density } } )
+    {
+      input.first->setValueText( Wt::WString::fromUTF8(input.second) );
+      input.first->changed().emit();
+    }
   }
 
   /** If the text with the result is on screen, whatever it is. */
@@ -1308,7 +1329,8 @@ public:
   SimpleActivityCalc *m_calc = nullptr;
   vector<string> m_messages;
 
-  CalcFixture( const shared_ptr<DetectorPeakResponse> &detector, const vector<PeakDef> &peaks )
+  /** \param language The language of the user, like "fr"; blank for the one of the browser, which is English. */
+  CalcFixture( const shared_ptr<DetectorPeakResponse> &detector, const vector<PeakDef> &peaks, const string &language = "" )
   {
     const string app_root = SpecUtils::append_path( InterSpec::staticDataDirectory(), ".." );
     m_env.reset( new Wt::Test::WTestEnvironment( "", "", Wt::EntryPointType::Application ) );
@@ -1317,6 +1339,8 @@ public:
     m_lock.reset( new Wt::WApplication::UpdateLock( app ) );
     m_interspec = app->viewer();
     BOOST_REQUIRE( m_interspec );
+    if( !language.empty() )
+      app->setLocale( Wt::WLocale( language ) );
 
     const string path = SpecUtils::append_path( InterSpec::staticDataDirectory(),
                                 "reference_spectra/Common_Field_Nuclides/Detective X/Br82_Unshielded.txt" );
@@ -1402,6 +1426,128 @@ BOOST_AUTO_TEST_CASE( SimpleActivityCalc_Age )
   BOOST_CHECK( !CalcAccess::shown( calc ).result.empty() );
   BOOST_CHECK( fixture.m_messages.empty() );
 }//BOOST_AUTO_TEST_CASE( SimpleActivityCalc_Age )
+
+
+/** The age can be entered with the units of the user's language, as in the other tools; and what is saved, or is in a link, can be read in
+ any language. */
+BOOST_AUTO_TEST_CASE( SimpleActivityCalc_LocalizedAge )
+{
+  set_data_dir();
+  const SandiaDecay::Nuclide * const th232 = DecayDataBaseServer::database()->nuclide( "Th232" );
+  BOOST_REQUIRE( th232 );
+  const double year = PhysicalUnits::year, day = PhysicalUnits::day, hl = th232->halfLife, default_age = PeakDef::defaultDecayTime( th232 );
+
+  struct Language{ string locale; vector<pair<string,double>> ages; };
+  const vector<Language> languages{
+    { "fr", { {"5 ans", 5.0*year}, {"1.5 an", 1.5*year}, {"400 jours", 400.0*day}, {"2 ans 3 j", 2.0*year + 3.0*day}, {"0.5 demi-vie", 0.5*hl} } },
+    { "es", { {"5 a\xC3\xB1os", 5.0*year}, {"30 d\xC3\xAD" "as", 30.0*day}, {"0.5 vida media", 0.5*hl} } },
+    { "ru", { {"5 \xD0\xBB\xD0\xB5\xD1\x82", 5.0*year} } },
+    { "ja", { {"5\xE5\xB9\xB4", 5.0*year} } },
+    { "id", { {"5 tahun", 5.0*year}, {"3 hari", 3.0*day} } }
+  };
+
+  for( const Language &language : languages )
+  {
+    CalcFixture fixture( far_field_detector(), { source_peak("Th232 583.187 keV",583.19) }, language.locale );
+    SimpleActivityCalc &calc = *fixture.m_calc;
+
+    // The age that is used, or a negative number if there is an error
+    const auto used_age = [&calc]() -> double {
+      try
+      {
+        return CalcAccess::input( calc ).age;
+      }catch( std::exception & )
+      {
+      }
+      return -1.0;
+    };//used_age
+
+    vector<pair<string,double>> ages = language.ages;
+    for( const pair<string,double> &english : vector<pair<string,double>>{ {"5 y", 5.0*year}, {"2 years 3 days", 2.0*year + 3.0*day}, {"1E-9 hl", 1.0E-9*hl} } )
+      ages.push_back( english );
+
+    for( const pair<string,double> &age : ages )
+    {
+      BOOST_TEST_CONTEXT( "Age '" << age.first << "', in '" << language.locale << "'" )
+      {
+        CalcAccess::enter_age( calc, age.first );
+        BOOST_CHECK( CalcAccess::age_is_marked_valid( calc ) );
+        BOOST_CHECK_EQUAL( CalcAccess::age( calc ), age.first );
+        const CalcAccess::Shown shown = CalcAccess::shown( calc );
+        BOOST_CHECK_MESSAGE( shown.error.empty() && !shown.result.empty(), "error '" << shown.error << "'" );
+        BOOST_CHECK_CLOSE( used_age(), age.second, 0.01 );
+
+        // A link, and a saved state, are in English, whatever the language of the one who made them
+        const string url = calc.encodeStateToUrl();
+        const size_t age_pos = url.find( "&AGE=" );
+        BOOST_REQUIRE_MESSAGE( age_pos != string::npos, url );
+        const string url_age = url.substr( age_pos + 5, url.find( '&', age_pos + 5 ) - age_pos - 5 );
+
+        rapidxml::xml_document<char> doc;
+        rapidxml::xml_node<char> * const root = doc.allocate_node( rapidxml::node_element, "root" );
+        doc.append_node( root );
+        calc.currentState()->serialize( root );
+        const rapidxml::xml_node<char> * const state_node = XML_FIRST_NODE( root, "SimpleActivityCalcState" );
+        BOOST_REQUIRE( state_node && XML_FIRST_NODE( state_node, "NuclideAgeStr" ) );
+        const string xml_age = SpecUtils::xml_value_str( XML_FIRST_NODE( state_node, "NuclideAgeStr" ) );
+
+        for( const string &saved : { url_age, xml_age } )
+        {
+          double english = -1.0;
+          try{ english = PhysicalUnits::stringToTimeDurationPossibleHalfLife( saved, hl ); }catch( std::exception & ){}
+          BOOST_CHECK_MESSAGE( fabs(english - age.second) <= 1.0E-4*age.second, "'" << saved << "' is saved, which is not an age in English" );
+        }
+
+        // Both can be loaded in this language
+        CalcAccess::enter_age( calc, "1 y" );
+        BOOST_CHECK_NO_THROW( calc.handleAppUrl( url ) );
+        BOOST_CHECK_CLOSE( used_age(), age.second, 0.01 );
+        SimpleActivityCalcState from_xml;
+        BOOST_REQUIRE_NO_THROW( from_xml.deSerialize( state_node ) );
+        CalcAccess::enter_age( calc, "1 y" );
+        calc.setState( from_xml );
+        BOOST_CHECK_CLOSE( used_age(), age.second, 0.01 );
+      }//BOOST_TEST_CONTEXT
+    }//for( loop over ages )
+
+    // A link with the text of this language, from someone who typed it in
+    for( const pair<string,double> &age : language.ages )
+    {
+      BOOST_CHECK_NO_THROW( calc.handleAppUrl( "V=1&E=583.19&N=Th232&DIST=1 m&GEOM=Point&AGE=" + age.first ) );
+      const double used = used_age();
+      BOOST_CHECK_MESSAGE( fabs(used - age.second) <= 1.0E-4*age.second, "A link with '" << age.first << "' gave " << used/year << " years" );
+    }
+
+    // The default age that is filled in is in the language of the user
+    CalcAccess::enter_age( calc, "" );
+    BOOST_CHECK_EQUAL( CalcAccess::age( calc ), PhysicalUnitsLocalized::printToBestTimeUnits( default_age ) );
+    BOOST_CHECK_CLOSE( used_age(), default_age, 0.1 );
+    BOOST_CHECK( !CalcAccess::shown( calc ).result.empty() );
+
+    // What is no age in any language still gives the error
+    for( const string &bad : { "1 yeer", "5", "abc", "-5 y" } )
+    {
+      CalcAccess::enter_age( calc, bad );
+      BOOST_CHECK_MESSAGE( CalcAccess::shown( calc ).result.empty() && !CalcAccess::shown( calc ).error.empty(), "'" << bad << "' was accepted" );
+      BOOST_CHECK_EQUAL( CalcAccess::age( calc ), bad );
+    }
+  }//for( loop over languages )
+}//BOOST_AUTO_TEST_CASE( SimpleActivityCalc_LocalizedAge )
+
+
+/** In English, the text of an age is saved exactly as it was entered. */
+BOOST_AUTO_TEST_CASE( SimpleActivityCalc_EnglishAgeIsSavedAsEntered )
+{
+  set_data_dir();
+  CalcFixture fixture( far_field_detector(), { source_peak("Th232 583.187 keV",583.19) } );
+  SimpleActivityCalc &calc = *fixture.m_calc;
+  for( const string age : { "5 y", "2.50 years", "0.5 half-lives", "400 d 12 h", "1 yeer" } )
+  {
+    CalcAccess::enter_age( calc, age );
+    BOOST_CHECK_EQUAL( calc.currentState()->nuclideAgeStr, age );
+    BOOST_CHECK_MESSAGE( (calc.encodeStateToUrl() + "&").find( "&AGE=" + age + "&" ) != string::npos, calc.encodeStateToUrl() );
+  }
+}//BOOST_AUTO_TEST_CASE( SimpleActivityCalc_EnglishAgeIsSavedAsEntered )
 
 
 /** If no counts are expected in the peak whatever the activity is, there is no answer. */
@@ -1860,3 +2006,50 @@ BOOST_AUTO_TEST_CASE( SimpleActivityCalc_IncompleteShieldingThickness )
     }//BOOST_TEST_CONTEXT
   }//for( loop over thicknesses )
 }//BOOST_AUTO_TEST_CASE( SimpleActivityCalc_IncompleteShieldingThickness )
+
+
+/** With only one of the atomic number and areal density, there must not be an activity as if there were no shielding. */
+BOOST_AUTO_TEST_CASE( SimpleActivityCalc_HalfEnteredGenericShielding )
+{
+  set_data_dir();
+
+  // For a fixed-geometry detector there is only the point geometry
+  for( const char * const geometry : { "Point", "Plane", "Fixed" } )
+  {
+    const bool is_fixed = (geometry == string("Fixed"));
+    CalcFixture fixture( is_fixed ? fixed_geometry_detector().drf : far_field_detector(), { source_peak("Cs137 661.657 keV",661.66) } );
+    SimpleActivityCalc &calc = *fixture.m_calc;
+    const string url = "V=1&E=661.66&N=Cs137&DIST=1 m&GEOM=" + string(is_fixed ? "Point" : geometry);
+
+    BOOST_TEST_CONTEXT( "Geometry " << geometry )
+    {
+      calc.handleAppUrl( url );
+      const double unshielded = CalcAccess::calculate( calc ).activity;
+      calc.handleAppUrl( url + "&AN=26&AD=10" );
+      const double shielded = CalcAccess::calculate( calc ).activity;
+      BOOST_CHECK_GT( shielded, 1.5*unshielded );
+
+      for( const pair<string,string> &input : { pair<string,string>{ "", "10" }, pair<string,string>{ "26", "" } } )
+      {
+        CalcAccess::enter_generic_shielding( calc, input.first, input.second );
+        const CalcAccess::Shown shown = CalcAccess::shown( calc );
+        BOOST_CHECK_MESSAGE( shown.result.empty(), "'" << input.first << "' and '" << input.second << "' gave '" << shown.result << "'" );
+        BOOST_CHECK_MESSAGE( shown.error.find("atomic number") != string::npos, "The error is '" << shown.error << "'" );
+        BOOST_CHECK_NO_THROW( calc.currentState() );
+        BOOST_CHECK_NO_THROW( calc.encodeStateToUrl() );
+
+        CalcAccess::enter_generic_shielding( calc, "26", "10" );
+        BOOST_CHECK( CalcAccess::shown( calc ).error.empty() );
+        BOOST_CHECK_CLOSE( CalcAccess::calculate( calc ).activity, shielded, 1.0E-4 );
+      }//for( loop over which of the two is blank )
+
+      // These are no shielding
+      for( const pair<string,string> &input : { pair<string,string>{ "", "" }, pair<string,string>{ "26", "0" }, pair<string,string>{ "", "0" } } )
+      {
+        CalcAccess::enter_generic_shielding( calc, input.first, input.second );
+        BOOST_CHECK_EQUAL( CalcAccess::shown( calc ).error, "" );
+        BOOST_CHECK_CLOSE( CalcAccess::calculate( calc ).activity, unshielded, 1.0E-4 );
+      }
+    }//BOOST_TEST_CONTEXT
+  }//for( loop over geometries )
+}//BOOST_AUTO_TEST_CASE( SimpleActivityCalc_HalfEnteredGenericShielding )

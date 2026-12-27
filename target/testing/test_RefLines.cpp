@@ -785,6 +785,32 @@ BOOST_AUTO_TEST_CASE( testFissionBuildupIsNotUsedPartly )
 }//BOOST_AUTO_TEST_CASE( testFissionBuildupIsNotUsedPartly )
 
 
+// The build-up time can be given in weeks
+BOOST_AUTO_TEST_CASE( testFissionBuildupInWeeks )
+{
+  SetDataDirs::set_data_dir();
+
+  for( const auto &input : { make_pair("1 week", 7.0), make_pair("2 weeks buildup", 14.0), make_pair("1 wk 3 d", 10.0), make_pair("1 week 3 d buildup", 10.0),
+                             make_pair("1 week and 3 d", 10.0), make_pair("1.5 wks", 10.5), make_pair("2 weeks, 5 h decay", 14.0),
+                             make_pair("3 d, 1 week decay", 3.0) } )
+  {
+    const SandiaDecay::Nuclide *nuc = nullptr;
+    FissionType type = FissionType::Thermal;
+    double buildup = -1.0;
+    BOOST_CHECK( parse_fission_source_text( string("Fission U235 Thermal, ") + input.first, nuc, type, buildup ) );
+    BOOST_CHECK_MESSAGE( fabs(buildup/PhysicalUnits::day - input.second) < 1.0E-3,
+                         "'" << input.first << "' gave a build-up of " << buildup/PhysicalUnits::day << " days" );
+  }
+
+  // A week is longer than a day, so this order is not clear, as for "12 h 1 d"
+  const SandiaDecay::Nuclide *nuc = nullptr;
+  FissionType type = FissionType::Thermal;
+  double buildup = -1.0;
+  BOOST_CHECK( parse_fission_source_text( "Fission U235 Thermal, 3 d 1 week", nuc, type, buildup ) );
+  BOOST_CHECK_EQUAL( buildup, 0.0 );
+}//BOOST_AUTO_TEST_CASE( testFissionBuildupInWeeks )
+
+
 BOOST_AUTO_TEST_CASE( testReaction )
 {
   SetDataDirs::set_data_dir();

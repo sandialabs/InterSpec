@@ -3553,6 +3553,7 @@ ShieldingSourceDisplay::ShieldingSourceDisplay( std::shared_ptr<PeakModel> peakM
 
   m_distanceLabel->setBuddy( m_distanceEdit );
   m_distanceEdit->setValidator( distValidator );
+  WidgetUtils::acceptThousandsCommas( m_distanceEdit );
   HelpSystem::attachToolTipOn( m_distanceEdit, WString::tr("ssd-tt-distance"), showToolTips );
 
   // Off-axis source offsets; like distances, but may be negative
@@ -3581,6 +3582,7 @@ ShieldingSourceDisplay::ShieldingSourceDisplay( std::shared_ptr<PeakModel> peakM
 #endif
     edit->setTextSize( 5 );
     edit->setValidator( distValidator );
+    WidgetUtils::acceptThousandsCommas( edit );
   }//for( both offset edits )
 
   m_offsetLabel1->setBuddy( m_offsetEdit1 );
@@ -3962,6 +3964,7 @@ ShieldingSourceDisplay::ShieldingSourceDisplay( std::shared_ptr<PeakModel> peakM
   m_randomSumTimeEdit = lineDiv->addNew<WLineEdit>();
   m_randomSumTimeEdit->addStyleClass( "RandomSumTimeEdit" );
   m_randomSumTimeEdit->setAutoComplete( false );
+  WidgetUtils::acceptThousandsCommas( m_randomSumTimeEdit );
   m_randomSumTimeEdit->setPlaceholderText( WString::tr("ssd-random-sum-time-placeholder") );
   m_randomSumTimeEdit->changed().connect( this, &ShieldingSourceDisplay::randomSumInputChanged );
   m_randomSumTimeEdit->enterPressed().connect( this, &ShieldingSourceDisplay::randomSumInputChanged );
@@ -4032,6 +4035,7 @@ ShieldingSourceDisplay::ShieldingSourceDisplay( std::shared_ptr<PeakModel> peakM
   m_backDecayEdit = lineDiv->addNew<WLineEdit>();
   m_backDecayEdit->addStyleClass( "BackDecayEdit" );
   m_backDecayEdit->setAutoComplete( false );
+  WidgetUtils::acceptThousandsCommas( m_backDecayEdit );
   m_backDecayEdit->changed().connect( this, &ShieldingSourceDisplay::backDecayInputChanged );
   m_backDecayEdit->enterPressed().connect( this, &ShieldingSourceDisplay::backDecayInputChanged );
 
@@ -4839,6 +4843,7 @@ void ShieldingSourceDisplay::showInputTruthValuesWindow()
         value->setAttributeValue( "spellcheck", "off" );
 #endif
         setFieldValue( value, SourceFitModel::Columns::kTruthActivity );
+        WidgetUtils::acceptThousandsCommas( value );
         
         auto valueUpdate = [fieldUpdate,value](){
           fieldUpdate( value, SourceFitModel::Columns::kTruthActivity );
@@ -4856,6 +4861,7 @@ void ShieldingSourceDisplay::showInputTruthValuesWindow()
         tolerance->setAttributeValue( "spellcheck", "off" );
 #endif
         setFieldValue( tolerance, SourceFitModel::Columns::kTruthActivityTolerance );
+        WidgetUtils::acceptThousandsCommas( tolerance );
         auto toleranceUpdate = [fieldUpdate,tolerance](){
           fieldUpdate( tolerance, SourceFitModel::Columns::kTruthActivityTolerance );
         };
@@ -4877,6 +4883,7 @@ void ShieldingSourceDisplay::showInputTruthValuesWindow()
         value->setAttributeValue( "spellcheck", "off" );
 #endif
         setFieldValue( value, SourceFitModel::Columns::kTruthAge );
+        WidgetUtils::acceptThousandsCommas( value );
         
         auto valueUpdate = [fieldUpdate,value](){
           fieldUpdate( value, SourceFitModel::Columns::kTruthAge );
@@ -4894,6 +4901,7 @@ void ShieldingSourceDisplay::showInputTruthValuesWindow()
         tolerance->setAttributeValue( "spellcheck", "off" );
 #endif
         setFieldValue( tolerance, SourceFitModel::Columns::kTruthAgeTolerance );
+        WidgetUtils::acceptThousandsCommas( tolerance );
         auto toleranceUpdate = [fieldUpdate,tolerance](){
           fieldUpdate( tolerance, SourceFitModel::Columns::kTruthAgeTolerance );
         };
@@ -5142,9 +5150,11 @@ void ShieldingSourceDisplay::showInputTruthValuesWindow()
           value->setAttributeValue( "autocorrect", "off" );
           value->setAttributeValue( "spellcheck", "off" );
 #endif
-          auto validator = std::make_shared<WRegExpValidator>( PhysicalUnits::sm_distanceRegex );
+          auto validator = std::make_shared<WRegExpValidator>( PhysicalUnits::sm_distanceUnitOptionalRegex );
           validator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
           value->setValidator( validator );
+          WidgetUtils::acceptThousandsCommas( value );
+          WidgetUtils::addMissingDistanceUnit( value );
           label->setBuddy( value );
           
           if( *thicknessVal )
@@ -5183,9 +5193,11 @@ void ShieldingSourceDisplay::showInputTruthValuesWindow()
           tolerance->setAttributeValue( "spellcheck", "off" );
 #endif
 
-          auto tolValidator = std::make_shared<WRegExpValidator>( PhysicalUnits::sm_distanceRegex );
+          auto tolValidator = std::make_shared<WRegExpValidator>( PhysicalUnits::sm_distanceUnitOptionalRegex );
           tolValidator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
           tolerance->setValidator( tolValidator );
+          WidgetUtils::acceptThousandsCommas( tolerance );
+          WidgetUtils::addMissingDistanceUnit( tolerance );
           
           auto updateTolerance = [tolerance,toleranceVal](){
             const string txt = tolerance->text().toUTF8();

@@ -514,48 +514,9 @@ namespace
   }//unfit_peak_error_message(...)
 
 
-  /** The peak-fit preferences of a displayed spectrum.  Only the foreground is given some when it is loaded, so if the background or
-   secondary has none of its own, those of the foreground are used, as when the user fits a peak of it on the chart (see
-   PeakSearchGuiUtils::fit_peak_from_double_click). */
-  shared_ptr<const PeakFitDetPrefs> displayed_peak_fit_prefs( InterSpec *interspec, const SpecUtils::SpectrumType type )
-  {
-    const shared_ptr<const SpecMeas> meas = interspec->measurment( type );
-    const shared_ptr<const PeakFitDetPrefs> prefs = meas ? meas->peakFitDetPrefs() : nullptr;
-    if( prefs || (type == SpecUtils::SpectrumType::Foreground) )
-      return prefs;
-
-    const shared_ptr<const SpecMeas> foreground = interspec->measurment( SpecUtils::SpectrumType::Foreground );
-    return foreground ? foreground->peakFitDetPrefs() : nullptr;
-  }//displayed_peak_fit_prefs(...)
-
-
-  /** If the files say that a displayed background or secondary is from another kind of detector than the foreground, so the type of
-   detector of the foreground is not that of this spectrum.  This compares the same as InterSpec::determinePeakFitDetPrefs does for a
-   new foreground, but a file that does not say what it is from is taken to be from the detector of the foreground. */
-  bool is_from_other_detector( InterSpec *interspec, const SpecUtils::SpectrumType type )
-  {
-    const shared_ptr<const SpecMeas> foreground = interspec->measurment( SpecUtils::SpectrumType::Foreground );
-    const shared_ptr<const SpecMeas> meas = interspec->measurment( type );
-    if( !meas || !foreground || (meas == foreground) )
-      return false;
-
-    if( !meas->instrument_id().empty() && (meas->instrument_id() == foreground->instrument_id()) )
-      return false;
-
-    if( meas->detector_type() != SpecUtils::DetectorType::Unknown )
-      return (meas->detector_type() != foreground->detector_type());
-
-    if( !meas->manufacturer().empty() && (meas->manufacturer() == foreground->manufacturer())
-       && (meas->instrument_model() == foreground->instrument_model()) )
-      return false;
-
-    const auto differ = []( const string &lhs, const string &rhs ) -> bool {
-      return !lhs.empty() && !rhs.empty() && (lhs != rhs);
-    };
-    return differ( meas->instrument_id(), foreground->instrument_id() )
-           || differ( meas->manufacturer(), foreground->manufacturer() )
-           || differ( meas->instrument_model(), foreground->instrument_model() );
-  }//is_from_other_detector(...)
+  using PeakSearchGuiUtils::displayed_peak_fit_prefs;
+  using PeakSearchGuiUtils::is_from_other_detector;
+  using PeakSearchGuiUtils::is_from_other_detector_kind;
 
 
   /** The detector class for expected-FWHM estimates: from the peak-fit preferences (`fit_prefs`, else
@@ -3084,10 +3045,10 @@ namespace AnalystChecks
       if( specType == SpecUtils::SpectrumType::Foreground )
         background = interspec->displayedHistogram( SpecUtils::SpectrumType::Background );
       
-      // Get detector response function; fall back to foreground SpecMeas's DRF if needed
+      // Get detector response function; fall back to foreground SpecMeas's DRF if needed (and it is for this kind of detector)
       std::shared_ptr<const DetectorPeakResponse> drf = meas->detector();
       std::shared_ptr<const PeakFitDetPrefs> peak_fit_prefs = displayed_peak_fit_prefs( interspec, specType );
-      if( !drf && (specType != SpecUtils::SpectrumType::Foreground) )
+      if( !drf && (specType != SpecUtils::SpectrumType::Foreground) && !is_from_other_detector_kind( interspec, specType ) )
       {
         std::shared_ptr<SpecMeas> fg_meas = interspec->measurment( SpecUtils::SpectrumType::Foreground );
         if( fg_meas )
@@ -3318,7 +3279,7 @@ namespace AnalystChecks
 
       shared_ptr<const DetectorPeakResponse> drf = meas->detector();
       shared_ptr<const PeakFitDetPrefs> peak_fit_prefs = displayed_peak_fit_prefs( interspec, specType );
-      if( !drf && (specType != SpecUtils::SpectrumType::Foreground) )
+      if( !drf && (specType != SpecUtils::SpectrumType::Foreground) && !is_from_other_detector_kind( interspec, specType ) )
       {
         shared_ptr<SpecMeas> fg_meas = interspec->measurment( SpecUtils::SpectrumType::Foreground );
         if( fg_meas )
@@ -3695,13 +3656,16 @@ namespace AnalystChecks
   }//make_expected_fwhm_fcn(...)
 
 
-  std::function<float(double)> make_expected_fwhm_fcn( InterSpec *interspec, std::string *source )
+  std::function<float(double)> make_expected_fwhm_fcn( InterSpec *interspec, std::string *source,
+                                                       const SpecUtils::SpectrumType specType )
   {
     if( !interspec )
       throw std::runtime_error("No InterSpec session available");
 
-    shared_ptr<SpecMeas> meas = interspec->measurment(SpecUtils::SpectrumType::Foreground);
-    shared_ptr<const SpecUtils::Measurement> spectrum = interspec->displayedHistogram(SpecUtils::SpectrumType::Foreground);
+    const SpecUtils::SpectrumType type = is_from_other_detector_kind( interspec, specType )
+                                            ? specType : SpecUtils::SpectrumType::Foreground;
+    shared_ptr<SpecMeas> meas = interspec->measurment( type );
+    shared_ptr<const SpecUtils::Measurement> spectrum = interspec->displayedHistogram( type );
     if( !meas || !spectrum )
       throw std::runtime_error("No foreground loaded");
 
@@ -3711,7 +3675,7 @@ namespace AnalystChecks
     try
     {
       DetectedPeaksOptions opts;
-      opts.specType = SpecUtils::SpectrumType::Foreground;
+      opts.specType = type;
       opts.nonBackgroundPeaksOnly = false;
       const DetectedPeakStatus peaks = detected_peaks( opts, interspec );
       peak_deque = make_shared<deque<shared_ptr<const PeakDef>>>( begin(peaks.peaks), end(peaks.peaks) );
@@ -3724,12 +3688,13 @@ namespace AnalystChecks
   }//make_expected_fwhm_fcn( InterSpec * )
 
 
-  float get_expected_fwhm( const double energy, InterSpec *interspec, std::string *source )
+  float get_expected_fwhm( const double energy, InterSpec *interspec, std::string *source,
+                           const SpecUtils::SpectrumType specType )
   {
     if( !(energy > 0.0) || IsInf(energy) )
       throw std::runtime_error( "Energy must be positive to get an expected FWHM." );
 
-    const std::function<float(double)> fwhm_fcn = make_expected_fwhm_fcn( interspec, source );
+    const std::function<float(double)> fwhm_fcn = make_expected_fwhm_fcn( interspec, source, specType );
 
     const float fwhm = fwhm_fcn( energy );
 
@@ -4148,7 +4113,8 @@ namespace AnalystChecks
 
     // Validate peak is within 1 FWHM (or 1 keV, for energies given to the nearest keV) of the
     //  requested energy
-    const double max_energy_diff = std::max( 1.0, static_cast<double>( get_expected_fwhm( options.energy, interspec ) ) );
+    const double max_energy_diff = std::max( 1.0, static_cast<double>( get_expected_fwhm( options.energy, interspec,
+                                                                                               nullptr, options.specType ) ) );
     const double energy_diff = std::fabs( peak->mean() - options.energy );
     if( energy_diff > max_energy_diff )
     {
@@ -4873,7 +4839,7 @@ namespace AnalystChecks
 
     // Calculate search windows for each potential energy
     // Window = max(1.0, min(0.5*fwhm, 15.0)) - fairly arbitrary and untested
-    const std::function<float(double)> fwhm_fcn = make_expected_fwhm_fcn( interspec );
+    const std::function<float(double)> fwhm_fcn = make_expected_fwhm_fcn( interspec, nullptr, options.specType );
     const auto calc_window = [&fwhm_fcn]( const double energy ) -> double {
       if( energy <= 0.0 )
         return 1.0; // If energy is not positive, just use minimum window
@@ -5324,8 +5290,10 @@ namespace AnalystChecks
                           + " spectrum" );
     }
 
-    // Determine detector type for dead time threshold
-    const bool isHPGe = PeakFitUtils::is_likely_high_res( interspec );
+    // Determine detector type for dead time threshold (`is_likely_high_res` goes by the foreground)
+    const bool isHPGe = is_from_other_detector_kind( interspec, options.specType )
+                          ? (resolve_det_type( interspec, meas, spectrum ) == PeakFitUtils::CoarseResolutionType::High)
+                          : PeakFitUtils::is_likely_high_res( interspec );
     const double dead_time_threshold = isHPGe ? 0.20 : 0.10;
 
     // Calculate dead time fraction
@@ -5344,7 +5312,7 @@ namespace AnalystChecks
     SumPeakCheckStatus result;
 
     // Calculate search window for finding contributing peaks
-    const std::function<float(double)> fwhm_fcn = make_expected_fwhm_fcn( interspec );
+    const std::function<float(double)> fwhm_fcn = make_expected_fwhm_fcn( interspec, nullptr, options.specType );
     const auto window_at = [&fwhm_fcn]( const double energy ) -> double {
       return std::max( 1.0, std::min( 0.5 * fwhm_fcn( std::max( energy, 1.0 ) ), 15.0 ) );
     };
@@ -5395,13 +5363,18 @@ namespace AnalystChecks
       return pos->second;
     };
 
+    // How far the energy of a line may be from the mean of its peak; a region peak does not have a FWHM.
+    const auto line_tolerance = []( const shared_ptr<const PeakDef> &peak ) -> double {
+      return std::max( 1.0, 0.5*(peak->gausPeak() ? peak->fwhm() : 0.5*peak->roiWidth()) );
+    };
+
     // True if the line of `peak` can be emitted twice in one decay (e.g., two transitions of the
     //  same energy in a cascade), so its self-sum is not necessarily random.
     const auto line_self_coincident = [&]( const shared_ptr<const PeakDef> &peak ) -> bool {
       const SandiaDecay::Nuclide * const nuc = peak->parentNuclide();
       if( !nuc )
         return false;
-      const double tol = std::max( 1.0, 0.5*peak->fwhm() );
+      const double tol = line_tolerance( peak );
       return (SumPeakUtils::cascade_pair_probability( cascades_of( nuc ), peak->mean(), tol, peak->mean(), tol ) > 0.0);
     };
 
@@ -5520,7 +5493,7 @@ namespace AnalystChecks
           {
             if( !nuc || (nuc->symbol == candidate.cascade_nuclide) )
               continue;
-            const double tol1 = std::max( 1.0, 0.5*peak1->fwhm() ), tol2 = std::max( 1.0, 0.5*peak2->fwhm() );
+            const double tol1 = line_tolerance( peak1 ), tol2 = line_tolerance( peak2 );
             string type;
             const double prob = SumPeakUtils::cascade_pair_probability( cascades_of( nuc ), energy1, tol1,
                                                                         energy2, tol2, &type );

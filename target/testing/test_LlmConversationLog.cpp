@@ -541,7 +541,7 @@ BOOST_AUTO_TEST_CASE( ConfigBooleans )
 }//ConfigBooleans
 
 
-// "32,000" used to be read as 32 tokens, and "200k" as 200.
+// "32,00" used to be read as 32 tokens, and "200x" as 200.
 BOOST_AUTO_TEST_CASE( ConfigNumbers )
 {
   const LlmConfig::LlmApi api = load_api_config( "", "<MaxTokens> 32000 </MaxTokens><ContextLengthLimit>200000</ContextLengthLimit>"
@@ -555,7 +555,7 @@ BOOST_AUTO_TEST_CASE( ConfigNumbers )
   BOOST_CHECK_EQUAL( blank.maxTokens(), 0 );
   BOOST_CHECK_EQUAL( blank.contextLengthLimit(), 0 );
 
-  for( const string bad : { "32,000", "200k", "32 000", "1e5", "lots", "99999999999" } )
+  for( const string bad : { "32,00", "200x", "32 000", "1e5", "lots", "99999999999" } )
   {
     BOOST_CHECK_THROW( load_api_config( "", "<MaxTokens>" + bad + "</MaxTokens>" ), std::exception );
     BOOST_CHECK_THROW( load_api_config( "", "<ContextLengthLimit>" + bad + "</ContextLengthLimit>" ), std::exception );
@@ -564,6 +564,36 @@ BOOST_AUTO_TEST_CASE( ConfigNumbers )
   // An invalid temperature is ignored, with a warning; "0,5" used to be a temperature of 0.
   BOOST_CHECK( !load_api_config( "", "<ModelTemperature>0,5</ModelTemperature>" ).temperature().has_value() );
 }//ConfigNumbers
+
+
+// Token counts can be written in thousands or millions, and with commas that separate thousands, but are saved as plain digits
+BOOST_AUTO_TEST_CASE( ConfigTokenCounts )
+{
+  const pair<const char *,int> counts[] = { {"128k", 128000}, {"128K", 128000}, {"128 k", 128000}, {" 1M ", 1000000}, {"1m", 1000000}, {"1.5M", 1500000}, {"0.5k", 500},
+    {"32,000", 32000}, {"1,000,000", 1000000}, {"1,000k", 1000000} };
+  for( const pair<const char *,int> &count : counts )
+  {
+    BOOST_TEST_CONTEXT( "'" << count.first << "'" )
+    {
+      int max_tokens = -1, context_limit = -1;
+      BOOST_CHECK_NO_THROW( max_tokens = load_api_config( "", string("<MaxTokens>") + count.first + "</MaxTokens>" ).maxTokens() );
+      BOOST_CHECK_NO_THROW( context_limit = load_api_config( "", string("<ContextLengthLimit>") + count.first + "</ContextLengthLimit>" ).contextLengthLimit() );
+      BOOST_CHECK_EQUAL( max_tokens, count.second );
+      BOOST_CHECK_EQUAL( context_limit, count.second );
+    }
+  }//for( loop over counts )
+}//ConfigTokenCounts
+
+
+// What is not clear, not a whole number of tokens, or too many of them, is still an error
+BOOST_AUTO_TEST_CASE( ConfigTokenCountsNotValid )
+{
+  for( const string bad : { "2,5", "128,5k", "1,5M", "0,500", "1,5000", "1,500,5", "1.2345k", "1.5", "128kb", "128 k tokens", "k", "M", "-5k", "3000M", "1e3k", "128kk", "128G", "." } )
+  {
+    BOOST_CHECK_THROW( load_api_config( "", "<MaxTokens>" + bad + "</MaxTokens>" ), std::exception );
+    BOOST_CHECK_THROW( load_api_config( "", "<ContextLengthLimit>" + bad + "</ContextLengthLimit>" ), std::exception );
+  }
+}//ConfigTokenCountsNotValid
 
 
 // CDATA is an easy way to write text with "&" and "<" in it, and the agent files InterSpec comes with use it.

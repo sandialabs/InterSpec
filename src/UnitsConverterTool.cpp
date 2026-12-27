@@ -46,9 +46,11 @@
 #include "InterSpec/AppUtils.h"
 #include "InterSpec/AuxWindow.h"
 #include "InterSpec/InterSpec.h"
+#include "InterSpec/WidgetUtils.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/InterSpecUser.h"
 #include "InterSpec/PhysicalUnits.h"
+#include "InterSpec/PhysicalUnitsLocalized.h"
 #include "InterSpec/UndoRedoManager.h"
 #include "InterSpec/UserPreferences.h" // Only for preferenceValue<bool>("DisplayBecquerel")
 #include "InterSpec/UnitsConverterTool.h"
@@ -545,6 +547,7 @@ UnitsConverterTool::UnitsConverterTool()
   */
 
   m_input->setValidator( std::make_shared<UnitsInputValidator>() );
+  WidgetUtils::acceptThousandsCommas( m_input );
 
   //m_input->addStyleClass( "UnitsConverterToolInput" );
   m_input->setTextSize( 15 );
@@ -643,6 +646,7 @@ UnitsConverterTool::~UnitsConverterTool()
 
 std::string UnitsConverterTool::convert( std::string val )
 {
+  val = PhysicalUnitsLocalized::removeTypedThousandsCommas( val );
   SpecUtils::trim( val );
   
   if( val.empty() )

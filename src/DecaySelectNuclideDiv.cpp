@@ -52,6 +52,7 @@
 
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/InterSpecUser.h"
+#include "InterSpec/WidgetUtils.h"
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/UserPreferences.h"
 #include "InterSpec/DecayActivityCalc.h"
@@ -371,6 +372,7 @@ void DecaySelectNuclide::initActivityAgeSelects()
   auto actvalidator = make_shared<WRegExpValidator>( PhysicalUnits::sm_activityRegex );
   actvalidator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
   m_nuclideActivityEdit->setValidator( actvalidator );
+  WidgetUtils::acceptThousandsCommas( m_nuclideActivityEdit );
   m_nuclideActivityEdit->setTextSize( 10 );
   
   const bool useCi = !UserPreferences::preferenceValue<bool>( "DisplayBecquerel", InterSpec::instance() );
@@ -382,6 +384,7 @@ void DecaySelectNuclide::initActivityAgeSelects()
   auto agevalidator = make_shared<WRegExpValidator>( PhysicalUnitsLocalized::timeDurationHalfLiveOptionalRegex() );
   agevalidator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
   m_nuclideAgeEdit->setValidator( agevalidator );
+  WidgetUtils::acceptThousandsCommas( m_nuclideAgeEdit );
   
   m_nuclideActivityEdit->setAutoComplete( false );
   m_nuclideAgeEdit->setAutoComplete( false );

@@ -1531,6 +1531,7 @@ void FluxToolWidget::init()
   auto validator = std::make_shared<WRegExpValidator>( PhysicalUnits::sm_distanceUnitOptionalRegex );
   validator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
   m_distance->setValidator( validator );
+  WidgetUtils::acceptThousandsCommas( m_distance );
   HelpSystem::attachToolTipOn( m_distance, WString::tr("ftw-tt-distance"), showToolTips );
   WidgetUtils::addMissingDistanceUnit( m_distance );
   m_distance->changed().connect( this, &FluxToolWidget::distanceUpdated );

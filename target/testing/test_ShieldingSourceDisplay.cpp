@@ -35,6 +35,7 @@
 #include <regex>
 #include <limits>
 #include <memory>
+#include <tuple>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1134,6 +1135,89 @@ BOOST_AUTO_TEST_CASE( TraceSourceMenu )
 }//BOOST_AUTO_TEST_CASE( TraceSourceMenu )
 
 
+/** A relaxation distance without a unit is in cm; it was replaced by 1 cm, with a message. */
+BOOST_AUTO_TEST_CASE( RelaxationDistanceWithoutUnit )
+{
+  ToolFixture fixture( { make_peak("Cs137",661.66) } );
+
+  ShieldingInfo soil = sphere( "water", 50.0*PhysicalUnits::cm );
+  ShieldingSourceFitCalc::TraceSourceInfo trace;
+  trace.m_type = GammaInteractionCalc::TraceActivityType::ExponentialDistribution;
+  trace.m_fitActivity = true;
+  trace.m_nuclide = nuclide( "Cs137" );
+  trace.m_activity = 1.0*PhysicalUnits::microCi/PhysicalUnits::m2;
+  trace.m_relaxationDistance = 7.25*PhysicalUnits::cm;
+  soil.m_traceSources.push_back( trace );
+
+  auto [state, config] = fixture.state();
+  config->shieldings = { soil };
+  for( SourceFitDef &src : config->sources )
+    src.sourceType = ModelSourceType::Trace;
+  BOOST_REQUIRE_NO_THROW( fixture.m_gui->deSerialize( state, ns_keep_peaks ) );
+
+  vector<ShieldingSelect *> selects;
+  find_widgets( static_cast<Wt::WWidget *>( fixture.m_gui ), selects );
+  BOOST_REQUIRE_EQUAL( selects.size(), 1 );
+  vector<Wt::WLineEdit *> edits;
+  find_widgets( static_cast<Wt::WWidget *>( selects[0] ), edits );
+  const string initial = PhysicalUnits::printToBestLengthUnits( 7.25*PhysicalUnits::cm );
+  const auto pos = std::find_if( begin(edits), end(edits), [&initial]( const Wt::WLineEdit *e ){ return e->text().toUTF8() == initial; } );
+  BOOST_REQUIRE( pos != end(edits) );
+  Wt::WLineEdit * const edit = *pos;
+
+  size_t num_messages = 0;
+  fixture.m_interspec->messageLogged().connect( [&num_messages]( const Wt::WString &, int ){ num_messages += 1; } );
+
+  for( const bool with_enter : { false, true } )
+  {
+    for( const auto &[text, shown, distance] : { make_tuple( string("2.5"), string("2.5 cm"), 2.5 ), make_tuple( string("3 mm"), string("3 mm"), 0.3 ) } )
+    {
+      edit->setText( text );
+      BOOST_CHECK( edit->validate() == Wt::ValidationState::Valid );
+      (with_enter ? edit->enterPressed() : edit->changed()).emit();
+      BOOST_CHECK_EQUAL( edit->text().toUTF8(), shown );
+      BOOST_CHECK_CLOSE( selects[0]->relaxationLength( nuclide("Cs137") ), distance*PhysicalUnits::cm, 1.0E-4 );
+    }
+  }//for( loop over ways to finish entering it )
+  BOOST_CHECK_EQUAL( num_messages, 0 );
+
+  // Not a possible distance, so there is a message, and it is replaced
+  for( const string text : { "0", "abc", "" } )
+  {
+    num_messages = 0;
+    edit->setText( text );
+    edit->changed().emit();
+    BOOST_CHECK_EQUAL( edit->text().toUTF8(), "1.0 cm" );
+    BOOST_CHECK_EQUAL( num_messages, 1 );
+  }
+}//BOOST_AUTO_TEST_CASE( RelaxationDistanceWithoutUnit )
+
+
+/** The uncertainty of a thickness is dropped when the thickness is edited, and a number without a unit is in cm; also if it has both. */
+BOOST_AUTO_TEST_CASE( ThicknessWithUncertaintyWithoutUnit )
+{
+  ToolFixture fixture( { make_peak("Cs137",661.66) } );
+  ShieldingSelect select;
+  Wt::WLineEdit * const edit = select.thicknessEdit();
+
+  const vector<pair<string,string>> cases{ {"2.5", "2.5 cm"}, {"2.5 (\xC2\xB1 0.3) cm", "2.5 cm"}, {"2.5000 (\xC2\xB1" "0.7500) cm", "2.5000 cm"},
+                                           {"2.5 (\xC2\xB1 0.3)", "2.5 cm"}, {"2.5 (+- 0.3)", "2.5 cm"} };
+  for( const pair<string,string> &c : cases )
+  {
+    BOOST_TEST_CONTEXT( "Thickness '" << c.first << "'" )
+    {
+      select.setMaterialNameAndThickness( "Fe (iron)", "1 cm" );
+      edit->setText( Wt::WString::fromUTF8( c.first ) );
+      edit->changed().emit();
+      BOOST_CHECK_EQUAL( SpecUtils::trim_copy( edit->text().toUTF8() ), c.second );
+      double thickness = -1.0;
+      BOOST_CHECK_NO_THROW( thickness = select.thickness() );
+      BOOST_CHECK_CLOSE( thickness, 2.5*PhysicalUnits::cm, 1.0E-4 );
+    }
+  }//for( loop over texts )
+}//BOOST_AUTO_TEST_CASE( ThicknessWithUncertaintyWithoutUnit )
+
+
 /** Mass fractions of an element that add up to more than one, from an edited file, are scaled down for the calculation; the
  tool must show those, and how much of the element is not a source. */
 BOOST_AUTO_TEST_CASE( DisplayedMassFractions )
@@ -1352,6 +1436,151 @@ BOOST_AUTO_TEST_CASE( UndoRemovingLayerWithSource )
     }//BOOST_TEST_CONTEXT
   }//for( const size_t layer : { size_t(0), size_t(1) } )
 }//BOOST_AUTO_TEST_CASE( UndoRemovingLayerWithSource )
+
+
+/** Lets a test use the "Material" and "Generic" buttons of a shielding. */
+struct ShieldingTypeAccess : public ShieldingSelect
+{
+  static void choose_generic( ShieldingSelect &select, const bool generic ){ (select.*(&ShieldingTypeAccess::handleMaterialTypeToggle))( generic ); }
+};//struct ShieldingTypeAccess
+
+
+/** Switching a material to "Generic" must give what is between the source and the detector: the areal density along the dimension towards
+ the detector, which is the one that switching back to a material sets, and that the attenuation is calculated with; also for an outer layer.
+ */
+BOOST_AUTO_TEST_CASE( MaterialToGenericInEachGeometry )
+{
+  using GammaInteractionCalc::GeometryType;
+  const double cm = PhysicalUnits::cm, g_cm2 = PhysicalUnits::g / PhysicalUnits::cm2;
+
+  struct Case{ GeometryType geometry; string name; size_t dimension; };
+  const vector<Case> cases = { { GeometryType::Spherical, "Sphere", 0 }, { GeometryType::CylinderEndOn, "Cylinder, end-on", 1 },
+                               { GeometryType::CylinderSideOn, "Cylinder, side-on", 0 }, { GeometryType::Rectangular, "Box", 2 } };
+
+  for( const Case &c : cases )
+  {
+    for( const size_t layer : { size_t(0), size_t(1) } )
+    {
+      BOOST_TEST_CONTEXT( c.name << ", " << (layer ? "outer" : "inner") << " layer" )
+      {
+        ToolFixture fixture( { make_peak("Cs137",661.66) } );
+        UndoRedoManager * const undo = fixture.m_interspec->undoRedoManager();
+        BOOST_REQUIRE( undo );
+
+        // Undo steps for changes to a shielding are added after the event
+        const auto let_posted_functions_run = [&fixture](){
+          for( size_t i = 0; i < 10; ++i )
+          {
+            fixture.m_update_lock.reset();
+            fixture.m_env->endRequest();
+            std::this_thread::sleep_for( std::chrono::milliseconds(20) );
+            fixture.m_env->startRequest();
+            fixture.m_update_lock.reset( new Wt::WApplication::UpdateLock( fixture.m_app ) );
+          }
+        };//let_posted_functions_run
+
+        // All the dimensions are different, and none is what a new shielding has
+        auto [state, config] = fixture.state();
+        config->geometry = c.geometry;
+        config->distance = 100.0*cm;
+        config->shieldings = { sphere( "Al (aluminum)", 0.0 ), sphere( "Fe (iron)", 0.0 ) };
+        const double dims[2][3] = { { 2.0*cm, 3.0*cm, 4.0*cm }, { 5.0*cm, 6.0*cm, 7.0*cm } };
+        const size_t num_dims = (c.geometry == GeometryType::Spherical) ? 1 : ((c.geometry == GeometryType::Rectangular) ? 3 : 2);
+        for( size_t i = 0; i < 2; ++i )
+        {
+          config->shieldings[i].m_geometry = c.geometry;
+          for( size_t dim = 0; dim < num_dims; ++dim )
+            config->shieldings[i].m_dimensions[dim] = dims[i][dim];
+        }
+        BOOST_REQUIRE_NO_THROW( fixture.m_gui->deSerialize( state, ns_keep_peaks ) );
+        let_posted_functions_run();
+        undo->clearUndoRedu();
+
+        const auto shielding = [&fixture,layer]() -> ShieldingSelect & {
+          vector<ShieldingSelect *> found;
+          find_widgets( static_cast<Wt::WWidget *>( fixture.m_gui ), found );
+          BOOST_REQUIRE_EQUAL( found.size(), 2 );
+          return *found[layer];
+        };
+        const auto check_material = [&]( const string &when ){
+          BOOST_TEST_CONTEXT( when )
+          {
+            const ShieldingInfo info = shielding().toShieldingInfo();
+            BOOST_REQUIRE( !info.m_isGenericMaterial && info.m_material );
+            BOOST_CHECK( info.m_geometry == c.geometry );
+            for( size_t dim = 0; dim < num_dims; ++dim )
+              BOOST_CHECK_CLOSE( info.m_dimensions[dim]/cm, dims[layer][dim]/cm, 0.1 );
+          }
+        };//check_material
+        const double expected_ad = config->shieldings[layer].m_material->density * dims[layer][c.dimension];
+        const auto check_generic = [&]( const string &when ){
+          BOOST_TEST_CONTEXT( when )
+          {
+            BOOST_REQUIRE( shielding().isGenericMaterial() );
+            BOOST_CHECK_CLOSE( shielding().arealDensity()/g_cm2, expected_ad/g_cm2, 0.1 );
+            BOOST_CHECK_CLOSE( shielding().atomicNumber(), (layer ? 26.0 : 13.0), 0.1 );
+          }
+        };//check_generic
+
+        check_material( "At first" );
+        ShieldingTypeAccess::choose_generic( shielding(), true );
+        check_generic( "Generic" );
+        let_posted_functions_run();
+        BOOST_REQUIRE( undo->canUndo() );
+        undo->executeUndo();
+        check_material( "Undone" );
+        undo->executeRedo();
+        check_generic( "Redone" );
+        undo->executeUndo();
+        let_posted_functions_run();
+
+        ShieldingTypeAccess::choose_generic( shielding(), true );
+        ShieldingTypeAccess::choose_generic( shielding(), false );
+        check_material( "Back to a material" );
+      }//BOOST_TEST_CONTEXT
+    }//for( loop over layers )
+  }//for( loop over geometries )
+}//BOOST_AUTO_TEST_CASE( MaterialToGenericInEachGeometry )
+
+
+/** A generic shielding stays in the geometry of the tool when it comes from a saved model, or from redoing the switch to "Generic";
+ else, choosing "Material" then gives it the input for the thickness of a sphere, which the rest of the tool can not use.
+ */
+BOOST_AUTO_TEST_CASE( GenericShieldingKeepsGeometry )
+{
+  using GammaInteractionCalc::GeometryType;
+  const double cm = PhysicalUnits::cm;
+
+  for( const GeometryType geometry : { GeometryType::Spherical, GeometryType::CylinderEndOn, GeometryType::CylinderSideOn, GeometryType::Rectangular } )
+  {
+    BOOST_TEST_CONTEXT( "Geometry " << static_cast<int>(geometry) )
+    {
+      ToolFixture fixture( { make_peak("Cs137",661.66) } );
+      auto [state, config] = fixture.state();
+      config->geometry = geometry;
+      config->distance = 100.0*cm;
+      ShieldingInfo generic;
+      generic.m_geometry = GeometryType::NumGeometryType;
+      generic.m_isGenericMaterial = true;
+      generic.m_forFitting = true;
+      generic.m_dimensions[0] = 26.0;
+      generic.m_dimensions[1] = 7.874*PhysicalUnits::g/PhysicalUnits::cm2;
+      config->shieldings = { generic };
+      BOOST_REQUIRE_NO_THROW( fixture.m_gui->deSerialize( from_xml( to_xml(state) ), ns_keep_peaks ) );
+
+      vector<ShieldingSelect *> found;
+      find_widgets( static_cast<Wt::WWidget *>( fixture.m_gui ), found );
+      BOOST_REQUIRE_EQUAL( found.size(), 1 );
+      BOOST_CHECK_EQUAL( static_cast<int>( found[0]->geometry() ), static_cast<int>( geometry ) );
+
+      ShieldingTypeAccess::choose_generic( *found[0], false );
+      const ShieldingInfo info = found[0]->toShieldingInfo();
+      BOOST_CHECK_EQUAL( static_cast<int>( info.m_geometry ), static_cast<int>( geometry ) );
+      const size_t dimension = (geometry == GeometryType::CylinderEndOn) ? 1 : ((geometry == GeometryType::Rectangular) ? 2 : 0);
+      BOOST_CHECK_CLOSE( info.m_dimensions[dimension]/cm, 1.0, 0.1 );
+    }//BOOST_TEST_CONTEXT
+  }//for( loop over geometries )
+}//BOOST_AUTO_TEST_CASE( GenericShieldingKeepsGeometry )
 
 
 /** If set, deleted memory is overwritten, and not given to anything else, so that using it does not go unnoticed. */

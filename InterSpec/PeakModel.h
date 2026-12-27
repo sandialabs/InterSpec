@@ -342,8 +342,8 @@ public:
   virtual bool setData( const Wt::WModelIndex &index, const Wt::cpp17::any &value,
                         Wt::ItemDataRole role = Wt::ItemDataRole::Edit );
 
-  /** Reads a number the user typed into the peak table; all of the text must be the number, so that "12,345" is not
-   taken as 12.
+  /** Reads a number the user typed into the peak table; all of the text must be the number, so that "12,34" is not
+   taken as 12.  A comma may separate thousands, as in "12,345"; see PhysicalUnitsLocalized::typedCommaMayBeThousands.
    
    \param txt The text the user typed.
    \param is_energy If the text may end in "eV", "keV", or "MeV"; without a unit it is in keV.

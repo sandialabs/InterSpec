@@ -51,6 +51,7 @@
 
 #include <Wt/WTree.h>
 #include <Wt/WComboBox.h>
+#include <Wt/WLocale.h>
 #include <Wt/WLineEdit.h>
 #include <Wt/WTextArea.h>
 #include <Wt/WTreeNode.h>
@@ -1241,6 +1242,17 @@ BOOST_FIXTURE_TEST_CASE( NuclideSearchState, StateFixture )
   search->deSerialize( xml, true );
   BOOST_CHECK_CLOSE( NuclideSearch::minHalfLife( search ), 6000.0*PhysicalUnits::second, 1.0E-4 );
   BOOST_CHECK_EQUAL( NuclideSearch::halfLifeText( search ), "100.0 m" );
+
+  // The half-life is saved in English, so a state can be loaded in another language
+  m_app->setLocale( Wt::WLocale( "fr" ) );
+  xml = nuclide_search_xml( "0", "10 jours", 0, { 661.66 } );
+  search->deSerialize( xml, true );
+  BOOST_CHECK_CLOSE( NuclideSearch::minHalfLife( search ), 10.0*PhysicalUnits::day, 1.0E-4 );
+  string saved_xml;
+  search->serialize( saved_xml );
+  m_app->setLocale( Wt::WLocale( "en" ) );
+  search->deSerialize( saved_xml, true );
+  BOOST_CHECK_CLOSE( NuclideSearch::minHalfLife( search ), 10.0*PhysicalUnits::day, 1.0E-4 );
 
   // Load states without an energy, and with another energy, while the tool is, and isnt, showing
   for( const bool showing : { true, false } )

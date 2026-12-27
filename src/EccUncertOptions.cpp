@@ -45,6 +45,7 @@
 #include "InterSpec/XmlUtils.hpp"
 #include "InterSpec/InterSpec.h"
 #include "InterSpec/HelpSystem.h"
+#include "InterSpec/WidgetUtils.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/WarningWidget.h"
 #include "InterSpec/EccUncertOptions.h"
@@ -123,6 +124,7 @@ EccUncertOptions::EccUncertOptions( const vector<float> &energies,
     std::shared_ptr<WDoubleValidator> validator = std::make_shared<WDoubleValidator>( 0.0, 1.0E6 );
     validator->setMandatory( true );
     m_corrLen->setValidator( validator );
+    WidgetUtils::acceptThousandsCommas( m_corrLen );
     m_corrLen->changed().connect( this, &EccUncertOptions::handleCorrLengthChanged );
     m_corrLenLabel->setBuddy( m_corrLen );
     HelpSystem::attachToolTipOn( m_corrLen, WString::tr("euo-tt-corrlen"), true );

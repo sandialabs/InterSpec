@@ -68,6 +68,7 @@
 #include "InterSpec/LlmInterface.h"
 #include "InterSpec/LlmApiProtocol.h"
 #include "InterSpec/InterSpecServer.h"
+#include "InterSpec/PhysicalUnitsLocalized.h"
 #include "InterSpec/LlmConfigWindow.h"
 
 #if( USE_NATIVE_HTTP_CLIENT )
@@ -1138,12 +1139,13 @@ void LlmConfigWindow::buildModelEditor( WContainerWidget *parent, const size_t p
     return edit;
   };
 
-  // If what was entered is not a number, the user is told, and `value` is kept.
+  // The full number is shown after entering, e.g., "128k".  If it is not a number of tokens, the user is told, and `value` is kept.
   const auto readTokenCount = []( WLineEdit *e, int &value ){
     const string text = SpecUtils::trim_copy( e->text().toUTF8() );
-    int entered = 0;
-    if( text.empty() || (XmlUtils::parse_number( text, entered ) && (entered >= 0)) )
-      value = entered;
+    const std::optional<int> entered = text.empty() ? std::optional<int>( 0 )
+                                         : LlmConfig::tokenCountFromText( PhysicalUnitsLocalized::removeTypedThousandsCommas( text ) );
+    if( entered && (*entered >= 0) )
+      value = *entered;
     else
       passMessage( WString::tr("lcw-bad-token-count").arg( Wt::Utils::htmlEncode(text) ), WarningWidget::WarningMsgHigh );
     e->setText( WString::fromUTF8( value > 0 ? std::to_string(value) : string() ) );

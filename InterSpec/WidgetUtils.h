@@ -213,11 +213,28 @@ namespace WidgetUtils
    */
   void revealAndFocus( Wt::WFormWidget *w );
 
+  /** The text of a distance the user entered, with " cm" added if it is a number without a unit; any other text is given back as it is. */
+  std::string distanceWithUnit( const std::string &text );
+
   /** Makes an input of a distance add " cm" to a number the user enters without a unit, which
    PhysicalUnits::sm_distanceUnitOptionalRegex allows, but PhysicalUnits::stringToDistance does not.
    Call before connecting what reads the input to its signals.
    */
   void addMissingDistanceUnit( Wt::WLineEdit *edit );
+
+  /** Lets the user separate thousands by commas in the numbers of an input, as in "1,500 cm", unless the comma may be a decimal one
+   where they are (see #PhysicalUnitsLocalized::typedCommaMayBeThousands); then such a number is still refused.
+
+   The field shows what was typed, but the browser checks it, and sends it, without these commas.  So WLineEdit::text(), and what
+   is saved from it, does not have them.  Call after setting the validator, if there is one.
+   */
+  void acceptThousandsCommas( Wt::WLineEdit *edit );
+
+  /** Makes the inputs there are already follow the rule for commas of the current language; call after the language is changed.
+
+   A number that was read without its commas is shown without them from then on: "1,500 cm" may mean 1.5 cm in the new language.
+   */
+  void updateThousandsCommas();
 
   /** For a container whose WGridLayout has a resizable row, when built against Wt < 4.13.3: Wt's
    layout reserves 10px for each row-resize handle but positions with 5px, leaking 5px out of the

@@ -49,6 +49,7 @@
 #include "InterSpec/ColorTheme.h"
 #include "InterSpec/HelpSystem.h"
 #include "InterSpec/ColorSelect.h"
+#include "InterSpec/WidgetUtils.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/RelActAutoGui.h"
 #include "InterSpec/WarningWidget.h"
@@ -794,6 +795,7 @@ RelActAutoGuiNuclide::RelActAutoGuiNuclide( RelActAutoGui *gui )
   auto validator = std::make_shared<WRegExpValidator>( PhysicalUnitsLocalized::timeDurationHalfLiveOptionalRegex() );
   validator->setFlags(Wt::RegExpFlag::MatchCaseInsensitive);
   m_age_edit->setValidator(validator);
+  WidgetUtils::acceptThousandsCommas( m_age_edit );
   m_age_edit->setAutoComplete( false );
   m_age_edit->changed().connect( this, &RelActAutoGuiNuclide::handleAgeChange );
   m_age_edit->enterPressed().connect( this, &RelActAutoGuiNuclide::handleAgeChange );
@@ -854,6 +856,7 @@ RelActAutoGuiNuclide::RelActAutoGuiNuclide( RelActAutoGui *gui )
   label->setBuddy( m_fit_age_min_edit );
   m_fit_age_min_edit->setWidth( WLength(40.0, WLength::Unit::Pixel) );
   m_fit_age_min_edit->setValidator(min_max_validator);
+  WidgetUtils::acceptThousandsCommas( m_fit_age_min_edit );
   m_fit_age_min_edit->setAutoComplete( false );
   m_fit_age_min_edit->changed().connect( this, &RelActAutoGuiNuclide::handleAgeRangeChange );
   m_fit_age_min_edit->enterPressed().connect( this, &RelActAutoGuiNuclide::handleAgeRangeChange );
@@ -864,6 +867,7 @@ RelActAutoGuiNuclide::RelActAutoGuiNuclide( RelActAutoGui *gui )
   label->setBuddy( m_fit_age_max_edit );
   m_fit_age_max_edit->setWidth( WLength(40.0, WLength::Unit::Pixel) );
   m_fit_age_max_edit->setValidator(min_max_validator);
+  WidgetUtils::acceptThousandsCommas( m_fit_age_max_edit );
   m_fit_age_max_edit->setAutoComplete( false );
   m_fit_age_max_edit->changed().connect( this, &RelActAutoGuiNuclide::handleAgeRangeChange );
   m_fit_age_max_edit->enterPressed().connect( this, &RelActAutoGuiNuclide::handleAgeRangeChange );

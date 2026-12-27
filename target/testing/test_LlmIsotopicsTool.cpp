@@ -1942,6 +1942,55 @@ BOOST_AUTO_TEST_CASE( test_executeModifyIsotopicsCurveSettings_InvalidOrderForPh
 }
 
 
+// The calculation is given the peaks of the user, for the width of peaks, and to start from; a region peak, which has no width, does not
+//  keep it from working, or change the result.
+BOOST_AUTO_TEST_CASE( test_isotopics_with_region_peak )
+{
+  InterSpecTestFixture fixture;
+  const LlmTools::ToolRegistry &registry = fixture.llmToolRegistry();
+  registry.executeTool( "reset_isotopics_config", json::object(), fixture.m_interspec );
+  registry.executeTool( "modify_isotopics_nuclides", json::parse( R"({"action":"add","nuclides":[{"name":"Br82"}]})" ), fixture.m_interspec );
+  json rois = json::array();
+  for( const double energy : { 554.3, 619.1, 698.4, 776.5, 827.8, 1044.0, 1317.5, 1474.9 } )
+    rois.push_back( { {"lower_energy", energy - 7.0}, {"upper_energy", energy + 7.0}, {"continuum_type", "Linear"}, {"range_type", "Fixed"} } );
+  registry.executeTool( "modify_isotopics_rois", { {"action", "replace_all"}, {"rois", rois} }, fixture.m_interspec );
+
+  const shared_ptr<PeakModel> pmodel = fixture.m_interspec->peakModel();
+  const shared_ptr<const SpecUtils::Measurement> data = fixture.m_interspec->displayedHistogram( SpecUtils::SpectrumType::Foreground );
+  BOOST_REQUIRE( pmodel && data );
+  vector<shared_ptr<const PeakDef>> gaussians;
+  for( const pair<double,double> line : { pair<double,double>{ 554.35, 30000.0 }, { 776.52, 28000.0 }, { 1317.47, 6500.0 }, { 1474.88, 3800.0 } } )
+  {
+    const shared_ptr<PeakDef> peak = make_shared<PeakDef>( line.first, 0.6 + 0.0003*line.first, line.second );
+    peak->continuum()->calc_linear_continuum_eqn( data, line.first, line.first - 7.0, line.first + 7.0, 4, 4 );
+    gaussians.push_back( peak );
+  }
+  const shared_ptr<PeakDef> region = make_shared<PeakDef>( 698.0, 1.0, 1.0 );
+  region->m_type = PeakDef::DataDefined;
+  region->continuum()->calc_linear_continuum_eqn( data, 698.0, 690.0, 706.0, 4, 4 );
+  region->setAreaFromData( data );
+
+  double activity[2] = { 0.0, 0.0 };
+  for( const bool with_region : { false, true } )
+  {
+    vector<shared_ptr<const PeakDef>> peaks = gaussians;
+    if( with_region )
+      peaks.push_back( region );
+    pmodel->setPeaks( peaks );
+
+    json result;
+    BOOST_CHECK_NO_THROW( result = registry.executeTool( "perform_isotopics_calculation", json::object(), fixture.m_interspec ) );
+    result.erase( "_visuals" );
+    BOOST_CHECK_MESSAGE( result.value( "success", false ), (with_region ? "With" : "Without") << " a region peak: " << result.dump().substr( 0, 500 ) );
+    if( result.value( "success", false ) )
+      activity[with_region] = result["isotopics"][0]["rel_activity"].get<double>();
+  }//for( const bool with_region : { false, true } )
+
+  BOOST_CHECK_GT( activity[0], 0.0 );
+  BOOST_CHECK_CLOSE( activity[1], activity[0], 0.1 );
+}//test_isotopics_with_region_peak
+
+
 // A configuration must still be usable after changing between a polynomial and the physical model: the physical model has no
 //  equation order, and the polynomials no shielding.
 BOOST_AUTO_TEST_CASE( test_executeModifyIsotopicsCurveSettings_ChangeModel )

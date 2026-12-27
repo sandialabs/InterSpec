@@ -121,6 +121,7 @@
   <message id="units-labels-minute">menit|mnt|m</message>
   <message id="units-labels-hours">jam|j</message>
   <message id="units-labels-days">hari</message>
+  <message id="units-labels-weeks">minggu|weeks|week|wks|wk</message>
   <message id="units-labels-year">tahun|thn|t</message>
   <message id="units-labels-half-lives">hl|waktuparuh|waktu-paruh|waktu paruh</message>
   <!-- Units to use when writing a time duration out -->

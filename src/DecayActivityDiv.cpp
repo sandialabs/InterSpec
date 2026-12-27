@@ -503,6 +503,7 @@ public:
     auto validator = make_shared<WRegExpValidator>( PhysicalUnitsLocalized::timeDurationHalfLiveOptionalPosOrNegRegex() );
     validator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
     m_duration->setValidator( validator );
+    WidgetUtils::acceptThousandsCommas( m_duration );
     m_duration->changed().connect( this, &DateLengthCalculator::durationChanged );
     m_duration->enterPressed().connect( this, &DateLengthCalculator::durationChanged );
     
@@ -741,6 +742,7 @@ private:
     auto validator = make_shared<WRegExpValidator>( regex );
     validator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
     edit->setValidator( validator );
+    WidgetUtils::acceptThousandsCommas( edit );
     edit->setTextSize( 10 );
     edit->setText( WString::fromUTF8(txt) );
     
@@ -1431,6 +1433,7 @@ protected:
     auto validator = make_shared<WRegExpValidator>( PhysicalUnitsLocalized::timeDurationHalfLiveOptionalRegex() );
     validator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
     m_ageEdit->setValidator( validator );
+    WidgetUtils::acceptThousandsCommas( m_ageEdit );
     m_ageEdit->changed().connect( this, &CsvDownloadGui::updateTimeSpan );
     m_ageEdit->blurred().connect( this, &CsvDownloadGui::updateTimeSpan );
     m_ageEdit->enterPressed().connect( this, &CsvDownloadGui::updateTimeSpan );
@@ -1618,6 +1621,7 @@ void DecayActivityDiv::init()
   auto validator = make_shared<WRegExpValidator>( PhysicalUnitsLocalized::timeDurationHalfLiveOptionalRegex() );
   validator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
   m_displayTimeLength->setValidator( validator );
+  WidgetUtils::acceptThousandsCommas( m_displayTimeLength );
 
   m_displayActivityUnitsCombo      = new WComboBox();
   m_displayActivityUnitsLabel      = new WLabel( WString::tr(isPhone ? "dad-units-label-phone" : "dad-units-label") );

@@ -1120,6 +1120,65 @@ BOOST_FIXTURE_TEST_CASE( ValidEnergyFields, FormulaFixture )
 }//ValidEnergyFields
 
 
+// A size or distance without a unit is in cm: the detector is there while it is typed, and the unit is shown once the field is left
+BOOST_FIXTURE_TEST_CASE( PlainNumberDistanceFields, FormulaFixture )
+{
+  enter( m_text, "exp(-6.21 - 1.12*log(x/1000))" );
+  set_type( 1 );  //absolute efficiency at a distance
+  enter( m_diameter, "7 cm" );
+  enter( m_setback, "0.5 cm" );
+  enter( m_distance, "30 cm" );
+  const shared_ptr<const DetectorPeakResponse> expected = drf();
+  BOOST_REQUIRE_MESSAGE( expected, message() );
+
+  for( Wt::WLineEdit * const edit : { m_diameter, m_setback, m_distance } )
+  {
+    const string with_unit = edit->text().toUTF8(), number = with_unit.substr( 0, with_unit.find( ' ' ) );
+    enter( edit, number );
+    const shared_ptr<const DetectorPeakResponse> det = drf();
+    BOOST_CHECK_MESSAGE( det, "'" << number << "' was refused: " << message() );
+    if( det )
+    {
+      BOOST_CHECK_CLOSE( det->detectorDiameter(), expected->detectorDiameter(), 1.0E-3 );
+      BOOST_CHECK_CLOSE( det->detectorSetback(), expected->detectorSetback(), 1.0E-3 );
+      BOOST_CHECK_CLOSE( det->farFieldIntrinsicEfficiency( 661.7f ), expected->farFieldIntrinsicEfficiency( 661.7f ), 1.0E-3 );
+    }
+
+    for( const bool with_enter : { false, true } )
+    {
+      enter( edit, number );
+      (with_enter ? edit->enterPressed() : edit->changed()).emit();
+      BOOST_CHECK_EQUAL( edit->text().toUTF8(), with_unit );
+    }
+    enter( edit, with_unit );
+  }//for( loop over the distance fields )
+
+  // These are still not valid
+  for( Wt::WLineEdit * const edit : { m_diameter, m_distance } )
+  {
+    const string valid = edit->text().toUTF8();
+    for( const string text : { "", "0", "7 foo", "abc" } )
+    {
+      enter( edit, text );
+      BOOST_CHECK_MESSAGE( !drf(), "'" << text << "' was accepted" );
+    }
+    enter( edit, valid );
+  }
+
+  // No setback is fine
+  enter( m_setback, "" );
+  m_setback->changed().emit();
+  BOOST_CHECK_EQUAL( m_setback->text().toUTF8(), "" );
+  BOOST_CHECK_MESSAGE( drf(), message() );
+
+  // The energies are not distances
+  enter( m_min_energy, "50" );
+  enter( m_max_energy, "3000" );
+  m_max_energy->changed().emit();
+  BOOST_CHECK_EQUAL( m_max_energy->text().toUTF8(), "3000" );
+}//PlainNumberDistanceFields
+
+
 // The message for an invalid formula marks where the error is, using HTML
 BOOST_FIXTURE_TEST_CASE( InvalidFormulaMessage, FormulaFixture )
 {

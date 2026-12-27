@@ -931,6 +931,117 @@ BOOST_AUTO_TEST_CASE( CoordinatesOfFilesWithWords )
 }//CoordinatesOfFilesWithWords
 
 
+// Which of the two coordinates is the latitude is known from their direction letters, and not from their order.
+BOOST_AUTO_TEST_CASE( CoordinatesOfFilesByDirection )
+{
+  struct Case{ string text; bool valid; double latitude, longitude; };
+  const vector<Case> cases = {
+    { "39deg 18min 15.2sec N / 80deg 13min 51.8sec W", true, 39.304222, -80.231056 },
+    { "80deg 13min 51.8sec W / 39deg 18min 15.2sec N", true, 39.304222, -80.231056 },
+    { "124deg 13min 51.8sec W / 39deg 18min 15.2sec N", true, 39.304222, -124.231056 },
+    { "80\xC2\xB0" "19\"25.500' E / 25\xC2\xB0" "47\"17.820' S", true, -25.788283, 80.323750 },
+    { "80 deg 19 min 25.5 seconds East / 25 deg 47 min 17.82 seconds South", true, -25.788283, 80.323750 },
+    // Two latitudes, or two longitudes, are not a position
+    { "39deg 18min 15.2sec N / 80deg 13min 51.8sec N", false, 0.0, 0.0 },
+    { "39deg 18min 15.2sec W / 80deg 13min 51.8sec W", false, 0.0, 0.0 }
+  };
+
+  for( const Case &c : cases )
+  {
+    double latitude = 0.0, longitude = 0.0;
+    const bool valid = SpecUtils::parse_deg_min_sec_lat_lon( c.text.c_str(), c.text.size(), latitude, longitude );
+    BOOST_CHECK_MESSAGE( valid == c.valid, "'" << c.text << "' was " << (valid ? "read" : "not read") );
+    if( valid )
+      BOOST_CHECK_MESSAGE( !c.valid || ((fabs(latitude - c.latitude) < 1.0E-5) && (fabs(longitude - c.longitude) < 1.0E-5)),
+                           "'" << c.text << "' gave " << latitude << ", " << longitude );
+  }//for( const Case &c : cases )
+}//CoordinatesOfFilesByDirection
+
+
+// Aram files have been seen with the latitude after "Site Longitude:", and the longitude after "Site Latitude:"; but they may also be right.
+BOOST_AUTO_TEST_CASE( CoordinatesOfAramFile )
+{
+  string channels;
+  for( int i = 0; i < 1024; ++i )
+    channels += " " + std::to_string( 10 + (i % 7) );
+  const string event = "<event monitor_type=\"ARAM\" start_iso8601=\"2015-09-30T16:53:41.286Z\">\n"
+    "<detectors><gamma type=\"mca\"><sample><channels size=\"1024\" realtime=\"22418\" livetime=\"21675\">"
+    + channels + "</channels></sample></gamma></detectors>\n</event>\n";
+
+  for( const string longitude : { "80deg 13min 51.8sec W", "124deg 13min 51.8sec W" } )
+  {
+    const string latitude = "39deg 18min 15.2sec N";
+    const double expected_longitude = SpecUtils::istarts_with( longitude, "80" ) ? -80.231056 : -124.231056;
+    for( const bool right_labels : { false, true } )
+    {
+      BOOST_TEST_CONTEXT( longitude << (right_labels ? ", with the right labels" : ", with exchanged labels") )
+      {
+        const string header = "20150930  09:24:12\nSite Name: Somewhere\nSite Longitude: " + (right_labels ? longitude : latitude)
+                              + "\nSite Latitude: " + (right_labels ? latitude : longitude) + "\n";
+        SpecUtils::SpecFile file;
+        istringstream input( header + event );
+        BOOST_REQUIRE( file.load_from_aram( input ) );
+        BOOST_REQUIRE_EQUAL( file.num_measurements(), 1 );
+        const shared_ptr<const SpecUtils::Measurement> record = file.measurements().at( 0 );
+        BOOST_CHECK_MESSAGE( record->has_gps_info(), "The file has no position" );
+        BOOST_CHECK_CLOSE( record->latitude(), 39.304222, 1.0E-3 );
+        BOOST_CHECK_CLOSE( record->longitude(), expected_longitude, 1.0E-3 );
+      }//BOOST_TEST_CONTEXT
+    }//for( loop over whether the labels are right )
+  }//for( loop over longitudes )
+}//CoordinatesOfAramFile
+
+
+// SPC files, text and binary, with the latitude and longitude in the usual order, or exchanged.
+BOOST_FIXTURE_TEST_CASE( CoordinatesOfSpcFiles, SessionFixture )
+{
+  const shared_ptr<SpecMeas> meas = make_one_record_file( "gps.spc" );
+  meas->set_position( -80.23, 39.31, {}, meas->measurements().at( 0 ) );
+
+  const vector<int> &det_numbers = meas->detector_numbers();
+  const set<int> dets( begin(det_numbers), end(det_numbers) );
+  stringstream text_file, binary_file;
+  BOOST_REQUIRE( meas->write_ascii_spc( text_file, meas->sample_numbers(), dets ) );
+  BOOST_REQUIRE( meas->write_binary_spc( binary_file, SpecUtils::SpecFile::IntegerSpcType, meas->sample_numbers(), dets ) );
+
+  const auto check_position = []( const SpecUtils::SpecFile &file, const string &text, const double tolerance ){
+    BOOST_REQUIRE_EQUAL( file.num_measurements(), 1 );
+    const shared_ptr<const SpecUtils::Measurement> record = file.measurements().at( 0 );
+    BOOST_CHECK_MESSAGE( (fabs(record->latitude() - 39.31) < tolerance) && (fabs(record->longitude() + 80.23) < tolerance),
+                         "'" << text << "' gave " << record->latitude() << ", " << record->longitude() );
+  };//check_position
+
+  for( const string gps : { "39 18 36.0 N / 80 13 48.0 W", "80 13 48.0 W / 39 18 36.0 N" } )
+  {
+    string contents = text_file.str();
+    const size_t start = contents.find( "GPS  " );
+    BOOST_REQUIRE( start != string::npos );
+    contents.replace( start, contents.find( '\r', start ) - start, "GPS                   : " + gps );
+    SpecUtils::SpecFile file;
+    istringstream input( contents );
+    BOOST_REQUIRE( file.load_from_iaea_spc( input ) );
+    check_position( file, gps, 1.0E-4 );
+  }//for( loop over orders in a text file )
+
+  for( const bool exchange : { false, true } )
+  {
+    string contents = binary_file.str();
+    const size_t lat_pos = contents.find( "Latitude 39 18 " ), lon_pos = contents.find( "Longitude 80 13 " );
+    BOOST_REQUIRE( (lat_pos != string::npos) && (lon_pos != string::npos) );
+    if( exchange )
+    {
+      const string latitude = contents.substr( lat_pos + 9, 10 ), longitude = contents.substr( lon_pos + 10, 10 );
+      contents.replace( lat_pos + 9, 10, longitude );
+      contents.replace( lon_pos + 10, 10, latitude );
+    }
+    SpecUtils::SpecFile file;
+    istringstream input( contents );
+    BOOST_REQUIRE( file.load_from_binary_spc( input ) );
+    check_position( file, exchange ? "exchanged labels" : "usual labels", 1.0E-3 );
+  }//for( loop over whether the two are exchanged in a binary file )
+}//CoordinatesOfSpcFiles
+
+
 // Every reference in the notes about a nuclide, like "[GNRIM]", or a web address, is listed below them.
 BOOST_FIXTURE_TEST_CASE( ReferencesOfNuclideNotes, SessionFixture )
 {
@@ -2266,7 +2377,9 @@ BOOST_FIXTURE_TEST_CASE( TypedInCoordinates, SessionFixture )
     // Text that isnt a coordinate
     {false, "-106.62 W", refused}, {true, "-35.1 S", refused}, {false, "-106-37-12 W", refused}, {false, "-0.5 W", refused},
     {true, "35.1.2", refused}, {true, "35-07", refused}, {true, "35-", refused}, {true, "--35", refused}, {true, "35 -7 24", refused},
-    {true, "35 7 -24", refused}, {true, "35 7.1.2 24", refused}, {true, "95", refused}, {true, "35 7", refused}, {true, "N", refused}
+    {true, "35 7 -24", refused}, {true, "35 7.1.2 24", refused}, {true, "95", refused}, {true, "35 7", refused}, {true, "N", refused},
+    // The direction of the other one of the two
+    {true, "35.5 W", refused}, {true, "35 7 24 E", refused}, {false, "35.5 N", refused}, {false, "80 13 51 S", refused}
   };
 
   for( const Case &c : cases )
@@ -2285,6 +2398,64 @@ BOOST_FIXTURE_TEST_CASE( TypedInCoordinates, SessionFixture )
     BOOST_CHECK_MESSAGE( messages.empty() == okay, "'" << c.text << "' gave the message '" << messages << "'" );
   }
 }//TypedInCoordinates
+
+
+// Real and live times typed into the "File Meta-Info" tool; "1,500" was refused, while "1,500 s" was not
+BOOST_FIXTURE_TEST_CASE( TypedInTimes, SessionFixture )
+{
+  const shared_ptr<SpecMeas> meas = make_one_record_file( "times.txt" );
+  meas->set_live_time( 211.0f, meas->measurements().at( 0 ) );
+  meas->set_real_time( 222.0f, meas->measurements().at( 0 ) );
+  m_interspec->setSpectrum( meas, {1}, SpecUtils::SpectrumType::Foreground, {} );
+  SpecFileSummary * const tool = m_interspec->showFileMetaInfoTool( SpecUtils::SpectrumType::Foreground );
+  BOOST_REQUIRE( tool );
+  for( SwitchCheckbox * const edit : widgets_of_type<SwitchCheckbox>( tool ) )
+    edit->checked().emit();
+
+  Wt::WLineEdit *live_time = nullptr, *real_time = nullptr;
+  for( Wt::WLineEdit * const edit : widgets_of_type<Wt::WLineEdit>( tool ) )
+  {
+    live_time = SpecUtils::istarts_with( edit->text().toUTF8(), "211" ) ? edit : live_time;
+    real_time = SpecUtils::istarts_with( edit->text().toUTF8(), "222" ) ? edit : real_time;
+  }
+  BOOST_REQUIRE( live_time && real_time );
+
+  string messages;
+  m_interspec->messageLogged().connect( [&messages]( Wt::WString msg, int ){ messages += msg.toUTF8() + "\n"; } );
+
+  const float refused = -1.0f, previous = 5.0f;
+  struct Case{ string text; float value; float value_with_decimal_commas; };
+  const vector<Case> cases = {
+    { "1500", 1500.0f, 1500.0f }, { "1500 s", 1500.0f, 1500.0f }, { "25 min", 1500.0f, 1500.0f }, { "1500.5", 1500.5f, 1500.5f },
+    { "1,500", 1500.0f, refused }, { " 1,500 ", 1500.0f, refused }, { "1,500 s", 1500.0f, refused }, { "1,500.5", 1500.5f, refused },
+    { "86,400", 86400.0f, refused }, { "1,500 min", 90000.0f, refused },
+    { "1,5", refused, refused }, { "1,50", refused, refused }, { "0,500", refused, refused }, { "1,5000", refused, refused },
+    { "1,500 x", refused, refused }, { ",", refused, refused }, { "", refused, refused }
+  };
+
+  for( const string browser : { "en-US", "de-DE" } )
+  {
+    m_env->setLocale( Wt::WLocale( browser ) );
+    for( const Case &c : cases )
+    {
+      for( const bool is_live : { true, false } )
+      {
+        meas->set_live_time( previous, meas->measurements().at( 0 ) );
+        meas->set_real_time( previous, meas->measurements().at( 0 ) );
+        messages.clear();
+        Wt::WLineEdit * const edit = is_live ? live_time : real_time;
+        edit->setText( c.text );
+        edit->changed().emit();
+
+        const shared_ptr<const SpecUtils::Measurement> record = meas->measurements().at( 0 );
+        const float value = is_live ? record->live_time() : record->real_time();
+        const float expected = (browser == "en-US") ? c.value : c.value_with_decimal_commas;
+        BOOST_CHECK_MESSAGE( fabs( value - ((expected == refused) ? previous : expected) ) < 1.0E-3, "'" << c.text << "' gave " << value << " s with the browser in " << browser );
+        BOOST_CHECK_MESSAGE( messages.empty() == (expected != refused), "'" << c.text << "' gave the message '" << messages << "' with the browser in " << browser );
+      }
+    }//for( loop over cases )
+  }//for( loop over languages )
+}//TypedInTimes
 
 
 // The QR code of a "lossy" spectrum holds the URI without percent-encoding, so the text a scanner app gives may have '%' and

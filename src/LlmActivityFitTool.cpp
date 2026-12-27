@@ -478,7 +478,7 @@ namespace {
 
     try
     {
-      return PhysicalUnits::stringToActivity( trimmed );
+      return PhysicalUnits::stringToActivity( PhysicalUnits::removeThousandsCommas( trimmed ) );
     }catch( std::exception &e )
     {
       throw runtime_error( "Could not parse activity '" + activity_str + "': " + e.what() );
@@ -501,7 +501,7 @@ namespace {
     {
       const std::optional<double> seconds = plain_number( age_str );
       val = seconds ? (*seconds * PhysicalUnits::second)
-                    : PhysicalUnits::stringToTimeDurationPossibleHalfLife( age_str, half_life );
+                    : PhysicalUnits::stringToTimeDurationPossibleHalfLife( PhysicalUnits::removeThousandsCommas( age_str ), half_life );
     }catch( std::exception &e )
     {
       throw runtime_error( "Could not parse age/time '" + age_str + "': " + e.what() );
@@ -585,7 +585,7 @@ namespace {
     double activity = 0.0;
     try
     {
-      activity = PhysicalUnits::stringToActivity( activity_str.substr( 0, per_pos ) );
+      activity = PhysicalUnits::stringToActivity( PhysicalUnits::removeThousandsCommas( activity_str.substr( 0, per_pos ) ) );
     }catch( std::exception &e )
     {
       throw runtime_error( "Could not parse trace activity '" + activity_str + "': " + e.what() );

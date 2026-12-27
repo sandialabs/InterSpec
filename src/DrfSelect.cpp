@@ -2873,6 +2873,11 @@ DrfFormulaForm::DrfFormulaForm()
   m_maxEnergy->setAttributeValue( "aria-label", WString::tr("dsl-f-range-high") );
   range->addNew<WText>( "keV", TextFormat::Plain );
 
+  for( WLineEdit *edit : { m_diameter, m_setback, m_distance, m_minEnergy, m_maxEnergy } )
+    WidgetUtils::acceptThousandsCommas( edit );
+  for( WLineEdit *edit : { m_diameter, m_setback, m_distance } )
+    WidgetUtils::addMissingDistanceUnit( edit );
+
   // Every edit re-checks the detector
   for( WLineEdit *edit : { m_name, m_diameter, m_setback, m_description, m_distance, m_minEnergy, m_maxEnergy } )
     edit->textInput().connect( this, &DrfFormulaForm::update );
@@ -3007,12 +3012,17 @@ std::shared_ptr<DetectorPeakResponse> DrfFormulaForm::build() const
     default: break;
   }
 
+  // A number without a unit is in cm; the unit is only added to the text once the field is left
+  const auto to_distance = []( const string &text ) -> double {
+    return PhysicalUnits::stringToDistance( WidgetUtils::distanceWithUnit( text ) );
+  };//to_distance
+
   double diameter = 0.0;
   if( !is_fixed_geom )
   {
     try
     {
-      diameter = PhysicalUnits::stringToDistance( m_diameter->text().toUTF8() );
+      diameter = to_distance( m_diameter->text().toUTF8() );
     }catch( std::exception & )
     {
       throw runtime_error( WString::tr("ds-err-det-diam-pos").toUTF8() );
@@ -3027,7 +3037,7 @@ std::shared_ptr<DetectorPeakResponse> DrfFormulaForm::build() const
   {
     try
     {
-      setback = std::max( 0.0, PhysicalUnits::stringToDistance( setback_txt ) );
+      setback = std::max( 0.0, to_distance( setback_txt ) );
     }catch( std::exception & )
     {
       throw runtime_error( WString::tr("dsl-f-err-setback").toUTF8() );
@@ -3040,7 +3050,7 @@ std::shared_ptr<DetectorPeakResponse> DrfFormulaForm::build() const
     double distance = 0.0;
     try
     {
-      distance = PhysicalUnits::stringToDistance( m_distance->text().toUTF8() );
+      distance = to_distance( m_distance->text().toUTF8() );
     }catch( std::exception & )
     {
     }

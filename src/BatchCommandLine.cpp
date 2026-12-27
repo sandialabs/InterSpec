@@ -712,6 +712,8 @@ int run_batch_command( int argc, char **argv )
         double distance = -1.0;
         try
         {
+          distance_override = PhysicalUnits::removeThousandsCommas( distance_override );
+          
           // If no units specified, default to cm
           if( distance_override.find_first_not_of( " \t0123456789.eE+-\n" ) == string::npos )
             distance_override += " cm";

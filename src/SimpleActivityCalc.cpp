@@ -67,11 +67,13 @@
 #include "InterSpec/MaterialDB.h"
 #include "InterSpec/HelpSystem.h"
 #include "InterSpec/XmlUtils.hpp"
+#include "InterSpec/WidgetUtils.h"
 #include "InterSpec/InterSpecApp.h"
 #include "InterSpec/PeakFitUtils.h"
 #include "InterSpec/PeakFitDetPrefs.h"
 #include "InterSpec/SimpleDialog.h"
 #include "InterSpec/PhysicalUnits.h"
+#include "InterSpec/PhysicalUnitsLocalized.h"
 #include "InterSpec/MassAttenuationTool.h"
 #include "InterSpec/GadrasShieldScatter.h"
 #include "InterSpec/ShieldingSelect.h"
@@ -296,6 +298,18 @@ bool SimpleActivityCalcState::operator==( const SimpleActivityCalcState &rhs ) c
   return true; // Both empty optionals
 }
 
+namespace
+{
+  /** The age of a state, as it is saved: in English, so it can be read whatever the language of the user is. */
+  string saved_age( const SimpleActivityCalcState &state )
+  {
+    const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
+    const SandiaDecay::Nuclide * const nuc = db ? db->nuclide( state.nuclideName ) : nullptr;
+    return PhysicalUnitsLocalized::toEnglishTimeDuration( state.nuclideAgeStr, nuc ? nuc->halfLife : -1.0 );
+  }//saved_age(...)
+}//namespace
+
+
 bool SimpleActivityCalcState::operator!=( const SimpleActivityCalcState &rhs ) const
 {
   return !(*this == rhs);
@@ -322,7 +336,7 @@ std::string SimpleActivityCalcState::encodeToUrl() const
   
   if( !nuclideAgeStr.empty() )
   {
-    string age_str = nuclideAgeStr;
+    string age_str = saved_age( *this );
     SpecUtils::ireplace_all(age_str, "#", "%23");
     SpecUtils::ireplace_all(age_str, "&", "%26");
     answer += "&AGE=" + age_str;
@@ -544,7 +558,7 @@ void SimpleActivityCalcState::serialize( rapidxml::xml_node<char> * const parent
   // Serialize basic fields
   XmlUtils::append_float_node( base_node, "PeakEnergy", peakEnergy );
   XmlUtils::append_string_node( base_node, "NuclideName", nuclideName );
-  XmlUtils::append_string_node( base_node, "NuclideAgeStr", nuclideAgeStr );
+  XmlUtils::append_string_node( base_node, "NuclideAgeStr", saved_age( *this ) );
   XmlUtils::append_string_node( base_node, "DistanceStr", distanceStr );
   
   // Serialize geometry type as string
@@ -832,9 +846,10 @@ void SimpleActivityCalc::init()
   m_ageEdit = m_ageRow->addNew<WLineEdit>();
   ageLabel->setBuddy( m_ageEdit );
   m_ageEdit->addStyleClass( "input" );
-  auto ageValidator = std::make_shared<WRegExpValidator>( PhysicalUnits::sm_timeDurationHalfLiveOptionalRegex );
+  auto ageValidator = std::make_shared<WRegExpValidator>( PhysicalUnitsLocalized::timeDurationHalfLiveOptionalRegex() );
   ageValidator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
   m_ageEdit->setValidator( ageValidator );
+  WidgetUtils::acceptThousandsCommas( m_ageEdit );
   m_ageEdit->changed().connect( this, &SimpleActivityCalc::handleAgeChanged );
   m_ageRow->hide(); // Initially hidden
 
@@ -875,7 +890,9 @@ void SimpleActivityCalc::init()
   distanceLabel->setBuddy( m_distanceEdit );
   m_distanceEdit->addStyleClass( "input" );
   m_distanceEdit->setText( "1 m" );
-  m_distanceEdit->setValidator( std::make_shared<WRegExpValidator>( PhysicalUnits::sm_distanceRegex ) );
+  m_distanceEdit->setValidator( std::make_shared<WRegExpValidator>( PhysicalUnits::sm_distanceUnitOptionalRegex ) );
+  WidgetUtils::acceptThousandsCommas( m_distanceEdit );
+  WidgetUtils::addMissingDistanceUnit( m_distanceEdit );
   m_distanceEdit->changed().connect( this, &SimpleActivityCalc::handleDistanceChanged );
   HelpSystem::attachToolTipOn( m_distanceEdit, WString::tr("app-tt-distance-from-face"),
                     UserPreferences::preferenceValue<bool>( "ShowTooltips", m_viewer ) );
@@ -1323,7 +1340,7 @@ void SimpleActivityCalc::updateNuclideInfo()
   if( !line_ages )
   {
     const double fixedAge = nuc_ageable ? PeakDef::defaultDecayTime( nuc ) : AgeSensitivity::fixed_age( nuc );
-    m_ageEdit->setText( PhysicalUnits::printToBestTimeUnits(fixedAge) );
+    m_ageEdit->setText( WString::fromUTF8( PhysicalUnitsLocalized::printToBestTimeUnits(fixedAge) ) );
     m_ageRow->hide();
   }else
   {
@@ -1331,7 +1348,7 @@ void SimpleActivityCalc::updateNuclideInfo()
     if( m_ageEdit->text().empty() )
     {
       const double defaultAge = PeakDef::defaultDecayTime( nuc );
-      m_ageEdit->setText( PhysicalUnits::printToBestTimeUnits(defaultAge) );
+      m_ageEdit->setText( WString::fromUTF8( PhysicalUnitsLocalized::printToBestTimeUnits(defaultAge) ) );
     }
   }
   
@@ -1375,7 +1392,7 @@ void SimpleActivityCalc::updateNuclideInfo()
   char buffer[512];
   snprintf( buffer, sizeof(buffer), "%s, %.1f keV (BR: %.2f%%), T½: %s",
            nuc->symbol.c_str(), gamma_energy, branchingRatio*100.0,
-           PhysicalUnits::printToBestTimeUnits(nuc->halfLife).c_str() );
+           PhysicalUnitsLocalized::printToBestTimeUnits(nuc->halfLife).c_str() );
   m_nuclideInfo->setText( WString::fromUTF8(buffer) );
 }//void SimpleActivityCalc::updateNuclideInfo()
 
@@ -1411,7 +1428,7 @@ double SimpleActivityCalc::enteredAge( const SandiaDecay::Nuclide * const nuclid
   double age = -1.0;
   try
   {
-    age = PhysicalUnits::stringToTimeDurationPossibleHalfLife( m_ageEdit->text().toUTF8(), nuclide->halfLife );
+    age = PhysicalUnitsLocalized::stringToTimeDurationPossibleHalfLife( m_ageEdit->text().toUTF8(), nuclide->halfLife );
   }catch( std::exception & )
   {
   }
@@ -2104,12 +2121,20 @@ SimpleActivityCalcInput SimpleActivityCalc::createCalcInput() const
       throw std::runtime_error( "Background subtract checked but no overlapping background peak found" );
   }
   
+  // With both of its inputs blank a generic shielding is no shielding, but with one of them it is not known what gets through it.  The
+  //  other geometries do not take a generic shielding.
+  const auto check_shielding = [this](){
+    if( m_shieldingSelect->isIncompleteGeneric() )
+      throw std::runtime_error( WString::tr("sac-error-incomplete-shielding").toUTF8() );
+  };//check_shielding lambda
+  
   // Set up geometry and distance
   if( input.detector->isFixedGeometry() )
   {
     input.distance = 0.0;
     input.geometryType = SimpleActivityGeometryType::Point;
     
+    check_shielding();
     if( !m_shieldingSelect->isNoShielding() )
       input.shielding.push_back( m_shieldingSelect->toShieldingInfo() );
   }else
@@ -2129,6 +2154,7 @@ SimpleActivityCalcInput SimpleActivityCalc::createCalcInput() const
     {
       case SimpleActivityGeometryType::Point:
       {
+        check_shielding();
         if( !m_shieldingSelect->isNoShielding() )
         {
           ShieldingSourceFitCalc::ShieldingInfo info = m_shieldingSelect->toShieldingInfo();
@@ -2140,6 +2166,7 @@ SimpleActivityCalcInput SimpleActivityCalc::createCalcInput() const
         
       case SimpleActivityGeometryType::Plane:
       {
+        check_shielding();
         if( !m_shieldingSelect->isNoShielding() )
         {
           ShieldingSourceFitCalc::ShieldingInfo info = m_shieldingSelect->toShieldingInfo();

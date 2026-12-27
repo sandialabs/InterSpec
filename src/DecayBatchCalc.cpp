@@ -1255,8 +1255,9 @@ string result_to_csv( const BatchDecayResult &result )
  value that is not a finite, non-negative activity - no measurement gives one, and the decay would
  otherwise silently treat it as zero.  `has_unit` says whether a unit was given.
  */
-static bool read_activity( const string &txt, double &activity, bool &has_unit )
+static bool read_activity( const string &cell, double &activity, bool &has_unit )
 {
+  const string txt = PhysicalUnits::removeThousandsCommas( cell );  //e.g., "1,000 uCi", with quotes around it in the file
   has_unit = false;
   try
   {

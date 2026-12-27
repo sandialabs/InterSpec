@@ -597,6 +597,14 @@ public:
    */
   static std::string resolveEnvReference( const std::string &value, bool &wasReference );
 
+  /** Reads a number of tokens: an integer, or a number of thousands ("128k") or millions ("1M", or "1.5 M"), in either case.
+
+   Commas that separate thousands have to be removed first, as whether they may be there depends on where the text is from.
+
+   @returns std::nullopt if the text is anything else, is not a whole number of tokens (e.g., "1.2345k"), or does not fit in an int.
+   */
+  static std::optional<int> tokenCountFromText( const std::string &text );
+
   /** Returns the path to use for an LLM-related config/data file: the copy in `configDirectory()`
    if one is set and has the file, else the copy in InterSpec::writableDataDirectory() if one
    exists there (for builds that have one), otherwise the path in InterSpec::staticDataDirectory()

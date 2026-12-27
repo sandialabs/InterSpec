@@ -1240,6 +1240,7 @@ DetectionLimitTool::DetectionLimitTool( InterSpec *viewer )
   auto validator = std::make_shared<WRegExpValidator>( PhysicalUnitsLocalized::timeDurationHalfLiveOptionalRegex() );
   validator->setFlags(Wt::RegExpFlag::MatchCaseInsensitive);
   m_ageEdit->setValidator(validator);
+  WidgetUtils::acceptThousandsCommas( m_ageEdit );
   m_ageEdit->setAutoComplete( false );
   label->setBuddy( m_ageEdit );
   
@@ -1269,6 +1270,7 @@ DetectionLimitTool::DetectionLimitTool( InterSpec *viewer )
   auto distValidator = std::make_shared<WRegExpValidator>( PhysicalUnits::sm_distanceUnitOptionalRegex );
   distValidator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
   m_distanceForActivityLimit->setValidator( distValidator );
+  WidgetUtils::acceptThousandsCommas( m_distanceForActivityLimit );
   HelpSystem::attachToolTipOn( m_distanceForActivityLimit, WString::tr("app-tt-distance-from-face"),
                                showToolTips );
 
@@ -1289,6 +1291,7 @@ DetectionLimitTool::DetectionLimitTool( InterSpec *viewer )
   auto actvalidator = std::make_shared<WRegExpValidator>( PhysicalUnits::sm_activityRegex );
   actvalidator->setFlags(Wt::RegExpFlag::MatchCaseInsensitive);
   m_activityForDistanceLimit->setValidator( actvalidator );
+  WidgetUtils::acceptThousandsCommas( m_activityForDistanceLimit );
   m_activityForDistanceLimit->hide();
   
   
@@ -1339,6 +1342,7 @@ DetectionLimitTool::DetectionLimitTool( InterSpec *viewer )
   label->setBuddy( m_displayActivity );
   
   m_displayActivity->setValidator( actvalidator );
+  WidgetUtils::acceptThousandsCommas( m_displayActivity );
   m_displayActivity->setTextSize( 10 );
   m_displayActivity->setText( "0 uCi" );
   m_displayActivity->enterPressed().connect( this, &DetectionLimitTool::updateShownPeaks );
@@ -1356,6 +1360,7 @@ DetectionLimitTool::DetectionLimitTool( InterSpec *viewer )
   label->setBuddy( m_displayDistance );
   
   m_displayDistance->setValidator( distValidator );
+  WidgetUtils::acceptThousandsCommas( m_displayDistance );
   m_displayDistance->setTextSize( 10 );
   m_displayDistance->setText( "1m" );
   WidgetUtils::addMissingDistanceUnit( m_displayDistance );
@@ -1447,6 +1452,7 @@ DetectionLimitTool::DetectionLimitTool( InterSpec *viewer )
               = std::make_shared<WRegExpValidator>( PhysicalUnitsLocalized::timeDurationRegex() );
     planTimeValidator->setFlags( Wt::RegExpFlag::MatchCaseInsensitive );
     m_planTimeEdit->setValidator( planTimeValidator );
+    WidgetUtils::acceptThousandsCommas( m_planTimeEdit );
   }
   m_planTimeEdit->changed().connect( this, &DetectionLimitTool::handlePlanTimeChanged );
   m_planTimeEdit->blurred().connect( this, &DetectionLimitTool::handlePlanTimeChanged );
@@ -3010,7 +3016,7 @@ bool DetectionLimitTool::loadCurrentForeground()
       if( !m_planTimeCb->isChecked() || field_empty )
       {
         m_planTimeEdit->setText( WString::fromUTF8(
-            PhysicalUnits::printToBestTimeUnits( ourspec->real_time(), 3 ) ) );
+            PhysicalUnitsLocalized::printToBestTimeUnits( ourspec->real_time(), 3 ) ) );
       }
     }else
     {
@@ -3065,7 +3071,7 @@ void DetectionLimitTool::handlePlanTimeChanged()
   if( (!checked || field_empty) && m_origSpec && (m_origSpec->real_time() > 0.0f) )
   {
     m_planTimeEdit->setText( WString::fromUTF8(
-        PhysicalUnits::printToBestTimeUnits( m_origSpec->real_time(), 3 ) ) );
+        PhysicalUnitsLocalized::printToBestTimeUnits( m_origSpec->real_time(), 3 ) ) );
   }
 
   // Show the spectrum the likelihood will actually see, then recompute.  Under a background
@@ -3378,6 +3384,9 @@ vector<DetectionLimitTool::GammaLineInfo> DetectionLimitTool::gammaLines( const 
   const bool generic_shielding = (use_shielding && m_shieldingSelect->isGenericMaterial());
   if( generic_shielding )
   {
+    if( m_shieldingSelect->isIncompleteGeneric() )
+      throw runtime_error( "The atomic number, or areal density, of the shielding is blank" );
+    
     shielding_an = m_shieldingSelect->atomicNumber();
     shielding_ad = m_shieldingSelect->arealDensity();
   }else if( use_shielding )
@@ -3607,7 +3616,8 @@ void DetectionLimitTool::handleInputChange()
 
   try
   {
-    // Both of these throw if the shielding thickness is blank, or not finished being entered
+    // Both of these throw if the shielding thickness is blank, or not finished being entered, or if only one of the atomic number and
+    //  areal density is entered
     setRefLinesAndGetLineInfo();
     lines = gammaLines();
   }catch(...)
@@ -4211,7 +4221,7 @@ void DetectionLimitTool::handleAppUrl( std::string query_str )
         m_planTimeCb->setChecked( true );
         m_planTimeEdit->setEnabled( true );
         m_planTimeEdit->setText( WString::fromUTF8(
-            PhysicalUnits::printToBestTimeUnits( t, 4 ) ) );
+            PhysicalUnitsLocalized::printToBestTimeUnits( t, 4 ) ) );
         scale_set_ok = true;
       }
     }catch( std::exception & ){ }
@@ -4225,7 +4235,7 @@ void DetectionLimitTool::handleAppUrl( std::string query_str )
     m_planTimeEdit->setEnabled( false );
     if( m_origSpec && (m_origSpec->real_time() > 0.0f) )
       m_planTimeEdit->setText( WString::fromUTF8(
-          PhysicalUnits::printToBestTimeUnits( m_origSpec->real_time(), 3 ) ) );
+          PhysicalUnitsLocalized::printToBestTimeUnits( m_origSpec->real_time(), 3 ) ) );
   }
 
   // --- Per-row state.  Pre-populate `m_previousRoiValues` from any ROW<i> entries so the
@@ -5105,6 +5115,9 @@ void DetectionLimitTool::setRefLinesAndGetLineInfo()
   const bool generic_shielding = m_shieldingSelect->isGenericMaterial();
   if( generic_shielding )
   {
+    if( m_shieldingSelect->isIncompleteGeneric() )
+      throw runtime_error( "The atomic number, or areal density, of the shielding is blank" );
+    
     shielding_an = m_shieldingSelect->atomicNumber();
     shielding_ad = m_shieldingSelect->arealDensity();
   }else
