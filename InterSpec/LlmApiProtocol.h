@@ -91,11 +91,11 @@ struct ParsedLlmResponse
   std::string content;            // Assistant visible text (concatenated across text blocks)
   std::string thinkingContent;    // Human-readable reasoning/thinking text (for display)
   bool hasThinking = false;       // There is reasoning/thinking in the reply; its text is not always given
-  std::string thinkingSignature;  // Signature of the Anthropic thinking block with `thinkingContent` (must be echoed back unchanged); empty otherwise
   std::string reasoningContent;   // OpenAI-style `reasoning_content` passthrough
-  /** What else of the reasoning has to be echoed back unchanged, as a JSON array string: OpenRouter `reasoning_details`,
-   OpenAI Responses reasoning items, the Anthropic thinking blocks, if not just one that has text, or an item of type
-   "chat_thinking" with the signed thinking blocks an OpenAI chat API gave in the content of its message. */
+  /** What has to be echoed back unchanged for the model to keep its reasoning, as a JSON array string: OpenRouter
+   `reasoning_details`, OpenAI Responses reasoning items, all content blocks of an Anthropic reply (unless it is just text),
+   or an item of type "chat_thinking" with the signed thinking blocks an OpenAI chat API gave in the content of its message.
+   Each API is only sent its own kind. */
   std::string reasoningDetails;
   std::vector<ToolCall> toolCalls;
 
@@ -106,6 +106,15 @@ struct ParsedLlmResponse
   std::string stopReason;              // The provider's stop reason ("" if unknown/unavailable)
   bool cutOff = false;                 // The reply was ended by a length limit, so may stop part way through
   bool refused = false;                // The reply was ended by the model, or its provider, refusing to answer
+
+  /** Whether the reply was cut off at the output-token limit (MaxTokens): Anthropic "max_tokens",
+   OpenAI chat "length", or an incomplete OpenAI Responses reply.
+   */
+  bool hitOutputLimit() const
+  {
+    return (stopReason == "max_tokens") || (stopReason == "length")
+           || (stopReason == "max_output_tokens") || (stopReason == "incomplete");
+  }
 };//struct ParsedLlmResponse
 
 
@@ -129,9 +138,11 @@ public:
    The returned array does NOT include the system prompt (that is placed by buildRequestBody()).
    For MainAgent requests `convos` is the prior history through the current conversation; for
    sub-agents it is just the single conversation.
+   `forClaude` is if it is for a Claude model: a saved conversation can be continued with another one, and an OpenAI chat API
+   then does not get the reasoning of Claude (the other formats do not mix up reasoning of different models).
    */
   virtual nlohmann::json serializeConversations(
-      const std::vector<std::shared_ptr<LlmInteraction>> &convos ) const = 0;
+      const std::vector<std::shared_ptr<LlmInteraction>> &convos, const bool forClaude = true ) const = 0;
 
   /** Append an ephemeral (not-persisted-in-history) user-authored note to the messages array.
 
@@ -168,6 +179,12 @@ public:
       const std::vector<NormalizedTool> &tools,
       ToolChoice toolChoice ) const = 0;
 
+  /** Has the provider leave out the thinking in `request` that does not belong to what is ahead of it any more, instead of
+   rejecting the request; see LlmInteraction::dropMismatchedThinking.
+   @returns if that is possible for this format, endpoint, and the model of `request`; if not, `request` is not changed.
+   */
+  virtual bool dropMismatchedThinking( const std::string &/*endpoint*/, nlohmann::json &/*request*/ ) const { return false; }
+
   /** Parse a raw (already-JSON-parsed) provider response into the normalized struct.
    May throw on a structurally unrecognizable payload (handled by the caller).
    */
@@ -175,10 +192,11 @@ public:
 
   /** HTTP headers (other than the JSON content-type, which the bridge always sets) for the request,
    as ordered key/value pairs.  `endpoint` is provided so format-specific endpoint quirks can be
-   honored (e.g. the Ask Sage `x-access-tokens` header for OpenAI-compatible endpoints).
+   honored (e.g. the Ask Sage `x-access-tokens` header for OpenAI-compatible endpoints), and
+   `request`, its body, for headers that what it uses needs.
    */
   virtual std::vector<std::pair<std::string,std::string>> headers(
-      const std::string &endpoint, const std::string &bearerToken ) const = 0;
+      const std::string &endpoint, const std::string &bearerToken, const nlohmann::json &request ) const = 0;
 
   /** Field names, in cache-stable priority order, to emit *before* the bulk message/input array
    when serializing the request for prompt-cache reuse (see serializeRequestForCaching).

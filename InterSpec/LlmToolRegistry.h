@@ -26,6 +26,7 @@
 #include "InterSpec_config.h"
 
 #include <map>
+#include <atomic>
 #include <string>
 #include <memory>
 #include <vector>
@@ -68,6 +69,15 @@ struct SharedTool {
     // Callback for streaming progress updates (called 0+ times before the completion callback).
     using AsyncProgressFn = std::function<void( const nlohmann::json& )>;
 
+    /** Set by the consumer of an async call when it gives up on the call - its deadline passed, or the
+     turn was cancelled - after which no result it gives is used; never null.  A tool should then stop
+     its work, and must not change the session: the consumer sets the flag on the session's thread, so
+     a tool that checks it on that thread, just before making its changes, can not change the session
+     after the model was told the call failed.  It still calls its AsyncCallback, as always.  See
+     `stopsWhenCancelled`.
+     */
+    using CancelFlag = std::shared_ptr<std::atomic_bool>;
+
     // Optional async executor for tools that are too slow for the GUI thread.
     // When set, the tool runs its expensive work in a background thread and calls
     // the AsyncCallback exactly once on the GUI thread with either a result JSON or error string.
@@ -77,14 +87,14 @@ struct SharedTool {
     // When asyncExecutor is set, `executor` is ignored.
     std::function<void(const nlohmann::json&, InterSpec*,
         std::shared_ptr<LlmInteraction>, LlmConversationHistory*,
-        AsyncCallback)> asyncExecutor;
+        AsyncCallback, CancelFlag)> asyncExecutor;
 
     // Optional streaming async executor: like asyncExecutor but also receives a progress callback
     // that can be called multiple times with intermediate results before the final completion.
     // When set, preferred over asyncExecutor for SSE-capable clients.
     std::function<void(const nlohmann::json&, InterSpec*,
         std::shared_ptr<LlmInteraction>, LlmConversationHistory*,
-        AsyncCallback, AsyncProgressFn)> asyncStreamingExecutor;
+        AsyncCallback, AsyncProgressFn, CancelFlag)> asyncStreamingExecutor;
 
     /** How long the consumer should wait for asyncExecutor's callback before giving up and reporting a
      tool error, in milliseconds; 0 means use `sm_default_async_timeout_ms`.  Set a short value for
@@ -92,6 +102,11 @@ struct SharedTool {
      recovered from quickly.  Resolve via `effective_async_timeout_ms()` rather than reading directly.
      */
     int asyncTimeoutMs = 0;
+
+    /** True if, once its CancelFlag is set, the tool stops its work and leaves the session unchanged; the
+     error reported at the deadline then says so, rather than warning the call may still take effect.
+     */
+    bool stopsWhenCancelled = false;
 
     /** True if the tool only works with a browser attached to the session (e.g., it captures a chart
      drawn by the browser); such tools are not offered by a server with no browser (stdio MCP).
@@ -181,9 +196,10 @@ InterSpec_API void setJavaScriptRunner( JavaScriptRunner runner );
 
 /** Deadline applied to an async tool call whose `SharedTool::asyncTimeoutMs` is 0.
 
- Generous enough for a slow peak fit, but well under LlmInterface::sm_watchdog_timeout_ms so a stuck
- async tool is reported as a tool error - and the conversation continues - long before the watchdog
- would fail the whole turn.
+ Generous enough for a slow peak fit, but well under LlmInterface::sm_watchdog_timeout_ms.  A stuck
+ async tool is reported as a tool error at its deadline - and the conversation continues - whatever
+ the deadline: LlmInterface's watchdog does not fail the turn while an async call is inside its
+ deadline.
  */
 constexpr int sm_default_async_timeout_ms = 300000;  // 5 minutes
 
@@ -198,11 +214,12 @@ int effective_async_timeout_ms( const SharedTool &tool );
 /** The error message reported when an async tool blew its deadline.
 
  Steers the model rather than just stating the failure: a bare "abandoned" reads as transient and
- invites an immediate retry of a tool that is not responding.  Also warns about the divergence this
- creates - we stopped waiting, but the tool was not cancelled, so a mutating tool (e.g. a peak fit)
- may still land and leave the model believing state it can see.
+ invites an immediate retry of a tool that is not responding.  Unless the tool was `stopped` (its
+ CancelFlag was set, and it is `SharedTool::stopsWhenCancelled`), also warns about the divergence this
+ creates - we stopped waiting, but a mutating tool may still land and leave the model believing state
+ it can see.
  */
-std::string async_timeout_error_message( const std::string &toolName, const int timeoutMs );
+std::string async_timeout_error_message( const std::string &toolName, const int timeoutMs, const bool stopped );
 
 /** Resolves a file path given by a client (an MCP client, or the LLM) for a tool to read.
 

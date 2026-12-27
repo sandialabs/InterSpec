@@ -27,6 +27,7 @@
 #include <map>
 #include <deque>
 #include <mutex>
+#include <atomic>
 #include <chrono>
 #include <string>
 #include <vector>
@@ -198,6 +199,29 @@ namespace
     /** Called once, when the call finishes; set before the call is dispatched. */
     std::function<void()> on_finish;
 
+    /** See `callAtDeadline(...)`. */
+    std::unique_ptr<boost::asio::steady_timer> deadline_timer;
+
+    /** Calls `fcn` (from a server thread, not in a session) after `delay`, unless the call finishes before.
+
+     It has its own timer, rather than using `WServer::schedule()`, so it can be cancelled when the call finishes - Wt's IO
+     service does not finish stopping until every pending timer has fired.
+     */
+    void callAtDeadline( const std::chrono::milliseconds delay, std::function<void()> fcn )
+    {
+      Wt::WServer * const server = Wt::WServer::instance();
+      std::lock_guard<std::mutex> lock( mutex );
+      if( done || !server )
+        return;
+
+      deadline_timer = std::make_unique<boost::asio::steady_timer>( server->ioService() );
+      deadline_timer->expires_after( delay );
+      deadline_timer->async_wait( [fcn]( const boost::system::error_code &ec ){
+        if( !ec )
+          fcn();
+      } );
+    }//callAtDeadline(...)
+
     void finish( std::variant<json, std::string> value )
     {
       std::function<void()> finished_fcn;
@@ -208,6 +232,7 @@ namespace
         done = true;
         result = std::move( value );
         finished_fcn.swap( on_finish );
+        deadline_timer.reset();
       }
       if( finished_fcn )
         finished_fcn();
@@ -1124,9 +1149,10 @@ LlmMcpDispatcher::Outcome LlmMcpDispatcher::handle_tool_call( const json &id, co
   add_session_call( wt_session_id, pending );
   const std::shared_ptr<const LlmTools::ToolRegistry> registry = m_registry;
   const std::shared_ptr<HistoryStore> histories = m_histories;
+  const LlmTools::SharedTool::CancelFlag cancel = std::make_shared<std::atomic_bool>( false );
 
   post_to_session( wt_session_id,
-    [registry, histories, tool_name, arguments, pending, cancel_target, user_session](){
+    [registry, histories, tool_name, arguments, pending, cancel_target, user_session, cancel, is_turn](){
       InterSpecApp * const app = dynamic_cast<InterSpecApp *>( Wt::WApplication::instance() );
       InterSpec * const viewer = app ? app->viewer() : nullptr;
       if( !viewer )
@@ -1173,9 +1199,31 @@ LlmMcpDispatcher::Outcome LlmMcpDispatcher::handle_tool_call( const json &id, co
 
             if( tool->isStreaming() )
               tool->asyncStreamingExecutor( arguments, viewer, nullptr, nullptr, done,
-                                            [pending]( const json &item ){ pending->addProgress( item ); } );
+                                            [pending]( const json &item ){ pending->addProgress( item ); }, cancel );
             else
-              tool->asyncExecutor( arguments, viewer, nullptr, nullptr, done );
+              tool->asyncExecutor( arguments, viewer, nullptr, nullptr, done, cancel );
+
+            // At its deadline, the call is stopped from this session's thread - the thread a tool changes
+            //  the session on, after checking its cancel flag - so its result either came before, or it
+            //  makes no change.  A turn is not stopped: its client is told it is still running.
+            if( !is_turn )
+            {
+              const int timeout_ms = LlmTools::effective_async_timeout_ms( *tool );
+              const bool stops = tool->stopsWhenCancelled;
+              const std::weak_ptr<PendingCall> weak_pending = pending;
+              const std::function<void()> stop_call = [weak_pending, cancel, tool_name, timeout_ms, stops](){
+                const std::shared_ptr<PendingCall> call = weak_pending.lock();
+                if( !call || call->isDone() )
+                  return;
+                cancel->store( true );
+                call->finish( LlmTools::async_timeout_error_message( tool_name, timeout_ms, stops ) );
+              };
+
+              const std::string session_id = Wt::WApplication::instance()->sessionId();
+              pending->callAtDeadline( std::chrono::milliseconds( timeout_ms ), [session_id, stop_call](){
+                post_to_session( session_id, stop_call, [](){} );  // (the calls of a session that ended are finished then)
+              } );
+            }//if( stop the call at its deadline )
           }else
           {
             // Tools that keep state across calls (peak and energy-calibration checkpoints) use the
@@ -1205,8 +1253,12 @@ LlmMcpDispatcher::Outcome LlmMcpDispatcher::handle_tool_call( const json &id, co
   reply->streaming = context.can_stream && (is_turn || (tool && tool->isAsync()));
   // A turn returns its turn_id within wait_seconds even when streaming: clients commonly give up on
   //  a call after a few minutes, and without the turn_id they could neither poll nor cancel it.
+  //  An async tool is stopped at its deadline by the session (see above); the reply waits a little
+  //  longer for that.
+  const bool async_tool = (!is_turn && tool && tool->isAsync());
   reply->deadline = std::chrono::steady_clock::now()
-                    + std::chrono::milliseconds( is_turn ? wait_ms : tool_timeout_ms );
+                    + std::chrono::milliseconds( is_turn ? wait_ms
+                                                 : (tool_timeout_ms + (async_tool ? sm_async_stop_grace_ms : 0)) );
   reply->progress_token = progress_token;
   reply->what = is_turn ? ("Assistant turn " + turn_id) : ("Tool " + tool_name);
   wait_on( *reply, pending );
@@ -1226,7 +1278,9 @@ LlmMcpDispatcher::Outcome LlmMcpDispatcher::handle_tool_call( const json &id, co
         return rpcResult( id, running_turn_status( *pending, turn_id,
           "The assistant is still working; call assistant_get_result with this turn_id to wait for the result." ) );
 
-      return toolErrorResult( id, LlmTools::async_timeout_error_message( tool_name, tool_timeout_ms ) );
+      // The session did not stop it (or is gone): stop it from here, without the guarantee.
+      cancel->store( true );
+      return toolErrorResult( id, LlmTools::async_timeout_error_message( tool_name, tool_timeout_ms, false ) );
     }//if( !pending->isDone() )
 
     std::variant<json, std::string> result_or_error = pending->getResult();

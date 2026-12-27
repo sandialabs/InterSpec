@@ -1044,7 +1044,7 @@ BOOST_AUTO_TEST_CASE( ToolErrorThatIsNotUtf8 )
   };
   async_throws.name = "test_async_throws";
   async_throws.asyncExecutor = [error]( const json &, InterSpec *, shared_ptr<LlmInteraction>, LlmConversationHistory *,
-                                        LlmTools::SharedTool::AsyncCallback ){
+                                        LlmTools::SharedTool::AsyncCallback, LlmTools::SharedTool::CancelFlag ){
     throw runtime_error( error );
   };
   const shared_ptr<LlmTools::ToolRegistry> registry = const_pointer_cast<LlmTools::ToolRegistry>( llm.toolRegistry() );
@@ -1821,14 +1821,10 @@ BOOST_AUTO_TEST_CASE( OnlyThinkingIsNotAnAnswer )
 // A reply that is not a JSON object, or that ended at the length limit before there was any text, is not shown as an empty answer.
 BOOST_AUTO_TEST_CASE( ReplyWithoutAnswerIsAnError )
 {
-  const string no_text = message_response( json{ {"role", "assistant"}, {"content", ""} }, "length" );
   for( const string endpoint : { "http://localhost:1/v1/chat/completions", "http://localhost:1/v1/messages", "http://localhost:1/v1/responses" } )
   {
-    for( const string &reply : { string( "\"hi\"" ), string( "[1, 2]" ), no_text } )
+    for( const string &reply : { string( "\"hi\"" ), string( "[1, 2]" ) } )
     {
-      if( (reply == no_text) && !SpecUtils::contains( endpoint, "chat" ) )
-        continue;
-
       BOOST_TEST_CONTEXT( endpoint << ": " << reply )
       {
         const EndpointConfig config( endpoint );
@@ -1842,6 +1838,45 @@ BOOST_AUTO_TEST_CASE( ReplyWithoutAnswerIsAnError )
       }
     }//for( loop over replies )
   }//for( loop over endpoints )
+
+  // At the limit on the length of a reply the model is first asked a few times to go on; the messages all need content for this.
+  // At the limit of the context, or for a reason not known, there is no use in that.
+  struct Example{ string endpoint; json reply; size_t num_replies; };
+  const auto incomplete = []( const string &reason ) -> json {
+    return json{ {"status", "incomplete"}, {"incomplete_details", { {"reason", reason} }}, {"output", json::array()} };
+  };
+  const json no_text{ {"role", "assistant"}, {"content", ""} };
+  const vector<Example> examples{
+    { "http://localhost:1/v1/chat/completions", json::parse( message_response( no_text, "length" ) ), 5 },
+    { "http://localhost:1/v1/chat/completions", json::parse( message_response( no_text, "model_length" ) ), 1 },
+    { "http://localhost:1/v1/messages", json{ {"stop_reason", "max_tokens"}, {"content", json::array()} }, 5 },
+    { "http://localhost:1/v1/responses", incomplete( "max_output_tokens" ), 5 },
+    { "http://localhost:1/v1/responses", incomplete( "something_new" ), 1 }
+  };
+  for( const Example &example : examples )
+  {
+    BOOST_TEST_CONTEXT( example.endpoint << ": " << example.reply )
+    {
+      const EndpointConfig config( example.endpoint );
+      ResumeFixture fixture;
+      LlmInterface &llm = fixture.llm();
+      const shared_ptr<LlmInteraction> convo = llm.sendUserMessage( "Which sources are there?" );
+      size_t num_replies = 0;
+      for( ; llm.isConversationActive( convo ) && (num_replies < 20); ++num_replies )
+      {
+        if( SpecUtils::contains( example.endpoint, "chat" ) )
+        {
+          for( const json &message : llm.buildMessagesArray( convo )["messages"] )
+            BOOST_CHECK_MESSAGE( !message["content"].empty() && (message["content"] != ""), message.dump() );
+        }
+        llm.handleJavaScriptResponse( example.reply.dump(), pending_request_id( llm ) );
+      }
+      BOOST_CHECK_EQUAL( num_replies, example.num_replies );
+      const LlmInteractionError * const error = last_error( convo );
+      BOOST_REQUIRE( error );
+      BOOST_CHECK_MESSAGE( SpecUtils::contains( error->errorMessage(), "ended before there was any answer" ), error->errorMessage() );
+    }
+  }//for( const Example &example : examples )
 }//ReplyWithoutAnswerIsAnError
 
 

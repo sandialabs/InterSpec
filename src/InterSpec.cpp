@@ -13587,6 +13587,47 @@ void InterSpec::determinePeakFitDetPrefs( shared_ptr<SpecMeas> meas,
 }//void determinePeakFitDetPrefs(...)
 
 
+std::pair<std::shared_ptr<DetectorPeakResponse>,bool>
+InterSpec::findDefaultDetectorResponse( const SpecUtils::DetectorType type,
+                                        const std::string &serial_number,
+                                        const std::string &manufacturer,
+                                        const std::string &model,
+                                        const bool tryDefaultDrf,
+                                        std::shared_ptr<DataBaseUtils::DbSession> sql,
+                                        const long long db_user_id,
+                                        const std::string &gadras_search_paths )
+{
+  //First see if the user has opted for a detector for this serial number of
+  //  detector model
+  shared_ptr<DetectorPeakResponse> det
+                 = DrfSelect::getUserPreferredDetector( sql, db_user_id, serial_number, type, model );
+  if( det )
+    return { det, true };
+
+  if( (type == SpecUtils::DetectorType::Unknown) || !tryDefaultDrf )
+    return { nullptr, false };
+
+  try
+  {
+    det = DrfSelect::initARelEffDetector( type, manufacturer, model );
+  }catch( std::exception & )
+  {
+  }
+
+  if( !det )
+  {
+    try
+    {
+      det = DrfSelect::initAGadrasDetector( type, gadras_search_paths );
+    }catch( std::exception & )
+    {
+    }
+  }//if( !det )
+
+  return { det, false };
+}//findDefaultDetectorResponse(...)
+
+
 void InterSpec::loadDetectorResponseFunction( std::shared_ptr<SpecMeas> meas,
                                               SpecUtils::DetectorType type,
                                               const std::string serial_number,
@@ -13601,42 +13642,12 @@ void InterSpec::loadDetectorResponseFunction( std::shared_ptr<SpecMeas> meas,
 {
   if( !meas )
     return;
-  
-  std::shared_ptr<DetectorPeakResponse> det;
 
-  //First see if the user has opted for a detector for this serial number of
-  //  detector model
-  det = DrfSelect::getUserPreferredDetector( sql, db_user_id, serial_number, type, model );
-  
-  if( !det && (type == SpecUtils::DetectorType::Unknown) )
-    return;
-  
-  if( !det && !tryDefaultDrf )
-    return;
-  
-  const bool usingUserDefaultDet = !!det;
-  
-  if( !det )
-  {
-    try
-    {
-      det = DrfSelect::initARelEffDetector( type, manufacturer, model );
-    }catch( std::exception & )
-    {
-    }
-  }//if( !det )
-  
-  if( !det )
-  {
-    try
-    {
-      det = DrfSelect::initAGadrasDetector( type, gadras_search_paths );
-    }catch( std::exception & )
-    {
-    }
-  }//if( !det )
-  
-
+  const pair<shared_ptr<DetectorPeakResponse>,bool> found
+             = findDefaultDetectorResponse( type, serial_number, manufacturer, model, tryDefaultDrf,
+                                            sql, db_user_id, gadras_search_paths );
+  const shared_ptr<DetectorPeakResponse> det = found.first;
+  const bool usingUserDefaultDet = found.second;
   if( !det )
     return;
   
@@ -13654,6 +13665,11 @@ void InterSpec::loadDetectorResponseFunction( std::shared_ptr<SpecMeas> meas,
       cerr << "Foreground changed by the time DRF was loaded." << endl;
       return;
     }
+
+    // A DRF chosen while this one was being looked up (e.g., by the user, or the assistant's
+    //  `load_spectrum_file` / `load_detector_efficiency_function` tools) takes precedence.
+    if( meas->detector() && meas->detector()->isValid() )
+      return;
     
     const bool wasModified = meas->modified();
     const bool wasModifiedSinceDecode = meas->modified_since_decode();

@@ -107,11 +107,12 @@
   <message id="lcw-reasoning-low">Low effort</message>
   <message id="lcw-reasoning-medium">Medium effort</message>
   <message id="lcw-reasoning-high">High effort</message>
-  <message id="lcw-verbosity">Instructions</message>
-  <message id="lcw-verbosity-terse">Terse</message>
-  <message id="lcw-verbosity-normal">Normal</message>
-  <message id="lcw-verbosity-verbose">Verbose</message>
-  <message id="lcw-verbosity-tip">How explicit the rendered instruction text is for this model. Weaker models benefit from Verbose; frontier models do well with Terse. Only affects instruction templates that opt in.</message>
+  <message id="lcw-tier">Model tier</message>
+  <message id="lcw-tier-auto">Auto ({1})</message>
+  <message id="lcw-tier-small">Small</message>
+  <message id="lcw-tier-medium">Medium</message>
+  <message id="lcw-tier-frontier">Frontier</message>
+  <message id="lcw-tier-tip">The capability tier the assistant's instructions are tailored to: smaller models get more explicit, step-by-step instructions. Auto uses the tier InterSpec knows for this model (shown in parentheses), or Medium if it does not know the model.</message>
   <message id="lcw-anthropic-needs-max"><![CDATA[Anthropic requires <strong>Max tokens</strong> &mdash; set a value above.]]></message>
 
   <!-- MCP -->

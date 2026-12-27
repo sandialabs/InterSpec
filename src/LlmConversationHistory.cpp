@@ -261,6 +261,7 @@ std::shared_ptr<LlmInteraction> LlmInteraction::shallowClone() const
   clone->cachedTokens     = cachedTokens;
   clone->cacheCreationTokens = cacheCreationTokens;
   clone->cost             = cost;
+  clone->dropMismatchedThinking = dropMismatchedThinking;
   clone->responses        = responses; // shared_ptr copies; turns are immutable read-only objects
   if( state_machine )
     clone->state_machine = state_machine->copy();
@@ -277,6 +278,14 @@ std::shared_ptr<LlmInteraction> LlmConversationHistory::addUserMessageToMainConv
 
   return conv;
 }
+
+
+void LlmConversationHistory::addTopLevelConversation( std::shared_ptr<LlmInteraction> convo )
+{
+  assert( convo );
+  if( convo )
+    m_conversations.push_back( std::move( convo ) );
+}//addTopLevelConversation(...)
 
 
 std::shared_ptr<LlmInteraction> LlmConversationHistory::addUserMessageToMainConversation( const string &message,
@@ -520,26 +529,88 @@ size_t LlmConversationHistory::size() const {
 }
 
 
-/** The content of an assistant message in the OpenAI chat format: `text`, after any thinking that an API of this format gave
- along with it, which has to be sent back; see ParsedLlmResponse::reasoningDetails.
+/** The string member `key` of `obj`, or an empty string if there is none. */
+static string string_member( const json &obj, const char *key )
+{
+  const json value = obj.is_object() ? obj.value( key, json() ) : json();
+  return value.is_string() ? value.get<string>() : string();
+}//string_member(...)
 
- Thinking from Anthropic's own API is left out, as APIs of this format do not know its blocks.
+
+bool LlmConversationHistory::isAnthropicContent( const nlohmann::json &details )
+{
+  return details.is_array() && std::all_of( begin(details), end(details), []( const json &block ) -> bool {
+    const string type = string_member( block, "type" );
+    return (type == "thinking") || (type == "redacted_thinking") || (type == "text") || (type == "tool_use");
+  } );
+}//isAnthropicContent(...)
+
+
+/** If the server gives `details` as reasoning that is from Claude, in an API of the OpenAI chat format. */
+static bool is_claude_chat_reasoning( const json &details )
+{
+  // OpenRouter gives where the reasoning is from as, e.g., "anthropic-claude-v1"
+  return details.is_array() && std::any_of( begin(details), end(details), []( const json &detail ) -> bool {
+    return (string_member( detail, "type" ) == "chat_thinking")
+           || SpecUtils::icontains( string_member( detail, "format" ), "anthropic" );
+  } );
+}//is_claude_chat_reasoning(...)
+
+
+bool LlmConversationHistory::removeClaudeThinking( const std::vector<std::shared_ptr<LlmInteraction>> &conversations )
+{
+  bool removed = false;
+  for( const std::shared_ptr<LlmInteraction> &convo : conversations )
+  {
+    for( size_t i = 0; convo && (i < convo->responses.size()); ++i )
+    {
+      const std::shared_ptr<LlmInteractionTurn> &turn = convo->responses[i];
+      const json details = turn ? LlmTools::parse_json( turn->reasoningDetails(), false ) : json();
+      if( turn && (!turn->thinkingSignature().empty() || isAnthropicContent( details ) || is_claude_chat_reasoning( details )) )
+      {
+        turn->setThinkingSignature( "" );
+        turn->setReasoningDetails( "" );  // The turn itself has the text and tool calls
+        removed = true;
+      }
+    }//for( loop over turns )
+  }//for( loop over conversations )
+
+  return removed;
+}//removeClaudeThinking(...)
+
+
+/** Adds the reasoning that a server with an API of the OpenAI chat format gave for `turn` to the assistant message `msg` for
+ that turn, if it is from Claude: that has to get all of its thinking back, as it rejects thinking that other thinking is
+ missing ahead of.
+ It is not added if `msg` is not `forClaude`.
+ @returns if there was any.
  */
-static json chat_message_content( const LlmInteractionTurn &turn, const json &text )
+static bool add_claude_chat_reasoning( const LlmInteractionTurn &turn, const bool forClaude, json &msg )
 {
   const json details = LlmTools::parse_json( turn.reasoningDetails(), false );
-  if( !details.is_array() || details.empty() || !details[0].is_object() || !details[0].contains("type")
-      || (details[0]["type"] != "chat_thinking") || !details[0].contains("blocks") || !details[0]["blocks"].is_array() )
-    return text;
+  if( !is_claude_chat_reasoning( details ) )
+    return false;
 
-  json content = details[0]["blocks"];
-  if( text.is_string() && !text.get<string>().empty() )
-    content.push_back( json{ {"type", "text"}, {"text", text} } );
-  return content;
-}//chat_message_content(...)
+  if( !forClaude )
+    return true;
+
+  if( !details.front().contains( "blocks" ) )
+  {
+    msg["reasoning_details"] = details;
+    return true;
+  }
+
+  // The server gives thinking as blocks in the content of its messages
+  json content = details.front()["blocks"];
+  if( msg["content"].is_string() && !msg["content"].get<string>().empty() )
+    content.push_back( { {"type", "text"}, {"text", msg["content"]} } );
+  msg["content"] = std::move( content );
+  return true;
+}//add_claude_chat_reasoning(...)
 
 
-void LlmConversationHistory::addConversationToLlmApiHistory( const LlmInteraction &conv, nlohmann::json &messages )
+void LlmConversationHistory::addConversationToLlmApiHistory( const LlmInteraction &conv, nlohmann::json &messages,
+                                                             const bool forClaude )
 {
   assert( messages.is_array() );
   if( !messages.is_array() )
@@ -621,9 +692,14 @@ void LlmConversationHistory::addConversationToLlmApiHistory( const LlmInteractio
         }
         responseMsg["role"] = "assistant";
 
-        // Note: reasoning_details is NOT included for FinalLlmResponse - it's only needed
-        // during tool call sequences, not for final responses
-        responseMsg["content"] = chat_message_content( *llmResp, llmResp->content() );
+        // Note: other than for Claude, reasoning_details is NOT included for FinalLlmResponse - it's
+        // only needed during tool call sequences, not for final responses
+        responseMsg["content"] = llmResp->content();
+        add_claude_chat_reasoning( *llmResp, forClaude, responseMsg );
+
+        // Some servers refuse a message without content, and others two messages in a row from the user
+        if( responseMsg["content"].is_string() && responseMsg["content"].get<string>().empty() )
+          responseMsg["content"] = "(This reply had no text.)";
         break;
       }
 
@@ -639,7 +715,8 @@ void LlmConversationHistory::addConversationToLlmApiHistory( const LlmInteractio
         responseMsg["role"] = "assistant";
 
         // With no text, some LLM providers need this to be null, notably asksage.
-        responseMsg["content"] = chat_message_content( *toolReq, toolReq->content().empty() ? json() : json( toolReq->content() ) );
+        responseMsg["content"] = toolReq->content().empty() ? json() : json( toolReq->content() );
+        const bool hasClaudeReasoning = add_claude_chat_reasoning( *toolReq, forClaude, responseMsg );
 
         const std::string &reasoningText = toolReq->reasoningContent();
         if( !reasoningText.empty() )
@@ -667,7 +744,7 @@ void LlmConversationHistory::addConversationToLlmApiHistory( const LlmInteractio
             toolCallJson["id"] = toolCall.invocationId;
             toolCallJson["type"] = "function";
             toolCallJson["function"]["name"] = toolCall.toolName;
-            toolCallJson["function"]["arguments"] = toolCall.toolParameters.dump();
+            toolCallJson["function"]["arguments"] = toolCall.toolParameters.is_null() ? string("{}") : toolCall.toolParameters.dump();
             if( !toolCall.extra_content.is_null() )
               toolCallJson["extra_content"] = toolCall.extra_content;
             responseMsg["tool_calls"].push_back( toolCallJson );
@@ -685,7 +762,7 @@ void LlmConversationHistory::addConversationToLlmApiHistory( const LlmInteractio
             toolCallJson["id"] = toolCall.invocationId;
             toolCallJson["type"] = "function";
             toolCallJson["function"]["name"] = toolCall.toolName;
-            toolCallJson["function"]["arguments"] = toolCall.toolParameters.dump();
+            toolCallJson["function"]["arguments"] = toolCall.toolParameters.is_null() ? string("{}") : toolCall.toolParameters.dump();
             if( !toolCall.extra_content.is_null() )
               toolCallJson["extra_content"] = toolCall.extra_content;
             responseMsg["tool_calls"].push_back( toolCallJson );
@@ -694,8 +771,9 @@ void LlmConversationHistory::addConversationToLlmApiHistory( const LlmInteractio
           // OpenRouter: Add reasoning_details if present, but ONLY when the conversation
           // ends with a ToolResult (i.e., we're sending tool results back to the LLM).
           // It should only be included on the most recent tool request, not on past ones.
+          // (Claude needs it for all of its replies, which was done above.)
           const std::string &reasoningDetailsJson = toolReq->reasoningDetails();
-          if( !reasoningDetailsJson.empty() && !conv.responses.empty()
+          if( !hasClaudeReasoning && !reasoningDetailsJson.empty() && !conv.responses.empty()
             && (conv.responses.back()->type() == LlmInteractionTurn::Type::ToolResult) )
           {
             // Check if this ToolCall immediately precedes the final ToolResult(s)
@@ -705,9 +783,9 @@ void LlmConversationHistory::addConversationToLlmApiHistory( const LlmInteractio
             {
               try
               {
-                // A conversation started with the Anthropic API has its thinking blocks here instead
+                // A conversation started with Anthropic's own API has the content of its replies here instead
                 const json details = LlmTools::parse_json( reasoningDetailsJson );
-                if( details.empty() || !SpecUtils::icontains( details[0].value("type",""), "thinking" ) )
+                if( !isAnthropicContent( details ) )
                   responseMsg["reasoning_details"] = details;
               }catch( const std::exception &e )
               {
@@ -888,6 +966,9 @@ void LlmConversationHistory::toXml( const vector<shared_ptr<LlmInteraction>> &co
       }
     }//if( interrupted, or still running )
 
+    if( conv->dropMismatchedThinking )
+      XmlUtils::append_attrib( convNode, "dropMismatchedThinking", "true" );
+
     // Add token usage, where known
     const auto append_tokens = [convNode]( const char *name, const std::optional<size_t> &value ){
       if( value.has_value() )
@@ -945,7 +1026,7 @@ void LlmConversationHistory::toXml( const vector<shared_ptr<LlmInteraction>> &co
       if( !response->reasoningContent().empty() )
         XmlUtils::append_string_node( responseNode, "ReasoningContent", response->reasoningContent() );
 
-      // Add reasoning details JSON array (OpenRouter format - must be passed back unmodified)
+      // Add reasoning details JSON array (must be passed back unmodified)
       if( !response->reasoningDetails().empty() )
         XmlUtils::append_string_node( responseNode, "ReasoningDetails", response->reasoningDetails() );
 
@@ -1588,6 +1669,9 @@ void LlmConversationHistory::fromXml( const rapidxml::xml_node<char> *node, std:
       }//XML_FOREACH_CHILD( responseNode, responsesNode, "Response" )
     }//if( rapidxml::xml_node<char> *responsesNode = XML_FIRST_NODE(convNode, "Responses") )
 
+    if( const rapidxml::xml_attribute<char> *attr = XML_FIRST_ATTRIB(convNode, "dropMismatchedThinking") )
+      conv->dropMismatchedThinking = (SpecUtils::xml_value_str(attr) == "true");
+
     // Read the interruption.  An unfinished conversation written before these were recorded was cut off
     //  at an unknown time - use its start, so it is offered for resuming rather than resumed on its own.
     if( const rapidxml::xml_attribute<char> *attr = XML_FIRST_ATTRIB(convNode, "interruptedTime") )
@@ -1829,7 +1913,8 @@ bool LlmConversationHistory::shouldSummarize( const size_t contextLengthLimit ) 
   for( auto it = m_conversations.rbegin(); it != m_conversations.rend(); ++it )
   {
     const shared_ptr<LlmInteraction> &conv = *it;
-    if( conv && conv->lastCallPromptTokens.has_value() )
+    // (A directly-invoked agent's conversation is not in the MainAgent's context; see LlmInterface::invokeAgentDirectly.)
+    if( conv && (conv->agent_type == AgentType::MainAgent) && conv->lastCallPromptTokens.has_value() )
     {
       const size_t promptTokens = conv->lastCallPromptTokens.value();
       const size_t threshold = static_cast<size_t>( contextLengthLimit * 0.85 );
@@ -2044,12 +2129,33 @@ void LlmConversationHistory::applySummary( const std::string &summaryText, const
   for( size_t i = startIdx; i < endIdx; ++i )
     originals.push_back( m_conversations[i] );
 
+  // The reply of set_workflow_state that says these is gone, so do not rely on the LLM to have included them.
+  string summary = summaryText;
+  for( const shared_ptr<LlmInteraction> &convo : originals )
+  {
+    const shared_ptr<AgentStateMachine> machine = convo ? convo->state_machine : nullptr;
+    if( !machine || machine->isFinalState( machine->getCurrentState() ) )
+      continue;
+
+    summary += "\n\nWorkflow state of the " + agentTypeToString( convo->agent_type ) + " agent: "
+               + machine->getCurrentState() + "; allowed next states: ";
+    const vector<string> next_states = machine->getAllowedTransitions();
+    for( size_t i = 0; i < next_states.size(); ++i )
+      summary += (i ? ", " : "") + next_states[i];
+    summary += ".";
+  }//for( loop over summarized conversations )
+
   shared_ptr<LlmConversationSummary> summaryTurn = make_shared<LlmConversationSummary>(
-    summaryText, totalSummarizedCount, earliest, latest, summaryConvo );
+    summary, totalSummarizedCount, earliest, latest, summaryConvo );
   summaryTurn->setOriginalConversations( std::move( originals ) );
   summaryConvo->responses.push_back( summaryTurn );
 
   // Erase conversations [0..endIdx) and insert summary at position 0
   m_conversations.erase( m_conversations.begin(), m_conversations.begin() + static_cast<ptrdiff_t>( endIdx ) );
   m_conversations.insert( m_conversations.begin(), summaryConvo );
+
+  // Without thinking there is also none to drop.
+  removeClaudeThinking( m_conversations );
+  for( const shared_ptr<LlmInteraction> &convo : m_conversations )
+    convo->dropMismatchedThinking = false;
 }//void applySummary(...)

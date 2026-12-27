@@ -255,6 +255,20 @@ vector<json> table_rows( const json &table )
 }//namespace
 
 
+// The default DRF that load_spectrum_file puts in place is not a change by the user, so it does not mark the file as modified.
+BOOST_AUTO_TEST_CASE( default_drf_does_not_modify_file )
+{
+  SessionFixture session;
+  session.load( example_spectrum( "ba133_source_640s_20100317.n42" ), "Foreground" );
+
+  const shared_ptr<const SpecMeas> meas = session.m_interspec->measurment( SpecUtils::SpectrumType::Foreground );
+  BOOST_REQUIRE( meas );
+  BOOST_REQUIRE_MESSAGE( meas->detector() && meas->detector()->isValid(), "No default DRF was loaded, so there is nothing to test" );
+  BOOST_CHECK( !meas->modified() );
+  BOOST_CHECK( !meas->modified_since_decode() );
+}//BOOST_AUTO_TEST_CASE( default_drf_does_not_modify_file )
+
+
 BOOST_AUTO_TEST_CASE( tools_are_offered_to_mcp_clients )
 {
   SessionFixture session;

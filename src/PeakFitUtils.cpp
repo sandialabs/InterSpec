@@ -641,6 +641,121 @@ CoarseResolutionType coarse_type_for_detector_type( const SpecUtils::DetectorTyp
 }//coarse_type_for_detector_type(...)
 
 
+CoarseResolutionType alternate_type_for_detector_type( const SpecUtils::DetectorType type )
+{
+  switch( type )
+  {
+    case SpecUtils::DetectorType::IdentiFinder:
+    case SpecUtils::DetectorType::IdentiFinderUnknown:
+    case SpecUtils::DetectorType::Exploranium:
+    case SpecUtils::DetectorType::SAIC8:
+    case SpecUtils::DetectorType::Rsi701:
+    case SpecUtils::DetectorType::Rsi705:
+    case SpecUtils::DetectorType::AvidRsi:
+    case SpecUtils::DetectorType::Sam940:
+      return CoarseResolutionType::LaBr;
+
+    case SpecUtils::DetectorType::Interceptor:
+      return CoarseResolutionType::Low;
+
+    default:
+      break;
+  }//switch( type )
+
+  return CoarseResolutionType::Unknown;
+}//alternate_type_for_detector_type(...)
+
+
+namespace
+{
+  /** Metadata keywords for a detector class: names of the crystal, looked for in any metadata string,
+   and names of instrument models with that crystal, looked for only in the manufacturer/model/type
+   strings (detector names like "rsp5.Detective00" are not instruments).  Checked in this order, so
+   LaBr3 is found before the NaI of a system with both. */
+  struct ClassKeywords
+  {
+    CoarseResolutionType type;
+    vector<string> crystal;
+    vector<string> models;
+  };
+
+  const vector<ClassKeywords> &class_keywords()
+  {
+    static const vector<ClassKeywords> s_keywords{
+      { CoarseResolutionType::High, { "HPGe", "Germanium", "coaxial" }, { "Detective", "Falcon", "Fulcrum" } },
+      { CoarseResolutionType::LaBr, { "LaBr", "lanthanum bromide" }, { "LGH" } },
+      { CoarseResolutionType::CZT,  { "CZT", "CdZnTe", "cadmium zinc telluride" }, { "H3D", "Polaris" } },
+      { CoarseResolutionType::Low,  { "NaI", "sodium iodide", "Nal", "CsI", "cesium iodide" }, { "NGH" } }
+    };
+    return s_keywords;
+  }//class_keywords()
+
+
+  /** The first class (in #class_keywords order) with a crystal name in `texts`, or a model name in
+   `model_texts`; Unknown if none. */
+  CoarseResolutionType class_from_keywords( const vector<string> &texts, const vector<string> &model_texts )
+  {
+    const auto any_has = []( const vector<string> &strs, const vector<string> &keywords ) -> bool {
+      for( const string &s : strs )
+      {
+        for( const string &keyword : keywords )
+        {
+          if( contains_keyword( s, keyword ) )
+            return true;
+        }
+      }
+      return false;
+    };
+
+    for( const ClassKeywords &kw : class_keywords() )
+    {
+      if( any_has( texts, kw.crystal ) || any_has( model_texts, kw.models ) )
+        return kw.type;
+    }
+    return CoarseResolutionType::Unknown;
+  }//class_from_keywords(...)
+
+
+  /** The class the file's metadata strings name, for #guess_detector_class. */
+  CoarseResolutionType class_from_metadata( const SpecMeas &spec )
+  {
+    const vector<string> model_texts{ spec.manufacturer(), spec.instrument_model(), spec.instrument_type() };
+
+    vector<string> texts = model_texts;
+    texts.push_back( spec.instrument_id() );
+    texts.insert( end(texts), begin(spec.remarks()), end(spec.remarks()) );
+    texts.insert( end(texts), begin(spec.detector_names()), end(spec.detector_names()) );
+
+    // Each record's detector description (N42 RadDetectorDescription, plus "Kind: NaI" etc from
+    //  RadDetectorKindCode) and title; files can have thousands of records, with few distinct strings.
+    set<string> descriptions, titles;
+    for( const shared_ptr<const SpecUtils::Measurement> &m : spec.measurements() )
+    {
+      if( m && !m->detector_type().empty() )
+        descriptions.insert( m->detector_type() );
+      if( m && !m->title().empty() && (titles.size() < 20) )
+        titles.insert( m->title() );
+    }
+    texts.insert( end(texts), begin(descriptions), end(descriptions) );
+    texts.insert( end(texts), begin(titles), end(titles) );
+
+    const CoarseResolutionType from_keywords = class_from_keywords( texts, model_texts );
+    if( from_keywords != CoarseResolutionType::Unknown )
+      return from_keywords;
+
+    // FLIR backpacks and RIIDs describe their NaI log as "NaIL"; only looked for there, as the word is
+    //  otherwise "nail".
+    for( const string &desc : descriptions )
+    {
+      if( contains_keyword( desc, "NaIL" ) )
+        return CoarseResolutionType::Low;
+    }
+
+    return CoarseResolutionType::Unknown;
+  }//class_from_metadata(...)
+}//namespace
+
+
 CoarseResolutionType coarse_det_type(
   const shared_ptr<const SpecUtils::Measurement> &meas,
   const shared_ptr<const SpecMeas> &spec )
@@ -675,57 +790,17 @@ CoarseResolutionType coarse_det_type(
   }
 
 
-  // Tier 2: Search instrument metadata strings for detector-type keywords
+  // Tier 2: Search instrument metadata strings for crystal names (case-insensitive, whole words - so
+  //  e.g. "Original" doesn't match "Nal")
   {
-    const string &inst_type = spec->instrument_type();
-    const string &inst_model = spec->instrument_model();
-    const string &inst_id = spec->instrument_id();
-
-    // Collect all remarks into one string for searching
     string all_remarks;
     for( const string &r : spec->remarks() )
-    {
-      all_remarks += " ";
-      all_remarks += r;
-    }
+      all_remarks += " " + r;
 
-    // Check each metadata field for detector type keywords (case-insensitive, whole words - so e.g.
-    //  "Original" doesn't match "Nal")
-    const auto check_strings = [&]( const string &keyword ) -> bool {
-      return contains_keyword( inst_type, keyword )
-          || contains_keyword( inst_model, keyword )
-          || contains_keyword( inst_id, keyword )
-          || contains_keyword( all_remarks, keyword );
-    };
-
-    // HPGe indicators
-    if( check_strings( "HPGe" ) || check_strings( "Germanium" )
-       || check_strings( "coaxial" ) )
-    {
-      return CoarseResolutionType::High;
-    }
-
-    // LaBr indicators (check before NaI since some models have both)
-    if( check_strings( "LaBr" ) || check_strings( "lanthanum bromide" ) )
-      return CoarseResolutionType::LaBr;
-
-    // CZT indicators
-    if( check_strings( "CZT" ) || check_strings( "CdZnTe" )
-       || check_strings( "cadmium zinc telluride" ) )
-    {
-      return CoarseResolutionType::CZT;
-    }
-
-    // NaI indicators
-    if( check_strings( "NaI" ) || check_strings( "sodium iodide" )
-       || check_strings( "Nal" ) )
-    {
-      return CoarseResolutionType::Low;
-    }
-
-    // CsI indicators
-    if( check_strings( "CsI" ) || check_strings( "cesium iodide" ) )
-      return CoarseResolutionType::Low;
+    const vector<string> texts{ spec->instrument_type(), spec->instrument_model(), spec->instrument_id(), all_remarks };
+    const CoarseResolutionType from_keywords = class_from_keywords( texts, {} );
+    if( from_keywords != CoarseResolutionType::Unknown )
+      return from_keywords;
   }
 
 
@@ -758,6 +833,142 @@ shared_ptr<const PeakFitDetPrefs> prefs_with_effective_det_type(
   resolved->m_det_type = coarse_det_type( meas, spec );
   return resolved;
 }//prefs_with_effective_det_type(...)
+
+
+double fwhm_percent_at_662( const vector<shared_ptr<const PeakDef>> &peaks,
+                            const shared_ptr<const SpecUtils::Measurement> &data )
+{
+  const double min_energy = 250.0, max_energy = 2000.0, min_significance = 4.0, max_weight = 20.0;
+
+  vector<pair<double,double>> values;  // {FWHM % at 662 keV, weight}
+  for( const shared_ptr<const PeakDef> &p : peaks )
+  {
+    if( !p || !p->gausPeak() || !(p->fwhm() > 0.0) || (p->mean() < min_energy) || (p->mean() > max_energy) )
+      continue;
+
+    const double significance = data ? PeakFitLM::peak_detection_significance( *p, peaks, data, /*chi2_weights=*/ true )
+                                     : (p->peakArea() / p->peakAreaUncert());
+    if( !(significance >= min_significance) )
+      continue;
+
+    const double percent = 100.0 * p->fwhm() * std::sqrt( 662.0 / p->mean() ) / 662.0;
+    values.emplace_back( percent, std::min( significance, max_weight ) );
+  }//for( const shared_ptr<const PeakDef> &p : peaks )
+
+  if( values.empty() )
+    return -1.0;
+
+  std::sort( begin(values), end(values) );
+  double total_weight = 0.0;
+  for( const pair<double,double> &v : values )
+    total_weight += v.second;
+
+  double cumulative = 0.0;
+  for( const pair<double,double> &v : values )
+  {
+    cumulative += v.second;
+    if( cumulative >= 0.5*total_weight )
+      return v.first;
+  }
+
+  return values.back().first;
+}//fwhm_percent_at_662(...)
+
+
+const char *to_str( const DetectorClassBasis basis )
+{
+  switch( basis )
+  {
+    case DetectorClassBasis::FileDetectorType: return "file detector type";
+    case DetectorClassBasis::Metadata:         return "metadata";
+    case DetectorClassBasis::PeakWidths:       return "peak widths";
+    case DetectorClassBasis::ChannelCount:     return "channel count";
+    case DetectorClassBasis::None:             return "none";
+  }
+  return "none";
+}//to_str( DetectorClassBasis )
+
+
+DetectorClassGuess guess_detector_class( const shared_ptr<const SpecUtils::Measurement> &meas,
+                                         const shared_ptr<const SpecMeas> &spec,
+                                         const vector<shared_ptr<const PeakDef>> &peaks )
+{
+  using CRT = CoarseResolutionType;
+
+  const SpecUtils::DetectorType det_type = spec ? spec->detector_type() : SpecUtils::DetectorType::Unknown;
+  const CRT from_type = coarse_type_for_detector_type( det_type );
+  const CRT alternate = alternate_type_for_detector_type( det_type );
+
+  // 1. A model with one crystal
+  if( (from_type != CRT::Unknown) && (alternate == CRT::Unknown) )
+    return { from_type, DetectorClassBasis::FileDetectorType };
+
+  // 2. The metadata names the crystal (or a model with one)
+  const CRT from_metadata = spec ? class_from_metadata( *spec ) : CRT::Unknown;
+  if( from_metadata != CRT::Unknown )
+    return { from_metadata, DetectorClassBasis::Metadata };
+
+  // The FWHM at 662 keV separates the classes (measured on the Known Nuclide Measurements spectra,
+  //  scratch/20261226_drf_standin): HPGe < 0.55 % < pixelated CZT (or a poor HPGe) < 1.6 % < CZT
+  //  < 2.5 % < CZT or LaBr3 < 3.3 % < LaBr3 < 5.0 % < NaI.
+  const double fwhm_pct = fwhm_percent_at_662( peaks, meas );
+  const bool have_widths = (fwhm_pct > 0.0);
+  CRT from_widths = CRT::Unknown;
+  if( have_widths )
+  {
+    if( fwhm_pct < 0.55 )
+      from_widths = CRT::High;
+    else if( fwhm_pct < 1.6 )
+      from_widths = CRT::Unknown;  // pixelated CZT, or a poor HPGe
+    else if( fwhm_pct < 2.5 )
+      from_widths = CRT::CZT;
+    else if( fwhm_pct < 3.3 )
+      from_widths = CRT::MedRes;
+    else if( fwhm_pct < 5.0 )
+      from_widths = CRT::LaBr;
+    else
+      from_widths = CRT::Low;
+  }//if( have_widths )
+
+  // 3. A detector type whose units have different crystals: the one the widths agree with
+  if( from_type != CRT::Unknown )
+  {
+    if( !have_widths )
+      return { from_type, DetectorClassBasis::FileDetectorType };
+    if( (from_widths == from_type) || (from_widths == alternate) )
+      return { from_widths, DetectorClassBasis::PeakWidths };
+
+    // Narrower than NaI, but not clearly the medium-resolution crystal this type comes with
+    const bool narrower_than_nai = (fwhm_pct >= 0.55) && (from_widths != CRT::Low);
+    const CRT medium = ((from_type == CRT::LaBr) || (alternate == CRT::LaBr)) ? CRT::LaBr
+                       : (((from_type == CRT::CZT) || (alternate == CRT::CZT)) ? CRT::CZT : CRT::Unknown);
+    if( narrower_than_nai && (medium != CRT::Unknown) )
+      return { medium, DetectorClassBasis::PeakWidths };
+
+    return { from_type, DetectorClassBasis::FileDetectorType };
+  }//if( from_type != CRT::Unknown )
+
+  // 4. The widths alone.  An HPGe spectrum the search fit as a scintillator has broad peaks, so
+  //  scintillator widths in a spectrum binned like an HPGe one are not trusted; the many channels of
+  //  an HPGe spectrum also tell pixelated CZT (up to 4096 channels) apart, and decide with no peaks.
+  const size_t nchannel = meas ? meas->num_gamma_channels() : size_t(0);
+  const bool many_channels = (nchannel > 4096);
+  if( have_widths )
+  {
+    if( fwhm_pct < 0.55 )
+      return { CRT::High, DetectorClassBasis::PeakWidths };
+    if( fwhm_pct < 1.6 )
+      return many_channels ? DetectorClassGuess{ CRT::High, DetectorClassBasis::PeakWidths } : DetectorClassGuess{};
+    if( is_high_res( meas ) )
+      return {};
+    return { from_widths, DetectorClassBasis::PeakWidths };
+  }//if( have_widths )
+
+  if( many_channels )
+    return { CRT::High, DetectorClassBasis::ChannelCount };
+
+  return {};
+}//guess_detector_class(...)
 
 
 namespace

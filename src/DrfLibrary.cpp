@@ -34,6 +34,8 @@
 #include <string>
 #include <vector>
 #include <fstream>
+#include <utility>
+#include <optional>
 #include <sstream>
 #include <iostream>
 #include <algorithm>
@@ -1627,6 +1629,41 @@ std::vector<Entry> mergeEntries( std::vector<Entry> located,
 
   return entries;
 }//mergeEntries(...)
+
+
+std::vector<std::pair<std::string,Entry>> entriesByName( const std::vector<Location> &locations )
+{
+  ScanRequest request;
+  request.locations = locations;
+  const Snapshot snapshot = scan( request );
+
+  std::map<std::string,std::vector<const Entry *>> by_name;
+  for( const Entry &e : snapshot.entries )
+  {
+    if( !e.hidden && e.summary && !e.summary->name.empty() )
+      by_name[e.summary->name].push_back( &e );
+  }
+
+  const std::vector<UserLibrary::Item> items = UserLibrary::items( "drf" );
+  std::vector<std::pair<std::string,Entry>> answer;
+  for( const std::pair<const std::string,std::vector<const Entry *>> &named : by_name )
+  {
+    const Entry *pick = named.second.front();
+    const std::optional<UserLibrary::Item> chosen = UserLibrary::resolve( "drf", named.first, items );
+    if( chosen )
+    {
+      const std::string chosen_path = SpecUtils::lexically_normalize_path( chosen->found.path );
+      for( const Entry *e : named.second )
+      {
+        if( SpecUtils::lexically_normalize_path( e->path ) == chosen_path )
+          pick = e;
+      }
+    }//if( chosen )
+    answer.emplace_back( named.first, *pick );
+  }//for( loop over names )
+
+  return answer;
+}//entriesByName(...)
 
 
 std::shared_ptr<const DetectorPeakResponse> loadDrf( const Entry &entry,

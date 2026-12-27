@@ -201,11 +201,12 @@ public:
   /** True if an assistant turn is running, or MCP prompts are queued. */
   bool isTurnInProgress() const;
 
-  /** Directly invoke a specialized agent (e.g. NuclideId, ActivityFit) with a prompt, streaming
-   intermediate results via `progressCallback` and resolving `callback` when the agent finishes.
-   Shows the assistant widget if it is not already visible.
+  /** Directly invoke a specialized agent (e.g. NuclideId, ActivityFit) with a task (and optional
+   context), without the MainAgent (see `LlmInterface::invokeAgentDirectly`); queued like
+   `queuePromptForMcp` prompts.  Streams intermediate results via `progressCallback`, and resolves
+   `callback` with the agent's own final response when it finishes.
    */
-  void invokeAgentForMcp( AgentType agentType, const std::string &prompt,
+  void invokeAgentForMcp( AgentType agentType, const std::string &prompt, const std::string &context,
                           McpPromptCallback callback, McpProgressCallback progressCallback,
                           const std::string &id = {} );
 
@@ -513,6 +514,10 @@ private:
     McpProgressCallback progressCallback;
     std::vector<LlmToolCall::ImageContent> images;
     std::string id;
+    /** The agent to give `prompt` to directly (as its task, with `context`); MainAgent for a normal
+     user prompt. */
+    AgentType agent = AgentType::MainAgent;
+    std::string context;
   };//struct PendingMcpPrompt
 
   /** FIFO of MCP-submitted prompts awaiting their turn (front = next to run). */
@@ -535,15 +540,17 @@ private:
   /** If idle and no MCP request is in flight, submit the next queued prompt. */
   void drainMcpPromptQueue();
 
+  /** Starts a directly-invoked agent's turn (see `invokeAgentForMcp`), as `sendMessage` does a user
+   prompt's.  Returns false (with the reason in `error`) if it could not be started. */
+  bool sendAgentInvocation( AgentType agent, const std::string &context, const std::string &task,
+                            std::string &error );
+
   /** Resolve the in-flight MCP prompt's callback (success → result JSON; else error string), then
    drain the next queued prompt. */
   void resolveActiveMcpPrompt( bool success );
 
   /** Build the JSON result (final assistant text + compact tool-call trace) for an MCP prompt. */
   nlohmann::json buildMcpPromptResult() const;
-
-  /** Build a JSON result from a specific agent conversation (for invoke_agent MCP tool). */
-  nlohmann::json buildMcpAgentResult( const std::shared_ptr<LlmInteraction> &convo ) const;
 
   /** Build a JSON progress event from a single conversation turn (for streaming to MCP clients). */
   nlohmann::json buildProgressFromTurn( const std::shared_ptr<LlmInteractionTurn> &turn ) const;

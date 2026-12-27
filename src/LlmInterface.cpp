@@ -60,6 +60,7 @@
 #include "InterSpec/LlmInterface.h"
 #include "InterSpec/SessionTimer.h"
 #include "InterSpec/LlmApiProtocol.h"
+#include "InterSpec/LlmModelPresets.h"
 #include "InterSpec/LlmToolRegistry.h"
 #include "InterSpec/LlmConversationHistory.h"
 
@@ -343,6 +344,13 @@ namespace
   }//finish_conversation(...)
 
 
+  /** If the active model is a Claude one, from whichever provider. */
+  bool is_claude( const LlmConfig::LlmApi &api )
+  {
+    return SpecUtils::icontains( api.model(), "claude" );
+  }
+
+
   /** The start of the question shown for a context compaction's conversation (see
    sendCompactionRequest()); how one is recognized once read back from a file.
    */
@@ -440,6 +448,7 @@ namespace
         if( call.sub_agent_conversation )
           cancel_interrupted_tree( call.sub_agent_conversation, content, notify );
 
+        call.cancelAsync();  // an async tool may still be running, for a resume that will not come
         call.status = LlmToolCall::CallStatus::Error;
         call.content = content;
         if( notify && !call.sub_agent_conversation )
@@ -468,6 +477,15 @@ namespace
                              to_int( parsed.totalTokens ), to_int( parsed.cachedTokens ),
                              to_int( parsed.cacheCreationTokens ), parsed.cost );
   }//add_parsed_usage(...)
+
+  /** The first message a sub-agent gets: the invoking agent's context and task, plus what to report. */
+  std::string sub_agent_request_message( const std::string &context, const std::string &task )
+  {
+    return "Context:\n" + context + "\n\nTask:\n" + task
+           + "\n\nWhen you are done, provide a summary of your reasoning, as well as how sure you are,"
+             " or alternate possibilities to investigate.";
+  }//sub_agent_request_message(...)
+
 }//namespace
 
 
@@ -699,7 +717,10 @@ void LlmInterface::markOutstandingCallsCancelled( const DeferredToolResult &roun
       call.status = LlmToolCall::CallStatus::Error;
       call.content = content;
       if( async )
+      {
+        call.cancelAsync();
         results->asyncToolCompleted().emit( call.invocationId );
+      }
     }//for( loop over tool calls )
   }//for( loop over turns )
 }//markOutstandingCallsCancelled(...)
@@ -1276,6 +1297,28 @@ void LlmInterface::onWatchdogTimeout()
   if( !hasActiveRequests() )
     return;
 
+  // An async tool call is not a hang until its own deadline, which can be longer than this window
+  //  (add_analysis_peaks_for_source allows 15 minutes): at the deadline onDeferredSweep() reports the
+  //  call to the model as a tool error, and the turn goes on.  So first report any call already past
+  //  its deadline (the sweep only runs every few seconds) - resolving one re-arms this watchdog - and
+  //  while a call is still inside its deadline, wait for it rather than fail the whole turn.
+  onDeferredSweep();
+  if( !hasActiveRequests() || (m_watchdogTimer && m_watchdogTimer->isActive()) )
+    return;
+
+  const std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now();
+  for( const std::pair<const int, DeferredToolResult> &dr : m_deferredToolResults )
+  {
+    for( const std::pair<const std::string,DeferredToolResult::PendingAsyncCall> &pa : dr.second.pendingAsyncCalls )
+    {
+      if( (pa.second.deadline > now) || (pa.second.answered && pa.second.answered->load()) )
+      {
+        armWatchdog();
+        return;
+      }
+    }//for( each outstanding async call of the round )
+  }//for( each outstanding round )
+
   cerr << "LLM watchdog fired after " << (sm_watchdog_timeout_ms/1000)
        << "s with no terminal signal; forcing conversation failure." << endl;
   if( m_debug_stream )
@@ -1577,7 +1620,9 @@ void LlmInterface::onDeferredSweep()
   {
     for( const std::pair<const std::string,DeferredToolResult::PendingAsyncCall> &pa : dr.second.pendingAsyncCalls )
     {
-      if( pa.second.deadline <= now )
+      // A call that has answered is resolved by its own callback, just after.
+      const bool answered = pa.second.answered && pa.second.answered->load();
+      if( (pa.second.deadline <= now) && !answered )
         overdue.emplace_back( dr.first, pa.first );
     }
   }//for( each outstanding round )
@@ -1611,10 +1656,16 @@ void LlmInterface::onDeferredSweep()
       LlmToolCall * const pendingResult = findPendingToolResult( convo, call.second, &owningToolResults );
       if( pendingResult )
       {
+        // Stop the tool: set on this thread, so a tool that checks it here before changing the session
+        //  makes no change after the model is told the call failed.
+        pendingResult->cancelAsync();
+        const LlmTools::SharedTool * const tool = m_tool_registry ? m_tool_registry->getTool( toolName ) : nullptr;
+        const bool stopped = pendingResult->asyncCancel && tool && tool->stopsWhenCancelled;
+
         // Shared with the MCP resource so a stuck tool reads the same however it was called; see
         // LlmTools::async_timeout_error_message() for why the wording steers rather than just states.
         nlohmann::json errJson;
-        errJson["error"] = LlmTools::async_timeout_error_message( toolName, call_pos->second.timeoutMs );
+        errJson["error"] = LlmTools::async_timeout_error_message( toolName, call_pos->second.timeoutMs, stopped );
         errJson["success"] = false;
         pendingResult->status = LlmToolCall::CallStatus::Error;
         pendingResult->content = errJson.dump();
@@ -1944,6 +1995,8 @@ void LlmInterface::applyConfigPreservingHistory( const std::shared_ptr<const Llm
   // conversation history.  recordErrorTurn=true so a half-finished turn is visibly closed out.
   failInFlightConversations( "Request ended: the LLM settings were updated.", true );
 
+  const bool bothClaude = (is_claude( m_config->llmApi ) && is_claude( config->llmApi )
+                           && (m_config->llmApi.apiEndpoint() == config->llmApi.apiEndpoint()));
   m_config = config;
   m_tool_registry = tool_registry;
   m_protocol = LlmApiProtocol::create( m_config->llmApi.apiFormat() );
@@ -1956,7 +2009,7 @@ void LlmInterface::applyConfigPreservingHistory( const std::shared_ptr<const Llm
   m_block_tool_calls = false;
   m_plainSystemPrompt.reset();
 
-  if( stripReasoning )
+  if( stripReasoning && !bothClaude )
     stripReasoningFromHistory();
 
   initDebugLoggingFromConfig();
@@ -3569,7 +3622,7 @@ std::string LlmInterface::makeApiCallWithId(const nlohmann::json& requestJson, i
   // Build the per-format HTTP headers object (auth scheme, version header, etc.) for this provider.
   const std::string endpoint = m_config->llmApi.apiEndpoint();
   const std::vector<std::pair<std::string,std::string>> headerList
-                              = m_protocol->headers( endpoint, m_config->llmApi.bearerToken() );
+                              = m_protocol->headers( endpoint, m_config->llmApi.bearerToken(), requestJson );
   nlohmann::json headersJson = nlohmann::json::object();
   for( const std::pair<std::string,std::string> &kv : headerList )
     headersJson[kv.first] = kv.second;
@@ -3683,7 +3736,6 @@ void LlmInterface::handleApiResponse( const std::string &response,
     // an assistant turn.
     string content = parsed.content;
     string thinkingContent = parsed.thinkingContent;
-    const string thinkingSignature = parsed.thinkingSignature;
     const string reasoningContent = parsed.reasoningContent;
     const string reasoningDetails = parsed.reasoningDetails;
 
@@ -3695,6 +3747,7 @@ void LlmInterface::handleApiResponse( const std::string &response,
       content = cleanContent;
       thinkingContent = extractedThinking;
     }
+    SpecUtils::trim( content );  // As it will be when a saved conversation is read back
 
     pair<shared_ptr<LlmToolRequest>,shared_ptr<LlmToolResults>> call_interactions;
     if( !parsed.toolCalls.empty() )
@@ -3716,13 +3769,13 @@ void LlmInterface::handleApiResponse( const std::string &response,
         toolCallsJson.push_back( std::move(j) );
       }
 
-      call_interactions = executeToolCallsAndSendResults( toolCallsJson, conversation, requestId, response, content,
-        thinkingContent, thinkingSignature, reasoningContent, reasoningDetails, promptTokens, completionTokens );
+      call_interactions = executeToolCallsAndSendResults( toolCallsJson, conversation, requestId, response,
+        content, thinkingContent, reasoningContent, reasoningDetails, promptTokens, completionTokens );
     }else
     {
       // Parse the text content for tool requests (for models that don't emit structured tool calls).
       call_interactions = parseContentForToolCallsAndSendResults( content, parsed.cutOff, conversation, requestId, response,
-        thinkingContent, thinkingSignature, reasoningContent, reasoningDetails );
+        thinkingContent, reasoningContent, reasoningDetails );
     }
 
     request_interaction = call_interactions.first;
@@ -3737,13 +3790,16 @@ void LlmInterface::handleApiResponse( const std::string &response,
     // If there is no answer, and the model will not be asked (again) to continue, the user is told so, and why.
     const bool cutOff = (parsed.cutOff && !parsed.refused);
     const bool noAnswer = (number_tool_calls == 0) && SpecUtils::trim_copy( content ).empty();
-    const bool onlyThinking = noAnswer && (parsed.hasThinking || !thinkingContent.empty());
+    const bool onlyThinking = noAnswer && (parsed.hasThinking || !thinkingContent.empty() || !reasoningContent.empty());
+    const bool emptyAtOutputLimit = noAnswer && !parsed.refused && parsed.hitOutputLimit();
+    const bool canContinue = (onlyThinking || emptyAtOutputLimit);
     string failure;
     if( (number_tool_calls == 0) && parsed.refused )
       failure = "The model, or its provider, refused to answer (the reply ended with '" + parsed.stopReason + "').";
-    else if( onlyThinking && (conversation->consecutiveNonFinalAutoReplies >= sm_max_consecutive_nonfinal_autoreplies) )
-      failure = "The model only gave its reasoning, and no answer, also after being asked to continue.";
-    else if( noAnswer && !onlyThinking && cutOff )
+    else if( canContinue && (conversation->consecutiveNonFinalAutoReplies >= sm_max_consecutive_nonfinal_autoreplies) )
+      failure = onlyThinking ? "The model only gave its reasoning, and no answer, also after being asked to continue."
+                             : "The reply of the model ended before there was any answer, also after it was asked to continue.";
+    else if( noAnswer && !canContinue && cutOff )
       failure = "The reply of the model ended before there was any answer.";
     if( !failure.empty() && cutOff )
       failure += "  It reached the limit on the length of a reply, which includes the reasoning; the limit is 'Max tokens'"
@@ -3755,7 +3811,6 @@ void LlmInterface::handleApiResponse( const std::string &response,
       request_interaction = m_history->addAssistantMessageWithThinking( content, thinkingContent, response, conversation, cutOff );
       if( request_interaction )
       {
-        request_interaction->setThinkingSignature( thinkingSignature );
         request_interaction->setReasoningContent( reasoningContent );
         request_interaction->setReasoningDetails( reasoningDetails );
         request_interaction->setExcludeFromHistory( !failure.empty() );  // A retry asks again, as if there was no reply
@@ -3770,17 +3825,22 @@ void LlmInterface::handleApiResponse( const std::string &response,
       m_history->addErrorMessage( failure, response, conversation, LlmInteractionError::ErrorType::LlmApi );
     }
 
-    // Sometimes a model might need a little prompting to continue....
-    SpecUtils::trim( content );
-    if( onlyThinking && failure.empty() )
+    // Sometimes a model might need a little prompting to continue: it gave reasoning (the text of which
+    //  is often not given) but no answer or tool call, or its reply was cut off at the output-token limit
+    //  before it got to either (its reasoning may not be returned, so the reply can be entirely empty).
+    if( canContinue && failure.empty() )
     {
       // Add an auto-reply message to prompt the LLM to continue.  `failure` being set above bounds this, as otherwise a
       // model that keeps returning thinking but no content/tool-calls would be re-prompted forever.
-      const string autoReplyContent =
-      "Please continue the analysis - and retry any failed tool calls (please re-try liberally) and make any additional tool calls that would be helpful."
+      const string autoReplyContent = emptyAtOutputLimit
+      ? string( "Your previous reply reached the output-token limit before it gave any text or tool call."
+                " Keep your reasoning brief: make the next tool call now or, if the work is done, give your answer." )
+      : string( "Please continue the analysis - and retry any failed tool calls (please re-try liberally) and make any additional tool calls that would be helpful."
       "Then applying careful reasoning at each step, and continuing to to working on the problem until you have"
-      " arrived at an answer, so you can provide a summary.";
-      cout << "LLM provided reasoning but no content/tool calls. Sending auto-reply prompt." << endl;
+      " arrived at an answer, so you can provide a summary." );
+      cout << (emptyAtOutputLimit ? "LLM reply reached the output-token limit with no content/tool calls."
+                                  : "LLM provided reasoning but no content/tool calls.")
+           << " Sending auto-reply prompt." << endl;
 
       conversation->consecutiveNonFinalAutoReplies++;
       conversation->totalNonFinalAutoReplies++;
@@ -3798,7 +3858,7 @@ void LlmInterface::handleApiResponse( const std::string &response,
 
       // Don't finish the conversation yet - we're waiting for the LLM to respond to our prompt
       return;
-    }//if( onlyThinking && failure.empty() )
+    }//if( canContinue && failure.empty() )
 
     // For sub-agents with state machines: if the LLM responded with text but no tool calls,
     // and the current state is NOT a final state, auto-reply to prompt it to continue.
@@ -4282,7 +4342,6 @@ LlmInterface::executeToolCallsAndSendResults( const nlohmann::json &toolCalls,
                                     const std::string &rawResponseContent,
                                     const std::string &content,
                                     const std::string &thinkingContent,
-                                    const std::string &thinkingSignature,
                                     const std::string &reasoningContent,
                                     const std::string &reasoningDetails,
                                     std::optional<size_t> promptTokens,
@@ -4502,7 +4561,7 @@ LlmInterface::executeToolCallsAndSendResults( const nlohmann::json &toolCalls,
         }
 
         // Invoke sub-agent (returns request ID)
-        const string combinedMessage = "Context:\n" + context + "\n\nTask:\n" + task + "\n\nWhen you are done, provide a summary of your reasoning, as well as how sure you are, or alternate possibilities to investigate.";
+        const string combinedMessage = sub_agent_request_message( context, task );
         shared_ptr<LlmInteraction> sub_agent_convo = LlmInteraction::createAgent( convo->type, combinedMessage, agent_type, m_config.get() );
         // finishTime will be set when the conversation completes
         
@@ -4583,6 +4642,8 @@ LlmInterface::executeToolCallsAndSendResults( const nlohmann::json &toolCalls,
             toolResult.status = LlmToolCall::CallStatus::Pending;
             toolResult.content = R"({"status": "pending"})";
             toolResult.asyncRunning = true;
+            toolResult.asyncCancel = std::make_shared<std::atomic_bool>( false );
+            const LlmTools::SharedTool::CancelFlag cancelFlag = toolResult.asyncCancel;
             toolCallResults.push_back( std::move(toolResult) );
 
             // Remember this call by id so the round can be resolved exactly-once, and give it a deadline
@@ -4596,6 +4657,8 @@ LlmInterface::executeToolCallsAndSendResults( const nlohmann::json &toolCalls,
             pendingCall.timeoutMs = LlmTools::effective_async_timeout_ms( *tool );
             pendingCall.deadline = std::chrono::steady_clock::now()
                                    + std::chrono::milliseconds( pendingCall.timeoutMs );
+            pendingCall.answered = std::make_shared<std::atomic_bool>( false );
+            const std::shared_ptr<std::atomic_bool> answered = pendingCall.answered;
             asyncCalls[callId] = pendingCall;
 
             const string capturedCallId = callId;
@@ -4803,8 +4866,9 @@ LlmInterface::executeToolCallsAndSendResults( const nlohmann::json &toolCalls,
             // fit_* early-error paths) - the previous code hung the conversation forever in those cases.
             const std::string sessionId = wApp ? wApp->sessionId() : std::string();
             tool->asyncExecutor( arguments, m_interspec, convo, m_history.get(),
-              [rawCallback, sessionId]( std::variant<nlohmann::json, std::string> result_or_error )
+              [rawCallback, sessionId, answered]( std::variant<nlohmann::json, std::string> result_or_error )
               {
+                answered->store( true );
                 Wt::WServer * const server = Wt::WServer::instance();
                 if( !server )
                   return;
@@ -4818,7 +4882,7 @@ LlmInterface::executeToolCallsAndSendResults( const nlohmann::json &toolCalls,
                     if( wApp )
                       wApp->triggerUpdate();
                   } );
-              } );//asyncExecutor dispatch (always-post wrapper)
+              }, cancelFlag );//asyncExecutor dispatch (always-post wrapper)
             }catch( const std::exception &e )
             {
               // The asyncExecutor threw synchronously (e.g., during argument parsing)
@@ -5126,7 +5190,6 @@ LlmInterface::executeToolCallsAndSendResults( const nlohmann::json &toolCalls,
     if( tool_request )
     {
       tool_request->setThinkingContent( thinkingContent );
-      tool_request->setThinkingSignature( thinkingSignature );
       tool_request->setReasoningContent( reasoningContent );
       tool_request->setReasoningDetails( reasoningDetails );
     }
@@ -5198,7 +5261,6 @@ LlmInterface::parseContentForToolCallsAndSendResults( const std::string &content
                                                             const int requestId,
                                                             const std::string &rawResponseContent,
                                                             const std::string &thinkingContent,
-                                                            const std::string &thinkingSignature,
                                                             const std::string &reasoningContent,
                                                             const std::string &reasoningDetails )
 {
@@ -5235,7 +5297,7 @@ LlmInterface::parseContentForToolCallsAndSendResults( const std::string &content
   otherContent += content.substr( contentPos );
 
   return executeToolCallsAndSendResults( tool_calls, convo, requestId, rawResponseContent, otherContent,
-            thinkingContent, thinkingSignature, reasoningContent, reasoningDetails );
+            thinkingContent, reasoningContent, reasoningDetails );
 }//parseContentForToolCallsAndSendResults
 
 
@@ -5572,6 +5634,40 @@ int LlmInterface::invokeSubAgent( std::shared_ptr<LlmInteraction> sub_agent_conv
 }//invokeSubAgent(...)
 
 
+std::shared_ptr<LlmInteraction> LlmInterface::invokeAgentDirectly( const AgentType agentType,
+                                                                    const std::string &context,
+                                                                    const std::string &task )
+{
+  if( !isConfigured() )
+    throw std::logic_error( "LLM interface is not properly configured" );
+
+  if( (agentType == AgentType::MainAgent) || (agentType == AgentType::McpServer) )
+    throw std::runtime_error( "Cannot directly invoke MainAgent or McpServer agent types." );
+
+  const std::optional<std::string> prereq_error = subAgentPrerequisiteError( agentType );
+  if( prereq_error )
+    throw std::runtime_error( *prereq_error );
+
+  // As sendUserMessage() does: a new request ends any stopped or interrupted turn.
+  abandonStoppedRounds();
+  abandonInterruptedConversations();
+
+  const string agentName = agentTypeToString( agentType );
+  shared_ptr<LlmInteraction> convo = LlmInteraction::createAgent( LlmInteraction::Type::User,
+                                     sub_agent_request_message( context, task ), agentType, m_config.get() );
+  const auto ticks = chrono::duration_cast<chrono::milliseconds>( chrono::system_clock::now().time_since_epoch() ).count();
+  convo->conversationId = "agent_" + agentName + "_" + std::to_string( ticks );
+  m_history->addTopLevelConversation( convo );
+
+  if( m_debug_stream )
+    (*m_debug_stream) << "Directly invoking agent " << agentName << " (conversation " << convo->conversationId << ")" << endl;
+
+  invokeSubAgent( convo );
+
+  return convo;
+}//invokeAgentDirectly(...)
+
+
 std::optional<std::string> LlmInterface::subAgentPrerequisiteError( const AgentType agentType ) const
 {
   assert( m_interspec ); // Constructor throws if null
@@ -5592,6 +5688,67 @@ std::optional<std::string> LlmInterface::subAgentPrerequisiteError( const AgentT
 
   return std::nullopt;
 }//subAgentPrerequisiteError(...)
+
+
+std::vector<std::shared_ptr<LlmInteraction>> LlmInterface::conversationsToSend( const std::shared_ptr<LlmInteraction> &convo ) const
+{
+  if( convo->agent_type != AgentType::MainAgent )
+    return { convo };
+
+  std::vector<std::shared_ptr<LlmInteraction>> convos;
+  for( const std::shared_ptr<LlmInteraction> &c : m_history->getConversations() )
+  {
+    // Agents invoked directly (see invokeAgentDirectly) ran without the MainAgent, and with tools it
+    //  does not have, so they are not part of its conversation.
+    if( c && (c != convo) && (c->agent_type != AgentType::MainAgent) )
+      continue;
+
+    convos.push_back( c );
+    if( c == convo )
+      break;
+  }
+
+  return convos;
+}//conversationsToSend(...)
+
+
+bool LlmInterface::resendWithoutMismatchedThinking( const std::shared_ptr<LlmInteraction> &convo, const std::string &response )
+{
+  // There is no code for this error; Anthropic says to look for this text.
+  if( !SpecUtils::icontains( response, "The block is bound to a different conversation" ) )
+    return false;
+
+  const std::vector<std::shared_ptr<LlmInteraction>> convos = conversationsToSend( convo );
+  const bool alreadyDropped = std::any_of( begin(convos), end(convos), []( const std::shared_ptr<LlmInteraction> &c ){
+    return c && c->dropMismatchedThinking;
+  } );
+
+  json unused = { {"model", m_config->llmApi.model()} };
+  const bool drop = !alreadyDropped && m_protocol->dropMismatchedThinking( m_config->llmApi.apiEndpoint(), unused );
+  if( drop )
+    convo->dropMismatchedThinking = true;
+  else if( !LlmConversationHistory::removeClaudeThinking( convos ) )
+    return false;
+
+  cerr << "Claude's earlier thinking does not fit the conversation any more; sending the request again without it." << endl;
+  if( m_debug_stream )
+    (*m_debug_stream) << "Thinking is bound to a different conversation - sending the request again "
+                      << (drop ? "with drop_block" : "without thinking") << endl;
+
+  makeTrackedApiCall( buildMessagesArray( convo ), convo );
+  return true;
+}//resendWithoutMismatchedThinking(...)
+
+
+bool LlmInterface::sendsWorkflowReminders() const
+{
+  const LlmConfig::LlmApi &api = m_config->llmApi;
+  if( is_claude( api ) || (api.apiFormat() == LlmConfig::LlmApi::ApiFormat::Anthropic) )
+    return false;
+
+  const LlmConfig::LlmApi::ModelTier tier = LlmModelPresets::loadCached()->tierFor( api.activeModel(), api.apiEndpoint() );
+  return (tier == LlmConfig::LlmApi::ModelTier::Small);
+}//sendsWorkflowReminders()
 
 
 nlohmann::json LlmInterface::buildMessagesArray( const std::shared_ptr<LlmInteraction> &convo )
@@ -5622,16 +5779,9 @@ nlohmann::json LlmInterface::buildMessagesArray( const std::shared_ptr<LlmIntera
   // and including the current conversation; for sub-agents it is just the current conversation.
   // The protocol places the system prompt itself (top-level for Anthropic/Responses, or as the
   // leading message for OpenAI Chat).
-  std::vector<std::shared_ptr<LlmInteraction>> convos;
+  const std::vector<std::shared_ptr<LlmInteraction>> convos = conversationsToSend( convo );
   if( convo->agent_type == AgentType::MainAgent )
   {
-    for( const std::shared_ptr<LlmInteraction> &c : m_history->getConversations() )
-    {
-      convos.push_back( c );
-      if( c == convo )
-        break;
-    }
-
     if( m_debug_stream )
     {
       const size_t nConvos = m_history->getConversations().size();
@@ -5640,12 +5790,9 @@ nlohmann::json LlmInterface::buildMessagesArray( const std::shared_ptr<LlmIntera
       else
         (*m_debug_stream) << "=== No history to include ===" << endl;
     }
-  }else
-  {
-    convos.push_back( convo );
   }
 
-  json messages = m_protocol->serializeConversations( convos );
+  json messages = m_protocol->serializeConversations( convos, is_claude( m_config->llmApi ) );
 
   // Place the provider's conversation prompt-cache breakpoints now, while `messages` still holds
   // only content that is persisted in history - i.e. content the *next* request will reproduce
@@ -5654,12 +5801,12 @@ nlohmann::json LlmInterface::buildMessagesArray( const std::shared_ptr<LlmIntera
   // prefix the next request cannot match, paying the cache-write premium and never reading back.
   m_protocol->placeConversationCacheBreakpoints( messages );
 
-  // Add ephemeral state machine reminder as the last message (not persisted in history).
+  // For small models, add ephemeral state machine reminder as the last message (not persisted in history).
   // Only inject after the first call (when there are already responses), to avoid consecutive
   // user messages on the initial request where the system prompt already has the state info.
   // Skip if the most recent interaction was a set_workflow_state call, since that tool's response
   // already contains all the state information.
-  if( convo->state_machine && (convo->responses.size() > 1) )
+  if( convo->state_machine && (convo->responses.size() > 1) && sendsWorkflowReminders() )
   {
     bool skipEphemeral = false;
     if( !convo->responses.empty() )
@@ -5750,7 +5897,14 @@ nlohmann::json LlmInterface::buildMessagesArray( const std::shared_ptr<LlmIntera
     toolChoice = ToolChoice::Required;
   }
 
-  return m_protocol->buildRequestBody( m_config->llmApi, systemPrompt, messages, tools, toolChoice );
+  json request = m_protocol->buildRequestBody( m_config->llmApi, systemPrompt, messages, tools, toolChoice );
+  for( const std::shared_ptr<LlmInteraction> &c : convos )
+  {
+    if( c && c->dropMismatchedThinking )
+      m_protocol->dropMismatchedThinking( m_config->llmApi.apiEndpoint(), request );
+  }
+
+  return request;
 }//nlohmann::json LlmInterface::buildMessagesArray( convo )
 
 
@@ -5864,6 +6018,7 @@ void LlmInterface::setupJavaScriptBridge() {
       // Internal function to make a request (supports retry)
       function makeRequest(endpoint, requestJsonString, headersJsonString, requestId, instanceId, isRetry, rateLimitRetryCount) {
         var MAX_RATE_LIMIT_RETRIES = 6;
+        var MAX_TRANSIENT_ERROR_RETRIES = 3;
         var DEFAULT_RATE_LIMIT_WAIT_MS = 5000;
         var MAX_RATE_LIMIT_WAIT_MS = 120000;
         var currentRateLimitRetry = rateLimitRetryCount || 0;
@@ -5990,6 +6145,19 @@ void LlmInterface::setupJavaScriptBridge() {
                 isRateLimited = true;
               }
             } catch (e) { /* not JSON, not a rate limit error */ }
+          }
+
+          // A transient server failure (gateway or upstream timeout, overloaded service) is retried
+          //  the same way, but fewer times, so a persistent error is still reported promptly.
+          if (!isRateLimited && currentRateLimitRetry < MAX_TRANSIENT_ERROR_RETRIES) {
+            var isTransient = [408, 500, 502, 503, 504, 529].indexOf(httpStatus) >= 0;
+            if (!isTransient) {
+              try {
+                var transientObj = rateLimitBodyObj || JSON.parse(responseText);
+                isTransient = !!(transientObj && transientObj.error && transientObj.error.type === 'overloaded_error');
+              } catch (e) { /* not JSON */ }
+            }
+            isRateLimited = isTransient;
           }
 
           if (isRateLimited && currentRateLimitRetry < MAX_RATE_LIMIT_RETRIES) {
@@ -6199,9 +6367,10 @@ namespace
 {
 // These mirror the constants in the browser bridge above, so that a provider behaves the same
 //  whichever transport carried the request.  Kept deliberately in step with the JS values at
-//  LlmInterface.cpp ~4531: MAX_RATE_LIMIT_RETRIES / DEFAULT_RATE_LIMIT_WAIT_MS /
-//  MAX_RATE_LIMIT_WAIT_MS, and the single 100 ms network retry.
+//  LlmInterface.cpp ~5807: MAX_RATE_LIMIT_RETRIES / MAX_TRANSIENT_ERROR_RETRIES /
+//  DEFAULT_RATE_LIMIT_WAIT_MS / MAX_RATE_LIMIT_WAIT_MS, and the single 100 ms network retry.
 const int sm_max_rate_limit_retries = 6;
+const int sm_max_transient_error_retries = 3;
 const int sm_default_rate_limit_wait_ms = 5000;
 const int sm_max_rate_limit_wait_ms = 120000;
 const int sm_network_retry_delay_ms = 100;
@@ -6239,6 +6408,29 @@ bool is_rate_limited( int status, const std::string &body )
 
   return false;
 }//is_rate_limited(...)
+
+
+/** Whether a response is a server-side failure that is usually transient (a gateway or upstream
+ timeout, or an overloaded service), so worth a few retries, mirroring the browser path: HTTP 408,
+ 500, 502, 503, 504 or 529, or a body carrying error.type == "overloaded_error". */
+bool is_transient_server_error( const int status, const std::string &body )
+{
+  if( (status == 408) || (status == 500) || (status == 502) || (status == 503)
+      || (status == 504) || (status == 529) )
+    return true;
+
+  try
+  {
+    const nlohmann::json parsed = nlohmann::json::parse( body );
+    if( parsed.contains("error") && parsed["error"].is_object() )
+      return (parsed["error"].value("type", std::string()) == "overloaded_error");
+  }catch( const std::exception & )
+  {
+    // Not JSON (or an unexpected shape), so not a structured overload error.
+  }
+
+  return false;
+}//is_transient_server_error(...)
 
 
 /** How long to wait before a rate-limit retry.
@@ -6428,7 +6620,8 @@ void LlmInterface::startNativeRequest( const std::string &endpoint,
   }
 
   // The default timeouts are kept: 300 s, as the browser path has, which is under the 600 s
-  //  conversation watchdog, so a transport failure is reported as one.
+  //  conversation watchdog, so a transport failure is reported as one.  Requests are not streamed, so
+  //  no byte arrives until the whole completion is ready, and the idle timeout has to be as long too.
 
   const LlmConfig::LlmApi &api = m_config->llmApi;
   req.proxyUrl = api.httpProxyUrl;
@@ -6479,14 +6672,20 @@ void LlmInterface::startNativeRequest( const std::string &endpoint,
            << endl;
     }
 
-    if( !transportFailed && is_rate_limited( result.status, *body )
-       && (rateLimitRetry < sm_max_rate_limit_retries) )
+    // A rate limit, or a transient server failure (retried fewer times, so a persistent error is
+    //  still reported promptly).
+    const bool rateLimited = !transportFailed && is_rate_limited( result.status, *body );
+    const bool transientError = !transportFailed && !rateLimited
+                                && is_transient_server_error( result.status, *body );
+    if( (rateLimited && (rateLimitRetry < sm_max_rate_limit_retries))
+        || (transientError && (rateLimitRetry < sm_max_transient_error_retries)) )
     {
       const std::string retryAfter = find_header( *respHeaders, "Retry-After" );
       const int waitMs = rate_limit_wait_ms( retryAfter, *body );
 
-      cerr << "LLM rate limited (id " << requestId << "); retry "
-           << (rateLimitRetry + 1) << "/" << sm_max_rate_limit_retries
+      cerr << "LLM " << (rateLimited ? "rate limited" : ("server error HTTP " + std::to_string(result.status)))
+           << " (id " << requestId << "); retry " << (rateLimitRetry + 1) << "/"
+           << (rateLimited ? sm_max_rate_limit_retries : sm_max_transient_error_retries)
            << " in " << (waitMs / 1000.0) << "s" << endl;
 
       scheduleNativeRetry( endpoint, headers, requestStr, requestId, attempt,
@@ -6667,6 +6866,9 @@ void LlmInterface::handleJavaScriptResponse(std::string response, int requestId)
     const bool hasError = (responseJson.contains("error") && !responseJson["error"].is_null());
     if( hasError || choiceHasError )
     {
+      if( resendWithoutMismatchedThinking( convo, response ) )
+        return;
+
 #if( PERFORM_DEVELOPER_CHECKS && BUILD_AS_LOCAL_SERVER )
       const auto now = chrono::time_point_cast<chrono::microseconds>( chrono::system_clock::now() );
       string now_str = SpecUtils::to_iso_string( now );
@@ -6852,8 +7054,11 @@ void LlmInterface::handleJavaScriptResponse(std::string response, int requestId)
         // Add the summary response to the summarization conversation (visible in the widget)
         m_history->addAssistantMessageWithThinking( summaryText, summaryThinking, response, convo, parsed.cutOff );
 
-        // Apply the summary to replace older conversations
-        m_history->applySummary( summaryText );
+        // Apply the summary to replace older conversations; it does not cover what was added since it was
+        //  asked for (`convo`, and any newer), so that is kept in addition.
+        const vector<shared_ptr<LlmInteraction>> &convos = m_history->getConversations();
+        const size_t numAdded = static_cast<size_t>( end(convos) - std::find( begin(convos), end(convos), convo ) );
+        m_history->applySummary( SpecUtils::trim_copy( summaryText ), LlmConversationHistory::sm_keepRecentCount + numAdded );
       }
 
       // The compaction conversation is done - mark it so, as with an empty summary it got no final

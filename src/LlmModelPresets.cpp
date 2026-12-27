@@ -25,6 +25,7 @@
 
 #include <cmath>
 #include <limits>
+#include <mutex>
 #include <string>
 #include <vector>
 #include <cstdint>
@@ -136,7 +137,7 @@ bool LlmModelPresets::ModelDefaults::empty() const
 {
   return !supportsImages.has_value() && !reasoning.has_value() && !maxTokens.has_value()
          && !contextLengthLimit.has_value() && !requireToolInStateMachine.has_value()
-         && !requiredFormat.has_value();
+         && !requiredFormat.has_value() && !modelTier.has_value();
 }//ModelDefaults::empty()
 
 
@@ -154,6 +155,8 @@ void LlmModelPresets::ModelDefaults::mergeFrom( const ModelDefaults &other )
     requireToolInStateMachine = other.requireToolInStateMachine;
   if( other.requiredFormat.has_value() )
     requiredFormat = other.requiredFormat;
+  if( other.modelTier.has_value() )
+    modelTier = other.modelTier;
 }//ModelDefaults::mergeFrom(...)
 
 
@@ -232,6 +235,18 @@ std::shared_ptr<const LlmModelPresets> LlmModelPresets::load()
 }//LlmModelPresets::load()
 
 
+std::shared_ptr<const LlmModelPresets> LlmModelPresets::loadCached()
+{
+  static std::mutex s_mutex;
+  static std::shared_ptr<const LlmModelPresets> s_presets;
+
+  std::lock_guard<std::mutex> lock( s_mutex );
+  if( !s_presets )
+    s_presets = load();
+  return s_presets;
+}//LlmModelPresets::loadCached()
+
+
 LlmModelPresets LlmModelPresets::fromXmlFile( const std::string &filename )
 {
   std::vector<char> data;
@@ -306,6 +321,16 @@ LlmModelPresets LlmModelPresets::fromXmlFile( const std::string &filename )
       }
     }
 
+    const rapidxml::xml_attribute<char> * const tier_attrib = XML_FIRST_ATTRIB( model_node, "modelTier" );
+    if( tier_attrib )
+    {
+      const std::optional<ModelTier> tier = LlmConfig::LlmApi::parseModelTier( SpecUtils::xml_value_str(tier_attrib) );
+      if( tier.has_value() && (tier.value() != ModelTier::Auto) )
+        defaults.modelTier = tier;
+      else
+        cerr << "llm_model_presets.xml: invalid modelTier for '" << entry.match << "'; ignoring." << endl;
+    }
+
     const rapidxml::xml_attribute<char> * const reasoning_attrib = XML_FIRST_ATTRIB( model_node, "reasoning" );
     if( reasoning_attrib )
     {
@@ -356,6 +381,20 @@ std::optional<LlmModelPresets::ModelDefaults> LlmModelPresets::defaultsFor( cons
     result.mergeFrom( *specific );
   return result;
 }//LlmModelPresets::defaultsFor(...)
+
+
+LlmModelPresets::ModelTier LlmModelPresets::tierFor( const LlmConfig::LlmApi::ModelInfo &model,
+                                                      const std::string &endpoint ) const
+{
+  if( model.modelTier != ModelTier::Auto )
+    return model.modelTier;
+
+  const std::optional<ModelDefaults> defaults = defaultsFor( model.name, endpoint );
+  if( defaults && defaults->modelTier.has_value() )
+    return defaults->modelTier.value();
+
+  return ModelTier::Medium;
+}//LlmModelPresets::tierFor(...)
 
 
 bool LlmModelPresets::globMatch( const std::string &pattern, const std::string &str )

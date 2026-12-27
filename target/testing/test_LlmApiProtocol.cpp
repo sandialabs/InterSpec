@@ -840,11 +840,11 @@ BOOST_AUTO_TEST_CASE( AnthropicThinkingSentBack )
     { "claude-opus-4-6",            json::array({ cut_off }),                 json::array(),                            "Hm" },
     { "",                           json::array({ no_text }),                 json::array({ no_text }),                 "" },
 
-    // These reject their thinking if anything before it changed, which it can have, so none is sent back.
-    { "claude-opus-5-5",            json::array({ no_text }),                 json::array(),                            "" },
-    { "anthropic/claude-opus-5.6",  json::array({ no_text, text }),           json::array(),                            "Hmm." },
-    { "claude-haiku-5-5",           json::array({ text }),                    json::array(),                            "Hmm." },
-    { "claude-fable-5-1",           json::array({ no_text }),                 json::array(),                            "" },
+    // These check that everything before their thinking is as it was
+    { "claude-opus-5-5",            json::array({ no_text }),                 json::array({ no_text }),                 "" },
+    { "anthropic/claude-opus-5.6",  json::array({ no_text, text }),           json::array({ no_text, text }),           "Hmm." },
+    { "claude-haiku-5-5",           json::array({ text }),                    json::array({ text }),                    "Hmm." },
+    { "claude-fable-5-1",           json::array({ no_text }),                 json::array({ no_text }),                 "" },
     { "claude-fable-5",             json::array({ no_text }),                 json::array({ no_text }),                 "" }
   };
 
@@ -857,10 +857,9 @@ BOOST_AUTO_TEST_CASE( AnthropicThinkingSentBack )
       const ParsedLlmResponse parsed = anthropic->parseResponse( response );
       BOOST_CHECK_EQUAL( parsed.thinkingContent, example.shown );
 
-      const auto set_thinking = [&parsed]( LlmInteractionTurn &turn ){
-        turn.setThinkingContent( parsed.thinkingContent );
-        turn.setThinkingSignature( parsed.thinkingSignature );
-        turn.setReasoningDetails( parsed.reasoningDetails );
+      const auto set_thinking = []( LlmInteractionTurn &turn, const ParsedLlmResponse &reply ){
+        turn.setThinkingContent( reply.thinkingContent );
+        turn.setReasoningDetails( reply.reasoningDetails );
       };
 
       LlmConversationHistory history;
@@ -868,7 +867,7 @@ BOOST_AUTO_TEST_CASE( AnthropicThinkingSentBack )
       const LlmToolCall call( "get_peaks", "a", json::object() );
       const shared_ptr<LlmToolRequest> request = history.addToolCalls( { call }, "", convo );
       BOOST_REQUIRE( request );
-      set_thinking( *request );
+      set_thinking( *request, parsed );
       history.addToolResults( { call }, "", convo );
 
       const json messages = anthropic->serializeConversations( { convo } );
@@ -880,9 +879,11 @@ BOOST_AUTO_TEST_CASE( AnthropicThinkingSentBack )
       BOOST_CHECK_EQUAL( sent, example.sent );
 
       // And the same for an answer
-      const shared_ptr<LlmInteractionTurn> answer = history.addAssistantMessageWithThinking( "Cs137", parsed.thinkingContent, "", convo );
+      response["content"].back() = { {"type", "text"}, {"text", "Cs137"} };
+      const ParsedLlmResponse parsed_answer = anthropic->parseResponse( response );
+      const shared_ptr<LlmInteractionTurn> answer = history.addAssistantMessageWithThinking( "Cs137", parsed_answer.thinkingContent, "", convo );
       BOOST_REQUIRE( answer );
-      set_thinking( *answer );
+      set_thinking( *answer, parsed_answer );
       json expected = example.sent;
       expected.push_back( { {"type", "text"}, {"text", "Cs137"} } );
       const json answer_sent = anthropic->serializeConversations( { convo } ).back()["content"];
@@ -939,11 +940,11 @@ BOOST_AUTO_TEST_CASE( ChatThinkingSentBack )
   const json text = { {"type", "text"}, {"text", "Let me look."} };
   const json call = json::parse( R"({"id":"a","type":"function","function":{"name":"get_peaks","arguments":"{}"}})" );
 
-  struct Example{ json thinking, sent; string shown, signature; };
+  struct Example{ json thinking, sent; string shown; };
   const vector<Example> examples{
-    { json::array( { hmm } ),            json::array( { hmm, text } ),      "Hmm.",         "SIG1" },
-    { json::array( { hmm, aha } ),       json::array( { hmm, aha, text } ), "Hmm.\n\nAha.", "" },
-    { json::array( { unsigned_block } ), json( "Let me look." ),            "Hmm.",         "" }
+    { json::array( { hmm } ),            json::array( { hmm, text } ),      "Hmm." },
+    { json::array( { hmm, aha } ),       json::array( { hmm, aha, text } ), "Hmm.\n\nAha." },
+    { json::array( { unsigned_block } ), json( "Let me look." ),            "Hmm." }
   };
   for( const Example &example : examples )
   {
@@ -954,7 +955,6 @@ BOOST_AUTO_TEST_CASE( ChatThinkingSentBack )
       const ParsedLlmResponse parsed = LlmApiProtocol::create( ApiFormat::OpenAiChat )->parseResponse(
                                                 json{ {"choices", json::array( { json{ {"message", message} } } )} } );
       BOOST_CHECK_EQUAL( parsed.thinkingContent, example.shown );
-      BOOST_CHECK_EQUAL( parsed.thinkingSignature, example.signature );
 
       LlmConversationHistory history;
       const shared_ptr<LlmInteraction> convo = history.addUserMessageToMainConversation( "Identify it" );
@@ -1020,7 +1020,6 @@ BOOST_AUTO_TEST_CASE( ClaudeConversationSentToOpenAiChat )
   const shared_ptr<LlmToolRequest> request = history.addToolCalls( { call }, "", convo, nullopt, parsed.content );
   BOOST_REQUIRE( request );
   request->setThinkingContent( parsed.thinkingContent );
-  request->setThinkingSignature( parsed.thinkingSignature );
   request->setReasoningDetails( parsed.reasoningDetails );
   history.addToolResults( { call }, "", convo );
   const shared_ptr<LlmInteractionTurn> answer = history.addAssistantMessageWithThinking( "Cs137", "Aha.", "", convo );
@@ -1040,3 +1039,65 @@ BOOST_AUTO_TEST_CASE( ClaudeConversationSentToOpenAiChat )
       BOOST_CHECK_MESSAGE( block["type"] == "text", block.dump() );
   }
 }//ClaudeConversationSentToOpenAiChat
+
+
+// Each wire format reports when a reply was cut off at the output-token limit, which the interface uses
+//  to prompt the model to continue rather than ending the turn with an empty reply.
+BOOST_AUTO_TEST_CASE( ParseResponseStopReason )
+{
+  const unique_ptr<const LlmApiProtocol> chat = LlmApiProtocol::create( ApiFormat::OpenAiChat );
+  const unique_ptr<const LlmApiProtocol> anthropic = LlmApiProtocol::create( ApiFormat::Anthropic );
+  const unique_ptr<const LlmApiProtocol> responses = LlmApiProtocol::create( ApiFormat::OpenAiResponses );
+
+  // OpenAI chat: an empty reply cut off at the limit (e.g., all the tokens went to hidden reasoning)
+  {
+    const ParsedLlmResponse parsed = chat->parseResponse( json::parse(
+      R"({"choices":[{"message":{"role":"assistant","content":null,"tool_calls":null},"finish_reason":"length"}],
+          "usage":{"prompt_tokens":100,"completion_tokens":16000}})" ) );
+    BOOST_CHECK_EQUAL( parsed.stopReason, "length" );
+    BOOST_CHECK( parsed.hitOutputLimit() );
+    BOOST_CHECK( parsed.content.empty() );
+    BOOST_CHECK( parsed.toolCalls.empty() );
+  }
+
+  // OpenAI chat: normal ends, and a null finish_reason (some providers) is not an error
+  {
+    const ParsedLlmResponse stop = chat->parseResponse( json::parse(
+      R"({"choices":[{"message":{"role":"assistant","content":"hi"},"finish_reason":"stop"}]})" ) );
+    BOOST_CHECK_EQUAL( stop.stopReason, "stop" );
+    BOOST_CHECK( !stop.hitOutputLimit() );
+
+    const ParsedLlmResponse nullReason = chat->parseResponse( json::parse(
+      R"({"choices":[{"message":{"role":"assistant","content":"hi"},"finish_reason":null}]})" ) );
+    BOOST_CHECK( nullReason.stopReason.empty() );
+    BOOST_CHECK( !nullReason.hitOutputLimit() );
+  }
+
+  // Anthropic
+  {
+    const ParsedLlmResponse cut = anthropic->parseResponse( json::parse(
+      R"({"content":[],"stop_reason":"max_tokens","usage":{"input_tokens":10,"output_tokens":4096}})" ) );
+    BOOST_CHECK( cut.hitOutputLimit() );
+
+    const ParsedLlmResponse done = anthropic->parseResponse( json::parse(
+      R"({"content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":5}})" ) );
+    BOOST_CHECK( !done.hitOutputLimit() );
+  }
+
+  // OpenAI Responses: an incomplete reply gives its reason; only the token limit counts
+  {
+    const ParsedLlmResponse cut = responses->parseResponse( json::parse(
+      R"({"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"output":[],
+          "usage":{"input_tokens":10,"output_tokens":32000}})" ) );
+    BOOST_CHECK_EQUAL( cut.stopReason, "max_output_tokens" );
+    BOOST_CHECK( cut.hitOutputLimit() );
+
+    const ParsedLlmResponse filtered = responses->parseResponse( json::parse(
+      R"({"status":"incomplete","incomplete_details":{"reason":"content_filter"},"output":[]})" ) );
+    BOOST_CHECK( !filtered.hitOutputLimit() );
+
+    const ParsedLlmResponse done = responses->parseResponse( json::parse(
+      R"({"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"hi"}]}]})" ) );
+    BOOST_CHECK( !done.hitOutputLimit() );
+  }
+}//ParseResponseStopReason

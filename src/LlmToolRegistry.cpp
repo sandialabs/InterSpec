@@ -68,7 +68,6 @@
 #include "InterSpec/ShowRiidInstrumentsAna.h"
 #include "InterSpec/DrfSelect.h"
 #include "InterSpec/DrfLibrary.h"
-#include "InterSpec/UserLibrary.h"
 #include "InterSpec/DrfModifyCalc.h"
 #include "InterSpec/GadrasShieldScatter.h"
 #include "InterSpec/MaterialDB.h"
@@ -78,6 +77,7 @@
 #include "InterSpec/AnalystChecks.h"
 #include "InterSpec/PhysicalUnits.h"
 #include "InterSpec/DataBaseUtils.h"
+#include "InterSpec/InterSpecUser.h"
 #include "InterSpec/MoreNuclideInfo.h"
 #include "InterSpec/UndoRedoManager.h"
 #include "InterSpec/UserPreferences.h"
@@ -312,9 +312,8 @@ namespace {
   const int sm_assistant_prompt_tool_timeout_ms = 3600000;  // 1 hour
 
   /** Deadline for add_analysis_peaks_for_source.  Fits of rich (HPGe, 100+ peak, many-Mcount)
-   spectra or many-line sources legitimately take several minutes; abandoning them at the default
-   5 minutes leaves the fit running anyway (it is only cancelled if the session ends), with later
-   session calls queued behind it, so give it more time.
+   spectra or many-line sources legitimately take several minutes, and at the deadline the fit is
+   stopped and its work lost, so give it more time than the default 5 minutes.
    */
   const int sm_fit_peaks_for_source_timeout_ms = 900000;  // 15 minutes
 
@@ -762,8 +761,8 @@ namespace {
     {
       tool.asyncExecutor = [names, tool_name, executor = tool.asyncExecutor]( const json &params, InterSpec *interspec,
                                                 shared_ptr<LlmInteraction> convo, LlmConversationHistory *history,
-                                                LlmTools::SharedTool::AsyncCallback callback ) {
-        executor( checked_arguments( params, names, tool_name ), interspec, convo, history, std::move(callback) );
+                                                LlmTools::SharedTool::AsyncCallback callback, LlmTools::SharedTool::CancelFlag cancel ) {
+        executor( checked_arguments( params, names, tool_name ), interspec, convo, history, std::move(callback), std::move(cancel) );
       };
     }//if( tool.asyncExecutor )
   }//void check_argument_names( LlmTools::SharedTool &tool, const LlmConfig &config )
@@ -2161,7 +2160,39 @@ namespace {
 
     if( !p.warnings.empty() )
       j["warnings"] = p.warnings;
+
+    // No DRF is loaded: the source's line intensities were weighted with this one's efficiency
+    if( !p.standInDrfName.empty() )
+      j["standInDrf"] = p.standInDrfName;
   }
+
+
+  /** The `standInDrf` tool-result field for a spectrum with no valid DRF: the stand-in the qualitative
+   tools use in its place (see AnalystChecks::drf_for_checks); null when the spectrum has a DRF, or no
+   stand-in fits.  GUI thread; may wait for the automated peak search. */
+  json stand_in_drf_json( InterSpec *interspec, const SpecUtils::SpectrumType type )
+  {
+    const AnalystChecks::ChecksDrf checks = AnalystChecks::drf_for_checks( interspec, type );
+    if( !checks.isStandIn )
+      return nullptr;
+
+    const char *det_class = "undetermined";
+    switch( checks.detectorClass.type )
+    {
+      case PeakFitUtils::CoarseResolutionType::High: det_class = "HPGe";  break;
+      case PeakFitUtils::CoarseResolutionType::Low:  det_class = "NaI";   break;
+      case PeakFitUtils::CoarseResolutionType::LaBr: det_class = "LaBr3"; break;
+      case PeakFitUtils::CoarseResolutionType::CZT:  det_class = "CZT";   break;
+      default: break;
+    }//switch( checks.detectorClass.type )
+
+    json answer;
+    answer["name"] = checks.standInName;
+    answer["detectorClass"] = det_class;
+    answer["basis"] = PeakFitUtils::to_str( checks.detectorClass.basis );
+    answer["usedFor"] = AnalystChecks::stand_in_drf_used_for();
+    return answer;
+  }//stand_in_drf_json(...)
   
   /** Returns a `nlohmann::json::array` containing the source catagories (Medical, Industrial, NORM, etc) that a source (Nuclide, Element, or Reaction),
    belongs to.
@@ -2606,10 +2637,15 @@ int effective_async_timeout_ms( const SharedTool &tool )
 }//effective_async_timeout_ms(...)
 
 
-std::string async_timeout_error_message( const std::string &toolName, const int timeoutMs )
+std::string async_timeout_error_message( const std::string &toolName, const int timeoutMs, const bool stopped )
 {
-  return "Tool call failed: '" + toolName + "' did not return a result within "
-         + std::to_string( timeoutMs / 1000 ) + " seconds, so it was abandoned."
+  const string start = "Tool call failed: '" + toolName + "' did not return a result within "
+                       + std::to_string( timeoutMs / 1000 ) + " seconds, so it was ";
+  if( stopped )
+    return start + "stopped; it made no changes.  It does not finish in time for this input - prefer"
+           " another approach over retrying it as is.";
+
+  return start + "abandoned."
          " It was not cancelled and may still complete in the background, so if it"
          " modifies state, re-check with a read tool before relying on this result."
          " This tool is not responding - prefer another approach over retrying it.";
@@ -2907,11 +2943,13 @@ SharedTool ToolRegistry::createToolWithExecutor( const std::string &toolName )
 #endif //CONSOLIDATED_PEAK_READOUT_TOOLS
     else if( toolName == "add_analysis_peak" )
     {
+      tool.stopsWhenCancelled = true;
       tool.asyncExecutor = [](const json& params, InterSpec* interspec,
           shared_ptr<LlmInteraction>, LlmConversationHistory*,
-          SharedTool::AsyncCallback callback) {
+          SharedTool::AsyncCallback callback, SharedTool::CancelFlag cancel) {
         AnalystChecks::FitPeakOptions options;
         from_json( params, options );
+        options.cancel = cancel;
         const SpecUtils::SpectrumType specType = options.specType;
 
         AnalystChecks::fit_user_peak_async( options, interspec,
@@ -3099,11 +3137,13 @@ SharedTool ToolRegistry::createToolWithExecutor( const std::string &toolName )
       };
     }else if( toolName == "add_analysis_peaks_for_source" )
     {
+      tool.stopsWhenCancelled = true;
       tool.asyncExecutor = [](const json& params, InterSpec* interspec,
           shared_ptr<LlmInteraction>, LlmConversationHistory*,
-          SharedTool::AsyncCallback callback) {
+          SharedTool::AsyncCallback callback, SharedTool::CancelFlag cancel) {
         AnalystChecks::FitPeaksForNuclideOptions options;
         from_json( params, options );
+        options.cancel = cancel;
         const SpecUtils::SpectrumType specType = options.specType;
 
         AnalystChecks::fit_peaks_for_nuclides_async( options, interspec,
@@ -3405,7 +3445,7 @@ SharedTool ToolRegistry::createToolWithExecutor( const std::string &toolName )
     {
       tool.asyncExecutor = [](const json& params, InterSpec* interspec,
           shared_ptr<LlmInteraction>, LlmConversationHistory*,
-          SharedTool::AsyncCallback callback) {
+          SharedTool::AsyncCallback callback, SharedTool::CancelFlag) {
         // The stdio server has no browser for the iframe sandbox (whose timeout is enforced in the
         //  browser, so a call there would never return); it runs the code with its own engine.
         const JavaScriptRunner runner = java_script_runner();
@@ -3442,7 +3482,7 @@ SharedTool ToolRegistry::createToolWithExecutor( const std::string &toolName )
       tool.requiresBrowser = !BUILD_AS_MCP_STDIO_SERVER;  // the stdio server draws charts itself
       tool.asyncExecutor = [](const json& params, InterSpec* interspec,
           shared_ptr<LlmInteraction> convo, LlmConversationHistory* history,
-          SharedTool::AsyncCallback callback) {
+          SharedTool::AsyncCallback callback, SharedTool::CancelFlag) {
 #if( BUILD_AS_MCP_STDIO_SERVER || BUILD_AS_MCP_HTTP_SERVER )
         // Optionally also write the image to a file the client names (see save_chart_image_callback).
         try
@@ -3478,7 +3518,7 @@ SharedTool ToolRegistry::createToolWithExecutor( const std::string &toolName )
       tool.requiresBrowser = !BUILD_AS_MCP_STDIO_SERVER;  // the stdio server draws charts itself
       tool.asyncExecutor = [](const json& params, InterSpec* interspec,
           shared_ptr<LlmInteraction> convo, LlmConversationHistory* history,
-          SharedTool::AsyncCallback callback) {
+          SharedTool::AsyncCallback callback, SharedTool::CancelFlag) {
 #if( BUILD_AS_MCP_STDIO_SERVER || BUILD_AS_MCP_HTTP_SERVER )
         // Optionally also write the image to a file the client names (see save_chart_image_callback).
         try
@@ -3726,7 +3766,7 @@ void ToolRegistry::registerDefaultTools( const LlmConfig &config )
 
     submitTool.asyncStreamingExecutor = [max_image_bytes]( const json &params, InterSpec *interspec,
         shared_ptr<LlmInteraction>, LlmConversationHistory*,
-        SharedTool::AsyncCallback callback, SharedTool::AsyncProgressFn progressFn )
+        SharedTool::AsyncCallback callback, SharedTool::AsyncProgressFn progressFn, SharedTool::CancelFlag )
     {
       if( !interspec )
       {
@@ -3785,9 +3825,10 @@ void ToolRegistry::registerDefaultTools( const LlmConfig &config )
     SharedTool agentTool;
     agentTool.name = "invoke_agent";
     agentTool.description =
-      "Directly invoke a specialized InterSpec agent with a prompt.  The agent runs with its own"
-      " system prompt and tool set, and intermediate results are streamed as progress events."
-      "  Returns the agent's final response text and a list of tools it called.";
+      "Directly invoke a specialized InterSpec agent (not the main assistant) with a task.  The agent runs"
+      " with its own system prompt, workflow and tool set, on the spectra loaded in the session, and"
+      " intermediate results are streamed as progress events.  Returns the agent's own final response"
+      " text, the tools it called, and its token usage.";
     agentTool.mcpDescription = agentTool.description;
 
     json schema = json::parse(R"({
@@ -3800,6 +3841,10 @@ void ToolRegistry::registerDefaultTools( const LlmConfig &config )
           "prompt": {
             "type": "string",
             "description": "The task or question to give the agent."
+          },
+          "context": {
+            "type": "string",
+            "description": "Optional background for the task (e.g., what is known about the measurement); give facts, not guesses at the answer."
           }
         },
         "required": ["agent_type", "prompt"]
@@ -3815,7 +3860,7 @@ void ToolRegistry::registerDefaultTools( const LlmConfig &config )
 
     agentTool.asyncStreamingExecutor = []( const json &params, InterSpec *interspec,
         shared_ptr<LlmInteraction>, LlmConversationHistory*,
-        SharedTool::AsyncCallback callback, SharedTool::AsyncProgressFn progressFn )
+        SharedTool::AsyncCallback callback, SharedTool::AsyncProgressFn progressFn, SharedTool::CancelFlag )
     {
       if( !interspec )
       {
@@ -3854,8 +3899,12 @@ void ToolRegistry::registerDefaultTools( const LlmConfig &config )
         return;
       }
 
+      std::string context;
+      if( params.contains("context") && params["context"].is_string() )
+        context = params["context"].get<std::string>();
+
       const std::string turn_id = params.value( "_mcp_turn_id", std::string() );
-      gui->invokeAgentForMcp( agentType, prompt, std::move( callback ), std::move( progressFn ), turn_id );
+      gui->invokeAgentForMcp( agentType, prompt, context, std::move( callback ), std::move( progressFn ), turn_id );
     };
 
     registerTool( agentTool );
@@ -4187,7 +4236,7 @@ nlohmann::json ToolRegistry::executeTool(const std::string& toolName,
         else
           captured = std::get<nlohmann::json>( result_or_error );
         got_result = true;
-      } );
+      }, std::make_shared<std::atomic_bool>( false ) );
 
     if( !got_result )
       throw std::runtime_error( "Async tool '" + toolName + "' did not complete synchronously in the unit-test build." );
@@ -4893,6 +4942,9 @@ json ToolRegistry::executeGetSpectrumInfo( const json &params, InterSpec *inters
     result["detectorModel"] = meas->instrument_model();
   if( !meas->instrument_id().empty() )
     result["detectorSerialNumber"] = meas->instrument_id();
+  const json stand_in_drf = stand_in_drf_json( interspec, specType );
+  if( !stand_in_drf.is_null() )
+    result["standInDrf"] = stand_in_drf;
   if( spectrum->has_gps_info() )
   {
     result["gpsLatitude"] = spectrum->latitude();
@@ -5412,6 +5464,81 @@ namespace
 
     return answer;
   }//displayed_state_json(...)
+
+
+  /** After a foreground is loaded: puts InterSpec's default DRF in place now, if the file brought
+   none (rather than when InterSpec's background lookup of it finishes, which can be after the next
+   tool call), and says which DRF the foreground uses, and where it came from.
+
+   @param file_drf The DRF the file had before it was displayed.
+   @param prev_drf The previous foreground's DRF, which InterSpec keeps for a file without one, if it
+          has the same number of channels.
+   */
+  json foreground_drf_json( InterSpec *interspec, const shared_ptr<SpecMeas> &meas,
+                            const shared_ptr<DetectorPeakResponse> &file_drf,
+                            const shared_ptr<DetectorPeakResponse> &prev_drf )
+  {
+    shared_ptr<DetectorPeakResponse> drf = meas->detector();
+    string source, note;
+    if( drf && drf->isValid() && (drf == file_drf) )
+    {
+      source = "spectrum file";
+    }else if( drf && drf->isValid() && (drf == prev_drf) )
+    {
+      source = "previous foreground";
+      note = "Kept from the previously loaded foreground (it has the same number of channels); check it"
+             " is for this detector.";
+    }else if( !drf || !drf->isValid() )
+    {
+      drf = nullptr;
+      if( UserPreferences::preferenceValue<bool>( "LoadDefaultDrf", interspec ) )
+      {
+        SpecUtils::DetectorType type = meas->detector_type();
+        if( type == SpecUtils::DetectorType::Unknown )
+          type = SpecMeas::guessDetectorTypeFromFileName( meas->filename() );
+
+        const pair<shared_ptr<DetectorPeakResponse>,bool> found
+          = InterSpec::findDefaultDetectorResponse( type, meas->instrument_id(), meas->manufacturer(),
+                                                    meas->instrument_model(), true, interspec->sql(),
+                                                    interspec->user().id(), DrfSelect::gadrasDrfSearchPaths( interspec ) );
+        if( found.first && found.first->isValid() )
+        {
+          drf = found.first;
+          source = found.second ? "user's preferred DRF for this detector" : "InterSpec default for this detector type";
+
+          // As when InterSpec loads it, this does not make the file count as modified by the user
+          const bool was_modified = meas->modified(), was_modified_since_decode = meas->modified_since_decode();
+          interspec->detectorChanged().emit( drf );
+          if( !was_modified )
+            meas->reset_modified();
+          if( !was_modified_since_decode )
+            meas->reset_modified_since_decode();
+        }
+      }//if( load default DRFs )
+    }else
+    {
+      source = "other";
+    }
+
+    json answer;
+    answer["loaded"] = static_cast<bool>( drf );
+    if( !drf )
+    {
+      answer["note"] = "No detector efficiency function is loaded; see `available_detector_efficiency_functions`"
+                       " and `load_detector_efficiency_function`.";
+      const json stand_in = stand_in_drf_json( interspec, SpecUtils::SpectrumType::Foreground );
+      if( !stand_in.is_null() )
+        answer["standInDrf"] = stand_in;
+      return answer;
+    }
+
+    answer["name"] = drf->name();
+    answer["source"] = source;
+    answer["hasFwhm"] = drf->hasResolutionInfo();
+    if( !note.empty() )
+      answer["note"] = note;
+    return answer;
+  }//foreground_drf_json(...)
 }//namespace
 
 
@@ -5693,6 +5820,10 @@ nlohmann::json ToolRegistry::executeLoadSpectrumFile( const nlohmann::json &para
            : (llm_tool ? llm_tool->getConversationHistory()
               : (prev_fore.meas ? prev_fore.meas->llmConversationHistory( stored_history_key( prev_fore ) ) : nullptr));
 
+  // To say where the foreground's DRF came from, once it is displayed (see foreground_drf_json).
+  const shared_ptr<DetectorPeakResponse> file_drf = meas->detector();
+  const shared_ptr<DetectorPeakResponse> prev_fore_drf = prev_fore.meas ? prev_fore.meas->detector() : nullptr;
+
   if( requestedSamples.empty() )
   {
     // As the GUI does, but without dialogs: derived data, energy calibration variants and virtual
@@ -5793,6 +5924,8 @@ nlohmann::json ToolRegistry::executeLoadSpectrumFile( const nlohmann::json &para
   result["fileName"] = meas->filename();
   if( reused_from )
     result["reusedLoadedFile"] = reused_from;
+  if( is_foreground )
+    result["detectorEfficiencyFunction"] = foreground_drf_json( interspec, meas, file_drf, prev_fore_drf );
 
   // The file as a whole.
   const vector<pair<string,set<int>>> all_by_type = samples_by_source_type( *meas, allSamples );
@@ -7705,7 +7838,8 @@ nlohmann::json ToolRegistry::executeCurrieMdaCalc(const nlohmann::json& params, 
   if( has_nuclide || has_distance )
   {
     if( !meas || !meas->detector() || !meas->detector()->isValid() )
-      throw runtime_error( "A valid detector efficiency function is required when nuclide or distance is specified." );
+      throw runtime_error( "A valid detector efficiency function is required when nuclide or distance is specified (a"
+                           " stand-in DRF is not used for an MDA)." );
   }
   
   // The FWHM of this spectrum's peaks (a DRF's resolution is used only if it agrees with them)
@@ -7873,7 +8007,8 @@ nlohmann::json ToolRegistry::executeCurrieMdaCalc(const nlohmann::json& params, 
       drf.reset();
 
     if( !drf )
-      throw runtime_error( "Distance specified but no detector efficiency function is currently loaded." );
+      throw runtime_error( "Distance specified but no detector efficiency function is currently loaded (a stand-in DRF"
+                           " is not used for an MDA)." );
 
     if( drf->isFixedGeometry() )
       throw runtime_error( "Distance cannot be specified when detector efficiency function is for fixed geometry." );
@@ -9081,7 +9216,8 @@ nlohmann::json ToolRegistry::executePhotopeakDetectionCalc(nlohmann::json params
   if( has_distance )
   {
     if( !detector || !detector->isValid() )
-      throw runtime_error( "Distance specified but no detector efficiency function is currently loaded" );
+      throw runtime_error( "Distance specified but no detector efficiency function is currently loaded (a stand-in DRF"
+                           " is not used with a distance)" );
 
     if( detector->isFixedGeometry() )
       throw runtime_error( "Distance cannot be specified when detector efficiency function is for fixed geometry" );
@@ -9289,36 +9425,7 @@ namespace
       }
     }//if( interspec )
 
-    DrfLibrary::ScanRequest request;
-    request.locations = locations;
-    const DrfLibrary::Snapshot snapshot = DrfLibrary::scan( request );
-
-    map<string,vector<const DrfLibrary::Entry *>> by_name;
-    for( const DrfLibrary::Entry &e : snapshot.entries )
-    {
-      if( !e.hidden && e.summary && !e.summary->name.empty() )
-        by_name[e.summary->name].push_back( &e );
-    }
-
-    const vector<UserLibrary::Item> items = UserLibrary::items( "drf" );
-    vector<pair<string,DrfLibrary::Entry>> answer;
-    for( const pair<const string,vector<const DrfLibrary::Entry *>> &named : by_name )
-    {
-      const DrfLibrary::Entry *pick = named.second.front();
-      const optional<UserLibrary::Item> chosen = UserLibrary::resolve( "drf", named.first, items );
-      if( chosen )
-      {
-        const string chosen_path = SpecUtils::lexically_normalize_path( chosen->found.path );
-        for( const DrfLibrary::Entry *e : named.second )
-        {
-          if( SpecUtils::lexically_normalize_path( e->path ) == chosen_path )
-            pick = e;
-        }
-      }//if( chosen )
-      answer.emplace_back( named.first, *pick );
-    }//for( loop over names )
-
-    return answer;
+    return DrfLibrary::entriesByName( locations );
   }//library_detectors_by_name(...)
 
 
@@ -10220,7 +10327,13 @@ nlohmann::json ToolRegistry::executeGetDetectorInfo(const nlohmann::json& params
 
     if( !drf )
     {
-      throw std::runtime_error( "No detector efficiency function currently loaded." );
+      // Still an error (agents rely on it), but saying what the qualitative tools use instead
+      string msg = "No detector efficiency function currently loaded.";
+      const AnalystChecks::ChecksDrf checks = AnalystChecks::drf_for_checks( interspec, SpecUtils::SpectrumType::Foreground );
+      if( checks.isStandIn )
+        msg += "  The qualitative tools use the stand-in DRF '" + checks.standInName + "' in its place, for "
+               + AnalystChecks::stand_in_drf_used_for() + ".";
+      throw std::runtime_error( msg );
     }
   }
 
@@ -10605,6 +10718,13 @@ nlohmann::json ToolRegistry::executeSearchSourcesByEnergy(nlohmann::json params,
   workingspace->windows = windows;
   workingspace->fitPrefs = foreground ? foreground->peakFitDetPrefs() : nullptr;
 
+  // The DRF weights each candidate's expected line intensities in its profile score; without a valid
+  //  one, a stand-in for the detector class does (efficiency only; see AnalystChecks::drf_for_checks).
+  //  This may run the automated peak search, which the search below otherwise would.
+  const AnalystChecks::ChecksDrf checks_drf = foreground
+                ? AnalystChecks::drf_for_checks( interspec, SpecUtils::SpectrumType::Foreground )
+                : AnalystChecks::ChecksDrf{};
+
   if( foreground )
   {
     const std::set<int> samplenums = interspec->displayedSamples( SpecUtils::SpectrumType::Foreground );
@@ -10621,7 +10741,7 @@ nlohmann::json ToolRegistry::executeSearchSourcesByEnergy(nlohmann::json params,
       workingspace->automated_search_peaks.insert( end(workingspace->automated_search_peaks),
                                                    begin(*autopeaks), end(*autopeaks) );
 
-    workingspace->detector_response_function = foreground->detector();
+    workingspace->detector_response_function = checks_drf.drf;
     workingspace->displayed_measurement = foreground_spec;
   }//if( foreground )
 
@@ -10764,6 +10884,8 @@ nlohmann::json ToolRegistry::executeSearchSourcesByEnergy(nlohmann::json params,
   search_params["sort_by"] = sort_by;
 
   result["search_parameters"] = search_params;
+  if( checks_drf.isStandIn )
+    result["standInDrf"] = checks_drf.standInName;
 
   return result;
 }//nlohmann::json executeSearchSourcesByEnergy(...)
@@ -10850,7 +10972,7 @@ nlohmann::json ToolRegistry::executeSetWorkflowState(
   }
 
   // Firm enforcement: reject a disallowed transition and keep the model in its current state so it
-  // must follow the workflow (e.g. it cannot skip CHECK_NON_PEAK_SIGNATURES / RECONSIDER_SOURCES to
+  // must follow the workflow (e.g. NuclideId cannot skip NON_PEAK_CHECKS / REVIEW to
   // reach FINALIZE_RESULTS).  But if it keeps insisting on the same invalid target a few times, let it
   // through so it can never get permanently stuck.
   constexpr int sm_max_reject_attempts = 3;

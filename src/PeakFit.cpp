@@ -31,6 +31,8 @@
 #include <vector>
 #include <utility>
 #include <cstdlib>
+#include <iterator>
+#include <algorithm>
 
 #include <boost/math/constants/constants.hpp>
 
@@ -94,6 +96,19 @@ bool matrix_invert( const boost::numeric::ublas::matrix<T>& input,
   lu_substitute(A, pm, inverse);
   return true;
 }//matrix_invert
+
+
+/** `secondDerivativePeakCanidatesWithROI(...)`, or, with `fine_smoothing`, the same candidates from a
+ scintillator second derivative smoothed everywhere as it is at low energies (4 side channels, instead of
+ a window sized for the spectrum's widest peaks).  With `fine_smoothing`, returns no candidates when that
+ is the smoothing used anyway (HPGe, or a coarse binning).
+ */
+static std::vector<std::shared_ptr<PeakDef> > second_derivative_candidates_with_roi(
+                                                          const std::shared_ptr<const SpecUtils::Measurement> &dataH,
+                                                          const std::shared_ptr<const PeakFitDetPrefs> &fitPrefs,
+                                                          size_t start_channel,
+                                                          size_t end_channel,
+                                                          const bool fine_smoothing );
 
 
 #if( PRINT_DEBUG_INFO_FOR_PEAK_SEARCH_FIT_LEVEL )
@@ -462,13 +477,86 @@ static std::vector<std::shared_ptr<const PeakDef> > search_for_peaks_imp(
       candidates.push_back( p );
   }//if( !fitpeakvec.empty() ) / else
 
+  // On a scintillator, the candidates above come from a second derivative smoothed for the spectrum's
+  //  widest peaks (apart from the lowest energies).  That window can be several times wider than the peaks
+  //  a few hundred keV up, or than LaBr3 and CZT peaks, and then washes a peak out - most of all beside a
+  //  strong line, whose smoothed curvature covers it.  So the candidates of the finer, low-energy, smoothing
+  //  that are not the same feature as a candidate above (within its sigma) are fit once the rounds for those
+  //  are done, unless a peak was found within a FWHM of them: they add peaks, and do not split found ones.
+  vector<PeakConstPtr> fine_candidates;
+  for( const PeakPtr &p : second_derivative_candidates_with_roi( meas, fitPrefs, lower_channel, upper_channel, true ) )
+  {
+    const bool tried = std::any_of( begin(initialcandidates), end(initialcandidates), [&p]( const PeakPtr &c ){
+      return fabs( c->mean() - p->mean() ) < c->sigma();
+    } );
+    if( !tried )
+      fine_candidates.push_back( p );
+  }//for( fine-smoothing candidates )
+
+  const auto near_found_peak = [&fitpeakvec]( const PeakConstPtr &candidate ) -> bool {
+    return std::any_of( begin(fitpeakvec), end(fitpeakvec), [&candidate]( const PeakConstPtr &p ){
+      if( !p->gausPeak() )
+        return (candidate->mean() > p->lowerX()) && (candidate->mean() < p->upperX());
+      return fabs( p->mean() - candidate->mean() ) < p->fwhm();
+    } );
+  };//near_found_peak
+
+  // Set when the fine-smoothing candidates' rounds start, along with the peaks found by then.
+  bool in_fine_pass = false;
+  vector<PeakConstPtr> fine_pass_found_peaks;
+
+  // Whether a peak from a fine-smoothing candidate is kept (see where it is used).  The cuts were chosen on
+  //  ~220 field spectra (2026-12): of the peaks the fine pass fits, those below 4 sigma were mostly noise,
+  //  as were those more than 1.5 times off the width model, and the stronger extra peaks sat just below a
+  //  Compton edge.  And a peak whose ROI ends at about its mean is poorly fit, and drifts on refits.
+  const PeakFitUtils::CoarseResolutionType det_type = PeakFitUtils::effective_det_type( fitPrefs, meas, nullptr );
+  const auto fine_pass_peak_ok = [&]( const PeakDef &peak ) -> bool {
+    if( !peak.gausPeak() || !(peak.amplitudeUncert() > 0.0) || (peak.amplitude() < 4.0*peak.amplitudeUncert()) )
+      return false;
+
+    if( ((peak.mean() - 0.5*peak.sigma()) < peak.lowerX()) || ((peak.mean() + 0.5*peak.sigma()) > peak.upperX()) )
+      return false;
+
+    const double expected_fwhm = PeakRoiPolicy::fwhm_from_peaks( meas, det_type, fine_pass_found_peaks, peak.mean() );
+    if( !(expected_fwhm > 0.0) || (peak.fwhm() > 1.5*expected_fwhm) || (1.5*peak.fwhm() < expected_fwhm) )
+      return false;
+
+    const double electron_mass_kev = 510.9989;
+    return std::none_of( begin(fine_pass_found_peaks), end(fine_pass_found_peaks), [&]( const PeakConstPtr &p ){
+      if( !p->gausPeak() || (p->amplitude() <= peak.amplitude()) )
+        return false;
+      const double alpha = p->mean() / electron_mass_kev;
+      const double edge = p->mean() * 2.0*alpha / (1.0 + 2.0*alpha);
+      return (peak.mean() > (edge - 1.5*expected_fwhm)) && (peak.mean() < (edge + expected_fwhm));
+    } );
+  };//fine_pass_peak_ok
+
+  // On a high-resolution spectrum, the search ends by removing, or splitting, peaks of anomalous width.
+  const auto filter_anomalous_widths = [&](){
+    if( PeakFitUtils::coarse_resolution_from_peaks( fitpeakvec, meas ) != PeakFitUtils::CoarseResolutionType::High )
+      return;
+
+    // The user's region peaks do not have a width to check
+    const auto region_begin = std::stable_partition( begin(fitpeakvec), end(fitpeakvec),
+                                                     []( const PeakConstPtr &p ){ return p->gausPeak(); } );
+    const PeakShrdVec region_peaks( region_begin, end(fitpeakvec) );
+    fitpeakvec.erase( region_begin, end(fitpeakvec) );
+
+    fitpeakvec = filter_anomolous_width_peaks_highres( meas, fitpeakvec, fitPrefs, cancel_flag );
+
+    if( !region_peaks.empty() )
+    {
+      fitpeakvec.insert( end(fitpeakvec), begin(region_peaks), end(region_peaks) );
+      std::sort( begin(fitpeakvec), end(fitpeakvec), &PeakDef::lessThanByMeanShrdPtr );
+    }
+  };//filter_anomalous_widths
 
   // Sanity cap on the outer loop.  Each iteration should remove all the
   //  `candidatesBeingFitFor` entries from `candidates`, so in normal operation
   //  this completes in well under `initialcandidates.size()` iterations.  The
   //  cap is a defense-in-depth guard against an unexpected logic regression
   //  causing the loop to spin without making progress.
-  const size_t max_outer_iterations = 2 * initialcandidates.size() + 16;
+  const size_t max_outer_iterations = 2 * (initialcandidates.size() + fine_candidates.size()) + 16;
   size_t outer_iter = 0;
 
   // On HPGe, a round fit before there are fitted peaks to give the expected width (the first round, for a
@@ -481,7 +569,7 @@ static std::vector<std::shared_ptr<const PeakDef> > search_for_peaks_imp(
   set<PeakConstPtr> retried;
   vector<PeakConstPtr> pending_retries;
 
-  while( !candidates.empty() )
+  while( !candidates.empty() || !fine_candidates.empty() )
   {
     if( is_search_canceled( cancel_flag ) )
       return fitpeakvec;
@@ -496,6 +584,21 @@ static std::vector<std::shared_ptr<const PeakDef> > search_for_peaks_imp(
 #endif
       break;
     }
+
+    // The fine-smoothing candidates get their rounds once the search is otherwise finished (its width filter
+    //  included), so the peaks found without them are kept as they are, apart from refits beside a peak added.
+    if( candidates.empty() )
+    {
+      filter_anomalous_widths();
+
+      std::copy_if( begin(fine_candidates), end(fine_candidates), std::back_inserter(candidates),
+                    [&near_found_peak]( const PeakConstPtr &p ){ return !near_found_peak( p ); } );
+      fine_candidates.clear();
+      in_fine_pass = true;
+      fine_pass_found_peaks = fitpeakvec;
+      if( candidates.empty() )
+        break;
+    }//if( candidates.empty() )
 
     std::sort( candidates.begin(), candidates.end(), &largerByAmplitude );
     
@@ -600,7 +703,35 @@ static std::vector<std::shared_ptr<const PeakDef> > search_for_peaks_imp(
 
     if( is_search_canceled( cancel_flag ) )
       return fitpeakvec;
-    
+
+    // The finer smoothing also picks up noise and the shoulders of Compton edges, so a peak from it is kept
+    //  only if it is clearly significant, has the width the peaks found before it show, and is not on the
+    //  Compton edge of a stronger peak.  And it may only add a peak: a fit that would drop or move one of
+    //  the peaks it is fit with is not used.
+    if( in_fine_pass )
+    {
+      for( size_t i = 0; i < results.size(); ++i )
+      {
+        const PeakShrdVec &toadd = results[i].first, &toremove = results[i].second;
+        const double x = candidatesBeingFitFor[i]->mean();
+        const PeakShrdVec::const_iterator closest = std::min_element( begin(toadd), end(toadd), [x]( const PeakConstPtr &a, const PeakConstPtr &b ){
+          return fabs( a->mean() - x ) < fabs( b->mean() - x );
+        } );
+        if( closest == end(toadd) )
+          continue;
+
+        const bool keeps_others = (toadd.size() == (toremove.size() + 1))
+          && std::all_of( begin(toremove), end(toremove), [&toadd, &closest]( const PeakConstPtr &old ){
+               return old->gausPeak() && std::any_of( begin(toadd), end(toadd), [&old, &closest]( const PeakConstPtr &p ){
+                 return (p != *closest) && (fabs( p->mean() - old->mean() ) < 0.5*old->fwhm());
+               } );
+             } );
+
+        if( !keeps_others || !fine_pass_peak_ok( **closest ) )
+          results[i] = pair<PeakShrdVec, PeakShrdVec>();
+      }//for( size_t i = 0; i < results.size(); ++i )
+    }//if( in_fine_pass )
+
     //const double end_cpu_time = SpecUtils::get_cpu_time();
     //const double end_wall_time = SpecUtils::get_wall_time();
     
@@ -669,23 +800,9 @@ static std::vector<std::shared_ptr<const PeakDef> > search_for_peaks_imp(
   if( is_search_canceled( cancel_flag ) )
     return fitpeakvec;
 
-  const auto detResolution = PeakFitUtils::coarse_resolution_from_peaks( fitpeakvec, meas );
-  if( detResolution == PeakFitUtils::CoarseResolutionType::High )
-  {
-    // The user's region peaks do not have a width to check
-    const auto region_begin = std::stable_partition( begin(fitpeakvec), end(fitpeakvec),
-                                                     []( const PeakConstPtr &p ){ return p->gausPeak(); } );
-    const PeakShrdVec region_peaks( region_begin, end(fitpeakvec) );
-    fitpeakvec.erase( region_begin, end(fitpeakvec) );
-
-    fitpeakvec = filter_anomolous_width_peaks_highres( meas, fitpeakvec, fitPrefs, cancel_flag );
-
-    if( !region_peaks.empty() )
-    {
-      fitpeakvec.insert( end(fitpeakvec), begin(region_peaks), end(region_peaks) );
-      std::sort( begin(fitpeakvec), end(fitpeakvec), &PeakDef::lessThanByMeanShrdPtr );
-    }
-  }//if( detResolution == PeakFitUtils::CoarseResolutionType::High )
+  // (Done before the fine-smoothing rounds, when there are any - see where they start.)
+  if( !in_fine_pass )
+    filter_anomalous_widths();
 
   return fitpeakvec;
 }//search_for_peaks_imp(...)
@@ -5753,6 +5870,17 @@ std::vector<std::shared_ptr<PeakDef> > secondDerivativePeakCanidatesWithROI( std
                                                           size_t start_channel,
                                                           size_t end_channel )
 {
+  return second_derivative_candidates_with_roi( dataH, fitPrefs, start_channel, end_channel, false );
+}//secondDerivativePeakCanidatesWithROI(...)
+
+
+static std::vector<std::shared_ptr<PeakDef> > second_derivative_candidates_with_roi(
+                                                          const std::shared_ptr<const Measurement> &dataH,
+                                                          const std::shared_ptr<const PeakFitDetPrefs> &fitPrefs,
+                                                          size_t start_channel,
+                                                          size_t end_channel,
+                                                          const bool fine_smoothing )
+{
   assert( fitPrefs );
   const bool isHPGe = (PeakFitUtils::effective_det_type( fitPrefs, dataH, nullptr )
                        == PeakFitUtils::CoarseResolutionType::High);
@@ -5800,9 +5928,13 @@ std::vector<std::shared_ptr<PeakDef> > secondDerivativePeakCanidatesWithROI( std
   const float midbinwidth = dataH->gamma_channel_width( midbin );
   
   const int order = isHPGe ? 3 : 2;
-  const size_t side_bins = isHPGe ? 4 : std::max( size_t(5), static_cast<size_t>( 0.022f*midenergy/midbinwidth + 0.5f ) );
-  
-  
+  const size_t coarse_side_bins = isHPGe ? 4 : std::max( size_t(5), static_cast<size_t>( 0.022f*midenergy/midbinwidth + 0.5f ) );
+
+  // The fine smoothing is the one used at low energies (below); where that is all there is, it adds nothing.
+  if( fine_smoothing && (coarse_side_bins <= 5) )
+    return candidates;
+  const size_t side_bins = fine_smoothing ? 4 : coarse_side_bins;
+
   vector<float> second_deriv;
   smoothSpectrum( dataH, static_cast<int>(side_bins), order, 2, second_deriv );
   
@@ -6115,7 +6247,7 @@ std::vector<std::shared_ptr<PeakDef> > secondDerivativePeakCanidatesWithROI( std
   }//for( loop over bins )
   
   return candidates;
-}//secondDerivativePeakCanidatesWithROI( std::shared_ptr<const Measurement> dataH,
+}//second_derivative_candidates_with_roi(...)
 
 
 

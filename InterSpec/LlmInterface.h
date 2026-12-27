@@ -26,6 +26,7 @@
 #include "InterSpec_config.h"
 
 #include <map>
+#include <atomic>
 #include <chrono>
 #include <string>
 #include <memory>
@@ -162,7 +163,8 @@ public:
 
    Swaps the config, tool registry, protocol, and debug logging (like resetWithConfig), but does
    not clear `m_history`/`m_currentConversation`.  Any in-flight request is finalized.  When
-   `stripReasoning` is true, the model-specific reasoning state (thinking signatures,
+   `stripReasoning` is true, and not both models are Claude at the same endpoint (which leaves out
+   thinking a model can not read by itself), the model-specific reasoning state (thinking signatures,
    reasoning_content, reasoning_details) is cleared from every stored turn so it is not replayed to
    a model that did not produce it; the human-readable thinking text is kept for display.
 
@@ -193,6 +195,20 @@ public:
    @return Request ID for the sub-agent invocation
    */
   int invokeSubAgent( std::shared_ptr<LlmInteraction> sub_agent_convo );
+
+  /** Starts a conversation with a sub-agent (e.g., NuclideId) directly, rather than through the
+   MainAgent: as a top-level conversation in the history, given the same "Context/Task" request the
+   MainAgent's `invoke_<agent>` tool would give it.  The turn ends (`conversationFinished()`) when the
+   agent gives its final response, which is then the last response of the returned conversation.
+
+   MainAgent requests leave these conversations out of the history they send, since the MainAgent did
+   not take part in them, and does not have their tools.
+
+   @throws std::exception if the interface is not configured, `agentType` is MainAgent or McpServer,
+           or the agent's prerequisites are not met (see `subAgentPrerequisiteError`).
+   */
+  std::shared_ptr<LlmInteraction> invokeAgentDirectly( AgentType agentType, const std::string &context,
+                                                       const std::string &task );
 
   /** Checks if the agent can be invoked in the current application state (e.g., an agent with
    `LlmConfig::AgentConfig::requiresForeground` needs a foreground spectrum loaded).
@@ -487,7 +503,9 @@ private:
    forces the in-flight conversation(s) to fail and emits responseError so the GUI/benchmark cannot
    hang.  Every terminal emit goes through emitConversationFinished()/emitResponseError(), which
    disarm it.  Must exceed the JS-side fetch timeout (300 s) so normal stalls report through the
-   existing error path first.
+   existing error path first.  While an async tool call is still inside its own deadline the watchdog
+   re-arms rather than fails the turn: m_deferredSweepTimer reports that call as a tool error at its
+   deadline, which may be longer than this window.
    */
   std::unique_ptr<SessionTimer> m_watchdogTimer;
   static constexpr int sm_watchdog_timeout_ms = 600000; // 10 minutes
@@ -598,6 +616,10 @@ private:
       std::string toolName;
       int timeoutMs = 0;                               // the deadline that was applied, for messages
       std::chrono::steady_clock::time_point deadline;  // when onDeferredSweep() force-fails this call
+
+      /** Set (from any thread) when the tool calls back; its result is applied on a later event-loop tick,
+       and onDeferredSweep() leaves the call to it.  Null for a call resumed by resumeToolRound(). */
+      std::shared_ptr<std::atomic_bool> answered;
     };
     std::map<std::string,PendingAsyncCall> pendingAsyncCalls;  // key is the tool-call invocation id
 
@@ -629,9 +651,10 @@ private:
   // LlmTools::effective_async_timeout_ms(), i.e. the tool's own LlmTools::SharedTool::asyncTimeoutMs
   // falling back to LlmTools::sm_default_async_timeout_ms, so that every consumer of asyncExecutor
   // (this class' deferred-round sweep, LlmMcpResource) applies the same deadline to a given tool.
-  // That default is well under sm_watchdog_timeout_ms - static_assert'ed where it is applied - so a
-  // stuck async tool is reported as a tool error, and the conversation continues, long before the
-  // watchdog would fail the whole turn.
+  // That default is well under sm_watchdog_timeout_ms - static_assert'ed where it is applied - and a
+  // tool may set a longer deadline of its own (add_analysis_peaks_for_source allows 15 minutes): the
+  // watchdog does not fire while an async call is inside its deadline (see onWatchdogTimeout()), so a
+  // stuck async tool is reported as a tool error at its deadline, and the conversation continues.
 
   /** How often m_deferredSweepTimer checks for overdue async calls. */
   static constexpr int sm_deferred_sweep_interval_ms = 5000;
@@ -767,6 +790,27 @@ private:
    */
   std::string makeApiCallWithId(const nlohmann::json& requestJson, int requestId);
 
+  /** The conversations that are sent, in order, in a request for `convo`: for the MainAgent the history up to and including
+   `convo`; for other agents just `convo`. */
+  std::vector<std::shared_ptr<LlmInteraction>> conversationsToSend( const std::shared_ptr<LlmInteraction> &convo ) const;
+
+  /** The newer Claude models reject a request (`response` is the error) if anything ahead of the thinking in it is not as it
+   was when they gave that thinking.  We only add to a conversation, but it can also be continued with other settings, or a
+   newer version of InterSpec, so with another system prompt or other tools.
+
+   If this is what went wrong, sends the request again without that thinking, for the rest of the conversation: by having the
+   provider leave it out (see LlmInteraction::dropMismatchedThinking), or, if it can not, or that did not help, by removing it.
+   @returns if the request was sent again.
+   */
+  bool resendWithoutMismatchedThinking( const std::shared_ptr<LlmInteraction> &convo, const std::string &response );
+
+  /** Whether requests get a reminder of the current state of the workflow (which is not kept in the conversation) added.
+
+   It repeats what is in the system prompt, and the replies of set_workflow_state, so only small models may need it.  Claude
+   never gets it, as its thinking is only valid if what is ahead of it stays the same.
+   */
+  bool sendsWorkflowReminders() const;
+
   /** Handle response from LLM API */
   void handleApiResponse( const std::string &response, const std::shared_ptr<LlmInteraction> &convo, const int requestId );
   
@@ -784,7 +828,6 @@ private:
                                          const std::string &rawResponseContent,
                                          const std::string &content,
                                          const std::string &thinkingContent,
-                                         const std::string &thinkingSignature,
                                          const std::string &reasoningContent,
                                          const std::string &reasoningDetails,
                                          std::optional<size_t> promptTokens = std::nullopt,
@@ -803,7 +846,6 @@ private:
                                                 const int requestId,
                                                 const std::string &rawResponseContent,
                                                 const std::string &thinkingContent,
-                                                const std::string &thinkingSignature,
                                                 const std::string &reasoningContent,
                                                 const std::string &reasoningDetails );
   

@@ -358,7 +358,12 @@ public:
    */
   std::shared_ptr<std::atomic<bool>> peak_search_cancel_flag() const;
 
-  /** If a cancel token has been created, sets `*m_peakSearchCanceled = true`.
+  /** Also sets `flag` when the peak searches are cancelled; for work that has a cancel flag of its own (e.g., a tool call of
+   the assistant, that may be given up on).  If they already are, `flag` is set right away.
+   */
+  void cancel_with_peak_search( const std::shared_ptr<std::atomic<bool>> &flag ) const;
+
+  /** If a cancel token has been created, sets `*m_peakSearchCanceled = true`, and the flags of `cancel_with_peak_search(...)`.
    Any in-flight peak search worker that holds a `shared_ptr` to the same token
    will observe the change at its next cooperative check point and return.
    Safe to call multiple times.
@@ -839,6 +844,9 @@ protected:
    created.
    */
   mutable std::shared_ptr<std::atomic<bool>> m_peakSearchCanceled;
+
+  /** The flags given to `cancel_with_peak_search(...)`.  Also protected by `m_peakSearchCanceledMutex`. */
+  mutable std::vector<std::weak_ptr<std::atomic<bool>>> m_cancelWithPeakSearch;
   mutable std::mutex m_peakSearchCanceledMutex;
   
   /** ToDo/hack: we are currently using sample numbers to match peaks fit by

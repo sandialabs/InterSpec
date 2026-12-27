@@ -1187,6 +1187,29 @@ add_test( NAME TBackgroundPeakRecovery
   WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
 )
 
+add_executable( test_PeakSearchNearStrongLine test_PeakSearchNearStrongLine.cpp )
+target_link_libraries( test_PeakSearchNearStrongLine PRIVATE InterSpecLib )
+add_test( NAME TPeakSearchNearStrongLine
+  COMMAND $<TARGET_FILE:test_PeakSearchNearStrongLine> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
+# The detector-class guess, and the stand-in DRF the LLM assistant's qualitative tools use without a DRF
+add_executable( test_DrfStandIn test_DrfStandIn.cpp )
+target_link_libraries( test_DrfStandIn PRIVATE InterSpecLib ${Wt_TEST_LIBRARY} )
+add_test( NAME TDrfStandIn
+  COMMAND $<TARGET_FILE:test_DrfStandIn> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
+# Neutron counts from N42-2006 <CountDoseData> nodes (PGT SAM gamma gross counts are not neutrons)
+add_executable( test_N42CountDoseData test_N42CountDoseData.cpp )
+target_link_libraries( test_N42CountDoseData PRIVATE InterSpecLib ${Wt_TEST_LIBRARY} )
+add_test( NAME TN42CountDoseData
+  COMMAND $<TARGET_FILE:test_N42CountDoseData> ${BOOST_TEST_CL_ARGS}
+  WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+)
+
 if( USE_LLM_INTERFACE )
   add_executable( test_LlmToolRegistry test_LlmToolRegistry.cpp )
   target_link_libraries( test_LlmToolRegistry PRIVATE InterSpecLib ${Wt_TEST_LIBRARY} )
@@ -1342,6 +1365,14 @@ if( USE_LLM_INTERFACE )
   target_link_libraries( test_LlmResume PRIVATE InterSpecLib ${Wt_TEST_LIBRARY} )
   add_test( NAME TLlmResume
     COMMAND $<TARGET_FILE:test_LlmResume> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
+    WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
+  )
+
+  # Claude's thinking being sent back, unchanged, and the rest of the conversation staying as it was.
+  add_executable( test_LlmClaudeThinking test_LlmClaudeThinking.cpp )
+  target_link_libraries( test_LlmClaudeThinking PRIVATE InterSpecLib ${Wt_TEST_LIBRARY} )
+  add_test( NAME TLlmClaudeThinking
+    COMMAND $<TARGET_FILE:test_LlmClaudeThinking> ${BOOST_TEST_CL_ARGS} -- ${DATA_DIR_ARGS}
     WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}"
   )
 

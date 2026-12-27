@@ -196,19 +196,28 @@ public:
       high
     };//enum class ReasoningEffort
 
-    /** How verbose/explicit the rendered instruction text (system prompts, tool descriptions,
-     state-machine guidance) should be for a given model.  Weaker models generally benefit from more
-     explicit, step-by-step instructions (Verbose); frontier models do well with terse prompts.
+    /** The capability tier of a model, which the instruction text (system prompts, tool descriptions,
+     state-machine guidance) can be tailored to: smaller models generally do better with explicit,
+     step-by-step instructions, while more capable models do better with goals and decision rules.
 
      Purely an input to the Inja instruction-template rendering (see LlmPromptTemplate); it is never
-     sent on the wire.  Exposed to templates as the `verbosity` variable ("terse"/"normal"/"verbose").
+     sent on the wire.  Exposed to templates as `model.tier` ("small"/"medium"/"frontier").  `Auto`
+     uses the tier llm_model_presets.xml gives the model (see `LlmModelPresets::tierFor`), else Medium.
      */
-    enum class InstructionVerbosity
+    enum class ModelTier
     {
-      Terse,
-      Normal,
-      Verbose
-    };//enum class InstructionVerbosity
+      Auto,
+      Small,
+      Medium,
+      Frontier
+    };//enum class ModelTier
+
+    /** Map a `modelTier` attribute string ("auto", "small", "medium", "frontier"; case-insensitive) to a
+     ModelTier; returns an empty optional if not recognized. */
+    static std::optional<ModelTier> parseModelTier( std::string str );
+
+    /** The canonical attribute string for a ModelTier (returns a static literal). */
+    static const char *modelTierToString( ModelTier tier );
 
     /** The wire-format / protocol an API provider speaks.
 
@@ -305,10 +314,10 @@ public:
        */
       bool requireToolInStateMachine = false;
 
-      /** How verbose the rendered instruction text should be for this model.  Default Normal.
-       Only affects instruction-template rendering (LlmPromptTemplate); never sent on the wire.
+      /** The capability tier the instruction text is tailored to; Auto (the default) uses the tier from
+       llm_model_presets.xml.  Only affects instruction-template rendering (LlmPromptTemplate).
        */
-      InstructionVerbosity instructionVerbosity = InstructionVerbosity::Normal;
+      ModelTier modelTier = ModelTier::Auto;
     };//struct ModelInfo
 
     /** A single API provider (endpoint + token) with one or more models. */
@@ -467,7 +476,6 @@ public:
     int contextLengthLimit() const { return activeModel().contextLengthLimit; }
     std::optional<double> temperature() const { return activeModel().temperature; }
     bool requireToolInStateMachine() const { return activeModel().requireToolInStateMachine; }
-    InstructionVerbosity instructionVerbosity() const { return activeModel().instructionVerbosity; }
 
     /** The resolved wire-format for the active provider: the explicitly-configured `apiFormat`,
      or, if unset, auto-detected from the active provider's endpoint URL.

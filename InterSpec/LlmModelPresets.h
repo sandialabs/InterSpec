@@ -54,6 +54,7 @@ struct LlmModelPresets
   typedef LlmConfig::LlmApi::ApiFormat ApiFormat;
   typedef LlmConfig::LlmApi::HttpBackend HttpBackend;
   typedef LlmConfig::LlmApi::ReasoningEffort ReasoningEffort;
+  typedef LlmConfig::LlmApi::ModelTier ModelTier;
 
   /** A well-known provider endpoint the user can select from a drop-down. */
   struct ProviderPreset
@@ -73,6 +74,11 @@ struct LlmModelPresets
     std::optional<int> maxTokens;
     std::optional<int> contextLengthLimit;
     std::optional<bool> requireToolInStateMachine;
+
+    /** The model's capability tier (never Auto).  Not applied by `applyTo(...)`: a model left at
+     ModelTier::Auto picks this up when instructions are rendered (see `tierFor(...)`), so a preset
+     update reaches existing configurations. */
+    std::optional<ModelTier> modelTier;
 
     /** The only wire format the model works with (at a given provider); not a model setting, so
      `applyTo(...)` ignores it - it is only used to warn the user. */
@@ -102,7 +108,7 @@ struct LlmModelPresets
     static ModelDefaults combine( const ModelDefaults *table, const ModelDefaults *fetched );
 
     /** Sets the fields of `model` that are set in this object; never touches name, temperature,
-     or instruction verbosity.  Returns true if any field of `model` changed.
+     or model tier.  Returns true if any field of `model` changed.
      */
     bool applyTo( LlmConfig::LlmApi::ModelInfo &model ) const;
   };//struct ModelDefaults
@@ -126,6 +132,11 @@ struct LlmModelPresets
    */
   static std::shared_ptr<const LlmModelPresets> load();
 
+  /** Like `load()`, but the file is only read the first time (thread-safe); for use while the
+   assistant runs, e.g. to resolve a model's tier each time instructions are rendered.
+   */
+  static std::shared_ptr<const LlmModelPresets> loadCached();
+
   /** Parses the given file; throws std::exception on error. */
   static LlmModelPresets fromXmlFile( const std::string &filename );
 
@@ -141,6 +152,11 @@ struct LlmModelPresets
    */
   std::optional<ModelDefaults> defaultsFor( const std::string &modelId,
                                             const std::string &endpoint = std::string() ) const;
+
+  /** The tier to tailor instructions to for `model` at `endpoint`: its own `modelTier`, unless that is
+   Auto, in which case the tier these presets give it, or Medium if they give none.  Never returns Auto.
+   */
+  ModelTier tierFor( const LlmConfig::LlmApi::ModelInfo &model, const std::string &endpoint ) const;
 
   /** Case-insensitive glob match, where '*' matches any (possibly empty) sequence of characters. */
   static bool globMatch( const std::string &pattern, const std::string &str );

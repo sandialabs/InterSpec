@@ -2863,7 +2863,7 @@ BOOST_AUTO_TEST_CASE( test_StateMachineBasicFunctionality )
   }
   BOOST_REQUIRE_MESSAGE( nuclideIdAgent != nullptr, "NuclideId agent not found in configuration" );
   BOOST_REQUIRE_MESSAGE( nuclideIdAgent->state_machine != nullptr, "NuclideId agent should have a state machine" );
-  BOOST_CHECK_EQUAL( nuclideIdAgent->state_machine->getInitialState(), "ANALYZE_REQUEST_AND_ASSESS_STATE" );
+  BOOST_CHECK_EQUAL( nuclideIdAgent->state_machine->getInitialState(), "ASSESS" );
 
   // Find the Isotopics agent which has a state machine
   const LlmConfig::AgentConfig *isotopicsAgent = nullptr;

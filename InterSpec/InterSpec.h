@@ -352,6 +352,22 @@ public:
                                      const WidgetUtils::WidgetHandle &viewerHandle,
                                      const std::string sessionId );
 
+  /** The DRF `loadDetectorResponseFunction` loads: the user's preferred DRF for this serial number or
+   model, else (if `tryDefaultDrf`) InterSpec's default for the detector type/manufacturer/model.
+   Does not change anything, so it can run on any thread (with a `sql` session of its own).
+
+   @returns The DRF (nullptr if none), and whether it is the user's preferred DRF.
+   */
+  static std::pair<std::shared_ptr<DetectorPeakResponse>,bool>
+  findDefaultDetectorResponse( const SpecUtils::DetectorType type,
+                               const std::string &serial_number,
+                               const std::string &manufacturer,
+                               const std::string &model,
+                               const bool tryDefaultDrf,
+                               std::shared_ptr<DataBaseUtils::DbSession> sql,
+                               const long long db_user_id,
+                               const std::string &gadras_search_paths );
+
   /** Determines and sets the PeakFitDetPrefs for a foreground SpecMeas.
    Priority: 1) already on meas, 2) same instrument as previous, 3) from DRF,
    4) from DetectorType mapping, 5) spectral data (stub), 6) default.

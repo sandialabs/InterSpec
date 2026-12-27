@@ -2180,6 +2180,7 @@ static void executeAddForeground( const nlohmann::json &params, InterSpec *inter
   AnalystChecks::FitPeaksForNuclideOptions options;
   options.sources = to_fit;
   options.specType = SpecUtils::SpectrumType::Foreground;
+  options.allowStandInDrf = false;  // these peaks make the DRF: no other detector's efficiency in them
 
   // The fit is done off the session thread; what comes back to it re-finds the session's things,
   //  as they may have gone while it was away.
@@ -4727,7 +4728,7 @@ bool bindExecutor( const std::string &toolName, SharedTool &tool )
 
   const auto bind_async = [&tool]( const AsyncFcn fcn ){
     tool.asyncExecutor = [fcn]( const json &params, InterSpec *interspec, std::shared_ptr<LlmInteraction>,
-                                LlmConversationHistory *, SharedTool::AsyncCallback callback ){
+                                LlmConversationHistory *, SharedTool::AsyncCallback callback, SharedTool::CancelFlag ){
       fcn( params, interspec, std::move(callback) );
     };
   };
@@ -4762,12 +4763,12 @@ bool bindExecutor( const std::string &toolName, SharedTool &tool )
   {
     // Both: a client that takes progress gets it, and one that does not is still answered
     tool.asyncExecutor = []( const json &params, InterSpec *interspec, std::shared_ptr<LlmInteraction>,
-                             LlmConversationHistory *, SharedTool::AsyncCallback callback ){
+                             LlmConversationHistory *, SharedTool::AsyncCallback callback, SharedTool::CancelFlag ){
       executeGenerateMcResponse( params, interspec, std::move(callback), nullptr );
     };
     tool.asyncStreamingExecutor = []( const json &params, InterSpec *interspec, std::shared_ptr<LlmInteraction>,
                                       LlmConversationHistory *, SharedTool::AsyncCallback callback,
-                                      SharedTool::AsyncProgressFn progress ){
+                                      SharedTool::AsyncProgressFn progress, SharedTool::CancelFlag ){
       executeGenerateMcResponse( params, interspec, std::move(callback), std::move(progress) );
     };
     // A call waits at most four minutes of the run (wait_seconds); the run itself has no limit

@@ -27,6 +27,7 @@
 #include <set>
 #include <cmath>
 #include <deque>
+#include <mutex>
 #include <future>
 #include <string>
 #include <limits>
@@ -43,6 +44,7 @@
 #include "InterSpec/SpecMeas.h"
 #include "InterSpec/PeakDef.h"
 #include "InterSpec/PeakFit.h"
+#include "InterSpec/DrfLibrary.h"
 #include "InterSpec/PeakFitLM.h"
 #include "InterSpec/PeakFitUtils.h"
 #include "InterSpec/PeakModel.h"
@@ -591,13 +593,221 @@ namespace
   }//refine_unfit_diagnostic_fwhm(...)
 
 
+  /** Stand-in DRFs (see `AnalystChecks::drf_for_checks`) by what they were looked up by - a name, or
+   a detector type - loaded at most once per process; null for a lookup that found nothing.  The
+   checks run on the GUI thread and off it, so guarded by a mutex. */
+  std::mutex sm_stand_in_drfs_mutex;
+  map<string,shared_ptr<const DetectorPeakResponse>> sm_stand_in_drfs;
 
 
+  /** A copy of `drf` for its efficiency only: without its resolution or peak-fit preferences, as it
+   is not the measuring detector.  Null if `drf` is not valid. */
+  shared_ptr<const DetectorPeakResponse> efficiency_only_drf( const shared_ptr<const DetectorPeakResponse> &drf )
+  {
+    if( !drf || !drf->isValid() )
+      return nullptr;
+
+    const shared_ptr<DetectorPeakResponse> copy = make_shared<DetectorPeakResponse>( *drf );
+    copy->setFwhmCoefficients( {}, DetectorPeakResponse::ResolutionFnctForm::kNumResolutionFnctForm );
+    copy->setPeakFitDetPrefs( nullptr );
+    return copy;
+  }//efficiency_only_drf(...)
+
+
+  /** The stand-in cached as `key`, from `load` the first time (a failed load is remembered too). */
+  shared_ptr<const DetectorPeakResponse> cached_stand_in_drf( const string &key,
+                                  const std::function<shared_ptr<const DetectorPeakResponse>()> &load )
+  {
+    std::lock_guard<std::mutex> lock( sm_stand_in_drfs_mutex );
+    const map<string,shared_ptr<const DetectorPeakResponse>>::const_iterator pos = sm_stand_in_drfs.find( key );
+    if( pos != end(sm_stand_in_drfs) )
+      return pos->second;
+
+    shared_ptr<const DetectorPeakResponse> drf;
+    try
+    {
+      drf = efficiency_only_drf( load() );
+    }catch( std::exception &e )
+    {
+      cerr << "Failed to load stand-in DRF '" << key << "': " << e.what() << endl;
+    }
+
+    sm_stand_in_drfs[key] = drf;
+    return drf;
+  }//cached_stand_in_drf(...)
+
+
+  /** The DRF a lookup by `name` gets in the DRF library's standard locations (as the assistant's
+   `load_detector_efficiency_function` resolves a name); null if there is none. */
+  shared_ptr<const DetectorPeakResponse> library_drf_named( const string &name )
+  {
+    for( const pair<string,DrfLibrary::Entry> &named : DrfLibrary::entriesByName( DrfLibrary::standardLocations() ) )
+    {
+      if( named.first == name )
+        return DrfLibrary::loadDrf( named.second, nullptr );
+    }
+    return nullptr;
+  }//library_drf_named(...)
+
+
+  /** The GADRAS folders InterSpec ships - where a detector type's default GADRAS DRF is - without
+   the session's preferences (see `DrfSelect::gadrasDrfSearchPaths`), so usable off the GUI thread. */
+  string shipped_gadras_paths()
+  {
+    string paths;
+    for( const DrfLibrary::Location &loc : DrfLibrary::standardLocations() )
+    {
+      if( (loc.role == DrfLibrary::LocationRole::GenericGadras)
+         || (loc.role == DrfLibrary::LocationRole::ExtraGadras) )
+        paths += (paths.empty() ? "" : ";") + loc.path;
+    }
+    return paths;
+  }//shipped_gadras_paths()
 }//anonymous namespace
 
 
 namespace AnalystChecks
 {
+  ChecksDrf drf_for_checks( const shared_ptr<const SpecMeas> &meas,
+                            const shared_ptr<const SpecUtils::Measurement> &spectrum,
+                            const vector<shared_ptr<const PeakDef>> &peaks )
+  {
+    using PeakFitUtils::CoarseResolutionType;
+
+    ChecksDrf answer;
+    if( !meas )
+      return answer;
+
+    const shared_ptr<const DetectorPeakResponse> own_drf = meas->detector();
+    if( own_drf && own_drf->isValid() )
+    {
+      answer.drf = own_drf;
+      return answer;
+    }
+
+    answer.detectorClass = PeakFitUtils::guess_detector_class( spectrum, meas, peaks );
+    const CoarseResolutionType det_class = answer.detectorClass.type;
+
+    // InterSpec's default DRF for the detector type (what the app loads with the "LoadDefaultDrf"
+    //  preference) - unless the type is a family whose units differ from the class guessed (e.g., a
+    //  LaBr3 identiFINDER of unknown model, whose default is a NaI one).
+    SpecUtils::DetectorType type = meas->detector_type();
+    if( type == SpecUtils::DetectorType::Unknown )
+      type = SpecMeas::guessDetectorTypeFromFileName( meas->filename() );
+
+    const CoarseResolutionType type_class = PeakFitUtils::coarse_type_for_detector_type( type );
+    if( (type != SpecUtils::DetectorType::Unknown)
+       && ((type_class == CoarseResolutionType::Unknown) || (type_class == det_class)) )
+    {
+      const string manufacturer = meas->manufacturer(), model = meas->instrument_model();
+      const string key = "type:" + SpecUtils::detectorTypeToString( type ) + "|" + manufacturer + "|" + model;
+      const shared_ptr<const DetectorPeakResponse> drf = cached_stand_in_drf( key,
+        [type, &manufacturer, &model]() -> shared_ptr<const DetectorPeakResponse> {
+          // No database session: the user's preferred DRF for a detector is the app's to load, not a stand-in
+          return InterSpec::findDefaultDetectorResponse( type, "", manufacturer, model, true, nullptr, -1,
+                                                         shipped_gadras_paths() ).first;
+      } );
+
+      if( drf )
+      {
+        answer.drf = drf;
+        answer.isStandIn = true;
+        answer.standInName = drf->name();
+        answer.standInSource = "InterSpec's default for the " + SpecUtils::detectorTypeToString( type ) + " detector type";
+        return answer;
+      }
+    }//if( the type's default DRF fits )
+
+    // The detector class's generic DRF; none for an ambiguous class - better none than a wrong one
+    const char *name = nullptr;
+    switch( det_class )
+    {
+      case CoarseResolutionType::High: name = "HPGe 40%";          break;
+      case CoarseResolutionType::Low:  name = "NaI 2x2";           break;
+      case CoarseResolutionType::LaBr: name = "LaBr 10%";          break;
+      case CoarseResolutionType::CZT:  name = "CZT 1.5cm-2cm-2cm"; break;
+      case CoarseResolutionType::MedRes:
+      case CoarseResolutionType::LowOrMedRes:
+      case CoarseResolutionType::Unknown:
+        break;
+    }//switch( det_class )
+
+    if( !name )
+      return answer;
+
+    const shared_ptr<const DetectorPeakResponse> drf = cached_stand_in_drf( string("name:") + name,
+      [name](){ return library_drf_named( name ); } );
+    if( drf )
+    {
+      answer.drf = drf;
+      answer.isStandIn = true;
+      answer.standInName = drf->name();
+      answer.standInSource = "generic DRF for the detector class";
+    }
+
+    return answer;
+  }//drf_for_checks(...)
+
+
+  ChecksDrf drf_for_checks( InterSpec *interspec, const SpecUtils::SpectrumType type )
+  {
+    if( !interspec )
+      return ChecksDrf{};
+
+    const shared_ptr<SpecMeas> meas = interspec->measurment( type );
+    const shared_ptr<const SpecUtils::Measurement> spectrum = interspec->displayedHistogram( type );
+    if( !meas || !spectrum )
+      return ChecksDrf{};
+
+    const shared_ptr<const DetectorPeakResponse> own_drf = meas->detector();
+    if( (type != SpecUtils::SpectrumType::Foreground) && !(own_drf && own_drf->isValid())
+       && !is_from_other_detector_kind( interspec, type ) )
+    {
+      const shared_ptr<SpecMeas> fore = interspec->measurment( SpecUtils::SpectrumType::Foreground );
+      const shared_ptr<const DetectorPeakResponse> fore_drf = fore ? fore->detector() : nullptr;
+      if( fore_drf && fore_drf->isValid() )
+      {
+        ChecksDrf answer;
+        answer.drf = fore_drf;
+        return answer;
+      }
+    }//if( a background or secondary without a DRF of its own )
+
+    if( own_drf && own_drf->isValid() )
+      return drf_for_checks( meas, spectrum, {} );
+
+    // The automated-search peaks (the same search, and cache entry, `detected_peaks` uses) - waiting
+    //  for the search only if the file's detector type and metadata leave the class to the peak widths.
+    const set<int> samples = interspec->displayedSamples( type );
+    shared_ptr<const deque<shared_ptr<const PeakDef>>> auto_peaks = meas->automatedSearchPeaks( samples );
+    if( !auto_peaks )
+    {
+      using PeakFitUtils::DetectorClassBasis;
+      const PeakFitUtils::DetectorClassGuess from_file = PeakFitUtils::guess_detector_class( spectrum, meas, {} );
+      const bool single_crystal_type = (from_file.basis == DetectorClassBasis::FileDetectorType)
+                 && (PeakFitUtils::alternate_type_for_detector_type( meas->detector_type() )
+                       == PeakFitUtils::CoarseResolutionType::Unknown);
+      if( !single_crystal_type && (from_file.basis != DetectorClassBasis::Metadata) )
+        auto_peaks = PeakSearchGuiUtils::get_or_launch_automated_search_peaks( meas, samples, spectrum, own_drf,
+                                                                               meas->peakFitDetPrefs() ).get();
+    }//if( no search peaks yet )
+
+    vector<shared_ptr<const PeakDef>> peaks;
+    if( auto_peaks )
+      peaks.insert( end(peaks), begin(*auto_peaks), end(*auto_peaks) );
+
+    return drf_for_checks( meas, spectrum, peaks );
+  }//drf_for_checks(...)
+
+
+  const char *stand_in_drf_used_for()
+  {
+    return "weighting the expected relative intensities of a source's lines, when fitting its peaks"
+           " (add_analysis_peaks_for_source) and ranking source-search candidates; not for activity,"
+           " shielding, MDA or isotopics, nor for peak widths";
+  }
+
+
   double elevation_test_uncert( const PeakDef &peak, const vector<shared_ptr<const PeakDef>> &roi_peaks,
                                 const shared_ptr<const SpecUtils::Measurement> &data )
   {
@@ -2286,6 +2496,7 @@ namespace AnalystChecks
 
       const string sessionid = wApp->sessionId();
       const weak_ptr<const SpecUtils::Measurement> weak_data = setup->data;
+      const shared_ptr<atomic_bool> cancel = options.cancel;
 
       // The background thread fits to its own copy of the spectrum
       auto bg_setup = make_shared<ExplicitRoiSetup>( *setup );
@@ -2313,6 +2524,13 @@ namespace AnalystChecks
           if( !bg_error->empty() )
           {
             callback( *bg_error );
+            return;
+          }
+
+          // Whoever set the flag did so on this thread, so no change is made after they gave up on the fit.
+          if( cancel && cancel->load() )
+          {
+            callback( string("The peak fit was cancelled; no peaks were changed.") );
             return;
           }
 
@@ -2385,6 +2603,7 @@ namespace AnalystChecks
       const string source = options.source.has_value() ? options.source.value() : ""s;
       const bool doNotAddToAnalysisPeaks = options.doNotAddToAnalysisPeaks;
       const SpecUtils::SpectrumType specType = options.specType;
+      const shared_ptr<atomic_bool> cancel = options.cancel;
 
       // Capture meas_peaks by value (shared_ptr copy) for Stage C
       const shared_ptr<deque<shared_ptr<const PeakDef>>> captured_meas_peaks = meas_peaks;
@@ -2458,6 +2677,13 @@ namespace AnalystChecks
           if( !bg_error->empty() )
           {
             callback( *bg_error );
+            return;
+          }
+
+          // Whoever set the flag did so on this thread, so no change is made after they gave up on the fit.
+          if( cancel && cancel->load() )
+          {
+            callback( string("The peak fit was cancelled; no peaks were changed.") );
             return;
           }
 
@@ -3045,21 +3271,23 @@ namespace AnalystChecks
       if( specType == SpecUtils::SpectrumType::Foreground )
         background = interspec->displayedHistogram( SpecUtils::SpectrumType::Background );
       
-      // Get detector response function; fall back to foreground SpecMeas's DRF if needed (and it is for this kind of detector)
-      std::shared_ptr<const DetectorPeakResponse> drf = meas->detector();
+      // Peak-fit prefs; a background or secondary spectrum without its own uses the foreground's, if it is for this kind of detector
       std::shared_ptr<const PeakFitDetPrefs> peak_fit_prefs = displayed_peak_fit_prefs( interspec, specType );
-      if( !drf && (specType != SpecUtils::SpectrumType::Foreground) && !is_from_other_detector_kind( interspec, specType ) )
-      {
-        std::shared_ptr<SpecMeas> fg_meas = interspec->measurment( SpecUtils::SpectrumType::Foreground );
-        if( fg_meas )
-          drf = fg_meas->detector();
-      }
 
       DetectedPeaksOptions det_peaks_options;
       det_peaks_options.specType = specType;
       det_peaks_options.nonBackgroundPeaksOnly = false; // TODO: as we improve `FitPeaksForNuclides::fit_peaks_for_nuclides(...)` this will need to be change
       const DetectedPeakStatus detected_peaks = AnalystChecks::detected_peaks( det_peaks_options, interspec );
       const std::vector<std::shared_ptr<const PeakDef>> &auto_search_peaks = detected_peaks.peaks;
+
+      // The DRF weights the sources' expected line intensities; without a valid one, a stand-in for the
+      //  detector class does (efficiency only - peak widths still come from the measured peaks).
+      ChecksDrf checks_drf = drf_for_checks( interspec, specType );
+      if( checks_drf.isStandIn && !options.allowStandInDrf )
+        checks_drf = ChecksDrf{};
+      const std::shared_ptr<const DetectorPeakResponse> drf = checks_drf.drf;
+      if( checks_drf.isStandIn )
+        result.standInDrfName = checks_drf.standInName;
 
       vector<RelActCalcAuto::SrcVariant> sources;
       const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
@@ -3111,10 +3339,17 @@ namespace AnalystChecks
 
       // TODO: we will need to update `config` from default in the future
 
+      const std::shared_ptr<std::atomic_bool> cancel_flag = options.cancel ? options.cancel : meas->peak_search_cancel_flag();
+      if( options.cancel )
+        meas->cancel_with_peak_search( options.cancel );
+
       const FitPeaksForNuclides::PeakFitResult fit_results = FitPeaksForNuclides::fit_peaks_for_nuclides(
         auto_search_peaks, target_spectrum, sources, user_peaks, background, drf, fit_options, fit_config, peak_fit_prefs,
-        meas->peak_search_cancel_flag()
+        cancel_flag
       );
+
+      if( options.cancel && options.cancel->load() )
+        throw runtime_error( "The peak fit was cancelled; no peaks were changed." );
 
       switch( fit_results.status )
       {
@@ -3277,20 +3512,21 @@ namespace AnalystChecks
       if( specType == SpecUtils::SpectrumType::Foreground )
         background = interspec->displayedHistogram( SpecUtils::SpectrumType::Background );
 
-      shared_ptr<const DetectorPeakResponse> drf = meas->detector();
+      // Peak-fit prefs; a background or secondary spectrum without its own uses the foreground's, if it is for this kind of detector
       shared_ptr<const PeakFitDetPrefs> peak_fit_prefs = displayed_peak_fit_prefs( interspec, specType );
-      if( !drf && (specType != SpecUtils::SpectrumType::Foreground) && !is_from_other_detector_kind( interspec, specType ) )
-      {
-        shared_ptr<SpecMeas> fg_meas = interspec->measurment( SpecUtils::SpectrumType::Foreground );
-        if( fg_meas )
-          drf = fg_meas->detector();
-      }
 
       DetectedPeaksOptions det_peaks_options;
       det_peaks_options.specType = specType;
       det_peaks_options.nonBackgroundPeaksOnly = false;
       const DetectedPeakStatus detected_peaks = AnalystChecks::detected_peaks( det_peaks_options, interspec );
       const vector<shared_ptr<const PeakDef>> auto_search_peaks = detected_peaks.peaks;
+
+      // As in fit_peaks_for_nuclides: a stand-in DRF, if no valid one, for the line intensities only
+      ChecksDrf checks_drf = drf_for_checks( interspec, specType );
+      if( checks_drf.isStandIn && !options.allowStandInDrf )
+        checks_drf = ChecksDrf{};
+      const shared_ptr<const DetectorPeakResponse> drf = checks_drf.drf;
+      const string stand_in_drf_name = checks_drf.isStandIn ? checks_drf.standInName : string();
 
       vector<RelActCalcAuto::SrcVariant> sources;
       const SandiaDecay::SandiaDecayDataBase * const db = DecayDataBaseServer::database();
@@ -3342,9 +3578,12 @@ namespace AnalystChecks
       weak_ptr<const SpecUtils::Measurement> weak_target = target_spectrum;
       const string sessionid = wApp->sessionId();
       const bool doNotAddPeaksToUserSession = options.doNotAddPeaksToUserSession;
+      const shared_ptr<atomic_bool> cancel = options.cancel;
 
-      // Stops the fit when the session ends (or the file is closed), so it does not hold up closing InterSpec
-      const shared_ptr<atomic_bool> cancel_flag = meas->peak_search_cancel_flag();
+      // Stops the fit when it is given up on, or the session ends (or the file is closed), so it does not hold up closing InterSpec
+      const shared_ptr<atomic_bool> cancel_flag = cancel ? cancel : meas->peak_search_cancel_flag();
+      if( cancel )
+        meas->cancel_with_peak_search( cancel );
 
       // Stage B (background thread): run the expensive peak fitting
       shared_ptr<FitPeaksForNuclides::PeakFitResult> fit_result
@@ -3356,10 +3595,10 @@ namespace AnalystChecks
 
         try
         {
-          *fit_result = FitPeaksForNuclides::fit_peaks_for_nuclides(
-            auto_search_peaks, target_copy, sources, user_peaks, bg_copy, drf, fit_options, fit_config, peak_fit_prefs,
-            cancel_flag
-          );
+          if( !cancel_flag->load() )
+            *fit_result = FitPeaksForNuclides::fit_peaks_for_nuclides(
+              auto_search_peaks, target_copy, sources, user_peaks, bg_copy, drf, fit_options, fit_config, peak_fit_prefs,
+              cancel_flag );
         }catch( const exception &e )
         {
           fit_result->status = RelActCalcAuto::RelActAutoSolution::Status::FailedToSetupProblem;
@@ -3376,6 +3615,13 @@ namespace AnalystChecks
           if( !wApp || !viewer )
           {
             // Session is gone; silently discard results
+            return;
+          }
+
+          // Whoever set the flag did so on this thread, so no change is made after they gave up on the fit.
+          if( cancel && cancel->load() )
+          {
+            callback( string("The peak fit was cancelled; no peaks were changed.") );
             return;
           }
 
@@ -3414,6 +3660,7 @@ namespace AnalystChecks
           // Build FitPeaksForNuclideStatus from results
           FitPeaksForNuclideStatus result;
           result.warnings = fit_result->warnings;
+          result.standInDrfName = stand_in_drf_name;
 
           map<string,Wt::WColor> pending_colors;  // So each new source gets its own color
 

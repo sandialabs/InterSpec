@@ -105,11 +105,12 @@
   <message id="lcw-reasoning-low">低エフォート</message>
   <message id="lcw-reasoning-medium">中エフォート</message>
   <message id="lcw-reasoning-high">高エフォート</message>
-  <message id="lcw-verbosity">指示文</message>
-  <message id="lcw-verbosity-terse">簡潔</message>
-  <message id="lcw-verbosity-normal">標準</message>
-  <message id="lcw-verbosity-verbose">詳細</message>
-  <message id="lcw-verbosity-tip">このモデル向けに生成される指示文の詳しさです。性能の低いモデルには「詳細」が有効で、最先端のモデルは「簡潔」で十分に機能します。この設定に対応した指示テンプレートにのみ影響します。</message>
+  <message id="lcw-tier">モデル階層</message>
+  <message id="lcw-tier-auto">自動 ({1})</message>
+  <message id="lcw-tier-small">小</message>
+  <message id="lcw-tier-medium">中</message>
+  <message id="lcw-tier-frontier">最先端</message>
+  <message id="lcw-tier-tip">アシスタントへの指示文を合わせるモデルの能力階層です。小さいモデルほど、より具体的で段階的な指示が与えられます。「自動」では、InterSpec がこのモデルについて把握している階層（括弧内に表示）を使い、把握していないモデルには「中」を使います。</message>
   <message id="lcw-anthropic-needs-max"><![CDATA[Anthropicでは<strong>最大トークン数</strong>の指定が必須です。上で値を設定してください。]]></message>
 
   <!-- MCP -->

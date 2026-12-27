@@ -262,6 +262,11 @@ public:
   /** Floor for how soon a wait is woken by its timer, so a nearly-expired deadline can not spin. */
   static constexpr int sm_min_wake_ms = 100;
 
+  /** How long past an async tool's deadline the reply waits for the session to stop the call (see
+   handle_tool_call()) before replying anyway; only a session too busy to run it needs this.
+   */
+  static constexpr int sm_async_stop_grace_ms = 15000;
+
 private:
   Outcome handle_batch( const nlohmann::json &messages, const RequestContext &context );
 

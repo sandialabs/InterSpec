@@ -729,15 +729,36 @@ std::shared_ptr<std::atomic<bool>> SpecMeas::peak_search_cancel_flag() const
 }//peak_search_cancel_flag()
 
 
+void SpecMeas::cancel_with_peak_search( const std::shared_ptr<std::atomic<bool>> &flag ) const
+{
+  if( !flag )
+    return;
+
+  const std::shared_ptr<std::atomic<bool>> search_flag = peak_search_cancel_flag();
+
+  std::lock_guard<std::mutex> lock( m_peakSearchCanceledMutex );
+  if( search_flag->load() )
+    flag->store( true );
+
+  // Work that has ended has let go of its flag
+  m_cancelWithPeakSearch.erase( std::remove_if( begin(m_cancelWithPeakSearch), end(m_cancelWithPeakSearch),
+    []( const std::weak_ptr<std::atomic<bool>> &f ){ return f.expired(); } ), end(m_cancelWithPeakSearch) );
+  m_cancelWithPeakSearch.push_back( flag );
+}//cancel_with_peak_search(...)
+
+
 void SpecMeas::cancel_in_progress_peak_search()
 {
-  std::shared_ptr<std::atomic<bool>> flag;
+  std::lock_guard<std::mutex> lock( m_peakSearchCanceledMutex );
+  if( m_peakSearchCanceled )
+    m_peakSearchCanceled->store( true, std::memory_order_release );
+
+  for( const std::weak_ptr<std::atomic<bool>> &weak_flag : m_cancelWithPeakSearch )
   {
-    std::lock_guard<std::mutex> lock( m_peakSearchCanceledMutex );
-    flag = m_peakSearchCanceled;
+    if( const std::shared_ptr<std::atomic<bool>> flag = weak_flag.lock() )
+      flag->store( true, std::memory_order_release );
   }
-  if( flag )
-    flag->store( true, std::memory_order_release );
+  m_cancelWithPeakSearch.clear();
 }//cancel_in_progress_peak_search()
 
 

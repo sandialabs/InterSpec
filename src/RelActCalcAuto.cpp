@@ -11719,7 +11719,7 @@ struct RelActAutoCostFcn
 #endif //PERFORM_DEVELOPER_CHECKS
 
     solution.m_num_function_eval_solution = static_cast<int>( cost_functor->m_ncalls );
-    solution.m_num_microseconds_in_eval = static_cast<int>( cost_functor->m_nanoseconds_spent_in_eval / 1000 );  //convert from nanoseconds to micro
+    solution.m_num_microseconds_in_eval = static_cast<std::int64_t>( cost_functor->m_nanoseconds_spent_in_eval / 1000 );  //convert from nanoseconds to micro
 
     if( progress )
       progress->set_step( RelActCalcAuto::SolveProgress::Step::Uncertainties );
@@ -34572,7 +34572,8 @@ static void add_nested_source_guard( RelActAutoSolution &sol,
     roi.range_limits_type = RoiRange::RangeLimitsType::Fixed;
 
   // The guard's own solves are added to the effort reported, whichever solution is kept.
-  int extra_eval_solution = 0, extra_eval_total = 0, extra_us_eval = 0, extra_us_in_eval = 0;
+  int extra_eval_solution = 0, extra_eval_total = 0;
+  std::int64_t extra_us_eval = 0, extra_us_in_eval = 0;
   const auto count_effort = [&]( const RelActAutoSolution &other, const int sign ){
     extra_eval_solution += sign*other.m_num_function_eval_solution;
     extra_eval_total += sign*other.m_num_function_eval_total;
@@ -36138,8 +36139,8 @@ static RelActAutoSolution solve_given_options( const Options &input_options,
   {
     int num_function_eval_solution = current_sol.m_num_function_eval_solution;
     int num_function_eval_total = current_sol.m_num_function_eval_total;
-    int num_microseconds_eval = current_sol.m_num_microseconds_eval;
-    int num_microseconds_in_eval = current_sol.m_num_microseconds_in_eval;
+    std::int64_t num_microseconds_eval = current_sol.m_num_microseconds_eval;
+    std::int64_t num_microseconds_in_eval = current_sol.m_num_microseconds_in_eval;
     size_t num_roi_refits = 0;
 
     // When the re-fit can not be used, the results are from ROIs sized before any fit.
@@ -36369,7 +36370,8 @@ RelActAutoSolution solve( const Options input_options,
   };
 
   // The work of the solves whose results are not the ones returned.
-  int superseded_function_evals = 0, superseded_microseconds = 0, superseded_microseconds_in_eval = 0;
+  int superseded_function_evals = 0;
+  std::int64_t superseded_microseconds = 0, superseded_microseconds_in_eval = 0;
   const auto note_superseded = [&]( const RelActAutoSolution &sol ){
     superseded_function_evals += sol.m_num_function_eval_total;
     superseded_microseconds += sol.m_num_microseconds_eval;
