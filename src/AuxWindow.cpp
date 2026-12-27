@@ -100,16 +100,12 @@ function(id)
     }
 
     if( do_resize )
-    {
-      el._isData = el._isData || {};
-      const was_centered = el._isData.centered;
       el.wtObj.onresize(w, h, true);
 
-      if( was_centered )
-        Wt.WT.AuxWindowCenter( el );
-
-      el._isData.centered = was_centered;
-    }
+    // Center again even if the window already fit: centerWindow() runs before the layout has settled,
+    //  so by now the window is often a different size than what it was centered for.
+    if( el._isData && el._isData.centered )
+      Wt.WT.AuxWindowCenter( el );
   }catch(err){
     console.error( 'AuxWindowResizeToFitOnScreen error:', err );
   }

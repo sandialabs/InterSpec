@@ -460,8 +460,8 @@ SimpleDialog *displayTxtAsQrCode( const std::string &url,
         window->contents()->addWidget( std::move(messageOwner) );
         message->addStyleClass( "content" );
         message->setInline( false );
-        // For a WText::setPadding() only supports left/right, so we will manually set bottom padding
-        //  CSS, from the default 20px for .content, to 5px
+        // Reduce just the bottom padding, from the default 20px for .content, to 5px;
+        //  WText::setPadding() would also zero the top padding.
         message->setAttributeValue( "style", "padding-bottom: 5px;" );
       }//if( is_phone ) / else
     }//if( description.length() )

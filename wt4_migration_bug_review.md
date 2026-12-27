@@ -496,7 +496,7 @@ _Leaks of small objects, defensive-coding gaps, non-crashing logic issues, harde
 
 - **Covered:** all 159 `src/*.cpp`, the `InterSpec/*.h` headers, the shipping `target/` platform glue, `InterSpec_resources/*.js` JSignal wiring, and WTemplate/XSS sinks.
 - **Not deeply covered (suggested next pass):** the `data/config/wt_config_*.xml` server config vs the Wt 4.12.6 schema; `app_text/*.xml` `tr()`-key wiring vs `WString::tr()` call sites; CMake/`#ifdef`-gated platform branches that were not the active build; and the `target/peak_fit_improve/` research harness (standalone dev tool, not the Wt UI).
-- **Already-fixed items** from `wt4_ui_issues_fixes.md` were excluded by design and are not re-reported.
+- **Already-fixed items** from `wt4_ui_issues_fixes.md` (since deleted; see git history) were excluded by design and are not re-reported.
 
 ## Notes
 
